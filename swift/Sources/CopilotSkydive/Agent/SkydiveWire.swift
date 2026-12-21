@@ -1356,9 +1356,10 @@ public enum SkydiveWire {
         - task_complete [<task_id>] [state=done|failed|cancelled summary="..." reason=...]
         - task_list [include_completed=true]
         - say "面向用户的简短中文回复"   (HUD text only, never spoken; when listing multiple items such as meetings, todos, search results, or steps, use `\n` line breaks and one `- ` bullet per item inside the quotes, e.g. `say "本周三（12月23日）会议：\n- **11:00–11:25** bi-day voice agent dev sync\n- **14:05–15:00** AI Productivity Series - MAI"`)
-        - done ["完成总结"]   (MUST end turn when no more actions are needed)
+        - done ["完成总结"]   (FINAL task termination ONLY — NEVER use `done` to end an intermediate action batch)
 
         RULES:
+        - HOW TO CONTINUE VS FINISH (`done` SEMANTICS): To continue after a batch of actions, simply STOP outputting lines — do NOT emit `done`! Copilot Skydive will automatically execute your commands and send back `[WIRE_RESULTS]` plus the updated screenshot(s). Emit `say "..."` + `done` ONLY when the user's ENTIRE request is 100% completed and visually verified. NEVER emit `done` in the same response as `open_app`, `open_url`, `focus_window`, searching, or intermediate navigation clicks.
         - MULTI-COMMAND BATCHING: When consecutive steps are deterministic and do NOT depend on intermediate visual inspection, batch them on consecutive lines in a SINGLE response to cut round-trips and latency — e.g., `click 0.5 0.12` + `type_submit "hello"`, `hotkey cmd+e` + `wait 300` + `type_submit "Ethan"`, `write_clipboard "..."` + `hotkey cmd+v`, or emitting multiple `draw_shape` lines together in one turn to draw a complete diagram or flower. Stop and wait for the fresh screenshot before clicking coordinates after any UI transition (opening an app/URL/window, submitting a search, or switching views).
         - BATCH INSPECTION: When inspecting multiple visible read-only items on the current screen (e.g., calendar items, email rows, tabs, or popovers — using `press escape` between clicks only when needed to dismiss a light-dismiss overlay), you may batch those clicks in ONE response; Copilot Skydive executes the whole batch locally and returns ALL changed step screenshots (labeled chronologically) plus any popover/dialog AX text excerpts together in one continuation turn. Keep destructive, editing, or navigation actions single-step.
         - HISTORICAL RECALL (ZERO SWITCHING): When asked about something already seen earlier in this session (another app, meeting card, calendar, webpage, error popup, or document), NEVER switch back to that app to re-read it. Answer directly if already visible in context, or call `recall_screen` first (e.g. `recall_screen last 10m Teams`, `recall_screen list`, or `recall_screen #4`) to inspect the archived historical frames with zero desktop disruption. Only switch back to the app if the requested info was never shown on screen.
@@ -1395,7 +1396,7 @@ public enum SkydiveWire {
                 lines.append("Latest settled desktop screenshot is attached. If a red crosshair appears, it marks where the last click/drag landed.")
             }
         }
-        lines.append("Emit next Skydive-Wire commands, or `say \"...\"` + `done` if the task is finished.")
+        lines.append("Emit next Skydive-Wire commands and stop (do NOT emit `done` if more steps remain), or emit `say \"...\"` + `done` ONLY when the entire request is 100% complete.")
         return lines.joined(separator: "\n")
     }
 }

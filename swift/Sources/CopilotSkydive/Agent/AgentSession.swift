@@ -308,6 +308,11 @@ public final class AgentSession {
     public static let wireObservationTools: Set<String> = [
         "see_screen", "recall_screen", "inspect_ui", "zoom", "wait", "read_memory", "read_clipboard", "list_windows", "task_list"
     ]
+    public static let wireInteractiveUIActionTools: Set<String> = [
+        "open_app", "open_url", "focus_window",
+        "click", "double_click", "right_click", "middle_click",
+        "type_text", "press_keys", "scroll", "drag", "hover"
+    ]
     public static let wireCoordinateTargetTools: Set<String> = [
         "click", "hover", "double_click", "right_click", "middle_click", "drag", "scroll"
     ]
@@ -328,12 +333,16 @@ public final class AgentSession {
     private var wireParser = SkydiveWireStreamParser()
     private var wireCommandSeq: Int = 0
     private var wireDoneReceivedInResponse = false
+    private var wireDidEmitSayInResponse = false
+    private var wireDoneSummaryInResponse: String? = nil
     private var wireObservedInResponse = false
     private var wireObservedToolsInResponse: [String] = []
     private var wireAppSwitchedInResponse = false
     private var wireBatchFailedInResponse = false
+    private var wireBatchTruncatedInResponse = false
     private var wireFinalSummaryRequested = false
     public private(set) var wireIgnoredDoneAfterObservationCount: Int = 0
+    public private(set) var wireIgnoredPrematureDoneCount: Int = 0
     private var wireExecutedResults: [WireCommandResult] = []
     private var wireBatchScreenshots: [WireBatchScreenshot] = []
     private var wireRecalledAttachments: [ScreenImageAttachment] = []
@@ -950,10 +959,13 @@ public final class AgentSession {
     private func resetWireResponseState() {
         wireParser.reset()
         wireDoneReceivedInResponse = false
+        wireDidEmitSayInResponse = false
+        wireDoneSummaryInResponse = nil
         wireObservedInResponse = false
         wireObservedToolsInResponse.removeAll()
         wireAppSwitchedInResponse = false
         wireBatchFailedInResponse = false
+        wireBatchTruncatedInResponse = false
         wireExecutedResults.removeAll()
         wireBatchScreenshots.removeAll()
         wireRecalledAttachments.removeAll()
@@ -1448,6 +1460,7 @@ public final class AgentSession {
             case .say(let text):
                 let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !trimmed.isEmpty else { continue }
+                wireDidEmitSayInResponse = true
                 if state.phase == .thinking || state.phase == .listening {
                     state.phase = .responding
                 }
@@ -1472,8 +1485,23 @@ public final class AgentSession {
                     telemetry.logEvent("wire.done_ignored_after_observation", fields: fields)
                     continue
                 }
+                if wireBatchFailedInResponse || wireBatchTruncatedInResponse || wireExecutedResults.contains(where: { !$0.ok }) {
+                    wireDoneReceivedInResponse = false
+                    wireIgnoredPrematureDoneCount += 1
+                    var fields: [String: Any] = [
+                        "failed_count": wireExecutedResults.filter { !$0.ok }.count,
+                        "app_switched": wireAppSwitchedInResponse,
+                        "batch_truncated": wireBatchTruncatedInResponse
+                    ]
+                    if let summary = summary?.trimmingCharacters(in: .whitespacesAndNewlines), !summary.isEmpty {
+                        fields["ignored_summary"] = String(summary.prefix(200))
+                    }
+                    telemetry.logEvent("wire.done_ignored_after_batch_failure", fields: fields)
+                    continue
+                }
                 wireDoneReceivedInResponse = true
                 if let summary = summary?.trimmingCharacters(in: .whitespacesAndNewlines), !summary.isEmpty {
+                    wireDoneSummaryInResponse = summary
                     if state.phase == .thinking || state.phase == .listening {
                         state.phase = .responding
                     }
@@ -1497,6 +1525,7 @@ public final class AgentSession {
                     continue
                 }
                 if wireBatchFailedInResponse {
+                    wireBatchTruncatedInResponse = true
                     let skippedSummary = encodeJSON([
                         "ok": false,
                         "skipped": true,
@@ -1518,6 +1547,7 @@ public final class AgentSession {
                     continue
                 }
                 if wireAppSwitchedInResponse && Self.isCoordinateTargetingWireCommand(toolName: toolName, argumentsJSON: argsJSON) {
+                    wireBatchTruncatedInResponse = true
                     let skippedSummary = encodeJSON([
                         "ok": false,
                         "skipped": true,
@@ -1575,13 +1605,55 @@ public final class AgentSession {
         }
     }
 
+    private func shouldForceWireContinuationDespiteDone(logTelemetry: Bool) -> Bool {
+        if wireObservedInResponse {
+            return true
+        }
+        let hasFailureOrTruncation = wireBatchFailedInResponse
+            || wireBatchTruncatedInResponse
+            || wireExecutedResults.contains { !$0.ok }
+        if hasFailureOrTruncation {
+            if logTelemetry && wireDoneReceivedInResponse {
+                wireIgnoredPrematureDoneCount += 1
+                telemetry.logEvent("wire.done_ignored_after_batch_failure", fields: [
+                    "failed_count": wireExecutedResults.filter { !$0.ok }.count,
+                    "app_switched": wireAppSwitchedInResponse,
+                    "batch_truncated": wireBatchTruncatedInResponse
+                ])
+            }
+            return true
+        }
+        let isBareDone = wireDoneReceivedInResponse
+            && !wireDidEmitSayInResponse
+            && (wireDoneSummaryInResponse?.isEmpty ?? true)
+            && !wireExecutedResults.contains { $0.toolName == "task_complete" }
+        let ranInteractiveUIAction = wireExecutedResults.contains {
+            Self.wireInteractiveUIActionTools.contains($0.toolName)
+        }
+        if isBareDone && ranInteractiveUIAction {
+            if logTelemetry {
+                wireIgnoredPrematureDoneCount += 1
+                let actions = wireExecutedResults
+                    .map(\.toolName)
+                    .filter { Self.wireInteractiveUIActionTools.contains($0) }
+                telemetry.logEvent("wire.done_ignored_bare_after_ui_action", fields: [
+                    "actions": actions.joined(separator: ",")
+                ])
+            }
+            return true
+        }
+        return false
+    }
+
     private func shouldSendWireContinuation() -> Bool {
-        !wireExecutedResults.isEmpty && (!wireDoneReceivedInResponse || wireObservedInResponse) && stepCount < maxToolSteps
+        guard !wireExecutedResults.isEmpty, stepCount < maxToolSteps else { return false }
+        if !wireDoneReceivedInResponse { return true }
+        return shouldForceWireContinuationDespiteDone(logTelemetry: true)
     }
 
     private func handleWireTurnDidStopWithoutContinuation() {
         let hitMaxStepsWithoutDone = !wireExecutedResults.isEmpty
-            && (!wireDoneReceivedInResponse || wireObservedInResponse)
+            && (!wireDoneReceivedInResponse || shouldForceWireContinuationDespiteDone(logTelemetry: false))
             && stepCount >= maxToolSteps
         if hitMaxStepsWithoutDone && !wireFinalSummaryRequested {
             wireFinalSummaryRequested = true
@@ -3846,6 +3918,7 @@ public final class AgentSession {
             wireBatchFailedInResponse = true
             let dropped = pendingToolQueue
             if !dropped.isEmpty {
+                wireBatchTruncatedInResponse = true
                 pendingToolQueue.removeAll()
                 for item in dropped {
                     let rawLine = item.rawWireLine ?? item.name
@@ -3881,6 +3954,7 @@ public final class AgentSession {
                 }
             }
             if !dropped.isEmpty {
+                wireBatchTruncatedInResponse = true
                 pendingToolQueue = kept
                 for item in dropped {
                     let rawLine = item.rawWireLine ?? item.name
