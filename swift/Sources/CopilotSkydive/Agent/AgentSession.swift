@@ -142,12 +142,19 @@ public final class AgentSession {
     public private(set) var speechOnsetSnapshot: SpeechOnsetSnapshot?
     public private(set) var turnDefaultTargetApp: AppIdentity?
     private var prewarmedFrame: CapturedFrame?
-    private var latestFrame: CapturedFrame? {
-        didSet {
-            lastCapturedGeometry = latestFrame?.geometry
+    private var latestFrame: CapturedFrame?
+    public private(set) var lastCapturedGeometry: DisplayGeometry?
+    public private(set) var lastFullScreenGeometry: DisplayGeometry?
+
+    private func setLatestFrame(_ frame: CapturedFrame?, isROI: Bool = false) {
+        latestFrame = frame
+        lastCapturedGeometry = frame?.geometry
+        if frame == nil {
+            lastFullScreenGeometry = nil
+        } else if !isROI {
+            lastFullScreenGeometry = frame?.geometry
         }
     }
-    public private(set) var lastCapturedGeometry: DisplayGeometry?
     private var stepCount = 0
     private let maxToolSteps: Int
     public nonisolated static let defaultMaxToolSteps = 24
@@ -166,7 +173,9 @@ public final class AgentSession {
     private var voiceTaskHasUserText = false
 
     // Skydive-Wire v1 streaming command state & A/B latency telemetry
-    public static let wireObservationTools: Set<String> = ["see_screen", "inspect_ui", "zoom"]
+    public static let wireObservationTools: Set<String> = [
+        "see_screen", "inspect_ui", "zoom", "wait", "read_memory", "task_list"
+    ]
     public static let wireCoordinateTargetTools: Set<String> = [
         "click", "double_click", "right_click", "middle_click", "drag", "scroll"
     ]
@@ -190,6 +199,7 @@ public final class AgentSession {
     private var wireObservedInResponse = false
     private var wireObservedToolsInResponse: [String] = []
     private var wireAppSwitchedInResponse = false
+    private var wireBatchFailedInResponse = false
     public private(set) var wireIgnoredDoneAfterObservationCount: Int = 0
     private var wireExecutedResults: [WireCommandResult] = []
     private var wireLatestPostActionJPEG: Data? = nil
@@ -551,7 +561,7 @@ public final class AgentSession {
                 // Attach crisp current display frame (always fresh after interrupting mid-execution)
                 let frame = await self.captureScreen(fresh: wasMidExecution)
                 guard !Task.isCancelled, self.turnEpoch == epoch else { return }
-                self.latestFrame = frame
+                self.setLatestFrame(frame)
 
                 let front = self.currentFrontmostApp()
                 self.turnDefaultTargetApp = front
@@ -616,7 +626,7 @@ public final class AgentSession {
         preserveOpenTasksOnResponseDone = false
         lastResumedTaskInTurn = nil
         syncTaskStateToUI()
-        latestFrame = nil
+        setLatestFrame(nil)
         prewarmedFrame = nil
         lastOutboundAnnotatedJPEG = nil
         pendingTerraVoiceOnset = nil
@@ -826,6 +836,7 @@ public final class AgentSession {
         wireObservedInResponse = false
         wireObservedToolsInResponse.removeAll()
         wireAppSwitchedInResponse = false
+        wireBatchFailedInResponse = false
         wireExecutedResults.removeAll()
         wireLatestPostActionJPEG = nil
         wireLatestPostActionCaption = nil
@@ -1214,7 +1225,7 @@ public final class AgentSession {
                 guard !Task.isCancelled else { return nil }
                 if let captured {
                     self.prewarmedFrame = captured
-                    self.latestFrame = captured
+                    self.setLatestFrame(captured)
                 }
                 if self.speechOnsetSnapshot?.capturedAt == onsetTime {
                     self.speechOnsetSnapshot = self.speechOnsetSnapshot?.withPrewarmedFrame(captured)
@@ -1324,7 +1335,7 @@ public final class AgentSession {
                     }
                     guard !Task.isCancelled, self.turnEpoch == epoch else { return }
                     if let frame {
-                        self.latestFrame = frame
+                        self.setLatestFrame(frame)
                         self.telemetry.recordFrameToModel()
                         _ = self.telemetry.saveScreenshot(frame.jpegData, step: 0, action: "input")
                         try await self.realtime.sendScreenAttachment(
@@ -1641,6 +1652,27 @@ public final class AgentSession {
                 }
 
             case .tool(let rawLine, _, let toolName, let argsJSON):
+                if wireBatchFailedInResponse {
+                    let skippedSummary = encodeJSON([
+                        "ok": false,
+                        "skipped": true,
+                        "reason": "skipped because prior command failed"
+                    ])
+                    wireExecutedResults.append(
+                        WireCommandResult(
+                            rawLine: rawLine,
+                            toolName: toolName,
+                            ok: false,
+                            summaryJSON: skippedSummary
+                        )
+                    )
+                    telemetry.logEvent("wire.batch_truncated_after_failure", fields: [
+                        "trigger_tool": "prior_command_failed",
+                        "dropped_count": 1,
+                        "dropped_commands": rawLine
+                    ])
+                    continue
+                }
                 if wireAppSwitchedInResponse && Self.isCoordinateTargetingWireCommand(toolName: toolName, argumentsJSON: argsJSON) {
                     let skippedSummary = encodeJSON([
                         "ok": false,
@@ -1747,11 +1779,15 @@ public final class AgentSession {
             guard !Task.isCancelled, self.turnEpoch == epoch else { return }
 
             var resolvedJPEG = postJPEG
+            var resolvedCaption = postCaption
             if resolvedJPEG == nil {
-                if let cached = self.latestFrame?.jpegData {
+                if let fresh = await self.captureScreen(fresh: true) {
+                    guard !Task.isCancelled, self.turnEpoch == epoch else { return }
+                    self.setLatestFrame(fresh, isROI: false)
+                    resolvedJPEG = fresh.jpegData
+                    resolvedCaption = nil
+                } else if let cached = self.latestFrame?.jpegData {
                     resolvedJPEG = cached
-                } else if self.captureFrameHook != nil || self.captureFrameWithWidthHook != nil {
-                    resolvedJPEG = (await self.captureScreen(fresh: false))?.jpegData
                 }
             }
             guard !Task.isCancelled, self.turnEpoch == epoch else { return }
@@ -1759,7 +1795,7 @@ public final class AgentSession {
             let payload = SkydiveWire.formatWireResultsMessage(
                 results: resultsSnapshot.map { ($0.rawLine, $0.toolName, $0.ok, $0.summaryJSON) },
                 hasScreenshot: resolvedJPEG != nil,
-                screenshotCaption: postCaption
+                screenshotCaption: resolvedCaption
             )
             self.beginProtocolTurnTiming()
             self.responseInFlight = true
@@ -1792,7 +1828,7 @@ public final class AgentSession {
             guard !Task.isCancelled else { return nil }
             if let captured {
                 self.prewarmedFrame = captured
-                self.latestFrame = captured
+                self.setLatestFrame(captured)
             }
             return captured
         }
@@ -1901,7 +1937,7 @@ public final class AgentSession {
                 }
                 guard !Task.isCancelled, self.turnEpoch == epoch else { return }
 
-                self.latestFrame = frame
+                self.setLatestFrame(frame)
                 self.prewarmedFrame = nil
                 self.turnDefaultTargetApp = targetApp
 
@@ -2134,7 +2170,7 @@ public final class AgentSession {
             ? CaptureQualityMode.highDetail.jpegQuality
             : nil
         if let after = await captureScreen(fresh: true, maxWidth: targetMaxWidth, jpegQuality: targetQuality) {
-            latestFrame = after
+            setLatestFrame(after)
             return (changed, after.jpegData)
         }
         return (changed, nil)
@@ -2165,7 +2201,7 @@ public final class AgentSession {
     }
 
     private nonisolated static func numericValue(_ raw: Any) -> Double? {
-        if raw is Bool { return nil }
+        if type(of: raw) == Bool.self { return nil }
         if let n = raw as? NSNumber {
             if CFGetTypeID(n) == CFBooleanGetTypeID() { return nil }
             let d = n.doubleValue
@@ -2375,7 +2411,7 @@ public final class AgentSession {
                     resultDict = ["ok": false, "error": "屏幕捕获失败"]
                     break
                 }
-                latestFrame = frame
+                setLatestFrame(frame)
                 attachedJPEG = frame.jpegData
                 resultDict = [
                     "ok": true,
@@ -2391,7 +2427,7 @@ public final class AgentSession {
                     resultDict = ["ok": false, "error": "屏幕捕获失败"]
                     break
                 }
-                let baseGeometry = lastCapturedGeometry ?? baseFrame.geometry
+                let baseGeometry = lastFullScreenGeometry ?? baseFrame.geometry
                 guard let roiRect = Self.resolveZoomROIRect(args: args, geometry: baseGeometry) else {
                     resultDict = ["ok": false, "error": "zoom 需要有效的区域坐标 (x, y, width, height)"]
                     break
@@ -2405,7 +2441,7 @@ public final class AgentSession {
                     resultDict = ["ok": false, "error": "局部放大截图失败"]
                     break
                 }
-                latestFrame = croppedFrame
+                setLatestFrame(croppedFrame, isROI: true)
                 attachedJPEG = croppedFrame.jpegData
                 let g = croppedFrame.geometry
                 let rx = Int(round(g.originX))
@@ -2450,8 +2486,8 @@ public final class AgentSession {
                     inspectedAppName = front.name
                     inspectedBundleID = front.bundleID
                 }
-                let frame = await captureScreen(fresh: false)
-                if let frame { latestFrame = frame }
+                let frame = await captureScreen(fresh: true)
+                if let frame { setLatestFrame(frame, isROI: false) }
                 let displayRect = frame?.geometry.screenRect
                 let frameGen = frame?.frameGeneration ?? actionGate.currentGeneration
                 let maxEls = max(20, min(180, limit))
@@ -2512,7 +2548,7 @@ public final class AgentSession {
                 )
                 if case .blocked(let reason, let message) = frameCheck {
                     if let fresh = await captureScreen(fresh: true, maxWidth: ScreenCaptureManager.highDetailMaxWidth) {
-                        latestFrame = fresh
+                        setLatestFrame(fresh)
                         attachedJPEG = fresh.jpegData
                     }
                     resultDict = [
@@ -2651,7 +2687,7 @@ public final class AgentSession {
                     }
                     if case .blocked(let reason, let message) = hitCheck {
                         if let fresh = await captureScreen(fresh: true, maxWidth: ScreenCaptureManager.highDetailMaxWidth) {
-                            latestFrame = fresh
+                            setLatestFrame(fresh)
                             attachedJPEG = fresh.jpegData
                         }
                         resultDict = [
@@ -2913,7 +2949,7 @@ public final class AgentSession {
                     }
                     if case .blocked(let reason, let message) = actionGate.validateFrame(frame, currentWindow: liveWindowSnap) {
                         if let fresh = await captureScreen(fresh: true, maxWidth: ScreenCaptureManager.highDetailMaxWidth) {
-                            latestFrame = fresh
+                            setLatestFrame(fresh)
                             attachedJPEG = fresh.jpegData
                         }
                         resultDict = [
@@ -3249,7 +3285,7 @@ public final class AgentSession {
                     } else {
                         updatedFrame = postFrame.withContext(frameGeneration: actionGate.currentGeneration)
                     }
-                    latestFrame = updatedFrame
+                    setLatestFrame(updatedFrame)
                     attachedJPEG = updatedFrame.jpegData
                     logScreenChanged = screenChanged
                     postFrameRelPath = activeSessionRecorder?.saveStepFrame(
@@ -3571,8 +3607,46 @@ public final class AgentSession {
             if let jpg = attachedJPEG {
                 wireLatestPostActionJPEG = jpg
                 wireLatestPostActionCaption = attachedCaption
+            } else {
+                wireLatestPostActionJPEG = nil
+                wireLatestPostActionCaption = nil
             }
-            if ok && (name == "open_app" || name == "open_url") {
+            if !ok {
+                wireBatchFailedInResponse = true
+                var kept: [PendingToolCall] = []
+                var dropped: [PendingToolCall] = []
+                for queued in pendingToolQueue {
+                    if queued.isWire {
+                        dropped.append(queued)
+                    } else {
+                        kept.append(queued)
+                    }
+                }
+                if !dropped.isEmpty {
+                    pendingToolQueue = kept
+                    for item in dropped {
+                        let rawLine = item.rawWireLine ?? item.name
+                        let skippedSummary = encodeJSON([
+                            "ok": false,
+                            "skipped": true,
+                            "reason": "skipped because prior command failed"
+                        ])
+                        wireExecutedResults.append(
+                            WireCommandResult(
+                                rawLine: rawLine,
+                                toolName: item.name,
+                                ok: false,
+                                summaryJSON: skippedSummary
+                            )
+                        )
+                    }
+                    telemetry.logEvent("wire.batch_truncated_after_failure", fields: [
+                        "trigger_tool": name,
+                        "dropped_count": dropped.count,
+                        "dropped_commands": dropped.map { $0.rawWireLine ?? $0.name }.joined(separator: "; ")
+                    ])
+                }
+            } else if name == "open_app" || name == "open_url" {
                 wireAppSwitchedInResponse = true
                 var kept: [PendingToolCall] = []
                 var dropped: [PendingToolCall] = []
@@ -3644,7 +3718,7 @@ public final class AgentSession {
     private func ensureFrame() async -> CapturedFrame? {
         if let f = latestFrame { return f }
         let captured = await captureScreen(fresh: false)
-        if let captured { latestFrame = captured }
+        if let captured { setLatestFrame(captured) }
         return captured
     }
 
@@ -3677,12 +3751,13 @@ public final class AgentSession {
     }
 
     private func parseInt64Arg(_ raw: Any?) -> Int64? {
-        guard let raw, !(raw is Bool) else { return nil }
+        guard let raw, type(of: raw) != Bool.self else { return nil }
+        if let n = raw as? NSNumber, CFGetTypeID(n) == CFBooleanGetTypeID() {
+            return nil
+        }
         if let v = raw as? Int64 { return v }
         if let v = raw as? Int { return Int64(v) }
         if let num = raw as? NSNumber {
-            // Avoid bridging CFBoolean as NSNumber (0/1)
-            if CFGetTypeID(num) == CFBooleanGetTypeID() { return nil }
             return num.int64Value
         }
         if let str = raw as? String {

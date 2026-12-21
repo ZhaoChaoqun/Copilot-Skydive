@@ -1250,4 +1250,164 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         // Verify capture widths: Turn 1 (1024) -> zoom (1600) -> post-click (1024)
         XCTAssertEqual(requestedWidths.withLock { $0 }, [1024, 1600, 1024])
     }
+
+    @MainActor
+    func testWireConsecutiveZoomsResolveAgainstFullScreenGeometryWhileClicksUseZoomedROI() async throws {
+        let transport = RecordingMockTransport()
+        let clickedPoints = ThreadSafeBox<[CGPoint]>([])
+        let cfg = EnvConfig(values: ["SKYDIVE_COMMAND_PROTOCOL": "wire"])
+
+        let session = AgentSession(
+            state: AppState(),
+            config: cfg,
+            realtime: transport,
+            audio: AudioCaptureEngine(),
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+            taskStore: try TaskStore(inMemory: true),
+            actionGate: ActionGate(),
+            autoSessionRecording: false,
+            captureFrameWithWidthHook: { _, maxW in
+                let imgH = Int((Double(maxW) * 900.0 / 1600.0).rounded())
+                return try? self.makeCapturedFrame(
+                    width: maxW,
+                    height: imgH,
+                    screenWidth: 1600,
+                    screenHeight: 900,
+                    r: 220,
+                    g: 220,
+                    b: 220
+                )
+            },
+            audioStartHook: {},
+            dockCheckHook: { _ in false },
+            clickActionHook: { pt, _, _, _ in
+                clickedPoints.withLock { $0.append(pt) }
+            },
+            frontmostAppHook: { ("Safari", "com.apple.Safari", 1011) },
+            activeWindowHook: { _ in CGRect(x: 0, y: 0, width: 1600, height: 900) },
+            lumaChangedHook: { true }
+        )
+
+        // Seed initial full-screen 1600x900 frame
+        session.submitTextPrompt("先放大右下角再放大左上角")
+        for _ in 0..<60 {
+            if session.lastFullScreenGeometry != nil { break }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        let fullGeo = try XCTUnwrap(session.lastFullScreenGeometry)
+        XCTAssertEqual(fullGeo.originX, 0, accuracy: 0.5)
+        XCTAssertEqual(fullGeo.screenWidth, 1600, accuracy: 0.5)
+
+        // First zoom: bottom-right quadrant (0.5, 0.5, 0.5, 0.5) -> screen rect (800, 450, 800x450)
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("zoom 0.5 0.5 0.5 0.5\n"))
+        session.dispatchEventForTesting(.responseDone)
+        for _ in 0..<60 {
+            if (await transport.userTexts).count >= 2 { break }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+
+        let zoom1Geo = try XCTUnwrap(session.lastCapturedGeometry)
+        XCTAssertEqual(zoom1Geo.originX, 800, accuracy: 2.0)
+        XCTAssertEqual(zoom1Geo.originY, 450, accuracy: 2.0)
+        XCTAssertEqual(zoom1Geo.screenWidth, 800, accuracy: 2.0)
+        XCTAssertEqual(zoom1Geo.screenHeight, 450, accuracy: 2.0)
+        // Full-screen geometry must remain unpolluted by the ROI crop
+        let fullAfterZoom1 = try XCTUnwrap(session.lastFullScreenGeometry)
+        XCTAssertEqual(fullAfterZoom1.originX, 0, accuracy: 0.5)
+        XCTAssertEqual(fullAfterZoom1.screenWidth, 1600, accuracy: 0.5)
+
+        // Second zoom immediately after first zoom: top-left quadrant (0.0, 0.0, 0.5, 0.5) -> MUST resolve
+        // against full-screen (0, 0, 1600x900) -> (0, 0, 800x450), NOT nested inside (800, 450, 800x450)!
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("zoom 0.0 0.0 0.5 0.5\n"))
+        session.dispatchEventForTesting(.responseDone)
+        for _ in 0..<60 {
+            if (await transport.userTexts).count >= 3 { break }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+
+        let zoom2Geo = try XCTUnwrap(session.lastCapturedGeometry)
+        XCTAssertEqual(zoom2Geo.originX, 0, accuracy: 2.0)
+        XCTAssertEqual(zoom2Geo.originY, 0, accuracy: 2.0)
+        XCTAssertEqual(zoom2Geo.screenWidth, 800, accuracy: 2.0)
+        XCTAssertEqual(zoom2Geo.screenHeight, 450, accuracy: 2.0)
+
+        // Click at center (0.5, 0.5) of second zoomed ROI -> screen (400, 225)
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("click 0.5 0.5\n"))
+        session.dispatchEventForTesting(.responseDone)
+        for _ in 0..<60 {
+            if !(clickedPoints.withLock { $0 }).isEmpty { break }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        let clicks = clickedPoints.withLock { $0 }
+        XCTAssertEqual(clicks.count, 1)
+        XCTAssertEqual(clicks[0].x, 400, accuracy: 3.0)
+        XCTAssertEqual(clicks[0].y, 225, accuracy: 3.0)
+    }
+
+    @MainActor
+    func testWireObservationGuardIncludesWaitReadMemoryAndTaskList() async throws {
+        XCTAssertEqual(
+            AgentSession.wireObservationTools,
+            ["see_screen", "inspect_ui", "zoom", "wait", "read_memory", "task_list"]
+        )
+
+        let freshFrame = try makeCapturedFrame(width: 640, height: 400, r: 230, g: 240, b: 250, thumbByte: 160)
+        let transport = RecordingMockTransport()
+        let cfg = EnvConfig(values: ["SKYDIVE_COMMAND_PROTOCOL": "wire"])
+        let state = AppState()
+
+        let session = AgentSession(
+            state: state,
+            config: cfg,
+            realtime: transport,
+            audio: AudioCaptureEngine(),
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+            taskStore: try TaskStore(inMemory: true),
+            actionGate: ActionGate(),
+            autoSessionRecording: false,
+            captureFrameHook: { _ in freshFrame },
+            audioStartHook: {},
+            frontmostAppHook: { ("Finder", "com.apple.finder", 100) }
+        )
+
+        // 1. wait + premature done
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("wait 0.02\ndone \"过早结束wait\"\n"))
+        session.dispatchEventForTesting(.responseDone)
+        for _ in 0..<60 {
+            if (await transport.userTexts).count >= 1 { break }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        let afterWait = await transport.userTexts
+        XCTAssertEqual(afterWait.count, 1, "wait + done must ignore premature done and dispatch continuation")
+        XCTAssertTrue(afterWait[0].text.contains("wait"))
+
+        // 2. read_memory + premature done
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("read_memory\ndone \"过早结束memory\"\n"))
+        session.dispatchEventForTesting(.responseDone)
+        for _ in 0..<60 {
+            if (await transport.userTexts).count >= 2 { break }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        let afterMemory = await transport.userTexts
+        XCTAssertEqual(afterMemory.count, 2, "read_memory + done must ignore premature done and dispatch continuation")
+        XCTAssertTrue(afterMemory[1].text.contains("read_memory"))
+
+        // 3. task_list + premature done
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("task_list\ndone \"过早结束tasks\"\n"))
+        session.dispatchEventForTesting(.responseDone)
+        for _ in 0..<60 {
+            if (await transport.userTexts).count >= 3 { break }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        let afterTasks = await transport.userTexts
+        XCTAssertEqual(afterTasks.count, 3, "task_list + done must ignore premature done and dispatch continuation")
+        XCTAssertTrue(afterTasks[2].text.contains("task_list"))
+        XCTAssertEqual(session.wireIgnoredDoneAfterObservationCount, 3)
+    }
 }

@@ -464,17 +464,44 @@ public enum DesktopActions {
         return chunks
     }
 
+    /// Returns `true` when macOS automatic double-space-to-period substitution
+    /// (`NSAutomaticPeriodSubstitutionEnabled`) could rewrite consecutive spaces (`"  "`) in `text`
+    /// into `". "` during direct keyboard Unicode posting, signalling callers to preserve spaces
+    /// verbatim via transient clipboard paste instead.
+    public static func periodSubstitutionGuard(
+        for text: String,
+        automaticPeriodSubstitutionEnabled: Bool? = nil
+    ) -> Bool {
+        guard text.contains("  ") else { return false }
+        if let override = automaticPeriodSubstitutionEnabled {
+            return override
+        }
+        if let globalDomain = UserDefaults.standard.persistentDomain(forName: UserDefaults.globalDomain),
+           let raw = globalDomain["NSAutomaticPeriodSubstitutionEnabled"] as? NSNumber {
+            return raw.boolValue
+        }
+        return true
+    }
+
     /// Decides whether `text` should use zero-clipboard direct UTF-16 Unicode posting
     /// (single-line, <= 80 characters, no newlines, including CJK/English mix) or fall back
-    /// to transient-marked clipboard paste (long text or multi-line text).
+    /// to transient-marked clipboard paste (long text, multi-line text, or consecutive spaces
+    /// when macOS automatic period substitution is active).
     public static func chooseTextInputStrategy(
         for text: String,
         maxDirectLength: Int = directUnicodeMaxLength,
-        chunkSize: Int = unicodeChunkSize
+        chunkSize: Int = unicodeChunkSize,
+        automaticPeriodSubstitutionEnabled: Bool? = nil
     ) -> TextInputStrategy {
         let normalized = text
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
+        if periodSubstitutionGuard(
+            for: normalized,
+            automaticPeriodSubstitutionEnabled: automaticPeriodSubstitutionEnabled
+        ) {
+            return .clipboardPaste
+        }
         if !normalized.contains("\n") && normalized.count <= maxDirectLength {
             return .unicodeDirect(chunks: chunkUTF16(normalized, maxUnitsPerChunk: chunkSize))
         }
