@@ -322,13 +322,10 @@ final class TerraDirectIntegrationTests: XCTestCase {
     // MARK: - 1. EnvConfig Defaults, Aliases & Guards
 
     func testEnvConfigTerraDirectDefaultsAliasesAndGuards() {
-        // Canonical backend + all supported aliases
-        for rawBackend in ["terra-direct", "terra", "azure-terra", "responses-direct", "  TERRA-DIRECT  "] {
-            let cfg = EnvConfig(values: ["SKYDIVE_BACKEND": rawBackend])
-            XCTAssertTrue(cfg.isTerraDirectBackend, "Expected \(rawBackend) to activate terra-direct")
-            // Unset SKYDIVE_COMMAND_PROTOCOL defaults to .wire on terra-direct
-            XCTAssertEqual(cfg.commandProtocol, .wire)
-            XCTAssertEqual(cfg.commandProtocolMode, .wire)
+        // Canonical backend & legacy aliases always resolve to terra-direct
+        for rawBackend in ["terra-direct", "terra", "azure-terra", "responses-direct", "  TERRA-DIRECT  ", ""] {
+            let cfg = EnvConfig(values: rawBackend.isEmpty ? [:] : ["SKYDIVE_BACKEND": rawBackend])
+            XCTAssertEqual(cfg.backend, "terra-direct", "Expected \(rawBackend) to resolve to terra-direct")
             // Keep red crosshair enabled by default
             XCTAssertTrue(cfg.pointerMarkerEnabled)
             // Terra & transcription defaults (append-only screenshots by default for Prompt Cache)
@@ -339,26 +336,6 @@ final class TerraDirectIntegrationTests: XCTestCase {
             XCTAssertEqual(cfg.transcriptionVAD, "client_energy")
             XCTAssertEqual(cfg.transcriptionTurnDetectionMode, .clientEnergyVAD)
         }
-
-        // Default backend (empty SKYDIVE_BACKEND) now activates terra-direct (.wire)
-        let emptyCfg = EnvConfig(values: [:])
-        XCTAssertTrue(emptyCfg.isTerraDirectBackend)
-        XCTAssertEqual(emptyCfg.commandProtocol, .wire)
-
-        // Non-terra backends preserve .functionCall default
-        for nonTerra in ["voicelive", "openai"] {
-            let cfg = EnvConfig(values: ["SKYDIVE_BACKEND": nonTerra])
-            XCTAssertFalse(cfg.isTerraDirectBackend)
-            XCTAssertEqual(cfg.commandProtocol, .functionCall)
-        }
-
-        // Explicit SKYDIVE_COMMAND_PROTOCOL overrides terra-direct's .wire default
-        let overrideFC = EnvConfig(values: [
-            "SKYDIVE_BACKEND": "terra-direct",
-            "SKYDIVE_COMMAND_PROTOCOL": "function_call"
-        ])
-        XCTAssertEqual(overrideFC.commandProtocol, .functionCall)
-        XCTAssertEqual(overrideFC.commandProtocolMode, .functionCall)
 
         // Reasoning effort sanitization: "minimal" -> .none (live endpoint rejects "minimal" with HTTP 400)
         XCTAssertEqual(EnvConfig.parseTerraReasoningEffort("minimal"), .none)
@@ -440,16 +417,9 @@ final class TerraDirectIntegrationTests: XCTestCase {
         )
         XCTAssertTrue(transport is TerraVoiceDirectTransport)
 
-        // System prompt & tool definitions follow .wire vs .functionCall
+        // System prompt embeds Skydive-Wire v1 protocol
         let wirePrompt = TerraVoiceDirectTransport.makeSystemInstructions(config: apiKeyCfg)
         XCTAssertTrue(wirePrompt.contains("[SKYDIVE-WIRE v1 PROTOCOL]"))
-        XCTAssertTrue(TerraVoiceDirectTransport.makeToolDefinitions(config: apiKeyCfg).isEmpty)
-
-        let fcCfg = EnvConfig(values: [
-            "SKYDIVE_BACKEND": "terra-direct",
-            "SKYDIVE_COMMAND_PROTOCOL": "function_call"
-        ])
-        XCTAssertFalse(TerraVoiceDirectTransport.makeToolDefinitions(config: fcCfg).isEmpty)
 
         // AgentSession sets backendLabel to "Terra Direct (<model>)"
         let customModelCfg = EnvConfig(values: [
@@ -480,7 +450,6 @@ final class TerraDirectIntegrationTests: XCTestCase {
             instructions: TerraVoiceDirectTransport.makeSystemInstructions(config: cfg),
             reasoningEffort: cfg.terraReasoningEffort,
             maxRetainedScreenshots: cfg.terraMaxRetainedScreenshots,
-            tools: TerraVoiceDirectTransport.makeToolDefinitions(config: cfg),
             headersProviderOverride: { ["api-key": "test-key"] },
             streamExecutorOverride: { req in await recorder.handle(req) }
         )
@@ -592,7 +561,6 @@ final class TerraDirectIntegrationTests: XCTestCase {
             instructions: TerraVoiceDirectTransport.makeSystemInstructions(config: cfg),
             reasoningEffort: cfg.terraReasoningEffort,
             maxRetainedScreenshots: cfg.terraMaxRetainedScreenshots,
-            tools: TerraVoiceDirectTransport.makeToolDefinitions(config: cfg),
             telemetry: telemetry,
             headersProviderOverride: { ["api-key": "test-key"] },
             streamExecutorOverride: { req in await recorder.handle(req) }
@@ -787,7 +755,6 @@ final class TerraDirectIntegrationTests: XCTestCase {
             instructions: TerraVoiceDirectTransport.makeSystemInstructions(config: cfg),
             reasoningEffort: cfg.terraReasoningEffort,
             maxRetainedScreenshots: cfg.terraMaxRetainedScreenshots,
-            tools: [],
             telemetry: telemetry,
             headersProviderOverride: { ["api-key": "test-key"] },
             streamExecutorOverride: { req in await recorder.handle(req) }
@@ -919,7 +886,6 @@ final class TerraDirectIntegrationTests: XCTestCase {
             instructions: TerraVoiceDirectTransport.makeSystemInstructions(config: cfg),
             reasoningEffort: cfg.terraReasoningEffort,
             maxRetainedScreenshots: cfg.terraMaxRetainedScreenshots,
-            tools: [],
             telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
             headersProviderOverride: { ["api-key": "test-key"] },
             streamExecutorOverride: { req in await recorder.handle(req) }
@@ -1085,7 +1051,6 @@ final class TerraDirectIntegrationTests: XCTestCase {
             instructions: TerraVoiceDirectTransport.makeSystemInstructions(config: cfg),
             reasoningEffort: cfg.terraReasoningEffort,
             maxRetainedScreenshots: cfg.terraMaxRetainedScreenshots,
-            tools: [],
             telemetry: telemetry,
             headersProviderOverride: { ["api-key": "test-key"] },
             streamExecutorOverride: { req in await recorder.handle(req) }
@@ -1213,7 +1178,6 @@ final class TerraDirectIntegrationTests: XCTestCase {
             instructions: TerraVoiceDirectTransport.makeSystemInstructions(config: cfg),
             reasoningEffort: cfg.terraReasoningEffort,
             maxRetainedScreenshots: cfg.terraMaxRetainedScreenshots,
-            tools: [],
             telemetry: telemetry,
             headersProviderOverride: { ["api-key": "test-key"] },
             streamExecutorOverride: { req in await recorder.handle(req) }
@@ -1357,7 +1321,6 @@ final class TerraDirectIntegrationTests: XCTestCase {
             instructions: TerraVoiceDirectTransport.makeSystemInstructions(config: cfg),
             reasoningEffort: cfg.terraReasoningEffort,
             maxRetainedScreenshots: cfg.terraMaxRetainedScreenshots,
-            tools: [],
             telemetry: telemetry,
             headersProviderOverride: { ["api-key": "test-key"] },
             streamExecutorOverride: { req in await recorder.handle(req) }
@@ -1464,7 +1427,6 @@ final class TerraDirectIntegrationTests: XCTestCase {
             instructions: TerraVoiceDirectTransport.makeSystemInstructions(config: cfg),
             reasoningEffort: cfg.terraReasoningEffort,
             maxRetainedScreenshots: cfg.terraMaxRetainedScreenshots,
-            tools: [],
             telemetry: telemetry,
             headersProviderOverride: { ["api-key": "test-key"] },
             streamExecutorOverride: { req in await recorder.handle(req) }
@@ -1562,7 +1524,6 @@ final class TerraDirectIntegrationTests: XCTestCase {
             instructions: TerraVoiceDirectTransport.makeSystemInstructions(config: cfg),
             reasoningEffort: cfg.terraReasoningEffort,
             maxRetainedScreenshots: cfg.terraMaxRetainedScreenshots,
-            tools: [],
             telemetry: telemetry,
             headersProviderOverride: { ["api-key": "test-key"] },
             streamExecutorOverride: { req in await recorder.handle(req) }
@@ -1693,7 +1654,6 @@ final class TerraDirectIntegrationTests: XCTestCase {
             instructions: TerraVoiceDirectTransport.makeSystemInstructions(config: cfg),
             reasoningEffort: cfg.terraReasoningEffort,
             maxRetainedScreenshots: cfg.terraMaxRetainedScreenshots,
-            tools: [],
             telemetry: telemetry,
             headersProviderOverride: { ["api-key": "test-key"] },
             streamExecutorOverride: { req in await recorder.handle(req) }

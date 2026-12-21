@@ -231,15 +231,13 @@ final class TerraResponsesClientTests: XCTestCase {
         XCTAssertNil(payloadNone["voice"])
         XCTAssertNil(payloadNone["modalities"])
 
-        // Switch effort to .low and enable function tools
+        // Switch effort to .low (Wire mode always omits function_call tools)
         await client.setReasoningEffort(.low)
-        await client.setTools(TerraToolDefinition.fromRealtimeTools())
         let payloadLow = try await client.buildRequestPayload()
         let reasoningLow = try XCTUnwrap(payloadLow["reasoning"] as? [String: Any])
         XCTAssertEqual(reasoningLow["effort"] as? String, "low")
-        let tools = try XCTUnwrap(payloadLow["tools"] as? [[String: Any]])
-        XCTAssertEqual(tools.count, ToolSchemas.realtimeTools().count)
-        XCTAssertEqual(payloadLow["tool_choice"] as? String, "auto")
+        XCTAssertNil(payloadLow["tools"])
+        XCTAssertNil(payloadLow["tool_choice"])
 
         // Verify Entra Bearer header injection works cleanly
         let bearerClient = TerraResponsesClient(
@@ -455,48 +453,7 @@ final class TerraResponsesClientTests: XCTestCase {
         }
     }
 
-    // MARK: 6. SSE Parser Function Calls & Error Frames
-
-    func testSSEParserFunctionCallStreamingAndDeduplication() {
-        let sse = """
-        event: response.created
-        data: {"type":"response.created","response":{"id":"resp_fc"}}
-
-        event: response.output_item.added
-        data: {"type":"response.output_item.added","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"call_click_1","name":"click","arguments":""}}
-
-        event: response.function_call_arguments.delta
-        data: {"type":"response.function_call_arguments.delta","item_id":"fc_1","output_index":0,"delta":"{\\"target\\":"}
-
-        event: response.function_call_arguments.delta
-        data: {"type":"response.function_call_arguments.delta","item_id":"fc_1","output_index":0,"delta":"\\"Calendar\\"}"}
-
-        event: response.function_call_arguments.done
-        data: {"type":"response.function_call_arguments.done","item_id":"fc_1","output_index":0,"arguments":"{\\"target\\":\\"Calendar\\"}"}
-
-        event: response.output_item.done
-        data: {"type":"response.output_item.done","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"call_click_1","name":"click","arguments":""}}
-
-        event: response.completed
-        data: {"type":"response.completed","response":{"id":"resp_fc","usage":{"input_tokens":800,"input_tokens_details":{"cached_tokens":600},"output_tokens":90,"output_tokens_details":{"reasoning_tokens":64}}}}
-
-        """
-
-        var parser = TerraSSEParser()
-        var events = parser.feed(Data(sse.utf8))
-        events.append(contentsOf: parser.finish())
-
-        XCTAssertEqual(events, [
-            .responseCreated(responseID: "resp_fc"),
-            .functionCall(callID: "call_click_1", name: "click", argumentsJSON: "{\"target\":\"Calendar\"}"),
-            .responseCompleted(usage: TerraResponseUsage(
-                inputTokens: 800,
-                outputTokens: 90,
-                cachedTokens: 600,
-                reasoningTokens: 64
-            ))
-        ])
-    }
+    // MARK: 6. SSE Parser Error Frames
 
     func testSSEParserErrorAndResponseFailedFrames() {
         let sse = """
@@ -770,97 +727,6 @@ final class TerraResponsesClientTests: XCTestCase {
             return false
         }
         XCTAssertTrue(sawError, "HTTP 400 must surface .error event to handler")
-    }
-
-    func testToolOutputHandlesFunctionCallAndWireModeFallback() async throws {
-        let cfg = EnvConfig(values: [
-            "AZURE_OPENAI_ENDPOINT": "https://voice-live-tip-resource.openai.azure.com",
-            "AZURE_OPENAI_API_KEY": "mock-key"
-        ])
-        let recorder = RequestRecorder()
-
-        let client = TerraResponsesClient(
-            config: cfg,
-            tools: TerraToolDefinition.fromRealtimeTools(),
-            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
-            streamExecutorOverride: { request in
-                await recorder.record(request)
-                let count = await recorder.count()
-                let stream = AsyncThrowingStream<Data, Error> { continuation in
-                    if count == 1 {
-                        let sse = """
-                        event: response.created
-                        data: {"type":"response.created","response":{"id":"r_fc"}}
-
-                        event: response.output_item.done
-                        data: {"type":"response.output_item.done","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"call_42","name":"inspect_ui","arguments":"{\\"app\\":\\"Safari\\"}"}}
-
-                        event: response.completed
-                        data: {"type":"response.completed","response":{"id":"r_fc","usage":{"input_tokens":500,"output_tokens":20}}}
-
-                        """
-                        continuation.yield(Data(sse.utf8))
-                    } else {
-                        let sse = """
-                        event: response.created
-                        data: {"type":"response.created","response":{"id":"r_done"}}
-
-                        event: response.output_text.done
-                        data: {"type":"response.output_text.done","text":"Done"}
-
-                        event: response.completed
-                        data: {"type":"response.completed","response":{"id":"r_done","usage":{"input_tokens":600,"output_tokens":10}}}
-
-                        """
-                        continuation.yield(Data(sse.utf8))
-                    }
-                    continuation.finish()
-                }
-                return TerraHTTPStreamResponse(statusCode: 200, chunks: stream)
-            }
-        )
-
-        try await client.sendUserText("看屏幕", attachedJPEG: nil, triggerResponse: true)
-        // Matched function_call -> emits Responses API function_call_output + attached screenshot
-        let freshJPEG = Data([0xFF, 0xD8, 0x09, 0xFF, 0xD9])
-        try await client.sendToolOutput(
-            callID: "call_42",
-            outputJSON: "{\"ok\":true}",
-            attachedJPEG: freshJPEG,
-            triggerResponse: true
-        )
-
-        // Unmatched wire-mode callID -> safely serializes as user input_text (never breaks Responses API)
-        try await client.sendToolOutput(
-            callID: "wire_step_1",
-            outputJSON: "{\"clicked\":true}",
-            attachedJPEG: nil,
-            triggerResponse: false
-        )
-
-        let bodies = try await recorder.decodedBodies()
-        XCTAssertEqual(bodies.count, 2)
-        XCTAssertEqual(bodies[0]["store"] as? Bool, true)
-        XCTAssertNil(bodies[0]["previous_response_id"])
-        XCTAssertEqual(bodies[1]["store"] as? Bool, true)
-        XCTAssertEqual(bodies[1]["previous_response_id"] as? String, "r_fc")
-
-        // Turn 2 chained via previous_response_id must send ONLY delta items:
-        // [0] function_call_output for call_42, [1] user screenshot attachment (never duplicating Turn 1's function_call)
-        let secondInput = try XCTUnwrap(bodies[1]["input"] as? [[String: Any]])
-        XCTAssertEqual(secondInput.count, 2)
-        XCTAssertEqual(secondInput[0]["type"] as? String, "function_call_output")
-        XCTAssertEqual(secondInput[0]["call_id"] as? String, "call_42")
-        XCTAssertEqual(secondInput[0]["output"] as? String, "{\"ok\":true}")
-        XCTAssertEqual(secondInput[1]["role"] as? String, "user")
-
-        let finalSnapshot = await client.conversationSnapshot()
-        let finalSerialized = finalSnapshot.serializedInput()
-        XCTAssertEqual(finalSerialized[1]["type"] as? String, "function_call")
-        XCTAssertEqual(finalSerialized[1]["call_id"] as? String, "call_42")
-        let lastItem = try XCTUnwrap(finalSerialized.last)
-        XCTAssertEqual(lastItem["type"] as? String, "message")
-        XCTAssertEqual(lastItem["role"] as? String, "user")
     }
 
     // MARK: - Prewarm Connection (Cold Start, Throttle, Idle Re-run, Concurrent Dedup)

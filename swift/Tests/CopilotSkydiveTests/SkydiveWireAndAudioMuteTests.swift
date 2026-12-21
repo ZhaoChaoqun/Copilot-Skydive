@@ -56,15 +56,6 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
 
         func sendScreenAttachment(_ jpeg: Data, caption: String) async throws {}
 
-        func sendToolOutput(callID: String, outputJSON: String, attachedJPEG: Data?, triggerResponse: Bool) async throws {
-            toolOutputs.append(RecordedToolOutput(
-                callID: callID,
-                outputJSON: outputJSON,
-                attachedJPEG: attachedJPEG,
-                triggerResponse: triggerResponse
-            ))
-        }
-
         func createResponse() async throws {
             createResponseCount += 1
         }
@@ -206,25 +197,10 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
 
     // MARK: - 1. EnvConfig & SkydiveWireStreamParser Tests
 
-    func testEnvConfigDefaultsAndProtocolAliases() {
-        // Default backend is terra-direct -> defaults to .wire
+    func testEnvConfigPointerMarkerDefaultAndOptOut() {
         let defaults = EnvConfig(values: [:])
-        XCTAssertEqual(defaults.commandProtocol, .wire)
+        XCTAssertEqual(defaults.backend, "terra-direct")
         XCTAssertTrue(defaults.pointerMarkerEnabled)
-
-        // VoiceLive backend defaults to .functionCall
-        let voiceLiveDefaults = EnvConfig(values: ["SKYDIVE_BACKEND": "voicelive"])
-        XCTAssertEqual(voiceLiveDefaults.commandProtocol, .functionCall)
-
-        for alias in ["wire", "WIRE", "dsl", "skydive-wire", "skydive_wire"] {
-            let cfg = EnvConfig(values: ["SKYDIVE_BACKEND": "voicelive", "SKYDIVE_COMMAND_PROTOCOL": alias])
-            XCTAssertEqual(cfg.commandProtocol, .wire, "Expected .wire for alias \(alias)")
-        }
-
-        for alias in ["function_call", "fc", "tools", "FUNCTION_CALL", "unknown-value"] {
-            let cfg = EnvConfig(values: ["SKYDIVE_COMMAND_PROTOCOL": alias])
-            XCTAssertEqual(cfg.commandProtocol, .functionCall, "Expected .functionCall for alias \(alias)")
-        }
 
         XCTAssertFalse(EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"]).pointerMarkerEnabled)
         XCTAssertFalse(EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "false"]).pointerMarkerEnabled)
@@ -419,80 +395,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         XCTAssertEqual(cmds[0].toolCall?.toolName, "open_app")
     }
 
-    // MARK: - 2. RealtimeClient.makeSessionUpdatePayload A/B Schema Comparison
-
-    func testSessionUpdatePayloadWireEliminatesToolSchemasAndShrinksPrompt() throws {
-        let fcConfig = EnvConfig(values: ["SKYDIVE_COMMAND_PROTOCOL": "function_call"])
-        let wireConfig = EnvConfig(values: ["SKYDIVE_COMMAND_PROTOCOL": "wire"])
-
-        let fcPayload = RealtimeClient.makeSessionUpdatePayload(
-            config: fcConfig,
-            isVoiceLive: true,
-            frontmostBundleID: "com.microsoft.teams2",
-            frontmostAppName: "Microsoft Teams"
-        )
-        let wirePayload = RealtimeClient.makeSessionUpdatePayload(
-            config: wireConfig,
-            isVoiceLive: true,
-            frontmostBundleID: "com.microsoft.teams2",
-            frontmostAppName: "Microsoft Teams"
-        )
-
-        let fcSession = try XCTUnwrap(fcPayload["session"] as? [String: Any])
-        let wireSession = try XCTUnwrap(wirePayload["session"] as? [String: Any])
-
-        // Both always keep modalities=["text"].
-        XCTAssertEqual(fcSession["modalities"] as? [String], ["text"])
-        XCTAssertEqual(wireSession["modalities"] as? [String], ["text"])
-
-        // Function-call mode exposes the slimmed core toolset and tool_choice="auto".
-        let fcTools = try XCTUnwrap(fcSession["tools"] as? [[String: Any]])
-        XCTAssertGreaterThanOrEqual(fcTools.count, 12)
-        XCTAssertEqual(fcSession["tool_choice"] as? String, "auto")
-
-        // Wire mode sets tools=[] and omits tool_choice, embedding crisp Skydive-Wire DSL spec.
-        let wireTools = try XCTUnwrap(wireSession["tools"] as? [[String: Any]])
-        XCTAssertTrue(wireTools.isEmpty)
-        XCTAssertNil(wireSession["tool_choice"])
-
-        let wireInstructions = try XCTUnwrap(wireSession["instructions"] as? String)
-        XCTAssertTrue(wireInstructions.contains("SKYDIVE-WIRE v1 PROTOCOL"))
-        XCTAssertTrue(wireInstructions.contains("click #12"))
-        XCTAssertTrue(wireInstructions.contains("done"))
-
-        let fcBytes = try JSONSerialization.data(withJSONObject: fcPayload).count
-        let wireBytes = try JSONSerialization.data(withJSONObject: wirePayload).count
-        let fcChars = RealtimeClient.schemaAndPromptCharCount(
-            config: fcConfig,
-            frontmostBundleID: "com.microsoft.teams2",
-            frontmostAppName: "Microsoft Teams"
-        )
-        let wireChars = RealtimeClient.schemaAndPromptCharCount(
-            config: wireConfig,
-            frontmostBundleID: "com.microsoft.teams2",
-            frontmostAppName: "Microsoft Teams"
-        )
-
-        let wireSpecChars = SkydiveWire.wireSystemPromptSection().count
-        print(String(
-            format: "[SkydiveWire A/B] tools: fc=%d vs wire=%d | session.update JSON: fc=%dB vs wire=%dB (-%.1f%%) | schema+prompt chars: fc=%d vs wire=%d (-%.1f%%) | wire DSL spec=%d chars",
-            fcTools.count,
-            wireTools.count,
-            fcBytes,
-            wireBytes,
-            (1.0 - Double(wireBytes) / Double(fcBytes)) * 100.0,
-            fcChars,
-            wireChars,
-            (1.0 - Double(wireChars) / Double(fcChars)) * 100.0,
-            wireSpecChars
-        ))
-
-        // Wire payload must be substantially smaller than function_call.
-        XCTAssertLessThan(wireBytes, fcBytes, "Expected wire payload (\(wireBytes)B) < function_call (\(fcBytes)B)")
-        XCTAssertLessThan(wireChars, fcChars, "Expected wire schema+prompt (\(wireChars) chars) < function_call (\(fcChars) chars)")
-    }
-
-    // MARK: - 3. AgentSession Skydive-Wire Mid-Stream Dispatch, Continuation & A/B Telemetry
+    // MARK: - 2. AgentSession Skydive-Wire Mid-Stream Dispatch, Continuation & Telemetry
 
     @MainActor
     func testAgentSessionWireModeDispatchesMidStreamStreamsSayAndContinuesUntilDone() async throws {
@@ -576,10 +479,6 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         XCTAssertFalse(state.streamingAnswer.contains("open_app"))
         XCTAssertFalse(state.streamingAnswer.contains("click"))
 
-        // Tool outputs must NOT use function_call `sendToolOutput` in wire mode.
-        let fcOutputs = await transport.toolOutputs
-        XCTAssertTrue(fcOutputs.isEmpty)
-
         // 4. Now emit `.responseDone` (without `done` command) -> continuation must send ONE `[WIRE_RESULTS]` turn with screenshot!
         session.dispatchEventForTesting(.responseDone)
         for _ in 0..<40 {
@@ -628,91 +527,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         XCTAssertNotNil(firstDispatchEvent["first_command_dispatch_ms"] as? Double)
     }
 
-    @MainActor
-    func testABLatencyWireDispatchesEarlierThanFunctionCallDuringMultiLineStream() async throws {
-        // Controlled A/B comparison: model streams 2 commands over ~120ms.
-        // In `.wire` mode, command #1 dispatches as soon as line 1's '\n' arrives (~20ms).
-        // In `.functionCall` mode, the same turn waits until function_call_arguments.done (~120ms).
-        let tmpDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("skydive-ab-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: tmpDir) }
-
-        let wireLogURL = tmpDir.appendingPathComponent("wire.jsonl")
-        let fcLogURL = tmpDir.appendingPathComponent("fc.jsonl")
-
-        let wireCfg = EnvConfig(values: ["SKYDIVE_COMMAND_PROTOCOL": "wire"])
-        let fcCfg = EnvConfig(values: ["SKYDIVE_COMMAND_PROTOCOL": "function_call"])
-
-        let wireSession = AgentSession(
-            state: AppState(),
-            config: wireCfg,
-            realtime: RecordingMockTransport(),
-            audio: AudioCaptureEngine(),
-            telemetry: TelemetryLogger(config: wireCfg, enabledOverride: true, keepTextOverride: true, saveScreenshotsOverride: false, eventsFileURL: wireLogURL),
-            taskStore: try TaskStore(inMemory: true),
-            autoSessionRecording: false,
-            captureFrameHook: { _ in nil },
-            testToolHook: { name, _ in ["ok": true, "tool": name] },
-            audioStartHook: {}
-        )
-
-        let fcSession = AgentSession(
-            state: AppState(),
-            config: fcCfg,
-            realtime: RecordingMockTransport(),
-            audio: AudioCaptureEngine(),
-            telemetry: TelemetryLogger(config: fcCfg, enabledOverride: true, keepTextOverride: true, saveScreenshotsOverride: false, eventsFileURL: fcLogURL),
-            taskStore: try TaskStore(inMemory: true),
-            autoSessionRecording: false,
-            captureFrameHook: { _ in nil },
-            testToolHook: { name, _ in ["ok": true, "tool": name] },
-            audioStartHook: {}
-        )
-
-        // Run A: Skydive-Wire streams line 1 at 20ms, line 2 at 120ms.
-        wireSession.dispatchEventForTesting(.responseCreated)
-        try await Task.sleep(nanoseconds: 20_000_000)
-        wireSession.dispatchEventForTesting(.assistantTextDelta("open_app \"Safari\"\n"))
-        try await Task.sleep(nanoseconds: 100_000_000)
-        wireSession.dispatchEventForTesting(.assistantTextDelta("done\n"))
-        wireSession.dispatchEventForTesting(.responseDone)
-
-        // Run B: Function Call streams JSON args for 120ms before emitting functionCall.done.
-        fcSession.dispatchEventForTesting(.responseCreated)
-        try await Task.sleep(nanoseconds: 120_000_000)
-        fcSession.dispatchEventForTesting(.functionCall(callID: "call_1", name: "open_app", argumentsJSON: #"{"name":"Safari"}"#))
-        fcSession.dispatchEventForTesting(.responseDone)
-
-        try await Task.sleep(nanoseconds: 50_000_000)
-
-        let wireEvents = try String(contentsOf: wireLogURL, encoding: .utf8)
-            .split(separator: "\n")
-            .compactMap { try? parseJSONObject(String($0)) }
-        let fcEvents = try String(contentsOf: fcLogURL, encoding: .utf8)
-            .split(separator: "\n")
-            .compactMap { try? parseJSONObject(String($0)) }
-
-        let wireDispatch = try XCTUnwrap(wireEvents.first(where: { ($0["stage"] as? String) == "first_command_dispatch" }))
-        let fcDispatch = try XCTUnwrap(fcEvents.first(where: { ($0["stage"] as? String) == "first_command_dispatch" }))
-
-        let wireMs = try XCTUnwrap(wireDispatch["first_command_dispatch_ms"] as? Double)
-        let fcMs = try XCTUnwrap(fcDispatch["first_command_dispatch_ms"] as? Double)
-        let wireSchemaChars = try XCTUnwrap(wireDispatch["schema_prompt_chars"] as? Int)
-        let fcSchemaChars = try XCTUnwrap(fcDispatch["schema_prompt_chars"] as? Int)
-
-        print(String(
-            format: "[SkydiveWire A/B] first_command_dispatch_ms: wire=%.1fms vs function_call=%.1fms (lead=%.1fms)",
-            wireMs,
-            fcMs,
-            fcMs - wireMs
-        ))
-
-        XCTAssertLessThan(wireMs, fcMs, "Wire mid-stream dispatch (\(wireMs)ms) must beat function_call (\(fcMs)ms)")
-        XCTAssertLessThan(wireSchemaChars, fcSchemaChars)
-    }
-
-    // MARK: - 4. PointerMarkerAnnotator & Post-Click Self-Calibration Tests
+    // MARK: - 3. PointerMarkerAnnotator & Post-Click Self-Calibration Tests
 
     func testPointerMarkerAnnotatorDrawsVividRedCrosshairAndWhiteHaloOnWhiteAndBlackImages() throws {
         let targetPoint = CGPoint(x: 220, y: 140)
@@ -821,101 +636,79 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
     }
 
     @MainActor
-    func testAgentSessionClickAnnotatesOutboundJPEGAndIncludesPointerMarkerHintInBothModes() async throws {
-        // Verify BOTH function_call AND wire modes annotate the outbound post-click JPEG copy
-        // without mutating latestFrame, and include pointer_marker: "red_crosshair_at_(x,y)".
-        for mode in [CommandProtocolMode.functionCall, CommandProtocolMode.wire] {
-            let preFrame = try makeCapturedFrame(width: 640, height: 400, screenWidth: 1280, screenHeight: 800, r: 255, g: 255, b: 255, thumbByte: 100)
-            let postFrame = try makeCapturedFrame(width: 640, height: 400, screenWidth: 1280, screenHeight: 800, r: 255, g: 255, b: 255, thumbByte: 220)
-            let postOriginalBytes = Data(postFrame.jpegData)
-            let captureCounter = ThreadSafeBox<Int>(0)
+    func testAgentSessionClickAnnotatesOutboundJPEGAndIncludesPointerMarkerHint() async throws {
+        // Verify Wire mode annotates the outbound post-click JPEG copy
+        // without mutating latestFrame, and includes pointer_marker: "red_crosshair_at_(x,y)".
+        let preFrame = try makeCapturedFrame(width: 640, height: 400, screenWidth: 1280, screenHeight: 800, r: 255, g: 255, b: 255, thumbByte: 100)
+        let postFrame = try makeCapturedFrame(width: 640, height: 400, screenWidth: 1280, screenHeight: 800, r: 255, g: 255, b: 255, thumbByte: 220)
+        let postOriginalBytes = Data(postFrame.jpegData)
+        let captureCounter = ThreadSafeBox<Int>(0)
 
-            let transport = RecordingMockTransport()
-            let cfg = EnvConfig(values: [
-                "SKYDIVE_COMMAND_PROTOCOL": mode.rawValue,
-                "SKYDIVE_POINTER_MARKER": "1",
-            ])
-            let clickFired = expectation(description: "click executed in \(mode.rawValue)")
+        let transport = RecordingMockTransport()
+        let cfg = EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "1"])
+        let clickFired = expectation(description: "click executed in wire mode")
 
-            let session = AgentSession(
-                state: AppState(),
-                config: cfg,
-                realtime: transport,
-                audio: AudioCaptureEngine(),
-                telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
-                taskStore: try TaskStore(inMemory: true),
-                actionGate: ActionGate(),
-                autoSessionRecording: false,
-                captureFrameHook: { _ in
-                    let n = captureCounter.withLock { c -> Int in
-                        c += 1
-                        return c
-                    }
-                    return n == 1 ? preFrame : postFrame
-                },
-                audioStartHook: {},
-                dockCheckHook: { _ in false },
-                clickActionHook: { _, _, _, _ in
-                    clickFired.fulfill()
-                },
-                frontmostAppHook: { (name: "Microsoft Teams", bundleID: "com.microsoft.teams2", pid: 4242) },
-                activeWindowHook: { _ in CGRect(x: 0, y: 0, width: 1280, height: 800) }
-            )
-
-            session.dispatchEventForTesting(.responseCreated)
-            if mode == .functionCall {
-                session.dispatchEventForTesting(.functionCall(callID: "call_click_1", name: "click", argumentsJSON: #"{"x":220,"y":140}"#))
-            } else {
-                session.dispatchEventForTesting(.assistantTextDelta("click 220 140\n"))
-            }
-
-            await fulfillment(of: [clickFired], timeout: 3.0)
-            session.dispatchEventForTesting(.responseDone)
-
-            // Wait for outbound payload to be recorded on transport.
-            for _ in 0..<60 {
-                if mode == .functionCall {
-                    if !(await transport.toolOutputs).isEmpty { break }
-                } else {
-                    if !(await transport.userTexts).isEmpty { break }
+        let session = AgentSession(
+            state: AppState(),
+            config: cfg,
+            realtime: transport,
+            audio: AudioCaptureEngine(),
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+            taskStore: try TaskStore(inMemory: true),
+            actionGate: ActionGate(),
+            autoSessionRecording: false,
+            captureFrameHook: { _ in
+                let n = captureCounter.withLock { c -> Int in
+                    c += 1
+                    return c
                 }
-                try await Task.sleep(nanoseconds: 20_000_000)
-            }
+                return n == 1 ? preFrame : postFrame
+            },
+            audioStartHook: {},
+            dockCheckHook: { _ in false },
+            clickActionHook: { _, _, _, _ in
+                clickFired.fulfill()
+            },
+            frontmostAppHook: { (name: "Microsoft Teams", bundleID: "com.microsoft.teams2", pid: 4242) },
+            activeWindowHook: { _ in CGRect(x: 0, y: 0, width: 1280, height: 800) }
+        )
 
-            let outboundJPEG: Data
-            let outboundText: String
-            if mode == .functionCall {
-                let outputs = await transport.toolOutputs
-                let rec = try XCTUnwrap(outputs.first)
-                outboundJPEG = try XCTUnwrap(rec.attachedJPEG)
-                outboundText = rec.outputJSON
-            } else {
-                let texts = await transport.userTexts
-                let rec = try XCTUnwrap(texts.first)
-                outboundJPEG = try XCTUnwrap(rec.attachedJPEG)
-                outboundText = rec.text
-            }
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("click 220 140\n"))
 
-            // 1. Outbound result includes exact pointer_marker hint.
-            XCTAssertTrue(
-                outboundText.contains("red_crosshair_at_(440,280)"),
-                "Expected pointer_marker hint in \(mode.rawValue) output: \(outboundText)"
-            )
-            // 2. Stored postFrame JPEG bytes were NEVER mutated.
-            XCTAssertEqual(postFrame.jpegData, postOriginalBytes)
-            XCTAssertNotEqual(outboundJPEG, postOriginalBytes)
+        await fulfillment(of: [clickFired], timeout: 3.0)
+        session.dispatchEventForTesting(.responseDone)
 
-            // 3. Outbound JPEG has vivid red crosshair pixels at projected image point (220, 140).
-            let decoded = try decodeRGBABytes(fromJPEG: outboundJPEG)
-            let redPixels = countMatchingPixels(
-                in: decoded,
-                around: 220,
-                centerY: 140,
-                radius: 26,
-                predicate: { r, g, b in r > 180 && g < 85 && b < 85 }
-            )
-            XCTAssertGreaterThan(redPixels, 80, "Expected red crosshair at image (220,140) in \(mode.rawValue) mode")
+        // Wait for outbound payload to be recorded on transport.
+        for _ in 0..<60 {
+            if !(await transport.userTexts).isEmpty { break }
+            try await Task.sleep(nanoseconds: 20_000_000)
         }
+
+        let texts = await transport.userTexts
+        let rec = try XCTUnwrap(texts.first)
+        let outboundJPEG = try XCTUnwrap(rec.attachedJPEG)
+        let outboundText = rec.text
+
+        // 1. Outbound result includes exact pointer_marker hint.
+        XCTAssertTrue(
+            outboundText.contains("red_crosshair_at_(440,280)"),
+            "Expected pointer_marker hint in wire output: \(outboundText)"
+        )
+        // 2. Stored postFrame JPEG bytes were NEVER mutated.
+        XCTAssertEqual(postFrame.jpegData, postOriginalBytes)
+        XCTAssertNotEqual(outboundJPEG, postOriginalBytes)
+
+        // 3. Outbound JPEG has vivid red crosshair pixels at projected image point (220, 140).
+        let decoded = try decodeRGBABytes(fromJPEG: outboundJPEG)
+        let redPixels = countMatchingPixels(
+            in: decoded,
+            around: 220,
+            centerY: 140,
+            radius: 26,
+            predicate: { r, g, b in r > 180 && g < 85 && b < 85 }
+        )
+        XCTAssertGreaterThan(redPixels, 80, "Expected red crosshair at image (220,140)")
     }
 
     // MARK: - 5. Hard Wire Observation Guard & Prompt Stability Tests
@@ -1021,13 +814,11 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         XCTAssertTrue(wireSpec.contains("one `- ` bullet per item"))
         XCTAssertTrue(wireSpec.contains("dy > 0 scrolls down, dy < 0 scrolls up"))
 
-        for mode in [CommandProtocolMode.wire, CommandProtocolMode.functionCall] {
-            let prompt = ToolSchemas.systemPrompt(protocolMode: mode)
-            XCTAssertTrue(prompt.contains("Ethan Zhao / Sheng Zhao / Yulin Li"), "Missing English-directory cue in \(mode.rawValue)")
-            XCTAssertTrue(prompt.contains("Zheng Niu"), "Missing given-name-first Pinyin cue in \(mode.rawValue)")
-            XCTAssertTrue(prompt.contains("Niu Zheng"), "Missing surname-first retry cue in \(mode.rawValue)")
-            XCTAssertTrue(prompt.contains("Zhen Niu"), "Missing homophone expansion cue in \(mode.rawValue)")
-        }
+        let prompt = ToolSchemas.systemPrompt()
+        XCTAssertTrue(prompt.contains("Ethan Zhao / Sheng Zhao / Yulin Li"), "Missing English-directory cue")
+        XCTAssertTrue(prompt.contains("Zheng Niu"), "Missing given-name-first Pinyin cue")
+        XCTAssertTrue(prompt.contains("Niu Zheng"), "Missing surname-first retry cue")
+        XCTAssertTrue(prompt.contains("Zhen Niu"), "Missing homophone expansion cue")
     }
 
     func testWireMultilineSayPreservesNewlinesAndMarkdownBullets() {

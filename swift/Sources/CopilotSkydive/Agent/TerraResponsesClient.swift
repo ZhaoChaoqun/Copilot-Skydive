@@ -89,42 +89,10 @@ public struct TerraUsageTotals: Sendable, Equatable {
     }
 }
 
-// MARK: - Tool Definition (Sendable wrapper for optional function_call mode)
-
-/// Sendable Responses API function tool definition (`{"type": "function", "name": ..., ...}`).
-public struct TerraToolDefinition: Sendable, Equatable {
-    public let name: String
-    private let serializedObject: Data
-
-    public init(rawDictionary: [String: Any]) throws {
-        guard JSONSerialization.isValidJSONObject(rawDictionary) else {
-            throw TerraResponsesError.invalidToolDefinition("Tool dictionary is not valid JSON")
-        }
-        let name = (rawDictionary["name"] as? String) ?? ""
-        guard !name.isEmpty else {
-            throw TerraResponsesError.invalidToolDefinition("Tool definition is missing 'name'")
-        }
-        self.name = name
-        self.serializedObject = try JSONSerialization.data(withJSONObject: rawDictionary, options: [.sortedKeys])
-    }
-
-    public func toJSONObject() throws -> [String: Any] {
-        guard let obj = try JSONSerialization.jsonObject(with: serializedObject, options: []) as? [String: Any] else {
-            throw TerraResponsesError.invalidToolDefinition("Failed to decode tool definition '\(name)'")
-        }
-        return obj
-    }
-
-    public static func fromRealtimeTools(_ rawTools: [[String: Any]] = ToolSchemas.realtimeTools()) -> [TerraToolDefinition] {
-        rawTools.compactMap { try? TerraToolDefinition(rawDictionary: $0) }
-    }
-}
-
 // MARK: - Errors
 
 public enum TerraResponsesError: LocalizedError, Equatable {
     case invalidEndpoint(String)
-    case invalidToolDefinition(String)
     case httpError(statusCode: Int, message: String)
     case streamProtocolError(String)
 
@@ -132,8 +100,6 @@ public enum TerraResponsesError: LocalizedError, Equatable {
         switch self {
         case .invalidEndpoint(let raw):
             return "无效的 Terra Responses 端点：\(raw)"
-        case .invalidToolDefinition(let msg):
-            return "工具定义无效：\(msg)"
         case .httpError(let statusCode, let message):
             return "Terra Responses HTTP \(statusCode): \(message)"
         case .streamProtocolError(let msg):
@@ -162,8 +128,6 @@ public enum TerraContentPart: Sendable, Equatable {
 
 public enum TerraConversationItem: Sendable, Equatable {
     case message(role: TerraRole, content: [TerraContentPart])
-    case functionCall(callID: String, name: String, argumentsJSON: String)
-    case functionCallOutput(callID: String, outputJSON: String)
 }
 
 /// Manages structured conversation turns for Azure `/openai/v1/responses` with append-only
@@ -270,30 +234,7 @@ public struct TerraConversationWindow: Sendable, Equatable {
         items.append(.message(role: .assistant, content: [.outputText(text)]))
     }
 
-    public mutating func appendFunctionCall(callID: String, name: String, argumentsJSON: String) {
-        guard !callID.isEmpty, !name.isEmpty else { return }
-        items.append(.functionCall(callID: callID, name: name, argumentsJSON: argumentsJSON))
-    }
-
-    /// Appends a tool output item. Uses Responses API `function_call_output` when a matching
-    /// prior `function_call` exists; otherwise records a user text turn so wire/text mode
-    /// never triggers HTTP 400 for an unmatched `call_id`.
-    public mutating func appendFunctionCallOutput(callID: String, outputJSON: String) {
-        let hasMatchingCall = items.contains { item in
-            if case .functionCall(let existingID, _, _) = item {
-                return existingID == callID
-            }
-            return false
-        }
-        if hasMatchingCall {
-            items.append(.functionCallOutput(callID: callID, outputJSON: outputJSON))
-        } else {
-            let label = callID.isEmpty ? "[Tool output]" : "[Tool output \(callID)]"
-            items.append(.message(role: .user, content: [.inputText("\(label) \(outputJSON)")]))
-        }
-    }
-
-    /// Removes items at the specified indices (used to roll back partial assistant/tool-call items
+    /// Removes items at the specified indices (used to roll back partial assistant items
     /// emitted by an aborted in-flight stream without disturbing user or completed items).
     @discardableResult
     public mutating func removeItems(at indices: [Int]) -> Int {
@@ -365,21 +306,6 @@ public struct TerraConversationWindow: Sendable, Equatable {
                     "role": role.rawValue,
                     "content": serializedParts
                 ])
-
-            case .functionCall(let callID, let name, let argumentsJSON):
-                out.append([
-                    "type": "function_call",
-                    "call_id": callID,
-                    "name": name,
-                    "arguments": argumentsJSON
-                ])
-
-            case .functionCallOutput(let callID, let outputJSON):
-                out.append([
-                    "type": "function_call_output",
-                    "call_id": callID,
-                    "output": outputJSON
-                ])
             }
         }
 
@@ -407,7 +333,6 @@ public enum TerraParsedEvent: Sendable, Equatable {
     case responseCreated(responseID: String?)
     case assistantTextDelta(String)
     case assistantTextDone(String)
-    case functionCall(callID: String, name: String, argumentsJSON: String)
     case responseCompleted(usage: TerraResponseUsage?)
     case error(String)
     case streamDone
@@ -418,15 +343,6 @@ public enum TerraParsedEvent: Sendable, Equatable {
 /// Buffers raw UTF-8 bytes until line boundaries (`\n`, `\r\n`, or `\r`) so arbitrary chunk splits
 /// — including multi-byte Chinese/emoji sequences split across TCP packets — decode cleanly without corruption.
 public struct TerraSSEParser: Sendable {
-    private struct PendingFunctionCall: Sendable {
-        var itemID: String
-        var outputIndex: Int?
-        var callID: String
-        var name: String
-        var arguments: String
-        var argumentsCompleted: Bool
-    }
-
     private var byteBuffer: [UInt8] = []
     private var seenFirstLine = false
     private var pendingCR = false
@@ -440,9 +356,6 @@ public struct TerraSSEParser: Sendable {
     private var emittedResponseCompleted = false
     public private(set) var lastResponseID: String?
     public private(set) var lastResponseWasIncomplete = false
-    private var pendingFunctionCalls: [String: PendingFunctionCall] = [:]
-    private var pendingFunctionCallOrder: [String] = []
-    private var emittedFunctionCallKeys: Set<String> = []
 
     public init() {}
 
@@ -567,101 +480,6 @@ public struct TerraSSEParser: Sendable {
             emittedTextDone = true
             return [.assistantTextDone(text)]
 
-        case "response.output_item.added":
-            guard let item = json["item"] as? [String: Any],
-                  (item["type"] as? String) == "function_call" else {
-                return []
-            }
-            let outputIndex = json["output_index"] as? Int
-            let itemID = (item["id"] as? String) ?? (item["call_id"] as? String) ?? "fc_\(outputIndex ?? pendingFunctionCallOrder.count)"
-            let callID = (item["call_id"] as? String) ?? itemID
-            let name = (item["name"] as? String) ?? ""
-            let initialArgs = (item["arguments"] as? String) ?? ""
-            registerOrUpdateFunctionCall(
-                key: itemID,
-                outputIndex: outputIndex,
-                callID: callID,
-                name: name,
-                arguments: initialArgs,
-                appendDelta: false,
-                completed: false
-            )
-            return []
-
-        case "response.function_call_arguments.delta":
-            guard let delta = json["delta"] as? String, !delta.isEmpty else { return [] }
-            let outputIndex = json["output_index"] as? Int
-            let key = resolvePendingFunctionCallKey(
-                itemID: json["item_id"] as? String,
-                callID: json["call_id"] as? String,
-                outputIndex: outputIndex
-            )
-            registerOrUpdateFunctionCall(
-                key: key,
-                outputIndex: outputIndex,
-                callID: (json["call_id"] as? String) ?? "",
-                name: (json["name"] as? String) ?? "",
-                arguments: delta,
-                appendDelta: true,
-                completed: false
-            )
-            return []
-
-        case "response.function_call_arguments.done":
-            let outputIndex = json["output_index"] as? Int
-            let key = resolvePendingFunctionCallKey(
-                itemID: json["item_id"] as? String,
-                callID: json["call_id"] as? String,
-                outputIndex: outputIndex
-            )
-            let args = (json["arguments"] as? String) ?? ""
-            registerOrUpdateFunctionCall(
-                key: key,
-                outputIndex: outputIndex,
-                callID: (json["call_id"] as? String) ?? "",
-                name: (json["name"] as? String) ?? "",
-                arguments: args,
-                appendDelta: false,
-                completed: true
-            )
-            return []
-
-        case "response.output_item.done":
-            guard let item = json["item"] as? [String: Any] else { return [] }
-            let itemType = (item["type"] as? String) ?? ""
-            if itemType == "function_call" {
-                let outputIndex = json["output_index"] as? Int
-                let itemID = (item["id"] as? String) ?? (item["call_id"] as? String)
-                let key = resolvePendingFunctionCallKey(
-                    itemID: itemID,
-                    callID: item["call_id"] as? String,
-                    outputIndex: outputIndex
-                )
-                let existing = pendingFunctionCalls[key]
-                let callID = nonEmpty(item["call_id"] as? String)
-                    ?? nonEmpty(existing?.callID)
-                    ?? nonEmpty(itemID)
-                    ?? UUID().uuidString
-                let name = nonEmpty(item["name"] as? String) ?? existing?.name ?? ""
-                let rawItemArgs = (item["arguments"] as? String) ?? ""
-                let args: String
-                if !rawItemArgs.isEmpty {
-                    args = rawItemArgs
-                } else if let existingArgs = existing?.arguments, !existingArgs.isEmpty {
-                    args = existingArgs
-                } else {
-                    args = "{}"
-                }
-
-                guard !name.isEmpty else { return [] }
-                let dedupKey = callID
-                guard !emittedFunctionCallKeys.contains(dedupKey) else { return [] }
-                emittedFunctionCallKeys.insert(dedupKey)
-                pendingFunctionCalls.removeValue(forKey: key)
-                return [.functionCall(callID: callID, name: name, argumentsJSON: args)]
-            }
-            return []
-
         case "response.completed", "response.incomplete":
             var events: [TerraParsedEvent] = []
             if let responseObj = json["response"] as? [String: Any] {
@@ -686,22 +504,6 @@ public struct TerraSSEParser: Sendable {
                 events.append(.assistantTextDone(fallbackText))
                 emittedTextDone = true
             }
-
-            // Flush any finalized pending function calls if `response.output_item.done` was omitted.
-            for key in pendingFunctionCallOrder {
-                guard let pending = pendingFunctionCalls[key],
-                      pending.argumentsCompleted,
-                      !pending.name.isEmpty else {
-                    continue
-                }
-                let callID = nonEmpty(pending.callID) ?? pending.itemID
-                guard !emittedFunctionCallKeys.contains(callID) else { continue }
-                emittedFunctionCallKeys.insert(callID)
-                let args = pending.arguments.isEmpty ? "{}" : pending.arguments
-                events.append(.functionCall(callID: callID, name: pending.name, argumentsJSON: args))
-            }
-            pendingFunctionCalls.removeAll()
-            pendingFunctionCallOrder.removeAll()
 
             let usage = Self.parseUsage(from: json)
             if !emittedResponseCompleted {
@@ -774,65 +576,7 @@ public struct TerraSSEParser: Sendable {
         return TerraSSEFrame(event: currentEvent, data: payload, id: currentID)
     }
 
-    // MARK: - Function call & JSON extraction helpers
-
-    private func resolvePendingFunctionCallKey(itemID: String?, callID: String?, outputIndex: Int?) -> String {
-        if let itemID, !itemID.isEmpty {
-            return itemID
-        }
-        if let outputIndex,
-           let matched = pendingFunctionCalls.values.first(where: { $0.outputIndex == outputIndex }) {
-            return matched.itemID
-        }
-        if let callID, !callID.isEmpty {
-            if let matched = pendingFunctionCalls.values.first(where: { $0.callID == callID }) {
-                return matched.itemID
-            }
-            return callID
-        }
-        return "fc_\(outputIndex ?? pendingFunctionCallOrder.count)"
-    }
-
-    private mutating func registerOrUpdateFunctionCall(
-        key: String,
-        outputIndex: Int?,
-        callID: String,
-        name: String,
-        arguments: String,
-        appendDelta: Bool,
-        completed: Bool
-    ) {
-        if var existing = pendingFunctionCalls[key] {
-            if let outputIndex { existing.outputIndex = outputIndex }
-            if !callID.isEmpty { existing.callID = callID }
-            if !name.isEmpty { existing.name = name }
-            if appendDelta {
-                existing.arguments += arguments
-            } else if !arguments.isEmpty {
-                existing.arguments = arguments
-            }
-            if completed {
-                existing.argumentsCompleted = true
-            }
-            pendingFunctionCalls[key] = existing
-        } else {
-            let entry = PendingFunctionCall(
-                itemID: key,
-                outputIndex: outputIndex,
-                callID: callID.isEmpty ? key : callID,
-                name: name,
-                arguments: arguments,
-                argumentsCompleted: completed
-            )
-            pendingFunctionCalls[key] = entry
-            pendingFunctionCallOrder.append(key)
-        }
-    }
-
-    private func nonEmpty(_ value: String?) -> String? {
-        guard let value, !value.isEmpty else { return nil }
-        return value
-    }
+    // MARK: - JSON extraction helpers
 
     public static func parseUsage(from json: [String: Any]) -> TerraResponseUsage? {
         let usageObj: [String: Any]?
@@ -1133,7 +877,6 @@ public actor TerraResponsesClient: RealtimeTransport {
 
     private var conversationWindow: TerraConversationWindow
     private var reasoningEffort: TerraReasoningEffort
-    private var tools: [TerraToolDefinition]
     private var usageTotals = TerraUsageTotals()
     private var audioSink: (@Sendable (Data) async -> Void)?
 
@@ -1159,7 +902,6 @@ public actor TerraResponsesClient: RealtimeTransport {
         reasoningEffort: TerraReasoningEffort = .none,
         maxRetainedScreenshots: Int? = nil,
         defaultImageDetail: TerraImageDetail = .auto,
-        tools: [TerraToolDefinition] = [],
         maxOutputTokens: Int? = nil,
         sessionID: String? = nil,
         telemetry: TelemetryLogger = .shared,
@@ -1182,7 +924,6 @@ public actor TerraResponsesClient: RealtimeTransport {
         }
         self.reasoningEffort = reasoningEffort
         self.defaultImageDetail = defaultImageDetail
-        self.tools = tools
         self.maxOutputTokens = maxOutputTokens
         self.telemetry = telemetry
         self.audioSink = audioSink
@@ -1312,10 +1053,6 @@ public actor TerraResponsesClient: RealtimeTransport {
         resetServerChain()
     }
 
-    public func setTools(_ newTools: [TerraToolDefinition]) {
-        tools = newTools
-    }
-
     public func resetConversation(rotateCacheKey: Bool = false) {
         conversationWindow.resetConversation(rotateCacheKey: rotateCacheKey)
         inFlightResponseAppendedIndices.removeAll()
@@ -1392,11 +1129,6 @@ public actor TerraResponsesClient: RealtimeTransport {
 
         if let usedPreviousResponseID {
             payload["previous_response_id"] = usedPreviousResponseID
-        }
-
-        if !tools.isEmpty {
-            payload["tools"] = try tools.map { try $0.toJSONObject() }
-            payload["tool_choice"] = "auto"
         }
 
         if let maxOutputTokens, maxOutputTokens > 0 {
@@ -1599,25 +1331,6 @@ public actor TerraResponsesClient: RealtimeTransport {
             caption: caption,
             detail: defaultImageDetail
         )
-        if triggerResponse {
-            try await createResponse()
-        }
-    }
-
-    public func sendToolOutput(
-        callID: String,
-        outputJSON: String,
-        attachedJPEG: Data? = nil,
-        triggerResponse: Bool = true
-    ) async throws {
-        conversationWindow.appendFunctionCallOutput(callID: callID, outputJSON: outputJSON)
-        if let jpeg = attachedJPEG {
-            conversationWindow.appendScreenAttachment(
-                jpegData: jpeg,
-                caption: "[Fresh screenshot attached after tool execution]",
-                detail: defaultImageDetail
-            )
-        }
         if triggerResponse {
             try await createResponse()
         }
@@ -1887,18 +1600,6 @@ public actor TerraResponsesClient: RealtimeTransport {
             }
             eventHandler?(.assistantTextDone(fullText))
 
-        case .functionCall(let callID, let name, let argumentsJSON):
-            let idx = conversationWindow.items.count
-            conversationWindow.appendFunctionCall(
-                callID: callID,
-                name: name,
-                argumentsJSON: argumentsJSON
-            )
-            if conversationWindow.items.count > idx {
-                inFlightResponseAppendedIndices.append(idx)
-            }
-            eventHandler?(.functionCall(callID: callID, name: name, argumentsJSON: argumentsJSON))
-
         case .responseCompleted(let usage):
             if let usage {
                 usageTotals.record(usage)
@@ -1917,9 +1618,9 @@ public actor TerraResponsesClient: RealtimeTransport {
                !turnSawError,
                let rid = resolvedResponseID,
                !rid.isEmpty {
-                // Assistant text & function calls from this turn were already recorded above,
-                // so advancing `syncedItemCount` here guarantees the next chained turn sends
-                // only strictly new user/tool delta items.
+                // Assistant text from this turn was already recorded above, so advancing
+                // `syncedItemCount` here guarantees the next chained turn sends only strictly
+                // new user delta items.
                 lastServerResponseID = rid
                 syncedItemCount = conversationWindow.items.count
                 syncedPrunedScreenshotCount = conversationWindow.prunedScreenshotCount

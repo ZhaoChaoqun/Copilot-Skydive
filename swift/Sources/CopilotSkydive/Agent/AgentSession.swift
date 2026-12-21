@@ -6,20 +6,17 @@ private struct PendingToolCall: Sendable {
     let callID: String
     let name: String
     let argumentsJSON: String
-    let isWire: Bool
     let rawWireLine: String?
 
     init(
         callID: String,
         name: String,
         argumentsJSON: String,
-        isWire: Bool = false,
         rawWireLine: String? = nil
     ) {
         self.callID = callID
         self.name = name
         self.argumentsJSON = argumentsJSON
-        self.isWire = isWire
         self.rawWireLine = rawWireLine
     }
 }
@@ -70,7 +67,7 @@ public struct SpeechOnsetSnapshot: Sendable {
 }
 
 /// End-to-end single-process Agent session orchestrator bridging capture-only `AudioCaptureEngine`,
-/// `TerraVoiceDirectTransport` / `RealtimeClient`, `ScreenCaptureManager`, `FrameMotionDetector`,
+/// `TerraVoiceDirectTransport`, `ScreenCaptureManager`, `FrameMotionDetector`,
 /// `CoordinateResolver`, `AXInspector`, `DesktopActions`, `ActionGate`, `VFSMemoryStore`,
 /// `TaskStore`, `TelemetryLogger`, and the native Liquid Glass UI (`AppState`).
 @MainActor
@@ -134,8 +131,6 @@ public final class AgentSession {
     private var pendingToolQueue: [PendingToolCall] = []
     private var turnEpoch: UInt64 = 0
     private var responseInFlight = false
-    private var pendingResponseCreateAfterDone = false
-    private var awaitingCancelledResponseDone = false
     private var activeTurnAwaitingCompletion = false
     private var turnToolExecutionIndex = 0
 
@@ -170,9 +165,8 @@ public final class AgentSession {
     private var preserveOpenTasksOnResponseDone = false
     private var lastResumedTaskInTurn: TaskRecord?
     private var latestAssistantReply = ""
-    private var voiceTaskHasUserText = false
 
-    // Skydive-Wire v1 streaming command state & A/B latency telemetry
+    // Skydive-Wire v1 streaming command state & latency telemetry
     /// Complete set of tools implemented by `executeSingleTool`.
     /// Must stay 100% aligned with `SkydiveWire.supportedToolNames`.
     public nonisolated static let supportedToolNames: Set<String> = [
@@ -226,26 +220,17 @@ public final class AgentSession {
     public var pendingToolCount: Int { pendingToolQueue.count }
     public var isToolRunnerActive: Bool { toolRunnerTask != nil }
 
-    private var isTerraDirectMode: Bool {
-        config.isTerraDirectBackend || realtime is TerraVoiceDirectTransport
-    }
-
-    /// Selects the native `RealtimeTransport` implementation based on `SKYDIVE_BACKEND`:
-    /// - `terra-direct` / `terra` / `azure-terra` / `responses-direct`: `TerraVoiceDirectTransport`
-    /// - default (`voicelive` / `openai`): `RealtimeClient` (text-mode fallback)
+    /// Constructs the native `TerraVoiceDirectTransport` (`mai-transcribe-2-streaming` + `gpt-6.1-terra` `/openai/v1/responses` + Skydive-Wire).
     public static func makeDefaultTransport(
         config: EnvConfig,
         auth: AuthProvider,
         telemetry: TelemetryLogger? = nil
     ) -> RealtimeTransport {
-        if config.isTerraDirectBackend {
-            return TerraVoiceDirectTransport(
-                config: config,
-                auth: auth,
-                telemetry: telemetry ?? .shared
-            )
-        }
-        return RealtimeClient(config: config, auth: auth, telemetry: telemetry)
+        TerraVoiceDirectTransport(
+            config: config,
+            auth: auth,
+            telemetry: telemetry ?? .shared
+        )
     }
 
     public init(
@@ -345,10 +330,7 @@ public final class AgentSession {
         self.clickTargetGateHook = clickTargetGateHook
         self.textInputGateHook = textInputGateHook
         self.audio = audio ?? AudioCaptureEngine()
-
-        if config.isTerraDirectBackend {
-            self.state.backendLabel = "Terra Direct (\(config.terraModel))"
-        }
+        self.state.backendLabel = "Terra Direct (\(config.terraModel))"
 
         // Restore recent tasks from SQLite into AppState.notes.
         if state.notes.isEmpty, let recent = try? self.taskStore.recentTasks(limit: 80) {
@@ -590,8 +572,7 @@ public final class AgentSession {
                 let (_, promptContext) = await self.startNewTask(
                     request: prompt,
                     source: .text,
-                    frontmostApp: front.name,
-                    recordUserTextItem: true
+                    frontmostApp: front.name
                 )
                 guard !Task.isCancelled, self.turnEpoch == epoch else { return }
                 let baseEnriched = Self.formatEnrichedUserMessage(
@@ -761,18 +742,6 @@ public final class AgentSession {
         return lines.joined(separator: "\n")
     }
 
-    /// Formats the voice screenshot attachment caption with onset frontmost app metadata and optional local memory context.
-    public nonisolated static func formatVoiceAttachmentCaption(
-        app: AppIdentity,
-        memoryContext: String = ""
-    ) -> String {
-        var parts = ["[Frontmost app: \(app.name)] Current desktop screenshot for the user's voice request"]
-        if !memoryContext.isEmpty {
-            parts.append(memoryContext)
-        }
-        return parts.joined(separator: "\n")
-    }
-
     /// Produces the outbound post-action JPEG copy (annotated with a red crosshair when enabled)
     /// and optional `pointer_marker` hint without ever mutating `postFrame`.
     public nonisolated static func prepareOutboundPointerMarker(
@@ -804,7 +773,7 @@ public final class AgentSession {
         let schemaChars = currentSchemaPromptChars(frontmostBundleID: front.bundleID, frontmostAppName: front.name)
         telemetry.logSessionStart(
             backend: config.backend,
-            commandProtocol: config.commandProtocol.rawValue,
+            commandProtocol: "wire",
             schemaPromptChars: schemaChars,
             pointerMarkerEnabled: config.pointerMarkerEnabled
         )
@@ -814,12 +783,10 @@ public final class AgentSession {
         frontmostBundleID: String? = nil,
         frontmostAppName: String? = nil
     ) -> Int {
-        RealtimeClient.schemaAndPromptCharCount(
-            config: config,
-            isVoiceLive: !isTerraDirectMode,
+        ToolSchemas.systemPrompt(
             frontmostBundleID: frontmostBundleID,
             frontmostAppName: frontmostAppName
-        )
+        ).count
     }
 
     private func beginProtocolTurnTiming(at timestamp: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()) {
@@ -849,7 +816,7 @@ public final class AgentSession {
         let ms = max(0.0, (timestamp - anchor) * 1000.0)
         let front = currentFrontmostApp()
         telemetry.logProtocolTiming(
-            commandProtocol: config.commandProtocol.rawValue,
+            commandProtocol: "wire",
             schemaPromptChars: currentSchemaPromptChars(frontmostBundleID: front.bundleID, frontmostAppName: front.name),
             firstTokenMs: ms,
             stage: "first_token",
@@ -867,7 +834,7 @@ public final class AgentSession {
         let ms = max(0.0, (timestamp - anchor) * 1000.0)
         let front = currentFrontmostApp()
         telemetry.logProtocolTiming(
-            commandProtocol: config.commandProtocol.rawValue,
+            commandProtocol: "wire",
             schemaPromptChars: currentSchemaPromptChars(frontmostBundleID: front.bundleID, frontmostAppName: front.name),
             firstCommandDispatchMs: ms,
             stage: "first_command_dispatch",
@@ -935,8 +902,7 @@ public final class AgentSession {
     private func startNewTask(
         request: String,
         source: TaskSource,
-        frontmostApp: String,
-        recordUserTextItem: Bool
+        frontmostApp: String
     ) async -> (taskID: Int64?, promptContext: String) {
         latestAssistantReply = ""
         taskToolsInvokedInTurn = false
@@ -947,7 +913,7 @@ public final class AgentSession {
         let existingSnap = taskStateMachine.snapshot()
 
         // 1. Explicit cancellation ("取消", "算了", "停下", "cancel", "cancel all")
-        if recordUserTextItem && !existingSnap.isEmpty && TaskStateMachine.isExplicitCancellationRequest(request) {
+        if !existingSnap.isEmpty && TaskStateMachine.isExplicitCancellationRequest(request) {
             preserveOpenTasksOnResponseDone = true
             var resumed: TaskRecord?
             if TaskStateMachine.isExplicitCancelAllRequest(request) {
@@ -970,7 +936,6 @@ public final class AgentSession {
                 resumed = res?.resumedTask
             }
             lastResumedTaskInTurn = resumed
-            voiceTaskHasUserText = true
             syncTaskStateToUI(resumedTask: resumed)
 
             let context = await buildPromptContext(resumedTaskNotice: resumed)
@@ -978,9 +943,8 @@ public final class AgentSession {
         }
 
         // 2. Bystander / casual chitchat isolation: never disrupt active/queued/waiting_input tasks.
-        if recordUserTextItem && !existingSnap.isEmpty && TaskStateMachine.isLikelyChitchatOrBystander(request) {
+        if !existingSnap.isEmpty && TaskStateMachine.isLikelyChitchatOrBystander(request) {
             preserveOpenTasksOnResponseDone = true
-            voiceTaskHasUserText = true
             syncTaskStateToUI()
             let context = await buildPromptContext()
             return (activeTaskID, context)
@@ -998,7 +962,6 @@ public final class AgentSession {
         )
         let taskID = created?.task.id
         turnOwnedTaskID = taskID
-        voiceTaskHasUserText = recordUserTextItem
         syncTaskStateToUI()
 
         let promptContext = await buildPromptContext()
@@ -1013,7 +976,6 @@ public final class AgentSession {
         autoResumeQueued: Bool = false
     ) -> TaskCompleteResult? {
         guard let taskID = activeTaskID ?? taskStateMachine.activeTaskID else { return nil }
-        voiceTaskHasUserText = false
         let trimmedOverride = summary?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let trimmedReply = latestAssistantReply.trimmingCharacters(in: .whitespacesAndNewlines)
         let finalSummary: String? = !trimmedOverride.isEmpty ? trimmedOverride : (!trimmedReply.isEmpty ? trimmedReply : nil)
@@ -1033,8 +995,7 @@ public final class AgentSession {
     }
 
     private func cancelExecutionTasks(
-        preserveSpeechOnset: Bool = false,
-        preserveResponseInFlight: Bool = false
+        preserveSpeechOnset: Bool = false
     ) {
         turnEpoch &+= 1
         activeTurnTask?.cancel()
@@ -1053,11 +1014,7 @@ public final class AgentSession {
         toolRunnerTask?.cancel()
         toolRunnerTask = nil
         pendingToolQueue.removeAll()
-        if !preserveResponseInFlight {
-            responseInFlight = false
-        }
-        pendingResponseCreateAfterDone = false
-        awaitingCancelledResponseDone = false
+        responseInFlight = false
         activeTurnAwaitingCompletion = false
         wireFinalSummaryRequested = false
         resetWireResponseState()
@@ -1233,230 +1190,32 @@ public final class AgentSession {
             }
 
         case .speechStopped:
-            // Voice first-turn closed loop: consume speech-onset snapshot (onsetAppPID + prewarmed frame),
-            // StarDive 6-clock speech endpointing, and trigger response explicitly.
+            // On terra-direct, transcription (`AzureTranscriptionClient`) is decoupled from reasoning
+            // (`TerraResponsesClient`): preserve onset snapshot + prewarmed frame and wait for the final
+            // `.userTranscript(_, isFinal: true)` before calling Terra.
             telemetry.logWSEvent(direction: "recv", eventType: "input_audio_buffer.speech_stopped")
             let capturedSpeechMs = telemetry.consumeSpeechDurationMs()
             lastVoiceSpeechMs = capturedSpeechMs
-            let endpointTimestamp = CFAbsoluteTimeGetCurrent()
-            let measuredEndpointMs = realtime.consumeLastEndpointLatencyMs()
-
-            if isTerraDirectMode {
-                // On terra-direct, transcription (`AzureTranscriptionClient`) is decoupled from reasoning
-                // (`TerraResponsesClient`): preserve onset snapshot + prewarmed frame and wait for the final
-                // `.userTranscript(_, isFinal: true)` before calling Terra.
-                pendingTerraVoiceOnset = speechOnsetSnapshot
-                pendingTerraVoiceOnsetTask = speechOnsetTask
-                pendingTerraVoiceEndpointTimestamp = endpointTimestamp
-                pendingTerraVoiceEndpointLatencyMs = measuredEndpointMs
-                speechOnsetSnapshot = nil
-                speechOnsetTask = nil
-                state.phase = .thinking
-                state.statusText = "转写中…"
-                scheduleSpeculativePrewarmIfStale()
-                return
-            }
-
-            let capturedOnset = speechOnsetSnapshot
-            let pendingOnset = speechOnsetTask
+            pendingTerraVoiceOnset = speechOnsetSnapshot
+            pendingTerraVoiceOnsetTask = speechOnsetTask
+            pendingTerraVoiceEndpointTimestamp = CFAbsoluteTimeGetCurrent()
+            pendingTerraVoiceEndpointLatencyMs = realtime.consumeLastEndpointLatencyMs()
             speechOnsetSnapshot = nil
             speechOnsetTask = nil
-
-            let hadActiveResponse = responseInFlight
-            actionGate.resetEmergencyStop()
-            cancelExecutionTasks(preserveSpeechOnset: true, preserveResponseInFlight: hadActiveResponse)
-            awaitingCancelledResponseDone = hadActiveResponse
-            let epoch = turnEpoch
-            stepCount = 0
-            wireFinalSummaryRequested = false
-            streamingBuffer = ""
             state.phase = .thinking
-            state.statusText = "理解中…"
-
-            activeTurnTaskID &+= 1
-            let taskID = activeTurnTaskID
-            activeTurnTask = Task { [weak self] in
-                guard let self else { return }
-                defer {
-                    if self.activeTurnTaskID == taskID {
-                        self.activeTurnTask = nil
-                    }
-                }
-                if hadActiveResponse {
-                    await self.realtime.cancelResponse()
-                    guard !Task.isCancelled, self.turnEpoch == epoch else { return }
-                }
-                let awaitedOnsetFrame = await pendingOnset?.value
-                guard !Task.isCancelled, self.turnEpoch == epoch else { return }
-
-                let targetApp: AppIdentity
-                if let onset = capturedOnset, onset.onsetAppPID > 0 {
-                    targetApp = onset.appIdentity
-                } else {
-                    targetApp = self.currentFrontmostApp()
-                }
-                self.turnDefaultTargetApp = targetApp
-
-                self.telemetry.newTurn(source: "voice", frontmostApp: targetApp.name)
-                self.hasActiveTurn = true
-                if let measuredEndpointMs {
-                    self.telemetry.markClock(
-                        .endpoint,
-                        at: endpointTimestamp,
-                        explicitMs: measuredEndpointMs
-                    )
-                } else {
-                    self.telemetry.setClockOrigin(at: endpointTimestamp)
-                }
-                let trimmedTranscript = self.transcriptBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
-                let initialRequest = trimmedTranscript.isEmpty ? "(语音指令)" : trimmedTranscript
-                let (_, promptContext) = await self.startNewTask(
-                    request: initialRequest,
-                    source: .voice,
-                    frontmostApp: targetApp.name,
-                    recordUserTextItem: !trimmedTranscript.isEmpty
-                )
-                guard !Task.isCancelled, self.turnEpoch == epoch else { return }
-
-                do {
-                    let now = CFAbsoluteTimeGetCurrent()
-                    let resolvedPrewarm: CapturedFrame?
-                    if let snapFrame = capturedOnset?.prewarmedFrame, (now - snapFrame.capturedAt) < 4.0 {
-                        resolvedPrewarm = snapFrame
-                    } else if let pre = self.prewarmedFrame, (now - pre.capturedAt) < 4.0 {
-                        resolvedPrewarm = pre
-                    } else if let awaited = awaitedOnsetFrame, (now - awaited.capturedAt) < 4.0 {
-                        resolvedPrewarm = awaited
-                    } else {
-                        resolvedPrewarm = nil
-                    }
-                    self.prewarmedFrame = nil
-                    let frame: CapturedFrame?
-                    if let resolvedPrewarm {
-                        frame = resolvedPrewarm
-                    } else {
-                        frame = await self.captureScreen(fresh: false)
-                    }
-                    guard !Task.isCancelled, self.turnEpoch == epoch else { return }
-                    if let frame {
-                        self.setLatestFrame(frame)
-                        self.telemetry.recordFrameToModel()
-                        _ = self.telemetry.saveScreenshot(frame.jpegData, step: 0, action: "input")
-                        try await self.realtime.sendScreenAttachment(
-                            frame.jpegData,
-                            caption: Self.formatVoiceAttachmentCaption(
-                                app: targetApp,
-                                memoryContext: promptContext
-                            )
-                        )
-                    }
-                    guard !Task.isCancelled, self.turnEpoch == epoch else { return }
-                    if self.responseInFlight {
-                        self.awaitingCancelledResponseDone = false
-                        self.pendingResponseCreateAfterDone = true
-                    } else {
-                        self.awaitingCancelledResponseDone = false
-                        self.responseInFlight = true
-                        self.beginProtocolTurnTiming()
-                        try await self.realtime.createResponse()
-                    }
-                } catch {
-                    guard !Task.isCancelled, self.turnEpoch == epoch else { return }
-                    self.awaitingCancelledResponseDone = false
-                    self.pendingResponseCreateAfterDone = false
-                    self.responseInFlight = false
-                    self.completeActiveTask(state: .failed, reason: .error, summary: error.localizedDescription, autoResumeQueued: false)
-                    self.state.lastError = error.localizedDescription
-                    self.state.statusText = "语音回合触发失败"
-                    self.telemetry.logError(error.localizedDescription, context: "speechStopped")
-                    if self.hasActiveTurn {
-                        self.telemetry.finishTurn(status: "error", error: error.localizedDescription)
-                        self.hasActiveTurn = false
-                    }
-                }
-            }
+            state.statusText = "转写中…"
+            scheduleSpeculativePrewarmIfStale()
 
         case .userTranscript(let text, let isFinal):
-            if isTerraDirectMode {
-                if isFinal {
-                    handleTerraVoiceFinalTranscript(text)
-                } else {
-                    // Replaceable partial hypothesis / accumulated streaming delta:
-                    // update HUD caption & speculatively pre-warm a fresh frame if stale,
-                    // NEVER executing side-effectful desktop actions until `isFinal == true`.
-                    transcriptBuffer = text
-                    state.liveTranscript = text
-                    scheduleSpeculativePrewarmIfStale()
-                }
-                return
-            }
             if isFinal {
-                transcriptBuffer = text
-                state.lastUserPrompt = text
-                telemetry.logUserInput(source: "voice", text: text, isFinal: true, speechMs: lastVoiceSpeechMs)
-                lastVoiceSpeechMs = nil
-                if let taskID = activeTaskID, !voiceTaskHasUserText {
-                    voiceTaskHasUserText = true
-                    // If a placeholder voice task was created before final transcript arrived,
-                    // reconcile explicit cancellation or bystander chitchat without corrupting prior tasks.
-                    if turnOwnedTaskID == taskID && TaskStateMachine.isExplicitCancellationRequest(text) {
-                        preserveOpenTasksOnResponseDone = true
-                        _ = try? taskStore.updateTask(id: taskID, hidden: true)
-                        _ = try? taskStateMachine.completeTask(
-                            id: taskID,
-                            state: .cancelled,
-                            reason: .userCancelled,
-                            autoResumeQueued: false
-                        )
-                        var resumed: TaskRecord?
-                        if TaskStateMachine.isExplicitCancelAllRequest(text) {
-                            _ = try? taskStateMachine.cancelAllOpenTasks(reason: .userCancelled)
-                        } else if let nextPrev = try? taskStore.nextQueuedTask() {
-                            let res = try? taskStateMachine.completeTask(
-                                id: nextPrev.id,
-                                state: .cancelled,
-                                reason: .userCancelled,
-                                autoResumeQueued: true
-                            )
-                            resumed = res?.resumedTask
-                        } else if let waiting = taskStateMachine.snapshot().waitingInputTasks.first {
-                            let res = try? taskStateMachine.completeTask(
-                                id: waiting.id,
-                                state: .cancelled,
-                                reason: .userCancelled,
-                                autoResumeQueued: true
-                            )
-                            resumed = res?.resumedTask
-                        }
-                        lastResumedTaskInTurn = resumed
-                        turnOwnedTaskID = nil
-                        syncTaskStateToUI(resumedTask: resumed)
-                    } else if turnOwnedTaskID == taskID
-                        && TaskStateMachine.isLikelyChitchatOrBystander(text)
-                        && (!taskStateMachine.snapshot().queuedTasks.isEmpty
-                            || !taskStateMachine.snapshot().waitingInputTasks.isEmpty) {
-                        preserveOpenTasksOnResponseDone = true
-                        _ = try? taskStore.updateTask(id: taskID, hidden: true)
-                        let res = try? taskStateMachine.completeTask(
-                            id: taskID,
-                            state: .cancelled,
-                            reason: .interrupted,
-                            autoResumeQueued: true
-                        )
-                        turnOwnedTaskID = nil
-                        syncTaskStateToUI(resumedTask: res?.resumedTask)
-                    } else {
-                        _ = try? taskStore.updateTask(
-                            id: taskID,
-                            title: TaskStore.deriveTitle(from: text),
-                            request: text
-                        )
-                        syncTaskStateToUI()
-                    }
-                }
+                handleTerraVoiceFinalTranscript(text)
             } else {
-                transcriptBuffer += text
-                state.liveTranscript = transcriptBuffer
+                // Replaceable partial hypothesis / accumulated streaming delta:
+                // update HUD caption & speculatively pre-warm a fresh frame if stale,
+                // NEVER executing side-effectful desktop actions until `isFinal == true`.
+                transcriptBuffer = text
+                state.liveTranscript = text
+                scheduleSpeculativePrewarmIfStale()
             }
 
         case .responseCreated:
@@ -1466,129 +1225,49 @@ public final class AgentSession {
                 turnFirstTokenRecorded = false
                 turnFirstCommandDispatchRecorded = false
             }
-            if config.commandProtocol == .wire {
-                resetWireResponseState()
-            }
+            resetWireResponseState()
             telemetry.logWSEvent(direction: "recv", eventType: "response.created")
             telemetry.markClock(.feedback)
 
         case .assistantTextDelta(let delta):
             recordFirstTokenTimingIfNeeded()
-            if config.commandProtocol == .wire {
-                wireDidConsumeDeltaInResponse = true
-                let commands = wireParser.feed(delta)
-                if !commands.isEmpty {
-                    handleWireCommands(commands)
-                }
-            } else {
-                if state.phase == .thinking || state.phase == .listening {
-                    state.phase = .responding
-                }
-                let isFirstToken = streamingBuffer.isEmpty
-                streamingBuffer += delta
-                if isFirstToken {
-                    telemetry.logAssistantFirstToken(delta)
-                }
-                state.streamingAnswer = streamingBuffer
-                state.showAnswerPlatter = true
+            wireDidConsumeDeltaInResponse = true
+            let commands = wireParser.feed(delta)
+            if !commands.isEmpty {
+                handleWireCommands(commands)
             }
 
         case .assistantTextDone(let full):
-            if config.commandProtocol == .wire {
-                // Never overwrite user-facing `streamingAnswer` with raw Skydive-Wire DSL lines.
-                // Fallback only if a transport delivered `.assistantTextDone` without prior deltas.
-                if !wireDidConsumeDeltaInResponse && !full.isEmpty {
-                    recordFirstTokenTimingIfNeeded()
-                    var fallbackCommands = wireParser.feed(full)
-                    fallbackCommands.append(contentsOf: wireParser.finish())
-                    if !fallbackCommands.isEmpty {
-                        handleWireCommands(fallbackCommands)
-                    }
+            // Never overwrite user-facing `streamingAnswer` with raw Skydive-Wire DSL lines.
+            // Fallback only if a transport delivered `.assistantTextDone` without prior deltas.
+            if !wireDidConsumeDeltaInResponse && !full.isEmpty {
+                recordFirstTokenTimingIfNeeded()
+                var fallbackCommands = wireParser.feed(full)
+                fallbackCommands.append(contentsOf: wireParser.finish())
+                if !fallbackCommands.isEmpty {
+                    handleWireCommands(fallbackCommands)
                 }
-            } else if !full.isEmpty {
-                streamingBuffer = full
-                state.streamingAnswer = full
-                state.showAnswerPlatter = true
-                recordCleanAssistantReply(full)
             }
-
-        case .functionCall(let callID, let name, let argsJSON):
-            telemetry.logWSEvent(
-                direction: "recv",
-                eventType: "response.function_call_arguments.done",
-                fields: ["detail": "\(name) (\(callID))", "tool": name, "call_id": callID]
-            )
-            telemetry.markClock(.feedback)
-            recordFirstCommandDispatchTimingIfNeeded(toolName: name)
-            pendingToolQueue.append(PendingToolCall(callID: callID, name: name, argumentsJSON: argsJSON))
-            startToolRunnerIfNeeded(epoch: turnEpoch)
 
         case .responseDone:
             responseInFlight = false
             telemetry.logWSEvent(direction: "recv", eventType: "response.done")
 
-            if awaitingCancelledResponseDone {
-                awaitingCancelledResponseDone = false
-                if config.commandProtocol == .wire {
-                    resetWireResponseState()
-                }
-                return
+            let flushed = wireParser.finish()
+            if !flushed.isEmpty {
+                handleWireCommands(flushed)
             }
-
-            if pendingResponseCreateAfterDone && pendingToolQueue.isEmpty && toolRunnerTask == nil {
-                pendingResponseCreateAfterDone = false
-                if config.commandProtocol == .wire {
-                    resetWireResponseState()
-                }
-                let epoch = turnEpoch
-                activeTurnTaskID &+= 1
-                let taskID = activeTurnTaskID
-                activeTurnTask = Task { [weak self] in
-                    guard let self else { return }
-                    defer {
-                        if self.activeTurnTaskID == taskID {
-                            self.activeTurnTask = nil
-                        }
-                    }
-                    guard !Task.isCancelled, self.turnEpoch == epoch else { return }
-                    self.responseInFlight = true
-                    self.beginProtocolTurnTiming()
-                    do {
-                        try await self.realtime.createResponse()
-                    } catch {
-                        self.responseInFlight = false
-                        self.telemetry.logError(error.localizedDescription, context: "deferredCreateResponse")
-                        self.finishTurnIfAwaiting(reply: self.streamingBuffer, error: error.localizedDescription)
-                    }
-                }
-                return
-            }
-
-            if config.commandProtocol == .wire {
-                let flushed = wireParser.finish()
-                if !flushed.isEmpty {
-                    handleWireCommands(flushed)
-                }
-                if toolRunnerTask != nil || !pendingToolQueue.isEmpty {
-                    return
-                }
-                if shouldSendWireContinuation() {
-                    dispatchWireContinuation(epoch: turnEpoch)
-                    return
-                }
-                handleWireTurnDidStopWithoutContinuation()
-                return
-            }
-
             if toolRunnerTask != nil || !pendingToolQueue.isEmpty {
                 return
             }
-            finalizeCompletedTurn()
+            if shouldSendWireContinuation() {
+                dispatchWireContinuation(epoch: turnEpoch)
+                return
+            }
+            handleWireTurnDidStopWithoutContinuation()
 
         case .error(let msg):
             responseInFlight = false
-            pendingResponseCreateAfterDone = false
-            awaitingCancelledResponseDone = false
             wireFinalSummaryRequested = false
             resetWireResponseState()
             completeActiveTask(state: .failed, reason: .error, summary: msg, autoResumeQueued: false)
@@ -1734,7 +1413,6 @@ public final class AgentSession {
                         callID: callID,
                         name: toolName,
                         argumentsJSON: argsJSON,
-                        isWire: true,
                         rawWireLine: rawLine
                     )
                 )
@@ -2064,15 +1742,13 @@ public final class AgentSession {
                     self.taskToolsInvokedInTurn = false
                     self.preserveOpenTasksOnResponseDone = false
                     self.lastResumedTaskInTurn = nil
-                    self.voiceTaskHasUserText = true
                     self.syncTaskStateToUI()
                     promptContext = await self.buildPromptContext()
                 } else {
                     let (_, ctx) = await self.startNewTask(
                         request: trimmed,
                         source: .voice,
-                        frontmostApp: targetApp.name,
-                        recordUserTextItem: true
+                        frontmostApp: targetApp.name
                     )
                     promptContext = ctx
                 }
@@ -2186,12 +1862,8 @@ public final class AgentSession {
 
     private func drainToolQueue(epoch: UInt64) async {
         var executedAny = false
-        var executedFunctionCall = false
         while !Task.isCancelled && self.turnEpoch == epoch && !pendingToolQueue.isEmpty {
             let item = pendingToolQueue.removeFirst()
-            if !item.isWire {
-                executedFunctionCall = true
-            }
             await executeToolCall(item, epoch: epoch)
             if Task.isCancelled || self.turnEpoch != epoch {
                 break
@@ -2207,31 +1879,13 @@ public final class AgentSession {
             return
         }
 
-        if config.commandProtocol == .wire && !executedFunctionCall {
-            if responseInFlight {
-                return
-            }
-            if shouldSendWireContinuation() {
-                dispatchWireContinuation(epoch: epoch)
-            } else {
-                handleWireTurnDidStopWithoutContinuation()
-            }
+        if responseInFlight {
             return
         }
-
-        if responseInFlight {
-            pendingResponseCreateAfterDone = true
+        if shouldSendWireContinuation() {
+            dispatchWireContinuation(epoch: epoch)
         } else {
-            responseInFlight = true
-            do {
-                try await realtime.createResponse()
-            } catch {
-                if self.turnEpoch == epoch {
-                    responseInFlight = false
-                    telemetry.logError(error.localizedDescription, context: "toolQueueCreateResponse")
-                    finishTurnIfAwaiting(reply: streamingBuffer, error: error.localizedDescription)
-                }
-            }
+            handleWireTurnDidStopWithoutContinuation()
         }
     }
 
@@ -2402,18 +2056,14 @@ public final class AgentSession {
         if stepCount > maxToolSteps {
             let err = encodeJSON(["ok": false, "error": "达到单回合最大操作步数 (\(maxToolSteps))"])
             telemetry.logToolCall(name: name, ms: 0, ok: false, error: "max_tool_steps")
-            if call.isWire {
-                wireExecutedResults.append(
-                    WireCommandResult(
-                        rawLine: call.rawWireLine ?? name,
-                        toolName: name,
-                        ok: false,
-                        summaryJSON: err
-                    )
+            wireExecutedResults.append(
+                WireCommandResult(
+                    rawLine: call.rawWireLine ?? name,
+                    toolName: name,
+                    ok: false,
+                    summaryJSON: err
                 )
-            } else {
-                try? await realtime.sendToolOutput(callID: callID, outputJSON: err, attachedJPEG: nil, triggerResponse: false)
-            }
+            )
             return
         }
 
@@ -2451,7 +2101,7 @@ public final class AgentSession {
             )?.relativePath
         }
 
-        if call.isWire && Self.wireObservationTools.contains(name) {
+        if Self.wireObservationTools.contains(name) {
             wireObservedInResponse = true
             if !wireObservedToolsInResponse.contains(name) {
                 wireObservedToolsInResponse.append(name)
@@ -3697,100 +3347,83 @@ public final class AgentSession {
             _ = try? taskStore.recordAppUsed(taskID: activeID, appName: frontName)
         }
 
-        if call.isWire {
-            wireExecutedResults.append(
-                WireCommandResult(
-                    rawLine: call.rawWireLine ?? name,
-                    toolName: name,
-                    ok: ok,
-                    summaryJSON: String(outJSON.prefix(1200))
-                )
+        wireExecutedResults.append(
+            WireCommandResult(
+                rawLine: call.rawWireLine ?? name,
+                toolName: name,
+                ok: ok,
+                summaryJSON: String(outJSON.prefix(8192))
             )
-            if let jpg = attachedJPEG {
-                wireLatestPostActionJPEG = jpg
-                wireLatestPostActionCaption = attachedCaption
-            } else {
-                wireLatestPostActionJPEG = nil
-                wireLatestPostActionCaption = nil
-            }
-            if !ok {
-                wireBatchFailedInResponse = true
-                var kept: [PendingToolCall] = []
-                var dropped: [PendingToolCall] = []
-                for queued in pendingToolQueue {
-                    if queued.isWire {
-                        dropped.append(queued)
-                    } else {
-                        kept.append(queued)
-                    }
-                }
-                if !dropped.isEmpty {
-                    pendingToolQueue = kept
-                    for item in dropped {
-                        let rawLine = item.rawWireLine ?? item.name
-                        let skippedSummary = encodeJSON([
-                            "ok": false,
-                            "skipped": true,
-                            "reason": "skipped because prior command failed"
-                        ])
-                        wireExecutedResults.append(
-                            WireCommandResult(
-                                rawLine: rawLine,
-                                toolName: item.name,
-                                ok: false,
-                                summaryJSON: skippedSummary
-                            )
-                        )
-                    }
-                    telemetry.logEvent("wire.batch_truncated_after_failure", fields: [
-                        "trigger_tool": name,
-                        "dropped_count": dropped.count,
-                        "dropped_commands": dropped.map { $0.rawWireLine ?? $0.name }.joined(separator: "; ")
-                    ])
-                }
-            } else if name == "open_app" || name == "open_url" {
-                wireAppSwitchedInResponse = true
-                var kept: [PendingToolCall] = []
-                var dropped: [PendingToolCall] = []
-                for queued in pendingToolQueue {
-                    if queued.isWire && Self.isCoordinateTargetingWireCommand(toolName: queued.name, argumentsJSON: queued.argumentsJSON) {
-                        dropped.append(queued)
-                    } else {
-                        kept.append(queued)
-                    }
-                }
-                if !dropped.isEmpty {
-                    pendingToolQueue = kept
-                    for item in dropped {
-                        let rawLine = item.rawWireLine ?? item.name
-                        let skippedSummary = encodeJSON([
-                            "ok": false,
-                            "skipped": true,
-                            "reason": "dropped stale coordinate command batched after \(name); inspect fresh screenshot first"
-                        ])
-                        wireExecutedResults.append(
-                            WireCommandResult(
-                                rawLine: rawLine,
-                                toolName: item.name,
-                                ok: false,
-                                summaryJSON: skippedSummary
-                            )
-                        )
-                    }
-                    telemetry.logEvent("wire.batch_truncated_after_app_switch", fields: [
-                        "trigger_tool": name,
-                        "dropped_count": dropped.count,
-                        "dropped_commands": dropped.map { $0.rawWireLine ?? $0.name }.joined(separator: "; ")
-                    ])
-                }
-            }
+        )
+        if let jpg = attachedJPEG {
+            wireLatestPostActionJPEG = jpg
+            wireLatestPostActionCaption = attachedCaption
         } else {
-            try? await realtime.sendToolOutput(
-                callID: callID,
-                outputJSON: outJSON,
-                attachedJPEG: attachedJPEG,
-                triggerResponse: false
-            )
+            wireLatestPostActionJPEG = nil
+            wireLatestPostActionCaption = nil
+        }
+        if !ok {
+            wireBatchFailedInResponse = true
+            let dropped = pendingToolQueue
+            if !dropped.isEmpty {
+                pendingToolQueue.removeAll()
+                for item in dropped {
+                    let rawLine = item.rawWireLine ?? item.name
+                    let skippedSummary = encodeJSON([
+                        "ok": false,
+                        "skipped": true,
+                        "reason": "skipped because prior command failed"
+                    ])
+                    wireExecutedResults.append(
+                        WireCommandResult(
+                            rawLine: rawLine,
+                            toolName: item.name,
+                            ok: false,
+                            summaryJSON: skippedSummary
+                        )
+                    )
+                }
+                telemetry.logEvent("wire.batch_truncated_after_failure", fields: [
+                    "trigger_tool": name,
+                    "dropped_count": dropped.count,
+                    "dropped_commands": dropped.map { $0.rawWireLine ?? $0.name }.joined(separator: "; ")
+                ])
+            }
+        } else if name == "open_app" || name == "open_url" {
+            wireAppSwitchedInResponse = true
+            var kept: [PendingToolCall] = []
+            var dropped: [PendingToolCall] = []
+            for queued in pendingToolQueue {
+                if Self.isCoordinateTargetingWireCommand(toolName: queued.name, argumentsJSON: queued.argumentsJSON) {
+                    dropped.append(queued)
+                } else {
+                    kept.append(queued)
+                }
+            }
+            if !dropped.isEmpty {
+                pendingToolQueue = kept
+                for item in dropped {
+                    let rawLine = item.rawWireLine ?? item.name
+                    let skippedSummary = encodeJSON([
+                        "ok": false,
+                        "skipped": true,
+                        "reason": "dropped stale coordinate command batched after \(name); inspect fresh screenshot first"
+                    ])
+                    wireExecutedResults.append(
+                        WireCommandResult(
+                            rawLine: rawLine,
+                            toolName: item.name,
+                            ok: false,
+                            summaryJSON: skippedSummary
+                        )
+                    )
+                }
+                telemetry.logEvent("wire.batch_truncated_after_app_switch", fields: [
+                    "trigger_tool": name,
+                    "dropped_count": dropped.count,
+                    "dropped_commands": dropped.map { $0.rawWireLine ?? $0.name }.joined(separator: "; ")
+                ])
+            }
         }
     }
 

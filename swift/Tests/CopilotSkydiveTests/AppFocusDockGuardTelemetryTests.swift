@@ -7,14 +7,13 @@ import XCTest
 // MARK: - Local test helpers
 
 private actor MockSessionTransport: RealtimeTransport {
-    struct ToolOutput: Sendable {
-        let callID: String
-        let outputJSON: String
+    struct UserTextRecord: Sendable {
+        let text: String
         let hasJPEG: Bool
     }
 
     var isConnected = true
-    var toolOutputs: [ToolOutput] = []
+    var userTexts: [UserTextRecord] = []
     var createResponseCount = 0
 
     func setEventHandler(_ handler: @escaping @Sendable (RealtimeEvent) -> Void) {}
@@ -22,13 +21,22 @@ private actor MockSessionTransport: RealtimeTransport {
     func disconnect() async { isConnected = false }
     func connected() async -> Bool { isConnected }
     func appendAudioPCM16(_ pcmData: Data) async {}
-    func sendUserText(_ text: String, attachedJPEG: Data?, triggerResponse: Bool) async throws {}
-    func sendScreenAttachment(_ jpeg: Data, caption: String) async throws {}
-    func sendToolOutput(callID: String, outputJSON: String, attachedJPEG: Data?, triggerResponse: Bool) async throws {
-        toolOutputs.append(ToolOutput(callID: callID, outputJSON: outputJSON, hasJPEG: attachedJPEG != nil))
+    func sendUserText(_ text: String, attachedJPEG: Data?, triggerResponse: Bool) async throws {
+        userTexts.append(UserTextRecord(text: text, hasJPEG: attachedJPEG != nil))
+        if triggerResponse { createResponseCount += 1 }
     }
+    func sendScreenAttachment(_ jpeg: Data, caption: String) async throws {}
     func createResponse() async throws { createResponseCount += 1 }
     func cancelResponse() async {}
+}
+
+private func extractWireJSON(from message: String) -> String? {
+    for line in message.split(separator: "\n", omittingEmptySubsequences: true) {
+        if let arrow = line.range(of: " -> ") {
+            return String(line[arrow.upperBound...])
+        }
+    }
+    return nil
 }
 
 private actor ClickRecorder {
@@ -246,22 +254,21 @@ final class AppFocusDockGuardTelemetryTests: XCTestCase {
             listWindowsHook: { [] }
         )
 
-        session.dispatchEventForTesting(.functionCall(
-            callID: "call-open-teams",
-            name: "open_app",
-            argumentsJSON: #"{"name":"Microsoft Teams"}"#
-        ))
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("open_app \"Microsoft Teams\"\n"))
+        session.dispatchEventForTesting(.responseDone)
 
         let deadline = Date().addingTimeInterval(3.0)
         while Date() < deadline {
-            let outputs = await transport.toolOutputs
-            if !outputs.isEmpty && !session.isToolRunnerActive { break }
+            let texts = await transport.userTexts
+            if !texts.isEmpty && !session.isToolRunnerActive { break }
             try await Task.sleep(nanoseconds: 20_000_000)
         }
 
-        let outputs = await transport.toolOutputs
+        let outputs = await transport.userTexts
         XCTAssertEqual(outputs.count, 1)
-        let payload = decodeJSONDict(outputs[0].outputJSON)
+        let jsonStr = try XCTUnwrap(extractWireJSON(from: outputs[0].text))
+        let payload = decodeJSONDict(jsonStr)
         XCTAssertEqual(payload?["ok"] as? Bool, true)
         XCTAssertEqual(payload?["frontmost_app"] as? String, "日历")
         XCTAssertEqual(payload?["target_app_frontmost"] as? Bool, false)
@@ -396,26 +403,25 @@ final class AppFocusDockGuardTelemetryTests: XCTestCase {
 
         // 1. Non-Dock target landing inside Dock MUST be hard-blocked before posting any mouse event
         // On 2048x1152 screen with 1280x720 image, image (393, 694) -> screen (629, 1110)
-        session.dispatchEventForTesting(.functionCall(
-            callID: "call-dock-block",
-            name: "click",
-            argumentsJSON: #"{"x":393,"y":694,"label":"Calendar / 日历"}"#
-        ))
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("click 393 694 label=\"Calendar / 日历\"\n"))
+        session.dispatchEventForTesting(.responseDone)
 
         let deadline1 = Date().addingTimeInterval(3.0)
         while Date() < deadline1 {
-            let outputs = await transport.toolOutputs
-            if outputs.count >= 1 && !session.isToolRunnerActive { break }
+            let texts = await transport.userTexts
+            if texts.count >= 1 && !session.isToolRunnerActive { break }
             try await Task.sleep(nanoseconds: 20_000_000)
         }
 
         let clicksAfterBlock = await clickRecorder.total()
         XCTAssertEqual(clicksAfterBlock, 0, "Hard guard MUST abort before dispatching any real mouse click")
 
-        let outputs1 = await transport.toolOutputs
+        let outputs1 = await transport.userTexts
         XCTAssertEqual(outputs1.count, 1)
         XCTAssertTrue(outputs1[0].hasJPEG, "Blocked dock click must still attach current screenshot frame")
-        let blockedPayload = decodeJSONDict(outputs1[0].outputJSON)
+        let blockedJSON = try XCTUnwrap(extractWireJSON(from: outputs1[0].text))
+        let blockedPayload = decodeJSONDict(blockedJSON)
         XCTAssertEqual(blockedPayload?["ok"] as? Bool, false)
         XCTAssertEqual(blockedPayload?["blocked_dock_click"] as? Bool, true)
         XCTAssertEqual(blockedPayload?["frontmost_app"] as? String, "Microsoft Teams")
@@ -423,24 +429,23 @@ final class AppFocusDockGuardTelemetryTests: XCTestCase {
         XCTAssertTrue((blockedPayload?["error"] as? String ?? "").contains("Dock"))
 
         // 2. Explicit Dock target MUST be allowed through
-        session.dispatchEventForTesting(.functionCall(
-            callID: "call-dock-explicit",
-            name: "click",
-            argumentsJSON: #"{"x":393,"y":694,"label":"macOS Dock Calendar 图标"}"#
-        ))
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("click 393 694 label=\"macOS Dock Calendar 图标\"\n"))
+        session.dispatchEventForTesting(.responseDone)
 
         let deadline2 = Date().addingTimeInterval(3.0)
         while Date() < deadline2 {
-            let outputs = await transport.toolOutputs
-            if outputs.count >= 2 && !session.isToolRunnerActive { break }
+            let texts = await transport.userTexts
+            if texts.count >= 2 && !session.isToolRunnerActive { break }
             try await Task.sleep(nanoseconds: 20_000_000)
         }
 
         let clicksAfterAllowed = await clickRecorder.total()
         XCTAssertEqual(clicksAfterAllowed, 1, "Explicit system-chrome Dock target must be allowed to click")
-        let outputs2 = await transport.toolOutputs
+        let outputs2 = await transport.userTexts
         XCTAssertEqual(outputs2.count, 2)
-        let allowedPayload = decodeJSONDict(outputs2[1].outputJSON)
+        let allowedJSON = try XCTUnwrap(extractWireJSON(from: outputs2[1].text))
+        let allowedPayload = decodeJSONDict(allowedJSON)
         XCTAssertEqual(allowedPayload?["ok"] as? Bool, true)
         XCTAssertNil(allowedPayload?["blocked_dock_click"])
     }

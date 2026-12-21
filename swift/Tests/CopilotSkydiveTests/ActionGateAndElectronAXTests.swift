@@ -48,11 +48,6 @@ private actor GateTestRealtimeTransport: RealtimeTransport {
         screenAttachments.append(ScreenAttachmentCall(caption: caption, byteCount: jpeg.count))
     }
 
-    func sendToolOutput(callID: String, outputJSON: String, attachedJPEG: Data?, triggerResponse: Bool) async throws {
-        toolOutputs.append(ToolOutputCall(callID: callID, outputJSON: outputJSON, hasJPEG: attachedJPEG != nil))
-        if triggerResponse { createResponseCount += 1 }
-    }
-
     func createResponse() async throws { createResponseCount += 1 }
     func cancelResponse() async {}
 }
@@ -641,7 +636,7 @@ final class ActionGateAndElectronAXTests: XCTestCase {
 
         let session = AgentSession(
             state: state,
-            config: EnvConfig(values: ["SKYDIVE_BACKEND": "voicelive"]),
+            config: EnvConfig(values: [:]),
             realtime: transport,
             telemetry: TelemetryLogger(enabledOverride: false),
             actionGate: gate,
@@ -665,45 +660,35 @@ final class ActionGateAndElectronAXTests: XCTestCase {
         // User moves mouse / switches to Safari while still speaking
         activeApp.value = AppIdentity(name: "Safari", bundleID: "com.apple.Safari", pid: 5102)
 
-        // Speech stops -> turn must keep Teams (onsetAppPID=4201) as default target context
+        // Speech stops & final transcript arrives -> turn must keep Teams (onsetAppPID=4201) as default target context
         session.dispatchEventForTesting(.speechStopped)
+        session.dispatchEventForTesting(.userTranscript("看下周三的会议", isFinal: true))
         try? await Task.sleep(nanoseconds: 120_000_000)
 
         XCTAssertEqual(session.turnDefaultTargetApp?.pid, 4201)
         XCTAssertEqual(session.turnDefaultTargetApp?.bundleID, "com.microsoft.teams2")
 
-        let attachments = await transport.screenAttachments
-        XCTAssertEqual(attachments.count, 1)
-        let caption = attachments[0].caption
-        XCTAssertTrue(caption.contains("Microsoft Teams"), "Voice attachment caption must preserve speech-onset app")
-        XCTAssertFalse(caption.contains("Cmd+4"), "Voice attachment caption must not inject hardcoded app shortcut cheatsheets")
-        XCTAssertFalse(caption.contains("Safari"), "Voice attachment caption must not drift to post-speech app")
+        let texts = await transport.userTexts
+        XCTAssertEqual(texts.count, 1)
+        let promptPayload = texts[0]
+        XCTAssertTrue(promptPayload.contains("Microsoft Teams"), "Voice user payload must preserve speech-onset app")
+        XCTAssertFalse(promptPayload.contains("Cmd+4"), "Voice user payload must not inject hardcoded app shortcut cheatsheets")
+        XCTAssertFalse(promptPayload.contains("Safari"), "Voice user payload must not drift to post-speech app")
     }
 
     // MARK: - Top 3.1: No hardcoded app shortcut table, anti-duplicate-click & efficiency rules
 
     func testPromptOmitsHardcodedAppShortcutTableAndIncludesEfficiencyRules() {
-        // Neither wire nor functionCall system prompts inject hardcoded Teams Cmd+4 / app shortcut cheatsheets
-        for mode in [CommandProtocolMode.wire, CommandProtocolMode.functionCall] {
-            let prompt = ToolSchemas.systemPrompt(
-                frontmostBundleID: "com.microsoft.teams2",
-                frontmostAppName: "Microsoft Teams",
-                protocolMode: mode
-            )
-            XCTAssertFalse(prompt.contains("Cmd+4"), "Must not hardcode Teams Cmd+4 in \(mode.rawValue) prompt")
-            XCTAssertFalse(prompt.contains("[Active App Shortcuts"), "Must not inject hardcoded shortcut table in \(mode.rawValue) prompt")
-            XCTAssertTrue(prompt.contains("Anti-duplicate-click rule"))
-            XCTAssertTrue(prompt.contains("NEVER repeat a click merely because a UI transition animation"))
-        }
-
-        // Wire prompt & spec contain both general efficiency rules
-        let wirePrompt = ToolSchemas.systemPrompt(
+        let prompt = ToolSchemas.systemPrompt(
             frontmostBundleID: "com.microsoft.teams2",
-            frontmostAppName: "Microsoft Teams",
-            protocolMode: .wire
+            frontmostAppName: "Microsoft Teams"
         )
-        XCTAssertTrue(wirePrompt.contains("NEVER emit `see_screen` immediately after `open_app`, `wait`, or another action"))
-        XCTAssertTrue(wirePrompt.contains("For overview queries (calendars, lists, tables)"))
+        XCTAssertFalse(prompt.contains("Cmd+4"), "Must not hardcode Teams Cmd+4 in system prompt")
+        XCTAssertFalse(prompt.contains("[Active App Shortcuts"), "Must not inject hardcoded shortcut table in system prompt")
+        XCTAssertTrue(prompt.contains("Anti-duplicate-click rule"))
+        XCTAssertTrue(prompt.contains("NEVER repeat a click merely because a UI transition animation"))
+        XCTAssertTrue(prompt.contains("NEVER emit `see_screen` immediately after `open_app`, `wait`, or another action"))
+        XCTAssertTrue(prompt.contains("For overview queries (calendars, lists, tables)"))
 
         // Enriched user message omits hardcoded app shortcut blocks
         let enriched = AgentSession.formatEnrichedUserMessage(
@@ -714,15 +699,12 @@ final class ActionGateAndElectronAXTests: XCTestCase {
         XCTAssertFalse(enriched.contains("[Active App Shortcuts"))
         XCTAssertFalse(enriched.contains("Cmd+4"))
 
-        // RealtimeClient session.update payload embeds anti-duplicate-click rule without hardcoded Slack Cmd+K table
-        let payload = RealtimeClient.makeSessionUpdatePayload(
+        // TerraVoiceDirectTransport system instructions embed anti-duplicate-click rule without hardcoded Slack Cmd+K table
+        let instructions = TerraVoiceDirectTransport.makeSystemInstructions(
             config: EnvConfig.shared,
-            isVoiceLive: true,
             frontmostBundleID: "com.tinyspeck.slackmacgap",
             frontmostAppName: "Slack"
         )
-        let sessionObj = payload["session"] as? [String: Any]
-        let instructions = sessionObj?["instructions"] as? String ?? ""
         XCTAssertFalse(instructions.contains("[Active App Shortcuts"))
         XCTAssertFalse(instructions.contains("Cmd+K"))
         XCTAssertTrue(instructions.contains("Anti-duplicate-click rule"))

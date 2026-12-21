@@ -220,7 +220,7 @@ public struct SkydiveWireStreamParser: Sendable {
 
     private static func parseClick(verb: String, rawLine: String, tailTokens: [Token]) -> SkydiveWireCommand? {
         let parsed = splitFlags(tailTokens, recognizedKeys: [
-            "button", "count", "clicks", "mod", "mods", "modifiers", "id", "element_id", "x", "y"
+            "button", "count", "clicks", "mod", "mods", "modifiers", "id", "element_id", "x", "y", "label"
         ])
         var args: [String: Any] = [:]
 
@@ -235,6 +235,9 @@ public struct SkydiveWireStreamParser: Sendable {
         if let rawButton = parsed.flags["button"]?.lowercased(),
            ["left", "right", "middle"].contains(rawButton) {
             args["button"] = rawButton
+        }
+        if let rawLabel = parsed.flags["label"], !rawLabel.isEmpty {
+            args["label"] = rawLabel
         }
         if let rawCount = parsed.flags["count"] ?? parsed.flags["clicks"], let count = Int(rawCount) {
             args["count"] = max(1, min(3, count))
@@ -499,10 +502,13 @@ public struct SkydiveWireStreamParser: Sendable {
     }
 
     private static func parseInspectUI(rawLine: String, tailTokens: [Token]) -> SkydiveWireCommand? {
-        let parsed = splitFlags(tailTokens, recognizedKeys: ["app", "limit"])
+        let parsed = splitFlags(tailTokens, recognizedKeys: ["app", "limit", "mode"])
         var args: [String: Any] = [:]
         if let limit = parsed.flags["limit"].flatMap(Int.init) {
             args["limit"] = max(20, min(180, limit))
+        }
+        if let mode = parsed.flags["mode"]?.lowercased(), ["auto", "full", "diff"].contains(mode) {
+            args["mode"] = mode
         }
         if let app = parsed.flags["app"], !app.isEmpty {
             args["app"] = app

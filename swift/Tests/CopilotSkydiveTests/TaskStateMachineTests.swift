@@ -42,13 +42,17 @@ private actor StateMachineMockTransport: RealtimeTransport {
         sentScreenCaptions.append(caption)
     }
 
-    func sendToolOutput(callID: String, outputJSON: String, attachedJPEG: Data?, triggerResponse: Bool) async throws {
-        sentToolOutputs.append(SentToolOutput(callID: callID, outputJSON: outputJSON))
-        if triggerResponse { createResponseCount += 1 }
-    }
-
     func createResponse() async throws { createResponseCount += 1 }
     func cancelResponse() async { cancelResponseCount += 1 }
+}
+
+private func extractTaskWireJSON(from message: String) -> String? {
+    for line in message.split(separator: "\n", omittingEmptySubsequences: true) {
+        if let arrow = line.range(of: " -> ") {
+            return String(line[arrow.upperBound...])
+        }
+    }
+    return nil
 }
 
 private func makeStateMachineTestFrame() -> CapturedFrame {
@@ -380,8 +384,8 @@ final class TaskStateMachineTests: XCTestCase {
 
     @MainActor
     func testModelTaskToolsDriveStateMachineSyncUIAndPersistAcrossSQLiteReopen() async throws {
-        // Verify schemas and system prompt declare all 4 tools & rules
-        let toolNames = Set(ToolSchemas.realtimeTools().compactMap { $0["name"] as? String })
+        // Verify Wire protocol and system prompt declare all 4 task tools & rules
+        let toolNames = SkydiveWire.supportedToolNames
         XCTAssertTrue(toolNames.contains("task_create"))
         XCTAssertTrue(toolNames.contains("task_update"))
         XCTAssertTrue(toolNames.contains("task_complete"))
@@ -405,14 +409,21 @@ final class TaskStateMachineTests: XCTestCase {
             frontmostAppHook: { ("Microsoft Teams", "com.microsoft.teams2", 42) }
         )
 
+        func runWire(_ line: String, expectedCount: Int) async throws -> [String: Any] {
+            session.dispatchEventForTesting(.responseCreated)
+            session.dispatchEventForTesting(.assistantTextDelta("\(line)\n"))
+            session.dispatchEventForTesting(.responseDone)
+            try await waitUntil { await transport.sentUserTexts.count == expectedCount && !session.isToolRunnerActive }
+            let msg = await transport.sentUserTexts[expectedCount - 1].text
+            let json = try XCTUnwrap(extractTaskWireJSON(from: msg))
+            return try parseJSONObject(json)
+        }
+
         // 1. Model calls task_create for Task A (active)
-        session.dispatchEventForTesting(.functionCall(
-            callID: "tc_create_a",
-            name: "task_create",
-            argumentsJSON: #"{"title":"撰写周报","description":"汇总本周研发进展","state":"active"}"#
-        ))
-        try await waitUntil { await transport.sentToolOutputs.count == 1 }
-        let outA = try parseJSONObject(await transport.sentToolOutputs[0].outputJSON)
+        let outA = try await runWire(
+            #"task_create title="撰写周报" description="汇总本周研发进展" state=active"#,
+            expectedCount: 1
+        )
         XCTAssertEqual(outA["ok"] as? Bool, true)
         let taskADict = try XCTUnwrap(outA["task"] as? [String: Any])
         let taskAID = try XCTUnwrap((taskADict["id"] as? NSNumber)?.int64Value)
@@ -420,13 +431,10 @@ final class TaskStateMachineTests: XCTestCase {
         XCTAssertEqual(state.activeTask?.id, taskAID)
 
         // 2. Model calls task_create for Task B (active, preempt_current=true) -> A becomes queued
-        session.dispatchEventForTesting(.functionCall(
-            callID: "tc_create_b",
-            name: "task_create",
-            argumentsJSON: #"{"title":"确认下午会议室","description":"查看 Teams 会议室预约","state":"active","preempt_current":true}"#
-        ))
-        try await waitUntil { await transport.sentToolOutputs.count == 2 }
-        let outB = try parseJSONObject(await transport.sentToolOutputs[1].outputJSON)
+        let outB = try await runWire(
+            #"task_create title="确认下午会议室" description="查看 Teams 会议室预约" state=active preempt_current=true"#,
+            expectedCount: 2
+        )
         XCTAssertEqual(outB["ok"] as? Bool, true)
         let taskBDict = try XCTUnwrap(outB["task"] as? [String: Any])
         let taskBID = try XCTUnwrap((taskBDict["id"] as? NSNumber)?.int64Value)
@@ -438,37 +446,28 @@ final class TaskStateMachineTests: XCTestCase {
         XCTAssertTrue(state.taskStatusSummary.contains("排队 1"))
 
         // 3. Model calls task_create for Task C (waiting_input)
-        session.dispatchEventForTesting(.functionCall(
-            callID: "tc_create_c",
-            name: "task_create",
-            argumentsJSON: #"{"title":"给 Xinran 发消息","description":"等待正文","state":"waiting_input","pending_input_prompt":"等待用户说出消息正文"}"#
-        ))
-        try await waitUntil { await transport.sentToolOutputs.count == 3 }
-        let outC = try parseJSONObject(await transport.sentToolOutputs[2].outputJSON)
+        let outC = try await runWire(
+            #"task_create title="给 Xinran 发消息" description="等待正文" state=waiting_input pending_input_prompt="等待用户说出消息正文""#,
+            expectedCount: 3
+        )
         let taskCDict = try XCTUnwrap(outC["task"] as? [String: Any])
         let taskCID = try XCTUnwrap((taskCDict["id"] as? NSNumber)?.int64Value)
         XCTAssertEqual(taskCDict["state"] as? String, "waiting_input")
         XCTAssertEqual(state.waitingInputTasks.map(\.id), [taskCID])
 
         // 4. Model calls task_list(include_completed: false) -> sees all 3 open tasks
-        session.dispatchEventForTesting(.functionCall(
-            callID: "tc_list_open",
-            name: "task_list",
-            argumentsJSON: #"{"include_completed":false}"#
-        ))
-        try await waitUntil { await transport.sentToolOutputs.count == 4 }
-        let outList = try parseJSONObject(await transport.sentToolOutputs[3].outputJSON)
+        let outList = try await runWire(
+            #"task_list include_completed=false"#,
+            expectedCount: 4
+        )
         XCTAssertEqual(outList["ok"] as? Bool, true)
         XCTAssertEqual((outList["count"] as? NSNumber)?.intValue, 3)
 
         // 5. Model calls task_complete for Task B -> returns resumed_task = Task A and updates AppState
-        session.dispatchEventForTesting(.functionCall(
-            callID: "tc_complete_b",
-            name: "task_complete",
-            argumentsJSON: #"{"task_id":\#(taskBID),"state":"done","summary":"会议室已确认在 B302"}"#
-        ))
-        try await waitUntil { await transport.sentToolOutputs.count == 5 }
-        let outCompleteB = try parseJSONObject(await transport.sentToolOutputs[4].outputJSON)
+        let outCompleteB = try await runWire(
+            #"task_complete \#(taskBID) state=done summary="会议室已确认在 B302""#,
+            expectedCount: 5
+        )
         XCTAssertEqual(outCompleteB["ok"] as? Bool, true)
         let resumedDict = try XCTUnwrap(outCompleteB["resumed_task"] as? [String: Any])
         XCTAssertEqual((resumedDict["id"] as? NSNumber)?.int64Value, taskAID)
@@ -480,30 +479,25 @@ final class TaskStateMachineTests: XCTestCase {
         XCTAssertTrue(state.queuedTasks.isEmpty)
 
         // End of model turn: because task tools were invoked, resumed Task A and waiting_input Task C MUST remain open!
-        session.dispatchEventForTesting(.assistantTextDone("会议室已确认，下面继续撰写周报。"))
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("say \"会议室已确认，下面继续撰写周报。\"\ndone\n"))
         session.dispatchEventForTesting(.responseDone)
         XCTAssertEqual(try store.getTask(id: taskAID)?.state, .active)
         XCTAssertEqual(try store.getTask(id: taskCID)?.state, .waitingInput)
 
         // 6. User supplies Xinran message body -> model calls task_update on C to active (preempts A) then task_complete on C (re-resumes A!)
-        session.dispatchEventForTesting(.functionCall(
-            callID: "tc_update_c",
-            name: "task_update",
-            argumentsJSON: #"{"task_id":\#(taskCID),"state":"active","description":"正文：明天上午十点准时评审"}"#
-        ))
-        try await waitUntil { await transport.sentToolOutputs.count == 6 }
-        let outUpdateC = try parseJSONObject(await transport.sentToolOutputs[5].outputJSON)
+        let outUpdateC = try await runWire(
+            #"task_update \#(taskCID) state=active description="正文：明天上午十点准时评审""#,
+            expectedCount: 6
+        )
         XCTAssertEqual(outUpdateC["ok"] as? Bool, true)
         XCTAssertEqual((outUpdateC["task"] as? [String: Any])?["state"] as? String, "active")
         XCTAssertEqual(((outUpdateC["preempted_task"] as? [String: Any])?["id"] as? NSNumber)?.int64Value, taskAID)
 
-        session.dispatchEventForTesting(.functionCall(
-            callID: "tc_complete_c",
-            name: "task_complete",
-            argumentsJSON: #"{"task_id":\#(taskCID),"state":"done","summary":"已向 Xinran 发送评审时间提醒"}"#
-        ))
-        try await waitUntil { await transport.sentToolOutputs.count == 7 }
-        let outCompleteC = try parseJSONObject(await transport.sentToolOutputs[6].outputJSON)
+        let outCompleteC = try await runWire(
+            #"task_complete \#(taskCID) state=done summary="已向 Xinran 发送评审时间提醒""#,
+            expectedCount: 7
+        )
         XCTAssertEqual(((outCompleteC["resumed_task"] as? [String: Any])?["id"] as? NSNumber)?.int64Value, taskAID)
 
         // 7. Reopen SQLite from disk and verify complete persistence across restart

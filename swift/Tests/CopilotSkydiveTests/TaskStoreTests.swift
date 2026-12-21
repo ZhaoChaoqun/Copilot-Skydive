@@ -44,11 +44,6 @@ private actor MemoryTestRealtimeTransport: RealtimeTransport {
         sentScreenAttachments.append(caption)
     }
 
-    func sendToolOutput(callID: String, outputJSON: String, attachedJPEG: Data?, triggerResponse: Bool) async throws {
-        sentToolOutputs.append(SentToolOutput(callID: callID, outputJSON: outputJSON))
-        if triggerResponse { createResponseCount += 1 }
-    }
-
     func createResponse() async throws { createResponseCount += 1 }
     func cancelResponse() async { cancelResponseCount += 1 }
 }
@@ -241,28 +236,13 @@ final class TaskStoreTests: XCTestCase {
         _ = session
     }
 
-    // 4. ToolSchemas exposes VFS read_memory & patch_memory (old TaskStore search_memory/save_memory purged)
+    // 4. SkydiveWire exposes VFS read_memory & patch_memory (old TaskStore search_memory/save_memory purged)
     func testToolSchemasContainsMemoryToolsAndPromptGuidance() {
-        let tools = ToolSchemas.realtimeTools()
-        let byName = Dictionary(uniqueKeysWithValues: tools.compactMap { dict -> (String, [String: Any])? in
-            guard let name = dict["name"] as? String else { return nil }
-            return (name, dict)
-        })
-
-        XCTAssertNil(byName["search_memory"])
-        XCTAssertNil(byName["save_memory"])
-
-        let readTool = byName["read_memory"]
-        XCTAssertNotNil(readTool)
-        let readProps = (readTool?["parameters"] as? [String: Any])?["properties"] as? [String: Any]
-        XCTAssertNotNil(readProps?["file"])
-
-        let patchTool = byName["patch_memory"]
-        XCTAssertNotNil(patchTool)
-        let patchProps = (patchTool?["parameters"] as? [String: Any])?["properties"] as? [String: Any]
-        XCTAssertNotNil(patchProps?["patch"])
-        XCTAssertNotNil(patchProps?["file"])
-        XCTAssertNotNil(patchProps?["content"])
+        let supported = SkydiveWire.supportedToolNames
+        XCTAssertFalse(supported.contains("search_memory"))
+        XCTAssertFalse(supported.contains("save_memory"))
+        XCTAssertTrue(supported.contains("read_memory"))
+        XCTAssertTrue(supported.contains("patch_memory"))
 
         let prompt = ToolSchemas.systemPrompt()
         XCTAssertTrue(prompt.contains("read_memory"))
@@ -292,7 +272,7 @@ final class TaskStoreTests: XCTestCase {
         let state = AppState()
         let session = AgentSession(
             state: state,
-            config: EnvConfig(values: ["SKYDIVE_BACKEND": "voicelive"]),
+            config: EnvConfig(values: [:]),
             realtime: transport,
             taskStore: store,
             vfsMemory: vfs,
@@ -320,40 +300,31 @@ final class TaskStoreTests: XCTestCase {
         XCTAssertEqual(activeTask.state, .active)
         XCTAssertEqual(activeTask.source, .text)
 
-        // Model invokes patch_memory and read_memory tools during the active task
-        session.dispatchEventForTesting(.functionCall(
-            callID: "call_patch",
-            name: "patch_memory",
-            argumentsJSON: #"{"file":"preferences.md","mode":"append","content":"与游梦的同步默认用 Microsoft Teams 发起"}"#
-        ))
-        session.dispatchEventForTesting(.functionCall(
-            callID: "call_read",
-            name: "read_memory",
-            argumentsJSON: #"{"file":"preferences.md"}"#
-        ))
+        // Model invokes patch_memory and read_memory tools via Skydive-Wire during the active task
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("patch_memory file=preferences.md mode=append content=\"与游梦的同步默认用 Microsoft Teams 发起\"\n"))
+        session.dispatchEventForTesting(.assistantTextDelta("read_memory preferences.md\n"))
+        session.dispatchEventForTesting(.responseDone)
 
         for _ in 0..<100 {
-            let outputs = await transport.sentToolOutputs.count
-            if outputs >= 2 && !session.isToolRunnerActive { break }
+            let count = await transport.sentUserTexts.count
+            if count >= 2 && !session.isToolRunnerActive { break }
             try await Task.sleep(nanoseconds: 20_000_000)
         }
 
-        let outputs = await transport.sentToolOutputs
-        XCTAssertEqual(outputs.count, 2)
-        XCTAssertEqual(outputs[0].callID, "call_patch")
-        XCTAssertTrue(outputs[0].outputJSON.contains("\"ok\":true"))
-
-        XCTAssertEqual(outputs[1].callID, "call_read")
-        XCTAssertTrue(outputs[1].outputJSON.contains("\"ok\":true"))
-        XCTAssertTrue(outputs[1].outputJSON.contains("Microsoft Teams"))
-
-        // Response #1 (tool-calling response) completes -> task stays active while follow-up runs
-        session.dispatchEventForTesting(.responseDone)
-        XCTAssertEqual(session.activeTaskID, activeID, "Task should remain active while follow-up response after tool outputs is running")
+        let textsAfterTools = await transport.sentUserTexts
+        XCTAssertEqual(textsAfterTools.count, 2)
+        let continuation = textsAfterTools[1].text
+        XCTAssertTrue(continuation.hasPrefix("[WIRE_RESULTS]"))
+        XCTAssertTrue(continuation.contains("patch_memory"))
+        XCTAssertTrue(continuation.contains("read_memory"))
+        XCTAssertTrue(continuation.contains("\"ok\":true"))
+        XCTAssertTrue(continuation.contains("Microsoft Teams"))
+        XCTAssertEqual(session.activeTaskID, activeID, "Task should remain active while continuation runs")
 
         // Response #2 delivers final assistant reply -> task transitions to done with summary
         session.dispatchEventForTesting(.responseCreated)
-        session.dispatchEventForTesting(.assistantTextDone("已在 Microsoft Teams 通知游梦下午两点对齐。"))
+        session.dispatchEventForTesting(.assistantTextDelta("say \"已在 Microsoft Teams 通知游梦下午两点对齐。\"\ndone\n"))
         session.dispatchEventForTesting(.responseDone)
 
         XCTAssertNil(session.activeTaskID)
@@ -387,7 +358,7 @@ final class TaskStoreTests: XCTestCase {
         let state = AppState()
         let session = AgentSession(
             state: state,
-            config: EnvConfig(values: ["SKYDIVE_BACKEND": "voicelive"]),
+            config: EnvConfig(values: [:]),
             realtime: transport,
             taskStore: store,
             autoSessionRecording: false,
@@ -395,12 +366,12 @@ final class TaskStoreTests: XCTestCase {
         )
 
         session.dispatchEventForTesting(.speechStopped)
+        session.dispatchEventForTesting(.userTranscript("帮我查一下今天的日程", isFinal: true))
         for _ in 0..<60 {
             if session.activeTaskID != nil { break }
             try await Task.sleep(nanoseconds: 20_000_000)
         }
         let voiceTaskID = try XCTUnwrap(session.activeTaskID)
-        session.dispatchEventForTesting(.userTranscript("帮我查一下今天的日程", isFinal: true))
 
         let updatedVoice = try XCTUnwrap(try store.getTask(id: voiceTaskID))
         XCTAssertEqual(updatedVoice.source, .voice)

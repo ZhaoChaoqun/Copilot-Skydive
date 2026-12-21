@@ -5,7 +5,7 @@ import XCTest
 @testable import CopilotSkydive
 
 private actor CaptureAudioMockTransport: RealtimeTransport {
-    var toolOutputs: [(callID: String, outputJSON: String, hasJPEG: Bool)] = []
+    var userTexts: [(text: String, hasJPEG: Bool)] = []
     private var eventHandler: (@Sendable (RealtimeEvent) -> Void)?
 
     func setEventHandler(_ handler: @escaping @Sendable (RealtimeEvent) -> Void) {
@@ -16,13 +16,21 @@ private actor CaptureAudioMockTransport: RealtimeTransport {
     func disconnect() async {}
     func connected() async -> Bool { true }
     func appendAudioPCM16(_ pcmData: Data) async {}
-    func sendUserText(_ text: String, attachedJPEG: Data?, triggerResponse: Bool) async throws {}
-    func sendScreenAttachment(_ jpeg: Data, caption: String) async throws {}
-    func sendToolOutput(callID: String, outputJSON: String, attachedJPEG: Data?, triggerResponse: Bool) async throws {
-        toolOutputs.append((callID, outputJSON, attachedJPEG != nil))
+    func sendUserText(_ text: String, attachedJPEG: Data?, triggerResponse: Bool) async throws {
+        userTexts.append((text, attachedJPEG != nil))
     }
+    func sendScreenAttachment(_ jpeg: Data, caption: String) async throws {}
     func createResponse() async throws {}
     func cancelResponse() async {}
+}
+
+private func extractWireResultJSON(from wireMessage: String) -> String? {
+    for line in wireMessage.split(separator: "\n", omittingEmptySubsequences: true) {
+        if let arrow = line.range(of: " -> ") {
+            return String(line[arrow.upperBound...])
+        }
+    }
+    return nil
 }
 
 final class AudioCaptureEngineTests: XCTestCase {
@@ -128,7 +136,7 @@ final class AudioCaptureEngineTests: XCTestCase {
     }
 
     @MainActor
-    func testAgentSessionSelectsTerraDirectOrVoiceLiveTransportByBackendConfig() {
+    func testAgentSessionAlwaysSelectsTerraVoiceDirectTransport() {
         let terraCfg = EnvConfig(values: [
             "SKYDIVE_BACKEND": "terra-direct",
             "AZURE_OPENAI_ENDPOINT": "https://demo.cognitiveservices.azure.com",
@@ -141,13 +149,13 @@ final class AudioCaptureEngineTests: XCTestCase {
         )
         XCTAssertTrue(terraTransport is TerraVoiceDirectTransport)
 
-        let vlCfg = EnvConfig(values: ["SKYDIVE_BACKEND": "voicelive"])
-        let vlTransport = AgentSession.makeDefaultTransport(
-            config: vlCfg,
-            auth: AuthProvider(config: vlCfg),
-            telemetry: TelemetryLogger(config: vlCfg, enabledOverride: false)
+        let defaultCfg = EnvConfig(values: [:])
+        let defaultTransport = AgentSession.makeDefaultTransport(
+            config: defaultCfg,
+            auth: AuthProvider(config: defaultCfg),
+            telemetry: TelemetryLogger(config: defaultCfg, enabledOverride: false)
         )
-        XCTAssertTrue(vlTransport is RealtimeClient)
+        XCTAssertTrue(defaultTransport is TerraVoiceDirectTransport)
     }
 
     // MARK: - Fail-Open open_app & O(1) AXInspector.elementAtScreenPoint
@@ -193,22 +201,21 @@ final class AudioCaptureEngineTests: XCTestCase {
             runningBrowsersHook: { ["Google Chrome", "Arc"] }
         )
 
-        session.dispatchEventForTesting(.functionCall(
-            callID: "call-open-missing",
-            name: "open_app",
-            argumentsJSON: #"{"name":"Microsoft Outlook"}"#
-        ))
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("open_app \"Microsoft Outlook\"\n"))
+        session.dispatchEventForTesting(.responseDone)
 
         let deadline = Date().addingTimeInterval(3.0)
         while Date() < deadline {
-            if !(await transport.toolOutputs).isEmpty && !session.isToolRunnerActive { break }
+            if !(await transport.userTexts).isEmpty && !session.isToolRunnerActive { break }
             try await Task.sleep(nanoseconds: 20_000_000)
         }
 
-        let outputs = await transport.toolOutputs
+        let outputs = await transport.userTexts
         XCTAssertEqual(outputs.count, 1)
+        let jsonStr = try XCTUnwrap(extractWireResultJSON(from: outputs[0].text))
         let dict = try XCTUnwrap(
-            JSONSerialization.jsonObject(with: Data(outputs[0].outputJSON.utf8)) as? [String: Any]
+            JSONSerialization.jsonObject(with: Data(jsonStr.utf8)) as? [String: Any]
         )
         XCTAssertEqual(dict["ok"] as? Bool, false)
         XCTAssertEqual(dict["installed"] as? Bool, false)
@@ -267,22 +274,21 @@ final class AudioCaptureEngineTests: XCTestCase {
             lumaChangedHook: { true }
         )
 
-        session.dispatchEventForTesting(.functionCall(
-            callID: "call-pixel-click",
-            name: "click",
-            argumentsJSON: #"{"x":640,"y":360}"#
-        ))
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("click 640 360\n"))
+        session.dispatchEventForTesting(.responseDone)
 
         let deadline = Date().addingTimeInterval(3.0)
         while Date() < deadline {
-            if !(await transport.toolOutputs).isEmpty && !session.isToolRunnerActive { break }
+            if !(await transport.userTexts).isEmpty && !session.isToolRunnerActive { break }
             try await Task.sleep(nanoseconds: 20_000_000)
         }
 
-        let outputs = await transport.toolOutputs
+        let outputs = await transport.userTexts
         XCTAssertEqual(outputs.count, 1)
+        let jsonStr = try XCTUnwrap(extractWireResultJSON(from: outputs[0].text))
         let dict = try XCTUnwrap(
-            JSONSerialization.jsonObject(with: Data(outputs[0].outputJSON.utf8)) as? [String: Any]
+            JSONSerialization.jsonObject(with: Data(jsonStr.utf8)) as? [String: Any]
         )
         XCTAssertEqual(dict["ok"] as? Bool, true)
         XCTAssertEqual(dict["landed_on"] as? String, #"Button "Send" (Microsoft Teams)"#)

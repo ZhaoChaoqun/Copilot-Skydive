@@ -1,10 +1,9 @@
 import Foundation
 
-/// Composite `RealtimeTransport` implementing `SKYDIVE_BACKEND=terra-direct` ("Option 2"):
+/// Composite `RealtimeTransport` implementing `terra-direct`:
 /// - Voice capture -> `AzureTranscriptionClient` (`mai-transcribe-2-streaming` over Voice Live v1)
 /// - Vision + reasoning -> `TerraResponsesClient` (`gpt-6.1-terra` over Azure `/openai/v1/responses` SSE)
-/// - Streaming line DSL (`Skydive-Wire v1`) by default when `SKYDIVE_COMMAND_PROTOCOL` is unset,
-///   or full function-calling tools when `SKYDIVE_COMMAND_PROTOCOL=function_call`
+/// - Command protocol -> `Skydive-Wire v1` line-streaming DSL
 /// - Dynamic dual-speed reasoning: defaults to `.none` (0 reasoning tokens) for fast steps,
 ///   escalates to `.low` on retry / error recovery / multi-step planning via
 ///   `TerraResponsesClient.recommendedEffort(...)`, and drops back to base effort on subsequent
@@ -29,7 +28,6 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
     private var isConnected = false
     private var partialTranscriptBuffer = ""
     private var lastTurnFailed = false
-    private var pendingToolRetryEscalation = false
     private var lastAppliedEffort: TerraReasoningEffort
 
     deinit {
@@ -70,7 +68,6 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
                 instructions: Self.makeSystemInstructions(config: config),
                 reasoningEffort: config.terraReasoningEffort,
                 maxRetainedScreenshots: config.terraMaxRetainedScreenshots,
-                tools: Self.makeToolDefinitions(config: config),
                 telemetry: telemetry
             )
         }
@@ -78,24 +75,17 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
 
     // MARK: - Pure Configuration & Reasoning Builders
 
-    /// Builds system instructions for `TerraResponsesClient`:
-    /// - `.wire` mode: concise `ToolSchemas.systemPrompt(..., protocolMode: .wire)` containing `SkydiveWire.wireSystemPromptSection()`
-    /// - `.functionCall` mode: full function-calling prompt (`ToolSchemas.systemPrompt(..., protocolMode: .functionCall)`)
+    /// Builds Skydive-Wire system instructions for `TerraResponsesClient`.
     public static func makeSystemInstructions(
-        config: EnvConfig,
+        config: EnvConfig = .shared,
         frontmostBundleID: String? = nil,
         frontmostAppName: String? = nil
     ) -> String {
-        ToolSchemas.systemPrompt(
+        _ = config
+        return ToolSchemas.systemPrompt(
             frontmostBundleID: frontmostBundleID,
-            frontmostAppName: frontmostAppName,
-            protocolMode: config.commandProtocol
+            frontmostAppName: frontmostAppName
         )
-    }
-
-    /// Returns empty tools in `.wire` mode (line-streaming DSL) or all Responses API tool definitions in `.functionCall` mode.
-    public static func makeToolDefinitions(config: EnvConfig) -> [TerraToolDefinition] {
-        config.commandProtocol == .wire ? [] : TerraToolDefinition.fromRealtimeTools()
     }
 
     /// Constructs `AzureTranscriptionConfiguration` from `EnvConfig`.
@@ -271,36 +261,12 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
         try await responsesClient.sendScreenAttachment(jpeg, caption: caption)
     }
 
-    public func sendToolOutput(
-        callID: String,
-        outputJSON: String,
-        attachedJPEG: Data? = nil,
-        triggerResponse: Bool = true
-    ) async throws {
-        if Self.containsFailureOrRetrySignal(outputJSON) {
-            pendingToolRetryEscalation = true
-        }
-        if triggerResponse {
-            let isRetry = pendingToolRetryEscalation || lastTurnFailed
-            pendingToolRetryEscalation = false
-            let effort = Self.evaluateEffort(base: baseReasoningEffort, isRetry: isRetry, multiStepHint: false)
-            await applyEffort(effort)
-        }
-        try await responsesClient.sendToolOutput(
-            callID: callID,
-            outputJSON: outputJSON,
-            attachedJPEG: attachedJPEG,
-            triggerResponse: triggerResponse
-        )
-    }
-
     public func cancelResponse() async {
         await responsesClient.cancelResponse()
     }
 
     public func createResponse() async throws {
-        let isRetry = pendingToolRetryEscalation || lastTurnFailed
-        pendingToolRetryEscalation = false
+        let isRetry = lastTurnFailed
         let effort = Self.evaluateEffort(base: baseReasoningEffort, isRetry: isRetry, multiStepHint: false)
         await applyEffort(effort)
         try await responsesClient.createResponse()
@@ -322,7 +288,6 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
 
     public func resetConversation(rotateCacheKey: Bool = false) async {
         lastTurnFailed = false
-        pendingToolRetryEscalation = false
         partialTranscriptBuffer = ""
         await applyEffort(baseReasoningEffort)
         await responsesClient.resetConversation(rotateCacheKey: rotateCacheKey)
@@ -441,8 +406,7 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
              .userTranscript,
              .responseCreated,
              .assistantTextDelta,
-             .assistantTextDone,
-             .functionCall:
+             .assistantTextDone:
             eventHandler?(event)
         }
     }

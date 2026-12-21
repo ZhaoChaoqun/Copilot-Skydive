@@ -23,9 +23,6 @@ private actor EvalMockTransport: RealtimeTransport {
     func appendAudioPCM16(_ pcmData: Data) async {}
     func sendUserText(_ text: String, attachedJPEG: Data?, triggerResponse: Bool) async throws {}
     func sendScreenAttachment(_ jpeg: Data, caption: String) async throws {}
-    func sendToolOutput(callID: String, outputJSON: String, attachedJPEG: Data?, triggerResponse: Bool) async throws {
-        toolOutputs.append((callID, outputJSON))
-    }
     func createResponse() async throws { createResponseCount += 1 }
     func cancelResponse() async {}
 }
@@ -139,11 +136,12 @@ final class DrawShapeAndEvalTests: XCTestCase {
         XCTAssertEqual(localRect.height, 200, accuracy: 0.5)
     }
 
-    func testToolSchemasIncludeDrawShapeAndClearShapes() {
-        let defs = ToolSchemas.realtimeTools()
-        let names = Set(defs.compactMap { $0["name"] as? String })
-        XCTAssertTrue(names.contains("draw_shape"))
-        XCTAssertTrue(names.contains("clear_shapes"))
+    func testWireToolsIncludeDrawShapeAndClearShapes() {
+        XCTAssertTrue(SkydiveWire.supportedToolNames.contains("draw_shape"))
+        XCTAssertTrue(SkydiveWire.supportedToolNames.contains("clear_shapes"))
+        let prompt = ToolSchemas.systemPrompt()
+        XCTAssertTrue(prompt.contains("draw_shape"))
+        XCTAssertTrue(prompt.contains("clear_shapes"))
     }
 
     @MainActor
@@ -174,12 +172,12 @@ final class DrawShapeAndEvalTests: XCTestCase {
         // Allow async submitTextPrompt task to settle
         try await Task.sleep(nanoseconds: 150_000_000)
 
-        session.dispatchEventForTesting(.functionCall(
-            callID: "call_draw_1",
-            name: "draw_shape",
-            argumentsJSON: "{\"shape\":\"circle\",\"color\":\"red\",\"position\":\"center\",\"label\":\"Eval Circle\"}"
-        ))
-        try await Task.sleep(nanoseconds: 120_000_000)
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("draw_shape circle color=red position=center label=\"Eval Circle\"\n"))
+        session.dispatchEventForTesting(.assistantTextDelta("say \"已在屏幕中央绘制红色圆。\"\n"))
+        session.dispatchEventForTesting(.assistantTextDelta("done\n"))
+        session.dispatchEventForTesting(.responseDone)
+        try await Task.sleep(nanoseconds: 150_000_000)
 
         XCTAssertEqual(state.drawnShapes.count, 1)
         XCTAssertEqual(state.drawnShapes.first?.kind, .circle)
@@ -188,12 +186,6 @@ final class DrawShapeAndEvalTests: XCTestCase {
         XCTAssertEqual(recordedTools.count, 1)
         XCTAssertEqual(recordedTools.first?.name, "draw_shape")
         XCTAssertEqual(recordedTools.first?.ok, true)
-
-        session.dispatchEventForTesting(.assistantTextDone("已在屏幕中央绘制红色圆。"))
-        session.dispatchEventForTesting(.responseDone)
-        // Tool queue created a follow-up response, now emit final done
-        try await Task.sleep(nanoseconds: 80_000_000)
-        session.dispatchEventForTesting(.responseDone)
 
         XCTAssertEqual(completedReply, "已在屏幕中央绘制红色圆。")
         XCTAssertNil(completedError)
