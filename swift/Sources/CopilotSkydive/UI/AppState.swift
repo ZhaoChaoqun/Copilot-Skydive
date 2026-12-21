@@ -74,6 +74,44 @@ public struct ClickRipple: Identifiable, Equatable, Sendable {
     }
 }
 
+/// Persistent high-contrast floating pill label rendered inside `InkOverlayPanel`,
+/// optionally anchored above a live person's head via 30fps Apple Vision face tracking (`trackFace == true`).
+public struct FloatingLabel: Identifiable, Equatable, Codable, Sendable {
+    public static let defaultFontSize: CGFloat = 18.0
+    public static let minFontSize: CGFloat = 12.0
+    public static let maxFontSize: CGFloat = 64.0
+
+    public let id: String
+    public var text: String
+    /// Normalized `[0, 1]` screen coordinates (top-left origin).
+    public var x: Double
+    public var y: Double
+    public var color: String?
+    public var fontSize: CGFloat
+    public var trackFace: Bool
+    public var hasLockedFace: Bool
+
+    public init(
+        id: String,
+        text: String,
+        x: Double,
+        y: Double,
+        color: String? = nil,
+        fontSize: CGFloat = FloatingLabel.defaultFontSize,
+        trackFace: Bool = false,
+        hasLockedFace: Bool = false
+    ) {
+        self.id = id
+        self.text = text
+        self.x = min(0.98, max(0.02, x))
+        self.y = min(0.96, max(0.02, y))
+        self.color = color
+        self.fontSize = CGFloat(min(Double(Self.maxFontSize), max(Double(Self.minFontSize), Double(fontSize))))
+        self.trackFace = trackFace
+        self.hasLockedFace = hasLockedFace
+    }
+}
+
 public enum DrawnShapeKind: String, Codable, CaseIterable, Sendable {
     case circle
     case rect
@@ -1024,7 +1062,10 @@ public final class AppState: ObservableObject {
     @Published public var highlights: [ScreenHighlight] = []
     @Published public var clickRipples: [ClickRipple] = []
     @Published public var drawnShapes: [DrawnShape] = []
+    @Published public var floatingLabels: [FloatingLabel] = []
     @Published public var activeShapeMarquee: ShapeTransformMarquee? = nil
+
+    public var onFaceTrackingStateChanged: ((Bool) -> Void)?
 
     private var shapeExpiryTasks: [UUID: Task<Void, Never>] = [:]
     private var shapeStaggerScheduler = ShapeStaggerScheduler()
@@ -1178,6 +1219,120 @@ public final class AppState: ObservableObject {
         return result
     }
 
+    public static let maxFloatingLabels = 32
+
+    @discardableResult
+    public func upsertFloatingLabel(
+        id rawID: String,
+        text: String? = nil,
+        x: Double? = nil,
+        y: Double? = nil,
+        color: String? = nil,
+        size: String? = nil,
+        trackFace: Bool? = nil
+    ) -> FloatingLabel? {
+        let normalizedID = rawID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !normalizedID.isEmpty else { return nil }
+
+        let parsedColor: (recognized: Bool, canonical: String?) = color.map {
+            AnswerStyleResolver.normalizeColor($0)
+        } ?? (false, nil)
+        let parsedSize: CGFloat? = size.flatMap { AnswerStyleResolver.parseFontSize($0) }.map {
+            CGFloat(min(Double(FloatingLabel.maxFontSize), max(Double(FloatingLabel.minFontSize), Double($0))))
+        }
+
+        if let idx = floatingLabels.firstIndex(where: { $0.id == normalizedID }) {
+            var existing = floatingLabels[idx]
+            if let text {
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty { existing.text = trimmed }
+            }
+            if let x {
+                existing.x = min(0.98, max(0.02, x))
+                existing.hasLockedFace = false
+            }
+            if let y {
+                existing.y = min(0.96, max(0.02, y))
+                existing.hasLockedFace = false
+            }
+            if parsedColor.recognized {
+                existing.color = parsedColor.canonical
+            }
+            if let parsedSize {
+                existing.fontSize = parsedSize
+            }
+            if let trackFace {
+                existing.trackFace = trackFace
+                if !trackFace { existing.hasLockedFace = false }
+            }
+            floatingLabels[idx] = existing
+            notifyFaceTrackingStateChanged()
+            return existing
+        }
+
+        let trimmedText = text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let resolvedText = trimmedText.isEmpty ? rawID.trimmingCharacters(in: .whitespacesAndNewlines) : trimmedText
+        guard !resolvedText.isEmpty else { return nil }
+
+        if floatingLabels.count >= Self.maxFloatingLabels {
+            floatingLabels.removeFirst()
+        }
+        let created = FloatingLabel(
+            id: normalizedID,
+            text: resolvedText,
+            x: x ?? 0.5,
+            y: y ?? 0.25,
+            color: parsedColor.recognized ? parsedColor.canonical : nil,
+            fontSize: parsedSize ?? FloatingLabel.defaultFontSize,
+            trackFace: trackFace ?? false
+        )
+        floatingLabels.append(created)
+        notifyFaceTrackingStateChanged()
+        return created
+    }
+
+    @discardableResult
+    public func removeFloatingLabel(id rawID: String) -> Bool {
+        let normalizedID = rawID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !normalizedID.isEmpty else { return false }
+        let before = floatingLabels.count
+        floatingLabels.removeAll { $0.id == normalizedID }
+        if floatingLabels.count != before {
+            notifyFaceTrackingStateChanged()
+            return true
+        }
+        return false
+    }
+
+    public func clearFloatingLabels() {
+        guard !floatingLabels.isEmpty else { return }
+        floatingLabels.removeAll()
+        notifyFaceTrackingStateChanged()
+    }
+
+    public func applyFaceTrackedPositions(_ updates: [String: (x: Double, y: Double)]) {
+        guard !updates.isEmpty else { return }
+        var changed = false
+        var updated = floatingLabels
+        for i in updated.indices {
+            guard updated[i].trackFace, let pos = updates[updated[i].id] else { continue }
+            if abs(updated[i].x - pos.x) > 0.0005 || abs(updated[i].y - pos.y) > 0.0005 || !updated[i].hasLockedFace {
+                updated[i].x = pos.x
+                updated[i].y = pos.y
+                updated[i].hasLockedFace = true
+                changed = true
+            }
+        }
+        if changed {
+            floatingLabels = updated
+        }
+    }
+
+    private func notifyFaceTrackingStateChanged() {
+        let hasFaceTracked = floatingLabels.contains(where: \.trackFace)
+        onFaceTrackingStateChanged?(hasFaceTracked)
+    }
+
     public func clearShapes() {
         for task in shapeExpiryTasks.values {
             task.cancel()
@@ -1188,11 +1343,13 @@ public final class AppState: ObservableObject {
         marqueeDismissTask = nil
         activeShapeMarquee = nil
         drawnShapes.removeAll()
+        clearFloatingLabels()
     }
 
-    /// Resets transient canvas overlays, cards, drawn shapes, and answer state between automated eval cases.
+    /// Resets transient canvas overlays, cards, drawn shapes, labels, and answer state between automated eval cases.
     public func resetCanvasAndTransientUI() {
         clearShapes()
+        clearFloatingLabels()
         clearHighlights()
         clearCards()
         clickRipples.removeAll()

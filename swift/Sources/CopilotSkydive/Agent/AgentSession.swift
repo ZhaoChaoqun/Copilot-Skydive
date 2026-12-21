@@ -135,6 +135,7 @@ public final class AgentSession {
     public let vfsMemory: VFSMemoryStore
     public let actionGate: ActionGate
     public let motionDetector: FrameMotionDetector
+    private let faceLabelTracker = FaceLabelTracker()
 
     /// Optional evaluation/observability hooks fired on tool completion and end of a text turn.
     public var onToolExecuted: ((ToolExecutionRecord) -> Void)?
@@ -321,7 +322,7 @@ public final class AgentSession {
         "click", "hover", "type_text", "press_keys", "scroll", "drag",
         "read_clipboard", "write_clipboard",
         "open_app", "open_url", "list_windows", "focus_window", "wait",
-        "show_card", "clear_cards", "style_answer",
+        "show_card", "clear_cards", "style_answer", "label", "clear_labels",
         "highlight", "clear_highlights", "clear_annotations",
         "draw_shape", "scale_shapes", "undo_shape", "clear_shapes",
         "read_memory", "patch_memory",
@@ -503,6 +504,12 @@ public final class AgentSession {
         self.state.voiceHotkeyLabel = config.voiceHotkeyDisplayLabel
         if self.state.phase == .idle {
             self.state.statusText = "就绪 · \(config.voiceHotkeyDisplayLabel) 唤醒"
+        }
+
+        // Start/stop 30fps Vision face-tracking ONLY while at least one FloatingLabel has trackFace == true
+        self.state.onFaceTrackingStateChanged = { [weak self] active in
+            guard let self else { return }
+            self.faceLabelTracker.setActive(active, state: self.state)
         }
 
         // Wire 24kHz mono PCM16 capture chunks directly to the active transport (zero playback/queue middleman)
@@ -812,6 +819,7 @@ public final class AgentSession {
         completeActiveTask(state: .cancelled, reason: .interrupted, autoResumeQueued: false)
         setVoiceLiveActive(false)
         audio.stop()
+        faceLabelTracker.stop()
         ScreenCaptureManager.shared.stopStream()
         finalizeSessionRecorderIfNeeded(outcome: "shutdown")
         Task {
@@ -899,6 +907,14 @@ public final class AgentSession {
         if !state.drawnShapes.isEmpty {
             let n = state.drawnShapes.count
             lines.append("[Visible canvas drawings: \(n) \(n == 1 ? "shape" : "shapes")]")
+        }
+        if !state.floatingLabels.isEmpty {
+            let summary = state.floatingLabels.map { item -> String in
+                let trackTag = item.trackFace ? ", track=face" : ""
+                let colorTag = item.color.map { ", color=\($0)" } ?? ""
+                return "\(item.id)=\"\(item.text)\"@(\(String(format: "%.2f", item.x)),\(String(format: "%.2f", item.y)))\(colorTag)\(trackTag)"
+            }.joined(separator: "; ")
+            lines.append("[Visible floating labels: \(summary)]")
         }
         return lines.joined(separator: "\n")
     }
@@ -3267,7 +3283,62 @@ public final class AgentSession {
             case "clear_annotations":
                 state.clearHighlights()
                 state.clearShapes()
+                state.clearFloatingLabels()
                 resultDict = ["ok": true, "cleared": true]
+
+            case "label":
+                let rawID = (args["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let textArg = args["text"] as? String
+                let xArg: Double? = {
+                    if let n = args["x"] as? NSNumber { return n.doubleValue }
+                    if let s = args["x"] as? String { return Double(s) }
+                    return nil
+                }()
+                let yArg: Double? = {
+                    if let n = args["y"] as? NSNumber { return n.doubleValue }
+                    if let s = args["y"] as? String { return Double(s) }
+                    return nil
+                }()
+                let colorArg = args["color"] as? String
+                let sizeArg: String? = {
+                    if let s = args["size"] as? String { return s }
+                    if let n = args["size"] as? NSNumber { return "\(n.doubleValue)" }
+                    return nil
+                }()
+                let trackArg = args["track_face"] as? Bool
+                if let saved = state.upsertFloatingLabel(
+                    id: rawID,
+                    text: textArg,
+                    x: xArg,
+                    y: yArg,
+                    color: colorArg,
+                    size: sizeArg,
+                    trackFace: trackArg
+                ) {
+                    resultDict = [
+                        "ok": true,
+                        "id": saved.id,
+                        "text": saved.text,
+                        "x": saved.x,
+                        "y": saved.y,
+                        "color": saved.color ?? "default",
+                        "font_size": Double(saved.fontSize),
+                        "track_face": saved.trackFace,
+                        "label_count": state.floatingLabels.count
+                    ]
+                } else {
+                    resultDict = ["ok": false, "error": "label 需要有效的 id（例如 label ethan 0.5 0.25 \"Ethan\" track=face）"]
+                }
+
+            case "clear_labels":
+                if let rawID = (args["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !rawID.isEmpty {
+                    let removed = state.removeFloatingLabel(id: rawID)
+                    resultDict = ["ok": true, "removed": removed, "id": rawID.lowercased(), "label_count": state.floatingLabels.count]
+                } else {
+                    let clearedCount = state.floatingLabels.count
+                    state.clearFloatingLabels()
+                    resultDict = ["ok": true, "cleared_count": clearedCount, "label_count": 0]
+                }
 
             case "style_answer":
                 let reset = (args["reset"] as? Bool) ?? false
@@ -3974,6 +4045,8 @@ public final class AgentSession {
         case "open_app": return "打开 \(args["name"] as? String ?? "")"
         case "show_card": return "固定摘要卡片"
         case "style_answer": return "调整输出样式"
+        case "label": return "标注浮动标签"
+        case "clear_labels": return "清除浮动标签"
         case "highlight": return "标注屏幕区域"
         case "draw_shape":
             let shapeName = (args["shape"] as? String) ?? "图形"
