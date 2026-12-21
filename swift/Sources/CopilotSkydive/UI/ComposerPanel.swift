@@ -462,7 +462,7 @@ private struct CollapsedOrbView: View {
             : Color.white.opacity(isCloseHovering ? 0.94 : 0.78)
 
         ZStack(alignment: .topLeading) {
-            // Purely transparent floating fluid orb (no dark circular platter / black border)
+            // Purely transparent floating brand badge (no dark circular platter / black border)
             Button {
                 withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) {
                     state.isExpanded = true
@@ -470,16 +470,17 @@ private struct CollapsedOrbView: View {
             } label: {
                 ZStack {
                     if isActivePhase {
-                        Circle()
+                        RoundedRectangle(cornerRadius: 15.5, style: .continuous)
                             .stroke(activeRing.opacity(pulse ? 0.55 : 0.16), lineWidth: 2.0)
                             .frame(width: 60, height: 60)
                             .scaleEffect(pulse ? 1.06 + CGFloat(min(state.audioRMS, 0.8)) * 0.08 : 0.98)
                     }
 
-                    LiquidOrbView(
+                    BrandMarkView(
                         phase: state.phase,
                         audioLevel: state.audioRMS,
-                        size: CollapsedOrbStyle.orbDimension
+                        size: 52,
+                        showPhaseRing: true
                     )
                     .scaleEffect(isHovering ? 1.06 : 1.0)
                     .shadow(color: activeRing.opacity(isActivePhase ? 0.34 : 0.18), radius: 10, y: 2)
@@ -488,7 +489,7 @@ private struct CollapsedOrbView: View {
                     width: ComposerPanelController.Metrics.orbContentSize.width,
                     height: ComposerPanelController.Metrics.orbContentSize.height
                 )
-                .contentShape(Circle())
+                .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
             }
             .buttonStyle(.plain)
             .onHover { hovering in
@@ -745,7 +746,7 @@ private struct ExpandedPillView: View {
         } label: {
             ZStack {
                 if state.phase == .listening || state.phase == .working || state.phase == .thinking {
-                    Circle()
+                    RoundedRectangle(cornerRadius: 10.5, style: .continuous)
                         .stroke(
                             state.phase == .listening
                                 ? palette.accentCyan.opacity(0.55)
@@ -754,14 +755,15 @@ private struct ExpandedPillView: View {
                         )
                         .frame(width: 40, height: 40)
                 }
-                LiquidOrbView(
+                BrandMarkView(
                     phase: state.phase,
                     audioLevel: state.audioRMS,
-                    size: 34
+                    size: 32,
+                    showPhaseRing: true
                 )
             }
             .frame(width: 40, height: 40)
-            .contentShape(Circle())
+            .contentShape(RoundedRectangle(cornerRadius: 10.5, style: .continuous))
         }
         .buttonStyle(.plain)
         .help(state.isVoiceActive ? "停止语音会话 (⌥Space)" : "开启语音会话 (⌥Space)")

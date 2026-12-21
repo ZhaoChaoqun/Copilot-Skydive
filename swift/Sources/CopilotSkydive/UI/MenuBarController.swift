@@ -264,9 +264,9 @@ public final class MenuBarController: NSObject {
         activePulseTimer = nil
     }
 
-    /// Procedural 18×18pt macOS template vector emblem echoing the Liquid Glass AppIcon:
-    /// an airy rounded glass ring paired with a sculpted pointer-spark glyph.
-    /// `isTemplate = true` lets AppKit render crisp black on light menu bars and crisp white on dark menu bars.
+    /// Procedural 18×18pt macOS template vector emblem matching the Copilot Skydive brand mark:
+    /// an 8-lobed scalloped cloud outline framing a crisp centered tilted cursor arrow.
+    /// `isTemplate = true` lets AppKit render crisp dark ink on light menu bars and white ink on dark menu bars.
     private static func makeMenuBarIcon(
         for phase: AgentPhase,
         isMuted: Bool,
@@ -279,19 +279,19 @@ public final class MenuBarController: NSObject {
             let center = NSPoint(x: 9.0, y: 9.0)
 
             if isMuted && !isActive {
-                // Muted variant: softened glass ring + central spark crossed by a crisp diagonal slash
-                let ring = NSBezierPath(ovalIn: NSRect(x: 2.5, y: 2.5, width: 13.0, height: 13.0))
-                ring.lineWidth = 1.3
+                // Muted variant: softened 8-lobed scalloped cloud + cursor arrow crossed by a crisp diagonal slash
+                let cloud = Self.makeScallopedCloudPath(center: center, outerRadius: 7.2)
+                cloud.lineWidth = 1.35
                 NSColor.black.withAlphaComponent(0.55).setStroke()
-                ring.stroke()
+                cloud.stroke()
 
-                let spark = Self.makePointerSparkPath(center: NSPoint(x: 8.8, y: 8.8), radius: 3.4)
+                let cursor = Self.makeCursorArrowPath(center: center, scale: 6.7)
                 NSColor.black.withAlphaComponent(0.45).setFill()
-                spark.fill()
+                cursor.fill()
 
                 let slash = NSBezierPath()
-                slash.move(to: NSPoint(x: 3.2, y: 3.2))
-                slash.line(to: NSPoint(x: 14.8, y: 14.8))
+                slash.move(to: NSPoint(x: 3.0, y: 3.0))
+                slash.line(to: NSPoint(x: 15.0, y: 15.0))
                 slash.lineWidth = 1.45
                 slash.lineCapStyle = .round
                 NSColor.black.setStroke()
@@ -300,103 +300,34 @@ public final class MenuBarController: NSObject {
             }
 
             if isActive {
-                // Active variant: crisp filled glass lens with knocked-out pointer-spark (even-odd winding)
-                // framed by gently pulsing orbital resonance arcs.
-                let lensRadius: CGFloat = 5.6
-                let lensPath = NSBezierPath(
-                    ovalIn: NSRect(
-                        x: center.x - lensRadius,
-                        y: center.y - lensRadius,
-                        width: lensRadius * 2.0,
-                        height: lensRadius * 2.0
-                    )
-                )
-                let cutoutSpark = Self.makePointerSparkPath(center: NSPoint(x: 8.85, y: 8.85), radius: 3.85)
-                lensPath.append(cutoutSpark)
-                lensPath.windingRule = .evenOdd
-                NSColor.black.setFill()
-                lensPath.fill()
-
-                // Dual orbital signal arcs softly breathing with active pulse phase
+                // Active variant: bold filled 8-lobed scalloped cloud with knocked-out tilted cursor arrow
+                // (even-odd winding) framed by a gently breathing outer scalloped resonance outline.
                 let pulseWave = 0.5 + 0.5 * sin(pulsePhase)
-                let arcAlpha = 0.52 + 0.44 * pulseWave
-                let arcSweepOffset = 10.0 * sin(pulsePhase)
-                let arcRadius: CGFloat = 7.7
+                let cloudPath = Self.makeScallopedCloudPath(center: center, outerRadius: 6.55)
+                let cutoutCursor = Self.makeCursorArrowPath(center: center, scale: 6.6)
+                cloudPath.append(cutoutCursor)
+                cloudPath.windingRule = .evenOdd
+                NSColor.black.setFill()
+                cloudPath.fill()
 
-                let topRightArc = NSBezierPath()
-                topRightArc.appendArc(
-                    withCenter: center,
-                    radius: arcRadius,
-                    startAngle: 16.0 + arcSweepOffset,
-                    endAngle: 74.0 + arcSweepOffset,
-                    clockwise: false
-                )
-                topRightArc.lineWidth = 1.25
-                topRightArc.lineCapStyle = .round
-                NSColor.black.withAlphaComponent(arcAlpha).setStroke()
-                topRightArc.stroke()
-
-                let bottomLeftArc = NSBezierPath()
-                bottomLeftArc.appendArc(
-                    withCenter: center,
-                    radius: arcRadius,
-                    startAngle: 196.0 + arcSweepOffset,
-                    endAngle: 254.0 + arcSweepOffset,
-                    clockwise: false
-                )
-                bottomLeftArc.lineWidth = 1.25
-                bottomLeftArc.lineCapStyle = .round
-                NSColor.black.withAlphaComponent(arcAlpha).setStroke()
-                bottomLeftArc.stroke()
+                let haloRadius: CGFloat = 7.85 + 0.30 * pulseWave
+                let haloPath = Self.makeScallopedCloudPath(center: center, outerRadius: haloRadius)
+                haloPath.lineWidth = 0.9
+                NSColor.black.withAlphaComponent(0.30 + 0.45 * pulseWave).setStroke()
+                haloPath.stroke()
 
                 return true
             }
 
-            // Idle / Composing variant: airy rounded glass ring with top-right aperture,
-            // delicate inner specular arc, sculpted pointer-spark core, and orbital satellite glint.
-            let outerRing = NSBezierPath()
-            outerRing.appendArc(
-                withCenter: center,
-                radius: 6.55,
-                startAngle: 68.0,
-                endAngle: 392.0,
-                clockwise: false
-            )
-            outerRing.lineWidth = 1.35
-            outerRing.lineCapStyle = .round
-            NSColor.black.withAlphaComponent(0.94).setStroke()
-            outerRing.stroke()
+            // Idle / Composing variant: crisp 8-lobed scalloped cloud outline + centered tilted cursor arrow
+            let cloudOutline = Self.makeScallopedCloudPath(center: center, outerRadius: 7.25)
+            cloudOutline.lineWidth = 1.45
+            NSColor.black.withAlphaComponent(0.95).setStroke()
+            cloudOutline.stroke()
 
-            // Whisper-thin inner glass refraction rim on upper-left quadrant
-            let innerReflection = NSBezierPath()
-            innerReflection.appendArc(
-                withCenter: center,
-                radius: 4.85,
-                startAngle: 132.0,
-                endAngle: 206.0,
-                clockwise: false
-            )
-            innerReflection.lineWidth = 0.75
-            innerReflection.lineCapStyle = .round
-            NSColor.black.withAlphaComponent(0.32).setStroke()
-            innerReflection.stroke()
-
-            // Sculpted four-point pointer-spark emblem gently reaching toward the top-right aperture
-            let spark = Self.makePointerSparkPath(center: NSPoint(x: 8.65, y: 8.65), radius: 3.75)
+            let cursorArrow = Self.makeCursorArrowPath(center: center, scale: 6.8)
             NSColor.black.setFill()
-            spark.fill()
-
-            // Orbital satellite glint poised cleanly inside the top-right ring gap
-            let glintDiameter: CGFloat = 2.05
-            let glintRect = NSRect(
-                x: 13.75 - glintDiameter * 0.5,
-                y: 13.75 - glintDiameter * 0.5,
-                width: glintDiameter,
-                height: glintDiameter
-            )
-            let glint = NSBezierPath(ovalIn: glintRect)
-            NSColor.black.setFill()
-            glint.fill()
+            cursorArrow.fill()
 
             return true
         }
@@ -406,37 +337,63 @@ public final class MenuBarController: NSObject {
         return image
     }
 
-    /// Builds a sculpted, slightly top-right-weighted 4-point pointer-spark vector silhouette.
-    private static func makePointerSparkPath(center c: NSPoint, radius r: CGFloat) -> NSBezierPath {
-        let top = NSPoint(x: c.x + r * 0.12, y: c.y + r * 1.05)
-        let right = NSPoint(x: c.x + r * 1.05, y: c.y + r * 0.12)
-        let bottom = NSPoint(x: c.x - r * 0.08, y: c.y - r * 0.92)
-        let left = NSPoint(x: c.x - r * 0.92, y: c.y - r * 0.08)
+    /// Builds a symmetrical 8-lobed scalloped cloud silhouette centered at `center` with peak radius `outerRadius`.
+    private static func makeScallopedCloudPath(center: NSPoint, outerRadius: CGFloat) -> NSBezierPath {
+        let lobeCount = 8
+        let ringRadius = outerRadius * (4.80 / 7.25)
+        let lobeRadius = outerRadius * (2.45 / 7.25)
+        let halfStep = CGFloat.pi / CGFloat(lobeCount)
 
-        let waist: CGFloat = r * 0.23
+        let perp = ringRadius * sin(halfStep)
+        let valleyRadius = ringRadius * cos(halfStep) + sqrt(max(0.0, lobeRadius * lobeRadius - perp * perp))
+        let alphaRad = atan2(valleyRadius * sin(halfStep), valleyRadius * cos(halfStep) - ringRadius)
+        let alphaDeg = alphaRad * 180.0 / .pi
+
         let path = NSBezierPath()
-        path.move(to: top)
-        path.curve(
-            to: right,
-            controlPoint1: NSPoint(x: c.x + waist, y: c.y + waist * 1.25),
-            controlPoint2: NSPoint(x: c.x + waist * 1.25, y: c.y + waist)
-        )
-        path.curve(
-            to: bottom,
-            controlPoint1: NSPoint(x: c.x + waist * 0.95, y: c.y - waist * 0.85),
-            controlPoint2: NSPoint(x: c.x + waist * 0.70, y: c.y - waist * 1.05)
-        )
-        path.curve(
-            to: left,
-            controlPoint1: NSPoint(x: c.x - waist * 0.95, y: c.y - waist * 0.95),
-            controlPoint2: NSPoint(x: c.x - waist * 1.05, y: c.y - waist * 0.70)
-        )
-        path.curve(
-            to: top,
-            controlPoint1: NSPoint(x: c.x - waist * 0.85, y: c.y + waist * 0.95),
-            controlPoint2: NSPoint(x: c.x - waist * 0.65, y: c.y + waist * 1.15)
-        )
+        let stepRad = (2.0 * CGFloat.pi) / CGFloat(lobeCount)
+
+        for index in 0..<lobeCount {
+            let thetaRad = CGFloat.pi * 0.5 + CGFloat(index) * stepRad
+            let thetaDeg = thetaRad * 180.0 / .pi
+            let lobeCenter = NSPoint(
+                x: center.x + ringRadius * cos(thetaRad),
+                y: center.y + ringRadius * sin(thetaRad)
+            )
+            path.appendArc(
+                withCenter: lobeCenter,
+                radius: lobeRadius,
+                startAngle: thetaDeg - alphaDeg,
+                endAngle: thetaDeg + alphaDeg,
+                clockwise: false
+            )
+        }
+
         path.close()
+        path.lineJoinStyle = .round
+        path.lineCapStyle = .round
+        return path
+    }
+
+    /// Builds a crisp upper-left-pointing tilted macOS/Skydive cursor arrow centered optically at `center`.
+    private static func makeCursorArrowPath(center: NSPoint, scale: CGFloat) -> NSBezierPath {
+        func pt(_ x: CGFloat, _ y: CGFloat) -> NSPoint {
+            NSPoint(x: center.x + x * scale, y: center.y + y * scale)
+        }
+
+        let path = NSBezierPath()
+        path.move(to: pt(-0.40, 0.49))        // Upper-left arrow tip
+        path.line(to: pt(-0.22, -0.40))       // Lower-left barb
+        path.line(to: pt(0.01, -0.19))        // Inner-left notch
+        path.line(to: pt(0.20, -0.49))        // Stem bottom-left
+        path.curve(
+            to: pt(0.37, -0.38),              // Stem bottom-right (smoothly rounded stem end)
+            controlPoint1: pt(0.232, -0.541),
+            controlPoint2: pt(0.402, -0.431)
+        )
+        path.line(to: pt(0.18, -0.08))        // Inner-right notch
+        path.line(to: pt(0.44, 0.02))         // Right barb
+        path.close()
+        path.lineJoinStyle = .round
         return path
     }
 

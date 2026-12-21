@@ -72,7 +72,7 @@ private struct AgentCursorContentView: View {
 
     var body: some View {
         ZStack(alignment: .topLeading) {
-            // Companion mini LiquidOrb + adaptive Liquid Glass action pill offset down-right from arrow tip
+            // Companion mini BrandMark + adaptive Liquid Glass action pill offset down-right from arrow tip
             companionBadge
                 .padding(.leading, tipOffset.x + 17)
                 .padding(.top, tipOffset.y + 17)
@@ -145,8 +145,7 @@ private struct AgentCursorContentView: View {
 
         if let label = trimmedActionLabel {
             HStack(spacing: 6) {
-                LiquidOrbView(phase: state.phase, audioLevel: state.audioRMS, size: 18)
-                    .frame(width: 18, height: 18)
+                BrandMarkView(phase: state.phase, audioLevel: state.audioRMS, size: 20, showPhaseRing: true)
 
                 Text(label)
                     .font(.system(size: 11.5, weight: .medium, design: .rounded))
@@ -155,9 +154,9 @@ private struct AgentCursorContentView: View {
                     .truncationMode(.tail)
                     .frame(maxWidth: 224, alignment: .leading)
             }
-            .padding(.leading, 6)
+            .padding(.leading, 5)
             .padding(.trailing, 11)
-            .padding(.vertical, 5)
+            .padding(.vertical, 4)
             .liquidGlassPlatter(
                 cornerRadius: 14,
                 tint: nil,
@@ -167,8 +166,7 @@ private struct AgentCursorContentView: View {
             .transition(.opacity.combined(with: .scale(scale: 0.92, anchor: .topLeading)))
         } else {
             ZStack {
-                LiquidOrbView(phase: state.phase, audioLevel: state.audioRMS, size: 18)
-                    .frame(width: 18, height: 18)
+                BrandMarkView(phase: state.phase, audioLevel: state.audioRMS, size: 20, showPhaseRing: true)
             }
             .frame(width: 28, height: 28)
             .liquidGlassPlatter(
