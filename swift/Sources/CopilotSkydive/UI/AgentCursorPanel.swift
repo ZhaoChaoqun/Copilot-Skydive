@@ -56,27 +56,12 @@ private final class AgentCursorMotionModel: ObservableObject {
 // MARK: - SwiftUI Cursor Overlay View
 
 private struct AgentCursorContentView: View {
-    @Environment(\.colorScheme) private var colorScheme
-    @ObservedObject var state: AppState
     @ObservedObject var motion: AgentCursorMotionModel
     let tipOffset: CGPoint
     let panelSize: CGSize
 
-    private var trimmedActionLabel: String? {
-        guard let raw = state.agentActionLabel?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !raw.isEmpty else {
-            return nil
-        }
-        return raw
-    }
-
     var body: some View {
         ZStack(alignment: .topLeading) {
-            // Companion mini BrandMark + adaptive Liquid Glass action pill offset down-right from arrow tip
-            companionBadge
-                .padding(.leading, tipOffset.x + 17)
-                .padding(.top, tipOffset.y + 17)
-
             // Angled luminous macOS-native glass pointer arrow with exact (0, 0) hotspot at tipOffset
             pointerArrow
                 .padding(.leading, tipOffset.x)
@@ -84,7 +69,6 @@ private struct AgentCursorContentView: View {
         }
         .frame(width: panelSize.width, height: panelSize.height, alignment: .topLeading)
         .background(Color.clear)
-        .animation(.spring(response: 0.28, dampingFraction: 0.82), value: trimmedActionLabel)
     }
 
     private var pointerArrow: some View {
@@ -138,46 +122,6 @@ private struct AgentCursorContentView: View {
         .shadow(color: Color.black.opacity(0.20), radius: 7, x: 0, y: 4)
         .shadow(color: Color(red: 0.14, green: 0.68, blue: 0.98).opacity(0.28), radius: 6, x: 0, y: 1)
     }
-
-    @ViewBuilder
-    private var companionBadge: some View {
-        let palette = GlassPalette(colorScheme)
-
-        if let label = trimmedActionLabel {
-            HStack(spacing: 6) {
-                BrandMarkView(phase: state.phase, audioLevel: state.audioRMS, size: 20, showPhaseRing: true)
-
-                Text(label)
-                    .font(.system(size: 11.5, weight: .medium, design: .rounded))
-                    .foregroundStyle(palette.primaryText)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .frame(maxWidth: 224, alignment: .leading)
-            }
-            .padding(.leading, 5)
-            .padding(.trailing, 11)
-            .padding(.vertical, 4)
-            .liquidGlassPlatter(
-                cornerRadius: 14,
-                tint: nil,
-                clearStyle: false,
-                interactive: false
-            )
-            .transition(.opacity.combined(with: .scale(scale: 0.92, anchor: .topLeading)))
-        } else {
-            ZStack {
-                BrandMarkView(phase: state.phase, audioLevel: state.audioRMS, size: 20, showPhaseRing: true)
-            }
-            .frame(width: 28, height: 28)
-            .liquidGlassPlatter(
-                cornerRadius: 14,
-                tint: nil,
-                clearStyle: false,
-                interactive: false
-            )
-            .transition(.opacity.combined(with: .scale(scale: 0.92, anchor: .topLeading)))
-        }
-    }
 }
 
 // MARK: - Public AgentCursorPanelController
@@ -185,7 +129,7 @@ private struct AgentCursorContentView: View {
 /// Manages the floating, click-through agent cursor overlay with 60Hz spring-damped motion.
 @MainActor
 public final class AgentCursorPanelController {
-    private static let panelSize = CGSize(width: 340, height: 104)
+    internal static let panelSize = CGSize(width: 56, height: 64)
     private static let tipOffset = CGPoint(x: 14, y: 14)
 
     // Spring-damper physics constants (critically damped glide with crisp settle)
@@ -207,6 +151,7 @@ public final class AgentCursorPanelController {
     /// Reflects whether the floating agent cursor is currently visible (driven by `state.agentCursorVisible`).
     public var isPanelVisible: Bool { isVisible || (panel.isVisible && panel.alphaValue > 0.01) }
     internal var panelAlphaValue: CGFloat { panel.alphaValue }
+    internal var panelFrameSize: CGSize { panel.frame.size }
 
     @MainActor
     public init(state: AppState) {
@@ -225,7 +170,6 @@ public final class AgentCursorPanelController {
             backing: .buffered,
             defer: false
         )
-        // Nil appearance lets the cursor badge track macOS Light/Dark Liquid Glass natively.
         panel.appearance = nil
         panel.level = .screenSaver
         panel.isOpaque = false
@@ -239,7 +183,6 @@ public final class AgentCursorPanelController {
         applyOverlaySharingType(to: panel)
 
         let rootView = AgentCursorContentView(
-            state: state,
             motion: motion,
             tipOffset: Self.tipOffset,
             panelSize: Self.panelSize
@@ -320,16 +263,6 @@ public final class AgentCursorPanelController {
                 if !self.isVisible {
                     self.currentTipPoint = appKitTarget
                     self.velocity = .zero
-                }
-            }
-            .store(in: &cancellables)
-
-        state.$agentActionLabel
-            .removeDuplicates()
-            .sink { [weak self] _ in
-                guard let self else { return }
-                if self.isVisible {
-                    self.panel.contentView?.needsLayout = true
                 }
             }
             .store(in: &cancellables)

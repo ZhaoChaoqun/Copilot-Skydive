@@ -750,7 +750,7 @@ public struct SkydiveWireStreamParser: Sendable {
             return tailTokens.map(\.text).joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
         }
         let remainder = rawLine.dropFirst(verb.count).trimmingCharacters(in: .whitespaces)
-        return remainder
+        return remainder.replacingOccurrences(of: "\\n", with: "\n")
     }
 
     private static func parseElementID(_ raw: String) -> Int? {
@@ -821,11 +821,13 @@ public enum SkydiveWire {
         - zoom x y w h   (capture a 1600px high-detail cropped ROI around x y w h — normalized 0–1 or image pixels; next click maps directly onto the zoomed image)
         - inspect_ui ["App"]
         - highlight #12 | highlight x y w h caption="..." | clear_annotations
-        - say "面向用户的简短中文回复"   (HUD text only, never spoken)
+        - say "面向用户的简短中文回复"   (HUD text only, never spoken; when listing multiple items such as meetings, todos, search results, or steps, use `\n` line breaks and one `- ` bullet per item inside the quotes, e.g. `say "本周三（12月23日）会议：\n- **11:00–11:25** bi-day voice agent dev sync\n- **14:05–15:00** AI Productivity Series - MAI"`)
         - done ["完成总结"]   (MUST end turn when no more actions are needed)
 
         RULES:
         - Prefer `hotkey`, direct native pixel/normalized `click x y`, or `inspect_ui` + `click #id`.
+        - Every action and `wait` already attaches a fresh post-action screenshot — NEVER emit `see_screen` immediately after `open_app`, `wait`, or another action.
+        - For overview queries (calendars, lists, tables), read directly from the full-screen or `zoom` screenshot; only click individual items when essential titles or times are truncated, and do not waste turns clicking blank space to dismiss popovers between items.
         - NEVER emit `done` in the same response as `see_screen`, `zoom`, or `inspect_ui` — inspect the returned result and screenshot first before deciding.
         - Never emit `done` in the same response if you still need to inspect the `[WIRE_RESULTS]` screenshot.
         - Post-click screenshots show a RED CROSSHAIR reticle at where the last click landed plus `landed_on` AX feedback; if it missed, self-correct on the next turn.

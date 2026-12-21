@@ -715,50 +715,45 @@ final class ActionGateAndElectronAXTests: XCTestCase {
         XCTAssertEqual(attachments.count, 1)
         let caption = attachments[0].caption
         XCTAssertTrue(caption.contains("Microsoft Teams"), "Voice attachment caption must preserve speech-onset app")
-        XCTAssertTrue(caption.contains("Cmd+4"), "Voice attachment caption must inject Teams shortcuts")
+        XCTAssertFalse(caption.contains("Cmd+4"), "Voice attachment caption must not inject hardcoded app shortcut cheatsheets")
         XCTAssertFalse(caption.contains("Safari"), "Voice attachment caption must not drift to post-speech app")
     }
 
-    // MARK: - Top 3.1: Dynamic App shortcut context injection & anti-duplicate-click rule
+    // MARK: - Top 3.1: No hardcoded app shortcut table, anti-duplicate-click & efficiency rules
 
-    func testDynamicAppShortcutInjectionAndAntiDuplicateClickRule() throws {
-        // Microsoft Teams by bundleID
-        let teamsCtx = try XCTUnwrap(ToolSchemas.shortcutContext(bundleID: "com.microsoft.teams2", appName: "Microsoft Teams"))
-        XCTAssertTrue(teamsCtx.contains("Cmd+1"))
-        XCTAssertTrue(teamsCtx.contains("Cmd+2"))
-        XCTAssertTrue(teamsCtx.contains("Cmd+4"))
-        XCTAssertTrue(teamsCtx.contains("Cmd+E"))
-
-        // Browsers: Chrome, Safari, Edge
-        for (bid, name) in [
-            ("com.google.Chrome", "Google Chrome"),
-            ("com.apple.Safari", "Safari"),
-            ("com.microsoft.edgemac", "Microsoft Edge")
-        ] {
-            let ctx = try XCTUnwrap(ToolSchemas.shortcutContext(bundleID: bid, appName: name))
-            XCTAssertTrue(ctx.contains("Cmd+L"), "\(name) must include Cmd+L")
-            XCTAssertTrue(ctx.contains("Cmd+T"), "\(name) must include Cmd+T")
-            XCTAssertTrue(ctx.contains("Cmd+F"), "\(name) must include Cmd+F")
+    func testPromptOmitsHardcodedAppShortcutTableAndIncludesEfficiencyRules() {
+        // Neither wire nor functionCall system prompts inject hardcoded Teams Cmd+4 / app shortcut cheatsheets
+        for mode in [CommandProtocolMode.wire, CommandProtocolMode.functionCall] {
+            let prompt = ToolSchemas.systemPrompt(
+                frontmostBundleID: "com.microsoft.teams2",
+                frontmostAppName: "Microsoft Teams",
+                protocolMode: mode
+            )
+            XCTAssertFalse(prompt.contains("Cmd+4"), "Must not hardcode Teams Cmd+4 in \(mode.rawValue) prompt")
+            XCTAssertFalse(prompt.contains("[Active App Shortcuts"), "Must not inject hardcoded shortcut table in \(mode.rawValue) prompt")
+            XCTAssertTrue(prompt.contains("Anti-duplicate-click rule"))
+            XCTAssertTrue(prompt.contains("NEVER repeat a click merely because a UI transition animation"))
         }
 
-        // Slack, Mail, Outlook, Finder, VS Code, Terminal
-        XCTAssertTrue(try XCTUnwrap(ToolSchemas.shortcutContext(bundleID: "com.tinyspeck.slackmacgap", appName: "Slack")).contains("Cmd+K"))
-        XCTAssertTrue(try XCTUnwrap(ToolSchemas.shortcutContext(bundleID: "com.apple.mail", appName: "Mail")).contains("Cmd+N"))
-        XCTAssertTrue(try XCTUnwrap(ToolSchemas.shortcutContext(bundleID: "com.microsoft.Outlook", appName: "Microsoft Outlook")).contains("Cmd+2"))
-        XCTAssertTrue(try XCTUnwrap(ToolSchemas.shortcutContext(bundleID: "com.apple.finder", appName: "Finder")).contains("Cmd+Shift+G"))
-        XCTAssertTrue(try XCTUnwrap(ToolSchemas.shortcutContext(bundleID: "com.microsoft.VSCode", appName: "Code")).contains("Cmd+Shift+P"))
-        XCTAssertTrue(try XCTUnwrap(ToolSchemas.shortcutContext(bundleID: "com.apple.Terminal", appName: "Terminal")).contains("Cmd+K"))
+        // Wire prompt & spec contain both general efficiency rules
+        let wirePrompt = ToolSchemas.systemPrompt(
+            frontmostBundleID: "com.microsoft.teams2",
+            frontmostAppName: "Microsoft Teams",
+            protocolMode: .wire
+        )
+        XCTAssertTrue(wirePrompt.contains("NEVER emit `see_screen` immediately after `open_app`, `wait`, or another action"))
+        XCTAssertTrue(wirePrompt.contains("For overview queries (calendars, lists, tables)"))
 
-        // Name-only fallback works when bundleID is empty
-        XCTAssertEqual(ToolSchemas.shortcutProfile(bundleID: "", appName: "Microsoft Teams")?.appDisplayName, "Microsoft Teams")
+        // Enriched user message omits hardcoded app shortcut blocks
+        let enriched = AgentSession.formatEnrichedUserMessage(
+            prompt: "看下本周三的会议",
+            app: AppIdentity(name: "Microsoft Teams", bundleID: "com.microsoft.teams2", pid: 4201)
+        )
+        XCTAssertTrue(enriched.contains("[Frontmost app: Microsoft Teams]"))
+        XCTAssertFalse(enriched.contains("[Active App Shortcuts"))
+        XCTAssertFalse(enriched.contains("Cmd+4"))
 
-        // System prompt injects frontmost app shortcuts AND anti-duplicate-click rule
-        let prompt = ToolSchemas.systemPrompt(frontmostBundleID: "com.microsoft.teams2", frontmostAppName: "Microsoft Teams")
-        XCTAssertTrue(prompt.contains("Cmd+4"))
-        XCTAssertTrue(prompt.contains("Anti-duplicate-click rule"))
-        XCTAssertTrue(prompt.contains("NEVER repeat a click merely because a UI transition animation"))
-
-        // RealtimeClient session.update payload embeds dynamic shortcut prompt
+        // RealtimeClient session.update payload embeds anti-duplicate-click rule without hardcoded Slack Cmd+K table
         let payload = RealtimeClient.makeSessionUpdatePayload(
             config: EnvConfig.shared,
             isVoiceLive: true,
@@ -767,7 +762,8 @@ final class ActionGateAndElectronAXTests: XCTestCase {
         )
         let sessionObj = payload["session"] as? [String: Any]
         let instructions = sessionObj?["instructions"] as? String ?? ""
-        XCTAssertTrue(instructions.contains("Cmd+K"))
+        XCTAssertFalse(instructions.contains("[Active App Shortcuts"))
+        XCTAssertFalse(instructions.contains("Cmd+K"))
         XCTAssertTrue(instructions.contains("Anti-duplicate-click rule"))
     }
 
