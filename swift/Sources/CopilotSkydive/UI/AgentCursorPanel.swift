@@ -204,6 +204,10 @@ public final class AgentCursorPanelController {
     private var targetTipPoint: CGPoint
     private var velocity: CGPoint = .zero
 
+    /// Reflects whether the floating agent cursor is currently visible (driven by `state.agentCursorVisible`).
+    public var isPanelVisible: Bool { isVisible || (panel.isVisible && panel.alphaValue > 0.01) }
+    internal var panelAlphaValue: CGFloat { panel.alphaValue }
+
     @MainActor
     public init(state: AppState) {
         self.state = state

@@ -56,6 +56,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         state.onToggleVoice = { [weak self] in
             guard let self else { return }
             self.composerPanel.show()
+            self.canvasPanel.alignToActiveScreen()
             self.session.toggleListening()
         }
         state.onToggleMute = { [weak self] in
@@ -68,7 +69,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.session.submitTextPrompt(text)
         }
         state.onFocusText = { [weak self] in
-            self?.composerPanel.focusTextInput()
+            guard let self else { return }
+            self.composerPanel.focusTextInput()
+            self.canvasPanel.alignToActiveScreen()
         }
         state.onReleaseFocus = { [weak self] in
             self?.composerPanel.releaseFocusAndRestoreExternalApp()
@@ -94,16 +97,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menuBar = MenuBarController(
             state: state,
             onToggleComposer: { [weak self] in
-                self?.composerPanel.toggleVisibility()
+                guard let self else { return }
+                self.composerPanel.toggleVisibility()
+                if self.composerPanel.isPanelVisible {
+                    self.canvasPanel.alignToActiveScreen()
+                }
             },
             onFocusText: { [weak self] in
-                self?.composerPanel.focusTextInput()
+                guard let self else { return }
+                self.composerPanel.focusTextInput()
+                self.canvasPanel.alignToActiveScreen()
             }
         )
 
         if let evalOptions {
             canvasPanel.show()
-            agentCursorPanel.show()
+            // Keep AgentCursorPanel hidden until state.agentCursorVisible becomes true via Combine.
             if !evalOptions.dryRun {
                 state.refreshPermissions()
                 if state.permissions.screenRecording {
@@ -136,7 +145,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         composerPanel.show()
         canvasPanel.show()
-        agentCursorPanel.show()
+        // Keep AgentCursorPanel hidden at launch; Combine reveals it only while state.agentCursorVisible is true.
 
         if let variant = demoVariant {
             state.applyDemoState(variant: variant)
@@ -171,6 +180,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         if let composerPanel {
             AppLifecycle.handleDockReopen(state: state, composerPanel: composerPanel)
+            canvasPanel?.alignToActiveScreen()
         }
         return true
     }

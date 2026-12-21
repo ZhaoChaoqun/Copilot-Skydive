@@ -293,6 +293,12 @@ public final class AgentSession {
                 state?.audioPeak = peak
             }
         }
+        // Sync configured voice hotkey label into observable UI state
+        self.state.voiceHotkeyLabel = config.voiceHotkeyDisplayLabel
+        if self.state.phase == .idle {
+            self.state.statusText = "就绪 · \(config.voiceHotkeyDisplayLabel) 唤醒"
+        }
+
         // Wire 24kHz PCM16 chunks -> Realtime WebSocket via L3 P0 audio lane
         self.audio.onPCMChunk = { [weak self] data in
             guard let self else { return }
@@ -410,7 +416,7 @@ public final class AgentSession {
         state.agentCursorVisible = false
         state.agentActionLabel = nil
         state.phase = .idle
-        state.statusText = "就绪 · ⌥Space 唤醒"
+        state.statusText = "就绪 · \(config.voiceHotkeyDisplayLabel) 唤醒"
         finalizeSessionRecorderIfNeeded(outcome: "completed")
         Task {
             await visionPipeline.stopBackgroundRadar()

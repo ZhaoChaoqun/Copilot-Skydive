@@ -179,7 +179,7 @@ private struct NotesWindowView: View {
             Text("暂无历史笔记")
                 .font(.system(size: 15, weight: .semibold, design: .rounded))
                 .foregroundStyle(palette.primaryText)
-            Text("通过 ⌥Space 语音对话或 ⌥K 键入指令后，\n问答记录与摘要将自动归档在此处。")
+            Text("通过 \(state.voiceHotkeyLabel) 语音对话或 ⌥K 键入指令后，\n问答记录与摘要将自动归档在此处。")
                 .font(.system(size: 12.5))
                 .foregroundStyle(palette.secondaryText)
                 .multilineTextAlignment(.center)

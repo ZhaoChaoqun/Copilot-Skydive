@@ -89,7 +89,7 @@ public final class DesktopCanvasPanelController {
     public init(state: AppState) {
         self.state = state
 
-        let screenFrame = (NSScreen.main ?? NSScreen.screens.first)?.frame
+        let screenFrame = ActiveDisplayResolver.currentActiveScreen()?.frame
             ?? CGRect(x: 0, y: 0, width: 1512, height: 982)
         let primaryHeight = NSScreen.screens.first?.frame.height ?? screenFrame.height
         let geometry = CanvasGeometryModel(panelFrame: screenFrame, primaryScreenHeight: primaryHeight)
@@ -248,6 +248,18 @@ public final class DesktopCanvasPanelController {
             }
             .store(in: &cancellables)
 
+        Publishers.Merge(
+            state.$highlights.map { !$0.isEmpty }.eraseToAnyPublisher(),
+            state.$clickRipples.map { !$0.isEmpty }.eraseToAnyPublisher()
+        )
+        .filter { $0 }
+        .sink { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.updateScreenGeometry()
+            }
+        }
+        .store(in: &cancellables)
+
         NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)
             .sink { [weak self] _ in
                 Task { @MainActor [weak self] in
@@ -260,7 +272,11 @@ public final class DesktopCanvasPanelController {
     // MARK: - Layout & Visibility Synchronization
 
     private func activeScreen() -> NSScreen? {
-        NSScreen.main ?? NSScreen.screens.first
+        ActiveDisplayResolver.currentActiveScreen()
+    }
+
+    public func alignToActiveScreen(animated: Bool = false) {
+        updateAllFrames(animated: animated)
     }
 
     private func updateScreenGeometry() {
@@ -288,6 +304,7 @@ public final class DesktopCanvasPanelController {
 
     private func syncAnswerPanelVisibility(animated: Bool) {
         if shouldShowAnswerPlatter() {
+            updateScreenGeometry()
             layoutAnswerPanel(animated: animated && answerPlatterPanel.isVisible)
             if !answerPlatterPanel.isVisible {
                 applyOverlaySharingType(to: answerPlatterPanel)
@@ -300,6 +317,7 @@ public final class DesktopCanvasPanelController {
 
     private func syncCardsPanelVisibility(animated: Bool) {
         if shouldShowPinnedCards() {
+            updateScreenGeometry()
             layoutCardsPanel(animated: animated && pinnedCardsPanel.isVisible)
             if !pinnedCardsPanel.isVisible {
                 applyOverlaySharingType(to: pinnedCardsPanel)

@@ -1,4 +1,5 @@
 import AppKit
+import Carbon
 import CoreGraphics
 import Foundation
 import SwiftUI
@@ -214,5 +215,180 @@ final class UILayoutAndAppearanceTests: XCTestCase {
         XCTAssertEqual(state.submitInkTrigger, initialTrigger + 1)
         state.triggerSubmittedInk()
         XCTAssertEqual(state.submitInkTrigger, initialTrigger + 2)
+    }
+
+    func testVoiceHotkeyDefaultAndEnvConfigOverrides() {
+        // Default: Option + Shift + Space (⌥⇧Space) — avoids native ChatGPT Skydive (⌥Space) & macOS input switch (⌃Space)
+        let defaultConfig = EnvConfig(values: [:])
+        XCTAssertEqual(defaultConfig.voiceHotkey.keyCode, UInt32(kVK_Space))
+        XCTAssertEqual(defaultConfig.voiceHotkey.carbonModifiers, UInt32(optionKey | shiftKey))
+        XCTAssertEqual(defaultConfig.voiceHotkeyDisplayLabel, "⌥⇧Space")
+        XCTAssertEqual(defaultConfig.voiceHotkey.normalizedRaw, "opt+shift+space")
+
+        // Flexible text & symbol inputs
+        let humanReadable = EnvConfig(values: ["SKYDIVE_VOICE_HOTKEY": "Option + Shift + Space"])
+        XCTAssertEqual(humanReadable.voiceHotkey, VoiceHotkeySpec.defaultSpec)
+
+        let symbolInput = EnvConfig(values: ["SKYDIVE_VOICE_HOTKEY": "⌥⇧Space"])
+        XCTAssertEqual(symbolInput.voiceHotkey, VoiceHotkeySpec.defaultSpec)
+
+        let ctrlShiftSpace = EnvConfig(values: ["SKYDIVE_VOICE_HOTKEY": "ctrl+shift+space"])
+        XCTAssertEqual(ctrlShiftSpace.voiceHotkey.keyCode, UInt32(kVK_Space))
+        XCTAssertEqual(ctrlShiftSpace.voiceHotkey.carbonModifiers, UInt32(controlKey | shiftKey))
+        XCTAssertEqual(ctrlShiftSpace.voiceHotkeyDisplayLabel, "⌃⇧Space")
+
+        let ctrlSpace = EnvConfig(values: ["SKYDIVE_VOICE_HOTKEY": "ctrl+space"])
+        XCTAssertEqual(ctrlSpace.voiceHotkey.keyCode, UInt32(kVK_Space))
+        XCTAssertEqual(ctrlSpace.voiceHotkey.carbonModifiers, UInt32(controlKey))
+        XCTAssertEqual(ctrlSpace.voiceHotkeyDisplayLabel, "⌃Space")
+
+        let optSpace = EnvConfig(values: ["SKYDIVE_VOICE_HOTKEY": "opt+space"])
+        XCTAssertEqual(optSpace.voiceHotkey.keyCode, UInt32(kVK_Space))
+        XCTAssertEqual(optSpace.voiceHotkey.carbonModifiers, UInt32(optionKey))
+        XCTAssertEqual(optSpace.voiceHotkeyDisplayLabel, "⌥Space")
+
+        let cmdShiftV = EnvConfig(values: ["SKYDIVE_VOICE_HOTKEY": "cmd+shift+v"])
+        XCTAssertEqual(cmdShiftV.voiceHotkey.keyCode, UInt32(kVK_ANSI_V))
+        XCTAssertEqual(cmdShiftV.voiceHotkey.carbonModifiers, UInt32(cmdKey | shiftKey))
+        XCTAssertEqual(cmdShiftV.voiceHotkeyDisplayLabel, "⇧⌘V")
+
+        // Invalid or bare-key values fall back safely to default ⌥⇧Space
+        XCTAssertEqual(VoiceHotkeySpec.parse(""), VoiceHotkeySpec.defaultSpec)
+        XCTAssertEqual(VoiceHotkeySpec.parse("space"), VoiceHotkeySpec.defaultSpec)
+        XCTAssertEqual(VoiceHotkeySpec.parse("opt+notakey"), VoiceHotkeySpec.defaultSpec)
+    }
+
+    @MainActor
+    func testVoiceHotkeyMenuBarAndMicTooltipLabels() {
+        _ = NSApplication.shared
+        let defaultState = AppState()
+        let defaultMenuBar = MenuBarController(
+            state: defaultState,
+            config: EnvConfig(values: [:]),
+            onToggleComposer: {},
+            onFocusText: {}
+        )
+        XCTAssertEqual(defaultMenuBar.voiceHotkey, VoiceHotkeySpec.defaultSpec)
+        XCTAssertTrue((defaultMenuBar.voiceMenuTitle ?? "").contains("⌥⇧Space"))
+        XCTAssertFalse((defaultMenuBar.voiceMenuTitle ?? "").contains("(⌥Space)"))
+
+        let customConfig = EnvConfig(values: ["SKYDIVE_VOICE_HOTKEY": "ctrl+shift+space"])
+        let customMenuBar = MenuBarController(
+            state: AppState(),
+            config: customConfig,
+            onToggleComposer: {},
+            onFocusText: {}
+        )
+        XCTAssertTrue((customMenuBar.voiceMenuTitle ?? "").contains("⌃⇧Space"))
+
+        let defaultMic = VoiceMicButtonPresentation.resolve(isVoiceActive: false, isMuted: false)
+        XCTAssertTrue(defaultMic.helpText.contains("⌥⇧Space"))
+        let customMic = VoiceMicButtonPresentation.resolve(
+            isVoiceActive: true,
+            isMuted: false,
+            hotkeyLabel: customConfig.voiceHotkeyDisplayLabel
+        )
+        XCTAssertTrue(customMic.helpText.contains("⌃⇧Space"))
+    }
+
+    func testMultiMonitorActiveDisplayResolutionAndRepositionPolicy() {
+        let laptop = ActiveDisplayResolver.ScreenDescriptor(
+            frame: CGRect(x: 0, y: 0, width: 1512, height: 982),
+            visibleFrame: CGRect(x: 0, y: 40, width: 1512, height: 904)
+        )
+        let external = ActiveDisplayResolver.ScreenDescriptor(
+            frame: CGRect(x: 1512, y: 0, width: 2560, height: 1440),
+            visibleFrame: CGRect(x: 1512, y: 0, width: 2560, height: 1415)
+        )
+        let screens = [laptop, external]
+
+        // Cursor on external monitor -> resolves index 1 and anchors at external top-center
+        let extIndex = ActiveDisplayResolver.activeScreenIndex(
+            mouseLocation: CGPoint(x: 2400, y: 720),
+            screens: screens,
+            mainScreenIndex: 0
+        )
+        XCTAssertEqual(extIndex, 1)
+        let extAnchor = ActiveDisplayResolver.topCenterAnchor(for: external.visibleFrame)
+        XCTAssertEqual(extAnchor.x, external.visibleFrame.midX, accuracy: 0.5)
+        XCTAssertEqual(
+            extAnchor.y,
+            external.visibleFrame.maxY - ComposerPanelController.Metrics.topMenuBarGap + ComposerPanelController.Metrics.padTop,
+            accuracy: 0.5
+        )
+
+        // Cursor on laptop display -> resolves index 0
+        let laptopIndex = ActiveDisplayResolver.activeScreenIndex(
+            mouseLocation: CGPoint(x: 600, y: 500),
+            screens: screens,
+            mainScreenIndex: 1
+        )
+        XCTAssertEqual(laptopIndex, 0)
+
+        // Out-of-bounds cursor falls back to mainScreenIndex, then index 0
+        XCTAssertEqual(
+            ActiveDisplayResolver.activeScreenIndex(
+                mouseLocation: CGPoint(x: -500, y: -500),
+                screens: screens,
+                mainScreenIndex: 1
+            ),
+            1
+        )
+        XCTAssertEqual(
+            ActiveDisplayResolver.activeScreenIndex(
+                mouseLocation: CGPoint(x: -500, y: -500),
+                screens: screens,
+                mainScreenIndex: nil
+            ),
+            0
+        )
+
+        // Reposition policy:
+        // 1) Hidden panel always repositions to active screen under cursor
+        XCTAssertTrue(
+            ActiveDisplayResolver.shouldRepositionToActiveScreen(
+                hasPositionedOnce: true,
+                isPanelVisible: false,
+                currentPanelCenter: CGPoint(x: 2000, y: 900),
+                activeScreen: external
+            )
+        )
+        // 2) Visible panel on laptop while active screen is external -> repositions to external
+        XCTAssertTrue(
+            ActiveDisplayResolver.shouldRepositionToActiveScreen(
+                hasPositionedOnce: true,
+                isPanelVisible: true,
+                currentPanelCenter: CGPoint(x: 756, y: 800),
+                activeScreen: external
+            )
+        )
+        // 3) Visible panel already dragged on external screen while active screen is still external -> preserve manual drag
+        XCTAssertFalse(
+            ActiveDisplayResolver.shouldRepositionToActiveScreen(
+                hasPositionedOnce: true,
+                isPanelVisible: true,
+                currentPanelCenter: CGPoint(x: 2900, y: 600),
+                activeScreen: external
+            )
+        )
+    }
+
+    @MainActor
+    func testAgentCursorPanelHiddenByDefaultUntilStateBecomesVisible() {
+        _ = NSApplication.shared
+        let state = AppState()
+        XCTAssertFalse(state.agentCursorVisible)
+
+        let controller = AgentCursorPanelController(state: state)
+        XCTAssertFalse(controller.isPanelVisible, "Agent cursor must stay hidden at launch when agentCursorVisible is false")
+        XCTAssertEqual(controller.panelAlphaValue, 0.0, accuracy: 0.001)
+
+        // Setting state.agentCursorVisible = true reveals the cursor reactively
+        state.agentCursorVisible = true
+        XCTAssertTrue(controller.isPanelVisible)
+
+        // Clearing state.agentCursorVisible hides it again
+        state.agentCursorVisible = false
+        XCTAssertFalse(controller.isPanelVisible)
     }
 }

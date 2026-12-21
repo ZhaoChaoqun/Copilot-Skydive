@@ -526,7 +526,8 @@ public final class AppState: ObservableObject {
     @Published public var isMuted: Bool = false
     @Published public var isDemoMode: Bool = false
 
-    @Published public var statusText: String = "就绪 · ⌥Space 唤醒"
+    @Published public var voiceHotkeyLabel: String = EnvConfig.shared.voiceHotkeyDisplayLabel
+    @Published public var statusText: String = "就绪 · \(EnvConfig.shared.voiceHotkeyDisplayLabel) 唤醒"
     @Published public var backendLabel: String = "Voice Live"
     @Published public var composerText: String = ""
     @Published public var liveTranscript: String = ""
@@ -672,7 +673,7 @@ public final class AppState: ObservableObject {
         lastError = nil
         isTextComposing = false
         phase = .idle
-        statusText = "就绪 · ⌥Space 唤醒"
+        statusText = "就绪 · \(voiceHotkeyLabel) 唤醒"
         activeTask = nil
         queuedTasks = []
         waitingInputTasks = []

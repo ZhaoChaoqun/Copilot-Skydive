@@ -1,4 +1,178 @@
+import Carbon
 import Foundation
+
+/// Parsed macOS Carbon global hotkey specification (default `opt+shift+space` -> `⌥⇧Space`).
+public struct VoiceHotkeySpec: Equatable, Sendable {
+    public static let defaultRaw = "opt+shift+space"
+    public static let defaultSpec = VoiceHotkeySpec(
+        keyCode: UInt32(kVK_Space),
+        carbonModifiers: UInt32(optionKey | shiftKey),
+        displayLabel: "⌥⇧Space",
+        normalizedRaw: "opt+shift+space"
+    )
+
+    public let keyCode: UInt32
+    public let carbonModifiers: UInt32
+    public let displayLabel: String
+    public let normalizedRaw: String
+
+    public init(
+        keyCode: UInt32,
+        carbonModifiers: UInt32,
+        displayLabel: String,
+        normalizedRaw: String
+    ) {
+        self.keyCode = keyCode
+        self.carbonModifiers = carbonModifiers
+        self.displayLabel = displayLabel
+        self.normalizedRaw = normalizedRaw
+    }
+
+    /// Parses a hotkey string such as `"opt+shift+space"`, `"Option + Shift + Space"`,
+    /// `"ctrl+shift+space"`, `"ctrl+space"`, `"opt+space"`, or `"⌥⇧Space"`.
+    /// Falls back safely to `defaultSpec` (`⌥⇧Space`) when empty or invalid.
+    public static func parse(_ raw: String?) -> VoiceHotkeySpec {
+        guard let raw else { return defaultSpec }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return defaultSpec }
+
+        let expanded = trimmed
+            .replacingOccurrences(of: "⌃", with: " ctrl ")
+            .replacingOccurrences(of: "⌥", with: " opt ")
+            .replacingOccurrences(of: "⇧", with: " shift ")
+            .replacingOccurrences(of: "⌘", with: " cmd ")
+
+        let rawTokens = expanded
+            .lowercased()
+            .components(separatedBy: CharacterSet(charactersIn: "+- \t"))
+            .filter { !$0.isEmpty }
+
+        guard !rawTokens.isEmpty else { return defaultSpec }
+
+        var hasCtrl = false
+        var hasOpt = false
+        var hasShift = false
+        var hasCmd = false
+        var keySpec: (code: UInt32, display: String, raw: String)? = nil
+
+        for token in rawTokens {
+            switch token {
+            case "ctrl", "control":
+                hasCtrl = true
+            case "opt", "option", "alt":
+                hasOpt = true
+            case "shift":
+                hasShift = true
+            case "cmd", "command", "meta", "super":
+                hasCmd = true
+            default:
+                // Only one trigger key is permitted; reject ambiguous/unknown tokens.
+                guard keySpec == nil, let mapped = mapKeyToken(token) else {
+                    return defaultSpec
+                }
+                keySpec = mapped
+            }
+        }
+
+        var modifiers: UInt32 = 0
+        var displayPrefix = ""
+        var rawParts: [String] = []
+        if hasCtrl {
+            modifiers |= UInt32(controlKey)
+            displayPrefix += "⌃"
+            rawParts.append("ctrl")
+        }
+        if hasOpt {
+            modifiers |= UInt32(optionKey)
+            displayPrefix += "⌥"
+            rawParts.append("opt")
+        }
+        if hasShift {
+            modifiers |= UInt32(shiftKey)
+            displayPrefix += "⇧"
+            rawParts.append("shift")
+        }
+        if hasCmd {
+            modifiers |= UInt32(cmdKey)
+            displayPrefix += "⌘"
+            rawParts.append("cmd")
+        }
+
+        // Require at least one modifier and one valid trigger key so bare keys never hijack typing.
+        guard modifiers != 0, let key = keySpec else {
+            return defaultSpec
+        }
+
+        rawParts.append(key.raw)
+        return VoiceHotkeySpec(
+            keyCode: key.code,
+            carbonModifiers: modifiers,
+            displayLabel: displayPrefix + key.display,
+            normalizedRaw: rawParts.joined(separator: "+")
+        )
+    }
+
+    private static func mapKeyToken(_ token: String) -> (code: UInt32, display: String, raw: String)? {
+        switch token {
+        case "space", "spacebar":
+            return (UInt32(kVK_Space), "Space", "space")
+        case "return", "enter":
+            return (UInt32(kVK_Return), "↩", "return")
+        case "tab":
+            return (UInt32(kVK_Tab), "⇥", "tab")
+        case "f1": return (UInt32(kVK_F1), "F1", "f1")
+        case "f2": return (UInt32(kVK_F2), "F2", "f2")
+        case "f3": return (UInt32(kVK_F3), "F3", "f3")
+        case "f4": return (UInt32(kVK_F4), "F4", "f4")
+        case "f5": return (UInt32(kVK_F5), "F5", "f5")
+        case "f6": return (UInt32(kVK_F6), "F6", "f6")
+        case "f7": return (UInt32(kVK_F7), "F7", "f7")
+        case "f8": return (UInt32(kVK_F8), "F8", "f8")
+        case "f9": return (UInt32(kVK_F9), "F9", "f9")
+        case "f10": return (UInt32(kVK_F10), "F10", "f10")
+        case "f11": return (UInt32(kVK_F11), "F11", "f11")
+        case "f12": return (UInt32(kVK_F12), "F12", "f12")
+        case "a": return (UInt32(kVK_ANSI_A), "A", "a")
+        case "b": return (UInt32(kVK_ANSI_B), "B", "b")
+        case "c": return (UInt32(kVK_ANSI_C), "C", "c")
+        case "d": return (UInt32(kVK_ANSI_D), "D", "d")
+        case "e": return (UInt32(kVK_ANSI_E), "E", "e")
+        case "f": return (UInt32(kVK_ANSI_F), "F", "f")
+        case "g": return (UInt32(kVK_ANSI_G), "G", "g")
+        case "h": return (UInt32(kVK_ANSI_H), "H", "h")
+        case "i": return (UInt32(kVK_ANSI_I), "I", "i")
+        case "j": return (UInt32(kVK_ANSI_J), "J", "j")
+        case "k": return (UInt32(kVK_ANSI_K), "K", "k")
+        case "l": return (UInt32(kVK_ANSI_L), "L", "l")
+        case "m": return (UInt32(kVK_ANSI_M), "M", "m")
+        case "n": return (UInt32(kVK_ANSI_N), "N", "n")
+        case "o": return (UInt32(kVK_ANSI_O), "O", "o")
+        case "p": return (UInt32(kVK_ANSI_P), "P", "p")
+        case "q": return (UInt32(kVK_ANSI_Q), "Q", "q")
+        case "r": return (UInt32(kVK_ANSI_R), "R", "r")
+        case "s": return (UInt32(kVK_ANSI_S), "S", "s")
+        case "t": return (UInt32(kVK_ANSI_T), "T", "t")
+        case "u": return (UInt32(kVK_ANSI_U), "U", "u")
+        case "v": return (UInt32(kVK_ANSI_V), "V", "v")
+        case "w": return (UInt32(kVK_ANSI_W), "W", "w")
+        case "x": return (UInt32(kVK_ANSI_X), "X", "x")
+        case "y": return (UInt32(kVK_ANSI_Y), "Y", "y")
+        case "z": return (UInt32(kVK_ANSI_Z), "Z", "z")
+        case "0": return (UInt32(kVK_ANSI_0), "0", "0")
+        case "1": return (UInt32(kVK_ANSI_1), "1", "1")
+        case "2": return (UInt32(kVK_ANSI_2), "2", "2")
+        case "3": return (UInt32(kVK_ANSI_3), "3", "3")
+        case "4": return (UInt32(kVK_ANSI_4), "4", "4")
+        case "5": return (UInt32(kVK_ANSI_5), "5", "5")
+        case "6": return (UInt32(kVK_ANSI_6), "6", "6")
+        case "7": return (UInt32(kVK_ANSI_7), "7", "7")
+        case "8": return (UInt32(kVK_ANSI_8), "8", "8")
+        case "9": return (UInt32(kVK_ANSI_9), "9", "9")
+        default:
+            return nil
+        }
+    }
+}
 
 /// Loads runtime configuration from process environment and `.env` files
 /// (current working directory, project root next to app bundle, or ~/Library/Application Support/CopilotSkydive/.env).
@@ -130,6 +304,9 @@ public struct EnvConfig: Sendable {
     public var autoRecord: Bool { bool("SKYDIVE_AUTO_RECORD", default: true) }
     public var recordDir: String? { self["SKYDIVE_RECORD_DIR"] }
     public var recordAudio: Bool { bool("SKYDIVE_RECORD_AUDIO", default: true) }
+    /// Global voice summon hotkey (`SKYDIVE_VOICE_HOTKEY`, default `opt+shift+space` / `⌥⇧Space`).
+    public var voiceHotkey: VoiceHotkeySpec { VoiceHotkeySpec.parse(self["SKYDIVE_VOICE_HOTKEY"]) }
+    public var voiceHotkeyDisplayLabel: String { voiceHotkey.displayLabel }
 
     // Tiered Vision Pipeline (L0-L3) settings
     public var visionTieredEnabled: Bool { bool("COPILOT_VISION_TIERED_ENABLED", default: true) }
