@@ -395,11 +395,7 @@ private final class TransparentOrbMTKView: MTKView {
         self.preferredDimension = dimension
         super.init(frame: frameRect, device: device)
         wantsLayer = true
-        layer?.isOpaque = false
-        layer?.backgroundColor = NSColor.clear.cgColor
-        if let metalLayer = layer as? CAMetalLayer {
-            metalLayer.isOpaque = false
-        }
+        enforceTransparency()
     }
 
     @available(*, unavailable)
@@ -415,10 +411,20 @@ private final class TransparentOrbMTKView: MTKView {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        enforceTransparency()
+    }
+
+    override func layout() {
+        super.layout()
+        enforceTransparency()
+    }
+
+    private func enforceTransparency() {
         layer?.isOpaque = false
         layer?.backgroundColor = NSColor.clear.cgColor
         if let metalLayer = layer as? CAMetalLayer {
             metalLayer.isOpaque = false
+            metalLayer.backgroundColor = NSColor.clear.cgColor
         }
     }
 }

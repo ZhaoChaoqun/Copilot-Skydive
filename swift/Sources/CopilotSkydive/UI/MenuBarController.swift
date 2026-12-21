@@ -11,8 +11,15 @@ public final class MenuBarController: NSObject {
 
     private var statusItem: NSStatusItem?
     private var statusHeaderItem: NSMenuItem?
+    private var voiceMenuItem: NSMenuItem?
     private var interruptMenuItem: NSMenuItem?
     private var cancellables: Set<AnyCancellable> = []
+
+    @MainActor
+    public var voiceMenuTitle: String? { voiceMenuItem?.title }
+
+    @MainActor
+    public var voiceMenuState: NSControl.StateValue? { voiceMenuItem?.state }
 
     // Carbon global hotkeys & local AppKit Escape monitor
     private let hotKeySignature: OSType = 0x534B5944 // 'SKYD'
@@ -82,11 +89,13 @@ public final class MenuBarController: NSObject {
         menu.addItem(NSMenuItem.separator())
 
         let voiceItem = NSMenuItem(
-            title: "开始 / 停止语音 (⌥Space)",
+            title: "语音输入：已关闭 (⌥Space)",
             action: #selector(handleToggleVoice),
             keyEquivalent: ""
         )
         voiceItem.target = self
+        voiceItem.state = .off
+        voiceMenuItem = voiceItem
         menu.addItem(voiceItem)
 
         let textItem = NSMenuItem(
@@ -148,14 +157,19 @@ public final class MenuBarController: NSObject {
 
     @MainActor
     private func observeState() {
-        state.$phase
-            .receive(on: RunLoop.main)
-            .sink { [weak self] phase in
-                MainActor.assumeIsolated {
-                    self?.updateStatusItem(for: phase)
-                }
+        Publishers.MergeMany(
+            state.$phase.map { _ in () }.eraseToAnyPublisher(),
+            state.$isVoiceActive.map { _ in () }.eraseToAnyPublisher(),
+            state.$isMuted.map { _ in () }.eraseToAnyPublisher()
+        )
+        .receive(on: RunLoop.main)
+        .sink { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.updateStatusItem(for: self.state.phase)
             }
-            .store(in: &cancellables)
+        }
+        .store(in: &cancellables)
     }
 
     @MainActor
@@ -196,6 +210,13 @@ public final class MenuBarController: NSObject {
         }
 
         statusHeaderItem?.title = "Copilot Skydive · \(statusLabel)"
+        if state.isVoiceActive {
+            voiceMenuItem?.state = .on
+            voiceMenuItem?.title = state.isMuted ? "语音输入：已开启·静音 (⌥Space)" : "语音输入：已开启 (⌥Space)"
+        } else {
+            voiceMenuItem?.state = .off
+            voiceMenuItem?.title = "语音输入：已关闭 (⌥Space)"
+        }
         let canInterrupt = (phase == .listening || phase == .thinking || phase == .working || phase == .responding)
         interruptMenuItem?.isEnabled = canInterrupt
     }

@@ -76,6 +76,7 @@ public final class AppState: ObservableObject {
     @Published public var phase: AgentPhase = .idle
     @Published public var isExpanded: Bool = true
     @Published public var isTextComposing: Bool = false
+    @Published public var isVoiceActive: Bool = false
     @Published public var isMuted: Bool = false
     @Published public var isDemoMode: Bool = false
 
@@ -113,6 +114,7 @@ public final class AppState: ObservableObject {
     public var onSubmitText: ((String) -> Void)?
     public var onFocusText: (() -> Void)?
     public var onReleaseFocus: (() -> Void)?
+    public var onDismissOverlay: (() -> Void)?
     public var onOpenNotes: (() -> Void)?
     public var onOpenPermissions: (() -> Void)?
     public var onQuit: (() -> Void)?
@@ -181,6 +183,7 @@ public final class AppState: ObservableObject {
             phase = .listening
             isExpanded = true
             isTextComposing = false
+            isVoiceActive = true
             audioRMS = 0.52
             audioPeak = 0.78
             statusText = "正在聆听…"
@@ -190,12 +193,14 @@ public final class AppState: ObservableObject {
             phase = .composing
             isExpanded = true
             isTextComposing = true
+            isVoiceActive = false
             composerText = "帮我检查当前页面有哪些待办事项？"
-            statusText = "键入指令 · Return 发送"
+            statusText = "键入指令 · Enter 发送"
         case "orb":
             phase = .idle
             isExpanded = false
             isTextComposing = false
+            isVoiceActive = false
             audioRMS = 0.14
             statusText = "就绪"
         default: // "full" showcase

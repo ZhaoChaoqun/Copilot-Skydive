@@ -102,7 +102,7 @@ public struct EnvConfig: Sendable {
     public var sttEngine: String { self["SKYDIVE_STT"] ?? "azure-speech" }
     public var sttLanguage: String { self["SKYDIVE_STT_LANG"] ?? "zh-CN" }
     public var keepScreenshots: Int { max(1, int("SKYDIVE_KEEP_SCREENSHOTS", default: 2)) }
-    public var overlayCapturable: Bool { bool("SKYDIVE_OVERLAY_CAPTURABLE", default: false) }
+    public var overlayCapturable: Bool { bool("SKYDIVE_OVERLAY_CAPTURABLE", default: true) }
     public var debugMode: Bool { bool("SKYDIVE_DEBUG", default: false) }
     public var strictSafety: Bool { bool("SKYDIVE_STRICT_SAFETY", default: false) }
     public var grounderDeployment: String? { self["SKYDIVE_GROUNDER"] }

@@ -124,9 +124,18 @@ public final class ComposerPanelController {
         }
     }
 
+    public var isPanelVisible: Bool { panel.isVisible }
+
+    public func hide() {
+        if state.isTextComposing {
+            releaseFocusAndRestoreExternalApp()
+        }
+        panel.orderOut(nil)
+    }
+
     public func toggleVisibility() {
         if panel.isVisible {
-            panel.orderOut(nil)
+            hide()
         } else {
             show()
         }
@@ -399,12 +408,25 @@ private struct ComposerRootView: View {
     }
 }
 
-// MARK: - Collapsed Orb Mode
+public enum CollapsedOrbStyle {
+    /// Collapsed orb floats purely transparently without a dark circular platter behind it.
+    public static let usesDarkPlatter: Bool = false
+    public static let orbDimension: CGFloat = 64
+    public static let closeButtonDimension: CGFloat = 18
+
+    @MainActor
+    public static func handleCloseTap(state: AppState) {
+        state.onDismissOverlay?()
+    }
+}
+
+// MARK: - Collapsed Orb Mode (Borderless Floating Fluid Orb + Top-Left Close Button)
 
 private struct CollapsedOrbView: View {
     @ObservedObject var state: AppState
     @State private var pulse = false
     @State private var isHovering = false
+    @State private var isCloseHovering = false
 
     private var isActivePhase: Bool {
         switch state.phase {
@@ -426,47 +448,150 @@ private struct CollapsedOrbView: View {
         case .muted:
             return Color.orange
         default:
-            return Color.white
+            return Color(red: 0.38, green: 0.78, blue: 1.0)
         }
     }
 
     var body: some View {
-        Button {
-            withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) {
-                state.isExpanded = true
-            }
-        } label: {
-            ZStack {
-                if isActivePhase {
-                    Circle()
-                        .stroke(ringColor.opacity(pulse ? 0.55 : 0.16), lineWidth: 2.2)
-                        .frame(width: 66, height: 66)
-                        .scaleEffect(pulse ? 1.06 + CGFloat(min(state.audioRMS, 0.8)) * 0.08 : 0.98)
+        ZStack(alignment: .topLeading) {
+            // Purely transparent floating fluid orb (no dark circular platter / black border)
+            Button {
+                withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) {
+                    state.isExpanded = true
                 }
+            } label: {
+                ZStack {
+                    if isActivePhase {
+                        Circle()
+                            .stroke(ringColor.opacity(pulse ? 0.55 : 0.16), lineWidth: 2.0)
+                            .frame(width: 60, height: 60)
+                            .scaleEffect(pulse ? 1.06 + CGFloat(min(state.audioRMS, 0.8)) * 0.08 : 0.98)
+                    }
 
-                LiquidOrbView(
-                    phase: state.phase,
-                    audioLevel: state.audioRMS,
-                    size: 42
+                    LiquidOrbView(
+                        phase: state.phase,
+                        audioLevel: state.audioRMS,
+                        size: CollapsedOrbStyle.orbDimension
+                    )
+                    .scaleEffect(isHovering ? 1.06 : 1.0)
+                    .shadow(color: ringColor.opacity(isActivePhase ? 0.34 : 0.18), radius: 10, y: 2)
+                }
+                .frame(
+                    width: ComposerPanelController.Metrics.orbContentSize.width,
+                    height: ComposerPanelController.Metrics.orbContentSize.height
                 )
-                .scaleEffect(isHovering ? 1.05 : 1.0)
+                .contentShape(Circle())
             }
-            .frame(width: 68, height: 68)
-            .contentShape(Circle())
-            .liquidGlassPlatter(cornerRadius: 34, interactive: true)
-        }
-        .buttonStyle(.plain)
-        .onHover { hovering in
-            withAnimation(.easeOut(duration: 0.16)) {
-                isHovering = hovering
+            .buttonStyle(.plain)
+            .onHover { hovering in
+                withAnimation(.easeOut(duration: 0.16)) {
+                    isHovering = hovering
+                }
             }
+            .help("展开 Copilot Skydive")
+
+            // Top-left circular '×' dismiss button (matches native ChatGPT Skydive)
+            Button {
+                CollapsedOrbStyle.handleCloseTap(state: state)
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 8.5, weight: .bold))
+                    .foregroundStyle(Color.white.opacity(isCloseHovering ? 0.98 : 0.80))
+                    .frame(
+                        width: CollapsedOrbStyle.closeButtonDimension,
+                        height: CollapsedOrbStyle.closeButtonDimension
+                    )
+                    .background(
+                        Circle()
+                            .fill(Color(white: 0.16, opacity: isCloseHovering ? 0.86 : 0.52))
+                            .overlay(
+                                Circle()
+                                    .strokeBorder(
+                                        Color.white.opacity(isCloseHovering ? 0.44 : 0.24),
+                                        lineWidth: 0.75
+                                    )
+                            )
+                            .shadow(color: Color.black.opacity(0.24), radius: 3, y: 1)
+                    )
+                    .scaleEffect(isCloseHovering ? 1.08 : 1.0)
+            }
+            .buttonStyle(.plain)
+            .offset(x: 1, y: 1)
+            .onHover { hovering in
+                withAnimation(.easeOut(duration: 0.14)) {
+                    isCloseHovering = hovering
+                }
+            }
+            .help("隐藏悬浮球")
         }
+        .frame(
+            width: ComposerPanelController.Metrics.orbContentSize.width,
+            height: ComposerPanelController.Metrics.orbContentSize.height
+        )
         .onAppear {
             withAnimation(.easeInOut(duration: 1.4).repeatForever(autoreverses: true)) {
                 pulse = true
             }
         }
-        .help("展开 Copilot Skydive")
+    }
+}
+
+public struct VoiceMicButtonPresentation: Equatable, Sendable {
+    public let systemName: String
+    public let isLit: Bool
+    public let isMutedStyle: Bool
+    public let helpText: String
+
+    public static func resolve(isVoiceActive: Bool, isMuted: Bool) -> VoiceMicButtonPresentation {
+        if !isVoiceActive {
+            return VoiceMicButtonPresentation(
+                systemName: "mic",
+                isLit: false,
+                isMutedStyle: false,
+                helpText: "开启语音对话 (⌥Space)"
+            )
+        }
+        if isMuted {
+            return VoiceMicButtonPresentation(
+                systemName: "mic.slash.fill",
+                isLit: false,
+                isMutedStyle: true,
+                helpText: "语音已静音 · 点击停止语音 (⌥Space)"
+            )
+        }
+        return VoiceMicButtonPresentation(
+            systemName: "mic.fill",
+            isLit: true,
+            isMutedStyle: false,
+            helpText: "停止语音对话 (⌥Space)"
+        )
+    }
+
+    @MainActor
+    public static func handleVoiceButtonTap(state: AppState) {
+        if !state.isVoiceActive && state.isTextComposing {
+            state.isTextComposing = false
+            state.onReleaseFocus?()
+        }
+        state.onToggleVoice?()
+    }
+
+    @MainActor
+    public static func handleKeyboardButtonTap(state: AppState) {
+        if state.isTextComposing {
+            state.isTextComposing = false
+            if state.phase == .composing {
+                state.phase = state.isVoiceActive ? (state.isMuted ? .muted : .listening) : .idle
+            }
+            state.onReleaseFocus?()
+        } else if let focus = state.onFocusText {
+            focus()
+        } else {
+            state.isTextComposing = true
+            if state.phase == .idle {
+                state.phase = .composing
+            }
+        }
     }
 }
 
@@ -481,7 +606,7 @@ private struct ExpandedPillView: View {
     }
 
     private var showMuteControl: Bool {
-        state.phase == .listening || state.phase == .muted || state.isMuted
+        state.isVoiceActive
     }
 
     private var pillCornerRadius: CGFloat {
@@ -529,7 +654,7 @@ private struct ExpandedPillView: View {
                         .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(Color.white.opacity(0.65))
 
-                    TextField("输入指令或提问，按 Return 发送…", text: $state.composerText)
+                    TextField("输入指令或提问，按 Enter 发送…", text: $state.composerText)
                         .textFieldStyle(.plain)
                         .font(.system(size: 13.5, weight: .regular))
                         .foregroundStyle(Color.white.opacity(0.95))
@@ -560,7 +685,7 @@ private struct ExpandedPillView: View {
                     }
                     .buttonStyle(.plain)
                     .disabled(trimmedInput.isEmpty)
-                    .help("发送指令 (Return)")
+                    .help("发送指令 (Enter)")
                 }
                 .padding(.horizontal, 12)
                 .frame(height: 38)
@@ -616,7 +741,7 @@ private struct ExpandedPillView: View {
             .contentShape(Circle())
         }
         .buttonStyle(.plain)
-        .help(state.phase == .listening ? "停止语音会话" : "开启语音会话")
+        .help(state.isVoiceActive ? "停止语音会话 (⌥Space)" : "开启语音会话 (⌥Space)")
     }
 
     @ViewBuilder
@@ -688,7 +813,7 @@ private struct ExpandedPillView: View {
 
     private var primaryCenterText: String {
         if state.isTextComposing {
-            return state.statusText.isEmpty ? "键入指令 · Return 发送" : state.statusText
+            return state.statusText.isEmpty ? "键入指令 · Enter 发送" : state.statusText
         }
         return state.statusText
     }
@@ -704,43 +829,48 @@ private struct ExpandedPillView: View {
     }
 
     private var rightControls: some View {
-        HStack(spacing: 6) {
-            // Keyboard / Voice toggle
+        let micUI = VoiceMicButtonPresentation.resolve(
+            isVoiceActive: state.isVoiceActive,
+            isMuted: state.isMuted
+        )
+        let micTint: Color? = micUI.isLit
+            ? Color(red: 0.16, green: 0.78, blue: 1.0)
+            : (micUI.isMutedStyle ? Color.orange : nil)
+
+        return HStack(spacing: 6) {
+            // Voice toggle button (ALWAYS visible; ONLY lit when voice is actively recording)
             GlassCircleIconButton(
-                systemName: state.isTextComposing ? "mic.fill" : "keyboard",
-                tint: state.isTextComposing ? Color(red: 0.25, green: 0.72, blue: 1.0) : nil,
-                helpText: state.isTextComposing ? "切换到语音模式" : "键入文字指令"
+                systemName: micUI.systemName,
+                tint: micTint,
+                isProminentTint: micUI.isLit,
+                helpText: micUI.helpText
             ) {
-                if state.isTextComposing {
-                    withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
-                        state.isTextComposing = false
-                        if state.phase == .composing {
-                            state.phase = .idle
-                        }
-                    }
-                    state.onReleaseFocus?()
-                } else {
-                    if let focus = state.onFocusText {
-                        focus()
-                    } else {
-                        withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
-                            state.isTextComposing = true
-                            if state.phase == .idle {
-                                state.phase = .composing
-                            }
-                        }
-                    }
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
+                    VoiceMicButtonPresentation.handleVoiceButtonTap(state: state)
                 }
             }
 
-            // Mute toggle (when listening or muted)
+            // Mute toggle (shown only while voice session is active)
             if showMuteControl {
                 GlassCircleIconButton(
-                    systemName: state.isMuted || state.phase == .muted ? "mic.slash.fill" : "mic.fill",
-                    tint: state.isMuted || state.phase == .muted ? Color.orange : nil,
+                    systemName: state.isMuted ? "speaker.slash.fill" : "mic.slash",
+                    tint: state.isMuted ? Color.orange : nil,
+                    isProminentTint: state.isMuted,
                     helpText: state.isMuted ? "取消静音" : "静音麦克风"
                 ) {
                     state.onToggleMute?()
+                }
+            }
+
+            // Keyboard / text composer toggle (ALWAYS visible; highlighted when composing)
+            GlassCircleIconButton(
+                systemName: "keyboard",
+                tint: state.isTextComposing ? Color(red: 0.25, green: 0.72, blue: 1.0) : nil,
+                isProminentTint: state.isTextComposing,
+                helpText: state.isTextComposing ? "收起文字输入框 (Esc)" : "键入文字指令 (⌥K)"
+            ) {
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
+                    VoiceMicButtonPresentation.handleKeyboardButtonTap(state: state)
                 }
             }
 

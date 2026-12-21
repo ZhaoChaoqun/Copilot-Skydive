@@ -33,6 +33,7 @@ public protocol RealtimeTransport: Sendable {
 public actor RealtimeClient: RealtimeTransport {
     private let config: EnvConfig
     private let auth: AuthProvider
+    private let outboundSenderOverride: (@Sendable (String) async throws -> Void)?
     private var session: URLSession?
     private var task: URLSessionWebSocketTask?
     private var receiveLoopTask: Task<Void, Never>?
@@ -40,9 +41,14 @@ public actor RealtimeClient: RealtimeTransport {
     private var eventHandler: (@Sendable (RealtimeEvent) -> Void)?
     private var sentScreenshotItemIDs: [String] = []
 
-    public init(config: EnvConfig = .shared, auth: AuthProvider? = nil) {
+    public init(
+        config: EnvConfig = .shared,
+        auth: AuthProvider? = nil,
+        outboundSenderOverride: (@Sendable (String) async throws -> Void)? = nil
+    ) {
         self.config = config
         self.auth = auth ?? AuthProvider(config: config)
+        self.outboundSenderOverride = outboundSenderOverride
     }
 
     public func setEventHandler(_ handler: @escaping @Sendable (RealtimeEvent) -> Void) {
@@ -158,32 +164,22 @@ public actor RealtimeClient: RealtimeTransport {
     }
 
     public func sendUserText(_ text: String, attachedJPEG: Data? = nil, triggerResponse: Bool = true) async throws {
-        var content: [[String: Any]] = [
-            ["type": "input_text", "text": text]
-        ]
-        var item: [String: Any] = [
-            "type": "message",
-            "role": "user"
-        ]
-        var screenshotItemID: String?
-        if let jpg = attachedJPEG {
-            let itemID = makeItemID(prefix: "img")
-            screenshotItemID = itemID
-            item["id"] = itemID
-            let dataURL = "data:image/jpeg;base64,\(jpg.base64EncodedString())"
-            content.append([
-                "type": "input_image",
-                "image_url": dataURL
-            ])
-        }
-        item["content"] = content
-
+        // Send the user's text as its own permanent item (NEVER added to `sentScreenshotItemIDs`)
+        // so subsequent screenshot pruning can NEVER delete the user's original prompt.
+        let textItemID = makeItemID(prefix: "usr")
         try await sendJSON([
             "type": "conversation.item.create",
-            "item": item
+            "item": [
+                "id": textItemID,
+                "type": "message",
+                "role": "user",
+                "content": [
+                    ["type": "input_text", "text": text]
+                ]
+            ]
         ])
-        if let screenshotItemID {
-            await pruneOldScreenshots(afterAdding: screenshotItemID)
+        if let jpg = attachedJPEG {
+            try await sendScreenAttachment(jpg, caption: "[Current screen attached for user request]")
         }
         if triggerResponse {
             try await createResponse()
@@ -261,11 +257,15 @@ public actor RealtimeClient: RealtimeTransport {
     // MARK: - Low-level WebSocket IO
 
     private func sendJSON(_ obj: [String: Any]) async throws {
+        let data = try JSONSerialization.data(withJSONObject: obj, options: [])
+        guard let text = String(data: data, encoding: .utf8) else { return }
+        if let override = outboundSenderOverride {
+            try await override(text)
+            return
+        }
         guard let ws = task, isConnected else {
             throw NSError(domain: "CopilotSkydive.Realtime", code: -1, userInfo: [NSLocalizedDescriptionKey: "WebSocket 未连接"])
         }
-        let data = try JSONSerialization.data(withJSONObject: obj, options: [])
-        guard let text = String(data: data, encoding: .utf8) else { return }
         try await ws.send(.string(text))
     }
 
