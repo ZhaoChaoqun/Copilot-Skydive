@@ -52,8 +52,13 @@ public struct SpeechOnsetSnapshot: Sendable {
 @MainActor
 public final class AgentSession {
     public let state: AppState
-    public let telemetry: TelemetryLogger
+    public private(set) var telemetry: TelemetryLogger
+    public let taskStore: TaskStore
     public let actionGate: ActionGate
+
+    /// Optional evaluation/observability hooks fired on tool completion and end of a text turn.
+    public var onToolExecuted: ((EvalToolCallRecord) -> Void)?
+    public var onTurnCompleted: ((_ reply: String, _ error: String?) -> Void)?
 
     private let config: EnvConfig
     private let realtime: RealtimeTransport
@@ -65,6 +70,13 @@ public final class AgentSession {
     private let testToolHook: (@Sendable (String, [String: Any]) async -> [String: Any]?)?
     private let micPermissionHook: (@Sendable () async -> Bool)?
     private let audioStartHook: (@Sendable () throws -> Void)?
+    private let dockCheckHook: (@Sendable (CGPoint) -> Bool)?
+    private let clickActionHook: (@Sendable (CGPoint, String, Int, [String]) async -> Void)?
+    private let groundElementHook: (@Sendable (String?, Int?, Double?, Double?, CapturedFrame, pid_t, String?, Bool, [CGPoint]) async -> GroundedPoint?)?
+    private let frontmostAppHook: (@Sendable () -> (name: String, bundleID: String, pid: pid_t))?
+    private let activeWindowHook: (@Sendable (pid_t) -> CGRect?)?
+    private let openAppHook: (@Sendable (String) async -> Result<String, NSError>)?
+    private let listWindowsHook: (@Sendable () -> [WindowEntry])?
 
     private var activeTurnTask: Task<Void, Never>?
     private var speechPrewarmTask: Task<CapturedFrame?, Never>?
@@ -74,6 +86,8 @@ public final class AgentSession {
     private var turnEpoch: UInt64 = 0
     private var responseInFlight = false
     private var pendingResponseCreateAfterDone = false
+    private var activeTurnAwaitingCompletion = false
+    private var turnToolExecutionIndex = 0
 
     public private(set) var speechOnsetSnapshot: SpeechOnsetSnapshot?
     public private(set) var turnDefaultTargetApp: AppIdentity?
@@ -86,6 +100,10 @@ public final class AgentSession {
     private var transcriptBuffer = ""
     private var isVoiceLiveActive = false
     private var sessionStartLogged = false
+    private var storeSessionStarted = false
+    public private(set) var activeTaskID: Int64?
+    private var latestAssistantReply = ""
+    private var voiceTaskHasUserText = false
 
     public var pendingToolCount: Int { pendingToolQueue.count }
     public var isToolRunnerActive: Bool { toolRunnerTask != nil }
@@ -96,13 +114,21 @@ public final class AgentSession {
         realtime: RealtimeTransport? = nil,
         cloudGrounder: CloudGrounder? = nil,
         telemetry: TelemetryLogger = .shared,
+        taskStore: TaskStore? = nil,
         actionGate: ActionGate = .shared,
         captureFrameHook: (@Sendable (Bool) async -> CapturedFrame?)? = nil,
         captureFrameWithWidthHook: (@Sendable (Bool, Int) async -> CapturedFrame?)? = nil,
         frontmostAppProvider: (@Sendable () -> AppIdentity)? = nil,
         testToolHook: (@Sendable (String, [String: Any]) async -> [String: Any]?)? = nil,
         micPermissionHook: (@Sendable () async -> Bool)? = nil,
-        audioStartHook: (@Sendable () throws -> Void)? = nil
+        audioStartHook: (@Sendable () throws -> Void)? = nil,
+        dockCheckHook: (@Sendable (CGPoint) -> Bool)? = nil,
+        clickActionHook: (@Sendable (CGPoint, String, Int, [String]) async -> Void)? = nil,
+        groundElementHook: (@Sendable (String?, Int?, Double?, Double?, CapturedFrame, pid_t, String?, Bool, [CGPoint]) async -> GroundedPoint?)? = nil,
+        frontmostAppHook: (@Sendable () -> (name: String, bundleID: String, pid: pid_t))? = nil,
+        activeWindowHook: (@Sendable (pid_t) -> CGRect?)? = nil,
+        openAppHook: (@Sendable (String) async -> Result<String, NSError>)? = nil,
+        listWindowsHook: (@Sendable () -> [WindowEntry])? = nil
     ) {
         self.state = state
         self.config = config
@@ -111,13 +137,37 @@ public final class AgentSession {
         self.cloudGrounder = cloudGrounder ?? CloudGrounder(config: config, auth: auth)
         self.telemetry = telemetry
         self.actionGate = actionGate
+        if let provided = taskStore {
+            self.taskStore = provided
+        } else if config.dbPath != nil, let configured = try? TaskStore(config: config) {
+            self.taskStore = configured
+        } else if NSClassFromString("XCTestCase") != nil,
+                  let ephemeral = try? TaskStore(inMemory: true) {
+            self.taskStore = ephemeral
+        } else {
+            self.taskStore = .shared
+        }
         self.captureFrameHook = captureFrameHook
         self.captureFrameWithWidthHook = captureFrameWithWidthHook
         self.frontmostAppProvider = frontmostAppProvider
         self.testToolHook = testToolHook
         self.micPermissionHook = micPermissionHook
         self.audioStartHook = audioStartHook
+        self.dockCheckHook = dockCheckHook
+        self.clickActionHook = clickActionHook
+        self.groundElementHook = groundElementHook
+        self.frontmostAppHook = frontmostAppHook
+        self.activeWindowHook = activeWindowHook
+        self.openAppHook = openAppHook
+        self.listWindowsHook = listWindowsHook
         self.audio = AudioCaptureEngine()
+
+        // Initialize local SQLite session, clean expired history, and restore recent tasks into AppState.notes.
+        ensureStoreSessionStarted()
+        _ = try? self.taskStore.purgeExpiredHistory()
+        if state.notes.isEmpty, let recent = try? self.taskStore.recentTasks(limit: 80) {
+            state.hydrateNotes(from: recent, limit: 80)
+        }
 
         // Wire audio level -> Metal shader orb amplitude at 60fps
         self.audio.onAudioLevel = { [weak state] rms, peak in
@@ -232,6 +282,7 @@ public final class AgentSession {
         stopGlobalEscapeMonitor()
         _ = actionGate.inputTracker.releaseAllHeldInputsAtomically()
         cancelExecutionTasks()
+        completeActiveTask(state: .cancelled, reason: .interrupted)
         state.audioRMS = 0
         state.audioPeak = 0
         state.agentCursorVisible = false
@@ -248,6 +299,7 @@ public final class AgentSession {
         _ = actionGate.triggerEmergencyStop(reason: "interrupt")
         actionGate.resetEmergencyStop()
         cancelExecutionTasks()
+        completeActiveTask(state: .cancelled, reason: .interrupted)
         state.agentCursorVisible = false
         state.agentActionLabel = nil
         state.phase = isVoiceLiveActive ? (state.isMuted ? .muted : .listening) : .idle
@@ -272,6 +324,8 @@ public final class AgentSession {
         actionGate.resetEmergencyStop()
         cancelExecutionTasks()
         let epoch = turnEpoch
+        activeTurnAwaitingCompletion = true
+        turnToolExecutionIndex = 0
 
         state.lastUserPrompt = prompt
         state.composerText = ""
@@ -303,27 +357,64 @@ public final class AgentSession {
                 let front = self.currentFrontmostApp()
                 self.turnDefaultTargetApp = front
                 self.telemetry.newTurn(source: "text", prompt: prompt, frontmostApp: front.name)
+                if let jpeg = frame?.jpegData {
+                    _ = self.telemetry.saveScreenshot(jpeg, step: 0, action: "input")
+                }
                 self.telemetry.logUserInput(source: "text", text: prompt, isFinal: true)
 
-                let enriched = Self.formatEnrichedUserMessage(prompt: prompt, app: front)
+                let (_, memoryContext) = self.startNewTask(
+                    request: prompt,
+                    source: .text,
+                    frontmostApp: front.name,
+                    recordUserTextItem: true
+                )
+                let enriched = Self.formatEnrichedUserMessage(
+                    prompt: prompt,
+                    app: front,
+                    memoryContext: memoryContext
+                )
                 self.responseInFlight = true
                 try await self.realtime.sendUserText(enriched, attachedJPEG: frame?.jpegData, triggerResponse: true)
             } catch {
                 guard !Task.isCancelled, self.turnEpoch == epoch else { return }
                 self.responseInFlight = false
+                self.completeActiveTask(state: .failed, reason: .error, summary: error.localizedDescription)
                 self.state.phase = .idle
                 self.state.lastError = error.localizedDescription
                 self.state.statusText = "请求失败"
                 self.state.streamingAnswer = "连接云端实时引擎失败：\(error.localizedDescription)"
                 self.telemetry.logError(error.localizedDescription, context: "submitTextPrompt")
+                self.finishTurnIfAwaiting(reply: self.streamingBuffer, error: error.localizedDescription)
             }
         }
+    }
+
+    public func setTelemetry(_ logger: TelemetryLogger) {
+        telemetry = logger
+        sessionStartLogged = false
+    }
+
+    /// Resets session transport, cached frames, and transient UI between automated evaluation cases.
+    public func resetForNextEvalCase() async {
+        cancelExecutionTasks()
+        completeActiveTask(state: .cancelled, reason: .interrupted)
+        latestFrame = nil
+        prewarmedFrame = nil
+        failedClickCoordsByTarget.removeAll()
+        stepCount = 0
+        turnToolExecutionIndex = 0
+        streamingBuffer = ""
+        transcriptBuffer = ""
+        await realtime.disconnect()
+        state.resetCanvasAndTransientUI()
     }
 
     public func shutdown() {
         stopGlobalEscapeMonitor()
         _ = actionGate.inputTracker.releaseAllHeldInputsAtomically()
         cancelExecutionTasks()
+        completeActiveTask(state: .cancelled, reason: .interrupted)
+        _ = try? taskStore.touchSessionActivity()
         setVoiceLiveActive(false)
         audio.stop()
         ScreenCaptureManager.shared.stopStream()
@@ -356,27 +447,48 @@ public final class AgentSession {
     }
 
     private func currentFrontmostApp() -> AppIdentity {
-        if let provider = frontmostAppProvider {
-            return provider()
-        }
-        let front = AXInspector.shared.frontmostApp()
+        let front = resolveFrontmostApp()
         return AppIdentity(name: front.name, bundleID: front.bundleID, pid: front.pid)
     }
 
-    /// Formats the user prompt with frontmost app metadata + dynamic shortcut context when available.
-    public nonisolated static func formatEnrichedUserMessage(prompt: String, app: AppIdentity) -> String {
-        if let shortcuts = ToolSchemas.shortcutContext(bundleID: app.bundleID, appName: app.name) {
-            return "[Frontmost app: \(app.name)]\n\(shortcuts)\n\(prompt)"
+    /// Formats the user prompt with frontmost app metadata, dynamic shortcut context, and optional local memory context.
+    public nonisolated static func formatEnrichedUserMessage(
+        prompt: String,
+        app: AppIdentity,
+        memoryContext: String = ""
+    ) -> String {
+        let shortcuts = ToolSchemas.shortcutContext(bundleID: app.bundleID, appName: app.name)
+        var lines: [String] = []
+        if let shortcuts {
+            lines.append("[Frontmost app: \(app.name)]")
+            lines.append(shortcuts)
+            if !memoryContext.isEmpty {
+                lines.append(memoryContext)
+                lines.append("User request: \(prompt)")
+            } else {
+                lines.append(prompt)
+            }
+            return lines.joined(separator: "\n")
+        }
+        if !memoryContext.isEmpty {
+            return "[Frontmost app: \(app.name)]\n\(memoryContext)\nUser request: \(prompt)"
         }
         return "[Frontmost app: \(app.name)] \(prompt)"
     }
 
     /// Formats the voice screenshot attachment caption with onset frontmost app metadata + dynamic shortcut context.
-    public nonisolated static func formatVoiceAttachmentCaption(app: AppIdentity) -> String {
+    public nonisolated static func formatVoiceAttachmentCaption(
+        app: AppIdentity,
+        memoryContext: String = ""
+    ) -> String {
+        var parts = ["[Frontmost app: \(app.name)] Current desktop screenshot for the user's voice request"]
         if let shortcuts = ToolSchemas.shortcutContext(bundleID: app.bundleID, appName: app.name) {
-            return "[Frontmost app: \(app.name)] Current desktop screenshot for the user's voice request\n\(shortcuts)"
+            parts.append(shortcuts)
         }
-        return "[Frontmost app: \(app.name)] Current desktop screenshot for the user's voice request"
+        if !memoryContext.isEmpty {
+            parts.append(memoryContext)
+        }
+        return parts.joined(separator: "\n")
     }
 
     /// Resolves the target capture width for `see_screen` (defaults to 1600px crisp detail).
@@ -390,10 +502,85 @@ public final class AgentSession {
         return ScreenCaptureManager.highDetailMaxWidth
     }
 
+    private func finishTurnIfAwaiting(reply: String, error: String?) {
+        guard activeTurnAwaitingCompletion else { return }
+        activeTurnAwaitingCompletion = false
+        onTurnCompleted?(reply, error)
+    }
+
     private func logSessionStartIfNeeded() {
+        ensureStoreSessionStarted()
         guard !sessionStartLogged else { return }
         sessionStartLogged = true
         telemetry.logSessionStart(backend: config.backend, grounder: config.grounderDeployment)
+    }
+
+    private func ensureStoreSessionStarted() {
+        if !storeSessionStarted {
+            storeSessionStarted = true
+            _ = try? taskStore.beginSession()
+        }
+        _ = try? taskStore.purgeExpiredHistoryIfNeeded()
+    }
+
+    @discardableResult
+    private func startNewTask(
+        request: String,
+        source: TaskSource,
+        frontmostApp: String,
+        recordUserTextItem: Bool
+    ) -> (taskID: Int64?, memoryContext: String) {
+        ensureStoreSessionStarted()
+        if activeTaskID != nil {
+            completeActiveTask(state: .cancelled, reason: .interrupted)
+        }
+        latestAssistantReply = ""
+        let apps = (frontmostApp.isEmpty || frontmostApp == "Unknown") ? [] : [frontmostApp]
+        let task = try? taskStore.createTask(
+            request: request,
+            source: source,
+            state: .active,
+            appsUsed: apps
+        )
+        activeTaskID = task?.id
+        voiceTaskHasUserText = recordUserTextItem
+
+        if let taskID = task?.id, recordUserTextItem {
+            if let item = try? taskStore.appendHistoryItem(
+                kind: .userText,
+                taskIDs: [taskID],
+                text: request,
+                source: source.rawValue,
+                frontmostApp: frontmostApp
+            ) {
+                _ = try? taskStore.updateTask(id: taskID, originItemID: item.id)
+            }
+        }
+
+        let memoryQuery = recordUserTextItem ? request : ""
+        var memoryContext = ""
+        if !memoryQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           let hits = try? taskStore.searchMemory(
+               query: memoryQuery,
+               limit: 5,
+               excludeTaskID: task?.id,
+               touchLastAccessed: true
+           ),
+           !hits.isEmpty {
+            memoryContext = TaskStore.formatMemoryContext(hits)
+        }
+        return (task?.id, memoryContext)
+    }
+
+    private func completeActiveTask(state: TaskState, reason: TaskReason, summary: String? = nil) {
+        guard let taskID = activeTaskID else { return }
+        activeTaskID = nil
+        voiceTaskHasUserText = false
+        let trimmedOverride = summary?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let trimmedReply = latestAssistantReply.trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalSummary: String? = !trimmedOverride.isEmpty ? trimmedOverride : (!trimmedReply.isEmpty ? trimmedReply : nil)
+        _ = try? taskStore.completeTask(id: taskID, state: state, reason: reason, summary: finalSummary)
+        latestAssistantReply = ""
     }
 
     private func cancelExecutionTasks() {
@@ -407,6 +594,7 @@ public final class AgentSession {
         pendingToolQueue.removeAll()
         responseInFlight = false
         pendingResponseCreateAfterDone = false
+        activeTurnAwaitingCompletion = false
     }
 
     private func waitForExternalAppFocus() async {
@@ -453,6 +641,38 @@ public final class AgentSession {
         return frame
     }
 
+    private func resolveFrontmostApp() -> (name: String, bundleID: String, pid: pid_t) {
+        if let hook = frontmostAppHook {
+            return hook()
+        }
+        if let provider = frontmostAppProvider {
+            let id = provider()
+            return (id.name, id.bundleID, id.pid)
+        }
+        return AXInspector.shared.frontmostApp()
+    }
+
+    private func resolveActiveWindowFrame(pid: pid_t) -> CGRect? {
+        if let hook = activeWindowHook {
+            return hook(pid)
+        }
+        return AXInspector.shared.activeWindowFrame(pid: pid)
+    }
+
+    private func resolveWindowsList() -> [WindowEntry] {
+        if let hook = listWindowsHook {
+            return hook()
+        }
+        return AXInspector.shared.listWindows()
+    }
+
+    private func isPointInDock(_ screenPoint: CGPoint) -> Bool {
+        if let hook = dockCheckHook {
+            return hook(screenPoint)
+        }
+        return ElementGrounder.isPointInLiveSystemDock(screenPoint)
+    }
+
     // MARK: - Realtime event routing
 
     private func wireRealtimeEvents() async {
@@ -474,6 +694,7 @@ public final class AgentSession {
             }
 
         case .disconnected(let reason):
+            finishTurnIfAwaiting(reply: streamingBuffer, error: "disconnected: \(reason)")
             cancelExecutionTasks()
             if isVoiceLiveActive {
                 state.statusText = "连接中断：\(reason)"
@@ -557,7 +778,6 @@ public final class AgentSession {
                 if let frame {
                     self.latestFrame = frame
                 }
-
                 // Prefer the speech-onset application identity (captured the instant the user began speaking)
                 // over the current mouse/focus state at speechStopped to prevent context drift.
                 let targetApp: AppIdentity
@@ -569,11 +789,25 @@ public final class AgentSession {
                 self.turnDefaultTargetApp = targetApp
 
                 self.telemetry.newTurn(source: "voice", frontmostApp: targetApp.name)
+                if let jpeg = frame?.jpegData {
+                    _ = self.telemetry.saveScreenshot(jpeg, step: 0, action: "input")
+                }
+                let trimmedTranscript = self.transcriptBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
+                let initialRequest = trimmedTranscript.isEmpty ? "(语音指令)" : trimmedTranscript
+                let (_, memoryContext) = self.startNewTask(
+                    request: initialRequest,
+                    source: .voice,
+                    frontmostApp: targetApp.name,
+                    recordUserTextItem: !trimmedTranscript.isEmpty
+                )
                 do {
                     if let jpeg = frame?.jpegData {
                         try await self.realtime.sendScreenAttachment(
                             jpeg,
-                            caption: Self.formatVoiceAttachmentCaption(app: targetApp)
+                            caption: Self.formatVoiceAttachmentCaption(
+                                app: targetApp,
+                                memoryContext: memoryContext
+                            )
                         )
                     }
                     guard !Task.isCancelled, self.turnEpoch == epoch else { return }
@@ -582,6 +816,7 @@ public final class AgentSession {
                 } catch {
                     guard !Task.isCancelled, self.turnEpoch == epoch else { return }
                     self.responseInFlight = false
+                    self.completeActiveTask(state: .failed, reason: .error, summary: error.localizedDescription)
                     self.state.lastError = error.localizedDescription
                     self.state.statusText = "语音回合触发失败"
                     self.telemetry.logError(error.localizedDescription, context: "speechStopped")
@@ -593,6 +828,23 @@ public final class AgentSession {
                 transcriptBuffer = text
                 state.lastUserPrompt = text
                 telemetry.logUserInput(source: "voice", text: text, isFinal: true)
+                if let taskID = activeTaskID, !voiceTaskHasUserText {
+                    voiceTaskHasUserText = true
+                    _ = try? taskStore.updateTask(
+                        id: taskID,
+                        title: TaskStore.deriveTitle(from: text),
+                        request: text
+                    )
+                    if let item = try? taskStore.appendHistoryItem(
+                        kind: .userText,
+                        taskIDs: [taskID],
+                        text: text,
+                        source: "voice",
+                        frontmostApp: resolveFrontmostApp().name
+                    ) {
+                        _ = try? taskStore.updateTask(id: taskID, originItemID: item.id)
+                    }
+                }
             } else {
                 transcriptBuffer += text
                 state.liveTranscript = transcriptBuffer
@@ -612,10 +864,31 @@ public final class AgentSession {
         case .assistantTextDone(let full):
             if !full.isEmpty {
                 streamingBuffer = full
+                latestAssistantReply = full
                 state.streamingAnswer = full
                 state.showAnswerPlatter = true
                 state.appendNote(user: state.lastUserPrompt, assistant: full)
                 telemetry.logAssistantReply(full)
+
+                ensureStoreSessionStarted()
+                if activeTaskID == nil, !state.lastUserPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    let front = resolveFrontmostApp().name
+                    _ = startNewTask(
+                        request: state.lastUserPrompt,
+                        source: isVoiceLiveActive ? .voice : .text,
+                        frontmostApp: front,
+                        recordUserTextItem: true
+                    )
+                }
+                let taskIDs = activeTaskID.map { [$0] } ?? []
+                _ = try? taskStore.appendHistoryItem(
+                    kind: .assistantReply,
+                    taskIDs: taskIDs,
+                    text: full
+                )
+                if let taskID = activeTaskID {
+                    _ = try? taskStore.updateTask(id: taskID, summary: full)
+                }
             }
 
         case .functionCall(let callID, let name, let argsJSON):
@@ -636,6 +909,7 @@ public final class AgentSession {
                     } catch {
                         self.responseInFlight = false
                         self.telemetry.logError(error.localizedDescription, context: "deferredCreateResponse")
+                        self.finishTurnIfAwaiting(reply: self.streamingBuffer, error: error.localizedDescription)
                     }
                 }
                 return
@@ -644,6 +918,7 @@ public final class AgentSession {
             if toolRunnerTask != nil || !pendingToolQueue.isEmpty {
                 return
             }
+            completeActiveTask(state: .done, reason: .success)
             state.agentCursorVisible = false
             state.agentActionLabel = nil
             if isVoiceLiveActive {
@@ -653,14 +928,19 @@ public final class AgentSession {
                 state.phase = .idle
                 state.statusText = "完成"
             }
+            finishTurnIfAwaiting(reply: streamingBuffer, error: state.lastError)
 
         case .error(let msg):
             responseInFlight = false
+            completeActiveTask(state: .failed, reason: .error, summary: msg)
             state.lastError = msg
             state.statusText = "错误"
             state.streamingAnswer = "引擎返回错误：\(msg)"
             state.showAnswerPlatter = true
             telemetry.logError(msg, context: "realtime.event")
+            if toolRunnerTask == nil && pendingToolQueue.isEmpty {
+                finishTurnIfAwaiting(reply: streamingBuffer, error: msg)
+            }
         }
     }
 
@@ -705,6 +985,7 @@ public final class AgentSession {
                 if self.turnEpoch == epoch {
                     responseInFlight = false
                     telemetry.logError(error.localizedDescription, context: "toolQueueCreateResponse")
+                    finishTurnIfAwaiting(reply: streamingBuffer, error: error.localizedDescription)
                 }
             }
         }
@@ -746,6 +1027,18 @@ public final class AgentSession {
         state.phase = .working
         state.statusText = toolStatusLabel(name, args: args)
 
+        ensureStoreSessionStarted()
+        let taskIDs = activeTaskID.map { [$0] } ?? []
+        let beforeFrontName = resolveFrontmostApp().name
+        let commandItem = try? taskStore.appendHistoryItem(
+            kind: .command,
+            taskIDs: taskIDs,
+            callID: callID,
+            toolName: name,
+            arguments: String(argsJSON.prefix(4000)),
+            frontmostApp: beforeFrontName
+        )
+
         let guardObj = InterruptGuard(escapeDetector: actionGate.escapeDetector)
         var attachedJPEG: Data? = nil
         var resultDict: [String: Any] = ["ok": true]
@@ -754,6 +1047,8 @@ public final class AgentSession {
         var logY: Double? = nil
         var logScreenChanged: Bool? = nil
         var logTarget: String? = args["target"] as? String
+        var groundScreenshot: String? = nil
+        let dockCheckFn = self.dockCheckHook
 
         if let hook = testToolHook, let custom = await hook(name, args) {
             resultDict = custom
@@ -844,9 +1139,9 @@ public final class AgentSession {
 
                 let allowSystemChrome = ActionGate.targetAllowsSystemChrome(target)
                 let usesExplicitRef = (elID != nil || ElementGrounder.parseHashID(target) != nil || (target == nil && rx != nil && ry != nil))
-                let liveWindowSnap = await DesktopActions.performOffMain {
-                    ActionGate.captureActiveWindowSnapshot()
-                }
+                let liveWindowSnap: WindowSnapshot? = clickActionHook == nil
+                    ? await DesktopActions.performOffMain { ActionGate.captureActiveWindowSnapshot() }
+                    : nil
                 let frameCheck = actionGate.validateFrame(
                     frame,
                     currentWindow: liveWindowSnap,
@@ -875,109 +1170,153 @@ public final class AgentSession {
 
                 let front = currentFrontmostApp()
                 let beforeApp = front.name
+                let activeWinFrame = resolveActiveWindowFrame(pid: front.pid)
                 let targetKey = (target ?? elID.map { "#\($0)" } ?? "")
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                     .lowercased()
                 logTarget = target ?? elID.map { "#\($0)" }
                 let excludeCoords = targetKey.isEmpty ? [] : (failedClickCoordsByTarget[targetKey] ?? [])
                 let shouldEscalate = explicitEscalate || !excludeCoords.isEmpty
+                groundScreenshot = telemetry.saveScreenshot(frame.jpegData, step: stepCount, action: "ground")
 
-                if let grounded = await ElementGrounder.locate(
-                    target: target,
-                    elementID: elID,
-                    rawX: rx,
-                    rawY: ry,
-                    frame: frame,
-                    pid: front.pid,
-                    frontmostAppName: beforeApp,
-                    escalate: shouldEscalate,
-                    excludeCoords: excludeCoords,
-                    cloudGrounder: cloudGrounder,
-                    telemetry: telemetry
-                ) {
+                let grounded: GroundedPoint?
+                if let hook = groundElementHook {
+                    grounded = await hook(target, elID, rx, ry, frame, front.pid, beforeApp, shouldEscalate, excludeCoords)
+                } else {
+                    grounded = await ElementGrounder.locate(
+                        target: target,
+                        elementID: elID,
+                        rawX: rx,
+                        rawY: ry,
+                        frame: frame,
+                        pid: front.pid,
+                        frontmostAppName: beforeApp,
+                        escalate: shouldEscalate,
+                        excludeCoords: excludeCoords,
+                        cloudGrounder: cloudGrounder,
+                        telemetry: telemetry,
+                        groundScreenshot: groundScreenshot,
+                        dockCheck: dockCheckFn
+                    )
+                }
+
+                if let grounded {
                     if Task.isCancelled || self.turnEpoch != epoch { return }
                     logSource = grounded.source
                     logX = grounded.screenPoint.x
                     logY = grounded.screenPoint.y
 
-                    let beforeThumb = frame.thumbnail
-                    let savedCursor = DesktopActions.currentCursor()
-                    state.agentCursorVisible = true
-                    state.agentActionLabel = target ?? (elID.map { "#\($0)" } ?? "点击")
-                    state.agentCursorTarget = grounded.screenPoint
-                    try? await Task.sleep(nanoseconds: 140_000_000)
-
-                    if Task.isCancelled || self.turnEpoch != epoch { return }
-                    if guardObj.checkInterrupted() {
-                        _ = actionGate.inputTracker.releaseAllHeldInputsAtomically()
-                        resultDict = [
-                            "ok": false,
-                            "interrupted": true,
-                            "reason": guardObj.interruptReason ?? "用户打断操作"
-                        ]
-                        break
-                    }
-
-                    // Final 1ms pre-click hard verification: confirm AX element at (x, y) belongs to target PID
-                    let hitCheck = await DesktopActions.performOffMain { [actionGate = self.actionGate] in
-                        actionGate.verifyClickTarget(
-                            at: grounded.screenPoint,
-                            expectedPID: front.pid,
-                            targetDescription: target,
-                            allowSystemChrome: allowSystemChrome
-                        )
-                    }
-                    if case .blocked(let reason, let message) = hitCheck {
-                        if let fresh = await captureScreen(fresh: true, maxWidth: ScreenCaptureManager.highDetailMaxWidth) {
-                            latestFrame = fresh
-                            attachedJPEG = fresh.jpegData
+                    // Hard guard BEFORE posting any mouse event: block accidental macOS Dock clicks
+                    // when the user/model did not explicitly target system chrome (Dock / menu bar / desktop).
+                    let imgPt = frame.geometry.toImage(screenX: grounded.screenPoint.x, screenY: grounded.screenPoint.y)
+                    if !ElementGrounder.targetsSystemChrome(target ?? "") && isPointInDock(grounded.screenPoint) {
+                        if !targetKey.isEmpty {
+                            var prev = failedClickCoordsByTarget[targetKey] ?? []
+                            prev.append(imgPt)
+                            failedClickCoordsByTarget[targetKey] = prev
                         }
+                        attachedJPEG = frame.jpegData
+                        logScreenChanged = false
+                        let sx = Int(round(grounded.screenPoint.x))
+                        let sy = Int(round(grounded.screenPoint.y))
                         resultDict = [
                             "ok": false,
-                            "blocked": true,
-                            "reason": reason.rawValue,
-                            "error": message,
-                            "frontmost_app": currentFrontmostApp().name
+                            "blocked_dock_click": true,
+                            "source": grounded.source,
+                            "screen_x": sx,
+                            "screen_y": sy,
+                            "frontmost_app": beforeApp,
+                            "active_window_visible": activeWinFrame != nil,
+                            "error": "定位落点 (\(sx), \(sy)) 位于 macOS Dock 区域而非当前应用「\(beforeApp)」窗口内，已拦截以防误打开系统应用。请先确认目标应用已有可见窗口（使用 open_app 或 manage_windows 唤出），若仍不可见请直接告知用户，切勿点击 Dock。"
                         ]
                         break
                     }
 
-                    state.triggerClickRipple(at: grounded.screenPoint)
-                    GlassChimes.shared.play(.click)
-                    let hitDesc = await DesktopActions.performOffMain {
-                        AXInspector.shared.elementAt(screenPoint: grounded.screenPoint)
+                    let beforeThumb = frame.thumbnail
+                    let hitDesc: String
+                    let nextGen: UInt64
+                    if let clickHook = clickActionHook {
+                        hitDesc = ""
+                        await clickHook(grounded.screenPoint, button, count, mods)
+                        nextGen = actionGate.advanceGeneration(reason: "click")
+                    } else {
+                        let savedCursor = DesktopActions.currentCursor()
+                        state.agentCursorVisible = true
+                        state.agentActionLabel = target ?? (elID.map { "#\($0)" } ?? "点击")
+                        state.agentCursorTarget = grounded.screenPoint
+                        try? await Task.sleep(nanoseconds: 140_000_000)
+
+                        if Task.isCancelled || self.turnEpoch != epoch { return }
+                        if guardObj.checkInterrupted() {
+                            _ = actionGate.inputTracker.releaseAllHeldInputsAtomically()
+                            resultDict = [
+                                "ok": false,
+                                "interrupted": true,
+                                "reason": guardObj.interruptReason ?? "用户打断操作"
+                            ]
+                            break
+                        }
+
+                        // Final 1ms pre-click hard verification: confirm AX element at (x, y) belongs to target PID
+                        let hitCheck = await DesktopActions.performOffMain { [actionGate = self.actionGate] in
+                            actionGate.verifyClickTarget(
+                                at: grounded.screenPoint,
+                                expectedPID: front.pid,
+                                targetDescription: target,
+                                allowSystemChrome: allowSystemChrome
+                            )
+                        }
+                        if case .blocked(let reason, let message) = hitCheck {
+                            if let fresh = await captureScreen(fresh: true, maxWidth: ScreenCaptureManager.highDetailMaxWidth) {
+                                latestFrame = fresh
+                                attachedJPEG = fresh.jpegData
+                            }
+                            resultDict = [
+                                "ok": false,
+                                "blocked": true,
+                                "reason": reason.rawValue,
+                                "error": message,
+                                "frontmost_app": currentFrontmostApp().name
+                            ]
+                            break
+                        }
+
+                        state.triggerClickRipple(at: grounded.screenPoint)
+                        GlassChimes.shared.play(.click)
+                        hitDesc = await DesktopActions.performOffMain {
+                            AXInspector.shared.elementAt(screenPoint: grounded.screenPoint)
+                        } ?? ""
+                        let clickedOK = await DesktopActions.clickAsync(
+                            at: grounded.screenPoint,
+                            button: button,
+                            count: count,
+                            modifiers: mods,
+                            guard: guardObj
+                        )
+                        if !clickedOK {
+                            resultDict = [
+                                "ok": false,
+                                "interrupted": true,
+                                "reason": guardObj.interruptReason ?? "用户打断操作"
+                            ]
+                            break
+                        }
+                        await DesktopActions.restoreCursorAsync(savedCursor)
+                        nextGen = actionGate.advanceGeneration(reason: "click")
                     }
-                    let clickedOK = await DesktopActions.clickAsync(
-                        at: grounded.screenPoint,
-                        button: button,
-                        count: count,
-                        modifiers: mods,
-                        guard: guardObj
-                    )
-                    if !clickedOK {
-                        resultDict = [
-                            "ok": false,
-                            "interrupted": true,
-                            "reason": guardObj.interruptReason ?? "用户打断操作"
-                        ]
-                        break
-                    }
-                    await DesktopActions.restoreCursorAsync(savedCursor)
-                    let nextGen = actionGate.advanceGeneration(reason: "click")
 
                     let (changed, postJPEG) = await capturePostActionFrame(beforeThumbnail: beforeThumb, timeoutMs: 750)
                     attachedJPEG = postJPEG
                     logScreenChanged = changed
 
                     let afterApp = currentFrontmostApp().name
-                    let imgPt = frame.geometry.toImage(screenX: grounded.screenPoint.x, screenY: grounded.screenPoint.y)
                     let normalizedY = imgPt.y / Double(max(1, frame.geometry.imageHeight))
                     var outcome = Self.evaluateClickOutcome(
                         source: grounded.source,
                         screenPoint: grounded.screenPoint,
                         imagePoint: imgPt,
                         normalizedY: normalizedY,
-                        hitDesc: hitDesc ?? "",
+                        hitDesc: hitDesc,
                         screenChanged: changed,
                         beforeApp: beforeApp,
                         afterApp: afterApp,
@@ -1084,6 +1423,7 @@ public final class AgentSession {
                 var pt: CGPoint? = nil
                 if let t = target, let frame = await ensureFrame() {
                     let front = currentFrontmostApp()
+                    groundScreenshot = telemetry.saveScreenshot(frame.jpegData, step: stepCount, action: "ground")
                     pt = (await ElementGrounder.locate(
                         target: t,
                         elementID: nil,
@@ -1093,7 +1433,9 @@ public final class AgentSession {
                         pid: front.pid,
                         frontmostAppName: front.name,
                         cloudGrounder: cloudGrounder,
-                        telemetry: telemetry
+                        telemetry: telemetry,
+                        groundScreenshot: groundScreenshot,
+                        dockCheck: dockCheckFn
                     ))?.screenPoint
                 }
                 await DesktopActions.scrollAsync(at: pt, dx: dx, dy: dy, guard: guardObj)
@@ -1137,6 +1479,7 @@ public final class AgentSession {
                         }
                     }
                     let front = currentFrontmostApp()
+                    groundScreenshot = telemetry.saveScreenshot(frame.jpegData, step: stepCount, action: "ground")
                     let p1 = await ElementGrounder.locate(
                         target: args["from_target"] as? String,
                         elementID: nil,
@@ -1146,7 +1489,9 @@ public final class AgentSession {
                         pid: front.pid,
                         frontmostAppName: front.name,
                         cloudGrounder: cloudGrounder,
-                        telemetry: telemetry
+                        telemetry: telemetry,
+                        groundScreenshot: groundScreenshot,
+                        dockCheck: dockCheckFn
                     )
                     let p2 = await ElementGrounder.locate(
                         target: args["to_target"] as? String,
@@ -1157,7 +1502,9 @@ public final class AgentSession {
                         pid: front.pid,
                         frontmostAppName: front.name,
                         cloudGrounder: cloudGrounder,
-                        telemetry: telemetry
+                        telemetry: telemetry,
+                        groundScreenshot: groundScreenshot,
+                        dockCheck: dockCheckFn
                     )
                     if let a = p1?.screenPoint, let b = p2?.screenPoint {
                         if guardObj.checkInterrupted() {
@@ -1221,22 +1568,43 @@ public final class AgentSession {
             case "open_app":
                 let appName = (args["name"] as? String) ?? ""
                 let beforeThumb = latestFrame?.thumbnail
-                switch await DesktopActions.openAppAsync(named: appName) {
+                let openResult: Result<String, NSError>
+                if let hook = openAppHook {
+                    openResult = await hook(appName)
+                } else {
+                    openResult = await DesktopActions.openAppAsync(named: appName)
+                }
+                switch openResult {
                 case .success(let msg):
-                    try? await Task.sleep(nanoseconds: 350_000_000)
+                    if openAppHook == nil {
+                        try? await Task.sleep(nanoseconds: 350_000_000)
+                    }
                     let nextGen = actionGate.advanceGeneration(reason: "open_app")
                     let (changed, postJPEG) = await capturePostActionFrame(beforeThumbnail: beforeThumb, timeoutMs: 750)
                     attachedJPEG = postJPEG
                     logScreenChanged = changed
-                    let newFront = currentFrontmostApp()
-                    turnDefaultTargetApp = newFront
-                    resultDict = [
+                    let front = resolveFrontmostApp()
+                    turnDefaultTargetApp = AppIdentity(name: front.name, bundleID: front.bundleID, pid: front.pid)
+                    let running = openAppHook == nil ? DesktopActions.findRunningRegularApp(named: appName) : nil
+                    let windows = resolveWindowsList()
+                    var res: [String: Any] = [
                         "ok": true,
                         "message": msg,
                         "screen_changed": changed,
-                        "frame_generation": nextGen,
-                        "frontmost_app": newFront.name
+                        "frame_generation": nextGen
                     ]
+                    let status = Self.evaluateOpenAppStatus(
+                        requestedApp: appName,
+                        resolvedPID: running?.processIdentifier,
+                        resolvedAppName: running?.localizedName,
+                        frontmost: front,
+                        windows: windows,
+                        capturedDisplayRect: latestFrame?.geometry.screenRect
+                    )
+                    for (k, v) in status {
+                        res[k] = v
+                    }
+                    resultDict = res
                 case .failure(let err):
                     resultDict = ["ok": false, "error": err.localizedDescription]
                 }
@@ -1284,17 +1652,32 @@ public final class AgentSession {
                     let (changed, postJPEG) = await capturePostActionFrame(beforeThumbnail: beforeThumb, timeoutMs: 650)
                     attachedJPEG = postJPEG
                     logScreenChanged = changed
-                    let newFront = currentFrontmostApp()
-                    turnDefaultTargetApp = newFront
-                    resultDict = [
+                    let front = resolveFrontmostApp()
+                    turnDefaultTargetApp = AppIdentity(name: front.name, bundleID: front.bundleID, pid: front.pid)
+                    var res: [String: Any] = [
                         "ok": true,
                         "message": msg,
                         "screen_changed": changed,
                         "frame_generation": nextGen,
-                        "frontmost_app": newFront.name
+                        "frontmost_app": front.name
                     ]
+                    if let appArg, !appArg.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        let running = DesktopActions.findRunningRegularApp(named: appArg)
+                        let status = Self.evaluateOpenAppStatus(
+                            requestedApp: appArg,
+                            resolvedPID: running?.processIdentifier,
+                            resolvedAppName: running?.localizedName,
+                            frontmost: front,
+                            windows: resolveWindowsList(),
+                            capturedDisplayRect: latestFrame?.geometry.screenRect
+                        )
+                        for (k, v) in status {
+                            res[k] = v
+                        }
+                    }
+                    resultDict = res
                 } else {
-                    let list = AXInspector.shared.listWindows().prefix(25).map { w in
+                    let list = resolveWindowsList().prefix(25).map { w in
                         "\(w.appName): \"\(w.title)\" @(\(Int(w.frame.minX)),\(Int(w.frame.minY)) \(Int(w.frame.width))x\(Int(w.frame.height)))\(w.isFrontmost ? " [FRONT]" : "")"
                     }
                     resultDict = ["ok": true, "windows": list]
@@ -1316,7 +1699,8 @@ public final class AgentSession {
                 let elID = args["element_id"] as? Int
                 let caption = args["caption"] as? String
                 if let frame = await ensureFrame() {
-                    let front = AXInspector.shared.frontmostApp()
+                    let front = resolveFrontmostApp()
+                    groundScreenshot = telemetry.saveScreenshot(frame.jpegData, step: stepCount, action: "ground")
                     if let grounded = await ElementGrounder.locate(
                         target: target,
                         elementID: elID,
@@ -1326,7 +1710,9 @@ public final class AgentSession {
                         pid: front.pid,
                         frontmostAppName: front.name,
                         cloudGrounder: cloudGrounder,
-                        telemetry: telemetry
+                        telemetry: telemetry,
+                        groundScreenshot: groundScreenshot,
+                        dockCheck: dockCheckFn
                     ) {
                         logSource = grounded.source
                         logX = grounded.screenPoint.x
@@ -1345,10 +1731,163 @@ public final class AgentSession {
                 state.clearHighlights()
                 resultDict = ["ok": true]
 
+            case "draw_shape":
+                let clearExisting = (args["clear_existing"] as? Bool) ?? (args["clear"] as? Bool) ?? false
+                if clearExisting {
+                    state.clearShapes()
+                }
+                if clearExisting && (args["shape"] as? String) == nil && (args["kind"] as? String) == nil {
+                    resultDict = ["ok": true, "cleared": true, "shape_count": state.drawnShapes.count]
+                } else {
+                    let displayGeometry: DisplayGeometry
+                    if let frameGeo = latestFrame?.geometry {
+                        displayGeometry = frameGeo
+                    } else {
+                        let mainID = CGMainDisplayID()
+                        let bounds = CGDisplayBounds(mainID)
+                        displayGeometry = DisplayGeometry(
+                            displayID: mainID,
+                            originX: Double(bounds.origin.x),
+                            originY: Double(bounds.origin.y),
+                            screenWidth: max(1.0, Double(bounds.width)),
+                            screenHeight: max(1.0, Double(bounds.height)),
+                            imageWidth: max(1, Int(bounds.width.rounded())),
+                            imageHeight: max(1, Int(bounds.height.rounded()))
+                        )
+                    }
+                    switch ShapeGeometryResolver.resolve(args: args, geometry: displayGeometry) {
+                    case .success(let shape):
+                        state.addShape(shape)
+                        var payload: [String: Any] = [
+                            "ok": true,
+                            "shape_id": shape.id.uuidString,
+                            "shape": shape.kind.rawValue,
+                            "color": shape.color.name,
+                            "line_width": Double(shape.lineWidth),
+                            "shape_count": state.drawnShapes.count
+                        ]
+                        if !shape.label.isEmpty {
+                            payload["label"] = shape.label
+                        }
+                        if let c = shape.center {
+                            payload["center_x"] = Int(c.x.rounded())
+                            payload["center_y"] = Int(c.y.rounded())
+                            logX = c.x
+                            logY = c.y
+                        }
+                        if let r = shape.radius {
+                            payload["radius"] = Int(r.rounded())
+                        }
+                        if let rect = shape.rect {
+                            payload["rect"] = [
+                                "x": Int(rect.origin.x.rounded()),
+                                "y": Int(rect.origin.y.rounded()),
+                                "width": Int(rect.width.rounded()),
+                                "height": Int(rect.height.rounded())
+                            ]
+                            logX = rect.midX
+                            logY = rect.midY
+                        }
+                        if let s = shape.startPoint, let e = shape.endPoint {
+                            payload["start"] = ["x": Int(s.x.rounded()), "y": Int(s.y.rounded())]
+                            payload["end"] = ["x": Int(e.x.rounded()), "y": Int(e.y.rounded())]
+                            logX = e.x
+                            logY = e.y
+                        }
+                        logSource = "ink_canvas"
+                        resultDict = payload
+                    case .failure(let err):
+                        resultDict = ["ok": false, "error": err.localizedDescription]
+                    }
+                }
+
+            case "clear_shapes":
+                state.clearShapes()
+                resultDict = ["ok": true, "shape_count": 0]
+
             case "wait":
                 let secs = min(3.0, max(0.05, (args["seconds"] as? NSNumber)?.doubleValue ?? 0.6))
                 try? await Task.sleep(nanoseconds: UInt64(secs * 1_000_000_000))
                 resultDict = ["ok": true, "waited": secs]
+
+            case "search_memory":
+                let query = (args["query"] as? String) ?? ""
+                let limit = (args["limit"] as? Int) ?? 5
+                do {
+                    let hits = try taskStore.searchMemory(query: query, limit: limit, touchLastAccessed: true)
+                    let taskEntries: [[String: Any]] = hits.tasks.map { hit in
+                        var entry: [String: Any] = [
+                            "id": hit.task.id,
+                            "title": hit.task.title,
+                            "request": hit.task.request,
+                            "state": hit.task.state.rawValue,
+                            "source": hit.task.source.rawValue,
+                            "apps_used": hit.task.appsUsed,
+                            "last_accessed": hit.task.lastAccessed,
+                            "score": (hit.score * 100.0).rounded() / 100.0
+                        ]
+                        if let summary = hit.task.summary {
+                            entry["summary"] = summary
+                        }
+                        return entry
+                    }
+                    let fileEntries: [[String: Any]] = hits.files.map { hit in
+                        var entry: [String: Any] = [
+                            "id": hit.file.id,
+                            "revision": hit.file.revision,
+                            "title": hit.file.title,
+                            "content": hit.file.content,
+                            "updated": hit.file.updated,
+                            "score": (hit.score * 100.0).rounded() / 100.0
+                        ]
+                        if let owner = hit.file.ownerTaskID {
+                            entry["owner_task_id"] = owner
+                        }
+                        return entry
+                    }
+                    resultDict = [
+                        "ok": true,
+                        "query": hits.query,
+                        "count": hits.totalCount,
+                        "tasks": taskEntries,
+                        "files": fileEntries
+                    ]
+                } catch {
+                    resultDict = ["ok": false, "error": error.localizedDescription]
+                }
+
+            case "save_memory":
+                let title = ((args["title"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let content = ((args["content"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let requestedTaskID = (args["task_id"] as? NSNumber)?.int64Value ?? activeTaskID
+                if content.isEmpty {
+                    resultDict = ["ok": false, "error": "content 不能为空"]
+                } else {
+                    do {
+                        let linkedItems = commandItem.map { [$0.id] } ?? []
+                        let linkedTasks = requestedTaskID.map { [$0] } ?? []
+                        let saved = try taskStore.saveFile(
+                            title: title.isEmpty ? TaskStore.deriveTitle(from: content, maxChars: 36) : title,
+                            content: content,
+                            ownerTaskID: requestedTaskID,
+                            linkedTaskIDs: linkedTasks,
+                            linkedItemIDs: linkedItems
+                        )
+                        var res: [String: Any] = [
+                            "ok": true,
+                            "file_id": saved.id,
+                            "revision": saved.revision,
+                            "title": saved.title,
+                            "wire_bytes": saved.wireBytes
+                        ]
+                        if let owner = saved.ownerTaskID {
+                            res["owner_task_id"] = owner
+                        }
+                        resultDict = res
+                    } catch {
+                        resultDict = ["ok": false, "error": error.localizedDescription]
+                    }
+                }
 
             default:
                 resultDict = ["ok": false, "error": "未知工具：\(name)"]
@@ -1362,7 +1901,13 @@ public final class AgentSession {
         let ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
         let ok = (resultDict["ok"] as? Bool) ?? false
         let errStr = resultDict["error"] as? String
-        let frontName = (resultDict["frontmost_app"] as? String) ?? AXInspector.shared.frontmostApp().name
+        let postFront = resolveFrontmostApp()
+        let frontName = (resultDict["frontmost_app"] as? String) ?? postFront.name
+        let activeWin = resolveActiveWindowFrame(pid: postFront.pid)
+        let screenMetrics = latestFrame.flatMap { ElementGrounder.liveScreenCGMetrics(for: $0.geometry.screenRect) }
+        let postScreenshot = attachedJPEG.flatMap {
+            telemetry.saveScreenshot($0, step: stepCount, action: name, stage: "post")
+        }
         telemetry.logToolCall(
             name: name,
             ms: ms,
@@ -1373,10 +1918,46 @@ public final class AgentSession {
             screenChanged: logScreenChanged,
             frontmostApp: frontName,
             target: logTarget,
-            error: errStr
+            error: errStr,
+            args: args,
+            result: resultDict,
+            activeWindow: activeWin,
+            activeWindowKnown: true,
+            screenBounds: screenMetrics?.screenCG ?? latestFrame?.geometry.screenRect,
+            visibleBounds: screenMetrics?.visibleCG,
+            screenshot: postScreenshot ?? groundScreenshot
         )
 
+        turnToolExecutionIndex += 1
+        let toolRecord = EvalToolCallRecord(
+            index: turnToolExecutionIndex,
+            name: name,
+            argumentsJSON: argsJSON,
+            ok: ok,
+            durationMs: (ms * 10.0).rounded() / 10.0,
+            screenChanged: logScreenChanged,
+            noEffect: (resultDict["no_effect"] as? Bool) ?? false,
+            appSwitchedUnexpectedly: (resultDict["app_switched_unexpectedly"] as? Bool) ?? false,
+            frontmostApp: frontName,
+            error: errStr
+        )
+        onToolExecuted?(toolRecord)
+
         let outJSON = encodeJSON(resultDict)
+        if let activeID = activeTaskID, !frontName.isEmpty, frontName != "Unknown" {
+            _ = try? taskStore.recordAppUsed(taskID: activeID, appName: frontName)
+        }
+        _ = try? taskStore.appendHistoryItem(
+            kind: .commandResult,
+            taskIDs: activeTaskID.map { [$0] } ?? taskIDs,
+            callID: callID,
+            toolName: name,
+            output: String(outJSON.prefix(4000)),
+            ok: ok,
+            frontmostApp: frontName,
+            durationMs: ms
+        )
+
         try? await realtime.sendToolOutput(
             callID: callID,
             outputJSON: outJSON,
@@ -1406,8 +1987,118 @@ public final class AgentSession {
         case "open_app": return "打开 \(args["name"] as? String ?? "")"
         case "show_card": return "固定摘要卡片"
         case "highlight": return "标注屏幕区域"
+        case "draw_shape":
+            let shapeName = (args["shape"] as? String) ?? "图形"
+            return "绘制 \(shapeName)"
+        case "clear_shapes": return "清除屏幕图形"
+        case "search_memory": return "检索本地记忆…"
+        case "save_memory": return "保存本地记忆…"
         default: return "执行 \(name)…"
         }
+    }
+
+    // MARK: - Open-app visibility verification
+
+    /// Evaluates whether the requested app actually became frontmost and has at least one layer-0
+    /// on-screen window on the captured display, detecting multi-display placement and emitting
+    /// explicit anti-Dock warnings whenever focus or window visibility did not succeed.
+    public nonisolated static func evaluateOpenAppStatus(
+        requestedApp: String,
+        resolvedPID: pid_t?,
+        resolvedAppName: String?,
+        frontmost: (name: String, bundleID: String, pid: pid_t),
+        windows: [WindowEntry],
+        capturedDisplayRect: CGRect?
+    ) -> [String: Any] {
+        let req = requestedApp.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedName = (resolvedAppName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+
+        func matchesTarget(appName: String, pid: pid_t, bundleID: String = "") -> Bool {
+            if let rpid = resolvedPID, rpid > 0, pid == rpid {
+                return true
+            }
+            if !bundleID.isEmpty && !req.isEmpty && bundleID.caseInsensitiveCompare(req) == .orderedSame {
+                return true
+            }
+            if !resolvedName.isEmpty && appName.caseInsensitiveCompare(resolvedName) == .orderedSame {
+                return true
+            }
+            if !req.isEmpty {
+                if appName.caseInsensitiveCompare(req) == .orderedSame {
+                    return true
+                }
+                if req.count >= 2 && appName.localizedCaseInsensitiveContains(req) {
+                    return true
+                }
+            }
+            return false
+        }
+
+        let targetFrontmost = matchesTarget(
+            appName: frontmost.name,
+            pid: frontmost.pid,
+            bundleID: frontmost.bundleID
+        )
+
+        let targetWindows = windows.filter { w in
+            matchesTarget(appName: w.appName, pid: w.pid)
+        }
+
+        let onCurrentDisplay: [WindowEntry]
+        let onOtherDisplay: [WindowEntry]
+        if let displayRect = capturedDisplayRect {
+            onCurrentDisplay = targetWindows.filter { w in
+                let inter = w.frame.intersection(displayRect)
+                let center = CGPoint(x: w.frame.midX, y: w.frame.midY)
+                return displayRect.contains(center) || (!inter.isNull && inter.width >= 40 && inter.height >= 40)
+            }
+            onOtherDisplay = targetWindows.filter { w in
+                let inter = w.frame.intersection(displayRect)
+                let center = CGPoint(x: w.frame.midX, y: w.frame.midY)
+                return !(displayRect.contains(center) || (!inter.isNull && inter.width >= 40 && inter.height >= 40))
+            }
+        } else {
+            onCurrentDisplay = targetWindows
+            onOtherDisplay = []
+        }
+
+        let visibleCount = onCurrentDisplay.count
+        let hasOtherDisplayWindow = !onOtherDisplay.isEmpty
+
+        var status: [String: Any] = [
+            "frontmost_app": frontmost.name,
+            "target_app_frontmost": targetFrontmost,
+            "visible_window_count": visibleCount,
+            "window_on_other_display": hasOtherDisplayWindow
+        ]
+
+        if let other = onOtherDisplay.first {
+            status["other_display_frame"] = [
+                Int(round(other.frame.minX)),
+                Int(round(other.frame.minY)),
+                Int(round(other.frame.width)),
+                Int(round(other.frame.height))
+            ]
+        }
+
+        let displayLabel = resolvedName.isEmpty ? (req.isEmpty ? "目标应用" : req) : resolvedName
+        if !targetFrontmost && visibleCount == 0 {
+            if hasOtherDisplayWindow {
+                status["warning"] = "「\(displayLabel)」未成为前台（当前前台为「\(frontmost.name)」），且当前截屏显示器上无可见窗口（窗口位于其他显示器）。禁止盲点 macOS Dock，请改用 manage_windows(action=\"focus\", app=\"\(displayLabel)\") 或告知用户切换显示器。"
+            } else {
+                status["warning"] = "「\(displayLabel)」未能成为前台（当前前台仍为「\(frontmost.name)」）且当前屏幕上没有在屏窗口（窗口可能已关闭、最小化或在其它桌面空间）。禁止盲点屏幕边缘的 macOS Dock，请重试 manage_windows(action=\"focus\", app=\"\(displayLabel)\") 或直接告知用户手动打开「\(displayLabel)」窗口。"
+            }
+        } else if visibleCount == 0 {
+            if hasOtherDisplayWindow {
+                status["warning"] = "「\(displayLabel)」已位于前台，但当前截屏显示器上无可见窗口（窗口位于其他显示器，见 other_display_frame）。禁止盲点 Dock，请使用 manage_windows 或提示用户将窗口移到当前屏幕。"
+            } else {
+                status["warning"] = "「\(displayLabel)」虽已成为前台，但当前显示器上无可见窗口（visible_window_count=0，可能主窗口已关闭、最小化或在其它桌面空间）。禁止盲点 Dock，请尝试 manage_windows(action=\"focus\", app=\"\(displayLabel)\")、新建窗口快捷键或告知用户。"
+            }
+        } else if !targetFrontmost {
+            status["warning"] = "「\(displayLabel)」在当前屏幕有 \(visibleCount) 个可见窗口，但前台仍为「\(frontmost.name)」。请勿在错误前台下盲点界面或 Dock，请重试 manage_windows(action=\"focus\", app=\"\(displayLabel)\")。"
+        }
+
+        return status
     }
 
     // MARK: - Click outcome & unexpected app-switch detection

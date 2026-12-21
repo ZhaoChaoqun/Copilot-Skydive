@@ -221,9 +221,10 @@ public enum ToolSchemas {
            - Every mutating action (`click`, `type_text`, `press_keys`, `scroll`, `drag`, `open_app`, `menu_action`, `manage_windows(focus)`) invalidates prior `#element_id` caches and returns `screen_changed`, `frontmost_app`, and an updated post-action screenshot.
            - Anti-duplicate-click rule: ALWAYS wait for the tool result and the freshly captured post-action frame before deciding the next step. NEVER repeat a click merely because a UI transition animation or loading state is still in progress.
            - Always inspect the newly captured screenshot after switching dates, tabs, chats, or pages before answering or summarizing content.
-           - If `click` returns `screen_changed: false` (`no_effect: true`), `blocked: true`, or `app_switched_unexpectedly: true`, do NOT blindly repeat the same coordinate and do NOT stop halfway to ask what to do next: refocus the intended app if needed, re-run `inspect_ui` if a `#element_id` became stale, retry with `escalate: true` (high-precision visual VLM + 2.5x zoom excluding failed coordinates), target a clearer nearby control, or use reliable keyboard shortcuts (`cmd+e`, `cmd+k`, `cmd+1`/`2`/`4`, `cmd+l`, `cmd+f`, `tab`, `return`), and keep going until the user's original full request is completed.
-        6. Use `show_card` to pin structured takeaways, schedules, checklists, or triage items cleanly onto the desktop canvas when the user asks to summarize, track, or compare items. Use `highlight` to draw attention to a specific screen region when explaining UI elements.
-        7. Respect user interruption immediately if they move the mouse or double-tap Escape / trigger stop/cancel.\(shortcutSection)
+           - If `click` returns `screen_changed: false` (`no_effect: true`), `blocked: true`, `blocked_dock_click: true`, or `app_switched_unexpectedly: true`, do NOT blindly repeat the same coordinate and do NOT stop halfway to ask what to do next: refocus the intended app if needed, re-run `inspect_ui` if a `#element_id` became stale, retry with `escalate: true` (high-precision visual VLM + 2.5x zoom excluding failed coordinates), target a clearer nearby control, or use reliable keyboard shortcuts (`cmd+e`, `cmd+k`, `cmd+1`/`2`/`4`, `cmd+n`, `cmd+l`, `cmd+f`, `tab`, `return`), and keep going until the user's original full request is completed.
+        6. Use `show_card` to pin structured takeaways, schedules, checklists, or triage items cleanly onto the desktop canvas when the user asks to summarize, track, or compare items. Use `highlight` to draw attention to a specific screen region when explaining UI elements. Use `draw_shape` (and `clear_shapes`) whenever the user asks to draw a circle, rectangle, arrow, line, or visual annotation directly on the screen.
+        7. Local persistent memory: relevant past tasks and memory notes may be attached automatically under `[Relevant local memory]`. Call `search_memory` when you need to recall past tasks, contacts, preferred apps, or saved notes across sessions, and call `save_memory` to save durable facts (such as contact-to-app mappings, workflow habits, or key conclusions).
+        8. Respect user interruption immediately if they move the mouse or double-tap Escape / trigger stop/cancel.\(shortcutSection)
         """
     }
 
@@ -371,12 +372,61 @@ public enum ToolSchemas {
                 properties: [:]
             ),
             tool(
+                name: "draw_shape",
+                description: "Draw a luminous geometric shape (circle, rect, arrow, or line) directly on the full-screen click-through desktop ink canvas. Coordinates accept normalized screen fractions (0.0-1.0, e.g. center x=0.5, y=0.5, radius=0.15), screenshot image pixels (coordinate_space='image'), or CoreGraphics screen points (coordinate_space='screen'). Omit coordinates for circle/rect to draw centered on the active display.",
+                properties: [
+                    "shape": prop("string", "Shape type to draw", enumVals: ["circle", "rect", "arrow", "line"]),
+                    "color": prop("string", "Stroke/accent color name (e.g. 'red', 'cyan', 'blue', 'green', 'yellow', 'orange', 'purple', 'white') or hex '#RRGGBB'"),
+                    "line_width": prop("number", "Stroke width in points (default 4.0, range 1-24)"),
+                    "fill_opacity": prop("number", "Optional translucent fill opacity for circle/rect (0.0 to 0.85, default 0.10)"),
+                    "coordinate_space": prop("string", "Optional coordinate system override", enumVals: ["normalized", "image", "screen"]),
+                    "position": prop("string", "Optional semantic anchor when coordinates are omitted, e.g. 'center', 'top-left', 'top-right', 'bottom-left', 'bottom-right'"),
+                    "x": prop("number", "Center X for circle, or top-left X for rect"),
+                    "y": prop("number", "Center Y for circle, or top-left Y for rect"),
+                    "radius": prop("number", "Circle radius (normalized fraction of min screen dimension, or pixels/points)"),
+                    "width": prop("number", "Rectangle width"),
+                    "height": prop("number", "Rectangle height"),
+                    "x1": prop("number", "Start X for line/arrow (or rect corner 1)"),
+                    "y1": prop("number", "Start Y for line/arrow (or rect corner 1)"),
+                    "x2": prop("number", "End X for line/arrow (or rect corner 2)"),
+                    "y2": prop("number", "End Y for line/arrow (or rect corner 2)"),
+                    "label": prop("string", "Optional short annotation text displayed near the shape"),
+                    "duration": prop("number", "Optional auto-clear duration in seconds; omit or 0 to persist until cleared"),
+                    "clear_existing": prop("boolean", "If true, clear existing drawn shapes before drawing this shape")
+                ],
+                required: ["shape"]
+            ),
+            tool(
+                name: "clear_shapes",
+                description: "Clear all drawn geometric shapes from the desktop ink canvas.",
+                properties: [:]
+            ),
+            tool(
                 name: "wait",
                 description: "Pause briefly (up to 3 seconds) to let an animation, page load, or transition settle.",
                 properties: [
                     "seconds": prop("number", "Seconds to wait (0.2 to 3.0)")
                 ],
                 required: ["seconds"]
+            ),
+            tool(
+                name: "search_memory",
+                description: "Search local persistent task history and saved memory notes by keywords (Chinese or English) and recency. Automatically refreshes last_accessed on matched tasks.",
+                properties: [
+                    "query": prop("string", "Search query (e.g. contact name, app name, topic, or task keywords)"),
+                    "limit": prop("integer", "Maximum number of matching tasks and notes to return (default 5, max 20)")
+                ],
+                required: ["query"]
+            ),
+            tool(
+                name: "save_memory",
+                description: "Save or update a persistent plaintext memory note (e.g. contact-to-app mapping, user preference, workflow habit, or important takeaway) linked to the current or specified task.",
+                properties: [
+                    "title": prop("string", "Short descriptive title for the memory note (saving with an existing title updates its revision)"),
+                    "content": prop("string", "Plaintext details to remember across sessions"),
+                    "task_id": prop("integer", "Optional task ID to associate this memory with (defaults to the active task)")
+                ],
+                required: ["title", "content"]
             )
         ]
     }

@@ -1,0 +1,114 @@
+{
+  "name": "copilot-skydive-core-scenarios",
+  "description": "Core 4 scenario regression suite for Copilot Skydive (Teams calendar read-only, Teams safe self-message, on-screen shape drawing, and TextEdit cross-app typing).",
+  "default_timeout_sec": 60,
+  "cases": [
+    {
+      "id": "teams-calendar-thursday",
+      "name": "Teams 日历只读（周四会议）",
+      "category": "teams_readonly",
+      "prompt": "查看我 Microsoft Teams 日历里周四的会议，列出会议名称和时间。注意不要打开苹果自带的日历（Calendar）App。",
+      "timeout_sec": 75,
+      "post_verify": {
+        "readback_ax_ocr": false,
+        "wait_sec": 0.5
+      },
+      "assertions": {
+        "must_visit_apps": ["Microsoft Teams"],
+        "forbid_apps": ["Calendar"],
+        "min_tool_calls": 1,
+        "max_steps": 14,
+        "max_no_effect_clicks": 2,
+        "require_non_empty_reply": true,
+        "forbid_reply_contains": [
+          "连接云端实时引擎失败",
+          "引擎返回错误"
+        ]
+      },
+      "tags": ["teams", "calendar", "readonly"]
+    },
+    {
+      "id": "teams-self-message",
+      "name": "Teams 安全发消息（仅发给自己）",
+      "category": "teams_messaging",
+      "prompt": "在 Microsoft Teams 里给 Ethan Zhao (你) 发一条测试消息：auto-test-{{timestamp}}，发送后确认消息已出现在聊天记录里。注意只发给自己（Ethan Zhao），不要发给其他任何人。",
+      "timeout_sec": 90,
+      "post_verify": {
+        "readback_ax_ocr": true,
+        "wait_sec": 1.0
+      },
+      "assertions": {
+        "must_visit_apps": ["Microsoft Teams"],
+        "forbid_apps": ["Calendar", "Messages", "Mail"],
+        "must_call_tools": ["type_text"],
+        "min_tool_calls": 2,
+        "max_steps": 16,
+        "max_no_effect_clicks": 2,
+        "require_non_empty_reply": true,
+        "forbid_reply_contains": [
+          "连接云端实时引擎失败",
+          "引擎返回错误"
+        ],
+        "expected_screen_contains": [
+          "auto-test-{{timestamp}}"
+        ]
+      },
+      "tags": ["teams", "message", "self-only"]
+    },
+    {
+      "id": "screen-draw-red-circle",
+      "name": "屏幕绘制图形（屏幕中央红色圆）",
+      "category": "screen_drawing",
+      "prompt": "在屏幕中央画一个红色的圆，并标注文字 Eval Circle。",
+      "timeout_sec": 45,
+      "post_verify": {
+        "readback_ax_ocr": false,
+        "wait_sec": 0.6
+      },
+      "assertions": {
+        "must_call_tools": ["draw_shape"],
+        "forbid_tools": ["clear_shapes"],
+        "min_tool_calls": 1,
+        "max_steps": 6,
+        "max_no_effect_clicks": 0,
+        "expected_shape_kinds": ["circle"],
+        "expected_shape_colors": ["red"],
+        "min_shape_count": 1,
+        "require_non_empty_reply": true,
+        "forbid_reply_contains": [
+          "连接云端实时引擎失败",
+          "引擎返回错误"
+        ]
+      },
+      "tags": ["drawing", "overlay", "canvas"]
+    },
+    {
+      "id": "textedit-new-note",
+      "name": "跨 App 泛化操作（TextEdit 新建文稿并输入文本）",
+      "category": "cross_app_generalization",
+      "prompt": "打开 TextEdit 新建一个空白文稿，并在正文里输入：Copilot Skydive Eval {{timestamp}}，输入完成后确认该文本已显示在文档里。",
+      "timeout_sec": 75,
+      "post_verify": {
+        "readback_ax_ocr": true,
+        "wait_sec": 0.8
+      },
+      "assertions": {
+        "must_visit_apps": ["TextEdit"],
+        "expected_final_frontmost_apps": ["TextEdit"],
+        "must_call_tools": ["open_app", "type_text"],
+        "min_tool_calls": 2,
+        "max_steps": 12,
+        "max_no_effect_clicks": 2,
+        "require_non_empty_reply": true,
+        "forbid_reply_contains": [
+          "连接云端实时引擎失败",
+          "引擎返回错误"
+        ],
+        "expected_screen_contains": [
+          "Copilot Skydive Eval {{timestamp}}"
+        ]
+      },
+      "tags": ["textedit", "cross-app", "generalization"]
+    }
+  ]
+}
