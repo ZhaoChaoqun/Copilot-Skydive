@@ -9,6 +9,7 @@ public enum RealtimeEvent: Sendable {
     case responseCreated
     case assistantTextDelta(String)
     case assistantTextDone(String)
+    case assistantAudioDelta(Data)
     case functionCall(callID: String, name: String, argumentsJSON: String)
     case responseDone
     case error(String)

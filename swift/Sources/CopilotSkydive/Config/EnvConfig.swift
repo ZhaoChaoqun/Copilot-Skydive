@@ -91,6 +91,16 @@ public struct EnvConfig: Sendable {
     public var openAIModel: String { self["SKYDIVE_MODEL"] ?? "gpt-realtime-2.1" }
     public var customRealtimeURL: String? { self["SKYDIVE_REALTIME_URL"] }
     public var backend: String { (self["SKYDIVE_BACKEND"] ?? "voicelive").lowercased() }
+    public var isGptLiveBackend: Bool { backend == "gptlive" || backend == "gpt-live" }
+    public var foundryProjectEndpoint: String? { self["SKYDIVE_FOUNDRY_PROJECT_ENDPOINT"] }
+    public var gptLiveAgentName: String { self["SKYDIVE_GPT_LIVE_AGENT"] ?? "copilot-skydive-live" }
+    public var gptLiveApiVersion: String { self["SKYDIVE_GPT_LIVE_API_VERSION"] ?? "v1" }
+    public var foundryAccessToken: String? { self["SKYDIVE_FOUNDRY_ACCESS_TOKEN"] }
+    public var explicitTLSMax12: Bool? {
+        guard let raw = self["SKYDIVE_TLS_MAX_12"]?.lowercased() else { return nil }
+        return raw == "1" || raw == "true" || raw == "yes"
+    }
+    public var gptLiveSilenceHeartbeatEnabled: Bool { bool("SKYDIVE_GPT_LIVE_SILENCE_HEARTBEAT", default: true) }
     public var voiceLiveApiVersion: String { self["SKYDIVE_VOICELIVE_API_VERSION"] ?? "2025-10-01" }
     public var vadType: String {
         if let explicit = self["SKYDIVE_VAD_TYPE"] { return explicit }
