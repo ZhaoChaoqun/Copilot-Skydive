@@ -216,9 +216,11 @@ public struct LiquidGlassPlatterModifier: ViewModifier {
     public var tint: NSColor?
     public var clearStyle: Bool
     public var interactive: Bool
+    public var shadowScale: CGFloat = 1.0
 
     public func body(content: Content) -> some View {
         let palette = GlassPalette(colorScheme)
+        let s = max(0.0, shadowScale)
         content
             .background(
                 ZStack {
@@ -253,11 +255,11 @@ public struct LiquidGlassPlatterModifier: ViewModifier {
                             startPoint: .topLeading,
                             endPoint: .bottomTrailing
                         ),
-                        lineWidth: 1.0
+                        lineWidth: s < 0.7 ? 0.85 : 1.0
                     )
             )
-            .shadow(color: palette.contactShadowColor, radius: 4, x: 0, y: 1.5)
-            .shadow(color: palette.ambientShadowColor, radius: 20, x: 0, y: 10)
+            .shadow(color: palette.contactShadowColor, radius: 4 * s, x: 0, y: 1.5 * s)
+            .shadow(color: palette.ambientShadowColor, radius: 20 * s, x: 0, y: 10 * s)
     }
 }
 
@@ -266,13 +268,15 @@ public extension View {
         cornerRadius: CGFloat = 24,
         tint: NSColor? = nil,
         clearStyle: Bool = false,
-        interactive: Bool = true
+        interactive: Bool = true,
+        shadowScale: CGFloat = 1.0
     ) -> some View {
         modifier(LiquidGlassPlatterModifier(
             cornerRadius: cornerRadius,
             tint: tint,
             clearStyle: clearStyle,
-            interactive: interactive
+            interactive: interactive,
+            shadowScale: shadowScale
         ))
     }
 }
