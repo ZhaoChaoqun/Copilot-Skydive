@@ -353,9 +353,10 @@ public final class PermissionsWindowController: NSObject, NSWindowDelegate {
     @MainActor
     private func startRefreshTimer() {
         refreshTimer?.invalidate()
-        refreshTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.state.refreshPermissions()
+        let appState = self.state
+        refreshTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak appState] _ in
+            Task { @MainActor [weak appState] in
+                appState?.refreshPermissions()
             }
         }
     }

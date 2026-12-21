@@ -996,7 +996,7 @@ public final class AXInspector: @unchecked Sendable {
             if let running = NSRunningApplication(processIdentifier: target.pid) {
                 running.unhide()
                 DesktopActions.runOnMainSync { NSApp?.yieldActivation(to: running) }
-                running.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
+                running.activate(options: [.activateAllWindows])
             }
             if AXIsProcessTrusted() {
                 let appEl = AXUIElementCreateApplication(target.pid)

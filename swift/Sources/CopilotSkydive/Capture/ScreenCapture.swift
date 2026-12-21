@@ -262,12 +262,9 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
         // (never downscale 1600px requests to 1280px).
         if !fresh && roiScreenRect == nil {
             _ = try? await ensureStream(for: displayID)
-            lock.lock()
-            let pb = latestPixelBuffer
-            let ts = latestTimestamp
-            let dispMatch = (streamDisplayID == displayID)
-            let ringWidth = streamPixelWidth
-            lock.unlock()
+            let (pb, ts, dispMatch, ringWidth) = lock.withLock {
+                (latestPixelBuffer, latestTimestamp, streamDisplayID == displayID, streamPixelWidth)
+            }
 
             let minRequiredWidth = min(targetW, max(1, Int(round(bounds.width * backingScale))))
             if dispMatch, ringWidth >= minRequiredWidth, let pb, (CFAbsoluteTimeGetCurrent() - ts) < 0.45 {
@@ -447,9 +444,9 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
     // MARK: - Persistent SCStream
 
     private func ensureStream(for displayID: CGDirectDisplayID) async throws {
-        lock.lock()
-        let alreadyGood = (stream != nil && streamDisplayID == displayID)
-        lock.unlock()
+        let alreadyGood = lock.withLock {
+            stream != nil && streamDisplayID == displayID
+        }
         if alreadyGood { return }
 
         stopStream()
@@ -481,11 +478,11 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
         try newStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: streamQueue)
         try await newStream.startCapture()
 
-        lock.lock()
-        self.stream = newStream
-        self.streamDisplayID = displayID
-        self.streamPixelWidth = pixelSize.width
-        lock.unlock()
+        lock.withLock {
+            self.stream = newStream
+            self.streamDisplayID = displayID
+            self.streamPixelWidth = pixelSize.width
+        }
     }
 
     public func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {

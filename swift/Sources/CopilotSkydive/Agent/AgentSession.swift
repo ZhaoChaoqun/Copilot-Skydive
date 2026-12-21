@@ -131,7 +131,7 @@ public final class AgentSession {
         telemetry: TelemetryLogger? = nil
     ) -> RealtimeTransport {
         if config.isGptLiveBackend {
-            return GptLiveClient(config: config, auth: auth)
+            return GptLiveClient(config: config, auth: auth, telemetry: telemetry)
         }
         return RealtimeClient(config: config, auth: auth, telemetry: telemetry)
     }
@@ -1049,6 +1049,10 @@ public final class AgentSession {
         if !state.lastUserPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             summaryLines.append("Last user request: \(state.lastUserPrompt.prefix(240))")
         }
+        let taskSnapshotSummary = taskStateMachine.snapshotSummaryForPrompt()
+        if !taskSnapshotSummary.isEmpty {
+            summaryLines.append(taskSnapshotSummary)
+        }
         if let recent = try? taskStore.recentTasks(limit: 3), !recent.isEmpty {
             let taskSummary = recent.map { t in
                 let detail = (t.summary ?? t.request).prefix(120)
@@ -1312,7 +1316,12 @@ public final class AgentSession {
                             resolvedPrewarm = nil
                         }
                         self.prewarmedFrame = nil
-                        let frame = resolvedPrewarm ?? (await self.captureScreen(fresh: false))
+                        let frame: CapturedFrame?
+                        if let resolvedPrewarm {
+                            frame = resolvedPrewarm
+                        } else {
+                            frame = await self.captureScreen(fresh: false)
+                        }
                         guard !Task.isCancelled, self.turnEpoch == epoch else { return }
                         if let frame {
                             self.latestFrame = frame
