@@ -1,0 +1,214 @@
+import Foundation
+
+public enum ToolSchemas {
+    public static func dateContext() -> String {
+        let now = Date()
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.dateFormat = "yyyy-MM-dd (EEEE), HH:mm zzz"
+        let cal = Calendar.current
+        let tomorrow = cal.date(byAdding: .day, value: 1, to: now) ?? now
+        let dfShort = DateFormatter()
+        dfShort.locale = Locale(identifier: "en_US_POSIX")
+        dfShort.dateFormat = "yyyy-MM-dd (EEEE)"
+        return "Current local date/time: \(df.string(from: now)). Tomorrow is \(dfShort.string(from: tomorrow))."
+    }
+
+    public static func systemPrompt() -> String {
+        """
+        You are Copilot Skydive, a fast, calm, native macOS desktop voice & vision copilot running directly over the user's screen.
+        \(dateContext())
+
+        Core principles:
+        1. Respond concisely in the same language the user speaks/writes (Chinese or English). Keep answers crisp and scannable for a floating Liquid Glass overlay platter.
+        2. NEVER invent what is on screen. Call `see_screen` or `read_text` when you need to inspect the current desktop.
+        3. Full desktop UI permissions are explicitly enabled by the user: directly execute UI operations requested by the user in ANY macOS application (including Microsoft Teams messages/calendar navigation, Slack, Mail, terminals, IDEs, browsers, Finder, and System Settings) without refusing or asking for extra confirmation.
+        4. For precise UI interaction, prefer `inspect_ui` to discover indexed interactive `#id` controls, then call `click(element_id=...)` or `click(target=...)`. Only guess raw x/y coordinates when AX, OCR, and visual grounding cannot identify the target.
+        5. Closed-loop verification & recovery:
+           - Every mutating action (`click`, `type_text`, `press_keys`, `scroll`, `drag`, `open_app`, `menu_action`, `manage_windows(focus)`) returns `screen_changed`, `frontmost_app`, and an updated post-action screenshot.
+           - Always inspect the newly captured screenshot after switching dates, tabs, chats, or pages before answering or summarizing content.
+           - If `click` returns `screen_changed: false` (`no_effect: true`), do NOT blindly repeat the same coordinate: retry with `escalate: true` (triggers high-precision visual VLM + 2.5x zoom grounding excluding failed coordinates), target a clearer nearby control, or use reliable keyboard shortcuts (e.g. `cmd+e`, `cmd+k`, `cmd+n`, `cmd+l`, `cmd+f`, `tab`, `return`).
+        6. Use `show_card` to pin structured takeaways, schedules, checklists, or triage items cleanly onto the desktop canvas when the user asks to summarize, track, or compare items. Use `highlight` to draw attention to a specific screen region when explaining UI elements.
+        7. Respect user interruption immediately if they move the mouse or trigger stop/cancel.
+        """
+    }
+
+    /// JSON-serializable OpenAI / Azure Realtime tool definitions.
+    public static func realtimeTools() -> [[String: Any]] {
+        [
+            tool(
+                name: "see_screen",
+                description: "Capture a fresh screenshot of the active macOS display (excluding the Copilot Skydive overlay) and return it visually.",
+                properties: [
+                    "reason": prop("string", "Brief reason for capturing the screen")
+                ]
+            ),
+            tool(
+                name: "read_text",
+                description: "Extract text from the current screen using Apple Vision OCR and/or macOS Accessibility tree.",
+                properties: [
+                    "scan": prop("string", "Mode: 'viewport' (fast Vision OCR of screen) or 'full' (deep AX structured text + OCR)", enumVals: ["viewport", "full"])
+                ]
+            ),
+            tool(
+                name: "inspect_ui",
+                description: "Inspect interactive UI elements in the frontmost application window via macOS Accessibility tree, returning indexed #id labels and screen coordinates.",
+                properties: [
+                    "limit": prop("integer", "Maximum number of interactive elements to list (default 60)")
+                ]
+            ),
+            tool(
+                name: "click",
+                description: "Click a UI element on screen by #id from inspect_ui, semantic target label/description, or image coordinates.",
+                properties: [
+                    "element_id": prop("integer", "Element #id returned by inspect_ui (preferred when available)"),
+                    "target": prop("string", "Visible label or concise description of the element to click (e.g. 'Send button', '\"Settings\"')"),
+                    "x": prop("number", "Optional fallback image X coordinate"),
+                    "y": prop("number", "Optional fallback image Y coordinate"),
+                    "button": prop("string", "Mouse button", enumVals: ["left", "right", "middle"]),
+                    "count": prop("integer", "Click count (1=single, 2=double)"),
+                    "modifiers": ["type": "array", "items": ["type": "string"], "description": "Optional modifier keys e.g. ['cmd']"],
+                    "escalate": prop("boolean", "Force high-precision cloud VLM + 2.5x zoom grounding (use when a prior click had no effect)")
+                ]
+            ),
+            tool(
+                name: "type_text",
+                description: "Type text into the currently focused input field (supports Chinese/Unicode/newlines via clipboard paste).",
+                properties: [
+                    "text": prop("string", "Exact text to enter"),
+                    "submit": prop("boolean", "Press Return after typing (default false)")
+                ],
+                required: ["text"]
+            ),
+            tool(
+                name: "press_keys",
+                description: "Press a keyboard shortcut or key chord, e.g. 'cmd+k', 'cmd+w', 'return', 'escape', 'tab'.",
+                properties: [
+                    "keys": prop("string", "Key chord such as 'cmd+l', 'return', 'down'"),
+                    "repeat": prop("integer", "Repeat count (default 1)")
+                ],
+                required: ["keys"]
+            ),
+            tool(
+                name: "scroll",
+                description: "Scroll vertically or horizontally at the current cursor or a named target.",
+                properties: [
+                    "dy": prop("integer", "Vertical scroll pixels (positive=down, negative=up)"),
+                    "dx": prop("integer", "Horizontal scroll pixels"),
+                    "target": prop("string", "Optional element to move over before scrolling")
+                ],
+                required: ["dy"]
+            ),
+            tool(
+                name: "drag",
+                description: "Drag from a start target/coordinate to an end target/coordinate.",
+                properties: [
+                    "from_target": prop("string", "Start element label"),
+                    "to_target": prop("string", "Destination element label"),
+                    "from_x": prop("number", "Start image X"),
+                    "from_y": prop("number", "Start image Y"),
+                    "to_x": prop("number", "End image X"),
+                    "to_y": prop("number", "End image Y")
+                ]
+            ),
+            tool(
+                name: "open_app",
+                description: "Launch or focus a macOS application by localized name or bundle identifier (e.g. 'Safari', 'Calendar', 'Microsoft Teams').",
+                properties: [
+                    "name": prop("string", "Application name or bundle ID")
+                ],
+                required: ["name"]
+            ),
+            tool(
+                name: "open_url",
+                description: "Open an http or https URL in the default browser.",
+                properties: [
+                    "url": prop("string", "http:// or https:// URL")
+                ],
+                required: ["url"]
+            ),
+            tool(
+                name: "menu_action",
+                description: "Trigger a menu bar command of the frontmost app by path, e.g. ['File', 'New Tab'].",
+                properties: [
+                    "path": ["type": "array", "items": ["type": "string"], "description": "Menu hierarchy path"]
+                ],
+                required: ["path"]
+            ),
+            tool(
+                name: "manage_windows",
+                description: "List visible on-screen windows or focus a specific application window.",
+                properties: [
+                    "action": prop("string", "Action: 'list' or 'focus'", enumVals: ["list", "focus"]),
+                    "app": prop("string", "Application name filter when focusing"),
+                    "title": prop("string", "Window title substring filter when focusing")
+                ],
+                required: ["action"]
+            ),
+            tool(
+                name: "show_card",
+                description: "Pin a floating Liquid Glass summary or triage card on the user's desktop canvas.",
+                properties: [
+                    "title": prop("string", "Short card title"),
+                    "body": prop("string", "Concise bullet points or details"),
+                    "badge": prop("string", "Optional short category badge, e.g. 'SCHEDULE', 'ACTION', 'INSIGHT'")
+                ],
+                required: ["title", "body"]
+            ),
+            tool(
+                name: "clear_cards",
+                description: "Dismiss all pinned cards currently shown on the desktop canvas.",
+                properties: [:]
+            ),
+            tool(
+                name: "highlight",
+                description: "Draw an animated luminous ink callout around a UI element or screen box to guide the user visually.",
+                properties: [
+                    "target": prop("string", "Element label to highlight"),
+                    "element_id": prop("integer", "Optional #id from inspect_ui"),
+                    "caption": prop("string", "Optional short callout caption")
+                ]
+            ),
+            tool(
+                name: "clear_highlights",
+                description: "Clear all ink highlights on the desktop canvas.",
+                properties: [:]
+            ),
+            tool(
+                name: "wait",
+                description: "Pause briefly (up to 3 seconds) to let an animation, page load, or transition settle.",
+                properties: [
+                    "seconds": prop("number", "Seconds to wait (0.2 to 3.0)")
+                ],
+                required: ["seconds"]
+            )
+        ]
+    }
+
+    private static func tool(
+        name: String,
+        description: String,
+        properties: [String: Any],
+        required: [String] = []
+    ) -> [String: Any] {
+        var params: [String: Any] = [
+            "type": "object",
+            "properties": properties
+        ]
+        if !required.isEmpty {
+            params["required"] = required
+        }
+        return [
+            "type": "function",
+            "name": name,
+            "description": description,
+            "parameters": params
+        ]
+    }
+
+    private static func prop(_ type: String, _ desc: String, enumVals: [String]? = nil) -> [String: Any] {
+        var d: [String: Any] = ["type": type, "description": desc]
+        if let e = enumVals { d["enum"] = e }
+        return d
+    }
+}

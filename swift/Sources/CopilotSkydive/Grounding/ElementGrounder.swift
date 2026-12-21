@@ -1,0 +1,414 @@
+import CoreGraphics
+import Foundation
+
+public struct GroundedPoint: Sendable {
+    public let screenPoint: CGPoint
+    public let bounds: CGRect?
+    public let source: String
+}
+
+/// Multi-tier native macOS element grounder:
+/// 1) Direct `#id` / `element_id` from `AXInspector`
+/// 2) Exact / word-boundary / fuzzy + spatial-hint matching against `AXInspector` interactive controls
+///    (with short-number false-positive protection & ambiguity guard)
+/// 3) Hardware-accelerated Apple Vision OCR exact/word-boundary/fuzzy text match
+/// 4) Cloud VLM visual fallback (`CloudGrounder`) with 100px red ruler grid & optional 2.5x zoom refine
+public enum ElementGrounder {
+    public struct SpatialHints: Equatable, Sendable {
+        public var left = false
+        public var right = false
+        public var top = false
+        public var bottom = false
+        public var wantButton = false
+        public var wantInput = false
+
+        public var hasDirectionalHint: Bool {
+            left || right || top || bottom
+        }
+
+        public init(
+            left: Bool = false,
+            right: Bool = false,
+            top: Bool = false,
+            bottom: Bool = false,
+            wantButton: Bool = false,
+            wantInput: Bool = false
+        ) {
+            self.left = left
+            self.right = right
+            self.top = top
+            self.bottom = bottom
+            self.wantButton = wantButton
+            self.wantInput = wantInput
+        }
+    }
+
+    public static func locate(
+        target: String?,
+        elementID: Int?,
+        rawX: Double?,
+        rawY: Double?,
+        frame: CapturedFrame,
+        pid: pid_t,
+        escalate: Bool = false,
+        excludeCoords: [CGPoint] = [],
+        cloudGrounder: CloudGrounder? = nil,
+        telemetry: TelemetryLogger = .shared
+    ) async -> GroundedPoint? {
+        let t0 = CFAbsoluteTimeGetCurrent()
+
+        // 0. Direct element_id or "#12" shorthand (unless explicitly escalating to visual VLM)
+        if !escalate, let id = elementID ?? parseHashID(target) {
+            if let el = AXInspector.shared.cachedElement(byID: id) {
+                let pt = CGPoint(x: el.frame.midX, y: el.frame.midY)
+                telemetry.logGrounding(
+                    target: target ?? "#\(id)",
+                    source: "ax:#\(id)",
+                    ms: (CFAbsoluteTimeGetCurrent() - t0) * 1000.0,
+                    ok: true,
+                    x: pt.x,
+                    y: pt.y
+                )
+                return GroundedPoint(screenPoint: pt, bounds: el.frame, source: "ax:#\(id)")
+            }
+        }
+
+        // 1. Direct coordinates if provided without target
+        if !escalate, let rx = rawX, let ry = rawY, (target == nil || target!.isEmpty) {
+            let pt = frame.geometry.toScreen(imgX: rx, imgY: ry)
+            return GroundedPoint(screenPoint: pt, bounds: nil, source: "coords")
+        }
+
+        guard let query = target?.trimmingCharacters(in: .whitespacesAndNewlines), !query.isEmpty else {
+            return nil
+        }
+
+        // Escalated path: bypass local guesses and go directly to Cloud VLM with 2.5x zoom refine + excludeCoords
+        if escalate, let cloud = cloudGrounder, cloud.isConfigured {
+            if let vlm = await cloud.locate(
+                target: query,
+                in: frame.cgImage,
+                refine: true,
+                excludeCoords: excludeCoords,
+                telemetry: telemetry
+            ) {
+                let screenPt = frame.geometry.toScreen(imgX: vlm.imagePoint.x, imgY: vlm.imagePoint.y)
+                let src = vlm.refined ? "cloud-vlm-zoom:\(vlm.deployment)" : "cloud-vlm:\(vlm.deployment)"
+                return GroundedPoint(screenPoint: screenPt, bounds: nil, source: src)
+            }
+        }
+
+        let needle = extractQuotedLabel(from: query) ?? stripHintWords(query)
+        let hints = parseSpatialHints(query)
+        let screenExcludes = excludeCoords.map { frame.geometry.toScreen(imgX: $0.x, imgY: $0.y) }
+
+        // 2. AX tree match (ultra-fast, sub-millisecond on cached tree)
+        let axElements = AXInspector.shared.inspectUI(pid: pid, displayRect: frame.geometry.screenRect)
+        if let bestAX = rankAXElements(
+            axElements,
+            needle: needle,
+            fullQuery: query,
+            hints: hints,
+            screenRect: frame.geometry.screenRect,
+            excludeScreenPoints: screenExcludes
+        ) {
+            let pt = CGPoint(x: bestAX.frame.midX, y: bestAX.frame.midY)
+            telemetry.logGrounding(
+                target: query,
+                source: "ax:\(bestAX.role)",
+                ms: (CFAbsoluteTimeGetCurrent() - t0) * 1000.0,
+                ok: true,
+                x: pt.x,
+                y: pt.y
+            )
+            return GroundedPoint(
+                screenPoint: pt,
+                bounds: bestAX.frame,
+                source: "ax:\(bestAX.role)"
+            )
+        }
+
+        // 3. Apple Vision OCR match (Neural Engine accelerated)
+        let ocrBlocks = await VisionOCR.recognize(in: frame.cgImage, fast: false)
+        if let bestOCR = rankOCRBlocks(
+            ocrBlocks,
+            needle: needle,
+            hints: hints,
+            geo: frame.geometry,
+            excludeImagePoints: excludeCoords
+        ) {
+            let screenPt = frame.geometry.toScreen(imgX: bestOCR.center.x, imgY: bestOCR.center.y)
+            let tl = frame.geometry.toScreen(imgX: bestOCR.imageRect.minX, imgY: bestOCR.imageRect.minY)
+            let br = frame.geometry.toScreen(imgX: bestOCR.imageRect.maxX, imgY: bestOCR.imageRect.maxY)
+            let screenBounds = CGRect(x: tl.x, y: tl.y, width: br.x - tl.x, height: br.y - tl.y)
+            telemetry.logGrounding(
+                target: query,
+                source: "vision-ocr",
+                ms: (CFAbsoluteTimeGetCurrent() - t0) * 1000.0,
+                ok: true,
+                x: screenPt.x,
+                y: screenPt.y
+            )
+            return GroundedPoint(screenPoint: screenPt, bounds: screenBounds, source: "vision-ocr")
+        }
+
+        // 4. Cloud VLM visual fallback (handles icons, ambiguous duplicates, short numbers, custom Electron widgets)
+        if !escalate, let cloud = cloudGrounder, cloud.isConfigured {
+            let useRefine = !excludeCoords.isEmpty
+            if let vlm = await cloud.locate(
+                target: query,
+                in: frame.cgImage,
+                refine: useRefine,
+                excludeCoords: excludeCoords,
+                telemetry: telemetry
+            ) {
+                let screenPt = frame.geometry.toScreen(imgX: vlm.imagePoint.x, imgY: vlm.imagePoint.y)
+                let src = vlm.refined ? "cloud-vlm-zoom:\(vlm.deployment)" : "cloud-vlm:\(vlm.deployment)"
+                return GroundedPoint(screenPoint: screenPt, bounds: nil, source: src)
+            }
+        }
+
+        // 5. Fallback to raw coordinates if model passed both target and x/y
+        if let rx = rawX, let ry = rawY {
+            let pt = frame.geometry.toScreen(imgX: rx, imgY: ry)
+            return GroundedPoint(screenPoint: pt, bounds: nil, source: "coords-fallback")
+        }
+
+        telemetry.logGrounding(
+            target: query,
+            source: "miss",
+            ms: (CFAbsoluteTimeGetCurrent() - t0) * 1000.0,
+            ok: false,
+            escalate: escalate
+        )
+        return nil
+    }
+
+    // MARK: - Query parsing & ranking
+
+    public static func parseHashID(_ target: String?) -> Int? {
+        guard let t = target?.trimmingCharacters(in: .whitespacesAndNewlines),
+              t.hasPrefix("#"),
+              let id = Int(t.dropFirst()) else { return nil }
+        return id
+    }
+
+    public static func extractQuotedLabel(from query: String) -> String? {
+        let pairs: [(Character, Character)] = [("\"", "\""), ("'", "'"), ("“", "”"), ("「", "」")]
+        for (open, close) in pairs {
+            if let s = query.firstIndex(of: open),
+               let e = query[query.index(after: s)...].firstIndex(of: close) {
+                let inner = String(query[query.index(after: s)..<e]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !inner.isEmpty { return inner }
+            }
+        }
+        return nil
+    }
+
+    public static func parseSpatialHints(_ query: String) -> SpatialHints {
+        let low = query.lowercased()
+        var h = SpatialHints()
+        h.left = low.contains("left") || query.contains("左")
+        h.right = low.contains("right") || query.contains("右")
+        h.top = low.contains("top") || query.contains("上") || query.contains("顶")
+        h.bottom = low.contains("bottom") || query.contains("下") || query.contains("底")
+        h.wantButton = low.contains("button") || low.contains("icon") || query.contains("按钮") || query.contains("图标")
+        h.wantInput = low.contains("input") || low.contains("field") || low.contains("search") || query.contains("输入框") || query.contains("搜索")
+        return h
+    }
+
+    private static func stripHintWords(_ query: String) -> String {
+        let stop = ["the", "button", "icon", "field", "input", "tab", "link", "in", "on", "at", "top", "bottom", "left", "right", "bar", "sidebar", "mini", "按钮", "图标", "输入框"]
+        let words = query.split(separator: " ").map(String.init).filter { !stop.contains($0.lowercased()) }
+        return words.isEmpty ? query : words.joined(separator: " ")
+    }
+
+    /// Detects short ASCII/alphanumeric labels (<= 2 chars) or pure numeric tokens (e.g. `"2"`, `"23"`, `"15"`)
+    /// that MUST NOT match via loose substring `.contains()` against longer numbers/timestamps like `"2026"` or `"12:00"`.
+    public static func isShortOrNumeric(_ needle: String) -> Bool {
+        let t = needle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty else { return true }
+        let isPureNumeric = t.unicodeScalars.allSatisfy { CharacterSet.decimalDigits.contains($0) }
+        if isPureNumeric { return true }
+        if t.count <= 2 { return true }
+        return false
+    }
+
+    /// Checks whether `needle` appears in `haystack` on strict token boundaries
+    /// (for pure digits, also rejects adjacency to `:`, `.`, `-`, `/` so `"2"`/`"23"` never hits `"12:00"` or `"2026-02-23"`).
+    public static func containsWholeToken(_ needle: String, in haystack: String, strictNumericSeparators: Bool) -> Bool {
+        guard !needle.isEmpty else { return false }
+        var searchRange = haystack.startIndex..<haystack.endIndex
+        while let match = haystack.range(of: needle, options: [], range: searchRange) {
+            let leftOK: Bool = {
+                guard match.lowerBound > haystack.startIndex else { return true }
+                let prev = haystack[haystack.index(before: match.lowerBound)]
+                return isTokenBoundaryChar(prev, strictNumericSeparators: strictNumericSeparators)
+            }()
+            let rightOK: Bool = {
+                guard match.upperBound < haystack.endIndex else { return true }
+                let next = haystack[match.upperBound]
+                return isTokenBoundaryChar(next, strictNumericSeparators: strictNumericSeparators)
+            }()
+            if leftOK && rightOK { return true }
+            searchRange = match.upperBound..<haystack.endIndex
+        }
+        return false
+    }
+
+    private static func isTokenBoundaryChar(_ ch: Character, strictNumericSeparators: Bool) -> Bool {
+        if strictNumericSeparators && (ch == ":" || ch == "." || ch == "-" || ch == "/") {
+            return false
+        }
+        for scalar in ch.unicodeScalars {
+            // ASCII letters/digits attach tokens; CJK/punctuation/whitespace act as clean token boundaries
+            if (scalar.value >= 48 && scalar.value <= 57) // 0-9
+                || (scalar.value >= 65 && scalar.value <= 90) // A-Z
+                || (scalar.value >= 97 && scalar.value <= 122) // a-z
+                || scalar.value == 95 { // _
+                return false
+            }
+        }
+        return true
+    }
+
+    /// Scores a candidate label against `needle`, enforcing exact/word-boundary matching for short or numeric targets.
+    public static func matchTextScore(candidate: String, needle: String) -> Double? {
+        let cand = candidate.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let ndl = needle.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !cand.isEmpty, !ndl.isEmpty else { return nil }
+
+        if cand == ndl {
+            return 100.0
+        }
+
+        let isPureNumeric = ndl.unicodeScalars.allSatisfy { CharacterSet.decimalDigits.contains($0) }
+        if isShortOrNumeric(ndl) {
+            if containsWholeToken(ndl, in: cand, strictNumericSeparators: isPureNumeric) {
+                return 78.0 - min(22.0, Double(max(0, cand.count - ndl.count)) * 0.5)
+            }
+            return nil
+        }
+
+        if containsWholeToken(ndl, in: cand, strictNumericSeparators: false) {
+            return 84.0 - min(20.0, Double(max(0, cand.count - ndl.count)) * 0.35)
+        }
+        if cand.contains(ndl) {
+            return 70.0 - min(25.0, Double(max(0, cand.count - ndl.count)) * 0.4)
+        }
+        if ndl.contains(cand) && cand.count >= 3 {
+            return 45.0
+        }
+        return nil
+    }
+
+    private static func isNearExcluded(_ point: CGPoint, excluded: [CGPoint], radius: CGFloat = 20.0) -> Bool {
+        excluded.contains { hypot($0.x - point.x, $0.y - point.y) <= radius }
+    }
+
+    public static func rankAXElements(
+        _ elements: [UIElementInfo],
+        needle: String,
+        fullQuery: String,
+        hints: SpatialHints,
+        screenRect: CGRect,
+        excludeScreenPoints: [CGPoint] = [],
+        ambiguityMargin: Double = 8.0
+    ) -> UIElementInfo? {
+        let trimmedNeedle = needle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedNeedle.isEmpty else { return nil }
+
+        var scored: [(el: UIElementInfo, score: Double)] = []
+        for el in elements {
+            let center = CGPoint(x: el.frame.midX, y: el.frame.midY)
+            if isNearExcluded(center, excluded: excludeScreenPoints) { continue }
+
+            let labelScore = matchTextScore(candidate: el.label, needle: trimmedNeedle)
+            let valScore = el.value.isEmpty ? nil : matchTextScore(candidate: el.value, needle: trimmedNeedle).map { $0 * 0.65 }
+            guard var score = [labelScore, valScore].compactMap({ $0 }).max() else {
+                continue
+            }
+
+            // Role bonus
+            if hints.wantButton && (el.role == "AXButton" || el.role == "AXMenuButton" || el.role == "AXToolbarButton") {
+                score += 15.0
+            }
+            if hints.wantInput && (el.role == "AXTextField" || el.role == "AXTextArea" || el.role == "AXSearchField") {
+                score += 20.0
+            }
+            if el.role == "AXButton" || el.role == "AXLink" || el.role == "AXTextField" || el.role == "AXTab" {
+                score += 8.0
+            }
+
+            // Spatial hint bonus
+            let nx = (el.frame.midX - screenRect.minX) / max(1.0, screenRect.width)
+            let ny = (el.frame.midY - screenRect.minY) / max(1.0, screenRect.height)
+            if hints.left { score += (1.0 - nx) * 18.0 }
+            if hints.right { score += nx * 18.0 }
+            if hints.top { score += (1.0 - ny) * 18.0 }
+            if hints.bottom { score += ny * 18.0 }
+
+            scored.append((el, score))
+        }
+
+        scored.sort { $0.score > $1.score }
+        guard let best = scored.first else { return nil }
+
+        // Ambiguity guard: if a spatially distinct runner-up has a nearly tied score and the query
+        // gave no directional hint, bail out to Cloud VLM instead of clicking the wrong duplicate.
+        if !hints.hasDirectionalHint {
+            let bestPt = CGPoint(x: best.el.frame.midX, y: best.el.frame.midY)
+            if let distinctRunnerUp = scored.dropFirst().first(where: { cand in
+                hypot(cand.el.frame.midX - bestPt.x, cand.el.frame.midY - bestPt.y) > 24.0
+            }) {
+                if (best.score - distinctRunnerUp.score) < ambiguityMargin {
+                    return nil
+                }
+            }
+        }
+        return best.el
+    }
+
+    public static func rankOCRBlocks(
+        _ blocks: [OCRBlock],
+        needle: String,
+        hints: SpatialHints,
+        geo: DisplayGeometry,
+        excludeImagePoints: [CGPoint] = [],
+        ambiguityMargin: Double = 8.0
+    ) -> OCRBlock? {
+        let trimmedNeedle = needle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedNeedle.isEmpty else { return nil }
+
+        var scored: [(block: OCRBlock, score: Double)] = []
+        for b in blocks {
+            if isNearExcluded(b.center, excluded: excludeImagePoints) { continue }
+            guard var score = matchTextScore(candidate: b.text, needle: trimmedNeedle) else {
+                continue
+            }
+
+            let nx = b.center.x / Double(max(1, geo.imageWidth))
+            let ny = b.center.y / Double(max(1, geo.imageHeight))
+            if hints.left { score += (1.0 - nx) * 18.0 }
+            if hints.right { score += nx * 18.0 }
+            if hints.top { score += (1.0 - ny) * 18.0 }
+            if hints.bottom { score += ny * 18.0 }
+
+            scored.append((b, score))
+        }
+
+        scored.sort { $0.score > $1.score }
+        guard let best = scored.first else { return nil }
+
+        if !hints.hasDirectionalHint {
+            if let distinctRunnerUp = scored.dropFirst().first(where: { cand in
+                hypot(cand.block.center.x - best.block.center.x, cand.block.center.y - best.block.center.y) > 24.0
+            }) {
+                if (best.score - distinctRunnerUp.score) < ambiguityMargin {
+                    return nil
+                }
+            }
+        }
+        return best.block
+    }
+}

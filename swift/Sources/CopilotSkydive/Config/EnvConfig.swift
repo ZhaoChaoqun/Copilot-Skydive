@@ -1,0 +1,120 @@
+import Foundation
+
+/// Loads runtime configuration from process environment and `.env` files
+/// (current working directory, project root next to app bundle, or ~/Library/Application Support/CopilotSkydive/.env).
+public struct EnvConfig: Sendable {
+    public static let shared: EnvConfig = EnvConfig.load()
+
+    public let values: [String: String]
+
+    public init(values: [String: String]) {
+        self.values = values
+    }
+
+    public static func load(searchPaths: [URL] = defaultEnvPaths()) -> EnvConfig {
+        var merged: [String: String] = [:]
+        // Lower-priority files first so higher-priority / process env win
+        for url in searchPaths.reversed() {
+            if let text = try? String(contentsOf: url, encoding: .utf8) {
+                for (k, v) in parseDotEnv(text) {
+                    merged[k] = v
+                }
+            }
+        }
+        for (k, v) in ProcessInfo.processInfo.environment {
+            merged[k] = v
+        }
+        return EnvConfig(values: merged)
+    }
+
+    public static func defaultEnvPaths() -> [URL] {
+        var paths: [URL] = []
+        let fm = FileManager.default
+        let cwd = URL(fileURLWithPath: fm.currentDirectoryPath)
+        paths.append(cwd.appendingPathComponent(".env"))
+        paths.append(cwd.deletingLastPathComponent().appendingPathComponent(".env"))
+
+        if let resPath = Bundle.main.resourceURL {
+            paths.append(resPath.appendingPathComponent(".env"))
+        }
+        if let projectDir = Bundle.main.object(forInfoDictionaryKey: "CopilotSkydiveProjectDir") as? String,
+           !projectDir.isEmpty {
+            paths.append(URL(fileURLWithPath: projectDir).appendingPathComponent(".env"))
+        }
+        if let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
+            paths.append(appSupport.appendingPathComponent("CopilotSkydive/.env"))
+        }
+        return paths
+    }
+
+    public static func parseDotEnv(_ content: String) -> [String: String] {
+        var result: [String: String] = [:]
+        for rawLine in content.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty || line.hasPrefix("#") { continue }
+            let cleanLine = line.hasPrefix("export ") ? String(line.dropFirst(7)) : line
+            guard let eq = cleanLine.firstIndex(of: "=") else { continue }
+            let key = String(cleanLine[..<eq]).trimmingCharacters(in: .whitespaces)
+            var val = String(cleanLine[cleanLine.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
+            if (val.hasPrefix("\"") && val.hasSuffix("\"")) || (val.hasPrefix("'") && val.hasSuffix("'")) {
+                if val.count >= 2 {
+                    val = String(val.dropFirst().dropLast())
+                }
+            }
+            if !key.isEmpty {
+                result[key] = val
+            }
+        }
+        return result
+    }
+
+    public subscript(_ key: String) -> String? {
+        guard let v = values[key], !v.isEmpty else { return nil }
+        return v
+    }
+
+    public func bool(_ key: String, default fallback: Bool) -> Bool {
+        guard let raw = self[key]?.lowercased() else { return fallback }
+        return raw == "1" || raw == "true" || raw == "yes"
+    }
+
+    public func int(_ key: String, default fallback: Int) -> Int {
+        guard let raw = self[key], let v = Int(raw) else { return fallback }
+        return v
+    }
+
+    // Typed convenience accessors
+    public var azureEndpoint: String? { self["AZURE_OPENAI_ENDPOINT"] }
+    public var azureApiKey: String? { self["AZURE_OPENAI_API_KEY"] }
+    public var azureRealtimeDeployment: String { self["AZURE_OPENAI_REALTIME_DEPLOYMENT"] ?? "gpt-realtime-1.5" }
+    public var openAIApiKey: String? { self["OPENAI_API_KEY"] }
+    public var openAIModel: String { self["SKYDIVE_MODEL"] ?? "gpt-realtime-2.1" }
+    public var customRealtimeURL: String? { self["SKYDIVE_REALTIME_URL"] }
+    public var backend: String { (self["SKYDIVE_BACKEND"] ?? "voicelive").lowercased() }
+    public var voiceLiveApiVersion: String { self["SKYDIVE_VOICELIVE_API_VERSION"] ?? "2025-10-01" }
+    public var vadType: String {
+        if let explicit = self["SKYDIVE_VAD_TYPE"] { return explicit }
+        return backend == "voicelive" ? "azure_semantic_vad" : "server_vad"
+    }
+    public var vadSilenceMs: Int {
+        int("SKYDIVE_VAD_SILENCE_MS", default: backend == "voicelive" ? 200 : 380)
+    }
+    public var sttEngine: String { self["SKYDIVE_STT"] ?? "azure-speech" }
+    public var sttLanguage: String { self["SKYDIVE_STT_LANG"] ?? "zh-CN" }
+    public var keepScreenshots: Int { max(1, int("SKYDIVE_KEEP_SCREENSHOTS", default: 2)) }
+    public var overlayCapturable: Bool { bool("SKYDIVE_OVERLAY_CAPTURABLE", default: false) }
+    public var debugMode: Bool { bool("SKYDIVE_DEBUG", default: false) }
+    public var strictSafety: Bool { bool("SKYDIVE_STRICT_SAFETY", default: false) }
+    public var grounderDeployment: String? { self["SKYDIVE_GROUNDER"] }
+    public var grounderEffort: String { self["SKYDIVE_GROUNDER_EFFORT"] ?? "low" }
+    public var telemetryEnabled: Bool { (self["SKYDIVE_TELEMETRY"] ?? "1") != "0" }
+    public var telemetryDir: String? { self["SKYDIVE_TELEMETRY_DIR"] }
+    public var telemetryKeepText: Bool { (self["SKYDIVE_TELEMETRY_TEXT"] ?? "1") != "0" }
+
+    /// Extract the Azure resource prefix (e.g. `https://myres.openai.azure.com/` -> `myres`)
+    public var azureResourceHostPrefix: String? {
+        guard let ep = azureEndpoint else { return nil }
+        let host = URL(string: ep)?.host ?? ep.replacingOccurrences(of: "https://", with: "").trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        return host.split(separator: ".").first.map(String.init)
+    }
+}

@@ -8,3 +8,6 @@ skydive-screenshot.jpg
 *.egg-info/
 dist/
 build/
+.build/
+swift/.build/
+.swiftpm/
