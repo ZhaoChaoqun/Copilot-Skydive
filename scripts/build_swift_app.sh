@@ -26,27 +26,97 @@ mkdir -p "$MACOS_DIR" "$RES_DIR"
 cp "$SWIFT_BIN" "$MACOS_DIR/CopilotSkydive"
 chmod +x "$MACOS_DIR/CopilotSkydive"
 
-# 2. Generate macOS AppIcon (Assets.car + AppIcon.icns) and bundle BrandIcon.png for unified UI badges
-PYTHON_BIN="${SKYDIVE_PYTHON:-$PROJECT_DIR/.venv/bin/python}"
-if [[ ! -x "$PYTHON_BIN" ]] || ! "$PYTHON_BIN" -c "import PIL" 2>/dev/null; then
-    PYTHON_BIN="$(command -v python3 || true)"
+# 2. Package BrandIcon.png, AppIcon.icns, and Assets.car using macOS native tools only (sips + iconutil + actool)
+ICON_TMP_DIR=""
+cleanup_icon_tmp() {
+    if [[ -n "$ICON_TMP_DIR" && -d "$ICON_TMP_DIR" ]]; then
+        rm -rf "$ICON_TMP_DIR"
+    fi
+}
+trap cleanup_icon_tmp EXIT
+
+BRAND_MARK_SRC=""
+if [[ -f "$PROJECT_DIR/assets/brand_mark.png" ]]; then
+    BRAND_MARK_SRC="$PROJECT_DIR/assets/brand_mark.png"
+elif [[ -f "$PROJECT_DIR/assets/brand_icon.png" ]]; then
+    BRAND_MARK_SRC="$PROJECT_DIR/assets/brand_icon.png"
 fi
-if [[ -n "$PYTHON_BIN" && -f "$PROJECT_DIR/assets/brand_icon_source.jpeg" && -f "$PROJECT_DIR/scripts/import_brand_icon.py" ]]; then
-    "$PYTHON_BIN" "$PROJECT_DIR/scripts/import_brand_icon.py" \
-        "$PROJECT_DIR/assets/brand_icon_source.jpeg" \
-        --out-png "$PROJECT_DIR/assets/brand_icon.png" \
-        --out-mark-png "$RES_DIR/BrandIcon.png" \
-        --icns "$RES_DIR/AppIcon.icns" \
-        --assets-dir "$RES_DIR"
-    cp "$RES_DIR/BrandIcon.png" "$PROJECT_DIR/assets/brand_mark.png"
-elif [[ -n "$PYTHON_BIN" && -f "$PROJECT_DIR/assets/brand_icon.png" && -f "$PROJECT_DIR/scripts/import_brand_icon.py" ]]; then
-    "$PYTHON_BIN" "$PROJECT_DIR/scripts/import_brand_icon.py" \
-        "$PROJECT_DIR/assets/brand_icon.png" \
-        --out-mark-png "$RES_DIR/BrandIcon.png" \
-        --icns "$RES_DIR/AppIcon.icns" \
-        --assets-dir "$RES_DIR"
-elif [[ -n "$PYTHON_BIN" && -f "$PROJECT_DIR/scripts/generate_icon.py" ]]; then
-    "$PYTHON_BIN" "$PROJECT_DIR/scripts/generate_icon.py" "$RES_DIR/AppIcon.icns" --assets-dir "$RES_DIR" || true
+if [[ -n "$BRAND_MARK_SRC" ]]; then
+    cp "$BRAND_MARK_SRC" "$RES_DIR/BrandIcon.png"
+fi
+
+BRAND_ICON_SRC=""
+if [[ -f "$PROJECT_DIR/assets/brand_icon.png" ]]; then
+    BRAND_ICON_SRC="$PROJECT_DIR/assets/brand_icon.png"
+elif [[ -f "$PROJECT_DIR/assets/brand_mark.png" ]]; then
+    BRAND_ICON_SRC="$PROJECT_DIR/assets/brand_mark.png"
+fi
+
+if [[ -n "$BRAND_ICON_SRC" ]]; then
+    ICON_TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/skydive-icon.XXXXXX")"
+    SCALED_DIR="$ICON_TMP_DIR/scaled"
+    ICONSET_DIR="$ICON_TMP_DIR/AppIcon.iconset"
+    XCASSETS_DIR="$ICON_TMP_DIR/BrandAppIcon.xcassets"
+    APPICONSET_DIR="$XCASSETS_DIR/AppIcon.appiconset"
+    mkdir -p "$SCALED_DIR" "$ICONSET_DIR" "$APPICONSET_DIR"
+
+    for px in 16 32 64 128 256 512 1024; do
+        sips -z "$px" "$px" "$BRAND_ICON_SRC" --out "$SCALED_DIR/${px}.png" >/dev/null
+    done
+
+    for base in 16 32 128 256 512; do
+        px2=$((base * 2))
+        cp "$SCALED_DIR/${base}.png" "$ICONSET_DIR/icon_${base}x${base}.png"
+        cp "$SCALED_DIR/${px2}.png" "$ICONSET_DIR/icon_${base}x${base}@2x.png"
+        cp "$SCALED_DIR/${base}.png" "$APPICONSET_DIR/icon_${base}x${base}@1x.png"
+        cp "$SCALED_DIR/${px2}.png" "$APPICONSET_DIR/icon_${base}x${base}@2x.png"
+    done
+
+    iconutil -c icns "$ICONSET_DIR" -o "$RES_DIR/AppIcon.icns"
+
+    cat > "$XCASSETS_DIR/Contents.json" <<'JSON'
+{
+  "info": {
+    "author": "xcode",
+    "version": 1
+  }
+}
+JSON
+
+    cat > "$APPICONSET_DIR/Contents.json" <<'JSON'
+{
+  "images": [
+    { "filename": "icon_16x16@1x.png",   "idiom": "mac", "scale": "1x", "size": "16x16" },
+    { "filename": "icon_16x16@2x.png",   "idiom": "mac", "scale": "2x", "size": "16x16" },
+    { "filename": "icon_32x32@1x.png",   "idiom": "mac", "scale": "1x", "size": "32x32" },
+    { "filename": "icon_32x32@2x.png",   "idiom": "mac", "scale": "2x", "size": "32x32" },
+    { "filename": "icon_128x128@1x.png", "idiom": "mac", "scale": "1x", "size": "128x128" },
+    { "filename": "icon_128x128@2x.png", "idiom": "mac", "scale": "2x", "size": "128x128" },
+    { "filename": "icon_256x256@1x.png", "idiom": "mac", "scale": "1x", "size": "256x256" },
+    { "filename": "icon_256x256@2x.png", "idiom": "mac", "scale": "2x", "size": "256x256" },
+    { "filename": "icon_512x512@1x.png", "idiom": "mac", "scale": "1x", "size": "512x512" },
+    { "filename": "icon_512x512@2x.png", "idiom": "mac", "scale": "2x", "size": "512x512" }
+  ],
+  "info": {
+    "author": "xcode",
+    "version": 1
+  }
+}
+JSON
+
+    ACTOOL_BIN="$(xcrun --find actool 2>/dev/null || true)"
+    if [[ -z "$ACTOOL_BIN" && -x "/Applications/Xcode.app/Contents/Developer/usr/bin/actool" ]]; then
+        ACTOOL_BIN="/Applications/Xcode.app/Contents/Developer/usr/bin/actool"
+    fi
+    if [[ -n "$ACTOOL_BIN" ]]; then
+        "$ACTOOL_BIN" \
+            --compile "$RES_DIR" \
+            --platform macosx \
+            --minimum-deployment-target 15.0 \
+            --app-icon AppIcon \
+            --output-partial-info-plist "$ICON_TMP_DIR/partial.plist" \
+            "$XCASSETS_DIR" >/dev/null 2>&1 || echo "WARNING: actool failed; keeping AppIcon.icns fallback" >&2
+    fi
 fi
 
 # 3. Info.plist with TCC usage descriptions, Dock icon support & project .env hint
