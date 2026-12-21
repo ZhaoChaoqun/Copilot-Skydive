@@ -895,16 +895,16 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             lumaChangedHook: { shouldScreenChange.withLock { $0 } }
         )
 
-        // 1. Initial user turn captures at default 1024px standard mode.
+        // 1. Initial user turn captures at default 1280px standard mode.
         session.submitTextPrompt("帮我看一下页面")
         for _ in 0..<80 {
             if (await transport.userTexts).count >= 1 { break }
             try await Task.sleep(nanoseconds: 20_000_000)
         }
         let widthsAfterTurn1 = requestedWidths.withLock { $0 }
-        XCTAssertEqual(widthsAfterTurn1, [1024], "Initial user turn must use default 1024px capture")
+        XCTAssertEqual(widthsAfterTurn1, [1280], "Initial user turn must use default 1280px capture")
 
-        // 2. Normal click with screen_changed=true uses default 1024px post-action capture.
+        // 2. Normal click with screen_changed=true uses default 1280px post-action capture.
         shouldScreenChange.withLock { $0 = true }
         session.dispatchEventForTesting(.responseCreated)
         session.dispatchEventForTesting(.assistantTextDelta("click 512 288\n"))
@@ -913,7 +913,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             if (await transport.userTexts).count >= 2 { break }
             try await Task.sleep(nanoseconds: 20_000_000)
         }
-        XCTAssertEqual(requestedWidths.withLock { $0 }, [1024, 1024], "Normal click post-action must stay at 1024px")
+        XCTAssertEqual(requestedWidths.withLock { $0 }, [1280, 1280], "Normal click post-action must stay at 1280px")
 
         // 3. `see_screen` explicitly escalates to 1600px high-detail capture.
         session.dispatchEventForTesting(.responseCreated)
@@ -923,9 +923,9 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             if (await transport.userTexts).count >= 3 { break }
             try await Task.sleep(nanoseconds: 20_000_000)
         }
-        XCTAssertEqual(requestedWidths.withLock { $0 }, [1024, 1024, 1600], "see_screen must escalate to 1600px")
+        XCTAssertEqual(requestedWidths.withLock { $0 }, [1280, 1280, 1600], "see_screen must escalate to 1600px")
 
-        // 4. Click with no_effect (screen_changed=false) keeps fast 1024px single post-action capture (no redundant 1600px re-capture).
+        // 4. Click with no_effect (screen_changed=false) keeps fast 1280px single post-action capture (no redundant 1600px re-capture).
         shouldScreenChange.withLock { $0 = false }
         session.dispatchEventForTesting(.responseCreated)
         session.dispatchEventForTesting(.assistantTextDelta("click 512 288\n"))
@@ -934,7 +934,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             if (await transport.userTexts).count >= 4 { break }
             try await Task.sleep(nanoseconds: 20_000_000)
         }
-        XCTAssertEqual(requestedWidths.withLock { $0 }, [1024, 1024, 1600, 1024], "Click must stay at fast 1024px without redundant 1600px re-capture")
+        XCTAssertEqual(requestedWidths.withLock { $0 }, [1280, 1280, 1600, 1280], "Click must stay at fast 1280px without redundant 1600px re-capture")
     }
 
     @MainActor
@@ -1009,10 +1009,11 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             lumaChangedHook: { true }
         )
 
-        // Seed initial full-screen 1024px frame
+        // Seed initial full-screen 1280px frame and wait until Turn 1 finishes sending
         session.submitTextPrompt("放大右上角并点中间")
         for _ in 0..<60 {
-            if session.lastCapturedGeometry != nil { break }
+            let sentCount = (await transport.userTexts).count
+            if session.lastCapturedGeometry != nil && sentCount >= 1 { break }
             try await Task.sleep(nanoseconds: 20_000_000)
         }
         let initialGeo = try XCTUnwrap(session.lastCapturedGeometry)
@@ -1074,8 +1075,8 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         XCTAssertEqual(restoredGeo.screenWidth, 1600, accuracy: 0.5)
         XCTAssertEqual(restoredGeo.screenHeight, 900, accuracy: 0.5)
 
-        // Verify capture widths: Turn 1 (1024) -> zoom (1600) -> post-click (1024)
-        XCTAssertEqual(requestedWidths.withLock { $0 }, [1024, 1600, 1024])
+        // Verify capture widths: Turn 1 (1280) -> zoom (1600) -> post-click (1280)
+        XCTAssertEqual(requestedWidths.withLock { $0 }, [1280, 1600, 1280])
     }
 
     @MainActor

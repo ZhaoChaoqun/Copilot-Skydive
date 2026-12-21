@@ -234,7 +234,7 @@ public final class DisplayContentFilterCache<Entry>: @unchecked Sendable {
 public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     public static let shared = ScreenCaptureManager()
 
-    public static let defaultMaxWidth: Int = 1024
+    public static let defaultMaxWidth: Int = 1280
     public static let highDetailMaxWidth: Int = 1600
     public static let defaultStreamFrameRate: Int = 15
     public static let faceTrackingStreamFrameRate: Int = 30
