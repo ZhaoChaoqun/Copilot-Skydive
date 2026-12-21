@@ -171,6 +171,9 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
     private var streamDisplayID: CGDirectDisplayID = 0
     private var streamPixelWidth: Int = 0
     private var streamExcludedSelf: Bool = false
+    private var currentStreamConfig: SCStreamConfiguration?
+    private var desiredFrameRate: Int = 6
+    private var pixelBufferListener: (@Sendable (CVPixelBuffer) -> Void)?
     private var latestPixelBuffer: CVPixelBuffer?
     private var latestTimestamp: CFAbsoluteTime = 0
     private var latestGeometry: DisplayGeometry?
@@ -239,6 +242,33 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
         }
     }
 
+    /// Dynamically boosts the existing persistent `SCStream` to `fps` (default 30fps) and forwards
+    /// live `CVPixelBuffer` frames to `onPixelBuffer` with zero extra stream or JPEG encoding,
+    /// restoring the stream to 6fps as soon as `enabled` returns to `false`.
+    public func setLiveFrameTracking(
+        enabled: Bool,
+        fps: Int = 30,
+        onPixelBuffer: (@Sendable (CVPixelBuffer) -> Void)? = nil
+    ) {
+        let targetFPS = enabled ? max(6, min(60, fps)) : 6
+        let (activeStream, existingConfig) = lock.withLock { () -> (SCStream?, SCStreamConfiguration?) in
+            self.desiredFrameRate = targetFPS
+            self.pixelBufferListener = enabled ? onPixelBuffer : nil
+            return (self.stream, self.currentStreamConfig)
+        }
+
+        if let activeStream, let cfg = existingConfig {
+            cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(targetFPS))
+            Task {
+                try? await activeStream.updateConfiguration(cfg)
+            }
+        } else if enabled {
+            Task {
+                _ = try? await self.ensureStream(for: self.activeDisplayBounds().displayID)
+            }
+        }
+    }
+
     public func stopStream() {
         lock.lock()
         let active = stream
@@ -246,6 +276,7 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
         streamDisplayID = 0
         streamPixelWidth = 0
         streamExcludedSelf = false
+        currentStreamConfig = nil
         latestPixelBuffer = nil
         lock.unlock()
         if let active {
@@ -459,9 +490,10 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
             backingScale: backingScale,
             targetMaxWidth: maxSendWidth
         )
+        let targetFPS = lock.withLock { self.desiredFrameRate }
         cfg.width = pixelSize.width
         cfg.height = pixelSize.height
-        cfg.minimumFrameInterval = CMTime(value: 1, timescale: 6) // 6 fps hot ring — minimal CPU/GPU
+        cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(6, targetFPS)))
         cfg.queueDepth = 2
         cfg.showsCursor = false
         cfg.pixelFormat = kCVPixelFormatType_32BGRA
@@ -475,15 +507,18 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
             self.streamDisplayID = displayID
             self.streamPixelWidth = pixelSize.width
             self.streamExcludedSelf = hasSelfExclusion
+            self.currentStreamConfig = cfg
         }
     }
 
     public func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
         guard type == .screen, sampleBuffer.isValid, let pb = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-        lock.lock()
-        latestPixelBuffer = pb
-        latestTimestamp = CFAbsoluteTimeGetCurrent()
-        lock.unlock()
+        let listener: (@Sendable (CVPixelBuffer) -> Void)? = lock.withLock {
+            latestPixelBuffer = pb
+            latestTimestamp = CFAbsoluteTimeGetCurrent()
+            return pixelBufferListener
+        }
+        listener?(pb)
     }
 
     public func stream(_ stream: SCStream, didStopWithError error: Error) {
@@ -493,6 +528,7 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
             self.streamDisplayID = 0
             self.streamPixelWidth = 0
             self.streamExcludedSelf = false
+            self.currentStreamConfig = nil
         }
         lock.unlock()
     }

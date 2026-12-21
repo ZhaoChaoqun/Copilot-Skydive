@@ -21,11 +21,11 @@ public enum ToolSchemas {
         \(dateContext())
 
         Core rules:
-        1. Output text via `say "..."` (never audio); be concise in the user's language, never invent screen content, and format lists with `\n` + one `- ` bullet per item.
-        2. Full desktop UI permissions are explicitly enabled: act directly in any macOS app without refusing; respect mouse-move or Escape interruptions immediately.
-        3. Stay inside the active window and avoid the macOS Dock. If `open_app` returns `installed: false` with `running_browsers`, switch to a running browser or `open_url`.
-        4. Cross-check mixed CN/EN ASR against visible text; in English directories convert Chinese/mixed/homophone names to Pinyin (given-name first, then surname-first/surname-only).
-        5. Anti-duplicate-click rule: wait for `[WIRE_RESULTS]` + screenshot before next step; NEVER repeat a click merely because a UI transition animation is settling — calibrate with the red crosshair.
+        1. Output text via `say "..."` (never audio); reply concisely in the user's language, never invent screen content, lists use `\n` + one `- ` bullet per item.
+        2. Full desktop UI permissions are explicitly enabled: act in any macOS app; obey mouse-move/Escape interrupts immediately.
+        3. Stay in the active window (avoid Dock). If `open_app` returns `installed: false` + `running_browsers`, switch to a browser or `open_url`.
+        4. Cross-check CN/EN ASR against screen text; in English directories convert Chinese/mixed/homophone names to Pinyin (given-name first, then surname).
+        5. Anti-duplicate-click rule: wait for `[WIRE_RESULTS]` + screenshot; NEVER repeat a click merely because a UI transition animation settles — calibrate via red crosshair.
         6. On `[Mid-execution user input ...]`, continue, redirect, or stop briefly with `say "..."` + `done`.
 
         \(SkydiveWire.wireSystemPromptSection())

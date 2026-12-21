@@ -464,6 +464,10 @@ private struct InkOverlayCanvasView: View {
                 ClickRippleView()
                     .position(x: localPt.x, y: localPt.y)
             }
+
+            ForEach(state.floatingLabels) { label in
+                FloatingLabelBadgeView(label: label, canvasSize: canvasSize)
+            }
         }
         .frame(width: canvasSize.width, height: canvasSize.height)
         .ignoresSafeArea()
@@ -509,6 +513,56 @@ private struct InkOverlayCanvasView: View {
                 }
             }
         }
+    }
+}
+
+/// Sleek dark high-contrast rounded pill label anchored at normalized screen coordinates,
+/// safely clamped below the macOS menu bar (~42pt top inset) so FaceTime/video head labels stay visible.
+private struct FloatingLabelBadgeView: View {
+    @Environment(\.colorScheme) private var colorScheme
+    let label: FloatingLabel
+    let canvasSize: CGSize
+
+    private var usesLightBacking: Bool {
+        AnswerStyleResolver.backingTone(for: label.color) == .lightHighContrast
+    }
+
+    var body: some View {
+        let palette = GlassPalette(colorScheme)
+        let textColor = AnswerStyleResolver.resolveSwiftUIColor(label.color, palette: palette)
+        let backing = usesLightBacking
+            ? Color.white.opacity(0.94)
+            : Color(red: 0.06, green: 0.07, blue: 0.09).opacity(0.92)
+        let border = usesLightBacking
+            ? Color.black.opacity(0.14)
+            : Color.white.opacity(0.16)
+
+        let rawX = CGFloat(label.x) * canvasSize.width
+        let rawY = CGFloat(label.y) * canvasSize.height
+        let clampedX = min(max(52, rawX), max(52, canvasSize.width - 52))
+        let clampedY = min(max(44, rawY), max(44, canvasSize.height - 26))
+
+        Text(label.text)
+            .font(.system(size: label.fontSize, weight: .bold, design: .rounded))
+            .foregroundStyle(textColor)
+            .lineLimit(2)
+            .multilineTextAlignment(.center)
+            .padding(.horizontal, label.fontSize >= 28 ? 18 : 13)
+            .padding(.vertical, label.fontSize >= 28 ? 8 : 6)
+            .background(
+                Capsule(style: .continuous)
+                    .fill(backing)
+            )
+            .overlay(
+                Capsule(style: .continuous)
+                    .strokeBorder(border, lineWidth: 0.85)
+            )
+            .shadow(color: Color.black.opacity(0.32), radius: 10, x: 0, y: 4)
+            .fixedSize()
+            .position(x: clampedX, y: clampedY)
+            .animation(.spring(response: 0.28, dampingFraction: 0.82), value: label.fontSize)
+            .animation(.spring(response: 0.28, dampingFraction: 0.82), value: label.color)
+            .animation(.spring(response: 0.24, dampingFraction: 0.84), value: label.text)
     }
 }
 

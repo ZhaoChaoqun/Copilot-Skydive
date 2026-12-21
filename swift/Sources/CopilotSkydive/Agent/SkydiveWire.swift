@@ -226,6 +226,12 @@ public struct SkydiveWireStreamParser: Sendable {
         case "style_answer":
             return parseStyleAnswer(rawLine: cleaned, tailTokens: tailTokens)
 
+        case "label":
+            return parseLabel(rawLine: cleaned, tailTokens: tailTokens)
+
+        case "clear_labels":
+            return parseClearLabels(rawLine: cleaned, tailTokens: tailTokens)
+
         case "say":
             return parseSay(rawLine: cleaned, verb: first.text, tailTokens: tailTokens)
 
@@ -949,6 +955,79 @@ public struct SkydiveWireStreamParser: Sendable {
         return makeTool(rawLine: rawLine, verb: "style_answer", toolName: "style_answer", args: args)
     }
 
+    private static func parseLabel(rawLine: String, tailTokens: [Token]) -> SkydiveWireCommand? {
+        let parsed = splitFlags(tailTokens, recognizedKeys: ["id", "x", "y", "text", "label", "color", "size", "track", "track_face"])
+        var args: [String: Any] = [:]
+
+        var pos = parsed.positionals
+        if let explicitID = parsed.flags["id"]?.trimmingCharacters(in: .whitespacesAndNewlines), !explicitID.isEmpty {
+            args["id"] = explicitID
+        } else if let first = pos.first, !first.wasQuoted {
+            let trimmed = first.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                args["id"] = trimmed
+                pos.removeFirst()
+            }
+        }
+        guard let idVal = args["id"] as? String, !idVal.isEmpty else { return nil }
+
+        if let rawX = parsed.flags["x"].flatMap(Double.init), let rawY = parsed.flags["y"].flatMap(Double.init) {
+            args["x"] = rawX
+            args["y"] = rawY
+        }
+        if args["x"] == nil, !pos.isEmpty {
+            if !pos[0].wasQuoted, let pair = parseCoordPair(pos[0].text) {
+                args["x"] = pair.x
+                args["y"] = pair.y
+                pos.removeFirst()
+            } else if pos.count >= 2, !pos[0].wasQuoted, !pos[1].wasQuoted,
+                      let x = Double(pos[0].text), let y = Double(pos[1].text) {
+                args["x"] = x
+                args["y"] = y
+                pos.removeFirst(2)
+            }
+        }
+
+        if let text = (parsed.flags["text"] ?? parsed.flags["label"])?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
+            args["text"] = text.replacingOccurrences(of: "\\n", with: "\n")
+        } else if !pos.isEmpty {
+            let joined = pos.map(\.text).joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !joined.isEmpty {
+                args["text"] = joined.replacingOccurrences(of: "\\n", with: "\n")
+            }
+        }
+
+        if let color = parsed.flags["color"], !color.isEmpty {
+            args["color"] = color
+        }
+        if let size = parsed.flags["size"], !size.isEmpty {
+            args["size"] = size
+        }
+        if let rawTrack = parsed.flags["track"] ?? parsed.flags["track_face"] {
+            let lower = rawTrack.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if lower == "face" || lower == "true" || lower == "1" || lower == "on" || lower == "yes" {
+                args["track_face"] = true
+            } else if lower == "none" || lower == "false" || lower == "0" || lower == "off" || lower == "no" {
+                args["track_face"] = false
+            }
+        }
+
+        return makeTool(rawLine: rawLine, verb: "label", toolName: "label", args: args)
+    }
+
+    private static func parseClearLabels(rawLine: String, tailTokens: [Token]) -> SkydiveWireCommand? {
+        let parsed = splitFlags(tailTokens, recognizedKeys: ["id"])
+        var args: [String: Any] = [:]
+        let rawID = parsed.flags["id"] ?? parsed.positionals.first?.text
+        if let rawID {
+            let trimmed = rawID.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                args["id"] = trimmed
+            }
+        }
+        return makeTool(rawLine: rawLine, verb: "clear_labels", toolName: "clear_labels", args: args)
+    }
+
     private static func parseSay(rawLine: String, verb: String, tailTokens: [Token]) -> SkydiveWireCommand? {
         let styleKeys: Set<String> = ["color", "size", "scale", "bold", "reset"]
         var trailingFlags: [String: String] = [:]
@@ -1412,44 +1491,45 @@ public enum SkydiveWire {
         "click", "hover", "type_text", "press_keys", "scroll", "drag",
         "read_clipboard", "write_clipboard",
         "open_app", "open_url", "list_windows", "focus_window", "wait",
-        "show_card", "clear_cards", "style_answer",
+        "show_card", "clear_cards", "style_answer", "label", "clear_labels",
         "highlight", "clear_highlights", "clear_annotations",
         "draw_shape", "scale_shapes", "undo_shape", "clear_shapes",
         "read_memory", "patch_memory",
         "task_create", "task_update", "task_complete", "task_list"
     ]
 
-    /// Crisp pure-vision line-DSL specification covering all 32 executor tools in `.wire` mode.
+    /// Crisp pure-vision line-DSL specification covering all 34 executor tools in `.wire` mode.
     public static func wireSystemPromptSection() -> String {
         """
         [SKYDIVE-WIRE v1 PROTOCOL]
         ONE command per line — no JSON, no markdown fences, no prose outside `say`.
 
         VERBS:
-        - click x y [button=right count=2 mod=cmd+shift] | double_click x y | right_click x y | hover x y (`move`)
+        - click x y [button=right count=2 mod=cmd+shift] | double_click/right_click/hover x y
         - type "text" [submit=true] | type_submit "text" | hotkey cmd+e | press return [repeat=2]
-        - read_clipboard | write_clipboard "text" (use + `hotkey cmd+v` for long/Unicode text)
-        - scroll dy=400 [dx=0 at=x,y] (dy > 0 scrolls down, dy < 0 scrolls up; dx > 0 right, dx < 0 left) | drag x1 y1 x2 y2
+        - read_clipboard | write_clipboard "text" (+ `hotkey cmd+v` for long/Unicode)
+        - scroll dy=400 [dx=0 at=x,y] (dy > 0 scrolls down, dy < 0 scrolls up) | drag x1 y1 x2 y2
         - open_app "App" | open_url "https://..." | list_windows ["App"] | focus_window "App" [title="sub" index=0] | wait 250
         - see_screen (1600px) | zoom x y w h (1600px ROI)
         - recall_screen list [filter] | #3 #4 | 3-6 | last 10m [filter] | HH:MM:SS HH:MM:SS [filter]
-        - draw_shape circle x y r | rect x y w h | arrow/line x1 y1 x2 y2 | polyline points="x1,y1;..." [closed=true smooth=true color=... line_width=4 fill_opacity=0.15 label="..." clear_existing=false]
-        - scale_shapes <factor> [dx=<n> dy=<n>] (0.25–4.0) | undo_shape | clear_shapes
-        - highlight x y w h caption="..." | clear_highlights | clear_annotations | show_card title="..." body="..." [badge="INSIGHT"] | clear_cards
-        - style_answer [color=red|...|#RRGGBB] [size=small|normal|medium|large|xlarge|12..72] [scale=0.25..4.0] [bold=true|false] [reset=true] [text="..."]
+        - draw_shape circle x y r | rect x y w h | arrow/line x1 y1 x2 y2 | polyline points="x1,y1;..." [closed smooth color line_width fill_opacity label clear_existing]
+        - scale_shapes <factor> [dx dy] (0.25–4.0) | undo_shape | clear_shapes
+        - label <id> [<x> <y>] ["文本"] [color size track=face|none] | clear_labels [<id>]
+        - highlight x y w h caption="..." | clear_highlights | clear_annotations | show_card title="..." body="..." [badge] | clear_cards
+        - style_answer [color size=12..72 scale=0.25..4.0 bold reset text]
         - read_memory [notes.md|memory.md|preferences.md] | patch_memory file=notes.md content="..." [mode=append|replace]
-        - task_create "标题" [state=active|queued|waiting_input description="..." pending_input_prompt="..." preempt_current=true] | task_update <id> [...] | task_complete [<id>] [state=done|failed|cancelled summary="..."] | task_list [include_completed=true]
-        - say "回复" [color=... size=... bold=true] (lists: `\n` + one `- ` bullet per item) | done ["总结"]
+        - task_create "标题" [state description pending_input_prompt preempt_current] | task_update <id> [...] | task_complete [<id>] [state summary] | task_list [include_completed=true]
+        - say "回复" [color size bold] (lists: `\n` + one `- ` bullet per item) | done ["总结"]
 
         RULES:
         - HOW TO CONTINUE VS FINISH (`done` SEMANTICS): To continue after a batch of actions, simply STOP outputting lines — do NOT emit `done`! Emit `say "..."` + `done` ONLY when 100% done; NEVER with `open_app`/`open_url`/`focus_window`/search/intermediate clicks.
-        - MULTI-COMMAND BATCHING: Batch deterministic steps on consecutive lines in ONE response (`click` + `type_submit`, multiple `draw_shape`); stop after UI transitions before clicking new coords.
-        - BATCH INSPECTION: Batch read-only inspection clicks in ONE response to get ALL changed step screenshots chronologically. Keep edits/navigation single-step.
-        - FLOATING HUD & CANVAS OVERLAYS: `say` pills & `draw_shape` float over screen (excluded from screenshots; see user `[Visible ...]`). Restyle text via `style_answer` + `done`; resize/move drawings via `scale_shapes` + `done`; prefer open space for sketches.
-        - HISTORICAL RECALL (ZERO SWITCHING): For previously viewed content, NEVER switch apps first — answer from context or call `recall_screen`.
-        - NEVER emit `see_screen` immediately after `open_app`, `wait`, or another action. For overview queries (calendars, lists, tables), read directly from full-screen or `zoom` screenshots.
+        - MULTI-COMMAND BATCHING: Batch deterministic lines in ONE response (`click` + `type_submit`, multiple `draw_shape`); stop after UI transitions.
+        - BATCH INSPECTION: Batch read-only inspection clicks in ONE response to get ALL changed step screenshots; keep edits single-step.
+        - FLOATING HUD & CANVAS OVERLAYS: `say`, `label` & `draw_shape` float over screen (see `[Visible ...]`). Restyle text via `style_answer` + `done`; resize drawings via `scale_shapes` + `done`. For names/tags/scores above people on FaceTime/Photo Booth/video, ALWAYS use `label <id> <x> <y> "文本" track=face` (never `highlight`/`draw_shape rect`), reusing `<id>` to update in place.
+        - HISTORICAL RECALL (ZERO SWITCHING): For previously viewed content, never switch apps first — answer from context or call `recall_screen`.
+        - NEVER emit `see_screen` immediately after `open_app`, `wait`, or another action. For overview queries (calendars, lists, tables), read from full-screen or `zoom` screenshots.
         - NEVER emit `done` in the same response as `see_screen`, `recall_screen`, `zoom`, `wait`, `read_memory`, `read_clipboard`, `list_windows`, or `task_list`.
-        - Tasks (`[Task State Snapshot]`): preempt via `task_create`, park incomplete sends/deletes in `waiting_input`, never let chitchat overwrite open tasks, mark `cancelled` only on explicit cancel, call `task_complete` when done.
+        - Tasks (`[Task State Snapshot]`): preempt via `task_create`, park sends/deletes in `waiting_input`, isolate chitchat, cancel only on explicit cancel, call `task_complete` when done.
         """
     }
 

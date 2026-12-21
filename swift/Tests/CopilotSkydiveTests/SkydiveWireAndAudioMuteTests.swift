@@ -1237,7 +1237,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
     }
 
     func testWireParserCoversAll32ExecutorToolsAndNewVerbs() throws {
-        XCTAssertEqual(AgentSession.supportedToolNames.count, 32)
+        XCTAssertEqual(AgentSession.supportedToolNames.count, 34)
         XCTAssertEqual(
             SkydiveWire.supportedToolNames,
             AgentSession.supportedToolNames,
@@ -1264,6 +1264,8 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             "show_card": "show_card title=\"标题\" body=\"内容\"",
             "clear_cards": "clear_cards",
             "style_answer": "style_answer color=red size=36 bold=true",
+            "label": "label ethan 0.5 0.25 \"Ethan Zhao\" track=face",
+            "clear_labels": "clear_labels ethan",
             "highlight": "highlight 0.5 0.5 0.2 0.1 caption=\"关注\"",
             "clear_highlights": "clear_highlights",
             "clear_annotations": "clear_annotations",
@@ -1293,7 +1295,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
 
             // Verify every aligned verb is explicitly documented in the Wire prompt.
             if ["recall_screen", "hover", "read_clipboard", "write_clipboard", "list_windows", "focus_window",
-                "style_answer", "scale_shapes", "undo_shape",
+                "style_answer", "label", "clear_labels", "scale_shapes", "undo_shape",
                 "draw_shape", "clear_shapes", "show_card", "clear_cards", "clear_highlights",
                 "read_memory", "patch_memory", "task_create", "task_update", "task_complete", "task_list"].contains(expectedTool) {
                 XCTAssertTrue(wirePrompt.contains(expectedTool), "Wire system prompt missing documentation for '\(expectedTool)'")
@@ -2484,6 +2486,132 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             )
         )
         XCTAssertEqual(envSession.screenHistory.count, 0)
+    }
+
+    @MainActor
+    func testFloatingLabelsWireParsingUpsertAndVisionFaceTrackingMatcher() async throws {
+        // 1. Parse `label` create, in-place text update without coords, color/size update, and `clear_labels`
+        guard case .tool(_, "label", "label", let createJSON) = SkydiveWireStreamParser.parseLine("label ethan 0.5 0.25 \"Ethan Zhao\" track=face") else {
+            return XCTFail("Expected label create command")
+        }
+        let createArgs = try parseJSONObject(createJSON)
+        XCTAssertEqual(createArgs["id"] as? String, "ethan")
+        XCTAssertEqual((createArgs["x"] as? NSNumber)?.doubleValue ?? -1, 0.5, accuracy: 1e-6)
+        XCTAssertEqual((createArgs["y"] as? NSNumber)?.doubleValue ?? -1, 0.25, accuracy: 1e-6)
+        XCTAssertEqual(createArgs["text"] as? String, "Ethan Zhao")
+        XCTAssertEqual(createArgs["track_face"] as? Bool, true)
+
+        guard case .tool(_, "label", "label", let updateTextJSON) = SkydiveWireStreamParser.parseLine("label ethan \"Ethan 1\"") else {
+            return XCTFail("Expected label text-only update command")
+        }
+        let updateTextArgs = try parseJSONObject(updateTextJSON)
+        XCTAssertEqual(updateTextArgs["id"] as? String, "ethan")
+        XCTAssertNil(updateTextArgs["x"])
+        XCTAssertNil(updateTextArgs["y"])
+        XCTAssertEqual(updateTextArgs["text"] as? String, "Ethan 1")
+
+        guard case .tool(_, "label", "label", let styleJSON) = SkydiveWireStreamParser.parseLine("label ethan color=red size=28") else {
+            return XCTFail("Expected label style-only update command")
+        }
+        let styleArgs = try parseJSONObject(styleJSON)
+        XCTAssertEqual(styleArgs["id"] as? String, "ethan")
+        XCTAssertEqual(styleArgs["color"] as? String, "red")
+        XCTAssertEqual(styleArgs["size"] as? String, "28")
+
+        guard case .tool(_, "clear_labels", "clear_labels", let clearOneJSON) = SkydiveWireStreamParser.parseLine("clear_labels ethan"),
+              case .tool(_, "clear_labels", "clear_labels", let clearAllJSON) = SkydiveWireStreamParser.parseLine("clear_labels") else {
+            return XCTFail("Expected clear_labels commands")
+        }
+        XCTAssertEqual((try parseJSONObject(clearOneJSON))["id"] as? String, "ethan")
+        XCTAssertNil((try parseJSONObject(clearAllJSON))["id"])
+
+        // 2. AppState upsert-by-id preserves omitted fields & fires face-tracking callback cleanly
+        let state = AppState()
+        var trackingTransitions: [Bool] = []
+        state.onFaceTrackingStateChanged = { trackingTransitions.append($0) }
+
+        let created = try XCTUnwrap(state.upsertFloatingLabel(id: "Ethan", text: "Ethan Zhao", x: 0.30, y: 0.22, trackFace: true))
+        XCTAssertEqual(created.id, "ethan")
+        XCTAssertEqual(created.text, "Ethan Zhao")
+        XCTAssertEqual(created.x, 0.30, accuracy: 1e-6)
+        XCTAssertEqual(created.y, 0.22, accuracy: 1e-6)
+        XCTAssertEqual(created.fontSize, FloatingLabel.defaultFontSize)
+        XCTAssertTrue(created.trackFace)
+        XCTAssertEqual(trackingTransitions.last, true)
+
+        // Update text only -> preserves x, y, trackFace
+        let updatedText = try XCTUnwrap(state.upsertFloatingLabel(id: "ethan", text: "Ethan 1"))
+        XCTAssertEqual(updatedText.text, "Ethan 1")
+        XCTAssertEqual(updatedText.x, 0.30, accuracy: 1e-6)
+        XCTAssertEqual(updatedText.y, 0.22, accuracy: 1e-6)
+        XCTAssertTrue(updatedText.trackFace)
+
+        // Update color & size -> preserves text, x, y, trackFace
+        let restyled = try XCTUnwrap(state.upsertFloatingLabel(id: "ethan", color: "red", size: "28"))
+        XCTAssertEqual(restyled.text, "Ethan 1")
+        XCTAssertEqual(restyled.color, "red")
+        XCTAssertEqual(restyled.fontSize, 28)
+        XCTAssertTrue(restyled.trackFace)
+
+        // 3. Vision bottom-left -> top-left head-top coordinate conversion + menu-bar safe clamp
+        let midFace = FaceLabelMatcher.anchor(fromVisionBoundingBox: CGRect(x: 0.20, y: 0.40, width: 0.20, height: 0.30))
+        // box.midX = 0.30, box.maxY = 0.70 -> top-left top = 0.30, offset = max(0.035, 0.30*0.18=0.054) -> 0.246
+        XCTAssertEqual(midFace.x, 0.30, accuracy: 1e-6)
+        XCTAssertEqual(midFace.y, 0.246, accuracy: 1e-6)
+
+        // Face right at very top of screen clamps y >= 0.045 so it never hides behind macOS menu bar
+        let topEdgeFace = FaceLabelMatcher.anchor(fromVisionBoundingBox: CGRect(x: 0.40, y: 0.85, width: 0.20, height: 0.14))
+        XCTAssertEqual(topEdgeFace.y, 0.045, accuracy: 1e-6)
+
+        // 4. Multi-face greedy matching, initial snap vs tracking motion gate, exponential smoothing (alpha=0.40), occlusion hold
+        let l1 = FloatingLabel(id: "luke", text: "Luke", x: 0.28, y: 0.26, trackFace: true, hasLockedFace: false)
+        let l2 = FloatingLabel(id: "ethan", text: "Ethan", x: 0.72, y: 0.26, trackFace: true, hasLockedFace: false)
+        let faceLeft = DetectedFaceAnchor(x: 0.30, y: 0.24, boundingBox: .zero)
+        let faceRight = DetectedFaceAnchor(x: 0.70, y: 0.22, boundingBox: .zero)
+
+        // First attach snaps directly to nearest face within 0.45 gate
+        let snapUpdates = FaceLabelMatcher.matchAndSmooth(labels: [l1, l2], detectedFaces: [faceRight, faceLeft])
+        XCTAssertEqual(snapUpdates["luke"]?.x ?? -1, 0.30, accuracy: 1e-6)
+        XCTAssertEqual(snapUpdates["luke"]?.y ?? -1, 0.24, accuracy: 1e-6)
+        XCTAssertEqual(snapUpdates["ethan"]?.x ?? -1, 0.70, accuracy: 1e-6)
+        XCTAssertEqual(snapUpdates["ethan"]?.y ?? -1, 0.22, accuracy: 1e-6)
+
+        // Subsequent frame with locked faces applies exponential smoothing alpha=0.40
+        let locked1 = FloatingLabel(id: "luke", text: "Luke", x: 0.30, y: 0.24, trackFace: true, hasLockedFace: true)
+        let movedLeft = DetectedFaceAnchor(x: 0.40, y: 0.34, boundingBox: .zero) // dist ~0.141 <= 0.28
+        let smoothUpdates = FaceLabelMatcher.matchAndSmooth(labels: [locked1], detectedFaces: [movedLeft])
+        XCTAssertEqual(smoothUpdates["luke"]?.x ?? -1, 0.30 + (0.40 - 0.30) * 0.40, accuracy: 1e-6)
+        XCTAssertEqual(smoothUpdates["luke"]?.y ?? -1, 0.24 + (0.34 - 0.24) * 0.40, accuracy: 1e-6)
+
+        // Out-of-gate jump (>0.28) or empty faces holds last known position gracefully (no updates, no deletion!)
+        let occludedUpdates = FaceLabelMatcher.matchAndSmooth(labels: [locked1], detectedFaces: [])
+        XCTAssertTrue(occludedUpdates.isEmpty)
+        let farJumpUpdates = FaceLabelMatcher.matchAndSmooth(labels: [locked1], detectedFaces: [DetectedFaceAnchor(x: 0.90, y: 0.90, boundingBox: .zero)])
+        XCTAssertTrue(farJumpUpdates.isEmpty)
+
+        // 5. End-to-end AgentSession execution (`label` + `clear_labels` + `clear_shapes` clears labels)
+        let session = AgentSession(
+            state: state,
+            config: EnvConfig(values: [:]),
+            realtime: RecordingMockTransport(),
+            telemetry: TelemetryLogger(enabledOverride: false),
+            taskStore: try TaskStore(inMemory: true),
+            autoSessionRecording: false
+        )
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("label luke 0.7 0.25 \"Luke\" track=face\ndone\n"))
+        session.dispatchEventForTesting(.responseDone)
+        for _ in 0..<40 {
+            if state.floatingLabels.count == 2 { break }
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+        XCTAssertEqual(state.floatingLabels.count, 2)
+        XCTAssertTrue(session.buildVisibleOverlayContext().contains("[Visible floating labels:"))
+        XCTAssertTrue(session.buildVisibleOverlayContext().contains("luke=\"Luke\""))
+
+        // clear_shapes clears floating labels too & notifies face tracking off
+        state.clearShapes()
+        XCTAssertTrue(state.floatingLabels.isEmpty)
     }
 }
 
