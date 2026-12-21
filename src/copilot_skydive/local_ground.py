@@ -21,10 +21,32 @@ from PIL import Image
 
 _ROLE_WORDS = {
     "button": "AXButton", "link": "AXLink", "tab": "AXRadioButton", "checkbox": "AXCheckBox",
-    "field": "AXTextField", "textbox": "AXTextField", "menu": "AXMenuItem", "item": "AXMenuItem",
+    "field": "AXTextField", "textbox": "AXTextField", "input": "AXTextField",
+    "searchbox": "AXSearchField", "combobox": "AXComboBox",
+    "menu": "AXMenuItem", "item": "AXMenuItem",
     "dropdown": "AXPopUpButton", "switcher": "AXPopUpButton",
     "icon": None, "label": None, "text": None, "option": None, "entry": None, "result": None,
 }
+_ROLE_FAMILIES: dict[str, set[str]] = {
+    "AXButton": {"AXButton", "AXCheckBox", "AXRadioButton", "AXPopUpButton", "AXMenuButton", "AXTab"},
+    "AXRadioButton": {"AXRadioButton", "AXTab", "AXCheckBox", "AXButton"},
+    "AXCheckBox": {"AXCheckBox", "AXSwitch", "AXButton"},
+    "AXTextField": {"AXTextField", "AXSearchField", "AXComboBox", "AXTextArea"},
+    "AXSearchField": {"AXSearchField", "AXComboBox", "AXTextField", "AXTextArea"},
+    "AXComboBox": {"AXComboBox", "AXSearchField", "AXTextField", "AXPopUpButton"},
+    "AXPopUpButton": {"AXPopUpButton", "AXComboBox", "AXMenuButton", "AXButton"},
+    "AXMenuItem": {"AXMenuItem", "AXMenuButton", "AXButton"},
+    "AXLink": {"AXLink", "AXButton"},
+}
+_AX_INTERACTIVE_ROLES = {
+    "AXButton", "AXCheckBox", "AXRadioButton", "AXPopUpButton", "AXComboBox",
+    "AXTextField", "AXTextArea", "AXSearchField", "AXLink", "AXMenuItem",
+    "AXMenuButton", "AXTab", "AXTabGroup", "AXSwitch", "AXDisclosureTriangle", "AXCell",
+}
+_AX_INPUT_ROLES = {"AXSearchField", "AXComboBox", "AXTextField", "AXTextArea"}
+_SEARCH_KEYWORDS = ("search", "搜索", "查找", "find", "filter")
+_ID_TARGET_RE = re.compile(r"^\[?#(\d+)\]?(?:\s+.*)?$")
+_ID_ONLY_RE = re.compile(r"^\[?#\d+\]?$")
 _STOP = {"the", "a", "an", "on", "in", "of", "at", "to", "with", "labeled", "labelled", "named",
          "titled", "called", "that", "says", "blue", "red", "green", "gray", "grey", "white",
          "black", "top", "bottom", "left", "right", "first", "second", "window", "dialog",
@@ -67,6 +89,9 @@ def key_text(target: str) -> tuple[str | None, str | None]:
         if m := re.search(rf"(?:{_MONTHS})\s+([1-9]|[12]\d|3[01])\b|\bdate\s+([1-9]|[12]\d|3[01])\b|([1-9]|[12]\d|3[01])\s*[号日]", low):
             day = next(g for g in m.groups() if g)
             return day, role
+        nums = re.findall(r"(?<![:\d])([1-9]|[12]\d|3[01])(?![:\d])", low)
+        if len(nums) == 1:
+            return nums[0], role
     words = [w for w in re.findall(r"[\w\-+&]+", target, flags=re.UNICODE)
              if w.casefold() not in _STOP and w.casefold() not in _ROLE_WORDS]
     if not words or len(words) > 4:
@@ -324,7 +349,7 @@ def pre_ocr_async(im: Image.Image | None) -> None:
 
 # ----------------------------------------------------------------------------- AX tree
 
-_AX_LABEL_ATTRS = ("AXTitle", "AXDescription", "AXValue", "AXHelp", "AXPlaceholderValue")
+_AX_LABEL_ATTRS = ("AXTitle", "AXDescription", "AXPlaceholderValue", "AXValue", "AXHelp")
 _AX_SKIP_ROLES = {"AXGroup", "AXScrollArea", "AXSplitGroup", "AXLayoutArea", "AXUnknown",
                   "AXTable", "AXRow", "AXColumn", "AXOutline"}
 
@@ -333,8 +358,11 @@ def ax_elements(pid: int, geo, budget_s: float = 0.09, max_nodes: int = 800) -> 
     """Labelled elements of the app's focused window, in picture pixels. [] without permission."""
     import ApplicationServices as AS
 
+    from . import ui_tree
+
     if not AS.AXIsProcessTrusted() or not pid:
         return []
+    ui_tree.enable_electron_ax(pid)
 
     def attr(el, name):
         err, val = AS.AXUIElementCopyAttributeValue(el, name, None)
@@ -358,6 +386,11 @@ def ax_elements(pid: int, geo, budget_s: float = 0.09, max_nodes: int = 800) -> 
     # Always BFS the focused window first; scanning AXMenuBar first (LIFO) burns the budget on
     # hidden menu subtrees before reaching any in-window controls in Electron/Chromium apps.
     win = attr(app, "AXFocusedWindow")
+    if win is None:
+        win = attr(app, "AXMainWindow")
+    if win is None:
+        wins = attr(app, "AXWindows") or []
+        win = wins[0] if wins else None
     menu = attr(app, "AXMenuBar")
     roots = [r for r in (win, menu) if r is not None]
     out: list[Candidate] = []
@@ -386,11 +419,22 @@ def ax_elements(pid: int, geo, budget_s: float = 0.09, max_nodes: int = 800) -> 
 
 _DAY_NUM_RE = re.compile(r"^(?:[1-9]|[12]\d|3[01])$")
 _AX_CAL_DAY_RE = re.compile(
-    r"^(?P<d1>[1-9]|[12]\d|3[01])\s+(?:\d{1,2}\s*月|" + _MONTHS + r")(?:\s+\d{4})?$"
-    r"|^(?:\d{4}\s*年\s*)?\d{1,2}\s*月\s*(?P<d2>[1-9]|[12]\d|3[01])\s*日?$"
-    r"|^(?:" + _MONTHS + r")\s+(?P<d3>[1-9]|[12]\d|3[01])(?:\s+\d{4})?$",
+    r"^(?P<d1>[1-9]|[12]\d|3[01])(?!\d)\s+(?:\d{1,2}\s*月|" + _MONTHS + r")(?:\s+\d{4})?(?:\s+.*)?$"
+    r"|^(?:.*?\s)?(?:\d{4}\s*年\s*)?\d{1,2}\s*月\s*(?P<d2>[1-9]|[12]\d|3[01])(?!\d)(?:\s*日)?(?:\s+.*)?$"
+    r"|^(?:.*?\s)?(?:" + _MONTHS + r")\s+(?P<d3>[1-9]|[12]\d|3[01])(?!\d)(?:\s+\d{4})?(?:\s+.*)?$",
     re.IGNORECASE,
 )
+
+
+def _is_calendar_day_label(lab: str, day: str) -> bool:
+    """True when normalized AX label `lab` represents calendar date button for `day` (1..31)."""
+    if len(lab) > 60 or re.search(r"\d{1,2}\s*:\s*\d{2}", lab):
+        return False
+    m = _AX_CAL_DAY_RE.match(lab)
+    if not m:
+        return False
+    matched = next((g for g in m.groups() if g), None)
+    return matched == day
 
 
 def _label_matches(label: str, key: str) -> bool:
@@ -400,10 +444,8 @@ def _label_matches(label: str, key: str) -> bool:
     lab = _norm(label)
     if lab == key:
         return True
-    if _DAY_NUM_RE.match(key):
-        m = _AX_CAL_DAY_RE.match(lab)
-        if m and next((g for g in m.groups() if g), None) == key:
-            return True
+    if _DAY_NUM_RE.match(key) and _is_calendar_day_label(lab, key):
+        return True
     toks, ktoks = lab.split(" "), key.split(" ")
     n = len(ktoks)
     for i in range(0, min(3, len(toks) - n + 1)):
@@ -413,21 +455,32 @@ def _label_matches(label: str, key: str) -> bool:
     return False
 
 
-def match(target: str, candidates: list[Candidate],
-          img_size: tuple[int, int] | None = None) -> Candidate | None:
-    key, role = key_text(target)
-    if not key:
-        return None
-    exact = [c for c in candidates if _label_matches(c.label, key)]
-    if role:
-        typed = [c for c in exact if c.role == role]
-        exact = typed or exact
-    # collapse duplicates that are the same element seen by AX and OCR / nested AX nodes
+def _filter_role_pref(cands: list[Candidate], role: str | None) -> list[Candidate]:
+    if not role or not cands:
+        return cands
+    exact = [c for c in cands if c.role == role]
+    if exact:
+        return exact
+    fam = _ROLE_FAMILIES.get(role)
+    if fam:
+        compat = [c for c in cands if c.role in fam]
+        if compat:
+            return compat
+    interactive = [c for c in cands if c.role in _AX_INTERACTIVE_ROLES]
+    return interactive or cands
+
+
+def _dedupe_candidates(cands: list[Candidate]) -> list[Candidate]:
     uniq: list[Candidate] = []
-    for c in exact:
+    for c in cands:
         cx, cy = c.center
         if not any(abs(cx - u.center[0]) < 12 and abs(cy - u.center[1]) < 12 for u in uniq):
             uniq.append(c)
+    return uniq
+
+
+def _disambiguate_spatial(target: str, uniq: list[Candidate],
+                          img_size: tuple[int, int] | None) -> Candidate | None:
     if len(uniq) == 1:
         return uniq[0]
     if len(uniq) > 1 and img_size is not None:
@@ -435,27 +488,173 @@ def match(target: str, candidates: list[Candidate],
         w, h = img_size
         low = target.casefold()
         filt = list(uniq)
-        if re.search(r"\b(left|sidebar|mini[- ]?calendar)\b|左侧|左边", low):
-            filt = [c for c in filt if c.center[0] < w * 0.40]
+        if re.search(r"\b(left|sidebar|mini[- ]?calendar|rail)\b|左侧|左边|侧边栏", low):
+            narrowed = [c for c in filt if c.center[0] < w * 0.40]
+            if narrowed:
+                filt = narrowed
         elif re.search(r"\bright\b|右侧|右边", low):
-            filt = [c for c in filt if c.center[0] > w * 0.60]
-        if re.search(r"\b(top|header|toolbar)\b|顶部|上方", low):
-            filt = [c for c in filt if c.center[1] < h * 0.45]
+            narrowed = [c for c in filt if c.center[0] > w * 0.60]
+            if narrowed:
+                filt = narrowed
+        if re.search(r"\b(top|header|toolbar)\b|顶部|上方|工具栏", low):
+            narrowed = [c for c in filt if c.center[1] < h * 0.45]
+            if narrowed:
+                filt = narrowed
+            if len(filt) > 1:
+                tighter = [c for c in filt if c.center[1] < h * 0.20]
+                if len(tighter) == 1:
+                    return tighter[0]
         elif re.search(r"\b(bottom|footer)\b|底部|下方", low):
-            filt = [c for c in filt if c.center[1] > h * 0.55]
+            narrowed = [c for c in filt if c.center[1] > h * 0.55]
+            if narrowed:
+                filt = narrowed
         if len(filt) == 1:
             return filt[0]
     return None
+
+
+def _is_search_intent(target: str) -> bool:
+    _, role = key_text(target)
+    if role is not None and role not in _AX_INPUT_ROLES:
+        return False
+    quoted = re.findall(r"[\"'“‘«]([^\"'”’»]{1,80})[\"'”’»]", target)
+    if quoted:
+        qnorm = _norm(quoted[0])
+        return qnorm in ("search", "search bar", "search box", "find", "搜索", "搜索框", "搜索栏", "查找")
+    if re.search(r"\b(result|results|menu|link|tab)\b|结果|菜单", target, re.IGNORECASE):
+        if not re.search(r"\b(bar|box|field|input)\b|框|栏", target, re.IGNORECASE):
+            return False
+    return bool(re.search(r"\bsearch\b|搜索|查找", target, re.IGNORECASE))
+
+
+def _is_ascii_key(s: str) -> bool:
+    return all(ord(ch) < 128 for ch in s)
+
+
+def _token_prefix_match(lab: str, key: str) -> int:
+    """Return 2 for clean prefix match, 1 for clean token/substring match, 0 for no match."""
+    if not key or len(key) < 2:
+        return 0
+    if _is_ascii_key(key):
+        if lab == key or re.match(rf"^{re.escape(key)}(?![a-z0-9])", lab):
+            return 2
+        if re.search(rf"(?<![a-z0-9]){re.escape(key)}(?![a-z0-9])", lab):
+            return 1
+        return 0
+    if lab.startswith(key):
+        return 2
+    if key in lab:
+        return 1
+    return 0
+
+
+def _ax_fuzzy_match(target: str, candidates: list[Candidate],
+                    img_size: tuple[int, int] | None = None) -> Candidate | None:
+    """Safe AX-only fuzzy/placeholder/token matching when exact label matching misses.
+    Honors role hints and spatial hints, and returns None whenever matches remain ambiguous."""
+    ax_cands = [c for c in candidates if c.role in _AX_INTERACTIVE_ROLES]
+    if not ax_cands:
+        return None
+    key, role = key_text(target)
+
+    # If exact label matching already found multiple ambiguous candidates, do not let
+    # fuzzy matching arbitrarily cherry-pick one of them.
+    if key:
+        exact = _dedupe_candidates(_filter_role_pref(
+            [c for c in candidates if _label_matches(c.label, key)], role
+        ))
+        if len(exact) > 1:
+            return None
+
+    # 1. Search / input intent (e.g. "搜索", "search bar", "搜索框") -> AXComboBox/AXTextField/AXSearchField
+    if _is_search_intent(target):
+        inputs = [c for c in ax_cands if c.role in _AX_INPUT_ROLES]
+        if inputs:
+            matched_inputs = [
+                c for c in inputs
+                if c.role == "AXSearchField"
+                or any(kw in _norm(c.label) for kw in _SEARCH_KEYWORDS)
+            ]
+            if matched_inputs:
+                hit = _disambiguate_spatial(target, _dedupe_candidates(matched_inputs), img_size)
+                if hit is not None:
+                    return hit
+
+    if not key:
+        return None
+
+    # Strip trailing Chinese UI role nouns when unquoted (e.g. "搜索框" -> "搜索", "聊天按钮" -> "聊天")
+    core_key = re.sub(r"(?:输入框|搜索框|搜索栏|文本框|按钮|图标|标签|菜单|栏|框)$", "", key).strip() or key
+
+    # 2. Calendar date button matching (e.g. "23" -> "23, 12 月, 2026" on AXButton/AXCell)
+    if _DAY_NUM_RE.match(core_key):
+        cal_hits = [
+            c for c in ax_cands
+            if c.role in ("AXButton", "AXCell")
+            and (_label_matches(c.label, core_key) or _is_calendar_day_label(_norm(c.label), core_key))
+        ]
+        if cal_hits:
+            hit = _disambiguate_spatial(target, _dedupe_candidates(cal_hits), img_size)
+            if hit is not None:
+                return hit
+
+    # 3. Clean prefix / token match on interactive AX labels (e.g. "搜索" -> "搜索或询问 Copilot (⌘ E)")
+    prefix_hits: list[Candidate] = []
+    token_hits: list[Candidate] = []
+    for c in ax_cands:
+        score = _token_prefix_match(_norm(c.label), core_key)
+        if score == 2:
+            prefix_hits.append(c)
+        elif score == 1:
+            token_hits.append(c)
+
+    for bucket in (prefix_hits, token_hits):
+        if not bucket:
+            continue
+        preferred = _filter_role_pref(bucket, role)
+        hit = _disambiguate_spatial(target, _dedupe_candidates(preferred), img_size)
+        if hit is not None:
+            return hit
+        # Prefix bucket had multiple ambiguous candidates -> do not guess from weaker token bucket
+        return None
+
+    return None
+
+
+def match(target: str, candidates: list[Candidate],
+          img_size: tuple[int, int] | None = None) -> Candidate | None:
+    key, role = key_text(target)
+    if not key:
+        return None
+    exact = [c for c in candidates if _label_matches(c.label, key)]
+    exact = _filter_role_pref(exact, role)
+    uniq = _dedupe_candidates(exact)
+    return _disambiguate_spatial(target, uniq, img_size)
 
 
 def locate(im: Image.Image, target: str, geo=None, pid: int = 0) -> tuple[tuple[int, int], str] | None:
     """Fast path. Returns ((x, y), source) or None to fall back to a vision model."""
     import time as _t
 
-    from . import desktop, telemetry
+    from . import desktop, telemetry, ui_tree
+
+    stripped = (target or "").strip()
+    if m := _ID_TARGET_RE.match(stripped):
+        el_id = int(m.group(1))
+        el = ui_tree.get_cached_element(pid, el_id) if pid else None
+        if el is not None:
+            xy = (int(el["x"]), int(el["y"]))
+            telemetry.event("ground.local", ms=0, ok=True, hit="ax:id", key=f"#{el_id}",
+                            target=target)
+            return xy, "ax:id"
+        if _ID_ONLY_RE.match(stripped):
+            telemetry.event("ground.local", ms=0, ok=True, hit=None, reason="id_miss",
+                            key=f"#{el_id}", target=target)
+            return None
 
     key = key_text(target)[0]
-    if key is None:
+    search_intent = _is_search_intent(target)
+    if key is None and not search_intent:
         telemetry.event("ground.local", ms=0, ok=True, hit=None, reason="descriptive", target=target)
         return None
     t0 = _t.perf_counter()
@@ -474,14 +673,15 @@ def locate(im: Image.Image, target: str, geo=None, pid: int = 0) -> tuple[tuple[
         return [Candidate(c.label, tuple(v * scale_k for v in c.box), c.role) for c in cands]
 
     # 0. Zero-cost cache check: if speculative pre-OCR already finished for this frame, check it first!
-    with _ocr_lock:
-        cached_acc = _ocr_results.get(False) if _ocr_frame_id == id(ocr_src) else None
-    if cached_acc is not None:
-        cand = _map(cached_acc)
-        n_ocr = len(cand)
-        ocr_ms = 0.0
-        if (c := match(target, cand, im.size)) is not None:
-            hit = (c.center, "ocr:cached")
+    if key is not None:
+        with _ocr_lock:
+            cached_acc = _ocr_results.get(False) if _ocr_frame_id == id(ocr_src) else None
+        if cached_acc is not None:
+            cand = _map(cached_acc)
+            n_ocr = len(cand)
+            ocr_ms = 0.0
+            if (c := match(target, cand, im.size)) is not None:
+                hit = (c.center, "ocr:cached")
 
     # 1. Accessibility tree (reuses speculative pre-walk cache if frame_stamp unchanged -> ~0 ms)
     if hit is None and geo is not None and pid:
@@ -491,13 +691,15 @@ def locate(im: Image.Image, target: str, geo=None, pid: int = 0) -> tuple[tuple[
             n_ax = len(cands)
             if (c := match(target, cands, im.size)) is not None:
                 hit = (c.center, f"ax:cached:{c.role}" if ax_cached else f"ax:{c.role}")
+            elif (c := _ax_fuzzy_match(target, cands, im.size)) is not None:
+                hit = (c.center, f"ax:cached:fuzzy:{c.role}" if ax_cached else f"ax:fuzzy:{c.role}")
         except Exception:  # noqa: BLE001 - AX is best-effort; never block the fallback
             pass
         ax_ms = round((_t.perf_counter() - t_ax) * 1000, 1)
 
     # 2. Vision OCR: always use Accurate (usually already warm via speculative pre_ocr_async -> 0 ms)
     #    so small duplicate labels (e.g. "18" in mini-calendar + "18" on timeline) are never missed.
-    if hit is None:
+    if hit is None and key is not None:
         t1 = _t.perf_counter()
         acc_cand = _map(ocr_cached(ocr_src, fast=False))
         n_ocr = len(acc_cand)
@@ -622,8 +824,11 @@ def ax_structured_calendar(pid: int, geo=None, budget_s: float = 0.28,
     """
     import ApplicationServices as AS
 
+    from . import ui_tree
+
     if not AS.AXIsProcessTrusted() or not pid:
         return None
+    ui_tree.enable_electron_ax(pid)
 
     def attr(el, name):
         err, val = AS.AXUIElementCopyAttributeValue(el, name, None)
