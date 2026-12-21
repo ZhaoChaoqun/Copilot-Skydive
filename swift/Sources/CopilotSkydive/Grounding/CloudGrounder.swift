@@ -289,6 +289,14 @@ public final class CloudGrounder: @unchecked Sendable {
 
                 var finalPoint = coarse
                 var didRefine = false
+                var vlmCandidates: [[String: Any]] = [
+                    [
+                        "stage": "coarse",
+                        "deployment": dep,
+                        "img_x": Int(round(coarse.x)),
+                        "img_y": Int(round(coarse.y))
+                    ]
+                ]
 
                 if refine {
                     let cropRect = Self.zoomCropRect(
@@ -316,11 +324,18 @@ public final class CloudGrounder: @unchecked Sendable {
                         ) {
                             finalPoint = Self.mapZoomedPoint(fine, cropRect: cropRect, zoom: zoom)
                             didRefine = true
+                            vlmCandidates.append([
+                                "stage": "zoom_refine",
+                                "deployment": dep,
+                                "img_x": Int(round(finalPoint.x)),
+                                "img_y": Int(round(finalPoint.y))
+                            ])
                         }
                     }
                 }
 
                 let ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+                let excludePayload = excludeCoords.map { ["x": Int(round($0.x)), "y": Int(round($0.y))] }
                 telemetry.logGrounding(
                     target: target,
                     source: didRefine ? "cloud-vlm-zoom:\(dep)" : "cloud-vlm:\(dep)",
@@ -328,18 +343,26 @@ public final class CloudGrounder: @unchecked Sendable {
                     ok: true,
                     x: finalPoint.x,
                     y: finalPoint.y,
-                    escalate: refine
+                    escalate: refine,
+                    imgX: finalPoint.x,
+                    imgY: finalPoint.y,
+                    candidates: vlmCandidates,
+                    excludeCoords: excludePayload,
+                    frontmostApp: frontmostApp
                 )
                 return Result(imagePoint: finalPoint, deployment: dep, refined: didRefine)
             } catch {
                 let ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+                let excludePayload = excludeCoords.map { ["x": Int(round($0.x)), "y": Int(round($0.y))] }
                 telemetry.logGrounding(
                     target: target,
                     source: "cloud-vlm:\(dep)",
                     ms: ms,
                     ok: false,
                     escalate: refine,
-                    error: error.localizedDescription
+                    error: error.localizedDescription,
+                    excludeCoords: excludePayload,
+                    frontmostApp: frontmostApp
                 )
                 continue
             }
