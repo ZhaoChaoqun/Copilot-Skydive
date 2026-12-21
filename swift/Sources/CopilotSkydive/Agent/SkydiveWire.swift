@@ -205,6 +205,9 @@ public struct SkydiveWireStreamParser: Sendable {
         case "draw_shape":
             return parseDrawShape(rawLine: cleaned, tailTokens: tailTokens)
 
+        case "scale_shapes", "resize_shapes", "transform_shapes":
+            return parseScaleShapes(verb: verb, rawLine: cleaned, tailTokens: tailTokens)
+
         case "clear_annotations":
             return makeTool(rawLine: cleaned, verb: "clear_annotations", toolName: "clear_annotations", args: [:])
 
@@ -223,9 +226,11 @@ public struct SkydiveWireStreamParser: Sendable {
         case "show_card":
             return parseShowCard(rawLine: cleaned, tailTokens: tailTokens)
 
+        case "style_answer":
+            return parseStyleAnswer(rawLine: cleaned, tailTokens: tailTokens)
+
         case "say":
-            let text = extractTextPayload(rawLine: cleaned, verb: first.text, tailTokens: tailTokens)
-            return text.isEmpty ? nil : .say(text)
+            return parseSay(rawLine: cleaned, verb: first.text, tailTokens: tailTokens)
 
         case "done":
             let summary = extractTextPayload(rawLine: cleaned, verb: first.text, tailTokens: tailTokens)
@@ -886,6 +891,159 @@ public struct SkydiveWireStreamParser: Sendable {
         return makeTool(rawLine: rawLine, verb: "draw_shape", toolName: "draw_shape", args: args)
     }
 
+    private static func parseScaleNumber(_ raw: String) -> Double? {
+        var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if cleaned.hasSuffix("x") || cleaned.hasSuffix("×") {
+            cleaned = String(cleaned.dropLast()).trimmingCharacters(in: .whitespaces)
+        }
+        guard let v = Double(cleaned), v.isFinite else { return nil }
+        return v
+    }
+
+    private static func parseScaleShapes(verb: String, rawLine: String, tailTokens: [Token]) -> SkydiveWireCommand? {
+        let parsed = splitFlags(tailTokens, recognizedKeys: ["factor", "scale", "dx", "dy", "x", "y"])
+        var args: [String: Any] = [:]
+
+        var remainingNumbers: [Double] = []
+        for tok in parsed.positionals {
+            if let num = parseScaleNumber(tok.text) {
+                remainingNumbers.append(num)
+            }
+        }
+
+        var factorVal = (parsed.flags["factor"] ?? parsed.flags["scale"]).flatMap(parseScaleNumber)
+        var posIdx = 0
+        if factorVal == nil, posIdx < remainingNumbers.count {
+            factorVal = remainingNumbers[posIdx]
+            posIdx += 1
+        }
+
+        var dxVal = (parsed.flags["dx"] ?? parsed.flags["x"]).flatMap(Double.init)
+        var dyVal = (parsed.flags["dy"] ?? parsed.flags["y"]).flatMap(Double.init)
+        if dxVal == nil, posIdx < remainingNumbers.count {
+            dxVal = remainingNumbers[posIdx]
+            posIdx += 1
+        }
+        if dyVal == nil, posIdx < remainingNumbers.count {
+            dyVal = remainingNumbers[posIdx]
+        }
+
+        guard factorVal != nil || dxVal != nil || dyVal != nil else { return nil }
+        let clampedFactor = min(ShapeGroupScaler.maxFactor, max(ShapeGroupScaler.minFactor, factorVal ?? 1.0))
+        args["factor"] = clampedFactor
+        if let dxVal, dxVal.isFinite {
+            args["dx"] = dxVal
+        }
+        if let dyVal, dyVal.isFinite {
+            args["dy"] = dyVal
+        }
+        return makeTool(rawLine: rawLine, verb: verb, toolName: "scale_shapes", args: args)
+    }
+
+    private static func parseStyleAnswer(rawLine: String, tailTokens: [Token]) -> SkydiveWireCommand? {
+        let parsed = splitFlags(tailTokens, recognizedKeys: ["color", "size", "scale", "bold", "reset", "text"])
+        var args: [String: Any] = [:]
+
+        if let color = parsed.flags["color"], !color.isEmpty {
+            args["color"] = color
+        }
+        if let size = parsed.flags["size"], !size.isEmpty {
+            args["size"] = size
+        }
+        if let scale = parsed.flags["scale"].flatMap(parseScaleNumber), scale > 0 {
+            args["scale"] = min(4.0, max(0.25, scale))
+        }
+        if let bold = parsed.flags["bold"].flatMap(parseBool) {
+            args["bold"] = bold
+        }
+        if let reset = parsed.flags["reset"].flatMap(parseBool) {
+            args["reset"] = reset
+        }
+        if let text = parsed.flags["text"]?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
+            args["text"] = text.replacingOccurrences(of: "\\n", with: "\n")
+        }
+
+        for tok in parsed.positionals {
+            if tok.wasQuoted {
+                let cleaned = tok.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !cleaned.isEmpty, args["text"] == nil {
+                    args["text"] = cleaned
+                }
+                continue
+            }
+            let lower = tok.text.lowercased()
+            if lower == "reset" {
+                args["reset"] = true
+            } else if lower == "bold" {
+                args["bold"] = true
+            } else if args["color"] == nil, AnswerStyleResolver.normalizeColor(tok.text).recognized {
+                args["color"] = tok.text
+            } else if args["size"] == nil, AnswerStyleResolver.parseFontSize(tok.text) != nil {
+                args["size"] = tok.text
+            }
+        }
+
+        guard !args.isEmpty else { return nil }
+        return makeTool(rawLine: rawLine, verb: "style_answer", toolName: "style_answer", args: args)
+    }
+
+    private static func parseSay(rawLine: String, verb: String, tailTokens: [Token]) -> SkydiveWireCommand? {
+        let styleKeys: Set<String> = ["color", "size", "scale", "bold", "reset"]
+        var trailingFlags: [String: String] = [:]
+        var splitIndex = tailTokens.count
+
+        while splitIndex > 0 {
+            let tok = tailTokens[splitIndex - 1]
+            guard !tok.wasQuoted, let eq = tok.text.firstIndex(of: "=") else { break }
+            let key = String(tok.text[..<eq]).lowercased()
+            guard styleKeys.contains(key) else { break }
+            let value = String(tok.text[tok.text.index(after: eq)...])
+            if !value.isEmpty {
+                trailingFlags[key] = value
+            }
+            splitIndex -= 1
+        }
+
+        guard !trailingFlags.isEmpty else {
+            let text = extractTextPayload(rawLine: rawLine, verb: verb, tailTokens: tailTokens)
+            return text.isEmpty ? nil : .say(text)
+        }
+
+        let textTokens = Array(tailTokens[..<splitIndex])
+        let text: String
+        if textTokens.count == 1 && textTokens[0].wasQuoted {
+            text = textTokens[0].text.trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            text = textTokens
+                .map(\.text)
+                .joined(separator: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .replacingOccurrences(of: "\\n", with: "\n")
+        }
+
+        var args: [String: Any] = [:]
+        if !text.isEmpty {
+            args["text"] = text
+        }
+        if let color = trailingFlags["color"] {
+            args["color"] = color
+        }
+        if let size = trailingFlags["size"] {
+            args["size"] = size
+        }
+        if let scale = trailingFlags["scale"].flatMap(parseScaleNumber), scale > 0 {
+            args["scale"] = min(4.0, max(0.25, scale))
+        }
+        if let bold = trailingFlags["bold"].flatMap(parseBool) {
+            args["bold"] = bold
+        }
+        if let reset = trailingFlags["reset"].flatMap(parseBool) {
+            args["reset"] = reset
+        }
+        guard !args.isEmpty else { return nil }
+        return makeTool(rawLine: rawLine, verb: "say", toolName: "style_answer", args: args)
+    }
+
     private static func parseTaskID(_ raw: String) -> Int? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.hasPrefix("#") {
@@ -1311,14 +1469,14 @@ public enum SkydiveWire {
         "click", "hover", "type_text", "press_keys", "scroll", "drag",
         "read_clipboard", "write_clipboard",
         "open_app", "open_url", "list_windows", "focus_window", "wait",
-        "show_card", "clear_cards",
+        "show_card", "clear_cards", "style_answer",
         "highlight", "clear_highlights", "clear_annotations",
-        "draw_shape", "undo_shape", "clear_shapes",
+        "draw_shape", "scale_shapes", "undo_shape", "clear_shapes",
         "read_memory", "patch_memory",
         "task_create", "task_update", "task_complete", "task_list"
     ]
 
-    /// Crisp line-DSL specification covering all 31 executor tools in `.wire` mode.
+    /// Crisp line-DSL specification covering all 33 executor tools in `.wire` mode.
     public static func wireSystemPromptSection() -> String {
         """
         [SKYDIVE-WIRE v1 PROTOCOL]
@@ -1346,19 +1504,22 @@ public enum SkydiveWire {
         - inspect_ui ["App"]
         - draw_shape circle x y radius [color=red line_width=4 fill_opacity=0.15 label="..." duration=0 clear_existing=false]
         - draw_shape rect x y w h [color=blue ...] | draw_shape arrow x1 y1 x2 y2 [color=cyan ...] | draw_shape line x1 y1 x2 y2 [color=green ...]
-        - draw_shape polyline points="0.4,0.5;0.5,0.35;0.6,0.5" [closed=true smooth=true color=pink fill_opacity=0.25 line_width=4 label="..."]   (renders smooth curves on the live desktop ink canvas; use draw_shape whenever asked to draw shapes, curves, diagrams, or artwork on screen — never substitute an emoji reply)
+        - draw_shape polyline points="0.4,0.5;0.5,0.35;0.6,0.5" [closed=true smooth=true color=pink fill_opacity=0.25 line_width=4 label="..."]   (renders smooth curves with live stroke-by-stroke animation on the desktop ink canvas; use draw_shape whenever asked to draw shapes, curves, diagrams, or artwork on screen — never substitute an emoji reply; prefer uncluttered/open areas of the screen when drawing creative sketches)
+        - scale_shapes <factor> [dx=<norm> dy=<norm>]   (aliases: `resize_shapes`, `transform_shapes`; uniformly scales all currently drawn canvas shapes in place around their group center, factor 0.25–4.0, optionally shifting by normalized dx/dy with a brief selection marquee)
         - undo_shape | clear_shapes | highlight #12 | highlight x y w h caption="..." | clear_highlights | clear_annotations
         - show_card title="..." body="..." [badge="INSIGHT"] | clear_cards
+        - style_answer [color=red|orange|yellow|amber|green|cyan|blue|purple|pink|white|black|#RRGGBB] [size=small|normal|medium|large|xlarge|12..72] [scale=0.25..4.0] [bold=true|false] [reset=true] [text="..."]   (updates the floating answer pill in place without clearing canvas drawings; preserves existing text and unmodified style attributes)
         - read_memory [notes.md|memory.md|preferences.md]
         - patch_memory file=notes.md content="..." [mode=append|replace] | patch_memory patch="*** Begin Patch\\n...\\n*** End Patch"
         - task_create "标题" [state=active|queued|waiting_input description="..." pending_input_prompt="..." preempt_current=true]
         - task_update <task_id> [state=active|queued|waiting_input description="..." pending_input_prompt="..." reason=...]
         - task_complete [<task_id>] [state=done|failed|cancelled summary="..." reason=...]
         - task_list [include_completed=true]
-        - say "面向用户的简短中文回复"   (HUD text only, never spoken; when listing multiple items such as meetings, todos, search results, or steps, use `\n` line breaks and one `- ` bullet per item inside the quotes, e.g. `say "本周三（12月23日）会议：\n- **11:00–11:25** bi-day voice agent dev sync\n- **14:05–15:00** AI Productivity Series - MAI"`)
+        - say "面向用户的简短中文回复" [color=... size=... bold=true]   (floating HUD pill only, never spoken; when listing multiple items such as meetings, todos, search results, or steps, use `\n` line breaks and one `- ` bullet per item inside the quotes, e.g. `say "本周三（12月23日）会议：\n- **11:00–11:25** bi-day voice agent dev sync\n- **14:05–15:00** AI Productivity Series - MAI"`)
         - done ["完成总结"]   (FINAL task termination ONLY — NEVER use `done` to end an intermediate action batch)
 
         RULES:
+        - FLOATING HUD & CANVAS OVERLAYS: Your `say` answer pill and `draw_shape` canvas drawings float directly over the user's screen and are excluded from screenshots (the user message includes `[Visible floating answer on screen: ...]` / `[Visible canvas drawings: ...]` when present). When the user says "把这行字变红 / 变大 / 放大 / 换颜色 / 加粗" (recolor, resize, or restyle that displayed text), NEVER ask them to select text in another app — immediately emit `style_answer` (e.g., `style_answer color=red`, `style_answer size=36`, or `style_answer scale=1.8`) + `done` (do NOT emit a redundant `say` unless changing the text). When the user says "把屏幕上的花画大一点 / 放大 / 缩小 / 移到右边", immediately emit `scale_shapes` (e.g., `scale_shapes 1.6` or `scale_shapes 1.0 dx=0.18`) + `done` in 1 turn instead of redrawing from scratch!
         - HOW TO CONTINUE VS FINISH (`done` SEMANTICS): To continue after a batch of actions, simply STOP outputting lines — do NOT emit `done`! Copilot Skydive will automatically execute your commands and send back `[WIRE_RESULTS]` plus the updated screenshot(s). Emit `say "..."` + `done` ONLY when the user's ENTIRE request is 100% completed and visually verified. NEVER emit `done` in the same response as `open_app`, `open_url`, `focus_window`, searching, or intermediate navigation clicks.
         - MULTI-COMMAND BATCHING: When consecutive steps are deterministic and do NOT depend on intermediate visual inspection, batch them on consecutive lines in a SINGLE response to cut round-trips and latency — e.g., `click 0.5 0.12` + `type_submit "hello"`, `hotkey cmd+e` + `wait 300` + `type_submit "Ethan"`, `write_clipboard "..."` + `hotkey cmd+v`, or emitting multiple `draw_shape` lines together in one turn to draw a complete diagram or flower. Stop and wait for the fresh screenshot before clicking coordinates after any UI transition (opening an app/URL/window, submitting a search, or switching views).
         - BATCH INSPECTION: When inspecting multiple visible read-only items on the current screen (e.g., calendar items, email rows, tabs, or popovers — using `press escape` between clicks only when needed to dismiss a light-dismiss overlay), you may batch those clicks in ONE response; Copilot Skydive executes the whole batch locally and returns ALL changed step screenshots (labeled chronologically) plus any popover/dialog AX text excerpts together in one continuation turn. Keep destructive, editing, or navigation actions single-step.

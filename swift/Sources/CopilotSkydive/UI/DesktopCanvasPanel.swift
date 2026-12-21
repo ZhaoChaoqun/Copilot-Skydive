@@ -72,9 +72,9 @@ public final class DesktopCanvasPanelController {
         static let padTop: CGFloat = 14
         static let padBottom: CGFloat = 32
 
-        static let answerWidth: CGFloat = 504
+        static let answerWidth: CGFloat = 540
         static let answerMinHeight: CGFloat = 44
-        static let answerMaxHeight: CGFloat = 390
+        static let answerMaxHeight: CGFloat = 420
 
         static let cardsWidth: CGFloat = 304
         static let cardsRightMargin: CGFloat = 20
@@ -228,6 +228,9 @@ public final class DesktopCanvasPanelController {
         Publishers.MergeMany(
             state.$showAnswerPlatter.map { _ in () }.eraseToAnyPublisher(),
             state.$streamingAnswer.map { _ in () }.eraseToAnyPublisher(),
+            state.$answerFontSize.map { _ in () }.eraseToAnyPublisher(),
+            state.$answerTextColor.map { _ in () }.eraseToAnyPublisher(),
+            state.$answerBold.map { _ in () }.eraseToAnyPublisher(),
             state.$isExpanded.map { _ in () }.eraseToAnyPublisher(),
             state.$isTextComposing.map { _ in () }.eraseToAnyPublisher(),
             state.$phase.map { _ in () }.eraseToAnyPublisher()
@@ -413,16 +416,38 @@ private struct InkOverlayCanvasView: View {
     @ObservedObject var state: AppState
     @ObservedObject var geometry: CanvasGeometryModel
 
+    @State private var shapeGroupScale: CGFloat = 1.0
+    @State private var shapeGroupOffset: CGSize = .zero
+    @State private var shapeGroupAnchor: UnitPoint = .center
+    @State private var visibleMarquee: ShapeTransformMarquee? = nil
+    @State private var marqueeOpacity: Double = 0.0
+
     var body: some View {
+        let canvasSize = geometry.panelFrame.size
         ZStack(alignment: .topLeading) {
             Color.clear
 
-            ForEach(state.drawnShapes) { shape in
-                DrawnShapeOverlayView(
-                    shape: shape,
-                    geometry: geometry,
-                    canvasBounds: CGRect(origin: .zero, size: geometry.panelFrame.size)
-                )
+            // Drawn ink shapes group + transient dashed selection marquee during `scale_shapes`
+            ZStack(alignment: .topLeading) {
+                ForEach(state.drawnShapes) { shape in
+                    DrawnShapeOverlayView(
+                        shape: shape,
+                        geometry: geometry,
+                        canvasBounds: CGRect(origin: .zero, size: canvasSize)
+                    )
+                }
+
+                if let marquee = visibleMarquee {
+                    let localRect = geometry.localRect(fromCG: marquee.newBounds)
+                    ShapeSelectionMarqueeView(localRect: localRect)
+                        .opacity(marqueeOpacity)
+                }
+            }
+            .frame(width: canvasSize.width, height: canvasSize.height, alignment: .topLeading)
+            .scaleEffect(shapeGroupScale, anchor: shapeGroupAnchor)
+            .offset(shapeGroupOffset)
+            .onChange(of: state.activeShapeMarquee) { _, newValue in
+                handleMarqueeChange(newValue, canvasSize: canvasSize)
             }
 
             ForEach(state.highlights) { highlight in
@@ -430,7 +455,7 @@ private struct InkOverlayCanvasView: View {
                 HighlightCalloutView(
                     highlight: highlight,
                     localRect: localRect,
-                    canvasBounds: CGRect(origin: .zero, size: geometry.panelFrame.size)
+                    canvasBounds: CGRect(origin: .zero, size: canvasSize)
                 )
             }
 
@@ -440,9 +465,88 @@ private struct InkOverlayCanvasView: View {
                     .position(x: localPt.x, y: localPt.y)
             }
         }
-        .frame(width: geometry.panelFrame.width, height: geometry.panelFrame.height)
+        .frame(width: canvasSize.width, height: canvasSize.height)
         .ignoresSafeArea()
         .allowsHitTesting(false)
+    }
+
+    private func handleMarqueeChange(_ marquee: ShapeTransformMarquee?, canvasSize: CGSize) {
+        if let marquee {
+            let oldLocal = geometry.localRect(fromCG: marquee.oldBounds)
+            let newLocal = geometry.localRect(fromCG: marquee.newBounds)
+            let safeW = max(1.0, canvasSize.width)
+            let safeH = max(1.0, canvasSize.height)
+            let anchor = UnitPoint(x: newLocal.midX / safeW, y: newLocal.midY / safeH)
+            let startScale = marquee.factor > 0.01 ? (1.0 / marquee.factor) : 1.0
+            let startOffset = CGSize(width: oldLocal.midX - newLocal.midX, height: oldLocal.midY - newLocal.midY)
+
+            var snap = Transaction()
+            snap.disablesAnimations = true
+            withTransaction(snap) {
+                visibleMarquee = marquee
+                shapeGroupAnchor = anchor
+                shapeGroupScale = startScale
+                shapeGroupOffset = startOffset
+                marqueeOpacity = 0.0
+            }
+
+            DispatchQueue.main.async {
+                withAnimation(.easeOut(duration: 0.14)) {
+                    marqueeOpacity = 1.0
+                }
+                withAnimation(.spring(response: 0.36, dampingFraction: 0.78)) {
+                    shapeGroupScale = 1.0
+                    shapeGroupOffset = .zero
+                }
+            }
+        } else {
+            withAnimation(.easeOut(duration: 0.24)) {
+                marqueeOpacity = 0.0
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.26) {
+                if state.activeShapeMarquee == nil {
+                    visibleMarquee = nil
+                }
+            }
+        }
+    }
+}
+
+/// Sleek dashed selection marquee with subtle corner handles shown briefly while `scale_shapes` springs into place.
+private struct ShapeSelectionMarqueeView: View {
+    let localRect: CGRect
+
+    var body: some View {
+        let padded = localRect.insetBy(dx: -12, dy: -12)
+        let w = max(28, padded.width)
+        let h = max(28, padded.height)
+        let accent = Color(red: 0.22, green: 0.84, blue: 1.0)
+
+        ZStack {
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(accent.opacity(0.06))
+
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(
+                    accent.opacity(0.88),
+                    style: StrokeStyle(lineWidth: 1.6, lineCap: .round, dash: [6, 5])
+                )
+                .shadow(color: accent.opacity(0.55), radius: 6)
+
+            // Four subtle selection corner handles
+            ForEach(0..<4, id: \.self) { idx in
+                let isRight = (idx == 1 || idx == 3)
+                let isBottom = (idx == 2 || idx == 3)
+                Circle()
+                    .fill(Color.white)
+                    .overlay(Circle().stroke(accent, lineWidth: 1.6))
+                    .frame(width: 7.5, height: 7.5)
+                    .shadow(color: Color.black.opacity(0.30), radius: 2)
+                    .position(x: isRight ? w : 0, y: isBottom ? h : 0)
+            }
+        }
+        .frame(width: w, height: h)
+        .position(x: padded.minX + w * 0.5, y: padded.minY + h * 0.5)
     }
 }
 
@@ -451,28 +555,28 @@ private struct DrawnShapeOverlayView: View {
     @ObservedObject var geometry: CanvasGeometryModel
     let canvasBounds: CGRect
 
-    @State private var appeared = false
+    @State private var strokeProgress: CGFloat = 0.0
+    @State private var fillProgress: Double = 0.0
+    @State private var labelOpacity: Double = 0.0
+
+    private static let strokeDuration: Double = 0.22
+    private static let fillDuration: Double = 0.15
 
     private var strokeColor: Color {
         shape.color.swiftUIColor
     }
 
+    private var roundStroke: StrokeStyle {
+        StrokeStyle(lineWidth: shape.lineWidth, lineCap: .round, lineJoin: .round)
+    }
+
     private var localBounds: CGRect {
-        if let rect = shape.rect {
-            return geometry.localRect(fromCG: rect)
-        }
-        if let c = shape.center, let r = shape.radius {
-            let localCenter = geometry.localPoint(fromCG: c)
-            return CGRect(x: localCenter.x - r, y: localCenter.y - r, width: r * 2, height: r * 2)
-        }
-        return .zero
+        geometry.localRect(fromCG: shape.screenBounds)
     }
 
     var body: some View {
         ZStack(alignment: .topLeading) {
             shapeBody
-                .opacity(appeared ? 1.0 : 0.0)
-                .scaleEffect(appeared ? 1.0 : 0.96)
 
             if !shape.label.isEmpty {
                 let bounds = localBounds
@@ -504,13 +608,18 @@ private struct DrawnShapeOverlayView: View {
                     interactive: false
                 )
                 .offset(x: labelX, y: max(10, labelY))
-                .opacity(appeared ? 1.0 : 0.0)
+                .opacity(labelOpacity)
             }
         }
         .frame(width: canvasBounds.width, height: canvasBounds.height, alignment: .topLeading)
         .onAppear {
-            withAnimation(.spring(response: 0.26, dampingFraction: 0.82)) {
-                appeared = true
+            let delay = shape.animationDelay
+            withAnimation(.easeOut(duration: Self.strokeDuration).delay(delay)) {
+                strokeProgress = 1.0
+            }
+            withAnimation(.easeOut(duration: Self.fillDuration).delay(delay + Self.strokeDuration * 0.78)) {
+                fillProgress = 1.0
+                labelOpacity = 1.0
             }
         }
     }
@@ -525,13 +634,20 @@ private struct DrawnShapeOverlayView: View {
             ZStack {
                 if shape.fillOpacity > 0.001 {
                     Circle()
-                        .fill(strokeColor.opacity(shape.fillOpacity))
+                        .fill(strokeColor.opacity(shape.fillOpacity * fillProgress))
                 }
                 Circle()
-                    .strokeBorder(strokeColor, lineWidth: shape.lineWidth)
+                    .trim(from: 0, to: strokeProgress)
+                    .stroke(strokeColor, style: roundStroke)
+                    .rotationEffect(.degrees(-90))
                     .shadow(color: strokeColor.opacity(0.75), radius: 10)
                 Circle()
-                    .strokeBorder(Color.white.opacity(0.32), lineWidth: max(0.8, shape.lineWidth * 0.22))
+                    .trim(from: 0, to: strokeProgress)
+                    .stroke(
+                        Color.white.opacity(0.32),
+                        style: StrokeStyle(lineWidth: max(0.8, shape.lineWidth * 0.22), lineCap: .round, lineJoin: .round)
+                    )
+                    .rotationEffect(.degrees(-90))
                     .padding(shape.lineWidth * 0.45)
             }
             .frame(width: diameter, height: diameter)
@@ -544,10 +660,11 @@ private struct DrawnShapeOverlayView: View {
             ZStack {
                 if shape.fillOpacity > 0.001 {
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(strokeColor.opacity(shape.fillOpacity))
+                        .fill(strokeColor.opacity(shape.fillOpacity * fillProgress))
                 }
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(strokeColor, lineWidth: shape.lineWidth)
+                    .trim(from: 0, to: strokeProgress)
+                    .stroke(strokeColor, style: roundStroke)
                     .shadow(color: strokeColor.opacity(0.75), radius: 10)
             }
             .frame(width: w, height: h)
@@ -556,47 +673,62 @@ private struct DrawnShapeOverlayView: View {
         case .line:
             let start = geometry.localPoint(fromCG: shape.startPoint ?? localBounds.origin)
             let end = geometry.localPoint(fromCG: shape.endPoint ?? CGPoint(x: localBounds.maxX, y: localBounds.maxY))
-            Path { path in
-                path.move(to: start)
-                path.addLine(to: end)
-            }
-            .stroke(
-                strokeColor,
-                style: StrokeStyle(lineWidth: shape.lineWidth, lineCap: .round, lineJoin: .round)
-            )
-            .shadow(color: strokeColor.opacity(0.75), radius: 8)
+            LineVectorShape(start: start, end: end)
+                .trim(from: 0, to: strokeProgress)
+                .stroke(strokeColor, style: roundStroke)
+                .shadow(color: strokeColor.opacity(0.75), radius: 8)
 
         case .arrow:
             let start = geometry.localPoint(fromCG: shape.startPoint ?? localBounds.origin)
             let end = geometry.localPoint(fromCG: shape.endPoint ?? CGPoint(x: localBounds.maxX, y: localBounds.maxY))
             ArrowVectorShape(start: start, end: end, headLength: max(16, shape.lineWidth * 4.0))
-                .stroke(
-                    strokeColor,
-                    style: StrokeStyle(lineWidth: shape.lineWidth, lineCap: .round, lineJoin: .round)
-                )
+                .trim(from: 0, to: strokeProgress)
+                .stroke(strokeColor, style: roundStroke)
                 .shadow(color: strokeColor.opacity(0.80), radius: 9)
 
         case .polyline:
             let localPoints = (shape.points ?? []).map { geometry.localPoint(fromCG: $0) }
             if localPoints.count >= 2 {
-                let polylinePath = InkPathBuilder.polylinePath(
+                let vectorShape = PolylineVectorShape(
                     points: localPoints,
                     closed: shape.closed,
                     smooth: shape.smooth
                 )
                 ZStack {
                     if shape.closed && shape.fillOpacity > 0.001 {
-                        polylinePath.fill(strokeColor.opacity(shape.fillOpacity))
+                        vectorShape
+                            .fill(strokeColor.opacity(shape.fillOpacity * fillProgress))
                     }
-                    polylinePath
-                        .stroke(
-                            strokeColor,
-                            style: StrokeStyle(lineWidth: shape.lineWidth, lineCap: .round, lineJoin: .round)
-                        )
+                    vectorShape
+                        .trim(from: 0, to: strokeProgress)
+                        .stroke(strokeColor, style: roundStroke)
                         .shadow(color: strokeColor.opacity(0.75), radius: 8)
                 }
             }
         }
+    }
+}
+
+/// `Shape` conformers so SwiftUI `.trim(from: 0, to:)` animates stroke-by-stroke cleanly at 120fps.
+private struct LineVectorShape: Shape {
+    let start: CGPoint
+    let end: CGPoint
+
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        path.move(to: start)
+        path.addLine(to: end)
+        return path
+    }
+}
+
+private struct PolylineVectorShape: Shape {
+    let points: [CGPoint]
+    let closed: Bool
+    let smooth: Bool
+
+    func path(in rect: CGRect) -> Path {
+        InkPathBuilder.polylinePath(points: points, closed: closed, smooth: smooth)
     }
 }
 
@@ -666,8 +798,9 @@ private struct ArrowVectorShape: Shape {
             x: end.x - headLength * cos(angle + wingAngle),
             y: end.y - headLength * sin(angle + wingAngle)
         )
-        path.move(to: p1)
-        path.addLine(to: end)
+        path.move(to: end)
+        path.addLine(to: p1)
+        path.move(to: end)
         path.addLine(to: p2)
         return path
     }
@@ -869,7 +1002,7 @@ private struct ClickRippleView: View {
     }
 }
 
-// MARK: - 2. Minimalist Answer-Only Platter View
+// MARK: - 2. Restylable Compact High-Contrast Answer Pill View
 
 private struct AnswerPlatterRootView: View {
     @Environment(\.colorScheme) private var colorScheme
@@ -886,23 +1019,70 @@ private struct AnswerPlatterRootView: View {
     @State private var isHoveringCopy = false
     @State private var isHoveringClose = false
 
+    private func highContrastBacking(palette: GlassPalette) -> Color {
+        switch AnswerStyleResolver.backingTone(for: state.answerTextColor) {
+        case .darkHighContrast:
+            return Color(red: 0.07, green: 0.09, blue: 0.13).opacity(0.82)
+        case .lightHighContrast:
+            return Color.white.opacity(0.90)
+        case .adaptive:
+            return palette.isDark
+                ? Color(red: 0.08, green: 0.10, blue: 0.15).opacity(0.76)
+                : Color.white.opacity(0.86)
+        }
+    }
+
+    private var fontWeight: Font.Weight {
+        (state.answerBold || state.answerFontSize >= 24) ? .semibold : .medium
+    }
+
+    private var horizontalPadding: CGFloat {
+        state.answerFontSize >= 28 ? 22 : 16
+    }
+
+    private var verticalPadding: CGFloat {
+        state.answerFontSize >= 28 ? 14 : 11
+    }
+
+    private var cornerRadius: CGFloat {
+        state.answerFontSize >= 28 ? 22 : 18
+    }
+
+    private func styledAnswerText(palette: GlassPalette) -> some View {
+        let resolvedColor = AnswerStyleResolver.resolveSwiftUIColor(state.answerTextColor, palette: palette)
+        return markdownText(state.streamingAnswer)
+            .font(.system(size: state.answerFontSize, weight: fontWeight, design: .rounded))
+            .foregroundStyle(resolvedColor)
+            .lineSpacing(max(4.0, state.answerFontSize * 0.24))
+            .multilineTextAlignment(.leading)
+            .textSelection(.enabled)
+    }
+
     var body: some View {
         let palette = GlassPalette(colorScheme)
+        let backingColor = highContrastBacking(palette: palette)
+        let springAnim = Animation.spring(response: 0.34, dampingFraction: 0.80)
 
-        ScrollView(.vertical, showsIndicators: true) {
-            markdownText(state.streamingAnswer)
-                .font(.system(size: 13.5, weight: .regular))
-                .foregroundStyle(palette.primaryText)
-                .lineSpacing(4.5)
-                .multilineTextAlignment(.leading)
-                .textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 16)
-                .padding(.vertical, 12)
+        ViewThatFits(in: .vertical) {
+            styledAnswerText(palette: palette)
+                .padding(.horizontal, horizontalPadding)
+                .padding(.vertical, verticalPadding)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(minWidth: 108, maxWidth: platterWidth, alignment: .leading)
+
+            ScrollView(.vertical, showsIndicators: true) {
+                styledAnswerText(palette: palette)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, horizontalPadding)
+                    .padding(.vertical, verticalPadding)
+            }
+            .frame(width: platterWidth, height: maxBodyHeight)
         }
         .frame(maxHeight: maxBodyHeight)
-        .fixedSize(horizontal: false, vertical: true)
-        .frame(width: platterWidth, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                .fill(backingColor)
+        )
         .overlay(alignment: .topTrailing) {
             HStack(spacing: 4) {
                 Button {
@@ -951,13 +1131,17 @@ private struct AnswerPlatterRootView: View {
                 }
                 .help("关闭回答卡片")
             }
-            .padding(.top, 8)
-            .padding(.trailing, 8)
+            .padding(.top, 7)
+            .padding(.trailing, 7)
             .opacity(isHoveringPlatter || copiedRecently ? 1 : 0)
             .allowsHitTesting(isHoveringPlatter || copiedRecently)
             .animation(.easeOut(duration: 0.16), value: isHoveringPlatter)
         }
-        .liquidGlassPlatter(cornerRadius: 18, tint: nil, interactive: true)
+        .liquidGlassPlatter(cornerRadius: cornerRadius, tint: nil, interactive: true)
+        .animation(springAnim, value: state.answerFontSize)
+        .animation(springAnim, value: state.answerTextColor)
+        .animation(springAnim, value: state.answerBold)
+        .animation(springAnim, value: state.streamingAnswer)
         .onHover { hovering in
             isHoveringPlatter = hovering
         }

@@ -299,9 +299,9 @@ public final class AgentSession {
         "click", "hover", "type_text", "press_keys", "scroll", "drag",
         "read_clipboard", "write_clipboard",
         "open_app", "open_url", "list_windows", "focus_window", "wait",
-        "show_card", "clear_cards",
+        "show_card", "clear_cards", "style_answer",
         "highlight", "clear_highlights", "clear_annotations",
-        "draw_shape", "undo_shape", "clear_shapes",
+        "draw_shape", "scale_shapes", "undo_shape", "clear_shapes",
         "read_memory", "patch_memory",
         "task_create", "task_update", "task_complete", "task_list"
     ]
@@ -675,7 +675,6 @@ public final class AgentSession {
         state.composerText = ""
         state.phase = .thinking
         state.statusText = "思考中…"
-        state.streamingAnswer = ""
         state.lastError = nil
         streamingBuffer = ""
         stepCount = 0
@@ -725,10 +724,12 @@ public final class AgentSession {
                     frontmostApp: front.name
                 )
                 guard !Task.isCancelled, self.turnEpoch == epoch else { return }
+                let overlayContext = self.buildVisibleOverlayContext()
                 let baseEnriched = Self.formatEnrichedUserMessage(
                     prompt: prompt,
                     app: front,
-                    memoryContext: promptContext
+                    memoryContext: promptContext,
+                    overlayContext: overlayContext
                 )
                 let enriched = wasMidExecution
                     ? "\(Self.formatMidExecutionPrefix(executed: executedSnapshot, skippedCommands: skippedCommands))\n\(baseEnriched)"
@@ -850,16 +851,53 @@ public final class AgentSession {
         return AppIdentity(name: front.name, bundleID: front.bundleID, pid: front.pid)
     }
 
-    /// Formats the user prompt with frontmost app metadata and optional local memory context.
+    /// Formats the user prompt with frontmost app metadata, optional visible overlay hint, and optional local memory context.
     public nonisolated static func formatEnrichedUserMessage(
         prompt: String,
         app: AppIdentity,
-        memoryContext: String = ""
+        memoryContext: String = "",
+        overlayContext: String = ""
     ) -> String {
-        if !memoryContext.isEmpty {
-            return "[Frontmost app: \(app.name)]\n\(memoryContext)\nUser request: \(prompt)"
+        var headerLines: [String] = ["[Frontmost app: \(app.name)]"]
+        if !overlayContext.isEmpty {
+            headerLines.append(overlayContext)
         }
-        return "[Frontmost app: \(app.name)] \(prompt)"
+        if !memoryContext.isEmpty {
+            headerLines.append(memoryContext)
+            headerLines.append("User request: \(prompt)")
+            return headerLines.joined(separator: "\n")
+        }
+        if headerLines.count == 1 {
+            return "[Frontmost app: \(app.name)] \(prompt)"
+        }
+        headerLines.append("User request: \(prompt)")
+        return headerLines.joined(separator: "\n")
+    }
+
+    /// Concise dynamic hint appended to the user turn (never the system prompt) describing any
+    /// currently visible floating answer pill and canvas drawings excluded from screenshots.
+    public func buildVisibleOverlayContext() -> String {
+        var lines: [String] = []
+        if state.showAnswerPlatter {
+            let trimmed = state.streamingAnswer.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                let singleLine = trimmed
+                    .replacingOccurrences(of: "\r\n", with: " ")
+                    .replacingOccurrences(of: "\n", with: " ")
+                let snippet = singleLine.count > 80
+                    ? String(singleLine.prefix(79)) + "…"
+                    : singleLine
+                let sizeLabel = "\(Int(state.answerFontSize.rounded()))pt"
+                let colorLabel = state.answerTextColor ?? "default"
+                let boldSuffix = state.answerBold ? ", bold=true" : ""
+                lines.append("[Visible floating answer on screen: \"\(snippet)\" (size=\(sizeLabel), color=\(colorLabel)\(boldSuffix))]")
+            }
+        }
+        if !state.drawnShapes.isEmpty {
+            let n = state.drawnShapes.count
+            lines.append("[Visible canvas drawings: \(n) \(n == 1 ? "shape" : "shapes")]")
+        }
+        return lines.joined(separator: "\n")
     }
 
     /// Formats a concise, strictly factual interruption boundary note prepended when the user
@@ -1516,8 +1554,8 @@ public final class AgentSession {
                     state.showAnswerPlatter = true
                 }
 
-            case .tool(let rawLine, _, let toolName, let argsJSON):
-                if wireFinalSummaryRequested {
+            case .tool(let rawLine, let verb, let toolName, let argsJSON):
+                if wireFinalSummaryRequested && !(toolName == "style_answer" && verb == "say") {
                     telemetry.logEvent("wire.tool_ignored_in_final_summary", fields: [
                         "tool": toolName,
                         "detail": rawLine
@@ -1897,7 +1935,6 @@ public final class AgentSession {
         stepCount = 0
         wireFinalSummaryRequested = false
         streamingBuffer = ""
-        state.streamingAnswer = ""
         state.lastError = nil
         state.phase = .thinking
         state.statusText = "思考中…"
@@ -1998,10 +2035,12 @@ public final class AgentSession {
                     promptContext = ctx
                 }
                 guard !Task.isCancelled, self.turnEpoch == epoch else { return }
+                let overlayContext = self.buildVisibleOverlayContext()
                 let baseEnriched = Self.formatEnrichedUserMessage(
                     prompt: trimmed,
                     app: targetApp,
-                    memoryContext: promptContext
+                    memoryContext: promptContext,
+                    overlayContext: overlayContext
                 )
                 let enriched = wasMidExecution
                     ? "\(Self.formatMidExecutionPrefix(executed: executedSnapshot, skippedCommands: skippedCommands))\n\(baseEnriched)"
@@ -3445,6 +3484,52 @@ public final class AgentSession {
                 state.clearShapes()
                 resultDict = ["ok": true, "cleared": true]
 
+            case "style_answer":
+                let reset = (args["reset"] as? Bool) ?? false
+                let colorArg = args["color"] as? String
+                let sizeArg: String? = {
+                    if let s = args["size"] as? String { return s }
+                    if let n = args["size"] as? NSNumber { return "\(n.doubleValue)" }
+                    return nil
+                }()
+                let scaleArg: Double? = {
+                    if let n = args["scale"] as? NSNumber { return n.doubleValue }
+                    if let s = args["scale"] as? String { return Double(s) }
+                    return nil
+                }()
+                let boldArg = args["bold"] as? Bool
+                let textArg = (args["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+                state.applyAnswerStyle(
+                    text: textArg,
+                    color: colorArg,
+                    size: sizeArg,
+                    scale: scaleArg,
+                    bold: boldArg,
+                    reset: reset
+                )
+                if let textArg, !textArg.isEmpty {
+                    wireDidEmitSayInResponse = true
+                    if state.phase == .thinking || state.phase == .listening {
+                        state.phase = .responding
+                    }
+                    let isFirst = streamingBuffer.isEmpty
+                    streamingBuffer = isFirst ? textArg : "\(streamingBuffer)\n\(textArg)"
+                    if isFirst {
+                        telemetry.logAssistantFirstToken(textArg)
+                    }
+                    state.streamingAnswer = streamingBuffer
+                    state.showAnswerPlatter = true
+                }
+                resultDict = [
+                    "ok": true,
+                    "visible": state.showAnswerPlatter,
+                    "font_size": Double(state.answerFontSize),
+                    "color": state.answerTextColor ?? "default",
+                    "bold": state.answerBold,
+                    "text_length": state.streamingAnswer.count
+                ]
+
             case "draw_shape":
                 let clearExisting = (args["clear_existing"] as? Bool) ?? (args["clear"] as? Bool) ?? false
                 if clearExisting {
@@ -3453,22 +3538,7 @@ public final class AgentSession {
                 if clearExisting && (args["shape"] as? String) == nil && (args["kind"] as? String) == nil {
                     resultDict = ["ok": true, "cleared": true, "shape_count": state.drawnShapes.count]
                 } else {
-                    let displayGeometry: DisplayGeometry
-                    if let frameGeo = latestFrame?.geometry {
-                        displayGeometry = frameGeo
-                    } else {
-                        let mainID = CGMainDisplayID()
-                        let bounds = CGDisplayBounds(mainID)
-                        displayGeometry = DisplayGeometry(
-                            displayID: mainID,
-                            originX: Double(bounds.origin.x),
-                            originY: Double(bounds.origin.y),
-                            screenWidth: max(1.0, Double(bounds.width)),
-                            screenHeight: max(1.0, Double(bounds.height)),
-                            imageWidth: max(1, Int(bounds.width.rounded())),
-                            imageHeight: max(1, Int(bounds.height.rounded()))
-                        )
-                    }
+                    let displayGeometry = currentDisplayGeometry()
                     switch ShapeGeometryResolver.resolve(args: args, geometry: displayGeometry) {
                     case .success(let shape):
                         state.addShape(shape)
@@ -3522,6 +3592,48 @@ public final class AgentSession {
                     case .failure(let err):
                         resultDict = ["ok": false, "error": err.localizedDescription]
                     }
+                }
+
+            case "scale_shapes":
+                let factor: Double = {
+                    if let n = args["factor"] as? NSNumber { return n.doubleValue }
+                    if let n = args["scale"] as? NSNumber { return n.doubleValue }
+                    if let s = args["factor"] as? String, let v = Double(s) { return v }
+                    if let s = args["scale"] as? String, let v = Double(s) { return v }
+                    return 1.0
+                }()
+                let dx: Double = {
+                    if let n = args["dx"] as? NSNumber { return n.doubleValue }
+                    if let s = args["dx"] as? String, let v = Double(s) { return v }
+                    return 0.0
+                }()
+                let dy: Double = {
+                    if let n = args["dy"] as? NSNumber { return n.doubleValue }
+                    if let s = args["dy"] as? String, let v = Double(s) { return v }
+                    return 0.0
+                }()
+                let displayGeometry = currentDisplayGeometry()
+                if let scaled = state.scaleShapes(factor: factor, dx: dx, dy: dy, displayGeometry: displayGeometry) {
+                    logX = scaled.newBounds.midX
+                    logY = scaled.newBounds.midY
+                    logSource = "ink_canvas"
+                    resultDict = [
+                        "ok": true,
+                        "shape_count": scaled.shapes.count,
+                        "applied_factor": Double(scaled.appliedFactor),
+                        "bounds": [
+                            "x": Int(scaled.newBounds.origin.x.rounded()),
+                            "y": Int(scaled.newBounds.origin.y.rounded()),
+                            "width": Int(scaled.newBounds.width.rounded()),
+                            "height": Int(scaled.newBounds.height.rounded())
+                        ]
+                    ]
+                } else {
+                    resultDict = [
+                        "ok": false,
+                        "error": "no drawn shapes on canvas to scale",
+                        "shape_count": 0
+                    ]
                 }
 
             case "undo_shape":
@@ -4011,6 +4123,23 @@ public final class AgentSession {
         return captured
     }
 
+    private func currentDisplayGeometry() -> DisplayGeometry {
+        if let frameGeo = latestFrame?.geometry {
+            return frameGeo
+        }
+        let mainID = CGMainDisplayID()
+        let bounds = CGDisplayBounds(mainID)
+        return DisplayGeometry(
+            displayID: mainID,
+            originX: Double(bounds.origin.x),
+            originY: Double(bounds.origin.y),
+            screenWidth: max(1.0, Double(bounds.width)),
+            screenHeight: max(1.0, Double(bounds.height)),
+            imageWidth: max(1, Int(bounds.width.rounded())),
+            imageHeight: max(1, Int(bounds.height.rounded()))
+        )
+    }
+
     private func currentFrontmostWindowTitle(pid: pid_t) -> String {
         if let hook = frontmostWindowTitleHook {
             return hook(pid) ?? ""
@@ -4077,10 +4206,12 @@ public final class AgentSession {
         case "focus_window": return "聚焦窗口 \(args["app"] as? String ?? "")"
         case "open_app": return "打开 \(args["name"] as? String ?? "")"
         case "show_card": return "固定摘要卡片"
+        case "style_answer": return "调整输出样式"
         case "highlight": return "标注屏幕区域"
         case "draw_shape":
             let shapeName = (args["shape"] as? String) ?? "图形"
             return "绘制 \(shapeName)"
+        case "scale_shapes": return "缩放屏幕图形"
         case "undo_shape": return "撤销上一笔画"
         case "clear_shapes": return "清除屏幕图形"
         case "clear_annotations": return "清除屏幕标注"

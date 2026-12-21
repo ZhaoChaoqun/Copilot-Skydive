@@ -1234,8 +1234,8 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         XCTAssertEqual(session.wireIgnoredDoneAfterObservationCount, 3)
     }
 
-    func testWireParserCoversAll31ExecutorToolsAndNewVerbs() throws {
-        XCTAssertEqual(AgentSession.supportedToolNames.count, 31)
+    func testWireParserCoversAll33ExecutorToolsAndNewVerbs() throws {
+        XCTAssertEqual(AgentSession.supportedToolNames.count, 33)
         XCTAssertEqual(
             SkydiveWire.supportedToolNames,
             AgentSession.supportedToolNames,
@@ -1262,10 +1262,12 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             "wait": "wait 250",
             "show_card": "show_card title=\"标题\" body=\"内容\"",
             "clear_cards": "clear_cards",
+            "style_answer": "style_answer color=red size=36 bold=true",
             "highlight": "highlight #12",
             "clear_highlights": "clear_highlights",
             "clear_annotations": "clear_annotations",
             "draw_shape": "draw_shape circle 0.5 0.5 120 color=red label=\"红圈\"",
+            "scale_shapes": "scale_shapes 1.6 dx=0.1 dy=-0.05",
             "undo_shape": "undo_shape",
             "clear_shapes": "clear_shapes",
             "read_memory": "read_memory notes.md",
@@ -1289,7 +1291,8 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             XCTAssertNotNil(try? parseJSONObject(argsJSON), "Invalid JSON args for '\(wireLine)'")
 
             // Verify every aligned verb is explicitly documented in the Wire prompt.
-            if ["recall_screen", "hover", "read_clipboard", "write_clipboard", "list_windows", "focus_window", "undo_shape",
+            if ["recall_screen", "hover", "read_clipboard", "write_clipboard", "list_windows", "focus_window",
+                "style_answer", "scale_shapes", "undo_shape",
                 "draw_shape", "clear_shapes", "show_card", "clear_cards", "clear_highlights",
                 "read_memory", "patch_memory", "task_create", "task_update", "task_complete", "task_list"].contains(expectedTool) {
                 XCTAssertTrue(wirePrompt.contains(expectedTool), "Wire system prompt missing documentation for '\(expectedTool)'")
@@ -1999,6 +2002,262 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         let rawLogs = try String(contentsOf: logURL, encoding: .utf8)
         XCTAssertTrue(rawLogs.contains("wire.done_ignored_bare_after_ui_action"))
         XCTAssertTrue(rawLogs.contains("wire.done_ignored_after_batch_failure"))
+    }
+
+    @MainActor
+    func testSayStylingAndCumulativeStyleAnswerPreservesColorTextAndShapes() async throws {
+        // 1. Parse `say` with trailing style flags vs plain `say` (including quoted flags)
+        let styledSay = SkydiveWireStreamParser.parseLine("say \"可以，听得到。\" color=red size=28 bold=true")
+        guard case .tool(_, let verb, let toolName, let argsJSON) = styledSay else {
+            return XCTFail("Expected styled say to parse as style_answer tool, got: \(String(describing: styledSay))")
+        }
+        XCTAssertEqual(verb, "say")
+        XCTAssertEqual(toolName, "style_answer")
+        let styledArgs = try parseJSONObject(argsJSON)
+        XCTAssertEqual(styledArgs["text"] as? String, "可以，听得到。")
+        XCTAssertEqual(styledArgs["color"] as? String, "red")
+        XCTAssertEqual(styledArgs["size"] as? String, "28")
+        XCTAssertEqual(styledArgs["bold"] as? Bool, true)
+
+        // Quoted flags inside `say` text remain plain `.say`
+        XCTAssertEqual(
+            SkydiveWireStreamParser.parseLine("say \"color=red size=28\""),
+            .say("color=red size=28")
+        )
+
+        // 2. Named font size presets, clamping, hex color normalization & backing tone
+        XCTAssertEqual(AnswerStyleResolver.parseFontSize("small"), 13)
+        XCTAssertEqual(AnswerStyleResolver.parseFontSize("normal"), 15)
+        XCTAssertEqual(AnswerStyleResolver.parseFontSize("medium"), 20)
+        XCTAssertEqual(AnswerStyleResolver.parseFontSize("large"), 28)
+        XCTAssertEqual(AnswerStyleResolver.parseFontSize("xlarge"), 42)
+        XCTAssertEqual(AnswerStyleResolver.parseFontSize("huge"), 42)
+        XCTAssertEqual(AnswerStyleResolver.parseFontSize("4"), 12)
+        XCTAssertEqual(AnswerStyleResolver.parseFontSize("120"), 72)
+        XCTAssertEqual(AnswerStyleResolver.normalizeColor("#FF3B30").canonical, "#ff3b30")
+        XCTAssertEqual(AnswerStyleResolver.backingTone(for: "white"), .darkHighContrast)
+        XCTAssertEqual(AnswerStyleResolver.backingTone(for: "black"), .lightHighContrast)
+
+        // 3. End-to-end cumulative restyling via AgentSession (`say` -> `style_answer color=red` -> `style_answer size=36` -> `scale=1.5`)
+        let logURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("skydive-style-answer-\(UUID().uuidString).jsonl")
+        defer { try? FileManager.default.removeItem(at: logURL) }
+
+        let state = AppState()
+        let transport = RecordingMockTransport()
+        let cfg = EnvConfig(values: [:])
+        let telemetry = TelemetryLogger(
+            config: cfg,
+            enabledOverride: true,
+            keepTextOverride: true,
+            saveScreenshotsOverride: false,
+            eventsFileURL: logURL
+        )
+        let session = AgentSession(
+            state: state,
+            config: cfg,
+            realtime: transport,
+            audio: AudioCaptureEngine(),
+            telemetry: telemetry,
+            taskStore: try TaskStore(inMemory: true),
+            actionGate: ActionGate(),
+            autoSessionRecording: false
+        )
+
+        // Draw a shape first to prove `style_answer` NEVER clears canvas drawings.
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("draw_shape circle 0.5 0.5 40 color=pink\nsay \"可以，听得到。\"\ndone\n"))
+        session.dispatchEventForTesting(.responseDone)
+        for _ in 0..<40 {
+            if state.drawnShapes.count == 1 && state.showAnswerPlatter { break }
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+        XCTAssertEqual(state.drawnShapes.count, 1)
+        XCTAssertEqual(state.streamingAnswer, "可以，听得到。")
+        XCTAssertEqual(state.answerFontSize, 15)
+        XCTAssertNil(state.answerTextColor)
+
+        // Overlay context hint reflects visible floating answer and canvas drawings cleanly.
+        let hint1 = session.buildVisibleOverlayContext()
+        XCTAssertTrue(hint1.contains("[Visible floating answer on screen: \"可以，听得到。\" (size=15pt, color=default)]"))
+        XCTAssertTrue(hint1.contains("[Visible canvas drawings: 1 shape]"))
+
+        // Turn 2: "把这行字变红" -> style_answer color=red + done
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("style_answer color=red\ndone\n"))
+        session.dispatchEventForTesting(.responseDone)
+        for _ in 0..<40 {
+            if state.answerTextColor == "red" { break }
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+        XCTAssertEqual(state.answerTextColor, "red")
+        XCTAssertEqual(state.streamingAnswer, "可以，听得到。", "style_answer without text= must preserve existing answer")
+        XCTAssertEqual(state.drawnShapes.count, 1, "style_answer must NEVER clear drawn canvas shapes")
+
+        // Turn 3: "把这行字变大" -> style_answer size=36 + done MUST preserve red color!
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("style_answer size=36\ndone\n"))
+        session.dispatchEventForTesting(.responseDone)
+        for _ in 0..<40 {
+            if state.answerFontSize == 36 { break }
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+        XCTAssertEqual(state.answerFontSize, 36)
+        XCTAssertEqual(state.answerTextColor, "red", "Resizing via style_answer must preserve prior red color")
+        XCTAssertEqual(state.streamingAnswer, "可以，听得到。")
+        XCTAssertEqual(state.drawnShapes.count, 1)
+
+        // Turn 4: relative scale=1.5 -> 36 * 1.5 = 54, still red
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("style_answer scale=1.5 bold=true\ndone\n"))
+        session.dispatchEventForTesting(.responseDone)
+        for _ in 0..<40 {
+            if state.answerFontSize == 54 { break }
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+        XCTAssertEqual(state.answerFontSize, 54)
+        XCTAssertEqual(state.answerTextColor, "red")
+        XCTAssertTrue(state.answerBold)
+
+        // Turn 5: explicit reset=true resets style while preserving text
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("style_answer reset=true\ndone\n"))
+        session.dispatchEventForTesting(.responseDone)
+        for _ in 0..<40 {
+            if state.answerTextColor == nil && state.answerFontSize == 15 { break }
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+        XCTAssertEqual(state.answerFontSize, 15)
+        XCTAssertNil(state.answerTextColor)
+        XCTAssertFalse(state.answerBold)
+        XCTAssertEqual(state.streamingAnswer, "可以，听得到。")
+
+        // Dismissing answer platter clears text and resets style cleanly
+        state.applyAnswerStyle(color: "purple", size: "large", bold: true)
+        state.dismissAnswerPlatter()
+        XCTAssertFalse(state.showAnswerPlatter)
+        XCTAssertEqual(state.streamingAnswer, "")
+        XCTAssertEqual(state.answerFontSize, 15)
+        XCTAssertNil(state.answerTextColor)
+        XCTAssertFalse(state.answerBold)
+
+        // Ensure none of the style_answer + done turns triggered extra continuation loops
+        let sentContinuations = await transport.userTexts
+        XCTAssertEqual(sentContinuations.count, 0, "style_answer + done must finish cleanly in 1 turn without looping")
+    }
+
+    @MainActor
+    func testScaleShapesParsingGroupCenterScalingBoundsClampingAndStaggerScheduler() throws {
+        // 1. Wire parsing & aliases (`scale_shapes`, `resize_shapes`, `transform_shapes`) + factor clamp
+        if case .tool(_, let v1, let t1, let j1) = SkydiveWireStreamParser.parseLine("scale_shapes 1.8 dx=0.1 dy=-0.05") {
+            XCTAssertEqual(v1, "scale_shapes")
+            XCTAssertEqual(t1, "scale_shapes")
+            let a = try parseJSONObject(j1)
+            XCTAssertEqual((a["factor"] as? NSNumber)?.doubleValue ?? 0, 1.8, accuracy: 1e-6)
+            XCTAssertEqual((a["dx"] as? NSNumber)?.doubleValue ?? 0, 0.1, accuracy: 1e-6)
+            XCTAssertEqual((a["dy"] as? NSNumber)?.doubleValue ?? 0, -0.05, accuracy: 1e-6)
+        } else {
+            XCTFail("Failed to parse scale_shapes")
+        }
+
+        if case .tool(_, let v2, let t2, let j2) = SkydiveWireStreamParser.parseLine("resize_shapes factor=9.5") {
+            XCTAssertEqual(v2, "resize_shapes")
+            XCTAssertEqual(t2, "scale_shapes")
+            let a = try parseJSONObject(j2)
+            XCTAssertEqual((a["factor"] as? NSNumber)?.doubleValue ?? 0, 4.0, accuracy: 1e-6, "factor must clamp to 4.0")
+        } else {
+            XCTFail("Failed to parse resize_shapes alias")
+        }
+
+        if case .tool(_, let v3, let t3, let j3) = SkydiveWireStreamParser.parseLine("transform_shapes 0.05") {
+            XCTAssertEqual(v3, "transform_shapes")
+            XCTAssertEqual(t3, "scale_shapes")
+            let a = try parseJSONObject(j3)
+            XCTAssertEqual((a["factor"] as? NSNumber)?.doubleValue ?? 0, 0.25, accuracy: 1e-6, "factor must clamp to 0.25")
+        } else {
+            XCTFail("Failed to parse transform_shapes alias")
+        }
+
+        // 2. Group-center uniform scaling math & `[0.02, 0.98]` bounds clamping
+        let geometry = DisplayGeometry(
+            displayID: 1,
+            originX: 0,
+            originY: 0,
+            screenWidth: 1000,
+            screenHeight: 1000,
+            imageWidth: 1000,
+            imageHeight: 1000
+        )
+        let flowerCenter = DrawnShape(
+            kind: .circle,
+            color: DrawnShapeColor.parse("yellow"),
+            lineWidth: 4,
+            center: CGPoint(x: 500, y: 500),
+            radius: 25,
+            rect: CGRect(x: 475, y: 475, width: 50, height: 50)
+        )
+        let petal = DrawnShape(
+            kind: .polyline,
+            color: DrawnShapeColor.parse("pink"),
+            lineWidth: 4,
+            rect: CGRect(x: 450, y: 400, width: 100, height: 100),
+            points: [CGPoint(x: 450, y: 500), CGPoint(x: 500, y: 400), CGPoint(x: 550, y: 500)],
+            closed: true,
+            smooth: true
+        )
+
+        let state = AppState()
+        state.addShape(flowerCenter)
+        state.addShape(petal)
+        let originalIDs = state.drawnShapes.map(\.id)
+
+        // Uniform 2.0x scale around group center
+        let scaled = try XCTUnwrap(state.scaleShapes(factor: 2.0, displayGeometry: geometry))
+        XCTAssertEqual(state.drawnShapes.map(\.id), originalIDs, "scale_shapes must preserve shape IDs so SwiftUI animates without re-drawing")
+        XCTAssertEqual(Double(scaled.appliedFactor), 2.0, accuracy: 1e-4)
+        XCTAssertEqual(Double(scaled.newBounds.midX), Double(scaled.oldBounds.midX), accuracy: 1.0)
+        XCTAssertEqual(Double(scaled.newBounds.midY), Double(scaled.oldBounds.midY), accuracy: 1.0)
+        XCTAssertEqual(Double(scaled.newBounds.width), Double(scaled.oldBounds.width * 2.0), accuracy: 1.0)
+        XCTAssertNotNil(state.activeShapeMarquee, "scale_shapes must activate dashed selection marquee")
+
+        // Huge scale + extreme right shift must clamp all geometry cleanly inside [0.02, 0.98] => [20, 980]
+        let clamped = try XCTUnwrap(state.scaleShapes(factor: 4.0, dx: 0.9, dy: -0.9, displayGeometry: geometry))
+        XCTAssertGreaterThanOrEqual(clamped.newBounds.minX, 19.5)
+        XCTAssertLessThanOrEqual(clamped.newBounds.maxX, 980.5)
+        XCTAssertGreaterThanOrEqual(clamped.newBounds.minY, 19.5)
+        XCTAssertLessThanOrEqual(clamped.newBounds.maxY, 980.5)
+        for pt in state.drawnShapes[1].points ?? [] {
+            XCTAssertGreaterThanOrEqual(pt.x, 20.0 - 1e-4)
+            XCTAssertLessThanOrEqual(pt.x, 980.0 + 1e-4)
+            XCTAssertGreaterThanOrEqual(pt.y, 20.0 - 1e-4)
+            XCTAssertLessThanOrEqual(pt.y, 980.0 + 1e-4)
+        }
+
+        // 3. Sequential stroke stagger scheduler: consecutive strokes in a batch stagger by ~125ms, capped cleanly, resetting after idle gap
+        var scheduler = ShapeStaggerScheduler()
+        let d0 = scheduler.nextDelay(now: 100.000)
+        let d1 = scheduler.nextDelay(now: 100.001)
+        let d2 = scheduler.nextDelay(now: 100.002)
+        XCTAssertEqual(d0, 0.0, accuracy: 1e-6)
+        XCTAssertEqual(d1, 0.124, accuracy: 1e-3)
+        XCTAssertEqual(d2, 0.248, accuracy: 1e-3)
+
+        // Cap batch delay so large drawings stay snappy
+        var lastDelay = 0.0
+        for i in 3..<35 {
+            lastDelay = scheduler.nextDelay(now: 100.0 + Double(i) * 0.001)
+        }
+        XCTAssertLessThanOrEqual(lastDelay, ShapeStaggerScheduler.maxBatchDelay + 1e-6)
+
+        // Idle gap resets stagger immediately to 0
+        let afterIdle = scheduler.nextDelay(now: 106.0)
+        XCTAssertEqual(afterIdle, 0.0, accuracy: 1e-6)
+
+        // Prompt documents both style_answer and scale_shapes + floating HUD guidance
+        let wirePrompt = SkydiveWire.wireSystemPromptSection()
+        XCTAssertTrue(wirePrompt.contains("FLOATING HUD & CANVAS OVERLAYS"))
+        XCTAssertTrue(wirePrompt.contains("style_answer"))
+        XCTAssertTrue(wirePrompt.contains("scale_shapes"))
     }
 }
 
