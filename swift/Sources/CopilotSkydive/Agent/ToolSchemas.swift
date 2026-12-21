@@ -30,7 +30,13 @@ public enum ToolSchemas {
            - If `click` returns `screen_changed: false` (`no_effect: true`) or `app_switched_unexpectedly: true`, do NOT blindly repeat the same coordinate and do NOT stop halfway to ask what to do next: refocus the intended app if needed, retry with `escalate: true` (high-precision visual VLM + 2.5x zoom excluding failed coordinates), target a clearer nearby control, or use reliable keyboard shortcuts (e.g. `cmd+e`, `cmd+k`, `cmd+n`, `cmd+l`, `cmd+f`, `tab`, `return`), and keep going until the user's original full request is completed.
         6. Use `show_card` to pin structured takeaways, schedules, checklists, or triage items cleanly onto the desktop canvas when the user asks to summarize, track, or compare items. Use `highlight` to draw attention to a specific screen region when explaining UI elements. Use `draw_shape` (and `clear_shapes`) whenever the user asks to draw a circle, rectangle, arrow, line, or visual annotation directly on the screen.
         7. Local persistent memory: relevant past tasks and memory notes may be attached automatically under `[Relevant local memory]`. Call `search_memory` when you need to recall past tasks, contacts, preferred apps, or saved notes across sessions, and call `save_memory` to save durable facts (such as contact-to-app mappings, workflow habits, or key conclusions).
-        8. Respect user interruption immediately if they move the mouse or trigger stop/cancel.
+        8. Explicit task state machine (`task_create`, `task_update`, `task_complete`, `task_list`):
+           - Every turn may attach `[Task State Snapshot]` listing the current `ACTIVE`, `WAITING_INPUT`, and `QUEUED` tasks. Always inspect it before acting.
+           - **Preemption & Auto-Resume**: when the user inserts a new urgent request while a task is already `active`, keep the old task safely queued (`task_create(..., state="active", preempt_current=true)`) instead of cancelling it. Once the new task finishes, call `task_complete(state="done", summary=...)` — if `resumed_task` is returned, automatically continue that resumed task without losing its prior progress.
+           - **Incomplete commands (`waiting_input`)**: if the user's command is incomplete (e.g. "send a message to Xinran" without the message body), put it in `waiting_input` (`task_create(..., state="waiting_input")` or `task_update(task_id, state="waiting_input", description=...)`). You may do safe non-destructive prep (like opening the app and locating the contact), but NEVER send/submit/delete/commit until the user provides the missing content; once provided, call `task_update(task_id, state="active", description=...)`, finish the action, and call `task_complete`.
+           - **Chitchat isolation**: casual chitchat, acknowledgments, or bystander speech MUST NEVER overwrite, cancel, or complete open `active`/`queued`/`waiting_input` tasks.
+           - **Explicit cancellation**: only mark a task `cancelled` when the user explicitly asks to cancel/stop/abandon it (e.g. "取消/算了/停下/cancel/stop").
+        9. Respect user interruption immediately if they move the mouse or trigger stop/cancel.
         """
     }
 
@@ -231,6 +237,48 @@ public enum ToolSchemas {
                     "task_id": prop("integer", "Optional task ID to associate this memory with (defaults to the active task)")
                 ],
                 required: ["title", "content"]
+            ),
+            tool(
+                name: "task_create",
+                description: "Create an explicit task in the task state machine. Use state='active' with preempt_current=true to pause any currently active task into 'queued' (preempted stack) and run the new task first; use state='queued' to enqueue without interrupting; use state='waiting_input' when the user's request is missing required content (e.g., message body) so you can prepare safely without sending prematurely.",
+                properties: [
+                    "title": prop("string", "Concise task title"),
+                    "description": prop("string", "Detailed task request, context, or progress notes"),
+                    "state": prop("string", "Initial state: 'active' (default), 'queued', or 'waiting_input'", enumVals: ["active", "queued", "waiting_input"]),
+                    "preempt_current": prop("boolean", "When state='active' and another task is already active: true (default) moves the old active task to 'queued' for auto-resume; false enqueues the new task instead."),
+                    "pending_input_prompt": prop("string", "Optional hint describing what missing input is awaited when state='waiting_input'")
+                ],
+                required: ["title"]
+            ),
+            tool(
+                name: "task_update",
+                description: "Update an existing non-terminal task's state (active/queued/waiting_input), supplemental description/context notes, or reason. Use this to transition a waiting_input task to 'active' once the user supplies missing content, or to demote an active task to 'queued'/'waiting_input'.",
+                properties: [
+                    "task_id": prop("integer", "ID of the existing task to update"),
+                    "state": prop("string", "Optional target non-terminal state: 'active', 'queued', or 'waiting_input'", enumVals: ["active", "queued", "waiting_input"]),
+                    "description": prop("string", "Supplemental task content, user-supplied details, or progress notes to attach"),
+                    "reason": prop("string", "Optional transition reason (e.g. 'preempted', 'awaiting_user_content', 'resumed', 'paused')"),
+                    "pending_input_prompt": prop("string", "Optional prompt describing what user input is still missing when state='waiting_input'"),
+                    "preempt_current": prop("boolean", "When activating this task while another task is active: true (default) moves the other active task to 'queued'")
+                ],
+                required: ["task_id"]
+            ),
+            tool(
+                name: "task_complete",
+                description: "Complete a task as 'done', 'failed', or 'cancelled'. If no task_id is specified, completes the currently active task. Automatically resumes the highest-priority 'queued' task (most recently preempted task first) back to 'active' and returns it in `resumed_task`.",
+                properties: [
+                    "task_id": prop("integer", "Optional task ID to complete (defaults to the currently active task)"),
+                    "state": prop("string", "Terminal state: 'done' (default), 'failed', or 'cancelled'", enumVals: ["done", "failed", "cancelled"]),
+                    "summary": prop("string", "Concise completion summary or outcome"),
+                    "reason": prop("string", "Optional completion reason (e.g. 'success', 'user_cancelled', 'interrupted', 'error')")
+                ]
+            ),
+            tool(
+                name: "task_list",
+                description: "Inspect tasks currently managed by the task state machine (active, waiting_input, queued, and optionally recently completed tasks).",
+                properties: [
+                    "include_completed": prop("boolean", "Include recently completed/failed/cancelled tasks in addition to open tasks (default false)")
+                ]
             )
         ]
     }
