@@ -87,6 +87,18 @@ public struct ClientEnergyVAD: Sendable {
         /// Number of idle silence chunks retained as pre-roll and flushed ahead of speech onset.
         public var preRollChunks: Int
 
+        /// Trailing silence duration (ms) before the first Smart-Turn acoustic end-of-turn probe.
+        public var smartTurnProbeSilenceMs: Int
+
+        /// Re-probe interval (ms) while trailing silence continues after an incomplete prediction.
+        public var smartTurnRecheckIntervalMs: Int
+
+        /// Smart-Turn end-of-turn probability threshold in `[0, 1]` (commit when `>= threshold`).
+        public var smartTurnThreshold: Double
+
+        /// Hard silence cap (ms) forcing a commit when Smart-Turn keeps predicting incomplete.
+        public var smartTurnMaxSilenceMs: Int
+
         public static let `default` = Configuration()
 
         public init(
@@ -96,7 +108,11 @@ public struct ClientEnergyVAD: Sendable {
             silenceDurationMs: Int = 600,
             minSpeechMs: Int = 250,
             maxTurnSeconds: Double = 30.0,
-            preRollChunks: Int = 3
+            preRollChunks: Int = 3,
+            smartTurnProbeSilenceMs: Int = 200,
+            smartTurnRecheckIntervalMs: Int = 150,
+            smartTurnThreshold: Double = 0.50,
+            smartTurnMaxSilenceMs: Int = 1200
         ) {
             self.sampleRate = max(1, sampleRate)
             self.speechStartThreshold = speechStartThreshold
@@ -105,6 +121,11 @@ public struct ClientEnergyVAD: Sendable {
             self.minSpeechMs = max(0, minSpeechMs)
             self.maxTurnSeconds = max(0.1, maxTurnSeconds)
             self.preRollChunks = max(0, preRollChunks)
+            let resolvedProbeSilenceMs = max(0, smartTurnProbeSilenceMs)
+            self.smartTurnProbeSilenceMs = resolvedProbeSilenceMs
+            self.smartTurnRecheckIntervalMs = max(1, smartTurnRecheckIntervalMs)
+            self.smartTurnThreshold = min(1.0, max(0.0, smartTurnThreshold))
+            self.smartTurnMaxSilenceMs = max(resolvedProbeSilenceMs, smartTurnMaxSilenceMs)
         }
 
         /// Normalized linear RMS start threshold in `[0, 1]`.
@@ -125,6 +146,25 @@ public struct ClientEnergyVAD: Sendable {
         }
     }
 
+    public struct SmartTurnProbeResult: Sendable, Equatable {
+        public let probability: Double?
+        public let inferenceMs: Double
+        public let trailingSilenceMs: Double
+        public let decision: String
+
+        public init(
+            probability: Double?,
+            inferenceMs: Double,
+            trailingSilenceMs: Double,
+            decision: String
+        ) {
+            self.probability = probability
+            self.inferenceMs = inferenceMs
+            self.trailingSilenceMs = trailingSilenceMs
+            self.decision = decision
+        }
+    }
+
     public struct Decision: Sendable, Equatable {
         public let rms: Double
         public let dBFS: Double
@@ -135,6 +175,7 @@ public struct ClientEnergyVAD: Sendable {
         public let shouldCommit: Bool
         public let shouldClearBuffer: Bool
         public let chunksToSend: [Data]
+        public let smartTurnProbe: SmartTurnProbeResult?
 
         public init(
             rms: Double,
@@ -145,7 +186,8 @@ public struct ClientEnergyVAD: Sendable {
             didEndSpeech: Bool,
             shouldCommit: Bool,
             shouldClearBuffer: Bool,
-            chunksToSend: [Data]
+            chunksToSend: [Data],
+            smartTurnProbe: SmartTurnProbeResult? = nil
         ) {
             self.rms = rms
             self.dBFS = dBFS
@@ -156,20 +198,30 @@ public struct ClientEnergyVAD: Sendable {
             self.shouldCommit = shouldCommit
             self.shouldClearBuffer = shouldClearBuffer
             self.chunksToSend = chunksToSend
+            self.smartTurnProbe = smartTurnProbe
         }
     }
 
     public let configuration: Configuration
+    public let predictor: (any AcousticTurnPredictor)?
     public private(set) var isSpeaking = false
     public private(set) var speechDurationMs: Double = 0
     public private(set) var trailingSilenceMs: Double = 0
     public private(set) var turnDurationMs: Double = 0
     private var preRollBuffer: [Data] = []
+    private var turnAudioBuffer: TurnAudioRingBuffer
+    private var nextSmartTurnProbeSilenceMs: Double?
 
     public var preRollCount: Int { preRollBuffer.count }
+    public var turnBufferedSampleCount: Int { turnAudioBuffer.sampleCount }
 
-    public init(configuration: Configuration = .default) {
+    public init(
+        configuration: Configuration = .default,
+        predictor: (any AcousticTurnPredictor)? = nil
+    ) {
         self.configuration = configuration
+        self.predictor = predictor
+        self.turnAudioBuffer = TurnAudioRingBuffer(capacity: SmartTurnAudioResampler.maxInputSamples24k)
     }
 
     /// Converts dBFS (e.g. `-35.0`) to normalized RMS amplitude in `(0, 1]`.
@@ -233,6 +285,7 @@ public struct ClientEnergyVAD: Sendable {
         var shouldCommit = false
         var shouldClearBuffer = false
         var chunksToSend: [Data] = []
+        var smartTurnProbe: SmartTurnProbeResult? = nil
 
         if !isSpeaking {
             if isSpeechFrame {
@@ -241,10 +294,18 @@ public struct ClientEnergyVAD: Sendable {
                 speechDurationMs = chunkDurationMs
                 trailingSilenceMs = 0
                 turnDurationMs = chunkDurationMs
+                nextSmartTurnProbeSilenceMs = Double(configuration.smartTurnProbeSilenceMs)
 
                 chunksToSend.reserveCapacity(preRollBuffer.count + 1)
                 chunksToSend.append(contentsOf: preRollBuffer)
                 chunksToSend.append(pcmData)
+                if predictor != nil {
+                    turnAudioBuffer.reset()
+                    for preRollChunk in preRollBuffer {
+                        turnAudioBuffer.append(pcm16Data: preRollChunk)
+                    }
+                    turnAudioBuffer.append(pcm16Data: pcmData)
+                }
                 preRollBuffer.removeAll(keepingCapacity: true)
             } else {
                 appendPreRoll(pcmData)
@@ -265,31 +326,108 @@ public struct ClientEnergyVAD: Sendable {
             if isSpeechFrame {
                 speechDurationMs += chunkDurationMs
                 trailingSilenceMs = 0
+                nextSmartTurnProbeSilenceMs = Double(configuration.smartTurnProbeSilenceMs)
             } else {
                 trailingSilenceMs += chunkDurationMs
             }
             chunksToSend.append(pcmData)
+            if predictor != nil {
+                turnAudioBuffer.append(pcm16Data: pcmData)
+            }
         }
 
+        let epsilon = 1e-6
         let maxTurnMs = configuration.maxTurnSeconds * 1000.0
-        let hitSilenceLimit = !isSpeechFrame && trailingSilenceMs >= Double(configuration.silenceDurationMs)
-        let hitMaxTurnLimit = turnDurationMs >= maxTurnMs
+        let hitMaxTurnLimit = turnDurationMs + epsilon >= maxTurnMs
 
-        if hitSilenceLimit || hitMaxTurnLimit {
-            didEndSpeech = true
-            if speechDurationMs >= Double(configuration.minSpeechMs) {
-                shouldCommit = true
-            } else {
-                shouldClearBuffer = true
-                // No need to transmit the trailing silent frame if the brief burst is being discarded.
-                if !isSpeechFrame {
-                    chunksToSend.removeAll()
+        if let predictor {
+            if hitMaxTurnLimit {
+                didEndSpeech = true
+                if speechDurationMs >= Double(configuration.minSpeechMs) {
+                    shouldCommit = true
+                } else {
+                    shouldClearBuffer = true
+                    if !isSpeechFrame {
+                        chunksToSend.removeAll()
+                    }
+                }
+                resetActiveTurnState()
+            } else if !isSpeechFrame {
+                if speechDurationMs < Double(configuration.minSpeechMs) {
+                    if trailingSilenceMs + epsilon >= Double(configuration.silenceDurationMs) {
+                        didEndSpeech = true
+                        shouldClearBuffer = true
+                        chunksToSend.removeAll()
+                        resetActiveTurnState()
+                    }
+                } else if trailingSilenceMs + epsilon >= Double(configuration.smartTurnMaxSilenceMs) {
+                    didEndSpeech = true
+                    shouldCommit = true
+                    smartTurnProbe = SmartTurnProbeResult(
+                        probability: nil,
+                        inferenceMs: 0.0,
+                        trailingSilenceMs: trailingSilenceMs,
+                        decision: "max_silence_commit"
+                    )
+                    resetActiveTurnState()
+                } else {
+                    let probeTargetMs = nextSmartTurnProbeSilenceMs ?? Double(configuration.smartTurnProbeSilenceMs)
+                    if trailingSilenceMs + epsilon >= probeTargetMs {
+                        let turnAudio = turnAudioBuffer.snapshot()
+                        if let prediction = predictor.predictEndOfTurnWithTiming(pcm24kMono: turnAudio) {
+                            if prediction.probability >= configuration.smartTurnThreshold {
+                                didEndSpeech = true
+                                shouldCommit = true
+                                smartTurnProbe = SmartTurnProbeResult(
+                                    probability: prediction.probability,
+                                    inferenceMs: prediction.inferenceMs,
+                                    trailingSilenceMs: trailingSilenceMs,
+                                    decision: "commit"
+                                )
+                                resetActiveTurnState()
+                            } else {
+                                smartTurnProbe = SmartTurnProbeResult(
+                                    probability: prediction.probability,
+                                    inferenceMs: prediction.inferenceMs,
+                                    trailingSilenceMs: trailingSilenceMs,
+                                    decision: "hold"
+                                )
+                                nextSmartTurnProbeSilenceMs = trailingSilenceMs + Double(configuration.smartTurnRecheckIntervalMs)
+                            }
+                        } else {
+                            let hitFallbackSilence = trailingSilenceMs + epsilon >= Double(configuration.silenceDurationMs)
+                            smartTurnProbe = SmartTurnProbeResult(
+                                probability: nil,
+                                inferenceMs: 0.0,
+                                trailingSilenceMs: trailingSilenceMs,
+                                decision: hitFallbackSilence ? "fallback_commit" : "fallback_hold"
+                            )
+                            if hitFallbackSilence {
+                                didEndSpeech = true
+                                shouldCommit = true
+                                resetActiveTurnState()
+                            } else {
+                                nextSmartTurnProbeSilenceMs = trailingSilenceMs + Double(configuration.smartTurnRecheckIntervalMs)
+                            }
+                        }
+                    }
                 }
             }
-            isSpeaking = false
-            speechDurationMs = 0
-            trailingSilenceMs = 0
-            turnDurationMs = 0
+        } else {
+            let hitSilenceLimit = !isSpeechFrame && trailingSilenceMs >= Double(configuration.silenceDurationMs)
+            if hitSilenceLimit || hitMaxTurnLimit {
+                didEndSpeech = true
+                if speechDurationMs >= Double(configuration.minSpeechMs) {
+                    shouldCommit = true
+                } else {
+                    shouldClearBuffer = true
+                    // No need to transmit the trailing silent frame if the brief burst is being discarded.
+                    if !isSpeechFrame {
+                        chunksToSend.removeAll()
+                    }
+                }
+                resetActiveTurnState()
+            }
         }
 
         return Decision(
@@ -301,7 +439,8 @@ public struct ClientEnergyVAD: Sendable {
             didEndSpeech: didEndSpeech,
             shouldCommit: shouldCommit,
             shouldClearBuffer: shouldClearBuffer,
-            chunksToSend: chunksToSend
+            chunksToSend: chunksToSend,
+            smartTurnProbe: smartTurnProbe
         )
     }
 
@@ -322,10 +461,7 @@ public struct ClientEnergyVAD: Sendable {
         }
 
         let commit = speechDurationMs >= Double(configuration.minSpeechMs)
-        isSpeaking = false
-        speechDurationMs = 0
-        trailingSilenceMs = 0
-        turnDurationMs = 0
+        resetActiveTurnState()
 
         return Decision(
             rms: 0.0,
@@ -340,13 +476,19 @@ public struct ClientEnergyVAD: Sendable {
         )
     }
 
-    /// Clears all speaking state, timers, and pre-roll frames.
+    /// Clears all speaking state, timers, turn audio buffer, and pre-roll frames.
     public mutating func reset() {
+        resetActiveTurnState()
+        preRollBuffer.removeAll(keepingCapacity: false)
+    }
+
+    private mutating func resetActiveTurnState() {
         isSpeaking = false
         speechDurationMs = 0
         trailingSilenceMs = 0
         turnDurationMs = 0
-        preRollBuffer.removeAll(keepingCapacity: false)
+        nextSmartTurnProbeSilenceMs = nil
+        turnAudioBuffer.reset()
     }
 
     private mutating func appendPreRoll(_ chunk: Data) {
@@ -499,6 +641,8 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
     private let auth: AuthProvider
     private let headersOverride: (@Sendable () async throws -> [String: String])?
     private let outboundSenderOverride: (@Sendable (String) async throws -> Void)?
+    private let turnPredictor: (any AcousticTurnPredictor)?
+    private let telemetry: TelemetryLogger
 
     private var session: URLSession?
     private var task: URLSessionWebSocketTask?
@@ -521,15 +665,34 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         configuration: AzureTranscriptionConfiguration = AzureTranscriptionConfiguration(),
         auth: AuthProvider? = nil,
         headersOverride: (@Sendable () async throws -> [String: String])? = nil,
-        outboundSenderOverride: (@Sendable (String) async throws -> Void)? = nil
+        outboundSenderOverride: (@Sendable (String) async throws -> Void)? = nil,
+        turnPredictor: (any AcousticTurnPredictor)? = nil,
+        useDefaultTurnPredictor: Bool? = nil,
+        telemetry: TelemetryLogger = .shared
     ) {
         self.config = config
         self.configuration = configuration
         self.auth = auth ?? AuthProvider(config: config)
         self.headersOverride = headersOverride
         self.outboundSenderOverride = outboundSenderOverride
+        self.telemetry = telemetry
         self.confirmedModel = configuration.model
-        self.vad = ClientEnergyVAD(configuration: configuration.vadConfiguration)
+
+        let resolvedPredictor: (any AcousticTurnPredictor)?
+        if let turnPredictor {
+            resolvedPredictor = turnPredictor
+        } else {
+            let shouldUseDefault = useDefaultTurnPredictor
+                ?? (outboundSenderOverride == nil || config.bool("SKYDIVE_SMART_TURN", default: false))
+            resolvedPredictor = shouldUseDefault
+                ? SmartTurnCoreMLPredictor.loadDefaultIfAvailable(config: config)
+                : nil
+        }
+        self.turnPredictor = resolvedPredictor
+        self.vad = ClientEnergyVAD(
+            configuration: configuration.vadConfiguration,
+            predictor: resolvedPredictor
+        )
     }
 
     // MARK: - Pure Static Builders
@@ -719,6 +882,10 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         activeSessionID
     }
 
+    public func smartTurnEnabled() -> Bool {
+        turnPredictor != nil
+    }
+
     // MARK: - Connection Lifecycle
 
     public func connect() async throws {
@@ -829,7 +996,10 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
     /// Updates session configuration; sends a fresh `session.update` immediately if already ready.
     public func updateSession(_ newConfiguration: AzureTranscriptionConfiguration) async throws {
         self.configuration = newConfiguration
-        self.vad = ClientEnergyVAD(configuration: newConfiguration.vadConfiguration)
+        self.vad = ClientEnergyVAD(
+            configuration: newConfiguration.vadConfiguration,
+            predictor: turnPredictor
+        )
         if handshakeState == .ready || handshakeState == .awaitingSessionUpdated {
             try await sendSessionUpdate()
         }
@@ -1063,6 +1233,9 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         switch configuration.turnDetectionMode {
         case .clientEnergyVAD:
             let decision = vad.process(pcmData)
+            if let probe = decision.smartTurnProbe {
+                logSmartTurnProbe(probe)
+            }
             if decision.didStartSpeech {
                 eventHandler?(.speechStarted)
             }
@@ -1081,6 +1254,18 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         case .serverVAD, .manualCommit:
             await sendAudioAppend(pcmData)
         }
+    }
+
+    private func logSmartTurnProbe(_ probe: ClientEnergyVAD.SmartTurnProbeResult) {
+        var fields: [String: Any] = [
+            "infer_ms": (probe.inferenceMs * 100.0).rounded() / 100.0,
+            "trailing_silence_ms": (probe.trailingSilenceMs * 10.0).rounded() / 10.0,
+            "decision": probe.decision
+        ]
+        if let probability = probe.probability {
+            fields["prob"] = (probability * 10000.0).rounded() / 10000.0
+        }
+        telemetry.logEvent("smart_turn.probe", fields: fields)
     }
 
     private func sendAudioAppend(_ pcmData: Data) async {
