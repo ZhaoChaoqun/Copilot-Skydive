@@ -1,0 +1,1291 @@
+import Foundation
+
+// MARK: - Models
+
+/// Standalone Azure Voice Live v1 Realtime transcription models (`intent=transcription`).
+/// Model selection is always sent inside `session.update`, never in the WebSocket URL query string.
+public enum AzureTranscriptionModel: String, CaseIterable, Codable, Sendable, Equatable, Hashable {
+    case maiTranscribe2Streaming = "mai-transcribe-2-streaming"
+    case maiTranscribe25Streaming = "mai-transcribe-2.5-streaming"
+    case maiTranscribe2 = "mai-transcribe-2"
+    case azureSpeech = "azure-speech"
+    case azureSpeechStreaming = "azure-speech-streaming"
+    case gpt4oTranscribe = "gpt-4o-transcribe"
+
+    public static let `default`: AzureTranscriptionModel = .maiTranscribe2Streaming
+
+    /// Whether this model emits streaming replaceable `intermediate` / `delta` hypotheses.
+    public var supportsStreamingPartials: Bool {
+        switch self {
+        case .maiTranscribe2Streaming, .maiTranscribe25Streaming, .azureSpeechStreaming:
+            return true
+        case .maiTranscribe2, .azureSpeech, .gpt4oTranscribe:
+            return false
+        }
+    }
+
+    /// Whether this model uses client-committed turns (`turn_detection: null`) by default in GA v1.
+    public var prefersClientCommit: Bool {
+        switch self {
+        case .maiTranscribe2Streaming, .maiTranscribe25Streaming, .maiTranscribe2:
+            return true
+        case .azureSpeech, .azureSpeechStreaming, .gpt4oTranscribe:
+            return false
+        }
+    }
+}
+
+// MARK: - Turn Detection
+
+/// Turn detection strategy for standalone Azure Voice Live v1 transcription sessions.
+public enum AzureTurnDetectionMode: Sendable, Equatable {
+    /// Pure-Swift client-side energy VAD (`turn_detection: null` in `session.update`).
+    /// Automatically detects speech boundaries and sends `input_audio_buffer.commit` on utterance end.
+    case clientEnergyVAD
+
+    /// Server-side VAD configured in `session.audio.input.turn_detection`
+    /// (relies on `input_audio_buffer.speech_started` / `input_audio_buffer.speech_stopped`).
+    case serverVAD(type: String, silenceDurationMs: Int)
+
+    /// Manual turn control (`turn_detection: null` in `session.update`);
+    /// caller explicitly invokes `commitAudioBuffer()`.
+    case manualCommit
+
+    public var serverVADEnabled: Bool {
+        if case .serverVAD = self { return true }
+        return false
+    }
+}
+
+// MARK: - ClientEnergyVAD
+
+/// Pure-Swift, zero-dependency energy-based Voice Activity Detector for 24 kHz mono PCM16 frames.
+/// Uses sample counts (rather than wall-clock time) so timing is 100% deterministic in unit tests.
+public struct ClientEnergyVAD: Sendable {
+    public struct Configuration: Sendable, Equatable {
+        /// Audio sample rate in Hz (default 24000 for Voice Live PCM16).
+        public var sampleRate: Int
+
+        /// Speech start threshold as either normalized RMS amplitude in `(0, 1]`
+        /// (e.g. `0.018` ~= `-34.9 dBFS`) or negative dBFS (e.g. `-35.0`).
+        public var speechStartThreshold: Double
+
+        /// Optional lower threshold for continuing active speech (hysteresis).
+        /// Accepts either normalized RMS in `(0, 1]` or negative dBFS. Defaults to `speechStartThreshold`.
+        public var speechStopThreshold: Double?
+
+        /// Consecutive trailing silence duration (ms) required to end an utterance and commit.
+        public var silenceDurationMs: Int
+
+        /// Minimum accumulated speech duration (ms) required to emit a commit.
+        /// Brief bursts shorter than this threshold are discarded with `shouldClearBuffer`.
+        public var minSpeechMs: Int
+
+        /// Hard cap on a single turn's total duration (seconds) before forcing a commit.
+        public var maxTurnSeconds: Double
+
+        /// Number of idle silence chunks retained as pre-roll and flushed ahead of speech onset.
+        public var preRollChunks: Int
+
+        public static let `default` = Configuration()
+
+        public init(
+            sampleRate: Int = 24_000,
+            speechStartThreshold: Double = 0.018,
+            speechStopThreshold: Double? = nil,
+            silenceDurationMs: Int = 600,
+            minSpeechMs: Int = 250,
+            maxTurnSeconds: Double = 30.0,
+            preRollChunks: Int = 3
+        ) {
+            self.sampleRate = max(1, sampleRate)
+            self.speechStartThreshold = speechStartThreshold
+            self.speechStopThreshold = speechStopThreshold
+            self.silenceDurationMs = max(0, silenceDurationMs)
+            self.minSpeechMs = max(0, minSpeechMs)
+            self.maxTurnSeconds = max(0.1, maxTurnSeconds)
+            self.preRollChunks = max(0, preRollChunks)
+        }
+
+        /// Normalized linear RMS start threshold in `[0, 1]`.
+        public var effectiveStartRMS: Double {
+            Self.resolveRMSThreshold(speechStartThreshold)
+        }
+
+        /// Normalized linear RMS continuation threshold in `[0, 1]`.
+        public var effectiveStopRMS: Double {
+            Self.resolveRMSThreshold(speechStopThreshold ?? speechStartThreshold)
+        }
+
+        private static func resolveRMSThreshold(_ value: Double) -> Double {
+            if value < 0 {
+                return ClientEnergyVAD.dBFSToNormalizedRMS(value)
+            }
+            return min(1.0, max(0.0, value))
+        }
+    }
+
+    public struct Decision: Sendable, Equatable {
+        public let rms: Double
+        public let dBFS: Double
+        public let isSpeechFrame: Bool
+        public let isSpeaking: Bool
+        public let didStartSpeech: Bool
+        public let didEndSpeech: Bool
+        public let shouldCommit: Bool
+        public let shouldClearBuffer: Bool
+        public let chunksToSend: [Data]
+
+        public init(
+            rms: Double,
+            dBFS: Double,
+            isSpeechFrame: Bool,
+            isSpeaking: Bool,
+            didStartSpeech: Bool,
+            didEndSpeech: Bool,
+            shouldCommit: Bool,
+            shouldClearBuffer: Bool,
+            chunksToSend: [Data]
+        ) {
+            self.rms = rms
+            self.dBFS = dBFS
+            self.isSpeechFrame = isSpeechFrame
+            self.isSpeaking = isSpeaking
+            self.didStartSpeech = didStartSpeech
+            self.didEndSpeech = didEndSpeech
+            self.shouldCommit = shouldCommit
+            self.shouldClearBuffer = shouldClearBuffer
+            self.chunksToSend = chunksToSend
+        }
+    }
+
+    public let configuration: Configuration
+    public private(set) var isSpeaking = false
+    public private(set) var speechDurationMs: Double = 0
+    public private(set) var trailingSilenceMs: Double = 0
+    public private(set) var turnDurationMs: Double = 0
+    private var preRollBuffer: [Data] = []
+
+    public var preRollCount: Int { preRollBuffer.count }
+
+    public init(configuration: Configuration = .default) {
+        self.configuration = configuration
+    }
+
+    /// Converts dBFS (e.g. `-35.0`) to normalized RMS amplitude in `(0, 1]`.
+    public static func dBFSToNormalizedRMS(_ dBFS: Double) -> Double {
+        if dBFS >= 0 { return 1.0 }
+        return pow(10.0, dBFS / 20.0)
+    }
+
+    /// Converts normalized RMS amplitude in `[0, 1]` to dBFS (floored at `-120.0`).
+    public static func normalizedRMSToDBFS(_ rms: Double) -> Double {
+        guard rms > 0 else { return -120.0 }
+        return max(-120.0, 20.0 * log10(rms))
+    }
+
+    /// Computes normalized RMS amplitude in `[0, 1]` and dBFS for little-endian mono PCM16 data.
+    public static func computeEnergy(pcm16Data: Data) -> (rms: Double, dBFS: Double) {
+        let sampleCount = pcm16Data.count / 2
+        guard sampleCount > 0 else { return (0.0, -120.0) }
+
+        var sumSquares: Double = 0.0
+        pcm16Data.withUnsafeBytes { rawBuffer in
+            guard let bytes = rawBuffer.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            for i in 0..<sampleCount {
+                let lo = UInt16(bytes[i * 2])
+                let hi = UInt16(bytes[i * 2 + 1]) << 8
+                let sample = Int16(bitPattern: lo | hi)
+                let normalized = Double(sample) / 32768.0
+                sumSquares += normalized * normalized
+            }
+        }
+
+        let rms = sqrt(sumSquares / Double(sampleCount))
+        return (rms, normalizedRMSToDBFS(rms))
+    }
+
+    /// Processes one PCM16 chunk and returns VAD state transitions, audio chunks to stream,
+    /// and whether the client should commit or clear the server's input audio buffer.
+    public mutating func process(_ pcmData: Data) -> Decision {
+        let sampleCount = pcmData.count / 2
+        guard sampleCount > 0 else {
+            return Decision(
+                rms: 0.0,
+                dBFS: -120.0,
+                isSpeechFrame: false,
+                isSpeaking: isSpeaking,
+                didStartSpeech: false,
+                didEndSpeech: false,
+                shouldCommit: false,
+                shouldClearBuffer: false,
+                chunksToSend: []
+            )
+        }
+
+        let (rms, dBFS) = Self.computeEnergy(pcm16Data: pcmData)
+        let chunkDurationMs = (Double(sampleCount) / Double(configuration.sampleRate)) * 1000.0
+        let activeThreshold = isSpeaking ? configuration.effectiveStopRMS : configuration.effectiveStartRMS
+        let isSpeechFrame = rms >= activeThreshold && rms > 0.0
+
+        var didStartSpeech = false
+        var didEndSpeech = false
+        var shouldCommit = false
+        var shouldClearBuffer = false
+        var chunksToSend: [Data] = []
+
+        if !isSpeaking {
+            if isSpeechFrame {
+                isSpeaking = true
+                didStartSpeech = true
+                speechDurationMs = chunkDurationMs
+                trailingSilenceMs = 0
+                turnDurationMs = chunkDurationMs
+
+                chunksToSend.reserveCapacity(preRollBuffer.count + 1)
+                chunksToSend.append(contentsOf: preRollBuffer)
+                chunksToSend.append(pcmData)
+                preRollBuffer.removeAll(keepingCapacity: true)
+            } else {
+                appendPreRoll(pcmData)
+                return Decision(
+                    rms: rms,
+                    dBFS: dBFS,
+                    isSpeechFrame: false,
+                    isSpeaking: false,
+                    didStartSpeech: false,
+                    didEndSpeech: false,
+                    shouldCommit: false,
+                    shouldClearBuffer: false,
+                    chunksToSend: []
+                )
+            }
+        } else {
+            turnDurationMs += chunkDurationMs
+            if isSpeechFrame {
+                speechDurationMs += chunkDurationMs
+                trailingSilenceMs = 0
+            } else {
+                trailingSilenceMs += chunkDurationMs
+            }
+            chunksToSend.append(pcmData)
+        }
+
+        let maxTurnMs = configuration.maxTurnSeconds * 1000.0
+        let hitSilenceLimit = !isSpeechFrame && trailingSilenceMs >= Double(configuration.silenceDurationMs)
+        let hitMaxTurnLimit = turnDurationMs >= maxTurnMs
+
+        if hitSilenceLimit || hitMaxTurnLimit {
+            didEndSpeech = true
+            if speechDurationMs >= Double(configuration.minSpeechMs) {
+                shouldCommit = true
+            } else {
+                shouldClearBuffer = true
+                // No need to transmit the trailing silent frame if the brief burst is being discarded.
+                if !isSpeechFrame {
+                    chunksToSend.removeAll()
+                }
+            }
+            isSpeaking = false
+            speechDurationMs = 0
+            trailingSilenceMs = 0
+            turnDurationMs = 0
+        }
+
+        return Decision(
+            rms: rms,
+            dBFS: dBFS,
+            isSpeechFrame: isSpeechFrame,
+            isSpeaking: isSpeaking,
+            didStartSpeech: didStartSpeech,
+            didEndSpeech: didEndSpeech,
+            shouldCommit: shouldCommit,
+            shouldClearBuffer: shouldClearBuffer,
+            chunksToSend: chunksToSend
+        )
+    }
+
+    /// Forces any in-progress utterance to end (for example when the user mutes or stops recording).
+    public mutating func forceEndTurn() -> Decision {
+        guard isSpeaking else {
+            return Decision(
+                rms: 0.0,
+                dBFS: -120.0,
+                isSpeechFrame: false,
+                isSpeaking: false,
+                didStartSpeech: false,
+                didEndSpeech: false,
+                shouldCommit: false,
+                shouldClearBuffer: false,
+                chunksToSend: []
+            )
+        }
+
+        let commit = speechDurationMs >= Double(configuration.minSpeechMs)
+        isSpeaking = false
+        speechDurationMs = 0
+        trailingSilenceMs = 0
+        turnDurationMs = 0
+
+        return Decision(
+            rms: 0.0,
+            dBFS: -120.0,
+            isSpeechFrame: false,
+            isSpeaking: false,
+            didStartSpeech: false,
+            didEndSpeech: true,
+            shouldCommit: commit,
+            shouldClearBuffer: !commit,
+            chunksToSend: []
+        )
+    }
+
+    /// Clears all speaking state, timers, and pre-roll frames.
+    public mutating func reset() {
+        isSpeaking = false
+        speechDurationMs = 0
+        trailingSilenceMs = 0
+        turnDurationMs = 0
+        preRollBuffer.removeAll(keepingCapacity: false)
+    }
+
+    private mutating func appendPreRoll(_ chunk: Data) {
+        guard configuration.preRollChunks > 0 else { return }
+        preRollBuffer.append(chunk)
+        while preRollBuffer.count > configuration.preRollChunks {
+            preRollBuffer.removeFirst()
+        }
+    }
+}
+
+// MARK: - Configuration, Events & Errors
+
+/// Runtime configuration for `AzureTranscriptionClient`.
+public struct AzureTranscriptionConfiguration: Sendable, Equatable {
+    public var model: String
+    public var language: String?
+    public var sampleRate: Int
+    public var turnDetectionMode: AzureTurnDetectionMode
+    public var vadConfiguration: ClientEnergyVAD.Configuration
+    public var endpoint: String?
+    public var customURL: String?
+    public var apiVersion: String
+    public var maxBufferedChunks: Int
+
+    public var serverVADEnabled: Bool {
+        turnDetectionMode.serverVADEnabled
+    }
+
+    public init(
+        model: AzureTranscriptionModel = .default,
+        language: String? = nil,
+        sampleRate: Int = 24_000,
+        turnDetectionMode: AzureTurnDetectionMode = .clientEnergyVAD,
+        vadConfiguration: ClientEnergyVAD.Configuration = .default,
+        endpoint: String? = nil,
+        customURL: String? = nil,
+        apiVersion: String = "v1",
+        maxBufferedChunks: Int = 120
+    ) {
+        self.init(
+            rawModel: model.rawValue,
+            language: language,
+            sampleRate: sampleRate,
+            turnDetectionMode: turnDetectionMode,
+            vadConfiguration: vadConfiguration,
+            endpoint: endpoint,
+            customURL: customURL,
+            apiVersion: apiVersion,
+            maxBufferedChunks: maxBufferedChunks
+        )
+    }
+
+    public init(
+        rawModel: String,
+        language: String? = nil,
+        sampleRate: Int = 24_000,
+        turnDetectionMode: AzureTurnDetectionMode = .clientEnergyVAD,
+        vadConfiguration: ClientEnergyVAD.Configuration = .default,
+        endpoint: String? = nil,
+        customURL: String? = nil,
+        apiVersion: String = "v1",
+        maxBufferedChunks: Int = 120
+    ) {
+        self.model = rawModel
+        self.language = language
+        self.sampleRate = max(1, sampleRate)
+        self.turnDetectionMode = turnDetectionMode
+        self.vadConfiguration = vadConfiguration
+        self.endpoint = endpoint
+        self.customURL = customURL
+        self.apiVersion = apiVersion
+        self.maxBufferedChunks = max(1, maxBufferedChunks)
+    }
+}
+
+/// Public events emitted by `AzureTranscriptionClient`.
+public enum AzureTranscriptionEvent: Sendable, Equatable {
+    case connected(model: String)
+    case disconnected(reason: String)
+    case speechStarted
+    case speechStopped
+    case intermediateHypothesis(String)
+    case delta(String)
+    case completed(itemID: String, transcript: String)
+    case error(code: String?, message: String)
+}
+
+/// Errors thrown by `AzureTranscriptionClient`.
+public enum AzureTranscriptionError: LocalizedError, Sendable, Equatable {
+    case missingEndpoint
+    case invalidURL(String)
+    case notConnected
+    case handshakeTimeout
+    case serverError(code: String?, message: String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .missingEndpoint:
+            return "Missing Azure endpoint (configure AZURE_OPENAI_ENDPOINT or supply endpoint/customURL)"
+        case .invalidURL(let raw):
+            return "Invalid Azure Voice Live transcription URL: \(raw)"
+        case .notConnected:
+            return "Azure transcription WebSocket is not connected"
+        case .handshakeTimeout:
+            return "Timed out waiting for Azure Voice Live session.updated handshake"
+        case .serverError(let code, let message):
+            if let code, !code.isEmpty {
+                return "Azure transcription server error [\(code)]: \(message)"
+            }
+            return "Azure transcription server error: \(message)"
+        }
+    }
+}
+
+/// Protocol abstraction for standalone transcription clients (allows mocking in session orchestrators).
+public protocol AzureTranscriptionTransport: Sendable {
+    func setEventHandler(_ handler: @escaping @Sendable (AzureTranscriptionEvent) -> Void) async
+    func connect() async throws
+    func disconnect() async
+    func connected() async -> Bool
+    func appendAudioPCM16(_ pcmData: Data) async
+    func commitAudioBuffer() async throws
+    func clearAudioBuffer() async throws
+}
+
+// MARK: - AzureTranscriptionClient
+
+/// Standalone Azure Voice Live v1 Realtime Transcription client (`intent=transcription`)
+/// built directly on `URLSessionWebSocketTask` with zero external dependencies.
+public actor AzureTranscriptionClient: AzureTranscriptionTransport {
+    public enum HandshakeState: String, Sendable, Equatable {
+        case idle
+        case awaitingSessionCreated
+        case awaitingSessionUpdated
+        case ready
+    }
+
+    private enum PendingAction: Sendable {
+        case audio(Data)
+        case commit
+    }
+
+    private static let defaultRealtimePath = "/voice-live/realtime"
+    private static let maxTrackedCommittedItemIDs = 64
+
+    private let config: EnvConfig
+    private var configuration: AzureTranscriptionConfiguration
+    private let auth: AuthProvider
+    private let headersOverride: (@Sendable () async throws -> [String: String])?
+    private let outboundSenderOverride: (@Sendable (String) async throws -> Void)?
+
+    private var session: URLSession?
+    private var task: URLSessionWebSocketTask?
+    private var receiveLoopTask: Task<Void, Never>?
+
+    private var handshakeState: HandshakeState = .idle
+    private var explicitlyDisconnected = false
+    private var isFlushingPending = false
+    private var pendingActions: [PendingAction] = []
+    private var committedItemIDs: [String] = []
+    private var lastCommittedItemID: String?
+    private var confirmedModel: String
+    private var activeSessionID: String?
+    private var vad: ClientEnergyVAD
+    private var eventHandler: (@Sendable (AzureTranscriptionEvent) -> Void)?
+    private var readyWaiters: [UUID: CheckedContinuation<Void, Error>] = [:]
+
+    public init(
+        config: EnvConfig = .shared,
+        configuration: AzureTranscriptionConfiguration = AzureTranscriptionConfiguration(),
+        auth: AuthProvider? = nil,
+        headersOverride: (@Sendable () async throws -> [String: String])? = nil,
+        outboundSenderOverride: (@Sendable (String) async throws -> Void)? = nil
+    ) {
+        self.config = config
+        self.configuration = configuration
+        self.auth = auth ?? AuthProvider(config: config)
+        self.headersOverride = headersOverride
+        self.outboundSenderOverride = outboundSenderOverride
+        self.confirmedModel = configuration.model
+        self.vad = ClientEnergyVAD(configuration: configuration.vadConfiguration)
+    }
+
+    // MARK: - Pure Static Builders
+
+    /// Builds the standalone Azure Voice Live v1 transcription WebSocket URL:
+    /// `wss://<prefix>.cognitiveservices.azure.com/voice-live/realtime?api-version=v1&intent=transcription`
+    ///
+    /// Precedence: `customURL` > `endpoint` > `config["SKYDIVE_TRANSCRIPTION_URL"]` > `config.azureEndpoint`.
+    /// Normalizes `https://` -> `wss://`, `http://` -> `ws://`, and `.openai.azure.com` / `.services.ai.azure.com`
+    /// -> `.cognitiveservices.azure.com`. Always strips any `model` query parameter because model selection
+    /// belongs exclusively in `session.update`.
+    public static func buildWebSocketURL(
+        config: EnvConfig = .shared,
+        endpoint: String? = nil,
+        customURL: String? = nil,
+        apiVersion: String = "v1"
+    ) throws -> URL {
+        let trimmedCustom = customURL?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedEndpoint = endpoint?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let envCustom = config["SKYDIVE_TRANSCRIPTION_URL"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let envEndpoint = config.azureEndpoint?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let rawSource: String
+        let preserveCustomPath: Bool
+
+        if let c = trimmedCustom, !c.isEmpty {
+            rawSource = c
+            preserveCustomPath = true
+        } else if let e = trimmedEndpoint, !e.isEmpty {
+            rawSource = e
+            preserveCustomPath = false
+        } else if let ec = envCustom, !ec.isEmpty {
+            rawSource = ec
+            preserveCustomPath = true
+        } else if let ee = envEndpoint, !ee.isEmpty {
+            // Derive host prefix cleanly from EnvConfig.azureResourceHostPrefix for standard
+            // single-label Azure OpenAI / AI endpoints, while preserving custom or localhost URLs.
+            if let prefix = config.azureResourceHostPrefix,
+               !prefix.isEmpty,
+               shouldUseHostPrefixShortcut(ee) {
+                rawSource = "wss://\(prefix).cognitiveservices.azure.com\(defaultRealtimePath)"
+            } else {
+                rawSource = ee
+            }
+            preserveCustomPath = false
+        } else {
+            throw AzureTranscriptionError.missingEndpoint
+        }
+
+        let normalizedInput = normalizeInputToURLString(rawSource)
+        guard var components = URLComponents(string: normalizedInput),
+              let scheme = components.scheme?.lowercased(),
+              let rawHost = components.host, !rawHost.isEmpty else {
+            throw AzureTranscriptionError.invalidURL(rawSource)
+        }
+
+        switch scheme {
+        case "https", "wss":
+            components.scheme = "wss"
+        case "http", "ws":
+            components.scheme = "ws"
+        default:
+            throw AzureTranscriptionError.invalidURL(rawSource)
+        }
+
+        components.host = normalizeAzureHost(rawHost)
+
+        if !preserveCustomPath || components.path.isEmpty || components.path == "/" {
+            components.path = defaultRealtimePath
+        }
+
+        // Enforce api-version & intent=transcription and ALWAYS strip any `model` query parameter
+        // (model is selected exclusively in `session.update`).
+        var resolvedApiVersion = apiVersion
+        var extraItems: [URLQueryItem] = []
+
+        if preserveCustomPath, let existingItems = components.queryItems {
+            for item in existingItems {
+                let lowerName = item.name.lowercased()
+                if lowerName == "model" || lowerName == "intent" {
+                    continue
+                } else if lowerName == "api-version" {
+                    if let val = item.value, !val.isEmpty {
+                        resolvedApiVersion = val
+                    }
+                } else {
+                    extraItems.append(item)
+                }
+            }
+        }
+
+        var finalQueryItems = [
+            URLQueryItem(name: "api-version", value: resolvedApiVersion),
+            URLQueryItem(name: "intent", value: "transcription")
+        ]
+        finalQueryItems.append(contentsOf: extraItems)
+        components.queryItems = finalQueryItems
+
+        guard let url = components.url else {
+            throw AzureTranscriptionError.invalidURL(rawSource)
+        }
+        return url
+    }
+
+    /// Builds the GA v1 standalone transcription `session.update` payload.
+    /// Emits explicit JSON `null` (`NSNull()`) for `turn_detection` unless `.serverVAD` is configured.
+    public static func makeSessionUpdatePayload(
+        model: String = AzureTranscriptionModel.default.rawValue,
+        language: String? = nil,
+        sampleRate: Int = 24_000,
+        turnDetectionMode: AzureTurnDetectionMode = .clientEnergyVAD
+    ) -> [String: Any] {
+        var transcription: [String: Any] = [
+            "model": model
+        ]
+        if let lang = language?.trimmingCharacters(in: .whitespacesAndNewlines), !lang.isEmpty {
+            transcription["language"] = lang
+        }
+
+        let turnDetectionValue: Any
+        switch turnDetectionMode {
+        case .clientEnergyVAD, .manualCommit:
+            turnDetectionValue = NSNull()
+        case .serverVAD(let type, let silenceDurationMs):
+            turnDetectionValue = [
+                "type": type,
+                "silence_duration_ms": silenceDurationMs
+            ] as [String: Any]
+        }
+
+        return [
+            "type": "session.update",
+            "session": [
+                "type": "transcription",
+                "audio": [
+                    "input": [
+                        "format": [
+                            "type": "audio/pcm",
+                            "rate": sampleRate
+                        ],
+                        "transcription": transcription,
+                        "turn_detection": turnDetectionValue
+                    ]
+                ]
+            ]
+        ]
+    }
+
+    /// Convenience overload reading all parameters from `AzureTranscriptionConfiguration`.
+    public static func makeSessionUpdatePayload(
+        configuration: AzureTranscriptionConfiguration
+    ) -> [String: Any] {
+        makeSessionUpdatePayload(
+            model: configuration.model,
+            language: configuration.language,
+            sampleRate: configuration.sampleRate,
+            turnDetectionMode: configuration.turnDetectionMode
+        )
+    }
+
+    // MARK: - Event Handler & Inspection
+
+    public func setEventHandler(_ handler: @escaping @Sendable (AzureTranscriptionEvent) -> Void) {
+        self.eventHandler = handler
+    }
+
+    public func connected() -> Bool {
+        handshakeState == .ready
+    }
+
+    public func currentHandshakeState() -> HandshakeState {
+        handshakeState
+    }
+
+    public func bufferedChunkCount() -> Int {
+        pendingActions.reduce(0) { count, action in
+            if case .audio = action { return count + 1 }
+            return count
+        }
+    }
+
+    public func activeModelName() -> String {
+        confirmedModel
+    }
+
+    public func activeSessionIdentifier() -> String? {
+        activeSessionID
+    }
+
+    // MARK: - Connection Lifecycle
+
+    public func connect() async throws {
+        teardownConnection(emitDisconnectedReason: nil)
+        explicitlyDisconnected = false
+        confirmedModel = configuration.model
+        vad.reset()
+
+        let url = try Self.buildWebSocketURL(
+            config: config,
+            endpoint: configuration.endpoint,
+            customURL: configuration.customURL,
+            apiVersion: configuration.apiVersion
+        )
+
+        if outboundSenderOverride != nil {
+            if let headersOverride {
+                _ = try await headersOverride()
+            }
+            handshakeState = .awaitingSessionCreated
+            return
+        }
+
+        let headers = try await resolveRequestHeaders()
+
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 30
+        for (key, value) in headers {
+            request.setValue(value, forHTTPHeaderField: key)
+        }
+
+        let urlSession = URLSession(configuration: .default)
+        let ws = urlSession.webSocketTask(with: request)
+        ws.maximumMessageSize = 16 * 1024 * 1024
+        ws.resume()
+
+        self.session = urlSession
+        self.task = ws
+        self.handshakeState = .awaitingSessionCreated
+
+        receiveLoopTask = Task { [weak self] in
+            await self?.runReceiveLoop(ws)
+        }
+    }
+
+    /// Suspends until `session.updated` completes the GA v1 handshake, or throws on error/disconnect/timeout.
+    public func waitUntilReady(timeoutSeconds: Double = 10.0) async throws {
+        if handshakeState == .ready { return }
+        if handshakeState == .idle {
+            throw AzureTranscriptionError.notConnected
+        }
+
+        let waiterID = UUID()
+        let timeoutNanos = UInt64(max(0.05, timeoutSeconds) * 1_000_000_000)
+
+        let timeoutTask = Task { [weak self] in
+            do {
+                try await Task.sleep(nanoseconds: timeoutNanos)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled else { return }
+            await self?.failReadyWaiter(id: waiterID, error: AzureTranscriptionError.handshakeTimeout)
+        }
+        defer { timeoutTask.cancel() }
+
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                if Task.isCancelled {
+                    cont.resume(throwing: CancellationError())
+                } else if self.handshakeState == .ready {
+                    cont.resume()
+                } else if self.handshakeState == .idle {
+                    cont.resume(throwing: AzureTranscriptionError.notConnected)
+                } else {
+                    self.readyWaiters[waiterID] = cont
+                }
+            }
+        } onCancel: {
+            Task { [weak self] in
+                await self?.failReadyWaiter(id: waiterID, error: CancellationError())
+            }
+        }
+    }
+
+    /// Resolves Azure authentication headers (`Authorization: Bearer ...` or `api-key`) via `AuthProvider.azureHeaders()`.
+    public func resolveRequestHeaders() async throws -> [String: String] {
+        if let headersOverride {
+            return try await headersOverride()
+        }
+        return try await auth.azureHeaders()
+    }
+
+    public func disconnect() {
+        explicitlyDisconnected = true
+        teardownConnection(emitDisconnectedReason: nil)
+    }
+
+    /// Deterministic test helper to enter `.awaitingSessionCreated` without opening a real WebSocket.
+    public func simulateSocketOpenedForTesting() {
+        teardownConnection(emitDisconnectedReason: nil)
+        explicitlyDisconnected = false
+        confirmedModel = configuration.model
+        vad.reset()
+        handshakeState = .awaitingSessionCreated
+    }
+
+    /// Updates session configuration; sends a fresh `session.update` immediately if already ready.
+    public func updateSession(_ newConfiguration: AzureTranscriptionConfiguration) async throws {
+        self.configuration = newConfiguration
+        self.vad = ClientEnergyVAD(configuration: newConfiguration.vadConfiguration)
+        if handshakeState == .ready || handshakeState == .awaitingSessionUpdated {
+            try await sendSessionUpdate()
+        }
+    }
+
+    // MARK: - Audio Streaming & Commits
+
+    /// Streams 24 kHz mono PCM16 audio chunks.
+    /// Chunks received prior to `session.updated` are queued in FIFO order and flushed automatically once ready.
+    public func appendAudioPCM16(_ pcmData: Data) async {
+        guard !pcmData.isEmpty else { return }
+
+        if handshakeState == .ready && !isFlushingPending {
+            await processReadyAudioChunk(pcmData)
+            return
+        }
+
+        if shouldBufferBeforeReady() {
+            enqueuePendingAudio(pcmData)
+        }
+    }
+
+    /// Explicitly commits the server's input audio buffer (`{"type": "input_audio_buffer.commit"}`).
+    /// Used in `.manualCommit` mode or when forcing an early commit.
+    public func commitAudioBuffer() async throws {
+        if handshakeState == .ready && !isFlushingPending {
+            if configuration.turnDetectionMode == .clientEnergyVAD && vad.isSpeaking {
+                vad.reset()
+                eventHandler?(.speechStopped)
+            }
+            try await sendJSON(["type": "input_audio_buffer.commit"])
+            return
+        }
+
+        if shouldBufferBeforeReady() {
+            pendingActions.append(.commit)
+            return
+        }
+
+        throw AzureTranscriptionError.notConnected
+    }
+
+    /// Clears any uncommitted audio on the server (`{"type": "input_audio_buffer.clear"}`) and resets local VAD.
+    public func clearAudioBuffer() async throws {
+        vad.reset()
+        if handshakeState == .ready && !isFlushingPending {
+            try await sendJSON(["type": "input_audio_buffer.clear"])
+            return
+        }
+
+        if shouldBufferBeforeReady() {
+            pendingActions.removeAll()
+            return
+        }
+
+        throw AzureTranscriptionError.notConnected
+    }
+
+    /// Forces any active `.clientEnergyVAD` utterance to finish (committing if `minSpeechMs` was met,
+    /// or clearing the buffer otherwise). Useful when muting or stopping voice capture mid-sentence.
+    public func flushTurnIfSpeaking() async throws {
+        guard configuration.turnDetectionMode == .clientEnergyVAD else { return }
+        let decision = vad.forceEndTurn()
+        if decision.didEndSpeech {
+            eventHandler?(.speechStopped)
+        }
+        guard handshakeState == .ready else { return }
+        if decision.shouldCommit {
+            try await sendJSON(["type": "input_audio_buffer.commit"])
+        } else if decision.shouldClearBuffer {
+            try await sendJSON(["type": "input_audio_buffer.clear"])
+        }
+    }
+
+    // MARK: - Server Event Handling (Deterministic Injection Point)
+
+    /// Parses and applies one raw JSON server event frame.
+    /// Exposed as a public `async` method so tests can deterministically drive every protocol transition.
+    public func handleServerEventJSON(_ rawJSON: String) async {
+        guard let data = rawJSON.data(using: .utf8),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let type = json["type"] as? String else {
+            return
+        }
+
+        switch type {
+        case "session.created":
+            if let sessionObj = json["session"] as? [String: Any],
+               let id = sessionObj["id"] as? String, !id.isEmpty {
+                activeSessionID = id
+            }
+            if handshakeState == .idle || handshakeState == .awaitingSessionCreated {
+                explicitlyDisconnected = false
+                handshakeState = .awaitingSessionUpdated
+                do {
+                    try await sendSessionUpdate()
+                } catch {
+                    let message = error.localizedDescription
+                    eventHandler?(.error(code: "session_update_failed", message: message))
+                    failAllReadyWaiters(error: error)
+                }
+            }
+
+        case "session.updated":
+            if let resolvedModel = extractConfirmedModel(from: json) {
+                confirmedModel = resolvedModel
+            }
+            if let sessionObj = json["session"] as? [String: Any],
+               let id = sessionObj["id"] as? String, !id.isEmpty {
+                activeSessionID = id
+            }
+            let wasReady = (handshakeState == .ready)
+            handshakeState = .ready
+            explicitlyDisconnected = false
+            resumeAllReadyWaiters()
+            if !wasReady {
+                eventHandler?(.connected(model: confirmedModel))
+            }
+            await flushPendingActions()
+
+        case "input_audio_buffer.speech_started":
+            eventHandler?(.speechStarted)
+
+        case "input_audio_buffer.speech_stopped":
+            eventHandler?(.speechStopped)
+
+        case "input_audio_buffer.committed":
+            if let itemID = json["item_id"] as? String, !itemID.isEmpty {
+                recordCommittedItemID(itemID)
+            }
+
+        case "input_audio_buffer.cleared":
+            break
+
+        case "conversation.item.input_audio_transcription.intermediate":
+            let rawText = (json["transcript"] as? String)
+                ?? (json["delta"] as? String)
+                ?? (json["text"] as? String)
+            if let trimmed = rawText?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+                eventHandler?(.intermediateHypothesis(trimmed))
+            }
+
+        case "conversation.item.input_audio_transcription.delta":
+            let deltaText = (json["delta"] as? String)
+                ?? (json["transcript"] as? String)
+            if let deltaText, !deltaText.isEmpty {
+                eventHandler?(.delta(deltaText))
+            }
+
+        case "conversation.item.input_audio_transcription.completed":
+            let itemID = resolveCompletedItemID(from: json)
+            if let rawTranscript = json["transcript"] as? String {
+                let trimmed = rawTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    eventHandler?(.completed(itemID: itemID, transcript: trimmed))
+                }
+            }
+
+        case "conversation.item.input_audio_transcription.failed":
+            if let itemID = json["item_id"] as? String, !itemID.isEmpty {
+                removeCommittedItemID(itemID)
+            }
+            let (code, message) = extractErrorInfo(from: json, fallbackMessage: "Transcription failed")
+            eventHandler?(.error(code: code, message: message))
+
+        case "error":
+            let (code, message) = extractErrorInfo(from: json, fallbackMessage: "Azure transcription error")
+            eventHandler?(.error(code: code, message: message))
+            if handshakeState != .ready {
+                failAllReadyWaiters(error: AzureTranscriptionError.serverError(code: code, message: message))
+            }
+
+        default:
+            break
+        }
+    }
+
+    // MARK: - Private Pipeline Helpers
+
+    private func shouldBufferBeforeReady() -> Bool {
+        if isFlushingPending { return true }
+        switch handshakeState {
+        case .awaitingSessionCreated, .awaitingSessionUpdated:
+            return true
+        case .idle:
+            // Allow deterministic pre-handshake buffering in test mode (when outboundSenderOverride is injected)
+            // unless disconnect() was explicitly called.
+            return outboundSenderOverride != nil && !explicitlyDisconnected
+        case .ready:
+            return false
+        }
+    }
+
+    private func enqueuePendingAudio(_ pcmData: Data) {
+        pendingActions.append(.audio(pcmData))
+        var audioCount = bufferedChunkCount()
+        while audioCount > configuration.maxBufferedChunks {
+            if let oldestAudioIndex = pendingActions.firstIndex(where: {
+                if case .audio = $0 { return true }
+                return false
+            }) {
+                pendingActions.remove(at: oldestAudioIndex)
+                audioCount -= 1
+            } else {
+                break
+            }
+        }
+    }
+
+    private func flushPendingActions() async {
+        guard !isFlushingPending else { return }
+        isFlushingPending = true
+        defer { isFlushingPending = false }
+
+        while handshakeState == .ready && !pendingActions.isEmpty {
+            let next = pendingActions.removeFirst()
+            switch next {
+            case .audio(let chunk):
+                await processReadyAudioChunk(chunk)
+            case .commit:
+                if configuration.turnDetectionMode == .clientEnergyVAD && vad.isSpeaking {
+                    vad.reset()
+                    eventHandler?(.speechStopped)
+                }
+                try? await sendJSON(["type": "input_audio_buffer.commit"])
+            }
+        }
+    }
+
+    private func processReadyAudioChunk(_ pcmData: Data) async {
+        switch configuration.turnDetectionMode {
+        case .clientEnergyVAD:
+            let decision = vad.process(pcmData)
+            if decision.didStartSpeech {
+                eventHandler?(.speechStarted)
+            }
+            for chunk in decision.chunksToSend {
+                await sendAudioAppend(chunk)
+            }
+            if decision.didEndSpeech {
+                eventHandler?(.speechStopped)
+            }
+            if decision.shouldCommit {
+                try? await sendJSON(["type": "input_audio_buffer.commit"])
+            } else if decision.shouldClearBuffer {
+                try? await sendJSON(["type": "input_audio_buffer.clear"])
+            }
+
+        case .serverVAD, .manualCommit:
+            await sendAudioAppend(pcmData)
+        }
+    }
+
+    private func sendAudioAppend(_ pcmData: Data) async {
+        guard handshakeState == .ready, !pcmData.isEmpty else { return }
+        try? await sendJSON([
+            "type": "input_audio_buffer.append",
+            "audio": pcmData.base64EncodedString()
+        ])
+    }
+
+    private func sendSessionUpdate() async throws {
+        let payload = Self.makeSessionUpdatePayload(configuration: configuration)
+        try await sendJSON(payload)
+    }
+
+    private func sendJSON(_ object: [String: Any]) async throws {
+        let data = try JSONSerialization.data(withJSONObject: object, options: [])
+        guard let text = String(data: data, encoding: .utf8) else { return }
+        if let override = outboundSenderOverride {
+            try await override(text)
+            return
+        }
+        guard let ws = task, handshakeState != .idle else {
+            throw AzureTranscriptionError.notConnected
+        }
+        try await ws.send(.string(text))
+    }
+
+    private func runReceiveLoop(_ ws: URLSessionWebSocketTask) async {
+        while !Task.isCancelled {
+            do {
+                let message = try await ws.receive()
+                switch message {
+                case .string(let text):
+                    await handleServerEventJSON(text)
+                case .data(let data):
+                    if let text = String(data: data, encoding: .utf8) {
+                        await handleServerEventJSON(text)
+                    }
+                @unknown default:
+                    break
+                }
+            } catch {
+                if !Task.isCancelled {
+                    let closeNote: String
+                    if let reasonData = ws.closeReason,
+                       let reasonText = String(data: reasonData, encoding: .utf8),
+                       !reasonText.isEmpty {
+                        closeNote = "\(error.localizedDescription) (\(reasonText))"
+                    } else {
+                        closeNote = error.localizedDescription
+                    }
+                    teardownConnection(emitDisconnectedReason: closeNote)
+                }
+                break
+            }
+        }
+    }
+
+    private func teardownConnection(emitDisconnectedReason reason: String?) {
+        receiveLoopTask?.cancel()
+        receiveLoopTask = nil
+        task?.cancel(with: .goingAway, reason: nil)
+        task = nil
+        session?.invalidateAndCancel()
+        session = nil
+        handshakeState = .idle
+        isFlushingPending = false
+        pendingActions.removeAll()
+        committedItemIDs.removeAll()
+        lastCommittedItemID = nil
+        activeSessionID = nil
+        vad.reset()
+        failAllReadyWaiters(error: AzureTranscriptionError.notConnected)
+        if let reason {
+            eventHandler?(.disconnected(reason: reason))
+        }
+    }
+
+    // MARK: - Correlation & Parsing Helpers
+
+    private func recordCommittedItemID(_ itemID: String) {
+        lastCommittedItemID = itemID
+        committedItemIDs.append(itemID)
+        while committedItemIDs.count > Self.maxTrackedCommittedItemIDs {
+            committedItemIDs.removeFirst()
+        }
+    }
+
+    private func removeCommittedItemID(_ itemID: String) {
+        if let idx = committedItemIDs.firstIndex(of: itemID) {
+            committedItemIDs.remove(at: idx)
+        }
+    }
+
+    private func resolveCompletedItemID(from json: [String: Any]) -> String {
+        if let explicitID = json["item_id"] as? String, !explicitID.isEmpty {
+            removeCommittedItemID(explicitID)
+            return explicitID
+        }
+        if !committedItemIDs.isEmpty {
+            return committedItemIDs.removeFirst()
+        }
+        return lastCommittedItemID ?? ""
+    }
+
+    private func extractConfirmedModel(from json: [String: Any]) -> String? {
+        guard let sessionObj = json["session"] as? [String: Any] else { return nil }
+        if let audioObj = sessionObj["audio"] as? [String: Any],
+           let inputObj = audioObj["input"] as? [String: Any],
+           let transcriptionObj = inputObj["transcription"] as? [String: Any],
+           let model = transcriptionObj["model"] as? String, !model.isEmpty {
+            return model
+        }
+        if let legacyObj = sessionObj["input_audio_transcription"] as? [String: Any],
+           let model = legacyObj["model"] as? String, !model.isEmpty {
+            return model
+        }
+        return nil
+    }
+
+    private func extractErrorInfo(from json: [String: Any], fallbackMessage: String) -> (code: String?, message: String) {
+        let errObj = json["error"] as? [String: Any]
+        let code: String? = (errObj?["code"] as? String)
+            ?? (errObj?["code"] as? Int).map(String.init)
+            ?? (json["code"] as? String)
+            ?? (json["code"] as? Int).map(String.init)
+        let message = (errObj?["message"] as? String)
+            ?? (json["message"] as? String)
+            ?? fallbackMessage
+        return (code, message)
+    }
+
+    private func resumeAllReadyWaiters() {
+        let waiters = readyWaiters
+        readyWaiters.removeAll()
+        for cont in waiters.values {
+            cont.resume()
+        }
+    }
+
+    private func failAllReadyWaiters(error: Error) {
+        let waiters = readyWaiters
+        readyWaiters.removeAll()
+        for cont in waiters.values {
+            cont.resume(throwing: error)
+        }
+    }
+
+    private func failReadyWaiter(id: UUID, error: Error) {
+        if let cont = readyWaiters.removeValue(forKey: id) {
+            cont.resume(throwing: error)
+        }
+    }
+
+    // MARK: - URL Normalization Helpers
+
+    private static func shouldUseHostPrefixShortcut(_ raw: String) -> Bool {
+        let lower = raw.lowercased()
+        if lower.contains("localhost") || lower.contains("127.0.0.1") || lower.contains("[::1]") || lower.hasPrefix("http://") || lower.hasPrefix("ws://") {
+            return false
+        }
+        guard let host = URL(string: raw)?.host?.lowercased() else {
+            return !raw.contains(".") && !raw.contains("://")
+        }
+        let standardSuffixes = [
+            ".openai.azure.com",
+            ".cognitiveservices.azure.com",
+            ".services.ai.azure.com"
+        ]
+        for suffix in standardSuffixes where host.hasSuffix(suffix) {
+            let prefix = host.dropLast(suffix.count)
+            return !prefix.isEmpty && !prefix.contains(".")
+        }
+        return false
+    }
+
+    private static func normalizeInputToURLString(_ raw: String) -> String {
+        if raw.contains("://") {
+            return raw
+        }
+        let lower = raw.lowercased()
+        if lower.hasPrefix("localhost") || lower.hasPrefix("127.0.0.1") || lower.hasPrefix("[::1]") {
+            return "ws://\(raw)"
+        }
+        if raw.contains(".") {
+            return "wss://\(raw)"
+        }
+        // Bare Azure resource prefix such as "voice-live-tip-resource".
+        let cleaned = raw.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        return "wss://\(cleaned).cognitiveservices.azure.com\(defaultRealtimePath)"
+    }
+
+    private static func normalizeAzureHost(_ host: String) -> String {
+        let lower = host.lowercased()
+        let suffixesToNormalize = [
+            ".openai.azure.com",
+            ".services.ai.azure.com"
+        ]
+        for suffix in suffixesToNormalize where lower.hasSuffix(suffix) {
+            let prefixLength = host.count - suffix.count
+            let prefix = String(host.prefix(prefixLength))
+            if !prefix.isEmpty {
+                return "\(prefix).cognitiveservices.azure.com"
+            }
+        }
+        return host
+    }
+}
