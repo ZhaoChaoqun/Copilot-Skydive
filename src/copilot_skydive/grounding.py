@@ -228,53 +228,80 @@ async def _ask(backend: str, im: Image.Image, prompt: str) -> tuple[int, int]:
 last_source = ""  # where the most recent locate() answer came from (for logs/benchmarks)
 
 
-async def locate(im: Image.Image, target: str, backend: str | None = None,
-                 hint: tuple[int, int] | None = None, refine: bool | None = None,
-                 geo=None, pid: int = 0, local: bool = True) -> tuple[int, int]:
+async def locate(
+    im: Image.Image, target: str, backend: str | None = None,
+    hint: tuple[int, int] | None = None, refine: bool | None = None,
+    geo=None, pid: int = 0, local: bool = True,
+    escalate: bool = False,
+    exclude_coords: list[tuple[int, int]] | None = None,
+) -> tuple[int, int]:
     """Public entry: one `ground` telemetry span per target (covers fast path + fallbacks)."""
     from . import telemetry
 
     with telemetry.span("ground", target=target) as tm:
-        xy = await _locate(im, target, backend, hint, refine, geo, pid, local)
-        tm.update(source=last_source, x=xy[0], y=xy[1])
+        xy = await _locate(
+            im, target, backend, hint, refine, geo, pid, local,
+            escalate=escalate, exclude_coords=exclude_coords,
+        )
+        tm.update(source=last_source, x=xy[0], y=xy[1], escalate=escalate)
         return xy
 
 
-async def _locate(im: Image.Image, target: str, backend: str | None = None,
-                  hint: tuple[int, int] | None = None, refine: bool | None = None,
-                  geo=None, pid: int = 0, local: bool = True) -> tuple[int, int]:
+async def _locate(
+    im: Image.Image, target: str, backend: str | None = None,
+    hint: tuple[int, int] | None = None, refine: bool | None = None,
+    geo=None, pid: int = 0, local: bool = True,
+    escalate: bool = False,
+    exclude_coords: list[tuple[int, int]] | None = None,
+) -> tuple[int, int]:
     """Return (x, y) in `im` pixel space for `target` (a short visual description).
 
-    Order: AX tree / Vision OCR exact-label match (local, ~50-300 ms) -> vision model."""
+    Order: AX tree / Vision OCR local match (fast path, ~50-300 ms) -> vision model.
+    When `escalate=True`, bypasses local/Holo guesses when a stronger vision backend exists and
+    forces 2.5x zoomed refinement."""
     global last_source
-    if local and hint is None and os.environ.get("SKYDIVE_LOCAL_GROUNDING", "1") == "1":
+    if local and not escalate and hint is None and os.environ.get("SKYDIVE_LOCAL_GROUNDING", "1") == "1":
         from . import local_ground
 
         hit = await asyncio.to_thread(local_ground.locate, im, target, geo, pid)
         if hit:
             last_source = hit[1]
             return hit[0]
-    if refine is None:
+    if escalate:
+        refine = True
+    elif refine is None:
         refine = os.environ.get("SKYDIVE_GROUNDER_REFINE", "0") == "1"
     backend = backend or os.environ.get("SKYDIVE_GROUNDER", "")
     if not backend:
         raise ValueError("no grounding backend configured")
     chain = [b.strip() for b in backend.split(",") if b.strip()]
+    if escalate:
+        non_holo = [b for b in chain if not b.startswith("holo:")]
+        if non_holo:
+            chain = non_holo
     if len(chain) > 1:  # fallback chain, e.g. "holo:mlx-community/Holo-3.1-4B-4bit,chat:gpt-5.4"
         err: Exception | None = None
         for b in chain:
             try:
-                return await _locate(im, target, b, hint, refine, geo, pid, local=False)
+                return await _locate(
+                    im, target, b, hint, refine, geo, pid, local=False,
+                    escalate=escalate, exclude_coords=exclude_coords,
+                )
             except Exception as e:  # noqa: BLE001 - try the next backend
                 err = e
         raise err  # type: ignore[misc]
+    backend = chain[0]
     last_source = backend
     if backend.startswith("holo:"):
         return await _holo(backend.partition(":")[2], im, target)
     w, h = im.size
+    excl = [(int(round(cx)), int(round(cy))) for cx, cy in exclude_coords] if exclude_coords else []
     if hint is None:
+        extra = f"; image is {w}x{h}"
+        if excl:
+            extra += f"; avoid these previously failed coordinates that had no effect: {excl}"
         hint = await _ask(backend, draw_grid(im, 100),
-                          _PROMPT.format(extra=f"; image is {w}x{h}", target=target))
+                          _PROMPT.format(extra=extra, target=target))
         if hint[0] < 0:
             raise LookupError(f"{target} not visible")
     if not refine:
@@ -285,9 +312,18 @@ async def _locate(im: Image.Image, target: str, backend: str | None = None,
     y0 = min(max(hint[1] - ch // 2, 0), h - ch)
     z = 2.5
     crop = im.crop((x0, y0, x0 + cw, y0 + ch)).resize((int(cw * z), int(ch * z)), Image.LANCZOS)
+    zoom_extra = f"; this is a {z}x zoomed crop"
+    if excl:
+        crop_excl = [
+            (round((cx - x0) * z), round((cy - y0) * z))
+            for cx, cy in excl
+            if x0 <= cx <= x0 + cw and y0 <= cy <= y0 + ch
+        ]
+        if crop_excl:
+            zoom_extra += f"; avoid these previously failed coordinates that had no effect: {crop_excl}"
     try:
         fx, fy = await _ask(backend, draw_grid(crop, 100),
-                            _PROMPT.format(extra=f"; this is a {z}x zoomed crop", target=target))
+                            _PROMPT.format(extra=zoom_extra, target=target))
     except Exception:
         return hint
     if fx < 0:
