@@ -197,7 +197,8 @@ public final class DesktopCanvasPanelController {
         ignoresMouseEvents: Bool,
         movableByBackground: Bool
     ) {
-        panel.appearance = NSAppearance(named: .darkAqua)
+        // Leave appearance nil so AppKit & NSGlassEffectView follow system Light/Dark Mode automatically.
+        panel.appearance = nil
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = false
@@ -421,6 +422,7 @@ private struct InkOverlayCanvasView: View {
 }
 
 private struct HighlightCalloutView: View {
+    @Environment(\.colorScheme) private var colorScheme
     let highlight: ScreenHighlight
     let localRect: CGRect
     let canvasBounds: CGRect
@@ -433,9 +435,9 @@ private struct HighlightCalloutView: View {
     private var strokeGradient: LinearGradient {
         LinearGradient(
             colors: [
-                Color(red: 0.22, green: 0.88, blue: 1.0),
-                Color(red: 0.42, green: 0.56, blue: 1.0),
-                Color(red: 0.68, green: 0.42, blue: 1.0)
+                Color(red: 0.08, green: 0.78, blue: 1.0),
+                Color(red: 0.24, green: 0.50, blue: 1.0),
+                Color(red: 0.58, green: 0.36, blue: 1.0)
             ],
             startPoint: .topLeading,
             endPoint: .bottomTrailing
@@ -443,19 +445,20 @@ private struct HighlightCalloutView: View {
     }
 
     var body: some View {
+        let palette = GlassPalette(colorScheme)
         let clampedX = max(8, min(localRect.origin.x, canvasBounds.width - max(localRect.width, 40) - 8))
         let clampedY = max(8, min(localRect.origin.y, canvasBounds.height - max(localRect.height, 40) - 8))
         let placeCaptionAbove = clampedY >= 38
 
         ZStack(alignment: .topLeading) {
-            // Luminous highlight callout frame
+            // Luminous highlight callout frame (vivid over both light & dark desktop windows)
             ZStack {
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                     .fill(
                         LinearGradient(
                             colors: [
-                                Color(red: 0.20, green: 0.80, blue: 1.0).opacity(pulse ? 0.12 : 0.07),
-                                Color(red: 0.48, green: 0.42, blue: 1.0).opacity(pulse ? 0.10 : 0.05)
+                                Color(red: 0.08, green: 0.74, blue: 1.0).opacity(pulse ? 0.14 : 0.08),
+                                Color(red: 0.38, green: 0.42, blue: 1.0).opacity(pulse ? 0.11 : 0.06)
                             ],
                             startPoint: .topLeading,
                             endPoint: .bottomTrailing
@@ -463,15 +466,15 @@ private struct HighlightCalloutView: View {
                     )
 
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .strokeBorder(strokeGradient, lineWidth: 2.0)
-                    .shadow(color: Color(red: 0.24, green: 0.80, blue: 1.0).opacity(pulse ? 0.65 : 0.35), radius: 10)
+                    .strokeBorder(strokeGradient, lineWidth: 2.2)
+                    .shadow(color: Color(red: 0.06, green: 0.58, blue: 0.96).opacity(pulse ? 0.58 : 0.32), radius: 9)
 
                 CornerBracketsShape(cornerRadius: cornerRadius, armLength: min(18, min(localRect.width, localRect.height) * 0.24))
                     .stroke(
-                        Color(red: 0.55, green: 0.94, blue: 1.0),
+                        Color(red: 0.16, green: 0.84, blue: 1.0),
                         style: StrokeStyle(lineWidth: 3.0, lineCap: .round, lineJoin: .round)
                     )
-                    .shadow(color: Color(red: 0.32, green: 0.88, blue: 1.0).opacity(0.85), radius: 6)
+                    .shadow(color: Color(red: 0.06, green: 0.62, blue: 1.0).opacity(0.75), radius: 5)
             }
             .frame(width: max(localRect.width, 24), height: max(localRect.height, 24))
             .position(
@@ -481,24 +484,24 @@ private struct HighlightCalloutView: View {
             .scaleEffect(appeared ? 1.0 : 0.94)
             .opacity(appeared ? 1.0 : 0.0)
 
-            // Top-left Liquid Glass caption pill
+            // Top-left adaptive Liquid Glass caption pill
             if !highlight.caption.isEmpty {
                 HStack(spacing: 6) {
                     Circle()
-                        .fill(Color(red: 0.30, green: 0.92, blue: 1.0))
+                        .fill(palette.accentCyan)
                         .frame(width: 6, height: 6)
-                        .shadow(color: Color(red: 0.30, green: 0.92, blue: 1.0), radius: 4)
+                        .shadow(color: palette.accentCyan.opacity(0.65), radius: 3)
 
                     Text(highlight.caption)
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(Color.white.opacity(0.95))
+                        .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+                        .foregroundStyle(palette.primaryText)
                         .lineLimit(1)
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 5)
                 .liquidGlassPlatter(
                     cornerRadius: 11,
-                    tint: NSColor(calibratedRed: 0.14, green: 0.42, blue: 0.82, alpha: 0.26),
+                    tint: NSColor.systemCyan.withAlphaComponent(0.10),
                     interactive: false
                 )
                 .offset(
@@ -568,24 +571,24 @@ private struct ClickRippleView: View {
                 .stroke(
                     LinearGradient(
                         colors: [
-                            Color(red: 0.30, green: 0.90, blue: 1.0),
-                            Color(red: 0.56, green: 0.48, blue: 1.0)
+                            Color(red: 0.08, green: 0.78, blue: 1.0),
+                            Color(red: 0.38, green: 0.44, blue: 1.0)
                         ],
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing
                     ),
-                    lineWidth: expanded ? 1.0 : 2.8
+                    lineWidth: expanded ? 1.2 : 3.0
                 )
                 .frame(width: 28, height: 28)
                 .scaleEffect(expanded ? 2.8 : 0.35)
-                .opacity(expanded ? 0.0 : 0.9)
+                .opacity(expanded ? 0.0 : 0.92)
 
-            // Secondary glass wave ring
+            // Secondary azure-cyan wave ring (visible over both light and dark windows)
             Circle()
-                .stroke(Color.white.opacity(0.85), lineWidth: expanded ? 0.8 : 2.2)
+                .stroke(Color(red: 0.14, green: 0.66, blue: 1.0).opacity(0.90), lineWidth: expanded ? 0.9 : 2.2)
                 .frame(width: 22, height: 22)
                 .scaleEffect(expanded ? 2.1 : 0.25)
-                .opacity(expanded ? 0.0 : 0.85)
+                .opacity(expanded ? 0.0 : 0.88)
 
             // Inner luminous core flash
             Circle()
@@ -593,7 +596,7 @@ private struct ClickRippleView: View {
                     RadialGradient(
                         colors: [
                             Color.white.opacity(0.95),
-                            Color(red: 0.28, green: 0.86, blue: 1.0).opacity(0.55),
+                            Color(red: 0.12, green: 0.76, blue: 1.0).opacity(0.65),
                             Color.clear
                         ],
                         center: .center,
@@ -605,7 +608,7 @@ private struct ClickRippleView: View {
                 .scaleEffect(expanded ? 1.35 : 0.4)
                 .opacity(expanded ? 0.0 : 0.95)
         }
-        .shadow(color: Color(red: 0.28, green: 0.86, blue: 1.0).opacity(0.65), radius: 8)
+        .shadow(color: Color(red: 0.08, green: 0.64, blue: 1.0).opacity(0.62), radius: 8)
         .onAppear {
             withAnimation(.easeOut(duration: 0.85)) {
                 expanded = true
@@ -617,6 +620,7 @@ private struct ClickRippleView: View {
 // MARK: - 2. Interactive Answer Platter View
 
 private struct AnswerPlatterRootView: View {
+    @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var state: AppState
     let platterWidth: CGFloat
     let maxBodyHeight: CGFloat
@@ -627,17 +631,19 @@ private struct AnswerPlatterRootView: View {
 
     @State private var copiedRecently = false
     @State private var dotPulse = false
+    @State private var isHoveringCopy = false
+    @State private var isHoveringClose = false
 
-    private var statusDotColor: Color {
+    private func statusDotColor(palette: GlassPalette) -> Color {
         switch state.phase {
         case .working, .thinking:
-            return Color(red: 0.56, green: 0.58, blue: 1.0)
+            return palette.accentViolet
         case .responding:
-            return Color(red: 0.30, green: 0.92, blue: 0.72)
+            return palette.accentGreen
         case .listening:
-            return Color(red: 0.24, green: 0.86, blue: 1.0)
+            return palette.accentCyan
         default:
-            return Color(red: 0.36, green: 0.84, blue: 1.0)
+            return palette.accentBlue
         }
     }
 
@@ -646,35 +652,38 @@ private struct AnswerPlatterRootView: View {
     }
 
     var body: some View {
+        let palette = GlassPalette(colorScheme)
+        let dotColor = statusDotColor(palette: palette)
+
         VStack(alignment: .leading, spacing: 0) {
             // Header
             HStack(spacing: 8) {
                 ZStack {
                     if isStreamingPhase {
                         Circle()
-                            .fill(statusDotColor.opacity(dotPulse ? 0.16 : 0.50))
+                            .fill(dotColor.opacity(dotPulse ? 0.16 : 0.48))
                             .frame(width: 14, height: 14)
                             .scaleEffect(dotPulse ? 1.35 : 0.85)
                     }
                     Circle()
-                        .fill(statusDotColor)
+                        .fill(dotColor)
                         .frame(width: 7, height: 7)
                 }
                 .frame(width: 14, height: 14)
 
                 Text("Copilot Skydive")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(Color.white.opacity(0.95))
+                    .font(.system(size: 13, weight: .semibold, design: .rounded))
+                    .foregroundStyle(palette.primaryText)
 
                 if isStreamingPhase {
                     Text(state.phase == .responding ? "生成中" : "处理中")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(statusDotColor)
+                        .font(.system(size: 10, weight: .semibold, design: .rounded))
+                        .foregroundStyle(dotColor)
                         .padding(.horizontal, 7)
                         .padding(.vertical, 2)
                         .background(
                             Capsule()
-                                .fill(statusDotColor.opacity(0.16))
+                                .fill(dotColor.opacity(palette.isDark ? 0.16 : 0.13))
                         )
                 }
 
@@ -686,12 +695,20 @@ private struct AnswerPlatterRootView: View {
                 } label: {
                     Image(systemName: copiedRecently ? "checkmark" : "doc.on.doc")
                         .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(copiedRecently ? Color(red: 0.36, green: 0.94, blue: 0.68) : Color.white.opacity(0.78))
+                        .foregroundStyle(copiedRecently ? palette.accentGreen : palette.iconPrimary)
                         .frame(width: 26, height: 26)
-                        .background(Circle().fill(Color.white.opacity(0.10)))
-                        .overlay(Circle().strokeBorder(Color.white.opacity(0.18), lineWidth: 0.7))
+                        .background(
+                            Circle()
+                                .fill(isHoveringCopy ? palette.controlHoverFill : palette.controlFill)
+                        )
+                        .overlay(Circle().strokeBorder(palette.controlBorder, lineWidth: 0.75))
                 }
                 .buttonStyle(.plain)
+                .onHover { hovering in
+                    withAnimation(.easeOut(duration: 0.14)) {
+                        isHoveringCopy = hovering
+                    }
+                }
                 .help("复制回答内容")
 
                 // Close button
@@ -702,12 +719,20 @@ private struct AnswerPlatterRootView: View {
                 } label: {
                     Image(systemName: "xmark")
                         .font(.system(size: 11, weight: .bold))
-                        .foregroundStyle(Color.white.opacity(0.78))
+                        .foregroundStyle(palette.iconPrimary)
                         .frame(width: 26, height: 26)
-                        .background(Circle().fill(Color.white.opacity(0.10)))
-                        .overlay(Circle().strokeBorder(Color.white.opacity(0.18), lineWidth: 0.7))
+                        .background(
+                            Circle()
+                                .fill(isHoveringClose ? palette.controlHoverFill : palette.controlFill)
+                        )
+                        .overlay(Circle().strokeBorder(palette.controlBorder, lineWidth: 0.75))
                 }
                 .buttonStyle(.plain)
+                .onHover { hovering in
+                    withAnimation(.easeOut(duration: 0.14)) {
+                        isHoveringClose = hovering
+                    }
+                }
                 .help("关闭回答卡片")
             }
             .padding(.horizontal, 16)
@@ -719,12 +744,12 @@ private struct AnswerPlatterRootView: View {
                 HStack(alignment: .top, spacing: 6) {
                     Image(systemName: "person.fill")
                         .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(Color.white.opacity(0.50))
+                        .foregroundStyle(palette.iconMuted)
                         .padding(.top, 2)
 
                     Text(state.lastUserPrompt)
                         .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(Color.white.opacity(0.66))
+                        .foregroundStyle(palette.secondaryText)
                         .lineLimit(2)
                         .truncationMode(.tail)
                 }
@@ -733,21 +758,25 @@ private struct AnswerPlatterRootView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(
                     RoundedRectangle(cornerRadius: 11, style: .continuous)
-                        .fill(Color.white.opacity(0.07))
+                        .fill(palette.rowSurfaceFill)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                .strokeBorder(palette.controlBorder, lineWidth: 0.65)
+                        )
                 )
                 .padding(.horizontal, 14)
                 .padding(.bottom, 10)
             }
 
             Divider()
-                .overlay(Color.white.opacity(0.12))
+                .overlay(palette.hairline)
                 .padding(.horizontal, 14)
 
             // Scrollable Markdown / Attributed body
             ScrollView(.vertical, showsIndicators: true) {
                 markdownText(state.streamingAnswer)
                     .font(.system(size: 13.5, weight: .regular))
-                    .foregroundStyle(Color.white.opacity(0.94))
+                    .foregroundStyle(palette.primaryText)
                     .lineSpacing(4.5)
                     .multilineTextAlignment(.leading)
                     .textSelection(.enabled)
@@ -759,7 +788,7 @@ private struct AnswerPlatterRootView: View {
             .fixedSize(horizontal: false, vertical: true)
         }
         .frame(width: platterWidth)
-        .liquidGlassPlatter(cornerRadius: 22, interactive: true)
+        .liquidGlassPlatter(cornerRadius: 22, tint: nil, interactive: true)
         .background(
             GeometryReader { geo in
                 Color.clear
@@ -852,42 +881,28 @@ private struct PinnedCardsRootView: View {
 }
 
 private struct PinnedCardView: View {
+    @Environment(\.colorScheme) private var colorScheme
     let card: PinnedCard
     let onClose: () -> Void
 
     @State private var isHoveringClose = false
 
-    private var badgeStyle: (color: Color, icon: String, tint: NSColor?) {
+    private func badgeStyle(palette: GlassPalette) -> (color: Color, icon: String) {
         switch card.badge.uppercased() {
         case "SCHEDULE":
-            return (
-                Color(red: 0.30, green: 0.80, blue: 1.0),
-                "calendar",
-                NSColor(calibratedRed: 0.16, green: 0.48, blue: 0.88, alpha: 0.12)
-            )
+            return (palette.accentBlue, "calendar")
         case "ACTION":
-            return (
-                Color(red: 1.0, green: 0.68, blue: 0.26),
-                "bolt.fill",
-                NSColor(calibratedRed: 0.86, green: 0.50, blue: 0.14, alpha: 0.12)
-            )
+            return (palette.accentAmber, "bolt.fill")
         case "INSIGHT":
-            return (
-                Color(red: 0.68, green: 0.56, blue: 1.0),
-                "sparkles",
-                NSColor(calibratedRed: 0.48, green: 0.34, blue: 0.90, alpha: 0.12)
-            )
+            return (palette.accentViolet, "sparkles")
         default:
-            return (
-                Color(red: 0.34, green: 0.90, blue: 0.78),
-                "pin.fill",
-                nil
-            )
+            return (palette.accentGreen, "pin.fill")
         }
     }
 
     var body: some View {
-        let style = badgeStyle
+        let palette = GlassPalette(colorScheme)
+        let style = badgeStyle(palette: palette)
 
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
@@ -903,10 +918,10 @@ private struct PinnedCardView: View {
                 .padding(.vertical, 3.5)
                 .background(
                     Capsule()
-                        .fill(style.color.opacity(0.16))
+                        .fill(style.color.opacity(palette.isDark ? 0.16 : 0.12))
                         .overlay(
                             Capsule()
-                                .strokeBorder(style.color.opacity(0.32), lineWidth: 0.7)
+                                .strokeBorder(style.color.opacity(palette.isDark ? 0.32 : 0.28), lineWidth: 0.7)
                         )
                 )
 
@@ -915,7 +930,7 @@ private struct PinnedCardView: View {
                 Button(action: onClose) {
                     Image(systemName: "xmark.circle.fill")
                         .font(.system(size: 15, weight: .medium))
-                        .foregroundStyle(Color.white.opacity(isHoveringClose ? 0.92 : 0.48))
+                        .foregroundStyle(isHoveringClose ? palette.primaryText : palette.iconMuted)
                 }
                 .buttonStyle(.plain)
                 .onHover { hovering in
@@ -927,13 +942,13 @@ private struct PinnedCardView: View {
             }
 
             Text(card.title)
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(Color.white.opacity(0.96))
+                .font(.system(size: 14, weight: .semibold, design: .rounded))
+                .foregroundStyle(palette.primaryText)
                 .lineLimit(2)
 
             markdownText(card.body)
                 .font(.system(size: 12.5, weight: .regular))
-                .foregroundStyle(Color.white.opacity(0.84))
+                .foregroundStyle(palette.secondaryText)
                 .lineSpacing(3.5)
                 .multilineTextAlignment(.leading)
                 .fixedSize(horizontal: false, vertical: true)
@@ -941,29 +956,36 @@ private struct PinnedCardView: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .liquidGlassPlatter(cornerRadius: 18, tint: style.tint, interactive: true)
+        .liquidGlassPlatter(cornerRadius: 18, tint: nil, interactive: true)
     }
 }
 
 private struct ClearAllCardsChip: View {
+    @Environment(\.colorScheme) private var colorScheme
     let action: () -> Void
     @State private var isHovering = false
 
     var body: some View {
+        let palette = GlassPalette(colorScheme)
+
         Button(action: action) {
             HStack(spacing: 5) {
                 Image(systemName: "xmark")
                     .font(.system(size: 9.5, weight: .bold))
                 Text("清除全部")
-                    .font(.system(size: 11, weight: .medium))
+                    .font(.system(size: 11, weight: .medium, design: .rounded))
             }
-            .foregroundStyle(Color.white.opacity(isHovering ? 0.96 : 0.78))
+            .foregroundStyle(isHovering ? palette.primaryText : palette.secondaryText)
             .padding(.horizontal, 11)
             .frame(height: 28)
+            .background(
+                Capsule()
+                    .fill(isHovering ? palette.chipHoverFill : Color.clear)
+            )
             .contentShape(Capsule())
             .liquidGlassPlatter(
                 cornerRadius: 14,
-                tint: isHovering ? NSColor.white.withAlphaComponent(0.10) : nil,
+                tint: nil,
                 clearStyle: true,
                 interactive: true
             )

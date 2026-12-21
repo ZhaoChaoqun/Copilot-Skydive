@@ -92,6 +92,8 @@ public final class AppState: ObservableObject {
     // 60Hz Metal shader uniforms driven by AVAudioEngine/vDSP
     @Published public var audioRMS: Float = 0.0
     @Published public var audioPeak: Float = 0.0
+    /// Incremented whenever the user submits a prompt or voice turn, triggering the luminous border ink wave.
+    @Published public var submitInkTrigger: UInt64 = 0
 
     // Desktop Canvas overlays
     @Published public var pinnedCards: [PinnedCard] = []
@@ -169,6 +171,10 @@ public final class AppState: ObservableObject {
         }
     }
 
+    public func triggerSubmittedInk() {
+        submitInkTrigger &+= 1
+    }
+
     public func dismissAnswerPlatter() {
         showAnswerPlatter = false
         streamingAnswer = ""
@@ -235,6 +241,7 @@ public final class AppState: ObservableObject {
             agentCursorTarget = CGPoint(x: screen.width * 0.14 + 145, y: screen.height * 0.28 + 55)
             agentActionLabel = "查看会议详情"
             triggerClickRipple(at: agentCursorTarget)
+            triggerSubmittedInk()
         }
     }
 }
