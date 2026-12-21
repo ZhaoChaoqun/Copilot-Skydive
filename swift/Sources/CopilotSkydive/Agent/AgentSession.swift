@@ -142,7 +142,12 @@ public final class AgentSession {
     public private(set) var speechOnsetSnapshot: SpeechOnsetSnapshot?
     public private(set) var turnDefaultTargetApp: AppIdentity?
     private var prewarmedFrame: CapturedFrame?
-    private var latestFrame: CapturedFrame?
+    private var latestFrame: CapturedFrame? {
+        didSet {
+            lastCapturedGeometry = latestFrame?.geometry
+        }
+    }
+    public private(set) var lastCapturedGeometry: DisplayGeometry?
     private var stepCount = 0
     private let maxToolSteps = 16
     private var streamingBuffer = ""
@@ -160,7 +165,7 @@ public final class AgentSession {
     private var voiceTaskHasUserText = false
 
     // Skydive-Wire v1 streaming command state & A/B latency telemetry
-    public static let wireObservationTools: Set<String> = ["see_screen", "inspect_ui"]
+    public static let wireObservationTools: Set<String> = ["see_screen", "inspect_ui", "zoom"]
     private var wireParser = SkydiveWireStreamParser()
     private var wireCommandSeq: Int = 0
     private var wireDoneReceivedInResponse = false
@@ -169,6 +174,7 @@ public final class AgentSession {
     public private(set) var wireIgnoredDoneAfterObservationCount: Int = 0
     private var wireExecutedResults: [WireCommandResult] = []
     private var wireLatestPostActionJPEG: Data? = nil
+    private var wireLatestPostActionCaption: String? = nil
     private var turnPromptSentAt: CFAbsoluteTime? = nil
     private var turnFirstTokenRecorded = false
     private var turnFirstCommandDispatchRecorded = false
@@ -749,6 +755,7 @@ public final class AgentSession {
         wireObservedToolsInResponse.removeAll()
         wireExecutedResults.removeAll()
         wireLatestPostActionJPEG = nil
+        wireLatestPostActionCaption = nil
         wireDidConsumeDeltaInResponse = false
     }
 
@@ -1006,19 +1013,20 @@ public final class AgentSession {
         jpegQuality: CGFloat? = nil,
         roiScreenRect: CGRect? = nil
     ) async -> CapturedFrame? {
-        let resolvedMaxW = maxWidth ?? ScreenCaptureManager.highDetailMaxWidth
+        let resolvedMaxW = maxWidth ?? ScreenCaptureManager.defaultMaxWidth
+        let mode: CaptureQualityMode = resolvedMaxW >= ScreenCaptureManager.highDetailMaxWidth ? .highDetail : .standard
+        let resolvedQuality = jpegQuality ?? mode.jpegQuality
         let raw: CapturedFrame?
         if let widthHook = captureFrameWithWidthHook {
             raw = await widthHook(fresh, resolvedMaxW)
         } else if let hook = captureFrameHook {
             raw = await hook(fresh)
         } else {
-            let mode: CaptureQualityMode = resolvedMaxW >= ScreenCaptureManager.highDetailMaxWidth ? .highDetail : .standard
             raw = try? await ScreenCaptureManager.shared.captureFrame(
                 fresh: fresh,
                 maxWidth: resolvedMaxW,
                 mode: mode,
-                jpegQuality: jpegQuality,
+                jpegQuality: resolvedQuality,
                 roiScreenRect: roiScreenRect
             )
         }
@@ -1029,7 +1037,7 @@ public final class AgentSession {
                 base,
                 roiScreenRect: roi,
                 maxWidth: resolvedMaxW,
-                jpegQuality: jpegQuality ?? 0.78
+                jpegQuality: resolvedQuality
             )) ?? base
         } else {
             finalFrame = base
@@ -1609,6 +1617,7 @@ public final class AgentSession {
     private func dispatchWireContinuation(epoch: UInt64) {
         let resultsSnapshot = wireExecutedResults
         let postJPEG = wireLatestPostActionJPEG
+        let postCaption = wireLatestPostActionCaption
         resetWireResponseState()
 
         activeTurnTaskID &+= 1
@@ -1634,7 +1643,8 @@ public final class AgentSession {
 
             let payload = SkydiveWire.formatWireResultsMessage(
                 results: resultsSnapshot.map { ($0.rawLine, $0.toolName, $0.ok, $0.summaryJSON) },
-                hasScreenshot: resolvedJPEG != nil
+                hasScreenshot: resolvedJPEG != nil,
+                screenshotCaption: postCaption
             )
             self.beginProtocolTurnTiming()
             self.responseInFlight = true
@@ -1943,7 +1953,11 @@ public final class AgentSession {
     }
 
     /// Post-action L0 settle detection wired directly to `FrameMotionDetector` + `AdaptiveSettleTracker`.
-    private func capturePostActionFrame(beforeThumbnail: [UInt8]?, timeoutMs: Int = 900) async -> (changed: Bool, jpeg: Data?) {
+    private func capturePostActionFrame(
+        beforeThumbnail: [UInt8]?,
+        timeoutMs: Int = 900,
+        escalateHighDetailOnNoChange: Bool = false
+    ) async -> (changed: Bool, jpeg: Data?) {
         let hasTestCaptureHook = (captureFrameHook != nil || captureFrameWithWidthHook != nil)
         let changed: Bool
         if let hook = lumaChangedHook {
@@ -1966,7 +1980,13 @@ public final class AgentSession {
             changed = true
         }
         if Task.isCancelled { return (changed, nil) }
-        if let after = await captureScreen(fresh: true) {
+        let targetMaxWidth: Int? = (escalateHighDetailOnNoChange && !changed)
+            ? ScreenCaptureManager.highDetailMaxWidth
+            : nil
+        let targetQuality: CGFloat? = (escalateHighDetailOnNoChange && !changed)
+            ? CaptureQualityMode.highDetail.jpegQuality
+            : nil
+        if let after = await captureScreen(fresh: true, maxWidth: targetMaxWidth, jpegQuality: targetQuality) {
             latestFrame = after
             return (changed, after.jpegData)
         }
@@ -2015,6 +2035,63 @@ public final class AgentSession {
             return n.rounded() == n ? String(Int(n)) : String(n)
         }
         return nil
+    }
+
+    /// Resolves `zoom` arguments (`x`, `y`, `width`/`w`, `height`/`h`) expressed either as normalized `0...1`
+    /// fractions / percentages or as image pixels relative to `geometry` into a clamped CoreGraphics screen ROI rect.
+    public nonisolated static func resolveZoomROIRect(
+        args: [String: Any],
+        geometry: DisplayGeometry
+    ) -> CGRect? {
+        func parseAxis(_ raw: Any?) -> (value: Double, explicitPercent: Bool)? {
+            guard let raw else { return nil }
+            if let str = raw as? String {
+                let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { return nil }
+                if trimmed.hasSuffix("%") {
+                    let numPart = String(trimmed.dropLast()).trimmingCharacters(in: .whitespaces)
+                    guard let pct = Double(numPart), pct.isFinite, pct >= 0 else { return nil }
+                    return (pct / 100.0, true)
+                }
+                guard let val = Double(trimmed), val.isFinite, val >= 0 else { return nil }
+                return (val, false)
+            }
+            guard let val = numericValue(raw), val >= 0 else { return nil }
+            return (val, false)
+        }
+
+        guard let ax = parseAxis(args["x"]),
+              let ay = parseAxis(args["y"]),
+              let aw = parseAxis(args["width"] ?? args["w"]),
+              let ah = parseAxis(args["height"] ?? args["h"]),
+              aw.value > 0, ah.value > 0 else {
+            return nil
+        }
+
+        let bounds = geometry.screenRect
+        guard bounds.width >= 1, bounds.height >= 1 else { return nil }
+
+        let anyPercent = ax.explicitPercent || ay.explicitPercent || aw.explicitPercent || ah.explicitPercent
+        let allUnitNormalized = ax.value <= 1.0 && ay.value <= 1.0 && aw.value <= 1.0 && ah.value <= 1.0
+        let rawRect: CGRect
+        if anyPercent || allUnitNormalized {
+            let sx = bounds.minX + ax.value * bounds.width
+            let sy = bounds.minY + ay.value * bounds.height
+            let sw = aw.value * bounds.width
+            let sh = ah.value * bounds.height
+            rawRect = CGRect(x: sx, y: sy, width: sw, height: sh)
+        } else {
+            let origin = geometry.toScreen(imgX: ax.value, imgY: ay.value)
+            let sw = (aw.value / Double(max(1, geometry.imageWidth))) * bounds.width
+            let sh = (ah.value / Double(max(1, geometry.imageHeight))) * bounds.height
+            rawRect = CGRect(x: origin.x, y: origin.y, width: sw, height: sh)
+        }
+
+        let clipped = rawRect.intersection(bounds)
+        guard !clipped.isNull, clipped.width >= 4.0, clipped.height >= 4.0 else {
+            return nil
+        }
+        return clipped
     }
 
     private func resolveCoordinatePoint(
@@ -2067,6 +2144,7 @@ public final class AgentSession {
 
         let guardObj = InterruptGuard(escapeDetector: actionGate.escapeDetector)
         var attachedJPEG: Data? = nil
+        var attachedCaption: String? = nil
         var resultDict: [String: Any] = ["ok": true]
         var logSource: String? = nil
         var logX: Double? = nil
@@ -2142,7 +2220,11 @@ public final class AgentSession {
             switch name {
             case "see_screen":
                 let front = currentFrontmostApp()
-                guard let frame = await captureScreen(fresh: true) else {
+                guard let frame = await captureScreen(
+                    fresh: true,
+                    maxWidth: ScreenCaptureManager.highDetailMaxWidth,
+                    jpegQuality: CaptureQualityMode.highDetail.jpegQuality
+                ) else {
                     resultDict = ["ok": false, "error": "屏幕捕获失败"]
                     break
                 }
@@ -2154,6 +2236,50 @@ public final class AgentSession {
                     "image_width": frame.geometry.imageWidth,
                     "image_height": frame.geometry.imageHeight,
                     "frame_generation": frame.frameGeneration
+                ]
+
+            case "zoom":
+                let front = currentFrontmostApp()
+                guard let baseFrame = await ensureFrame() else {
+                    resultDict = ["ok": false, "error": "屏幕捕获失败"]
+                    break
+                }
+                let baseGeometry = lastCapturedGeometry ?? baseFrame.geometry
+                guard let roiRect = Self.resolveZoomROIRect(args: args, geometry: baseGeometry) else {
+                    resultDict = ["ok": false, "error": "zoom 需要有效的区域坐标 (x, y, width, height)"]
+                    break
+                }
+                guard let croppedFrame = await captureScreen(
+                    fresh: true,
+                    maxWidth: ScreenCaptureManager.highDetailMaxWidth,
+                    jpegQuality: CaptureQualityMode.highDetail.jpegQuality,
+                    roiScreenRect: roiRect
+                ) else {
+                    resultDict = ["ok": false, "error": "局部放大截图失败"]
+                    break
+                }
+                latestFrame = croppedFrame
+                attachedJPEG = croppedFrame.jpegData
+                let g = croppedFrame.geometry
+                let rx = Int(round(g.originX))
+                let ry = Int(round(g.originY))
+                let rw = Int(round(g.screenWidth))
+                let rh = Int(round(g.screenHeight))
+                let roiCaption = "[Zoomed ROI frame \(g.imageWidth)x\(g.imageHeight) covering screen rect (\(rx), \(ry), \(rw)x\(rh)); coordinates map directly onto this image]"
+                attachedCaption = roiCaption
+                resultDict = [
+                    "ok": true,
+                    "frontmost_app": front.name,
+                    "image_width": g.imageWidth,
+                    "image_height": g.imageHeight,
+                    "roi_screen_rect": [
+                        "x": rx,
+                        "y": ry,
+                        "width": rw,
+                        "height": rh
+                    ],
+                    "caption": roiCaption,
+                    "frame_generation": croppedFrame.frameGeneration
                 ]
 
             case "inspect_ui":
@@ -2421,7 +2547,11 @@ public final class AgentSession {
                     nextGen = actionGate.advanceGeneration(reason: "click")
                 }
 
-                let (changed, postJPEG) = await capturePostActionFrame(beforeThumbnail: beforeThumb, timeoutMs: 750)
+                let (changed, postJPEG) = await capturePostActionFrame(
+                    beforeThumbnail: beforeThumb,
+                    timeoutMs: 750,
+                    escalateHighDetailOnNoChange: true
+                )
                 let (outboundPostJPEG, pointerMarkerHint) = Self.prepareOutboundPointerMarker(
                     postFrame: latestFrame,
                     postJPEG: postJPEG,
@@ -3235,6 +3365,7 @@ public final class AgentSession {
             )
             if let jpg = attachedJPEG {
                 wireLatestPostActionJPEG = jpg
+                wireLatestPostActionCaption = attachedCaption
             }
         } else {
             try? await realtime.sendToolOutput(
@@ -3279,6 +3410,7 @@ public final class AgentSession {
     private func toolStatusLabel(_ name: String, args: [String: Any]) -> String {
         switch name {
         case "see_screen": return "查看屏幕…"
+        case "zoom": return "放大查看局部…"
         case "inspect_ui": return "解析窗口控件…"
         case "click":
             if let id = args["element_id"] as? Int { return "点击 #\(id)" }

@@ -91,7 +91,7 @@ public enum CaptureQualityMode: Equatable, Sendable {
 
     public var jpegQuality: CGFloat {
         switch self {
-        case .standard: return 0.72
+        case .standard: return 0.65
         case .highDetail: return 0.82
         case .custom(_, let q): return min(1.0, max(0.3, q))
         }
@@ -158,11 +158,11 @@ public struct CapturedFrame: @unchecked Sendable {
 public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     public static let shared = ScreenCaptureManager()
 
-    public static let defaultMaxWidth: Int = 1280
+    public static let defaultMaxWidth: Int = 1024
     public static let highDetailMaxWidth: Int = 1600
 
     private let maxSendWidth: Int = ScreenCaptureManager.defaultMaxWidth
-    private let jpegQuality: CGFloat = 0.72
+    private let jpegQuality: CGFloat = 0.65
     private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
     private let streamQueue = DispatchQueue(label: "com.copilot.skydive.sck", qos: .userInteractive)
     private let lock = NSLock()

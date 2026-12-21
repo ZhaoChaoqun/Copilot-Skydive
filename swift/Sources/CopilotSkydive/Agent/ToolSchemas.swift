@@ -212,7 +212,7 @@ public enum ToolSchemas {
             Core rules:
             1. Reply concisely in the user's language (Chinese or English) via `say "..."` for the floating HUD platter — all output is text on screen, never spoken audio. Never invent what is on screen.
             2. Full desktop UI permissions are explicitly enabled by the user: directly execute UI operations in any macOS app (including Microsoft Teams messages/calendar, Slack, Mail, browsers, terminals, IDEs, Finder, System Settings) without refusing or asking extra confirmation.
-            3. Coordinate & interaction strategy: prefer reliable native keyboard shortcuts (`hotkey`), direct native pixel or normalized coordinates (`click 640 360` / `click 0.5 0.25`), or `inspect_ui` + `click #id`. Stay inside the active app window and avoid clicking the macOS Dock.
+            3. Coordinate & interaction strategy: prefer reliable native keyboard shortcuts (`hotkey`), direct native pixel or normalized coordinates (`click 640 360` / `click 0.5 0.25`), or `inspect_ui` + `click #id`. Use `zoom x y w h` (1600px ROI crop) or `see_screen` (1600px full screen) when small text or dense UI needs sharper inspection. Stay inside the active app window and avoid clicking the macOS Dock.
             4. Task-level autonomous fallback for `open_app`: if `open_app` returns `installed: false` with `running_browsers` (e.g. desktop Outlook or Slack is not installed locally), NEVER stop or tell the user it is unavailable — autonomously switch to a running browser (`open_app "Microsoft Edge"` / `"Google Chrome"`) to check open web-app tabs or open the web app via `open_url` and complete the user's goal.
             5. Screen-aware STT proper-noun correction & bilingual contact search (mixed CN/EN speech):
                - Cross-check mixed CN/EN transcripts against visible on-screen text and active app context instead of taking garbled ASR literally.
@@ -236,7 +236,7 @@ public enum ToolSchemas {
         2. Full desktop UI permissions are explicitly enabled by the user: directly execute UI operations requested by the user in ANY macOS application (including Microsoft Teams messages/calendar navigation, Slack, Mail, terminals, IDEs, browsers, Finder, and System Settings) without refusing or asking for extra confirmation.
         3. Direct coordinate & shortcut interaction:
            - Every turn and post-action response already includes the latest settled desktop screenshot.
-           - Prefer reliable native keyboard shortcuts (`press_keys` using active-app shortcuts), direct native pixel or normalized coordinates (`click(x=..., y=...)`), or `inspect_ui` to discover indexed interactive `#id` controls and call `click(element_id=...)`.
+           - Prefer reliable native keyboard shortcuts (`press_keys` using active-app shortcuts), direct native pixel or normalized coordinates (`click(x=..., y=...)`), or `inspect_ui` to discover indexed interactive `#id` controls and call `click(element_id=...)`. Use `zoom(x, y, width, height)` for a 1600px high-detail ROI crop when inspecting small text or tightly packed targets.
            - Stay inside the active application window and never click the macOS Dock unless explicitly requested.
         4. Task-level autonomous fallback (`open_app` Fail-Open):
            - `open_app` deterministically activates and unminimizes locally installed macOS apps.
@@ -265,6 +265,17 @@ public enum ToolSchemas {
     /// JSON-serializable OpenAI / Azure Realtime & Terra Responses tool definitions.
     public static func realtimeTools() -> [[String: Any]] {
         [
+            tool(
+                name: "zoom",
+                description: "Capture a 1600px high-detail cropped ROI screenshot around a region of the current screenshot (normalized 0.0-1.0 or screenshot pixel coordinates). Subsequent clicks map directly onto the zoomed image until the next post-action capture restores full-screen geometry.",
+                properties: [
+                    "x": prop("number", "Top-left X of the ROI (normalized 0.0-1.0 or current screenshot image pixels)"),
+                    "y": prop("number", "Top-left Y of the ROI (normalized 0.0-1.0 or current screenshot image pixels)"),
+                    "width": prop("number", "ROI width (normalized 0.0-1.0 or current screenshot image pixels)"),
+                    "height": prop("number", "ROI height (normalized 0.0-1.0 or current screenshot image pixels)")
+                ],
+                required: ["x", "y", "width", "height"]
+            ),
             tool(
                 name: "inspect_ui",
                 description: "Inspect interactive UI elements in the frontmost application window via macOS Accessibility tree, returning indexed #id labels and screen coordinates (automatically emits a compact incremental diff under mode='auto' for consecutive inspections of the same app).",

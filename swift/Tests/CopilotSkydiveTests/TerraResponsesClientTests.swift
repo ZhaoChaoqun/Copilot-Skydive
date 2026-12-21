@@ -222,7 +222,8 @@ final class TerraResponsesClientTests: XCTestCase {
         XCTAssertEqual(payloadNone["model"] as? String, "gpt-6.1-terra")
         XCTAssertEqual(payloadNone["instructions"] as? String, "STATIC_WIRE_SYSTEM_PROMPT")
         XCTAssertEqual(payloadNone["stream"] as? Bool, true)
-        XCTAssertEqual(payloadNone["store"] as? Bool, false)
+        XCTAssertEqual(payloadNone["store"] as? Bool, true)
+        XCTAssertNil(payloadNone["previous_response_id"], "First turn must not send previous_response_id")
         XCTAssertEqual(payloadNone["prompt_cache_key"] as? String, "skydive-terra-sess42")
         let reasoningNone = try XCTUnwrap(payloadNone["reasoning"] as? [String: Any])
         XCTAssertEqual(reasoningNone["effort"] as? String, "none")
@@ -620,17 +621,24 @@ final class TerraResponsesClientTests: XCTestCase {
         XCTAssertEqual(bodies[0]["prompt_cache_key"] as? String, "skydive-terra-e2e01")
         XCTAssertEqual(bodies[1]["prompt_cache_key"] as? String, "skydive-terra-e2e01")
         XCTAssertEqual(bodies[0]["instructions"] as? String, bodies[1]["instructions"] as? String)
+        XCTAssertEqual(bodies[0]["store"] as? Bool, true)
+        XCTAssertNil(bodies[0]["previous_response_id"])
+        XCTAssertEqual(bodies[1]["store"] as? Bool, true)
+        XCTAssertEqual(bodies[1]["previous_response_id"] as? String, "r1")
 
         let turn2Input = try XCTUnwrap(bodies[1]["input"] as? [[String: Any]])
-        // Turn 2 input contains: [user1+jpg1, assistant1("已看到日历"), screen(jpg2, detail=low), user2("点明天"), contextHint]
-        XCTAssertEqual(turn2Input.count, 5)
-        XCTAssertEqual(turn2Input[1]["role"] as? String, "assistant")
-        let assistantParts = try XCTUnwrap(turn2Input[1]["content"] as? [[String: Any]])
+        // Turn 2 chains via previous_response_id="r1" and sends ONLY the delta:
+        // [screen(jpg2, detail=low), user2("点明天"), contextHint]
+        XCTAssertEqual(turn2Input.count, 3)
+        let lowDetailParts = try XCTUnwrap(turn2Input[0]["content"] as? [[String: Any]])
+        XCTAssertEqual(lowDetailParts[1]["detail"] as? String, "low")
+
+        // Full local conversation window still retains Turn 1 assistant output for fallback recovery.
+        let fullWindow = await client.conversationSnapshot().serializedInput()
+        XCTAssertEqual(fullWindow[1]["role"] as? String, "assistant")
+        let assistantParts = try XCTUnwrap(fullWindow[1]["content"] as? [[String: Any]])
         XCTAssertEqual(assistantParts[0]["type"] as? String, "output_text")
         XCTAssertEqual(assistantParts[0]["text"] as? String, "已看到日历")
-
-        let lowDetailParts = try XCTUnwrap(turn2Input[2]["content"] as? [[String: Any]])
-        XCTAssertEqual(lowDetailParts[1]["detail"] as? String, "low")
 
         // Verify emitted RealtimeEvents include connected, deltas, done, and responseDone
         let events = await collector.events
@@ -848,16 +856,24 @@ final class TerraResponsesClientTests: XCTestCase {
 
         let bodies = try await recorder.decodedBodies()
         XCTAssertEqual(bodies.count, 2)
+        XCTAssertEqual(bodies[0]["store"] as? Bool, true)
+        XCTAssertNil(bodies[0]["previous_response_id"])
+        XCTAssertEqual(bodies[1]["store"] as? Bool, true)
+        XCTAssertEqual(bodies[1]["previous_response_id"] as? String, "r_fc")
+
+        // Turn 2 chained via previous_response_id must send ONLY delta items:
+        // [0] function_call_output for call_42, [1] user screenshot attachment (never duplicating Turn 1's function_call)
         let secondInput = try XCTUnwrap(bodies[1]["input"] as? [[String: Any]])
-        XCTAssertEqual(secondInput[1]["type"] as? String, "function_call")
-        XCTAssertEqual(secondInput[1]["call_id"] as? String, "call_42")
-        XCTAssertEqual(secondInput[2]["type"] as? String, "function_call_output")
-        XCTAssertEqual(secondInput[2]["call_id"] as? String, "call_42")
-        XCTAssertEqual(secondInput[2]["output"] as? String, "{\"ok\":true}")
-        XCTAssertEqual(secondInput[3]["role"] as? String, "user")
+        XCTAssertEqual(secondInput.count, 2)
+        XCTAssertEqual(secondInput[0]["type"] as? String, "function_call_output")
+        XCTAssertEqual(secondInput[0]["call_id"] as? String, "call_42")
+        XCTAssertEqual(secondInput[0]["output"] as? String, "{\"ok\":true}")
+        XCTAssertEqual(secondInput[1]["role"] as? String, "user")
 
         let finalSnapshot = await client.conversationSnapshot()
         let finalSerialized = finalSnapshot.serializedInput()
+        XCTAssertEqual(finalSerialized[1]["type"] as? String, "function_call")
+        XCTAssertEqual(finalSerialized[1]["call_id"] as? String, "call_42")
         let lastItem = try XCTUnwrap(finalSerialized.last)
         XCTAssertEqual(lastItem["type"] as? String, "message")
         XCTAssertEqual(lastItem["role"] as? String, "user")
@@ -989,5 +1005,265 @@ final class TerraResponsesClientTests: XCTestCase {
         XCTAssertEqual(count5, 3, "Concurrent prewarmConnection calls must deduplicate into a single in-flight HEAD")
         let execCount = await client.prewarmExecutionCount()
         XCTAssertEqual(execCount, 3)
+    }
+
+    // MARK: - Previous Response ID Incremental Chaining & Fallback
+
+    func testPreviousResponseIDIncrementalChainingResetAndIncompleteInvalidation() async throws {
+        let cfg = EnvConfig(values: [
+            "AZURE_OPENAI_ENDPOINT": "https://voice-live-tip-resource.openai.azure.com",
+            "AZURE_OPENAI_API_KEY": "mock-key"
+        ])
+        let recorder = RequestRecorder()
+
+        let client = TerraResponsesClient(
+            config: cfg,
+            instructions: "SYSTEM_V1",
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+            headersProviderOverride: { ["api-key": "mock-key"] },
+            streamExecutorOverride: { request in
+                await recorder.record(request)
+                let idx = await recorder.count()
+                let sse: String
+                switch idx {
+                case 1:
+                    sse = """
+                    event: response.created
+                    data: {"type":"response.created","response":{"id":"resp_turn_1"}}
+
+                    event: response.output_text.done
+                    data: {"type":"response.output_text.done","text":"click 100 100"}
+
+                    event: response.completed
+                    data: {"type":"response.completed","response":{"id":"resp_turn_1","status":"completed","usage":{"input_tokens":800,"output_tokens":12}}}
+
+                    """
+                case 2:
+                    sse = """
+                    event: response.created
+                    data: {"type":"response.created","response":{"id":"resp_turn_2"}}
+
+                    event: response.output_text.done
+                    data: {"type":"response.output_text.done","text":"done"}
+
+                    event: response.completed
+                    data: {"type":"response.completed","response":{"id":"resp_turn_2","status":"completed","usage":{"input_tokens":850,"output_tokens":8}}}
+
+                    """
+                case 3:
+                    // Incomplete turn must invalidate previous_response_id chaining
+                    sse = """
+                    event: response.created
+                    data: {"type":"response.created","response":{"id":"resp_turn_3_inc"}}
+
+                    event: response.output_text.done
+                    data: {"type":"response.output_text.done","text":"partial"}
+
+                    event: response.incomplete
+                    data: {"type":"response.incomplete","response":{"id":"resp_turn_3_inc","status":"incomplete","usage":{"input_tokens":900,"output_tokens":5}}}
+
+                    """
+                default:
+                    sse = """
+                    event: response.created
+                    data: {"type":"response.created","response":{"id":"resp_turn_\(idx)"}}
+
+                    event: response.output_text.done
+                    data: {"type":"response.output_text.done","text":"ok_\(idx)"}
+
+                    event: response.completed
+                    data: {"type":"response.completed","response":{"id":"resp_turn_\(idx)","status":"completed","usage":{"input_tokens":950,"output_tokens":6}}}
+
+                    """
+                }
+                let stream = AsyncThrowingStream<Data, Error> { cont in
+                    cont.yield(Data(sse.utf8))
+                    cont.finish()
+                }
+                return TerraHTTPStreamResponse(statusCode: 200, chunks: stream)
+            }
+        )
+
+        let shot1 = Data([0xFF, 0xD8, 0x01, 0x01, 0xFF, 0xD9])
+        let shot2 = Data([0xFF, 0xD8, 0x02, 0x02, 0xFF, 0xD9])
+        let shot3 = Data([0xFF, 0xD8, 0x03, 0x03, 0xFF, 0xD9])
+
+        // Turn 1: full send, no previous_response_id
+        try await client.sendContextHint("ActiveApp=Teams")
+        try await client.sendUserText("第一步", attachedJPEG: shot1, triggerResponse: true)
+        let rid1 = await client.currentServerResponseID()
+        let synced1 = await client.currentSyncedItemCount()
+        XCTAssertEqual(rid1, "resp_turn_1")
+        XCTAssertEqual(synced1, 2, "Turn 1 user + assistant items should be marked synced")
+
+        // Turn 2: chained delta-only send referencing resp_turn_1
+        try await client.sendUserText("第二步", attachedJPEG: shot2, triggerResponse: true)
+        let rid2 = await client.currentServerResponseID()
+        let synced2 = await client.currentSyncedItemCount()
+        XCTAssertEqual(rid2, "resp_turn_2")
+        XCTAssertEqual(synced2, 4)
+
+        // Turn 3: incomplete response invalidates chaining
+        try await client.sendUserText("第三步", attachedJPEG: shot3, triggerResponse: true)
+        let rid3 = await client.currentServerResponseID()
+        let synced3 = await client.currentSyncedItemCount()
+        XCTAssertNil(rid3, "response.incomplete must invalidate lastServerResponseID")
+        XCTAssertEqual(synced3, 0, "response.incomplete must reset syncedItemCount")
+
+        // Turn 4: after incomplete turn, client must send full window without previous_response_id
+        try await client.sendUserText("第四步", attachedJPEG: nil, triggerResponse: true)
+        let rid4 = await client.currentServerResponseID()
+        XCTAssertEqual(rid4, "resp_turn_4")
+
+        // setInstructions must invalidate chain; next turn sends full window
+        await client.setInstructions("SYSTEM_V2")
+        let ridAfterInstr = await client.currentServerResponseID()
+        XCTAssertNil(ridAfterInstr)
+        try await client.sendUserText("第五步", attachedJPEG: nil, triggerResponse: true)
+
+        // resetConversation must invalidate chain and clear window
+        await client.resetConversation()
+        let ridAfterReset = await client.currentServerResponseID()
+        let syncedAfterReset = await client.currentSyncedItemCount()
+        XCTAssertNil(ridAfterReset)
+        XCTAssertEqual(syncedAfterReset, 0)
+
+        let bodies = try await recorder.decodedBodies()
+        XCTAssertEqual(bodies.count, 5)
+
+        // Body 0 (Turn 1): store=true, no previous_response_id, contains shot1 + context hint
+        XCTAssertEqual(bodies[0]["store"] as? Bool, true)
+        XCTAssertNil(bodies[0]["previous_response_id"])
+        let input0 = try XCTUnwrap(bodies[0]["input"] as? [[String: Any]])
+        XCTAssertEqual(input0.count, 2, "Turn 1 should include user item + tail context hint")
+
+        // Body 1 (Turn 2): chained via resp_turn_1, contains ONLY Turn 2 user delta (shot2) + tail context hint
+        XCTAssertEqual(bodies[1]["store"] as? Bool, true)
+        XCTAssertEqual(bodies[1]["previous_response_id"] as? String, "resp_turn_1")
+        let input1 = try XCTUnwrap(bodies[1]["input"] as? [[String: Any]])
+        XCTAssertEqual(input1.count, 2, "Turn 2 delta should contain only Turn 2 user message + tail context hint")
+        XCTAssertEqual(input1[0]["role"] as? String, "user")
+        let input1Content = try XCTUnwrap(input1[0]["content"] as? [[String: Any]])
+        let input1ImageURL = try XCTUnwrap(input1Content.first(where: { ($0["type"] as? String) == "input_image" })?["image_url"] as? String)
+        XCTAssertTrue(input1ImageURL.contains(shot2.base64EncodedString()), "Turn 2 delta must include shot2")
+        XCTAssertFalse(input1ImageURL.contains(shot1.base64EncodedString()), "Turn 2 delta must NOT re-upload Turn 1 shot1")
+        let input1Str = String(data: try JSONSerialization.data(withJSONObject: input1, options: [.withoutEscapingSlashes]), encoding: .utf8) ?? ""
+        XCTAssertFalse(input1Str.contains(shot1.base64EncodedString()), "Turn 2 delta must NOT re-upload Turn 1 shot1 anywhere")
+        XCTAssertFalse(input1Str.contains("click 100 100"), "Turn 2 delta must NOT duplicate Turn 1 assistant output")
+        XCTAssertTrue(input1Str.contains("ActiveApp=Teams"), "Turn 2 delta must still include latest tail context hint")
+
+        // Body 3 (Turn 4 after incomplete Turn 3): full window, no previous_response_id
+        XCTAssertNil(bodies[3]["previous_response_id"])
+        let input3 = try XCTUnwrap(bodies[3]["input"] as? [[String: Any]])
+        XCTAssertGreaterThan(input3.count, 5, "Turn 4 after incomplete must resend full conversation window")
+
+        // Body 4 (Turn 5 after setInstructions): full window, no previous_response_id
+        XCTAssertNil(bodies[4]["previous_response_id"])
+        XCTAssertEqual(bodies[4]["instructions"] as? String, "SYSTEM_V2")
+        let input4 = try XCTUnwrap(bodies[4]["input"] as? [[String: Any]])
+        XCTAssertGreaterThan(input4.count, 7, "Turn 5 after setInstructions must resend full conversation window")
+    }
+
+    func testPreviousResponseIDFallbackOn400And404RetriesFullWindowOnce() async throws {
+        for statusCode in [400, 404] {
+            let cfg = EnvConfig(values: [
+                "AZURE_OPENAI_ENDPOINT": "https://voice-live-tip-resource.openai.azure.com",
+                "AZURE_OPENAI_API_KEY": "mock-key"
+            ])
+            let recorder = RequestRecorder()
+            let events = EventCollector()
+
+            let client = TerraResponsesClient(
+                config: cfg,
+                instructions: "SYSTEM_FALLBACK",
+                telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+                headersProviderOverride: { ["api-key": "mock-key"] },
+                streamExecutorOverride: { request in
+                    await recorder.record(request)
+                    let idx = await recorder.count()
+                    if idx == 1 {
+                        let sse = """
+                        event: response.created
+                        data: {"type":"response.created","response":{"id":"resp_expired_\(statusCode)"}}
+
+                        event: response.output_text.done
+                        data: {"type":"response.output_text.done","text":"turn1_reply"}
+
+                        event: response.completed
+                        data: {"type":"response.completed","response":{"id":"resp_expired_\(statusCode)","usage":{"input_tokens":400,"output_tokens":10}}}
+
+                        """
+                        let stream = AsyncThrowingStream<Data, Error> { cont in
+                            cont.yield(Data(sse.utf8))
+                            cont.finish()
+                        }
+                        return TerraHTTPStreamResponse(statusCode: 200, chunks: stream)
+                    } else if idx == 2 {
+                        // Reject chained Turn 2 with HTTP 400 or 404 referencing previous_response_id
+                        let errBody = statusCode == 400
+                            ? #"{"error":{"message":"Invalid previous_response_id: resp_expired_400"}}"#
+                            : #"{"error":{"message":"Previous response resp_expired_404 not found"}}"#
+                        let stream = AsyncThrowingStream<Data, Error> { cont in
+                            cont.yield(Data(errBody.utf8))
+                            cont.finish()
+                        }
+                        return TerraHTTPStreamResponse(statusCode: statusCode, chunks: stream)
+                    } else {
+                        // Retry succeeds with full window and fresh response ID
+                        let sse = """
+                        event: response.created
+                        data: {"type":"response.created","response":{"id":"resp_recovered_\(statusCode)"}}
+
+                        event: response.output_text.done
+                        data: {"type":"response.output_text.done","text":"recovered_reply"}
+
+                        event: response.completed
+                        data: {"type":"response.completed","response":{"id":"resp_recovered_\(statusCode)","usage":{"input_tokens":700,"output_tokens":12}}}
+
+                        """
+                        let stream = AsyncThrowingStream<Data, Error> { cont in
+                            cont.yield(Data(sse.utf8))
+                            cont.finish()
+                        }
+                        return TerraHTTPStreamResponse(statusCode: 200, chunks: stream)
+                    }
+                }
+            )
+
+            await client.setEventHandler { ev in
+                Task { await events.append(ev) }
+            }
+
+            let shot1 = Data([0xFF, 0xD8, 0x0A, 0xFF, 0xD9])
+            try await client.sendUserText("first turn", attachedJPEG: shot1, triggerResponse: true)
+            try await client.sendUserText("second turn", attachedJPEG: nil, triggerResponse: true)
+
+            let bodies = try await recorder.decodedBodies()
+            XCTAssertEqual(bodies.count, 3, "HTTP \(statusCode) fallback must make 3 total requests: Turn 1, failed chained Turn 2, full-window retry")
+
+            // Request 2 (attempted chained delta) had previous_response_id
+            XCTAssertEqual(bodies[1]["previous_response_id"] as? String, "resp_expired_\(statusCode)")
+            let deltaInput = try XCTUnwrap(bodies[1]["input"] as? [[String: Any]])
+            XCTAssertEqual(deltaInput.count, 1)
+
+            // Request 3 (1-shot fallback) omitted previous_response_id and sent the full window (user1 + assistant1 + user2)
+            XCTAssertNil(bodies[2]["previous_response_id"])
+            let fallbackInput = try XCTUnwrap(bodies[2]["input"] as? [[String: Any]])
+            XCTAssertEqual(fallbackInput.count, 3, "Fallback retry must send full conversation window")
+            let fallbackJSON = String(data: try JSONSerialization.data(withJSONObject: fallbackInput, options: [.withoutEscapingSlashes]), encoding: .utf8) ?? ""
+            XCTAssertTrue(fallbackJSON.contains(shot1.base64EncodedString()))
+            XCTAssertTrue(fallbackJSON.contains("turn1_reply"))
+            XCTAssertTrue(fallbackJSON.contains("second turn"))
+
+            try await Task.sleep(nanoseconds: 20_000_000)
+            let recordedEvents = await events.events
+            let errors = recordedEvents.compactMap { ev -> String? in
+                if case .error(let msg) = ev { return msg }
+                return nil
+            }
+            XCTAssertTrue(errors.isEmpty, "Recovered 1-shot fallback for HTTP \(statusCode) must NOT surface an error event")
+            let recoveredID = await client.currentServerResponseID()
+            XCTAssertEqual(recoveredID, "resp_recovered_\(statusCode)")
+        }
     }
 }
