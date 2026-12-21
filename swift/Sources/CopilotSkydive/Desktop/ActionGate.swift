@@ -525,7 +525,7 @@ public final class ActionGate: @unchecked Sendable {
 
     public static let messagingTimeout: Float = 0.25
 
-    /// Editable AX roles permitted for `type_text` input.
+    /// Editable AX roles permitted for `type_text` input when directly focused.
     public static let editableTextRoles: Set<String> = [
         "AXTextField",
         "AXTextArea",
@@ -534,6 +534,43 @@ public final class ActionGate: @unchecked Sendable {
         "AXWebArea",
         "AXDocument"
     ]
+
+    /// Specific input-control AX roles that confer editability when discovered on a same-PID
+    /// ancestor of a focused leaf node (e.g. `AXStaticText` / `AXGroup` inside an Electron/ARIA
+    /// combobox or contenteditable field). Broad page containers (`AXWebArea`, `AXDocument`) are
+    /// excluded unless they explicitly report `AXEditable == true`, keeping read-only text blocked.
+    public static let editableAncestorRoles: Set<String> = [
+        "AXTextField",
+        "AXTextArea",
+        "AXComboBox",
+        "AXSearchField"
+    ]
+
+    /// Snapshot of one AX element in the leaf-to-ancestor chain inspected by `probeFocusedControl`.
+    public struct FocusedAXChainNode: Equatable, Sendable {
+        public let pid: pid_t
+        public let role: String
+        public let subrole: String
+        public let isValueSettable: Bool
+        public let isEditableAttr: Bool?
+        public let title: String
+
+        public init(
+            pid: pid_t,
+            role: String,
+            subrole: String = "",
+            isValueSettable: Bool = false,
+            isEditableAttr: Bool? = nil,
+            title: String = ""
+        ) {
+            self.pid = pid
+            self.role = role
+            self.subrole = subrole
+            self.isValueSettable = isValueSettable
+            self.isEditableAttr = isEditableAttr
+            self.title = title
+        }
+    }
 
     /// System chrome bundle IDs allowed ONLY when the user/agent explicitly targets Dock / Menu bar / Finder.
     public static let allowedSystemChromeBundleIDs: Set<String> = [
@@ -971,7 +1008,108 @@ public final class ActionGate: @unchecked Sendable {
         )
     }
 
-    /// Reads `kAXFocusedUIElementAttribute` (from systemWide or the target app) using a 0.25s timeout.
+    /// Pure resolver converting a leaf-to-ancestor AX chain (`[leaf, ancestor1, ...]`) into a
+    /// `FocusedControlInfo`.
+    ///
+    /// Security invariant: if ANY node in the chain has `subrole == kAXSecureTextFieldSubrole` or
+    /// `role == "AXSecureTextField"`, the result is immediately classified as a secure password field.
+    /// Otherwise, if the leaf itself is non-editable (e.g. `AXStaticText` / `AXGroup` inside an
+    /// Electron/Chromium/WebKit `contenteditable` or ARIA combobox) and a same-PID ancestor has an
+    /// editable input role (`editableAncestorRoles`) or explicit `AXEditable == true`, editability is
+    /// propagated so `verifyTextInputTarget` permits typing while keeping read-only text blocked.
+    public static func resolveFocusedControlFromChain(_ chain: [FocusedAXChainNode]) -> FocusedControlInfo? {
+        guard let leaf = chain.first else { return nil }
+
+        // 1. Security invariant: scan the ENTIRE chain first so a password field anywhere along
+        //    leaf -> ancestors is unconditionally hard-blocked.
+        for node in chain {
+            if node.subrole == (kAXSecureTextFieldSubrole as String) || node.role == "AXSecureTextField" {
+                return FocusedControlInfo(
+                    pid: leaf.pid,
+                    role: node.role == "AXSecureTextField" ? "AXSecureTextField" : leaf.role,
+                    subrole: kAXSecureTextFieldSubrole as String,
+                    isValueSettable: false,
+                    isEditable: false,
+                    title: leaf.title.isEmpty ? node.title : leaf.title
+                )
+            }
+        }
+
+        // 2. Directly focused editable leaf control.
+        let leafEditable = leaf.isEditableAttr ?? (leaf.isValueSettable && editableTextRoles.contains(leaf.role))
+        if editableTextRoles.contains(leaf.role) || (leafEditable && leaf.isValueSettable) {
+            return FocusedControlInfo(
+                pid: leaf.pid,
+                role: leaf.role,
+                subrole: leaf.subrole,
+                isValueSettable: leaf.isValueSettable,
+                isEditable: leafEditable,
+                title: leaf.title
+            )
+        }
+
+        // 3. Same-PID ancestor fallback for Electron/Chromium/WebKit contenteditable & ARIA inputs.
+        for ancestor in chain.dropFirst() {
+            guard ancestor.pid == leaf.pid else { continue }
+            let ancestorIsEditable = editableAncestorRoles.contains(ancestor.role)
+                || ancestor.isEditableAttr == true
+            if ancestorIsEditable {
+                return FocusedControlInfo(
+                    pid: leaf.pid,
+                    role: leaf.role,
+                    subrole: leaf.subrole,
+                    isValueSettable: true,
+                    isEditable: true,
+                    title: leaf.title.isEmpty ? ancestor.title : leaf.title
+                )
+            }
+        }
+
+        return FocusedControlInfo(
+            pid: leaf.pid,
+            role: leaf.role,
+            subrole: leaf.subrole,
+            isValueSettable: leaf.isValueSettable,
+            isEditable: leafEditable,
+            title: leaf.title
+        )
+    }
+
+    private static func snapshotAXChainNode(
+        _ el: AXUIElement,
+        fromEditableAncestorAttr: Bool = false
+    ) -> FocusedAXChainNode {
+        AXUIElementSetMessagingTimeout(el, messagingTimeout)
+        var pid: pid_t = 0
+        AXUIElementGetPid(el, &pid)
+        let role = copyStringAttr(el, kAXRoleAttribute) ?? ""
+        let subrole = copyStringAttr(el, kAXSubroleAttribute) ?? ""
+        let title = copyStringAttr(el, kAXTitleAttribute) ?? copyStringAttr(el, kAXDescriptionAttribute) ?? ""
+
+        var settable: DarwinBoolean = false
+        _ = AXUIElementIsAttributeSettable(el, kAXValueAttribute as CFString, &settable)
+
+        var editableAttr = copyBoolAttr(el, "AXEditable")
+        if fromEditableAncestorAttr && editableAttr == nil {
+            let nonInputContainerRoles: Set<String> = ["AXWindow", "AXApplication", "AXWebArea", "AXDocument"]
+            if !nonInputContainerRoles.contains(role) {
+                editableAttr = true
+            }
+        }
+
+        return FocusedAXChainNode(
+            pid: pid,
+            role: role,
+            subrole: subrole,
+            isValueSettable: settable.boolValue,
+            isEditableAttr: editableAttr,
+            title: title
+        )
+    }
+
+    /// Reads `kAXFocusedUIElementAttribute` (from systemWide or the target app) using a 0.25s timeout,
+    /// walking `AXEditableAncestor` and up to 6 `kAXParentAttribute` hops to support Electron/Chromium/WebKit
+    /// inputs without weakening password-field hard-blocking.
     public static func probeFocusedControl(appPID: pid_t? = nil) -> FocusedControlInfo? {
         guard AXIsProcessTrusted() else { return nil }
 
@@ -988,25 +1126,36 @@ public final class ActionGate: @unchecked Sendable {
         guard let el = focusedEl else { return nil }
         AXUIElementSetMessagingTimeout(el, messagingTimeout)
 
-        var pid: pid_t = 0
-        AXUIElementGetPid(el, &pid)
-        let role = copyStringAttr(el, kAXRoleAttribute) ?? ""
-        let subrole = copyStringAttr(el, kAXSubroleAttribute) ?? ""
-        let title = copyStringAttr(el, kAXTitleAttribute) ?? copyStringAttr(el, kAXDescriptionAttribute) ?? ""
+        var chain: [FocusedAXChainNode] = [snapshotAXChainNode(el)]
+        var seenInChain: [AXUIElement] = [el]
 
-        var settable: DarwinBoolean = false
-        _ = AXUIElementIsAttributeSettable(el, kAXValueAttribute as CFString, &settable)
+        if let editableAncestor = copyElementAttr(el, "AXEditableAncestor"),
+           !seenInChain.contains(where: { CFEqual($0, editableAncestor) }) {
+            seenInChain.append(editableAncestor)
+            chain.append(snapshotAXChainNode(editableAncestor, fromEditableAncestorAttr: true))
+        }
 
-        let editableAttr = copyBoolAttr(el, "AXEditable") ?? (settable.boolValue && editableTextRoles.contains(role))
+        let maxParentHops = 6
+        var visitedParents: [AXUIElement] = [el]
+        var current = el
+        for _ in 0..<maxParentHops {
+            guard let parent = copyElementAttr(current, kAXParentAttribute) else { break }
+            if visitedParents.contains(where: { CFEqual($0, parent) }) {
+                break
+            }
+            visitedParents.append(parent)
+            let node = snapshotAXChainNode(parent)
+            if !seenInChain.contains(where: { CFEqual($0, parent) }) {
+                seenInChain.append(parent)
+                chain.append(node)
+            }
+            if node.role == "AXWindow" || node.role == "AXApplication" {
+                break
+            }
+            current = parent
+        }
 
-        return FocusedControlInfo(
-            pid: pid,
-            role: role,
-            subrole: subrole,
-            isValueSettable: settable.boolValue,
-            isEditable: editableAttr,
-            title: title
-        )
+        return resolveFocusedControlFromChain(chain)
     }
 
     /// Captures the topmost on-screen layer-0 window snapshot for `pid` (or the current frontmost external app).

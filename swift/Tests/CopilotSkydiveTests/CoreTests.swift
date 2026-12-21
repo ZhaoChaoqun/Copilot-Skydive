@@ -130,6 +130,45 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(ScreenCaptureManager.thumbnailMAD([1, 2], [1]), 255.0, accuracy: 1e-9)
     }
 
+    func testScreenCaptureShouldReuseStreamRequiresSelfExclusion() {
+        // Active stream on matching display WITH self excluded -> reuse
+        XCTAssertTrue(
+            ScreenCaptureManager.shouldReuseStream(
+                hasStream: true,
+                streamDisplayID: 1,
+                targetDisplayID: 1,
+                streamExcludedSelf: true
+            )
+        )
+        // Stream initialized before floating panel appeared (self NOT excluded) -> must rebuild
+        XCTAssertFalse(
+            ScreenCaptureManager.shouldReuseStream(
+                hasStream: true,
+                streamDisplayID: 1,
+                targetDisplayID: 1,
+                streamExcludedSelf: false
+            )
+        )
+        // Display switched -> must rebuild
+        XCTAssertFalse(
+            ScreenCaptureManager.shouldReuseStream(
+                hasStream: true,
+                streamDisplayID: 1,
+                targetDisplayID: 2,
+                streamExcludedSelf: true
+            )
+        )
+        // No active stream -> cannot reuse
+        XCTAssertFalse(
+            ScreenCaptureManager.shouldReuseStream(
+                hasStream: false,
+                streamDisplayID: 1,
+                targetDisplayID: 1,
+                streamExcludedSelf: true
+            )
+        )
+    }
+
     func testToolSchemasValidity() throws {
         let tools = ToolSchemas.realtimeTools()
         XCTAssertFalse(tools.isEmpty)

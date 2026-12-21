@@ -313,6 +313,80 @@ final class ActionGateAndElectronAXTests: XCTestCase {
         XCTAssertEqual(gate.verifyTextInputTarget(focusedControl: customEditable, expectedPID: 4201), .allowed)
     }
 
+    func testProbeFocusedControlElectronAncestorWalkAndPasswordSecurityInvariant() throws {
+        let gate = ActionGate()
+
+        // 1. Electron/Chromium ARIA combobox (e.g. Teams recipient box after Cmd+A):
+        //    leaf is AXStaticText, ancestor is same-PID AXComboBox -> allowed!
+        let electronComboChain = [
+            ActionGate.FocusedAXChainNode(pid: 4201, role: "AXStaticText", subrole: "", isValueSettable: false, isEditableAttr: false),
+            ActionGate.FocusedAXChainNode(pid: 4201, role: "AXGroup", subrole: "", isValueSettable: false, isEditableAttr: false),
+            ActionGate.FocusedAXChainNode(pid: 4201, role: "AXComboBox", subrole: "", isValueSettable: false, isEditableAttr: nil)
+        ]
+        let comboResolved = try XCTUnwrap(ActionGate.resolveFocusedControlFromChain(electronComboChain))
+        XCTAssertTrue(comboResolved.isEditable)
+        XCTAssertTrue(comboResolved.isValueSettable)
+        XCTAssertNotEqual(comboResolved.subrole, kAXSecureTextFieldSubrole as String)
+        XCTAssertEqual(gate.verifyTextInputTarget(focusedControl: comboResolved, expectedPID: 4201), .allowed)
+
+        // 2. WebKit/Electron contenteditable div: leaf is AXGroup, ancestor has AXEditable == true -> allowed!
+        let contentEditableChain = [
+            ActionGate.FocusedAXChainNode(pid: 4201, role: "AXGroup", subrole: "", isValueSettable: false, isEditableAttr: false),
+            ActionGate.FocusedAXChainNode(pid: 4201, role: "AXGroup", subrole: "", isValueSettable: false, isEditableAttr: true)
+        ]
+        let ceResolved = try XCTUnwrap(ActionGate.resolveFocusedControlFromChain(contentEditableChain))
+        XCTAssertEqual(gate.verifyTextInputTarget(focusedControl: ceResolved, expectedPID: 4201), .allowed)
+
+        // 3. Non-editable AXStaticText inside a read-only AXWebArea MUST remain blocked!
+        let readOnlyWebTextChain = [
+            ActionGate.FocusedAXChainNode(pid: 4201, role: "AXStaticText", subrole: "", isValueSettable: false, isEditableAttr: false),
+            ActionGate.FocusedAXChainNode(pid: 4201, role: "AXGroup", subrole: "", isValueSettable: false, isEditableAttr: false),
+            ActionGate.FocusedAXChainNode(pid: 4201, role: "AXWebArea", subrole: "", isValueSettable: false, isEditableAttr: false)
+        ]
+        let readOnlyResolved = try XCTUnwrap(ActionGate.resolveFocusedControlFromChain(readOnlyWebTextChain))
+        XCTAssertFalse(readOnlyResolved.isEditable)
+        XCTAssertEqual(
+            gate.verifyTextInputTarget(focusedControl: readOnlyResolved, expectedPID: 4201).blockReason,
+            .noFocusedEditableControl
+        )
+
+        // 4. Cross-PID editable ancestor must NOT authorize leaf from another PID
+        let crossPIDAncestorChain = [
+            ActionGate.FocusedAXChainNode(pid: 4201, role: "AXStaticText", subrole: "", isValueSettable: false, isEditableAttr: false),
+            ActionGate.FocusedAXChainNode(pid: 9999, role: "AXTextField", subrole: "", isValueSettable: true, isEditableAttr: true)
+        ]
+        let crossPIDResolved = try XCTUnwrap(ActionGate.resolveFocusedControlFromChain(crossPIDAncestorChain))
+        XCTAssertEqual(
+            gate.verifyTextInputTarget(focusedControl: crossPIDResolved, expectedPID: 4201).blockReason,
+            .noFocusedEditableControl
+        )
+
+        // 5. Security invariant: ANY password node anywhere in the chain (even above an editable child)
+        //    must hard-block with .securePasswordField!
+        let nestedPasswordSubroleChain = [
+            ActionGate.FocusedAXChainNode(pid: 4201, role: "AXStaticText", subrole: "", isValueSettable: false, isEditableAttr: false),
+            ActionGate.FocusedAXChainNode(pid: 4201, role: "AXGroup", subrole: "", isValueSettable: true, isEditableAttr: true),
+            ActionGate.FocusedAXChainNode(pid: 4201, role: "AXTextField", subrole: kAXSecureTextFieldSubrole as String, isValueSettable: true, isEditableAttr: true)
+        ]
+        let pwdSubroleResolved = try XCTUnwrap(ActionGate.resolveFocusedControlFromChain(nestedPasswordSubroleChain))
+        XCTAssertEqual(pwdSubroleResolved.subrole, kAXSecureTextFieldSubrole as String)
+        XCTAssertEqual(
+            gate.verifyTextInputTarget(focusedControl: pwdSubroleResolved, expectedPID: 4201).blockReason,
+            .securePasswordField
+        )
+
+        let nestedPasswordRoleChain = [
+            ActionGate.FocusedAXChainNode(pid: 4201, role: "AXStaticText", subrole: "", isValueSettable: false, isEditableAttr: false),
+            ActionGate.FocusedAXChainNode(pid: 4201, role: "AXSecureTextField", subrole: "", isValueSettable: true, isEditableAttr: true)
+        ]
+        let pwdRoleResolved = try XCTUnwrap(ActionGate.resolveFocusedControlFromChain(nestedPasswordRoleChain))
+        XCTAssertEqual(pwdRoleResolved.role, "AXSecureTextField")
+        XCTAssertEqual(
+            gate.verifyTextInputTarget(focusedControl: pwdRoleResolved, expectedPID: 4201).blockReason,
+            .securePasswordField
+        )
+    }
+
     // MARK: - Top 1.4: L2 input tracking & atomic modifier/key/mouse release
 
     func testL2InputTrackerAtomicReleaseOnInterrupt() {
