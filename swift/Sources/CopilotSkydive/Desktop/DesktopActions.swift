@@ -1373,6 +1373,7 @@ public enum DesktopActions {
             case "shift": flags.insert(.maskShift)
             case "alt", "opt", "option": flags.insert(.maskAlternate)
             case "ctrl", "control": flags.insert(.maskControl)
+            case "fn", "function", "globe": flags.insert(.maskSecondaryFn)
             default: keyName = p
             }
         }
@@ -1387,6 +1388,7 @@ public enum DesktopActions {
             case "shift": f.insert(.maskShift)
             case "alt", "opt", "option": f.insert(.maskAlternate)
             case "ctrl", "control": f.insert(.maskControl)
+            case "fn", "function", "globe": f.insert(.maskSecondaryFn)
             default: break
             }
         }
