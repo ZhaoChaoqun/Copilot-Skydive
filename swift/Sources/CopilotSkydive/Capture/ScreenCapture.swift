@@ -96,12 +96,19 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
 
     // MARK: - Capture
 
-    public func captureFrame(fresh: Bool = false, maxWidth: Int? = nil) async throws -> CapturedFrame {
+    public func captureFrame(
+        fresh: Bool = false,
+        maxWidth: Int? = nil,
+        jpegQuality: CGFloat? = nil,
+        roiScreenRect: CGRect? = nil
+    ) async throws -> CapturedFrame {
         let (displayID, bounds) = activeDisplayBounds()
         let targetW = maxWidth ?? maxSendWidth
+        let quality = jpegQuality ?? self.jpegQuality
 
-        // Fast path: hot SCStream frame (< 0.45s old) when fresh is not explicitly forced
-        if !fresh {
+        // Fast path: hot SCStream frame (< 0.45s old) when fresh is not explicitly forced,
+        // no ROI crop is requested, and the cached stream has enough resolution for `targetW`.
+        if !fresh && roiScreenRect == nil {
             _ = try? await ensureStream(for: displayID)
             lock.lock()
             let pb = latestPixelBuffer
@@ -110,8 +117,17 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
             lock.unlock()
 
             if dispMatch, let pb, (CFAbsoluteTimeGetCurrent() - ts) < 0.45 {
-                if let rawCG = makeCGImage(from: pb) {
-                    return try buildCapturedFrame(rawImage: rawCG, displayID: displayID, bounds: bounds, maxWidth: targetW)
+                let pbWidth = CVPixelBufferGetWidth(pb)
+                if pbWidth >= min(targetW, Int(bounds.width)) {
+                    if let rawCG = makeCGImage(from: pb) {
+                        return try buildCapturedFrame(
+                            rawImage: rawCG,
+                            displayID: displayID,
+                            bounds: bounds,
+                            maxWidth: targetW,
+                            jpegQuality: quality
+                        )
+                    }
                 }
             }
         }
@@ -128,15 +144,80 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
         let filter = SCContentFilter(display: scDisplay, excludingApplications: excludedApps, exceptingWindows: [])
 
         let cfg = SCStreamConfiguration()
-        let scale = Double(min(targetW, scDisplay.width)) / Double(max(1, scDisplay.width))
-        cfg.width = max(1, Int(round(Double(scDisplay.width) * scale)))
-        cfg.height = max(1, Int(round(Double(scDisplay.height) * scale)))
+        if roiScreenRect != nil {
+            // Capture native display resolution before cropping the ROI so text inside the crop stays razor-sharp.
+            cfg.width = max(1, scDisplay.width)
+            cfg.height = max(1, scDisplay.height)
+        } else {
+            let scale = Double(min(targetW, scDisplay.width)) / Double(max(1, scDisplay.width))
+            cfg.width = max(1, Int(round(Double(scDisplay.width) * scale)))
+            cfg.height = max(1, Int(round(Double(scDisplay.height) * scale)))
+        }
         cfg.showsCursor = false
         cfg.scalesToFit = true
         cfg.pixelFormat = kCVPixelFormatType_32BGRA
 
         let cgImage = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
-        return try buildCapturedFrame(rawImage: cgImage, displayID: displayID, bounds: bounds, maxWidth: targetW)
+        let fullFrame = try buildCapturedFrame(
+            rawImage: cgImage,
+            displayID: displayID,
+            bounds: bounds,
+            maxWidth: roiScreenRect != nil ? cgImage.width : targetW,
+            jpegQuality: quality
+        )
+        if let roi = roiScreenRect {
+            return try Self.cropFrame(fullFrame, roiScreenRect: roi, maxWidth: targetW, jpegQuality: quality)
+        }
+        return fullFrame
+    }
+
+    /// Crops a `CapturedFrame` to a screen-coordinate ROI rectangle while preserving exact
+    /// `DisplayGeometry` screen<->image coordinate mapping (usable offline in tests as well as live captures).
+    public static func cropFrame(
+        _ frame: CapturedFrame,
+        roiScreenRect: CGRect,
+        maxWidth: Int? = nil,
+        jpegQuality: CGFloat = 0.78
+    ) throws -> CapturedFrame {
+        let bounds = frame.geometry.screenRect
+        let clipped = roiScreenRect.intersection(bounds)
+        guard !clipped.isNull, clipped.width >= 1.0, clipped.height >= 1.0 else {
+            return frame
+        }
+
+        let rawW = max(1, frame.cgImage.width)
+        let rawH = max(1, frame.cgImage.height)
+
+        let rawMinX = Int(floor(((clipped.minX - bounds.minX) / max(1.0, bounds.width)) * Double(rawW)))
+        let rawMinY = Int(floor(((clipped.minY - bounds.minY) / max(1.0, bounds.height)) * Double(rawH)))
+        let rawMaxX = Int(ceil(((clipped.maxX - bounds.minX) / max(1.0, bounds.width)) * Double(rawW)))
+        let rawMaxY = Int(ceil(((clipped.maxY - bounds.minY) / max(1.0, bounds.height)) * Double(rawH)))
+
+        let pxX = max(0, min(rawW - 1, rawMinX))
+        let pxY = max(0, min(rawH - 1, rawMinY))
+        let pxW = max(1, min(rawW - pxX, rawMaxX - pxX))
+        let pxH = max(1, min(rawH - pxY, rawMaxY - pxY))
+
+        let pixelRect = CGRect(x: pxX, y: pxY, width: pxW, height: pxH)
+        guard let cropped = frame.cgImage.cropping(to: pixelRect) else {
+            return frame
+        }
+
+        // Compute the exact screen bounds corresponding to the integer-clamped pixel crop so
+        // `toScreen` / `toImage` round-trips without subpixel drift.
+        let actualOriginX = bounds.minX + (Double(pxX) / Double(rawW)) * bounds.width
+        let actualOriginY = bounds.minY + (Double(pxY) / Double(rawH)) * bounds.height
+        let actualScreenW = (Double(pxW) / Double(rawW)) * bounds.width
+        let actualScreenH = (Double(pxH) / Double(rawH)) * bounds.height
+        let actualBounds = CGRect(x: actualOriginX, y: actualOriginY, width: actualScreenW, height: actualScreenH)
+
+        return try ScreenCaptureManager.shared.buildCapturedFrame(
+            rawImage: cropped,
+            displayID: frame.geometry.displayID,
+            bounds: actualBounds,
+            maxWidth: maxWidth ?? cropped.width,
+            jpegQuality: jpegQuality
+        )
     }
 
     public func quickThumbnail() async -> [UInt8]? {
@@ -252,7 +333,8 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
         rawImage: CGImage,
         displayID: CGDirectDisplayID,
         bounds: CGRect,
-        maxWidth: Int
+        maxWidth: Int,
+        jpegQuality: CGFloat? = nil
     ) throws -> CapturedFrame {
         let finalImg: CGImage
         if rawImage.width > maxWidth {
@@ -262,7 +344,7 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
             finalImg = rawImage
         }
 
-        let jpeg = try encodeJPEG(finalImg, quality: jpegQuality)
+        let jpeg = try encodeJPEG(finalImg, quality: jpegQuality ?? self.jpegQuality)
         let thumb = makeLumaThumbnail(finalImg, w: 32, h: 20)
         let geo = DisplayGeometry(
             displayID: displayID,
