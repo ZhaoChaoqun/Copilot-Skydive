@@ -1230,6 +1230,7 @@ public enum SkydiveWire {
 
         RULES:
         - MULTI-COMMAND BATCHING: When consecutive steps are deterministic and do NOT depend on intermediate visual inspection, batch them on consecutive lines in a SINGLE response to cut round-trips and latency — e.g., `click 0.5 0.12` + `type_submit "hello"`, `hotkey cmd+e` + `wait 300` + `type_submit "Ethan"`, `write_clipboard "..."` + `hotkey cmd+v`, or emitting multiple `draw_shape` lines together in one turn to draw a complete diagram or flower. Stop and wait for the fresh screenshot before clicking coordinates after any UI transition (opening an app/URL/window, submitting a search, or switching views).
+        - BATCH INSPECTION: When inspecting multiple visible read-only items on the current screen (e.g., calendar items, email rows, tabs, or popovers — using `press escape` between clicks only when needed to dismiss a light-dismiss overlay), you may batch those clicks in ONE response; Copilot Skydive executes the whole batch locally and returns ALL changed step screenshots (labeled chronologically) plus any popover/dialog AX text excerpts together in one continuation turn. Keep destructive, editing, or navigation actions single-step.
         - Prefer `hotkey`, direct native pixel/normalized `click x y`, or `inspect_ui` + `click #id`.
         - Every action and `wait` already attaches a fresh post-action screenshot — NEVER emit `see_screen` immediately after `open_app`, `wait`, or another action.
         - For overview queries (calendars, lists, tables), read directly from the full-screen or `zoom` screenshot; only click individual items when essential titles or times are truncated, and do not waste turns clicking blank space to dismiss popovers between items.
@@ -1243,7 +1244,8 @@ public enum SkydiveWire {
     public static func formatWireResultsMessage(
         results: [(rawLine: String, toolName: String, ok: Bool, summaryJSON: String)],
         hasScreenshot: Bool,
-        screenshotCaption: String? = nil
+        screenshotCaption: String? = nil,
+        screenshotCount: Int = 1
     ) -> String {
         var lines: [String] = ["[WIRE_RESULTS]"]
         for (idx, item) in results.enumerated() {
@@ -1251,7 +1253,9 @@ public enum SkydiveWire {
             lines.append("\(idx + 1). [\(status)] \(item.rawLine) (\(item.toolName)) -> \(item.summaryJSON)")
         }
         if hasScreenshot {
-            if let caption = screenshotCaption, !caption.isEmpty {
+            if screenshotCount > 1 {
+                lines.append("\(screenshotCount) step screenshots are attached in chronological order with step labels. If a red crosshair appears, it marks where that step's click/drag landed.")
+            } else if let caption = screenshotCaption, !caption.isEmpty {
                 lines.append(caption)
             } else {
                 lines.append("Latest settled desktop screenshot is attached. If a red crosshair appears, it marks where the last click/drag landed.")

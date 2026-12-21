@@ -117,12 +117,17 @@ public enum TerraRole: String, Sendable, Equatable {
 
 public enum TerraContentPart: Sendable, Equatable {
     case inputText(String)
-    case inputImage(jpegBase64: String, detail: TerraImageDetail)
+    case inputImage(jpegBase64: String, detail: TerraImageDetail, pruneMarker: String? = nil)
     case outputText(String)
 
     var isImage: Bool {
         if case .inputImage = self { return true }
         return false
+    }
+
+    var imagePruneMarker: String? {
+        if case .inputImage(_, _, let marker) = self { return marker }
+        return nil
     }
 }
 
@@ -200,16 +205,41 @@ public struct TerraConversationWindow: Sendable, Equatable {
         jpegData: Data? = nil,
         imageDetail: TerraImageDetail = .auto
     ) {
+        let images: [ScreenImageAttachment]
+        if let jpegData, !jpegData.isEmpty {
+            images = [ScreenImageAttachment(jpegData: jpegData)]
+        } else {
+            images = []
+        }
+        appendUserMessage(text: text, images: images, imageDetail: imageDetail)
+    }
+
+    /// Appends ONE `user` message carrying optional leading text plus zero or more
+    /// `(caption, jpegData)` attachments in chronological order, preserving append-only prompt cache prefix.
+    public mutating func appendUserMessage(
+        text: String?,
+        images: [ScreenImageAttachment],
+        imageDetail: TerraImageDetail = .auto
+    ) {
         var parts: [TerraContentPart] = []
         if let text, !text.isEmpty {
             parts.append(.inputText(text))
         }
-        if let jpegData, !jpegData.isEmpty {
-            parts.append(.inputImage(jpegBase64: jpegData.base64EncodedString(), detail: imageDetail))
+        var addedAnyImage = false
+        for img in images where !img.jpegData.isEmpty {
+            if let caption = img.caption?.trimmingCharacters(in: .whitespacesAndNewlines), !caption.isEmpty {
+                parts.append(.inputText(caption))
+            }
+            parts.append(.inputImage(
+                jpegBase64: img.jpegData.base64EncodedString(),
+                detail: imageDetail,
+                pruneMarker: img.pruneMarker
+            ))
+            addedAnyImage = true
         }
         guard !parts.isEmpty else { return }
         items.append(.message(role: .user, content: parts))
-        if jpegData != nil {
+        if addedAnyImage {
             pruneExcessScreenshotsInPlace()
         }
     }
@@ -262,7 +292,8 @@ public struct TerraConversationWindow: Sendable, Equatable {
 
         for loc in imageLocations.prefix(excess) {
             if case .message(let role, var parts) = items[loc.itemIndex] {
-                parts[loc.partIndex] = .inputText(Self.prunedScreenshotMarker)
+                let marker = parts[loc.partIndex].imagePruneMarker ?? Self.prunedScreenshotMarker
+                parts[loc.partIndex] = .inputText(marker)
                 items[loc.itemIndex] = .message(role: role, content: parts)
                 prunedScreenshotCount += 1
             }
@@ -288,7 +319,7 @@ public struct TerraConversationWindow: Sendable, Equatable {
                             "type": "input_text",
                             "text": text
                         ]
-                    case .inputImage(let jpegBase64, let detail):
+                    case .inputImage(let jpegBase64, let detail, _):
                         return [
                             "type": "input_image",
                             "image_url": "data:image/jpeg;base64,\(jpegBase64)",
@@ -1302,6 +1333,21 @@ public actor TerraResponsesClient: RealtimeTransport {
         conversationWindow.appendUserMessage(
             text: text,
             jpegData: attachedJPEG,
+            imageDetail: defaultImageDetail
+        )
+        if triggerResponse {
+            try await createResponse()
+        }
+    }
+
+    public func sendUserText(
+        _ text: String,
+        attachedImages: [ScreenImageAttachment],
+        triggerResponse: Bool = true
+    ) async throws {
+        conversationWindow.appendUserMessage(
+            text: text,
+            images: attachedImages,
             imageDetail: defaultImageDetail
         )
         if triggerResponse {

@@ -24,6 +24,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
     private struct RecordedUserText: Sendable {
         let text: String
         let attachedJPEG: Data?
+        let attachedImages: [ScreenImageAttachment]
         let triggerResponse: Bool
     }
 
@@ -51,7 +52,12 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         func appendAudioPCM16(_ pcmData: Data) async {}
 
         func sendUserText(_ text: String, attachedJPEG: Data?, triggerResponse: Bool) async throws {
-            userTexts.append(RecordedUserText(text: text, attachedJPEG: attachedJPEG, triggerResponse: triggerResponse))
+            let images = attachedJPEG.map { [ScreenImageAttachment(jpegData: $0)] } ?? []
+            userTexts.append(RecordedUserText(text: text, attachedJPEG: attachedJPEG, attachedImages: images, triggerResponse: triggerResponse))
+        }
+
+        func sendUserText(_ text: String, attachedImages: [ScreenImageAttachment], triggerResponse: Bool) async throws {
+            userTexts.append(RecordedUserText(text: text, attachedJPEG: attachedImages.last?.jpegData, attachedImages: attachedImages, triggerResponse: triggerResponse))
         }
 
         func sendScreenAttachment(_ jpeg: Data, caption: String) async throws {}
@@ -1510,5 +1516,127 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         XCTAssertTrue(clickedAfterFocus.withLock { $0 }.isEmpty, "Stale coordinate click batched after focus_window must be dropped")
         let cont2 = (await transport.userTexts)[1].text
         XCTAssertTrue(cont2.contains("dropped stale coordinate command batched after focus_window"))
+    }
+
+    @MainActor
+    func testWireBatchScreenshotSelectionCapPopoverExcerptAndMultiImageContinuation() async throws {
+        // 1. Prompt contains BATCH INSPECTION guidance
+        let wirePrompt = SkydiveWire.wireSystemPromptSection()
+        XCTAssertTrue(wirePrompt.contains("BATCH INSPECTION"))
+        XCTAssertTrue(wirePrompt.contains("ALL changed step screenshots"))
+
+        // 2. Unit-test selectBatchScreenshots: filtering unchanged intermediates, always keeping final, and capping at 5
+        let captured8: [AgentSession.WireBatchScreenshot] = (1...8).map { i in
+            AgentSession.WireBatchScreenshot(
+                stepIndex: i,
+                rawLine: "click 0.\(i) 0.5",
+                toolName: "click",
+                jpegData: Data("frame-\(i)".utf8),
+                screenChanged: i != 2 // step 2 unchanged -> excluded
+            )
+        }
+        let selected = AgentSession.selectBatchScreenshots(captured8, maxCount: 5)
+        XCTAssertEqual(selected.count, 5, "Batch screenshots must be capped at maxCount=5")
+        XCTAssertEqual(selected.first?.jpegData, Data("frame-1".utf8), "First changed screenshot must be preserved")
+        XCTAssertEqual(selected.last?.jpegData, Data("frame-8".utf8), "Final screenshot must always be preserved")
+        XCTAssertTrue(selected.first?.caption?.contains("[Step 1 screenshot after: click 0.1 0.5]") == true)
+        XCTAssertTrue(selected.last?.caption?.contains("[Step 8 screenshot after: click 0.8 0.5]") == true)
+        XCTAssertFalse(selected.contains(where: { $0.jpegData == Data("frame-2".utf8) }), "Unchanged intermediate step must be omitted")
+
+        // Unchanged final frame is still kept so model always sees final screen state
+        let unchangedFinal = [
+            AgentSession.WireBatchScreenshot(stepIndex: 1, rawLine: "click 0.2 0.3", toolName: "click", jpegData: Data("f1".utf8), screenChanged: true),
+            AgentSession.WireBatchScreenshot(stepIndex: 2, rawLine: "click 0.4 0.3", toolName: "click", jpegData: Data("f2".utf8), screenChanged: false)
+        ]
+        let keptFinal = AgentSession.selectBatchScreenshots(unchangedFinal, maxCount: 5)
+        XCTAssertEqual(keptFinal.count, 2)
+        XCTAssertEqual(keptFinal.last?.jpegData, Data("f2".utf8))
+
+        // Single-frame batch without custom caption preserves nil caption for backward compatibility
+        let single = AgentSession.selectBatchScreenshots([
+            AgentSession.WireBatchScreenshot(stepIndex: 1, rawLine: "click 0.5 0.5", toolName: "click", jpegData: Data("only".utf8), screenChanged: true)
+        ])
+        XCTAssertEqual(single.count, 1)
+        XCTAssertNil(single[0].caption)
+
+        // 3. End-to-end 3-click inspection batch: step 1 changed, step 2 unchanged, step 3 changed -> 2 images + popover_text
+        let frameIdx = ThreadSafeBox<Int>(0)
+        let lumaIdx = ThreadSafeBox<Int>(0)
+        let lumaSequence = [true, false, true]
+        let colors: [(UInt8, UInt8, UInt8)] = [(210, 220, 230), (190, 200, 210), (170, 180, 190), (150, 160, 170)]
+        let transport = RecordingMockTransport()
+        let cfg = EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "false"])
+        let state = AppState()
+
+        let session = AgentSession(
+            state: state,
+            config: cfg,
+            realtime: transport,
+            audio: AudioCaptureEngine(),
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+            taskStore: try TaskStore(inMemory: true),
+            actionGate: ActionGate(),
+            autoSessionRecording: false,
+            captureFrameHook: { _ in
+                let i = frameIdx.withLock { v -> Int in
+                    let cur = v
+                    v += 1
+                    return cur
+                }
+                let c = colors[min(i, colors.count - 1)]
+                return try? self.makeCapturedFrame(
+                    width: 1000,
+                    height: 600,
+                    screenWidth: 1000,
+                    screenHeight: 600,
+                    r: c.0,
+                    g: c.1,
+                    b: c.2,
+                    thumbByte: UInt8(100 + i * 20)
+                )
+            },
+            audioStartHook: {},
+            dockCheckHook: { _ in false },
+            clickActionHook: { _, _, _, _ in },
+            popoverExcerptHook: { pt, _ in
+                if pt.x < 350 {
+                    return "周三评审 | Organizer: Alice"
+                } else if pt.x > 650 {
+                    return "周四站会 | Organizer: Bob"
+                }
+                return nil
+            },
+            frontmostAppHook: { ("Microsoft Teams", "com.microsoft.teams2", 404) },
+            lumaChangedHook: {
+                let idx = lumaIdx.withLock { v -> Int in
+                    let cur = v
+                    v += 1
+                    return cur
+                }
+                return idx < lumaSequence.count ? lumaSequence[idx] : true
+            }
+        )
+
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("""
+        click 0.25 0.40
+        click 0.50 0.40
+        click 0.75 0.40
+        """))
+        session.dispatchEventForTesting(.responseDone)
+
+        for _ in 0..<80 {
+            if (await transport.userTexts).count >= 1 { break }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+
+        let recorded = await transport.userTexts
+        let cont = try XCTUnwrap(recorded.first)
+        XCTAssertEqual(cont.attachedImages.count, 2, "Must attach step 1 and step 3 changed screenshots while dropping unchanged step 2")
+        XCTAssertTrue(cont.attachedImages[0].caption?.contains("[Step 1 screenshot after: click 0.25 0.40]") == true)
+        XCTAssertTrue(cont.attachedImages[1].caption?.contains("[Step 3 screenshot after: click 0.75 0.40]") == true)
+        XCTAssertTrue(cont.text.contains("2 step screenshots are attached in chronological order"))
+        XCTAssertTrue(cont.text.contains("周三评审 | Organizer: Alice"), "Step 1 popover_text must be included in [WIRE_RESULTS]")
+        XCTAssertTrue(cont.text.contains("周四站会 | Organizer: Bob"), "Step 3 popover_text must be included in [WIRE_RESULTS]")
     }
 }

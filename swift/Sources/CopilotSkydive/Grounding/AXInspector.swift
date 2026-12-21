@@ -1104,6 +1104,123 @@ public final class AXInspector: @unchecked Sendable {
         elementAtScreenPoint(x: Double(screenPoint.x), y: Double(screenPoint.y))?.formatted
     }
 
+    /// Generic bounded AX excerpt for a popover, sheet, or dialog opened/focused after a click.
+    /// Uses only standard macOS AX roles (`AXPopover`, `AXSheet`, `AXDialog`, `AXFloatingWindow`, `AXGroup`)
+    /// with strict node/character budgets and zero app-specific logic.
+    public func popoverOrDialogTextExcerpt(
+        near screenPoint: CGPoint,
+        pid: pid_t,
+        maxChars: Int = 400,
+        maxNodes: Int = 30
+    ) -> String? {
+        guard AXIsProcessTrusted(), pid > 0, !ExternalAppTracker.shared.isSelfApp(pid: pid) else {
+            return nil
+        }
+
+        let overlayRoles: Set<String> = ["AXPopover", "AXSheet", "AXDialog"]
+        let overlaySubroles: Set<String> = ["AXDialog", "AXSystemDialog", "AXFloatingWindow", "AXPopover"]
+
+        func isOverlayContainer(_ el: AXUIElement) -> Bool {
+            Self.applyMessagingTimeout(el)
+            let role = copyStringAttr(el, kAXRoleAttribute) ?? ""
+            if overlayRoles.contains(role) { return true }
+            let subrole = copyStringAttr(el, kAXSubroleAttribute) ?? ""
+            return overlaySubroles.contains(subrole)
+        }
+
+        func findOverlayAncestor(startingAt el: AXUIElement) -> AXUIElement? {
+            var current: AXUIElement? = el
+            for _ in 0..<7 {
+                guard let cur = current else { break }
+                if isOverlayContainer(cur) { return cur }
+                current = copyElementAttr(cur, kAXParentAttribute)
+            }
+            return nil
+        }
+
+        var container: AXUIElement? = nil
+        let appEl = AXUIElementCreateApplication(pid)
+        Self.applyMessagingTimeout(appEl)
+
+        // 1. Check focused element's ancestor chain for a newly opened popover/sheet/dialog.
+        if let focused = copyElementAttr(appEl, kAXFocusedUIElementAttribute) {
+            container = findOverlayAncestor(startingAt: focused)
+        }
+
+        // 2. Check element near the click point.
+        if container == nil, screenPoint.x.isFinite, screenPoint.y.isFinite {
+            let sysWide = AXUIElementCreateSystemWide()
+            Self.applyMessagingTimeout(sysWide)
+            var hit: AXUIElement?
+            if AXUIElementCopyElementAtPosition(sysWide, Float(screenPoint.x), Float(screenPoint.y), &hit) == .success,
+               let hitEl = hit {
+                container = findOverlayAncestor(startingAt: hitEl)
+            }
+        }
+
+        // 3. Check app's active overlay windows (AXPopover / AXSheet / AXDialog / AXFloatingWindow).
+        if container == nil {
+            for win in allWindows(for: appEl) {
+                if isOverlayContainer(win) {
+                    container = win
+                    break
+                }
+            }
+        }
+
+        guard let root = container else { return nil }
+
+        // Shallow BFS bounded by maxNodes and maxChars.
+        var queue: [(el: AXUIElement, depth: Int)] = [(root, 0)]
+        var visited = 0
+        var snippets: [String] = []
+        var seen = Set<String>()
+        var totalChars = 0
+
+        while !queue.isEmpty && visited < maxNodes && totalChars < maxChars {
+            let (node, depth) = queue.removeFirst()
+            visited += 1
+            Self.applyMessagingTimeout(node)
+
+            let role = copyStringAttr(node, kAXRoleAttribute) ?? ""
+            var candidates: [String?] = [
+                copyStringAttr(node, kAXTitleAttribute),
+                copyStringAttr(node, kAXDescriptionAttribute)
+            ]
+            if role == "AXStaticText" || role == "AXHeading" || role == "AXTextField" || role == "AXTextArea" || role == "AXGroup" {
+                candidates.append(copyStringAttr(node, kAXValueAttribute))
+            }
+
+            for raw in candidates {
+                let cleaned = (raw ?? "")
+                    .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !cleaned.isEmpty, cleaned.count <= 180, !seen.contains(cleaned) else { continue }
+                seen.insert(cleaned)
+                let separatorCost = snippets.isEmpty ? 0 : 3
+                if totalChars + separatorCost + cleaned.count > maxChars {
+                    let remaining = max(0, maxChars - totalChars - separatorCost)
+                    if remaining >= 12 {
+                        snippets.append(String(cleaned.prefix(remaining)) + "…")
+                        totalChars = maxChars
+                    }
+                    break
+                }
+                snippets.append(cleaned)
+                totalChars += separatorCost + cleaned.count
+            }
+
+            if depth < 5 && visited < maxNodes {
+                let children = copyElementArrayAttr(node, kAXChildrenAttribute)
+                for child in children.prefix(12) {
+                    queue.append((child, depth + 1))
+                }
+            }
+        }
+
+        return snippets.isEmpty ? nil : snippets.joined(separator: " | ")
+    }
+
     /// Lists visible on-screen windows.
     public func listWindows() -> [WindowEntry] {
         guard let infoList = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {

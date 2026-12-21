@@ -244,6 +244,15 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
     }
 
     public func sendUserText(_ text: String, attachedJPEG: Data? = nil, triggerResponse: Bool = true) async throws {
+        let images = attachedJPEG.flatMap { $0.isEmpty ? nil : [ScreenImageAttachment(jpegData: $0)] } ?? []
+        try await sendUserText(text, attachedImages: images, triggerResponse: triggerResponse)
+    }
+
+    public func sendUserText(
+        _ text: String,
+        attachedImages: [ScreenImageAttachment],
+        triggerResponse: Bool = true
+    ) async throws {
         if text.hasPrefix("[WIRE_RESULTS]") {
             let isRetry = Self.containsFailureOrRetrySignal(text) || lastTurnFailed
             let effort = Self.evaluateEffort(base: baseReasoningEffort, isRetry: isRetry, multiStepHint: false)
@@ -254,7 +263,7 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
             let effort = Self.evaluateEffort(base: baseReasoningEffort, isRetry: isRetry, multiStepHint: multiStep)
             await applyEffort(effort)
         }
-        try await responsesClient.sendUserText(text, attachedJPEG: attachedJPEG, triggerResponse: triggerResponse)
+        try await responsesClient.sendUserText(text, attachedImages: attachedImages, triggerResponse: triggerResponse)
     }
 
     public func sendScreenAttachment(_ jpeg: Data, caption: String) async throws {

@@ -1272,4 +1272,83 @@ final class TerraResponsesClientTests: XCTestCase {
         let finalRID = await client.currentServerResponseID()
         XCTAssertEqual(finalRID, "resp_turn_4_recovered")
     }
+
+    func testMultiImageUserTurnSerializationAndCustomPruneMarkers() async throws {
+        var window = TerraConversationWindow(
+            instructions: "STATIC_MULTI",
+            sessionID: "multi01",
+            maxRetainedScreenshots: 2
+        )
+
+        let img1 = Data("batch-img-1".utf8)
+        let img2 = Data("batch-img-2".utf8)
+        let img3 = Data("batch-img-3".utf8)
+
+        window.appendUserMessage(
+            text: "[WIRE_RESULTS]\n1. [OK] click 0.2 0.3",
+            images: [
+                ScreenImageAttachment(
+                    jpegData: img1,
+                    caption: "[Step 1 screenshot after: click 0.2 0.3]",
+                    pruneMarker: "[screenshot #1 pruned — use recall_screen #1]"
+                ),
+                ScreenImageAttachment(
+                    jpegData: img2,
+                    caption: "[Step 2 screenshot after: click 0.5 0.3]",
+                    pruneMarker: "[screenshot #2 pruned — use recall_screen #2]"
+                ),
+                ScreenImageAttachment(
+                    jpegData: img3,
+                    caption: "[Step 3 screenshot after: click 0.8 0.3]",
+                    pruneMarker: "[screenshot #3 pruned — use recall_screen #3]"
+                )
+            ],
+            imageDetail: .auto
+        )
+
+        let serialized = window.serializedInput()
+        XCTAssertEqual(serialized.count, 1, "Multiple batch screenshots must be packed into ONE user message")
+        XCTAssertEqual(serialized[0]["role"] as? String, "user")
+
+        let content = try XCTUnwrap(serialized[0]["content"] as? [[String: Any]])
+        // 1 leading text + 3*(caption + image/pruned-marker) = 7 parts
+        XCTAssertEqual(content.count, 7)
+        XCTAssertEqual(content[0]["type"] as? String, "input_text")
+        XCTAssertEqual(content[1]["text"] as? String, "[Step 1 screenshot after: click 0.2 0.3]")
+        // img1 exceeded maxRetainedScreenshots=2 so it must be replaced by its custom pruneMarker
+        XCTAssertEqual(content[2]["type"] as? String, "input_text")
+        XCTAssertEqual(content[2]["text"] as? String, "[screenshot #1 pruned — use recall_screen #1]")
+        // img2 and img3 retained as paired caption + input_image
+        XCTAssertEqual(content[3]["text"] as? String, "[Step 2 screenshot after: click 0.5 0.3]")
+        XCTAssertEqual(content[4]["type"] as? String, "input_image")
+        XCTAssertEqual(content[4]["image_url"] as? String, "data:image/jpeg;base64,\(img2.base64EncodedString())")
+        XCTAssertEqual(content[5]["text"] as? String, "[Step 3 screenshot after: click 0.8 0.3]")
+        XCTAssertEqual(content[6]["type"] as? String, "input_image")
+        XCTAssertEqual(content[6]["image_url"] as? String, "data:image/jpeg;base64,\(img3.base64EncodedString())")
+
+        // Verify sendUserText(_:attachedImages:) on TerraResponsesClient emits the exact multi-image payload
+        let cfg = EnvConfig(values: [
+            "AZURE_OPENAI_ENDPOINT": "https://voice-live-tip-resource.openai.azure.com",
+            "AZURE_OPENAI_API_KEY": "mock-key"
+        ])
+        let client = TerraResponsesClient(
+            config: cfg,
+            instructions: "MULTI_WIRE",
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: false)
+        )
+        try await client.sendUserText(
+            "[WIRE_RESULTS]\nbatch",
+            attachedImages: [
+                ScreenImageAttachment(jpegData: img1, caption: "[Step 1 screenshot after: click 0.1 0.2]"),
+                ScreenImageAttachment(jpegData: img2, caption: "[Step 2 screenshot after: click 0.4 0.5]")
+            ],
+            triggerResponse: false
+        )
+        let payload = try await client.buildRequestPayload()
+        let input = try XCTUnwrap(payload["input"] as? [[String: Any]])
+        XCTAssertEqual(input.count, 1)
+        let parts = try XCTUnwrap(input[0]["content"] as? [[String: Any]])
+        let imageParts = parts.filter { ($0["type"] as? String) == "input_image" }
+        XCTAssertEqual(imageParts.count, 2)
+    }
 }
