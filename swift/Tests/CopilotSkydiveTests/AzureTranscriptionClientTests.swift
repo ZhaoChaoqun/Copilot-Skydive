@@ -952,7 +952,7 @@ final class AzureTranscriptionClientTests: XCTestCase {
         XCTAssertTrue(endDecision.didEndSpeech)
         XCTAssertEqual(try XCTUnwrap(endDecision.endpointLatencyMs), 218.5, accuracy: 0.5)
 
-        // 3. Server VAD pushes nil (unmeasured locally) and TelemetryLogger.setClockOrigin leaves endpointMs nil.
+        // 3. Server VAD pushes nil (unmeasured locally).
         let serverClient = AzureTranscriptionClient(
             config: cfg,
             configuration: AzureTranscriptionConfiguration(
@@ -966,15 +966,6 @@ final class AzureTranscriptionClientTests: XCTestCase {
         await serverClient.handleServerEventJSON(#"{"type":"session.updated"}"#)
         await serverClient.handleServerEventJSON(#"{"type":"input_audio_buffer.speech_stopped"}"#)
         XCTAssertNil(serverClient.consumeLastEndpointLatencyMs())
-
-        let telemetry = TelemetryLogger(config: cfg, enabledOverride: false)
-        telemetry.newTurn(source: "voice", prompt: "test")
-        let t0 = CFAbsoluteTimeGetCurrent()
-        telemetry.setClockOrigin(at: t0)
-        telemetry.markClock(.answer, at: t0 + 0.35)
-        let summary = telemetry.finishTurn(status: "ok")
-        XCTAssertNil(summary?.endpointMs, "Server VAD turn without measured local endpoint must NOT fabricate endpointMs")
-        XCTAssertEqual(summary?.answerMs ?? 0, 350.0, accuracy: 2.0)
     }
 
     // MARK: - 7. P0: 900s Idle Timeout Silent Dormancy & Zero-Clipping Auto-Reconnect

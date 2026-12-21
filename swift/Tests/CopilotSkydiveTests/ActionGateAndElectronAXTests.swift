@@ -129,110 +129,6 @@ private func makeTestFrame(
 
 final class ActionGateAndElectronAXTests: XCTestCase {
 
-    // MARK: - Top 1.1: Frame generation invalidation & window drift blocking
-
-    func testFrameGenerationInvalidationAndWindowDriftBlocking() {
-        let cacheInvalidated = LockedBox(0)
-        let gate = ActionGate(
-            initialGeneration: 10,
-            onInvalidateElementCache: {
-                cacheInvalidated.mutate { $0 += 1 }
-            }
-        )
-
-        let frame = makeTestFrame(
-            generation: gate.currentGeneration,
-            activeAppPID: 4201,
-            activeWindowID: 9001,
-            windowFrame: CGRect(x: 100, y: 80, width: 1200, height: 800)
-        )
-
-        // Matching generation + unchanged window (within 6px tolerance) -> allowed
-        let slightJitter = WindowSnapshot(
-            windowID: 9001,
-            pid: 4201,
-            frame: CGRect(x: 103, y: 82, width: 1200, height: 800),
-            appName: "Microsoft Teams"
-        )
-        XCTAssertEqual(gate.validateFrame(frame, currentWindow: slightJitter), .allowed)
-
-        // Window PID switched -> blocked as windowDrifted
-        let switchedPID = WindowSnapshot(windowID: 9001, pid: 9999, frame: frame.windowFrame, appName: "NotificationCenter")
-        XCTAssertEqual(gate.validateFrame(frame, currentWindow: switchedPID).blockReason, .windowDrifted)
-
-        // Window ID switched -> blocked as windowDrifted
-        let switchedWinID = WindowSnapshot(windowID: 9002, pid: 4201, frame: frame.windowFrame, appName: "Microsoft Teams")
-        XCTAssertEqual(gate.validateFrame(frame, currentWindow: switchedWinID).blockReason, .windowDrifted)
-
-        // Window moved >6px -> blocked as windowDrifted
-        let movedWindow = WindowSnapshot(
-            windowID: 9001,
-            pid: 4201,
-            frame: CGRect(x: 140, y: 80, width: 1200, height: 800),
-            appName: "Microsoft Teams"
-        )
-        XCTAssertEqual(gate.validateFrame(frame, currentWindow: movedWindow).blockReason, .windowDrifted)
-
-        // Mutating action advances generation monotonically
-        let nextGen = gate.advanceGeneration(reason: "click")
-        XCTAssertEqual(nextGen, 11)
-        XCTAssertEqual(cacheInvalidated.value, 1)
-        XCTAssertTrue(gate.isFrameStale(frame))
-        XCTAssertEqual(gate.validateFrame(frame, currentWindow: slightJitter).blockReason, .staleFrame)
-    }
-
-    // MARK: - Top 1.3: Fast Carbon SecureInput hard blocking (zero AX IPC)
-
-    func testVerifyTextInputTargetHardBlocksSecureInput() {
-        let gate = ActionGate()
-        XCTAssertEqual(
-            gate.verifyTextInputTarget(secureInputEnabled: true).blockReason,
-            .securePasswordField
-        )
-        XCTAssertEqual(
-            gate.verifyTextInputTarget(secureInputEnabled: false),
-            .allowed
-        )
-    }
-
-    // MARK: - Top 1.4: L2 input tracking & atomic modifier/key/mouse release
-
-    func testL2InputTrackerAtomicReleaseOnInterrupt() {
-        let emitted = LockedBox<[InputReleaseEvent]>([])
-        let tracker = L2InputTracker { ev in
-            emitted.mutate { $0.append(ev) }
-        }
-        let gate = ActionGate(initialGeneration: 3, inputTracker: tracker)
-
-        tracker.beginL2Commit()
-        tracker.recordModifiersDown([.maskCommand, .maskShift])
-        tracker.recordKeyDown(9) // 'v'
-        tracker.recordMouseDown(.left, at: CGPoint(x: 220, y: 180))
-        tracker.updateMousePosition(CGPoint(x: 410, y: 310), for: .left)
-
-        XCTAssertTrue(tracker.isInL2Commit)
-        XCTAssertTrue(tracker.hasHeldInputs)
-        XCTAssertEqual(tracker.heldModifiers, [.command, .shift])
-        XCTAssertEqual(tracker.heldKeys, [9])
-        XCTAssertEqual(tracker.heldMouseButtons[.left], CGPoint(x: 410, y: 310))
-
-        // Emergency stop must atomically release keys -> mouse buttons -> modifiers and advance generation
-        let released = gate.triggerEmergencyStop(reason: "double_escape")
-        XCTAssertEqual(gate.currentGeneration, 4)
-        XCTAssertFalse(tracker.isInL2Commit)
-        XCTAssertFalse(tracker.hasHeldInputs)
-        XCTAssertEqual(released, emitted.value)
-        XCTAssertEqual(released, [
-            .keyUp(keyCode: 9),
-            .mouseUp(button: .left, point: CGPoint(x: 410, y: 310)),
-            .modifierUp(.command),
-            .modifierUp(.shift)
-        ])
-
-        // Second release is idempotent and posts nothing
-        XCTAssertTrue(tracker.releaseAllHeldInputsAtomically().isEmpty)
-    }
-
     // MARK: - Top 1.5: Double-Escape state machine (400ms window) & InterruptGuard
 
     func testDoubleEscapeDetectorAndInterruptGuard() {
@@ -359,7 +255,7 @@ final class ActionGateAndElectronAXTests: XCTestCase {
     func testSpeechStartedCapturesOnsetAppPIDAndPrewarmedFrame() async throws {
         let state = AppState()
         let transport = GateTestRealtimeTransport()
-        let gate = ActionGate(initialGeneration: 20)
+        let gate = ActionGate()
         let activeApp = LockedBox(AppIdentity(name: "Microsoft Teams", bundleID: "com.microsoft.teams2", pid: 4201))
         let captureCalls = LockedBox<[Int]>([])
 

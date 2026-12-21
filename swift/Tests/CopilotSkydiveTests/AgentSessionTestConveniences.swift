@@ -11,14 +11,9 @@ extension AgentSession {
         realtime: RealtimeTransport? = nil,
         audio: AudioCaptureEngine? = nil,
         telemetry: TelemetryLogger = .shared,
-        taskStore: TaskStore? = nil,
         vfsMemory: VFSMemoryStore? = nil,
         actionGate: ActionGate = .shared,
-        motionDetector: FrameMotionDetector = FrameMotionDetector(),
-        sessionRecorder: SessionRecorder? = nil,
         screenHistory: ScreenHistoryArchive? = nil,
-        recorderFactory: (@Sendable (EnvConfig, TelemetryLogger) -> SessionRecorder)? = nil,
-        autoSessionRecording: Bool? = nil,
         captureFrameHook: (@Sendable (Bool) async -> CapturedFrame?)? = nil,
         captureFrameWithWidthHook: (@Sendable (Bool, Int) async -> CapturedFrame?)? = nil,
         frontmostAppProvider: (@Sendable () -> AppIdentity)? = nil,
@@ -44,7 +39,6 @@ extension AgentSession {
         interruptCheckHook: (@Sendable () -> String?)? = nil,
         ensureExternalFocusHook: (@Sendable () async -> Bool)? = nil,
         postActionSleepHook: (@Sendable (UInt64) async -> Void)? = nil,
-        textInputGateHook: (@Sendable (pid_t?) -> ActionGateDecision)? = nil,
         maxToolSteps: Int = AgentSession.defaultMaxToolSteps
     ) {
         self.init(
@@ -53,14 +47,9 @@ extension AgentSession {
             realtime: realtime,
             audio: audio,
             telemetry: telemetry,
-            taskStore: taskStore,
             vfsMemory: vfsMemory,
             actionGate: actionGate,
-            motionDetector: motionDetector,
-            sessionRecorder: sessionRecorder,
             screenHistory: screenHistory,
-            recorderFactory: recorderFactory,
-            autoSessionRecording: autoSessionRecording,
             environment: DesktopEnvironment(
                 captureFrame: captureFrameHook,
                 captureFrameWithWidth: captureFrameWithWidthHook,
@@ -86,8 +75,7 @@ extension AgentSession {
                 lumaChanged: lumaChangedHook,
                 interruptCheck: interruptCheckHook,
                 ensureExternalFocus: ensureExternalFocusHook,
-                postActionSleep: postActionSleepHook,
-                textInputGate: textInputGateHook
+                postActionSleep: postActionSleepHook
             ),
             maxToolSteps: maxToolSteps
         )

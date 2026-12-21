@@ -427,7 +427,6 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         )
         let transport = RecordingMockTransport()
         let state = AppState()
-        let store = try TaskStore(inMemory: true)
         let sampleFrame = try makeCapturedFrame(width: 640, height: 400, r: 240, g: 240, b: 240)
         let executedTools = ThreadSafeBox<[(String, [String: Any])]>([])
         let firstToolExecuted = expectation(description: "First wire tool executes BEFORE response.done")
@@ -439,8 +438,6 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             realtime: transport,
             audio: AudioCaptureEngine(),
             telemetry: telemetry,
-            taskStore: store,
-            autoSessionRecording: false,
             captureFrameHook: { _ in sampleFrame },
             frontmostAppProvider: { AppIdentity(name: "Finder", bundleID: "com.apple.finder", pid: 100) },
             testToolHook: { name, args in
@@ -665,9 +662,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             realtime: transport,
             audio: AudioCaptureEngine(),
             telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
-            taskStore: try TaskStore(inMemory: true),
             actionGate: ActionGate(),
-            autoSessionRecording: false,
             captureFrameHook: { _ in
                 let n = captureCounter.withLock { c -> Int in
                     c += 1
@@ -741,9 +736,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             realtime: transport,
             audio: AudioCaptureEngine(),
             telemetry: TelemetryLogger(config: cfg, enabledOverride: true, keepTextOverride: true, saveScreenshotsOverride: false, eventsFileURL: logURL),
-            taskStore: try TaskStore(inMemory: true),
             actionGate: ActionGate(),
-            autoSessionRecording: false,
             captureFrameHook: { _ in freshFrame },
             audioStartHook: {},
             frontmostAppHook: { (name: "Microsoft Teams", bundleID: "com.microsoft.teams2", pid: 7777) },
@@ -817,7 +810,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         XCTAssertTrue(wireSpec.contains("see_screen"))
         XCTAssertTrue(wireSpec.contains("zoom x y w h"))
         XCTAssertFalse(wireSpec.contains("inspect_ui"))
-        XCTAssertTrue(wireSpec.contains("NEVER emit `say` or `done` in the same response as `open_app`, `open_url`, `focus_window`, `scroll`, `wait`, `zoom`, `recall_screen`, `see_screen`, `read_memory`, `read_clipboard`, `list_windows`, `task_list`"))
+        XCTAssertTrue(wireSpec.contains("NEVER emit `say` or `done` in the same response as `open_app`, `open_url`, `focus_window`, `scroll`, `wait`, `zoom`, `recall_screen`, `see_screen`, `read_memory`, `read_clipboard`, `list_windows`"))
         XCTAssertTrue(wireSpec.contains("Never narrate intermediate status"))
         XCTAssertTrue(wireSpec.contains("HISTORICAL RECALL (ZERO SWITCHING)"))
         XCTAssertTrue(wireSpec.contains("NEVER emit `see_screen` immediately after `open_app`, `wait`, or another action"))
@@ -870,9 +863,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             realtime: transport,
             audio: AudioCaptureEngine(),
             telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
-            taskStore: try TaskStore(inMemory: true),
             actionGate: ActionGate(),
-            autoSessionRecording: false,
             captureFrameWithWidthHook: { _, maxW in
                 requestedWidths.withLock { $0.append(maxW) }
                 let imgH = Int((Double(maxW) * 900.0 / 1600.0).rounded())
@@ -983,9 +974,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             realtime: transport,
             audio: AudioCaptureEngine(),
             telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
-            taskStore: try TaskStore(inMemory: true),
             actionGate: ActionGate(),
-            autoSessionRecording: false,
             captureFrameWithWidthHook: { _, maxW in
                 requestedWidths.withLock { $0.append(maxW) }
                 // Backing image matches 1600x900 screen geometry at requested width
@@ -1091,9 +1080,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             realtime: transport,
             audio: AudioCaptureEngine(),
             telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
-            taskStore: try TaskStore(inMemory: true),
             actionGate: ActionGate(),
-            autoSessionRecording: false,
             captureFrameWithWidthHook: { _, maxW in
                 let imgH = Int((Double(maxW) * 900.0 / 1600.0).rounded())
                 return try? self.makeCapturedFrame(
@@ -1179,7 +1166,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
     func testWireObservationGuardIncludesWaitReadMemoryAndTaskList() async throws {
         XCTAssertEqual(
             AgentSession.wireObservationTools,
-            ["open_app", "open_url", "focus_window", "scroll", "see_screen", "recall_screen", "zoom", "wait", "read_memory", "read_clipboard", "list_windows", "task_list"]
+            ["open_app", "open_url", "focus_window", "scroll", "see_screen", "recall_screen", "zoom", "wait", "read_memory", "read_clipboard", "list_windows"]
         )
 
         let freshFrame = try makeCapturedFrame(width: 640, height: 400, r: 230, g: 240, b: 250, thumbByte: 160)
@@ -1193,9 +1180,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             realtime: transport,
             audio: AudioCaptureEngine(),
             telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
-            taskStore: try TaskStore(inMemory: true),
             actionGate: ActionGate(),
-            autoSessionRecording: false,
             captureFrameHook: { _ in freshFrame },
             audioStartHook: {},
             frontmostAppHook: { ("Finder", "com.apple.finder", 100) }
@@ -1225,22 +1210,22 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         XCTAssertEqual(afterMemory.count, 2, "read_memory + done must ignore premature done and dispatch continuation")
         XCTAssertTrue(afterMemory[1].text.contains("read_memory"))
 
-        // 3. task_list + premature done
+        // 3. list_windows + premature done
         session.dispatchEventForTesting(.responseCreated)
-        session.dispatchEventForTesting(.assistantTextDelta("task_list\ndone \"过早结束tasks\"\n"))
+        session.dispatchEventForTesting(.assistantTextDelta("list_windows\ndone \"过早结束windows\"\n"))
         session.dispatchEventForTesting(.responseDone)
         for _ in 0..<60 {
             if (await transport.userTexts).count >= 3 { break }
             try await Task.sleep(nanoseconds: 20_000_000)
         }
-        let afterTasks = await transport.userTexts
-        XCTAssertEqual(afterTasks.count, 3, "task_list + done must ignore premature done and dispatch continuation")
-        XCTAssertTrue(afterTasks[2].text.contains("task_list"))
+        let afterWindows = await transport.userTexts
+        XCTAssertEqual(afterWindows.count, 3, "list_windows + done must ignore premature done and dispatch continuation")
+        XCTAssertTrue(afterWindows[2].text.contains("list_windows"))
         XCTAssertEqual(session.wireIgnoredDoneAfterObservationCount, 3)
     }
 
     func testWireParserCoversAll32ExecutorToolsAndNewVerbs() throws {
-        XCTAssertEqual(AgentSession.supportedToolNames.count, 34)
+        XCTAssertEqual(AgentSession.supportedToolNames.count, 30)
         XCTAssertEqual(
             SkydiveWire.supportedToolNames,
             AgentSession.supportedToolNames,
@@ -1277,11 +1262,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             "undo_shape": "undo_shape",
             "clear_shapes": "clear_shapes",
             "read_memory": "read_memory notes.md",
-            "patch_memory": "patch_memory file=notes.md content=\"记住这条\" mode=append",
-            "task_create": "task_create \"核对会议\" state=active description=\"检查周四日历\"",
-            "task_update": "task_update 42 state=waiting_input pending_input_prompt=\"需要确认收件人\"",
-            "task_complete": "task_complete 42 state=done summary=\"已完成\"",
-            "task_list": "task_list include_completed=true"
+            "patch_memory": "patch_memory file=notes.md content=\"记住这条\" mode=append"
         ]
         XCTAssertEqual(Set(sampleWireLines.keys), AgentSession.supportedToolNames)
 
@@ -1300,7 +1281,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             if ["recall_screen", "hover", "read_clipboard", "write_clipboard", "list_windows", "focus_window",
                 "style_answer", "label", "clear_labels", "scale_shapes", "undo_shape",
                 "draw_shape", "clear_shapes", "show_card", "clear_cards", "clear_highlights",
-                "read_memory", "patch_memory", "task_create", "task_update", "task_complete", "task_list"].contains(expectedTool) {
+                "read_memory", "patch_memory"].contains(expectedTool) {
                 XCTAssertTrue(wirePrompt.contains(expectedTool), "Wire system prompt missing documentation for '\(expectedTool)'")
             }
         }
@@ -1342,30 +1323,6 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         } else {
             XCTFail("patch_memory unified patch failed to parse")
         }
-
-        if case .tool(_, _, let name, let argsJSON) = SkydiveWireStreamParser.parseLine(
-            "task_update #7 state=active description=\"继续执行\" preempt_current=true"
-        ) {
-            XCTAssertEqual(name, "task_update")
-            let args = try parseJSONObject(argsJSON)
-            XCTAssertEqual((args["task_id"] as? NSNumber)?.intValue, 7)
-            XCTAssertEqual(args["state"] as? String, "active")
-            XCTAssertEqual(args["preempt_current"] as? Bool, true)
-        } else {
-            XCTFail("task_update failed to parse")
-        }
-
-        if case .tool(_, _, let name, let argsJSON) = SkydiveWireStreamParser.parseLine(
-            "task_complete 7 cancelled \"用户取消\""
-        ) {
-            XCTAssertEqual(name, "task_complete")
-            let args = try parseJSONObject(argsJSON)
-            XCTAssertEqual((args["task_id"] as? NSNumber)?.intValue, 7)
-            XCTAssertEqual(args["state"] as? String, "cancelled")
-            XCTAssertEqual(args["summary"] as? String, "用户取消")
-        } else {
-            XCTFail("task_complete positional syntax failed to parse")
-        }
     }
 
     @MainActor
@@ -1381,9 +1338,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             realtime: transport,
             audio: AudioCaptureEngine(),
             telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
-            taskStore: try TaskStore(inMemory: true),
             actionGate: ActionGate(),
-            autoSessionRecording: false,
             captureFrameHook: { _ in freshFrame },
             audioStartHook: {},
             frontmostAppHook: { ("Finder", "com.apple.finder", 100) }
@@ -1450,9 +1405,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             realtime: transport,
             audio: AudioCaptureEngine(),
             telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
-            taskStore: try TaskStore(inMemory: true),
             actionGate: ActionGate(),
-            autoSessionRecording: false,
             captureFrameHook: { _ in freshFrame },
             audioStartHook: {},
             dockCheckHook: { _ in false },
@@ -1586,9 +1539,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             realtime: transport,
             audio: AudioCaptureEngine(),
             telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
-            taskStore: try TaskStore(inMemory: true),
             actionGate: ActionGate(),
-            autoSessionRecording: false,
             captureFrameHook: { _ in
                 let i = frameIdx.withLock { v -> Int in
                     let cur = v
@@ -1792,9 +1743,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             realtime: transport,
             audio: AudioCaptureEngine(),
             telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
-            taskStore: try TaskStore(inMemory: true),
             actionGate: ActionGate(),
-            autoSessionRecording: false,
             captureFrameHook: { _ in
                 captureCalls.withLock { $0 += 1 }
                 return currentApp.withLock { $0.0 } == "Microsoft Teams" ? teamsFrame : chromeFrame
@@ -1918,9 +1867,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             realtime: transport,
             audio: AudioCaptureEngine(),
             telemetry: telemetry,
-            taskStore: try TaskStore(inMemory: true),
             actionGate: ActionGate(),
-            autoSessionRecording: false,
             captureFrameHook: { _ in freshFrame },
             testToolHook: { name, args in
                 if name == "click", failNextClick.get() {
@@ -2053,9 +2000,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             realtime: transport,
             audio: AudioCaptureEngine(),
             telemetry: telemetry,
-            taskStore: try TaskStore(inMemory: true),
-            actionGate: ActionGate(),
-            autoSessionRecording: false
+            actionGate: ActionGate()
         )
 
         // Draw a shape first to prove `style_answer` NEVER clears canvas drawings.
@@ -2273,9 +2218,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             realtime: transport,
             audio: AudioCaptureEngine(),
             telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
-            taskStore: try TaskStore(inMemory: true),
             actionGate: ActionGate(),
-            autoSessionRecording: false,
             captureFrameHook: { _ in
                 let idx = frameIndex.withLock { i -> Int in
                     let cur = i
@@ -2379,9 +2322,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             realtime: transport,
             audio: AudioCaptureEngine(),
             telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
-            taskStore: try TaskStore(inMemory: true),
             actionGate: ActionGate(),
-            autoSessionRecording: false,
             captureFrameHook: { _ in frame },
             dockCheckHook: { _ in false },
             clickActionHook: { pt, _, _, _ in
@@ -2483,8 +2424,6 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             config: EnvConfig(values: [:]),
             realtime: RecordingMockTransport(),
             telemetry: TelemetryLogger(enabledOverride: false),
-            taskStore: try TaskStore(inMemory: true),
-            autoSessionRecording: false,
             environment: DesktopEnvironment(
                 frontmostApp: { ("Finder", "com.apple.finder", 100) }
             )
@@ -2598,9 +2537,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             state: state,
             config: EnvConfig(values: [:]),
             realtime: RecordingMockTransport(),
-            telemetry: TelemetryLogger(enabledOverride: false),
-            taskStore: try TaskStore(inMemory: true),
-            autoSessionRecording: false
+            telemetry: TelemetryLogger(enabledOverride: false)
         )
         session.dispatchEventForTesting(.responseCreated)
         session.dispatchEventForTesting(.assistantTextDelta("label luke 0.7 0.25 \"Luke\" track=face\ndone\n"))
@@ -2631,9 +2568,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             realtime: transport,
             audio: AudioCaptureEngine(),
             telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
-            taskStore: try TaskStore(inMemory: true),
             actionGate: ActionGate(),
-            autoSessionRecording: false,
             captureFrameHook: { _ in freshFrame },
             dockCheckHook: { _ in false },
             clickActionHook: { _, _, _, _ in },
@@ -2710,6 +2645,72 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         XCTAssertTrue(state.showAnswerPlatter)
         let countAfterLabel = (await transport.userTexts).count
         XCTAssertEqual(countAfterLabel, 4, "Pure label + say + done must complete in 1 turn without looping")
+    }
+
+    @MainActor
+    func testBatchSkipAvoidsIntermediateCaptureOnClickThenTypeSubmit() async throws {
+        let captureCount = ThreadSafeBox<Int>(0)
+        let sleepDurations = ThreadSafeBox<[UInt64]>([])
+        let clicked = ThreadSafeBox<Int>(0)
+        let typed = ThreadSafeBox<[(String, Bool)]>([])
+
+        let frame = try makeCapturedFrame(width: 1000, height: 600, screenWidth: 1000, screenHeight: 600, thumbByte: 120)
+        let transport = RecordingMockTransport()
+        let cfg = EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"])
+        let session = AgentSession(
+            state: AppState(),
+            config: cfg,
+            realtime: transport,
+            audio: AudioCaptureEngine(),
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+            actionGate: ActionGate(),
+            captureFrameHook: { _ in
+                captureCount.withLock { $0 += 1 }
+                return frame
+            },
+            dockCheckHook: { _ in false },
+            clickActionHook: { _, _, _, _ in
+                clicked.withLock { $0 += 1 }
+            },
+            frontmostAppHook: { ("Safari", "com.apple.Safari", 9001) },
+            typeTextActionHook: { text, submit in
+                typed.withLock { $0.append((text, submit)) }
+                return true
+            },
+            postActionSleepHook: { ns in
+                sleepDurations.withLock { $0.append(ns) }
+            }
+        )
+
+        // Seed initial frame (1 capture)
+        session.submitTextPrompt("在搜索框输入测试并提交")
+        for _ in 0..<60 {
+            if (await transport.userTexts).count >= 1 { break }
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+        let capturesBeforeBatch = captureCount.withLock { $0 }
+
+        // Batched `click` + `type_submit` skips intermediate 100ms capture after click (uses 25ms settle),
+        // capturing fresh post-action screenshot ONCE after `type_submit`!
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("click 0.5 0.1\ntype_submit \"hello\"\n"))
+        session.dispatchEventForTesting(.responseDone)
+        for _ in 0..<60 {
+            if (await transport.userTexts).count >= 2 { break }
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+
+        XCTAssertEqual(clicked.withLock { $0 }, 1)
+        XCTAssertEqual(typed.withLock { $0 }.first?.0, "hello")
+        XCTAssertEqual(typed.withLock { $0 }.first?.1, true)
+        XCTAssertEqual(captureCount.withLock { $0 } - capturesBeforeBatch, 1, "click + type_submit must capture only ONCE at batch end")
+        XCTAssertEqual(
+            sleepDurations.withLock { $0 },
+            [AgentSession.batchFocusSettleNs, AgentSession.fastPostActionSettleNs],
+            "click before type_submit must use 25ms settle, followed by 100ms post-type settle"
+        )
+        let cont = (await transport.userTexts)[1].text
+        XCTAssertTrue(cont.contains("\"batch_capture_skipped\":true"))
     }
 }
 
