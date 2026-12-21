@@ -976,4 +976,261 @@ final class AzureTranscriptionClientTests: XCTestCase {
         XCTAssertNil(summary?.endpointMs, "Server VAD turn without measured local endpoint must NOT fabricate endpointMs")
         XCTAssertEqual(summary?.answerMs ?? 0, 350.0, accuracy: 2.0)
     }
+
+    // MARK: - 7. P0: 900s Idle Timeout Silent Dormancy & Zero-Clipping Auto-Reconnect
+
+    func testSessionIdleTimeoutAndFollowUpSocketCloseEntersDormantSilently() async throws {
+        let recorder = TranscriptionOutboundRecorder()
+        let collector = TranscriptionEventCollector()
+        let cfg = EnvConfig(values: ["AZURE_OPENAI_ENDPOINT": "https://res.cognitiveservices.azure.com"])
+        let client = AzureTranscriptionClient(
+            config: cfg,
+            configuration: AzureTranscriptionConfiguration(
+                model: .streamingASR,
+                turnDetectionMode: .clientEnergyVAD
+            ),
+            outboundSenderOverride: { await recorder.record($0) }
+        )
+        await client.setEventHandler { collector.append($0) }
+
+        try await client.connect()
+        await client.handleServerEventJSON(#"{"type":"session.created","session":{"id":"sess_idle_1"}}"#)
+        await client.handleServerEventJSON(#"{"type":"session.updated","session":{"id":"sess_idle_1"}}"#)
+
+        // Azure Voice Live sends `session_idle_timeout` after 900s of silence, followed ~30ms later by socket EOF.
+        await client.handleServerEventJSON(#"{"type":"error","error":{"code":"session_idle_timeout","message":"Session closed due to idle timeout"}}"#)
+        await client.simulateTransportDropForTesting(reason: "Socket is not connected")
+
+        let state = await client.currentHandshakeState()
+        let isConnected = await client.connected()
+        let reconnects = await client.totalReconnectCount()
+        XCTAssertEqual(state, .dormant)
+        XCTAssertTrue(isConnected, "Logical session remains connected during silent dormancy")
+        XCTAssertEqual(reconnects, 0)
+        XCTAssertEqual(
+            collector.events,
+            [.connected(model: "azure-streaming-asr")],
+            "Dormancy must NOT surface .error or .disconnected events to the UI"
+        )
+    }
+
+    func testSilenceWhileDormantRollsPreRollWithoutReconnecting() async throws {
+        let recorder = TranscriptionOutboundRecorder()
+        let collector = TranscriptionEventCollector()
+        let cfg = EnvConfig(values: ["AZURE_OPENAI_ENDPOINT": "https://res.cognitiveservices.azure.com"])
+        let client = AzureTranscriptionClient(
+            config: cfg,
+            configuration: AzureTranscriptionConfiguration(
+                model: .streamingASR,
+                turnDetectionMode: .clientEnergyVAD,
+                vadConfiguration: .init(
+                    sampleRate: 24_000,
+                    speechStartThreshold: 0.05,
+                    silenceDurationMs: 200,
+                    minSpeechMs: 200,
+                    maxTurnSeconds: 10.0,
+                    preRollChunks: 2
+                )
+            ),
+            outboundSenderOverride: { await recorder.record($0) }
+        )
+        await client.setEventHandler { collector.append($0) }
+
+        try await client.connect()
+        await client.handleServerEventJSON(#"{"type":"session.created"}"#)
+        await client.handleServerEventJSON(#"{"type":"session.updated"}"#)
+        await client.handleServerEventJSON(#"{"type":"error","error":{"code":"session_idle_timeout","message":"Idle timeout"}}"#)
+
+        let baselineOutboundCount = await recorder.count()
+        await client.appendAudioPCM16(makeTaggedSilenceChunk(tag: 1))
+        await client.appendAudioPCM16(makeTaggedSilenceChunk(tag: 2))
+        await client.appendAudioPCM16(makeTaggedSilenceChunk(tag: 3))
+
+        let state = await client.currentHandshakeState()
+        let reconnects = await client.totalReconnectCount()
+        let buffered = await client.bufferedChunkCount()
+        let finalOutboundCount = await recorder.count()
+
+        XCTAssertEqual(state, .dormant)
+        XCTAssertEqual(reconnects, 0, "Pure silence while dormant must NOT trigger reconnects")
+        XCTAssertEqual(buffered, 0)
+        XCTAssertEqual(finalOutboundCount, baselineOutboundCount)
+        XCTAssertEqual(collector.events, [.connected(model: "azure-streaming-asr")])
+    }
+
+    func testSpeechWhileDormantWakesReconnectsAndFlushesPreRollWithoutDoubleVAD() async throws {
+        let recorder = TranscriptionOutboundRecorder()
+        let collector = TranscriptionEventCollector()
+        let headerRefreshCount = LockedCounter()
+        let cfg = EnvConfig(values: ["AZURE_OPENAI_ENDPOINT": "https://res.cognitiveservices.azure.com"])
+        let client = AzureTranscriptionClient(
+            config: cfg,
+            configuration: AzureTranscriptionConfiguration(
+                model: .streamingASR,
+                turnDetectionMode: .clientEnergyVAD,
+                vadConfiguration: .init(
+                    sampleRate: 24_000,
+                    speechStartThreshold: 0.05,
+                    silenceDurationMs: 200,
+                    minSpeechMs: 200,
+                    maxTurnSeconds: 10.0,
+                    preRollChunks: 2
+                )
+            ),
+            headersOverride: {
+                headerRefreshCount.increment()
+                return ["Authorization": "Bearer refreshed-token"]
+            },
+            outboundSenderOverride: { await recorder.record($0) }
+        )
+        await client.setEventHandler { collector.append($0) }
+
+        try await client.connect()
+        await client.handleServerEventJSON(#"{"type":"session.created"}"#)
+        await client.handleServerEventJSON(#"{"type":"session.updated"}"#)
+        await client.handleServerEventJSON(#"{"type":"error","error":{"code":"session_idle_timeout","message":"900s idle timeout"}}"#)
+        await client.simulateTransportDropForTesting(reason: "Socket closed")
+
+        let countBeforeWake = await recorder.count()
+        XCTAssertEqual(countBeforeWake, 1) // initial session.update
+
+        // Silence rolls the 2-chunk pre-roll buffer cleanly while dormant (`s2`, `s3` retained).
+        let s1 = makeTaggedSilenceChunk(tag: 1)
+        let s2 = makeTaggedSilenceChunk(tag: 2)
+        let s3 = makeTaggedSilenceChunk(tag: 3)
+        let speech1 = makePCM16Chunk(durationMs: 100, amplitude: 0.25)
+        let speech2 = makePCM16Chunk(durationMs: 100, amplitude: 0.22)
+        let silence1 = makePCM16Chunk(durationMs: 100, amplitude: 0.0)
+        let silence2 = makePCM16Chunk(durationMs: 100, amplitude: 0.0)
+
+        await client.appendAudioPCM16(s1)
+        await client.appendAudioPCM16(s2)
+        await client.appendAudioPCM16(s3)
+
+        // Speech onset immediately emits `.speechStarted`, queues `[s2, s3, speech1]` as rawAudio, and starts reconnect.
+        await client.appendAudioPCM16(speech1)
+        let stateAfterOnset = await client.currentHandshakeState()
+        let reconnectsAfterOnset = await client.totalReconnectCount()
+        let bufferedAfterOnset = await client.bufferedChunkCount()
+        XCTAssertEqual(stateAfterOnset, .awaitingSessionCreated)
+        XCTAssertEqual(reconnectsAfterOnset, 1)
+        XCTAssertEqual(bufferedAfterOnset, 3, "Must buffer pre-roll [s2, s3] + onset speech1 without clipping")
+
+        // Remaining utterance + trailing silence arrive while handshake is still in flight.
+        await client.appendAudioPCM16(speech2)
+        await client.appendAudioPCM16(silence1)
+        await client.appendAudioPCM16(silence2)
+
+        // Complete reconnect handshake; buffered rawAudio + commit flush directly with ZERO double-VAD.
+        await client.handleServerEventJSON(#"{"type":"session.created","session":{"id":"sess_woken_2"}}"#)
+        await client.handleServerEventJSON(#"{"type":"session.updated","session":{"id":"sess_woken_2"}}"#)
+
+        let finalState = await client.currentHandshakeState()
+        let finalReconnects = await client.totalReconnectCount()
+        XCTAssertEqual(finalState, .ready)
+        XCTAssertEqual(finalReconnects, 1, "Must not trigger duplicate reconnect attempts")
+
+        let allPayloads = await recorder.decodedPayloads()
+        let wakePayloads = Array(allPayloads.dropFirst(countBeforeWake))
+        let wakeTypes = wakePayloads.compactMap { $0["type"] as? String }
+        XCTAssertEqual(wakeTypes, [
+            "session.update",
+            "input_audio_buffer.append", // s2 pre-roll
+            "input_audio_buffer.append", // s3 pre-roll
+            "input_audio_buffer.append", // speech1
+            "input_audio_buffer.append", // speech2
+            "input_audio_buffer.append", // silence1
+            "input_audio_buffer.append", // silence2
+            "input_audio_buffer.commit"
+        ])
+        XCTAssertEqual(wakePayloads[1]["audio"] as? String, s2.base64EncodedString())
+        XCTAssertEqual(wakePayloads[2]["audio"] as? String, s3.base64EncodedString())
+        XCTAssertEqual(wakePayloads[3]["audio"] as? String, speech1.base64EncodedString())
+        XCTAssertEqual(wakePayloads[4]["audio"] as? String, speech2.base64EncodedString())
+        XCTAssertEqual(wakePayloads[5]["audio"] as? String, silence1.base64EncodedString())
+        XCTAssertEqual(wakePayloads[6]["audio"] as? String, silence2.base64EncodedString())
+
+        // Verify .speechStarted and .speechStopped each fired exactly once (no double-VAD during flush).
+        XCTAssertEqual(collector.events.filter { $0 == .speechStarted }.count, 1)
+        XCTAssertEqual(collector.events.filter { $0 == .speechStopped }.count, 1)
+        XCTAssertFalse(collector.events.contains {
+            if case .error = $0 { return true }
+            if case .disconnected = $0 { return true }
+            return false
+        })
+
+        // Allow async headersOverride refresh task to complete and confirm token refresh occurred.
+        try await Task.sleep(nanoseconds: 20_000_000)
+        XCTAssertGreaterThanOrEqual(headerRefreshCount.value, 2, "Reconnect should refresh auth headers")
+    }
+
+    func testExplicitDisconnectNeverAutoReconnectsFromDormantOrDrop() async throws {
+        let recorder = TranscriptionOutboundRecorder()
+        let collector = TranscriptionEventCollector()
+        let cfg = EnvConfig(values: ["AZURE_OPENAI_ENDPOINT": "https://res.cognitiveservices.azure.com"])
+        let client = AzureTranscriptionClient(
+            config: cfg,
+            configuration: AzureTranscriptionConfiguration(
+                model: .streamingASR,
+                turnDetectionMode: .clientEnergyVAD,
+                vadConfiguration: .init(speechStartThreshold: 0.05, silenceDurationMs: 200, minSpeechMs: 100, preRollChunks: 1)
+            ),
+            outboundSenderOverride: { await recorder.record($0) },
+            reconnectBackoffSeconds: [0.01, 0.01, 0.01]
+        )
+        await client.setEventHandler { collector.append($0) }
+
+        try await client.connect()
+        await client.handleServerEventJSON(#"{"type":"session.created"}"#)
+        await client.handleServerEventJSON(#"{"type":"session.updated"}"#)
+        await client.handleServerEventJSON(#"{"type":"error","error":{"code":"session_idle_timeout","message":"Idle timeout"}}"#)
+
+        let dormantState = await client.currentHandshakeState()
+        XCTAssertEqual(dormantState, .dormant)
+
+        // User explicitly disconnects -> must NEVER auto-reconnect on speech, commit, or socket close.
+        await client.disconnect()
+        let outboundAtDisconnect = await recorder.count()
+
+        await client.appendAudioPCM16(makePCM16Chunk(durationMs: 100, amplitude: 0.30))
+        await client.simulateTransportDropForTesting(reason: "Socket closed after explicit disconnect")
+
+        do {
+            try await client.commitAudioBuffer()
+            XCTFail("Expected commitAudioBuffer after explicit disconnect to throw notConnected")
+        } catch let error as AzureTranscriptionError {
+            XCTAssertEqual(error, .notConnected)
+        }
+
+        try await Task.sleep(nanoseconds: 50_000_000)
+
+        let finalState = await client.currentHandshakeState()
+        let isConnected = await client.connected()
+        let reconnects = await client.totalReconnectCount()
+        let finalOutbound = await recorder.count()
+
+        XCTAssertEqual(finalState, .idle)
+        XCTAssertFalse(isConnected)
+        XCTAssertEqual(reconnects, 0)
+        XCTAssertEqual(finalOutbound, outboundAtDisconnect)
+        XCTAssertEqual(collector.events, [.connected(model: "azure-streaming-asr")])
+    }
 }
+
+private final class LockedCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _value = 0
+
+    var value: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return _value
+    }
+
+    func increment() {
+        lock.lock()
+        _value += 1
+        lock.unlock()
+    }
+}
+
