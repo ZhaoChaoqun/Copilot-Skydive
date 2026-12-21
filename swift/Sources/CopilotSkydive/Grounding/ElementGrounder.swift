@@ -230,7 +230,18 @@ public enum ElementGrounder {
                     activeWindow: activeWindowScreenRect,
                     activeWindowKnown: true,
                     inDock: checkDock(pt),
-                    screenshot: groundScreenshot
+                    screenshot: groundScreenshot,
+                    imgX: imgPt.x,
+                    imgY: imgPt.y,
+                    candidates: [[
+                        "tier": "ax_cache",
+                        "id": id,
+                        "role": el.role,
+                        "label": String(el.label.prefix(80)),
+                        "x": Int(round(pt.x)),
+                        "y": Int(round(pt.y))
+                    ]],
+                    frontmostApp: frontmostAppName
                 )
                 return GroundedPoint(screenPoint: pt, bounds: el.frame, source: "ax:#\(id)")
             }
@@ -251,7 +262,10 @@ public enum ElementGrounder {
                 activeWindow: activeWindowScreenRect,
                 activeWindowKnown: true,
                 inDock: checkDock(pt),
-                screenshot: groundScreenshot
+                screenshot: groundScreenshot,
+                imgX: rx,
+                imgY: ry,
+                frontmostApp: frontmostAppName
             )
             return GroundedPoint(screenPoint: pt, bounds: nil, source: "coords")
         }
@@ -304,14 +318,26 @@ public enum ElementGrounder {
                 ))
             }
         }
-        if let bestAX = rankAXElements(
+        let scoredAX = scoreAXElements(
             axElements,
             needle: needle,
-            fullQuery: query,
             hints: hints,
             screenRect: frame.geometry.screenRect,
             excludeScreenPoints: screenExcludes
-        ) {
+        )
+        let axCandidateSummaries: [[String: Any]] = scoredAX.prefix(5).map { cand in
+            let pt = CGPoint(x: cand.el.frame.midX, y: cand.el.frame.midY)
+            return [
+                "tier": "ax",
+                "role": cand.el.role,
+                "label": String(cand.el.label.prefix(80)),
+                "score": (cand.score * 10.0).rounded() / 10.0,
+                "x": Int(round(pt.x)),
+                "y": Int(round(pt.y))
+            ]
+        }
+        let excludePayload = excludeCoords.map { ["x": Int(round($0.x)), "y": Int(round($0.y))] }
+        if let bestAX = pickUnambiguousAX(scoredAX, hints: hints) {
             let pt = CGPoint(x: bestAX.frame.midX, y: bestAX.frame.midY)
             let imgPt = frame.geometry.toImage(screenX: pt.x, screenY: pt.y)
             telemetry.logGrounding(
@@ -326,7 +352,12 @@ public enum ElementGrounder {
                 activeWindow: activeWindowScreenRect,
                 activeWindowKnown: true,
                 inDock: checkDock(pt),
-                screenshot: groundScreenshot
+                screenshot: groundScreenshot,
+                imgX: imgPt.x,
+                imgY: imgPt.y,
+                candidates: axCandidateSummaries,
+                excludeCoords: excludePayload,
+                frontmostApp: resolvedAppName
             )
             return GroundedPoint(
                 screenPoint: pt,
@@ -337,7 +368,7 @@ public enum ElementGrounder {
 
         // 3. Apple Vision OCR match (Neural Engine accelerated, prioritizing active frontmost window)
         let ocrBlocks = await VisionOCR.recognize(in: frame.cgImage, fast: false)
-        if let bestOCR = rankOCRBlocks(
+        let scoredOCR = scoreOCRBlocks(
             ocrBlocks,
             needle: needle,
             hints: hints,
@@ -345,7 +376,33 @@ public enum ElementGrounder {
             excludeImagePoints: excludeCoords,
             activeWindowImageRect: activeWindowImgRect,
             fullQuery: query
-        ) {
+        )
+        let ocrCandidateSummaries: [[String: Any]] = scoredOCR.prefix(5).map { cand in
+            [
+                "tier": "ocr",
+                "text": String(cand.block.text.prefix(80)),
+                "score": (cand.score * 10.0).rounded() / 10.0,
+                "img_x": Int(round(cand.block.center.x)),
+                "img_y": Int(round(cand.block.center.y)),
+                "dock_demoted": cand.dockDemoted
+            ]
+        }
+        let dockDemotedList = scoredOCR.filter { $0.dockDemoted }
+        let bestOCR = pickUnambiguousOCR(scoredOCR, hints: hints)
+        if let dockDemotedCand = dockDemotedList.first {
+            let dScreen = frame.geometry.toScreen(imgX: dockDemotedCand.block.center.x, imgY: dockDemotedCand.block.center.y)
+            let chosenInActive = bestOCR.map { activeWindowImgRect?.contains($0.center) ?? false } ?? false
+            telemetry.logDockIntercept(
+                target: query,
+                blockedCount: dockDemotedList.count,
+                chosenInActiveWindow: chosenInActive,
+                x: dScreen.x,
+                y: dScreen.y,
+                reason: "ocr_dock_strip_demoted",
+                frontmostApp: resolvedAppName
+            )
+        }
+        if let bestOCR {
             let screenPt = frame.geometry.toScreen(imgX: bestOCR.center.x, imgY: bestOCR.center.y)
             let tl = frame.geometry.toScreen(imgX: bestOCR.imageRect.minX, imgY: bestOCR.imageRect.minY)
             let br = frame.geometry.toScreen(imgX: bestOCR.imageRect.maxX, imgY: bestOCR.imageRect.maxY)
@@ -362,7 +419,13 @@ public enum ElementGrounder {
                 activeWindow: activeWindowScreenRect,
                 activeWindowKnown: true,
                 inDock: checkDock(screenPt),
-                screenshot: groundScreenshot
+                screenshot: groundScreenshot,
+                imgX: bestOCR.center.x,
+                imgY: bestOCR.center.y,
+                candidates: ocrCandidateSummaries,
+                excludeCoords: excludePayload,
+                frontmostApp: resolvedAppName,
+                dockBlocked: !dockDemotedList.isEmpty
             )
             return GroundedPoint(screenPoint: screenPt, bounds: screenBounds, source: "vision-ocr")
         }
@@ -404,7 +467,12 @@ public enum ElementGrounder {
                 activeWindow: activeWindowScreenRect,
                 activeWindowKnown: true,
                 inDock: checkDock(pt),
-                screenshot: groundScreenshot
+                screenshot: groundScreenshot,
+                imgX: rx,
+                imgY: ry,
+                candidates: Array((axCandidateSummaries + ocrCandidateSummaries).prefix(5)),
+                excludeCoords: excludePayload,
+                frontmostApp: resolvedAppName
             )
             return GroundedPoint(screenPoint: pt, bounds: nil, source: "coords-fallback")
         }
@@ -417,7 +485,10 @@ public enum ElementGrounder {
             activeWindow: activeWindowScreenRect,
             activeWindowKnown: true,
             screenshot: groundScreenshot,
-            escalate: escalate
+            escalate: escalate,
+            candidates: Array((axCandidateSummaries + ocrCandidateSummaries).prefix(5)),
+            excludeCoords: excludePayload,
+            frontmostApp: resolvedAppName
         )
         return nil
     }
@@ -544,17 +615,15 @@ public enum ElementGrounder {
         excluded.contains { hypot($0.x - point.x, $0.y - point.y) <= radius }
     }
 
-    public static func rankAXElements(
+    private static func scoreAXElements(
         _ elements: [UIElementInfo],
         needle: String,
-        fullQuery: String,
         hints: SpatialHints,
         screenRect: CGRect,
-        excludeScreenPoints: [CGPoint] = [],
-        ambiguityMargin: Double = 8.0
-    ) -> UIElementInfo? {
+        excludeScreenPoints: [CGPoint] = []
+    ) -> [(el: UIElementInfo, score: Double)] {
         let trimmedNeedle = needle.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedNeedle.isEmpty else { return nil }
+        guard !trimmedNeedle.isEmpty else { return [] }
 
         var scored: [(el: UIElementInfo, score: Double)] = []
         for el in elements {
@@ -590,10 +659,15 @@ public enum ElementGrounder {
         }
 
         scored.sort { $0.score > $1.score }
-        guard let best = scored.first else { return nil }
+        return scored
+    }
 
-        // Ambiguity guard: if a spatially distinct runner-up has a nearly tied score and the query
-        // gave no directional hint, bail out to Cloud VLM instead of clicking the wrong duplicate.
+    private static func pickUnambiguousAX(
+        _ scored: [(el: UIElementInfo, score: Double)],
+        hints: SpatialHints,
+        ambiguityMargin: Double = 8.0
+    ) -> UIElementInfo? {
+        guard let best = scored.first else { return nil }
         if !hints.hasDirectionalHint {
             let bestPt = CGPoint(x: best.el.frame.midX, y: best.el.frame.midY)
             if let distinctRunnerUp = scored.dropFirst().first(where: { cand in
@@ -607,23 +681,41 @@ public enum ElementGrounder {
         return best.el
     }
 
-    public static func rankOCRBlocks(
+    public static func rankAXElements(
+        _ elements: [UIElementInfo],
+        needle: String,
+        fullQuery: String,
+        hints: SpatialHints,
+        screenRect: CGRect,
+        excludeScreenPoints: [CGPoint] = [],
+        ambiguityMargin: Double = 8.0
+    ) -> UIElementInfo? {
+        let scored = scoreAXElements(
+            elements,
+            needle: needle,
+            hints: hints,
+            screenRect: screenRect,
+            excludeScreenPoints: excludeScreenPoints
+        )
+        return pickUnambiguousAX(scored, hints: hints, ambiguityMargin: ambiguityMargin)
+    }
+
+    private static func scoreOCRBlocks(
         _ blocks: [OCRBlock],
         needle: String,
         hints: SpatialHints,
         geo: DisplayGeometry,
         excludeImagePoints: [CGPoint] = [],
-        ambiguityMargin: Double = 8.0,
         activeWindowImageRect: CGRect? = nil,
         fullQuery: String = ""
-    ) -> OCRBlock? {
+    ) -> [(block: OCRBlock, score: Double, dockDemoted: Bool)] {
         let trimmedNeedle = needle.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedNeedle.isEmpty else { return nil }
+        guard !trimmedNeedle.isEmpty else { return [] }
 
         let preferActiveWindow = activeWindowImageRect != nil
             && !targetsSystemChrome(fullQuery.isEmpty ? trimmedNeedle : fullQuery)
 
-        var scored: [(block: OCRBlock, score: Double)] = []
+        var scored: [(block: OCRBlock, score: Double, dockDemoted: Bool)] = []
         for b in blocks {
             if isNearExcluded(b.center, excluded: excludeImagePoints) { continue }
             guard var score = matchTextScore(candidate: b.text, needle: trimmedNeedle) else {
@@ -637,21 +729,34 @@ public enum ElementGrounder {
             if hints.top { score += (1.0 - ny) * 18.0 }
             if hints.bottom { score += ny * 18.0 }
 
+            var dockDemoted = false
             if preferActiveWindow, let winRect = activeWindowImageRect {
                 if winRect.contains(b.center) {
                     score += 14.0
                 } else {
                     // Demote text outside the active window, especially along the bottom macOS Dock strip
-                    score -= (ny > 0.88 ? 28.0 : 20.0)
+                    if ny > 0.88 {
+                        score -= 28.0
+                        dockDemoted = true
+                    } else {
+                        score -= 20.0
+                    }
                 }
             }
 
-            scored.append((b, score))
+            scored.append((b, score, dockDemoted))
         }
 
         scored.sort { $0.score > $1.score }
-        guard let best = scored.first else { return nil }
+        return scored
+    }
 
+    private static func pickUnambiguousOCR(
+        _ scored: [(block: OCRBlock, score: Double, dockDemoted: Bool)],
+        hints: SpatialHints,
+        ambiguityMargin: Double = 8.0
+    ) -> OCRBlock? {
+        guard let best = scored.first else { return nil }
         if !hints.hasDirectionalHint {
             if let distinctRunnerUp = scored.dropFirst().first(where: { cand in
                 hypot(cand.block.center.x - best.block.center.x, cand.block.center.y - best.block.center.y) > 24.0
@@ -662,5 +767,27 @@ public enum ElementGrounder {
             }
         }
         return best.block
+    }
+
+    public static func rankOCRBlocks(
+        _ blocks: [OCRBlock],
+        needle: String,
+        hints: SpatialHints,
+        geo: DisplayGeometry,
+        excludeImagePoints: [CGPoint] = [],
+        ambiguityMargin: Double = 8.0,
+        activeWindowImageRect: CGRect? = nil,
+        fullQuery: String = ""
+    ) -> OCRBlock? {
+        let scored = scoreOCRBlocks(
+            blocks,
+            needle: needle,
+            hints: hints,
+            geo: geo,
+            excludeImagePoints: excludeImagePoints,
+            activeWindowImageRect: activeWindowImageRect,
+            fullQuery: fullQuery
+        )
+        return pickUnambiguousOCR(scored, hints: hints, ambiguityMargin: ambiguityMargin)
     }
 }
