@@ -888,4 +888,92 @@ final class AzureTranscriptionClientTests: XCTestCase {
         XCTAssertEqual(payloads[0]["type"] as? String, "session.update")
         XCTAssertEqual(payloads[1]["type"] as? String, "session.update")
     }
+
+    func testMeasuredEndpointLatencyForClientVADSmartTurnAndServerVAD() async throws {
+        // 1. Client energy VAD measures actual trailing silence (200ms), NOT a hardcoded config default.
+        let vadRecorder = TranscriptionOutboundRecorder()
+        let cfg = EnvConfig(values: ["AZURE_OPENAI_ENDPOINT": "https://res.cognitiveservices.azure.com"])
+        let vadClient = AzureTranscriptionClient(
+            config: cfg,
+            configuration: AzureTranscriptionConfiguration(
+                model: .streamingASR,
+                turnDetectionMode: .clientEnergyVAD,
+                vadConfiguration: .init(
+                    sampleRate: 24_000,
+                    speechStartThreshold: 0.05,
+                    silenceDurationMs: 200,
+                    minSpeechMs: 200,
+                    maxTurnSeconds: 10.0,
+                    preRollChunks: 0
+                )
+            ),
+            outboundSenderOverride: { await vadRecorder.record($0) }
+        )
+        try await vadClient.connect()
+        await vadClient.handleServerEventJSON(#"{"type":"session.created"}"#)
+        await vadClient.handleServerEventJSON(#"{"type":"session.updated"}"#)
+
+        let speech = makePCM16Chunk(durationMs: 100, amplitude: 0.25)
+        let silence = makePCM16Chunk(durationMs: 100, amplitude: 0.0)
+        await vadClient.appendAudioPCM16(speech)
+        await vadClient.appendAudioPCM16(speech)
+        await vadClient.appendAudioPCM16(silence)
+        await vadClient.appendAudioPCM16(silence)
+
+        let measuredVAD = try XCTUnwrap(vadClient.consumeLastEndpointLatencyMs())
+        XCTAssertEqual(measuredVAD, 200.0, accuracy: 0.5)
+
+        // 2. Smart-Turn predictor records trailingSilenceMs + inferenceMs.
+        struct StubPredictor: AcousticTurnPredictor {
+            func predictEndOfTurn(pcm24kMono: [Int16]) -> Double? { 0.92 }
+            func predictEndOfTurnWithTiming(pcm24kMono: [Int16]) -> AcousticTurnPrediction? {
+                AcousticTurnPrediction(probability: 0.92, inferenceMs: 18.5)
+            }
+        }
+        var smartVAD = ClientEnergyVAD(
+            configuration: .init(
+                sampleRate: 24_000,
+                speechStartThreshold: 0.05,
+                silenceDurationMs: 500,
+                minSpeechMs: 200,
+                maxTurnSeconds: 10.0,
+                preRollChunks: 0,
+                smartTurnProbeSilenceMs: 200,
+                smartTurnRecheckIntervalMs: 100,
+                smartTurnThreshold: 0.5,
+                smartTurnMaxSilenceMs: 1500
+            ),
+            predictor: StubPredictor()
+        )
+        _ = smartVAD.process(speech)
+        _ = smartVAD.process(speech)
+        _ = smartVAD.process(silence)
+        let endDecision = smartVAD.process(silence)
+        XCTAssertTrue(endDecision.didEndSpeech)
+        XCTAssertEqual(try XCTUnwrap(endDecision.endpointLatencyMs), 218.5, accuracy: 0.5)
+
+        // 3. Server VAD pushes nil (unmeasured locally) and TelemetryLogger.setClockOrigin leaves endpointMs nil.
+        let serverClient = AzureTranscriptionClient(
+            config: cfg,
+            configuration: AzureTranscriptionConfiguration(
+                model: .azureSpeechStreaming,
+                turnDetectionMode: .serverVAD(type: "server_vad", silenceDurationMs: 400)
+            ),
+            outboundSenderOverride: { _ in }
+        )
+        try await serverClient.connect()
+        await serverClient.handleServerEventJSON(#"{"type":"session.created"}"#)
+        await serverClient.handleServerEventJSON(#"{"type":"session.updated"}"#)
+        await serverClient.handleServerEventJSON(#"{"type":"input_audio_buffer.speech_stopped"}"#)
+        XCTAssertNil(serverClient.consumeLastEndpointLatencyMs())
+
+        let telemetry = TelemetryLogger(config: cfg, enabledOverride: false)
+        telemetry.newTurn(source: "voice", prompt: "test")
+        let t0 = CFAbsoluteTimeGetCurrent()
+        telemetry.setClockOrigin(at: t0)
+        telemetry.markClock(.answer, at: t0 + 0.35)
+        let summary = telemetry.finishTurn(status: "ok")
+        XCTAssertNil(summary?.endpointMs, "Server VAD turn without measured local endpoint must NOT fabricate endpointMs")
+        XCTAssertEqual(summary?.answerMs ?? 0, 350.0, accuracy: 2.0)
+    }
 }

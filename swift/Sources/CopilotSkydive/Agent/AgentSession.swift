@@ -128,6 +128,7 @@ public final class AgentSession {
     private var pendingResponsesVoiceOnset: SpeechOnsetSnapshot?
     private var pendingResponsesVoiceOnsetTask: Task<CapturedFrame?, Never>?
     private var pendingResponsesVoiceEndpointTimestamp: CFAbsoluteTime?
+    private var pendingResponsesVoiceEndpointLatencyMs: Double?
     private var toolRunnerTask: Task<Void, Never>?
     private var escapeMonitor: GlobalEscapeMonitor?
     private var pendingToolQueue: [PendingToolCall] = []
@@ -173,6 +174,18 @@ public final class AgentSession {
     private var voiceTaskHasUserText = false
 
     // Skydive-Wire v1 streaming command state & A/B latency telemetry
+    /// Complete set of tools implemented by `executeSingleTool`.
+    /// Must stay 100% aligned with `SkydiveWire.supportedToolNames`.
+    public nonisolated static let supportedToolNames: Set<String> = [
+        "see_screen", "zoom", "inspect_ui",
+        "click", "type_text", "press_keys", "scroll", "drag",
+        "open_app", "open_url", "wait",
+        "show_card", "clear_cards",
+        "highlight", "clear_highlights", "clear_annotations",
+        "draw_shape", "clear_shapes",
+        "read_memory", "patch_memory",
+        "task_create", "task_update", "task_complete", "task_list"
+    ]
     public static let wireObservationTools: Set<String> = [
         "see_screen", "inspect_ui", "zoom", "wait", "read_memory", "task_list"
     ]
@@ -1036,6 +1049,7 @@ public final class AgentSession {
             pendingResponsesVoiceOnsetTask?.cancel()
             pendingResponsesVoiceOnsetTask = nil
             pendingResponsesVoiceEndpointTimestamp = nil
+            pendingResponsesVoiceEndpointLatencyMs = nil
             isSpeechActive = false
         }
         toolRunnerTask?.cancel()
@@ -1228,14 +1242,16 @@ public final class AgentSession {
             let capturedSpeechMs = telemetry.consumeSpeechDurationMs()
             lastVoiceSpeechMs = capturedSpeechMs
             let endpointTimestamp = CFAbsoluteTimeGetCurrent()
+            let measuredEndpointMs = realtime.consumeLastEndpointLatencyMs()
 
             if isResponsesDirectMode {
                 // On responses-direct, transcription (`AzureTranscriptionClient`) is decoupled from reasoning
                 // (`ResponsesClient`): preserve onset snapshot + prewarmed frame and wait for the final
-                // `.userTranscript(_, isFinal: true)` before running FastPath or calling Responses.
+                // `.userTranscript(_, isFinal: true)` before calling Responses.
                 pendingResponsesVoiceOnset = speechOnsetSnapshot
                 pendingResponsesVoiceOnsetTask = speechOnsetTask
                 pendingResponsesVoiceEndpointTimestamp = endpointTimestamp
+                pendingResponsesVoiceEndpointLatencyMs = measuredEndpointMs
                 speechOnsetSnapshot = nil
                 speechOnsetTask = nil
                 isSpeechActive = false
@@ -1288,11 +1304,15 @@ public final class AgentSession {
 
                 self.telemetry.newTurn(source: "voice", frontmostApp: targetApp.name)
                 self.hasActiveTurn = true
-                self.telemetry.markClock(
-                    .endpoint,
-                    at: endpointTimestamp,
-                    explicitMs: Double(self.config.vadSilenceMs)
-                )
+                if let measuredEndpointMs {
+                    self.telemetry.markClock(
+                        .endpoint,
+                        at: endpointTimestamp,
+                        explicitMs: measuredEndpointMs
+                    )
+                } else {
+                    self.telemetry.setClockOrigin(at: endpointTimestamp)
+                }
                 let trimmedTranscript = self.transcriptBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
                 let initialRequest = trimmedTranscript.isEmpty ? "(语音指令)" : trimmedTranscript
                 let (_, promptContext) = await self.startNewTask(
@@ -1922,10 +1942,12 @@ public final class AgentSession {
         let pendingOnsetTask = pendingResponsesVoiceOnsetTask ?? speechOnsetTask
         let pendingSpeculative = speculativePrewarmTask
         let endpointTs = pendingResponsesVoiceEndpointTimestamp ?? CFAbsoluteTimeGetCurrent()
+        let measuredEndpointMs = pendingResponsesVoiceEndpointLatencyMs
 
         pendingResponsesVoiceOnset = nil
         pendingResponsesVoiceOnsetTask = nil
         pendingResponsesVoiceEndpointTimestamp = nil
+        pendingResponsesVoiceEndpointLatencyMs = nil
         speechOnsetSnapshot = nil
         speechOnsetTask = nil
         speculativePrewarmTask = nil
@@ -2023,11 +2045,15 @@ public final class AgentSession {
 
                 self.telemetry.newTurn(source: "voice", prompt: trimmed, frontmostApp: targetApp.name)
                 self.hasActiveTurn = true
-                self.telemetry.markClock(
-                    .endpoint,
-                    at: endpointTs,
-                    explicitMs: Double(self.config.vadSilenceMs)
-                )
+                if let measuredEndpointMs {
+                    self.telemetry.markClock(
+                        .endpoint,
+                        at: endpointTs,
+                        explicitMs: measuredEndpointMs
+                    )
+                } else {
+                    self.telemetry.setClockOrigin(at: endpointTs)
+                }
                 self.telemetry.logUserInput(source: "voice", text: trimmed, isFinal: true, speechMs: capturedSpeechMs)
                 if let jpeg = frame?.jpegData {
                     _ = self.telemetry.saveScreenshot(jpeg, step: 0, action: "input")
@@ -3319,6 +3345,14 @@ public final class AgentSession {
                             payload["end"] = ["x": Int(e.x.rounded()), "y": Int(e.y.rounded())]
                             logX = e.x
                             logY = e.y
+                        }
+                        if let pts = shape.points, !pts.isEmpty {
+                            payload["point_count"] = pts.count
+                            payload["closed"] = shape.closed
+                            if logX == nil, let first = pts.first {
+                                logX = first.x
+                                logY = first.y
+                            }
                         }
                         logSource = "ink_canvas"
                         resultDict = payload

@@ -1018,10 +1018,11 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         XCTAssertTrue(wireSpec.contains("see_screen"))
         XCTAssertTrue(wireSpec.contains("zoom x y w h"))
         XCTAssertTrue(wireSpec.contains("inspect_ui"))
-        XCTAssertTrue(wireSpec.contains("NEVER emit `done` in the same response as `see_screen`, `zoom`, or `inspect_ui`"))
+        XCTAssertTrue(wireSpec.contains("NEVER emit `done` in the same response as `see_screen`, `zoom`, `inspect_ui`, `wait`, `read_memory`, or `task_list`"))
         XCTAssertTrue(wireSpec.contains("NEVER emit `see_screen` immediately after `open_app`, `wait`, or another action"))
         XCTAssertTrue(wireSpec.contains("For overview queries (calendars, lists, tables)"))
         XCTAssertTrue(wireSpec.contains("one `- ` bullet per item"))
+        XCTAssertTrue(wireSpec.contains("dy > 0 scrolls down, dy < 0 scrolls up"))
 
         for mode in [CommandProtocolMode.wire, CommandProtocolMode.functionCall] {
             let prompt = ToolSchemas.systemPrompt(protocolMode: mode)
@@ -1436,5 +1437,152 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         XCTAssertEqual(afterTasks.count, 3, "task_list + done must ignore premature done and dispatch continuation")
         XCTAssertTrue(afterTasks[2].text.contains("task_list"))
         XCTAssertEqual(session.wireIgnoredDoneAfterObservationCount, 3)
+    }
+
+    func testWireParserCoversAll24ExecutorToolsAndNewVerbs() throws {
+        XCTAssertEqual(AgentSession.supportedToolNames.count, 24)
+        XCTAssertEqual(
+            SkydiveWire.supportedToolNames,
+            AgentSession.supportedToolNames,
+            "SkydiveWire.supportedToolNames must stay 100% aligned with AgentSession.supportedToolNames"
+        )
+
+        let sampleWireLines: [String: String] = [
+            "see_screen": "see_screen",
+            "zoom": "zoom 0.25 0.25 0.5 0.5",
+            "inspect_ui": "inspect_ui \"Finder\"",
+            "click": "click 0.5 0.5",
+            "type_text": "type \"hello world\" submit=true",
+            "press_keys": "hotkey cmd+k",
+            "scroll": "scroll dy=400 dx=0",
+            "drag": "drag 0.2 0.2 0.8 0.8",
+            "open_app": "open_app \"Safari\"",
+            "open_url": "open_url \"https://example.com\"",
+            "wait": "wait 250",
+            "show_card": "show_card title=\"标题\" body=\"内容\"",
+            "clear_cards": "clear_cards",
+            "highlight": "highlight #12",
+            "clear_highlights": "clear_highlights",
+            "clear_annotations": "clear_annotations",
+            "draw_shape": "draw_shape circle 0.5 0.5 120 color=red label=\"红圈\"",
+            "clear_shapes": "clear_shapes",
+            "read_memory": "read_memory notes.md",
+            "patch_memory": "patch_memory file=notes.md content=\"记住这条\" mode=append",
+            "task_create": "task_create \"核对会议\" state=active description=\"检查周四日历\"",
+            "task_update": "task_update 42 state=waiting_input pending_input_prompt=\"需要确认收件人\"",
+            "task_complete": "task_complete 42 state=done summary=\"已完成\"",
+            "task_list": "task_list include_completed=true"
+        ]
+        XCTAssertEqual(Set(sampleWireLines.keys), AgentSession.supportedToolNames)
+
+        let wirePrompt = SkydiveWire.wireSystemPromptSection()
+        for (expectedTool, wireLine) in sampleWireLines {
+            let parsed = SkydiveWireStreamParser.parseLine(wireLine)
+            guard case .tool(_, _, let parsedTool, let argsJSON) = parsed else {
+                XCTFail("Failed to parse Wire line '\(wireLine)' for tool '\(expectedTool)', got: \(String(describing: parsed))")
+                continue
+            }
+            XCTAssertEqual(parsedTool, expectedTool, "Wire line '\(wireLine)' mapped to wrong tool")
+            XCTAssertNotNil(try? parseJSONObject(argsJSON), "Invalid JSON args for '\(wireLine)'")
+
+            // Verify every newly aligned & previously missing verb is explicitly documented in the Wire prompt.
+            if ["draw_shape", "clear_shapes", "show_card", "clear_cards", "clear_highlights",
+                "read_memory", "patch_memory", "task_create", "task_update", "task_complete", "task_list"].contains(expectedTool) {
+                XCTAssertTrue(wirePrompt.contains(expectedTool), "Wire system prompt missing documentation for '\(expectedTool)'")
+            }
+        }
+
+        // Verify detailed parsing of the 5 newly added Wire verbs.
+        if case .tool(_, _, let name, let argsJSON) = SkydiveWireStreamParser.parseLine(
+            "draw_shape polyline points=\"0.3,0.6;0.5,0.3;0.7,0.6\" closed=true color=pink fill_opacity=0.25 label=\"花瓣\""
+        ) {
+            XCTAssertEqual(name, "draw_shape")
+            let args = try parseJSONObject(argsJSON)
+            XCTAssertEqual(args["shape"] as? String, "polyline")
+            XCTAssertEqual(args["points"] as? String, "0.3,0.6;0.5,0.3;0.7,0.6")
+            XCTAssertEqual(args["closed"] as? Bool, true)
+            XCTAssertEqual(args["color"] as? String, "pink")
+            XCTAssertEqual(args["label"] as? String, "花瓣")
+        } else {
+            XCTFail("draw_shape polyline failed to parse")
+        }
+
+        if case .tool(_, _, let name, let argsJSON) = SkydiveWireStreamParser.parseLine(
+            "patch_memory patch=\"*** Begin Patch\\n*** Add File: notes.md\\n+hello\\n*** End Patch\""
+        ) {
+            XCTAssertEqual(name, "patch_memory")
+            let args = try parseJSONObject(argsJSON)
+            let patch = try XCTUnwrap(args["patch"] as? String)
+            XCTAssertTrue(patch.contains("*** Begin Patch\n*** Add File: notes.md"))
+        } else {
+            XCTFail("patch_memory unified patch failed to parse")
+        }
+
+        if case .tool(_, _, let name, let argsJSON) = SkydiveWireStreamParser.parseLine(
+            "task_update #7 state=active description=\"继续执行\" preempt_current=true"
+        ) {
+            XCTAssertEqual(name, "task_update")
+            let args = try parseJSONObject(argsJSON)
+            XCTAssertEqual((args["task_id"] as? NSNumber)?.intValue, 7)
+            XCTAssertEqual(args["state"] as? String, "active")
+            XCTAssertEqual(args["preempt_current"] as? Bool, true)
+        } else {
+            XCTFail("task_update failed to parse")
+        }
+
+        if case .tool(_, _, let name, let argsJSON) = SkydiveWireStreamParser.parseLine(
+            "task_complete 7 cancelled \"用户取消\""
+        ) {
+            XCTAssertEqual(name, "task_complete")
+            let args = try parseJSONObject(argsJSON)
+            XCTAssertEqual((args["task_id"] as? NSNumber)?.intValue, 7)
+            XCTAssertEqual(args["state"] as? String, "cancelled")
+            XCTAssertEqual(args["summary"] as? String, "用户取消")
+        } else {
+            XCTFail("task_complete positional syntax failed to parse")
+        }
+    }
+
+    @MainActor
+    func testWireDrawShapeExecutesEndToEndIntoAppState() async throws {
+        let freshFrame = try makeCapturedFrame(width: 1024, height: 640, screenWidth: 1440, screenHeight: 900)
+        let transport = RecordingMockTransport()
+        let cfg = EnvConfig(values: ["SKYDIVE_COMMAND_PROTOCOL": "wire"])
+        let state = AppState()
+
+        let session = AgentSession(
+            state: state,
+            config: cfg,
+            realtime: transport,
+            audio: AudioCaptureEngine(),
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+            taskStore: try TaskStore(inMemory: true),
+            actionGate: ActionGate(),
+            autoSessionRecording: false,
+            captureFrameHook: { _ in freshFrame },
+            audioStartHook: {},
+            frontmostAppHook: { ("Finder", "com.apple.finder", 100) }
+        )
+
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("""
+        draw_shape circle 0.5 0.5 40 color=yellow fill_opacity=0.35 label="花蕊"
+        draw_shape polyline points="0.45,0.45;0.5,0.32;0.55,0.45" closed=true color=pink fill_opacity=0.25 label="花瓣"
+        say "已在屏幕中央画了一朵花"
+        done
+        """))
+        session.dispatchEventForTesting(.responseDone)
+
+        for _ in 0..<60 {
+            if state.drawnShapes.count == 2 { break }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+
+        XCTAssertEqual(state.drawnShapes.count, 2)
+        XCTAssertEqual(state.drawnShapes[0].kind, .circle)
+        XCTAssertEqual(state.drawnShapes[0].label, "花蕊")
+        XCTAssertEqual(state.drawnShapes[1].kind, .polyline)
+        XCTAssertEqual(state.drawnShapes[1].points?.count, 3)
+        XCTAssertEqual(state.drawnShapes[1].closed, true)
     }
 }

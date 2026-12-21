@@ -46,6 +46,34 @@ final class EvalScreenRecorder {
     }
 }
 
+// MARK: - Isolated Storage for Automated Evaluation
+
+/// Dedicated temporary SQLite + VFS storage so `--eval` runs never touch or cancel
+/// the user's real `~/Library/Application Support/CopilotSkydive/primary.sqlite3` or `~/.copilot-skydive/vfs`.
+public struct EvalIsolatedStorage: Sendable {
+    public let rootDirectory: URL
+    public let databaseURL: URL
+    public let vfsDirectory: URL
+    public let taskStore: TaskStore
+    public let vfsMemory: VFSMemoryStore
+
+    public func cleanup() {
+        taskStore.close()
+        try? FileManager.default.removeItem(at: rootDirectory)
+    }
+}
+
+public enum EvalRunnerError: Error, Equatable, LocalizedError, Sendable {
+    case unisolatedProductionStorage(detail: String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .unisolatedProductionStorage(let detail):
+            return "EvalRunner refused to run against production user storage: \(detail)"
+        }
+    }
+}
+
 // MARK: - Automated Scenario Evaluation Runner
 
 @MainActor
@@ -56,6 +84,59 @@ public final class EvalRunner {
     private let options: EvalCLIOptions
     private let config: EnvConfig
     private let judge: EvalJudge
+
+    /// Creates a brand-new isolated temp directory containing its own SQLite `TaskStore` and `VFSMemoryStore`.
+    public nonisolated static func makeIsolatedStorage(
+        runID: String? = nil,
+        baseDirectory: URL? = nil
+    ) throws -> EvalIsolatedStorage {
+        let base = (baseDirectory ?? FileManager.default.temporaryDirectory).standardizedFileURL
+        let suffix = runID ?? UUID().uuidString.lowercased()
+        let root = base.appendingPathComponent("copilot-skydive-eval-\(suffix)-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        let dbURL = root.appendingPathComponent("tasks.sqlite3")
+        let vfsDir = root.appendingPathComponent("vfs", isDirectory: true)
+        try FileManager.default.createDirectory(at: vfsDir, withIntermediateDirectories: true)
+        let store = try TaskStore(path: dbURL)
+        let vfs = VFSMemoryStore(rootDirectory: vfsDir)
+        return EvalIsolatedStorage(
+            rootDirectory: root,
+            databaseURL: dbURL,
+            vfsDirectory: vfsDir,
+            taskStore: store,
+            vfsMemory: vfs
+        )
+    }
+
+    /// Rejects live eval execution if the session's `TaskStore` or `VFSMemoryStore` points at
+    /// the user's production Application Support DB or `~/.copilot-skydive/vfs`.
+    public nonisolated static func assertIsolatedStorage(
+        taskStore: TaskStore,
+        vfsMemory: VFSMemoryStore,
+        config: EnvConfig = .shared
+    ) throws {
+        if !taskStore.isInMemory {
+            let dbPath = URL(fileURLWithPath: taskStore.databasePath).resolvingSymlinksInPath().standardizedFileURL.path
+            let prodDB = TaskStore.defaultURL(config: config).resolvingSymlinksInPath().standardizedFileURL.path
+            let prodAppSupportDir = TaskStore.defaultURL(config: EnvConfig(values: [:]))
+                .deletingLastPathComponent()
+                .resolvingSymlinksInPath()
+                .standardizedFileURL
+                .path
+            if dbPath == prodDB || dbPath == prodAppSupportDir || dbPath.hasPrefix(prodAppSupportDir + "/") {
+                throw EvalRunnerError.unisolatedProductionStorage(
+                    detail: "TaskStore path '\(dbPath)' targets production storage; pass EvalRunner.makeIsolatedStorage()."
+                )
+            }
+        }
+
+        let vfsPath = vfsMemory.rootDirectory.resolvingSymlinksInPath().standardizedFileURL.path
+        let prodVFS = VFSMemoryStore.defaultRootDirectory.resolvingSymlinksInPath().standardizedFileURL.path
+        if vfsPath == prodVFS || vfsPath.hasPrefix(prodVFS + "/") {
+            throw EvalRunnerError.unisolatedProductionStorage(
+                detail: "VFSMemoryStore path '\(vfsPath)' targets production storage; pass EvalRunner.makeIsolatedStorage()."
+            )
+        }
+    }
 
     public init(
         state: AppState,
@@ -73,6 +154,14 @@ public final class EvalRunner {
     }
 
     public func run() async throws -> EvalSuiteReport {
+        if !options.dryRun {
+            try Self.assertIsolatedStorage(
+                taskStore: session.taskStore,
+                vfsMemory: session.vfsMemory,
+                config: config
+            )
+        }
+
         let suiteURL = Self.resolveSuiteURL(path: options.suitePath)
         let suite = try EvalSuite.load(from: suiteURL)
         let selectedCases = suite.filteredCases(caseIDs: options.caseIDs)
@@ -371,9 +460,19 @@ public final class EvalRunner {
         for toolSpec in evalCase.assertions.mustCallTools ?? [] {
             let toolName = toolSpec.split(separator: "|").first.map(String.init) ?? toolSpec
             toolIdx += 1
+            var recordedArgsJSON = "{\"dry_run\":true}"
+            var recordedOK = true
             if toolName == "draw_shape" {
                 let kind = evalCase.assertions.expectedShapeKinds?.first ?? "circle"
                 let color = evalCase.assertions.expectedShapeColors?.first ?? "red"
+                let wireLine: String
+                if kind == "polyline" || kind == "polygon" {
+                    wireLine = "draw_shape \(kind) points=\"0.4,0.5;0.5,0.35;0.6,0.5\" color=\(color) label=\"Dry-Run\"\n"
+                } else {
+                    wireLine = "draw_shape \(kind) color=\(color) position=center label=\"Dry-Run\"\n"
+                }
+                var parser = SkydiveWireStreamParser()
+                let parsedCommands = parser.feed(wireLine) + parser.finish()
                 let geo = DisplayGeometry(
                     displayID: CGMainDisplayID(),
                     originX: 0,
@@ -383,19 +482,23 @@ public final class EvalRunner {
                     imageWidth: 1440,
                     imageHeight: 900
                 )
-                if case .success(let shape) = ShapeGeometryResolver.resolve(
-                    args: ["shape": kind, "color": color, "position": "center", "label": "Dry-Run"],
-                    geometry: geo
-                ) {
+                if case .tool(_, _, let parsedToolName, let parsedArgsJSON) = parsedCommands.first,
+                   parsedToolName == "draw_shape",
+                   let data = parsedArgsJSON.data(using: .utf8),
+                   let parsedArgs = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   case .success(let shape) = ShapeGeometryResolver.resolve(args: parsedArgs, geometry: geo) {
+                    recordedArgsJSON = parsedArgsJSON
                     state.addShape(shape)
                     shapeSnapshots = state.drawnShapes.map(EvalShapeSnapshot.init(from:))
+                } else {
+                    recordedOK = false
                 }
             }
             simulatedTools.append(EvalToolCallRecord(
                 index: toolIdx,
                 name: toolName,
-                argumentsJSON: "{\"dry_run\":true}",
-                ok: true,
+                argumentsJSON: recordedArgsJSON,
+                ok: recordedOK,
                 durationMs: 1.0,
                 frontmostApp: finalFrontmost
             ))

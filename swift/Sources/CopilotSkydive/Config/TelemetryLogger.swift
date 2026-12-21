@@ -509,6 +509,21 @@ public final class TelemetryLogger: @unchecked Sendable {
         return Self.round1(max(0.0, (timestamp - started) * 1000.0))
     }
 
+    /// Anchors the active turn's clock origin for downstream milestones (`feedback`/`action`/`done`)
+    /// without fabricating a fake `endpoint_ms` when local endpointing latency was not measured
+    /// (for example, server-side VAD).
+    public func setClockOrigin(at timestamp: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard var active = activeTurn else { return }
+        let offset = Self.round3(max(0.0, timestamp - videoAnchorTime))
+        active.clockOrigin = timestamp
+        if active.metrics.clockVideoOffsets[LatencyClock.endpoint.rawValue] == nil {
+            active.metrics.clockVideoOffsets[LatencyClock.endpoint.rawValue] = offset
+        }
+        activeTurn = active
+    }
+
     /// Records a 6-clock milestone on the active turn.
     /// - `endpoint` sets the baseline clock origin for `feedback` / `pointer` / `action` / `answer` / `done`.
     /// - First-write-wins for `endpoint`, `feedback`, `pointer`, `action`, `answer`; latest-write for `done`.

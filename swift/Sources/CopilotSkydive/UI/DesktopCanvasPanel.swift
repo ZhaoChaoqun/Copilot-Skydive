@@ -576,6 +576,31 @@ private struct DrawnShapeOverlayView: View {
                     style: StrokeStyle(lineWidth: shape.lineWidth, lineCap: .round, lineJoin: .round)
                 )
                 .shadow(color: strokeColor.opacity(0.80), radius: 9)
+
+        case .polyline:
+            let localPoints = (shape.points ?? []).map { geometry.localPoint(fromCG: $0) }
+            if localPoints.count >= 2 {
+                let polylinePath = Path { path in
+                    path.move(to: localPoints[0])
+                    for pt in localPoints.dropFirst() {
+                        path.addLine(to: pt)
+                    }
+                    if shape.closed {
+                        path.closeSubpath()
+                    }
+                }
+                ZStack {
+                    if shape.closed && shape.fillOpacity > 0.001 {
+                        polylinePath.fill(strokeColor.opacity(shape.fillOpacity))
+                    }
+                    polylinePath
+                        .stroke(
+                            strokeColor,
+                            style: StrokeStyle(lineWidth: shape.lineWidth, lineCap: .round, lineJoin: .round)
+                        )
+                        .shadow(color: strokeColor.opacity(0.75), radius: 8)
+                }
+            }
         }
     }
 }

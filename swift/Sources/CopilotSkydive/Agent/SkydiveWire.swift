@@ -133,10 +133,10 @@ public struct SkydiveWireStreamParser: Sendable {
         case "click", "double_click", "right_click", "middle_click":
             return parseClick(verb: verb, rawLine: cleaned, tailTokens: tailTokens)
 
-        case "type", "type_submit":
+        case "type", "type_submit", "type_text":
             return parseType(verb: verb, rawLine: cleaned, tailTokens: tailTokens)
 
-        case "hotkey", "press":
+        case "hotkey", "press", "press_keys":
             return parseHotkey(verb: verb, rawLine: cleaned, tailTokens: tailTokens)
 
         case "scroll":
@@ -166,11 +166,26 @@ public struct SkydiveWireStreamParser: Sendable {
         case "read_memory":
             return parseReadMemory(rawLine: cleaned, tailTokens: tailTokens)
 
+        case "patch_memory":
+            return parsePatchMemory(rawLine: cleaned, tailTokens: tailTokens)
+
+        case "task_create":
+            return parseTaskCreate(rawLine: cleaned, tailTokens: tailTokens)
+
+        case "task_update":
+            return parseTaskUpdate(rawLine: cleaned, tailTokens: tailTokens)
+
+        case "task_complete":
+            return parseTaskComplete(rawLine: cleaned, tailTokens: tailTokens)
+
         case "task_list":
             return parseTaskList(rawLine: cleaned, tailTokens: tailTokens)
 
         case "highlight":
             return parseHighlight(rawLine: cleaned, tailTokens: tailTokens)
+
+        case "draw_shape":
+            return parseDrawShape(rawLine: cleaned, tailTokens: tailTokens)
 
         case "clear_annotations":
             return makeTool(rawLine: cleaned, verb: "clear_annotations", toolName: "clear_annotations", args: [:])
@@ -516,6 +531,248 @@ public struct SkydiveWireStreamParser: Sendable {
         return makeTool(rawLine: rawLine, verb: "read_memory", toolName: "read_memory", args: args)
     }
 
+    private static func parsePatchMemory(rawLine: String, tailTokens: [Token]) -> SkydiveWireCommand? {
+        let parsed = splitFlags(tailTokens, recognizedKeys: ["patch", "file", "path", "content", "text", "mode"])
+        var args: [String: Any] = [:]
+
+        if let patch = parsed.flags["patch"], !patch.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            args["patch"] = patch
+            return makeTool(rawLine: rawLine, verb: "patch_memory", toolName: "patch_memory", args: args)
+        }
+
+        let file = (parsed.flags["file"] ?? parsed.flags["path"] ?? parsed.positionals.first?.text ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let content: String? = parsed.flags["content"]
+            ?? parsed.flags["text"]
+            ?? (parsed.positionals.count >= 2 ? parsed.positionals.dropFirst().map(\.text).joined(separator: " ") : nil)
+
+        guard !file.isEmpty, let content else { return nil }
+        args["file"] = file
+        args["content"] = content
+        if let mode = parsed.flags["mode"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           ["append", "replace"].contains(mode) {
+            args["mode"] = mode
+        }
+        return makeTool(rawLine: rawLine, verb: "patch_memory", toolName: "patch_memory", args: args)
+    }
+
+    private static func parseTaskCreate(rawLine: String, tailTokens: [Token]) -> SkydiveWireCommand? {
+        let parsed = splitFlags(tailTokens, recognizedKeys: [
+            "title", "description", "desc", "state", "preempt_current", "preempt", "pending_input_prompt", "prompt"
+        ])
+        let title = (parsed.flags["title"] ?? parsed.positionals.map(\.text).joined(separator: " "))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty else { return nil }
+
+        var args: [String: Any] = ["title": title]
+        if let desc = parsed.flags["description"] ?? parsed.flags["desc"], !desc.isEmpty {
+            args["description"] = desc
+        }
+        if let state = parsed.flags["state"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !state.isEmpty {
+            args["state"] = state
+        }
+        if let rawPreempt = parsed.flags["preempt_current"] ?? parsed.flags["preempt"], let b = parseBool(rawPreempt) {
+            args["preempt_current"] = b
+        }
+        if let pendingPrompt = parsed.flags["pending_input_prompt"] ?? parsed.flags["prompt"], !pendingPrompt.isEmpty {
+            args["pending_input_prompt"] = pendingPrompt
+        }
+        return makeTool(rawLine: rawLine, verb: "task_create", toolName: "task_create", args: args)
+    }
+
+    private static func parseTaskUpdate(rawLine: String, tailTokens: [Token]) -> SkydiveWireCommand? {
+        let parsed = splitFlags(tailTokens, recognizedKeys: [
+            "task_id", "id", "state", "description", "desc", "pending_input_prompt", "prompt", "reason", "preempt_current", "preempt"
+        ])
+        var args: [String: Any] = [:]
+
+        let rawID = parsed.flags["task_id"] ?? parsed.flags["id"] ?? parsed.positionals.first?.text
+        guard let rawID, let taskID = parseTaskID(rawID) else { return nil }
+        args["task_id"] = taskID
+
+        if let state = parsed.flags["state"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !state.isEmpty {
+            args["state"] = state
+        }
+        if let desc = parsed.flags["description"] ?? parsed.flags["desc"], !desc.isEmpty {
+            args["description"] = desc
+        }
+        if let pendingPrompt = parsed.flags["pending_input_prompt"] ?? parsed.flags["prompt"], !pendingPrompt.isEmpty {
+            args["pending_input_prompt"] = pendingPrompt
+        }
+        if let reason = parsed.flags["reason"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !reason.isEmpty {
+            args["reason"] = reason
+        }
+        if let rawPreempt = parsed.flags["preempt_current"] ?? parsed.flags["preempt"], let b = parseBool(rawPreempt) {
+            args["preempt_current"] = b
+        }
+        return makeTool(rawLine: rawLine, verb: "task_update", toolName: "task_update", args: args)
+    }
+
+    private static func parseTaskComplete(rawLine: String, tailTokens: [Token]) -> SkydiveWireCommand? {
+        let parsed = splitFlags(tailTokens, recognizedKeys: ["task_id", "id", "state", "summary", "reason"])
+        var args: [String: Any] = [:]
+
+        var remaining = parsed.positionals
+        if let explicitID = parsed.flags["task_id"] ?? parsed.flags["id"], let id = parseTaskID(explicitID) {
+            args["task_id"] = id
+        } else if let first = remaining.first, !first.wasQuoted, let id = parseTaskID(first.text) {
+            args["task_id"] = id
+            remaining.removeFirst()
+        }
+
+        if let state = parsed.flags["state"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !state.isEmpty {
+            args["state"] = state
+        } else if let first = remaining.first, !first.wasQuoted,
+                  ["done", "failed", "cancelled", "canceled"].contains(first.text.lowercased()) {
+            args["state"] = first.text.lowercased() == "canceled" ? "cancelled" : first.text.lowercased()
+            remaining.removeFirst()
+        }
+
+        if let summary = parsed.flags["summary"], !summary.isEmpty {
+            args["summary"] = summary
+        } else if !remaining.isEmpty {
+            let text = remaining.map(\.text).joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !text.isEmpty {
+                args["summary"] = text
+            }
+        }
+
+        if let reason = parsed.flags["reason"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !reason.isEmpty {
+            args["reason"] = reason
+        }
+        return makeTool(rawLine: rawLine, verb: "task_complete", toolName: "task_complete", args: args)
+    }
+
+    private static func parseDrawShape(rawLine: String, tailTokens: [Token]) -> SkydiveWireCommand? {
+        let parsed = splitFlags(tailTokens, recognizedKeys: [
+            "shape", "kind", "color", "line_width", "fill", "fill_opacity",
+            "coordinate_space", "space", "position", "pos",
+            "x", "y", "center_x", "center_y", "radius", "r", "width", "w", "height", "h",
+            "x1", "y1", "x2", "y2", "from_x", "from_y", "to_x", "to_y", "start_x", "start_y", "end_x", "end_y",
+            "from", "to", "points", "closed",
+            "label", "caption", "duration", "clear_existing", "clear"
+        ])
+        var args: [String: Any] = [:]
+
+        var remaining = parsed.positionals
+        let rawShape: String?
+        if let explicit = parsed.flags["shape"] ?? parsed.flags["kind"], !explicit.isEmpty {
+            rawShape = explicit
+        } else if let first = remaining.first, !first.wasQuoted, DrawnShapeKind.parse(first.text) != nil {
+            rawShape = first.text
+            remaining.removeFirst()
+        } else {
+            rawShape = nil
+        }
+        if let rawShape {
+            args["shape"] = rawShape
+        }
+
+        if let color = parsed.flags["color"], !color.isEmpty {
+            args["color"] = color
+        }
+        if let space = parsed.flags["coordinate_space"] ?? parsed.flags["space"], !space.isEmpty {
+            args["coordinate_space"] = space
+        }
+        if let pos = parsed.flags["position"] ?? parsed.flags["pos"], !pos.isEmpty {
+            args["position"] = pos
+        }
+        if let label = parsed.flags["label"] ?? parsed.flags["caption"], !label.isEmpty {
+            args["label"] = label
+        }
+        if let points = parsed.flags["points"], !points.isEmpty {
+            args["points"] = points
+        }
+
+        let numericKeys: [(String, String)] = [
+            ("line_width", "line_width"),
+            ("fill_opacity", "fill_opacity"),
+            ("duration", "duration"),
+            ("x", "x"), ("y", "y"),
+            ("center_x", "center_x"), ("center_y", "center_y"),
+            ("radius", "radius"), ("r", "radius"),
+            ("width", "width"), ("w", "width"),
+            ("height", "height"), ("h", "height"),
+            ("x1", "x1"), ("y1", "y1"), ("x2", "x2"), ("y2", "y2"),
+            ("from_x", "from_x"), ("from_y", "from_y"),
+            ("to_x", "to_x"), ("to_y", "to_y"),
+            ("start_x", "start_x"), ("start_y", "start_y"),
+            ("end_x", "end_x"), ("end_y", "end_y")
+        ]
+        for (flagKey, argKey) in numericKeys {
+            if let rawVal = parsed.flags[flagKey], let num = Double(rawVal), num.isFinite {
+                args[argKey] = num
+            }
+        }
+
+        if let fromRaw = parsed.flags["from"], let p1 = parseCoordPair(fromRaw) {
+            args["x1"] = p1.x
+            args["y1"] = p1.y
+        }
+        if let toRaw = parsed.flags["to"], let p2 = parseCoordPair(toRaw) {
+            args["x2"] = p2.x
+            args["y2"] = p2.y
+        }
+
+        if let rawFill = parsed.flags["fill"], let b = parseBool(rawFill) {
+            args["fill"] = b
+        }
+        if let rawClosed = parsed.flags["closed"], let b = parseBool(rawClosed) {
+            args["closed"] = b
+        }
+        if let rawClear = parsed.flags["clear_existing"] ?? parsed.flags["clear"], let b = parseBool(rawClear) {
+            args["clear_existing"] = b
+        }
+
+        // Ergonomic positional coordinates after shape kind.
+        if let kind = rawShape.flatMap(DrawnShapeKind.parse), !remaining.isEmpty {
+            let nums = remaining.compactMap { tok -> Double? in
+                guard !tok.wasQuoted, let v = Double(tok.text), v.isFinite else { return nil }
+                return v
+            }
+            switch kind {
+            case .circle:
+                if args["x"] == nil && args["y"] == nil && nums.count >= 2 {
+                    args["x"] = nums[0]
+                    args["y"] = nums[1]
+                    if args["radius"] == nil && nums.count >= 3 {
+                        args["radius"] = nums[2]
+                    }
+                }
+            case .rect:
+                if args["x"] == nil && args["y"] == nil && nums.count >= 4 {
+                    args["x"] = nums[0]
+                    args["y"] = nums[1]
+                    args["width"] = nums[2]
+                    args["height"] = nums[3]
+                }
+            case .arrow, .line:
+                if args["x1"] == nil && args["y1"] == nil && nums.count >= 4 {
+                    args["x1"] = nums[0]
+                    args["y1"] = nums[1]
+                    args["x2"] = nums[2]
+                    args["y2"] = nums[3]
+                }
+            case .polyline:
+                if args["points"] == nil, let first = remaining.first, first.text.contains(",") {
+                    args["points"] = first.text
+                }
+            }
+        }
+
+        let isClearOnly = (args["clear_existing"] as? Bool) == true
+        guard args["shape"] != nil || isClearOnly else { return nil }
+        return makeTool(rawLine: rawLine, verb: "draw_shape", toolName: "draw_shape", args: args)
+    }
+
+    private static func parseTaskID(_ raw: String) -> Int? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("#") {
+            return Int(trimmed.dropFirst())
+        }
+        return Int(trimmed)
+    }
+
     private static func parseTaskList(rawLine: String, tailTokens: [Token]) -> SkydiveWireCommand? {
         let parsed = splitFlags(tailTokens, recognizedKeys: ["include_completed", "all"])
         var args: [String: Any] = [:]
@@ -800,7 +1057,20 @@ public struct SkydiveWireStreamParser: Sendable {
 
 /// Prompt spec & wire result formatting helpers for `Skydive-Wire v1`.
 public enum SkydiveWire {
-    /// Crisp ~350-token line-DSL specification replacing the 22-tool JSON schema in `.wire` mode.
+    /// Complete set of executor tool names reachable via `SkydiveWireStreamParser`.
+    /// Must stay 100% aligned with `AgentSession.supportedToolNames`.
+    public static let supportedToolNames: Set<String> = [
+        "see_screen", "zoom", "inspect_ui",
+        "click", "type_text", "press_keys", "scroll", "drag",
+        "open_app", "open_url", "wait",
+        "show_card", "clear_cards",
+        "highlight", "clear_highlights", "clear_annotations",
+        "draw_shape", "clear_shapes",
+        "read_memory", "patch_memory",
+        "task_create", "task_update", "task_complete", "task_list"
+    ]
+
+    /// Crisp line-DSL specification covering all 24 executor tools in `.wire` mode.
     public static func wireSystemPromptSection() -> String {
         """
         [SKYDIVE-WIRE v1 PROTOCOL]
@@ -812,7 +1082,7 @@ public enum SkydiveWire {
         - double_click <x y|#id> | right_click <x y|#id>
         - type "text" [submit=true] | type_submit "text"
         - hotkey cmd+e | press return [repeat=2]
-        - scroll dy=-400 [dx=0 at=610,420] | scroll 0 -400
+        - scroll dy=400 [dx=0 at=610,420] | scroll 0 400   (dy > 0 scrolls down, dy < 0 scrolls up; dx > 0 right, dx < 0 left)
         - drag x1 y1 x2 y2
         - open_app "Microsoft Teams"   (Fail-Open: if installed=false, switch to a running browser or open web app via open_url)
         - open_url "https://..."
@@ -820,7 +1090,17 @@ public enum SkydiveWire {
         - see_screen   (capture a fresh 1600px high-detail full-screen screenshot without acting)
         - zoom x y w h   (capture a 1600px high-detail cropped ROI around x y w h — normalized 0–1 or image pixels; next click maps directly onto the zoomed image)
         - inspect_ui ["App"]
-        - highlight #12 | highlight x y w h caption="..." | clear_annotations
+        - draw_shape circle x y radius [color=red line_width=4 fill_opacity=0.15 label="..." duration=0 clear_existing=false]
+        - draw_shape rect x y w h [color=blue ...] | draw_shape arrow x1 y1 x2 y2 [color=cyan ...] | draw_shape line x1 y1 x2 y2 [color=green ...]
+        - draw_shape polyline points="0.4,0.5;0.5,0.35;0.6,0.5" [closed=true color=pink fill_opacity=0.25 line_width=4 label="..."]   (use draw_shape on the live desktop ink canvas whenever the user asks to draw shapes, curves, diagrams, or artwork on screen — never substitute an emoji reply)
+        - clear_shapes | highlight #12 | highlight x y w h caption="..." | clear_highlights | clear_annotations
+        - show_card title="..." body="..." [badge="INSIGHT"] | clear_cards
+        - read_memory [notes.md|memory.md|preferences.md]
+        - patch_memory file=notes.md content="..." [mode=append|replace] | patch_memory patch="*** Begin Patch\\n...\\n*** End Patch"
+        - task_create "标题" [state=active|queued|waiting_input description="..." pending_input_prompt="..." preempt_current=true]
+        - task_update <task_id> [state=active|queued|waiting_input description="..." pending_input_prompt="..." reason=...]
+        - task_complete [<task_id>] [state=done|failed|cancelled summary="..." reason=...]
+        - task_list [include_completed=true]
         - say "面向用户的简短中文回复"   (HUD text only, never spoken; when listing multiple items such as meetings, todos, search results, or steps, use `\n` line breaks and one `- ` bullet per item inside the quotes, e.g. `say "本周三（12月23日）会议：\n- **11:00–11:25** bi-day voice agent dev sync\n- **14:05–15:00** AI Productivity Series - MAI"`)
         - done ["完成总结"]   (MUST end turn when no more actions are needed)
 
@@ -828,7 +1108,7 @@ public enum SkydiveWire {
         - Prefer `hotkey`, direct native pixel/normalized `click x y`, or `inspect_ui` + `click #id`.
         - Every action and `wait` already attaches a fresh post-action screenshot — NEVER emit `see_screen` immediately after `open_app`, `wait`, or another action.
         - For overview queries (calendars, lists, tables), read directly from the full-screen or `zoom` screenshot; only click individual items when essential titles or times are truncated, and do not waste turns clicking blank space to dismiss popovers between items.
-        - NEVER emit `done` in the same response as `see_screen`, `zoom`, or `inspect_ui` — inspect the returned result and screenshot first before deciding.
+        - NEVER emit `done` in the same response as `see_screen`, `zoom`, `inspect_ui`, `wait`, `read_memory`, or `task_list` — inspect the returned result and screenshot first before deciding.
         - Never emit `done` in the same response if you still need to inspect the `[WIRE_RESULTS]` screenshot.
         - Post-click screenshots show a RED CROSSHAIR reticle at where the last click landed plus `landed_on` AX feedback; if it missed, self-correct on the next turn.
         """

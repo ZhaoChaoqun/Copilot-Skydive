@@ -61,6 +61,7 @@ public enum DrawnShapeKind: String, Codable, CaseIterable, Sendable {
     case rect
     case arrow
     case line
+    case polyline
 
     public static func parse(_ raw: String) -> DrawnShapeKind? {
         switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
@@ -72,6 +73,8 @@ public enum DrawnShapeKind: String, Codable, CaseIterable, Sendable {
             return .arrow
         case "line", "segment", "直线", "线段":
             return .line
+        case "polyline", "polygon", "path", "curve", "折线", "多边形", "曲线":
+            return .polyline
         default:
             return nil
         }
@@ -191,6 +194,8 @@ public struct DrawnShape: Identifiable, Equatable, Codable, Sendable {
     public let rect: CGRect?
     public let startPoint: CGPoint?
     public let endPoint: CGPoint?
+    public let points: [CGPoint]?
+    public let closed: Bool
     public let label: String
     public let durationSeconds: Double?
     public let createdAt: Date
@@ -206,6 +211,8 @@ public struct DrawnShape: Identifiable, Equatable, Codable, Sendable {
         rect: CGRect? = nil,
         startPoint: CGPoint? = nil,
         endPoint: CGPoint? = nil,
+        points: [CGPoint]? = nil,
+        closed: Bool = false,
         label: String = "",
         durationSeconds: Double? = nil,
         createdAt: Date = Date()
@@ -220,6 +227,8 @@ public struct DrawnShape: Identifiable, Equatable, Codable, Sendable {
         self.rect = rect
         self.startPoint = startPoint
         self.endPoint = endPoint
+        self.points = points
+        self.closed = closed
         self.label = label
         self.durationSeconds = durationSeconds
         self.createdAt = createdAt
@@ -247,7 +256,12 @@ public enum ShapeGeometryResolver {
         let rawLineWidth = number(args["line_width"]) ?? 4.0
         let lineWidth = CGFloat(min(24.0, max(1.0, rawLineWidth)))
         let fillBool = args["fill"] as? Bool
-        let defaultFill: Double = (kind == .circle || kind == .rect) ? ((fillBool == false) ? 0.0 : 0.10) : 0.0
+        let rawKindLower = rawKind.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let closedFlag = (args["closed"] as? Bool)
+            ?? (rawKindLower == "polygon" || rawKindLower == "多边形")
+        let defaultFill: Double = (kind == .circle || kind == .rect || (kind == .polyline && closedFlag))
+            ? ((fillBool == false) ? 0.0 : 0.10)
+            : 0.0
         let rawFillOpacity = number(args["fill_opacity"]) ?? defaultFill
         let fillOpacity = min(0.85, max(0.0, rawFillOpacity))
         let label = ((args["label"] as? String) ?? (args["caption"] as? String) ?? "")
@@ -263,8 +277,10 @@ public enum ShapeGeometryResolver {
         let y1 = number(args["y1"]) ?? number(args["from_y"]) ?? number(args["start_y"])
         let x2 = number(args["x2"]) ?? number(args["to_x"]) ?? number(args["end_x"])
         let y2 = number(args["y2"]) ?? number(args["to_y"]) ?? number(args["end_y"])
+        let rawPoints = parseRawPoints(args["points"])
 
-        let allNumeric = [x, y, radiusArg, widthArg, heightArg, x1, y1, x2, y2].compactMap { $0 }
+        let pointNumeric = rawPoints.flatMap { [$0.x, $0.y] }
+        let allNumeric = [x, y, radiusArg, widthArg, heightArg, x1, y1, x2, y2].compactMap { $0 } + pointNumeric
         let space = resolveCoordinateSpace(
             explicit: args["coordinate_space"] as? String,
             values: allNumeric,
@@ -432,7 +448,76 @@ public enum ShapeGeometryResolver {
                 label: label,
                 durationSeconds: duration
             ))
+
+        case .polyline:
+            guard rawPoints.count >= 2 else {
+                return .failure(.invalidPolylinePoints)
+            }
+            let mapped = rawPoints.map { mapPoint(px: $0.x, py: $0.y) }
+            let xs = mapped.map(\.x)
+            let ys = mapped.map(\.y)
+            let minX = xs.min() ?? 0
+            let maxX = xs.max() ?? 0
+            let minY = ys.min() ?? 0
+            let maxY = ys.max() ?? 0
+            let bounds = CGRect(
+                x: minX,
+                y: minY,
+                width: max(2.0, maxX - minX),
+                height: max(2.0, maxY - minY)
+            )
+            let center = CGPoint(x: bounds.midX, y: bounds.midY)
+            return .success(DrawnShape(
+                kind: .polyline,
+                color: color,
+                lineWidth: lineWidth,
+                fillOpacity: closedFlag ? fillOpacity : 0.0,
+                center: center,
+                rect: bounds,
+                startPoint: mapped.first,
+                endPoint: mapped.last,
+                points: mapped,
+                closed: closedFlag,
+                label: label,
+                durationSeconds: duration
+            ))
         }
+    }
+
+    /// Parses polyline points from either a JSON array (`[[x, y], ...]` / `[{"x": ..., "y": ...}]`)
+    /// or compact Wire string syntax (`"x1,y1;x2,y2;x3,y3"`).
+    private static func parseRawPoints(_ raw: Any?) -> [(x: Double, y: Double)] {
+        if let str = raw as? String {
+            return str
+                .split(whereSeparator: { $0 == ";" || $0 == "|" })
+                .compactMap { seg -> (x: Double, y: Double)? in
+                    let cleaned = seg.trimmingCharacters(in: CharacterSet(charactersIn: "()[] \t\n\r"))
+                    let parts = cleaned.split(separator: ",")
+                    guard parts.count == 2,
+                          let x = Double(parts[0].trimmingCharacters(in: .whitespaces)),
+                          let y = Double(parts[1].trimmingCharacters(in: .whitespaces)),
+                          x.isFinite, y.isFinite else {
+                        return nil
+                    }
+                    return (x, y)
+                }
+        }
+        if let arr = raw as? [Any] {
+            return arr.compactMap { item -> (x: Double, y: Double)? in
+                if let pair = item as? [Any], pair.count >= 2,
+                   let x = number(pair[0]), let y = number(pair[1]),
+                   x.isFinite, y.isFinite {
+                    return (x, y)
+                }
+                if let dict = item as? [String: Any],
+                   let x = number(dict["x"]), let y = number(dict["y"]),
+                   x.isFinite, y.isFinite {
+                    return (x, y)
+                }
+                return nil
+            }
+        }
+        return []
     }
 
     private static func resolveCoordinateSpace(
@@ -493,11 +578,14 @@ public enum ShapeGeometryResolver {
 
 public enum ShapeResolutionError: LocalizedError, Equatable {
     case invalidShapeKind(String)
+    case invalidPolylinePoints
 
     public var errorDescription: String? {
         switch self {
         case .invalidShapeKind(let raw):
-            return "不支持的图形类型：\(raw.isEmpty ? "(empty)" : raw)，请使用 circle / rect / arrow / line"
+            return "不支持的图形类型：\(raw.isEmpty ? "(empty)" : raw)，请使用 circle / rect / arrow / line / polyline"
+        case .invalidPolylinePoints:
+            return "polyline 至少需要 2 个坐标点（如 points=\"0.4,0.5;0.5,0.35;0.6,0.5\"）"
         }
     }
 }
@@ -624,8 +712,10 @@ public final class AppState: ObservableObject {
         }
     }
 
+    public static let maxDrawnShapes = 64
+
     public func addShape(_ shape: DrawnShape) {
-        if drawnShapes.count >= 24 {
+        if drawnShapes.count >= Self.maxDrawnShapes {
             let removed = drawnShapes.removeFirst()
             shapeExpiryTasks[removed.id]?.cancel()
             shapeExpiryTasks.removeValue(forKey: removed.id)
