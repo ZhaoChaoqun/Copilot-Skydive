@@ -218,18 +218,18 @@ final class UILayoutAndAppearanceTests: XCTestCase {
     }
 
     func testVoiceHotkeyDefaultAndEnvConfigOverrides() {
-        // Default: Option + Shift + Space (⌥⇧Space) — avoids native ChatGPT Skydive (⌥Space) & macOS input switch (⌃Space)
+        // Default: Control + Option + Space (⌃⌥Space) — avoids Sogou Shift+Space, Copilot App ⌥Space & macOS ⌃Space
         let defaultConfig = EnvConfig(values: [:])
         XCTAssertEqual(defaultConfig.voiceHotkey.keyCode, UInt32(kVK_Space))
-        XCTAssertEqual(defaultConfig.voiceHotkey.carbonModifiers, UInt32(optionKey | shiftKey))
-        XCTAssertEqual(defaultConfig.voiceHotkeyDisplayLabel, "⌥⇧Space")
-        XCTAssertEqual(defaultConfig.voiceHotkey.normalizedRaw, "opt+shift+space")
+        XCTAssertEqual(defaultConfig.voiceHotkey.carbonModifiers, UInt32(controlKey | optionKey))
+        XCTAssertEqual(defaultConfig.voiceHotkeyDisplayLabel, "⌃⌥Space")
+        XCTAssertEqual(defaultConfig.voiceHotkey.normalizedRaw, "ctrl+opt+space")
 
         // Flexible text & symbol inputs
-        let humanReadable = EnvConfig(values: ["SKYDIVE_VOICE_HOTKEY": "Option + Shift + Space"])
+        let humanReadable = EnvConfig(values: ["SKYDIVE_VOICE_HOTKEY": "Control + Option + Space"])
         XCTAssertEqual(humanReadable.voiceHotkey, VoiceHotkeySpec.defaultSpec)
 
-        let symbolInput = EnvConfig(values: ["SKYDIVE_VOICE_HOTKEY": "⌥⇧Space"])
+        let symbolInput = EnvConfig(values: ["SKYDIVE_VOICE_HOTKEY": "⌃⌥Space"])
         XCTAssertEqual(symbolInput.voiceHotkey, VoiceHotkeySpec.defaultSpec)
 
         let ctrlShiftSpace = EnvConfig(values: ["SKYDIVE_VOICE_HOTKEY": "ctrl+shift+space"])
@@ -252,7 +252,7 @@ final class UILayoutAndAppearanceTests: XCTestCase {
         XCTAssertEqual(cmdShiftV.voiceHotkey.carbonModifiers, UInt32(cmdKey | shiftKey))
         XCTAssertEqual(cmdShiftV.voiceHotkeyDisplayLabel, "⇧⌘V")
 
-        // Invalid or bare-key values fall back safely to default ⌥⇧Space
+        // Invalid or bare-key values fall back safely to default ⌃⌥Space
         XCTAssertEqual(VoiceHotkeySpec.parse(""), VoiceHotkeySpec.defaultSpec)
         XCTAssertEqual(VoiceHotkeySpec.parse("space"), VoiceHotkeySpec.defaultSpec)
         XCTAssertEqual(VoiceHotkeySpec.parse("opt+notakey"), VoiceHotkeySpec.defaultSpec)
@@ -269,7 +269,7 @@ final class UILayoutAndAppearanceTests: XCTestCase {
             onFocusText: {}
         )
         XCTAssertEqual(defaultMenuBar.voiceHotkey, VoiceHotkeySpec.defaultSpec)
-        XCTAssertTrue((defaultMenuBar.voiceMenuTitle ?? "").contains("⌥⇧Space"))
+        XCTAssertTrue((defaultMenuBar.voiceMenuTitle ?? "").contains("⌃⌥Space"))
         XCTAssertFalse((defaultMenuBar.voiceMenuTitle ?? "").contains("(⌥Space)"))
 
         let customConfig = EnvConfig(values: ["SKYDIVE_VOICE_HOTKEY": "ctrl+shift+space"])
@@ -282,7 +282,7 @@ final class UILayoutAndAppearanceTests: XCTestCase {
         XCTAssertTrue((customMenuBar.voiceMenuTitle ?? "").contains("⌃⇧Space"))
 
         let defaultMic = VoiceMicButtonPresentation.resolve(isVoiceActive: false, isMuted: false)
-        XCTAssertTrue(defaultMic.helpText.contains("⌥⇧Space"))
+        XCTAssertTrue(defaultMic.helpText.contains("⌃⌥Space"))
         let customMic = VoiceMicButtonPresentation.resolve(
             isVoiceActive: true,
             isMuted: false,

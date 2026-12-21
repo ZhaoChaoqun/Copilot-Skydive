@@ -2439,5 +2439,51 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         XCTAssertTrue(wireResults.contains("4. [OK] scroll dy=400"))
         XCTAssertFalse(wireResults.contains("5. ["), "Dropped duplicates must NOT appear in [WIRE_RESULTS]")
     }
+
+    @MainActor
+    func testScreenHistoryReusesSharedStepJPEGAndEmptyStyleResetHidesPlatter() throws {
+        // 1. ScreenHistoryArchive.record(existingFileURL:) reuses the single shared JPEG without writing a duplicate history_NNNN.jpg
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("skydive-shared-frame-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let sharedURL = dir.appendingPathComponent("step-001-post.jpg")
+        let jpegBytes = Data([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0xFF, 0xD9])
+        try jpegBytes.write(to: sharedURL)
+
+        let archive = ScreenHistoryArchive(directory: dir)
+        let entry = try XCTUnwrap(archive.record(
+            jpegData: jpegBytes,
+            app: "Microsoft Teams",
+            action: "click 0.5 0.5",
+            existingFileURL: sharedURL
+        ))
+        XCTAssertEqual(entry.fileURL, sharedURL)
+        let filesInDir = try FileManager.default.contentsOfDirectory(atPath: dir.path)
+        XCTAssertEqual(filesInDir, ["step-001-post.jpg"], "Must NOT create a duplicate history_0001.jpg when existingFileURL is provided")
+
+        // 2. style_answer reset=true with empty streamingAnswer keeps showAnswerPlatter == false (no empty ghost pill)
+        let state = AppState()
+        state.clearShapes()
+        state.dismissAnswerPlatter()
+        state.applyAnswerStyle(reset: true)
+        XCTAssertFalse(state.showAnswerPlatter)
+        XCTAssertEqual(state.streamingAnswer, "")
+
+        // 3. DesktopEnvironment injects cleanly via AgentSession.init(environment:)
+        let envSession = AgentSession(
+            state: state,
+            config: EnvConfig(values: [:]),
+            realtime: RecordingMockTransport(),
+            telemetry: TelemetryLogger(enabledOverride: false),
+            taskStore: try TaskStore(inMemory: true),
+            autoSessionRecording: false,
+            environment: DesktopEnvironment(
+                frontmostApp: { ("Finder", "com.apple.finder", 100) }
+            )
+        )
+        XCTAssertEqual(envSession.screenHistory.count, 0)
+    }
 }
 

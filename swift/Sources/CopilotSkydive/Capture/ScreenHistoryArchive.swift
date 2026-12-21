@@ -73,6 +73,7 @@ public final class ScreenHistoryArchive: @unchecked Sendable {
     public static let maxHintChars: Int = 120
 
     private let lock = NSLock()
+    private let ioQueue = DispatchQueue(label: "com.copilot.skydive.screenhistory.io", qos: .utility)
     private var storageDirectory: URL
     private var ownsStorageDirectory: Bool
     private let maxStoredFrames: Int
@@ -131,7 +132,9 @@ public final class ScreenHistoryArchive: @unchecked Sendable {
         return entries
     }
 
-    /// Writes `jpegData` to disk under a monotonic `#seq` and indexes its metadata in RAM.
+    /// Indexes a screenshot under a monotonic `#seq` in RAM.
+    /// Reuses `existingFileURL` when the single shared step JPEG was already persisted on disk (zero duplicate copy);
+    /// otherwise writes to the archive directory off the main thread.
     @discardableResult
     public func record(
         jpegData: Data,
@@ -139,7 +142,8 @@ public final class ScreenHistoryArchive: @unchecked Sendable {
         windowTitle: String = "",
         action: String,
         hint: String = "",
-        at date: Date = Date()
+        at date: Date = Date(),
+        existingFileURL: URL? = nil
     ) -> ScreenHistoryEntry? {
         guard !jpegData.isEmpty else { return nil }
 
@@ -156,13 +160,22 @@ public final class ScreenHistoryArchive: @unchecked Sendable {
         let elapsed = max(0, Int(date.timeIntervalSince(sessionStart).rounded()))
         lock.unlock()
 
-        let fileName = String(format: "history_%04d.jpg", seq)
-        let fileURL = dir.appendingPathComponent(fileName)
-        do {
-            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            try jpegData.write(to: fileURL, options: .atomic)
-        } catch {
-            return nil
+        let fileURL: URL
+        if let existingFileURL {
+            fileURL = existingFileURL
+        } else {
+            let fileName = String(format: "history_%04d.jpg", seq)
+            let targetURL = dir.appendingPathComponent(fileName)
+            fileURL = targetURL
+            let writeBlock = {
+                try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                try? jpegData.write(to: targetURL, options: .atomic)
+            }
+            if TelemetryLogger.isRunningUnderXCTest {
+                ioQueue.sync(execute: writeBlock)
+            } else {
+                ioQueue.async(execute: writeBlock)
+            }
         }
 
         let entry = ScreenHistoryEntry(
@@ -182,14 +195,16 @@ public final class ScreenHistoryArchive: @unchecked Sendable {
         entries.append(entry)
         if entries.count > maxStoredFrames {
             let removed = entries.removeFirst()
-            if ownsStorageDirectory {
+            if ownsStorageDirectory && existingFileURL == nil {
                 evictedURL = removed.fileURL
             }
         }
         lock.unlock()
 
         if let evictedURL {
-            try? FileManager.default.removeItem(at: evictedURL)
+            ioQueue.async {
+                try? FileManager.default.removeItem(at: evictedURL)
+            }
         }
         return entry
     }

@@ -465,7 +465,7 @@ public final class MenuBarController: NSObject {
     private func setupHotKeyManager() {
         let hotkey = config.voiceHotkey
         let bindings: [GlobalHotKeyMatcher.Binding] = [
-            // Configurable Voice summon hotkey (default Option + Shift + Space / ⌥⇧Space) -> Toggle Voice
+            // Configurable Voice summon hotkey (default Control + Option + Space / ⌃⌥Space) -> Toggle Voice
             GlobalHotKeyMatcher.Binding(
                 id: voiceHotKeyID,
                 keyCode: hotkey.keyCode,

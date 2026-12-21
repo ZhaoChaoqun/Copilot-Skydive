@@ -73,7 +73,7 @@ public final class DesktopCanvasPanelController {
         static let padBottom: CGFloat = 32
 
         static let answerWidth: CGFloat = 540
-        static let answerMinHeight: CGFloat = 44
+        static let answerMinHeight: CGFloat = 36
         static let answerMaxHeight: CGFloat = 420
 
         static let cardsWidth: CGFloat = 304
@@ -1002,7 +1002,7 @@ private struct ClickRippleView: View {
     }
 }
 
-// MARK: - 2. Restylable Compact High-Contrast Answer Pill View
+// MARK: - 2. Restylable Tight High-Contrast Answer Pill View
 
 private struct AnswerPlatterRootView: View {
     @Environment(\.colorScheme) private var colorScheme
@@ -1018,18 +1018,34 @@ private struct AnswerPlatterRootView: View {
     @State private var copiedRecently = false
     @State private var isHoveringCopy = false
     @State private var isHoveringClose = false
+    @State private var intrinsicHeight: CGFloat = 40
 
-    private func highContrastBacking(palette: GlassPalette) -> Color {
-        switch AnswerStyleResolver.backingTone(for: state.answerTextColor) {
-        case .darkHighContrast:
-            return Color(red: 0.07, green: 0.09, blue: 0.13).opacity(0.82)
-        case .lightHighContrast:
-            return Color.white.opacity(0.90)
-        case .adaptive:
-            return palette.isDark
-                ? Color(red: 0.08, green: 0.10, blue: 0.15).opacity(0.76)
-                : Color.white.opacity(0.86)
-        }
+    private var usesLightBacking: Bool {
+        AnswerStyleResolver.backingTone(for: state.answerTextColor) == .lightHighContrast
+    }
+
+    private var backingFill: Color {
+        usesLightBacking
+            ? Color.white.opacity(0.94)
+            : Color(red: 0.06, green: 0.07, blue: 0.09).opacity(0.92)
+    }
+
+    private var backingBorder: Color {
+        usesLightBacking
+            ? Color.black.opacity(0.12)
+            : Color.white.opacity(0.14)
+    }
+
+    private var hoverButtonForeground: Color {
+        usesLightBacking ? Color.black.opacity(0.80) : Color.white.opacity(0.88)
+    }
+
+    private var hoverButtonFill: Color {
+        usesLightBacking ? Color.black.opacity(0.08) : Color.white.opacity(0.14)
+    }
+
+    private var hoverButtonHoverFill: Color {
+        usesLightBacking ? Color.black.opacity(0.16) : Color.white.opacity(0.24)
     }
 
     private var fontWeight: Font.Weight {
@@ -1041,11 +1057,11 @@ private struct AnswerPlatterRootView: View {
     }
 
     private var verticalPadding: CGFloat {
-        state.answerFontSize >= 28 ? 14 : 11
+        state.answerFontSize >= 28 ? 13 : 9
     }
 
     private var cornerRadius: CGFloat {
-        state.answerFontSize >= 28 ? 22 : 18
+        state.answerFontSize >= 28 ? 20 : 16
     }
 
     private func styledAnswerText(palette: GlassPalette) -> some View {
@@ -1053,107 +1069,122 @@ private struct AnswerPlatterRootView: View {
         return markdownText(state.streamingAnswer)
             .font(.system(size: state.answerFontSize, weight: fontWeight, design: .rounded))
             .foregroundStyle(resolvedColor)
-            .lineSpacing(max(4.0, state.answerFontSize * 0.24))
+            .lineSpacing(max(3.5, state.answerFontSize * 0.22))
             .multilineTextAlignment(.leading)
             .textSelection(.enabled)
     }
 
     var body: some View {
         let palette = GlassPalette(colorScheme)
-        let backingColor = highContrastBacking(palette: palette)
         let springAnim = Animation.spring(response: 0.34, dampingFraction: 0.80)
+        let needsScroll = intrinsicHeight > maxBodyHeight
 
-        ViewThatFits(in: .vertical) {
+        ZStack(alignment: .top) {
+            // Intrinsic unbounded text measurement (independent of current NSPanel height so shrinking works immediately)
             styledAnswerText(palette: palette)
                 .padding(.horizontal, horizontalPadding)
                 .padding(.vertical, verticalPadding)
                 .fixedSize(horizontal: false, vertical: true)
-                .frame(minWidth: 108, maxWidth: platterWidth, alignment: .leading)
+                .frame(maxWidth: platterWidth)
+                .hidden()
+                .allowsHitTesting(false)
+                .background(
+                    GeometryReader { geo in
+                        Color.clear
+                            .preference(key: PlatterHeightPreferenceKey.self, value: geo.size.height)
+                    }
+                )
 
-            ScrollView(.vertical, showsIndicators: true) {
-                styledAnswerText(palette: palette)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, horizontalPadding)
-                    .padding(.vertical, verticalPadding)
-            }
-            .frame(width: platterWidth, height: maxBodyHeight)
-        }
-        .frame(maxHeight: maxBodyHeight)
-        .background(
-            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                .fill(backingColor)
-        )
-        .overlay(alignment: .topTrailing) {
-            HStack(spacing: 4) {
-                Button {
-                    copyAnswerToPasteboard()
-                } label: {
-                    Image(systemName: copiedRecently ? "checkmark" : "doc.on.doc")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(copiedRecently ? palette.accentGreen : palette.iconPrimary)
-                        .frame(width: 22, height: 22)
-                        .background(.ultraThinMaterial, in: Circle())
-                        .background(
-                            Circle()
-                                .fill(isHoveringCopy ? palette.controlHoverFill : palette.controlFill)
-                        )
-                        .overlay(Circle().strokeBorder(palette.controlBorder, lineWidth: 0.75))
-                }
-                .buttonStyle(.plain)
-                .onHover { hovering in
-                    withAnimation(.easeOut(duration: 0.14)) {
-                        isHoveringCopy = hovering
+            Group {
+                if needsScroll {
+                    ScrollView(.vertical, showsIndicators: true) {
+                        styledAnswerText(palette: palette)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, horizontalPadding)
+                            .padding(.vertical, verticalPadding)
                     }
+                    .frame(width: platterWidth, height: maxBodyHeight)
+                } else {
+                    styledAnswerText(palette: palette)
+                        .padding(.horizontal, horizontalPadding)
+                        .padding(.vertical, verticalPadding)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: platterWidth)
                 }
-                .help("复制回答内容")
+            }
+            .background(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .fill(backingFill)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .strokeBorder(backingBorder, lineWidth: 0.85)
+            )
+            .shadow(color: Color.black.opacity(0.28), radius: 14, x: 0, y: 6)
+            .overlay(alignment: .topTrailing) {
+                HStack(spacing: 4) {
+                    Button {
+                        copyAnswerToPasteboard()
+                    } label: {
+                        Image(systemName: copiedRecently ? "checkmark" : "doc.on.doc")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(copiedRecently ? palette.accentGreen : hoverButtonForeground)
+                            .frame(width: 22, height: 22)
+                            .background(
+                                Circle()
+                                    .fill(isHoveringCopy ? hoverButtonHoverFill : hoverButtonFill)
+                            )
+                            .overlay(Circle().strokeBorder(backingBorder, lineWidth: 0.7))
+                    }
+                    .buttonStyle(.plain)
+                    .onHover { hovering in
+                        withAnimation(.easeOut(duration: 0.14)) {
+                            isHoveringCopy = hovering
+                        }
+                    }
+                    .help("复制回答内容")
 
-                Button {
-                    withAnimation(.easeOut(duration: 0.18)) {
-                        state.dismissAnswerPlatter()
+                    Button {
+                        withAnimation(.easeOut(duration: 0.18)) {
+                            state.dismissAnswerPlatter()
+                        }
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(hoverButtonForeground)
+                            .frame(width: 22, height: 22)
+                            .background(
+                                Circle()
+                                    .fill(isHoveringClose ? hoverButtonHoverFill : hoverButtonFill)
+                            )
+                            .overlay(Circle().strokeBorder(backingBorder, lineWidth: 0.7))
                     }
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundStyle(palette.iconPrimary)
-                        .frame(width: 22, height: 22)
-                        .background(.ultraThinMaterial, in: Circle())
-                        .background(
-                            Circle()
-                                .fill(isHoveringClose ? palette.controlHoverFill : palette.controlFill)
-                        )
-                        .overlay(Circle().strokeBorder(palette.controlBorder, lineWidth: 0.75))
-                }
-                .buttonStyle(.plain)
-                .onHover { hovering in
-                    withAnimation(.easeOut(duration: 0.14)) {
-                        isHoveringClose = hovering
+                    .buttonStyle(.plain)
+                    .onHover { hovering in
+                        withAnimation(.easeOut(duration: 0.14)) {
+                            isHoveringClose = hovering
+                        }
                     }
+                    .help("关闭回答卡片")
                 }
-                .help("关闭回答卡片")
+                .padding(.top, 6)
+                .padding(.trailing, 6)
+                .opacity(isHoveringPlatter || copiedRecently ? 1 : 0)
+                .allowsHitTesting(isHoveringPlatter || copiedRecently)
+                .animation(.easeOut(duration: 0.16), value: isHoveringPlatter)
             }
-            .padding(.top, 7)
-            .padding(.trailing, 7)
-            .opacity(isHoveringPlatter || copiedRecently ? 1 : 0)
-            .allowsHitTesting(isHoveringPlatter || copiedRecently)
-            .animation(.easeOut(duration: 0.16), value: isHoveringPlatter)
-        }
-        .liquidGlassPlatter(cornerRadius: cornerRadius, tint: nil, interactive: true)
-        .animation(springAnim, value: state.answerFontSize)
-        .animation(springAnim, value: state.answerTextColor)
-        .animation(springAnim, value: state.answerBold)
-        .animation(springAnim, value: state.streamingAnswer)
-        .onHover { hovering in
-            isHoveringPlatter = hovering
-        }
-        .background(
-            GeometryReader { geo in
-                Color.clear
-                    .preference(key: PlatterHeightPreferenceKey.self, value: geo.size.height)
+            .animation(springAnim, value: state.answerFontSize)
+            .animation(springAnim, value: state.answerTextColor)
+            .animation(springAnim, value: state.answerBold)
+            .animation(springAnim, value: state.streamingAnswer)
+            .onHover { hovering in
+                isHoveringPlatter = hovering
             }
-        )
+        }
         .onPreferenceChange(PlatterHeightPreferenceKey.self) { height in
             if height > 1 {
-                onHeightMeasured(height)
+                intrinsicHeight = height
+                onHeightMeasured(min(height, maxBodyHeight))
             }
         }
         .padding(.leading, padX)
@@ -1355,7 +1386,8 @@ private struct ClearAllCardsChip: View {
 private struct PlatterHeightPreferenceKey: PreferenceKey {
     static let defaultValue: CGFloat = 0
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
-        value = max(value, nextValue())
+        let next = nextValue()
+        if next > 0 { value = next }
     }
 }
 

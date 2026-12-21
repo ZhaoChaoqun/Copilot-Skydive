@@ -1,0 +1,92 @@
+import CoreGraphics
+import Foundation
+
+/// Consolidated desktop OS / test-double dependency bag injected into `AgentSession`.
+/// Production uses `.live` (all closures `nil`, dispatching directly to native macOS APIs);
+/// unit tests override only the specific OS boundaries they want to control deterministically.
+public struct DesktopEnvironment: Sendable {
+    public static let live = DesktopEnvironment()
+
+    public var captureFrame: (@Sendable (Bool) async -> CapturedFrame?)?
+    public var captureFrameWithWidth: (@Sendable (Bool, Int) async -> CapturedFrame?)?
+    public var frontmostAppProvider: (@Sendable () -> AppIdentity)?
+    public var testTool: (@Sendable (String, [String: Any]) async -> [String: Any]?)?
+    public var micPermission: (@Sendable () async -> Bool)?
+    public var audioStart: (@Sendable () throws -> Void)?
+    public var dockCheck: (@Sendable (CGPoint) -> Bool)?
+    public var clickAction: (@Sendable (CGPoint, String, Int, [String]) async -> Void)?
+    public var hoverAction: (@Sendable (CGPoint) async -> Void)?
+    public var readClipboard: (@Sendable () -> String?)?
+    public var writeClipboard: (@Sendable (String) -> Void)?
+    public var focusWindow: (@Sendable (String, String?, Int?) async -> Result<(app: String, title: String, pid: pid_t), NSError>)?
+    public var frontmostApp: (@Sendable () -> (name: String, bundleID: String, pid: pid_t))?
+    public var frontmostWindowTitle: (@Sendable (pid_t) -> String?)?
+    public var activeWindow: (@Sendable (pid_t) -> CGRect?)?
+    public var openApp: (@Sendable (String) async -> Result<String, NSError>)?
+    public var runningBrowsers: (@Sendable () -> [String])?
+    public var listWindows: (@Sendable () -> [WindowEntry])?
+    public var typeTextAction: (@Sendable (String, Bool) async -> Bool)?
+    public var pressKeysAction: (@Sendable (String, Int) async -> Bool)?
+    public var scrollAction: (@Sendable (CGPoint?, Int, Int) async -> Void)?
+    public var lumaChanged: (@Sendable () async -> Bool)?
+    public var interruptCheck: (@Sendable () -> String?)?
+    public var ensureExternalFocus: (@Sendable () async -> Bool)?
+    public var postActionSleep: (@Sendable (UInt64) async -> Void)?
+    public var textInputGate: (@Sendable (pid_t?) -> ActionGateDecision)?
+
+    public init(
+        captureFrame: (@Sendable (Bool) async -> CapturedFrame?)? = nil,
+        captureFrameWithWidth: (@Sendable (Bool, Int) async -> CapturedFrame?)? = nil,
+        frontmostAppProvider: (@Sendable () -> AppIdentity)? = nil,
+        testTool: (@Sendable (String, [String: Any]) async -> [String: Any]?)? = nil,
+        micPermission: (@Sendable () async -> Bool)? = nil,
+        audioStart: (@Sendable () throws -> Void)? = nil,
+        dockCheck: (@Sendable (CGPoint) -> Bool)? = nil,
+        clickAction: (@Sendable (CGPoint, String, Int, [String]) async -> Void)? = nil,
+        hoverAction: (@Sendable (CGPoint) async -> Void)? = nil,
+        readClipboard: (@Sendable () -> String?)? = nil,
+        writeClipboard: (@Sendable (String) -> Void)? = nil,
+        focusWindow: (@Sendable (String, String?, Int?) async -> Result<(app: String, title: String, pid: pid_t), NSError>)? = nil,
+        frontmostApp: (@Sendable () -> (name: String, bundleID: String, pid: pid_t))? = nil,
+        frontmostWindowTitle: (@Sendable (pid_t) -> String?)? = nil,
+        activeWindow: (@Sendable (pid_t) -> CGRect?)? = nil,
+        openApp: (@Sendable (String) async -> Result<String, NSError>)? = nil,
+        runningBrowsers: (@Sendable () -> [String])? = nil,
+        listWindows: (@Sendable () -> [WindowEntry])? = nil,
+        typeTextAction: (@Sendable (String, Bool) async -> Bool)? = nil,
+        pressKeysAction: (@Sendable (String, Int) async -> Bool)? = nil,
+        scrollAction: (@Sendable (CGPoint?, Int, Int) async -> Void)? = nil,
+        lumaChanged: (@Sendable () async -> Bool)? = nil,
+        interruptCheck: (@Sendable () -> String?)? = nil,
+        ensureExternalFocus: (@Sendable () async -> Bool)? = nil,
+        postActionSleep: (@Sendable (UInt64) async -> Void)? = nil,
+        textInputGate: (@Sendable (pid_t?) -> ActionGateDecision)? = nil
+    ) {
+        self.captureFrame = captureFrame
+        self.captureFrameWithWidth = captureFrameWithWidth
+        self.frontmostAppProvider = frontmostAppProvider
+        self.testTool = testTool
+        self.micPermission = micPermission
+        self.audioStart = audioStart
+        self.dockCheck = dockCheck
+        self.clickAction = clickAction
+        self.hoverAction = hoverAction
+        self.readClipboard = readClipboard
+        self.writeClipboard = writeClipboard
+        self.focusWindow = focusWindow
+        self.frontmostApp = frontmostApp
+        self.frontmostWindowTitle = frontmostWindowTitle
+        self.activeWindow = activeWindow
+        self.openApp = openApp
+        self.runningBrowsers = runningBrowsers
+        self.listWindows = listWindows
+        self.typeTextAction = typeTextAction
+        self.pressKeysAction = pressKeysAction
+        self.scrollAction = scrollAction
+        self.lumaChanged = lumaChanged
+        self.interruptCheck = interruptCheck
+        self.ensureExternalFocus = ensureExternalFocus
+        self.postActionSleep = postActionSleep
+        self.textInputGate = textInputGate
+    }
+}
