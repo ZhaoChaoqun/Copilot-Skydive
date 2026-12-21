@@ -437,13 +437,16 @@ final class DrawShapeAndEvalTests: XCTestCase {
 
     func testEvalJudgeResponseParsingAndUnconfiguredGracefulSkip() async {
         let model = EvalJudge.resolveModel(config: EnvConfig(values: [
-            "SKYDIVE_GROUNDER": "holo:local,chat:gpt-5.4-mini"
+            "SKYDIVE_TERRA_MODEL": "gpt-6.1-terra-custom"
         ]))
-        XCTAssertEqual(model, "gpt-5.4-mini")
+        XCTAssertEqual(model, "gpt-6.1-terra-custom")
+
+        let defaultModel = EvalJudge.resolveModel(config: EnvConfig(values: [:]))
+        XCTAssertEqual(defaultModel, "gpt-6.1-terra")
 
         let explicitModel = EvalJudge.resolveModel(config: EnvConfig(values: [
             "SKYDIVE_EVAL_JUDGE_MODEL": "gpt-5.4",
-            "SKYDIVE_GROUNDER": "chat:gpt-5.4-mini"
+            "SKYDIVE_TERRA_MODEL": "gpt-6.1-terra-custom"
         ]))
         XCTAssertEqual(explicitModel, "gpt-5.4")
 

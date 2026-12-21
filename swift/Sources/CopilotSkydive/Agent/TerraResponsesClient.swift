@@ -166,18 +166,20 @@ public enum TerraConversationItem: Sendable, Equatable {
     case functionCallOutput(callID: String, outputJSON: String)
 }
 
-/// Manages structured conversation turns for Azure `/openai/v1/responses` with client-side
-/// sliding screenshot pruning and stable prefix ordering for maximum Azure Prompt Cache hit rate.
+/// Manages structured conversation turns for Azure `/openai/v1/responses` with append-only
+/// prefix immutability by default (`maxRetainedScreenshots == nil`) so Azure Prompt Cache
+/// prefix matching is never invalidated mid-task. Optional sliding pruning activates only when
+/// an explicit positive `maxRetainedScreenshots` cap is configured.
 public struct TerraConversationWindow: Sendable, Equatable {
     public static let prunedScreenshotMarker = "[previous screenshot pruned]"
-    public static let defaultMaxRetainedScreenshots = 2
+    public static let defaultMaxRetainedScreenshots: Int? = nil
     public static let minRetainedScreenshots = 1
-    public static let maxAllowedRetainedScreenshots = 6
+    public static let maxAllowedRetainedScreenshots = 64
     public static let maxRetainedContextHints = 2
 
     public private(set) var instructions: String
     public private(set) var promptCacheKey: String
-    public let maxRetainedScreenshots: Int
+    public let maxRetainedScreenshots: Int?
     public private(set) var items: [TerraConversationItem]
     public private(set) var contextHints: [String]
     public private(set) var prunedScreenshotCount: Int
@@ -185,11 +187,11 @@ public struct TerraConversationWindow: Sendable, Equatable {
     public init(
         instructions: String = ToolSchemas.systemPrompt(),
         sessionID: String? = nil,
-        maxRetainedScreenshots: Int = TerraConversationWindow.defaultMaxRetainedScreenshots
+        maxRetainedScreenshots: Int? = TerraConversationWindow.defaultMaxRetainedScreenshots
     ) {
         self.instructions = instructions
         self.promptCacheKey = Self.makePromptCacheKey(sessionID: sessionID)
-        self.maxRetainedScreenshots = Self.clampScreenshotLimit(maxRetainedScreenshots)
+        self.maxRetainedScreenshots = maxRetainedScreenshots.map(Self.clampScreenshotLimit)
         self.items = []
         self.contextHints = []
         self.prunedScreenshotCount = 0
@@ -306,9 +308,10 @@ public struct TerraConversationWindow: Sendable, Equatable {
         }
     }
 
-    /// Replaces excess oldest `input_image` parts in-place with `prunedScreenshotMarker`,
-    /// preserving turn alignment and user text while capping live image payloads.
+    /// Optional opt-in screenshot pruning: disabled (`maxRetainedScreenshots == nil`) by default
+    /// so earlier messages remain byte-identical (append-only) and Azure Prompt Cache never busts mid-task.
     private mutating func pruneExcessScreenshotsInPlace() {
+        guard let maxRetained = maxRetainedScreenshots else { return }
         var imageLocations: [(itemIndex: Int, partIndex: Int)] = []
         for (itemIdx, item) in items.enumerated() {
             if case .message(_, let parts) = item {
@@ -317,7 +320,7 @@ public struct TerraConversationWindow: Sendable, Equatable {
                 }
             }
         }
-        let excess = imageLocations.count - maxRetainedScreenshots
+        let excess = imageLocations.count - maxRetained
         guard excess > 0 else { return }
 
         for loc in imageLocations.prefix(excess) {
@@ -1187,7 +1190,7 @@ public actor TerraResponsesClient: RealtimeTransport {
         self.headersProviderOverride = headersProviderOverride
         self.streamExecutorOverride = streamExecutorOverride
 
-        let retainedLimit = maxRetainedScreenshots ?? config.keepScreenshots
+        let retainedLimit = maxRetainedScreenshots ?? config.terraMaxRetainedScreenshots
         self.conversationWindow = TerraConversationWindow(
             instructions: instructions ?? ToolSchemas.systemPrompt(),
             sessionID: sessionID,

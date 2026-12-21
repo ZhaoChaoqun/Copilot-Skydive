@@ -362,6 +362,7 @@ final class UpgradeTests: XCTestCase {
         let state = AppState()
         let session = AgentSession(
             state: state,
+            config: EnvConfig(values: ["SKYDIVE_BACKEND": "voicelive"]),
             realtime: mockRT,
             telemetry: telemetry,
             captureFrameHook: { _ in makeSyntheticFrame() }
@@ -420,167 +421,6 @@ final class UpgradeTests: XCTestCase {
         XCTAssertEqual(tracked, ["img_3", "img_4"])
     }
 
-    // MARK: P0-4 Short/numeric protection, ambiguity guard & CloudGrounder
-
-    func testElementGrounderShortAndNumericFalsePositiveProtection() {
-        XCTAssertTrue(ElementGrounder.isShortOrNumeric("2"))
-        XCTAssertTrue(ElementGrounder.isShortOrNumeric("23"))
-        XCTAssertTrue(ElementGrounder.isShortOrNumeric("OK"))
-        XCTAssertFalse(ElementGrounder.isShortOrNumeric("Calendar"))
-
-        // Short numeric labels must NOT falsely match longer years, dates, or timestamps
-        XCTAssertNil(ElementGrounder.matchTextScore(candidate: "2026", needle: "2"))
-        XCTAssertNil(ElementGrounder.matchTextScore(candidate: "12:00", needle: "2"))
-        XCTAssertNil(ElementGrounder.matchTextScore(candidate: "2026-02-23", needle: "23"))
-        XCTAssertNil(ElementGrounder.matchTextScore(candidate: "12:23 PM", needle: "23"))
-
-        // Exact & clean word-boundary matches still score high
-        XCTAssertEqual(ElementGrounder.matchTextScore(candidate: "23", needle: "23"), 100.0)
-        XCTAssertNotNil(ElementGrounder.matchTextScore(candidate: "Fri 23", needle: "23"))
-    }
-
-    func testElementGrounderAmbiguityGuardAndSpatialDisambiguation() {
-        let screen = CGRect(x: 0, y: 0, width: 1440, height: 900)
-        let left23 = UIElementInfo(
-            id: 1, role: "AXButton", subrole: "", label: "23", value: "",
-            frame: CGRect(x: 100, y: 200, width: 32, height: 32), focused: false, enabled: true
-        )
-        let right23 = UIElementInfo(
-            id: 2, role: "AXButton", subrole: "", label: "23", value: "",
-            frame: CGRect(x: 860, y: 200, width: 32, height: 32), focused: false, enabled: true
-        )
-
-        // Ambiguous duplicate without directional hint -> nil (fall back to Cloud VLM)
-        let ambiguous = ElementGrounder.rankAXElements(
-            [left23, right23],
-            needle: "23",
-            fullQuery: "23",
-            hints: ElementGrounder.SpatialHints(),
-            screenRect: screen
-        )
-        XCTAssertNil(ambiguous, "Spatially distinct tied candidates without directional hint must return nil")
-
-        // Adding spatial hint disambiguates deterministically
-        let leftPick = ElementGrounder.rankAXElements(
-            [left23, right23],
-            needle: "23",
-            fullQuery: "23 left",
-            hints: ElementGrounder.parseSpatialHints("23 on the left"),
-            screenRect: screen
-        )
-        XCTAssertEqual(leftPick?.id, 1)
-
-        // Co-located elements (<= 24pt apart, e.g. label inside button) are NOT ambiguous
-        let nestedLabel = UIElementInfo(
-            id: 3, role: "AXButton", subrole: "", label: "Send", value: "",
-            frame: CGRect(x: 500, y: 500, width: 64, height: 30), focused: false, enabled: true
-        )
-        let nestedInner = UIElementInfo(
-            id: 4, role: "AXButton", subrole: "", label: "Send", value: "",
-            frame: CGRect(x: 504, y: 502, width: 60, height: 26), focused: false, enabled: true
-        )
-        let colocatedPick = ElementGrounder.rankAXElements(
-            [nestedLabel, nestedInner],
-            needle: "Send",
-            fullQuery: "Send",
-            hints: ElementGrounder.SpatialHints(),
-            screenRect: screen
-        )
-        XCTAssertNotNil(colocatedPick)
-
-        // OCR ambiguity guard + excludeImagePoints
-        let geo = DisplayGeometry(displayID: 1, originX: 0, originY: 0, screenWidth: 1280, screenHeight: 720, imageWidth: 1280, imageHeight: 720)
-        let ocr1 = OCRBlock(text: "23", imageRect: CGRect(x: 80, y: 120, width: 24, height: 18), confidence: 0.99)
-        let ocr2 = OCRBlock(text: "23", imageRect: CGRect(x: 780, y: 120, width: 24, height: 18), confidence: 0.99)
-        XCTAssertNil(ElementGrounder.rankOCRBlocks([ocr1, ocr2], needle: "23", hints: .init(), geo: geo))
-
-        // Excluding the first coordinate leaves the second unambiguous
-        let afterExclude = ElementGrounder.rankOCRBlocks(
-            [ocr1, ocr2],
-            needle: "23",
-            hints: .init(),
-            geo: geo,
-            excludeImagePoints: [ocr1.center]
-        )
-        XCTAssertEqual(afterExclude?.imageRect.minX, 780)
-    }
-
-    func testCloudGrounderDeploymentChainAndCoordinateParsing() {
-        let deps = CloudGrounder.resolveDeployments(
-            from: "holo:mlx-community/holo-1.5, chat:gpt-5.4 , zoom:gpt-5.4-mini, none, off, gpt-5.4"
-        )
-        XCTAssertEqual(deps, ["gpt-5.4", "gpt-5.4-mini"])
-        XCTAssertEqual(CloudGrounder.resolveDeployments(from: "holo:local-only"), [])
-        XCTAssertEqual(CloudGrounder.resolveDeployments(from: nil), [])
-
-        XCTAssertEqual(
-            CloudGrounder.parseCoordinates(from: "```json\n{\"x\": 420, \"y\": 185}\n```"),
-            CGPoint(x: 420, y: 185)
-        )
-        XCTAssertEqual(
-            CloudGrounder.parseCoordinates(from: "The button is centered at {\"x\": 64.4, \"y\": 99.6}."),
-            CGPoint(x: 64, y: 100)
-        )
-        XCTAssertNil(CloudGrounder.parseCoordinates(from: "{\"x\": -1, \"y\": -1}"))
-        XCTAssertNil(CloudGrounder.parseCoordinates(from: "no json here"))
-    }
-
-    func testCloudGrounderRulerGridAndZoomCropMapping() {
-        let base = makeSolidCGImage(width: 640, height: 480, r: 1.0, g: 1.0, b: 1.0)
-        guard let gridded = CloudGrounder.drawRulerGrid(on: base, step: 100) else {
-            return XCTFail("drawRulerGrid returned nil")
-        }
-        XCTAssertEqual(gridded.width, 640)
-        XCTAssertEqual(gridded.height, 480)
-
-        // Read back pixel on vertical grid line x=100, y=250 (away from edge labels) and verify red stroke
-        var rgba = [UInt8](repeating: 0, count: 640 * 480 * 4)
-        let cs = CGColorSpaceCreateDeviceRGB()
-        let ctx = CGContext(
-            data: &rgba,
-            width: 640,
-            height: 480,
-            bitsPerComponent: 8,
-            bytesPerRow: 640 * 4,
-            space: cs,
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        )!
-        ctx.draw(gridded, in: CGRect(x: 0, y: 0, width: 640, height: 480))
-        let offset = (250 * 640 + 100) * 4
-        let red = rgba[offset]
-        let green = rgba[offset + 1]
-        let blue = rgba[offset + 2]
-        XCTAssertGreaterThan(Int(red), Int(green) + 40, "Grid line pixel must be visibly red (r=\(red) g=\(green) b=\(blue))")
-        XCTAssertGreaterThan(Int(red), Int(blue) + 40)
-
-        // Zoom crop clamping + inverse coordinate mapping
-        let topLeftCrop = CloudGrounder.zoomCropRect(around: CGPoint(x: 20, y: 15), imageSize: CGSize(width: 1280, height: 720))
-        XCTAssertEqual(topLeftCrop, CGRect(x: 0, y: 0, width: 480, height: 270))
-
-        let bottomRightCrop = CloudGrounder.zoomCropRect(around: CGPoint(x: 1270, y: 710), imageSize: CGSize(width: 1280, height: 720))
-        XCTAssertEqual(bottomRightCrop, CGRect(x: 800, y: 450, width: 480, height: 270))
-
-        let centerCrop = CloudGrounder.zoomCropRect(around: CGPoint(x: 600, y: 350), imageSize: CGSize(width: 1280, height: 720))
-        XCTAssertEqual(centerCrop, CGRect(x: 360, y: 215, width: 480, height: 270))
-
-        let mapped = CloudGrounder.mapZoomedPoint(CGPoint(x: 500, y: 250), cropRect: centerCrop, zoom: 2.5)
-        XCTAssertEqual(mapped, CGPoint(x: 560, y: 315))
-
-        let zoomed = CloudGrounder.cropAndZoom(image: base, cropRect: CGRect(x: 100, y: 80, width: 200, height: 100), zoom: 2.5)
-        XCTAssertEqual(zoomed?.width, 500)
-        XCTAssertEqual(zoomed?.height, 250)
-
-        let prompt = CloudGrounder.buildPrompt(
-            target: "23 in mini calendar",
-            width: 1280,
-            height: 720,
-            isZoomCrop: false,
-            excludeCoords: [CGPoint(x: 410, y: 220)]
-        )
-        XCTAssertTrue(prompt.contains("(410, 220)"))
-        XCTAssertTrue(prompt.contains("NO effect"))
-    }
-
     // MARK: P0-6 Unrestricted permissions & defaults
 
     func testUnrestrictedPromptAndDefaults() {
@@ -592,12 +432,13 @@ final class UpgradeTests: XCTestCase {
         XCTAssertFalse(prompt.contains("NEVER send external messages"))
         XCTAssertFalse(prompt.contains("without explicit user confirmation"))
         XCTAssertTrue(prompt.contains("Full desktop UI permissions are explicitly enabled"))
-        XCTAssertTrue(prompt.contains("escalate: true"))
 
         let clickTool = ToolSchemas.realtimeTools().first { ($0["name"] as? String) == "click" }
         let params = clickTool?["parameters"] as? [String: Any]
         let props = params?["properties"] as? [String: Any]
-        XCTAssertNotNil(props?["escalate"], "click tool must expose escalate parameter")
+        XCTAssertNotNil(props?["x"], "click tool must expose x coordinate")
+        XCTAssertNotNil(props?["y"], "click tool must expose y coordinate")
+        XCTAssertNotNil(props?["element_id"], "click tool must expose element_id")
     }
 
     // MARK: P1-1 TelemetryLogger JSONL persistence
@@ -614,7 +455,7 @@ final class UpgradeTests: XCTestCase {
         XCTAssertTrue(url.lastPathComponent.contains("-swift-"))
         XCTAssertTrue(url.lastPathComponent.hasSuffix(".jsonl"))
 
-        logger.logSessionStart(backend: "azure-voicelive", grounder: "chat:gpt-5.4")
+        logger.logSessionStart(backend: "azure-voicelive")
         let turn = logger.newTurn(source: "text", prompt: "Click 23", frontmostApp: "Microsoft Teams")
         XCTAssertEqual(turn, 1)
         logger.logUserInput(source: "text", text: "Click 23", isFinal: true)

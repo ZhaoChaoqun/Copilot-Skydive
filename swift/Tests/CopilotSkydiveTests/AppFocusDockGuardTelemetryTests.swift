@@ -185,7 +185,7 @@ final class AppFocusDockGuardTelemetryTests: XCTestCase {
         XCTAssertEqual(failed["window_on_other_display"] as? Bool, false)
         let warnA = failed["warning"] as? String ?? ""
         XCTAssertTrue(warnA.contains("Dock"), "Must explicitly forbid clicking the Dock when target app has no visible window")
-        XCTAssertTrue(warnA.contains("manage_windows"), "Must instruct model to retry manage_windows or notify user")
+        XCTAssertTrue(warnA.contains("open_app"), "Must instruct model to retry open_app or notify user")
 
         // Case B: Target app is frontmost, but its only on-screen window lives on secondary display
         let otherDisplayStatus = AgentSession.evaluateOpenAppStatus(
@@ -270,37 +270,37 @@ final class AppFocusDockGuardTelemetryTests: XCTestCase {
         XCTAssertTrue((payload?["warning"] as? String ?? "").contains("Dock"))
     }
 
-    // MARK: Fix 2 — System Dock coordinate guard, CloudGrounder no-window prompt, & AgentSession click hard-block
+    // MARK: Fix 2 — System Dock coordinate guard & AgentSession click hard-block
 
     func testIsPointInSystemDockCoversBottomLeftRightMenuBarWindowAndMultiDisplay() {
         // 1. Bottom Dock (reproduces live incident: 2048x1152 display, AppKit visibleFrame.minY = 82, top menu bar = 33)
         let mainFrame = CGRect(x: 0, y: 0, width: 2048, height: 1152)
         let bottomDockVisible = CGRect(x: 0, y: 82, width: 2048, height: 1037)
         // Exact incident click point (629, 1110) must be classified as Dock
-        XCTAssertTrue(ElementGrounder.isPointInSystemDock(
+        XCTAssertTrue(ActionGate.isPointInSystemDock(
             CGPoint(x: 629, y: 1110),
             screenFrame: mainFrame,
             visibleFrame: bottomDockVisible
         ))
         // Exact boundary y = 1152 - 82 = 1070 -> Dock; y = 1069 -> normal window
-        XCTAssertTrue(ElementGrounder.isPointInSystemDock(
+        XCTAssertTrue(ActionGate.isPointInSystemDock(
             CGPoint(x: 629, y: 1070),
             screenFrame: mainFrame,
             visibleFrame: bottomDockVisible
         ))
-        XCTAssertFalse(ElementGrounder.isPointInSystemDock(
+        XCTAssertFalse(ActionGate.isPointInSystemDock(
             CGPoint(x: 629, y: 1069),
             screenFrame: mainFrame,
             visibleFrame: bottomDockVisible
         ))
         // Normal window interior -> false
-        XCTAssertFalse(ElementGrounder.isPointInSystemDock(
+        XCTAssertFalse(ActionGate.isPointInSystemDock(
             CGPoint(x: 629, y: 500),
             screenFrame: mainFrame,
             visibleFrame: bottomDockVisible
         ))
         // Top macOS menu bar (y < 33) -> NOT Dock
-        XCTAssertFalse(ElementGrounder.isPointInSystemDock(
+        XCTAssertFalse(ActionGate.isPointInSystemDock(
             CGPoint(x: 629, y: 12),
             screenFrame: mainFrame,
             visibleFrame: bottomDockVisible
@@ -309,17 +309,17 @@ final class AppFocusDockGuardTelemetryTests: XCTestCase {
         // 2. Left Dock (76pt wide on left, 25pt menu bar at top)
         let fullHD = CGRect(x: 0, y: 0, width: 1920, height: 1080)
         let leftDockVisible = CGRect(x: 76, y: 0, width: 1844, height: 1055)
-        XCTAssertTrue(ElementGrounder.isPointInSystemDock(
+        XCTAssertTrue(ActionGate.isPointInSystemDock(
             CGPoint(x: 32, y: 540),
             screenFrame: fullHD,
             visibleFrame: leftDockVisible
         ))
-        XCTAssertFalse(ElementGrounder.isPointInSystemDock(
+        XCTAssertFalse(ActionGate.isPointInSystemDock(
             CGPoint(x: 80, y: 540),
             screenFrame: fullHD,
             visibleFrame: leftDockVisible
         ))
-        XCTAssertFalse(ElementGrounder.isPointInSystemDock(
+        XCTAssertFalse(ActionGate.isPointInSystemDock(
             CGPoint(x: 32, y: 10),
             screenFrame: fullHD,
             visibleFrame: leftDockVisible
@@ -327,17 +327,17 @@ final class AppFocusDockGuardTelemetryTests: XCTestCase {
 
         // 3. Right Dock (76pt wide on right, 25pt menu bar at top)
         let rightDockVisible = CGRect(x: 0, y: 0, width: 1844, height: 1055)
-        XCTAssertTrue(ElementGrounder.isPointInSystemDock(
+        XCTAssertTrue(ActionGate.isPointInSystemDock(
             CGPoint(x: 1890, y: 540),
             screenFrame: fullHD,
             visibleFrame: rightDockVisible
         ))
-        XCTAssertFalse(ElementGrounder.isPointInSystemDock(
+        XCTAssertFalse(ActionGate.isPointInSystemDock(
             CGPoint(x: 1840, y: 540),
             screenFrame: fullHD,
             visibleFrame: rightDockVisible
         ))
-        XCTAssertFalse(ElementGrounder.isPointInSystemDock(
+        XCTAssertFalse(ActionGate.isPointInSystemDock(
             CGPoint(x: 1890, y: 10),
             screenFrame: fullHD,
             visibleFrame: rightDockVisible
@@ -345,44 +345,25 @@ final class AppFocusDockGuardTelemetryTests: XCTestCase {
 
         // 4. Multi-display: primary has no bottom Dock; secondary to the right has 80pt bottom Dock
         let screens = [
-            ElementGrounder.ScreenMetrics(
+            ActionGate.ScreenMetrics(
                 frame: CGRect(x: 0, y: 0, width: 2048, height: 1152),
                 visibleFrame: CGRect(x: 0, y: 0, width: 2048, height: 1119)
             ),
-            ElementGrounder.ScreenMetrics(
+            ActionGate.ScreenMetrics(
                 frame: CGRect(x: 2048, y: 0, width: 1920, height: 1080),
                 visibleFrame: CGRect(x: 2048, y: 80, width: 1920, height: 975)
             ),
         ]
         // Primary bottom edge has no Dock
-        XCTAssertFalse(ElementGrounder.isPointInSystemDock(CGPoint(x: 600, y: 1120), screens: screens))
+        XCTAssertFalse(ActionGate.isPointInSystemDock(CGPoint(x: 600, y: 1120), screens: screens))
         // Secondary CG Y spans [72, 1152]; its 80pt bottom Dock spans [1072, 1152]
-        XCTAssertTrue(ElementGrounder.isPointInSystemDock(CGPoint(x: 2500, y: 1120), screens: screens))
-        XCTAssertFalse(ElementGrounder.isPointInSystemDock(CGPoint(x: 2500, y: 600), screens: screens))
+        XCTAssertTrue(ActionGate.isPointInSystemDock(CGPoint(x: 2500, y: 1120), screens: screens))
+        XCTAssertFalse(ActionGate.isPointInSystemDock(CGPoint(x: 2500, y: 600), screens: screens))
 
         // 5. System-chrome allow-through predicate
-        XCTAssertFalse(ElementGrounder.targetsSystemChrome("Calendar / 日历"))
-        XCTAssertTrue(ElementGrounder.targetsSystemChrome("macOS Dock 中的日历图标"))
-        XCTAssertTrue(ElementGrounder.targetsSystemChrome("程序坞上的 Safari"))
-    }
-
-    func testCloudGrounderNoWindowPromptForbidsDockAndParsesFoundFalse() {
-        let prompt = CloudGrounder.buildPrompt(
-            target: "Calendar / 日历",
-            width: 1280,
-            height: 720,
-            isZoomCrop: false,
-            excludeCoords: [],
-            frontmostApp: "Microsoft Teams",
-            activeWindowImageRect: nil
-        )
-        XCTAssertTrue(prompt.contains("No visible window"), "Must warn VLM when activeWindowImageRect is nil")
-        XCTAssertTrue(prompt.contains("NEVER click icons in the macOS Dock"))
-        XCTAssertTrue(prompt.contains(#"{"found": false}"#))
-
-        XCTAssertNil(CloudGrounder.parseCoordinates(from: #"{"found": false}"#))
-        XCTAssertNil(CloudGrounder.parseCoordinates(from: #"{"found": false, "x": 629, "y": 1110}"#))
-        XCTAssertEqual(CloudGrounder.parseCoordinates(from: #"{"x": 420, "y": 310}"#), CGPoint(x: 420, y: 310))
+        XCTAssertFalse(ActionGate.targetsSystemChrome("Calendar / 日历"))
+        XCTAssertTrue(ActionGate.targetsSystemChrome("macOS Dock 中的日历图标"))
+        XCTAssertTrue(ActionGate.targetsSystemChrome("程序坞上的 Safari"))
     }
 
     @MainActor
@@ -409,19 +390,16 @@ final class AppFocusDockGuardTelemetryTests: XCTestCase {
             clickActionHook: { pt, button, count, _ in
                 await clickRecorder.record(point: pt, button: button, count: count)
             },
-            groundElementHook: { _, _, _, _, _, _, _, _, _ in
-                // Simulated VLM returning the bottom Dock Calendar icon coordinate (629, 1110)
-                GroundedPoint(screenPoint: CGPoint(x: 629, y: 1110), bounds: nil, source: "cloud-vlm:gpt-5.4")
-            },
             frontmostAppHook: { ("Microsoft Teams", "com.microsoft.teams2", 1361) },
             activeWindowHook: { _ in nil }
         )
 
         // 1. Non-Dock target landing inside Dock MUST be hard-blocked before posting any mouse event
+        // On 2048x1152 screen with 1280x720 image, image (393, 694) -> screen (629, 1110)
         session.dispatchEventForTesting(.functionCall(
             callID: "call-dock-block",
             name: "click",
-            argumentsJSON: #"{"target":"Calendar / 日历"}"#
+            argumentsJSON: #"{"x":393,"y":694,"label":"Calendar / 日历"}"#
         ))
 
         let deadline1 = Date().addingTimeInterval(3.0)
@@ -448,7 +426,7 @@ final class AppFocusDockGuardTelemetryTests: XCTestCase {
         session.dispatchEventForTesting(.functionCall(
             callID: "call-dock-explicit",
             name: "click",
-            argumentsJSON: #"{"target":"macOS Dock Calendar 图标"}"#
+            argumentsJSON: #"{"x":393,"y":694,"label":"macOS Dock Calendar 图标"}"#
         ))
 
         let deadline2 = Date().addingTimeInterval(3.0)

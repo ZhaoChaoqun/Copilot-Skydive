@@ -826,6 +826,85 @@ public enum DesktopActions {
         return nil
     }
 
+    /// Known macOS web browsers detected for Fail-Open `open_app` web-app fallback.
+    public static let knownBrowserBundleIDs: Set<String> = [
+        "com.google.chrome",
+        "com.google.chrome.canary",
+        "com.microsoft.edgemac",
+        "com.microsoft.edgemac.beta",
+        "com.microsoft.edgemac.dev",
+        "com.apple.safari",
+        "com.apple.safaritechnologypreview",
+        "company.thebrowser.browser",
+        "company.thebrowser.dia",
+        "com.brave.browser",
+        "org.mozilla.firefox",
+        "com.kagi.kagimacos",
+        "com.vivaldi.vivaldi",
+        "com.operasoftware.opera"
+    ]
+
+    public static let knownBrowserNames: Set<String> = [
+        "google chrome", "microsoft edge", "safari", "arc", "dia",
+        "brave browser", "firefox", "orion", "vivaldi", "opera"
+    ]
+
+    /// Pure filter returning localized display names of currently running regular web browsers.
+    public static func runningBrowsers(from candidates: [RunningAppCandidate]) -> [String] {
+        var result: [String] = []
+        var seen: Set<String> = []
+        for candidate in candidates {
+            guard !candidate.isTerminated, candidate.activationPolicy == .regular else { continue }
+            let bid = candidate.bundleIdentifier.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let name = candidate.localizedName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let bundleName = candidate.bundleDisplayName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let isBrowser = (!bid.isEmpty && knownBrowserBundleIDs.contains(bid))
+                || knownBrowserNames.contains(name.lowercased())
+                || knownBrowserNames.contains(bundleName.lowercased())
+            guard isBrowser else { continue }
+            let display = !name.isEmpty ? name : bundleName
+            guard !display.isEmpty else { continue }
+            let key = display.lowercased()
+            if seen.insert(key).inserted {
+                result.append(display)
+            }
+        }
+        return result
+    }
+
+    /// Queries currently running regular macOS web browsers for Fail-Open `open_app` fallback.
+    public static func runningBrowsers() -> [String] {
+        let candidates = NSWorkspace.shared.runningApplications.map {
+            RunningAppCandidate(
+                pid: $0.processIdentifier,
+                localizedName: $0.localizedName ?? "",
+                bundleIdentifier: $0.bundleIdentifier ?? "",
+                bundleURL: $0.bundleURL,
+                activationPolicy: $0.activationPolicy,
+                isTerminated: $0.isTerminated
+            )
+        }
+        return runningBrowsers(from: candidates)
+    }
+
+    /// Structured Fail-Open payload returned when `open_app` targets an app not installed locally.
+    public static func failOpenNotInstalledPayload(
+        appName: String,
+        runningBrowsers: [String]
+    ) -> [String: Any] {
+        let browserNote = runningBrowsers.isEmpty
+            ? "open a browser web app"
+            : "check open tabs in \(runningBrowsers.joined(separator: ", ")) or open web app"
+        return [
+            "ok": false,
+            "installed": false,
+            "app": appName,
+            "requested_app": appName,
+            "running_browsers": runningBrowsers,
+            "hint": "App not installed locally; \(browserNote)"
+        ]
+    }
+
     /// Finds the best matching currently running `.regular` `NSRunningApplication` for `query`.
     public static func findRunningRegularApp(named query: String) -> NSRunningApplication? {
         let running = NSWorkspace.shared.runningApplications

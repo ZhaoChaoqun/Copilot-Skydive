@@ -69,37 +69,23 @@ public struct SpeechOnsetSnapshot: Sendable {
     }
 }
 
-/// Per-step execution timing recorded inside `run_actions` (modeled after native Skydive's `CommandTiming`).
-public struct CommandTiming: Equatable, Sendable {
-    public let stepIndex: Int
-    public let type: String
-    public let executionMs: Double
-    public let ok: Bool
-
-    public init(stepIndex: Int, type: String, executionMs: Double, ok: Bool) {
-        self.stepIndex = stepIndex
-        self.type = type
-        self.executionMs = executionMs
-        self.ok = ok
-    }
-}
-
-/// End-to-end single-process Agent session orchestrator bridging AudioCaptureEngine,
-/// RealtimeClient, ScreenCaptureManager, AXInspector, VisionOCR, ElementGrounder,
-/// CloudGrounder, DesktopActions, ActionGate, TelemetryLogger, and the native Liquid Glass UI (`AppState`).
+/// End-to-end single-process Agent session orchestrator bridging capture-only `AudioCaptureEngine`,
+/// `TerraVoiceDirectTransport` / `RealtimeClient`, `ScreenCaptureManager`, `FrameMotionDetector`,
+/// `CoordinateResolver`, `AXInspector`, `DesktopActions`, `ActionGate`, `VFSMemoryStore`,
+/// `TaskStore`, `TelemetryLogger`, and the native Liquid Glass UI (`AppState`).
 @MainActor
 public final class AgentSession {
     public static let preClickCursorSleepNs: UInt64 = 35_000_000
-    public static let maxBatchActions: Int = 8
 
     public let state: AppState
     public private(set) var telemetry: TelemetryLogger
     public private(set) var activeSessionRecorder: SessionRecorder?
     public let taskStore: TaskStore
     public let taskStateMachine: TaskStateMachine
+    public let vfsMemory: VFSMemoryStore
     public let actionGate: ActionGate
-    public let visionPipeline: TieredVisionPipeline
-    public private(set) var lastBatchTimings: [CommandTiming] = []
+    public let motionDetector: FrameMotionDetector
+    public let settleTracker: AdaptiveSettleTracker
 
     /// Optional evaluation/observability hooks fired on tool completion and end of a text turn.
     public var onToolExecuted: ((EvalToolCallRecord) -> Void)?
@@ -108,7 +94,6 @@ public final class AgentSession {
     private let config: EnvConfig
     private let auth: AuthProvider
     private let realtime: RealtimeTransport
-    private let cloudGrounder: CloudGrounder
     public let audio: AudioCaptureEngine
     private let recorderFactory: (@Sendable (EnvConfig, TelemetryLogger) -> SessionRecorder)?
     private let autoSessionRecording: Bool
@@ -120,15 +105,15 @@ public final class AgentSession {
     private let audioStartHook: (@Sendable () throws -> Void)?
     private let dockCheckHook: (@Sendable (CGPoint) -> Bool)?
     private let clickActionHook: (@Sendable (CGPoint, String, Int, [String]) async -> Void)?
-    private let groundElementHook: (@Sendable (String?, Int?, Double?, Double?, CapturedFrame, pid_t, String?, Bool, [CGPoint]) async -> GroundedPoint?)?
+    private let landedElementHook: (@Sendable (CGPoint) -> String?)?
     private let frontmostAppHook: (@Sendable () -> (name: String, bundleID: String, pid: pid_t))?
     private let activeWindowHook: (@Sendable (pid_t) -> CGRect?)?
     private let openAppHook: (@Sendable (String) async -> Result<String, NSError>)?
+    private let runningBrowsersHook: (@Sendable () -> [String])?
     private let listWindowsHook: (@Sendable () -> [WindowEntry])?
     private let typeTextActionHook: (@Sendable (String, Bool) async -> Bool)?
     private let pressKeysActionHook: (@Sendable (String, Int) async -> Bool)?
     private let scrollActionHook: (@Sendable (CGPoint?, Int, Int) async -> Void)?
-    private let focusWindowActionHook: (@Sendable (String?, String?) async -> String)?
     private let lumaChangedHook: (@Sendable () async -> Bool)?
     private let interruptCheckHook: (@Sendable () -> String?)?
     private let ensureExternalFocusHook: (@Sendable () async -> Bool)?
@@ -152,14 +137,12 @@ public final class AgentSession {
     private var awaitingCancelledResponseDone = false
     private var activeTurnAwaitingCompletion = false
     private var isSpeechActive = false
-    private var compactionInProgress = false
     private var turnToolExecutionIndex = 0
 
     public private(set) var speechOnsetSnapshot: SpeechOnsetSnapshot?
     public private(set) var turnDefaultTargetApp: AppIdentity?
     private var prewarmedFrame: CapturedFrame?
     private var latestFrame: CapturedFrame?
-    private var failedClickCoordsByTarget: [String: [CGPoint]] = [:]
     private var stepCount = 0
     private let maxToolSteps = 16
     private var streamingBuffer = ""
@@ -168,7 +151,6 @@ public final class AgentSession {
     private var hasActiveTurn = false
     private var isVoiceLiveActive = false
     private var sessionStartLogged = false
-    private var storeSessionStarted = false
     public private(set) var activeTaskID: Int64?
     private var turnOwnedTaskID: Int64?
     private var taskToolsInvokedInTurn = false
@@ -198,8 +180,7 @@ public final class AgentSession {
 
     /// Selects the native `RealtimeTransport` implementation based on `SKYDIVE_BACKEND`:
     /// - `terra-direct` / `terra` / `azure-terra` / `responses-direct`: `TerraVoiceDirectTransport`
-    /// - `gptlive` / `gpt-live`: native Azure Foundry GPT Live (`GptLiveClient`)
-    /// - default (`voicelive` / `openai` / etc.): `RealtimeClient` (100% backward compatible)
+    /// - default (`voicelive` / `openai`): `RealtimeClient` (text-mode fallback)
     public static func makeDefaultTransport(
         config: EnvConfig,
         auth: AuthProvider,
@@ -212,9 +193,6 @@ public final class AgentSession {
                 telemetry: telemetry ?? .shared
             )
         }
-        if config.isGptLiveBackend {
-            return GptLiveClient(config: config, auth: auth, telemetry: telemetry)
-        }
         return RealtimeClient(config: config, auth: auth, telemetry: telemetry)
     }
 
@@ -222,11 +200,13 @@ public final class AgentSession {
         state: AppState,
         config: EnvConfig = .shared,
         realtime: RealtimeTransport? = nil,
-        cloudGrounder: CloudGrounder? = nil,
         audio: AudioCaptureEngine? = nil,
         telemetry: TelemetryLogger = .shared,
         taskStore: TaskStore? = nil,
+        vfsMemory: VFSMemoryStore? = nil,
         actionGate: ActionGate = .shared,
+        motionDetector: FrameMotionDetector = FrameMotionDetector(),
+        settleTracker: AdaptiveSettleTracker? = nil,
         sessionRecorder: SessionRecorder? = nil,
         recorderFactory: (@Sendable (EnvConfig, TelemetryLogger) -> SessionRecorder)? = nil,
         autoSessionRecording: Bool? = nil,
@@ -238,16 +218,15 @@ public final class AgentSession {
         audioStartHook: (@Sendable () throws -> Void)? = nil,
         dockCheckHook: (@Sendable (CGPoint) -> Bool)? = nil,
         clickActionHook: (@Sendable (CGPoint, String, Int, [String]) async -> Void)? = nil,
-        groundElementHook: (@Sendable (String?, Int?, Double?, Double?, CapturedFrame, pid_t, String?, Bool, [CGPoint]) async -> GroundedPoint?)? = nil,
+        landedElementHook: (@Sendable (CGPoint) -> String?)? = nil,
         frontmostAppHook: (@Sendable () -> (name: String, bundleID: String, pid: pid_t))? = nil,
         activeWindowHook: (@Sendable (pid_t) -> CGRect?)? = nil,
         openAppHook: (@Sendable (String) async -> Result<String, NSError>)? = nil,
+        runningBrowsersHook: (@Sendable () -> [String])? = nil,
         listWindowsHook: (@Sendable () -> [WindowEntry])? = nil,
-        visionPipeline: TieredVisionPipeline? = nil,
         typeTextActionHook: (@Sendable (String, Bool) async -> Bool)? = nil,
         pressKeysActionHook: (@Sendable (String, Int) async -> Bool)? = nil,
         scrollActionHook: (@Sendable (CGPoint?, Int, Int) async -> Void)? = nil,
-        focusWindowActionHook: (@Sendable (String?, String?) async -> String)? = nil,
         lumaChangedHook: (@Sendable () async -> Bool)? = nil,
         interruptCheckHook: (@Sendable () -> String?)? = nil,
         ensureExternalFocusHook: (@Sendable () async -> Bool)? = nil,
@@ -260,9 +239,10 @@ public final class AgentSession {
         let auth = AuthProvider(config: config)
         self.auth = auth
         self.realtime = realtime ?? Self.makeDefaultTransport(config: config, auth: auth, telemetry: telemetry)
-        self.cloudGrounder = cloudGrounder ?? CloudGrounder(config: config, auth: auth)
         self.telemetry = telemetry
         self.actionGate = actionGate
+        self.motionDetector = motionDetector
+        self.settleTracker = settleTracker ?? AdaptiveSettleTracker(detector: motionDetector)
         self.activeSessionRecorder = sessionRecorder
         self.recorderFactory = recorderFactory
         self.autoSessionRecording = autoSessionRecording
@@ -277,6 +257,15 @@ public final class AgentSession {
         } else {
             self.taskStore = .shared
         }
+        if let providedVFS = vfsMemory {
+            self.vfsMemory = providedVFS
+        } else if NSClassFromString("XCTestCase") != nil {
+            let tmpDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("skydive-vfs-test-\(UUID().uuidString)", isDirectory: true)
+            self.vfsMemory = VFSMemoryStore(rootDirectory: tmpDir)
+        } else {
+            self.vfsMemory = VFSMemoryStore()
+        }
         self.taskStateMachine = TaskStateMachine(store: self.taskStore)
         self.captureFrameHook = captureFrameHook
         self.captureFrameWithWidthHook = captureFrameWithWidthHook
@@ -286,15 +275,15 @@ public final class AgentSession {
         self.audioStartHook = audioStartHook
         self.dockCheckHook = dockCheckHook
         self.clickActionHook = clickActionHook
-        self.groundElementHook = groundElementHook
+        self.landedElementHook = landedElementHook
         self.frontmostAppHook = frontmostAppHook
         self.activeWindowHook = activeWindowHook
         self.openAppHook = openAppHook
+        self.runningBrowsersHook = runningBrowsersHook
         self.listWindowsHook = listWindowsHook
         self.typeTextActionHook = typeTextActionHook
         self.pressKeysActionHook = pressKeysActionHook
         self.scrollActionHook = scrollActionHook
-        self.focusWindowActionHook = focusWindowActionHook
         self.lumaChangedHook = lumaChangedHook
         self.interruptCheckHook = interruptCheckHook
         self.ensureExternalFocusHook = ensureExternalFocusHook
@@ -305,86 +294,9 @@ public final class AgentSession {
 
         if config.isTerraDirectBackend {
             self.state.backendLabel = "Terra Direct (\(config.terraModel))"
-        } else if config.isGptLiveBackend {
-            self.state.backendLabel = "GPT Live"
         }
 
-        if let providedPipeline = visionPipeline {
-            self.visionPipeline = providedPipeline
-        } else {
-            let hookWidthCapture = captureFrameWithWidthHook
-            let hookCapture = captureFrameHook
-            let hookFront = frontmostAppHook
-            let hookFrontProvider = frontmostAppProvider
-            let gate = actionGate
-            self.visionPipeline = TieredVisionPipeline(
-                config: config,
-                telemetry: telemetry,
-                captureProvider: { fresh, maxWidth, jpegQuality, roiScreenRect in
-                    let raw: CapturedFrame?
-                    if let hookWidthCapture {
-                        raw = await hookWidthCapture(fresh, maxWidth)
-                    } else if let hookCapture {
-                        raw = await hookCapture(fresh)
-                    } else {
-                        let mode: CaptureQualityMode = maxWidth >= ScreenCaptureManager.highDetailMaxWidth ? .highDetail : .standard
-                        raw = try? await ScreenCaptureManager.shared.captureFrame(
-                            fresh: fresh,
-                            maxWidth: maxWidth,
-                            mode: mode,
-                            jpegQuality: jpegQuality,
-                            roiScreenRect: roiScreenRect
-                        )
-                    }
-                    guard let base = raw else { return nil }
-                    let cropped: CapturedFrame
-                    if let roi = roiScreenRect, (hookWidthCapture != nil || hookCapture != nil) {
-                        cropped = (try? ScreenCaptureManager.cropFrame(
-                            base,
-                            roiScreenRect: roi,
-                            maxWidth: maxWidth,
-                            jpegQuality: jpegQuality
-                        )) ?? base
-                    } else {
-                        cropped = base
-                    }
-                    if cropped.frameGeneration == 0 {
-                        let frontPID: pid_t?
-                        if let hookFront {
-                            let pid = hookFront().pid
-                            frontPID = pid > 0 ? pid : nil
-                        } else if let hookFrontProvider {
-                            let pid = hookFrontProvider().pid
-                            frontPID = pid > 0 ? pid : nil
-                        } else {
-                            frontPID = nil
-                        }
-                        return cropped.withContext(
-                            frameGeneration: gate.currentGeneration,
-                            activeWindowID: cropped.activeWindowID,
-                            activeAppPID: cropped.activeAppPID ?? frontPID,
-                            windowFrame: cropped.windowFrame
-                        )
-                    }
-                    return cropped
-                },
-                contextProvider: {
-                    if let hookFront {
-                        let app = hookFront()
-                        return ScreenContextSnapshot(appName: app.name)
-                    }
-                    if let hookFrontProvider {
-                        let app = hookFrontProvider()
-                        return ScreenContextSnapshot(appName: app.name)
-                    }
-                    return ScreenContextSummary.captureLiveSnapshot()
-                }
-            )
-        }
-
-        // Initialize local SQLite session, clean expired history, and restore recent tasks into AppState.notes.
-        ensureStoreSessionStarted()
-        _ = try? self.taskStore.purgeExpiredHistory()
+        // Restore recent tasks from SQLite into AppState.notes.
         if state.notes.isEmpty, let recent = try? self.taskStore.recentTasks(limit: 80) {
             state.hydrateNotes(from: recent, limit: 80)
         }
@@ -403,11 +315,11 @@ public final class AgentSession {
             self.state.statusText = "就绪 · \(config.voiceHotkeyDisplayLabel) 唤醒"
         }
 
-        // Wire 24kHz PCM16 chunks -> Realtime WebSocket via L3 P0 audio lane
+        // Wire 24kHz mono PCM16 capture chunks directly to the active transport (zero playback/queue middleman)
         self.audio.onPCMChunk = { [weak self] data in
             guard let self else { return }
             Task {
-                await self.visionPipeline.enqueueAudioPCM16(data, transport: self.realtime)
+                await self.realtime.appendAudioPCM16(data)
             }
         }
         // Wire audio capture diagnostics -> blackbox TelemetryLogger / events.jsonl (zero hot-path spam)
@@ -415,10 +327,6 @@ public final class AgentSession {
             Task { @MainActor [weak self] in
                 self?.telemetry.logEvent(event, fields: fields)
             }
-        }
-        // Register idle compaction callback for transports without item delete (e.g. native gpt-live)
-        Task { [weak self] in
-            await self?.wireVisionCompactionHandler()
         }
     }
 
@@ -500,7 +408,6 @@ public final class AgentSession {
                 if isVoiceLiveActive {
                     state.phase = state.isMuted ? .muted : .listening
                     state.statusText = state.isMuted ? "已静音" : "正在聆听…"
-                    await startBackgroundRadarIfEnabled()
                 }
             } catch {
                 audio.stop()
@@ -529,7 +436,6 @@ public final class AgentSession {
         state.statusText = "就绪 · \(config.voiceHotkeyDisplayLabel) 唤醒"
         finalizeSessionRecorderIfNeeded(outcome: "completed")
         Task {
-            await visionPipeline.stopBackgroundRadar()
             await realtime.cancelResponse()
         }
     }
@@ -540,7 +446,6 @@ public final class AgentSession {
 
     public func interrupt() {
         GlassChimes.shared.play(.stop)
-        audio.flushPlayback()
         _ = actionGate.triggerEmergencyStop(reason: "interrupt")
         actionGate.resetEmergencyStop()
         cancelExecutionTasks()
@@ -554,9 +459,7 @@ public final class AgentSession {
             telemetry.finishTurn(status: "interrupted", interrupted: true)
             hasActiveTurn = false
         }
-        syncVisionActivity()
         Task {
-            await visionPipeline.transportQueue.dropPendingRadar(reason: .interrupted)
             await realtime.cancelResponse()
         }
     }
@@ -586,7 +489,6 @@ public final class AgentSession {
         state.lastError = nil
         streamingBuffer = ""
         stepCount = 0
-        failedClickCoordsByTarget.removeAll()
 
         activeTurnTaskID &+= 1
         let taskID = activeTurnTaskID
@@ -599,22 +501,6 @@ public final class AgentSession {
             }
             await self.waitForExternalAppFocus()
             guard !Task.isCancelled, self.turnEpoch == epoch else { return }
-
-            let fastFront = self.currentFrontmostApp()
-            let taskSnap = self.taskStateMachine.snapshot()
-            let hasOpenMultiTurnTask = !taskSnap.waitingInputTasks.isEmpty
-                || taskSnap.activeTask != nil
-                || !taskSnap.queuedTasks.isEmpty
-            if self.config.fastPathEnabled,
-               let fastCmd = FastPathCommandRouter.match(
-                   prompt,
-                   frontmostBundleID: fastFront.bundleID,
-                   frontmostAppName: fastFront.name,
-                   hasWaitingInputTask: hasOpenMultiTurnTask
-               ) {
-                await self.executeFastPathCommand(fastCmd, prompt: prompt, front: fastFront, epoch: epoch)
-                return
-            }
 
             await self.wireRealtimeEvents()
             do {
@@ -638,12 +524,13 @@ public final class AgentSession {
                 }
                 self.telemetry.logUserInput(source: "text", text: prompt, isFinal: true)
 
-                let (_, promptContext) = self.startNewTask(
+                let (_, promptContext) = await self.startNewTask(
                     request: prompt,
                     source: .text,
                     frontmostApp: front.name,
                     recordUserTextItem: true
                 )
+                guard !Task.isCancelled, self.turnEpoch == epoch else { return }
                 let enriched = Self.formatEnrichedUserMessage(
                     prompt: prompt,
                     app: front,
@@ -651,23 +538,13 @@ public final class AgentSession {
                 )
                 self.responseInFlight = true
                 self.beginProtocolTurnTiming()
-                self.syncVisionActivity()
                 if frame?.jpegData != nil {
                     self.telemetry.recordFrameToModel()
                 }
                 try await self.realtime.sendUserText(enriched, attachedJPEG: frame?.jpegData, triggerResponse: true)
-                if let frame {
-                    _ = await self.visionPipeline.recordExternalFrameSent(
-                        trigger: .explicitSniper,
-                        tier: .highSniper,
-                        frame: frame,
-                        supportsItemDelete: self.realtime.supportsItemDelete
-                    )
-                }
             } catch {
                 guard !Task.isCancelled, self.turnEpoch == epoch else { return }
                 self.responseInFlight = false
-                self.syncVisionActivity()
                 self.completeActiveTask(state: .failed, reason: .error, summary: error.localizedDescription, autoResumeQueued: false)
                 self.state.phase = .idle
                 self.state.lastError = error.localizedDescription
@@ -704,15 +581,11 @@ public final class AgentSession {
         pendingTerraVoiceOnsetTask?.cancel()
         pendingTerraVoiceOnsetTask = nil
         pendingTerraVoiceEndpointTimestamp = nil
-        failedClickCoordsByTarget.removeAll()
-        lastBatchTimings.removeAll()
         AXInspector.shared.resetDiffHistory()
         stepCount = 0
         turnToolExecutionIndex = 0
         streamingBuffer = ""
         transcriptBuffer = ""
-        await visionPipeline.stopBackgroundRadar()
-        await visionPipeline.resetAfterCompaction()
         if let terra = realtime as? TerraVoiceDirectTransport {
             await terra.resetConversation(rotateCacheKey: true)
         }
@@ -725,13 +598,11 @@ public final class AgentSession {
         _ = actionGate.inputTracker.releaseAllHeldInputsAtomically()
         cancelExecutionTasks()
         completeActiveTask(state: .cancelled, reason: .interrupted, autoResumeQueued: false)
-        _ = try? taskStore.touchSessionActivity()
         setVoiceLiveActive(false)
         audio.stop()
         ScreenCaptureManager.shared.stopStream()
         finalizeSessionRecorderIfNeeded(outcome: "shutdown")
         Task {
-            await visionPipeline.stopBackgroundRadar()
             await realtime.disconnect()
         }
     }
@@ -828,17 +699,6 @@ public final class AgentSession {
         return (annotated, PointerMarkerAnnotator.markerHint(screenPoint: screenPoint))
     }
 
-    /// Resolves the target capture width for `see_screen` (defaults to 1600px crisp detail).
-    public nonisolated static func resolveSeeScreenMaxWidth(detail: String?, explicitMaxWidth: Int?) -> Int {
-        if let explicit = explicitMaxWidth {
-            return max(640, min(1920, explicit))
-        }
-        if detail?.lowercased() == "standard" {
-            return ScreenCaptureManager.defaultMaxWidth
-        }
-        return ScreenCaptureManager.highDetailMaxWidth
-    }
-
     private func finishTurnIfAwaiting(reply: String, error: String?) {
         guard activeTurnAwaitingCompletion else { return }
         activeTurnAwaitingCompletion = false
@@ -847,17 +707,14 @@ public final class AgentSession {
 
     private func logSessionStartIfNeeded() {
         ensureSessionRecorderStarted()
-        ensureStoreSessionStarted()
         guard !sessionStartLogged else { return }
         sessionStartLogged = true
         let front = currentFrontmostApp()
         let schemaChars = currentSchemaPromptChars(frontmostBundleID: front.bundleID, frontmostAppName: front.name)
         telemetry.logSessionStart(
             backend: config.backend,
-            grounder: config.grounderDeployment,
             commandProtocol: config.commandProtocol.rawValue,
             schemaPromptChars: schemaChars,
-            outputAudioEnabled: config.outputAudioEnabled,
             pointerMarkerEnabled: config.pointerMarkerEnabled
         )
     }
@@ -868,7 +725,7 @@ public final class AgentSession {
     ) -> Int {
         RealtimeClient.schemaAndPromptCharCount(
             config: config,
-            isVoiceLive: !config.isGptLiveBackend,
+            isVoiceLive: !isTerraDirectMode,
             frontmostBundleID: frontmostBundleID,
             frontmostAppName: frontmostAppName
         )
@@ -954,14 +811,6 @@ public final class AgentSession {
         return artifacts
     }
 
-    private func ensureStoreSessionStarted() {
-        if !storeSessionStarted {
-            storeSessionStarted = true
-            _ = try? taskStore.beginSession()
-        }
-        _ = try? taskStore.purgeExpiredHistoryIfNeeded()
-    }
-
     private func syncTaskStateToUI(resumedTask: TaskRecord? = nil) {
         let snap = taskStateMachine.snapshot()
         activeTaskID = snap.activeTask?.id
@@ -969,24 +818,12 @@ public final class AgentSession {
     }
 
     private func buildPromptContext(
-        memoryQuery: String,
-        excludeTaskID: Int64?,
         resumedTaskNotice: TaskRecord? = nil
-    ) -> String {
+    ) async -> String {
         var sections: [String] = []
-        let trimmedQuery = memoryQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedQuery.isEmpty,
-           let hits = try? taskStore.searchMemory(
-               query: trimmedQuery,
-               limit: 5,
-               excludeTaskID: excludeTaskID,
-               touchLastAccessed: true
-           ),
-           !hits.isEmpty {
-            let mem = TaskStore.formatMemoryContext(hits)
-            if !mem.isEmpty {
-                sections.append(mem)
-            }
+        let vfsSnapshot = await vfsMemory.renderPromptSnapshot(maxCharsPerFile: 1200)
+        if !vfsSnapshot.isEmpty {
+            sections.append(vfsSnapshot)
         }
         let taskSnapshotText = taskStateMachine.snapshotSummaryForPrompt()
         if !taskSnapshotText.isEmpty {
@@ -1004,8 +841,7 @@ public final class AgentSession {
         source: TaskSource,
         frontmostApp: String,
         recordUserTextItem: Bool
-    ) -> (taskID: Int64?, promptContext: String) {
-        ensureStoreSessionStarted()
+    ) async -> (taskID: Int64?, promptContext: String) {
         latestAssistantReply = ""
         taskToolsInvokedInTurn = false
         preserveOpenTasksOnResponseDone = false
@@ -1018,12 +854,9 @@ public final class AgentSession {
         if recordUserTextItem && !existingSnap.isEmpty && TaskStateMachine.isExplicitCancellationRequest(request) {
             preserveOpenTasksOnResponseDone = true
             var resumed: TaskRecord?
-            var cancelledIDs: [Int64] = []
             if TaskStateMachine.isExplicitCancelAllRequest(request) {
-                let cancelled = (try? taskStateMachine.cancelAllOpenTasks(reason: .userCancelled)) ?? []
-                cancelledIDs = cancelled.map(\.id)
+                _ = try? taskStateMachine.cancelAllOpenTasks(reason: .userCancelled)
             } else if let currentActive = existingSnap.activeTask {
-                cancelledIDs = [currentActive.id]
                 let res = try? taskStateMachine.completeTask(
                     id: currentActive.id,
                     state: .cancelled,
@@ -1032,7 +865,6 @@ public final class AgentSession {
                 )
                 resumed = res?.resumedTask
             } else if let waiting = existingSnap.waitingInputTasks.first {
-                cancelledIDs = [waiting.id]
                 let res = try? taskStateMachine.completeTask(
                     id: waiting.id,
                     state: .cancelled,
@@ -1045,18 +877,7 @@ public final class AgentSession {
             voiceTaskHasUserText = true
             syncTaskStateToUI(resumedTask: resumed)
 
-            _ = try? taskStore.appendHistoryItem(
-                kind: .userText,
-                taskIDs: cancelledIDs,
-                text: request,
-                source: source.rawValue,
-                frontmostApp: frontmostApp
-            )
-            let context = buildPromptContext(
-                memoryQuery: "",
-                excludeTaskID: activeTaskID,
-                resumedTaskNotice: resumed
-            )
+            let context = await buildPromptContext(resumedTaskNotice: resumed)
             return (activeTaskID, context)
         }
 
@@ -1065,17 +886,7 @@ public final class AgentSession {
             preserveOpenTasksOnResponseDone = true
             voiceTaskHasUserText = true
             syncTaskStateToUI()
-            _ = try? taskStore.appendHistoryItem(
-                kind: .userText,
-                taskIDs: activeTaskID.map { [$0] } ?? [],
-                text: request,
-                source: source.rawValue,
-                frontmostApp: frontmostApp
-            )
-            let context = buildPromptContext(
-                memoryQuery: "",
-                excludeTaskID: activeTaskID
-            )
+            let context = await buildPromptContext()
             return (activeTaskID, context)
         }
 
@@ -1094,22 +905,7 @@ public final class AgentSession {
         voiceTaskHasUserText = recordUserTextItem
         syncTaskStateToUI()
 
-        if let taskID, recordUserTextItem {
-            if let item = try? taskStore.appendHistoryItem(
-                kind: .userText,
-                taskIDs: [taskID],
-                text: request,
-                source: source.rawValue,
-                frontmostApp: frontmostApp
-            ) {
-                _ = try? taskStore.updateTask(id: taskID, originItemID: item.id)
-            }
-        }
-
-        let promptContext = buildPromptContext(
-            memoryQuery: recordUserTextItem ? request : "",
-            excludeTaskID: taskID
-        )
+        let promptContext = await buildPromptContext()
         return (taskID, promptContext)
     }
 
@@ -1181,7 +977,6 @@ public final class AgentSession {
             try? await Task.sleep(nanoseconds: stepNs)
             if Task.isCancelled { return }
             if NSWorkspace.shared.frontmostApplication?.processIdentifier != getpid() {
-                // One tiny extra settle slice so the restored app's window finishes raising
                 try? await Task.sleep(nanoseconds: 20_000_000)
                 return
             }
@@ -1205,7 +1000,7 @@ public final class AgentSession {
         jpegQuality: CGFloat? = nil,
         roiScreenRect: CGRect? = nil
     ) async -> CapturedFrame? {
-        let resolvedMaxW = maxWidth ?? (config.visionTieredEnabled ? config.visionHighMaxWidth : ScreenCaptureManager.defaultMaxWidth)
+        let resolvedMaxW = maxWidth ?? ScreenCaptureManager.highDetailMaxWidth
         let raw: CapturedFrame?
         if let widthHook = captureFrameWithWidthHook {
             raw = await widthHook(fresh, resolvedMaxW)
@@ -1234,104 +1029,6 @@ public final class AgentSession {
             finalFrame = base
         }
         return enrichFrameContext(finalFrame)
-    }
-
-    // MARK: - L3 Vision activity sync & idle session compaction
-
-    private func wireVisionCompactionHandler() async {
-        await visionPipeline.setCompactionHandler { [weak self] snapshot in
-            await self?.performIdleCompaction(snapshot: snapshot)
-        }
-    }
-
-    private func startBackgroundRadarIfEnabled() async {
-        guard !isTerraDirectMode, config.visionTieredEnabled && audioStartHook == nil else { return }
-        let isListening: @MainActor @Sendable () -> Bool = { [weak self] in
-            self?.isVoiceLiveActive ?? false
-        }
-        let isMuted: @MainActor @Sendable () -> Bool = { [weak self] in
-            self?.state.isMuted ?? true
-        }
-        await visionPipeline.startBackgroundRadar(
-            transport: realtime,
-            isVoiceListeningProvider: { await isListening() },
-            isMutedProvider: { await isMuted() }
-        )
-    }
-
-    private func syncVisionActivity() {
-        let midSpeech = isSpeechActive
-        let respBusy = responseInFlight || pendingResponseCreateAfterDone || awaitingCancelledResponseDone
-        let toolBusy = toolRunnerTask != nil || !pendingToolQueue.isEmpty
-        let supportsDelete = realtime.supportsItemDelete
-        Task { [weak self] in
-            guard let self else { return }
-            _ = await self.visionPipeline.updateSessionActivity(
-                isMidSpeech: midSpeech,
-                responseInFlight: respBusy,
-                toolExecutionInFlight: toolBusy,
-                supportsItemDelete: supportsDelete
-            )
-        }
-    }
-
-    /// Seamless idle session compaction / reconnect for transports lacking `conversation.item.delete`
-    /// (such as native `gpt-live`): reconnects cleanly while idle, carries forward current task context
-    /// + recent memory summary via `sendContextHint(_:)` and attaches 1 fresh latest screenshot.
-    public func performIdleCompaction(snapshot: VisionBudgetSnapshot) async {
-        guard !compactionInProgress,
-              !isSpeechActive,
-              activeTurnTask == nil,
-              !responseInFlight,
-              !pendingResponseCreateAfterDone,
-              !awaitingCancelledResponseDone,
-              toolRunnerTask == nil,
-              pendingToolQueue.isEmpty else {
-            return
-        }
-        guard await realtime.connected() else { return }
-
-        compactionInProgress = true
-        defer { compactionInProgress = false }
-
-        var summaryLines: [String] = []
-        let front = resolveFrontmostApp()
-        summaryLines.append("[Session Compacted] Frontmost app: \(front.name)")
-        if !state.lastUserPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            summaryLines.append("Last user request: \(state.lastUserPrompt.prefix(240))")
-        }
-        let taskSnapshotSummary = taskStateMachine.snapshotSummaryForPrompt()
-        if !taskSnapshotSummary.isEmpty {
-            summaryLines.append(taskSnapshotSummary)
-        }
-        if let recent = try? taskStore.recentTasks(limit: 3), !recent.isEmpty {
-            let taskSummary = recent.map { t in
-                let detail = (t.summary ?? t.request).prefix(120)
-                return "- \(t.title): \(detail)"
-            }.joined(separator: "\n")
-            summaryLines.append("Recent tasks:\n\(taskSummary)")
-        }
-        let carryForwardText = summaryLines.joined(separator: "\n")
-
-        do {
-            await realtime.disconnect()
-            try await realtime.connect()
-            await wireRealtimeEvents()
-            try await realtime.sendContextHint(carryForwardText)
-
-            let spec = await visionPipeline.highSniperSpec()
-            if let fresh = await captureScreen(fresh: true, maxWidth: spec.maxWidth, jpegQuality: spec.jpegQuality) {
-                latestFrame = fresh
-                try await realtime.sendScreenAttachment(
-                    fresh.jpegData,
-                    caption: "[Frontmost app: \(front.name)] Post-compaction refreshed desktop screenshot",
-                    detail: spec.detail
-                )
-            }
-            await visionPipeline.resetAfterCompaction()
-        } catch {
-            telemetry.logError(error.localizedDescription, context: "vision.idleCompaction")
-        }
     }
 
     private func resolveFrontmostApp() -> (name: String, bundleID: String, pid: pid_t) {
@@ -1363,7 +1060,7 @@ public final class AgentSession {
         if let hook = dockCheckHook {
             return hook(screenPoint)
         }
-        return ElementGrounder.isPointInLiveSystemDock(screenPoint)
+        return ActionGate.isPointInLiveSystemDock(screenPoint)
     }
 
     // MARK: - Realtime event routing
@@ -1391,10 +1088,7 @@ public final class AgentSession {
 
         case .disconnected(let reason):
             finishTurnIfAwaiting(reply: streamingBuffer, error: "disconnected: \(reason)")
-            audio.flushPlayback()
             cancelExecutionTasks()
-            syncVisionActivity()
-            Task { await self.visionPipeline.stopBackgroundRadar() }
             if isVoiceLiveActive {
                 state.statusText = "连接中断：\(reason)"
                 state.phase = .idle
@@ -1406,10 +1100,7 @@ public final class AgentSession {
             finalizeSessionRecorderIfNeeded(outcome: "disconnected")
 
         case .speechStarted:
-            // Zero-tail instant Barge-In: immediately clear pending PCM queue & stop AVAudioPlayerNode
-            audio.flushPlayback()
-            // Unify C's SpeechOnsetSnapshot (locks onsetAppPID to prevent mouse/focus drift) with
-            // E's L2 Trigger 1a (`speechOnset` single capture + upload on P1, avoiding double capture).
+            // Lock onsetAppPID and prewarm a single display frame at speech onset to prevent focus drift.
             isSpeechActive = true
             transcriptBuffer = ""
             streamingBuffer = ""
@@ -1430,47 +1121,23 @@ public final class AgentSession {
             )
             speechOnsetSnapshot = initialSnapshot
             speechOnsetTask?.cancel()
-            if !isTerraDirectMode && config.visionTieredEnabled {
-                let onsetCaption = Self.formatVoiceAttachmentCaption(app: onsetFront)
-                speechOnsetTask = Task { [weak self] in
-                    guard let self else { return nil }
-                    let rawFrame = await self.visionPipeline.handleSpeechOnset(
-                        transport: self.realtime,
-                        frontmostApp: onsetFront.name,
-                        caption: onsetCaption
-                    )
-                    guard !Task.isCancelled else { return nil }
-                    let frame = rawFrame.map { self.enrichFrameContext($0) }
-                    if let frame {
-                        self.telemetry.recordFrameToModel()
-                        self.prewarmedFrame = frame
-                        self.latestFrame = frame
-                    }
-                    if self.speechOnsetSnapshot?.capturedAt == onsetTime {
-                        self.speechOnsetSnapshot = self.speechOnsetSnapshot?.withPrewarmedFrame(frame)
-                    }
-                    return frame
+            speechOnsetTask = Task { [weak self] in
+                guard let self else { return nil }
+                let captured = await self.captureScreen(fresh: false)
+                guard !Task.isCancelled else { return nil }
+                if let captured {
+                    self.prewarmedFrame = captured
+                    self.latestFrame = captured
                 }
-            } else {
-                speechOnsetTask = Task { [weak self] in
-                    guard let self else { return nil }
-                    let captured = await self.captureScreen(fresh: false)
-                    guard !Task.isCancelled else { return nil }
-                    if let captured {
-                        self.prewarmedFrame = captured
-                        self.latestFrame = captured
-                    }
-                    if self.speechOnsetSnapshot?.capturedAt == onsetTime {
-                        self.speechOnsetSnapshot = self.speechOnsetSnapshot?.withPrewarmedFrame(captured)
-                    }
-                    return captured
+                if self.speechOnsetSnapshot?.capturedAt == onsetTime {
+                    self.speechOnsetSnapshot = self.speechOnsetSnapshot?.withPrewarmedFrame(captured)
                 }
+                return captured
             }
 
         case .speechStopped:
             // Voice first-turn closed loop: consume speech-onset snapshot (onsetAppPID + prewarmed frame),
-            // StarDive 6-clock speech endpointing, and L2 Trigger 1b (`speechStopped` dedup when changedRatio < 0.08)
-            // before explicitly sending `response.create` (since `turn_detection.create_response = false`).
+            // StarDive 6-clock speech endpointing, and trigger response explicitly.
             telemetry.logWSEvent(direction: "recv", eventType: "input_audio_buffer.speech_stopped")
             let capturedSpeechMs = telemetry.consumeSpeechDurationMs()
             lastVoiceSpeechMs = capturedSpeechMs
@@ -1504,7 +1171,6 @@ public final class AgentSession {
             awaitingCancelledResponseDone = hadActiveResponse
             let epoch = turnEpoch
             stepCount = 0
-            failedClickCoordsByTarget.removeAll()
             streamingBuffer = ""
             state.phase = .thinking
             state.statusText = "理解中…"
@@ -1519,16 +1185,12 @@ public final class AgentSession {
                     }
                 }
                 if hadActiveResponse {
-                    // Cancel the active server response immediately before starting the overlapping voice turn
-                    // so we never issue a concurrent `response.create` while the prior response is open.
                     await self.realtime.cancelResponse()
                     guard !Task.isCancelled, self.turnEpoch == epoch else { return }
                 }
                 let awaitedOnsetFrame = await pendingOnset?.value
                 guard !Task.isCancelled, self.turnEpoch == epoch else { return }
 
-                // Prefer the speech-onset application identity (captured the instant the user began speaking)
-                // over the current mouse/focus state at speechStopped to prevent context drift.
                 let targetApp: AppIdentity
                 if let onset = capturedOnset, onset.onsetAppPID > 0 {
                     targetApp = onset.appIdentity
@@ -1546,91 +1208,54 @@ public final class AgentSession {
                 )
                 let trimmedTranscript = self.transcriptBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
                 let initialRequest = trimmedTranscript.isEmpty ? "(语音指令)" : trimmedTranscript
-                let (_, promptContext) = self.startNewTask(
+                let (_, promptContext) = await self.startNewTask(
                     request: initialRequest,
                     source: .voice,
                     frontmostApp: targetApp.name,
                     recordUserTextItem: !trimmedTranscript.isEmpty
                 )
+                guard !Task.isCancelled, self.turnEpoch == epoch else { return }
 
                 do {
-                    if self.config.visionTieredEnabled {
-                        var voiceContextParts: [String] = []
-                        if let shortcuts = ToolSchemas.shortcutContext(bundleID: targetApp.bundleID, appName: targetApp.name) {
-                            voiceContextParts.append(shortcuts)
-                        }
-                        if !promptContext.isEmpty {
-                            voiceContextParts.append(promptContext)
-                        }
-                        let outcome = await self.visionPipeline.handleSpeechStopped(
-                            transport: self.realtime,
-                            frontmostApp: targetApp.name,
-                            memoryContext: voiceContextParts.joined(separator: "\n")
-                        )
-                        guard !Task.isCancelled, self.turnEpoch == epoch else { return }
-                        switch outcome {
-                        case .sentInitialFrame(let f), .sentDiffFrame(let f, _):
-                            self.telemetry.recordFrameToModel()
-                            let enrichedFrame = self.enrichFrameContext(f)
-                            self.latestFrame = enrichedFrame
-                            self.prewarmedFrame = nil
-                            _ = self.telemetry.saveScreenshot(enrichedFrame.jpegData, step: 0, action: "input")
-                        case .skippedUnchanged(let f, _):
-                            if let f {
-                                let enrichedFrame = self.enrichFrameContext(f)
-                                self.latestFrame = enrichedFrame
-                                _ = self.telemetry.saveScreenshot(enrichedFrame.jpegData, step: 0, action: "input")
-                            }
-                            self.prewarmedFrame = nil
-                        case .noFrameAvailable:
-                            self.prewarmedFrame = nil
-                        }
+                    let now = CFAbsoluteTimeGetCurrent()
+                    let resolvedPrewarm: CapturedFrame?
+                    if let snapFrame = capturedOnset?.prewarmedFrame, (now - snapFrame.capturedAt) < 4.0 {
+                        resolvedPrewarm = snapFrame
+                    } else if let pre = self.prewarmedFrame, (now - pre.capturedAt) < 4.0 {
+                        resolvedPrewarm = pre
+                    } else if let awaited = awaitedOnsetFrame, (now - awaited.capturedAt) < 4.0 {
+                        resolvedPrewarm = awaited
                     } else {
-                        let now = CFAbsoluteTimeGetCurrent()
-                        let resolvedPrewarm: CapturedFrame?
-                        if let snapFrame = capturedOnset?.prewarmedFrame, (now - snapFrame.capturedAt) < 4.0 {
-                            resolvedPrewarm = snapFrame
-                        } else if let pre = self.prewarmedFrame, (now - pre.capturedAt) < 4.0 {
-                            resolvedPrewarm = pre
-                        } else if let awaited = awaitedOnsetFrame, (now - awaited.capturedAt) < 4.0 {
-                            resolvedPrewarm = awaited
-                        } else {
-                            resolvedPrewarm = nil
-                        }
-                        self.prewarmedFrame = nil
-                        let frame: CapturedFrame?
-                        if let resolvedPrewarm {
-                            frame = resolvedPrewarm
-                        } else {
-                            frame = await self.captureScreen(fresh: false)
-                        }
-                        guard !Task.isCancelled, self.turnEpoch == epoch else { return }
-                        if let frame {
-                            self.latestFrame = frame
-                            self.telemetry.recordFrameToModel()
-                            _ = self.telemetry.saveScreenshot(frame.jpegData, step: 0, action: "input")
-                            try await self.realtime.sendScreenAttachment(
-                                frame.jpegData,
-                                caption: Self.formatVoiceAttachmentCaption(
-                                    app: targetApp,
-                                    memoryContext: promptContext
-                                )
+                        resolvedPrewarm = nil
+                    }
+                    self.prewarmedFrame = nil
+                    let frame: CapturedFrame?
+                    if let resolvedPrewarm {
+                        frame = resolvedPrewarm
+                    } else {
+                        frame = await self.captureScreen(fresh: false)
+                    }
+                    guard !Task.isCancelled, self.turnEpoch == epoch else { return }
+                    if let frame {
+                        self.latestFrame = frame
+                        self.telemetry.recordFrameToModel()
+                        _ = self.telemetry.saveScreenshot(frame.jpegData, step: 0, action: "input")
+                        try await self.realtime.sendScreenAttachment(
+                            frame.jpegData,
+                            caption: Self.formatVoiceAttachmentCaption(
+                                app: targetApp,
+                                memoryContext: promptContext
                             )
-                        }
+                        )
                     }
                     guard !Task.isCancelled, self.turnEpoch == epoch else { return }
                     if self.responseInFlight {
-                        // The cancelled prior response has not emitted `.responseDone` yet.
-                        // Defer `createResponse()` until `.responseDone` so Voice Live never
-                        // rejects with "Conversation already has an active response".
                         self.awaitingCancelledResponseDone = false
                         self.pendingResponseCreateAfterDone = true
-                        self.syncVisionActivity()
                     } else {
                         self.awaitingCancelledResponseDone = false
                         self.responseInFlight = true
                         self.beginProtocolTurnTiming()
-                        self.syncVisionActivity()
                         try await self.realtime.createResponse()
                     }
                 } catch {
@@ -1638,7 +1263,6 @@ public final class AgentSession {
                     self.awaitingCancelledResponseDone = false
                     self.pendingResponseCreateAfterDone = false
                     self.responseInFlight = false
-                    self.syncVisionActivity()
                     self.completeActiveTask(state: .failed, reason: .error, summary: error.localizedDescription, autoResumeQueued: false)
                     self.state.lastError = error.localizedDescription
                     self.state.statusText = "语音回合触发失败"
@@ -1725,15 +1349,6 @@ public final class AgentSession {
                             title: TaskStore.deriveTitle(from: text),
                             request: text
                         )
-                        if let item = try? taskStore.appendHistoryItem(
-                            kind: .userText,
-                            taskIDs: [taskID],
-                            text: text,
-                            source: "voice",
-                            frontmostApp: resolveFrontmostApp().name
-                        ) {
-                            _ = try? taskStore.updateTask(id: taskID, originItemID: item.id)
-                        }
                         syncTaskStateToUI()
                     }
                 }
@@ -1754,7 +1369,6 @@ public final class AgentSession {
             }
             telemetry.logWSEvent(direction: "recv", eventType: "response.created")
             telemetry.markClock(.feedback)
-            syncVisionActivity()
 
         case .assistantTextDelta(let delta):
             recordFirstTokenTimingIfNeeded()
@@ -1776,16 +1390,6 @@ public final class AgentSession {
                 state.streamingAnswer = streamingBuffer
                 state.showAnswerPlatter = true
             }
-
-        case .assistantAudioDelta(let pcmData):
-            guard config.outputAudioEnabled else { break }
-            if state.phase == .thinking || state.phase == .listening {
-                state.phase = .responding
-            }
-            if !audio.running && audioStartHook == nil && NSClassFromString("XCTestCase") == nil {
-                try? audio.startPlaybackOnly()
-            }
-            audio.enqueueOutputPCM16(pcmData)
 
         case .assistantTextDone(let full):
             if config.commandProtocol == .wire {
@@ -1822,18 +1426,13 @@ public final class AgentSession {
             telemetry.logWSEvent(direction: "recv", eventType: "response.done")
 
             if awaitingCancelledResponseDone {
-                // Prior cancelled response closed while an overlapping `speechStopped` turn is still
-                // preparing its screen attachment before calling `createResponse()`.
                 awaitingCancelledResponseDone = false
                 if config.commandProtocol == .wire {
                     resetWireResponseState()
                 }
-                syncVisionActivity()
                 return
             }
 
-            // If a deferred `response.create` is waiting for the prior response to close
-            // (after tool queue drain OR after cancelling an overlapping voice turn), fire it now.
             if pendingResponseCreateAfterDone && pendingToolQueue.isEmpty && toolRunnerTask == nil {
                 pendingResponseCreateAfterDone = false
                 if config.commandProtocol == .wire {
@@ -1852,12 +1451,10 @@ public final class AgentSession {
                     guard !Task.isCancelled, self.turnEpoch == epoch else { return }
                     self.responseInFlight = true
                     self.beginProtocolTurnTiming()
-                    self.syncVisionActivity()
                     do {
                         try await self.realtime.createResponse()
                     } catch {
                         self.responseInFlight = false
-                        self.syncVisionActivity()
                         self.telemetry.logError(error.localizedDescription, context: "deferredCreateResponse")
                         self.finishTurnIfAwaiting(reply: self.streamingBuffer, error: error.localizedDescription)
                     }
@@ -1871,7 +1468,6 @@ public final class AgentSession {
                     handleWireCommands(flushed)
                 }
                 if toolRunnerTask != nil || !pendingToolQueue.isEmpty {
-                    syncVisionActivity()
                     return
                 }
                 if shouldSendWireContinuation() {
@@ -1886,9 +1482,7 @@ public final class AgentSession {
                 return
             }
 
-            // Keep working UI active while queued tool calls are still draining.
             if toolRunnerTask != nil || !pendingToolQueue.isEmpty {
-                syncVisionActivity()
                 return
             }
             finalizeCompletedTurn()
@@ -1909,7 +1503,6 @@ public final class AgentSession {
                 telemetry.finishTurn(status: "error", error: msg)
                 hasActiveTurn = false
             }
-            syncVisionActivity()
             if toolRunnerTask == nil && pendingToolQueue.isEmpty {
                 finishTurnIfAwaiting(reply: streamingBuffer, error: msg)
             }
@@ -2013,13 +1606,11 @@ public final class AgentSession {
             )
             self.beginProtocolTurnTiming()
             self.responseInFlight = true
-            self.syncVisionActivity()
             do {
                 try await self.realtime.sendUserText(payload, attachedJPEG: resolvedJPEG, triggerResponse: true)
             } catch {
                 guard self.turnEpoch == epoch else { return }
                 self.responseInFlight = false
-                self.syncVisionActivity()
                 self.telemetry.logError(error.localizedDescription, context: "wireContinuation")
                 self.finishTurnIfAwaiting(reply: self.streamingBuffer, error: error.localizedDescription)
             }
@@ -2085,7 +1676,6 @@ public final class AgentSession {
         activeTurnAwaitingCompletion = true
         turnToolExecutionIndex = 0
         stepCount = 0
-        failedClickCoordsByTarget.removeAll()
         streamingBuffer = ""
         state.streamingAnswer = ""
         state.lastError = nil
@@ -2113,30 +1703,7 @@ public final class AgentSession {
                 targetApp = self.currentFrontmostApp()
             }
 
-            // Step 1: Run zero-model FastPathCommandRouter before paying any cloud LLM round-trip.
-            let taskSnap = self.taskStateMachine.snapshot()
-            let hasOpenMultiTurnTask = !taskSnap.waitingInputTasks.isEmpty
-                || taskSnap.activeTask != nil
-                || !taskSnap.queuedTasks.isEmpty
-            if self.config.fastPathEnabled,
-               let fastCmd = FastPathCommandRouter.match(
-                   trimmed,
-                   frontmostBundleID: targetApp.bundleID,
-                   frontmostAppName: targetApp.name,
-                   hasWaitingInputTask: hasOpenMultiTurnTask
-               ) {
-                await self.executeFastPathCommand(
-                    fastCmd,
-                    prompt: trimmed,
-                    front: targetApp,
-                    epoch: epoch,
-                    source: "voice",
-                    speechMs: capturedSpeechMs
-                )
-                return
-            }
-
-            // Step 2: Otherwise attach fresh/pre-warmed screenshot + user text to TerraResponsesClient.
+            // Attach fresh/pre-warmed screenshot + user text to TerraResponsesClient.
             await self.wireRealtimeEvents()
             do {
                 if !(await self.realtime.connected()) {
@@ -2177,12 +1744,13 @@ public final class AgentSession {
                     _ = self.telemetry.saveScreenshot(jpeg, step: 0, action: "input")
                 }
 
-                let (_, promptContext) = self.startNewTask(
+                let (_, promptContext) = await self.startNewTask(
                     request: trimmed,
                     source: .voice,
                     frontmostApp: targetApp.name,
                     recordUserTextItem: true
                 )
+                guard !Task.isCancelled, self.turnEpoch == epoch else { return }
                 let enriched = Self.formatEnrichedUserMessage(
                     prompt: trimmed,
                     app: targetApp,
@@ -2190,7 +1758,6 @@ public final class AgentSession {
                 )
                 self.responseInFlight = true
                 self.beginProtocolTurnTiming()
-                self.syncVisionActivity()
                 if frame?.jpegData != nil {
                     self.telemetry.recordFrameToModel()
                 }
@@ -2198,7 +1765,6 @@ public final class AgentSession {
             } catch {
                 guard !Task.isCancelled, self.turnEpoch == epoch else { return }
                 self.responseInFlight = false
-                self.syncVisionActivity()
                 self.completeActiveTask(state: .failed, reason: .error, summary: error.localizedDescription, autoResumeQueued: false)
                 self.state.phase = self.isVoiceLiveActive ? (self.state.isMuted ? .muted : .listening) : .idle
                 self.state.lastError = error.localizedDescription
@@ -2221,26 +1787,6 @@ public final class AgentSession {
         state.appendNote(user: state.lastUserPrompt, assistant: trimmed)
         telemetry.logAssistantReply(trimmed)
 
-        ensureStoreSessionStarted()
-        if activeTaskID == nil
-            && !taskToolsInvokedInTurn
-            && !preserveOpenTasksOnResponseDone
-            && taskStateMachine.snapshot().isEmpty
-            && !state.lastUserPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let front = resolveFrontmostApp().name
-            _ = startNewTask(
-                request: state.lastUserPrompt,
-                source: isVoiceLiveActive ? .voice : .text,
-                frontmostApp: front,
-                recordUserTextItem: true
-            )
-        }
-        let taskIDs = activeTaskID.map { [$0] } ?? []
-        _ = try? taskStore.appendHistoryItem(
-            kind: .assistantReply,
-            taskIDs: taskIDs,
-            text: trimmed
-        )
         if !taskToolsInvokedInTurn,
            !preserveOpenTasksOnResponseDone,
            let taskID = activeTaskID,
@@ -2297,7 +1843,6 @@ public final class AgentSession {
                 state.statusText = "完成"
             }
         }
-        syncVisionActivity()
         finishTurnIfAwaiting(reply: streamingBuffer, error: state.lastError)
     }
 
@@ -2308,13 +1853,16 @@ public final class AgentSession {
         toolRunnerTask = Task { [weak self] in
             await self?.drainToolQueue(epoch: epoch)
         }
-        syncVisionActivity()
     }
 
     private func drainToolQueue(epoch: UInt64) async {
         var executedAny = false
+        var executedFunctionCall = false
         while !Task.isCancelled && self.turnEpoch == epoch && !pendingToolQueue.isEmpty {
             let item = pendingToolQueue.removeFirst()
+            if !item.isWire {
+                executedFunctionCall = true
+            }
             await executeToolCall(item, epoch: epoch)
             if Task.isCancelled || self.turnEpoch != epoch {
                 break
@@ -2327,14 +1875,11 @@ public final class AgentSession {
         }
 
         guard executedAny, !Task.isCancelled, self.turnEpoch == epoch, pendingToolQueue.isEmpty else {
-            syncVisionActivity()
             return
         }
 
-        if config.commandProtocol == .wire {
-            // In Skydive-Wire mode, wait for `.responseDone` so we observe all streamed commands and any `done`.
+        if config.commandProtocol == .wire && !executedFunctionCall {
             if responseInFlight {
-                syncVisionActivity()
                 return
             }
             if shouldSendWireContinuation() {
@@ -2349,21 +1894,15 @@ public final class AgentSession {
             return
         }
 
-        // Send exactly ONE `response.create` after the entire tool queue drains.
-        // If the server has not yet emitted `response.done` for the tool-emitting response,
-        // defer until `.responseDone` so we never trigger `active response in progress`.
         if responseInFlight {
             pendingResponseCreateAfterDone = true
-            syncVisionActivity()
         } else {
             responseInFlight = true
-            syncVisionActivity()
             do {
                 try await realtime.createResponse()
             } catch {
                 if self.turnEpoch == epoch {
                     responseInFlight = false
-                    syncVisionActivity()
                     telemetry.logError(error.localizedDescription, context: "toolQueueCreateResponse")
                     finishTurnIfAwaiting(reply: streamingBuffer, error: error.localizedDescription)
                 }
@@ -2371,29 +1910,25 @@ public final class AgentSession {
         }
     }
 
+    /// Post-action L0 settle detection wired directly to `FrameMotionDetector` + `AdaptiveSettleTracker`.
     private func capturePostActionFrame(beforeThumbnail: [UInt8]?, timeoutMs: Int = 900) async -> (changed: Bool, jpeg: Data?) {
         let hasTestCaptureHook = (captureFrameHook != nil || captureFrameWithWidthHook != nil)
-        if config.visionTieredEnabled && !hasTestCaptureHook {
-            let (changed, afterFrame, _) = await visionPipeline.capturePostActionSettled(
-                beforeFrame: latestFrame,
-                beforeThumbnail: beforeThumbnail,
-                timeoutMs: timeoutMs,
-                skipLivePolling: false
-            )
-            if Task.isCancelled { return (changed, nil) }
-            if let afterFrame {
-                let enriched = enrichFrameContext(afterFrame)
-                latestFrame = enriched
-                return (changed, enriched.jpegData)
-            }
-            return (changed, nil)
-        }
-
         let changed: Bool
         if let hook = lumaChangedHook {
             changed = await hook()
         } else if let thumb = beforeThumbnail, !hasTestCaptureHook {
-            changed = await ScreenCaptureManager.shared.waitSettled(beforeThumbnail: thumb, timeoutMs: timeoutMs)
+            let beforeFP = motionDetector.fingerprint(fromLuma: thumb, width: 32, height: 20)
+            let detector = motionDetector
+            let settle = await settleTracker.waitUntilSettled(
+                before: beforeFP,
+                timeoutMs: timeoutMs
+            ) {
+                guard let liveThumb = await ScreenCaptureManager.shared.quickThumbnail() else {
+                    return nil
+                }
+                return detector.fingerprint(fromLuma: liveThumb, width: 32, height: 20)
+            }
+            changed = settle.screenChanged
         } else {
             try? await Task.sleep(nanoseconds: 120_000_000)
             changed = true
@@ -2404,6 +1939,63 @@ public final class AgentSession {
             return (changed, after.jpegData)
         }
         return (changed, nil)
+    }
+
+    // MARK: - Coordinate Resolution Helpers
+
+    /// Extracts a `CoordinateSpec` from raw tool arguments supporting numeric pixels,
+    /// `0.0...1.0` normalized ratios, percentage strings (`"50%"`), and relative deltas (`"+20"`).
+    public nonisolated static func parseCoordinateSpec(
+        args: [String: Any],
+        xKey: String = "x",
+        yKey: String = "y"
+    ) -> CoordinateSpec? {
+        guard let rawX = args[xKey], let rawY = args[yKey] else { return nil }
+        if let xStr = rawX as? String, let yStr = rawY as? String {
+            return CoordinateSpec.parse(xToken: xStr, yToken: yStr)
+        }
+        if let xNum = numericValue(rawX), let yNum = numericValue(rawY) {
+            return CoordinateSpec.fromNumbers(x: xNum, y: yNum)
+        }
+        let xToken = tokenString(rawX)
+        let yToken = tokenString(rawY)
+        if let xToken, let yToken {
+            return CoordinateSpec.parse(xToken: xToken, yToken: yToken)
+        }
+        return nil
+    }
+
+    private nonisolated static func numericValue(_ raw: Any) -> Double? {
+        if raw is Bool { return nil }
+        if let n = raw as? NSNumber {
+            if CFGetTypeID(n) == CFBooleanGetTypeID() { return nil }
+            let d = n.doubleValue
+            return d.isFinite ? d : nil
+        }
+        if let d = raw as? Double, d.isFinite { return d }
+        if let i = raw as? Int { return Double(i) }
+        return nil
+    }
+
+    private nonisolated static func tokenString(_ raw: Any) -> String? {
+        if let s = raw as? String { return s }
+        if let n = numericValue(raw) {
+            return n.rounded() == n ? String(Int(n)) : String(n)
+        }
+        return nil
+    }
+
+    private func resolveCoordinatePoint(
+        args: [String: Any],
+        frame: CapturedFrame,
+        xKey: String = "x",
+        yKey: String = "y"
+    ) -> CGPoint? {
+        guard let spec = Self.parseCoordinateSpec(args: args, xKey: xKey, yKey: yKey) else {
+            return nil
+        }
+        let space = DisplayCoordinateSpace(geometry: frame.geometry)
+        return CoordinateResolver.resolve(spec, in: space, currentCursor: DesktopActions.currentCursor())
     }
 
     // MARK: - Native tool execution
@@ -2438,18 +2030,8 @@ public final class AgentSession {
         state.phase = .working
         state.statusText = toolStatusLabel(name, args: args)
 
-        ensureStoreSessionStarted()
-        let taskIDs = activeTaskID.map { [$0] } ?? []
         let beforeFrontName = resolveFrontmostApp().name
         let beforeAppForLog = beforeFrontName
-        let commandItem = try? taskStore.appendHistoryItem(
-            kind: .command,
-            taskIDs: taskIDs,
-            callID: callID,
-            toolName: name,
-            arguments: String(argsJSON.prefix(4000)),
-            frontmostApp: beforeFrontName
-        )
 
         let guardObj = InterruptGuard(escapeDetector: actionGate.escapeDetector)
         var attachedJPEG: Data? = nil
@@ -2462,11 +2044,9 @@ public final class AgentSession {
         var logImgW: Int? = nil
         var logImgH: Int? = nil
         var logScreenChanged: Bool? = nil
-        var logTarget: String? = args["target"] as? String
+        var logTarget: String? = (args["element_id"] as? Int).map { "#\($0)" }
         var preFrameRelPath: String? = nil
         var postFrameRelPath: String? = nil
-        var groundScreenshot: String? = nil
-        let dockCheckFn = self.dockCheckHook
 
         let isMutatingAction = Self.isDesktopActionTool(name, args: args)
         if isMutatingAction && name != "click", let preJPEG = latestFrame?.jpegData {
@@ -2513,67 +2093,6 @@ public final class AgentSession {
             resultDict = custom
         } else {
             switch name {
-            case "see_screen":
-                let detail = args["detail"] as? String
-                let explicitMaxW = (args["max_width"] as? NSNumber)?.intValue
-                let requestedWidth = Self.resolveSeeScreenMaxWidth(detail: detail, explicitMaxWidth: explicitMaxW)
-                let roiRect: CGRect?
-                if let rx = (args["roi_x"] as? NSNumber)?.doubleValue,
-                   let ry = (args["roi_y"] as? NSNumber)?.doubleValue,
-                   let rw = (args["roi_width"] as? NSNumber)?.doubleValue,
-                   let rh = (args["roi_height"] as? NSNumber)?.doubleValue,
-                   rw >= 16, rh >= 16 {
-                    roiRect = CGRect(x: rx, y: ry, width: rw, height: rh)
-                } else {
-                    roiRect = nil
-                }
-                let aroundCursor = (args["around_cursor"] as? Bool) ?? false
-                let captured: CapturedFrame?
-                if config.visionTieredEnabled {
-                    captured = await visionPipeline.captureExplicitSniper(
-                        roiScreenRect: roiRect,
-                        aroundCursor: aroundCursor,
-                        maxWidth: requestedWidth
-                    )
-                } else {
-                    captured = await captureScreen(fresh: true, maxWidth: requestedWidth, roiScreenRect: roiRect)
-                }
-                if let frame = captured.map({ enrichFrameContext($0) }) {
-                    latestFrame = frame
-                    attachedJPEG = frame.jpegData
-                    let front = currentFrontmostApp()
-                    var res: [String: Any] = [
-                        "ok": true,
-                        "frontmost_app": front.name,
-                        "image_width": frame.geometry.imageWidth,
-                        "image_height": frame.geometry.imageHeight,
-                        "requested_max_width": requestedWidth,
-                        "frame_generation": frame.frameGeneration
-                    ]
-                    if let shortcuts = ToolSchemas.shortcutContext(bundleID: front.bundleID, appName: front.name) {
-                        res["app_shortcuts"] = shortcuts
-                    }
-                    resultDict = res
-                } else {
-                    resultDict = ["ok": false, "error": "屏幕录制权限未授权或截屏失败"]
-                }
-
-            case "read_text":
-                let scan = (args["scan"] as? String) ?? "viewport"
-                if let frame = await captureScreen(fresh: false, maxWidth: ScreenCaptureManager.highDetailMaxWidth) {
-                    latestFrame = frame
-                    var combined = ""
-                    if scan == "full" {
-                        let axText = await DesktopActions.performOffMain { AXInspector.shared.readFullAXText() }
-                        if !axText.isEmpty { combined += "[Accessibility Tree]\n\(axText)\n\n" }
-                    }
-                    let ocr = await VisionOCR.recognize(in: frame.cgImage, fast: false)
-                    combined += "[Vision OCR]\n" + VisionOCR.formatViewportText(ocr)
-                    resultDict = ["ok": true, "text": String(combined.prefix(8000))]
-                } else {
-                    resultDict = ["ok": false, "error": "无法截取屏幕文本"]
-                }
-
             case "inspect_ui":
                 let limit = (args["limit"] as? Int) ?? 60
                 let requestedApp = (args["app"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2637,33 +2156,164 @@ public final class AgentSession {
                 resultDict = res
 
             case "click":
-                let target = args["target"] as? String
                 let elID = args["element_id"] as? Int
-                let rx = (args["x"] as? NSNumber)?.doubleValue
-                let ry = (args["y"] as? NSNumber)?.doubleValue
                 let button = (args["button"] as? String) ?? "left"
                 let count = (args["count"] as? Int) ?? 1
                 let mods = (args["modifiers"] as? [String]) ?? []
-                let explicitEscalate = (args["escalate"] as? Bool) ?? false
 
-                guard var frame = await ensureFrame() else {
+                guard let frame = await ensureFrame() else {
                     resultDict = ["ok": false, "error": "无可用屏幕帧"]
                     break
                 }
 
-                let allowSystemChrome = ActionGate.targetAllowsSystemChrome(target)
-                let usesExplicitRef = (elID != nil || ElementGrounder.parseHashID(target) != nil || (target == nil && rx != nil && ry != nil))
                 let liveWindowSnap: WindowSnapshot? = clickActionHook == nil
                     ? await DesktopActions.performOffMain { ActionGate.captureActiveWindowSnapshot() }
                     : nil
                 let frameCheck = actionGate.validateFrame(
                     frame,
                     currentWindow: liveWindowSnap,
-                    allowWindowChange: allowSystemChrome
+                    allowWindowChange: false
                 )
                 if case .blocked(let reason, let message) = frameCheck {
-                    if usesExplicitRef {
-                        // Refuse blind click against stale #element_id or raw coordinates from an expired/drifted frame.
+                    if let fresh = await captureScreen(fresh: true, maxWidth: ScreenCaptureManager.highDetailMaxWidth) {
+                        latestFrame = fresh
+                        attachedJPEG = fresh.jpegData
+                    }
+                    resultDict = [
+                        "ok": false,
+                        "blocked": true,
+                        "reason": reason.rawValue,
+                        "error": message,
+                        "frame_generation": actionGate.currentGeneration
+                    ]
+                    break
+                }
+
+                let front = currentFrontmostApp()
+                let beforeApp = front.name
+                let activeWinFrame = resolveActiveWindowFrame(pid: front.pid)
+
+                var resolvedPoint: CGPoint? = nil
+                var resolvedSource = "coords"
+                if let elID, let cached = AXInspector.shared.cachedElement(byID: elID) {
+                    resolvedPoint = CGPoint(x: cached.frame.midX, y: cached.frame.midY)
+                    resolvedSource = "ax_id"
+                    logTarget = "#\(elID)"
+                } else if let coordPt = resolveCoordinatePoint(args: args, frame: frame) {
+                    resolvedPoint = coordPt
+                    resolvedSource = "coords"
+                }
+
+                guard let screenPoint = resolvedPoint else {
+                    resultDict = ["ok": false, "error": "请提供有效的坐标 (x, y) 或 inspect_ui 返回的 element_id"]
+                    break
+                }
+
+                if Task.isCancelled || self.turnEpoch != epoch { return }
+                logSource = resolvedSource
+                logX = screenPoint.x
+                logY = screenPoint.y
+                let imgPt = frame.geometry.toImage(screenX: screenPoint.x, screenY: screenPoint.y)
+                logImgX = Int(round(imgPt.x))
+                logImgY = Int(round(imgPt.y))
+                logImgW = frame.geometry.imageWidth
+                logImgH = frame.geometry.imageHeight
+
+                preFrameRelPath = activeSessionRecorder?.saveStepFrame(
+                    step: currentStep,
+                    phase: .pre,
+                    jpegData: frame.jpegData,
+                    action: name,
+                    clickX: logImgX,
+                    clickY: logImgY,
+                    imageWidth: logImgW,
+                    imageHeight: logImgH
+                )?.relativePath
+
+                // Hard guard BEFORE posting any mouse event: block accidental macOS Dock clicks
+                // unless the caller explicitly targeted macOS Dock / system chrome.
+                let clickContextLabel = (args["label"] as? String) ?? (args["target"] as? String) ?? ""
+                if isPointInDock(screenPoint) && !ActionGate.targetsSystemChrome(clickContextLabel) {
+                    attachedJPEG = frame.jpegData
+                    logScreenChanged = false
+                    let sx = Int(round(screenPoint.x))
+                    let sy = Int(round(screenPoint.y))
+                    telemetry.logDockIntercept(
+                        target: elID.map { "#\($0)" } ?? "click",
+                        blockedCount: 1,
+                        chosenInActiveWindow: false,
+                        x: screenPoint.x,
+                        y: screenPoint.y,
+                        reason: "hard_dock_click_blocked",
+                        frontmostApp: beforeApp
+                    )
+                    resultDict = [
+                        "ok": false,
+                        "blocked_dock_click": true,
+                        "source": resolvedSource,
+                        "screen_x": sx,
+                        "screen_y": sy,
+                        "frontmost_app": beforeApp,
+                        "active_window_visible": activeWinFrame != nil,
+                        "error": "落点 (\(sx), \(sy)) 位于 macOS Dock 区域而非当前应用「\(beforeApp)」窗口内，已拦截以防误打开系统应用。请使用 open_app 切换应用或在目标窗口内选择坐标，切勿点击 Dock。"
+                    ]
+                    break
+                }
+
+                let beforeThumb = frame.thumbnail
+                let landedDesc: String
+                let nextGen: UInt64
+                let clickLabel = elID.map { "#\($0)" } ?? "点击"
+                telemetry.logPointer(
+                    kind: "cursor",
+                    x: screenPoint.x,
+                    y: screenPoint.y,
+                    label: clickLabel
+                )
+                if let clickHook = clickActionHook {
+                    if let landedHook = landedElementHook {
+                        landedDesc = landedHook(screenPoint) ?? ""
+                    } else {
+                        landedDesc = ""
+                    }
+                    telemetry.markClock(.action)
+                    await clickHook(screenPoint, button, count, mods)
+                    nextGen = actionGate.advanceGeneration(reason: "click")
+                } else {
+                    let savedCursor = DesktopActions.currentCursor()
+                    state.agentCursorVisible = true
+                    state.agentActionLabel = clickLabel
+                    state.agentCursorTarget = screenPoint
+                    try? await Task.sleep(nanoseconds: Self.preClickCursorSleepNs)
+
+                    if Task.isCancelled || self.turnEpoch != epoch { return }
+                    if guardObj.checkInterrupted() {
+                        _ = actionGate.inputTracker.releaseAllHeldInputsAtomically()
+                        resultDict = [
+                            "ok": false,
+                            "interrupted": true,
+                            "reason": guardObj.interruptReason ?? "用户打断操作"
+                        ]
+                        break
+                    }
+
+                    await enforceExternalAppFocusBeforeMutation()
+
+                    // Final ~1ms pre-click verification: confirm AX element at (x, y) belongs to target PID
+                    let hitCheck: ActionGateDecision
+                    if let gateHook = clickTargetGateHook {
+                        hitCheck = gateHook(screenPoint, front.pid, nil, false)
+                    } else {
+                        hitCheck = await DesktopActions.performOffMain { [actionGate = self.actionGate] in
+                            actionGate.verifyClickTarget(
+                                at: screenPoint,
+                                expectedPID: front.pid,
+                                targetDescription: nil,
+                                allowSystemChrome: false
+                            )
+                        }
+                    }
+                    if case .blocked(let reason, let message) = hitCheck {
                         if let fresh = await captureScreen(fresh: true, maxWidth: ScreenCaptureManager.highDetailMaxWidth) {
                             latestFrame = fresh
                             attachedJPEG = fresh.jpegData
@@ -2673,258 +2323,100 @@ public final class AgentSession {
                             "blocked": true,
                             "reason": reason.rawValue,
                             "error": message,
-                            "frame_generation": actionGate.currentGeneration
+                            "frontmost_app": currentFrontmostApp().name
                         ]
                         break
-                    } else if let fresh = await captureScreen(fresh: true, maxWidth: ScreenCaptureManager.highDetailMaxWidth) {
-                        latestFrame = fresh
-                        frame = fresh
                     }
-                }
 
-                let front = currentFrontmostApp()
-                let beforeApp = front.name
-                let activeWinFrame = resolveActiveWindowFrame(pid: front.pid)
-                let targetKey = (target ?? elID.map { "#\($0)" } ?? "")
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                    .lowercased()
-                logTarget = target ?? elID.map { "#\($0)" }
-                let excludeCoords = targetKey.isEmpty ? [] : (failedClickCoordsByTarget[targetKey] ?? [])
-                let shouldEscalate = explicitEscalate || !excludeCoords.isEmpty
-                groundScreenshot = telemetry.saveScreenshot(frame.jpegData, step: stepCount, action: "ground")
-
-                let grounded: GroundedPoint?
-                if let hook = groundElementHook {
-                    grounded = await hook(target, elID, rx, ry, frame, front.pid, beforeApp, shouldEscalate, excludeCoords)
-                } else {
-                    grounded = await ElementGrounder.locate(
-                        target: target,
-                        elementID: elID,
-                        rawX: rx,
-                        rawY: ry,
-                        frame: frame,
-                        pid: front.pid,
-                        frontmostAppName: beforeApp,
-                        escalate: shouldEscalate,
-                        excludeCoords: excludeCoords,
-                        cloudGrounder: cloudGrounder,
-                        telemetry: telemetry,
-                        groundScreenshot: groundScreenshot,
-                        dockCheck: dockCheckFn
+                    state.triggerClickRipple(at: screenPoint)
+                    GlassChimes.shared.play(.click)
+                    if let landedHook = landedElementHook {
+                        landedDesc = landedHook(screenPoint) ?? ""
+                    } else {
+                        landedDesc = await DesktopActions.performOffMain {
+                            AXInspector.shared.landedElementSummary(at: screenPoint)
+                        } ?? ""
+                    }
+                    telemetry.markClock(.action)
+                    let clickedOK = await DesktopActions.clickAsync(
+                        at: screenPoint,
+                        button: button,
+                        count: count,
+                        modifiers: mods,
+                        pacing: .fast,
+                        guard: guardObj
                     )
-                }
-
-                if let grounded {
-                    if Task.isCancelled || self.turnEpoch != epoch { return }
-                    logSource = grounded.source
-                    logX = grounded.screenPoint.x
-                    logY = grounded.screenPoint.y
-                    let imgPt = frame.geometry.toImage(screenX: grounded.screenPoint.x, screenY: grounded.screenPoint.y)
-                    logImgX = Int(round(imgPt.x))
-                    logImgY = Int(round(imgPt.y))
-                    logImgW = frame.geometry.imageWidth
-                    logImgH = frame.geometry.imageHeight
-
-                    preFrameRelPath = activeSessionRecorder?.saveStepFrame(
-                        step: currentStep,
-                        phase: .pre,
-                        jpegData: frame.jpegData,
-                        action: name,
-                        clickX: logImgX,
-                        clickY: logImgY,
-                        imageWidth: logImgW,
-                        imageHeight: logImgH
-                    )?.relativePath
-
-                    // Hard guard BEFORE posting any mouse event: block accidental macOS Dock clicks
-                    // when the user/model did not explicitly target system chrome (Dock / menu bar / desktop).
-                    if !ElementGrounder.targetsSystemChrome(target ?? "") && isPointInDock(grounded.screenPoint) {
-                        if !targetKey.isEmpty {
-                            var prev = failedClickCoordsByTarget[targetKey] ?? []
-                            prev.append(imgPt)
-                            failedClickCoordsByTarget[targetKey] = prev
-                        }
-                        attachedJPEG = frame.jpegData
-                        logScreenChanged = false
-                        let sx = Int(round(grounded.screenPoint.x))
-                        let sy = Int(round(grounded.screenPoint.y))
-                        telemetry.logDockIntercept(
-                            target: target ?? (elID.map { "#\($0)" } ?? "click"),
-                            blockedCount: 1,
-                            chosenInActiveWindow: false,
-                            x: grounded.screenPoint.x,
-                            y: grounded.screenPoint.y,
-                            reason: "hard_dock_click_blocked",
-                            frontmostApp: beforeApp
-                        )
+                    if !clickedOK {
                         resultDict = [
                             "ok": false,
-                            "blocked_dock_click": true,
-                            "source": grounded.source,
-                            "screen_x": sx,
-                            "screen_y": sy,
-                            "frontmost_app": beforeApp,
-                            "active_window_visible": activeWinFrame != nil,
-                            "error": "定位落点 (\(sx), \(sy)) 位于 macOS Dock 区域而非当前应用「\(beforeApp)」窗口内，已拦截以防误打开系统应用。请先确认目标应用已有可见窗口（使用 open_app 或 manage_windows 唤出），若仍不可见请直接告知用户，切勿点击 Dock。"
+                            "interrupted": true,
+                            "reason": guardObj.interruptReason ?? "用户打断操作"
                         ]
                         break
                     }
-
-                    let beforeThumb = frame.thumbnail
-                    let hitDesc: String
-                    let nextGen: UInt64
-                    let clickLabel = target ?? (elID.map { "#\($0)" } ?? "点击")
-                    telemetry.logPointer(
-                        kind: "cursor",
-                        x: grounded.screenPoint.x,
-                        y: grounded.screenPoint.y,
-                        label: clickLabel
-                    )
-                    if let clickHook = clickActionHook {
-                        hitDesc = ""
-                        telemetry.markClock(.action)
-                        await clickHook(grounded.screenPoint, button, count, mods)
-                        nextGen = actionGate.advanceGeneration(reason: "click")
-                    } else {
-                        let savedCursor = DesktopActions.currentCursor()
-                        state.agentCursorVisible = true
-                        state.agentActionLabel = clickLabel
-                        state.agentCursorTarget = grounded.screenPoint
-                        try? await Task.sleep(nanoseconds: Self.preClickCursorSleepNs)
-
-                        if Task.isCancelled || self.turnEpoch != epoch { return }
-                        if guardObj.checkInterrupted() {
-                            _ = actionGate.inputTracker.releaseAllHeldInputsAtomically()
-                            resultDict = [
-                                "ok": false,
-                                "interrupted": true,
-                                "reason": guardObj.interruptReason ?? "用户打断操作"
-                            ]
-                            break
-                        }
-
-                        await enforceExternalAppFocusBeforeMutation()
-
-                        // Final 1ms pre-click hard verification: confirm AX element at (x, y) belongs to target PID
-                        let hitCheck: ActionGateDecision
-                        if let gateHook = clickTargetGateHook {
-                            hitCheck = gateHook(grounded.screenPoint, front.pid, target, allowSystemChrome)
-                        } else {
-                            hitCheck = await DesktopActions.performOffMain { [actionGate = self.actionGate] in
-                                actionGate.verifyClickTarget(
-                                    at: grounded.screenPoint,
-                                    expectedPID: front.pid,
-                                    targetDescription: target,
-                                    allowSystemChrome: allowSystemChrome
-                                )
-                            }
-                        }
-                        if case .blocked(let reason, let message) = hitCheck {
-                            if let fresh = await captureScreen(fresh: true, maxWidth: ScreenCaptureManager.highDetailMaxWidth) {
-                                latestFrame = fresh
-                                attachedJPEG = fresh.jpegData
-                            }
-                            resultDict = [
-                                "ok": false,
-                                "blocked": true,
-                                "reason": reason.rawValue,
-                                "error": message,
-                                "frontmost_app": currentFrontmostApp().name
-                            ]
-                            break
-                        }
-
-                        state.triggerClickRipple(at: grounded.screenPoint)
-                        GlassChimes.shared.play(.click)
-                        hitDesc = await DesktopActions.performOffMain {
-                            AXInspector.shared.elementAt(screenPoint: grounded.screenPoint)
-                        } ?? ""
-                        telemetry.markClock(.action)
-                        let clickedOK = await DesktopActions.clickAsync(
-                            at: grounded.screenPoint,
-                            button: button,
-                            count: count,
-                            modifiers: mods,
-                            pacing: .fast,
-                            guard: guardObj
-                        )
-                        if !clickedOK {
-                            resultDict = [
-                                "ok": false,
-                                "interrupted": true,
-                                "reason": guardObj.interruptReason ?? "用户打断操作"
-                            ]
-                            break
-                        }
-                        await DesktopActions.restoreCursorAsync(savedCursor)
-                        nextGen = actionGate.advanceGeneration(reason: "click")
-                    }
-
-                    let (changed, postJPEG) = await capturePostActionFrame(beforeThumbnail: beforeThumb, timeoutMs: 750)
-                    let (outboundPostJPEG, pointerMarkerHint) = Self.prepareOutboundPointerMarker(
-                        postFrame: latestFrame,
-                        postJPEG: postJPEG,
-                        screenPoint: grounded.screenPoint,
-                        enabled: config.pointerMarkerEnabled
-                    )
-                    if pointerMarkerHint != nil {
-                        lastOutboundAnnotatedJPEG = outboundPostJPEG
-                    }
-                    attachedJPEG = outboundPostJPEG
-                    logScreenChanged = changed
-                    if let postJPEG {
-                        postFrameRelPath = activeSessionRecorder?.saveStepFrame(
-                            step: currentStep,
-                            phase: .post,
-                            jpegData: postJPEG,
-                            action: name
-                        )?.relativePath
-                    }
-
-                    let afterApp = currentFrontmostApp().name
-                    let normalizedY = imgPt.y / Double(max(1, frame.geometry.imageHeight))
-                    var outcome = Self.evaluateClickOutcome(
-                        source: grounded.source,
-                        screenPoint: grounded.screenPoint,
-                        imagePoint: imgPt,
-                        normalizedY: normalizedY,
-                        hitDesc: hitDesc,
-                        screenChanged: changed,
-                        beforeApp: beforeApp,
-                        afterApp: afterApp,
-                        target: target,
-                        targetKey: targetKey,
-                        failedCoordsByTarget: &failedClickCoordsByTarget
-                    )
-                    outcome["frame_generation"] = nextGen
-                    if let pointerMarkerHint {
-                        outcome["pointer_marker"] = pointerMarkerHint
-                    }
-                    let unexpectedSwitch = (outcome["app_switched_unexpectedly"] as? Bool) ?? false
-                    telemetry.logFocusCheck(
-                        beforeApp: beforeApp,
-                        afterApp: afterApp,
-                        unexpectedSwitch: unexpectedSwitch,
-                        dockStrip: normalizedY > 0.88,
-                        target: logTarget,
-                        x: grounded.screenPoint.x,
-                        y: grounded.screenPoint.y
-                    )
-                    if unexpectedSwitch && normalizedY > 0.88 {
-                        telemetry.logDockIntercept(
-                            target: logTarget ?? "unknown",
-                            blockedCount: 1,
-                            chosenInActiveWindow: false,
-                            x: grounded.screenPoint.x,
-                            y: grounded.screenPoint.y,
-                            reason: "unexpected_app_switch_in_dock_strip",
-                            frontmostApp: beforeApp
-                        )
-                    }
-                    resultDict = outcome
-                } else {
-                    resultDict = ["ok": false, "error": "未能定位目标元素：\(target ?? "unknown")"]
+                    await DesktopActions.restoreCursorAsync(savedCursor)
+                    nextGen = actionGate.advanceGeneration(reason: "click")
                 }
+
+                let (changed, postJPEG) = await capturePostActionFrame(beforeThumbnail: beforeThumb, timeoutMs: 750)
+                let (outboundPostJPEG, pointerMarkerHint) = Self.prepareOutboundPointerMarker(
+                    postFrame: latestFrame,
+                    postJPEG: postJPEG,
+                    screenPoint: screenPoint,
+                    enabled: config.pointerMarkerEnabled
+                )
+                if pointerMarkerHint != nil {
+                    lastOutboundAnnotatedJPEG = outboundPostJPEG
+                }
+                attachedJPEG = outboundPostJPEG
+                logScreenChanged = changed
+                if let postJPEG {
+                    postFrameRelPath = activeSessionRecorder?.saveStepFrame(
+                        step: currentStep,
+                        phase: .post,
+                        jpegData: postJPEG,
+                        action: name
+                    )?.relativePath
+                }
+
+                let afterApp = currentFrontmostApp().name
+                let normalizedY = imgPt.y / Double(max(1, frame.geometry.imageHeight))
+                var outcome = Self.evaluateClickOutcome(
+                    source: resolvedSource,
+                    screenPoint: screenPoint,
+                    normalizedY: normalizedY,
+                    landedOn: landedDesc,
+                    screenChanged: changed,
+                    beforeApp: beforeApp,
+                    afterApp: afterApp,
+                    target: nil
+                )
+                outcome["frame_generation"] = nextGen
+                if let pointerMarkerHint {
+                    outcome["pointer_marker"] = pointerMarkerHint
+                }
+                let unexpectedSwitch = (outcome["app_switched_unexpectedly"] as? Bool) ?? false
+                telemetry.logFocusCheck(
+                    beforeApp: beforeApp,
+                    afterApp: afterApp,
+                    unexpectedSwitch: unexpectedSwitch,
+                    dockStrip: normalizedY > 0.88,
+                    target: logTarget,
+                    x: screenPoint.x,
+                    y: screenPoint.y
+                )
+                if unexpectedSwitch && normalizedY > 0.88 {
+                    telemetry.logDockIntercept(
+                        target: logTarget ?? "click",
+                        blockedCount: 1,
+                        chosenInActiveWindow: false,
+                        x: screenPoint.x,
+                        y: screenPoint.y,
+                        reason: "unexpected_app_switch_in_dock_strip",
+                        frontmostApp: beforeApp
+                    )
+                }
+                resultDict = outcome
 
             case "type_text":
                 let text = (args["text"] as? String) ?? ""
@@ -3046,30 +2538,11 @@ public final class AgentSession {
             case "scroll":
                 let dy = (args["dy"] as? Int) ?? 320
                 let dx = (args["dx"] as? Int) ?? 0
-                let target = args["target"] as? String
-                let rx = (args["x"] as? NSNumber)?.doubleValue
-                let ry = (args["y"] as? NSNumber)?.doubleValue
                 await enforceExternalAppFocusBeforeMutation()
                 let beforeThumb = latestFrame?.thumbnail
                 var pt: CGPoint? = nil
-                if let t = target, let frame = await ensureFrame() {
-                    let front = currentFrontmostApp()
-                    groundScreenshot = telemetry.saveScreenshot(frame.jpegData, step: stepCount, action: "ground")
-                    pt = (await ElementGrounder.locate(
-                        target: t,
-                        elementID: nil,
-                        rawX: nil,
-                        rawY: nil,
-                        frame: frame,
-                        pid: front.pid,
-                        frontmostAppName: front.name,
-                        cloudGrounder: cloudGrounder,
-                        telemetry: telemetry,
-                        groundScreenshot: groundScreenshot,
-                        dockCheck: dockCheckFn
-                    ))?.screenPoint
-                } else if let rx, let ry, let frame = await ensureFrame() {
-                    pt = frame.geometry.toScreen(imgX: rx, imgY: ry)
+                if args["x"] != nil, args["y"] != nil, let frame = await ensureFrame() {
+                    pt = resolveCoordinatePoint(args: args, frame: frame)
                 }
                 telemetry.markClock(.action)
                 if let hook = scrollActionHook {
@@ -3094,60 +2567,28 @@ public final class AgentSession {
                 ]
 
             case "drag":
-                if var frame = await ensureFrame() {
+                if let frame = await ensureFrame() {
                     let liveWindowSnap = await DesktopActions.performOffMain {
                         ActionGate.captureActiveWindowSnapshot()
                     }
-                    let usesRawCoords = (args["from_target"] == nil && args["from_x"] != nil)
-                        || (args["to_target"] == nil && args["to_x"] != nil)
                     if case .blocked(let reason, let message) = actionGate.validateFrame(frame, currentWindow: liveWindowSnap) {
-                        if usesRawCoords {
-                            if let fresh = await captureScreen(fresh: true, maxWidth: ScreenCaptureManager.highDetailMaxWidth) {
-                                latestFrame = fresh
-                                attachedJPEG = fresh.jpegData
-                            }
-                            resultDict = [
-                                "ok": false,
-                                "blocked": true,
-                                "reason": reason.rawValue,
-                                "error": message,
-                                "frame_generation": actionGate.currentGeneration
-                            ]
-                            break
-                        } else if let fresh = await captureScreen(fresh: true, maxWidth: ScreenCaptureManager.highDetailMaxWidth) {
+                        if let fresh = await captureScreen(fresh: true, maxWidth: ScreenCaptureManager.highDetailMaxWidth) {
                             latestFrame = fresh
-                            frame = fresh
+                            attachedJPEG = fresh.jpegData
                         }
+                        resultDict = [
+                            "ok": false,
+                            "blocked": true,
+                            "reason": reason.rawValue,
+                            "error": message,
+                            "frame_generation": actionGate.currentGeneration
+                        ]
+                        break
                     }
                     let front = currentFrontmostApp()
-                    groundScreenshot = telemetry.saveScreenshot(frame.jpegData, step: stepCount, action: "ground")
-                    let p1 = await ElementGrounder.locate(
-                        target: args["from_target"] as? String,
-                        elementID: nil,
-                        rawX: (args["from_x"] as? NSNumber)?.doubleValue,
-                        rawY: (args["from_y"] as? NSNumber)?.doubleValue,
-                        frame: frame,
-                        pid: front.pid,
-                        frontmostAppName: front.name,
-                        cloudGrounder: cloudGrounder,
-                        telemetry: telemetry,
-                        groundScreenshot: groundScreenshot,
-                        dockCheck: dockCheckFn
-                    )
-                    let p2 = await ElementGrounder.locate(
-                        target: args["to_target"] as? String,
-                        elementID: nil,
-                        rawX: (args["to_x"] as? NSNumber)?.doubleValue,
-                        rawY: (args["to_y"] as? NSNumber)?.doubleValue,
-                        frame: frame,
-                        pid: front.pid,
-                        frontmostAppName: front.name,
-                        cloudGrounder: cloudGrounder,
-                        telemetry: telemetry,
-                        groundScreenshot: groundScreenshot,
-                        dockCheck: dockCheckFn
-                    )
-                    if let a = p1?.screenPoint, let b = p2?.screenPoint {
+                    let p1 = resolveCoordinatePoint(args: args, frame: frame, xKey: "from_x", yKey: "from_y")
+                    let p2 = resolveCoordinatePoint(args: args, frame: frame, xKey: "to_x", yKey: "to_y")
+                    if let a = p1, let b = p2 {
                         if guardObj.checkInterrupted() {
                             _ = actionGate.inputTracker.releaseAllHeldInputsAtomically()
                             resultDict = [
@@ -3161,7 +2602,7 @@ public final class AgentSession {
                             actionGate.verifyClickTarget(
                                 at: a,
                                 expectedPID: front.pid,
-                                targetDescription: args["from_target"] as? String
+                                targetDescription: nil
                             )
                         }
                         if case .blocked(let reason, let message) = hitCheck {
@@ -3219,7 +2660,7 @@ public final class AgentSession {
                         }
                         resultDict = dragResult
                     } else {
-                        resultDict = ["ok": false, "error": "无法解析拖拽起点或终点"]
+                        resultDict = ["ok": false, "error": "无法解析拖拽起点或终点，请提供 (from_x, from_y) 和 (to_x, to_y)"]
                     }
                 } else {
                     resultDict = ["ok": false, "error": "无可用屏幕帧"]
@@ -3253,6 +2694,7 @@ public final class AgentSession {
                     let windows = resolveWindowsList()
                     var res: [String: Any] = [
                         "ok": true,
+                        "installed": true,
                         "message": msg,
                         "screen_changed": changed,
                         "frame_generation": nextGen
@@ -3269,8 +2711,12 @@ public final class AgentSession {
                         res[k] = v
                     }
                     resultDict = res
-                case .failure(let err):
-                    resultDict = ["ok": false, "error": err.localizedDescription]
+                case .failure:
+                    let browsers = runningBrowsersHook?() ?? DesktopActions.runningBrowsers()
+                    resultDict = DesktopActions.failOpenNotInstalledPayload(
+                        appName: appName,
+                        runningBrowsers: browsers
+                    )
                 }
 
             case "open_url":
@@ -3279,89 +2725,6 @@ public final class AgentSession {
                 switch DesktopActions.openURL(rawURL) {
                 case .success(let msg): resultDict = ["ok": true, "message": msg]
                 case .failure(let err): resultDict = ["ok": false, "error": err.localizedDescription]
-                }
-
-            case "menu_action":
-                let path = (args["path"] as? [String]) ?? []
-                let requestedApp = (args["app"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-                let beforeThumb = latestFrame?.thumbnail
-                telemetry.markClock(.action)
-                if let requestedApp, !requestedApp.isEmpty,
-                   !currentFrontmostApp().name.lowercased().contains(requestedApp.lowercased()) {
-                    _ = await DesktopActions.performOffMain {
-                        AXInspector.shared.focusWindow(appName: requestedApp, titleContains: nil)
-                    }
-                    try? await Task.sleep(nanoseconds: 120_000_000)
-                }
-                let res = await DesktopActions.performOffMain {
-                    AXInspector.shared.triggerMenuAction(path: path)
-                }
-                switch res {
-                case .success(let msg):
-                    let nextGen = actionGate.advanceGeneration(reason: "menu_action")
-                    let (changed, postJPEG) = await capturePostActionFrame(beforeThumbnail: beforeThumb, timeoutMs: 700)
-                    attachedJPEG = postJPEG
-                    logScreenChanged = changed
-                    if let postJPEG {
-                        postFrameRelPath = activeSessionRecorder?.saveStepFrame(step: currentStep, phase: .post, jpegData: postJPEG, action: name)?.relativePath
-                    }
-                    resultDict = [
-                        "ok": true,
-                        "message": msg,
-                        "screen_changed": changed,
-                        "frame_generation": nextGen,
-                        "frontmost_app": currentFrontmostApp().name
-                    ]
-                case .failure(let err):
-                    resultDict = ["ok": false, "error": err.localizedDescription]
-                }
-
-            case "manage_windows":
-                let action = (args["action"] as? String) ?? "list"
-                if action == "focus" {
-                    let beforeThumb = latestFrame?.thumbnail
-                    let appArg = args["app"] as? String
-                    let titleArg = args["title"] as? String
-                    telemetry.markClock(.action)
-                    let msg = await DesktopActions.performOffMain {
-                        AXInspector.shared.focusWindow(appName: appArg, titleContains: titleArg)
-                    }
-                    let nextGen = actionGate.advanceGeneration(reason: "focus_window")
-                    let (changed, postJPEG) = await capturePostActionFrame(beforeThumbnail: beforeThumb, timeoutMs: 650)
-                    attachedJPEG = postJPEG
-                    logScreenChanged = changed
-                    if let postJPEG {
-                        postFrameRelPath = activeSessionRecorder?.saveStepFrame(step: currentStep, phase: .post, jpegData: postJPEG, action: name)?.relativePath
-                    }
-                    let front = resolveFrontmostApp()
-                    turnDefaultTargetApp = AppIdentity(name: front.name, bundleID: front.bundleID, pid: front.pid)
-                    var res: [String: Any] = [
-                        "ok": true,
-                        "message": msg,
-                        "screen_changed": changed,
-                        "frame_generation": nextGen,
-                        "frontmost_app": front.name
-                    ]
-                    if let appArg, !appArg.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        let running = DesktopActions.findRunningRegularApp(named: appArg)
-                        let status = Self.evaluateOpenAppStatus(
-                            requestedApp: appArg,
-                            resolvedPID: running?.processIdentifier,
-                            resolvedAppName: running?.localizedName,
-                            frontmost: front,
-                            windows: resolveWindowsList(),
-                            capturedDisplayRect: latestFrame?.geometry.screenRect
-                        )
-                        for (k, v) in status {
-                            res[k] = v
-                        }
-                    }
-                    resultDict = res
-                } else {
-                    let list = resolveWindowsList().prefix(25).map { w in
-                        "\(w.appName): \"\(w.title)\" @(\(Int(w.frame.minX)),\(Int(w.frame.minY)) \(Int(w.frame.width))x\(Int(w.frame.height)))\(w.isFrontmost ? " [FRONT]" : "")"
-                    }
-                    resultDict = ["ok": true, "windows": list]
                 }
 
             case "show_card":
@@ -3376,39 +2739,41 @@ public final class AgentSession {
                 resultDict = ["ok": true]
 
             case "highlight":
-                let target = args["target"] as? String
                 let elID = args["element_id"] as? Int
                 let caption = args["caption"] as? String
                 if let frame = await ensureFrame() {
-                    let front = resolveFrontmostApp()
-                    groundScreenshot = telemetry.saveScreenshot(frame.jpegData, step: stepCount, action: "ground")
-                    if let grounded = await ElementGrounder.locate(
-                        target: target,
-                        elementID: elID,
-                        rawX: nil,
-                        rawY: nil,
-                        frame: frame,
-                        pid: front.pid,
-                        frontmostAppName: front.name,
-                        cloudGrounder: cloudGrounder,
-                        telemetry: telemetry,
-                        groundScreenshot: groundScreenshot,
-                        dockCheck: dockCheckFn
-                    ) {
-                        logSource = grounded.source
-                        logX = grounded.screenPoint.x
-                        logY = grounded.screenPoint.y
-                        let rect = grounded.bounds ?? CGRect(x: grounded.screenPoint.x - 48, y: grounded.screenPoint.y - 24, width: 96, height: 48)
-                        state.addHighlight(screenRect: rect, caption: caption ?? target ?? "")
+                    var targetRect: CGRect? = nil
+                    var centerPoint: CGPoint? = nil
+                    var highlightSource = "coords"
+                    if let elID, let cached = AXInspector.shared.cachedElement(byID: elID) {
+                        targetRect = cached.frame
+                        centerPoint = CGPoint(x: cached.frame.midX, y: cached.frame.midY)
+                        highlightSource = "ax_id"
+                    } else if let pt = resolveCoordinatePoint(args: args, frame: frame) {
+                        let space = DisplayCoordinateSpace(geometry: frame.geometry)
+                        let wPts = max(24.0, ((args["width"] as? NSNumber)?.doubleValue ?? 96.0) * space.scaleX)
+                        let hPts = max(24.0, ((args["height"] as? NSNumber)?.doubleValue ?? 48.0) * space.scaleY)
+                        targetRect = CGRect(x: pt.x - wPts / 2.0, y: pt.y - hPts / 2.0, width: wPts, height: hPts)
+                        centerPoint = pt
+                    }
+                    if let rect = targetRect, let pt = centerPoint {
+                        logSource = highlightSource
+                        logX = pt.x
+                        logY = pt.y
+                        state.addHighlight(screenRect: rect, caption: caption ?? "")
                         telemetry.logPointer(
                             kind: "highlight",
-                            x: grounded.screenPoint.x,
-                            y: grounded.screenPoint.y,
-                            label: caption ?? target
+                            x: pt.x,
+                            y: pt.y,
+                            label: caption ?? elID.map { "#\($0)" }
                         )
-                        resultDict = ["ok": true, "highlighted": target ?? "#\(elID ?? 0)"]
+                        resultDict = [
+                            "ok": true,
+                            "screen_x": Int(round(pt.x)),
+                            "screen_y": Int(round(pt.y))
+                        ]
                     } else {
-                        resultDict = ["ok": false, "error": "未能定位高亮目标"]
+                        resultDict = ["ok": false, "error": "请提供坐标 (x, y) 或 inspect_ui 返回的 element_id"]
                     }
                 } else {
                     resultDict = ["ok": false, "error": "无可用屏幕帧"]
@@ -3497,101 +2862,80 @@ public final class AgentSession {
                 state.clearShapes()
                 resultDict = ["ok": true, "shape_count": 0]
 
-            case "run_actions":
-                let batch = await executeRunActions(
-                    args: args,
-                    currentStep: currentStep,
-                    guardObj: guardObj,
-                    epoch: epoch
-                )
-                if Task.isCancelled || self.turnEpoch != epoch { return }
-                resultDict = batch.result
-                attachedJPEG = batch.attachedJPEG
-                logScreenChanged = batch.screenChanged
-                postFrameRelPath = batch.postFrameRelPath
-
             case "wait":
                 let secs = min(3.0, max(0.05, (args["seconds"] as? NSNumber)?.doubleValue ?? 0.6))
                 try? await Task.sleep(nanoseconds: UInt64(secs * 1_000_000_000))
                 resultDict = ["ok": true, "waited": secs]
 
-            case "search_memory":
-                let query = (args["query"] as? String) ?? ""
-                let limit = (args["limit"] as? Int) ?? 5
+            case "read_memory":
+                let rawFile = (args["file"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 do {
-                    let hits = try taskStore.searchMemory(query: query, limit: limit, touchLastAccessed: true)
-                    let taskEntries: [[String: Any]] = hits.tasks.map { hit in
-                        var entry: [String: Any] = [
-                            "id": hit.task.id,
-                            "title": hit.task.title,
-                            "request": hit.task.request,
-                            "state": hit.task.state.rawValue,
-                            "source": hit.task.source.rawValue,
-                            "apps_used": hit.task.appsUsed,
-                            "last_accessed": hit.task.lastAccessed,
-                            "score": (hit.score * 100.0).rounded() / 100.0
+                    if !rawFile.isEmpty {
+                        let content = try await vfsMemory.read(path: rawFile)
+                        resultDict = [
+                            "ok": true,
+                            "file": rawFile,
+                            "content": content
                         ]
-                        if let summary = hit.task.summary {
-                            entry["summary"] = summary
+                    } else {
+                        let snapshot = await vfsMemory.renderPromptSnapshot(maxCharsPerFile: 4000)
+                        let files = await vfsMemory.listFiles().map { meta -> [String: Any] in
+                            [
+                                "file": meta.filename,
+                                "exists": meta.exists,
+                                "bytes": meta.sizeBytes,
+                                "lines": meta.lineCount
+                            ]
                         }
-                        return entry
-                    }
-                    let fileEntries: [[String: Any]] = hits.files.map { hit in
-                        var entry: [String: Any] = [
-                            "id": hit.file.id,
-                            "revision": hit.file.revision,
-                            "title": hit.file.title,
-                            "content": hit.file.content,
-                            "updated": hit.file.updated,
-                            "score": (hit.score * 100.0).rounded() / 100.0
+                        resultDict = [
+                            "ok": true,
+                            "content": snapshot,
+                            "files": files
                         ]
-                        if let owner = hit.file.ownerTaskID {
-                            entry["owner_task_id"] = owner
-                        }
-                        return entry
                     }
-                    resultDict = [
-                        "ok": true,
-                        "query": hits.query,
-                        "count": hits.totalCount,
-                        "tasks": taskEntries,
-                        "files": fileEntries
-                    ]
                 } catch {
                     resultDict = ["ok": false, "error": error.localizedDescription]
                 }
 
-            case "save_memory":
-                let title = ((args["title"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                let content = ((args["content"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                let requestedTaskID = (args["task_id"] as? NSNumber)?.int64Value ?? activeTaskID
-                if content.isEmpty {
-                    resultDict = ["ok": false, "error": "content 不能为空"]
-                } else {
-                    do {
-                        let linkedItems = commandItem.map { [$0.id] } ?? []
-                        let linkedTasks = requestedTaskID.map { [$0] } ?? []
-                        let saved = try taskStore.saveFile(
-                            title: title.isEmpty ? TaskStore.deriveTitle(from: content, maxChars: 36) : title,
-                            content: content,
-                            ownerTaskID: requestedTaskID,
-                            linkedTaskIDs: linkedTasks,
-                            linkedItemIDs: linkedItems
-                        )
-                        var res: [String: Any] = [
+            case "patch_memory":
+                let rawPatch = (args["patch"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let rawFile = (args["file"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let rawContent = args["content"] as? String
+                let mode = ((args["mode"] as? String) ?? "append").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                do {
+                    if !rawPatch.isEmpty {
+                        let report = try await vfsMemory.applyPatch(rawPatch)
+                        resultDict = [
                             "ok": true,
-                            "file_id": saved.id,
-                            "revision": saved.revision,
-                            "title": saved.title,
-                            "wire_bytes": saved.wireBytes
+                            "modified_files": report.modifiedFiles.map(\.filename),
+                            "hunks_applied": report.hunksApplied,
+                            "summary": report.summary
                         ]
-                        if let owner = saved.ownerTaskID {
-                            res["owner_task_id"] = owner
+                    } else if !rawFile.isEmpty, let content = rawContent {
+                        if mode == "replace" {
+                            try await vfsMemory.write(path: rawFile, content: content)
+                        } else {
+                            let existing = try await vfsMemory.read(path: rawFile)
+                            let updated: String
+                            if existing.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                updated = content
+                            } else if existing.hasSuffix("\n") {
+                                updated = existing + content
+                            } else {
+                                updated = existing + "\n" + content
+                            }
+                            try await vfsMemory.write(path: rawFile, content: updated)
                         }
-                        resultDict = res
-                    } catch {
-                        resultDict = ["ok": false, "error": error.localizedDescription]
+                        resultDict = [
+                            "ok": true,
+                            "file": rawFile,
+                            "mode": mode
+                        ]
+                    } else {
+                        resultDict = ["ok": false, "error": "请提供 patch 或 file + content"]
                     }
+                } catch {
+                    resultDict = ["ok": false, "error": error.localizedDescription]
                 }
 
             case "task_create":
@@ -3750,7 +3094,7 @@ public final class AgentSession {
         let postFront = resolveFrontmostApp()
         let frontName = (resultDict["frontmost_app"] as? String) ?? postFront.name
         let activeWin = resolveActiveWindowFrame(pid: postFront.pid)
-        let screenMetrics = latestFrame.flatMap { ElementGrounder.liveScreenCGMetrics(for: $0.geometry.screenRect) }
+        let screenMetrics = latestFrame.flatMap { ActionGate.liveScreenCGMetrics(for: $0.geometry.screenRect) }
         let postScreenshot = attachedJPEG.flatMap {
             telemetry.saveScreenshot($0, step: stepCount, action: name, stage: "post")
         }
@@ -3790,7 +3134,7 @@ public final class AgentSession {
             activeWindowKnown: true,
             screenBounds: screenMetrics?.screenCG ?? latestFrame?.geometry.screenRect,
             visibleBounds: screenMetrics?.visibleCG,
-            screenshot: postScreenshot ?? groundScreenshot
+            screenshot: postScreenshot
         )
 
         if attachedJPEG != nil {
@@ -3816,16 +3160,6 @@ public final class AgentSession {
         if let activeID = activeTaskID, !frontName.isEmpty, frontName != "Unknown" {
             _ = try? taskStore.recordAppUsed(taskID: activeID, appName: frontName)
         }
-        _ = try? taskStore.appendHistoryItem(
-            kind: .commandResult,
-            taskIDs: activeTaskID.map { [$0] } ?? taskIDs,
-            callID: callID,
-            toolName: name,
-            output: String(outJSON.prefix(4000)),
-            ok: ok,
-            frontmostApp: frontName,
-            durationMs: ms
-        )
 
         if call.isWire {
             wireExecutedResults.append(
@@ -3847,15 +3181,6 @@ public final class AgentSession {
                 triggerResponse: false
             )
         }
-        if attachedJPEG != nil, let frame = latestFrame {
-            let trigger: VisionFrameTrigger = (name == "see_screen") ? .explicitSniper : .postActionSettled
-            _ = await visionPipeline.recordExternalFrameSent(
-                trigger: trigger,
-                tier: .highSniper,
-                frame: frame,
-                supportsItemDelete: realtime.supportsItemDelete
-            )
-        }
     }
 
     private func enforceExternalAppFocusBeforeMutation() async {
@@ -3872,667 +3197,10 @@ public final class AgentSession {
         _ = await SyntheticAppFocusEnforcer.ensureExternalAppFocusedAsync()
     }
 
-    private func executeFastPathCommand(
-        _ cmd: FastPathCommand,
-        prompt: String,
-        front: AppIdentity,
-        epoch: UInt64,
-        source: String = "text",
-        speechMs: Double? = nil
-    ) async {
-        let t0 = CFAbsoluteTimeGetCurrent()
-        turnDefaultTargetApp = front
-        telemetry.newTurn(source: "\(source)_fast_path", prompt: prompt, frontmostApp: front.name)
-        hasActiveTurn = true
-        telemetry.markClock(.endpoint, explicitMs: 0.0)
-        telemetry.logUserInput(source: source, text: prompt, isFinal: true, speechMs: speechMs)
-
-        state.phase = .working
-        state.statusText = cmd.statusLabel
-
-        let guardObj = InterruptGuard(escapeDetector: actionGate.escapeDetector)
-        let fastPathInterruptReason: String?
-        if let hook = interruptCheckHook {
-            fastPathInterruptReason = hook()
-        } else {
-            fastPathInterruptReason = guardObj.checkInterrupted() ? (guardObj.interruptReason ?? "用户打断操作") : nil
-        }
-        if let intReason = fastPathInterruptReason {
-            _ = actionGate.inputTracker.releaseAllHeldInputsAtomically()
-            state.phase = .idle
-            state.statusText = "已中断"
-            state.streamingAnswer = intReason
-            telemetry.logToolCall(name: "fast_path.\(cmd.id)", ms: 0, ok: false, error: intReason)
-            telemetry.finishTurn(status: "interrupted", error: intReason)
-            hasActiveTurn = false
-            finishTurnIfAwaiting(reply: intReason, error: nil)
-            return
-        }
-
-        await enforceExternalAppFocusBeforeMutation()
-        guard !Task.isCancelled, self.turnEpoch == epoch else { return }
-
-        telemetry.markClock(.action)
-        var actionOK = true
-        switch cmd.action {
-        case .pressKeys(let keys):
-            if let hook = pressKeysActionHook {
-                actionOK = await hook(keys, 1)
-            } else {
-                actionOK = await DesktopActions.pressKeysAsync(keys, repeatCount: 1, guard: guardObj)
-            }
-        case .scroll(let dx, let dy):
-            if let hook = scrollActionHook {
-                await hook(nil, dx, dy)
-            } else {
-                await DesktopActions.scrollAsync(at: nil, dx: dx, dy: dy, guard: guardObj)
-            }
-        }
-
-        if !actionOK {
-            _ = actionGate.inputTracker.releaseAllHeldInputsAtomically()
-        }
-
-        AXInspector.shared.invalidateCache()
-        _ = actionGate.advanceGeneration(reason: "fast_path.\(cmd.id)")
-        let elapsedMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
-        telemetry.logToolCall(
-            name: "fast_path.\(cmd.id)",
-            ms: elapsedMs,
-            ok: actionOK,
-            error: actionOK ? nil : "interrupted"
-        )
-        telemetry.finishTurn(status: actionOK ? "ok" : "interrupted", error: actionOK ? nil : "interrupted")
-        hasActiveTurn = false
-
-        let replyText = actionOK ? cmd.statusLabel : (guardObj.interruptReason ?? "用户打断操作")
-        state.streamingAnswer = replyText
-        state.statusText = actionOK ? "已完成" : "已中断"
-        state.phase = (source == "voice" && isVoiceLiveActive) ? (state.isMuted ? .muted : .listening) : .idle
-        finishTurnIfAwaiting(reply: replyText, error: nil)
-    }
-
-    private func checkBatchStepLumaChanged(beforeThumbnail: [UInt8]?) async -> Bool {
-        if let hook = lumaChangedHook {
-            return await hook()
-        }
-        guard let before = beforeThumbnail else { return true }
-        try? await Task.sleep(nanoseconds: 60_000_000)
-        guard let after = await ScreenCaptureManager.shared.quickThumbnail() else { return true }
-        return ScreenCaptureManager.thumbnailMAD(before, after) >= 1.6
-    }
-
-    private func executeRunActions(
-        args: [String: Any],
-        currentStep: Int,
-        guardObj: InterruptGuard,
-        epoch: UInt64
-    ) async -> (result: [String: Any], attachedJPEG: Data?, screenChanged: Bool?, postFrameRelPath: String?) {
-        let actions = (args["actions"] as? [[String: Any]]) ?? []
-        let reason = args["reason"] as? String
-
-        if actions.isEmpty {
-            lastBatchTimings = []
-            return (
-                [
-                    "ok": false,
-                    "error": "actions 不能为空（需提供 1 到 \(Self.maxBatchActions) 步动作）",
-                    "executed_steps": 0,
-                    "total_steps": 0,
-                    "step_results": [],
-                    "saved_round_trips": 0
-                ],
-                nil,
-                nil,
-                nil
-            )
-        }
-        if actions.count > Self.maxBatchActions {
-            lastBatchTimings = []
-            return (
-                [
-                    "ok": false,
-                    "error": "单次 run_actions 最多支持 \(Self.maxBatchActions) 步，当前收到 \(actions.count) 步，请拆分为较短批次",
-                    "executed_steps": 0,
-                    "total_steps": actions.count,
-                    "step_results": [],
-                    "saved_round_trips": 0
-                ],
-                nil,
-                nil,
-                nil
-            )
-        }
-
-        let batchStart = CFAbsoluteTimeGetCurrent()
-        let batchStartThumb = latestFrame?.thumbnail
-        var stepResults: [[String: Any]] = []
-        stepResults.reserveCapacity(actions.count)
-        var timings: [CommandTiming] = []
-        timings.reserveCapacity(actions.count)
-
-        var executedSteps = 0
-        var stoppedAtStep: Int? = nil
-        var abortReason: String? = nil
-        var batchMutated = false
-        var lastPointerScreenPoint: CGPoint? = nil
-        var lastActionGen = actionGate.currentGeneration
-        var lastStepAdvancedGen = false
-        var currentFront = currentFrontmostApp()
-        let dockCheckFn = self.dockCheckHook
-
-        func pollInterrupt() -> String? {
-            if let hook = interruptCheckHook {
-                return hook()
-            }
-            if guardObj.checkInterrupted() {
-                return guardObj.interruptReason ?? "用户打断操作"
-            }
-            return nil
-        }
-
-        for (idx, step) in actions.enumerated() {
-            let stepType = ((step["type"] as? String) ?? "")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-                .lowercased()
-
-            if Task.isCancelled || self.turnEpoch != epoch {
-                _ = actionGate.inputTracker.releaseAllHeldInputsAtomically()
-                stoppedAtStep = idx
-                abortReason = "cancelled"
-                break
-            }
-
-            if let intReason = pollInterrupt() {
-                _ = actionGate.inputTracker.releaseAllHeldInputsAtomically()
-                let timing = CommandTiming(stepIndex: idx, type: stepType, executionMs: 0.0, ok: false)
-                timings.append(timing)
-                stepResults.append([
-                    "step": idx,
-                    "type": stepType,
-                    "ok": false,
-                    "interrupted": true,
-                    "reason": intReason,
-                    "execution_ms": 0.0
-                ])
-                stoppedAtStep = idx
-                abortReason = "interrupted"
-                break
-            }
-
-            let stepStart = CFAbsoluteTimeGetCurrent()
-            let expectChange = (step["expect_screen_change"] as? Bool) ?? false
-            var stepBeforeThumb: [UInt8]? = nil
-            if expectChange && lumaChangedHook == nil {
-                stepBeforeThumb = await ScreenCaptureManager.shared.quickThumbnail() ?? latestFrame?.thumbnail
-            }
-
-            var stepDict: [String: Any] = [:]
-            var stepOK = true
-            var stepAbortReason: String? = nil
-
-            switch stepType {
-            case "open_app":
-                let appName = ((step["name"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                if appName.isEmpty {
-                    stepOK = false
-                    stepDict["error"] = "open_app 缺少应用名称 name"
-                    stepAbortReason = "invalid_arguments"
-                } else {
-                    telemetry.markClock(.action)
-                    let openResult: Result<String, NSError>
-                    if let hook = openAppHook {
-                        openResult = await hook(appName)
-                    } else {
-                        openResult = await DesktopActions.openAppAsync(named: appName)
-                    }
-                    switch openResult {
-                    case .success(let msg):
-                        if openAppHook == nil {
-                            try? await Task.sleep(nanoseconds: 220_000_000)
-                        }
-                        AXInspector.shared.invalidateCache()
-                        lastActionGen = actionGate.advanceGeneration(reason: "run_actions.open_app")
-                        lastStepAdvancedGen = true
-                        batchMutated = true
-                        currentFront = currentFrontmostApp()
-                        turnDefaultTargetApp = currentFront
-                        stepDict["message"] = msg
-                        stepDict["frontmost_app"] = currentFront.name
-                    case .failure(let err):
-                        stepOK = false
-                        stepDict["error"] = err.localizedDescription
-                        stepAbortReason = "open_app_failed"
-                    }
-                }
-
-            case "focus_window":
-                let appArg = step["app"] as? String
-                let titleArg = step["title"] as? String
-                telemetry.markClock(.action)
-                let msg: String
-                if let hook = focusWindowActionHook {
-                    msg = await hook(appArg, titleArg)
-                } else {
-                    msg = await DesktopActions.performOffMain {
-                        AXInspector.shared.focusWindow(appName: appArg, titleContains: titleArg)
-                    }
-                }
-                if focusWindowActionHook == nil && msg.hasPrefix("未找到") {
-                    stepOK = false
-                    stepDict["error"] = msg
-                    stepAbortReason = "focus_window_not_found"
-                } else {
-                    AXInspector.shared.invalidateCache()
-                    lastActionGen = actionGate.advanceGeneration(reason: "run_actions.focus_window")
-                    lastStepAdvancedGen = true
-                    batchMutated = true
-                    currentFront = currentFrontmostApp()
-                    turnDefaultTargetApp = currentFront
-                    stepDict["message"] = msg
-                    stepDict["frontmost_app"] = currentFront.name
-                }
-
-            case "click":
-                let target = step["target"] as? String
-                let elID = step["element_id"] as? Int
-                let rx = (step["x"] as? NSNumber)?.doubleValue
-                let ry = (step["y"] as? NSNumber)?.doubleValue
-                let button = (step["button"] as? String) ?? "left"
-                let count = (step["count"] as? Int) ?? 1
-                let mods = (step["modifiers"] as? [String]) ?? []
-                let explicitEscalate = (step["escalate"] as? Bool) ?? false
-
-                guard let frame = await ensureFrame() else {
-                    stepOK = false
-                    stepDict["error"] = "无可用屏幕帧"
-                    stepAbortReason = "no_frame"
-                    break
-                }
-
-                let allowSystemChrome = ActionGate.targetAllowsSystemChrome(target)
-                let liveWindowSnap: WindowSnapshot? = clickActionHook == nil
-                    ? await DesktopActions.performOffMain { ActionGate.captureActiveWindowSnapshot() }
-                    : nil
-                let frameCheck = actionGate.validateFrame(
-                    frame,
-                    currentWindow: liveWindowSnap,
-                    allowWindowChange: allowSystemChrome
-                )
-                if case .blocked(let reason, let message) = frameCheck {
-                    stepOK = false
-                    stepDict["blocked"] = true
-                    stepDict["reason"] = reason.rawValue
-                    stepDict["error"] = message
-                    stepAbortReason = reason.rawValue
-                    break
-                }
-
-                let grounded: GroundedPoint?
-                if let hook = groundElementHook {
-                    grounded = await hook(target, elID, rx, ry, frame, currentFront.pid, currentFront.name, explicitEscalate, [])
-                } else {
-                    grounded = await ElementGrounder.locate(
-                        target: target,
-                        elementID: elID,
-                        rawX: rx,
-                        rawY: ry,
-                        frame: frame,
-                        pid: currentFront.pid,
-                        frontmostAppName: currentFront.name,
-                        escalate: explicitEscalate,
-                        excludeCoords: [],
-                        cloudGrounder: cloudGrounder,
-                        telemetry: telemetry,
-                        groundScreenshot: nil,
-                        dockCheck: dockCheckFn
-                    )
-                }
-
-                guard let grounded else {
-                    stepOK = false
-                    stepDict["error"] = "未能定位目标元素：\(target ?? elID.map { "#\($0)" } ?? "unknown")"
-                    stepAbortReason = "grounding_failed"
-                    break
-                }
-
-                if !ElementGrounder.targetsSystemChrome(target ?? "") && isPointInDock(grounded.screenPoint) {
-                    stepOK = false
-                    stepDict["blocked"] = true
-                    stepDict["blocked_dock_click"] = true
-                    stepDict["screen_x"] = Int(round(grounded.screenPoint.x))
-                    stepDict["screen_y"] = Int(round(grounded.screenPoint.y))
-                    stepDict["error"] = "定位落点位于 macOS Dock 区域而非目标应用窗口内，已拦截"
-                    stepAbortReason = "blocked_dock_click"
-                    break
-                }
-
-                let clickExpectedPID = currentFront.pid
-                let hitCheck: ActionGateDecision
-                if let gateHook = clickTargetGateHook {
-                    hitCheck = gateHook(grounded.screenPoint, clickExpectedPID, target, allowSystemChrome)
-                } else if clickActionHook == nil {
-                    hitCheck = await DesktopActions.performOffMain { [actionGate = self.actionGate] in
-                        actionGate.verifyClickTarget(
-                            at: grounded.screenPoint,
-                            expectedPID: clickExpectedPID,
-                            targetDescription: target,
-                            allowSystemChrome: allowSystemChrome
-                        )
-                    }
-                } else {
-                    hitCheck = .allowed
-                }
-                if case .blocked(let reason, let message) = hitCheck {
-                    stepOK = false
-                    stepDict["blocked"] = true
-                    stepDict["reason"] = reason.rawValue
-                    stepDict["error"] = message
-                    stepAbortReason = reason.rawValue
-                    break
-                }
-
-                await enforceExternalAppFocusBeforeMutation()
-
-                let clickLabel = target ?? (elID.map { "#\($0)" } ?? "点击")
-                telemetry.logPointer(
-                    kind: "cursor",
-                    x: grounded.screenPoint.x,
-                    y: grounded.screenPoint.y,
-                    label: clickLabel
-                )
-                if let clickHook = clickActionHook {
-                    telemetry.markClock(.action)
-                    await clickHook(grounded.screenPoint, button, count, mods)
-                } else {
-                    let savedCursor = DesktopActions.currentCursor()
-                    state.agentCursorVisible = true
-                    state.agentActionLabel = clickLabel
-                    state.agentCursorTarget = grounded.screenPoint
-                    try? await Task.sleep(nanoseconds: Self.preClickCursorSleepNs)
-                    if let intReason = pollInterrupt() {
-                        _ = actionGate.inputTracker.releaseAllHeldInputsAtomically()
-                        stepOK = false
-                        stepDict["interrupted"] = true
-                        stepDict["reason"] = intReason
-                        stepAbortReason = "interrupted"
-                        break
-                    }
-                    state.triggerClickRipple(at: grounded.screenPoint)
-                    GlassChimes.shared.play(.click)
-                    telemetry.markClock(.action)
-                    let clickedOK = await DesktopActions.clickAsync(
-                        at: grounded.screenPoint,
-                        button: button,
-                        count: count,
-                        modifiers: mods,
-                        pacing: .fast,
-                        guard: guardObj
-                    )
-                    await DesktopActions.restoreCursorAsync(savedCursor)
-                    if !clickedOK {
-                        _ = actionGate.inputTracker.releaseAllHeldInputsAtomically()
-                        stepOK = false
-                        stepDict["interrupted"] = true
-                        stepDict["reason"] = guardObj.interruptReason ?? "用户打断操作"
-                        stepAbortReason = "interrupted"
-                        break
-                    }
-                }
-                AXInspector.shared.invalidateCache()
-                batchMutated = true
-                lastStepAdvancedGen = false
-                lastPointerScreenPoint = grounded.screenPoint
-                stepDict["source"] = grounded.source
-                stepDict["screen_x"] = Int(round(grounded.screenPoint.x))
-                stepDict["screen_y"] = Int(round(grounded.screenPoint.y))
-
-            case "type_text":
-                let text = (step["text"] as? String) ?? ""
-                let submit = (step["submit"] as? Bool) ?? false
-                await enforceExternalAppFocusBeforeMutation()
-
-                let typeExpectedPID: pid_t? = currentFront.pid > 0 ? currentFront.pid : nil
-                let focusCheck: ActionGateDecision
-                if let gateHook = textInputGateHook {
-                    focusCheck = gateHook(typeExpectedPID)
-                } else if typeTextActionHook != nil {
-                    focusCheck = .allowed
-                } else {
-                    focusCheck = await DesktopActions.performOffMain { [actionGate = self.actionGate] in
-                        actionGate.verifyTextInputTarget(expectedPID: typeExpectedPID)
-                    }
-                }
-                if case .blocked(let reason, let message) = focusCheck {
-                    stepOK = false
-                    stepDict["blocked"] = true
-                    stepDict["reason"] = reason.rawValue
-                    stepDict["error"] = message
-                    stepAbortReason = reason.rawValue
-                    break
-                }
-
-                telemetry.markClock(.action)
-                let typedOK: Bool
-                if let hook = typeTextActionHook {
-                    typedOK = await hook(text, submit)
-                } else {
-                    typedOK = await DesktopActions.typeTextAsync(text, submit: submit, guard: guardObj)
-                }
-                if !typedOK {
-                    _ = actionGate.inputTracker.releaseAllHeldInputsAtomically()
-                    stepOK = false
-                    stepDict["interrupted"] = true
-                    stepDict["reason"] = guardObj.interruptReason ?? "用户打断操作"
-                    stepAbortReason = "interrupted"
-                    break
-                }
-                AXInspector.shared.invalidateCache()
-                batchMutated = true
-                lastStepAdvancedGen = false
-                stepDict["typed_chars"] = text.count
-                stepDict["submitted"] = submit
-
-            case "press_keys":
-                let keys = ((step["keys"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                let rep = (step["repeat"] as? Int) ?? 1
-                if keys.isEmpty {
-                    stepOK = false
-                    stepDict["error"] = "press_keys 缺少按键组合 keys"
-                    stepAbortReason = "invalid_arguments"
-                    break
-                }
-                await enforceExternalAppFocusBeforeMutation()
-                telemetry.markClock(.action)
-                let pressedOK: Bool
-                if let hook = pressKeysActionHook {
-                    pressedOK = await hook(keys, rep)
-                } else {
-                    pressedOK = await DesktopActions.pressKeysAsync(keys, repeatCount: rep, guard: guardObj)
-                }
-                if !pressedOK {
-                    _ = actionGate.inputTracker.releaseAllHeldInputsAtomically()
-                    stepOK = false
-                    stepDict["interrupted"] = true
-                    stepDict["reason"] = guardObj.interruptReason ?? "用户打断操作"
-                    stepAbortReason = "interrupted"
-                    break
-                }
-                AXInspector.shared.invalidateCache()
-                batchMutated = true
-                lastStepAdvancedGen = false
-                stepDict["keys"] = keys
-
-            case "scroll":
-                let dy = (step["dy"] as? Int) ?? 320
-                let dx = (step["dx"] as? Int) ?? 0
-                let target = step["target"] as? String
-                await enforceExternalAppFocusBeforeMutation()
-                var pt: CGPoint? = nil
-                if let t = target, let frame = latestFrame {
-                    if let hook = groundElementHook {
-                        pt = (await hook(t, nil, nil, nil, frame, currentFront.pid, currentFront.name, false, []))?.screenPoint
-                    } else {
-                        pt = (await ElementGrounder.locate(
-                            target: t,
-                            elementID: nil,
-                            rawX: nil,
-                            rawY: nil,
-                            frame: frame,
-                            pid: currentFront.pid,
-                            frontmostAppName: currentFront.name,
-                            cloudGrounder: cloudGrounder,
-                            telemetry: telemetry,
-                            groundScreenshot: nil,
-                            dockCheck: dockCheckFn
-                        ))?.screenPoint
-                    }
-                }
-                telemetry.markClock(.action)
-                if let hook = scrollActionHook {
-                    await hook(pt, dx, dy)
-                } else {
-                    await DesktopActions.scrollAsync(at: pt, dx: dx, dy: dy, guard: guardObj)
-                }
-                batchMutated = true
-                lastStepAdvancedGen = false
-                stepDict["dx"] = dx
-                stepDict["dy"] = dy
-
-            case "wait":
-                let secs = min(3.0, max(0.05, (step["seconds"] as? NSNumber)?.doubleValue ?? 0.25))
-                try? await Task.sleep(nanoseconds: UInt64(secs * 1_000_000_000))
-                if let intReason = pollInterrupt() {
-                    _ = actionGate.inputTracker.releaseAllHeldInputsAtomically()
-                    stepOK = false
-                    stepDict["interrupted"] = true
-                    stepDict["reason"] = intReason
-                    stepAbortReason = "interrupted"
-                    break
-                }
-                stepDict["waited"] = secs
-
-            default:
-                stepOK = false
-                stepDict["error"] = "不支持的批量动作类型：\(stepType)"
-                stepAbortReason = "unsupported_step_type"
-            }
-
-            if stepOK && expectChange {
-                let changed = await checkBatchStepLumaChanged(beforeThumbnail: stepBeforeThumb)
-                stepDict["screen_changed"] = changed
-                if !changed {
-                    stepOK = false
-                    stepDict["expect_screen_change_failed"] = true
-                    stepDict["error"] = "步骤 #\(idx) (\(stepType)) 期望屏幕发生变化 (expect_screen_change=true)，但画面未变化，已中止剩余步骤"
-                    stepAbortReason = "expect_screen_change_unmet"
-                }
-            }
-
-            let stepMs = (CFAbsoluteTimeGetCurrent() - stepStart) * 1000.0
-            let roundedStepMs = (stepMs * 10.0).rounded() / 10.0
-            stepDict["step"] = idx
-            stepDict["type"] = stepType
-            stepDict["ok"] = stepOK
-            stepDict["execution_ms"] = roundedStepMs
-            stepResults.append(stepDict)
-            timings.append(CommandTiming(stepIndex: idx, type: stepType, executionMs: stepMs, ok: stepOK))
-
-            if stepOK {
-                executedSteps += 1
-            } else {
-                stoppedAtStep = idx
-                abortReason = stepAbortReason ?? "step_failed"
-                break
-            }
-        }
-
-        lastBatchTimings = timings
-        if stoppedAtStep != nil {
-            _ = actionGate.inputTracker.releaseAllHeldInputsAtomically()
-        }
-        if batchMutated && !lastStepAdvancedGen {
-            lastActionGen = actionGate.advanceGeneration(reason: "run_actions")
-        }
-
-        let (changed, postJPEG) = await capturePostActionFrame(beforeThumbnail: batchStartThumb, timeoutMs: 700)
-        var postRelPath: String? = nil
-        if let postJPEG {
-            postRelPath = activeSessionRecorder?.saveStepFrame(
-                step: currentStep,
-                phase: .post,
-                jpegData: postJPEG,
-                action: "run_actions"
-            )?.relativePath
-        }
-        let outboundPostJPEG: Data?
-        let pointerMarkerHint: String?
-        if let pointerPoint = lastPointerScreenPoint {
-            let annotated = Self.prepareOutboundPointerMarker(
-                postFrame: latestFrame,
-                postJPEG: postJPEG,
-                screenPoint: pointerPoint,
-                enabled: config.pointerMarkerEnabled
-            )
-            outboundPostJPEG = annotated.jpeg
-            pointerMarkerHint = annotated.markerHint
-            if annotated.markerHint != nil {
-                lastOutboundAnnotatedJPEG = annotated.jpeg
-            }
-        } else {
-            outboundPostJPEG = postJPEG
-            pointerMarkerHint = nil
-        }
-
-        let totalMs = (CFAbsoluteTimeGetCurrent() - batchStart) * 1000.0
-        let roundedTotalMs = (totalMs * 10.0).rounded() / 10.0
-        let savedRoundTrips = max(0, executedSteps - 1)
-        let finalFront = currentFrontmostApp().name
-        let batchOK = (stoppedAtStep == nil && executedSteps == actions.count)
-
-        telemetry.logActionBatch(
-            totalSteps: actions.count,
-            executedSteps: executedSteps,
-            savedRoundTrips: savedRoundTrips,
-            totalMs: totalMs,
-            stepTimingsMs: timings.map(\.executionMs),
-            ok: batchOK,
-            stoppedAtStep: stoppedAtStep,
-            abortReason: abortReason,
-            screenChanged: changed,
-            frontmostApp: finalFront,
-            reason: reason
-        )
-
-        var res: [String: Any] = [
-            "ok": batchOK,
-            "executed_steps": executedSteps,
-            "total_steps": actions.count,
-            "step_results": stepResults,
-            "saved_round_trips": savedRoundTrips,
-            "total_execution_ms": roundedTotalMs,
-            "screen_changed": changed,
-            "frame_generation": lastActionGen,
-            "frontmost_app": finalFront
-        ]
-        if let stoppedAtStep {
-            res["stopped_at_step"] = stoppedAtStep
-        }
-        if let abortReason {
-            res["abort_reason"] = abortReason
-        }
-        if let pointerMarkerHint {
-            res["pointer_marker"] = pointerMarkerHint
-        }
-        return (res, outboundPostJPEG, changed, postRelPath)
-    }
-
     private static func isDesktopActionTool(_ name: String, args: [String: Any]) -> Bool {
         switch name {
-        case "click", "type_text", "press_keys", "scroll", "drag", "draw_shape", "open_app", "open_url", "menu_action", "run_actions":
+        case "click", "type_text", "press_keys", "scroll", "drag", "draw_shape", "open_app", "open_url":
             return true
-        case "manage_windows":
-            return ((args["action"] as? String) ?? "list") == "focus"
         default:
             return false
         }
@@ -4547,22 +3215,13 @@ public final class AgentSession {
 
     private func toolStatusLabel(_ name: String, args: [String: Any]) -> String {
         switch name {
-        case "see_screen": return "查看屏幕…"
-        case "read_text": return "识别屏幕文字…"
         case "inspect_ui": return "解析窗口控件…"
         case "click":
-            if let t = args["target"] as? String { return "点击 \(t)" }
             if let id = args["element_id"] as? Int { return "点击 #\(id)" }
             return "执行点击…"
         case "type_text": return "输入文本…"
         case "press_keys": return "快捷键 \(args["keys"] as? String ?? "")"
         case "open_app": return "打开 \(args["name"] as? String ?? "")"
-        case "run_actions":
-            if let reason = args["reason"] as? String, !reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                return "批量执行：\(reason)"
-            }
-            let count = (args["actions"] as? [[String: Any]])?.count ?? 0
-            return count > 0 ? "批量执行 \(count) 步操作…" : "批量执行操作…"
         case "show_card": return "固定摘要卡片"
         case "highlight": return "标注屏幕区域"
         case "draw_shape":
@@ -4570,8 +3229,8 @@ public final class AgentSession {
             return "绘制 \(shapeName)"
         case "clear_shapes": return "清除屏幕图形"
         case "clear_annotations": return "清除屏幕标注"
-        case "search_memory": return "检索本地记忆…"
-        case "save_memory": return "保存本地记忆…"
+        case "read_memory": return "读取本地记忆…"
+        case "patch_memory": return "更新本地记忆…"
         case "task_create": return "创建任务…"
         case "task_update": return "更新任务状态…"
         case "task_complete": return "完成任务…"
@@ -4682,18 +3341,18 @@ public final class AgentSession {
         let displayLabel = resolvedName.isEmpty ? (req.isEmpty ? "目标应用" : req) : resolvedName
         if !targetFrontmost && visibleCount == 0 {
             if hasOtherDisplayWindow {
-                status["warning"] = "「\(displayLabel)」未成为前台（当前前台为「\(frontmost.name)」），且当前截屏显示器上无可见窗口（窗口位于其他显示器）。禁止盲点 macOS Dock，请改用 manage_windows(action=\"focus\", app=\"\(displayLabel)\") 或告知用户切换显示器。"
+                status["warning"] = "「\(displayLabel)」未成为前台（当前前台为「\(frontmost.name)」），且当前截屏显示器上无可见窗口（窗口位于其他显示器）。禁止盲点 macOS Dock，请重试 open_app 或告知用户切换显示器。"
             } else {
-                status["warning"] = "「\(displayLabel)」未能成为前台（当前前台仍为「\(frontmost.name)」）且当前屏幕上没有在屏窗口（窗口可能已关闭、最小化或在其它桌面空间）。禁止盲点屏幕边缘的 macOS Dock，请重试 manage_windows(action=\"focus\", app=\"\(displayLabel)\") 或直接告知用户手动打开「\(displayLabel)」窗口。"
+                status["warning"] = "「\(displayLabel)」未能成为前台（当前前台仍为「\(frontmost.name)」）且当前屏幕上没有在屏窗口（窗口可能已关闭、最小化或在其它桌面空间）。禁止盲点屏幕边缘的 macOS Dock，请重试 open_app、检查浏览器网页版或告知用户手动打开「\(displayLabel)」窗口。"
             }
         } else if visibleCount == 0 {
             if hasOtherDisplayWindow {
-                status["warning"] = "「\(displayLabel)」已位于前台，但当前截屏显示器上无可见窗口（窗口位于其他显示器，见 other_display_frame）。禁止盲点 Dock，请使用 manage_windows 或提示用户将窗口移到当前屏幕。"
+                status["warning"] = "「\(displayLabel)」已位于前台，但当前截屏显示器上无可见窗口（窗口位于其他显示器，见 other_display_frame）。禁止盲点 Dock，请提示用户将窗口移到当前屏幕。"
             } else {
-                status["warning"] = "「\(displayLabel)」虽已成为前台，但当前显示器上无可见窗口（visible_window_count=0，可能主窗口已关闭、最小化或在其它桌面空间）。禁止盲点 Dock，请尝试 manage_windows(action=\"focus\", app=\"\(displayLabel)\")、新建窗口快捷键或告知用户。"
+                status["warning"] = "「\(displayLabel)」虽已成为前台，但当前显示器上无可见窗口（visible_window_count=0，可能主窗口已关闭、最小化或在其它桌面空间）。禁止盲点 Dock，请尝试新建窗口快捷键 (cmd+n) 或告知用户。"
             }
         } else if !targetFrontmost {
-            status["warning"] = "「\(displayLabel)」在当前屏幕有 \(visibleCount) 个可见窗口，但前台仍为「\(frontmost.name)」。请勿在错误前台下盲点界面或 Dock，请重试 manage_windows(action=\"focus\", app=\"\(displayLabel)\")。"
+            status["warning"] = "「\(displayLabel)」在当前屏幕有 \(visibleCount) 个可见窗口，但前台仍为「\(frontmost.name)」。请勿在错误前台下盲点界面或 Dock，请重试 open_app(\"\(displayLabel)\")。"
         }
 
         return status
@@ -4719,7 +3378,7 @@ public final class AgentSession {
         }
 
         let t = (target ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        if ElementGrounder.targetsSystemChrome(t) {
+        if ActionGate.targetsSystemChrome(t) {
             return false
         }
 
@@ -4737,15 +3396,12 @@ public final class AgentSession {
     public nonisolated static func evaluateClickOutcome(
         source: String,
         screenPoint: CGPoint,
-        imagePoint: CGPoint,
         normalizedY: Double,
-        hitDesc: String,
+        landedOn: String,
         screenChanged: Bool,
         beforeApp: String,
         afterApp: String,
-        target: String?,
-        targetKey: String,
-        failedCoordsByTarget: inout [String: [CGPoint]]
+        target: String?
     ) -> [String: Any] {
         let unexpectedSwitch = isUnexpectedAppSwitch(
             beforeApp: beforeApp,
@@ -4754,20 +3410,13 @@ public final class AgentSession {
             normalizedY: normalizedY
         )
 
-        if (!screenChanged || unexpectedSwitch) && !targetKey.isEmpty {
-            var prev = failedCoordsByTarget[targetKey] ?? []
-            prev.append(imagePoint)
-            failedCoordsByTarget[targetKey] = prev
-        } else if screenChanged && !unexpectedSwitch && !targetKey.isEmpty {
-            failedCoordsByTarget.removeValue(forKey: targetKey)
-        }
-
         var res: [String: Any] = [
             "ok": true,
             "source": source,
             "screen_x": Int(screenPoint.x),
             "screen_y": Int(screenPoint.y),
-            "hit_element": hitDesc,
+            "landed_on": landedOn,
+            "hit_element": landedOn,
             "screen_changed": screenChanged,
             "frontmost_app": afterApp
         ]
@@ -4775,10 +3424,10 @@ public final class AgentSession {
         if unexpectedSwitch {
             res["app_switched_unexpectedly"] = true
             res["previous_app"] = beforeApp
-            res["hint"] = "Click switched focus from \(beforeApp) to \(afterApp) (likely hit Dock or another window). Refocus \(beforeApp), inspect_ui or retry inside \(beforeApp) window with escalate=true, and continue completing the user's original request."
+            res["hint"] = "Click switched focus from \(beforeApp) to \(afterApp) (likely hit Dock or another window). Refocus \(beforeApp) with open_app, inspect the red crosshair, adjust coordinates inside \(beforeApp) window, and continue completing the user's request."
         } else if !screenChanged {
             res["no_effect"] = true
-            res["hint"] = "Click produced no visible screen change; retry with escalate=true, a different target, or a keyboard shortcut."
+            res["hint"] = "Click produced no visible screen change; inspect the red crosshair and landed_on control, then adjust coordinates, use inspect_ui, or try a keyboard shortcut."
         }
 
         return res

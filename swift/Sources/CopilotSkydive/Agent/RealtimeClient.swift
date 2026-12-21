@@ -1,5 +1,12 @@
 import Foundation
 
+/// Image detail level for multimodal `input_image` attachments.
+public enum VisionImageDetail: String, Equatable, Sendable {
+    case low
+    case high
+    case auto
+}
+
 public enum RealtimeEvent: Sendable {
     case connected(backend: String)
     case disconnected(reason: String)
@@ -9,17 +16,16 @@ public enum RealtimeEvent: Sendable {
     case responseCreated
     case assistantTextDelta(String)
     case assistantTextDone(String)
-    case assistantAudioDelta(Data)
     case functionCall(callID: String, name: String, argumentsJSON: String)
     case responseDone
     case error(String)
 }
 
-/// Abstract Realtime WebSocket transport implemented by `RealtimeClient` (and mockable in unit tests).
+/// Abstract Realtime transport implemented by `TerraVoiceDirectTransport` (primary) and
+/// `RealtimeClient` (lightweight Voice Live text-mode fallback), mockable in unit tests.
 public protocol RealtimeTransport: Sendable {
-    /// Indicates whether the server protocol supports `conversation.item.delete` for sliding-window
-    /// screenshot pruning (`true` for Voice Live / OpenAI Realtime; `false` for native `gpt-live`,
-    /// which governs vision budget via idle session compaction instead).
+    /// Indicates whether the transport supports `conversation.item.delete` for sliding-window
+    /// screenshot pruning (`true` for Voice Live / OpenAI Realtime; `false` for `terra-direct`).
     var supportsItemDelete: Bool { get }
     func setEventHandler(_ handler: @escaping @Sendable (RealtimeEvent) -> Void) async
     func connect() async throws
@@ -249,16 +255,8 @@ public actor RealtimeClient: RealtimeTransport {
         ])
     }
 
-    /// Sends a tiny, non-triggering L1 foreground UI context hint (`ctx_*` item) with zero image bytes,
+    /// Sends a tiny, non-triggering foreground UI context hint (`ctx_*` item) with zero image bytes,
     /// keeping a sliding pruning cap of the latest 2 hints so context notes never accumulate unboundedly.
-    ///
-    /// Integration note for `GptLiveClient` (sibling HardwareAEC/gpt-live branch):
-    /// Native `gpt-live-1.1` has no `conversation.item.delete` in `GptLiveProtocol.ClientEvents` and
-    /// supports out-of-band context injection directly. `GptLiveClient` should override:
-    /// - `public nonisolated var supportsItemDelete: Bool { false }` (activates L3 idle session compaction)
-    /// - `public func sendContextHint(_ text: String) async throws` to emit `session.commentary.append`
-    ///   (or `session.instructions.append` for persistent context) directly to `gpt-live-1.1` instead of
-    ///   creating a `conversation.item.create` item.
     public func sendContextHint(_ text: String) async throws {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
@@ -362,7 +360,7 @@ public actor RealtimeClient: RealtimeTransport {
         let evicted = Self.itemsToPrune(
             existingIDs: &sentScreenshotItemIDs,
             newID: newID,
-            keepLimit: config.visionKeepScreenshots
+            keepLimit: config.keepScreenshots
         )
         for oldID in evicted {
             try? await sendJSON([

@@ -24,8 +24,9 @@ public final class EvalJudge: @unchecked Sendable {
            !explicit.isEmpty {
             return explicit
         }
-        if let firstGrounder = CloudGrounder.resolveDeployments(from: config.grounderDeployment).first {
-            return firstGrounder
+        let terra = config.terraModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !terra.isEmpty {
+            return terra
         }
         return "gpt-5.4"
     }

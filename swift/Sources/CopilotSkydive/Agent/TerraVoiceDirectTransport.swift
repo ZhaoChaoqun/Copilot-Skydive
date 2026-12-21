@@ -71,7 +71,7 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
                 model: config.terraModel,
                 instructions: Self.makeSystemInstructions(config: config),
                 reasoningEffort: config.terraReasoningEffort,
-                maxRetainedScreenshots: config.terraMaxScreenshots,
+                maxRetainedScreenshots: config.terraMaxRetainedScreenshots,
                 tools: Self.makeToolDefinitions(config: config),
                 telemetry: telemetry
             )
@@ -451,7 +451,6 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
              .userTranscript,
              .responseCreated,
              .assistantTextDelta,
-             .assistantAudioDelta,
              .assistantTextDone,
              .functionCall:
             eventHandler?(event)

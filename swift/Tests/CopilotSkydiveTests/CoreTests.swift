@@ -47,32 +47,6 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(cfg.int("SKYDIVE_TEST_LOW_ONLY", default: 0), 42)
     }
 
-    func testElementGrounderParsing() {
-        XCTAssertEqual(ElementGrounder.parseHashID("#42"), 42)
-        XCTAssertEqual(ElementGrounder.parseHashID("  #7 "), 7)
-        XCTAssertNil(ElementGrounder.parseHashID("Send"))
-        XCTAssertNil(ElementGrounder.parseHashID("#abc"))
-        XCTAssertNil(ElementGrounder.parseHashID(nil))
-
-        XCTAssertEqual(
-            ElementGrounder.extractQuotedLabel(from: "Click \"Settings\" button"),
-            "Settings"
-        )
-        XCTAssertEqual(
-            ElementGrounder.extractQuotedLabel(from: "点击「确认」"),
-            "确认"
-        )
-        XCTAssertEqual(
-            ElementGrounder.extractQuotedLabel(from: "点击“提交表单”按钮"),
-            "提交表单"
-        )
-        XCTAssertEqual(
-            ElementGrounder.extractQuotedLabel(from: "Press 'Cancel'"),
-            "Cancel"
-        )
-        XCTAssertNil(ElementGrounder.extractQuotedLabel(from: "plain button without quotes"))
-    }
-
     func testDesktopActionsKeyChordParser() {
         let cmdShiftK = DesktopActions.parseChord("cmd+shift+k")
         XCTAssertEqual(cmdShiftK.keyCode, 40)
@@ -169,11 +143,13 @@ final class CoreTests: XCTestCase {
 
         let names = Set(tools.compactMap { $0["name"] as? String })
         let expectedCoreTools: Set<String> = [
-            "see_screen",
             "inspect_ui",
             "click",
+            "open_app",
             "show_card",
-            "highlight"
+            "highlight",
+            "read_memory",
+            "patch_memory"
         ]
         XCTAssertTrue(
             expectedCoreTools.isSubset(of: names),

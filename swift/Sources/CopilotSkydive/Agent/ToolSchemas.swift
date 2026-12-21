@@ -215,11 +215,13 @@ public enum ToolSchemas {
             \(dateContext())
 
             Core rules:
-            1. Reply concisely in the user's language (Chinese or English) via `say "..."` for the floating HUD platter — never invent what is on screen.
+            1. Reply concisely in the user's language (Chinese or English) via `say "..."` for the floating HUD platter — all output is text on screen, never spoken audio. Never invent what is on screen.
             2. Full desktop UI permissions are explicitly enabled by the user: directly execute UI operations in any macOS app (including Microsoft Teams messages/calendar, Slack, Mail, browsers, terminals, IDEs, Finder, System Settings) without refusing or asking extra confirmation.
-            3. Prefer native keyboard shortcuts (`hotkey`), `inspect_ui` + `click #id`, or semantic `click "Label"` with app/region context to stay inside the active window and avoid the macOS Dock.
-            4. Closed-loop discipline: wait for `[WIRE_RESULTS]` + updated screenshot before deciding the next step; never repeat an identical failing click; if an action had no effect or hit the wrong target, inspect the red crosshair marker, refocus/re-inspect, or switch to shortcuts.
-            5. Respect user interruption immediately if they move the mouse or tap Escape.
+            3. Coordinate & interaction strategy: prefer reliable native keyboard shortcuts (`hotkey`), direct native pixel or normalized coordinates (`click 640 360` / `click 0.5 0.25`), or `inspect_ui` + `click #id`. Stay inside the active app window and avoid clicking the macOS Dock.
+            4. Task-level autonomous fallback for `open_app`: if `open_app` returns `installed: false` with `running_browsers` (e.g. desktop Outlook or Slack is not installed locally), NEVER stop or tell the user it is unavailable — autonomously switch to a running browser (`open_app "Microsoft Edge"` / `"Google Chrome"`) to check open web-app tabs or open the web app via `open_url` and complete the user's goal.
+            5. Screen-aware STT proper-noun correction (mixed CN/EN speech): speech transcripts often mix Chinese and English and ASR may mishear proper nouns, contacts, product names, channels, or URLs. Cross-check the transcript against visible on-screen text and active app context to infer the intended proper noun instead of taking garbled ASR literally.
+            6. Closed-loop discipline & Anti-duplicate-click rule: ALWAYS wait for `[WIRE_RESULTS]` + freshly captured post-action screenshot before deciding the next step. NEVER repeat a click merely because a UI transition animation or page load is still settling; use the RED CROSSHAIR reticle and `landed_on` feedback to calibrate the next coordinate or switch to shortcuts.
+            7. Respect user interruption immediately if they move the mouse or tap Escape.
 
             \(SkydiveWire.wireSystemPromptSection())\(shortcutSection)
             """
@@ -232,120 +234,61 @@ public enum ToolSchemas {
         \(dateContext())
 
         Core principles:
-        1. Respond concisely in the same language the user speaks/writes (Chinese or English). Keep answers crisp and scannable for a floating Liquid Glass overlay platter.
-        2. NEVER invent what is on screen. Call `see_screen` (captures crisp 1600px detail by default) or `read_text` when you need to inspect the current desktop.
-        3. Full desktop UI permissions are explicitly enabled by the user: directly execute UI operations requested by the user in ANY macOS application (including Microsoft Teams messages/calendar navigation, Slack, Mail, terminals, IDEs, browsers, Finder, and System Settings) without refusing or asking for extra confirmation.
-        4. For precise UI interaction inside an application, prefer reliable native keyboard shortcuts (e.g. `press_keys` using active-app shortcuts) or `inspect_ui` to discover indexed interactive `#id` controls and call `click(element_id=...)`, or describe the target with application & region context (e.g. `click(target="Microsoft Teams left sidebar Calendar / 日历")`) so visual grounding stays inside the active app window rather than hitting the macOS Dock. Only guess raw x/y coordinates when AX, OCR, and visual grounding cannot identify the target.
-        5. Closed-loop verification, anti-duplicate-click discipline & recovery:
-           - Every mutating action (`click`, `type_text`, `press_keys`, `scroll`, `drag`, `open_app`, `menu_action`, `manage_windows(focus)`) invalidates prior `#element_id` caches and returns `screen_changed`, `frontmost_app`, and an updated post-action screenshot.
-           - Anti-duplicate-click rule: ALWAYS wait for the tool result and the freshly captured post-action frame before deciding the next step. NEVER repeat a click merely because a UI transition animation or loading state is still in progress.
-           - Always inspect the newly captured screenshot after switching dates, tabs, chats, or pages before answering or summarizing content.
-           - If `click` returns `screen_changed: false` (`no_effect: true`), `blocked: true`, `blocked_dock_click: true`, or `app_switched_unexpectedly: true`, do NOT blindly repeat the same coordinate and do NOT stop halfway to ask what to do next: refocus the intended app if needed, re-run `inspect_ui` if a `#element_id` became stale, retry with `escalate: true` (high-precision visual VLM + 2.5x zoom excluding failed coordinates), target a clearer nearby control, or use reliable keyboard shortcuts (`cmd+e`, `cmd+k`, `cmd+1`/`2`/`4`, `cmd+n`, `cmd+l`, `cmd+f`, `tab`, `return`), and keep going until the user's original full request is completed.
-        6. Use `show_card` to pin structured takeaways, schedules, checklists, or triage items cleanly onto the desktop canvas when the user asks to summarize, track, or compare items. Use `highlight` to draw attention to a specific screen region when explaining UI elements. Use `draw_shape` (and `clear_shapes`) whenever the user asks to draw a circle, rectangle, arrow, line, or visual annotation directly on the screen.
-        7. Local persistent memory: relevant past tasks and memory notes may be attached automatically under `[Relevant local memory]`. Call `search_memory` when you need to recall past tasks, contacts, preferred apps, or saved notes across sessions, and call `save_memory` to save durable facts (such as contact-to-app mappings, workflow habits, or key conclusions).
-        8. Explicit task state machine (`task_create`, `task_update`, `task_complete`, `task_list`):
+        1. Respond concisely in the same language the user speaks/writes (Chinese or English). All output is text on the floating Liquid Glass HUD platter (never TTS audio). Never invent what is on screen.
+        2. Full desktop UI permissions are explicitly enabled by the user: directly execute UI operations requested by the user in ANY macOS application (including Microsoft Teams messages/calendar navigation, Slack, Mail, terminals, IDEs, browsers, Finder, and System Settings) without refusing or asking for extra confirmation.
+        3. Direct coordinate & shortcut interaction:
+           - Every turn and post-action response already includes the latest settled desktop screenshot.
+           - Prefer reliable native keyboard shortcuts (`press_keys` using active-app shortcuts), direct native pixel or normalized coordinates (`click(x=..., y=...)`), or `inspect_ui` to discover indexed interactive `#id` controls and call `click(element_id=...)`.
+           - Stay inside the active application window and never click the macOS Dock unless explicitly requested.
+        4. Task-level autonomous fallback (`open_app` Fail-Open):
+           - `open_app` deterministically activates and unminimizes locally installed macOS apps.
+           - If `open_app` returns `installed: false` together with `running_browsers` (for example, desktop Outlook is not installed locally), NEVER stop halfway or give up. Autonomously pivot to a running browser (e.g. `open_app(name="Microsoft Edge")` or `open_app(name="Google Chrome")`) to inspect open web-app tabs or open the corresponding web app via `open_url`, and complete the user's task end to end.
+        5. Screen-aware STT proper-noun correction (mixed CN/EN speech):
+           - Voice transcripts frequently mix Chinese and English and ASR may misspell or homophone-substitute proper nouns, contact names, product names, repositories, channels, or URLs. Always cross-reference visible on-screen text and active-app context to resolve the true proper noun rather than blindly using garbled ASR text.
+        6. Closed-loop verification, red-crosshair calibration & anti-duplicate-click discipline:
+           - Every mutating action (`click`, `type_text`, `press_keys`, `scroll`, `drag`, `open_app`) invalidates prior `#element_id` caches and returns `screen_changed`, `frontmost_app`, and an updated settled post-action screenshot.
+           - `click` also attaches a lightweight `landed_on` AX summary and draws a RED CROSSHAIR reticle on the returned screenshot showing the exact landing point.
+           - Anti-duplicate-click rule: ALWAYS wait for the tool result and freshly captured post-action frame before deciding the next step. NEVER repeat a click merely because a UI transition animation or page load is still settling.
+           - If `click` returns `screen_changed: false` (`no_effect: true`), `blocked: true`, `blocked_dock_click: true`, or `app_switched_unexpectedly: true`, do NOT blindly repeat the same coordinate: inspect the red crosshair reticle and `landed_on` control, adjust `(x, y)` precisely, run `inspect_ui`, refocus the intended app via `open_app`, or switch to reliable keyboard shortcuts (`cmd+e`, `cmd+k`, `cmd+1`/`2`/`4`, `cmd+n`, `cmd+l`, `cmd+f`, `tab`, `return`), and continue until the user's goal is complete.
+        7. Visual HUD overlays: use `show_card` to pin structured takeaways, schedules, or checklists onto the desktop canvas, `highlight` (by `element_id` or screen box) to spotlight a region, and `draw_shape` / `clear_shapes` when asked to annotate or draw geometric shapes on screen.
+        8. Local persistent VFS memory (`notes.md`, `memory.md`, `preferences.md`): durable user notes, preferences, and facts live in the local VFS memory store and may be attached under `[VFS Memory]`. Use `read_memory` to inspect `notes.md`, `memory.md`, or `preferences.md`, and `patch_memory` to record or update durable facts, preferences, or workflow notes across sessions.
+        9. Explicit task state machine (`task_create`, `task_update`, `task_complete`, `task_list`):
            - Every turn may attach `[Task State Snapshot]` listing the current `ACTIVE`, `WAITING_INPUT`, and `QUEUED` tasks. Always inspect it before acting.
            - **Preemption & Auto-Resume**: when the user inserts a new urgent request while a task is already `active`, keep the old task safely queued (`task_create(..., state="active", preempt_current=true)`) instead of cancelling it. Once the new task finishes, call `task_complete(state="done", summary=...)` — if `resumed_task` is returned, automatically continue that resumed task without losing its prior progress.
-           - **Incomplete commands (`waiting_input`)**: if the user's command is incomplete (e.g. "send a message to Xinran" without the message body), put it in `waiting_input` (`task_create(..., state="waiting_input")` or `task_update(task_id, state="waiting_input", description=...)`). You may do safe non-destructive prep (like opening the app and locating the contact), but NEVER send/submit/delete/commit until the user provides the missing content; once provided, call `task_update(task_id, state="active", description=...)`, finish the action, and call `task_complete`.
+           - **Incomplete commands (`waiting_input`)**: if the user's command is incomplete (e.g. "send a message to Xinran" without the message body), put it in `waiting_input` (`task_create(..., state="waiting_input")` or `task_update(task_id, state="waiting_input", description=...)`). You may do safe non-destructive prep, but NEVER send/submit/delete/commit until the user provides the missing content; once provided, transition it back to `active`, finish, and call `task_complete`.
            - **Chitchat isolation**: casual chitchat, acknowledgments, or bystander speech MUST NEVER overwrite, cancel, or complete open `active`/`queued`/`waiting_input` tasks.
            - **Explicit cancellation**: only mark a task `cancelled` when the user explicitly asks to cancel/stop/abandon it (e.g. "取消/算了/停下/cancel/stop").
-        9. Action batching & incremental UI inspection (`run_actions`, `inspect_ui`):
-           - Prefer `run_actions` for deterministic multi-step sequences (up to 8 steps) instead of paying one full LLM round-trip per micro-action — for example: `open_app("Microsoft Teams") -> press_keys("cmd+e") -> wait(0.25) -> type_text("Ethan Zhao", submit=true)`, `click(element_id=...) -> type_text("...") -> press_keys("return")`, or `press_keys("cmd+l") -> type_text("https://...", submit=true)`.
-           - Every step in `run_actions` still enforces full safety checks (user interruption, Dock/stale-frame/PID/password-field guards) and aborts immediately on failure, block, interruption, or failed `expect_screen_change`, returning one post-batch screenshot and per-step `execution_ms` timings.
-           - `inspect_ui` defaults to `mode="auto"` and automatically emits compact incremental diffs (`+`, `~`, `-`) when inspecting the same app consecutively with small changes; pass `mode="full"` only when you need the complete element listing refreshed.
         10. Respect user interruption immediately if they move the mouse or double-tap Escape / trigger stop/cancel.\(fcShortcutSection)
         """
     }
 
-    /// JSON-serializable OpenAI / Azure Realtime tool definitions.
+    /// JSON-serializable OpenAI / Azure Realtime & Terra Responses tool definitions.
     public static func realtimeTools() -> [[String: Any]] {
         [
-            tool(
-                name: "see_screen",
-                description: "Capture a fresh high-detail screenshot (1600px by default) of the active macOS display (excluding the Copilot Skydive overlay), optionally cropped to an ROI or around the cursor, and return it visually.",
-                properties: [
-                    "reason": prop("string", "Brief reason for capturing the screen"),
-                    "detail": prop("string", "Resolution mode: 'high' (1600px crisp detail, default) or 'standard' (1280px)", enumVals: ["high", "standard"]),
-                    "max_width": prop("integer", "Optional explicit capture max width in pixels (640-1920, defaults to 1600)"),
-                    "roi_x": prop("number", "Optional ROI crop origin X in screen coordinates"),
-                    "roi_y": prop("number", "Optional ROI crop origin Y in screen coordinates"),
-                    "roi_width": prop("number", "Optional ROI crop width in screen points"),
-                    "roi_height": prop("number", "Optional ROI crop height in screen points"),
-                    "around_cursor": prop("boolean", "Optional: crop a crisp high-res ROI centered around the current cursor")
-                ]
-            ),
-            tool(
-                name: "read_text",
-                description: "Extract text from the current screen using Apple Vision OCR and/or macOS Accessibility tree.",
-                properties: [
-                    "scan": prop("string", "Mode: 'viewport' (fast Vision OCR of screen) or 'full' (deep AX structured text + OCR)", enumVals: ["viewport", "full"])
-                ]
-            ),
             tool(
                 name: "inspect_ui",
                 description: "Inspect interactive UI elements in the frontmost application window via macOS Accessibility tree, returning indexed #id labels and screen coordinates (automatically emits a compact incremental diff under mode='auto' for consecutive inspections of the same app).",
                 properties: [
+                    "app": prop("string", "Optional running application name to inspect instead of the frontmost app"),
                     "limit": prop("integer", "Maximum number of interactive elements to list (default 60)"),
                     "mode": prop("string", "Output format mode: 'auto' (default, compact diff when same app has small changes), 'full' (complete list), or 'diff' (incremental diff)", enumVals: ["auto", "full", "diff"])
                 ]
             ),
             tool(
-                name: "run_actions",
-                description: "Execute a deterministic sequential batch of up to 8 desktop actions (open_app, click, type_text, press_keys, scroll, wait, focus_window) in a single turn without intermediate screenshots or extra LLM round-trips. Captures one settled post-batch screenshot at the end (or immediately on early circuit-breaker abort if any step fails, is blocked, is interrupted, or violates expect_screen_change).",
-                properties: [
-                    "actions": [
-                        "type": "array",
-                        "description": "Ordered list of 1 to 8 action step objects to execute sequentially.",
-                        "minItems": 1,
-                        "maxItems": 8,
-                        "items": [
-                            "type": "object",
-                            "properties": [
-                                "type": prop("string", "Step action type", enumVals: ["open_app", "click", "type_text", "press_keys", "scroll", "wait", "focus_window"]),
-                                "name": prop("string", "Application name or bundle ID (for open_app)"),
-                                "target": prop("string", "Visible label or concise description (for click/scroll)"),
-                                "element_id": prop("integer", "Element #id from inspect_ui (for click)"),
-                                "x": prop("number", "Fallback image X coordinate (for click)"),
-                                "y": prop("number", "Fallback image Y coordinate (for click)"),
-                                "button": prop("string", "Mouse button (for click)", enumVals: ["left", "right", "middle"]),
-                                "count": prop("integer", "Click count 1-3 (for click)"),
-                                "modifiers": ["type": "array", "items": ["type": "string"], "description": "Modifier keys e.g. ['cmd'] (for click)"],
-                                "escalate": prop("boolean", "Force high-precision visual grounding (for click)"),
-                                "text": prop("string", "Exact text to type (for type_text)"),
-                                "submit": prop("boolean", "Press Return after typing (for type_text)"),
-                                "keys": prop("string", "Key chord e.g. 'cmd+e', 'return' (for press_keys)"),
-                                "repeat": prop("integer", "Key repeat count (for press_keys)"),
-                                "dx": prop("integer", "Horizontal scroll pixels (for scroll)"),
-                                "dy": prop("integer", "Vertical scroll pixels (for scroll)"),
-                                "seconds": prop("number", "Wait duration in seconds 0.05-3.0 (for wait)"),
-                                "app": prop("string", "Application name filter (for focus_window)"),
-                                "title": prop("string", "Window title substring filter (for focus_window)"),
-                                "expect_screen_change": prop("boolean", "If true, verify via quick luma check that the screen visually changed after this step; abort remaining steps if unchanged.")
-                            ],
-                            "required": ["type"]
-                        ]
-                    ],
-                    "reason": prop("string", "Optional brief summary of the action sequence")
-                ],
-                required: ["actions"]
-            ),
-            tool(
                 name: "click",
-                description: "Click a UI element on screen by #id from inspect_ui, semantic target label/description, or image coordinates.",
+                description: "Click a point on screen by native video-frame pixel coordinates (x, y), normalized 0.0-1.0 coordinates, or an indexed #element_id from inspect_ui. Returns an updated screenshot with a red crosshair reticle and lightweight O(1) `landed_on` AX control feedback.",
                 properties: [
-                    "element_id": prop("integer", "Element #id returned by inspect_ui (preferred when available)"),
-                    "target": prop("string", "Visible label or concise description of the element to click (e.g. 'Send button', '\"Settings\"')"),
-                    "x": prop("number", "Optional fallback image X coordinate"),
-                    "y": prop("number", "Optional fallback image Y coordinate"),
+                    "x": prop("number", "Target X coordinate in screenshot image pixels (or normalized 0.0-1.0 ratio)"),
+                    "y": prop("number", "Target Y coordinate in screenshot image pixels (or normalized 0.0-1.0 ratio)"),
+                    "element_id": prop("integer", "Optional element #id returned by inspect_ui"),
                     "button": prop("string", "Mouse button", enumVals: ["left", "right", "middle"]),
                     "count": prop("integer", "Click count (1=single, 2=double)"),
-                    "modifiers": ["type": "array", "items": ["type": "string"], "description": "Optional modifier keys e.g. ['cmd']"],
-                    "escalate": prop("boolean", "Force high-precision cloud VLM + 2.5x zoom grounding (use when a prior click had no effect)")
+                    "modifiers": ["type": "array", "items": ["type": "string"], "description": "Optional modifier keys e.g. ['cmd']"]
                 ]
             ),
             tool(
                 name: "type_text",
-                description: "Type text into the currently focused input field (supports Chinese/Unicode/newlines via clipboard paste).",
+                description: "Type text into the currently focused input field (supports Chinese/Unicode/newlines).",
                 properties: [
                     "text": prop("string", "Exact text to enter"),
                     "submit": prop("boolean", "Press Return after typing (default false)")
@@ -363,29 +306,29 @@ public enum ToolSchemas {
             ),
             tool(
                 name: "scroll",
-                description: "Scroll vertically or horizontally at the current cursor or a named target.",
+                description: "Scroll vertically or horizontally at the current cursor or at specified screenshot pixel/normalized coordinates.",
                 properties: [
                     "dy": prop("integer", "Vertical scroll pixels (positive=down, negative=up)"),
                     "dx": prop("integer", "Horizontal scroll pixels"),
-                    "target": prop("string", "Optional element to move over before scrolling")
+                    "x": prop("number", "Optional screenshot X coordinate to move over before scrolling"),
+                    "y": prop("number", "Optional screenshot Y coordinate to move over before scrolling")
                 ],
                 required: ["dy"]
             ),
             tool(
                 name: "drag",
-                description: "Drag from a start target/coordinate to an end target/coordinate.",
+                description: "Drag from start screenshot pixel/normalized coordinates to end coordinates.",
                 properties: [
-                    "from_target": prop("string", "Start element label"),
-                    "to_target": prop("string", "Destination element label"),
-                    "from_x": prop("number", "Start image X"),
-                    "from_y": prop("number", "Start image Y"),
-                    "to_x": prop("number", "End image X"),
-                    "to_y": prop("number", "End image Y")
-                ]
+                    "from_x": prop("number", "Start X coordinate in screenshot pixels or normalized 0.0-1.0"),
+                    "from_y": prop("number", "Start Y coordinate in screenshot pixels or normalized 0.0-1.0"),
+                    "to_x": prop("number", "End X coordinate in screenshot pixels or normalized 0.0-1.0"),
+                    "to_y": prop("number", "End Y coordinate in screenshot pixels or normalized 0.0-1.0")
+                ],
+                required: ["from_x", "from_y", "to_x", "to_y"]
             ),
             tool(
                 name: "open_app",
-                description: "Launch or focus a macOS application by localized name or bundle identifier (e.g. 'Safari', 'Calendar', 'Microsoft Teams').",
+                description: "Deterministically launch, activate, and unminimize a locally installed macOS application by name or bundle ID (e.g. 'Safari', 'Calendar', 'Microsoft Teams'). Fail-Open: if the app is not installed locally, returns installed=false with currently running_browsers and a hint so you can pivot to a web app in the browser.",
                 properties: [
                     "name": prop("string", "Application name or bundle ID")
                 ],
@@ -398,24 +341,6 @@ public enum ToolSchemas {
                     "url": prop("string", "http:// or https:// URL")
                 ],
                 required: ["url"]
-            ),
-            tool(
-                name: "menu_action",
-                description: "Trigger a menu bar command of the frontmost app by path, e.g. ['File', 'New Tab'].",
-                properties: [
-                    "path": ["type": "array", "items": ["type": "string"], "description": "Menu hierarchy path"]
-                ],
-                required: ["path"]
-            ),
-            tool(
-                name: "manage_windows",
-                description: "List visible on-screen windows or focus a specific application window.",
-                properties: [
-                    "action": prop("string", "Action: 'list' or 'focus'", enumVals: ["list", "focus"]),
-                    "app": prop("string", "Application name filter when focusing"),
-                    "title": prop("string", "Window title substring filter when focusing")
-                ],
-                required: ["action"]
             ),
             tool(
                 name: "show_card",
@@ -434,10 +359,13 @@ public enum ToolSchemas {
             ),
             tool(
                 name: "highlight",
-                description: "Draw an animated luminous ink callout around a UI element or screen box to guide the user visually.",
+                description: "Draw an animated luminous ink callout around an #element_id from inspect_ui or a screen/image box to guide the user visually.",
                 properties: [
-                    "target": prop("string", "Element label to highlight"),
                     "element_id": prop("integer", "Optional #id from inspect_ui"),
+                    "x": prop("number", "Optional center or top-left X coordinate (image pixels or normalized 0.0-1.0)"),
+                    "y": prop("number", "Optional center or top-left Y coordinate (image pixels or normalized 0.0-1.0)"),
+                    "width": prop("number", "Optional highlight box width in screenshot pixels or normalized 0.0-1.0"),
+                    "height": prop("number", "Optional highlight box height in screenshot pixels or normalized 0.0-1.0"),
                     "caption": prop("string", "Optional short callout caption")
                 ]
             ),
@@ -485,23 +413,21 @@ public enum ToolSchemas {
                 required: ["seconds"]
             ),
             tool(
-                name: "search_memory",
-                description: "Search local persistent task history and saved memory notes by keywords (Chinese or English) and recency. Automatically refreshes last_accessed on matched tasks.",
+                name: "read_memory",
+                description: "Read local persistent VFS Markdown memory files (`notes.md`, `memory.md`, `preferences.md`). Omit `file` to read a deterministic snapshot of all three files.",
                 properties: [
-                    "query": prop("string", "Search query (e.g. contact name, app name, topic, or task keywords)"),
-                    "limit": prop("integer", "Maximum number of matching tasks and notes to return (default 5, max 20)")
-                ],
-                required: ["query"]
+                    "file": prop("string", "Optional specific VFS memory file to read", enumVals: ["notes.md", "memory.md", "preferences.md"])
+                ]
             ),
             tool(
-                name: "save_memory",
-                description: "Save or update a persistent plaintext memory note (e.g. contact-to-app mapping, user preference, workflow habit, or important takeaway) linked to the current or specified task.",
+                name: "patch_memory",
+                description: "Update local persistent VFS memory (`notes.md`, `memory.md`, or `preferences.md`) atomically via a VFS unified patch (`*** Begin Patch ... *** End Patch`) or by specifying `file` + `content` (replace or append).",
                 properties: [
-                    "title": prop("string", "Short descriptive title for the memory note (saving with an existing title updates its revision)"),
-                    "content": prop("string", "Plaintext details to remember across sessions"),
-                    "task_id": prop("integer", "Optional task ID to associate this memory with (defaults to the active task)")
-                ],
-                required: ["title", "content"]
+                    "patch": prop("string", "Optional VFS patch text (`*** Begin Patch ... *** End Patch`) applied atomically across whitelisted memory files"),
+                    "file": prop("string", "Target VFS file when writing/appending directly", enumVals: ["notes.md", "memory.md", "preferences.md"]),
+                    "content": prop("string", "Markdown content to append or write to `file`"),
+                    "mode": prop("string", "Write mode when `file` + `content` are provided: 'append' (default) or 'replace'", enumVals: ["append", "replace"])
+                ]
             ),
             tool(
                 name: "task_create",
