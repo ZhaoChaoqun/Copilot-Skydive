@@ -15,12 +15,9 @@ echo "Building ${APP_DIR} -> ${PROJECT_DIR}"
 rm -rf "$APP_DIR"
 mkdir -p "$MACOS_DIR" "$RES_DIR"
 
-# 1. Generate macOS AppIcon.icns using project venv PIL + iconutil
+# 1. Generate macOS AppIcon.icns using scripts/generate_icon.py
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
-
-ICONSET="$TMP_DIR/AppIcon.iconset"
-mkdir -p "$ICONSET"
 
 PYTHON_BIN="${SKYDIVE_PYTHON:-$PROJECT_DIR/.venv/bin/python}"
 if [[ ! -x "$PYTHON_BIN" ]]; then
@@ -36,55 +33,7 @@ if [[ ! -x "$PYTHON_BIN" ]]; then
     PYTHON_BIN="$(command -v python3)"
 fi
 
-"$PYTHON_BIN" - "$ICONSET" <<'PY'
-import math, os, sys
-from PIL import Image, ImageDraw
-
-out_dir = sys.argv[1]
-size = 1024
-img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-draw = ImageDraw.Draw(img)
-
-# Rounded-rect mask (macOS squircle-like proportions)
-pad = 96
-box = [pad, pad, size - pad, size - pad]
-radius = 190
-mask = Image.new("L", (size, size), 0)
-ImageDraw.Draw(mask).rounded_rectangle(box, radius=radius, fill=255)
-
-# Smooth diagonal gradient (deep navy -> bright azure -> cyan)
-grad = Image.new("RGBA", (size, size))
-px = grad.load()
-for y in range(size):
-    for x in range(size):
-        t = min(1.0, max(0.0, (x * 0.55 + y * 0.45) / size))
-        r = int(14 + (28 - 14) * t)
-        g = int(42 + (154 - 42) * t)
-        b = int(112 + (248 - 112) * t)
-        px[x, y] = (r, g, b, 255)
-img.paste(grad, (0, 0), mask)
-
-# Subtle concentric voice-wave rings + center glowing orb
-cx, cy = size // 2, size // 2
-for rad, alpha, width in [(265, 55, 16), (195, 105, 18), (128, 175, 20)]:
-    draw.ellipse([cx - rad, cy - rad, cx + rad, cy + rad],
-                 outline=(255, 255, 255, alpha), width=width)
-
-# Center crisp microphone-capsule / voice-orb mark
-draw.rounded_rectangle([cx - 56, cy - 115, cx + 56, cy + 55], radius=56, fill=(255, 255, 255, 245))
-draw.arc([cx - 102, cy - 55, cx + 102, cy + 120], start=15, end=165, fill=(255, 255, 255, 235), width=22)
-draw.line([cx, cy + 120, cx, cy + 178], fill=(255, 255, 255, 235), width=22)
-draw.line([cx - 58, cy + 178, cx + 58, cy + 178], fill=(255, 255, 255, 235), width=22)
-
-# Specular highlight border
-draw.rounded_rectangle(box, radius=radius, outline=(255, 255, 255, 70), width=8)
-
-for s in (16, 32, 128, 256, 512):
-    img.resize((s, s), Image.LANCZOS).save(os.path.join(out_dir, f"icon_{s}x{s}.png"))
-    img.resize((s * 2, s * 2), Image.LANCZOS).save(os.path.join(out_dir, f"icon_{s}x{s}@2x.png"))
-PY
-
-iconutil -c icns "$ICONSET" -o "$RES_DIR/AppIcon.icns"
+"$PYTHON_BIN" "$PROJECT_DIR/scripts/generate_icon.py" "$RES_DIR/AppIcon.icns"
 
 # 2. Compile native Mach-O launcher (single-instance lock + login-shell env + log file)
 ESCAPED_PROJECT_DIR="${PROJECT_DIR//\\/\\\\}"

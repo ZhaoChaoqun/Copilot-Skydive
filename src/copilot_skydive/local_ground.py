@@ -632,18 +632,26 @@ def match(target: str, candidates: list[Candidate],
     return _disambiguate_spatial(target, uniq, img_size)
 
 
+last_box: tuple[float, float, float, float] | None = None
+
+
 def locate(im: Image.Image, target: str, geo=None, pid: int = 0) -> tuple[tuple[int, int], str] | None:
     """Fast path. Returns ((x, y), source) or None to fall back to a vision model."""
+    global last_box
     import time as _t
 
     from . import desktop, telemetry, ui_tree
 
+    last_box = None
     stripped = (target or "").strip()
     if m := _ID_TARGET_RE.match(stripped):
         el_id = int(m.group(1))
         el = ui_tree.get_cached_element(pid, el_id) if pid else None
         if el is not None:
             xy = (int(el["x"]), int(el["y"]))
+            box = el.get("bbox") or el.get("box")
+            if box is not None and len(box) == 4:
+                last_box = tuple(float(v) for v in box)
             telemetry.event("ground.local", ms=0, ok=True, hit="ax:id", key=f"#{el_id}",
                             target=target)
             return xy, "ax:id"
@@ -682,6 +690,7 @@ def locate(im: Image.Image, target: str, geo=None, pid: int = 0) -> tuple[tuple[
             ocr_ms = 0.0
             if (c := match(target, cand, im.size)) is not None:
                 hit = (c.center, "ocr:cached")
+                last_box = tuple(float(v) for v in c.box)
 
     # 1. Accessibility tree (reuses speculative pre-walk cache if frame_stamp unchanged -> ~0 ms)
     if hit is None and geo is not None and pid:
@@ -691,8 +700,10 @@ def locate(im: Image.Image, target: str, geo=None, pid: int = 0) -> tuple[tuple[
             n_ax = len(cands)
             if (c := match(target, cands, im.size)) is not None:
                 hit = (c.center, f"ax:cached:{c.role}" if ax_cached else f"ax:{c.role}")
+                last_box = tuple(float(v) for v in c.box)
             elif (c := _ax_fuzzy_match(target, cands, im.size)) is not None:
                 hit = (c.center, f"ax:cached:fuzzy:{c.role}" if ax_cached else f"ax:fuzzy:{c.role}")
+                last_box = tuple(float(v) for v in c.box)
         except Exception:  # noqa: BLE001 - AX is best-effort; never block the fallback
             pass
         ax_ms = round((_t.perf_counter() - t_ax) * 1000, 1)
@@ -705,6 +716,7 @@ def locate(im: Image.Image, target: str, geo=None, pid: int = 0) -> tuple[tuple[
         n_ocr = len(acc_cand)
         if (c := match(target, acc_cand, im.size)) is not None:
             hit = (c.center, "ocr")
+            last_box = tuple(float(v) for v in c.box)
         ocr_ms = round((_t.perf_counter() - t1) * 1000, 1)
 
     telemetry.event("ground.local", ms=round((_t.perf_counter() - t0) * 1000, 1), ok=True,

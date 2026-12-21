@@ -31,8 +31,26 @@ from .realtime import Realtime, _target, date_context
 
 RATE = 24000
 CHUNK = 2400  # 100 ms
+_MIC_BLOCK = 960  # 40 ms capture block for smooth ~25 Hz waveform metering
+_LEVEL_INTERVAL_S = 0.035  # throttle Overlay.set_audio_level updates (~28 Hz max)
 
 _ACCESSIBILITY_WARNING = "⚠︎ 未授权辅助功能：请在系统设置→隐私与安全性→辅助功能中开启 Copilot Skydive"
+
+
+def pcm_rms_level(data: bytes) -> float:
+    """Return a smoothly normalized 0.0..1.0 audio level from PCM16 mono bytes."""
+    if len(data) < 2:
+        return 0.0
+    import numpy as np
+
+    n = len(data) - (len(data) % 2)
+    arr = np.frombuffer(data[:n], dtype=np.int16).astype(np.float32)
+    if arr.size == 0:
+        return 0.0
+    rms = float(np.sqrt(np.mean(arr * arr)) / 32768.0)
+    if rms <= 1e-6:
+        return 0.0
+    return min(1.0, max(0.0, (rms * 5.2) ** 0.72))
 _CANCELLED_RESULT: dict[str, Any] = {
     "status": "error",
     "code": "user.interrupted",
@@ -148,18 +166,146 @@ class VoiceSession:
         self._backend = os.environ.get("SKYDIVE_BACKEND", "voicelive").lower()
         self.failed_coords: dict[str, list[tuple[int, int]]] = {}
         self._accessibility_missing = False
+        self.muted = False
+        self._last_level_ts = 0.0
+        self._text_task: asyncio.Task | None = None
 
     # ------------------------------------------------------------------ helpers
+
+    def _set_audio_level(self, level: float) -> None:
+        fn = getattr(self.ov, "set_audio_level", None)
+        if callable(fn):
+            try:
+                fn(max(0.0, min(1.0, float(level))))
+            except Exception:  # noqa: BLE001 - UI meter is best-effort
+                pass
+
+    def _set_listening(self, active: bool) -> None:
+        fn = getattr(self.ov, "set_listening", None)
+        if callable(fn):
+            try:
+                fn(bool(active))
+            except Exception:  # noqa: BLE001 - UI state sync is best-effort
+                pass
+
+    def _hide_pointer(self) -> None:
+        fn = getattr(self.ov, "hide_pointer", None)
+        if callable(fn):
+            try:
+                fn()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _highlight_target(self, geo: desktop.Geometry, box: Any) -> None:
+        fn = getattr(self.ov, "highlight_rect", None)
+        if not callable(fn) or box is None or len(box) != 4:
+            return
+        try:
+            x0, y0, x1, y1 = (float(box[0]), float(box[1]), float(box[2]), float(box[3]))
+            sx0, sy0 = geo.to_screen(x0, y0)
+            sx1, sy1 = geo.to_screen(x1, y1)
+            gx, gy = min(sx0, sx1), min(sy0, sy1)
+            gw, gh = abs(sx1 - sx0), abs(sy1 - sy0)
+            if gw >= 2.0 and gh >= 2.0:
+                fn(gx, gy, gw, gh)
+        except Exception:  # noqa: BLE001 - visual highlight is best-effort
+            pass
+
+    def _set_idle_or_listening(self) -> None:
+        if self.muted:
+            self._set_audio_level(0.0)
+            self._set_listening(False)
+        else:
+            self.ov.status("● 正在聆听…")
 
     def request_stop(self) -> None:
         """Overlay Stop button (main thread)."""
         if self.loop:
-            self.loop.call_soon_threadsafe(self._interrupt, "已停止")
+            self.loop.call_soon_threadsafe(self._handle_stop)
+        else:
+            self._handle_stop()
+
+    def _handle_stop(self) -> None:
+        busy = bool((self.work and not self.work.done()) or self.response_active)
+        if busy:
+            self._interrupt("已停止")
+            return
+        self._stop_hot_frame_loop()
+        self._stop_partial_stt_loop()
+        self.muted = True
+        self._set_audio_level(0.0)
+        self._hide_pointer()
+        self._set_listening(False)
+        self.ov.status("■ 已停止")
+
+    def toggle_mic(self) -> bool:
+        """Toggle microphone mute/unmute from the Overlay pill (main thread safe).
+        Returns True when listening (unmuted), False when muted."""
+        self.muted = not self.muted
+        if self.muted:
+            self._set_audio_level(0.0)
+            self._set_listening(False)
+        else:
+            self._set_listening(True)
+        return not self.muted
+
+    def submit_text(self, text: str) -> None:
+        """Submit a typed prompt from the Overlay pill composer (main thread safe)."""
+        cleaned = (text or "").strip()
+        if not cleaned or not self.loop:
+            return
+        self.loop.call_soon_threadsafe(self._schedule_text_turn, cleaned)
+
+    def _schedule_text_turn(self, text: str) -> None:
+        if self._text_task and not self._text_task.done():
+            self._text_task.cancel()
+        self._text_task = asyncio.create_task(self._submit_text_turn(text))
+
+    async def _submit_text_turn(self, text: str) -> None:
+        if not self.rt:
+            return
+        self._stop_hot_frame_loop()
+        self._stop_partial_stt_loop()
+        if self.work and not self.work.done():
+            self.cancel.set()
+            await asyncio.gather(self.work, return_exceptions=True)
+        if self.response_active:
+            await self.rt.send({"type": "response.cancel"})
+            self.response_active = False
+        self._end_turn(interrupted=True)
+        self.cancel.clear()
+        self.failed_coords.clear()
+        self.ov.clear_summary()
+        self.ov.user(text)
+        self.log(f"you (text): {text}")
+        telemetry.current().new_turn(source="text")
+        self.turn = {
+            "t0": time.perf_counter(),
+            "steps": 0,
+            "groundings": 0,
+            "model_ms": 0.0,
+            "first_action_ms": None,
+            "saved_cursor": desktop.cursor(),
+            "moved_pointer": False,
+            "vad_wait_ms": 0.0,
+            "prep_ms": None,
+            "partial_intent": None,
+            "partial_lead_ms": None,
+        }
+        self.ov.status("◌ 思考中…")
+        await self._screenshot_item(fresh=True, first_turn=True)
+        await self.rt.add_item({
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": text}],
+        })
+        await self._respond()
 
     def _interrupt(self, why: str) -> None:
         self.cancel.set()
         if self.response_active and self.rt:
             asyncio.ensure_future(self.rt.send({"type": "response.cancel"}))
+        self._hide_pointer()
         self.ov.status(f"■ {why}")
 
     def _end_turn(self, interrupted: bool) -> None:
@@ -168,7 +314,7 @@ class VoiceSession:
         tr, self.turn = self.turn, None
         if tr.get("moved_pointer") and not interrupted and tr.get("saved_cursor") is not None:
             desktop.restore_cursor(*tr["saved_cursor"])
-        self.ov.hide_pointer()
+        self._hide_pointer()
         final_ms = round((time.perf_counter() - tr["t0"]) * 1000, 1)
         vad_ms = tr.get("vad_wait_ms")
         e2e_ms = round(final_ms + vad_ms, 1) if vad_ms is not None else None
@@ -486,6 +632,8 @@ class VoiceSession:
                 self._stop_hot_frame_loop()
                 self._stop_partial_stt_loop()
                 feeder.cancel()
+                if self._text_task and not self._text_task.done():
+                    self._text_task.cancel()
                 if getattr(self, "_bg", None) and not self._bg.done():
                     self._bg.cancel()
                 if self._stt_http is not None:
@@ -498,7 +646,19 @@ class VoiceSession:
             self.log(f"audio feeder died: {type(e).__name__}: {e}")
             self.ov.status(f"麦克风/音频出错：{e}")
 
+    def _emit_audio_level(self, data: bytes, *, force: bool = False) -> float | None:
+        now = time.perf_counter()
+        if not force and (now - self._last_level_ts) < _LEVEL_INTERVAL_S:
+            return None
+        self._last_level_ts = now
+        level = 0.0 if (self.muted or not data) else pcm_rms_level(data)
+        self._set_audio_level(level)
+        return level
+
     async def _append(self, data: bytes) -> None:
+        self._emit_audio_level(data)
+        if self.muted:
+            return
         self.sent += data
         await self.rt.send({"type": "input_audio_buffer.append", "audio": base64.b64encode(data).decode()})
 
@@ -547,11 +707,17 @@ class VoiceSession:
         loop = asyncio.get_running_loop()
 
         def cb(indata, frames, t, status):  # PortAudio thread
-            loop.call_soon_threadsafe(q.put_nowait, bytes(indata))
+            raw = bytes(indata)
+            self._emit_audio_level(raw)
+            loop.call_soon_threadsafe(q.put_nowait, raw)
 
-        with sd.RawInputStream(samplerate=RATE, channels=1, dtype="int16", blocksize=CHUNK, callback=cb):
+        buf = bytearray()
+        with sd.RawInputStream(samplerate=RATE, channels=1, dtype="int16", blocksize=_MIC_BLOCK, callback=cb):
             while True:
-                await self._append(await q.get())
+                buf += await q.get()
+                if len(buf) >= CHUNK * 2:
+                    await self._append(bytes(buf[:CHUNK * 2]))
+                    del buf[:CHUNK * 2]
 
     async def _events(self) -> None:
         new_text = True
@@ -641,7 +807,7 @@ class VoiceSession:
                 else:
                     if text:
                         self.ov.summary_card("", append=True, done=True)
-                    self.ov.status("● 正在聆听…")
+                    self._set_idle_or_listening()
                     self._end_turn(interrupted=False)
                     self.done.set()
             elif t == "error":
@@ -705,7 +871,7 @@ class VoiceSession:
             if result.get("code") == "user.interrupted":
                 self.cancel.set()
         if self.cancel.is_set():
-            self.ov.status("● 正在聆听…")
+            self._set_idle_or_listening()
             return  # the user's new utterance (or Stop) takes over
         if dirty:
             if needs_wait:
@@ -803,6 +969,7 @@ class VoiceSession:
         prev_excluded = list(self.failed_coords.get(target_key) or []) if used_target else None
         try:
             t0 = time.monotonic()
+            grounding.last_box = None
             resolved = await actions.resolve(
                 name, args, im, geo, pid, exclude_coords=prev_excluded or None
             )
@@ -810,6 +977,8 @@ class VoiceSession:
                 return dict(_CANCELLED_RESULT)
             if "x" in resolved and resolved.get("x") is not None:
                 sx, sy = geo.to_screen(resolved["x"], resolved["y"])
+                if name == "click":
+                    self._highlight_target(geo, getattr(grounding, "last_box", None))
                 self.ov.pointer(sx, sy, click=name == "click")
                 if self.turn is not None and name in ("click", "move", "drag", "scroll"):
                     self.turn["moved_pointer"] = True
@@ -841,6 +1010,7 @@ class VoiceSession:
                 if self.turn is not None:
                     self.turn["groundings"] += 1
                 try:
+                    grounding.last_box = None
                     resolved2 = await actions.resolve(
                         name, args, im, geo, pid,
                         escalate=True, exclude_coords=list(failed),
@@ -862,6 +1032,7 @@ class VoiceSession:
                     nx, ny = resolved2["x"], resolved2["y"]
                     if math.hypot(nx - rx, ny - ry) >= 8.0:
                         sx2, sy2 = geo.to_screen(nx, ny)
+                        self._highlight_target(geo, getattr(grounding, "last_box", None))
                         self.ov.pointer(sx2, sy2, click=True)
                         stamp2 = desktop.frame_stamp()
                         res2 = await asyncio.to_thread(actions.execute, name, resolved2, geo, guard)
@@ -920,6 +1091,8 @@ def main(audio_file: str | None = None, exit_after_reply: bool = False) -> None:
     ov = Overlay()
     holder: dict[str, VoiceSession] = {}
     ov.on_stop = lambda: holder["s"].request_stop() if "s" in holder else None
+    ov.on_text_submit = lambda text: holder["s"].submit_text(text) if "s" in holder else None
+    ov.on_toggle_mic = lambda: holder["s"].toggle_mic() if "s" in holder else None
 
     def worker() -> None:
         ov.ready.wait()
