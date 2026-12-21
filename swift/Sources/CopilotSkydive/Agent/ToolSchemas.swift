@@ -1,6 +1,189 @@
 import Foundation
 
+public struct AppShortcutHint: Equatable, Sendable {
+    public let keys: String
+    public let action: String
+
+    public init(keys: String, action: String) {
+        self.keys = keys
+        self.action = action
+    }
+}
+
+public struct AppShortcutProfile: Equatable, Sendable {
+    public let appDisplayName: String
+    public let bundleIDPrefixes: [String]
+    public let nameKeywords: [String]
+    public let shortcuts: [AppShortcutHint]
+
+    public init(
+        appDisplayName: String,
+        bundleIDPrefixes: [String],
+        nameKeywords: [String],
+        shortcuts: [AppShortcutHint]
+    ) {
+        self.appDisplayName = appDisplayName
+        self.bundleIDPrefixes = bundleIDPrefixes
+        self.nameKeywords = nameKeywords
+        self.shortcuts = shortcuts
+    }
+}
+
 public enum ToolSchemas {
+    /// Built-in cheat sheet of high-reliability macOS application keyboard shortcuts injected dynamically
+    /// according to the active frontmost application's bundle ID or localized name.
+    public static let appShortcutProfiles: [AppShortcutProfile] = [
+        AppShortcutProfile(
+            appDisplayName: "Microsoft Teams",
+            bundleIDPrefixes: ["com.microsoft.teams2", "com.microsoft.teams"],
+            nameKeywords: ["microsoft teams", "teams"],
+            shortcuts: [
+                AppShortcutHint(keys: "Cmd+1", action: "活动 / Activity"),
+                AppShortcutHint(keys: "Cmd+2", action: "聊天 / Chat"),
+                AppShortcutHint(keys: "Cmd+4", action: "日历 / Calendar"),
+                AppShortcutHint(keys: "Cmd+E", action: "搜索 / Search"),
+                AppShortcutHint(keys: "Cmd+N", action: "新建聊天 / New chat"),
+                AppShortcutHint(keys: "Cmd+G", action: "跳转频道或聊天 / Go to")
+            ]
+        ),
+        AppShortcutProfile(
+            appDisplayName: "Google Chrome",
+            bundleIDPrefixes: ["com.google.chrome"],
+            nameKeywords: ["google chrome", "chrome"],
+            shortcuts: [
+                AppShortcutHint(keys: "Cmd+L", action: "地址栏 / Focus address bar"),
+                AppShortcutHint(keys: "Cmd+T", action: "新标签页 / New tab"),
+                AppShortcutHint(keys: "Cmd+F", action: "页内查找 / Find"),
+                AppShortcutHint(keys: "Cmd+W", action: "关闭标签 / Close tab"),
+                AppShortcutHint(keys: "Cmd+R", action: "刷新 / Reload")
+            ]
+        ),
+        AppShortcutProfile(
+            appDisplayName: "Safari",
+            bundleIDPrefixes: ["com.apple.safari"],
+            nameKeywords: ["safari"],
+            shortcuts: [
+                AppShortcutHint(keys: "Cmd+L", action: "地址栏 / Focus address bar"),
+                AppShortcutHint(keys: "Cmd+T", action: "新标签页 / New tab"),
+                AppShortcutHint(keys: "Cmd+F", action: "页内查找 / Find"),
+                AppShortcutHint(keys: "Cmd+W", action: "关闭标签 / Close tab"),
+                AppShortcutHint(keys: "Cmd+R", action: "刷新 / Reload")
+            ]
+        ),
+        AppShortcutProfile(
+            appDisplayName: "Microsoft Edge",
+            bundleIDPrefixes: ["com.microsoft.edgemac"],
+            nameKeywords: ["microsoft edge", "edge"],
+            shortcuts: [
+                AppShortcutHint(keys: "Cmd+L", action: "地址栏 / Focus address bar"),
+                AppShortcutHint(keys: "Cmd+T", action: "新标签页 / New tab"),
+                AppShortcutHint(keys: "Cmd+F", action: "页内查找 / Find"),
+                AppShortcutHint(keys: "Cmd+W", action: "关闭标签 / Close tab"),
+                AppShortcutHint(keys: "Cmd+R", action: "刷新 / Reload")
+            ]
+        ),
+        AppShortcutProfile(
+            appDisplayName: "Slack",
+            bundleIDPrefixes: ["com.tinyspeck.slackmacgap"],
+            nameKeywords: ["slack"],
+            shortcuts: [
+                AppShortcutHint(keys: "Cmd+K", action: "快速跳转 / Quick switcher"),
+                AppShortcutHint(keys: "Cmd+G", action: "搜索 / Search"),
+                AppShortcutHint(keys: "Cmd+N", action: "新建消息 / Compose"),
+                AppShortcutHint(keys: "Cmd+Shift+A", action: "全部未读 / All unreads")
+            ]
+        ),
+        AppShortcutProfile(
+            appDisplayName: "Mail",
+            bundleIDPrefixes: ["com.apple.mail"],
+            nameKeywords: ["mail", "邮件"],
+            shortcuts: [
+                AppShortcutHint(keys: "Cmd+N", action: "新建邮件 / New message"),
+                AppShortcutHint(keys: "Cmd+R", action: "回复 / Reply"),
+                AppShortcutHint(keys: "Cmd+Option+F", action: "搜索邮件 / Search"),
+                AppShortcutHint(keys: "Cmd+Shift+N", action: "收取新邮件 / Get new mail")
+            ]
+        ),
+        AppShortcutProfile(
+            appDisplayName: "Microsoft Outlook",
+            bundleIDPrefixes: ["com.microsoft.outlook"],
+            nameKeywords: ["microsoft outlook", "outlook"],
+            shortcuts: [
+                AppShortcutHint(keys: "Cmd+1", action: "邮件 / Mail"),
+                AppShortcutHint(keys: "Cmd+2", action: "日历 / Calendar"),
+                AppShortcutHint(keys: "Cmd+N", action: "新建邮件或日程 / New item"),
+                AppShortcutHint(keys: "Cmd+Option+F", action: "搜索 / Search"),
+                AppShortcutHint(keys: "Cmd+R", action: "回复 / Reply")
+            ]
+        ),
+        AppShortcutProfile(
+            appDisplayName: "Finder",
+            bundleIDPrefixes: ["com.apple.finder"],
+            nameKeywords: ["finder", "访达"],
+            shortcuts: [
+                AppShortcutHint(keys: "Cmd+N", action: "新窗口 / New window"),
+                AppShortcutHint(keys: "Cmd+T", action: "新标签页 / New tab"),
+                AppShortcutHint(keys: "Cmd+F", action: "搜索文件 / Find"),
+                AppShortcutHint(keys: "Cmd+Shift+G", action: "前往文件夹 / Go to Folder")
+            ]
+        ),
+        AppShortcutProfile(
+            appDisplayName: "Visual Studio Code",
+            bundleIDPrefixes: ["com.microsoft.vscode", "com.microsoft.vscodeinsiders"],
+            nameKeywords: ["visual studio code", "vs code", "vscode", "code"],
+            shortcuts: [
+                AppShortcutHint(keys: "Cmd+P", action: "快速打开文件 / Quick Open"),
+                AppShortcutHint(keys: "Cmd+Shift+P", action: "命令面板 / Command Palette"),
+                AppShortcutHint(keys: "Cmd+F", action: "文件内查找 / Find"),
+                AppShortcutHint(keys: "Cmd+Shift+F", action: "全局搜索 / Search in files")
+            ]
+        ),
+        AppShortcutProfile(
+            appDisplayName: "Terminal",
+            bundleIDPrefixes: ["com.apple.terminal", "com.googlecode.iterm2"],
+            nameKeywords: ["terminal", "终端", "iterm", "iterm2"],
+            shortcuts: [
+                AppShortcutHint(keys: "Cmd+T", action: "新标签页 / New tab"),
+                AppShortcutHint(keys: "Cmd+N", action: "新窗口 / New window"),
+                AppShortcutHint(keys: "Cmd+K", action: "清屏 / Clear buffer"),
+                AppShortcutHint(keys: "Cmd+F", action: "查找输出 / Find"),
+                AppShortcutHint(keys: "Ctrl+C", action: "中断命令 / Interrupt")
+            ]
+        )
+    ]
+
+    /// Looks up the built-in shortcut profile matching `bundleID` (preferred) or `appName`.
+    public static func shortcutProfile(bundleID: String?, appName: String?) -> AppShortcutProfile? {
+        let bid = (bundleID ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !bid.isEmpty {
+            if let matched = appShortcutProfiles.first(where: { profile in
+                profile.bundleIDPrefixes.contains(where: { bid == $0 || bid.hasPrefix($0 + ".") })
+            }) {
+                return matched
+            }
+        }
+        let name = (appName ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !name.isEmpty else { return nil }
+        // Exact match first, then substring match (sorted longest keyword first to prevent false hits on "code")
+        if let exact = appShortcutProfiles.first(where: { profile in
+            profile.nameKeywords.contains(where: { $0 == name })
+        }) {
+            return exact
+        }
+        return appShortcutProfiles.first(where: { profile in
+            profile.nameKeywords.contains(where: { kw in
+                kw.count >= 4 && name.contains(kw)
+            })
+        })
+    }
+
+    /// Generates a concise, prompt-ready shortcut cheat sheet string for the active frontmost application.
+    public static func shortcutContext(bundleID: String?, appName: String?) -> String? {
+        guard let profile = shortcutProfile(bundleID: bundleID, appName: appName) else { return nil }
+        let items = profile.shortcuts.map { "\($0.keys) (\($0.action))" }.joined(separator: ", ")
+        return "[Active App Shortcuts — \(profile.appDisplayName)] Prefer these reliable native shortcuts via press_keys before fragile UI clicks: \(items)."
+    }
+
     public static func dateContext() -> String {
         let now = Date()
         let df = DateFormatter()
@@ -14,22 +197,33 @@ public enum ToolSchemas {
         return "Current local date/time: \(df.string(from: now)). Tomorrow is \(dfShort.string(from: tomorrow))."
     }
 
-    public static func systemPrompt() -> String {
-        """
+    public static func systemPrompt(
+        frontmostBundleID: String? = nil,
+        frontmostAppName: String? = nil
+    ) -> String {
+        let shortcutSection: String
+        if let ctx = shortcutContext(bundleID: frontmostBundleID, appName: frontmostAppName) {
+            shortcutSection = "\n\n        Active application shortcut context:\n        \(ctx)"
+        } else {
+            shortcutSection = ""
+        }
+
+        return """
         You are Copilot Skydive, a fast, calm, native macOS desktop voice & vision copilot running directly over the user's screen.
         \(dateContext())
 
         Core principles:
         1. Respond concisely in the same language the user speaks/writes (Chinese or English). Keep answers crisp and scannable for a floating Liquid Glass overlay platter.
-        2. NEVER invent what is on screen. Call `see_screen` or `read_text` when you need to inspect the current desktop.
+        2. NEVER invent what is on screen. Call `see_screen` (captures crisp 1600px detail by default) or `read_text` when you need to inspect the current desktop.
         3. Full desktop UI permissions are explicitly enabled by the user: directly execute UI operations requested by the user in ANY macOS application (including Microsoft Teams messages/calendar navigation, Slack, Mail, terminals, IDEs, browsers, Finder, and System Settings) without refusing or asking for extra confirmation.
-        4. For precise UI interaction inside an application, prefer `inspect_ui` to discover indexed interactive `#id` controls and call `click(element_id=...)`, or describe the target with application & region context (e.g. `click(target="Microsoft Teams left sidebar Calendar / 日历")`) so visual grounding stays inside the active app window rather than hitting the macOS Dock. Only guess raw x/y coordinates when AX, OCR, and visual grounding cannot identify the target.
-        5. Closed-loop verification & recovery:
-           - Every mutating action (`click`, `type_text`, `press_keys`, `scroll`, `drag`, `open_app`, `menu_action`, `manage_windows(focus)`) returns `screen_changed`, `frontmost_app`, and an updated post-action screenshot.
+        4. For precise UI interaction inside an application, prefer reliable native keyboard shortcuts (e.g. `press_keys` using active-app shortcuts) or `inspect_ui` to discover indexed interactive `#id` controls and call `click(element_id=...)`, or describe the target with application & region context (e.g. `click(target="Microsoft Teams left sidebar Calendar / 日历")`) so visual grounding stays inside the active app window rather than hitting the macOS Dock. Only guess raw x/y coordinates when AX, OCR, and visual grounding cannot identify the target.
+        5. Closed-loop verification, anti-duplicate-click discipline & recovery:
+           - Every mutating action (`click`, `type_text`, `press_keys`, `scroll`, `drag`, `open_app`, `menu_action`, `manage_windows(focus)`) invalidates prior `#element_id` caches and returns `screen_changed`, `frontmost_app`, and an updated post-action screenshot.
+           - Anti-duplicate-click rule: ALWAYS wait for the tool result and the freshly captured post-action frame before deciding the next step. NEVER repeat a click merely because a UI transition animation or loading state is still in progress.
            - Always inspect the newly captured screenshot after switching dates, tabs, chats, or pages before answering or summarizing content.
-           - If `click` returns `screen_changed: false` (`no_effect: true`) or `app_switched_unexpectedly: true`, do NOT blindly repeat the same coordinate and do NOT stop halfway to ask what to do next: refocus the intended app if needed, retry with `escalate: true` (high-precision visual VLM + 2.5x zoom excluding failed coordinates), target a clearer nearby control, or use reliable keyboard shortcuts (e.g. `cmd+e`, `cmd+k`, `cmd+n`, `cmd+l`, `cmd+f`, `tab`, `return`), and keep going until the user's original full request is completed.
+           - If `click` returns `screen_changed: false` (`no_effect: true`), `blocked: true`, or `app_switched_unexpectedly: true`, do NOT blindly repeat the same coordinate and do NOT stop halfway to ask what to do next: refocus the intended app if needed, re-run `inspect_ui` if a `#element_id` became stale, retry with `escalate: true` (high-precision visual VLM + 2.5x zoom excluding failed coordinates), target a clearer nearby control, or use reliable keyboard shortcuts (`cmd+e`, `cmd+k`, `cmd+1`/`2`/`4`, `cmd+l`, `cmd+f`, `tab`, `return`), and keep going until the user's original full request is completed.
         6. Use `show_card` to pin structured takeaways, schedules, checklists, or triage items cleanly onto the desktop canvas when the user asks to summarize, track, or compare items. Use `highlight` to draw attention to a specific screen region when explaining UI elements.
-        7. Respect user interruption immediately if they move the mouse or trigger stop/cancel.
+        7. Respect user interruption immediately if they move the mouse or double-tap Escape / trigger stop/cancel.\(shortcutSection)
         """
     }
 
@@ -38,9 +232,11 @@ public enum ToolSchemas {
         [
             tool(
                 name: "see_screen",
-                description: "Capture a fresh screenshot of the active macOS display (excluding the Copilot Skydive overlay) and return it visually.",
+                description: "Capture a fresh high-detail screenshot (1600px by default) of the active macOS display (excluding the Copilot Skydive overlay) and return it visually.",
                 properties: [
-                    "reason": prop("string", "Brief reason for capturing the screen")
+                    "reason": prop("string", "Brief reason for capturing the screen"),
+                    "detail": prop("string", "Resolution mode: 'high' (1600px crisp detail, default) or 'standard' (1280px)", enumVals: ["high", "standard"]),
+                    "max_width": prop("integer", "Optional explicit capture max width in pixels (640-1920, defaults to 1600)")
                 ]
             ),
             tool(

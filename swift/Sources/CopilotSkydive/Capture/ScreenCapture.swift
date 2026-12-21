@@ -15,6 +15,27 @@ public struct DisplayGeometry: Sendable {
     public let screenHeight: Double
     public let imageWidth: Int
     public let imageHeight: Int
+    public let backingScaleFactor: Double
+
+    public init(
+        displayID: CGDirectDisplayID,
+        originX: Double,
+        originY: Double,
+        screenWidth: Double,
+        screenHeight: Double,
+        imageWidth: Int,
+        imageHeight: Int,
+        backingScaleFactor: Double = 1.0
+    ) {
+        self.displayID = displayID
+        self.originX = originX
+        self.originY = originY
+        self.screenWidth = screenWidth
+        self.screenHeight = screenHeight
+        self.imageWidth = imageWidth
+        self.imageHeight = imageHeight
+        self.backingScaleFactor = max(1.0, backingScaleFactor)
+    }
 
     public func toScreen(imgX: Double, imgY: Double) -> CGPoint {
         let sx = originX + (imgX / Double(max(1, imageWidth))) * screenWidth
@@ -28,8 +49,52 @@ public struct DisplayGeometry: Sendable {
         return CGPoint(x: ix, y: iy)
     }
 
+    public var backingWidth: Double {
+        screenWidth * backingScaleFactor
+    }
+
+    public var backingHeight: Double {
+        screenHeight * backingScaleFactor
+    }
+
+    public func toBackingPixels(screenX: Double, screenY: Double) -> CGPoint {
+        CGPoint(
+            x: (screenX - originX) * backingScaleFactor,
+            y: (screenY - originY) * backingScaleFactor
+        )
+    }
+
+    public func backingToScreen(pixelX: Double, pixelY: Double) -> CGPoint {
+        CGPoint(
+            x: originX + pixelX / backingScaleFactor,
+            y: originY + pixelY / backingScaleFactor
+        )
+    }
+
     public var screenRect: CGRect {
         CGRect(x: originX, y: originY, width: screenWidth, height: screenHeight)
+    }
+}
+
+public enum CaptureQualityMode: Equatable, Sendable {
+    case standard
+    case highDetail
+    case custom(maxWidth: Int, jpegQuality: CGFloat)
+
+    public var maxWidth: Int {
+        switch self {
+        case .standard: return ScreenCaptureManager.defaultMaxWidth
+        case .highDetail: return ScreenCaptureManager.highDetailMaxWidth
+        case .custom(let w, _): return max(320, w)
+        }
+    }
+
+    public var jpegQuality: CGFloat {
+        switch self {
+        case .standard: return 0.72
+        case .highDetail: return 0.82
+        case .custom(_, let q): return min(1.0, max(0.3, q))
+        }
     }
 }
 
@@ -39,15 +104,64 @@ public struct CapturedFrame: @unchecked Sendable {
     public let geometry: DisplayGeometry
     public let thumbnail: [UInt8]
     public let capturedAt: CFAbsoluteTime
+    public let frameGeneration: UInt64
+    public let activeWindowID: CGWindowID?
+    public let activeAppPID: pid_t?
+    public let windowFrame: CGRect?
+
+    public init(
+        cgImage: CGImage,
+        jpegData: Data,
+        geometry: DisplayGeometry,
+        thumbnail: [UInt8],
+        capturedAt: CFAbsoluteTime,
+        frameGeneration: UInt64 = 0,
+        activeWindowID: CGWindowID? = nil,
+        activeAppPID: pid_t? = nil,
+        windowFrame: CGRect? = nil
+    ) {
+        self.cgImage = cgImage
+        self.jpegData = jpegData
+        self.geometry = geometry
+        self.thumbnail = thumbnail
+        self.capturedAt = capturedAt
+        self.frameGeneration = frameGeneration
+        self.activeWindowID = activeWindowID
+        self.activeAppPID = activeAppPID
+        self.windowFrame = windowFrame
+    }
+
+    public func withContext(
+        frameGeneration: UInt64? = nil,
+        activeWindowID: CGWindowID? = nil,
+        activeAppPID: pid_t? = nil,
+        windowFrame: CGRect? = nil
+    ) -> CapturedFrame {
+        CapturedFrame(
+            cgImage: cgImage,
+            jpegData: jpegData,
+            geometry: geometry,
+            thumbnail: thumbnail,
+            capturedAt: capturedAt,
+            frameGeneration: frameGeneration ?? self.frameGeneration,
+            activeWindowID: activeWindowID ?? self.activeWindowID,
+            activeAppPID: activeAppPID ?? self.activeAppPID,
+            windowFrame: windowFrame ?? self.windowFrame
+        )
+    }
 }
 
 /// High-performance native macOS screen capture powered by `ScreenCaptureKit`.
 /// Maintains a low-FPS persistent `SCStream` hot-frame cache (excluding our own app windows)
-/// for near-zero-latency captures, with instant `SCScreenshotManager` fallback.
+/// for near-zero-latency captures, with instant `SCScreenshotManager` fallback and on-demand
+/// 1600px high-detail inspection mode.
 public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     public static let shared = ScreenCaptureManager()
 
-    private let maxSendWidth: Int = 1280
+    public static let defaultMaxWidth: Int = 1280
+    public static let highDetailMaxWidth: Int = 1600
+
+    private let maxSendWidth: Int = ScreenCaptureManager.defaultMaxWidth
     private let jpegQuality: CGFloat = 0.72
     private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
     private let streamQueue = DispatchQueue(label: "com.copilot.skydive.sck", qos: .userInteractive)
@@ -55,12 +169,42 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
 
     private var stream: SCStream?
     private var streamDisplayID: CGDirectDisplayID = 0
+    private var streamPixelWidth: Int = 0
     private var latestPixelBuffer: CVPixelBuffer?
     private var latestTimestamp: CFAbsoluteTime = 0
     private var latestGeometry: DisplayGeometry?
 
     private override init() {
         super.init()
+    }
+
+    /// Computes crisp capture pixel dimensions honoring both logical display size and Retina backing scale,
+    /// capping at `targetMaxWidth` without upscaling low-DPI displays.
+    public static func computeCapturePixelSize(
+        logicalWidth: Int,
+        logicalHeight: Int,
+        backingScale: Double,
+        targetMaxWidth: Int
+    ) -> (width: Int, height: Int) {
+        let clampedScale = max(1.0, backingScale)
+        let physicalW = max(1.0, Double(logicalWidth) * clampedScale)
+        let physicalH = max(1.0, Double(logicalHeight) * clampedScale)
+        let cappedMaxW = max(320.0, Double(targetMaxWidth))
+        let outW = min(cappedMaxW, physicalW)
+        let ratio = outW / physicalW
+        let outH = max(1.0, round(physicalH * ratio))
+        return (max(1, Int(round(outW))), Int(outH))
+    }
+
+    /// Resolves the `NSScreen.backingScaleFactor` for a given `CGDirectDisplayID`.
+    public static func backingScaleFactor(for displayID: CGDirectDisplayID) -> Double {
+        for screen in NSScreen.screens {
+            if let num = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber,
+               CGDirectDisplayID(num.uint32Value) == displayID {
+                return max(1.0, Double(screen.backingScaleFactor))
+            }
+        }
+        return max(1.0, Double(NSScreen.main?.backingScaleFactor ?? 1.0))
     }
 
     // MARK: - Display helpers
@@ -87,6 +231,7 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
         let active = stream
         stream = nil
         streamDisplayID = 0
+        streamPixelWidth = 0
         latestPixelBuffer = nil
         lock.unlock()
         if let active {
@@ -96,22 +241,39 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
 
     // MARK: - Capture
 
-    public func captureFrame(fresh: Bool = false, maxWidth: Int? = nil) async throws -> CapturedFrame {
+    public func captureFrame(
+        fresh: Bool = false,
+        maxWidth: Int? = nil,
+        mode: CaptureQualityMode = .standard
+    ) async throws -> CapturedFrame {
         let (displayID, bounds) = activeDisplayBounds()
-        let targetW = maxWidth ?? maxSendWidth
+        let targetW = max(320, maxWidth ?? mode.maxWidth)
+        let effectiveQuality: CGFloat = (targetW >= Self.highDetailMaxWidth)
+            ? max(mode.jpegQuality, 0.82)
+            : mode.jpegQuality
+        let backingScale = Self.backingScaleFactor(for: displayID)
 
-        // Fast path: hot SCStream frame (< 0.45s old) when fresh is not explicitly forced
+        // Fast path: hot SCStream frame (< 0.45s old) ONLY when fresh is not forced
+        // AND the hot ring resolution is already sufficient for `targetW` (never downscale 1600px requests to 1280px).
         if !fresh {
             _ = try? await ensureStream(for: displayID)
             lock.lock()
             let pb = latestPixelBuffer
             let ts = latestTimestamp
             let dispMatch = (streamDisplayID == displayID)
+            let ringWidth = streamPixelWidth
             lock.unlock()
 
-            if dispMatch, let pb, (CFAbsoluteTimeGetCurrent() - ts) < 0.45 {
+            if dispMatch, ringWidth >= targetW, let pb, (CFAbsoluteTimeGetCurrent() - ts) < 0.45 {
                 if let rawCG = makeCGImage(from: pb) {
-                    return try buildCapturedFrame(rawImage: rawCG, displayID: displayID, bounds: bounds, maxWidth: targetW)
+                    return try buildCapturedFrame(
+                        rawImage: rawCG,
+                        displayID: displayID,
+                        bounds: bounds,
+                        backingScale: backingScale,
+                        maxWidth: targetW,
+                        jpegQuality: effectiveQuality
+                    )
                 }
             }
         }
@@ -128,15 +290,31 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
         let filter = SCContentFilter(display: scDisplay, excludingApplications: excludedApps, exceptingWindows: [])
 
         let cfg = SCStreamConfiguration()
-        let scale = Double(min(targetW, scDisplay.width)) / Double(max(1, scDisplay.width))
-        cfg.width = max(1, Int(round(Double(scDisplay.width) * scale)))
-        cfg.height = max(1, Int(round(Double(scDisplay.height) * scale)))
+        let pixelSize = Self.computeCapturePixelSize(
+            logicalWidth: scDisplay.width,
+            logicalHeight: scDisplay.height,
+            backingScale: backingScale,
+            targetMaxWidth: targetW
+        )
+        cfg.width = pixelSize.width
+        cfg.height = pixelSize.height
         cfg.showsCursor = false
         cfg.scalesToFit = true
         cfg.pixelFormat = kCVPixelFormatType_32BGRA
 
         let cgImage = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
-        return try buildCapturedFrame(rawImage: cgImage, displayID: displayID, bounds: bounds, maxWidth: targetW)
+        return try buildCapturedFrame(
+            rawImage: cgImage,
+            displayID: displayID,
+            bounds: bounds,
+            backingScale: backingScale,
+            maxWidth: targetW,
+            jpegQuality: effectiveQuality
+        )
+    }
+
+    public func captureHighDetailFrame() async throws -> CapturedFrame {
+        try await captureFrame(fresh: true, maxWidth: Self.highDetailMaxWidth, mode: .highDetail)
     }
 
     public func quickThumbnail() async -> [UInt8]? {
@@ -206,9 +384,15 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
         let filter = SCContentFilter(display: scDisplay, excludingApplications: excludedApps, exceptingWindows: [])
 
         let cfg = SCStreamConfiguration()
-        let scale = Double(min(maxSendWidth, scDisplay.width)) / Double(max(1, scDisplay.width))
-        cfg.width = max(1, Int(round(Double(scDisplay.width) * scale)))
-        cfg.height = max(1, Int(round(Double(scDisplay.height) * scale)))
+        let backingScale = Self.backingScaleFactor(for: displayID)
+        let pixelSize = Self.computeCapturePixelSize(
+            logicalWidth: scDisplay.width,
+            logicalHeight: scDisplay.height,
+            backingScale: backingScale,
+            targetMaxWidth: maxSendWidth
+        )
+        cfg.width = pixelSize.width
+        cfg.height = pixelSize.height
         cfg.minimumFrameInterval = CMTime(value: 1, timescale: 6) // 6 fps hot ring — minimal CPU/GPU
         cfg.queueDepth = 2
         cfg.showsCursor = false
@@ -221,6 +405,7 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
         lock.lock()
         self.stream = newStream
         self.streamDisplayID = displayID
+        self.streamPixelWidth = pixelSize.width
         lock.unlock()
     }
 
@@ -237,6 +422,7 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
         if self.stream === stream {
             self.stream = nil
             self.streamDisplayID = 0
+            self.streamPixelWidth = 0
         }
         lock.unlock()
     }
@@ -252,7 +438,9 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
         rawImage: CGImage,
         displayID: CGDirectDisplayID,
         bounds: CGRect,
-        maxWidth: Int
+        backingScale: Double,
+        maxWidth: Int,
+        jpegQuality: CGFloat
     ) throws -> CapturedFrame {
         let finalImg: CGImage
         if rawImage.width > maxWidth {
@@ -271,14 +459,20 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
             screenWidth: bounds.size.width,
             screenHeight: bounds.size.height,
             imageWidth: finalImg.width,
-            imageHeight: finalImg.height
+            imageHeight: finalImg.height,
+            backingScaleFactor: backingScale
         )
+        let winSnap = ActionGate.captureActiveWindowSnapshot()
         return CapturedFrame(
             cgImage: finalImg,
             jpegData: jpeg,
             geometry: geo,
             thumbnail: thumb,
-            capturedAt: CFAbsoluteTimeGetCurrent()
+            capturedAt: CFAbsoluteTimeGetCurrent(),
+            frameGeneration: ActionGate.shared.currentGeneration,
+            activeWindowID: winSnap?.windowID,
+            activeAppPID: winSnap?.pid,
+            windowFrame: winSnap?.frame
         )
     }
 
