@@ -2,6 +2,7 @@ import CoreGraphics
 import Foundation
 import XCTest
 @testable import CopilotSkydive
+@testable import CopilotSkydiveEval
 
 private actor EvalMockTransport: RealtimeTransport {
     var isConnected = false

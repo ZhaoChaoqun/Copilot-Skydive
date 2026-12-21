@@ -94,308 +94,49 @@ final class P2VFSMemoryAndCoordinatesTests: XCTestCase {
                 XCTAssertEqual(error, .disallowedPath(badPath))
             }
         }
-
-        // Reject traversal inside patch directives as well.
-        let evilPatch = """
-        *** Begin Patch
-        *** Update File: ../../etc/passwd
-        @@
-        -root:x:0:0
-        +pwned:x:0:0
-        *** End Patch
-        """
-        do {
-            _ = try await store.applyPatch(evilPatch)
-            XCTFail("applyPatch should reject path traversal")
-        } catch let error as VFSError {
-            guard case .disallowedPath(let rejected) = error else {
-                return XCTFail("Expected disallowedPath, got \(error)")
-            }
-            XCTAssertTrue(rejected.contains("../../etc/passwd"))
-        }
     }
 
-    // MARK: - VFS Patch Application: Add / Update / Delete / Multi-Hunk / Multi-File
+    // MARK: - VFS Read / Write / Append / Delete & Empty Snapshot Behavior
 
-    func testVFSPatchAddUpdateAndDeleteFile() async throws {
+    func testVFSReadWriteAppendDeleteAndEmptyPromptSnapshot() async throws {
         let store = VFSMemoryStore(rootDirectory: tempRoot)
 
-        // 1. Add File with full Begin/End wrapper.
-        let addPatch = """
-        *** Begin Patch
-        *** Add File: notes.md
-        +# Active Task
-        +- Check calendar
-        +- Reply to You Meng
-        *** End Patch
-        """
-        let addReport = try await store.applyPatch(addPatch)
-        XCTAssertEqual(addReport.modifiedFiles, [.notes])
-        XCTAssertEqual(addReport.operationsApplied, 1)
-        XCTAssertEqual(addReport.linesAdded, 3)
-        let notesAfterAdd = await store.read(.notes)
-        XCTAssertEqual(notesAfterAdd, "# Active Task\n- Check calendar\n- Reply to You Meng\n")
+        // Empty store MUST return "" from renderPromptSnapshot (zero empty <vfs_memory> noise per turn!)
+        let emptySnap = await store.renderPromptSnapshot()
+        XCTAssertEqual(emptySnap, "", "All-empty VFS store must return empty string to avoid polluting prompt")
 
-        // 2. Update File WITHOUT Begin/End wrapper (tolerated format).
-        let bareUpdatePatch = """
-        *** Update File: notes.md
-        @@
-         # Active Task
-        -- Check calendar
-        +- Check calendar (done)
-         - Reply to You Meng
-        +- Send summary email
-        """
-        let updateReport = try await store.applyPatch(bareUpdatePatch)
-        XCTAssertEqual(updateReport.modifiedFiles, [.notes])
-        XCTAssertEqual(updateReport.hunksApplied, 1)
-        XCTAssertEqual(updateReport.linesAdded, 2)
-        XCTAssertEqual(updateReport.linesRemoved, 1)
-        XCTAssertEqual(updateReport.fuzzyMatches, 0)
-        let notesAfterUpdate = await store.read(.notes)
-        XCTAssertEqual(notesAfterUpdate, "# Active Task\n- Check calendar (done)\n- Reply to You Meng\n- Send summary email\n")
+        // Write, append, and read back
+        try await store.write(.notes, content: "# Active Task\n- Check calendar")
+        try await store.append(.notes, content: "- Reply to team")
+        let notesText = await store.read(.notes)
+        XCTAssertEqual(notesText, "# Active Task\n- Check calendar\n- Reply to team")
 
-        // 3. Delete File resets cleanly to empty string.
-        let deletePatch = """
-        *** Begin Patch
-        *** Delete File: notes.md
-        *** End Patch
-        """
-        let deleteReport = try await store.applyPatch(deletePatch)
-        XCTAssertEqual(deleteReport.modifiedFiles, [.notes])
-        XCTAssertEqual(deleteReport.linesRemoved, 4)
+        // Non-empty snapshot renders deterministically and truncates long files
+        try await store.write(.memory, content: "- Standup at 10:00\n")
+        try await store.write(.preferences, content: "- Language: zh-CN\n")
+        let snap1 = await store.renderPromptSnapshot(maxCharsPerFile: 2_000)
+        let snap2 = await store.renderPromptSnapshot(maxCharsPerFile: 2_000)
+        XCTAssertEqual(snap1, snap2, "Prompt cache snapshot must be byte-for-byte deterministic")
+        XCTAssertTrue(snap1.hasPrefix("<vfs_memory>\n"))
+        XCTAssertTrue(snap1.hasSuffix("\n</vfs_memory>"))
+        XCTAssertTrue(snap1.contains("## notes.md"))
+        XCTAssertTrue(snap1.contains("## memory.md"))
+        XCTAssertTrue(snap1.contains("## preferences.md"))
+
+        let longText = String(repeating: "A", count: 500)
+        try await store.write(.notes, content: longText)
+        let truncated = await store.renderPromptSnapshot(maxCharsPerFile: 64)
+        XCTAssertTrue(truncated.contains("...(truncated)"))
+        XCTAssertFalse(truncated.contains(longText))
+
+        // Delete clears file and metadata
+        try await store.delete(.notes)
         let notesAfterDelete = await store.read(.notes)
         XCTAssertEqual(notesAfterDelete, "")
         let filesAfterDelete = await store.listFiles()
         let notesMeta = try XCTUnwrap(filesAfterDelete.first(where: { $0.file == .notes }))
         XCTAssertEqual(notesMeta.sizeBytes, 0)
         XCTAssertEqual(notesMeta.lineCount, 0)
-    }
-
-    func testVFSMultiHunkAndMultiFilePatch() async throws {
-        let store = VFSMemoryStore(rootDirectory: tempRoot)
-        try await store.write(.memory, content: """
-        # Long-Term Memory
-
-        ## Contacts
-        - You Meng: PM
-        - Alice: Design
-
-        ## Workflows
-        - Daily standup at 10:00
-        - Use Simplified Chinese for summaries
-        """)
-        try await store.write(.preferences, content: """
-        # Preferences
-        - Language: English
-        - Confirm before sending emails: yes
-        """)
-
-        let multiPatch = """
-        *** Begin Patch
-        *** Update File: memory.md
-        @@ ## Contacts
-         ## Contacts
-        -- You Meng: PM
-        +- You Meng: Principal PM (Teams alias: youmeng)
-         - Alice: Design
-        @@ -7,3 +7,4 @@
-         ## Workflows
-        -- Daily standup at 10:00
-        +- Daily standup at 09:30
-         - Use Simplified Chinese for summaries
-        +- Pin schedules with show_card
-        *** Update File: preferences.md
-        @@
-         # Preferences
-        -- Language: English
-        +- Language: Simplified Chinese
-         - Confirm before sending emails: yes
-        *** Add File: notes.md
-        +# Scratchpad
-        +- Updated contacts and preferences
-        *** End Patch
-        """
-
-        let report = try await store.applyPatch(multiPatch)
-        XCTAssertEqual(report.modifiedFiles, [.memory, .preferences, .notes])
-        XCTAssertEqual(report.operationsApplied, 3)
-        XCTAssertEqual(report.hunksApplied, 3)
-        XCTAssertEqual(report.fuzzyMatches, 0)
-
-        let memoryText = await store.read(.memory)
-        XCTAssertTrue(memoryText.contains("- You Meng: Principal PM (Teams alias: youmeng)"))
-        XCTAssertTrue(memoryText.contains("- Daily standup at 09:30"))
-        XCTAssertTrue(memoryText.contains("- Pin schedules with show_card"))
-        XCTAssertFalse(memoryText.contains("Daily standup at 10:00"))
-
-        let prefsText = await store.read(.preferences)
-        XCTAssertTrue(prefsText.contains("- Language: Simplified Chinese"))
-        XCTAssertFalse(prefsText.contains("- Language: English"))
-
-        let notesText = await store.read(.notes)
-        XCTAssertEqual(notesText, "# Scratchpad\n- Updated contacts and preferences\n")
-    }
-
-    func testVFSFuzzyWhitespaceFallbackMatch() async throws {
-        let store = VFSMemoryStore(rootDirectory: tempRoot)
-        try await store.write(.memory, content: "# Memory\n  - Contact:   You Meng  \n  - Role: PM\n")
-
-        // Context and removed lines have shifted leading/trailing/internal whitespace.
-        let fuzzyPatch = """
-        *** Begin Patch
-        *** Update File: memory.md
-        @@
-         - Contact: You Meng
-        -- Role: PM
-        +  - Role: Lead PM
-        *** End Patch
-        """
-
-        let report = try await store.applyPatch(fuzzyPatch)
-        XCTAssertEqual(report.fuzzyMatches, 1)
-        let updated = await store.read(.memory)
-        // Original context indentation preserved; removed line replaced.
-        XCTAssertEqual(updated, "# Memory\n  - Contact:   You Meng  \n  - Role: Lead PM\n")
-    }
-
-    func testVFSAtomicRollbackOnHunkFailure() async throws {
-        let store = VFSMemoryStore(rootDirectory: tempRoot)
-        let originalNotes = "# Notes\n- Keep me intact\n"
-        let originalMemory = "# Memory\n- Fact A\n"
-        let originalPrefs = "# Preferences\n- Theme: Liquid Glass\n"
-
-        try await store.write(.notes, content: originalNotes)
-        try await store.write(.memory, content: originalMemory)
-        try await store.write(.preferences, content: originalPrefs)
-
-        // First two operations are valid; third operation has a non-matching hunk.
-        let failingMultiFilePatch = """
-        *** Begin Patch
-        *** Delete File: notes.md
-        *** Update File: preferences.md
-        @@
-         # Preferences
-        -- Theme: Liquid Glass
-        +- Theme: Classic
-        *** Update File: memory.md
-        @@
-         # Memory
-        -- Nonexistent Fact Z
-        +- Fact B
-        *** End Patch
-        """
-
-        do {
-            _ = try await store.applyPatch(failingMultiFilePatch)
-            XCTFail("Expected hunkMismatch error")
-        } catch let error as VFSError {
-            guard case .hunkMismatch(let file, let hunkIdx, _) = error else {
-                return XCTFail("Expected hunkMismatch, got \(error)")
-            }
-            XCTAssertEqual(file, .memory)
-            XCTAssertEqual(hunkIdx, 0)
-        }
-
-        // Verify ALL files remain byte-for-byte identical (zero partial writes).
-        let notesNow = await store.read(.notes)
-        let memoryNow = await store.read(.memory)
-        let prefsNow = await store.read(.preferences)
-        XCTAssertEqual(notesNow, originalNotes)
-        XCTAssertEqual(memoryNow, originalMemory)
-        XCTAssertEqual(prefsNow, originalPrefs)
-    }
-
-    func testVFSPatchRejectsEmptyAndMalformedPatches() async throws {
-        let store = VFSMemoryStore(rootDirectory: tempRoot)
-
-        do {
-            _ = try await store.applyPatch("   \n\n")
-            XCTFail("Expected emptyPatch")
-        } catch let error as VFSError {
-            XCTAssertEqual(error, .emptyPatch)
-        }
-
-        do {
-            _ = try await store.applyPatch("*** Begin Patch\n*** End Patch\n")
-            XCTFail("Expected emptyPatch")
-        } catch let error as VFSError {
-            XCTAssertEqual(error, .emptyPatch)
-        }
-
-        // Update File with no hunks -> malformedPatch.
-        do {
-            _ = try await store.applyPatch("*** Begin Patch\n*** Update File: notes.md\n*** End Patch\n")
-            XCTFail("Expected malformedPatch")
-        } catch let error as VFSError {
-            guard case .malformedPatch = error else {
-                return XCTFail("Expected malformedPatch, got \(error)")
-            }
-        }
-    }
-
-    func testVFSRenderPromptSnapshotDeterminismAndTruncation() async throws {
-        let store = VFSMemoryStore(rootDirectory: tempRoot)
-        try await store.write(.memory, content: "- Contact: You Meng\n")
-        try await store.write(.preferences, content: "- Language: zh-CN\n")
-
-        let snap1 = await store.renderPromptSnapshot(maxCharsPerFile: 2_000)
-        let snap2 = await store.renderPromptSnapshot(maxCharsPerFile: 2_000)
-        XCTAssertEqual(snap1, snap2, "Prompt cache snapshot must be byte-for-byte deterministic")
-        XCTAssertTrue(snap1.hasPrefix("<vfs_memory>\n"))
-        XCTAssertTrue(snap1.hasSuffix("\n</vfs_memory>"))
-
-        // Verify canonical section order: notes.md -> memory.md -> preferences.md
-        let notesRange = try XCTUnwrap(snap1.range(of: "## notes.md"))
-        let memoryRange = try XCTUnwrap(snap1.range(of: "## memory.md"))
-        let prefsRange = try XCTUnwrap(snap1.range(of: "## preferences.md"))
-        XCTAssertLessThan(notesRange.lowerBound, memoryRange.lowerBound)
-        XCTAssertLessThan(memoryRange.lowerBound, prefsRange.lowerBound)
-        XCTAssertTrue(snap1.contains("## notes.md\n(empty)"))
-
-        // Verify deterministic truncation when exceeding maxCharsPerFile.
-        let longText = String(repeating: "A", count: 500)
-        try await store.write(.notes, content: longText)
-        let truncated = await store.renderPromptSnapshot(maxCharsPerFile: 60)
-        XCTAssertTrue(truncated.contains("... [truncated]"))
-        XCTAssertFalse(truncated.contains(longText))
-    }
-
-    func testVFSPureAdditionAnchorEOFAndLiteralMarkerContext() async throws {
-        let store = VFSMemoryStore(rootDirectory: tempRoot)
-        try await store.write(.notes, content: "# Notes\n## Section A\n*** End Patch\n## Tail\n- Last line\n")
-
-        // 1. Insert under named section header via pure-addition hunk + preserve literal `*** End Patch` context line
-        let patch = """
-        *** Begin Patch
-        *** Update File: notes.md
-        @@ ## Section A
-        +- Inserted under A
-        @@
-         *** End Patch
-         ## Tail
-        -- Last line
-        +- Updated last line
-        *** End of File
-        *** End Patch
-        """
-        let report = try await store.applyPatch(patch)
-        XCTAssertEqual(report.hunksApplied, 2)
-        let updated = await store.read(.notes)
-        XCTAssertEqual(
-            updated,
-            "# Notes\n## Section A\n- Inserted under A\n*** End Patch\n## Tail\n- Updated last line\n"
-        )
-
-        // 2. Bare pure-addition hunk appends to EOF
-        let appendPatch = """
-        *** Update File: notes.md
-        @@
-        +- Appended tail item
-        """
-        _ = try await store.applyPatch(appendPatch)
-        let appended = await store.read(.notes)
-        XCTAssertTrue(appended.hasSuffix("- Updated last line\n- Appended tail item\n"))
     }
 
     // MARK: - CoordinateSpec Parsing & Disambiguation

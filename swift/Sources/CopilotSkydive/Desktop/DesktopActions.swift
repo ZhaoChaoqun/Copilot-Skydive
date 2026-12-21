@@ -3,6 +3,220 @@ import Carbon
 import CoreGraphics
 import Foundation
 
+public struct WindowEntry: Sendable {
+    public let appName: String
+    public let pid: pid_t
+    public let title: String
+    public let frame: CGRect
+    public let isFrontmost: Bool
+
+    public init(
+        appName: String,
+        pid: pid_t,
+        title: String,
+        frame: CGRect,
+        isFrontmost: Bool
+    ) {
+        self.appName = appName
+        self.pid = pid
+        self.title = title
+        self.frame = frame
+        self.isFrontmost = isFrontmost
+    }
+}
+
+public struct AppIdentity: Equatable, Sendable {
+    public let name: String
+    public let bundleID: String
+    public let pid: pid_t
+
+    public init(name: String, bundleID: String, pid: pid_t) {
+        self.name = name
+        self.bundleID = bundleID
+        self.pid = pid
+    }
+}
+
+/// Continuously observes macOS application activations and tracks the most recent
+/// external (non-CopilotSkydive) frontmost application so text submission or overlay focus
+/// never causes desktop operations to target CopilotSkydive itself.
+public final class ExternalAppTracker: @unchecked Sendable {
+    public static let shared = ExternalAppTracker()
+
+    public let ownPID: pid_t
+    public let ownBundleID: String
+
+    private let lock = NSLock()
+    private var lastExternal: AppIdentity?
+    private var observerToken: NSObjectProtocol?
+
+    public init(ownPID: pid_t = getpid(), ownBundleID: String = Bundle.main.bundleIdentifier ?? "com.copilot.skydive") {
+        self.ownPID = ownPID
+        self.ownBundleID = ownBundleID
+    }
+
+    deinit {
+        if let token = observerToken {
+            NSWorkspace.shared.notificationCenter.removeObserver(token)
+        }
+    }
+
+    public func isSelfApp(pid: pid_t, bundleID: String? = nil, name: String? = nil) -> Bool {
+        if pid <= 0 { return true }
+        if pid == ownPID { return true }
+        if let bid = bundleID, !bid.isEmpty {
+            if bid == ownBundleID || bid == "com.copilot.skydive" {
+                return true
+            }
+        }
+        if let n = name, (n == "Copilot Skydive" || n == "CopilotSkydive") {
+            return true
+        }
+        return false
+    }
+
+    public func startObserving() {
+        lock.lock()
+        let already = (observerToken != nil)
+        lock.unlock()
+        if !already {
+            captureFrontmostIfExternal()
+            let token = NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.didActivateApplicationNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] note in
+                guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+                self?.recordIfExternal(app)
+            }
+            lock.lock()
+            observerToken = token
+            lock.unlock()
+        }
+    }
+
+    public func captureFrontmostIfExternal() {
+        recordIfExternal(NSWorkspace.shared.frontmostApplication)
+    }
+
+    public func recordIfExternal(_ app: NSRunningApplication?) {
+        guard let app, !app.isTerminated else { return }
+        recordCandidate(
+            pid: app.processIdentifier,
+            name: app.localizedName ?? "Unknown",
+            bundleID: app.bundleIdentifier ?? ""
+        )
+    }
+
+    @discardableResult
+    public func recordCandidate(pid: pid_t, name: String, bundleID: String) -> Bool {
+        guard !isSelfApp(pid: pid, bundleID: bundleID, name: name) else { return false }
+        let identity = AppIdentity(name: name.isEmpty ? "Unknown" : name, bundleID: bundleID, pid: pid)
+        lock.lock()
+        lastExternal = identity
+        lock.unlock()
+        return true
+    }
+
+    public func lastExternalApp() -> AppIdentity? {
+        lock.lock()
+        let current = lastExternal
+        lock.unlock()
+        return current
+    }
+
+    public func clear() {
+        lock.lock()
+        lastExternal = nil
+        lock.unlock()
+    }
+
+    /// Pure resolution helper for unit testing and runtime fallback:
+    /// 1) current frontmost if external
+    /// 2) last recorded external app if alive
+    /// 3) topmost external layer-0 window from `CGWindowListCopyWindowInfo`
+    public func resolveTargetApp(
+        currentFrontmost: AppIdentity?,
+        windowFallback: [AppIdentity],
+        isProcessAlive: (pid_t) -> Bool = { pid in
+            guard pid > 0 else { return false }
+            if let running = NSRunningApplication(processIdentifier: pid) {
+                return !running.isTerminated
+            }
+            return kill(pid, 0) == 0
+        }
+    ) -> AppIdentity {
+        if let front = currentFrontmost, !isSelfApp(pid: front.pid, bundleID: front.bundleID, name: front.name) {
+            recordCandidate(pid: front.pid, name: front.name, bundleID: front.bundleID)
+            return front
+        }
+        if let saved = lastExternalApp(), isProcessAlive(saved.pid) {
+            return saved
+        }
+        if let win = windowFallback.first(where: { !isSelfApp(pid: $0.pid, bundleID: $0.bundleID, name: $0.name) }) {
+            recordCandidate(pid: win.pid, name: win.name, bundleID: win.bundleID)
+            return win
+        }
+        return AppIdentity(name: "Unknown", bundleID: "", pid: 0)
+    }
+
+    public func resolveLiveTargetApp() -> AppIdentity {
+        let front: AppIdentity? = NSWorkspace.shared.frontmostApplication.map {
+            AppIdentity(
+                name: $0.localizedName ?? "Unknown",
+                bundleID: $0.bundleIdentifier ?? "",
+                pid: $0.processIdentifier
+            )
+        }
+        if let front, !isSelfApp(pid: front.pid, bundleID: front.bundleID, name: front.name) {
+            recordCandidate(pid: front.pid, name: front.name, bundleID: front.bundleID)
+            return front
+        }
+        if let saved = lastExternalApp(),
+           let running = NSRunningApplication(processIdentifier: saved.pid),
+           !running.isTerminated {
+            return saved
+        }
+        return resolveTargetApp(currentFrontmost: front, windowFallback: Self.topExternalLayer0Windows(excluding: self))
+    }
+
+    @discardableResult
+    public func reactivateLastExternalApp() -> Bool {
+        let target: AppIdentity?
+        if let saved = lastExternalApp(),
+           let running = NSRunningApplication(processIdentifier: saved.pid),
+           !running.isTerminated {
+            target = saved
+        } else {
+            target = Self.topExternalLayer0Windows(excluding: self).first
+        }
+        guard let target, target.pid > 0,
+              let running = NSRunningApplication(processIdentifier: target.pid),
+              !running.isTerminated else { return false }
+        return running.activate(options: [.activateAllWindows])
+    }
+
+    private static func topExternalLayer0Windows(excluding tracker: ExternalAppTracker) -> [AppIdentity] {
+        guard let infoList = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return []
+        }
+        var result: [AppIdentity] = []
+        for info in infoList {
+            let layer = info[kCGWindowLayer as String] as? Int ?? 0
+            if layer != 0 { continue }
+            let pid = pid_t(info[kCGWindowOwnerPID as String] as? Int ?? 0)
+            let name = info[kCGWindowOwnerName as String] as? String ?? ""
+            let bundleID = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier ?? ""
+            if tracker.isSelfApp(pid: pid, bundleID: bundleID, name: name) { continue }
+            guard let b = info[kCGWindowBounds as String] as? [String: Any],
+                  let w = b["Width"] as? Double, let h = b["Height"] as? Double,
+                  w >= 60, h >= 40 else { continue }
+            result.append(AppIdentity(name: name.isEmpty ? "Unknown" : name, bundleID: bundleID, pid: pid))
+        }
+        return result
+    }
+}
+
 /// Detects if the user physically moves their mouse (>28px) OR triggers the global double-Escape
 /// emergency brake while the agent is acting (user input always wins).
 public final class InterruptGuard: @unchecked Sendable {
@@ -997,10 +1211,6 @@ public enum DesktopActions {
             running.unhide()
             runOnMainSync { NSApp?.yieldActivation(to: running) }
             running.activate(options: [.activateAllWindows])
-            _ = AXInspector.shared.unminimizeWindows(pid: running.processIdentifier)
-            // Re-activate once after unminimizing so WindowServer transfers frontmost focus cleanly.
-            runOnMainSync { NSApp?.yieldActivation(to: running) }
-            running.activate(options: [.activateAllWindows])
             return .success("Activated \(running.localizedName ?? trimmed)")
         }
 
@@ -1029,8 +1239,49 @@ public enum DesktopActions {
         }
     }
 
-    /// Activates a running regular macOS application and raises a specific window (matched by optional
-    /// title substring or 0-based window index).
+    /// Returns the frontmost external (non-CopilotSkydive) application using pure `NSWorkspace` tracking.
+    public static func frontmostApp() -> (name: String, bundleID: String, pid: pid_t) {
+        let app = ExternalAppTracker.shared.resolveLiveTargetApp()
+        return (app.name, app.bundleID, app.pid)
+    }
+
+    /// Lists visible on-screen layer-0 windows using pure `CGWindowListCopyWindowInfo` (zero cross-process AX IPC).
+    public static func listWindows() -> [WindowEntry] {
+        guard let infoList = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return []
+        }
+        let frontPID = frontmostApp().pid
+        var entries: [WindowEntry] = []
+        for info in infoList {
+            let layer = info[kCGWindowLayer as String] as? Int ?? 0
+            if layer != 0 { continue }
+            let appName = info[kCGWindowOwnerName as String] as? String ?? ""
+            let pid = pid_t(info[kCGWindowOwnerPID as String] as? Int ?? 0)
+            if ExternalAppTracker.shared.isSelfApp(pid: pid, name: appName) { continue }
+            let title = info[kCGWindowName as String] as? String ?? ""
+            guard let b = info[kCGWindowBounds as String] as? [String: Any],
+                  let x = b["X"] as? Double, let y = b["Y"] as? Double,
+                  let w = b["Width"] as? Double, let h = b["Height"] as? Double,
+                  w >= 60, h >= 40 else { continue }
+            entries.append(WindowEntry(
+                appName: appName,
+                pid: pid,
+                title: title,
+                frame: CGRect(x: x, y: y, width: w, height: h),
+                isFrontmost: pid == frontPID
+            ))
+        }
+        return entries
+    }
+
+    /// Resolves the topmost on-screen layer-0 window frame for `pid` via pure `CGWindowListCopyWindowInfo`.
+    public static func activeWindowFrame(pid: pid_t) -> CGRect? {
+        guard pid > 0, !ExternalAppTracker.shared.isSelfApp(pid: pid) else { return nil }
+        return listWindows().first(where: { $0.pid == pid })?.frame
+    }
+
+    /// Activates a running regular macOS application using `NSRunningApplication.activate()` + `CGWindowListCopyWindowInfo`
+    /// window lookup (zero cross-process AX IPC).
     public static func focusWindow(
         appName: String,
         titleContains: String? = nil,
@@ -1050,15 +1301,20 @@ public enum DesktopActions {
         running.unhide()
         runOnMainSync { NSApp?.yieldActivation(to: running) }
         running.activate(options: [.activateAllWindows])
-        let raised = AXInspector.shared.raiseWindow(
-            pid: running.processIdentifier,
-            titleContains: titleContains,
-            windowIndex: windowIndex
-        )
-        runOnMainSync { NSApp?.yieldActivation(to: running) }
-        running.activate(options: [.activateAllWindows])
+
+        let appWindows = listWindows().filter { $0.pid == running.processIdentifier }
+        let matchedTitle: String = {
+            if let needle = titleContains?.trimmingCharacters(in: .whitespacesAndNewlines), !needle.isEmpty,
+               let match = appWindows.first(where: { $0.title.localizedCaseInsensitiveContains(needle) }) {
+                return match.title
+            }
+            if let idx = windowIndex, idx >= 0, idx < appWindows.count {
+                return appWindows[idx].title
+            }
+            return appWindows.first?.title ?? ""
+        }()
         let resolvedApp = running.localizedName ?? trimmed
-        return .success((app: resolvedApp, title: raised.title, pid: running.processIdentifier))
+        return .success((app: resolvedApp, title: matchedTitle, pid: running.processIdentifier))
     }
 
     public static func focusWindowAsync(

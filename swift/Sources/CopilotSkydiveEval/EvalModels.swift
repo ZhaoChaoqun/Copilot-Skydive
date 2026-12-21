@@ -1,3 +1,4 @@
+import CopilotSkydive
 import Foundation
 
 // MARK: - CLI Options
@@ -368,55 +369,7 @@ public enum EvalTemplateExpander {
 
 // MARK: - Execution Trace & Report Models
 
-public struct EvalToolCallRecord: Codable, Equatable, Sendable {
-    public let index: Int
-    public let name: String
-    public let argumentsJSON: String
-    public let ok: Bool
-    public let durationMs: Double
-    public let screenChanged: Bool?
-    public let noEffect: Bool
-    public let appSwitchedUnexpectedly: Bool
-    public let frontmostApp: String?
-    public let error: String?
-
-    enum CodingKeys: String, CodingKey {
-        case index
-        case name
-        case argumentsJSON = "arguments_json"
-        case ok
-        case durationMs = "duration_ms"
-        case screenChanged = "screen_changed"
-        case noEffect = "no_effect"
-        case appSwitchedUnexpectedly = "app_switched_unexpectedly"
-        case frontmostApp = "frontmost_app"
-        case error
-    }
-
-    public init(
-        index: Int,
-        name: String,
-        argumentsJSON: String = "{}",
-        ok: Bool = true,
-        durationMs: Double = 0,
-        screenChanged: Bool? = nil,
-        noEffect: Bool = false,
-        appSwitchedUnexpectedly: Bool = false,
-        frontmostApp: String? = nil,
-        error: String? = nil
-    ) {
-        self.index = index
-        self.name = name
-        self.argumentsJSON = argumentsJSON
-        self.ok = ok
-        self.durationMs = durationMs
-        self.screenChanged = screenChanged
-        self.noEffect = noEffect
-        self.appSwitchedUnexpectedly = appSwitchedUnexpectedly
-        self.frontmostApp = frontmostApp
-        self.error = error
-    }
-}
+public typealias EvalToolCallRecord = ToolExecutionRecord
 
 public struct EvalShapeSnapshot: Codable, Equatable, Sendable {
     public let kind: String

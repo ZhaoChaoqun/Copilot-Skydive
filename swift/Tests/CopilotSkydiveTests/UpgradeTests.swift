@@ -403,9 +403,9 @@ final class UpgradeTests: XCTestCase {
         XCTAssertFalse(prompt.contains("without explicit user confirmation"))
         XCTAssertTrue(prompt.contains("Full desktop UI permissions are explicitly enabled"))
 
-        // Wire click supports both coordinates and #element_id
+        // Pure-vision Wire click supports pixel and normalized coordinates
         var parser = SkydiveWireStreamParser()
-        let cmds = parser.feed("click 100 200\nclick #5\n") + parser.finish()
+        let cmds = parser.feed("click 100 200\nclick 0.5 0.25\n") + parser.finish()
         XCTAssertEqual(cmds.count, 2)
     }
 

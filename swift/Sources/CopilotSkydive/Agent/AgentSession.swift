@@ -67,9 +67,59 @@ public struct SpeechOnsetSnapshot: Sendable {
     }
 }
 
+public struct ToolExecutionRecord: Codable, Equatable, Sendable {
+    public let index: Int
+    public let name: String
+    public let argumentsJSON: String
+    public let ok: Bool
+    public let durationMs: Double
+    public let screenChanged: Bool?
+    public let noEffect: Bool
+    public let appSwitchedUnexpectedly: Bool
+    public let frontmostApp: String?
+    public let error: String?
+
+    enum CodingKeys: String, CodingKey {
+        case index
+        case name
+        case argumentsJSON = "arguments_json"
+        case ok
+        case durationMs = "duration_ms"
+        case screenChanged = "screen_changed"
+        case noEffect = "no_effect"
+        case appSwitchedUnexpectedly = "app_switched_unexpectedly"
+        case frontmostApp = "frontmost_app"
+        case error
+    }
+
+    public init(
+        index: Int,
+        name: String,
+        argumentsJSON: String = "{}",
+        ok: Bool = true,
+        durationMs: Double = 0,
+        screenChanged: Bool? = nil,
+        noEffect: Bool = false,
+        appSwitchedUnexpectedly: Bool = false,
+        frontmostApp: String? = nil,
+        error: String? = nil
+    ) {
+        self.index = index
+        self.name = name
+        self.argumentsJSON = argumentsJSON
+        self.ok = ok
+        self.durationMs = durationMs
+        self.screenChanged = screenChanged
+        self.noEffect = noEffect
+        self.appSwitchedUnexpectedly = appSwitchedUnexpectedly
+        self.frontmostApp = frontmostApp
+        self.error = error
+    }
+}
+
 /// End-to-end single-process Agent session orchestrator bridging capture-only `AudioCaptureEngine`,
 /// `TerraVoiceDirectTransport`, `ScreenCaptureManager`, `FrameMotionDetector`,
-/// `CoordinateResolver`, `AXInspector`, `DesktopActions`, `ActionGate`, `VFSMemoryStore`,
+/// `CoordinateResolver`, `DesktopActions`, `ActionGate`, `VFSMemoryStore`,
 /// `TaskStore`, `TelemetryLogger`, and the native Liquid Glass UI (`AppState`).
 @MainActor
 public final class AgentSession {
@@ -87,7 +137,7 @@ public final class AgentSession {
     public let motionDetector: FrameMotionDetector
 
     /// Optional evaluation/observability hooks fired on tool completion and end of a text turn.
-    public var onToolExecuted: ((EvalToolCallRecord) -> Void)?
+    public var onToolExecuted: ((ToolExecutionRecord) -> Void)?
     public var onTurnCompleted: ((_ reply: String, _ error: String?) -> Void)?
 
     private let config: EnvConfig
@@ -225,8 +275,6 @@ public final class AgentSession {
     private let readClipboardHook: (@Sendable () -> String?)?
     private let writeClipboardHook: (@Sendable (String) -> Void)?
     private let focusWindowHook: (@Sendable (String, String?, Int?) async -> Result<(app: String, title: String, pid: pid_t), NSError>)?
-    private let landedElementHook: (@Sendable (CGPoint) -> String?)?
-    private let popoverExcerptHook: (@Sendable (CGPoint, pid_t) -> String?)?
     private let frontmostAppHook: (@Sendable () -> (name: String, bundleID: String, pid: pid_t))?
     private let frontmostWindowTitleHook: (@Sendable (pid_t) -> String?)?
     private let activeWindowHook: (@Sendable (pid_t) -> CGRect?)?
@@ -239,7 +287,6 @@ public final class AgentSession {
     private let lumaChangedHook: (@Sendable () async -> Bool)?
     private let interruptCheckHook: (@Sendable () -> String?)?
     private let ensureExternalFocusHook: (@Sendable () async -> Bool)?
-    private let inspectUIHook: (@Sendable (pid_t, CGRect?, Int) async -> [UIElementInfo])?
     private let postActionSleepHook: (@Sendable (UInt64) async -> Void)?
     private let textInputGateHook: (@Sendable (pid_t?) -> ActionGateDecision)?
 
@@ -295,7 +342,7 @@ public final class AgentSession {
     /// Complete set of tools implemented by `executeSingleTool`.
     /// Must stay 100% aligned with `SkydiveWire.supportedToolNames`.
     public nonisolated static let supportedToolNames: Set<String> = [
-        "see_screen", "recall_screen", "zoom", "inspect_ui",
+        "see_screen", "recall_screen", "zoom",
         "click", "hover", "type_text", "press_keys", "scroll", "drag",
         "read_clipboard", "write_clipboard",
         "open_app", "open_url", "list_windows", "focus_window", "wait",
@@ -306,7 +353,7 @@ public final class AgentSession {
         "task_create", "task_update", "task_complete", "task_list"
     ]
     public static let wireObservationTools: Set<String> = [
-        "see_screen", "recall_screen", "inspect_ui", "zoom", "wait", "read_memory", "read_clipboard", "list_windows", "task_list"
+        "see_screen", "recall_screen", "zoom", "wait", "read_memory", "read_clipboard", "list_windows", "task_list"
     ]
     public static let wireInteractiveUIActionTools: Set<String> = [
         "open_app", "open_url", "focus_window",
@@ -435,8 +482,6 @@ public final class AgentSession {
         readClipboardHook: (@Sendable () -> String?)? = nil,
         writeClipboardHook: (@Sendable (String) -> Void)? = nil,
         focusWindowHook: (@Sendable (String, String?, Int?) async -> Result<(app: String, title: String, pid: pid_t), NSError>)? = nil,
-        landedElementHook: (@Sendable (CGPoint) -> String?)? = nil,
-        popoverExcerptHook: (@Sendable (CGPoint, pid_t) -> String?)? = nil,
         frontmostAppHook: (@Sendable () -> (name: String, bundleID: String, pid: pid_t))? = nil,
         frontmostWindowTitleHook: (@Sendable (pid_t) -> String?)? = nil,
         activeWindowHook: (@Sendable (pid_t) -> CGRect?)? = nil,
@@ -449,7 +494,6 @@ public final class AgentSession {
         lumaChangedHook: (@Sendable () async -> Bool)? = nil,
         interruptCheckHook: (@Sendable () -> String?)? = nil,
         ensureExternalFocusHook: (@Sendable () async -> Bool)? = nil,
-        inspectUIHook: (@Sendable (pid_t, CGRect?, Int) async -> [UIElementInfo])? = nil,
         postActionSleepHook: (@Sendable (UInt64) async -> Void)? = nil,
         textInputGateHook: (@Sendable (pid_t?) -> ActionGateDecision)? = nil,
         maxToolSteps: Int = AgentSession.defaultMaxToolSteps
@@ -500,8 +544,6 @@ public final class AgentSession {
         self.readClipboardHook = readClipboardHook
         self.writeClipboardHook = writeClipboardHook
         self.focusWindowHook = focusWindowHook
-        self.landedElementHook = landedElementHook
-        self.popoverExcerptHook = popoverExcerptHook
         self.frontmostAppHook = frontmostAppHook
         self.frontmostWindowTitleHook = frontmostWindowTitleHook
         self.activeWindowHook = activeWindowHook
@@ -514,7 +556,6 @@ public final class AgentSession {
         self.lumaChangedHook = lumaChangedHook
         self.interruptCheckHook = interruptCheckHook
         self.ensureExternalFocusHook = ensureExternalFocusHook
-        self.inspectUIHook = inspectUIHook
         self.postActionSleepHook = postActionSleepHook
         self.textInputGateHook = textInputGateHook
         self.audio = audio ?? AudioCaptureEngine()
@@ -827,7 +868,6 @@ public final class AgentSession {
         pendingTerraVoiceOnsetTask?.cancel()
         pendingTerraVoiceOnsetTask = nil
         pendingTerraVoiceEndpointTimestamp = nil
-        AXInspector.shared.resetDiffHistory()
         stepCount = 0
         wireFinalSummaryRequested = false
         turnToolExecutionIndex = 0
@@ -1322,21 +1362,21 @@ public final class AgentSession {
             let id = provider()
             return (id.name, id.bundleID, id.pid)
         }
-        return AXInspector.shared.frontmostApp()
+        return DesktopActions.frontmostApp()
     }
 
     private func resolveActiveWindowFrame(pid: pid_t) -> CGRect? {
         if let hook = activeWindowHook {
             return hook(pid)
         }
-        return AXInspector.shared.activeWindowFrame(pid: pid)
+        return DesktopActions.activeWindowFrame(pid: pid)
     }
 
     private func resolveWindowsList() -> [WindowEntry] {
         if let hook = listWindowsHook {
             return hook()
         }
-        return AXInspector.shared.listWindows()
+        return DesktopActions.listWindows()
     }
 
     private func isPointInDock(_ screenPoint: CGPoint) -> Bool {
@@ -2405,7 +2445,7 @@ public final class AgentSession {
         var logImgW: Int? = nil
         var logImgH: Int? = nil
         var logScreenChanged: Bool? = nil
-        var logTarget: String? = (args["element_id"] as? Int).map { "#\($0)" }
+        let logTarget: String? = nil
         let preFrameRelPath: String? = nil
         var postFrameRelPath: String? = nil
 
@@ -2571,64 +2611,7 @@ public final class AgentSession {
                     "frame_generation": croppedFrame.frameGeneration
                 ]
 
-            case "inspect_ui":
-                let limit = (args["limit"] as? Int) ?? 60
-                let requestedApp = (args["app"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-                let modeRaw = ((args["mode"] as? String) ?? "auto")
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                    .lowercased()
-                let mode = InspectUIMode(rawValue: modeRaw) ?? .auto
-                let front = currentFrontmostApp()
-                let resolvedPID: pid_t
-                let inspectedAppName: String
-                if let requestedApp, !requestedApp.isEmpty,
-                   let running = DesktopActions.findRunningRegularApp(named: requestedApp) {
-                    resolvedPID = running.processIdentifier
-                    inspectedAppName = running.localizedName ?? requestedApp
-                } else {
-                    resolvedPID = front.pid
-                    inspectedAppName = front.name
-                }
-                let frame = await captureScreen(fresh: true)
-                if let frame { setLatestFrame(frame, isROI: false) }
-                let displayRect = frame?.geometry.screenRect
-                let frameGen = frame?.frameGeneration ?? actionGate.currentGeneration
-                let maxEls = max(20, min(180, limit))
-                let elements: [UIElementInfo]
-                if let hook = inspectUIHook {
-                    elements = await hook(resolvedPID, displayRect, maxEls)
-                    AXInspector.shared.storeCachedElements(elements, pid: resolvedPID, frameGeneration: frameGen)
-                } else {
-                    elements = await DesktopActions.performOffMain {
-                        AXInspector.shared.inspectUI(
-                            pid: resolvedPID,
-                            displayRect: displayRect,
-                            maxElements: maxEls,
-                            frameGeneration: frameGen
-                        )
-                    }
-                }
-                let rendered = AXInspector.shared.diffEngine.recordAndRender(
-                    pid: resolvedPID,
-                    elements: elements,
-                    mode: mode,
-                    limit: limit
-                )
-                let res: [String: Any] = [
-                    "ok": true,
-                    "frontmost_app": inspectedAppName,
-                    "frame_generation": frameGen,
-                    "count": elements.count,
-                    "format": rendered.format,
-                    "added_count": rendered.addedCount,
-                    "changed_count": rendered.changedCount,
-                    "removed_count": rendered.removedCount,
-                    "elements": rendered.text
-                ]
-                resultDict = res
-
             case "click":
-                let elID = args["element_id"] as? Int
                 let button = (args["button"] as? String) ?? "left"
                 let count = (args["count"] as? Int) ?? 1
                 let mods = (args["modifiers"] as? [String]) ?? []
@@ -2664,19 +2647,9 @@ public final class AgentSession {
                 let front = currentFrontmostApp()
                 let beforeApp = front.name
 
-                var resolvedPoint: CGPoint? = nil
-                var resolvedSource = "coords"
-                if let elID, let cached = AXInspector.shared.cachedElement(byID: elID) {
-                    resolvedPoint = CGPoint(x: cached.frame.midX, y: cached.frame.midY)
-                    resolvedSource = "ax_id"
-                    logTarget = "#\(elID)"
-                } else if let coordPt = resolveCoordinatePoint(args: args, frame: frame) {
-                    resolvedPoint = coordPt
-                    resolvedSource = "coords"
-                }
-
-                guard let screenPoint = resolvedPoint else {
-                    resultDict = ["ok": false, "error": "请提供有效的坐标 (x, y) 或 inspect_ui 返回的 element_id"]
+                let resolvedSource = "coords"
+                guard let screenPoint = resolveCoordinatePoint(args: args, frame: frame) else {
+                    resultDict = ["ok": false, "error": "请提供有效的坐标 (x, y)"]
                     break
                 }
 
@@ -2700,7 +2673,7 @@ public final class AgentSession {
                     let sx = Int(round(screenPoint.x))
                     let sy = Int(round(screenPoint.y))
                     telemetry.logDockIntercept(
-                        target: elID.map { "#\($0)" } ?? "click",
+                        target: "click",
                         blockedCount: 1,
                         chosenInActiveWindow: false,
                         x: screenPoint.x,
@@ -2722,9 +2695,8 @@ public final class AgentSession {
                 }
 
                 let beforeThumb = frame.thumbnail
-                let landedDesc: String
                 let nextGen: UInt64
-                let clickLabel = elID.map { "#\($0)" } ?? "点击"
+                let clickLabel = "点击"
                 telemetry.logPointer(
                     kind: "cursor",
                     x: screenPoint.x,
@@ -2732,11 +2704,6 @@ public final class AgentSession {
                     label: clickLabel
                 )
                 if let clickHook = clickActionHook {
-                    if let landedHook = landedElementHook {
-                        landedDesc = landedHook(screenPoint) ?? ""
-                    } else {
-                        landedDesc = ""
-                    }
                     telemetry.markClock(.action)
                     await clickHook(screenPoint, button, count, mods)
                     nextGen = actionGate.advanceGeneration(reason: "click")
@@ -2761,7 +2728,6 @@ public final class AgentSession {
 
                     state.triggerClickRipple(at: screenPoint)
                     GlassChimes.shared.play(.click)
-                    landedDesc = landedElementHook?(screenPoint) ?? ""
                     telemetry.markClock(.action)
                     let clickedOK = await DesktopActions.clickAsync(
                         at: screenPoint,
@@ -2806,7 +2772,7 @@ public final class AgentSession {
                     source: resolvedSource,
                     screenPoint: screenPoint,
                     normalizedY: normalizedY,
-                    landedOn: landedDesc,
+                    landedOn: "",
                     screenChanged: changed,
                     beforeApp: beforeApp,
                     afterApp: afterApp,
@@ -2815,11 +2781,6 @@ public final class AgentSession {
                 outcome["frame_generation"] = nextGen
                 if let pointerMarkerHint {
                     outcome["pointer_marker"] = pointerMarkerHint
-                }
-                if let hook = popoverExcerptHook,
-                   let excerpt = hook(screenPoint, afterFront.pid)?.trimmingCharacters(in: .whitespacesAndNewlines),
-                   !excerpt.isEmpty {
-                    outcome["popover_text"] = excerpt
                 }
                 let unexpectedSwitch = (outcome["app_switched_unexpectedly"] as? Bool) ?? false
                 telemetry.logFocusCheck(
@@ -2859,21 +2820,9 @@ public final class AgentSession {
                     break
                 }
                 let beforeThumb = frame.thumbnail
-                var screenPoint: CGPoint?
-                var resolvedSource = "coords"
-                if let eid = args["element_id"] as? Int {
-                    if let cached = AXInspector.shared.cachedElement(byID: eid) {
-                        screenPoint = CGPoint(x: cached.frame.midX, y: cached.frame.midY)
-                        resolvedSource = "ax_id"
-                    } else {
-                        resultDict = ["ok": false, "error": "未找到元素 #\(eid)，请先 inspect_ui"]
-                        break
-                    }
-                } else if let coordPt = resolveCoordinatePoint(args: args, frame: frame) {
-                    screenPoint = coordPt
-                }
-                guard let pt = screenPoint else {
-                    resultDict = ["ok": false, "error": "hover 需要有效坐标 (x, y) 或 element_id"]
+                let resolvedSource = "coords"
+                guard let pt = resolveCoordinatePoint(args: args, frame: frame) else {
+                    resultDict = ["ok": false, "error": "hover 需要有效坐标 (x, y)"]
                     break
                 }
                 logX = pt.x
@@ -2984,7 +2933,6 @@ public final class AgentSession {
                         ]
                         break
                     }
-                    AXInspector.shared.invalidateCache()
                     let nextGen = actionGate.advanceGeneration(reason: "type_text")
                     let (changed, postJPEG) = await capturePostActionFrame(
                         beforeThumbnail: beforeThumb,
@@ -3032,7 +2980,6 @@ public final class AgentSession {
                     ]
                     break
                 }
-                AXInspector.shared.invalidateCache()
                 let nextGen = actionGate.advanceGeneration(reason: "press_keys")
                 let (changed, postJPEG) = await capturePostActionFrame(
                     beforeThumbnail: beforeThumb,
@@ -3135,7 +3082,6 @@ public final class AgentSession {
                             ]
                             break
                         }
-                        AXInspector.shared.invalidateCache()
                         let nextGen = actionGate.advanceGeneration(reason: "drag")
                         let (changed, postJPEG) = await capturePostActionFrame(
                             beforeThumbnail: beforeThumb,
@@ -3273,7 +3219,7 @@ public final class AgentSession {
             case "list_windows":
                 let filterApp = (args["app"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 let front = resolveFrontmostApp()
-                let rawWindows = listWindowsHook?() ?? AXInspector.shared.listWindows()
+                let rawWindows = listWindowsHook?() ?? DesktopActions.listWindows()
                 let filtered: [WindowEntry]
                 if filterApp.isEmpty {
                     filtered = rawWindows
@@ -3363,25 +3309,14 @@ public final class AgentSession {
                 resultDict = ["ok": true]
 
             case "highlight":
-                let elID = args["element_id"] as? Int
                 let caption = args["caption"] as? String
                 if let frame = await ensureFrame() {
-                    var targetRect: CGRect? = nil
-                    var centerPoint: CGPoint? = nil
-                    var highlightSource = "coords"
-                    if let elID, let cached = AXInspector.shared.cachedElement(byID: elID) {
-                        targetRect = cached.frame
-                        centerPoint = CGPoint(x: cached.frame.midX, y: cached.frame.midY)
-                        highlightSource = "ax_id"
-                    } else if let pt = resolveCoordinatePoint(args: args, frame: frame) {
+                    if let pt = resolveCoordinatePoint(args: args, frame: frame) {
                         let space = DisplayCoordinateSpace(geometry: frame.geometry)
                         let wPts = max(24.0, ((args["width"] as? NSNumber)?.doubleValue ?? 96.0) * space.scaleX)
                         let hPts = max(24.0, ((args["height"] as? NSNumber)?.doubleValue ?? 48.0) * space.scaleY)
-                        targetRect = CGRect(x: pt.x - wPts / 2.0, y: pt.y - hPts / 2.0, width: wPts, height: hPts)
-                        centerPoint = pt
-                    }
-                    if let rect = targetRect, let pt = centerPoint {
-                        logSource = highlightSource
+                        let rect = CGRect(x: pt.x - wPts / 2.0, y: pt.y - hPts / 2.0, width: wPts, height: hPts)
+                        logSource = "coords"
                         logX = pt.x
                         logY = pt.y
                         state.addHighlight(screenRect: rect, caption: caption ?? "")
@@ -3389,7 +3324,7 @@ public final class AgentSession {
                             kind: "highlight",
                             x: pt.x,
                             y: pt.y,
-                            label: caption ?? elID.map { "#\($0)" }
+                            label: caption
                         )
                         resultDict = [
                             "ok": true,
@@ -3397,7 +3332,7 @@ public final class AgentSession {
                             "screen_y": Int(round(pt.y))
                         ]
                     } else {
-                        resultDict = ["ok": false, "error": "请提供坐标 (x, y) 或 inspect_ui 返回的 element_id"]
+                        resultDict = ["ok": false, "error": "请提供坐标 (x, y)"]
                     }
                 } else {
                     resultDict = ["ok": false, "error": "无可用屏幕帧"]
@@ -3650,42 +3585,31 @@ public final class AgentSession {
                 }
 
             case "patch_memory":
-                let rawPatch = (args["patch"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 let rawFile = (args["file"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 let rawContent = args["content"] as? String
                 let mode = ((args["mode"] as? String) ?? "append").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 do {
-                    if !rawPatch.isEmpty {
-                        let report = try await vfsMemory.applyPatch(rawPatch)
-                        resultDict = [
-                            "ok": true,
-                            "modified_files": report.modifiedFiles.map(\.filename),
-                            "hunks_applied": report.hunksApplied,
-                            "summary": report.summary
-                        ]
-                    } else if !rawFile.isEmpty, let content = rawContent {
+                    guard !rawFile.isEmpty else {
+                        resultDict = ["ok": false, "error": "请提供 file（notes.md / memory.md / preferences.md）和 content"]
+                        break
+                    }
+                    if mode == "clear" || mode == "delete" {
+                        try await vfsMemory.delete(path: rawFile)
+                    } else if let content = rawContent {
                         if mode == "replace" {
                             try await vfsMemory.write(path: rawFile, content: content)
                         } else {
-                            let existing = try await vfsMemory.read(path: rawFile)
-                            let updated: String
-                            if existing.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                updated = content
-                            } else if existing.hasSuffix("\n") {
-                                updated = existing + content
-                            } else {
-                                updated = existing + "\n" + content
-                            }
-                            try await vfsMemory.write(path: rawFile, content: updated)
+                            try await vfsMemory.append(path: rawFile, content: content)
                         }
-                        resultDict = [
-                            "ok": true,
-                            "file": rawFile,
-                            "mode": mode
-                        ]
                     } else {
-                        resultDict = ["ok": false, "error": "请提供 patch 或 file + content"]
+                        resultDict = ["ok": false, "error": "请提供 content"]
+                        break
                     }
+                    resultDict = [
+                        "ok": true,
+                        "file": rawFile,
+                        "mode": mode
+                    ]
                 } catch {
                     resultDict = ["ok": false, "error": error.localizedDescription]
                 }
@@ -3911,7 +3835,7 @@ public final class AgentSession {
         }
 
         turnToolExecutionIndex += 1
-        let toolRecord = EvalToolCallRecord(
+        let toolRecord = ToolExecutionRecord(
             index: turnToolExecutionIndex,
             name: name,
             argumentsJSON: argsJSON,
@@ -4133,9 +4057,7 @@ public final class AgentSession {
         case "see_screen": return "查看屏幕…"
         case "recall_screen": return "回溯历史画面…"
         case "zoom": return "放大查看局部…"
-        case "inspect_ui": return "解析窗口控件…"
         case "click":
-            if let id = args["element_id"] as? Int { return "点击 #\(id)" }
             return "执行点击…"
         case "type_text": return "输入文本…"
         case "press_keys": return "快捷键 \(args["keys"] as? String ?? "")"
@@ -4379,7 +4301,7 @@ public final class AgentSession {
             res["hint"] = "Click switched focus from \(beforeApp) to \(afterApp) (likely hit Dock or another window). Refocus \(beforeApp) with open_app, inspect the red crosshair, adjust coordinates inside \(beforeApp) window, and continue completing the user's request."
         } else if !screenChanged {
             res["no_effect"] = true
-            res["hint"] = "Click produced no visible screen change; inspect the red crosshair and landed_on control, then adjust coordinates, use inspect_ui, or try a keyboard shortcut."
+            res["hint"] = "Click produced no visible screen change; inspect the red crosshair, then adjust coordinates or try a keyboard shortcut."
         }
 
         return res

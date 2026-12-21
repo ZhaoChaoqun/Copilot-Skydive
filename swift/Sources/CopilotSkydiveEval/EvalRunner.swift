@@ -1,50 +1,8 @@
 import AppKit
+import CopilotSkydive
 import CoreGraphics
 import Foundation
 import ImageIO
-
-// MARK: - Native Screen Recorder (`screencapture -v -C -k -x -D 1`)
-
-final class EvalScreenRecorder {
-    private var process: Process?
-    private let outputURL: URL
-
-    init(outputURL: URL) {
-        self.outputURL = outputURL
-    }
-
-    @discardableResult
-    func start() -> Bool {
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
-        proc.arguments = ["-v", "-C", "-k", "-x", "-D", "1", outputURL.path]
-        proc.standardOutput = FileHandle.nullDevice
-        proc.standardError = FileHandle.nullDevice
-        do {
-            try proc.run()
-            self.process = proc
-            return true
-        } catch {
-            return false
-        }
-    }
-
-    /// Sends `SIGINT` so `screencapture` flushes the QuickTime moov atom cleanly.
-    func stop() async {
-        guard let proc = process else { return }
-        process = nil
-        if proc.isRunning {
-            kill(proc.processIdentifier, SIGINT)
-            let deadline = CFAbsoluteTimeGetCurrent() + 5.0
-            while proc.isRunning && CFAbsoluteTimeGetCurrent() < deadline {
-                try? await Task.sleep(nanoseconds: 100_000_000)
-            }
-            if proc.isRunning {
-                proc.terminate()
-            }
-        }
-    }
-}
 
 // MARK: - Isolated Storage for Automated Evaluation
 
@@ -280,7 +238,7 @@ public final class EvalRunner {
         }
 
         let startedAt = Date()
-        let initialFrontmost = AXInspector.shared.frontmostApp().name
+        let initialFrontmost = DesktopActions.frontmostApp().name
         var visitedApps: [String] = []
         if !initialFrontmost.isEmpty && initialFrontmost != "Unknown" {
             visitedApps.append(initialFrontmost)
@@ -291,20 +249,10 @@ public final class EvalRunner {
             artifacts.telemetryPath = "cases/\(Self.sanitizeFilename(evalCase.id))/\(telURL.lastPathComponent)"
         }
 
-        // 4. Capture before screenshot & start screen video recording
+        // 4. Capture before screenshot
         let beforeURL = caseDir.appendingPathComponent("before.png")
         if await Self.captureDisplayScreenshot(to: beforeURL) {
             artifacts.beforeScreenshot = "cases/\(Self.sanitizeFilename(evalCase.id))/before.png"
-        }
-
-        var recorder: EvalScreenRecorder? = nil
-        let videoURL = caseDir.appendingPathComponent("recording.mov")
-        if options.recordVideo {
-            let rec = EvalScreenRecorder(outputURL: videoURL)
-            if rec.start() {
-                recorder = rec
-                try? await Task.sleep(nanoseconds: 250_000_000)
-            }
         }
 
         // 5. Wire tool & turn-completion observation hooks
@@ -329,7 +277,7 @@ public final class EvalRunner {
             try? await Task.sleep(nanoseconds: UInt64(min(5.0, settleSec) * 1_000_000_000))
         }
 
-        let finalFrontmost = AXInspector.shared.frontmostApp().name
+        let finalFrontmost = DesktopActions.frontmostApp().name
         if !finalFrontmost.isEmpty && finalFrontmost != "Unknown",
            visitedApps.last?.caseInsensitiveCompare(finalFrontmost) != .orderedSame {
             visitedApps.append(finalFrontmost)
@@ -348,29 +296,8 @@ public final class EvalRunner {
             }
         }
 
-        // 8. Stop video recording cleanly
-        if let recorder {
-            await recorder.stop()
-            if FileManager.default.fileExists(atPath: videoURL.path) {
-                artifacts.videoPath = "cases/\(Self.sanitizeFilename(evalCase.id))/recording.mov"
-            }
-        }
-
-        // 9. Optional AX post-action readback
-        var postAXText: String? = nil
+        let postAXText: String? = nil
         let postOCRText: String? = nil
-        let needsReadback = (evalCase.postVerify?.readbackAXOCR == true)
-            || !(evalCase.assertions.expectedScreenContains ?? []).isEmpty
-        if needsReadback {
-            let front = AXInspector.shared.frontmostApp()
-            AXInspector.shared.invalidateCache()
-            let axText = await DesktopActions.performOffMain {
-                AXInspector.shared.readFullAXText(pid: front.pid, maxNodes: 2500)
-            }
-            if !axText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                postAXText = axText
-            }
-        }
 
         let finishedAt = Date()
         let finalReply: String = {

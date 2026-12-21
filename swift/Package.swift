@@ -7,10 +7,11 @@ let package = Package(
         .macOS(.v15)
     ],
     products: [
-        .executable(name: "CopilotSkydive", targets: ["CopilotSkydive"])
+        .executable(name: "CopilotSkydive", targets: ["CopilotSkydiveApp"]),
+        .executable(name: "CopilotSkydiveEval", targets: ["CopilotSkydiveEval"])
     ],
     targets: [
-        .executableTarget(
+        .target(
             name: "CopilotSkydive",
             path: "Sources/CopilotSkydive",
             swiftSettings: [
@@ -32,9 +33,25 @@ let package = Package(
                 .linkedLibrary("sqlite3")
             ]
         ),
+        .executableTarget(
+            name: "CopilotSkydiveApp",
+            dependencies: ["CopilotSkydive"],
+            path: "Sources/CopilotSkydiveApp",
+            swiftSettings: [
+                .swiftLanguageMode(.v5)
+            ]
+        ),
+        .executableTarget(
+            name: "CopilotSkydiveEval",
+            dependencies: ["CopilotSkydive"],
+            path: "Sources/CopilotSkydiveEval",
+            swiftSettings: [
+                .swiftLanguageMode(.v5)
+            ]
+        ),
         .testTarget(
             name: "CopilotSkydiveTests",
-            dependencies: ["CopilotSkydive"],
+            dependencies: ["CopilotSkydive", "CopilotSkydiveEval"],
             path: "Tests/CopilotSkydiveTests",
             swiftSettings: [
                 .swiftLanguageMode(.v5)

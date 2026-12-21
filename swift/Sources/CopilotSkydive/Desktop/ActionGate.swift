@@ -46,58 +46,6 @@ public enum ActionGateDecision: Equatable, Sendable {
     }
 }
 
-/// Result of probing the top-most AX element at a global screen point immediately prior to clicking.
-public struct ClickHitProbe: Equatable, Sendable {
-    public let pid: pid_t
-    public let role: String
-    public let subrole: String
-    public let title: String
-    public let bundleID: String
-    public let appName: String
-
-    public init(
-        pid: pid_t,
-        role: String = "",
-        subrole: String = "",
-        title: String = "",
-        bundleID: String = "",
-        appName: String = ""
-    ) {
-        self.pid = pid
-        self.role = role
-        self.subrole = subrole
-        self.title = title
-        self.bundleID = bundleID
-        self.appName = appName
-    }
-}
-
-/// Snapshot of the currently focused AX element inspected immediately prior to text input.
-public struct FocusedControlInfo: Equatable, Sendable {
-    public let pid: pid_t
-    public let role: String
-    public let subrole: String
-    public let isValueSettable: Bool
-    public let isEditable: Bool
-    public let title: String
-
-    public init(
-        pid: pid_t,
-        role: String,
-        subrole: String = "",
-        isValueSettable: Bool = false,
-        isEditable: Bool = false,
-        title: String = ""
-    ) {
-        self.pid = pid
-        self.role = role
-        self.subrole = subrole
-        self.isValueSettable = isValueSettable
-        self.isEditable = isEditable
-        self.title = title
-    }
-}
-
 // MARK: - Global Double-Escape Emergency Brake
 
 /// Deterministic state machine detecting two `Escape` (keyCode 53) keyDown presses within a 400ms window.
@@ -491,84 +439,13 @@ public final class L2InputTracker: @unchecked Sendable {
     }
 }
 
-// MARK: - ActionGate: Generation Fence, Window Drift, 1ms Hit Verification & Text Input Safety
+// MARK: - ActionGate: Generation Fence, Window Drift, Pure-Geometry Dock Guard & SecureInput Safety
 
 /// Production safety gate enforcing frame generation freshness, window drift checks,
-/// final-1ms click target PID verification, text input focus/password-field blocking,
-/// L2 input tracking, and double-Esc emergency stop.
+/// 0.01ms pure-geometry Dock blocking, Carbon SecureInput hard-blocking,
+/// L2 input tracking, and double-Esc emergency stop (zero cross-process AX IPC).
 public final class ActionGate: @unchecked Sendable {
-    public static let shared = ActionGate(
-        inputTracker: .shared,
-        onInvalidateElementCache: {
-            AXInspector.shared.invalidateCache()
-        }
-    )
-
-    public static let messagingTimeout: Float = 0.25
-
-    /// Editable AX roles permitted for `type_text` input when directly focused.
-    public static let editableTextRoles: Set<String> = [
-        "AXTextField",
-        "AXTextArea",
-        "AXComboBox",
-        "AXSearchField",
-        "AXWebArea",
-        "AXDocument"
-    ]
-
-    /// Specific input-control AX roles that confer editability when discovered on a same-PID
-    /// ancestor of a focused leaf node (e.g. `AXStaticText` / `AXGroup` inside an Electron/ARIA
-    /// combobox or contenteditable field). Broad page containers (`AXWebArea`, `AXDocument`) are
-    /// excluded unless they explicitly report `AXEditable == true`, keeping read-only text blocked.
-    public static let editableAncestorRoles: Set<String> = [
-        "AXTextField",
-        "AXTextArea",
-        "AXComboBox",
-        "AXSearchField"
-    ]
-
-    /// Snapshot of one AX element in the leaf-to-ancestor chain inspected by `probeFocusedControl`.
-    public struct FocusedAXChainNode: Equatable, Sendable {
-        public let pid: pid_t
-        public let role: String
-        public let subrole: String
-        public let isValueSettable: Bool
-        public let isEditableAttr: Bool?
-        public let title: String
-
-        public init(
-            pid: pid_t,
-            role: String,
-            subrole: String = "",
-            isValueSettable: Bool = false,
-            isEditableAttr: Bool? = nil,
-            title: String = ""
-        ) {
-            self.pid = pid
-            self.role = role
-            self.subrole = subrole
-            self.isValueSettable = isValueSettable
-            self.isEditableAttr = isEditableAttr
-            self.title = title
-        }
-    }
-
-    /// System chrome bundle IDs allowed ONLY when the user/agent explicitly targets Dock / Menu bar / Finder.
-    public static let allowedSystemChromeBundleIDs: Set<String> = [
-        "com.apple.dock",
-        "com.apple.finder",
-        "com.apple.systemuiserver",
-        "com.apple.controlcenter"
-    ]
-
-    public static let allowedSystemChromeNames: Set<String> = [
-        "dock",
-        "finder",
-        "访达",
-        "systemuiserver",
-        "control center",
-        "控制中心"
-    ]
+    public static let shared = ActionGate(inputTracker: .shared)
 
     private let lock = NSLock()
     private var _generation: UInt64 = 1
@@ -676,67 +553,7 @@ public final class ActionGate: @unchecked Sendable {
         return .allowed
     }
 
-    // MARK: - Final 1ms Click Target Verification
-
-    public static func isAllowedSystemChrome(bundleID: String, appName: String) -> Bool {
-        let bid = bundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let name = appName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if !bid.isEmpty && allowedSystemChromeBundleIDs.contains(bid) {
-            return true
-        }
-        if !name.isEmpty && allowedSystemChromeNames.contains(name) {
-            return true
-        }
-        return false
-    }
-
-    /// Pure, deterministic final-1ms click target validator.
-    /// Verifies that the element at `(x, y)` belongs to `expectedPID`, unless `allowSystemChrome`
-    /// is explicitly enabled and the hit belongs to Dock / Menu Bar / Finder.
-    public func verifyClickTarget(
-        at point: CGPoint,
-        expectedPID: pid_t,
-        allowSystemChrome: Bool = false,
-        probe: ClickHitProbe?
-    ) -> ActionGateDecision {
-        guard expectedPID > 0 else { return .allowed }
-        guard let hit = probe, hit.pid > 0 else { return .allowed }
-
-        if hit.pid == expectedPID {
-            return .allowed
-        }
-
-        if allowSystemChrome && Self.isAllowedSystemChrome(bundleID: hit.bundleID, appName: hit.appName) {
-            return .allowed
-        }
-
-        let ownerLabel = hit.appName.isEmpty ? (hit.bundleID.isEmpty ? "pid=\(hit.pid)" : hit.bundleID) : "\(hit.appName) (pid=\(hit.pid))"
-        return .blocked(
-            reason: .hitTargetMismatch,
-            message: "点击前 1ms 命中校验拦截：(\(Int(point.x)),\(Int(point.y))) 命中 \(ownerLabel) 而非预期目标应用 (pid=\(expectedPID))，可能被通知横幅、弹窗、后台窗口或 Dock 遮挡。"
-        )
-    }
-
-    /// Live final-1ms click verification querying `AXUIElementCopyElementAtPosition(systemWide, x, y)`
-    /// with a 0.25s messaging timeout.
-    public func verifyClickTarget(
-        at point: CGPoint,
-        expectedPID: pid_t,
-        targetDescription: String? = nil,
-        allowSystemChrome: Bool? = nil
-    ) -> ActionGateDecision {
-        guard AXIsProcessTrusted(), expectedPID > 0 else { return .allowed }
-        let allowChrome = allowSystemChrome ?? Self.targetAllowsSystemChrome(targetDescription)
-        let probe = Self.probeElementAt(screenPoint: point)
-        return verifyClickTarget(
-            at: point,
-            expectedPID: expectedPID,
-            allowSystemChrome: allowChrome,
-            probe: probe
-        )
-    }
-
-    // MARK: - Dock & System Chrome Geometry Guard (migrated from ElementGrounder)
+    // MARK: - Dock & System Chrome Geometry Guard
 
     /// Pure AppKit screen geometry snapshot (bottom-left global origin) for deterministic Dock & multi-display math.
     public struct ScreenMetrics: Equatable, Sendable {
@@ -878,256 +695,28 @@ public final class ActionGate: @unchecked Sendable {
         return low.contains("finder") || raw.contains("访达")
     }
 
-    /// Probes the top-most AX element at global screen coordinate `screenPoint` using `systemWide` with a 0.25s timeout.
-    public static func probeElementAt(screenPoint: CGPoint) -> ClickHitProbe? {
-        guard AXIsProcessTrusted() else { return nil }
-        let sysWide = AXUIElementCreateSystemWide()
-        AXUIElementSetMessagingTimeout(sysWide, messagingTimeout)
+    // MARK: - Fast Carbon SecureInput Hard-Blocking (<0.01ms, Zero AX IPC)
 
-        var hitRef: AXUIElement?
-        guard AXUIElementCopyElementAtPosition(sysWide, Float(screenPoint.x), Float(screenPoint.y), &hitRef) == .success,
-              let el = hitRef else {
-            return nil
-        }
-        AXUIElementSetMessagingTimeout(el, messagingTimeout)
-
-        var hitPID: pid_t = 0
-        AXUIElementGetPid(el, &hitPID)
-        let role = copyStringAttr(el, kAXRoleAttribute) ?? ""
-        let subrole = copyStringAttr(el, kAXSubroleAttribute) ?? ""
-        let title = copyStringAttr(el, kAXTitleAttribute) ?? copyStringAttr(el, kAXDescriptionAttribute) ?? ""
-        let running = hitPID > 0 ? NSRunningApplication(processIdentifier: hitPID) : nil
-        return ClickHitProbe(
-            pid: hitPID,
-            role: role,
-            subrole: subrole,
-            title: title,
-            bundleID: running?.bundleIdentifier ?? "",
-            appName: running?.localizedName ?? ""
-        )
-    }
-
-    // MARK: - Pre-Typing Focused Control Verification & Password Field Blocking
-
-    /// Pure, deterministic text input gate validating the focused control is an editable text input
-    /// and unconditionally blocking secure password fields (`kAXSecureTextFieldSubrole`).
-    public func verifyTextInputTarget(
-        focusedControl: FocusedControlInfo?,
-        expectedPID: pid_t? = nil,
-        secureInputEnabled: Bool = false
-    ) -> ActionGateDecision {
-        // Hard block password fields unconditionally
-        if let focused = focusedControl {
-            if focused.subrole == (kAXSecureTextFieldSubrole as String)
-                || focused.role == "AXSecureTextField" {
-                return .blocked(
-                    reason: .securePasswordField,
-                    message: "硬拦截：当前聚焦控件为密码框 (AXSecureTextField)，禁止自动输入文本以防密码泄露或误写。"
-                )
-            }
-        }
+    /// Pure deterministic text input safety check: unconditionally blocks typing while macOS
+    /// Secure Event Input (password fields, lock screen, Keychain prompts) is enabled.
+    public func verifyTextInputTarget(secureInputEnabled: Bool) -> ActionGateDecision {
         if secureInputEnabled {
             return .blocked(
                 reason: .securePasswordField,
                 message: "硬拦截：macOS 安全输入模式（密码框）已激活，禁止自动输入文本。"
             )
         }
-
-        guard let focused = focusedControl else {
-            return .blocked(
-                reason: .noFocusedEditableControl,
-                message: "打字前校验失败：当前没有聚焦的可编辑输入控件，请先点击目标输入框。"
-            )
-        }
-
-        if let expected = expectedPID, expected > 0, focused.pid > 0, focused.pid != expected {
-            return .blocked(
-                reason: .windowDrifted,
-                message: "打字前校验失败：当前聚焦控件属于 pid=\(focused.pid)，与预期目标应用 pid=\(expected) 不符，拒绝盲打。"
-            )
-        }
-
-        let roleAllowed = Self.editableTextRoles.contains(focused.role)
-            || (focused.isEditable && focused.isValueSettable)
-        if !roleAllowed {
-            return .blocked(
-                reason: .noFocusedEditableControl,
-                message: "打字前校验失败：当前聚焦控件角色为 \(focused.role.isEmpty ? "Unknown" : focused.role)（非可编辑文本输入框），请先点击输入框。"
-            )
-        }
-
         return .allowed
     }
 
-    /// Live pre-typing focused control check against macOS Accessibility (`kAXFocusedUIElementAttribute`).
+    /// Live pre-typing safety check using Carbon `IsSecureEventInputEnabled()` (~0.01ms, zero cross-process AX IPC).
     public func verifyTextInputTarget(expectedPID: pid_t? = nil) -> ActionGateDecision {
-        let secureEnabled = DesktopActions.isSecureInputEnabled()
-        if secureEnabled {
-            return verifyTextInputTarget(focusedControl: nil, expectedPID: expectedPID, secureInputEnabled: true)
-        }
-        guard AXIsProcessTrusted() else {
-            // Without AX permission we can only enforce OS secure input detection.
-            return .allowed
-        }
-        let focused = Self.probeFocusedControl(appPID: expectedPID)
-        return verifyTextInputTarget(
-            focusedControl: focused,
-            expectedPID: expectedPID,
-            secureInputEnabled: false
-        )
+        _ = expectedPID
+        return verifyTextInputTarget(secureInputEnabled: DesktopActions.isSecureInputEnabled())
     }
 
-    /// Pure resolver converting a leaf-to-ancestor AX chain (`[leaf, ancestor1, ...]`) into a
-    /// `FocusedControlInfo`.
-    ///
-    /// Security invariant: if ANY node in the chain has `subrole == kAXSecureTextFieldSubrole` or
-    /// `role == "AXSecureTextField"`, the result is immediately classified as a secure password field.
-    /// Otherwise, if the leaf itself is non-editable (e.g. `AXStaticText` / `AXGroup` inside an
-    /// Electron/Chromium/WebKit `contenteditable` or ARIA combobox) and a same-PID ancestor has an
-    /// editable input role (`editableAncestorRoles`) or explicit `AXEditable == true`, editability is
-    /// propagated so `verifyTextInputTarget` permits typing while keeping read-only text blocked.
-    public static func resolveFocusedControlFromChain(_ chain: [FocusedAXChainNode]) -> FocusedControlInfo? {
-        guard let leaf = chain.first else { return nil }
-
-        // 1. Security invariant: scan the ENTIRE chain first so a password field anywhere along
-        //    leaf -> ancestors is unconditionally hard-blocked.
-        for node in chain {
-            if node.subrole == (kAXSecureTextFieldSubrole as String) || node.role == "AXSecureTextField" {
-                return FocusedControlInfo(
-                    pid: leaf.pid,
-                    role: node.role == "AXSecureTextField" ? "AXSecureTextField" : leaf.role,
-                    subrole: kAXSecureTextFieldSubrole as String,
-                    isValueSettable: false,
-                    isEditable: false,
-                    title: leaf.title.isEmpty ? node.title : leaf.title
-                )
-            }
-        }
-
-        // 2. Directly focused editable leaf control.
-        let leafEditable = leaf.isEditableAttr ?? (leaf.isValueSettable && editableTextRoles.contains(leaf.role))
-        if editableTextRoles.contains(leaf.role) || (leafEditable && leaf.isValueSettable) {
-            return FocusedControlInfo(
-                pid: leaf.pid,
-                role: leaf.role,
-                subrole: leaf.subrole,
-                isValueSettable: leaf.isValueSettable,
-                isEditable: leafEditable,
-                title: leaf.title
-            )
-        }
-
-        // 3. Same-PID ancestor fallback for Electron/Chromium/WebKit contenteditable & ARIA inputs.
-        for ancestor in chain.dropFirst() {
-            guard ancestor.pid == leaf.pid else { continue }
-            let ancestorIsEditable = editableAncestorRoles.contains(ancestor.role)
-                || ancestor.isEditableAttr == true
-            if ancestorIsEditable {
-                return FocusedControlInfo(
-                    pid: leaf.pid,
-                    role: leaf.role,
-                    subrole: leaf.subrole,
-                    isValueSettable: true,
-                    isEditable: true,
-                    title: leaf.title.isEmpty ? ancestor.title : leaf.title
-                )
-            }
-        }
-
-        return FocusedControlInfo(
-            pid: leaf.pid,
-            role: leaf.role,
-            subrole: leaf.subrole,
-            isValueSettable: leaf.isValueSettable,
-            isEditable: leafEditable,
-            title: leaf.title
-        )
-    }
-
-    private static func snapshotAXChainNode(
-        _ el: AXUIElement,
-        fromEditableAncestorAttr: Bool = false
-    ) -> FocusedAXChainNode {
-        AXUIElementSetMessagingTimeout(el, messagingTimeout)
-        var pid: pid_t = 0
-        AXUIElementGetPid(el, &pid)
-        let role = copyStringAttr(el, kAXRoleAttribute) ?? ""
-        let subrole = copyStringAttr(el, kAXSubroleAttribute) ?? ""
-        let title = copyStringAttr(el, kAXTitleAttribute) ?? copyStringAttr(el, kAXDescriptionAttribute) ?? ""
-
-        var settable: DarwinBoolean = false
-        _ = AXUIElementIsAttributeSettable(el, kAXValueAttribute as CFString, &settable)
-
-        var editableAttr = copyBoolAttr(el, "AXEditable")
-        if fromEditableAncestorAttr && editableAttr == nil {
-            let nonInputContainerRoles: Set<String> = ["AXWindow", "AXApplication", "AXWebArea", "AXDocument"]
-            if !nonInputContainerRoles.contains(role) {
-                editableAttr = true
-            }
-        }
-
-        return FocusedAXChainNode(
-            pid: pid,
-            role: role,
-            subrole: subrole,
-            isValueSettable: settable.boolValue,
-            isEditableAttr: editableAttr,
-            title: title
-        )
-    }
-
-    /// Reads `kAXFocusedUIElementAttribute` (from systemWide or the target app) using a 0.25s timeout,
-    /// walking `AXEditableAncestor` and up to 6 `kAXParentAttribute` hops to support Electron/Chromium/WebKit
-    /// inputs without weakening password-field hard-blocking.
-    public static func probeFocusedControl(appPID: pid_t? = nil) -> FocusedControlInfo? {
-        guard AXIsProcessTrusted() else { return nil }
-
-        let sysWide = AXUIElementCreateSystemWide()
-        AXUIElementSetMessagingTimeout(sysWide, messagingTimeout)
-
-        var focusedEl = copyElementAttr(sysWide, kAXFocusedUIElementAttribute)
-        if focusedEl == nil, let pid = appPID, pid > 0 {
-            let appEl = AXUIElementCreateApplication(pid)
-            AXUIElementSetMessagingTimeout(appEl, messagingTimeout)
-            focusedEl = copyElementAttr(appEl, kAXFocusedUIElementAttribute)
-        }
-
-        guard let el = focusedEl else { return nil }
-        AXUIElementSetMessagingTimeout(el, messagingTimeout)
-
-        var chain: [FocusedAXChainNode] = [snapshotAXChainNode(el)]
-        var seenInChain: [AXUIElement] = [el]
-
-        if let editableAncestor = copyElementAttr(el, "AXEditableAncestor"),
-           !seenInChain.contains(where: { CFEqual($0, editableAncestor) }) {
-            seenInChain.append(editableAncestor)
-            chain.append(snapshotAXChainNode(editableAncestor, fromEditableAncestorAttr: true))
-        }
-
-        let maxParentHops = 6
-        var visitedParents: [AXUIElement] = [el]
-        var current = el
-        for _ in 0..<maxParentHops {
-            guard let parent = copyElementAttr(current, kAXParentAttribute) else { break }
-            if visitedParents.contains(where: { CFEqual($0, parent) }) {
-                break
-            }
-            visitedParents.append(parent)
-            let node = snapshotAXChainNode(parent)
-            if !seenInChain.contains(where: { CFEqual($0, parent) }) {
-                seenInChain.append(parent)
-                chain.append(node)
-            }
-            if node.role == "AXWindow" || node.role == "AXApplication" {
-                break
-            }
-            current = parent
-        }
-
-        return resolveFocusedControlFromChain(chain)
-    }
-
-    /// Captures the topmost on-screen layer-0 window snapshot for `pid` (or the current frontmost external app).
+    /// Captures the topmost on-screen layer-0 window snapshot for `pid` (or the current frontmost external app)
+    /// using pure `CGWindowListCopyWindowInfo` (zero cross-process AX IPC).
     public static func captureActiveWindowSnapshot(pid: pid_t? = nil) -> WindowSnapshot? {
         let resolvedApp = ExternalAppTracker.shared.resolveLiveTargetApp()
         let targetPID = (pid != nil && pid! > 0) ? pid! : resolvedApp.pid
@@ -1156,36 +745,12 @@ public final class ActionGate: @unchecked Sendable {
             }
         }
 
-        let axFrame = AXInspector.shared.activeWindowFrame(pid: targetPID)
         return WindowSnapshot(
             windowID: nil,
             pid: targetPID,
-            frame: axFrame,
+            frame: nil,
             appName: resolvedApp.name,
             bundleID: resolvedApp.bundleID
         )
-    }
-
-    // MARK: - Private AX helpers
-
-    private static func copyStringAttr(_ el: AXUIElement, _ attr: String) -> String? {
-        var val: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(el, attr as CFString, &val) == .success, let v = val else { return nil }
-        if let s = v as? String { return s }
-        if let n = v as? NSNumber { return n.stringValue }
-        return nil
-    }
-
-    private static func copyBoolAttr(_ el: AXUIElement, _ attr: String) -> Bool? {
-        var val: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(el, attr as CFString, &val) == .success, let v = val else { return nil }
-        return (v as? Bool) ?? (v as? NSNumber)?.boolValue
-    }
-
-    private static func copyElementAttr(_ el: AXUIElement, _ attr: String) -> AXUIElement? {
-        var val: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(el, attr as CFString, &val) == .success, let v = val else { return nil }
-        guard CFGetTypeID(v) == AXUIElementGetTypeID() else { return nil }
-        return (v as! AXUIElement)
     }
 }
