@@ -60,19 +60,52 @@ def _detect_squircle_bounds(im: Image.Image) -> tuple[int, int, int, int]:
             return int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())
 
     rgb = arr[:, :, :3]
+    # Sample studio backdrop color from an inset border strip (avoids 1-2px JPEG edge artifacts)
+    b0 = max(2, min(h, w) // 256)
+    b1 = max(b0 + 6, min(h, w) // 64)
+    border_samples = np.concatenate(
+        [
+            rgb[b0:b1, b0 : w - b0].reshape(-1, 3),
+            rgb[h - b1 : h - b0, b0 : w - b0].reshape(-1, 3),
+            rgb[b0 : h - b0, b0:b1].reshape(-1, 3),
+            rgb[b0 : h - b0, w - b1 : w - b0].reshape(-1, 3),
+        ],
+        axis=0,
+    )
+    bg_rgb = np.median(border_samples, axis=0)
+
+    # Take median across a narrow center band to suppress single-pixel JPEG noise
+    band_y = max(3, h // 40)
+    band_x = max(3, w // 40)
     cy = h // 2
     cx = w // 2
-    mid_row = rgb[cy, :, :]
-    mid_col = rgb[:, cx, :]
+    mid_row = np.median(rgb[cy - band_y : cy + band_y + 1, :, :], axis=0)
+    mid_col = np.median(rgb[:, cx - band_x : cx + band_x + 1, :], axis=1)
+
+    row_bg_diff = np.linalg.norm(mid_row - bg_rgb, axis=1)
+    col_bg_diff = np.linalg.norm(mid_col - bg_rgb, axis=1)
     row_grad = np.linalg.norm(np.diff(mid_row, axis=0), axis=1)
     col_grad = np.linalg.norm(np.diff(mid_col, axis=0), axis=1)
 
+    margin = max(4, min(h, w) // 128)
     search_x = max(16, w // 3)
     search_y = max(16, h // 3)
-    left = int(np.argmax(row_grad[:search_x] > 6.0))
-    right = (w - 1) - int(np.argmax(row_grad[::-1][:search_x] > 6.0))
-    top = int(np.argmax(col_grad[:search_y] > 6.0))
-    bottom = (h - 1) - int(np.argmax(col_grad[::-1][:search_y] > 6.0))
+
+    def _find_edge(bg_diff: np.ndarray, grad: np.ndarray, limit: int) -> int:
+        # Require 2 consecutive pixels meaningfully distinct from studio backdrop
+        for idx in range(margin, max(margin + 1, limit - 1)):
+            if bg_diff[idx] > 12.0 and bg_diff[idx + 1] > 12.0:
+                return idx
+        # Fallback to strong gradient after outer margin
+        for idx in range(margin, max(margin + 1, limit)):
+            if grad[idx] > 6.0:
+                return idx
+        return 0
+
+    left = _find_edge(row_bg_diff, row_grad, search_x)
+    right = (w - 1) - _find_edge(row_bg_diff[::-1], row_grad[::-1], search_x)
+    top = _find_edge(col_bg_diff, col_grad, search_y)
+    bottom = (h - 1) - _find_edge(col_bg_diff[::-1], col_grad[::-1], search_y)
 
     # Sanity check: ensure detected box is reasonably large and centered
     if (right - left) < w * 0.45 or (bottom - top) < h * 0.45:
