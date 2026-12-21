@@ -28,6 +28,22 @@ def main() -> None:
     v = sub.add_parser("voice", help="voice session with on-screen overlay (Skydive-style)")
     v.add_argument("--audio-file", help="PCM16 24kHz mono file instead of the microphone (testing)")
     v.add_argument("--once", action="store_true", help="exit after the first final reply")
+    vg = v.add_mutually_exclusive_group()
+    vg.add_argument(
+        "--text-only",
+        "--no-voice",
+        dest="voice_enabled",
+        action="store_false",
+        default=None,
+        help="start with voice/microphone disabled (text-only mode)",
+    )
+    vg.add_argument(
+        "--voice",
+        dest="voice_enabled",
+        action="store_true",
+        default=None,
+        help="start with voice/microphone enabled (overrides saved preference)",
+    )
     a = p.parse_args()
 
     from . import desktop
@@ -43,7 +59,7 @@ def main() -> None:
     if a.cmd == "voice":
         from . import voice
 
-        voice.main(a.audio_file, a.once)
+        voice.main(a.audio_file, a.once, voice_enabled=a.voice_enabled)
         return
     if a.cmd == "status":
         print(json.dumps(status(), indent=2, ensure_ascii=False))
@@ -75,7 +91,7 @@ def main() -> None:
 def status() -> dict:
     import os
 
-    from . import desktop
+    from . import desktop, voice
 
     return {
         "permissions": desktop.permissions(),
@@ -85,6 +101,7 @@ def status() -> dict:
         "endpoint": os.environ.get("AZURE_OPENAI_ENDPOINT") or "api.openai.com",
         "grounder": os.environ.get("SKYDIVE_GROUNDER"),
         "local_grounding": os.environ.get("SKYDIVE_LOCAL_GROUNDING", "1") == "1",
+        "voice_enabled": voice.resolve_voice_enabled(),
     }
 
 

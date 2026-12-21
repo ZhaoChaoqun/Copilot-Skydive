@@ -47,6 +47,7 @@ class _RichFakeOverlay:
         self.says: list[tuple[str, bool]] = []
         self.levels: list[float] = []
         self.listening_states: list[bool] = []
+        self.voice_enabled_states: list[bool] = []
         self.highlights: list[tuple[float, float, float, float]] = []
         self.pointers: list[tuple[float, float, bool]] = []
         self.hidden_pointer_calls = 0
@@ -70,6 +71,9 @@ class _RichFakeOverlay:
 
     def set_listening(self, active: bool) -> None:
         self.listening_states.append(active)
+
+    def set_voice_enabled(self, enabled: bool) -> None:
+        self.voice_enabled_states.append(enabled)
 
     def highlight_rect(self, gx: float, gy: float, gw: float, gh: float, duration_s: float = 1.8) -> None:
         del duration_s
@@ -145,6 +149,7 @@ class CrossModuleContractTests(unittest.TestCase):
             "say",
             "set_audio_level",
             "set_listening",
+            "set_voice_enabled",
             "highlight_rect",
             "pointer",
             "hide_pointer",
@@ -205,6 +210,22 @@ class CrossModuleContractTests(unittest.TestCase):
 
 
 class VoiceOverlayWiringTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self._prefs = Path(self._tmp.name) / "prefs.json"
+        self._env_patch = mock.patch.dict(
+            os.environ,
+            {"SKYDIVE_PREFS_PATH": str(self._prefs)},
+            clear=False,
+        )
+        self._env_patch.start()
+        os.environ.pop("SKYDIVE_VOICE", None)
+        os.environ.pop("SKYDIVE_TEXT_ONLY", None)
+
+    def tearDown(self) -> None:
+        self._env_patch.stop()
+        self._tmp.cleanup()
+
     def test_pcm_rms_level_and_throttling(self) -> None:
         self.assertEqual(voice.pcm_rms_level(b""), 0.0)
         self.assertEqual(voice.pcm_rms_level(b"\x00" * 960), 0.0)
@@ -242,8 +263,10 @@ class VoiceOverlayWiringTests(unittest.TestCase):
         listening = s.toggle_mic()
         self.assertFalse(listening)
         self.assertTrue(s.muted)
+        self.assertEqual(ov.voice_enabled_states[-1], False)
         self.assertEqual(ov.listening_states[-1], False)
         self.assertEqual(ov.levels[-1], 0.0)
+        self.assertIs(voice.load_voice_enabled(), False)
 
         # While muted, _append does NOT send audio to realtime
         asyncio.run(s._append(_pcm16_constant(4000, samples=160)))
@@ -253,10 +276,119 @@ class VoiceOverlayWiringTests(unittest.TestCase):
         listening = s.toggle_mic()
         self.assertTrue(listening)
         self.assertFalse(s.muted)
+        self.assertEqual(ov.voice_enabled_states[-1], True)
         self.assertEqual(ov.listening_states[-1], True)
+        self.assertIs(voice.load_voice_enabled(), True)
 
         asyncio.run(s._append(_pcm16_constant(4000, samples=160)))
         self.assertEqual(len(s.rt.sent), 2)
+
+    def test_text_only_mode_does_not_open_mic_and_executes_submit_text(self) -> None:
+        import sys
+        import types
+
+        class _TrackingStream:
+            entries = 0
+            exits = 0
+            active = 0
+
+            def __init__(self, *args, **kwargs) -> None:  # noqa: ANN002, ANN003
+                self.kwargs = kwargs
+
+            def __enter__(self):
+                _TrackingStream.entries += 1
+                _TrackingStream.active += 1
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                _TrackingStream.exits += 1
+                _TrackingStream.active -= 1
+                return False
+
+        fake_sd = types.SimpleNamespace(RawInputStream=_TrackingStream)
+
+        async def _scenario() -> None:
+            ov = _RichFakeOverlay()
+            s = voice.VoiceSession(ov, voice_enabled=False)
+            self.assertTrue(s.muted)
+            s.loop = asyncio.get_running_loop()
+            s.rt = _FakeRealtime()
+
+            geo = desktop.Geometry(screen_w=1440, screen_h=900, img_w=1440, img_h=900, ox=0, oy=0)
+            im = Image.new("RGB", (1440, 900), (240, 240, 240))
+            fake_pkt = {
+                "ts": 0.0,
+                "stamp": 1,
+                "geo": geo,
+                "im": im,
+                "pid": 42,
+                "obs": "frontmost: Finder",
+                "b64": "AAAA",
+                "bytes": 4,
+                "send_dim": "1440x900",
+            }
+
+            with (
+                mock.patch.dict(sys.modules, {"sounddevice": fake_sd}),
+                mock.patch.object(voice.VoiceSession, "_prepare_frame_sync", return_value=fake_pkt),
+                mock.patch.object(desktop, "cursor", return_value=(100.0, 100.0)),
+                mock.patch.object(desktop, "frontmost_app", return_value={"name": "Finder", "pid": 42}),
+            ):
+                feeder = asyncio.create_task(s._feed_audio())
+                try:
+                    await asyncio.sleep(0.03)
+                    # Hardware mic stream must NOT be opened while in text-only mode
+                    self.assertEqual(_TrackingStream.entries, 0)
+                    self.assertEqual(_TrackingStream.active, 0)
+
+                    # Text submission still works cleanly in text-only mode
+                    s.submit_text("列出当前窗口")
+                    await asyncio.sleep(0.05)
+                    if s._text_task is not None:
+                        await s._text_task
+                    self.assertIn("列出当前窗口", ov.users)
+                    self.assertEqual([m["type"] for m in s.rt.sent], ["response.create"])
+                    self.assertEqual(_TrackingStream.entries, 0)
+
+                    # Finishing text turn returns to text-only idle without opening mic
+                    s.response_active = False
+                    s._set_idle_or_listening()
+                    self.assertEqual(ov.statuses[-1], voice._TEXT_ONLY_STATUS)
+                    self.assertEqual(ov.voice_enabled_states[-1], False)
+                    self.assertEqual(_TrackingStream.entries, 0)
+
+                    # Toggle voice ON -> opens hardware mic stream & persists
+                    s.set_voice_enabled(True)
+                    await asyncio.sleep(0.03)
+                    self.assertEqual(_TrackingStream.entries, 1)
+                    self.assertEqual(_TrackingStream.active, 1)
+                    self.assertIs(voice.load_voice_enabled(), True)
+                    self.assertEqual(ov.voice_enabled_states[-1], True)
+
+                    # Toggle voice OFF -> immediately closes stream, clears buffer, persists & syncs UI
+                    s.set_voice_enabled(False)
+                    await asyncio.sleep(0.03)
+                    if s._clear_task is not None:
+                        await s._clear_task
+                    self.assertEqual(_TrackingStream.exits, 1)
+                    self.assertEqual(_TrackingStream.active, 0)
+                    self.assertIn({"type": "input_audio_buffer.clear"}, s.rt.sent)
+                    self.assertIs(voice.load_voice_enabled(), False)
+                    self.assertEqual(ov.voice_enabled_states[-1], False)
+                    self.assertEqual(ov.statuses[-1], voice._TEXT_ONLY_STATUS)
+
+                    # Toggle voice back ON -> reopens hardware mic stream cleanly
+                    s.set_voice_enabled(True)
+                    await asyncio.sleep(0.03)
+                    self.assertEqual(_TrackingStream.entries, 2)
+                    self.assertEqual(_TrackingStream.active, 1)
+                finally:
+                    feeder.cancel()
+                    await asyncio.gather(feeder, return_exceptions=True)
+
+            self.assertEqual(_TrackingStream.active, 0)
+
+        asyncio.run(_scenario())
 
     def test_request_stop_while_idle_mutes_and_sets_stopped_status(self) -> None:
         ov = _RichFakeOverlay()

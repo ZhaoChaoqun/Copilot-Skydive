@@ -211,6 +211,15 @@ class TestStatusClassification(unittest.TestCase):
         self.assertEqual(stopped_bare.mode, "stopped")
         self.assertFalse(stopped_bare.show_chip)
 
+    def test_text_only_status_classifies_as_clean_idle(self) -> None:
+        info = classify_status("⌨ 纯文字模式（语音已关）")
+        self.assertEqual(info.mode, "idle")
+        self.assertFalse(info.is_active)
+        self.assertFalse(info.show_chip)
+        self.assertEqual(info.chip_text, "")
+        self.assertEqual(info.tone, "neutral")
+        self.assertIn("纯文字模式（语音已关）", info.menu_label)
+
 
 class TestWaveHeights(unittest.TestCase):
     def test_bounds_and_idle_flat(self) -> None:
@@ -258,6 +267,7 @@ class TestOverlayAPI(unittest.TestCase):
             "clear_summary",
             "set_audio_level",
             "set_listening",
+            "set_voice_enabled",
         ]
         for name in required_methods:
             self.assertTrue(callable(getattr(ov, name, None)), f"Missing Overlay.{name}")
@@ -273,6 +283,66 @@ class TestOverlayAPI(unittest.TestCase):
         ov._invoke_stop()
         ov._invoke_toggle_mic()
         self.assertEqual(calls, ["stop", "mic"])
+
+    def test_voice_enabled_syncs_menu_item_mic_button_and_placeholder(self) -> None:
+        import AppKit
+
+        AppKit.NSApplication.sharedApplication()
+        ov = Overlay()
+        ov._voice_enabled = True
+        ov._active = False
+        self.assertEqual(ov._placeholder_text(), "点击麦克风或输入指令…")
+        ov._active = True
+        self.assertEqual(ov._placeholder_text(), "说话或输入指令…")
+
+        # Attach real AppKit views/menu item without showing windows or starting runloop
+        mic_toggles: list[str] = []
+        mic_btn = ov_mod._MicButtonView.alloc().initWithFrame_callback_(
+            AppKit.NSMakeRect(0.0, 0.0, 26.0, 26.0), lambda: mic_toggles.append("mic")
+        )
+        wave_view = ov_mod._WaveformView.alloc().initWithFrame_callback_(
+            AppKit.NSMakeRect(0.0, 0.0, 28.0, 26.0), lambda: mic_toggles.append("wave")
+        )
+        menu_item = AppKit.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("", None, "")
+        ov._mic_btn = mic_btn
+        ov._wave_view = wave_view
+        ov._menu_voice_item = menu_item
+        ov._menu_status_item = AppKit.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("", None, "")
+
+        # Simulate turning voice OFF while in idle/listening
+        ov._active = False
+        ov._apply_voice_enabled_on_main(False)
+        self.assertFalse(ov._voice_enabled)
+        self.assertEqual(menu_item.state(), AppKit.NSControlStateValueOff)
+        self.assertEqual(menu_item.title(), "语音监听（已关闭 · 纯文字模式）")
+        self.assertEqual(ov._placeholder_text(), "纯文字模式：输入指令按回车…")
+
+        # Simulate built mic & waveform views receiving setMuted_/setVoiceEnabled_
+        mic_btn.setMuted_(True)
+        self.assertTrue(mic_btn._muted)
+        self.assertIn("纯文字模式", str(mic_btn.toolTip()))
+        wave_view.setVoiceEnabled_(True)
+        self.assertIn("关闭语音", str(wave_view.toolTip()))
+
+        # Turning voice back ON syncs checkmark and title
+        ov._apply_voice_enabled_on_main(True)
+        self.assertTrue(ov._voice_enabled)
+        self.assertEqual(menu_item.state(), AppKit.NSControlStateValueOn)
+        self.assertEqual(menu_item.title(), "语音监听（麦克风已开）")
+
+        # Verify _MicButtonView renders muted slash without error
+        rep = AppKit.NSBitmapImageRep.alloc().initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel_(
+            None, 52, 52, 8, 4, True, False, AppKit.NSCalibratedRGBColorSpace, 0, 0
+        )
+        rep.setSize_((26.0, 26.0))
+        ctx = AppKit.NSGraphicsContext.graphicsContextWithBitmapImageRep_(rep)
+        AppKit.NSGraphicsContext.saveGraphicsState()
+        AppKit.NSGraphicsContext.setCurrentContext_(ctx)
+        mic_btn.drawRect_(AppKit.NSMakeRect(0.0, 0.0, 26.0, 26.0))
+        AppKit.NSGraphicsContext.restoreGraphicsState()
+        # Diagonal coral slash passes through center (13pt -> 26px)
+        center = rep.colorAtX_y_(26, 26)
+        self.assertGreater(center.redComponent(), center.blueComponent() + 0.25)
 
     def test_menubar_template_icon_and_cutout_transparency(self) -> None:
         import AppKit

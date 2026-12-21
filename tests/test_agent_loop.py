@@ -6,13 +6,15 @@ import asyncio
 import json
 import os
 import sys
+import tempfile
 import types
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from PIL import Image
 
-from copilot_skydive import actions, desktop, grounding, realtime, voice
+from copilot_skydive import actions, cli, desktop, grounding, realtime, voice
 
 
 def _fake_geo() -> desktop.Geometry:
@@ -675,6 +677,83 @@ class TestRealtimeRunTask(unittest.IsolatedAsyncioTestCase):
         self.assertIs(outputs["c2"]["ui_changed"], True)
         self.assertIs(outputs["c2"]["escalated"], True)
         self.assertIn("hit_element", outputs["c2"])
+
+
+class TestVoicePreferencesAndCli(unittest.TestCase):
+    def test_resolve_voice_enabled_precedence_and_persistence(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            prefs = Path(td) / "prefs.json"
+            base_env = {"SKYDIVE_PREFS_PATH": str(prefs)}
+            with mock.patch.dict(os.environ, base_env, clear=False):
+                os.environ.pop("SKYDIVE_VOICE", None)
+                os.environ.pop("SKYDIVE_TEXT_ONLY", None)
+
+                # Missing prefs -> default True
+                self.assertIsNone(voice.load_voice_enabled())
+                self.assertTrue(voice.resolve_voice_enabled())
+
+                # Corrupt JSON is fail-safe -> None / default True
+                prefs.write_text("{corrupt json", encoding="utf-8")
+                self.assertIsNone(voice.load_voice_enabled())
+                self.assertTrue(voice.resolve_voice_enabled())
+
+                # Saving preserves unrelated keys and persists boolean
+                prefs.write_text(json.dumps({"other": 123}), encoding="utf-8")
+                self.assertTrue(voice.save_voice_enabled(False))
+                self.assertIs(voice.load_voice_enabled(), False)
+                saved = json.loads(prefs.read_text(encoding="utf-8"))
+                self.assertEqual(saved["other"], 123)
+                self.assertIs(saved["voice_enabled"], False)
+                self.assertFalse(voice.resolve_voice_enabled())
+
+                # audio_file test mode stays unmuted unless explicitly overridden
+                self.assertTrue(voice.resolve_voice_enabled(None, audio_file="sample.pcm"))
+                self.assertFalse(voice.resolve_voice_enabled(False, audio_file="sample.pcm"))
+
+                # Env overrides prefs.json
+                with mock.patch.dict(os.environ, {"SKYDIVE_VOICE": "1"}):
+                    self.assertTrue(voice.resolve_voice_enabled())
+                    # Explicit CLI flag overrides env
+                    self.assertFalse(voice.resolve_voice_enabled(False))
+
+                with mock.patch.dict(os.environ, {"SKYDIVE_VOICE": "0"}):
+                    self.assertFalse(voice.resolve_voice_enabled())
+                    self.assertTrue(voice.resolve_voice_enabled(True))
+
+                self.assertTrue(voice.save_voice_enabled(True))
+                with mock.patch.dict(os.environ, {"SKYDIVE_TEXT_ONLY": "1"}):
+                    self.assertFalse(voice.resolve_voice_enabled())
+                    self.assertTrue(voice.resolve_voice_enabled(True))
+
+    def test_cli_voice_flags_and_status_voice_enabled(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            prefs = Path(td) / "prefs.json"
+            with mock.patch.dict(os.environ, {"SKYDIVE_PREFS_PATH": str(prefs)}, clear=False):
+                os.environ.pop("SKYDIVE_VOICE", None)
+                os.environ.pop("SKYDIVE_TEXT_ONLY", None)
+                voice.save_voice_enabled(False)
+
+                with (
+                    mock.patch.object(desktop, "permissions", return_value={"accessibility": True, "screen_recording": True}),
+                    mock.patch.object(desktop, "geometry", return_value=_fake_geo()),
+                    mock.patch.object(desktop, "frontmost_app", return_value={"name": "Finder", "pid": 1}),
+                ):
+                    st = cli.status()
+                self.assertIs(st["voice_enabled"], False)
+
+                # CLI --text-only, --no-voice, --voice, and omitted flag forward to voice.main
+                for argv, expected in (
+                    (["copilot-skydive", "voice", "--text-only"], False),
+                    (["copilot-skydive", "voice", "--no-voice"], False),
+                    (["copilot-skydive", "voice", "--voice"], True),
+                    (["copilot-skydive", "voice"], None),
+                ):
+                    with (
+                        mock.patch.object(sys, "argv", argv),
+                        mock.patch.object(voice, "main") as vm,
+                    ):
+                        cli.main()
+                    vm.assert_called_once_with(None, False, voice_enabled=expected)
 
 
 if __name__ == "__main__":
