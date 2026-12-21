@@ -8,6 +8,10 @@ import SwiftUI
 public final class NotesWindowController {
     private let state: AppState
     private var window: NSWindow?
+    private var hostingView: NSHostingView<NotesWindowView>?
+
+    @MainActor
+    internal var hostingViewSizingOptions: NSHostingSizingOptions? { hostingView?.sizingOptions }
 
     @MainActor
     public init(state: AppState) {
@@ -15,30 +19,41 @@ public final class NotesWindowController {
     }
 
     @MainActor
-    public func show() {
-        if window == nil {
-            let win = NSWindow(
-                contentRect: NSRect(x: 0, y: 0, width: 520, height: 560),
-                styleMask: [.titled, .closable, .resizable, .fullSizeContentView],
-                backing: .buffered,
-                defer: false
-            )
-            win.title = "历史笔记与摘要"
-            win.titlebarAppearsTransparent = true
-            win.titleVisibility = .hidden
-            win.isMovableByWindowBackground = true
-            win.isOpaque = false
-            win.backgroundColor = .clear
-            win.level = .floating
-            win.isReleasedWhenClosed = false
-            win.minSize = NSSize(width: 420, height: 380)
-            win.contentView = NSHostingView(rootView: NotesWindowView(state: state))
-            win.center()
-            self.window = win
+    internal func ensureWindow() -> NSWindow {
+        if let existing = window {
+            return existing
         }
+        let win = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 520, height: 560),
+            styleMask: [.titled, .closable, .resizable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        win.appearance = NSAppearance(named: .darkAqua)
+        win.title = "历史笔记与摘要"
+        win.titlebarAppearsTransparent = true
+        win.titleVisibility = .hidden
+        win.isMovableByWindowBackground = true
+        win.isOpaque = false
+        win.backgroundColor = .clear
+        win.level = .floating
+        win.isReleasedWhenClosed = false
+        win.minSize = NSSize(width: 420, height: 380)
+        let hosting = NSHostingView(rootView: NotesWindowView(state: state))
+        hosting.sizingOptions = []
+        hosting.autoresizingMask = [.width, .height]
+        win.contentView = hosting
+        win.center()
+        self.hostingView = hosting
+        self.window = win
+        return win
+    }
 
+    @MainActor
+    public func show() {
+        let win = ensureWindow()
         NSApp.activate(ignoringOtherApps: true)
-        window?.makeKeyAndOrderFront(nil)
+        win.makeKeyAndOrderFront(nil)
     }
 
     @MainActor
@@ -62,9 +77,23 @@ private struct NotesWindowView: View {
             LiquidGlassBackground(cornerRadius: 16, clearStyle: false, interactive: true)
                 .ignoresSafeArea()
 
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(
+                    LinearGradient(
+                        colors: [
+                            Color(red: 0.11, green: 0.13, blue: 0.19).opacity(0.66),
+                            Color(red: 0.08, green: 0.10, blue: 0.15).opacity(0.74)
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                )
+                .ignoresSafeArea()
+
             VStack(spacing: 0) {
                 headerBar
-                Divider().opacity(0.25)
+                Divider()
+                    .overlay(Color.white.opacity(0.16))
 
                 if state.notes.isEmpty {
                     emptyState
@@ -80,6 +109,13 @@ private struct NotesWindowView: View {
                 }
             }
         }
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.18), lineWidth: 0.9)
+                .ignoresSafeArea()
+        )
+        .environment(\.colorScheme, .dark)
+        .preferredColorScheme(.dark)
         .frame(minWidth: 420, minHeight: 380)
     }
 
@@ -87,15 +123,16 @@ private struct NotesWindowView: View {
         HStack(spacing: 10) {
             Image(systemName: "note.text")
                 .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(Color.white.opacity(0.82))
             Text("历史笔记与摘要")
                 .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(Color.white.opacity(0.96))
             Text("\(state.notes.count)")
                 .font(.system(size: 11, weight: .semibold, design: .rounded))
                 .padding(.horizontal, 7)
                 .padding(.vertical, 2)
-                .background(Capsule().fill(Color.primary.opacity(0.10)))
-                .foregroundStyle(.secondary)
+                .background(Capsule().fill(Color.white.opacity(0.14)))
+                .foregroundStyle(Color.white.opacity(0.82))
 
             Spacer()
 
@@ -120,12 +157,13 @@ private struct NotesWindowView: View {
             Spacer()
             Image(systemName: "sparkles")
                 .font(.system(size: 36, weight: .light))
-                .foregroundStyle(.secondary.opacity(0.75))
+                .foregroundStyle(Color.white.opacity(0.70))
             Text("暂无历史笔记")
                 .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(Color.white.opacity(0.95))
             Text("通过 ⌥Space 语音对话或 ⌥K 键入指令后，\n问答记录与摘要将自动归档在此处。")
                 .font(.system(size: 12.5))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(Color.white.opacity(0.72))
                 .multilineTextAlignment(.center)
                 .lineSpacing(3)
             Spacer()
@@ -139,7 +177,7 @@ private struct NotesWindowView: View {
             HStack {
                 Text(Self.timeFormatter.string(from: note.timestamp))
                     .font(.system(size: 11, weight: .medium, design: .monospaced))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Color.white.opacity(0.68))
                 Spacer()
                 Button {
                     copyNote(note)
@@ -156,25 +194,27 @@ private struct NotesWindowView: View {
                 HStack(alignment: .top, spacing: 8) {
                     Image(systemName: "person.fill")
                         .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Color.white.opacity(0.72))
                         .padding(.top, 2)
                     Text(note.userPrompt)
                         .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(Color.white.opacity(0.96))
                         .textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
 
             if !note.assistantReply.isEmpty {
-                Divider().opacity(0.2)
+                Divider()
+                    .overlay(Color.white.opacity(0.14))
                 HStack(alignment: .top, spacing: 8) {
                     Image(systemName: "sparkles")
                         .font(.system(size: 11))
-                        .foregroundStyle(Color.accentColor)
+                        .foregroundStyle(Color(red: 0.42, green: 0.78, blue: 1.0))
                         .padding(.top, 2)
                     Text(note.assistantReply)
                         .font(.system(size: 13))
-                        .foregroundStyle(.primary.opacity(0.92))
+                        .foregroundStyle(Color.white.opacity(0.90))
                         .lineSpacing(3)
                         .textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)
@@ -184,11 +224,11 @@ private struct NotesWindowView: View {
         .padding(14)
         .background(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(Color.primary.opacity(0.055))
+                .fill(Color.white.opacity(0.08))
         )
         .overlay(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.8)
+                .strokeBorder(Color.white.opacity(0.18), lineWidth: 0.85)
         )
     }
 
@@ -222,7 +262,11 @@ private struct NotesWindowView: View {
 public final class PermissionsWindowController: NSObject, NSWindowDelegate {
     private let state: AppState
     private var window: NSWindow?
+    private var hostingView: NSHostingView<PermissionsWindowView>?
     private var refreshTimer: Timer?
+
+    @MainActor
+    internal var hostingViewSizingOptions: NSHostingSizingOptions? { hostingView?.sizingOptions }
 
     @MainActor
     public init(state: AppState) {
@@ -236,33 +280,43 @@ public final class PermissionsWindowController: NSObject, NSWindowDelegate {
     }
 
     @MainActor
+    internal func ensureWindow() -> NSWindow {
+        if let existing = window {
+            return existing
+        }
+        let win = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 480, height: 380),
+            styleMask: [.titled, .closable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        win.appearance = NSAppearance(named: .darkAqua)
+        win.title = "系统权限检查"
+        win.titlebarAppearsTransparent = true
+        win.titleVisibility = .hidden
+        win.isMovableByWindowBackground = true
+        win.isOpaque = false
+        win.backgroundColor = .clear
+        win.level = .floating
+        win.isReleasedWhenClosed = false
+        win.delegate = self
+        let hosting = NSHostingView(rootView: PermissionsWindowView(state: state))
+        hosting.sizingOptions = []
+        hosting.autoresizingMask = [.width, .height]
+        win.contentView = hosting
+        win.center()
+        self.hostingView = hosting
+        self.window = win
+        return win
+    }
+
+    @MainActor
     public func show() {
         state.refreshPermissions()
-
-        if window == nil {
-            let win = NSWindow(
-                contentRect: NSRect(x: 0, y: 0, width: 480, height: 380),
-                styleMask: [.titled, .closable, .fullSizeContentView],
-                backing: .buffered,
-                defer: false
-            )
-            win.title = "系统权限检查"
-            win.titlebarAppearsTransparent = true
-            win.titleVisibility = .hidden
-            win.isMovableByWindowBackground = true
-            win.isOpaque = false
-            win.backgroundColor = .clear
-            win.level = .floating
-            win.isReleasedWhenClosed = false
-            win.delegate = self
-            win.contentView = NSHostingView(rootView: PermissionsWindowView(state: state))
-            win.center()
-            self.window = win
-        }
-
+        let win = ensureWindow()
         startRefreshTimer()
         NSApp.activate(ignoringOtherApps: true)
-        window?.makeKeyAndOrderFront(nil)
+        win.makeKeyAndOrderFront(nil)
     }
 
     @MainActor
@@ -299,6 +353,19 @@ private struct PermissionsWindowView: View {
     var body: some View {
         ZStack {
             LiquidGlassBackground(cornerRadius: 16, clearStyle: false, interactive: true)
+                .ignoresSafeArea()
+
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(
+                    LinearGradient(
+                        colors: [
+                            Color(red: 0.11, green: 0.13, blue: 0.19).opacity(0.66),
+                            Color(red: 0.08, green: 0.10, blue: 0.15).opacity(0.74)
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                )
                 .ignoresSafeArea()
 
             VStack(alignment: .leading, spacing: 16) {
@@ -355,6 +422,13 @@ private struct PermissionsWindowView: View {
             .padding(.horizontal, 20)
             .padding(.bottom, 18)
         }
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.18), lineWidth: 0.9)
+                .ignoresSafeArea()
+        )
+        .environment(\.colorScheme, .dark)
+        .preferredColorScheme(.dark)
         .frame(width: 480, height: 380)
     }
 
@@ -367,9 +441,10 @@ private struct PermissionsWindowView: View {
             VStack(alignment: .leading, spacing: 3) {
                 Text("系统权限检查")
                     .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(Color.white.opacity(0.96))
                 Text("授予以下 macOS 隐私权限后，状态会自动刷新为绿色。")
                     .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Color.white.opacity(0.74))
             }
         }
     }
@@ -385,22 +460,23 @@ private struct PermissionsWindowView: View {
         HStack(spacing: 12) {
             ZStack {
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(Color.primary.opacity(0.08))
+                    .fill(Color.white.opacity(0.11))
                     .frame(width: 36, height: 36)
                 Image(systemName: icon)
                     .font(.system(size: 15, weight: .medium))
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(Color.white.opacity(0.92))
             }
 
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
                     Text(title)
                         .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(Color.white.opacity(0.96))
                     statusBadge(granted: granted)
                 }
                 Text(subtitle)
                     .font(.system(size: 11.5))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Color.white.opacity(0.72))
                     .lineLimit(1)
             }
 
@@ -409,10 +485,10 @@ private struct PermissionsWindowView: View {
             if granted {
                 Text("已就绪")
                     .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(.green)
+                    .foregroundStyle(Color(red: 0.42, green: 0.94, blue: 0.58))
                     .padding(.horizontal, 10)
                     .padding(.vertical, 4)
-                    .background(Capsule().fill(Color.green.opacity(0.14)))
+                    .background(Capsule().fill(Color.green.opacity(0.18)))
             } else {
                 Button(actionTitle, action: action)
                     .buttonStyle(.borderedProminent)
@@ -423,12 +499,12 @@ private struct PermissionsWindowView: View {
         .padding(.vertical, 10)
         .background(
             RoundedRectangle(cornerRadius: 13, style: .continuous)
-                .fill(Color.primary.opacity(0.055))
+                .fill(Color.white.opacity(0.08))
         )
         .overlay(
             RoundedRectangle(cornerRadius: 13, style: .continuous)
                 .strokeBorder(
-                    granted ? Color.green.opacity(0.28) : Color.orange.opacity(0.28),
+                    granted ? Color.green.opacity(0.36) : Color.orange.opacity(0.36),
                     lineWidth: 0.9
                 )
         )
@@ -441,7 +517,7 @@ private struct PermissionsWindowView: View {
             Text(granted ? "已授权" : "未授权")
                 .font(.system(size: 10.5, weight: .semibold))
         }
-        .foregroundStyle(granted ? Color.green : Color.orange)
+        .foregroundStyle(granted ? Color(red: 0.42, green: 0.94, blue: 0.58) : Color.orange)
     }
 
     private var footerBar: some View {
@@ -452,7 +528,7 @@ private struct PermissionsWindowView: View {
                     .frame(width: 7, height: 7)
                 Text(state.permissions.allGranted ? "所有核心权限均已就绪" : "正在实时监测权限变更…")
                     .font(.system(size: 11.5))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Color.white.opacity(0.76))
             }
             Spacer()
             Button {
