@@ -240,16 +240,69 @@ private struct AXElementBox: Hashable {
     }
 }
 
+/// Lightweight tree node model used for deterministic unit testing and pure selection logic
+/// of `AXInspector.selectDeepestLeaf(root:at:maxNodes:)`.
+public struct AXHitNode: Equatable, Sendable {
+    public let id: String
+    public let role: String
+    public let label: String
+    public let frame: CGRect
+    public let children: [AXHitNode]
+
+    public init(id: String, role: String, label: String = "", frame: CGRect, children: [AXHitNode] = []) {
+        self.id = id
+        self.role = role
+        self.label = label
+        self.frame = frame
+        self.children = children
+    }
+
+    public var area: CGFloat {
+        max(0, frame.width) * max(0, frame.height)
+    }
+}
+
+/// Diagnostic result of Electron/Chromium accessibility activation & bounded materialization retry.
+public struct ElectronActivationResult: Equatable, Sendable {
+    public let wasCached: Bool
+    public let setAttributeOrder: [String]
+    public let retryDelaysMs: [Int]
+    public let finalElementCount: Int
+
+    public init(wasCached: Bool, setAttributeOrder: [String], retryDelaysMs: [Int], finalElementCount: Int) {
+        self.wasCached = wasCached
+        self.setAttributeOrder = setAttributeOrder
+        self.retryDelaysMs = retryDelaysMs
+        self.finalElementCount = finalElementCount
+    }
+}
+
 /// Native macOS Accessibility (`AXUIElement`) inspector for UI tree enumeration,
 /// structured calendar/text reading, menu-bar actions, window management, and hit-testing.
 public final class AXInspector: @unchecked Sendable {
     public static let shared = AXInspector()
 
+    /// Hard per-IPC AX messaging timeout (0.25s) to reduce Electron/Teams freeze hangs from macOS default 6.0s.
+    public static let defaultMessagingTimeout: Float = 0.25
+
+    /// Bounded Electron/Chromium AX DOM materialization retry schedule (first access only).
+    public static let electronMaterializationRetryDelaysMs: [Int] = [60, 120]
+
+    /// Maximum DFS nodes inspected during `elementOrDeepest(at:)` coarse-container refinement.
+    public static let deepestHitMaxNodes: Int = 3000
+
+    /// Coarse AX container roles that trigger `elementOrDeepest(at:)` leaf-node refinement.
+    public static let coarseContainerRoles: Set<String> = [
+        "AXWindow", "AXGroup", "AXScrollArea", "AXSplitGroup", "AXWebArea",
+        "AXApplication", "AXSheet", "AXLayoutArea", "AXUnknown"
+    ]
+
     private let lock = NSLock()
     private var cachedElements: [UIElementInfo] = []
     private var cachedPID: pid_t = 0
     private var cachedAt: CFAbsoluteTime = 0
-    private var enabledAccessibilityPIDs: Set<pid_t> = []
+    private var cachedFrameGeneration: UInt64 = 0
+    private var enhancedPIDs: Set<pid_t> = []
     private let cacheTTL: CFAbsoluteTime = 4.0
     private let sparseElementThreshold: Int = 6
 
@@ -261,18 +314,76 @@ public final class AXInspector: @unchecked Sendable {
         "AXStaticText", "AXWebArea"
     ]
 
-    private init() {}
+    public init() {}
+
+    /// Applies the 0.25s anti-hang messaging timeout to any `AXUIElement` (`systemWide`, `appElement`, `windowElement`).
+    public static func applyMessagingTimeout(_ element: AXUIElement, timeout: Float = AXInspector.defaultMessagingTimeout) {
+        AXUIElementSetMessagingTimeout(element, timeout)
+    }
+
+    /// Identifies Electron / Chromium / WebView2 apps that need `AXManualAccessibility` -> `AXEnhancedUserInterface`
+    /// activation and bounded first-access materialization retries.
+    public static func isElectronOrChromiumApp(bundleID: String?, appName: String? = nil) -> Bool {
+        let bid = (bundleID ?? "").lowercased()
+        let name = (appName ?? "").lowercased()
+        let electronBundleMarkers = [
+            "com.microsoft.teams", "com.microsoft.vscode", "com.tinyspeck.slackmacgap",
+            "com.google.chrome", "com.microsoft.edgemac", "com.hnc.discord",
+            "notion.id", "md.obsidian", "com.figma.desktop", "com.linear",
+            "com.todesktop", "com.brave.browser", "company.thebrowser.browser",
+            "com.spotify.client", "org.chromium", "com.github.electron"
+        ]
+        if electronBundleMarkers.contains(where: { bid.hasPrefix($0) || bid.contains($0) }) {
+            return true
+        }
+        let nameMarkers = ["teams", "electron", "visual studio code", "vs code", "slack", "chrome", "edge", "discord", "cursor", "notion", "obsidian", "figma"]
+        return nameMarkers.contains(where: { name.contains($0) })
+    }
+
+    public func isEnhancedPID(_ pid: pid_t) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return enhancedPIDs.contains(pid)
+    }
+
+    public func resetEnhancedPIDs() {
+        lock.lock()
+        enhancedPIDs.removeAll()
+        lock.unlock()
+    }
 
     public func invalidateCache() {
         lock.lock()
         cachedElements = []
         cachedAt = 0
+        cachedFrameGeneration = 0
         lock.unlock()
     }
 
-    public func cachedElement(byID id: Int) -> UIElementInfo? {
+    public func cacheGeneration() -> UInt64 {
         lock.lock()
         defer { lock.unlock() }
+        return cachedFrameGeneration
+    }
+
+    /// Stores elements with an explicit frame generation (useful for both runtime caching and deterministic tests).
+    public func storeCachedElements(_ elements: [UIElementInfo], pid: pid_t, frameGeneration: UInt64) {
+        lock.lock()
+        cachedElements = elements
+        cachedPID = pid
+        cachedFrameGeneration = frameGeneration
+        cachedAt = elements.count > sparseElementThreshold ? CFAbsoluteTimeGetCurrent() : 0
+        lock.unlock()
+    }
+
+    /// Looks up a cached `#element_id`. When `expectedGeneration` is supplied, rejects stale caches whose
+    /// generation does not match `expectedGeneration`.
+    public func cachedElement(byID id: Int, expectedGeneration: UInt64? = nil) -> UIElementInfo? {
+        lock.lock()
+        defer { lock.unlock() }
+        if let expected = expectedGeneration, cachedFrameGeneration != expected {
+            return nil
+        }
         return cachedElements.first(where: { $0.id == id })
     }
 
@@ -282,17 +393,69 @@ public final class AXInspector: @unchecked Sendable {
         return (app.name, app.bundleID, app.pid)
     }
 
+    /// Pure cross-Space window deduplication merger preserving discovery order:
+    /// merges `kAXWindowsAttribute` + `kAXMainWindowAttribute` + `kAXFocusedWindowAttribute` +
+    /// focused element's `kAXWindowAttribute`.
+    public static func mergeCrossSpaceWindows<W>(
+        axWindows: [W],
+        mainWindow: W?,
+        focusedWindow: W?,
+        focusedElementWindow: W?,
+        isEqual: (W, W) -> Bool
+    ) -> [W] {
+        var candidates: [W] = axWindows
+        if let mainWindow { candidates.append(mainWindow) }
+        if let focusedWindow { candidates.append(focusedWindow) }
+        if let focusedElementWindow { candidates.append(focusedElementWindow) }
+
+        var merged: [W] = []
+        merged.reserveCapacity(candidates.count)
+        for win in candidates {
+            if !merged.contains(where: { isEqual($0, win) }) {
+                merged.append(win)
+            }
+        }
+        return merged
+    }
+
+    /// Returns all accessible windows for `appEl` across Spaces (merging `kAXWindowsAttribute`,
+    /// `kAXMainWindowAttribute`, `kAXFocusedWindowAttribute`, and focused element's `kAXWindowAttribute`,
+    /// deduplicated via `CFEqual`, with 0.25s timeout set on every returned window).
+    public func allWindows(for appEl: AXUIElement) -> [AXUIElement] {
+        Self.applyMessagingTimeout(appEl)
+        let axWins = copyElementArrayAttr(appEl, kAXWindowsAttribute)
+        let mainWin = copyElementAttr(appEl, kAXMainWindowAttribute)
+        let focusedWin = copyElementAttr(appEl, kAXFocusedWindowAttribute)
+        let focusedElWin: AXUIElement? = {
+            guard let focusedEl = copyElementAttr(appEl, kAXFocusedUIElementAttribute) else { return nil }
+            Self.applyMessagingTimeout(focusedEl)
+            return copyElementAttr(focusedEl, kAXWindowAttribute)
+        }()
+
+        let merged = Self.mergeCrossSpaceWindows(
+            axWindows: axWins,
+            mainWindow: mainWin,
+            focusedWindow: focusedWin,
+            focusedElementWindow: focusedElWin,
+            isEqual: { CFEqual($0, $1) }
+        )
+        for win in merged {
+            Self.applyMessagingTimeout(win)
+        }
+        return merged
+    }
+
     /// Returns the screen-coordinate bounding rectangle of the focused/main window
     /// for `pid` (defaulting to the active external frontmost app), falling back to
-    /// the topmost layer-0 window for that PID from `listWindows()`.
+    /// cross-Space merged AX windows and then `listWindows()`.
     public func activeWindowFrame(pid: pid_t? = nil) -> CGRect? {
         let targetPID = pid ?? frontmostApp().pid
         guard targetPID > 0, !ExternalAppTracker.shared.isSelfApp(pid: targetPID) else { return nil }
 
         if AXIsProcessTrusted() {
             let appEl = AXUIElementCreateApplication(targetPID)
-            if let win = copyElementAttr(appEl, kAXFocusedWindowAttribute)
-                ?? copyElementAttr(appEl, kAXMainWindowAttribute) {
+            Self.applyMessagingTimeout(appEl)
+            for win in allWindows(for: appEl) {
                 let rect = copyFrame(win)
                 if rect.width >= 60 && rect.height >= 40 {
                     return rect
@@ -306,28 +469,102 @@ public final class AXInspector: @unchecked Sendable {
         return nil
     }
 
+    /// Core testable Electron/Chromium activation + bounded 60ms/120ms retry state machine:
+    /// - First access: sets `AXManualAccessibility = true` BEFORE `AXEnhancedUserInterface = true`,
+    ///   caches `pid` in `enhancedPIDs`, and performs bounded 60ms then 120ms retries if the tree is sparse.
+    /// - Subsequent accesses (cache hit): zero attribute re-set and zero extra sleep wait.
+    public func activateAndCollectWithRetry(
+        pid: pid_t,
+        sparseThreshold: Int = 6,
+        allowRetrySleep: Bool = true,
+        setAttribute: (String) -> Void,
+        collectCount: () -> Int,
+        sleepMs: (Int) -> Void = { ms in usleep(useconds_t(max(0, ms) * 1000)) }
+    ) -> ElectronActivationResult {
+        lock.lock()
+        let alreadyEnhanced = enhancedPIDs.contains(pid)
+        if !alreadyEnhanced {
+            if enhancedPIDs.count > 256 {
+                enhancedPIDs.removeAll(keepingCapacity: true)
+            }
+            enhancedPIDs.insert(pid)
+        }
+        lock.unlock()
+
+        var setOrder: [String] = []
+        if !alreadyEnhanced {
+            // Order matters for Electron/Chromium: AXManualAccessibility first, then AXEnhancedUserInterface.
+            setAttribute("AXManualAccessibility")
+            setOrder.append("AXManualAccessibility")
+            setAttribute("AXEnhancedUserInterface")
+            setOrder.append("AXEnhancedUserInterface")
+        }
+
+        var count = collectCount()
+        var sleptDelays: [Int] = []
+
+        if !alreadyEnhanced && allowRetrySleep && count <= sparseThreshold {
+            for delayMs in Self.electronMaterializationRetryDelaysMs {
+                sleepMs(delayMs)
+                sleptDelays.append(delayMs)
+                let retried = collectCount()
+                if retried > count {
+                    count = retried
+                }
+                if count > sparseThreshold {
+                    break
+                }
+            }
+        }
+
+        return ElectronActivationResult(
+            wasCached: alreadyEnhanced,
+            setAttributeOrder: setOrder,
+            retryDelaysMs: sleptDelays,
+            finalElementCount: count
+        )
+    }
+
     @discardableResult
     private func enableAppAccessibility(_ appEl: AXUIElement, pid: pid_t) -> Bool {
-        // Enable WebKit/Chromium/Electron/Teams/Slack/VS Code accessibility trees
-        AXUIElementSetAttributeValue(appEl, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
-        AXUIElementSetAttributeValue(appEl, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        Self.applyMessagingTimeout(appEl)
         lock.lock()
-        if enabledAccessibilityPIDs.count > 256 {
-            enabledAccessibilityPIDs.removeAll(keepingCapacity: true)
+        let alreadyEnhanced = enhancedPIDs.contains(pid)
+        if !alreadyEnhanced {
+            if enhancedPIDs.count > 256 {
+                enhancedPIDs.removeAll(keepingCapacity: true)
+            }
+            enhancedPIDs.insert(pid)
         }
-        let isFirstEnable = enabledAccessibilityPIDs.insert(pid).inserted
         lock.unlock()
-        return isFirstEnable
+
+        if !alreadyEnhanced {
+            // First set AXManualAccessibility = true, then AXEnhancedUserInterface = true
+            AXUIElementSetAttributeValue(appEl, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+            AXUIElementSetAttributeValue(appEl, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+            return true
+        }
+        return false
     }
 
     /// Walks the frontmost (or given PID) window AX tree and returns indexed interactive elements.
-    public func inspectUI(pid: pid_t? = nil, displayRect: CGRect? = nil, maxElements: Int = 180) -> [UIElementInfo] {
+    public func inspectUI(
+        pid: pid_t? = nil,
+        displayRect: CGRect? = nil,
+        maxElements: Int = 180,
+        frameGeneration: UInt64? = nil
+    ) -> [UIElementInfo] {
         guard AXIsProcessTrusted() else { return [] }
         let targetPID = pid ?? frontmostApp().pid
         guard targetPID > 0, !ExternalAppTracker.shared.isSelfApp(pid: targetPID) else { return [] }
 
+        let activeGen = frameGeneration ?? ActionGate.shared.currentGeneration
+
         lock.lock()
-        if cachedPID == targetPID, !cachedElements.isEmpty, (CFAbsoluteTimeGetCurrent() - cachedAt) < cacheTTL {
+        if cachedPID == targetPID,
+           cachedFrameGeneration == activeGen,
+           !cachedElements.isEmpty,
+           (CFAbsoluteTimeGetCurrent() - cachedAt) < cacheTTL {
             let copy = cachedElements
             lock.unlock()
             return copy
@@ -335,13 +572,11 @@ public final class AXInspector: @unchecked Sendable {
         lock.unlock()
 
         let appEl = AXUIElementCreateApplication(targetPID)
-        let firstEnable = enableAppAccessibility(appEl, pid: targetPID)
+        Self.applyMessagingTimeout(appEl)
 
         func collectElements() -> [UIElementInfo] {
-            let root: AXUIElement = copyElementAttr(appEl, kAXFocusedWindowAttribute)
-                ?? copyElementAttr(appEl, kAXMainWindowAttribute)
-                ?? appEl
-
+            let windows = allWindows(for: appEl)
+            let roots: [AXUIElement] = windows.isEmpty ? [appEl] : [windows[0]]
             let focusedEl = copyElementAttr(appEl, kAXFocusedUIElementAttribute)
             var results: [UIElementInfo] = []
             var visited = 0
@@ -370,7 +605,6 @@ public final class AXInspector: @unchecked Sendable {
                 let onScreen = frame.width >= 4 && frame.height >= 4 && (displayRect == nil || frame.intersects(displayRect!))
 
                 if isUsefulRole && onScreen && (!combinedLabel.isEmpty || !val.isEmpty || role == "AXTextField" || role == "AXTextArea" || role == "AXSearchField") {
-                    // Skip giant container static text unless actionable
                     let isEditable = (role == "AXTextField" || role == "AXTextArea" || role == "AXSearchField" || role == "AXComboBox")
                     if role != "AXStaticText" || (!combinedLabel.isEmpty || !val.isEmpty) {
                         if role != "AXWebArea" {
@@ -400,30 +634,31 @@ public final class AXInspector: @unchecked Sendable {
                 }
             }
 
-            walk(root, depth: 0)
+            for root in roots {
+                Self.applyMessagingTimeout(root)
+                walk(root, depth: 0)
+            }
             return results
         }
 
-        var results = collectElements()
-
-        // Electron / Chromium / WebView2 apps (Teams, VS Code, Slack) materialize their accessibility DOM
-        // asynchronously after `AXManualAccessibility` is enabled for the first time. Give them ~90ms once.
-        if firstEnable && results.count <= sparseElementThreshold && !Thread.isMainThread {
-            usleep(90_000)
-            let retried = collectElements()
-            if retried.count > results.count {
-                results = retried
+        var results: [UIElementInfo] = []
+        _ = activateAndCollectWithRetry(
+            pid: targetPID,
+            sparseThreshold: sparseElementThreshold,
+            allowRetrySleep: !Thread.isMainThread,
+            setAttribute: { attr in
+                AXUIElementSetAttributeValue(appEl, attr as CFString, kCFBooleanTrue)
+            },
+            collectCount: {
+                let collected = collectElements()
+                if collected.count >= results.count {
+                    results = collected
+                }
+                return results.count
             }
-        }
+        )
 
-        lock.lock()
-        cachedElements = results
-        cachedPID = targetPID
-        // Avoid caching empty/sparse trees for the full 4s TTL so Electron apps get re-inspected fresh,
-        // while keeping `cachedElements` available for immediate `cachedElement(byID:)` lookups.
-        cachedAt = results.count > sparseElementThreshold ? CFAbsoluteTimeGetCurrent() : 0
-        lock.unlock()
-
+        storeCachedElements(results, pid: targetPID, frameGeneration: activeGen)
         return results
     }
 
@@ -439,7 +674,8 @@ public final class AXInspector: @unchecked Sendable {
         }.joined(separator: "\n")
     }
 
-    /// Reads full structured AX text from the focused window (especially fast & thorough on Calendar / Teams / Mail).
+    /// Reads full structured AX text from the focused/cross-Space merged windows
+    /// (especially fast & thorough on Calendar / Teams / Mail).
     public func readFullAXText(pid: pid_t? = nil, maxNodes: Int = 2500) -> String {
         guard AXIsProcessTrusted() else { return "" }
         let targetPID = pid ?? frontmostApp().pid
@@ -447,9 +683,9 @@ public final class AXInspector: @unchecked Sendable {
 
         let appEl = AXUIElementCreateApplication(targetPID)
         enableAppAccessibility(appEl, pid: targetPID)
-        let root = copyElementAttr(appEl, kAXFocusedWindowAttribute)
-            ?? copyElementAttr(appEl, kAXMainWindowAttribute)
-            ?? appEl
+        let windows = allWindows(for: appEl)
+        let root = windows.first ?? appEl
+        Self.applyMessagingTimeout(root)
 
         var lines: [String] = []
         var seen: Set<String> = []
@@ -475,13 +711,171 @@ public final class AXInspector: @unchecked Sendable {
         return lines.prefix(260).joined(separator: "\n")
     }
 
-    /// Probes which AX element exists at a global top-left screen coordinate (for closed-loop `hit_element` verification).
-    public func elementAt(screenPoint: CGPoint) -> String? {
+    /// Pure bounded-DFS deepest leaf selector used for testing and matching `elementOrDeepest(at:)`:
+    /// traverses at most `maxNodes` (default 3000) nodes and selects the smallest-area leaf node containing `point`.
+    public static func selectDeepestLeaf(
+        root: AXHitNode,
+        at point: CGPoint,
+        maxNodes: Int = AXInspector.deepestHitMaxNodes
+    ) -> (node: AXHitNode, visitedNodes: Int) {
+        let cap = max(1, maxNodes)
+        var visited = 0
+        var bestLeaf: AXHitNode?
+        var bestLeafArea: CGFloat = .greatestFiniteMagnitude
+        var bestLeafDepth = -1
+        var bestAny: AXHitNode = root
+        var bestAnyArea: CGFloat = root.area > 0 ? root.area : .greatestFiniteMagnitude
+        var bestAnyDepth = 0
+
+        func dfs(_ node: AXHitNode, depth: Int) {
+            if visited >= cap { return }
+            visited += 1
+
+            let hasValidFrame = node.frame.width > 0 && node.frame.height > 0
+            let containsPt = hasValidFrame && node.frame.contains(point)
+
+            // Prune non-empty bounding boxes that cannot contain the point (keep zero-size virtual wrappers)
+            if hasValidFrame && !containsPt && depth > 0 {
+                return
+            }
+
+            if containsPt {
+                let area = node.area
+                if area < bestAnyArea || (area == bestAnyArea && depth > bestAnyDepth) {
+                    bestAny = node
+                    bestAnyArea = area
+                    bestAnyDepth = depth
+                }
+            }
+
+            var childContained = false
+            for child in node.children {
+                if visited >= cap { break }
+                let cf = child.frame
+                let childValid = cf.width > 0 && cf.height > 0
+                if !childValid || cf.contains(point) {
+                    if childValid && cf.contains(point) {
+                        childContained = true
+                    }
+                    dfs(child, depth: depth + 1)
+                }
+            }
+
+            if containsPt && (node.children.isEmpty || !childContained) {
+                let area = node.area
+                let isBetter: Bool
+                if bestLeaf == nil {
+                    isBetter = true
+                } else if area < bestLeafArea {
+                    isBetter = true
+                } else if area == bestLeafArea {
+                    let currentCoarse = Self.coarseContainerRoles.contains(bestLeaf!.role)
+                    let candCoarse = Self.coarseContainerRoles.contains(node.role)
+                    if currentCoarse && !candCoarse {
+                        isBetter = true
+                    } else if currentCoarse == candCoarse && depth > bestLeafDepth {
+                        isBetter = true
+                    } else {
+                        isBetter = false
+                    }
+                } else {
+                    isBetter = false
+                }
+                if isBetter {
+                    bestLeaf = node
+                    bestLeafArea = area
+                    bestLeafDepth = depth
+                }
+            }
+        }
+
+        dfs(root, depth: 0)
+        return (bestLeaf ?? bestAny, visited)
+    }
+
+    /// Deepest AX hit-test at `screenPoint`:
+    /// Calls `AXUIElementCopyElementAtPosition(systemWide, x, y)` (with 0.25s timeout); if the returned
+    /// element is only a coarse container (`AXWindow`/`AXGroup`/`AXScrollArea`/etc.), executes a bounded
+    /// 3000-node DFS to select the smallest-area leaf control containing `screenPoint`.
+    public func elementOrDeepest(at screenPoint: CGPoint, maxNodes: Int = AXInspector.deepestHitMaxNodes) -> AXUIElement? {
         guard AXIsProcessTrusted() else { return nil }
         let sysWide = AXUIElementCreateSystemWide()
+        Self.applyMessagingTimeout(sysWide)
         var hit: AXUIElement?
         guard AXUIElementCopyElementAtPosition(sysWide, Float(screenPoint.x), Float(screenPoint.y), &hit) == .success,
-              let el = hit else { return nil }
+              let initial = hit else { return nil }
+
+        Self.applyMessagingTimeout(initial)
+        let initialRole = copyStringAttr(initial, kAXRoleAttribute) ?? ""
+        if !Self.coarseContainerRoles.contains(initialRole) {
+            return initial
+        }
+
+        let cap = max(1, maxNodes)
+        let deadline = CFAbsoluteTimeGetCurrent() + Double(Self.defaultMessagingTimeout)
+        var visited = 0
+        var bestLeaf: AXUIElement?
+        var bestLeafArea: CGFloat = .greatestFiniteMagnitude
+        var bestLeafDepth = -1
+        var bestAny: AXUIElement = initial
+        let initFrame = copyFrame(initial)
+        var bestAnyArea: CGFloat = (initFrame.width > 0 && initFrame.height > 0)
+            ? initFrame.width * initFrame.height
+            : .greatestFiniteMagnitude
+        var bestAnyDepth = 0
+
+        func dfs(_ el: AXUIElement, depth: Int) {
+            if visited >= cap || depth > 28 || CFAbsoluteTimeGetCurrent() > deadline { return }
+            visited += 1
+
+            let frame = copyFrame(el)
+            let hasValidFrame = frame.width > 0 && frame.height > 0
+            let containsPt = hasValidFrame && frame.contains(screenPoint)
+            if hasValidFrame && !containsPt && depth > 0 {
+                return
+            }
+
+            if containsPt {
+                let area = frame.width * frame.height
+                if area < bestAnyArea || (area == bestAnyArea && depth > bestAnyDepth) {
+                    bestAny = el
+                    bestAnyArea = area
+                    bestAnyDepth = depth
+                }
+            }
+
+            let children = copyChildren(el)
+            var childContained = false
+            for child in children {
+                if visited >= cap || CFAbsoluteTimeGetCurrent() > deadline { break }
+                let cf = copyFrame(child)
+                let childValid = cf.width > 0 && cf.height > 0
+                if !childValid || cf.contains(screenPoint) {
+                    if childValid && cf.contains(screenPoint) {
+                        childContained = true
+                    }
+                    dfs(child, depth: depth + 1)
+                }
+            }
+
+            if containsPt && (children.isEmpty || !childContained) {
+                let area = frame.width * frame.height
+                if bestLeaf == nil || area < bestLeafArea || (area == bestLeafArea && depth > bestLeafDepth) {
+                    bestLeaf = el
+                    bestLeafArea = area
+                    bestLeafDepth = depth
+                }
+            }
+        }
+
+        dfs(initial, depth: 0)
+        return bestLeaf ?? bestAny
+    }
+
+    /// Probes which AX element exists at a global top-left screen coordinate (for closed-loop `hit_element` verification),
+    /// using `elementOrDeepest(at:)` so coarse `AXWindow`/`AXGroup` containers resolve down to the true leaf control.
+    public func elementAt(screenPoint: CGPoint) -> String? {
+        guard let el = elementOrDeepest(at: screenPoint) else { return nil }
         let role = (copyStringAttr(el, kAXRoleAttribute) ?? "").replacingOccurrences(of: "AX", with: "")
         let label = [
             copyStringAttr(el, kAXTitleAttribute),
@@ -498,9 +892,11 @@ public final class AXInspector: @unchecked Sendable {
         }
         let targetPID = pid ?? frontmostApp().pid
         let appEl = AXUIElementCreateApplication(targetPID)
+        Self.applyMessagingTimeout(appEl)
         guard let menuBar = copyElementAttr(appEl, kAXMenuBarAttribute) else {
             return .failure(NSError(domain: "CopilotSkydive.AX", code: -2, userInfo: [NSLocalizedDescriptionKey: "无法读取应用菜单栏"]))
         }
+        Self.applyMessagingTimeout(menuBar)
         var current: AXUIElement = menuBar
         for (idx, step) in path.enumerated() {
             let needle = step.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
@@ -563,9 +959,11 @@ public final class AXInspector: @unchecked Sendable {
             return 0
         }
         let appEl = AXUIElementCreateApplication(pid)
-        let windows = copyElementArrayAttr(appEl, kAXWindowsAttribute)
+        Self.applyMessagingTimeout(appEl)
+        let windows = allWindows(for: appEl)
         var unminimizedCount = 0
         for win in windows {
+            Self.applyMessagingTimeout(win)
             if copyBoolAttr(win, kAXMinimizedAttribute) == true {
                 AXUIElementSetAttributeValue(win, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
                 AXUIElementPerformAction(win, kAXRaiseAction as CFString)
@@ -574,6 +972,7 @@ public final class AXInspector: @unchecked Sendable {
         }
         if unminimizedCount == 0,
            let primary = copyElementAttr(appEl, kAXMainWindowAttribute) ?? windows.first {
+            Self.applyMessagingTimeout(primary)
             AXUIElementPerformAction(primary, kAXRaiseAction as CFString)
             AXUIElementSetAttributeValue(primary, kAXMainAttribute as CFString, kCFBooleanTrue)
         }
@@ -601,7 +1000,9 @@ public final class AXInspector: @unchecked Sendable {
             }
             if AXIsProcessTrusted() {
                 let appEl = AXUIElementCreateApplication(target.pid)
-                for win in copyElementArrayAttr(appEl, kAXWindowsAttribute) {
+                Self.applyMessagingTimeout(appEl)
+                for win in allWindows(for: appEl) {
+                    Self.applyMessagingTimeout(win)
                     let wt = (copyStringAttr(win, kAXTitleAttribute) ?? "").lowercased()
                     if needleTitle.isEmpty || wt.contains(needleTitle) {
                         if copyBoolAttr(win, kAXMinimizedAttribute) == true {
@@ -628,7 +1029,9 @@ public final class AXInspector: @unchecked Sendable {
                    let running = DesktopActions.findRunningRegularApp(named: trimmedApp) {
                     usleep(180_000)
                     let appEl = AXUIElementCreateApplication(running.processIdentifier)
-                    for win in copyElementArrayAttr(appEl, kAXWindowsAttribute) {
+                    Self.applyMessagingTimeout(appEl)
+                    for win in allWindows(for: appEl) {
+                        Self.applyMessagingTimeout(win)
                         let wt = (copyStringAttr(win, kAXTitleAttribute) ?? "").lowercased()
                         if wt.contains(needleTitle) {
                             AXUIElementSetAttributeValue(win, kAXMinimizedAttribute as CFString, kCFBooleanFalse)

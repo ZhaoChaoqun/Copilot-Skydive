@@ -67,7 +67,12 @@ public actor RealtimeClient: RealtimeTransport {
     }
 
     /// Builds the `session.update` payload (exposed for deterministic unit tests).
-    public static func makeSessionUpdatePayload(config: EnvConfig, isVoiceLive: Bool) -> [String: Any] {
+    public static func makeSessionUpdatePayload(
+        config: EnvConfig,
+        isVoiceLive: Bool,
+        frontmostBundleID: String? = nil,
+        frontmostAppName: String? = nil
+    ) -> [String: Any] {
         var turnDetection: [String: Any] = [
             "type": isVoiceLive ? config.vadType : "server_vad",
             "silence_duration_ms": config.vadSilenceMs,
@@ -82,7 +87,10 @@ public actor RealtimeClient: RealtimeTransport {
 
         var sessionPayload: [String: Any] = [
             "modalities": ["text"],
-            "instructions": ToolSchemas.systemPrompt(),
+            "instructions": ToolSchemas.systemPrompt(
+                frontmostBundleID: frontmostBundleID,
+                frontmostAppName: frontmostAppName
+            ),
             "input_audio_format": "pcm16",
             "turn_detection": turnDetection,
             "tools": ToolSchemas.realtimeTools(),
@@ -151,7 +159,15 @@ public actor RealtimeClient: RealtimeTransport {
     // MARK: - Outbound protocol commands
 
     private func sendSessionUpdate(isVoiceLive: Bool) async throws {
-        try await sendJSON(Self.makeSessionUpdatePayload(config: config, isVoiceLive: isVoiceLive))
+        let front = AXInspector.shared.frontmostApp()
+        try await sendJSON(
+            Self.makeSessionUpdatePayload(
+                config: config,
+                isVoiceLive: isVoiceLive,
+                frontmostBundleID: front.bundleID,
+                frontmostAppName: front.name
+            )
+        )
     }
 
     public func appendAudioPCM16(_ pcmData: Data) async {
