@@ -211,9 +211,11 @@ public enum ElementGrounder {
         let checkDock: @Sendable (CGPoint) -> Bool = dockCheck ?? { isPointInLiveSystemDock($0) }
         let activeWindowScreenRect = AXInspector.shared.activeWindowFrame(pid: pid)
 
-        // 0. Direct element_id or "#12" shorthand (unless explicitly escalating to visual VLM)
+        // 0. Direct element_id or "#12" shorthand (unless explicitly escalating to visual VLM),
+        // strictly gated by the frame's monotonic generation so stale IDs from pre-mutation frames are rejected.
         if !escalate, let id = elementID ?? parseHashID(target) {
-            if let el = AXInspector.shared.cachedElement(byID: id) {
+            let expectedGen: UInt64? = frame.frameGeneration > 0 ? frame.frameGeneration : nil
+            if let el = AXInspector.shared.cachedElement(byID: id, expectedGeneration: expectedGen) {
                 let pt = CGPoint(x: el.frame.midX, y: el.frame.midY)
                 let imgPt = frame.geometry.toImage(screenX: pt.x, screenY: pt.y)
                 telemetry.logGrounding(
@@ -292,9 +294,14 @@ public enum ElementGrounder {
         let screenExcludes = excludeCoords.map { frame.geometry.toScreen(imgX: $0.x, imgY: $0.y) }
 
         // 2. AX tree match (run off MainActor/cooperative pool so Electron first-enable retry never stalls)
+        let expectedGen: UInt64? = frame.frameGeneration > 0 ? frame.frameGeneration : nil
         let axElements: [UIElementInfo] = await withCheckedContinuation { cont in
             DispatchQueue.global(qos: .userInitiated).async {
-                cont.resume(returning: AXInspector.shared.inspectUI(pid: pid, displayRect: frame.geometry.screenRect))
+                cont.resume(returning: AXInspector.shared.inspectUI(
+                    pid: pid,
+                    displayRect: frame.geometry.screenRect,
+                    frameGeneration: expectedGen
+                ))
             }
         }
         if let bestAX = rankAXElements(
