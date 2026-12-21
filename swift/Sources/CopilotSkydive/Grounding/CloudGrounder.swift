@@ -225,9 +225,15 @@ public final class CloudGrounder: @unchecked Sendable {
             contextLines.append("Active window region in screenshot pixels: x in [\(x0), \(x1)], y in [\(y0), \(y1)].")
         }
         if !isZoomCrop && !ElementGrounder.targetsSystemChrome(target) {
-            contextLines.append(
-                "IMPORTANT: Unless the target explicitly asks for the macOS Dock, Desktop, Menu bar, or switching to another application, NEVER click icons in the macOS Dock along the bottom edge of the screen — always look inside the active frontmost app window first. Note that UI labels may be in Chinese, English, or icon-only (for example, \"Calendar\" may match a \"Calendar\" button, a \"日历\" button, or a sidebar calendar icon inside the active app)."
-            )
+            if activeWindowImageRect == nil {
+                contextLines.append(
+                    "WARNING: No visible window for the active frontmost app was detected on this display. NEVER click icons in the macOS Dock along the screen edges (bottom, left, or right) as a substitute. If the target app interface is not visibly open in this screenshot, directly reply {\"found\": false}."
+                )
+            } else {
+                contextLines.append(
+                    "IMPORTANT: Unless the target explicitly asks for the macOS Dock, Desktop, Menu bar, or switching to another application, NEVER click icons in the macOS Dock along the screen edges (bottom, left, or right) — always look inside the active frontmost app window first. Note that UI labels may be in Chinese, English, or icon-only (for example, \"Calendar\" may match a \"Calendar\" button, a \"日历\" button, or a sidebar calendar icon inside the active app)."
+                )
+            }
         }
         if !excludeCoords.isEmpty {
             let pts = excludeCoords.map { "(\(Int(round($0.x))), \(Int(round($0.y))))" }.joined(separator: ", ")
@@ -235,7 +241,7 @@ public final class CloudGrounder: @unchecked Sendable {
         }
 
         let extra = contextLines.isEmpty ? "" : "\n" + contextLines.joined(separator: "\n")
-        return base + extra + "\nReply with ONLY valid JSON: {\"x\": <int>, \"y\": <int>}. If truly not visible, reply {\"x\": -1, \"y\": -1}."
+        return base + extra + "\nReply with ONLY valid JSON: {\"x\": <int>, \"y\": <int>}. If truly not visible, reply {\"found\": false}."
     }
 
     /// Parses the first `{...}` JSON object in a VLM reply and extracts non-negative `(x, y)` coordinates.
@@ -247,8 +253,13 @@ public final class CloudGrounder: @unchecked Sendable {
         }
         let snippet = String(text[range])
         guard let data = snippet.data(using: .utf8),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let xNum = obj["x"] as? NSNumber,
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        if let found = obj["found"] as? Bool, !found {
+            return nil
+        }
+        guard let xNum = obj["x"] as? NSNumber,
               let yNum = obj["y"] as? NSNumber else {
             return nil
         }
@@ -267,12 +278,17 @@ public final class CloudGrounder: @unchecked Sendable {
         excludeCoords: [CGPoint] = [],
         frontmostApp: String? = nil,
         activeWindowImageRect: CGRect? = nil,
-        telemetry: TelemetryLogger = .shared
+        telemetry: TelemetryLogger = .shared,
+        geometry: DisplayGeometry? = nil,
+        activeWindowScreenRect: CGRect? = nil,
+        dockCheck: (@Sendable (CGPoint) -> Bool)? = nil,
+        groundScreenshot: String? = nil
     ) async -> Result? {
         let deployments = Self.resolveDeployments(from: config.grounderDeployment)
         guard !deployments.isEmpty else { return nil }
 
         let t0 = CFAbsoluteTimeGetCurrent()
+        let activeWinKnown = (geometry != nil || activeWindowScreenRect != nil)
         for dep in deployments {
             do {
                 guard let coarse = try await askVLM(
@@ -284,6 +300,18 @@ public final class CloudGrounder: @unchecked Sendable {
                     frontmostApp: frontmostApp,
                     activeWindowImageRect: activeWindowImageRect
                 ) else {
+                    let ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+                    telemetry.logGrounding(
+                        target: target,
+                        source: "cloud-vlm:\(dep)",
+                        ms: ms,
+                        ok: false,
+                        activeWindow: activeWindowScreenRect,
+                        activeWindowKnown: activeWinKnown,
+                        screenshot: groundScreenshot,
+                        escalate: refine,
+                        error: "not_found"
+                    )
                     continue
                 }
 
@@ -336,6 +364,10 @@ public final class CloudGrounder: @unchecked Sendable {
 
                 let ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
                 let excludePayload = excludeCoords.map { ["x": Int(round($0.x)), "y": Int(round($0.y))] }
+                let screenPt = geometry?.toScreen(imgX: finalPoint.x, imgY: finalPoint.y)
+                let inDock: Bool? = screenPt.map { pt in
+                    dockCheck?(pt) ?? ElementGrounder.isPointInLiveSystemDock(pt)
+                }
                 telemetry.logGrounding(
                     target: target,
                     source: didRefine ? "cloud-vlm-zoom:\(dep)" : "cloud-vlm:\(dep)",
@@ -343,6 +375,12 @@ public final class CloudGrounder: @unchecked Sendable {
                     ok: true,
                     x: finalPoint.x,
                     y: finalPoint.y,
+                    screenX: screenPt.map { Double($0.x) },
+                    screenY: screenPt.map { Double($0.y) },
+                    activeWindow: activeWindowScreenRect,
+                    activeWindowKnown: activeWinKnown,
+                    inDock: inDock,
+                    screenshot: groundScreenshot,
                     escalate: refine,
                     imgX: finalPoint.x,
                     imgY: finalPoint.y,
@@ -359,6 +397,9 @@ public final class CloudGrounder: @unchecked Sendable {
                     source: "cloud-vlm:\(dep)",
                     ms: ms,
                     ok: false,
+                    activeWindow: activeWindowScreenRect,
+                    activeWindowKnown: activeWinKnown,
+                    screenshot: groundScreenshot,
                     escalate: refine,
                     error: error.localizedDescription,
                     excludeCoords: excludePayload,

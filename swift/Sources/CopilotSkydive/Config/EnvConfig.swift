@@ -110,6 +110,8 @@ public struct EnvConfig: Sendable {
     public var telemetryEnabled: Bool { (self["SKYDIVE_TELEMETRY"] ?? "1") != "0" }
     public var telemetryDir: String? { self["SKYDIVE_TELEMETRY_DIR"] }
     public var telemetryKeepText: Bool { (self["SKYDIVE_TELEMETRY_TEXT"] ?? "1") != "0" }
+    public var telemetrySaveScreenshots: Bool { (self["SKYDIVE_TELEMETRY_SCREENSHOTS"] ?? "1") != "0" }
+    public var dbPath: String? { self["SKYDIVE_DB_PATH"] }
     public var autoRecord: Bool { bool("SKYDIVE_AUTO_RECORD", default: true) }
     public var recordDir: String? { self["SKYDIVE_RECORD_DIR"] }
     public var recordAudio: Bool { bool("SKYDIVE_RECORD_AUDIO", default: true) }

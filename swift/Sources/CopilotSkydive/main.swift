@@ -31,15 +31,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var permissionsWindow: PermissionsWindowController!
 
     private var demoVariant: String?
+    private var evalOptions: EvalCLIOptions?
 
-    init(demoVariant: String?) {
+    init(demoVariant: String?, evalOptions: EvalCLIOptions?) {
         self.demoVariant = demoVariant
+        self.evalOptions = evalOptions
         super.init()
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        // Show in the macOS Dock (like native ChatGPT Skydive) while keeping floating overlays non-activating
-        NSApp.setActivationPolicy(AppLifecycle.activationPolicy)
+        // In automated --eval mode, stay .accessory so launching the runner never steals focus
+        // from the target desktop app under test; otherwise use .regular for normal Dock UX.
+        NSApp.setActivationPolicy(evalOptions != nil ? .accessory : AppLifecycle.activationPolicy)
         ExternalAppTracker.shared.startObserving()
 
         session = AgentSession(state: state)
@@ -97,6 +100,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.composerPanel.focusTextInput()
             }
         )
+
+        if let evalOptions {
+            canvasPanel.show()
+            agentCursorPanel.show()
+            if !evalOptions.dryRun {
+                state.refreshPermissions()
+                if state.permissions.screenRecording {
+                    ScreenCaptureManager.shared.warmUp()
+                }
+            }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let runner = EvalRunner(
+                    state: self.state,
+                    session: self.session,
+                    composerPanel: self.composerPanel,
+                    options: evalOptions
+                )
+                do {
+                    let report = try await runner.run()
+                    self.session.shutdown()
+                    exit(report.failedCases == 0 ? 0 : 1)
+                } catch {
+                    let msg = "[CopilotSkydive Eval] Fatal error: \(error.localizedDescription)\n"
+                    if let data = msg.data(using: .utf8) {
+                        FileHandle.standardError.write(data)
+                    }
+                    self.session.shutdown()
+                    exit(2)
+                }
+            }
+            return
+        }
 
         composerPanel.show()
         canvasPanel.show()
@@ -156,10 +192,11 @@ private func parseDemoVariant(from args: [String]) -> String? {
 
 let args = CommandLine.arguments
 let demoVariant = parseDemoVariant(from: args)
+let evalOptions = EvalCLIOptions.parse(arguments: args)
 
 MainActor.assumeIsolated {
     let app = NSApplication.shared
-    let delegate = AppDelegate(demoVariant: demoVariant)
+    let delegate = AppDelegate(demoVariant: demoVariant, evalOptions: evalOptions)
     app.delegate = delegate
     app.run()
 }
