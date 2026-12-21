@@ -135,9 +135,7 @@ private struct NotesWindowView: View {
 
     private func headerBar(palette: GlassPalette) -> some View {
         HStack(spacing: 10) {
-            Image(systemName: "note.text")
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(palette.iconPrimary)
+            BrandMarkView(phase: .idle, audioLevel: 0, size: 24, showPhaseRing: false)
             Text("历史笔记与摘要")
                 .font(.system(size: 15, weight: .semibold, design: .rounded))
                 .foregroundStyle(palette.primaryText)
@@ -176,9 +174,8 @@ private struct NotesWindowView: View {
     private func emptyState(palette: GlassPalette) -> some View {
         VStack(spacing: 12) {
             Spacer()
-            Image(systemName: "sparkles")
-                .font(.system(size: 36, weight: .light))
-                .foregroundStyle(palette.iconMuted)
+            BrandMarkView(phase: .idle, audioLevel: 0, size: 40, showPhaseRing: false)
+                .opacity(0.9)
             Text("暂无历史笔记")
                 .font(.system(size: 15, weight: .semibold, design: .rounded))
                 .foregroundStyle(palette.primaryText)
@@ -229,10 +226,8 @@ private struct NotesWindowView: View {
                 Divider()
                     .overlay(palette.hairline)
                 HStack(alignment: .top, spacing: 8) {
-                    Image(systemName: "sparkles")
-                        .font(.system(size: 11))
-                        .foregroundStyle(palette.accentBlue)
-                        .padding(.top, 2)
+                    BrandMarkView(phase: .idle, audioLevel: 0, size: 15, showPhaseRing: false)
+                        .padding(.top, 1)
                     Text(note.assistantReply)
                         .font(.system(size: 13))
                         .foregroundStyle(palette.primaryText)
@@ -472,14 +467,17 @@ private struct PermissionsWindowView: View {
 
     private func headerSection(palette: GlassPalette) -> some View {
         HStack(spacing: 12) {
-            Image(systemName: state.permissions.allGranted ? "checkmark.shield.fill" : "exclamationmark.shield.fill")
-                .font(.system(size: 28, weight: .medium))
-                .foregroundStyle(state.permissions.allGranted ? palette.accentGreen : palette.accentAmber)
+            BrandMarkView(phase: .idle, audioLevel: 0, size: 24, showPhaseRing: false)
 
             VStack(alignment: .leading, spacing: 3) {
-                Text("系统权限检查")
-                    .font(.system(size: 16, weight: .semibold, design: .rounded))
-                    .foregroundStyle(palette.primaryText)
+                HStack(spacing: 6) {
+                    Text("系统权限检查")
+                        .font(.system(size: 16, weight: .semibold, design: .rounded))
+                        .foregroundStyle(palette.primaryText)
+                    Image(systemName: state.permissions.allGranted ? "checkmark.shield.fill" : "exclamationmark.shield.fill")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(state.permissions.allGranted ? palette.accentGreen : palette.accentAmber)
+                }
                 Text("授予以下 macOS 隐私权限后，状态会自动刷新为绿色。")
                     .font(.system(size: 12))
                     .foregroundStyle(palette.secondaryText)

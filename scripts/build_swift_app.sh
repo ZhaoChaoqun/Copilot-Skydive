@@ -26,12 +26,26 @@ mkdir -p "$MACOS_DIR" "$RES_DIR"
 cp "$SWIFT_BIN" "$MACOS_DIR/CopilotSkydive"
 chmod +x "$MACOS_DIR/CopilotSkydive"
 
-# 2. Generate macOS 26/27 layered Liquid Glass AppIcon (Assets.car + AppIcon.icns) at build time
+# 2. Generate macOS AppIcon (Assets.car + AppIcon.icns) and bundle BrandIcon.png for unified UI badges
 PYTHON_BIN="${SKYDIVE_PYTHON:-$PROJECT_DIR/.venv/bin/python}"
 if [[ ! -x "$PYTHON_BIN" ]] || ! "$PYTHON_BIN" -c "import PIL" 2>/dev/null; then
     PYTHON_BIN="$(command -v python3 || true)"
 fi
-if [[ -n "$PYTHON_BIN" && -f "$PROJECT_DIR/scripts/generate_icon.py" ]]; then
+if [[ -n "$PYTHON_BIN" && -f "$PROJECT_DIR/assets/brand_icon_source.jpeg" && -f "$PROJECT_DIR/scripts/import_brand_icon.py" ]]; then
+    "$PYTHON_BIN" "$PROJECT_DIR/scripts/import_brand_icon.py" \
+        "$PROJECT_DIR/assets/brand_icon_source.jpeg" \
+        --out-png "$PROJECT_DIR/assets/brand_icon.png" \
+        --out-mark-png "$RES_DIR/BrandIcon.png" \
+        --icns "$RES_DIR/AppIcon.icns" \
+        --assets-dir "$RES_DIR"
+    cp "$RES_DIR/BrandIcon.png" "$PROJECT_DIR/assets/brand_mark.png"
+elif [[ -n "$PYTHON_BIN" && -f "$PROJECT_DIR/assets/brand_icon.png" && -f "$PROJECT_DIR/scripts/import_brand_icon.py" ]]; then
+    "$PYTHON_BIN" "$PROJECT_DIR/scripts/import_brand_icon.py" \
+        "$PROJECT_DIR/assets/brand_icon.png" \
+        --out-mark-png "$RES_DIR/BrandIcon.png" \
+        --icns "$RES_DIR/AppIcon.icns" \
+        --assets-dir "$RES_DIR"
+elif [[ -n "$PYTHON_BIN" && -f "$PROJECT_DIR/scripts/generate_icon.py" ]]; then
     "$PYTHON_BIN" "$PROJECT_DIR/scripts/generate_icon.py" "$RES_DIR/AppIcon.icns" --assets-dir "$RES_DIR" || true
 fi
 

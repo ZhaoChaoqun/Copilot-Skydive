@@ -798,7 +798,6 @@ private struct AnswerPlatterRootView: View {
     let onHeightMeasured: (CGFloat) -> Void
 
     @State private var copiedRecently = false
-    @State private var dotPulse = false
     @State private var isHoveringCopy = false
     @State private var isHoveringClose = false
 
@@ -826,18 +825,12 @@ private struct AnswerPlatterRootView: View {
         VStack(alignment: .leading, spacing: 0) {
             // Header
             HStack(spacing: 8) {
-                ZStack {
-                    if isStreamingPhase {
-                        Circle()
-                            .fill(dotColor.opacity(dotPulse ? 0.16 : 0.48))
-                            .frame(width: 14, height: 14)
-                            .scaleEffect(dotPulse ? 1.35 : 0.85)
-                    }
-                    Circle()
-                        .fill(dotColor)
-                        .frame(width: 7, height: 7)
-                }
-                .frame(width: 14, height: 14)
+                BrandMarkView(
+                    phase: state.phase,
+                    audioLevel: state.audioRMS,
+                    size: 22,
+                    showPhaseRing: false
+                )
 
                 Text("Copilot Skydive")
                     .font(.system(size: 13, weight: .semibold, design: .rounded))
@@ -973,11 +966,6 @@ private struct AnswerPlatterRootView: View {
         .padding(.top, padTop)
         .padding(.bottom, padBottom)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .onAppear {
-            withAnimation(.easeInOut(duration: 1.0).repeatForever(autoreverses: true)) {
-                dotPulse = true
-            }
-        }
     }
 
     private func copyAnswerToPasteboard() {
