@@ -79,11 +79,11 @@ public struct AudioZeroPCMWatchdog: Sendable, Equatable {
 /// Capture-only macOS CoreAudio microphone engine for silent text-HUD mode:
 /// - Captures microphone audio without `VoiceProcessingIO` or any playback graph
 ///   (avoids the Apple Silicon 9-channel `AUVPAggregate` silent-PCM bug).
-/// - Resamples mono or multi-channel input cleanly to 24 kHz mono PCM16 (100 ms chunks).
+/// - Resamples mono or multi-channel input cleanly to 24 kHz mono PCM16 (40 ms chunks).
 /// - Drives 60 Hz vDSP RMS/peak HUD metering, mute state, and `.AVAudioEngineConfigurationChange` recovery.
 public final class AudioCaptureEngine: @unchecked Sendable {
     public static let targetSampleRate: Double = 24000.0
-    public static let chunkBytes: Int = 2400 * 2 // 100 ms @ 24 kHz PCM16 mono
+    public static let chunkBytes: Int = 960 * 2 // 40 ms @ 24 kHz PCM16 mono
 
     private let lock = NSLock()
     private static let engineQueueKey = DispatchSpecificKey<UInt8>()
@@ -197,7 +197,7 @@ public final class AudioCaptureEngine: @unchecked Sendable {
         pendingPCM.removeAll(keepingCapacity: false)
         lock.unlock()
 
-        let tapFrames = AVAudioFrameCount(max(512, Int(inputFormat.sampleRate * 0.035)))
+        let tapFrames = AVAudioFrameCount(max(512, Int(inputFormat.sampleRate * 0.020)))
         inputNode.removeTap(onBus: 0)
         inputNode.installTap(onBus: 0, bufferSize: tapFrames, format: inputFormat) { [weak self] buffer, _ in
             self?.processInputBuffer(buffer, captureConverter: captureConverter)

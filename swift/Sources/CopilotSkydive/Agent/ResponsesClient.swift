@@ -1057,10 +1057,13 @@ public actor ResponsesClient: RealtimeTransport {
 
     // MARK: - Reasoning Effort & Introspection
 
-    /// Recommended effort heuristic: `.none` (fast mode, 0 reasoning tokens) by default;
-    /// `.low` when retrying after a failed step or handling multi-step planning.
+    /// Always returns `.none` to keep `reasoning.effort` locked across the entire session.
+    /// Dynamically toggling `reasoning.effort` (e.g. `.none` -> `.low` -> `.none`) mid-session
+    /// invalidates Azure's server-side KV Prompt Cache to 0%, adding +600–1,500 ms per turn.
     public static func recommendedEffort(isRetry: Bool = false, multiStepHint: Bool = false) -> ResponsesReasoningEffort {
-        (isRetry || multiStepHint) ? .low : .none
+        _ = isRetry
+        _ = multiStepHint
+        return .none
     }
 
     public nonisolated func recommendedEffort(isRetry: Bool = false, multiStepHint: Bool = false) -> ResponsesReasoningEffort {
@@ -1400,6 +1403,7 @@ public actor ResponsesClient: RealtimeTransport {
                 request: request,
                 usedPreviousResponseID: previousResponseID,
                 allowPreviousResponseIDFallback: true,
+                allowTransientRetry: true,
                 generation: generation,
                 executor: executor
             )
@@ -1450,6 +1454,7 @@ public actor ResponsesClient: RealtimeTransport {
         request: URLRequest,
         usedPreviousResponseID: String?,
         allowPreviousResponseIDFallback: Bool,
+        allowTransientRetry: Bool,
         generation: UInt64,
         executor: ResponsesStreamExecutor
     ) async throws {
@@ -1471,6 +1476,22 @@ public actor ResponsesClient: RealtimeTransport {
                 if activeStreamGeneration == generation {
                     rollbackInFlightResponseItems()
                 }
+                return
+            }
+            if allowTransientRetry && Self.isTransientTransportError(error) {
+                telemetry.logEvent("responses.transient_transport_retry", fields: [
+                    "stage": "connect",
+                    "error": String(error.localizedDescription.prefix(160))
+                ])
+                let retryExecutor = resetConnectionPoolForRetry()
+                try await runStreamingRequest(
+                    request: request,
+                    usedPreviousResponseID: usedPreviousResponseID,
+                    allowPreviousResponseIDFallback: allowPreviousResponseIDFallback,
+                    allowTransientRetry: false,
+                    generation: generation,
+                    executor: retryExecutor
+                )
                 return
             }
             inFlightResponseAppendedIndices.removeAll()
@@ -1526,6 +1547,7 @@ public actor ResponsesClient: RealtimeTransport {
                     request: fallbackRequest,
                     usedPreviousResponseID: nil,
                     allowPreviousResponseIDFallback: false,
+                    allowTransientRetry: allowTransientRetry,
                     generation: generation,
                     executor: executor
                 )
@@ -1543,6 +1565,7 @@ public actor ResponsesClient: RealtimeTransport {
         var turnResponseID: String?
         var turnCompletedCleanly = false
         var turnSawError = false
+        var emittedAnyDelta = false
         do {
             for try await chunk in streamResponse.chunks {
                 if Task.isCancelled || activeStreamGeneration != generation {
@@ -1558,6 +1581,11 @@ public actor ResponsesClient: RealtimeTransport {
                             rollbackInFlightResponseItems()
                         }
                         return
+                    }
+                    if case .assistantTextDelta = event {
+                        emittedAnyDelta = true
+                    } else if case .assistantTextDone = event {
+                        emittedAnyDelta = true
                     }
                     handleParsedEvent(
                         event,
@@ -1580,6 +1608,11 @@ public actor ResponsesClient: RealtimeTransport {
                         rollbackInFlightResponseItems()
                     }
                     return
+                }
+                if case .assistantTextDelta = event {
+                    emittedAnyDelta = true
+                } else if case .assistantTextDone = event {
+                    emittedAnyDelta = true
                 }
                 handleParsedEvent(
                     event,
@@ -1611,12 +1644,70 @@ public actor ResponsesClient: RealtimeTransport {
                 }
                 return
             }
+            if allowTransientRetry && !emittedAnyDelta && Self.isTransientTransportError(error) {
+                telemetry.logEvent("responses.transient_transport_retry", fields: [
+                    "stage": "pre_delta_stream",
+                    "error": String(error.localizedDescription.prefix(160))
+                ])
+                let retryExecutor = resetConnectionPoolForRetry()
+                try await runStreamingRequest(
+                    request: request,
+                    usedPreviousResponseID: usedPreviousResponseID,
+                    allowPreviousResponseIDFallback: allowPreviousResponseIDFallback,
+                    allowTransientRetry: false,
+                    generation: generation,
+                    executor: retryExecutor
+                )
+                return
+            }
             inFlightResponseAppendedIndices.removeAll()
             resetServerChain()
             telemetry.logError(error.localizedDescription, context: "ResponsesClient.stream")
             eventHandler?(.error(error.localizedDescription))
             throw error
         }
+    }
+
+    private func resetConnectionPoolForRetry() -> ResponsesStreamExecutor {
+        if let override = streamExecutorOverride {
+            return override
+        }
+        streamBridge?.invalidate()
+        streamBridge = nil
+        lastConnectionActivityAt = nil
+        let freshBridge = ensureStreamBridge()
+        return { request in
+            try await freshBridge.execute(request)
+        }
+    }
+
+    public static func isTransientTransportError(_ error: Error) -> Bool {
+        if let urlError = error as? URLError {
+            switch urlError.code {
+            case .networkConnectionLost, .cannotConnectToHost, .timedOut:
+                return true
+            default:
+                break
+            }
+        }
+        let nsError = error as NSError
+        if nsError.domain == NSURLErrorDomain {
+            switch nsError.code {
+            case URLError.networkConnectionLost.rawValue,
+                 URLError.cannotConnectToHost.rawValue,
+                 URLError.timedOut.rawValue:
+                return true
+            default:
+                break
+            }
+        }
+        if nsError.domain == NSPOSIXErrorDomain && nsError.code == Int(ECONNRESET) {
+            return true
+        }
+        if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? Error {
+            return isTransientTransportError(underlying)
+        }
+        return false
     }
 
     private func handleParsedEvent(

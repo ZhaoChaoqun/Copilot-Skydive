@@ -151,28 +151,115 @@ public struct CapturedFrame: @unchecked Sendable {
     }
 }
 
+/// Reusable thread-safe cache for per-display `SCContentFilter` entries, automatically invalidated
+/// whenever `NSApplication.didChangeScreenParametersNotification` fires or the target display changes.
+/// Eliminates the 35–90 ms `SCShareableContent` full-desktop XPC scan on every screenshot.
+public final class DisplayContentFilterCache<Entry>: @unchecked Sendable {
+    private let lock = NSLock()
+    private let notificationCenter: NotificationCenter
+    private var screenObserver: NSObjectProtocol?
+    private var cachedDisplayID: CGDirectDisplayID = 0
+    private var cachedEntry: Entry?
+    private var cachedExcludedSelf: Bool = false
+
+    public init(notificationCenter: NotificationCenter = .default) {
+        self.notificationCenter = notificationCenter
+        self.screenObserver = notificationCenter.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.invalidate()
+        }
+    }
+
+    deinit {
+        if let observer = screenObserver {
+            notificationCenter.removeObserver(observer)
+        }
+    }
+
+    /// Returns the cached entry only when it matches `displayID` and excludes our own process.
+    public func entry(for displayID: CGDirectDisplayID) -> Entry? {
+        lock.withLock {
+            guard cachedDisplayID == displayID, cachedExcludedSelf, let entry = cachedEntry else {
+                return nil
+            }
+            return entry
+        }
+    }
+
+    /// Stores `entry` for `displayID`, replacing any prior display's entry.
+    public func store(_ entry: Entry, for displayID: CGDirectDisplayID, excludedSelf: Bool) {
+        lock.withLock {
+            cachedDisplayID = displayID
+            cachedEntry = entry
+            cachedExcludedSelf = excludedSelf
+        }
+    }
+
+    /// Clears the cached filter so the next capture rebuilds it via `SCShareableContent`.
+    public func invalidate() {
+        lock.withLock {
+            cachedDisplayID = 0
+            cachedEntry = nil
+            cachedExcludedSelf = false
+        }
+    }
+
+    public var currentCachedDisplayID: CGDirectDisplayID? {
+        lock.withLock {
+            cachedEntry != nil ? cachedDisplayID : nil
+        }
+    }
+
+    /// Returns a cached entry for `displayID` when valid, or runs `build()` once and caches it.
+    public func getOrBuild(
+        for displayID: CGDirectDisplayID,
+        build: () async throws -> (entry: Entry, excludedSelf: Bool)
+    ) async throws -> (entry: Entry, excludedSelf: Bool, fromCache: Bool) {
+        if let hit = entry(for: displayID) {
+            return (hit, true, true)
+        }
+        let built = try await build()
+        store(built.entry, for: displayID, excludedSelf: built.excludedSelf)
+        return (built.entry, built.excludedSelf, false)
+    }
+}
+
 /// High-performance native macOS screen capture powered by `ScreenCaptureKit`.
-/// Maintains a low-FPS persistent `SCStream` hot-frame cache (excluding our own app windows)
-/// for near-zero-latency captures, with instant `SCScreenshotManager` fallback and on-demand
-/// 1600px high-detail inspection mode.
+/// Maintains a 15 fps persistent `SCStream` hot-frame cache (excluding our own app windows)
+/// and caches `SCContentFilter` per display for near-zero-latency captures, with instant
+/// `SCScreenshotManager` fallback and on-demand 1600px high-detail inspection mode.
 public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     public static let shared = ScreenCaptureManager()
 
     public static let defaultMaxWidth: Int = 1024
     public static let highDetailMaxWidth: Int = 1600
+    public static let defaultStreamFrameRate: Int = 15
+    public static let faceTrackingStreamFrameRate: Int = 30
+
+    private struct CachedDisplayFilter: @unchecked Sendable {
+        let displayID: CGDirectDisplayID
+        let filter: SCContentFilter
+        let logicalWidth: Int
+        let logicalHeight: Int
+        let excludedSelf: Bool
+    }
 
     private let maxSendWidth: Int = ScreenCaptureManager.defaultMaxWidth
     private let jpegQuality: CGFloat = 0.65
     private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
     private let streamQueue = DispatchQueue(label: "com.copilot.skydive.sck", qos: .userInteractive)
     private let lock = NSLock()
+    private let contentFilterCache = DisplayContentFilterCache<CachedDisplayFilter>()
 
     private var stream: SCStream?
     private var streamDisplayID: CGDirectDisplayID = 0
     private var streamPixelWidth: Int = 0
     private var streamExcludedSelf: Bool = false
     private var currentStreamConfig: SCStreamConfiguration?
-    private var desiredFrameRate: Int = 6
+    private var desiredFrameRate: Int = ScreenCaptureManager.defaultStreamFrameRate
     private var pixelBufferListener: (@Sendable (CVPixelBuffer) -> Void)?
     private var latestPixelBuffer: CVPixelBuffer?
     private var latestTimestamp: CFAbsoluteTime = 0
@@ -180,6 +267,16 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
 
     private override init() {
         super.init()
+    }
+
+    /// Current target frame rate for the persistent `SCStream` (15 fps default, 30 fps while face tracking).
+    public var currentDesiredFrameRate: Int {
+        lock.withLock { desiredFrameRate }
+    }
+
+    /// Invalidates the cached `SCContentFilter` (normally triggered automatically on display change).
+    public func invalidateContentFilterCache() {
+        contentFilterCache.invalidate()
     }
 
     /// Returns `true` only when an existing persistent `SCStream` matches `targetDisplayID` AND
@@ -242,15 +339,23 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
         }
     }
 
+    /// Pure FPS resolver for the persistent `SCStream`: 15 fps default, boosted to `requestedFPS` (clamped 15...60)
+    /// while live Vision face-tracking is active.
+    public static func resolvedStreamFrameRate(liveTrackingEnabled: Bool, requestedFPS: Int = faceTrackingStreamFrameRate) -> Int {
+        liveTrackingEnabled
+            ? max(defaultStreamFrameRate, min(60, requestedFPS))
+            : defaultStreamFrameRate
+    }
+
     /// Dynamically boosts the existing persistent `SCStream` to `fps` (default 30fps) and forwards
     /// live `CVPixelBuffer` frames to `onPixelBuffer` with zero extra stream or JPEG encoding,
-    /// restoring the stream to 6fps as soon as `enabled` returns to `false`.
+    /// restoring the stream to 15fps as soon as `enabled` returns to `false`.
     public func setLiveFrameTracking(
         enabled: Bool,
-        fps: Int = 30,
+        fps: Int = ScreenCaptureManager.faceTrackingStreamFrameRate,
         onPixelBuffer: (@Sendable (CVPixelBuffer) -> Void)? = nil
     ) {
-        let targetFPS = enabled ? max(6, min(60, fps)) : 6
+        let targetFPS = Self.resolvedStreamFrameRate(liveTrackingEnabled: enabled, requestedFPS: fps)
         let (activeStream, existingConfig) = lock.withLock { () -> (SCStream?, SCStreamConfiguration?) in
             self.desiredFrameRate = targetFPS
             self.pixelBufferListener = enabled ? onPixelBuffer : nil
@@ -326,38 +431,14 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
             }
         }
 
-        // On-demand crisp capture via SCScreenshotManager (excludes our own process even if our panel
-        // is not yet on-screen by querying with `onScreenWindowsOnly: false`).
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
-        guard let scDisplay = content.displays.first(where: { $0.displayID == displayID }) ?? content.displays.first else {
-            throw NSError(domain: "CopilotSkydive.Capture", code: -1, userInfo: [
-                NSLocalizedDescriptionKey: "未找到可截取的显示器"
-            ])
-        }
-        let myPID = ProcessInfo.processInfo.processIdentifier
-        let excludedApps = content.applications.filter { $0.processID == myPID }
-        let filter = SCContentFilter(display: scDisplay, excludingApplications: excludedApps, exceptingWindows: [])
-
-        let cfg = SCStreamConfiguration()
-        if roiScreenRect != nil {
-            // Capture native physical resolution before cropping the ROI so text inside the crop stays razor-sharp.
-            cfg.width = max(1, Int(round(Double(scDisplay.width) * backingScale)))
-            cfg.height = max(1, Int(round(Double(scDisplay.height) * backingScale)))
-        } else {
-            let pixelSize = Self.computeCapturePixelSize(
-                logicalWidth: scDisplay.width,
-                logicalHeight: scDisplay.height,
-                backingScale: backingScale,
-                targetMaxWidth: targetW
-            )
-            cfg.width = pixelSize.width
-            cfg.height = pixelSize.height
-        }
-        cfg.showsCursor = false
-        cfg.scalesToFit = true
-        cfg.pixelFormat = kCVPixelFormatType_32BGRA
-
-        let cgImage = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
+        // On-demand crisp capture via SCScreenshotManager using cached per-display SCContentFilter
+        // (avoids 35–90 ms SCShareableContent full-desktop XPC scan on every capture).
+        let cgImage = try await captureRawScreenshot(
+            displayID: displayID,
+            backingScale: backingScale,
+            targetWidth: targetW,
+            captureNativeResolution: roiScreenRect != nil
+        )
         let fullFrame = try buildCapturedFrame(
             rawImage: cgImage,
             displayID: displayID,
@@ -375,6 +456,201 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
             )
         }
         return fullFrame
+    }
+
+    /// Captures a frame and renders the red crosshair directly on the resized `CGImage` before
+    /// encoding JPEG ONCE (zero JPEG encode -> decode -> re-encode round-trip).
+    /// Returns both the clean `CapturedFrame` (with unmutated `cgImage`) and the annotated JPEG bytes.
+    public func captureAnnotatedFrame(
+        screenPoint: CGPoint,
+        fresh: Bool = true,
+        maxWidth: Int? = nil,
+        mode: CaptureQualityMode = .standard,
+        jpegQuality: CGFloat? = nil
+    ) async throws -> (frame: CapturedFrame, annotatedJPEG: Data) {
+        let (displayID, bounds) = activeDisplayBounds()
+        let targetW = max(320, maxWidth ?? mode.maxWidth)
+        let effectiveQuality: CGFloat = jpegQuality ?? max(mode.jpegQuality, 0.78)
+        let backingScale = Self.backingScaleFactor(for: displayID)
+
+        if !fresh {
+            _ = try? await ensureStream(for: displayID)
+            let (pb, ts, dispMatch, ringWidth, excludedSelf) = lock.withLock {
+                (latestPixelBuffer, latestTimestamp, streamDisplayID == displayID, streamPixelWidth, streamExcludedSelf)
+            }
+            let minRequiredWidth = min(targetW, max(1, Int(round(bounds.width * backingScale))))
+            if dispMatch, excludedSelf, ringWidth >= minRequiredWidth, let pb, (CFAbsoluteTimeGetCurrent() - ts) < 0.45,
+               let rawCG = makeCGImage(from: pb) {
+                return try buildAnnotatedFrameSinglePass(
+                    rawImage: rawCG,
+                    displayID: displayID,
+                    bounds: bounds,
+                    backingScale: backingScale,
+                    maxWidth: targetW,
+                    jpegQuality: effectiveQuality,
+                    screenPoint: screenPoint
+                )
+            }
+        }
+
+        let rawCG = try await captureRawScreenshot(
+            displayID: displayID,
+            backingScale: backingScale,
+            targetWidth: targetW,
+            captureNativeResolution: false
+        )
+        return try buildAnnotatedFrameSinglePass(
+            rawImage: rawCG,
+            displayID: displayID,
+            bounds: bounds,
+            backingScale: backingScale,
+            maxWidth: targetW,
+            jpegQuality: effectiveQuality,
+            screenPoint: screenPoint
+        )
+    }
+
+    /// Fused single-encode helper usable both live and in offline tests:
+    /// scales `rawImage` (if needed), computes the luma thumbnail, draws the red crosshair directly
+    /// onto an outbound copy of the `CGImage`, and encodes JPEG ONCE (leaving `frame.cgImage` unmutated).
+    public func buildAnnotatedFrameSinglePass(
+        rawImage: CGImage,
+        displayID: CGDirectDisplayID,
+        bounds: CGRect,
+        backingScale: Double = 1.0,
+        maxWidth: Int = ScreenCaptureManager.defaultMaxWidth,
+        jpegQuality: CGFloat = 0.78,
+        screenPoint: CGPoint,
+        captureWindowContext: Bool = true
+    ) throws -> (frame: CapturedFrame, annotatedJPEG: Data) {
+        let finalImg: CGImage
+        if rawImage.width > maxWidth {
+            let newH = max(1, Int(round(Double(rawImage.height) * Double(maxWidth) / Double(rawImage.width))))
+            finalImg = resizeCGImage(rawImage, width: maxWidth, height: newH) ?? rawImage
+        } else {
+            finalImg = rawImage
+        }
+
+        let thumb = makeLumaThumbnail(finalImg, w: 32, h: 20)
+        let geo = DisplayGeometry(
+            displayID: displayID,
+            originX: bounds.origin.x,
+            originY: bounds.origin.y,
+            screenWidth: bounds.size.width,
+            screenHeight: bounds.size.height,
+            imageWidth: finalImg.width,
+            imageHeight: finalImg.height,
+            backingScaleFactor: backingScale
+        )
+        let imagePoint = geo.toImage(
+            screenX: Double(screenPoint.x),
+            screenY: Double(screenPoint.y)
+        )
+        guard let annotatedJPEG = PointerMarkerAnnotator.annotateAndEncodeSinglePass(
+            cgImage: finalImg,
+            imagePoint: imagePoint,
+            maxWidth: nil,
+            jpegQuality: jpegQuality
+        ) else {
+            throw NSError(domain: "CopilotSkydive.Capture", code: -4, userInfo: [
+                NSLocalizedDescriptionKey: "Single-pass crosshair JPEG encoding failed"
+            ])
+        }
+
+        let winSnap = captureWindowContext ? ActionGate.captureActiveWindowSnapshot() : nil
+        let frame = CapturedFrame(
+            cgImage: finalImg,
+            jpegData: annotatedJPEG,
+            geometry: geo,
+            thumbnail: thumb,
+            capturedAt: CFAbsoluteTimeGetCurrent(),
+            frameGeneration: captureWindowContext ? ActionGate.shared.currentGeneration : 0,
+            activeWindowID: winSnap?.windowID,
+            activeAppPID: winSnap?.pid,
+            windowFrame: winSnap?.frame
+        )
+        return (frame, annotatedJPEG)
+    }
+
+    private func resolveContentFilter(for displayID: CGDirectDisplayID) async throws -> (entry: CachedDisplayFilter, fromCache: Bool) {
+        let resolved = try await contentFilterCache.getOrBuild(for: displayID) {
+            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+            guard let scDisplay = content.displays.first(where: { $0.displayID == displayID }) ?? content.displays.first else {
+                throw NSError(domain: "CopilotSkydive.Capture", code: -1, userInfo: [
+                    NSLocalizedDescriptionKey: "未找到可截取的显示器"
+                ])
+            }
+            let myPID = ProcessInfo.processInfo.processIdentifier
+            let excludedApps = content.applications.filter { $0.processID == myPID }
+            let filter = SCContentFilter(display: scDisplay, excludingApplications: excludedApps, exceptingWindows: [])
+            let entry = CachedDisplayFilter(
+                displayID: scDisplay.displayID,
+                filter: filter,
+                logicalWidth: scDisplay.width,
+                logicalHeight: scDisplay.height,
+                excludedSelf: !excludedApps.isEmpty
+            )
+            return (entry: entry, excludedSelf: entry.excludedSelf)
+        }
+        return (resolved.entry, resolved.fromCache)
+    }
+
+    private func makeScreenshotConfig(
+        logicalWidth: Int,
+        logicalHeight: Int,
+        backingScale: Double,
+        targetWidth: Int,
+        captureNativeResolution: Bool
+    ) -> SCStreamConfiguration {
+        let cfg = SCStreamConfiguration()
+        if captureNativeResolution {
+            cfg.width = max(1, Int(round(Double(logicalWidth) * backingScale)))
+            cfg.height = max(1, Int(round(Double(logicalHeight) * backingScale)))
+        } else {
+            let pixelSize = Self.computeCapturePixelSize(
+                logicalWidth: logicalWidth,
+                logicalHeight: logicalHeight,
+                backingScale: backingScale,
+                targetMaxWidth: targetWidth
+            )
+            cfg.width = pixelSize.width
+            cfg.height = pixelSize.height
+        }
+        cfg.showsCursor = false
+        cfg.scalesToFit = true
+        cfg.pixelFormat = kCVPixelFormatType_32BGRA
+        return cfg
+    }
+
+    private func captureRawScreenshot(
+        displayID: CGDirectDisplayID,
+        backingScale: Double,
+        targetWidth: Int,
+        captureNativeResolution: Bool
+    ) async throws -> CGImage {
+        let (cached, fromCache) = try await resolveContentFilter(for: displayID)
+        let cfg = makeScreenshotConfig(
+            logicalWidth: cached.logicalWidth,
+            logicalHeight: cached.logicalHeight,
+            backingScale: backingScale,
+            targetWidth: targetWidth,
+            captureNativeResolution: captureNativeResolution
+        )
+        do {
+            return try await SCScreenshotManager.captureImage(contentFilter: cached.filter, configuration: cfg)
+        } catch where fromCache {
+            // Cached display filter became stale (e.g. display topology just changed): rebuild once and retry.
+            contentFilterCache.invalidate()
+            let (rebuilt, _) = try await resolveContentFilter(for: displayID)
+            let retryCfg = makeScreenshotConfig(
+                logicalWidth: rebuilt.logicalWidth,
+                logicalHeight: rebuilt.logicalHeight,
+                backingScale: backingScale,
+                targetWidth: targetWidth,
+                captureNativeResolution: captureNativeResolution
+            )
+            return try await SCScreenshotManager.captureImage(contentFilter: rebuilt.filter, configuration: retryCfg)
+        }
     }
 
     public func captureHighDetailFrame() async throws -> CapturedFrame {
@@ -464,13 +740,8 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
             return
         }
 
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
-        guard let scDisplay = content.displays.first(where: { $0.displayID == displayID }) ?? content.displays.first else {
-            return
-        }
-        let myPID = ProcessInfo.processInfo.processIdentifier
-        let excludedApps = content.applications.filter { $0.processID == myPID }
-        let hasSelfExclusion = !excludedApps.isEmpty
+        let (resolved, _) = try await resolveContentFilter(for: displayID)
+        let hasSelfExclusion = resolved.excludedSelf
 
         // If a stream is already running on this display without self-exclusion and our process is
         // still absent from SCShareableContent, avoid thrashing-recreating the same filter.
@@ -480,25 +751,23 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
 
         stopStream()
 
-        let filter = SCContentFilter(display: scDisplay, excludingApplications: excludedApps, exceptingWindows: [])
-
         let cfg = SCStreamConfiguration()
         let backingScale = Self.backingScaleFactor(for: displayID)
         let pixelSize = Self.computeCapturePixelSize(
-            logicalWidth: scDisplay.width,
-            logicalHeight: scDisplay.height,
+            logicalWidth: resolved.logicalWidth,
+            logicalHeight: resolved.logicalHeight,
             backingScale: backingScale,
             targetMaxWidth: maxSendWidth
         )
         let targetFPS = lock.withLock { self.desiredFrameRate }
         cfg.width = pixelSize.width
         cfg.height = pixelSize.height
-        cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(6, targetFPS)))
+        cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(Self.defaultStreamFrameRate, targetFPS)))
         cfg.queueDepth = 2
         cfg.showsCursor = false
         cfg.pixelFormat = kCVPixelFormatType_32BGRA
 
-        let newStream = SCStream(filter: filter, configuration: cfg, delegate: self)
+        let newStream = SCStream(filter: resolved.filter, configuration: cfg, delegate: self)
         try newStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: streamQueue)
         try await newStream.startCapture()
 

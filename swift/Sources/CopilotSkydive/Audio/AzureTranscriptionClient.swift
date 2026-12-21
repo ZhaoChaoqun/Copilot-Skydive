@@ -87,6 +87,19 @@ public struct ClientEnergyVAD: Sendable {
         /// Number of idle silence chunks retained as pre-roll and flushed ahead of speech onset.
         public var preRollChunks: Int
 
+        /// Number of consecutive qualified active frames required before declaring `didStartSpeech`
+        /// (default `2` = 80 ms at 40 ms/chunk, rejecting single-frame keyboard spikes).
+        public var minOnsetFrames: Int
+
+        /// Maximum crest factor (`peak / rms`) allowed for a frame to qualify as speech onset.
+        /// Crisp transient keyboard clicks (`> 4.5`) are rejected without clipping normal speech.
+        /// Set `<= 0` to disable crest-factor impulse suppression.
+        public var maxOnsetCrestFactor: Double
+
+        /// Multiplier applied to the slowly-tracked ambient noise floor RMS (`max(startRMS, noiseFloor * multiplier)`).
+        /// Set `<= 0` to disable dynamic noise-floor elevation.
+        public var noiseFloorMultiplier: Double
+
         /// Trailing silence duration (ms) before the first Smart-Turn acoustic end-of-turn probe.
         public var smartTurnProbeSilenceMs: Int
 
@@ -108,7 +121,10 @@ public struct ClientEnergyVAD: Sendable {
             silenceDurationMs: Int = 600,
             minSpeechMs: Int = 250,
             maxTurnSeconds: Double = 30.0,
-            preRollChunks: Int = 3,
+            preRollChunks: Int = 5,
+            minOnsetFrames: Int = 2,
+            maxOnsetCrestFactor: Double = 4.5,
+            noiseFloorMultiplier: Double = 2.5,
             smartTurnProbeSilenceMs: Int = 200,
             smartTurnRecheckIntervalMs: Int = 150,
             smartTurnThreshold: Double = 0.50,
@@ -121,6 +137,9 @@ public struct ClientEnergyVAD: Sendable {
             self.minSpeechMs = max(0, minSpeechMs)
             self.maxTurnSeconds = max(0.1, maxTurnSeconds)
             self.preRollChunks = max(0, preRollChunks)
+            self.minOnsetFrames = max(1, minOnsetFrames)
+            self.maxOnsetCrestFactor = max(0.0, maxOnsetCrestFactor)
+            self.noiseFloorMultiplier = max(0.0, noiseFloorMultiplier)
             let resolvedProbeSilenceMs = max(0, smartTurnProbeSilenceMs)
             self.smartTurnProbeSilenceMs = resolvedProbeSilenceMs
             self.smartTurnRecheckIntervalMs = max(1, smartTurnRecheckIntervalMs)
@@ -168,6 +187,7 @@ public struct ClientEnergyVAD: Sendable {
     public struct Decision: Sendable, Equatable {
         public let rms: Double
         public let dBFS: Double
+        public let crestFactor: Double
         public let isSpeechFrame: Bool
         public let isSpeaking: Bool
         public let didStartSpeech: Bool
@@ -183,6 +203,7 @@ public struct ClientEnergyVAD: Sendable {
         public init(
             rms: Double,
             dBFS: Double,
+            crestFactor: Double = 0.0,
             isSpeechFrame: Bool,
             isSpeaking: Bool,
             didStartSpeech: Bool,
@@ -195,6 +216,7 @@ public struct ClientEnergyVAD: Sendable {
         ) {
             self.rms = rms
             self.dBFS = dBFS
+            self.crestFactor = crestFactor
             self.isSpeechFrame = isSpeechFrame
             self.isSpeaking = isSpeaking
             self.didStartSpeech = didStartSpeech
@@ -213,12 +235,23 @@ public struct ClientEnergyVAD: Sendable {
     public private(set) var speechDurationMs: Double = 0
     public private(set) var trailingSilenceMs: Double = 0
     public private(set) var turnDurationMs: Double = 0
+    public private(set) var noiseFloorRMS: Double = 0
     private var preRollBuffer: [Data] = []
+    private var pendingOnsetChunks: [Data] = []
+    private var pendingOnsetDurationMs: Double = 0
     private var turnAudioBuffer: TurnAudioRingBuffer
     private var nextSmartTurnProbeSilenceMs: Double?
 
     public var preRollCount: Int { preRollBuffer.count }
+    public var pendingOnsetCount: Int { pendingOnsetChunks.count }
     public var turnBufferedSampleCount: Int { turnAudioBuffer.sampleCount }
+
+    /// Current effective onset RMS threshold factoring in the slowly tracked ambient noise floor.
+    public var effectiveOnsetThreshold: Double {
+        let staticThreshold = configuration.effectiveStartRMS
+        guard configuration.noiseFloorMultiplier > 0 else { return staticThreshold }
+        return max(staticThreshold, noiseFloorRMS * configuration.noiseFloorMultiplier)
+    }
 
     public init(
         configuration: Configuration = .default,
@@ -241,12 +274,15 @@ public struct ClientEnergyVAD: Sendable {
         return max(-120.0, 20.0 * log10(rms))
     }
 
-    /// Computes normalized RMS amplitude in `[0, 1]` and dBFS for little-endian mono PCM16 data.
-    public static func computeEnergy(pcm16Data: Data) -> (rms: Double, dBFS: Double) {
+    /// Computes normalized RMS, peak amplitude, crest factor (`peak / rms`), and dBFS for little-endian mono PCM16 data.
+    public static func computeEnergyMetrics(
+        pcm16Data: Data
+    ) -> (rms: Double, peak: Double, crestFactor: Double, dBFS: Double) {
         let sampleCount = pcm16Data.count / 2
-        guard sampleCount > 0 else { return (0.0, -120.0) }
+        guard sampleCount > 0 else { return (0.0, 0.0, 0.0, -120.0) }
 
         var sumSquares: Double = 0.0
+        var maxAbs: Double = 0.0
         pcm16Data.withUnsafeBytes { rawBuffer in
             guard let bytes = rawBuffer.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
             for i in 0..<sampleCount {
@@ -254,12 +290,23 @@ public struct ClientEnergyVAD: Sendable {
                 let hi = UInt16(bytes[i * 2 + 1]) << 8
                 let sample = Int16(bitPattern: lo | hi)
                 let normalized = Double(sample) / 32768.0
+                let absVal = abs(normalized)
+                if absVal > maxAbs {
+                    maxAbs = absVal
+                }
                 sumSquares += normalized * normalized
             }
         }
 
         let rms = sqrt(sumSquares / Double(sampleCount))
-        return (rms, normalizedRMSToDBFS(rms))
+        let crestFactor = rms > 1e-9 ? (maxAbs / rms) : 0.0
+        return (rms, maxAbs, crestFactor, normalizedRMSToDBFS(rms))
+    }
+
+    /// Computes normalized RMS amplitude in `[0, 1]` and dBFS for little-endian mono PCM16 data.
+    public static func computeEnergy(pcm16Data: Data) -> (rms: Double, dBFS: Double) {
+        let metrics = computeEnergyMetrics(pcm16Data: pcm16Data)
+        return (metrics.rms, metrics.dBFS)
     }
 
     /// Processes one PCM16 chunk and returns VAD state transitions, audio chunks to stream,
@@ -270,6 +317,7 @@ public struct ClientEnergyVAD: Sendable {
             return Decision(
                 rms: 0.0,
                 dBFS: -120.0,
+                crestFactor: 0.0,
                 isSpeechFrame: false,
                 isSpeaking: isSpeaking,
                 didStartSpeech: false,
@@ -280,10 +328,8 @@ public struct ClientEnergyVAD: Sendable {
             )
         }
 
-        let (rms, dBFS) = Self.computeEnergy(pcm16Data: pcmData)
+        let (rms, _, crestFactor, dBFS) = Self.computeEnergyMetrics(pcm16Data: pcmData)
         let chunkDurationMs = (Double(sampleCount) / Double(configuration.sampleRate)) * 1000.0
-        let activeThreshold = isSpeaking ? configuration.effectiveStopRMS : configuration.effectiveStartRMS
-        let isSpeechFrame = rms >= activeThreshold && rms > 0.0
 
         var didStartSpeech = false
         var didEndSpeech = false
@@ -291,32 +337,74 @@ public struct ClientEnergyVAD: Sendable {
         var shouldClearBuffer = false
         var chunksToSend: [Data] = []
         var smartTurnProbe: SmartTurnProbeResult? = nil
+        let isSpeechFrame: Bool
 
         if !isSpeaking {
-            if isSpeechFrame {
+            let onsetThreshold = effectiveOnsetThreshold
+            let passesEnergy = rms >= onsetThreshold && rms > 0.0
+            let passesCrest = configuration.maxOnsetCrestFactor <= 0.0 || crestFactor <= configuration.maxOnsetCrestFactor
+            let isQualifiedOnsetFrame = passesEnergy && passesCrest
+            isSpeechFrame = isQualifiedOnsetFrame
+
+            if isQualifiedOnsetFrame {
+                pendingOnsetChunks.append(pcmData)
+                pendingOnsetDurationMs += chunkDurationMs
+
+                if pendingOnsetChunks.count < configuration.minOnsetFrames {
+                    return Decision(
+                        rms: rms,
+                        dBFS: dBFS,
+                        crestFactor: crestFactor,
+                        isSpeechFrame: true,
+                        isSpeaking: false,
+                        didStartSpeech: false,
+                        didEndSpeech: false,
+                        shouldCommit: false,
+                        shouldClearBuffer: false,
+                        chunksToSend: []
+                    )
+                }
+
                 isSpeaking = true
                 didStartSpeech = true
-                speechDurationMs = chunkDurationMs
+                speechDurationMs = pendingOnsetDurationMs
                 trailingSilenceMs = 0
-                turnDurationMs = chunkDurationMs
+                turnDurationMs = pendingOnsetDurationMs
                 nextSmartTurnProbeSilenceMs = Double(configuration.smartTurnProbeSilenceMs)
 
-                chunksToSend.reserveCapacity(preRollBuffer.count + 1)
+                chunksToSend.reserveCapacity(preRollBuffer.count + pendingOnsetChunks.count)
                 chunksToSend.append(contentsOf: preRollBuffer)
-                chunksToSend.append(pcmData)
+                chunksToSend.append(contentsOf: pendingOnsetChunks)
                 if predictor != nil {
                     turnAudioBuffer.reset()
                     for preRollChunk in preRollBuffer {
                         turnAudioBuffer.append(pcm16Data: preRollChunk)
                     }
-                    turnAudioBuffer.append(pcm16Data: pcmData)
+                    for onsetChunk in pendingOnsetChunks {
+                        turnAudioBuffer.append(pcm16Data: onsetChunk)
+                    }
                 }
                 preRollBuffer.removeAll(keepingCapacity: true)
+                pendingOnsetChunks.removeAll(keepingCapacity: true)
+                pendingOnsetDurationMs = 0
             } else {
+                // Transient impulse or sub-threshold frame: discard any tentative onset frames
+                // back into pre-roll so single-frame keyboard clicks never trigger `didStartSpeech`.
+                if !pendingOnsetChunks.isEmpty {
+                    for pending in pendingOnsetChunks {
+                        appendPreRoll(pending)
+                    }
+                    pendingOnsetChunks.removeAll(keepingCapacity: true)
+                    pendingOnsetDurationMs = 0
+                }
                 appendPreRoll(pcmData)
+                if passesCrest {
+                    updateNoiseFloor(with: rms)
+                }
                 return Decision(
                     rms: rms,
                     dBFS: dBFS,
+                    crestFactor: crestFactor,
                     isSpeechFrame: false,
                     isSpeaking: false,
                     didStartSpeech: false,
@@ -327,6 +415,7 @@ public struct ClientEnergyVAD: Sendable {
                 )
             }
         } else {
+            isSpeechFrame = rms >= configuration.effectiveStopRMS && rms > 0.0
             turnDurationMs += chunkDurationMs
             if isSpeechFrame {
                 speechDurationMs += chunkDurationMs
@@ -445,6 +534,7 @@ public struct ClientEnergyVAD: Sendable {
         return Decision(
             rms: rms,
             dBFS: dBFS,
+            crestFactor: crestFactor,
             isSpeechFrame: isSpeechFrame,
             isSpeaking: isSpeaking,
             didStartSpeech: didStartSpeech,
@@ -460,9 +550,12 @@ public struct ClientEnergyVAD: Sendable {
     /// Forces any in-progress utterance to end (for example when the user mutes or stops recording).
     public mutating func forceEndTurn() -> Decision {
         guard isSpeaking else {
+            pendingOnsetChunks.removeAll(keepingCapacity: true)
+            pendingOnsetDurationMs = 0
             return Decision(
                 rms: 0.0,
                 dBFS: -120.0,
+                crestFactor: 0.0,
                 isSpeechFrame: false,
                 isSpeaking: false,
                 didStartSpeech: false,
@@ -480,6 +573,7 @@ public struct ClientEnergyVAD: Sendable {
         return Decision(
             rms: 0.0,
             dBFS: -120.0,
+            crestFactor: 0.0,
             isSpeechFrame: false,
             isSpeaking: false,
             didStartSpeech: false,
@@ -491,9 +585,10 @@ public struct ClientEnergyVAD: Sendable {
         )
     }
 
-    /// Clears all speaking state, timers, turn audio buffer, and pre-roll frames.
+    /// Clears all speaking state, timers, turn audio buffer, noise floor, and pre-roll frames.
     public mutating func reset() {
         resetActiveTurnState()
+        noiseFloorRMS = 0
         preRollBuffer.removeAll(keepingCapacity: false)
     }
 
@@ -502,8 +597,17 @@ public struct ClientEnergyVAD: Sendable {
         speechDurationMs = 0
         trailingSilenceMs = 0
         turnDurationMs = 0
+        pendingOnsetChunks.removeAll(keepingCapacity: true)
+        pendingOnsetDurationMs = 0
         nextSmartTurnProbeSilenceMs = nil
         turnAudioBuffer.reset()
+    }
+
+    private mutating func updateNoiseFloor(with rms: Double) {
+        let cap = max(configuration.effectiveStartRMS * 1.5, 0.04)
+        let sample = min(max(0.0, rms), cap)
+        let alpha = sample < noiseFloorRMS ? 0.25 : 0.06
+        noiseFloorRMS = noiseFloorRMS + (sample - noiseFloorRMS) * alpha
     }
 
     private mutating func appendPreRoll(_ chunk: Data) {
@@ -1158,11 +1262,11 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
     }
 
     /// Forces any active `.clientEnergyVAD` utterance to finish (committing if `minSpeechMs` was met,
-    /// or clearing the buffer otherwise). Useful when muting or stopping voice capture mid-sentence.
+    /// or silently clearing the buffer otherwise without emitting `.speechStopped`).
     public func flushTurnIfSpeaking() async throws {
         guard configuration.turnDetectionMode == .clientEnergyVAD else { return }
         let decision = vad.forceEndTurn()
-        if decision.didEndSpeech {
+        if decision.shouldCommit {
             endpointLatencyQueue.push(decision.endpointLatencyMs)
             eventHandler?(.speechStopped)
         }
@@ -1331,8 +1435,10 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
             }
 
         case .serverVAD:
-            let (rms, _) = ClientEnergyVAD.computeEnergy(pcm16Data: pcmData)
-            guard rms >= configuration.vadConfiguration.effectiveStartRMS && rms > 0.0 else {
+            let metrics = ClientEnergyVAD.computeEnergyMetrics(pcm16Data: pcmData)
+            let maxCrest = configuration.vadConfiguration.maxOnsetCrestFactor
+            let passesCrest = maxCrest <= 0.0 || metrics.crestFactor <= maxCrest
+            guard metrics.rms >= configuration.vadConfiguration.effectiveStartRMS && metrics.rms > 0.0 && passesCrest else {
                 return
             }
             enqueuePendingRawAudio(pcmData)
@@ -1362,13 +1468,13 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         for chunk in decision.chunksToSend {
             enqueuePendingRawAudio(chunk)
         }
-        if decision.didEndSpeech {
+        if decision.shouldCommit {
             endpointLatencyQueue.push(decision.endpointLatencyMs)
             eventHandler?(.speechStopped)
-        }
-        if decision.shouldCommit {
             pendingActions.append(.commit)
         } else if decision.shouldClearBuffer {
+            // Silently clear discarded short noise without emitting `.speechStopped`,
+            // preventing AgentSession HUD from getting stuck in "转写中…".
             pendingActions.append(.clear)
         }
         return true
@@ -1589,13 +1695,14 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
             for chunk in decision.chunksToSend {
                 await sendAudioAppend(chunk)
             }
-            if decision.didEndSpeech {
+            if decision.shouldCommit {
                 endpointLatencyQueue.push(decision.endpointLatencyMs)
                 eventHandler?(.speechStopped)
-            }
-            if decision.shouldCommit {
                 try? await sendJSON(["type": "input_audio_buffer.commit"])
             } else if decision.shouldClearBuffer {
+                // Short noise (< minSpeechMs): clear server buffer silently without emitting
+                // `.speechStopped`, because no `.completed` will arrive and emitting `.speechStopped`
+                // would permanently stall AgentSession HUD in "转写中…".
                 try? await sendJSON(["type": "input_audio_buffer.clear"])
             }
 

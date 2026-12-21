@@ -1,13 +1,13 @@
 import Foundation
 
 /// Composite `RealtimeTransport` implementing `responses-direct`:
-/// - Voice capture -> `AzureTranscriptionClient` (`azure-streaming-asr` over Voice Live v1)
+/// - Voice capture -> `AzureTranscriptionClient` (`azure-streaming-asr` over Voice Live v1),
+///   connected lazily on demand when voice audio is streamed so pure-text (`⌥K`) turns never block
+///   on the transcription WebSocket handshake.
 /// - Vision + reasoning -> `ResponsesClient` (`gpt-4.1` over Azure `/openai/v1/responses` SSE)
 /// - Command protocol -> `Skydive-Wire v1` line-streaming DSL
-/// - Dynamic dual-speed reasoning: defaults to `.none` (0 reasoning tokens) for fast steps,
-///   escalates to `.low` on retry / error recovery / multi-step planning via
-///   `ResponsesClient.recommendedEffort(...)`, and drops back to base effort on subsequent
-///   straightforward steps.
+/// - Locked reasoning effort: keeps `reasoning.effort` pinned to the configured baseline (default `.none`)
+///   for the entire session so Azure Prompt Cache hits stay locked in the same KV cache slot.
 public actor ResponsesVoiceDirectTransport: RealtimeTransport {
     private enum ChildEvent: Sendable {
         case transcription(AzureTranscriptionEvent)
@@ -26,13 +26,17 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
     private var childEventContinuation: AsyncStream<ChildEvent>.Continuation?
     private var childEventPumpTask: Task<Void, Never>?
     private var isConnected = false
+    private var isTranscriptionConnected = false
+    private var voiceConnectEpoch: UInt64 = 0
+    private var transcriptionConnectTask: Task<Void, Error>?
+    private var pendingVoiceChunks: [Data] = []
+    private var isDrainingPendingVoice = false
     private var partialTranscriptBuffer = ""
-    private var lastTurnFailed = false
-    private var lastAppliedEffort: ResponsesReasoningEffort
 
     deinit {
         childEventContinuation?.finish()
         childEventPumpTask?.cancel()
+        transcriptionConnectTask?.cancel()
     }
 
     public init(
@@ -46,7 +50,6 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
         self.config = config
         self.telemetry = telemetry
         self.baseReasoningEffort = config.responsesReasoningEffort
-        self.lastAppliedEffort = config.responsesReasoningEffort
 
         if let transcriptionClient {
             self.transcriptionClient = transcriptionClient
@@ -73,7 +76,7 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
         }
     }
 
-    // MARK: - Pure Configuration & Reasoning Builders
+    // MARK: - Pure Configuration Builders
 
     /// Builds Skydive-Wire system instructions for `ResponsesClient`.
     public static func makeSystemInstructions(
@@ -99,50 +102,6 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
         )
     }
 
-    /// Resolves dynamic reasoning effort: `.none` by default, escalating to at least `.low` on retry/failure.
-    public static func evaluateEffort(
-        base: ResponsesReasoningEffort,
-        isRetry: Bool
-    ) -> ResponsesReasoningEffort {
-        let recommended = ResponsesClient.recommendedEffort(isRetry: isRetry)
-        if isRetry {
-            return effortRank(recommended) > effortRank(base) ? recommended : base
-        }
-        return base
-    }
-
-    private static func effortRank(_ effort: ResponsesReasoningEffort) -> Int {
-        switch effort {
-        case .none: return 0
-        case .low: return 1
-        case .medium: return 2
-        case .high: return 3
-        }
-    }
-
-    /// Detects error / no-effect / blocked signals in `[WIRE_RESULTS]` or tool output JSON that warrant retry escalation.
-    public static func containsFailureOrRetrySignal(_ text: String) -> Bool {
-        if text.contains("[ERR]") {
-            return true
-        }
-        let compact = text.lowercased().replacingOccurrences(of: " ", with: "")
-        let markers = [
-            "\"ok\":false",
-            "\"blocked\":true",
-            "\"blocked_dock_click\":true",
-            "\"no_effect\":true",
-            "\"app_switched_unexpectedly\":true",
-            "\"interrupted\":true"
-        ]
-        if markers.contains(where: { compact.contains($0) }) {
-            return true
-        }
-        if compact.contains("\"error\":\""), !compact.contains("\"error\":\"\"") {
-            return true
-        }
-        return false
-    }
-
     // MARK: - RealtimeTransport Conformance
 
     public func setEventHandler(_ handler: @escaping @Sendable (RealtimeEvent) -> Void) async {
@@ -150,22 +109,67 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
         await ensureChildHandlersWired()
     }
 
+    /// Connects the Responses SSE transport immediately without blocking on the voice transcription
+    /// WebSocket handshake (transcription connects lazily on first audio/voice operation).
     public func connect() async throws {
         await ensureChildHandlersWired()
         try await responsesClient.connect()
-        // Non-blocking cold-start prewarm: warm TLS 1.3 + HTTP/2 + Auth before Turn 1
-        // in parallel with the transcription WebSocket handshake.
+        // Non-blocking cold-start prewarm: warm TLS 1.3 + HTTP/2 + Auth before Turn 1.
         let client = responsesClient
         Task {
             await client.prewarmConnection()
         }
-        try await transcriptionClient.connect()
         isConnected = true
         eventHandler?(.connected(backend: "Responses Direct (\(config.responsesModel))"))
     }
 
+    /// Prewarms the pooled TLS 1.3 + HTTP/2 socket for `ResponsesClient` without touching voice STT.
+    public func prewarmResponsesConnection(maxIdleSeconds: TimeInterval = 45) async {
+        await responsesClient.prewarmConnection(maxIdleSeconds: maxIdleSeconds)
+    }
+
+    /// Lazily establishes the voice transcription WebSocket connection once when voice audio begins.
+    public func connectVoiceIfNeeded() async throws {
+        await ensureChildHandlersWired()
+        if isTranscriptionConnected {
+            return
+        }
+        if let existing = transcriptionConnectTask {
+            try await existing.value
+            return
+        }
+        let epoch = voiceConnectEpoch
+        let client = transcriptionClient
+        let task = Task<Void, Error> {
+            try await client.connect()
+        }
+        transcriptionConnectTask = task
+        do {
+            try await task.value
+            if voiceConnectEpoch == epoch {
+                transcriptionConnectTask = nil
+                isTranscriptionConnected = true
+            }
+        } catch {
+            if voiceConnectEpoch == epoch {
+                transcriptionConnectTask = nil
+                isTranscriptionConnected = false
+            }
+            throw error
+        }
+    }
+
+    public func isVoiceTranscriptionConnected() -> Bool {
+        isTranscriptionConnected
+    }
+
     public func disconnect() async {
         isConnected = false
+        isTranscriptionConnected = false
+        voiceConnectEpoch &+= 1
+        transcriptionConnectTask?.cancel()
+        transcriptionConnectTask = nil
+        pendingVoiceChunks.removeAll()
         partialTranscriptBuffer = ""
         await transcriptionClient.disconnect()
         await responsesClient.disconnect()
@@ -177,14 +181,45 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
 
     public func appendAudioPCM16(_ pcmData: Data) async {
         guard !pcmData.isEmpty else { return }
-        await transcriptionClient.appendAudioPCM16(pcmData)
+        if isTranscriptionConnected && pendingVoiceChunks.isEmpty && !isDrainingPendingVoice {
+            await transcriptionClient.appendAudioPCM16(pcmData)
+            return
+        }
+        pendingVoiceChunks.append(pcmData)
+        if pendingVoiceChunks.count > 250 {
+            pendingVoiceChunks.removeFirst(pendingVoiceChunks.count - 250)
+        }
+        do {
+            try await connectVoiceIfNeeded()
+        } catch {
+            pendingVoiceChunks.removeAll()
+            let detail = error.localizedDescription
+            telemetry.logError(detail, context: "ResponsesVoiceDirectTransport.connectVoice")
+            eventHandler?(.error("Transcription connect error: \(detail)"))
+            return
+        }
+        await drainPendingVoiceChunks()
+    }
+
+    private func drainPendingVoiceChunks() async {
+        guard !isDrainingPendingVoice else { return }
+        isDrainingPendingVoice = true
+        defer { isDrainingPendingVoice = false }
+        while isTranscriptionConnected && !pendingVoiceChunks.isEmpty {
+            let chunk = pendingVoiceChunks.removeFirst()
+            await transcriptionClient.appendAudioPCM16(chunk)
+        }
     }
 
     public func commitAudioBuffer() async throws {
+        try await connectVoiceIfNeeded()
+        await drainPendingVoiceChunks()
         try await transcriptionClient.commitAudioBuffer()
     }
 
     public func clearAudioBuffer() async throws {
+        pendingVoiceChunks.removeAll()
+        guard isTranscriptionConnected else { return }
         try await transcriptionClient.clearAudioBuffer()
     }
 
@@ -198,18 +233,20 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
         attachedImages: [ScreenImageAttachment],
         triggerResponse: Bool = true
     ) async throws {
-        if text.hasPrefix("[WIRE_RESULTS]") {
-            let isRetry = Self.containsFailureOrRetrySignal(text) || lastTurnFailed
-            let effort = Self.evaluateEffort(base: baseReasoningEffort, isRetry: isRetry)
-            await applyEffort(effort)
-        } else {
-            let effort = Self.evaluateEffort(base: baseReasoningEffort, isRetry: lastTurnFailed)
-            await applyEffort(effort)
+        if !isConnected {
+            await ensureChildHandlersWired()
+            try await responsesClient.connect()
+            isConnected = true
         }
         try await responsesClient.sendUserText(text, attachedImages: attachedImages, triggerResponse: triggerResponse)
     }
 
     public func sendScreenAttachment(_ jpeg: Data, caption: String) async throws {
+        if !isConnected {
+            await ensureChildHandlersWired()
+            try await responsesClient.connect()
+            isConnected = true
+        }
         try await responsesClient.sendScreenAttachment(jpeg, caption: caption)
     }
 
@@ -218,12 +255,15 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
     }
 
     public func createResponse() async throws {
-        let effort = Self.evaluateEffort(base: baseReasoningEffort, isRetry: lastTurnFailed)
-        await applyEffort(effort)
+        if !isConnected {
+            await ensureChildHandlersWired()
+            try await responsesClient.connect()
+            isConnected = true
+        }
         try await responsesClient.createResponse()
     }
 
-    // MARK: - Introspection & Dynamic Control
+    // MARK: - Introspection & Control
 
     public func currentReasoningEffort() async -> ResponsesReasoningEffort {
         await responsesClient.currentReasoningEffort()
@@ -238,9 +278,8 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
     }
 
     public func resetConversation(rotateCacheKey: Bool = false) async {
-        lastTurnFailed = false
         partialTranscriptBuffer = ""
-        await applyEffort(baseReasoningEffort)
+        await responsesClient.setReasoningEffort(baseReasoningEffort)
         await responsesClient.resetConversation(rotateCacheKey: rotateCacheKey)
     }
 
@@ -277,21 +316,23 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
         }
     }
 
-    private func applyEffort(_ effort: ResponsesReasoningEffort) async {
-        lastAppliedEffort = effort
-        await responsesClient.setReasoningEffort(effort)
-    }
-
     private func handleTranscriptionEvent(_ event: AzureTranscriptionEvent) {
         switch event {
         case .connected(let model):
+            isTranscriptionConnected = true
             telemetry.logEvent("transcription.connected", fields: [
                 "model": model,
                 "vad": config.transcriptionVAD
             ])
 
         case .disconnected(let reason):
-            if isConnected {
+            let wasVoiceConnected = isTranscriptionConnected
+            isTranscriptionConnected = false
+            voiceConnectEpoch &+= 1
+            transcriptionConnectTask?.cancel()
+            transcriptionConnectTask = nil
+            pendingVoiceChunks.removeAll()
+            if wasVoiceConnected && isConnected {
                 isConnected = false
                 eventHandler?(.disconnected(reason: "transcription: \(reason)"))
             }
@@ -335,7 +376,7 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
     private func handleResponsesEvent(_ event: RealtimeEvent) {
         switch event {
         case .connected:
-            // Composite `connect()` emits the single unified `.connected` event once both clients are ready.
+            // Composite `connect()` emits the single unified `.connected` event.
             break
 
         case .disconnected(let reason):
@@ -345,11 +386,9 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
             }
 
         case .error(let message):
-            lastTurnFailed = true
             eventHandler?(.error(message))
 
         case .responseDone:
-            lastTurnFailed = false
             eventHandler?(.responseDone)
 
         case .speechStarted,
