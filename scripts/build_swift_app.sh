@@ -119,6 +119,15 @@ JSON
     fi
 fi
 
+# 2b. Bundle cached Smart-Turn v3.2 CoreML model when present (kept outside git)
+SMART_TURN_SRC="${SKYDIVE_SMART_TURN_MODEL_PATH:-$HOME/.copilot-skydive/models/smart_turn.mlmodelc}"
+if [[ -d "$SMART_TURN_SRC" && -f "$SMART_TURN_SRC/coremldata.bin" && -f "$SMART_TURN_SRC/weights/weight.bin" ]]; then
+    echo "Bundling Smart-Turn v3.2 CoreML model -> $RES_DIR/smart_turn.mlmodelc"
+    cp -R "$SMART_TURN_SRC" "$RES_DIR/smart_turn.mlmodelc"
+else
+    echo "Note: Smart-Turn CoreML model not cached at $SMART_TURN_SRC (run scripts/fetch_smart_turn_model.sh to enable local acoustic turn-taking)."
+fi
+
 # 3. Info.plist with TCC usage descriptions, Dock icon support & project .env hint
 cat > "$CONTENTS/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
