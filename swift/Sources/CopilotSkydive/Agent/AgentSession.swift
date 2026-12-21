@@ -24,6 +24,13 @@ public final class AgentSession {
     private let testToolHook: (@Sendable (String, [String: Any]) async -> [String: Any]?)?
     private let micPermissionHook: (@Sendable () async -> Bool)?
     private let audioStartHook: (@Sendable () throws -> Void)?
+    private let dockCheckHook: (@Sendable (CGPoint) -> Bool)?
+    private let clickActionHook: (@Sendable (CGPoint, String, Int, [String]) async -> Void)?
+    private let groundElementHook: (@Sendable (String?, Int?, Double?, Double?, CapturedFrame, pid_t, String?, Bool, [CGPoint]) async -> GroundedPoint?)?
+    private let frontmostAppHook: (@Sendable () -> (name: String, bundleID: String, pid: pid_t))?
+    private let activeWindowHook: (@Sendable (pid_t) -> CGRect?)?
+    private let openAppHook: (@Sendable (String) async -> Result<String, NSError>)?
+    private let listWindowsHook: (@Sendable () -> [WindowEntry])?
 
     private var activeTurnTask: Task<Void, Never>?
     private var toolRunnerTask: Task<Void, Never>?
@@ -54,7 +61,14 @@ public final class AgentSession {
         captureFrameHook: (@Sendable (Bool) async -> CapturedFrame?)? = nil,
         testToolHook: (@Sendable (String, [String: Any]) async -> [String: Any]?)? = nil,
         micPermissionHook: (@Sendable () async -> Bool)? = nil,
-        audioStartHook: (@Sendable () throws -> Void)? = nil
+        audioStartHook: (@Sendable () throws -> Void)? = nil,
+        dockCheckHook: (@Sendable (CGPoint) -> Bool)? = nil,
+        clickActionHook: (@Sendable (CGPoint, String, Int, [String]) async -> Void)? = nil,
+        groundElementHook: (@Sendable (String?, Int?, Double?, Double?, CapturedFrame, pid_t, String?, Bool, [CGPoint]) async -> GroundedPoint?)? = nil,
+        frontmostAppHook: (@Sendable () -> (name: String, bundleID: String, pid: pid_t))? = nil,
+        activeWindowHook: (@Sendable (pid_t) -> CGRect?)? = nil,
+        openAppHook: (@Sendable (String) async -> Result<String, NSError>)? = nil,
+        listWindowsHook: (@Sendable () -> [WindowEntry])? = nil
     ) {
         self.state = state
         self.config = config
@@ -66,6 +80,13 @@ public final class AgentSession {
         self.testToolHook = testToolHook
         self.micPermissionHook = micPermissionHook
         self.audioStartHook = audioStartHook
+        self.dockCheckHook = dockCheckHook
+        self.clickActionHook = clickActionHook
+        self.groundElementHook = groundElementHook
+        self.frontmostAppHook = frontmostAppHook
+        self.activeWindowHook = activeWindowHook
+        self.openAppHook = openAppHook
+        self.listWindowsHook = listWindowsHook
         self.audio = AudioCaptureEngine()
 
         // Wire audio level -> Metal shader orb amplitude at 60fps
@@ -243,8 +264,11 @@ public final class AgentSession {
                 guard !Task.isCancelled, self.turnEpoch == epoch else { return }
                 self.latestFrame = frame
 
-                let front = AXInspector.shared.frontmostApp()
+                let front = self.resolveFrontmostApp()
                 self.telemetry.newTurn(source: "text", prompt: prompt, frontmostApp: front.name)
+                if let jpeg = frame?.jpegData {
+                    _ = self.telemetry.saveScreenshot(jpeg, step: 0, action: "input")
+                }
                 self.telemetry.logUserInput(source: "text", text: prompt, isFinal: true)
 
                 let enriched = "[Frontmost app: \(front.name)] \(prompt)"
@@ -317,6 +341,34 @@ public final class AgentSession {
         return try? await ScreenCaptureManager.shared.captureFrame(fresh: fresh)
     }
 
+    private func resolveFrontmostApp() -> (name: String, bundleID: String, pid: pid_t) {
+        if let hook = frontmostAppHook {
+            return hook()
+        }
+        return AXInspector.shared.frontmostApp()
+    }
+
+    private func resolveActiveWindowFrame(pid: pid_t) -> CGRect? {
+        if let hook = activeWindowHook {
+            return hook(pid)
+        }
+        return AXInspector.shared.activeWindowFrame(pid: pid)
+    }
+
+    private func resolveWindowsList() -> [WindowEntry] {
+        if let hook = listWindowsHook {
+            return hook()
+        }
+        return AXInspector.shared.listWindows()
+    }
+
+    private func isPointInDock(_ screenPoint: CGPoint) -> Bool {
+        if let hook = dockCheckHook {
+            return hook(screenPoint)
+        }
+        return ElementGrounder.isPointInLiveSystemDock(screenPoint)
+    }
+
     // MARK: - Realtime event routing
 
     private func wireRealtimeEvents() async {
@@ -384,8 +436,11 @@ public final class AgentSession {
                 if let frame {
                     self.latestFrame = frame
                 }
-                let front = AXInspector.shared.frontmostApp()
+                let front = self.resolveFrontmostApp()
                 self.telemetry.newTurn(source: "voice", frontmostApp: front.name)
+                if let jpeg = frame?.jpegData {
+                    _ = self.telemetry.saveScreenshot(jpeg, step: 0, action: "input")
+                }
                 do {
                     if let jpeg = frame?.jpegData {
                         try await self.realtime.sendScreenAttachment(
@@ -571,6 +626,8 @@ public final class AgentSession {
         var logY: Double? = nil
         var logScreenChanged: Bool? = nil
         var logTarget: String? = args["target"] as? String
+        var groundScreenshot: String? = nil
+        let dockCheckFn = self.dockCheckHook
 
         if let hook = testToolHook, let custom = await hook(name, args) {
             resultDict = custom
@@ -580,7 +637,7 @@ public final class AgentSession {
                 if let frame = await captureScreen(fresh: true) {
                     latestFrame = frame
                     attachedJPEG = frame.jpegData
-                    let front = AXInspector.shared.frontmostApp()
+                    let front = resolveFrontmostApp()
                     resultDict = [
                         "ok": true,
                         "frontmost_app": front.name,
@@ -609,7 +666,7 @@ public final class AgentSession {
 
             case "inspect_ui":
                 let limit = (args["limit"] as? Int) ?? 60
-                let front = AXInspector.shared.frontmostApp()
+                let front = resolveFrontmostApp()
                 let frame = await captureScreen(fresh: false)
                 if let frame { latestFrame = frame }
                 let displayRect = frame?.geometry.screenRect
@@ -638,68 +695,110 @@ public final class AgentSession {
                     resultDict = ["ok": false, "error": "无可用屏幕帧"]
                     break
                 }
-                let front = AXInspector.shared.frontmostApp()
+                let front = resolveFrontmostApp()
                 let beforeApp = front.name
+                let activeWinFrame = resolveActiveWindowFrame(pid: front.pid)
                 let targetKey = (target ?? elID.map { "#\($0)" } ?? "")
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                     .lowercased()
                 logTarget = target ?? elID.map { "#\($0)" }
                 let excludeCoords = targetKey.isEmpty ? [] : (failedClickCoordsByTarget[targetKey] ?? [])
                 let shouldEscalate = explicitEscalate || !excludeCoords.isEmpty
+                groundScreenshot = telemetry.saveScreenshot(frame.jpegData, step: stepCount, action: "ground")
 
-                if let grounded = await ElementGrounder.locate(
-                    target: target,
-                    elementID: elID,
-                    rawX: rx,
-                    rawY: ry,
-                    frame: frame,
-                    pid: front.pid,
-                    frontmostAppName: beforeApp,
-                    escalate: shouldEscalate,
-                    excludeCoords: excludeCoords,
-                    cloudGrounder: cloudGrounder,
-                    telemetry: telemetry
-                ) {
+                let grounded: GroundedPoint?
+                if let hook = groundElementHook {
+                    grounded = await hook(target, elID, rx, ry, frame, front.pid, beforeApp, shouldEscalate, excludeCoords)
+                } else {
+                    grounded = await ElementGrounder.locate(
+                        target: target,
+                        elementID: elID,
+                        rawX: rx,
+                        rawY: ry,
+                        frame: frame,
+                        pid: front.pid,
+                        frontmostAppName: beforeApp,
+                        escalate: shouldEscalate,
+                        excludeCoords: excludeCoords,
+                        cloudGrounder: cloudGrounder,
+                        telemetry: telemetry,
+                        groundScreenshot: groundScreenshot,
+                        dockCheck: dockCheckFn
+                    )
+                }
+
+                if let grounded {
                     if Task.isCancelled || self.turnEpoch != epoch { return }
                     logSource = grounded.source
                     logX = grounded.screenPoint.x
                     logY = grounded.screenPoint.y
 
-                    let beforeThumb = frame.thumbnail
-                    let savedCursor = DesktopActions.currentCursor()
-                    state.agentCursorVisible = true
-                    state.agentActionLabel = target ?? (elID.map { "#\($0)" } ?? "点击")
-                    state.agentCursorTarget = grounded.screenPoint
-                    try? await Task.sleep(nanoseconds: 140_000_000)
-
-                    if Task.isCancelled || self.turnEpoch != epoch { return }
-                    if guardObj.checkInterrupted() {
-                        resultDict = ["ok": false, "interrupted": true, "reason": "用户移动鼠标打断操作"]
+                    // Hard guard BEFORE posting any mouse event: block accidental macOS Dock clicks
+                    // when the user/model did not explicitly target system chrome (Dock / menu bar / desktop).
+                    let imgPt = frame.geometry.toImage(screenX: grounded.screenPoint.x, screenY: grounded.screenPoint.y)
+                    if !ElementGrounder.targetsSystemChrome(target ?? "") && isPointInDock(grounded.screenPoint) {
+                        if !targetKey.isEmpty {
+                            var prev = failedClickCoordsByTarget[targetKey] ?? []
+                            prev.append(imgPt)
+                            failedClickCoordsByTarget[targetKey] = prev
+                        }
+                        attachedJPEG = frame.jpegData
+                        logScreenChanged = false
+                        let sx = Int(round(grounded.screenPoint.x))
+                        let sy = Int(round(grounded.screenPoint.y))
+                        resultDict = [
+                            "ok": false,
+                            "blocked_dock_click": true,
+                            "source": grounded.source,
+                            "screen_x": sx,
+                            "screen_y": sy,
+                            "frontmost_app": beforeApp,
+                            "active_window_visible": activeWinFrame != nil,
+                            "error": "定位落点 (\(sx), \(sy)) 位于 macOS Dock 区域而非当前应用「\(beforeApp)」窗口内，已拦截以防误打开系统应用。请先确认目标应用已有可见窗口（使用 open_app 或 manage_windows 唤出），若仍不可见请直接告知用户，切勿点击 Dock。"
+                        ]
                         break
                     }
 
-                    state.triggerClickRipple(at: grounded.screenPoint)
-                    GlassChimes.shared.play(.click)
-                    let hitDesc = await DesktopActions.performOffMain {
-                        AXInspector.shared.elementAt(screenPoint: grounded.screenPoint)
+                    let beforeThumb = frame.thumbnail
+                    let hitDesc: String
+                    if let clickHook = clickActionHook {
+                        hitDesc = ""
+                        await clickHook(grounded.screenPoint, button, count, mods)
+                    } else {
+                        let savedCursor = DesktopActions.currentCursor()
+                        state.agentCursorVisible = true
+                        state.agentActionLabel = target ?? (elID.map { "#\($0)" } ?? "点击")
+                        state.agentCursorTarget = grounded.screenPoint
+                        try? await Task.sleep(nanoseconds: 140_000_000)
+
+                        if Task.isCancelled || self.turnEpoch != epoch { return }
+                        if guardObj.checkInterrupted() {
+                            resultDict = ["ok": false, "interrupted": true, "reason": "用户移动鼠标打断操作"]
+                            break
+                        }
+
+                        state.triggerClickRipple(at: grounded.screenPoint)
+                        GlassChimes.shared.play(.click)
+                        hitDesc = await DesktopActions.performOffMain {
+                            AXInspector.shared.elementAt(screenPoint: grounded.screenPoint)
+                        } ?? ""
+                        await DesktopActions.clickAsync(at: grounded.screenPoint, button: button, count: count, modifiers: mods, guard: guardObj)
+                        await DesktopActions.restoreCursorAsync(savedCursor)
+                        AXInspector.shared.invalidateCache()
                     }
-                    await DesktopActions.clickAsync(at: grounded.screenPoint, button: button, count: count, modifiers: mods, guard: guardObj)
-                    await DesktopActions.restoreCursorAsync(savedCursor)
-                    AXInspector.shared.invalidateCache()
 
                     let (changed, postJPEG) = await capturePostActionFrame(beforeThumbnail: beforeThumb, timeoutMs: 750)
                     attachedJPEG = postJPEG
                     logScreenChanged = changed
 
-                    let afterApp = AXInspector.shared.frontmostApp().name
-                    let imgPt = frame.geometry.toImage(screenX: grounded.screenPoint.x, screenY: grounded.screenPoint.y)
+                    let afterApp = resolveFrontmostApp().name
                     let normalizedY = imgPt.y / Double(max(1, frame.geometry.imageHeight))
                     let outcome = Self.evaluateClickOutcome(
                         source: grounded.source,
                         screenPoint: grounded.screenPoint,
                         imagePoint: imgPt,
                         normalizedY: normalizedY,
-                        hitDesc: hitDesc ?? "",
+                        hitDesc: hitDesc,
                         screenChanged: changed,
                         beforeApp: beforeApp,
                         afterApp: afterApp,
@@ -730,7 +829,7 @@ public final class AgentSession {
                         "typed_chars": text.count,
                         "submitted": submit,
                         "screen_changed": changed,
-                        "frontmost_app": AXInspector.shared.frontmostApp().name
+                        "frontmost_app": resolveFrontmostApp().name
                     ]
                 }
 
@@ -747,7 +846,7 @@ public final class AgentSession {
                     "ok": true,
                     "keys": keys,
                     "screen_changed": changed,
-                    "frontmost_app": AXInspector.shared.frontmostApp().name
+                    "frontmost_app": resolveFrontmostApp().name
                 ]
 
             case "scroll":
@@ -757,7 +856,8 @@ public final class AgentSession {
                 let beforeThumb = latestFrame?.thumbnail
                 var pt: CGPoint? = nil
                 if let t = target, let frame = await ensureFrame() {
-                    let front = AXInspector.shared.frontmostApp()
+                    let front = resolveFrontmostApp()
+                    groundScreenshot = telemetry.saveScreenshot(frame.jpegData, step: stepCount, action: "ground")
                     pt = (await ElementGrounder.locate(
                         target: t,
                         elementID: nil,
@@ -767,7 +867,9 @@ public final class AgentSession {
                         pid: front.pid,
                         frontmostAppName: front.name,
                         cloudGrounder: cloudGrounder,
-                        telemetry: telemetry
+                        telemetry: telemetry,
+                        groundScreenshot: groundScreenshot,
+                        dockCheck: dockCheckFn
                     ))?.screenPoint
                 }
                 await DesktopActions.scrollAsync(at: pt, dx: dx, dy: dy, guard: guardObj)
@@ -780,12 +882,13 @@ public final class AgentSession {
                     "dx": dx,
                     "dy": dy,
                     "screen_changed": changed,
-                    "frontmost_app": AXInspector.shared.frontmostApp().name
+                    "frontmost_app": resolveFrontmostApp().name
                 ]
 
             case "drag":
                 if let frame = await ensureFrame() {
-                    let front = AXInspector.shared.frontmostApp()
+                    let front = resolveFrontmostApp()
+                    groundScreenshot = telemetry.saveScreenshot(frame.jpegData, step: stepCount, action: "ground")
                     let p1 = await ElementGrounder.locate(
                         target: args["from_target"] as? String,
                         elementID: nil,
@@ -795,7 +898,9 @@ public final class AgentSession {
                         pid: front.pid,
                         frontmostAppName: front.name,
                         cloudGrounder: cloudGrounder,
-                        telemetry: telemetry
+                        telemetry: telemetry,
+                        groundScreenshot: groundScreenshot,
+                        dockCheck: dockCheckFn
                     )
                     let p2 = await ElementGrounder.locate(
                         target: args["to_target"] as? String,
@@ -806,7 +911,9 @@ public final class AgentSession {
                         pid: front.pid,
                         frontmostAppName: front.name,
                         cloudGrounder: cloudGrounder,
-                        telemetry: telemetry
+                        telemetry: telemetry,
+                        groundScreenshot: groundScreenshot,
+                        dockCheck: dockCheckFn
                     )
                     if let a = p1?.screenPoint, let b = p2?.screenPoint {
                         let beforeThumb = frame.thumbnail
@@ -824,7 +931,7 @@ public final class AgentSession {
                         resultDict = [
                             "ok": true,
                             "screen_changed": changed,
-                            "frontmost_app": AXInspector.shared.frontmostApp().name
+                            "frontmost_app": resolveFrontmostApp().name
                         ]
                     } else {
                         resultDict = ["ok": false, "error": "无法解析拖拽起点或终点"]
@@ -836,19 +943,41 @@ public final class AgentSession {
             case "open_app":
                 let appName = (args["name"] as? String) ?? ""
                 let beforeThumb = latestFrame?.thumbnail
-                switch await DesktopActions.openAppAsync(named: appName) {
+                let openResult: Result<String, NSError>
+                if let hook = openAppHook {
+                    openResult = await hook(appName)
+                } else {
+                    openResult = await DesktopActions.openAppAsync(named: appName)
+                }
+                switch openResult {
                 case .success(let msg):
-                    try? await Task.sleep(nanoseconds: 350_000_000)
-                    AXInspector.shared.invalidateCache()
+                    if openAppHook == nil {
+                        try? await Task.sleep(nanoseconds: 350_000_000)
+                        AXInspector.shared.invalidateCache()
+                    }
                     let (changed, postJPEG) = await capturePostActionFrame(beforeThumbnail: beforeThumb, timeoutMs: 750)
                     attachedJPEG = postJPEG
                     logScreenChanged = changed
-                    resultDict = [
+                    let front = resolveFrontmostApp()
+                    let running = openAppHook == nil ? DesktopActions.findRunningRegularApp(named: appName) : nil
+                    let windows = resolveWindowsList()
+                    var res: [String: Any] = [
                         "ok": true,
                         "message": msg,
-                        "screen_changed": changed,
-                        "frontmost_app": AXInspector.shared.frontmostApp().name
+                        "screen_changed": changed
                     ]
+                    let status = Self.evaluateOpenAppStatus(
+                        requestedApp: appName,
+                        resolvedPID: running?.processIdentifier,
+                        resolvedAppName: running?.localizedName,
+                        frontmost: front,
+                        windows: windows,
+                        capturedDisplayRect: latestFrame?.geometry.screenRect
+                    )
+                    for (k, v) in status {
+                        res[k] = v
+                    }
+                    resultDict = res
                 case .failure(let err):
                     resultDict = ["ok": false, "error": err.localizedDescription]
                 }
@@ -876,7 +1005,7 @@ public final class AgentSession {
                         "ok": true,
                         "message": msg,
                         "screen_changed": changed,
-                        "frontmost_app": AXInspector.shared.frontmostApp().name
+                        "frontmost_app": resolveFrontmostApp().name
                     ]
                 case .failure(let err):
                     resultDict = ["ok": false, "error": err.localizedDescription]
@@ -895,14 +1024,30 @@ public final class AgentSession {
                     let (changed, postJPEG) = await capturePostActionFrame(beforeThumbnail: beforeThumb, timeoutMs: 650)
                     attachedJPEG = postJPEG
                     logScreenChanged = changed
-                    resultDict = [
+                    let front = resolveFrontmostApp()
+                    var res: [String: Any] = [
                         "ok": true,
                         "message": msg,
                         "screen_changed": changed,
-                        "frontmost_app": AXInspector.shared.frontmostApp().name
+                        "frontmost_app": front.name
                     ]
+                    if let appArg, !appArg.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        let running = DesktopActions.findRunningRegularApp(named: appArg)
+                        let status = Self.evaluateOpenAppStatus(
+                            requestedApp: appArg,
+                            resolvedPID: running?.processIdentifier,
+                            resolvedAppName: running?.localizedName,
+                            frontmost: front,
+                            windows: resolveWindowsList(),
+                            capturedDisplayRect: latestFrame?.geometry.screenRect
+                        )
+                        for (k, v) in status {
+                            res[k] = v
+                        }
+                    }
+                    resultDict = res
                 } else {
-                    let list = AXInspector.shared.listWindows().prefix(25).map { w in
+                    let list = resolveWindowsList().prefix(25).map { w in
                         "\(w.appName): \"\(w.title)\" @(\(Int(w.frame.minX)),\(Int(w.frame.minY)) \(Int(w.frame.width))x\(Int(w.frame.height)))\(w.isFrontmost ? " [FRONT]" : "")"
                     }
                     resultDict = ["ok": true, "windows": list]
@@ -924,7 +1069,8 @@ public final class AgentSession {
                 let elID = args["element_id"] as? Int
                 let caption = args["caption"] as? String
                 if let frame = await ensureFrame() {
-                    let front = AXInspector.shared.frontmostApp()
+                    let front = resolveFrontmostApp()
+                    groundScreenshot = telemetry.saveScreenshot(frame.jpegData, step: stepCount, action: "ground")
                     if let grounded = await ElementGrounder.locate(
                         target: target,
                         elementID: elID,
@@ -934,7 +1080,9 @@ public final class AgentSession {
                         pid: front.pid,
                         frontmostAppName: front.name,
                         cloudGrounder: cloudGrounder,
-                        telemetry: telemetry
+                        telemetry: telemetry,
+                        groundScreenshot: groundScreenshot,
+                        dockCheck: dockCheckFn
                     ) {
                         logSource = grounded.source
                         logX = grounded.screenPoint.x
@@ -970,7 +1118,13 @@ public final class AgentSession {
         let ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
         let ok = (resultDict["ok"] as? Bool) ?? false
         let errStr = resultDict["error"] as? String
-        let frontName = (resultDict["frontmost_app"] as? String) ?? AXInspector.shared.frontmostApp().name
+        let postFront = resolveFrontmostApp()
+        let frontName = (resultDict["frontmost_app"] as? String) ?? postFront.name
+        let activeWin = resolveActiveWindowFrame(pid: postFront.pid)
+        let screenMetrics = latestFrame.flatMap { ElementGrounder.liveScreenCGMetrics(for: $0.geometry.screenRect) }
+        let postScreenshot = attachedJPEG.flatMap {
+            telemetry.saveScreenshot($0, step: stepCount, action: name, stage: "post")
+        }
         telemetry.logToolCall(
             name: name,
             ms: ms,
@@ -981,7 +1135,14 @@ public final class AgentSession {
             screenChanged: logScreenChanged,
             frontmostApp: frontName,
             target: logTarget,
-            error: errStr
+            error: errStr,
+            args: args,
+            result: resultDict,
+            activeWindow: activeWin,
+            activeWindowKnown: true,
+            screenBounds: screenMetrics?.screenCG ?? latestFrame?.geometry.screenRect,
+            visibleBounds: screenMetrics?.visibleCG,
+            screenshot: postScreenshot ?? groundScreenshot
         )
 
         let outJSON = encodeJSON(resultDict)
@@ -1016,6 +1177,110 @@ public final class AgentSession {
         case "highlight": return "标注屏幕区域"
         default: return "执行 \(name)…"
         }
+    }
+
+    // MARK: - Open-app visibility verification
+
+    /// Evaluates whether the requested app actually became frontmost and has at least one layer-0
+    /// on-screen window on the captured display, detecting multi-display placement and emitting
+    /// explicit anti-Dock warnings whenever focus or window visibility did not succeed.
+    public nonisolated static func evaluateOpenAppStatus(
+        requestedApp: String,
+        resolvedPID: pid_t?,
+        resolvedAppName: String?,
+        frontmost: (name: String, bundleID: String, pid: pid_t),
+        windows: [WindowEntry],
+        capturedDisplayRect: CGRect?
+    ) -> [String: Any] {
+        let req = requestedApp.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedName = (resolvedAppName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+
+        func matchesTarget(appName: String, pid: pid_t, bundleID: String = "") -> Bool {
+            if let rpid = resolvedPID, rpid > 0, pid == rpid {
+                return true
+            }
+            if !bundleID.isEmpty && !req.isEmpty && bundleID.caseInsensitiveCompare(req) == .orderedSame {
+                return true
+            }
+            if !resolvedName.isEmpty && appName.caseInsensitiveCompare(resolvedName) == .orderedSame {
+                return true
+            }
+            if !req.isEmpty {
+                if appName.caseInsensitiveCompare(req) == .orderedSame {
+                    return true
+                }
+                if req.count >= 2 && appName.localizedCaseInsensitiveContains(req) {
+                    return true
+                }
+            }
+            return false
+        }
+
+        let targetFrontmost = matchesTarget(
+            appName: frontmost.name,
+            pid: frontmost.pid,
+            bundleID: frontmost.bundleID
+        )
+
+        let targetWindows = windows.filter { w in
+            matchesTarget(appName: w.appName, pid: w.pid)
+        }
+
+        let onCurrentDisplay: [WindowEntry]
+        let onOtherDisplay: [WindowEntry]
+        if let displayRect = capturedDisplayRect {
+            onCurrentDisplay = targetWindows.filter { w in
+                let inter = w.frame.intersection(displayRect)
+                let center = CGPoint(x: w.frame.midX, y: w.frame.midY)
+                return displayRect.contains(center) || (!inter.isNull && inter.width >= 40 && inter.height >= 40)
+            }
+            onOtherDisplay = targetWindows.filter { w in
+                let inter = w.frame.intersection(displayRect)
+                let center = CGPoint(x: w.frame.midX, y: w.frame.midY)
+                return !(displayRect.contains(center) || (!inter.isNull && inter.width >= 40 && inter.height >= 40))
+            }
+        } else {
+            onCurrentDisplay = targetWindows
+            onOtherDisplay = []
+        }
+
+        let visibleCount = onCurrentDisplay.count
+        let hasOtherDisplayWindow = !onOtherDisplay.isEmpty
+
+        var status: [String: Any] = [
+            "frontmost_app": frontmost.name,
+            "target_app_frontmost": targetFrontmost,
+            "visible_window_count": visibleCount,
+            "window_on_other_display": hasOtherDisplayWindow
+        ]
+
+        if let other = onOtherDisplay.first {
+            status["other_display_frame"] = [
+                Int(round(other.frame.minX)),
+                Int(round(other.frame.minY)),
+                Int(round(other.frame.width)),
+                Int(round(other.frame.height))
+            ]
+        }
+
+        let displayLabel = resolvedName.isEmpty ? (req.isEmpty ? "目标应用" : req) : resolvedName
+        if !targetFrontmost && visibleCount == 0 {
+            if hasOtherDisplayWindow {
+                status["warning"] = "「\(displayLabel)」未成为前台（当前前台为「\(frontmost.name)」），且当前截屏显示器上无可见窗口（窗口位于其他显示器）。禁止盲点 macOS Dock，请改用 manage_windows(action=\"focus\", app=\"\(displayLabel)\") 或告知用户切换显示器。"
+            } else {
+                status["warning"] = "「\(displayLabel)」未能成为前台（当前前台仍为「\(frontmost.name)」）且当前屏幕上没有在屏窗口（窗口可能已关闭、最小化或在其它桌面空间）。禁止盲点屏幕边缘的 macOS Dock，请重试 manage_windows(action=\"focus\", app=\"\(displayLabel)\") 或直接告知用户手动打开「\(displayLabel)」窗口。"
+            }
+        } else if visibleCount == 0 {
+            if hasOtherDisplayWindow {
+                status["warning"] = "「\(displayLabel)」已位于前台，但当前截屏显示器上无可见窗口（窗口位于其他显示器，见 other_display_frame）。禁止盲点 Dock，请使用 manage_windows 或提示用户将窗口移到当前屏幕。"
+            } else {
+                status["warning"] = "「\(displayLabel)」虽已成为前台，但当前显示器上无可见窗口（visible_window_count=0，可能主窗口已关闭、最小化或在其它桌面空间）。禁止盲点 Dock，请尝试 manage_windows(action=\"focus\", app=\"\(displayLabel)\")、新建窗口快捷键或告知用户。"
+            }
+        } else if !targetFrontmost {
+            status["warning"] = "「\(displayLabel)」在当前屏幕有 \(visibleCount) 个可见窗口，但前台仍为「\(frontmost.name)」。请勿在错误前台下盲点界面或 Dock，请重试 manage_windows(action=\"focus\", app=\"\(displayLabel)\")。"
+        }
+
+        return status
     }
 
     // MARK: - Click outcome & unexpected app-switch detection
