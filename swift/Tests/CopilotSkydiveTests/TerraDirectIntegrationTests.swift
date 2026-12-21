@@ -29,6 +29,7 @@ private final class ThreadSafeBox<T>: @unchecked Sendable {
 private actor MockAzureTranscriptionTransport: AzureTranscriptionTransport {
     private var eventHandler: (@Sendable (AzureTranscriptionEvent) -> Void)?
     private var isConnected = false
+    private(set) var connectCallCount = 0
     private(set) var receivedAudioChunks: [Data] = []
     private(set) var commitCount = 0
     private(set) var clearCount = 0
@@ -38,6 +39,7 @@ private actor MockAzureTranscriptionTransport: AzureTranscriptionTransport {
     }
 
     func connect() async throws {
+        connectCallCount += 1
         isConnected = true
         eventHandler?(.connected(model: "mai-transcribe-2-streaming"))
     }
@@ -825,8 +827,8 @@ final class TerraDirectIntegrationTests: XCTestCase {
         }
         XCTAssertEqual(
             efforts,
-            ["none", "low", "none", "none"],
-            "Expected retry-driven effort sequence: fast none -> retry low -> fast none -> fast none"
+            ["none", "none", "none", "none"],
+            "reasoning.effort must stay locked to configured baseline ('none') even on no_effect retries to preserve Azure Prompt Cache"
         )
 
         // Verify Request 2's outbound continuation image actually carried the red crosshair at (640, 360)
@@ -835,11 +837,11 @@ final class TerraDirectIntegrationTests: XCTestCase {
         let redPixels = countRedPixels(in: decodedContinuation, around: 640, centerY: 360, radius: 18)
         XCTAssertGreaterThan(redPixels, 20, "Continuation screenshot sent to Terra must contain the red crosshair marker")
 
-        // Verify telemetry recorded all 4 `terra.usage` entries with matching efforts & reasoning_tokens
+        // Verify telemetry recorded all 4 `terra.usage` entries with locked effort="none"
         let records = try readTelemetryRecords(from: eventsURL)
         let usageEvents = records.filter { ($0["name"] as? String) == "terra.usage" }
         XCTAssertEqual(usageEvents.count, 4)
-        XCTAssertEqual(usageEvents.compactMap { $0["reasoning_effort"] as? String }, ["none", "low", "none", "none"])
+        XCTAssertEqual(usageEvents.compactMap { $0["reasoning_effort"] as? String }, ["none", "none", "none", "none"])
         XCTAssertEqual(usageEvents.compactMap { $0["reasoning_tokens"] as? Int }, [0, 18, 0, 15])
     }
 
@@ -1715,5 +1717,138 @@ final class TerraDirectIntegrationTests: XCTestCase {
 
         let records = try readTelemetryRecords(from: eventsURL)
         XCTAssertNotNil(records.first(where: { ($0["name"] as? String) == "wire.batch_truncated_after_failure" }))
+    }
+
+    // MARK: - 10. A1 Locked Reasoning Effort & A4 Decoupled Pure-Text / Lazy-Voice Connection
+
+    func testLockedReasoningEffortNeverEscalatesOnErrBlockedNoEffectOrStreamError() async throws {
+        let cfg = EnvConfig(values: [
+            "SKYDIVE_BACKEND": "terra-direct",
+            "AZURE_OPENAI_ENDPOINT": "https://demo-terra.cognitiveservices.azure.com",
+            "AZURE_OPENAI_API_KEY": "test-key"
+        ])
+        let scripts: [[String]] = [
+            // Turn 1: SSE error event
+            [try sseEvent("error", payload: ["type": "error", "error": ["message": "transient upstream error"]])],
+            // Turn 2: [WIRE_RESULTS] containing [ERR], no_effect, blocked
+            try makeWireSSEScript(
+                responseID: "resp_err_recovery",
+                deltas: ["say ok\n", "done\n"],
+                inputTokens: 1200,
+                cachedTokens: 1100,
+                outputTokens: 10,
+                reasoningTokens: 0
+            ),
+            // Turn 3: subsequent follow-up
+            try makeWireSSEScript(
+                responseID: "resp_next",
+                deltas: ["say done\n", "done\n"],
+                inputTokens: 1300,
+                cachedTokens: 1200,
+                outputTokens: 10,
+                reasoningTokens: 0
+            )
+        ]
+        let recorder = ScriptedTerraRequestRecorder(sseScripts: scripts)
+        let mockSTT = MockAzureTranscriptionTransport()
+        let responses = TerraResponsesClient(
+            config: cfg,
+            model: cfg.terraModel,
+            instructions: "STATIC",
+            reasoningEffort: .none,
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+            headersProviderOverride: { ["api-key": "test-key"] },
+            streamExecutorOverride: { req in await recorder.handle(req) }
+        )
+        let composite = TerraVoiceDirectTransport(
+            config: cfg,
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+            transcriptionClient: mockSTT,
+            responsesClient: responses
+        )
+
+        try await composite.connect()
+        try await composite.sendUserText("第一步", attachedJPEG: nil, triggerResponse: true)
+        try await composite.sendUserText(
+            "[WIRE_RESULTS]\n[ERR] click 100 100 -> {\"ok\":false,\"no_effect\":true,\"blocked\":true}",
+            attachedJPEG: nil,
+            triggerResponse: true
+        )
+        try await composite.sendUserText("继续下一步", attachedJPEG: nil, triggerResponse: true)
+
+        let bodies = try await recorder.decodedBodies()
+        XCTAssertEqual(bodies.count, 3)
+        let efforts = try bodies.map { body -> String in
+            let reasoning = try XCTUnwrap(body["reasoning"] as? [String: Any])
+            return try XCTUnwrap(reasoning["effort"] as? String)
+        }
+        XCTAssertEqual(efforts, ["none", "none", "none"], "Effort must stay locked to 'none' across errors and [WIRE_RESULTS] failures")
+        let finalEffort = await composite.currentReasoningEffort()
+        XCTAssertEqual(finalEffort, .none)
+    }
+
+    func testPureTextPathNeverBlocksOnVoiceTranscriptionConnectAndLazyVoiceConnectsOnce() async throws {
+        let cfg = EnvConfig(values: [
+            "SKYDIVE_BACKEND": "terra-direct",
+            "AZURE_OPENAI_ENDPOINT": "https://demo-terra.cognitiveservices.azure.com",
+            "AZURE_OPENAI_API_KEY": "test-key"
+        ])
+        let sseScript = try makeWireSSEScript(
+            responseID: "resp_text_only",
+            deltas: ["say 马上完成\n", "done\n"],
+            inputTokens: 500,
+            cachedTokens: 0,
+            outputTokens: 12,
+            reasoningTokens: 0
+        )
+        let prewarmCalls = ThreadSafeBox<Int>(0)
+        let recorder = ScriptedTerraRequestRecorder(sseScripts: [sseScript])
+        let mockSTT = MockAzureTranscriptionTransport()
+        let responses = TerraResponsesClient(
+            config: cfg,
+            model: cfg.terraModel,
+            instructions: "STATIC",
+            reasoningEffort: .none,
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+            headersProviderOverride: { ["api-key": "test-key"] },
+            streamExecutorOverride: { req in await recorder.handle(req) },
+            prewarmHandlerOverride: { _ in
+                prewarmCalls.withLock { $0 += 1 }
+                return 200
+            }
+        )
+        let composite = TerraVoiceDirectTransport(
+            config: cfg,
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+            transcriptionClient: mockSTT,
+            responsesClient: responses
+        )
+
+        // 1. Prewarm HTTP/2 pool & connect + send pure-text request without ever connecting voice STT.
+        await composite.prewarmResponsesConnection()
+        XCTAssertEqual(prewarmCalls.get(), 1)
+
+        try await composite.connect()
+        try await composite.sendUserText("打开备忘录", attachedJPEG: nil, triggerResponse: true)
+
+        let sttConnectsAfterText = await mockSTT.connectCallCount
+        let isVoiceConnectedAfterText = await composite.isVoiceTranscriptionConnected()
+        let requestCountAfterText = await recorder.requestCount()
+        XCTAssertEqual(sttConnectsAfterText, 0, "Pure-text path must NOT invoke transcriptionClient.connect()")
+        XCTAssertFalse(isVoiceConnectedAfterText)
+        XCTAssertEqual(requestCountAfterText, 1)
+
+        // 2. First audio PCM chunk lazily connects transcriptionClient once and flushes audio in FIFO order.
+        let c1 = Data([0x01, 0x02])
+        let c2 = Data([0x03, 0x04])
+        await composite.appendAudioPCM16(c1)
+        await composite.appendAudioPCM16(c2)
+
+        let sttConnectsAfterVoice = await mockSTT.connectCallCount
+        let receivedChunks = await mockSTT.receivedAudioChunks
+        let isVoiceConnectedAfterAudio = await composite.isVoiceTranscriptionConnected()
+        XCTAssertEqual(sttConnectsAfterVoice, 1, "Lazy voice connect must run exactly once")
+        XCTAssertTrue(isVoiceConnectedAfterAudio)
+        XCTAssertEqual(receivedChunks, [c1, c2])
     }
 }

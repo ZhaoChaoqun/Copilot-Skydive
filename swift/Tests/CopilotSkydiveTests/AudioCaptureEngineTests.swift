@@ -37,6 +37,34 @@ final class AudioCaptureEngineTests: XCTestCase {
 
     // MARK: - Capture-only AudioCaptureEngine (No VPIO, No TTS Playback)
 
+    func testChunkBytesIs40msAt24kHzMonoPCM16AndEmits40msSlices() throws {
+        XCTAssertEqual(AudioCaptureEngine.targetSampleRate, 24_000.0)
+        XCTAssertEqual(AudioCaptureEngine.chunkBytes, 1_920, "40 ms @ 24 kHz mono PCM16 must equal 960 * 2 = 1920 bytes")
+
+        let engine = AudioCaptureEngine()
+        var emittedChunks: [Data] = []
+        engine.onPCMChunk = { chunk in
+            emittedChunks.append(chunk)
+        }
+
+        let monoFmt = try XCTUnwrap(
+            AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 24_000, channels: 1, interleaved: false)
+        )
+        let converter = try AudioCaptureEngine.makeCaptureConverter(from: monoFmt)
+        // Feed 100 ms (2400 samples @ 24 kHz) -> must immediately emit two 40 ms (1920 B) chunks.
+        let frames: AVAudioFrameCount = 2_400
+        let buf = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: monoFmt, frameCapacity: frames))
+        buf.frameLength = frames
+        let ptr = try XCTUnwrap(buf.floatChannelData?[0])
+        for i in 0..<Int(frames) {
+            ptr[i] = 0.2 * sinf(2.0 * Float.pi * 440.0 * Float(i) / 24_000.0)
+        }
+        engine.processInputBuffer(buf, captureConverter: converter)
+
+        XCTAssertEqual(emittedChunks.count, 2, "100 ms input should emit two 40 ms chunks")
+        XCTAssertTrue(emittedChunks.allSatisfy { $0.count == 1_920 })
+    }
+
     func testCaptureOnlyAudioEngineInitialMuteAndDiagnosticsState() {
         let engine = AudioCaptureEngine()
         let initial = engine.diagnostics()

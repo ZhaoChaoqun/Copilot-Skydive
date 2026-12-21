@@ -167,9 +167,9 @@ final class TerraResponsesClientTests: XCTestCase {
         }
     }
 
-    // MARK: 2. Reasoning Effort Safety & Heuristic
+    // MARK: 2. Reasoning Effort Safety & Prompt-Cache Locking
 
-    func testReasoningEffortExcludesMinimalAndRecommendsEffort() {
+    func testReasoningEffortExcludesMinimalAndLocksRecommendedEffortToNone() {
         XCTAssertNil(
             TerraReasoningEffort(rawValue: "minimal"),
             "Live Azure Responses endpoint rejects 'minimal' with HTTP 400; it must never be constructible"
@@ -181,9 +181,9 @@ final class TerraResponsesClientTests: XCTestCase {
         XCTAssertFalse(TerraReasoningEffort.allCases.map(\.rawValue).contains("minimal"))
 
         XCTAssertEqual(TerraResponsesClient.recommendedEffort(isRetry: false, multiStepHint: false), .none)
-        XCTAssertEqual(TerraResponsesClient.recommendedEffort(isRetry: true, multiStepHint: false), .low)
-        XCTAssertEqual(TerraResponsesClient.recommendedEffort(isRetry: false, multiStepHint: true), .low)
-        XCTAssertEqual(TerraResponsesClient.recommendedEffort(isRetry: true, multiStepHint: true), .low)
+        XCTAssertEqual(TerraResponsesClient.recommendedEffort(isRetry: true, multiStepHint: false), .none)
+        XCTAssertEqual(TerraResponsesClient.recommendedEffort(isRetry: false, multiStepHint: true), .none)
+        XCTAssertEqual(TerraResponsesClient.recommendedEffort(isRetry: true, multiStepHint: true), .none)
     }
 
     // MARK: 3. Request Payload Contract & Headers
@@ -201,7 +201,7 @@ final class TerraResponsesClientTests: XCTestCase {
         )
 
         XCTAssertEqual(client.recommendedEffort(isRetry: false, multiStepHint: false), .none)
-        XCTAssertEqual(client.recommendedEffort(isRetry: true, multiStepHint: false), .low)
+        XCTAssertEqual(client.recommendedEffort(isRetry: true, multiStepHint: false), .none)
 
         try await client.sendUserText("你好", attachedJPEG: nil, triggerResponse: false)
 

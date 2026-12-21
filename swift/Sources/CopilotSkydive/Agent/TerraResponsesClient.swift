@@ -1057,10 +1057,13 @@ public actor TerraResponsesClient: RealtimeTransport {
 
     // MARK: - Reasoning Effort & Introspection
 
-    /// Recommended effort heuristic: `.none` (fast mode, 0 reasoning tokens) by default;
-    /// `.low` when retrying after a failed step or handling multi-step planning.
+    /// Always returns `.none` to keep `reasoning.effort` locked across the entire session.
+    /// Dynamically toggling `reasoning.effort` (e.g. `.none` -> `.low` -> `.none`) mid-session
+    /// invalidates Azure's server-side KV Prompt Cache to 0%, adding +600–1,500 ms per turn.
     public static func recommendedEffort(isRetry: Bool = false, multiStepHint: Bool = false) -> TerraReasoningEffort {
-        (isRetry || multiStepHint) ? .low : .none
+        _ = isRetry
+        _ = multiStepHint
+        return .none
     }
 
     public nonisolated func recommendedEffort(isRetry: Bool = false, multiStepHint: Bool = false) -> TerraReasoningEffort {

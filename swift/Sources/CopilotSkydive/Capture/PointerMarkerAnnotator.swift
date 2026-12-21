@@ -19,26 +19,99 @@ public enum PointerMarkerAnnotator {
         imagePoint: CGPoint,
         jpegQuality: CGFloat = 0.78
     ) -> Data? {
-        let width = cgImage.width
-        let height = cgImage.height
-        guard width > 0, height > 0 else { return nil }
+        annotateAndEncodeSinglePass(
+            cgImage: cgImage,
+            imagePoint: imagePoint,
+            maxWidth: nil,
+            jpegQuality: jpegQuality
+        )
+    }
+
+    /// Fused single-pass pipeline: optionally scales `cgImage` down to `maxWidth`, renders the red
+    /// crosshair directly in the same `CGContext`, and encodes JPEG ONCE (eliminating the extra
+    /// JPEG encode -> decode -> re-encode round-trip).
+    public static func annotateAndEncodeSinglePass(
+        cgImage: CGImage,
+        imagePoint: CGPoint,
+        maxWidth: Int? = nil,
+        jpegQuality: CGFloat = 0.78
+    ) -> Data? {
+        let srcWidth = cgImage.width
+        let srcHeight = cgImage.height
+        guard srcWidth > 0, srcHeight > 0 else { return nil }
+
+        let targetWidth: Int
+        let targetHeight: Int
+        if let maxWidth, maxWidth > 0, srcWidth > maxWidth {
+            targetWidth = maxWidth
+            targetHeight = max(1, Int(round(Double(srcHeight) * Double(maxWidth) / Double(srcWidth))))
+        } else {
+            targetWidth = srcWidth
+            targetHeight = srcHeight
+        }
 
         let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
         let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
         guard let ctx = CGContext(
             data: nil,
-            width: width,
-            height: height,
+            width: targetWidth,
+            height: targetHeight,
             bitsPerComponent: 8,
-            bytesPerRow: width * 4,
+            bytesPerRow: targetWidth * 4,
             space: colorSpace,
             bitmapInfo: bitmapInfo
         ) else {
             return nil
         }
 
+        if targetWidth != srcWidth || targetHeight != srcHeight {
+            ctx.interpolationQuality = .high
+        }
         // Draw the original screenshot upright in CoreGraphics' bottom-left coordinate space.
-        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: targetWidth, height: targetHeight))
+
+        let scaleX = CGFloat(targetWidth) / CGFloat(srcWidth)
+        let scaleY = CGFloat(targetHeight) / CGFloat(srcHeight)
+        let scaledPoint = CGPoint(
+            x: imagePoint.x.isFinite ? imagePoint.x * scaleX : 0,
+            y: imagePoint.y.isFinite ? imagePoint.y * scaleY : 0
+        )
+        drawCrosshair(in: ctx, width: targetWidth, height: targetHeight, imagePoint: scaledPoint)
+
+        guard let annotatedImage = ctx.makeImage() else { return nil }
+        return encodeJPEG(annotatedImage, quality: jpegQuality)
+    }
+
+    /// Fused single-pass pipeline projecting `screenPoint` via `geometry` onto `cgImage`
+    /// and encoding JPEG ONCE without mutating `cgImage`.
+    public static func annotateAndEncodeSinglePass(
+        cgImage: CGImage,
+        geometry: DisplayGeometry,
+        screenPoint: CGPoint,
+        maxWidth: Int? = nil,
+        jpegQuality: CGFloat = 0.78
+    ) -> Data? {
+        let imagePoint = geometry.toImage(
+            screenX: Double(screenPoint.x),
+            screenY: Double(screenPoint.y)
+        )
+        return annotateAndEncodeSinglePass(
+            cgImage: cgImage,
+            imagePoint: imagePoint,
+            maxWidth: maxWidth,
+            jpegQuality: jpegQuality
+        )
+    }
+
+    /// Draws the white outer contrast halo and vivid red crosshair reticle directly into `ctx`
+    /// at top-left-origin `imagePoint`.
+    public static func drawCrosshair(
+        in ctx: CGContext,
+        width: Int,
+        height: Int,
+        imagePoint: CGPoint
+    ) {
+        guard width > 0, height > 0 else { return }
 
         // Clamp incoming top-left-origin image coordinates safely inside the image bounds,
         // then map Y to CoreGraphics' bottom-left origin.
@@ -100,9 +173,6 @@ public enum PointerMarkerAnnotator {
             width: centerDotRadius * 2.0,
             height: centerDotRadius * 2.0
         ))
-
-        guard let annotatedImage = ctx.makeImage() else { return nil }
-        return encodeJPEG(annotatedImage, quality: jpegQuality)
     }
 
     /// Decodes `jpegData`, renders the red crosshair at top-left-origin `imagePoint`, and re-encodes as JPEG.
@@ -156,7 +226,7 @@ public enum PointerMarkerAnnotator {
         ctx.strokePath()
     }
 
-    private static func encodeJPEG(_ image: CGImage, quality: CGFloat) -> Data? {
+    public static func encodeJPEG(_ image: CGImage, quality: CGFloat = 0.78) -> Data? {
         let clampedQuality = min(max(quality, 0.1), 1.0)
         let data = NSMutableData()
         guard let dest = CGImageDestinationCreateWithData(
