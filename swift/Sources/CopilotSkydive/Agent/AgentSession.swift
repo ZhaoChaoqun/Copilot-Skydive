@@ -329,7 +329,9 @@ public final class AgentSession {
         "task_create", "task_update", "task_complete", "task_list"
     ]
     public static let wireObservationTools: Set<String> = [
-        "see_screen", "recall_screen", "zoom", "wait", "read_memory", "read_clipboard", "list_windows", "task_list"
+        "open_app", "open_url", "focus_window", "scroll",
+        "see_screen", "recall_screen", "zoom", "wait",
+        "read_memory", "read_clipboard", "list_windows", "task_list"
     ]
     public static let wireInteractiveUIActionTools: Set<String> = [
         "open_app", "open_url", "focus_window",
@@ -357,6 +359,7 @@ public final class AgentSession {
         var parser = SkydiveWireStreamParser()
         var doneReceived = false
         var didEmitSay = false
+        var emittedAnswerInResponse = false
         var doneSummary: String? = nil
         var observed = false
         var observedTools: [String] = []
@@ -374,6 +377,7 @@ public final class AgentSession {
             parser.reset()
             doneReceived = false
             didEmitSay = false
+            emittedAnswerInResponse = false
             doneSummary = nil
             observed = false
             observedTools.removeAll()
@@ -1504,7 +1508,15 @@ public final class AgentSession {
             case .say(let text):
                 let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !trimmed.isEmpty else { continue }
+                if wireState.observed {
+                    telemetry.logEvent("wire.say_ignored_after_observation", fields: [
+                        "observed_tools": wireState.observedTools.joined(separator: ","),
+                        "ignored_say": String(trimmed.prefix(200))
+                    ])
+                    continue
+                }
                 wireState.didEmitSay = true
+                wireState.emittedAnswerInResponse = true
                 if state.phase == .thinking || state.phase == .listening {
                     state.phase = .responding
                 }
@@ -1546,6 +1558,7 @@ public final class AgentSession {
                 wireState.doneReceived = true
                 if let summary = summary?.trimmingCharacters(in: .whitespacesAndNewlines), !summary.isEmpty {
                     wireState.doneSummary = summary
+                    wireState.emittedAnswerInResponse = true
                     if state.phase == .thinking || state.phase == .listening {
                         state.phase = .responding
                     }
@@ -1561,6 +1574,13 @@ public final class AgentSession {
                 }
 
             case .tool(let rawLine, let verb, let toolName, let argsJSON):
+                if wireState.observed && toolName == "style_answer" && verb == "say" {
+                    telemetry.logEvent("wire.say_ignored_after_observation", fields: [
+                        "observed_tools": wireState.observedTools.joined(separator: ","),
+                        "ignored_say": String(rawLine.prefix(200))
+                    ])
+                    continue
+                }
                 if wireFinalSummaryRequested && !(toolName == "style_answer" && verb == "say") {
                     telemetry.logEvent("wire.tool_ignored_in_final_summary", fields: [
                         "tool": toolName,
@@ -1619,6 +1639,20 @@ public final class AgentSession {
                     wireState.observed = true
                     if !wireState.observedTools.contains(toolName) {
                         wireState.observedTools.append(toolName)
+                    }
+                    if wireState.emittedAnswerInResponse {
+                        let cleared = streamingBuffer
+                        streamingBuffer = ""
+                        state.streamingAnswer = ""
+                        state.showAnswerPlatter = false
+                        wireState.didEmitSay = false
+                        wireState.doneSummary = nil
+                        wireState.emittedAnswerInResponse = false
+                        telemetry.logEvent("wire.say_ignored_after_observation", fields: [
+                            "observed_tools": wireState.observedTools.joined(separator: ","),
+                            "order": "say_before_observation",
+                            "ignored_say": String(cleared.prefix(200))
+                        ])
                     }
                     if wireState.doneReceived {
                         wireState.doneReceived = false
@@ -1821,6 +1855,7 @@ public final class AgentSession {
         let recalledSnapshot = wireState.recalledAttachments
         let skipFallback = wireState.skipFallbackScreenshot
         resetWireResponseState()
+        streamingBuffer = ""
 
         activeTurnTaskID &+= 1
         let taskID = activeTurnTaskID
@@ -3364,8 +3399,9 @@ public final class AgentSession {
                     bold: boldArg,
                     reset: reset
                 )
-                if let textArg, !textArg.isEmpty {
+                if let textArg, !textArg.isEmpty, !wireState.observed {
                     wireState.didEmitSay = true
+                    wireState.emittedAnswerInResponse = true
                     if state.phase == .thinking || state.phase == .listening {
                         state.phase = .responding
                     }

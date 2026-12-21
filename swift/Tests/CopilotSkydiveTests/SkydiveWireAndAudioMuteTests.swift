@@ -482,9 +482,11 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         session.dispatchEventForTesting(.assistantTextDelta("hotkey cmd+e\n"))
         await fulfillment(of: [secondToolExecuted], timeout: 2.0)
 
-        // Raw DSL lines must NEVER leak into user-visible `streamingAnswer`, even if `.assistantTextDone` arrives.
+        // Raw DSL lines must NEVER leak into user-visible `streamingAnswer`, AND `open_app` in the same response
+        // suppresses & hides the intermediate `"正在打开 Teams"` progress chatter.
         session.dispatchEventForTesting(.assistantTextDone("say \"正在打开 Teams\"\nopen_app \"Microsoft Teams\"\nhotkey cmd+e\n"))
-        XCTAssertEqual(state.streamingAnswer, "正在打开 Teams")
+        XCTAssertEqual(state.streamingAnswer, "")
+        XCTAssertFalse(state.showAnswerPlatter)
         XCTAssertFalse(state.streamingAnswer.contains("open_app"))
         XCTAssertFalse(state.streamingAnswer.contains("hotkey"))
 
@@ -815,7 +817,8 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         XCTAssertTrue(wireSpec.contains("see_screen"))
         XCTAssertTrue(wireSpec.contains("zoom x y w h"))
         XCTAssertFalse(wireSpec.contains("inspect_ui"))
-        XCTAssertTrue(wireSpec.contains("NEVER emit `done` in the same response as `see_screen`, `recall_screen`, `zoom`, `wait`, `read_memory`, `read_clipboard`, `list_windows`, or `task_list`"))
+        XCTAssertTrue(wireSpec.contains("NEVER emit `say` or `done` in the same response as `open_app`, `open_url`, `focus_window`, `scroll`, `wait`, `zoom`, `recall_screen`, `see_screen`, `read_memory`, `read_clipboard`, `list_windows`, `task_list`"))
+        XCTAssertTrue(wireSpec.contains("Never narrate intermediate status"))
         XCTAssertTrue(wireSpec.contains("HISTORICAL RECALL (ZERO SWITCHING)"))
         XCTAssertTrue(wireSpec.contains("NEVER emit `see_screen` immediately after `open_app`, `wait`, or another action"))
         XCTAssertTrue(wireSpec.contains("For overview queries (calendars, lists, tables)"))
@@ -1176,7 +1179,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
     func testWireObservationGuardIncludesWaitReadMemoryAndTaskList() async throws {
         XCTAssertEqual(
             AgentSession.wireObservationTools,
-            ["see_screen", "recall_screen", "zoom", "wait", "read_memory", "read_clipboard", "list_windows", "task_list"]
+            ["open_app", "open_url", "focus_window", "scroll", "see_screen", "recall_screen", "zoom", "wait", "read_memory", "read_clipboard", "list_windows", "task_list"]
         )
 
         let freshFrame = try makeCapturedFrame(width: 640, height: 400, r: 230, g: 240, b: 250, thumbByte: 160)
@@ -1958,9 +1961,9 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         XCTAssertTrue(afterFailure[1].text.contains("element not clickable"))
         failNextClick.set(false)
 
-        // 3. Live bug T2: `open_app` + `hotkey` + `type` + bare `done` (no `say`, no `done "..."`) MUST force continuation!
+        // 3. Live bug T2: interactive `click` + `type` + bare `done` (no `say`, no `done "..."`) MUST force continuation!
         session.dispatchEventForTesting(.responseCreated)
-        session.dispatchEventForTesting(.assistantTextDelta("open_app \"Microsoft Teams\"\nhotkey cmd+e\ntype \"You Meng\"\ndone\n"))
+        session.dispatchEventForTesting(.assistantTextDelta("click 0.5 0.1\ntype \"You Meng\"\ndone\n"))
         session.dispatchEventForTesting(.responseDone)
 
         for _ in 0..<60 {
@@ -1968,9 +1971,10 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             try await Task.sleep(nanoseconds: 20_000_000)
         }
         let afterT2 = await transport.userTexts
-        XCTAssertEqual(afterT2.count, 3, "open_app + hotkey + type + bare done MUST force continuation")
+        XCTAssertEqual(afterT2.count, 3, "click + type + bare done MUST force continuation")
         XCTAssertTrue(afterT2[2].text.contains("You Meng"))
-        XCTAssertEqual(session.wireIgnoredPrematureDoneCount, 3)
+        XCTAssertEqual(session.wireIgnoredPrematureDoneCount, 2)
+        XCTAssertEqual(session.wireIgnoredDoneAfterObservationCount, 1)
 
         // 4a. Pure canvas `draw_shape` + `say` + `done` finishes cleanly in 1 turn without looping!
         session.dispatchEventForTesting(.responseCreated)
@@ -2612,6 +2616,100 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         // clear_shapes clears floating labels too & notifies face tracking off
         state.clearShapes()
         XCTAssertTrue(state.floatingLabels.isEmpty)
+    }
+
+    @MainActor
+    func testWireObservationHardGuardSuppressesIntermediateSayAndDoneAndClearsContinuationBuffer() async throws {
+        let freshFrame = try makeCapturedFrame(width: 800, height: 500, r: 220, g: 235, b: 250, thumbByte: 150)
+        let transport = RecordingMockTransport()
+        let cfg = EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"])
+        let state = AppState()
+
+        let session = AgentSession(
+            state: state,
+            config: cfg,
+            realtime: transport,
+            audio: AudioCaptureEngine(),
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+            taskStore: try TaskStore(inMemory: true),
+            actionGate: ActionGate(),
+            autoSessionRecording: false,
+            captureFrameHook: { _ in freshFrame },
+            dockCheckHook: { _ in false },
+            clickActionHook: { _, _, _, _ in },
+            frontmostAppHook: { ("Microsoft Teams", "com.microsoft.teams2", 777) },
+            openAppHook: { app in .success("Opened \(app)") },
+            scrollActionHook: { _, _, _ in },
+            postActionSleepHook: { _ in }
+        )
+
+        // 1. `open_app` + `say "正在打开..."` + `done` suppresses intermediate `say`, keeps platter hidden, forces continuation with fresh screenshot
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("open_app \"Microsoft Teams\"\nsay \"正在打开 Microsoft Teams…\"\ndone\n"))
+        session.dispatchEventForTesting(.responseDone)
+        for _ in 0..<60 {
+            if (await transport.userTexts).count >= 1 { break }
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+        let cont1 = (await transport.userTexts)[0]
+        XCTAssertFalse(state.showAnswerPlatter, "open_app + say + done MUST suppress intermediate say and keep answer platter hidden")
+        XCTAssertEqual(state.streamingAnswer, "")
+        XCTAssertFalse(cont1.attachedImages.isEmpty, "Forced continuation must send fresh post-action screenshot")
+
+        // 2. `say` emitted BEFORE `open_app` in the same response ALSO gets cleared and hidden immediately
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("say \"正在切换窗口…\"\nopen_app \"Calendar\"\ndone\n"))
+        session.dispatchEventForTesting(.responseDone)
+        for _ in 0..<60 {
+            if (await transport.userTexts).count >= 2 { break }
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+        XCTAssertFalse(state.showAnswerPlatter, "Earlier say before open_app in same response must be cleared & hidden")
+        XCTAssertEqual(state.streamingAnswer, "")
+
+        // 3. `click` + `scroll` + `say "正在查看周四..."` + `done` suppresses intermediate `say`, keeps platter hidden, forces continuation
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("click 0.5 0.4\nscroll dy=400\nsay \"正在查看周四日程…\"\ndone\n"))
+        session.dispatchEventForTesting(.responseDone)
+        for _ in 0..<60 {
+            if (await transport.userTexts).count >= 3 { break }
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+        let cont3 = (await transport.userTexts)[2]
+        XCTAssertFalse(state.showAnswerPlatter, "click + scroll + say + done MUST suppress intermediate say and keep platter hidden")
+        XCTAssertEqual(state.streamingAnswer, "")
+        XCTAssertFalse(cont3.attachedImages.isEmpty, "scroll continuation must send fresh post-scroll screenshot")
+
+        // 4. Intermediate `click` + `say "点了一下"` (no done -> continues) clears streamingBuffer on continuation so final answer NEVER stacks!
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("click 0.4 0.3\nsay \"先点一下周四\"\n"))
+        session.dispatchEventForTesting(.responseDone)
+        for _ in 0..<60 {
+            if (await transport.userTexts).count >= 4 { break }
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+
+        // 5. Final answer-only turn (`say "周四有两场会..."` + `done`) displays ONLY the clean final answer with zero leftover text
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("say \"周四有两场会：\\n- 10:00 站会\\n- 15:00 评审\"\ndone\n"))
+        session.dispatchEventForTesting(.responseDone)
+        try await Task.sleep(nanoseconds: 80_000_000)
+        XCTAssertTrue(state.showAnswerPlatter)
+        XCTAssertEqual(state.streamingAnswer, "周四有两场会：\n- 10:00 站会\n- 15:00 评审")
+        XCTAssertFalse(state.streamingAnswer.contains("先点一下周四"), "Continuation must clear streamingBuffer so prior text never stacks")
+        XCTAssertFalse(state.streamingAnswer.contains("正在查看周四"))
+        let countAfterFinal = (await transport.userTexts).count
+        XCTAssertEqual(countAfterFinal, 4, "Final answer-only turn must NOT trigger continuation")
+
+        // 6. Pure canvas/label turn (`label` + `say` + `done`) still finishes cleanly in 1 turn and shows `say` immediately
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("label ethan 0.5 0.25 \"Ethan\" track=face\nsay \"已标好名字\"\ndone\n"))
+        session.dispatchEventForTesting(.responseDone)
+        try await Task.sleep(nanoseconds: 80_000_000)
+        XCTAssertEqual(state.floatingLabels.count, 1)
+        XCTAssertTrue(state.showAnswerPlatter)
+        let countAfterLabel = (await transport.userTexts).count
+        XCTAssertEqual(countAfterLabel, 4, "Pure label + say + done must complete in 1 turn without looping")
     }
 }
 
