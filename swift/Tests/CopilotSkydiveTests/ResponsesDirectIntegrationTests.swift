@@ -1396,4 +1396,267 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
         let records = try readTelemetryRecords(from: eventsURL)
         XCTAssertNotNil(records.first(where: { ($0["name"] as? String) == "wire.max_tool_steps_reached" }))
     }
+
+    // MARK: - 10. Unified End-of-Batch Fresh Screenshot & `inspect_ui` Fresh Full-Screen Capture
+
+    @MainActor
+    func testWireContinuationCapturesFreshFrameWhenBatchHasNoPostActionImageAndInspectUICapturesFresh() async throws {
+        let cfg = EnvConfig(values: [
+            "SKYDIVE_BACKEND": "responses-direct",
+            "AZURE_OPENAI_ENDPOINT": "https://demo-responses.cognitiveservices.azure.com",
+            "AZURE_OPENAI_API_KEY": "test-key",
+            "SKYDIVE_POINTER_MARKER": "0"
+        ])
+        let telemetry = TelemetryLogger(config: cfg, enabledOverride: false)
+
+        let scripts: [[String]] = [
+            try makeWireSSEScript(
+                responseID: "resp_fresh_1",
+                deltas: ["inspect_ui\n"],
+                inputTokens: 900,
+                cachedTokens: 0,
+                outputTokens: 8,
+                reasoningTokens: 0
+            ),
+            try makeWireSSEScript(
+                responseID: "resp_fresh_2",
+                deltas: ["task_list\n"],
+                inputTokens: 950,
+                cachedTokens: 700,
+                outputTokens: 8,
+                reasoningTokens: 0
+            ),
+            try makeWireSSEScript(
+                responseID: "resp_fresh_3",
+                deltas: ["say 已刷新画面并查看任务\n", "done\n"],
+                inputTokens: 1000,
+                cachedTokens: 800,
+                outputTokens: 12,
+                reasoningTokens: 0
+            )
+        ]
+
+        let recorder = ScriptedResponsesRequestRecorder(sseScripts: scripts)
+        let mockSTT = MockAzureTranscriptionTransport()
+        let responses = ResponsesClient(
+            config: cfg,
+            model: cfg.responsesModel,
+            instructions: ResponsesVoiceDirectTransport.makeSystemInstructions(config: cfg),
+            reasoningEffort: cfg.responsesReasoningEffort,
+            maxRetainedScreenshots: cfg.responsesMaxRetainedScreenshots,
+            tools: [],
+            telemetry: telemetry,
+            headersProviderOverride: { ["api-key": "test-key"] },
+            streamExecutorOverride: { req in await recorder.handle(req) }
+        )
+        let composite = ResponsesVoiceDirectTransport(
+            config: cfg,
+            telemetry: telemetry,
+            transcriptionClient: mockSTT,
+            responsesClient: responses
+        )
+
+        let frame1 = try makeCapturedFrame(r: 250, g: 250, b: 250, thumbByte: 30)
+        let frame2 = try makeCapturedFrame(r: 200, g: 120, b: 60, thumbByte: 90)
+        let frame3 = try makeCapturedFrame(r: 50, g: 180, b: 100, thumbByte: 150)
+        let frame4 = try makeCapturedFrame(r: 40, g: 90, b: 230, thumbByte: 210)
+        let frames = [frame1, frame2, frame3, frame4]
+        let captureCalls = ThreadSafeBox<[(index: Int, fresh: Bool)]>([])
+        let doneExp = expectation(description: "inspect_ui + task_list continuations complete with fresh screenshots")
+
+        let state = AppState()
+        let store = try TaskStore(inMemory: true)
+        let session = AgentSession(
+            state: state,
+            config: cfg,
+            realtime: composite,
+            telemetry: telemetry,
+            taskStore: store,
+            actionGate: ActionGate(),
+            autoSessionRecording: false,
+            captureFrameHook: { fresh in
+                let idx = captureCalls.withLock { calls -> Int in
+                    let n = calls.count
+                    calls.append((n, fresh))
+                    return n
+                }
+                return frames[min(idx, frames.count - 1)]
+            },
+            frontmostAppHook: { ("Finder", "com.apple.finder", 100) },
+            activeWindowHook: { _ in CGRect(x: 0, y: 0, width: 1280, height: 720) },
+            inspectUIHook: { _, _, _ in
+                [UIElementInfo(id: 1, role: "AXButton", label: "Send", value: "", frame: CGRect(x: 100, y: 100, width: 80, height: 28))]
+            }
+        )
+        session.onTurnCompleted = { _, _ in
+            doneExp.fulfill()
+        }
+
+        await session.wireRealtimeEventsForTesting()
+        try await composite.connect()
+
+        await mockSTT.emit(.completed(itemID: "fresh_batch", transcript: "看看界面和任务列表"))
+        await fulfillment(of: [doneExp], timeout: 5.0)
+
+        // Capture sequence:
+        // [0] Initial voice turn -> frame1
+        // [1] inspect_ui -> MUST pass fresh: true -> frame2
+        // [2] dispatchWireContinuation after inspect_ui (postJPEG == nil) -> MUST pass fresh: true -> frame3
+        // [3] dispatchWireContinuation after task_list (postJPEG == nil) -> MUST pass fresh: true -> frame4
+        let calls = captureCalls.get()
+        XCTAssertEqual(calls.count, 4, "Expected 4 captures (initial, inspect_ui, continuation1, continuation2), got \(calls)")
+        XCTAssertTrue(calls[1].fresh, "inspect_ui must capture fresh: true")
+        XCTAssertTrue(calls[2].fresh, "dispatchWireContinuation after inspect_ui must capture fresh: true")
+        XCTAssertTrue(calls[3].fresh, "dispatchWireContinuation after task_list must capture fresh: true")
+
+        let bodies = try await recorder.decodedBodies()
+        XCTAssertEqual(bodies.count, 3)
+        XCTAssertEqual(extractLastInputImageJPEG(from: bodies[0]), frame1.jpegData)
+        XCTAssertEqual(
+            extractLastInputImageJPEG(from: bodies[1]),
+            frame3.jpegData,
+            "inspect_ui continuation must attach newly captured live frame3, never stale frame1"
+        )
+        XCTAssertEqual(
+            extractLastInputImageJPEG(from: bodies[2]),
+            frame4.jpegData,
+            "task_list continuation must attach newly captured live frame4, never stale frame3"
+        )
+    }
+
+    // MARK: - 11. Fail-Fast Wire Batch Truncation After Failed Command & Telemetry
+
+    @MainActor
+    func testWireBatchTruncatesFailFastAfterFailedCommandAndLogsTelemetry() async throws {
+        let eventsURL = makeTelemetryTempFile()
+        defer { try? FileManager.default.removeItem(at: eventsURL) }
+
+        let telemetry = TelemetryLogger(
+            enabledOverride: true,
+            keepTextOverride: true,
+            saveScreenshotsOverride: false,
+            eventsFileURL: eventsURL
+        )
+        let cfg = EnvConfig(values: [
+            "SKYDIVE_BACKEND": "responses-direct",
+            "AZURE_OPENAI_ENDPOINT": "https://demo-responses.cognitiveservices.azure.com",
+            "AZURE_OPENAI_API_KEY": "test-key",
+            "SKYDIVE_POINTER_MARKER": "0"
+        ])
+
+        let scripts: [[String]] = [
+            try makeWireSSEScript(
+                responseID: "resp_failfast_1",
+                deltas: [
+                    "open_app \"NoSuchApp\"\n",
+                    "type \"should never type\"\n",
+                    "hotkey return\n"
+                ],
+                inputTokens: 900,
+                cachedTokens: 0,
+                outputTokens: 20,
+                reasoningTokens: 0
+            ),
+            try makeWireSSEScript(
+                responseID: "resp_failfast_2",
+                deltas: ["say 打开应用失败，已停止后续输入\n", "done\n"],
+                inputTokens: 1000,
+                cachedTokens: 800,
+                outputTokens: 12,
+                reasoningTokens: 0
+            )
+        ]
+
+        let recorder = ScriptedResponsesRequestRecorder(sseScripts: scripts)
+        let mockSTT = MockAzureTranscriptionTransport()
+        let responses = ResponsesClient(
+            config: cfg,
+            model: cfg.responsesModel,
+            instructions: ResponsesVoiceDirectTransport.makeSystemInstructions(config: cfg),
+            reasoningEffort: cfg.responsesReasoningEffort,
+            maxRetainedScreenshots: cfg.responsesMaxRetainedScreenshots,
+            tools: [],
+            telemetry: telemetry,
+            headersProviderOverride: { ["api-key": "test-key"] },
+            streamExecutorOverride: { req in await recorder.handle(req) }
+        )
+        let composite = ResponsesVoiceDirectTransport(
+            config: cfg,
+            telemetry: telemetry,
+            transcriptionClient: mockSTT,
+            responsesClient: responses
+        )
+
+        let preFrame = try makeCapturedFrame(r: 245, g: 245, b: 245, thumbByte: 60)
+        let postFailureFrame = try makeCapturedFrame(r: 180, g: 60, b: 60, thumbByte: 200)
+        let captureCalls = ThreadSafeBox<[(index: Int, fresh: Bool)]>([])
+        let typedTexts = ThreadSafeBox<[String]>([])
+        let pressedKeys = ThreadSafeBox<[String]>([])
+        let doneExp = expectation(description: "Fail-fast continuation completes")
+
+        let state = AppState()
+        let store = try TaskStore(inMemory: true)
+        let session = AgentSession(
+            state: state,
+            config: cfg,
+            realtime: composite,
+            telemetry: telemetry,
+            taskStore: store,
+            actionGate: ActionGate(),
+            autoSessionRecording: false,
+            captureFrameHook: { fresh in
+                let idx = captureCalls.withLock { calls -> Int in
+                    let n = calls.count
+                    calls.append((n, fresh))
+                    return n
+                }
+                return idx == 0 ? preFrame : postFailureFrame
+            },
+            frontmostAppHook: { ("Finder", "com.apple.finder", 100) },
+            activeWindowHook: { _ in CGRect(x: 0, y: 0, width: 1280, height: 720) },
+            openAppHook: { _ in
+                .failure(NSError(domain: "Test", code: 404, userInfo: [NSLocalizedDescriptionKey: "Application not found"]))
+            },
+            typeTextActionHook: { text, _ in
+                typedTexts.withLock { $0.append(text) }
+                return true
+            },
+            pressKeysActionHook: { keys, _ in
+                pressedKeys.withLock { $0.append(keys) }
+                return true
+            },
+            ensureExternalFocusHook: { true }
+        )
+        session.onTurnCompleted = { _, _ in
+            doneExp.fulfill()
+        }
+
+        await session.wireRealtimeEventsForTesting()
+        try await composite.connect()
+
+        await mockSTT.emit(.completed(itemID: "failfast_turn", transcript: "打开不存在的应用并输入"))
+        await fulfillment(of: [doneExp], timeout: 5.0)
+
+        XCTAssertTrue(typedTexts.get().isEmpty, "type after failed open_app must be skipped fail-fast")
+        XCTAssertTrue(pressedKeys.get().isEmpty, "hotkey after failed open_app must be skipped fail-fast")
+
+        let bodies = try await recorder.decodedBodies()
+        XCTAssertEqual(bodies.count, 2)
+        let req2Text = extractAllInputTexts(from: bodies[1])
+        XCTAssertTrue(req2Text.contains("skipped because prior command failed"), "Expected fail-fast skip notice in: \(req2Text)")
+        XCTAssertTrue(req2Text.contains("\"skipped\":true"), "Expected skipped:true in: \(req2Text)")
+        XCTAssertTrue(req2Text.contains("type \"should never type\""))
+        XCTAssertTrue(req2Text.contains("hotkey return"))
+        XCTAssertEqual(
+            extractLastInputImageJPEG(from: bodies[1]),
+            postFailureFrame.jpegData,
+            "Continuation after failed command must capture and attach fresh screenshot"
+        )
+        let calls = captureCalls.get()
+        XCTAssertGreaterThanOrEqual(calls.count, 2)
+        XCTAssertTrue(calls.last?.fresh == true)
+
+        let records = try readTelemetryRecords(from: eventsURL)
+        XCTAssertNotNil(records.first(where: { ($0["name"] as? String) == "wire.batch_truncated_after_failure" }))
+    }
 }

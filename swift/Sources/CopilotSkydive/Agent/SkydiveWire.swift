@@ -163,6 +163,12 @@ public struct SkydiveWireStreamParser: Sendable {
         case "inspect_ui":
             return parseInspectUI(rawLine: cleaned, tailTokens: tailTokens)
 
+        case "read_memory":
+            return parseReadMemory(rawLine: cleaned, tailTokens: tailTokens)
+
+        case "task_list":
+            return parseTaskList(rawLine: cleaned, tailTokens: tailTokens)
+
         case "highlight":
             return parseHighlight(rawLine: cleaned, tailTokens: tailTokens)
 
@@ -497,6 +503,32 @@ public struct SkydiveWireStreamParser: Sendable {
             }
         }
         return makeTool(rawLine: rawLine, verb: "inspect_ui", toolName: "inspect_ui", args: args)
+    }
+
+    private static func parseReadMemory(rawLine: String, tailTokens: [Token]) -> SkydiveWireCommand? {
+        let parsed = splitFlags(tailTokens, recognizedKeys: ["file", "path"])
+        var args: [String: Any] = [:]
+        if let file = parsed.flags["file"] ?? parsed.flags["path"], !file.isEmpty {
+            args["file"] = file
+        } else if let first = parsed.positionals.first, !first.text.isEmpty {
+            args["file"] = first.text
+        }
+        return makeTool(rawLine: rawLine, verb: "read_memory", toolName: "read_memory", args: args)
+    }
+
+    private static func parseTaskList(rawLine: String, tailTokens: [Token]) -> SkydiveWireCommand? {
+        let parsed = splitFlags(tailTokens, recognizedKeys: ["include_completed", "all"])
+        var args: [String: Any] = [:]
+        let rawFlag = parsed.flags["include_completed"] ?? parsed.flags["all"] ?? parsed.positionals.first?.text
+        if let rawFlag {
+            let lower = rawFlag.lowercased()
+            if lower == "true" || lower == "1" || lower == "yes" || lower == "all" {
+                args["include_completed"] = true
+            } else if lower == "false" || lower == "0" || lower == "no" {
+                args["include_completed"] = false
+            }
+        }
+        return makeTool(rawLine: rawLine, verb: "task_list", toolName: "task_list", args: args)
     }
 
     private static func parseHighlight(rawLine: String, tailTokens: [Token]) -> SkydiveWireCommand? {

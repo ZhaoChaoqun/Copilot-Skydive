@@ -825,4 +825,35 @@ final class ActionGateAndElectronAXTests: XCTestCase {
         XCTAssertEqual(backScreen.x, screenPt.x, accuracy: 0.5)
         XCTAssertEqual(backScreen.y, screenPt.y, accuracy: 0.5)
     }
+
+    // MARK: - Double-space automatic period substitution guard
+
+    func testPeriodSubstitutionGuardPreservesConsecutiveSpacesViaClipboardPaste() {
+        // Single spaces never trigger the guard and remain on the zero-clipboard unicodeDirect fast path.
+        XCTAssertFalse(DesktopActions.periodSubstitutionGuard(for: "hello world", automaticPeriodSubstitutionEnabled: true))
+        if case .unicodeDirect = DesktopActions.chooseTextInputStrategy(for: "hello world", automaticPeriodSubstitutionEnabled: true) {
+            // expected
+        } else {
+            XCTFail("Single-space short text must keep unicodeDirect strategy")
+        }
+
+        // Consecutive spaces ("  ") trigger the guard when macOS period substitution is enabled -> clipboardPaste preserves verbatim.
+        XCTAssertTrue(DesktopActions.periodSubstitutionGuard(for: "hello  world", automaticPeriodSubstitutionEnabled: true))
+        XCTAssertTrue(DesktopActions.periodSubstitutionGuard(for: "  indented", automaticPeriodSubstitutionEnabled: true))
+        XCTAssertEqual(
+            DesktopActions.chooseTextInputStrategy(for: "hello  world", automaticPeriodSubstitutionEnabled: true),
+            .clipboardPaste
+        )
+
+        // When automatic period substitution is explicitly disabled, consecutive spaces stay on unicodeDirect without loss.
+        XCTAssertFalse(DesktopActions.periodSubstitutionGuard(for: "hello  world", automaticPeriodSubstitutionEnabled: false))
+        guard case .unicodeDirect(let chunks) = DesktopActions.chooseTextInputStrategy(
+            for: "hello  world",
+            automaticPeriodSubstitutionEnabled: false
+        ) else {
+            return XCTFail("Expected unicodeDirect when automaticPeriodSubstitutionEnabled is false")
+        }
+        let reconstructed = String(utf16CodeUnits: chunks.flatMap { $0 }, count: chunks.reduce(0) { $0 + $1.count })
+        XCTAssertEqual(reconstructed, "hello  world")
+    }
 }
