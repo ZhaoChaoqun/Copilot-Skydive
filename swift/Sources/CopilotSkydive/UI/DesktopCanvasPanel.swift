@@ -1,0 +1,1002 @@
+import AppKit
+import Combine
+import SwiftUI
+
+/// Click-through full-screen transparent panel used for luminous desktop ink highlights & click ripples.
+private final class InkOverlayPanel: NSPanel {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+}
+
+/// Interactive non-activating floating panel used for Answer Platter and Pinned Cards so buttons work on first click
+/// without stealing keyboard focus from underlying apps or the Composer panel.
+private final class InteractiveOverlayPanel: NSPanel {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+}
+
+/// Observable screen frame holder so full-screen InkOverlayView accurately maps CoreGraphics coordinates after display changes.
+@MainActor
+private final class CanvasGeometryModel: ObservableObject {
+    @Published var panelFrame: CGRect
+    @Published var primaryScreenHeight: CGFloat
+
+    init(panelFrame: CGRect, primaryScreenHeight: CGFloat) {
+        self.panelFrame = panelFrame
+        self.primaryScreenHeight = primaryScreenHeight
+    }
+
+    func update(panelFrame: CGRect, primaryScreenHeight: CGFloat) {
+        if self.panelFrame != panelFrame {
+            self.panelFrame = panelFrame
+        }
+        if abs(self.primaryScreenHeight - primaryScreenHeight) > 0.5 {
+            self.primaryScreenHeight = primaryScreenHeight
+        }
+    }
+
+    /// Maps a CoreGraphics global top-left point to SwiftUI top-left coordinates inside `panelFrame`.
+    func localPoint(fromCG point: CGPoint) -> CGPoint {
+        let localX = point.x - panelFrame.minX
+        let localY = (panelFrame.maxY - primaryScreenHeight) + point.y
+        return CGPoint(x: localX, y: localY)
+    }
+
+    /// Maps a CoreGraphics global top-left rect to SwiftUI top-left coordinates inside `panelFrame`.
+    func localRect(fromCG rect: CGRect) -> CGRect {
+        let origin = localPoint(fromCG: rect.origin)
+        return CGRect(origin: origin, size: rect.size)
+    }
+}
+
+/// Coordinates the 3-subpanel Desktop Canvas architecture:
+/// 1. Full-screen 100% click-through `InkOverlayPanel` (screen highlights + click ripples)
+/// 2. Compact interactive `AnswerPlatterPanel` (top-center streaming Markdown answer below Composer)
+/// 3. Compact interactive `PinnedCardsPanel` (right-side floating triage/summary cards)
+@MainActor
+public final class DesktopCanvasPanelController {
+    private let state: AppState
+    private let geometry: CanvasGeometryModel
+
+    private let inkOverlayPanel: InkOverlayPanel
+    private let answerPlatterPanel: InteractiveOverlayPanel
+    private let pinnedCardsPanel: InteractiveOverlayPanel
+
+    private var cancellables = Set<AnyCancellable>()
+    private var isShown: Bool = false
+    private var measuredAnswerContentHeight: CGFloat = 220
+    private var measuredCardsContentHeight: CGFloat = 280
+
+    private enum Metrics {
+        static let padX: CGFloat = 26
+        static let padTop: CGFloat = 14
+        static let padBottom: CGFloat = 32
+
+        static let answerWidth: CGFloat = 504
+        static let answerMinHeight: CGFloat = 112
+        static let answerMaxHeight: CGFloat = 390
+
+        static let cardsWidth: CGFloat = 304
+        static let cardsRightMargin: CGFloat = 20
+        static let cardsTopInset: CGFloat = 76
+        static let cardsMinHeight: CGFloat = 110
+    }
+
+    private static var canvasLevel: NSWindow.Level {
+        NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue - 1)
+    }
+
+    public init(state: AppState) {
+        self.state = state
+
+        let screenFrame = (NSScreen.main ?? NSScreen.screens.first)?.frame
+            ?? CGRect(x: 0, y: 0, width: 1512, height: 982)
+        let primaryHeight = NSScreen.screens.first?.frame.height ?? screenFrame.height
+        let geometry = CanvasGeometryModel(panelFrame: screenFrame, primaryScreenHeight: primaryHeight)
+        self.geometry = geometry
+
+        // 1. Full-screen click-through InkOverlayPanel
+        let inkPanel = InkOverlayPanel(
+            contentRect: screenFrame,
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        Self.configureBasePanel(inkPanel, ignoresMouseEvents: true, movableByBackground: false)
+        let inkHost = NSHostingView(rootView: InkOverlayCanvasView(state: state, geometry: geometry))
+        Self.attach(hostingView: inkHost, to: inkPanel)
+        self.inkOverlayPanel = inkPanel
+
+        // 2. Interactive AnswerPlatterPanel
+        let initialAnswerSize = CGSize(
+            width: Metrics.answerWidth + Metrics.padX * 2,
+            height: 220 + Metrics.padTop + Metrics.padBottom
+        )
+        let answerPanel = InteractiveOverlayPanel(
+            contentRect: NSRect(origin: .zero, size: initialAnswerSize),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        Self.configureBasePanel(answerPanel, ignoresMouseEvents: false, movableByBackground: true)
+        self.answerPlatterPanel = answerPanel
+
+        // 3. Interactive PinnedCardsPanel
+        let initialCardsSize = CGSize(
+            width: Metrics.cardsWidth + Metrics.padX * 2,
+            height: 280 + Metrics.padTop + Metrics.padBottom
+        )
+        let cardsPanel = InteractiveOverlayPanel(
+            contentRect: NSRect(origin: .zero, size: initialCardsSize),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        Self.configureBasePanel(cardsPanel, ignoresMouseEvents: false, movableByBackground: false)
+        self.pinnedCardsPanel = cardsPanel
+
+        // Attach interactive SwiftUI hosting views after `self` is initialized so measurement callbacks can reference `self` weakly.
+        let answerHost = NSHostingView(
+            rootView: AnswerPlatterRootView(
+                state: state,
+                platterWidth: Metrics.answerWidth,
+                maxBodyHeight: Metrics.answerMaxHeight - 96,
+                padX: Metrics.padX,
+                padTop: Metrics.padTop,
+                padBottom: Metrics.padBottom
+            ) { [weak self] measuredHeight in
+                Task { @MainActor [weak self] in
+                    self?.handleAnswerHeightChange(measuredHeight)
+                }
+            }
+        )
+        Self.attach(hostingView: answerHost, to: answerPanel)
+
+        let cardsHost = NSHostingView(
+            rootView: PinnedCardsRootView(
+                state: state,
+                cardWidth: Metrics.cardsWidth,
+                padX: Metrics.padX,
+                padTop: Metrics.padTop,
+                padBottom: Metrics.padBottom
+            ) { [weak self] measuredHeight in
+                Task { @MainActor [weak self] in
+                    self?.handleCardsHeightChange(measuredHeight)
+                }
+            }
+        )
+        Self.attach(hostingView: cardsHost, to: cardsPanel)
+
+        bindState()
+        updateAllFrames(animated: false)
+    }
+
+    public func show() {
+        isShown = true
+        updateScreenGeometry()
+        applyOverlaySharingType(to: inkOverlayPanel)
+        applyOverlaySharingType(to: answerPlatterPanel)
+        applyOverlaySharingType(to: pinnedCardsPanel)
+
+        inkOverlayPanel.orderFrontRegardless()
+        syncAnswerPanelVisibility(animated: false)
+        syncCardsPanelVisibility(animated: false)
+    }
+
+    public func hide() {
+        isShown = false
+        inkOverlayPanel.orderOut(nil)
+        answerPlatterPanel.orderOut(nil)
+        pinnedCardsPanel.orderOut(nil)
+    }
+
+    // MARK: - Panel Setup Helpers
+
+    private static func configureBasePanel(
+        _ panel: NSPanel,
+        ignoresMouseEvents: Bool,
+        movableByBackground: Bool
+    ) {
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = false
+        panel.level = canvasLevel
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+        panel.ignoresMouseEvents = ignoresMouseEvents
+        panel.isMovableByWindowBackground = movableByBackground
+        panel.acceptsMouseMovedEvents = !ignoresMouseEvents
+        panel.hidesOnDeactivate = false
+        panel.isReleasedWhenClosed = false
+        panel.animationBehavior = .none
+        applyOverlaySharingType(to: panel)
+    }
+
+    private static func attach<V: View>(hostingView: NSHostingView<V>, to panel: NSPanel) {
+        hostingView.wantsLayer = true
+        hostingView.layer?.backgroundColor = NSColor.clear.cgColor
+        hostingView.frame = NSRect(origin: .zero, size: panel.frame.size)
+        hostingView.autoresizingMask = [.width, .height]
+        panel.contentView = hostingView
+    }
+
+    // MARK: - Reactive State Binding
+
+    private func bindState() {
+        Publishers.MergeMany(
+            state.$showAnswerPlatter.map { _ in () }.eraseToAnyPublisher(),
+            state.$streamingAnswer.map { _ in () }.eraseToAnyPublisher(),
+            state.$lastUserPrompt.map { _ in () }.eraseToAnyPublisher(),
+            state.$isExpanded.map { _ in () }.eraseToAnyPublisher(),
+            state.$isTextComposing.map { _ in () }.eraseToAnyPublisher(),
+            state.$phase.map { _ in () }.eraseToAnyPublisher()
+        )
+        .sink { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.syncAnswerPanelVisibility(animated: true)
+            }
+        }
+        .store(in: &cancellables)
+
+        state.$pinnedCards
+            .sink { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.syncCardsPanelVisibility(animated: true)
+                }
+            }
+            .store(in: &cancellables)
+
+        NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)
+            .sink { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.updateAllFrames(animated: false)
+                }
+            }
+            .store(in: &cancellables)
+    }
+
+    // MARK: - Layout & Visibility Synchronization
+
+    private func activeScreen() -> NSScreen? {
+        NSScreen.main ?? NSScreen.screens.first
+    }
+
+    private func updateScreenGeometry() {
+        let screenFrame = activeScreen()?.frame ?? CGRect(x: 0, y: 0, width: 1512, height: 982)
+        let primaryHeight = NSScreen.screens.first?.frame.height ?? screenFrame.height
+        geometry.update(panelFrame: screenFrame, primaryScreenHeight: primaryHeight)
+        if inkOverlayPanel.frame != screenFrame {
+            inkOverlayPanel.setFrame(screenFrame, display: true)
+        }
+    }
+
+    private func updateAllFrames(animated: Bool) {
+        updateScreenGeometry()
+        layoutAnswerPanel(animated: animated)
+        layoutCardsPanel(animated: animated)
+    }
+
+    private func shouldShowAnswerPlatter() -> Bool {
+        isShown && state.showAnswerPlatter && !state.streamingAnswer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private func shouldShowPinnedCards() -> Bool {
+        isShown && !state.pinnedCards.isEmpty
+    }
+
+    private func syncAnswerPanelVisibility(animated: Bool) {
+        if shouldShowAnswerPlatter() {
+            layoutAnswerPanel(animated: animated && answerPlatterPanel.isVisible)
+            if !answerPlatterPanel.isVisible {
+                applyOverlaySharingType(to: answerPlatterPanel)
+                answerPlatterPanel.orderFrontRegardless()
+            }
+        } else if answerPlatterPanel.isVisible {
+            answerPlatterPanel.orderOut(nil)
+        }
+    }
+
+    private func syncCardsPanelVisibility(animated: Bool) {
+        if shouldShowPinnedCards() {
+            layoutCardsPanel(animated: animated && pinnedCardsPanel.isVisible)
+            if !pinnedCardsPanel.isVisible {
+                applyOverlaySharingType(to: pinnedCardsPanel)
+                pinnedCardsPanel.orderFrontRegardless()
+            }
+        } else if pinnedCardsPanel.isVisible {
+            pinnedCardsPanel.orderOut(nil)
+        }
+    }
+
+    private func handleAnswerHeightChange(_ height: CGFloat) {
+        let clamped = min(max(height, Metrics.answerMinHeight), Metrics.answerMaxHeight)
+        guard abs(clamped - measuredAnswerContentHeight) > 1.5 else { return }
+        measuredAnswerContentHeight = clamped
+        if shouldShowAnswerPlatter() {
+            layoutAnswerPanel(animated: answerPlatterPanel.isVisible)
+        }
+    }
+
+    private func handleCardsHeightChange(_ height: CGFloat) {
+        let visible = activeScreen()?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1512, height: 940)
+        let maxHeight = max(240, visible.height - Metrics.cardsTopInset - 36)
+        let clamped = min(max(height, Metrics.cardsMinHeight), maxHeight)
+        guard abs(clamped - measuredCardsContentHeight) > 1.5 else { return }
+        measuredCardsContentHeight = clamped
+        if shouldShowPinnedCards() {
+            layoutCardsPanel(animated: pinnedCardsPanel.isVisible)
+        }
+    }
+
+    private func answerTopOffsetBelowMenuBar() -> CGFloat {
+        if !state.isExpanded {
+            return 104
+        }
+        if state.isTextComposing {
+            let workingExtra: CGFloat = (state.phase == .working || state.phase == .thinking) ? 42 : 0
+            return 146 + workingExtra
+        }
+        return 132
+    }
+
+    private func layoutAnswerPanel(animated: Bool) {
+        let visible = activeScreen()?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1512, height: 940)
+        let panelWidth = Metrics.answerWidth + Metrics.padX * 2
+        let panelHeight = min(max(measuredAnswerContentHeight, Metrics.answerMinHeight), Metrics.answerMaxHeight)
+            + Metrics.padTop + Metrics.padBottom
+
+        let originX = round(visible.midX - panelWidth / 2.0)
+        let topOffset = answerTopOffsetBelowMenuBar()
+        let originY = round(visible.maxY - topOffset + Metrics.padTop - panelHeight)
+        let targetFrame = NSRect(x: originX, y: max(visible.minY + 12, originY), width: panelWidth, height: panelHeight)
+
+        applyFrame(targetFrame, to: answerPlatterPanel, animated: animated)
+    }
+
+    private func layoutCardsPanel(animated: Bool) {
+        let visible = activeScreen()?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1512, height: 940)
+        let maxContentHeight = max(240, visible.height - Metrics.cardsTopInset - 36)
+        let contentHeight = min(max(measuredCardsContentHeight, Metrics.cardsMinHeight), maxContentHeight)
+
+        let panelWidth = Metrics.cardsWidth + Metrics.padX * 2
+        let panelHeight = contentHeight + Metrics.padTop + Metrics.padBottom
+
+        let originX = round(visible.maxX - Metrics.cardsRightMargin + Metrics.padX - panelWidth)
+        let originY = round(visible.maxY - Metrics.cardsTopInset + Metrics.padTop - panelHeight)
+        let targetFrame = NSRect(x: originX, y: max(visible.minY + 12, originY), width: panelWidth, height: panelHeight)
+
+        applyFrame(targetFrame, to: pinnedCardsPanel, animated: animated)
+    }
+
+    private func applyFrame(_ targetFrame: NSRect, to panel: NSPanel, animated: Bool) {
+        let current = panel.frame
+        if abs(current.origin.x - targetFrame.origin.x) < 0.5 &&
+            abs(current.origin.y - targetFrame.origin.y) < 0.5 &&
+            abs(current.width - targetFrame.width) < 0.5 &&
+            abs(current.height - targetFrame.height) < 0.5 {
+            return
+        }
+        if animated && panel.isVisible {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.22
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                panel.animator().setFrame(targetFrame, display: true)
+            }
+        } else {
+            panel.setFrame(targetFrame, display: true)
+        }
+    }
+}
+
+// MARK: - 1. Full-Screen Click-Through Ink Overlay View
+
+private struct InkOverlayCanvasView: View {
+    @ObservedObject var state: AppState
+    @ObservedObject var geometry: CanvasGeometryModel
+
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            Color.clear
+
+            ForEach(state.highlights) { highlight in
+                let localRect = geometry.localRect(fromCG: highlight.screenRect)
+                HighlightCalloutView(
+                    highlight: highlight,
+                    localRect: localRect,
+                    canvasBounds: CGRect(origin: .zero, size: geometry.panelFrame.size)
+                )
+            }
+
+            ForEach(state.clickRipples) { ripple in
+                let localPt = geometry.localPoint(fromCG: ripple.screenPoint)
+                ClickRippleView()
+                    .position(x: localPt.x, y: localPt.y)
+            }
+        }
+        .frame(width: geometry.panelFrame.width, height: geometry.panelFrame.height)
+        .ignoresSafeArea()
+        .allowsHitTesting(false)
+    }
+}
+
+private struct HighlightCalloutView: View {
+    let highlight: ScreenHighlight
+    let localRect: CGRect
+    let canvasBounds: CGRect
+
+    @State private var pulse = false
+    @State private var appeared = false
+
+    private let cornerRadius: CGFloat = 14
+
+    private var strokeGradient: LinearGradient {
+        LinearGradient(
+            colors: [
+                Color(red: 0.22, green: 0.88, blue: 1.0),
+                Color(red: 0.42, green: 0.56, blue: 1.0),
+                Color(red: 0.68, green: 0.42, blue: 1.0)
+            ],
+            startPoint: .topLeading,
+            endPoint: .bottomTrailing
+        )
+    }
+
+    var body: some View {
+        let clampedX = max(8, min(localRect.origin.x, canvasBounds.width - max(localRect.width, 40) - 8))
+        let clampedY = max(8, min(localRect.origin.y, canvasBounds.height - max(localRect.height, 40) - 8))
+        let placeCaptionAbove = clampedY >= 38
+
+        ZStack(alignment: .topLeading) {
+            // Luminous highlight callout frame
+            ZStack {
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [
+                                Color(red: 0.20, green: 0.80, blue: 1.0).opacity(pulse ? 0.12 : 0.07),
+                                Color(red: 0.48, green: 0.42, blue: 1.0).opacity(pulse ? 0.10 : 0.05)
+                            ],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .strokeBorder(strokeGradient, lineWidth: 2.0)
+                    .shadow(color: Color(red: 0.24, green: 0.80, blue: 1.0).opacity(pulse ? 0.65 : 0.35), radius: 10)
+
+                CornerBracketsShape(cornerRadius: cornerRadius, armLength: min(18, min(localRect.width, localRect.height) * 0.24))
+                    .stroke(
+                        Color(red: 0.55, green: 0.94, blue: 1.0),
+                        style: StrokeStyle(lineWidth: 3.0, lineCap: .round, lineJoin: .round)
+                    )
+                    .shadow(color: Color(red: 0.32, green: 0.88, blue: 1.0).opacity(0.85), radius: 6)
+            }
+            .frame(width: max(localRect.width, 24), height: max(localRect.height, 24))
+            .position(
+                x: clampedX + max(localRect.width, 24) / 2.0,
+                y: clampedY + max(localRect.height, 24) / 2.0
+            )
+            .scaleEffect(appeared ? 1.0 : 0.94)
+            .opacity(appeared ? 1.0 : 0.0)
+
+            // Top-left Liquid Glass caption pill
+            if !highlight.caption.isEmpty {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(Color(red: 0.30, green: 0.92, blue: 1.0))
+                        .frame(width: 6, height: 6)
+                        .shadow(color: Color(red: 0.30, green: 0.92, blue: 1.0), radius: 4)
+
+                    Text(highlight.caption)
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(Color.white.opacity(0.95))
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .liquidGlassPlatter(
+                    cornerRadius: 11,
+                    tint: NSColor(calibratedRed: 0.14, green: 0.42, blue: 0.82, alpha: 0.26),
+                    interactive: false
+                )
+                .offset(
+                    x: clampedX,
+                    y: placeCaptionAbove ? (clampedY - 32) : (clampedY + 8)
+                )
+                .opacity(appeared ? 1.0 : 0.0)
+            }
+        }
+        .onAppear {
+            withAnimation(.spring(response: 0.34, dampingFraction: 0.80)) {
+                appeared = true
+            }
+            withAnimation(.easeInOut(duration: 1.5).repeatForever(autoreverses: true)) {
+                pulse = true
+            }
+        }
+    }
+}
+
+/// Draws four luminous rounded corner brackets around a highlight callout frame.
+private struct CornerBracketsShape: Shape {
+    var cornerRadius: CGFloat
+    var armLength: CGFloat
+
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        let r = min(cornerRadius, min(rect.width, rect.height) / 2.0)
+        let arm = max(armLength, r + 4)
+
+        // Top-left
+        path.move(to: CGPoint(x: rect.minX, y: rect.minY + arm))
+        path.addLine(to: CGPoint(x: rect.minX, y: rect.minY + r))
+        path.addQuadCurve(to: CGPoint(x: rect.minX + r, y: rect.minY), control: CGPoint(x: rect.minX, y: rect.minY))
+        path.addLine(to: CGPoint(x: rect.minX + arm, y: rect.minY))
+
+        // Top-right
+        path.move(to: CGPoint(x: rect.maxX - arm, y: rect.minY))
+        path.addLine(to: CGPoint(x: rect.maxX - r, y: rect.minY))
+        path.addQuadCurve(to: CGPoint(x: rect.maxX, y: rect.minY + r), control: CGPoint(x: rect.maxX, y: rect.minY))
+        path.addLine(to: CGPoint(x: rect.maxX, y: rect.minY + arm))
+
+        // Bottom-right
+        path.move(to: CGPoint(x: rect.maxX, y: rect.maxY - arm))
+        path.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY - r))
+        path.addQuadCurve(to: CGPoint(x: rect.maxX - r, y: rect.maxY), control: CGPoint(x: rect.maxX, y: rect.maxY))
+        path.addLine(to: CGPoint(x: rect.maxX - arm, y: rect.maxY))
+
+        // Bottom-left
+        path.move(to: CGPoint(x: rect.minX + arm, y: rect.maxY))
+        path.addLine(to: CGPoint(x: rect.minX + r, y: rect.maxY))
+        path.addQuadCurve(to: CGPoint(x: rect.minX, y: rect.maxY - r), control: CGPoint(x: rect.minX, y: rect.maxY))
+        path.addLine(to: CGPoint(x: rect.minX, y: rect.maxY - arm))
+
+        return path
+    }
+}
+
+/// Concentric expanding luminous glass ripple rings triggered on agent clicks.
+private struct ClickRippleView: View {
+    @State private var expanded = false
+
+    var body: some View {
+        ZStack {
+            // Outer trailing halo ring
+            Circle()
+                .stroke(
+                    LinearGradient(
+                        colors: [
+                            Color(red: 0.30, green: 0.90, blue: 1.0),
+                            Color(red: 0.56, green: 0.48, blue: 1.0)
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    lineWidth: expanded ? 1.0 : 2.8
+                )
+                .frame(width: 28, height: 28)
+                .scaleEffect(expanded ? 2.8 : 0.35)
+                .opacity(expanded ? 0.0 : 0.9)
+
+            // Secondary glass wave ring
+            Circle()
+                .stroke(Color.white.opacity(0.85), lineWidth: expanded ? 0.8 : 2.2)
+                .frame(width: 22, height: 22)
+                .scaleEffect(expanded ? 2.1 : 0.25)
+                .opacity(expanded ? 0.0 : 0.85)
+
+            // Inner luminous core flash
+            Circle()
+                .fill(
+                    RadialGradient(
+                        colors: [
+                            Color.white.opacity(0.95),
+                            Color(red: 0.28, green: 0.86, blue: 1.0).opacity(0.55),
+                            Color.clear
+                        ],
+                        center: .center,
+                        startRadius: 0,
+                        endRadius: 14
+                    )
+                )
+                .frame(width: 24, height: 24)
+                .scaleEffect(expanded ? 1.35 : 0.4)
+                .opacity(expanded ? 0.0 : 0.95)
+        }
+        .shadow(color: Color(red: 0.28, green: 0.86, blue: 1.0).opacity(0.65), radius: 8)
+        .onAppear {
+            withAnimation(.easeOut(duration: 0.85)) {
+                expanded = true
+            }
+        }
+    }
+}
+
+// MARK: - 2. Interactive Answer Platter View
+
+private struct AnswerPlatterRootView: View {
+    @ObservedObject var state: AppState
+    let platterWidth: CGFloat
+    let maxBodyHeight: CGFloat
+    let padX: CGFloat
+    let padTop: CGFloat
+    let padBottom: CGFloat
+    let onHeightMeasured: (CGFloat) -> Void
+
+    @State private var copiedRecently = false
+    @State private var dotPulse = false
+
+    private var statusDotColor: Color {
+        switch state.phase {
+        case .working, .thinking:
+            return Color(red: 0.56, green: 0.58, blue: 1.0)
+        case .responding:
+            return Color(red: 0.30, green: 0.92, blue: 0.72)
+        case .listening:
+            return Color(red: 0.24, green: 0.86, blue: 1.0)
+        default:
+            return Color(red: 0.36, green: 0.84, blue: 1.0)
+        }
+    }
+
+    private var isStreamingPhase: Bool {
+        state.phase == .working || state.phase == .thinking || state.phase == .responding
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            // Header
+            HStack(spacing: 8) {
+                ZStack {
+                    if isStreamingPhase {
+                        Circle()
+                            .fill(statusDotColor.opacity(dotPulse ? 0.16 : 0.50))
+                            .frame(width: 14, height: 14)
+                            .scaleEffect(dotPulse ? 1.35 : 0.85)
+                    }
+                    Circle()
+                        .fill(statusDotColor)
+                        .frame(width: 7, height: 7)
+                }
+                .frame(width: 14, height: 14)
+
+                Text("Copilot Skydive")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(Color.white.opacity(0.95))
+
+                if isStreamingPhase {
+                    Text(state.phase == .responding ? "生成中" : "处理中")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(statusDotColor)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(
+                            Capsule()
+                                .fill(statusDotColor.opacity(0.16))
+                        )
+                }
+
+                Spacer()
+
+                // Copy button
+                Button {
+                    copyAnswerToPasteboard()
+                } label: {
+                    Image(systemName: copiedRecently ? "checkmark" : "doc.on.doc")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(copiedRecently ? Color(red: 0.36, green: 0.94, blue: 0.68) : Color.white.opacity(0.78))
+                        .frame(width: 26, height: 26)
+                        .background(Circle().fill(Color.white.opacity(0.10)))
+                        .overlay(Circle().strokeBorder(Color.white.opacity(0.18), lineWidth: 0.7))
+                }
+                .buttonStyle(.plain)
+                .help("复制回答内容")
+
+                // Close button
+                Button {
+                    withAnimation(.easeOut(duration: 0.18)) {
+                        state.dismissAnswerPlatter()
+                    }
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundStyle(Color.white.opacity(0.78))
+                        .frame(width: 26, height: 26)
+                        .background(Circle().fill(Color.white.opacity(0.10)))
+                        .overlay(Circle().strokeBorder(Color.white.opacity(0.18), lineWidth: 0.7))
+                }
+                .buttonStyle(.plain)
+                .help("关闭回答卡片")
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 13)
+            .padding(.bottom, 10)
+
+            // User prompt echo
+            if !state.lastUserPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "person.fill")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(Color.white.opacity(0.50))
+                        .padding(.top, 2)
+
+                    Text(state.lastUserPrompt)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(Color.white.opacity(0.66))
+                        .lineLimit(2)
+                        .truncationMode(.tail)
+                }
+                .padding(.horizontal, 11)
+                .padding(.vertical, 7)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .fill(Color.white.opacity(0.07))
+                )
+                .padding(.horizontal, 14)
+                .padding(.bottom, 10)
+            }
+
+            Divider()
+                .overlay(Color.white.opacity(0.12))
+                .padding(.horizontal, 14)
+
+            // Scrollable Markdown / Attributed body
+            ScrollView(.vertical, showsIndicators: true) {
+                markdownText(state.streamingAnswer)
+                    .font(.system(size: 13.5, weight: .regular))
+                    .foregroundStyle(Color.white.opacity(0.94))
+                    .lineSpacing(4.5)
+                    .multilineTextAlignment(.leading)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 13)
+            }
+            .frame(maxHeight: maxBodyHeight)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(width: platterWidth)
+        .liquidGlassPlatter(cornerRadius: 22, interactive: true)
+        .background(
+            GeometryReader { geo in
+                Color.clear
+                    .preference(key: PlatterHeightPreferenceKey.self, value: geo.size.height)
+            }
+        )
+        .onPreferenceChange(PlatterHeightPreferenceKey.self) { height in
+            if height > 1 {
+                onHeightMeasured(height)
+            }
+        }
+        .padding(.leading, padX)
+        .padding(.trailing, padX)
+        .padding(.top, padTop)
+        .padding(.bottom, padBottom)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .onAppear {
+            withAnimation(.easeInOut(duration: 1.0).repeatForever(autoreverses: true)) {
+                dotPulse = true
+            }
+        }
+    }
+
+    private func copyAnswerToPasteboard() {
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(state.streamingAnswer, forType: .string)
+        withAnimation(.easeOut(duration: 0.16)) {
+            copiedRecently = true
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+            withAnimation(.easeOut(duration: 0.2)) {
+                copiedRecently = false
+            }
+        }
+    }
+}
+
+// MARK: - 3. Interactive Pinned Cards Column View
+
+private struct PinnedCardsRootView: View {
+    @ObservedObject var state: AppState
+    let cardWidth: CGFloat
+    let padX: CGFloat
+    let padTop: CGFloat
+    let padBottom: CGFloat
+    let onHeightMeasured: (CGFloat) -> Void
+
+    var body: some View {
+        ScrollView(.vertical, showsIndicators: false) {
+            VStack(alignment: .trailing, spacing: 11) {
+                ForEach(state.pinnedCards) { card in
+                    PinnedCardView(card: card) {
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
+                            state.removeCard(id: card.id)
+                        }
+                    }
+                    .frame(width: cardWidth)
+                    .transition(.move(edge: .trailing).combined(with: .opacity))
+                }
+
+                if state.pinnedCards.count >= 2 {
+                    ClearAllCardsChip {
+                        withAnimation(.easeOut(duration: 0.22)) {
+                            state.clearCards()
+                        }
+                    }
+                    .transition(.opacity)
+                }
+            }
+            .background(
+                GeometryReader { geo in
+                    Color.clear
+                        .preference(key: CardsHeightPreferenceKey.self, value: geo.size.height)
+                }
+            )
+            .padding(.leading, padX)
+            .padding(.trailing, padX)
+            .padding(.top, padTop)
+            .padding(.bottom, padBottom)
+        }
+        .onPreferenceChange(CardsHeightPreferenceKey.self) { height in
+            if height > 1 {
+                onHeightMeasured(height)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+        .animation(.spring(response: 0.30, dampingFraction: 0.84), value: state.pinnedCards)
+    }
+}
+
+private struct PinnedCardView: View {
+    let card: PinnedCard
+    let onClose: () -> Void
+
+    @State private var isHoveringClose = false
+
+    private var badgeStyle: (color: Color, icon: String, tint: NSColor?) {
+        switch card.badge.uppercased() {
+        case "SCHEDULE":
+            return (
+                Color(red: 0.30, green: 0.80, blue: 1.0),
+                "calendar",
+                NSColor(calibratedRed: 0.16, green: 0.48, blue: 0.88, alpha: 0.12)
+            )
+        case "ACTION":
+            return (
+                Color(red: 1.0, green: 0.68, blue: 0.26),
+                "bolt.fill",
+                NSColor(calibratedRed: 0.86, green: 0.50, blue: 0.14, alpha: 0.12)
+            )
+        case "INSIGHT":
+            return (
+                Color(red: 0.68, green: 0.56, blue: 1.0),
+                "sparkles",
+                NSColor(calibratedRed: 0.48, green: 0.34, blue: 0.90, alpha: 0.12)
+            )
+        default:
+            return (
+                Color(red: 0.34, green: 0.90, blue: 0.78),
+                "pin.fill",
+                nil
+            )
+        }
+    }
+
+    var body: some View {
+        let style = badgeStyle
+
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                HStack(spacing: 4) {
+                    Image(systemName: style.icon)
+                        .font(.system(size: 9.5, weight: .bold))
+                    Text(card.badge.uppercased())
+                        .font(.system(size: 9.5, weight: .bold, design: .rounded))
+                        .tracking(0.5)
+                }
+                .foregroundStyle(style.color)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3.5)
+                .background(
+                    Capsule()
+                        .fill(style.color.opacity(0.16))
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(style.color.opacity(0.32), lineWidth: 0.7)
+                        )
+                )
+
+                Spacer()
+
+                Button(action: onClose) {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(Color.white.opacity(isHoveringClose ? 0.92 : 0.48))
+                }
+                .buttonStyle(.plain)
+                .onHover { hovering in
+                    withAnimation(.easeOut(duration: 0.14)) {
+                        isHoveringClose = hovering
+                    }
+                }
+                .help("移除此卡片")
+            }
+
+            Text(card.title)
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(Color.white.opacity(0.96))
+                .lineLimit(2)
+
+            markdownText(card.body)
+                .font(.system(size: 12.5, weight: .regular))
+                .foregroundStyle(Color.white.opacity(0.84))
+                .lineSpacing(3.5)
+                .multilineTextAlignment(.leading)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .liquidGlassPlatter(cornerRadius: 18, tint: style.tint, interactive: true)
+    }
+}
+
+private struct ClearAllCardsChip: View {
+    let action: () -> Void
+    @State private var isHovering = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 9.5, weight: .bold))
+                Text("清除全部")
+                    .font(.system(size: 11, weight: .medium))
+            }
+            .foregroundStyle(Color.white.opacity(isHovering ? 0.96 : 0.78))
+            .padding(.horizontal, 11)
+            .frame(height: 28)
+            .contentShape(Capsule())
+            .liquidGlassPlatter(
+                cornerRadius: 14,
+                tint: isHovering ? NSColor.white.withAlphaComponent(0.10) : nil,
+                clearStyle: true,
+                interactive: true
+            )
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering in
+            withAnimation(.easeOut(duration: 0.14)) {
+                isHovering = hovering
+            }
+        }
+    }
+}
+
+// MARK: - Shared Helpers
+
+private struct PlatterHeightPreferenceKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
+    }
+}
+
+private struct CardsHeightPreferenceKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
+    }
+}
+
+private func markdownText(_ raw: String) -> Text {
+    let options = AttributedString.MarkdownParsingOptions(
+        interpretedSyntax: .inlineOnlyPreservingWhitespace
+    )
+    if let attributed = try? AttributedString(markdown: raw, options: options) {
+        return Text(attributed)
+    }
+    return Text(raw)
+}
