@@ -20,6 +20,20 @@ public struct WindowEntry: Sendable {
     public let title: String
     public let frame: CGRect
     public let isFrontmost: Bool
+
+    public init(
+        appName: String,
+        pid: pid_t,
+        title: String,
+        frame: CGRect,
+        isFrontmost: Bool
+    ) {
+        self.appName = appName
+        self.pid = pid
+        self.title = title
+        self.frame = frame
+        self.isFrontmost = isFrontmost
+    }
 }
 
 public struct AppIdentity: Equatable, Sendable {
@@ -937,38 +951,103 @@ public final class AXInspector: @unchecked Sendable {
         return entries
     }
 
+    /// Unminimizes all minimized AX windows belonging to `pid` and raises them to the front.
+    /// If none are minimized, raises the app's main or first window so it surfaces reliably.
+    @discardableResult
+    public func unminimizeWindows(pid: pid_t) -> Int {
+        guard AXIsProcessTrusted(), pid > 0, !ExternalAppTracker.shared.isSelfApp(pid: pid) else {
+            return 0
+        }
+        let appEl = AXUIElementCreateApplication(pid)
+        Self.applyMessagingTimeout(appEl)
+        let windows = allWindows(for: appEl)
+        var unminimizedCount = 0
+        for win in windows {
+            Self.applyMessagingTimeout(win)
+            if copyBoolAttr(win, kAXMinimizedAttribute) == true {
+                AXUIElementSetAttributeValue(win, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+                AXUIElementPerformAction(win, kAXRaiseAction as CFString)
+                unminimizedCount += 1
+            }
+        }
+        if unminimizedCount == 0,
+           let primary = copyElementAttr(appEl, kAXMainWindowAttribute) ?? windows.first {
+            Self.applyMessagingTimeout(primary)
+            AXUIElementPerformAction(primary, kAXRaiseAction as CFString)
+            AXUIElementSetAttributeValue(primary, kAXMainAttribute as CFString, kCFBooleanTrue)
+        }
+        return unminimizedCount
+    }
+
     public func focusWindow(appName: String?, titleContains: String?) -> String {
-        let needleApp = appName?.lowercased().trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let needleTitle = titleContains?.lowercased().trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let trimmedApp = appName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let trimmedTitle = titleContains?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let needleApp = trimmedApp.lowercased()
+        let needleTitle = trimmedTitle.lowercased()
         let wins = listWindows()
         let matched = wins.first { w in
             let appOK = needleApp.isEmpty || w.appName.lowercased().contains(needleApp)
             let titleOK = needleTitle.isEmpty || w.title.lowercased().contains(needleTitle)
             return appOK && titleOK
         }
-        guard let target = matched else {
-            return "未找到匹配窗口 (app=\(appName ?? "*"), title=\(titleContains ?? "*"))"
-        }
-        if let running = NSRunningApplication(processIdentifier: target.pid) {
-            running.unhide()
-            running.activate(options: [.activateAllWindows])
-        }
-        if AXIsProcessTrusted() {
-            let appEl = AXUIElementCreateApplication(target.pid)
-            Self.applyMessagingTimeout(appEl)
-            for win in allWindows(for: appEl) {
-                let wt = (copyStringAttr(win, kAXTitleAttribute) ?? "").lowercased()
-                if needleTitle.isEmpty || wt.contains(needleTitle) {
-                    if copyBoolAttr(win, kAXMinimizedAttribute) == true {
-                        AXUIElementSetAttributeValue(win, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+
+        if let target = matched {
+            _ = unminimizeWindows(pid: target.pid)
+            if let running = NSRunningApplication(processIdentifier: target.pid) {
+                running.unhide()
+                DesktopActions.runOnMainSync { NSApp?.yieldActivation(to: running) }
+                running.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
+            }
+            if AXIsProcessTrusted() {
+                let appEl = AXUIElementCreateApplication(target.pid)
+                Self.applyMessagingTimeout(appEl)
+                for win in allWindows(for: appEl) {
+                    Self.applyMessagingTimeout(win)
+                    let wt = (copyStringAttr(win, kAXTitleAttribute) ?? "").lowercased()
+                    if needleTitle.isEmpty || wt.contains(needleTitle) {
+                        if copyBoolAttr(win, kAXMinimizedAttribute) == true {
+                            AXUIElementSetAttributeValue(win, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+                        }
+                        AXUIElementPerformAction(win, kAXRaiseAction as CFString)
+                        AXUIElementSetAttributeValue(win, kAXMainAttribute as CFString, kCFBooleanTrue)
+                        break
                     }
-                    AXUIElementPerformAction(win, kAXRaiseAction as CFString)
-                    AXUIElementSetAttributeValue(win, kAXMainAttribute as CFString, kCFBooleanTrue)
-                    break
                 }
             }
+            return "Focused \(target.appName) (\(target.title))"
         }
-        return "Focused \(target.appName) (\(target.title))"
+
+        // Zero matching on-screen windows: try unminimizing & reopening via DesktopActions.openApp when appName is given.
+        if !trimmedApp.isEmpty {
+            if let running = DesktopActions.findRunningRegularApp(named: trimmedApp) {
+                running.unhide()
+                _ = unminimizeWindows(pid: running.processIdentifier)
+            }
+            switch DesktopActions.openApp(named: trimmedApp) {
+            case .success(let msg):
+                if !needleTitle.isEmpty, AXIsProcessTrusted(),
+                   let running = DesktopActions.findRunningRegularApp(named: trimmedApp) {
+                    usleep(180_000)
+                    let appEl = AXUIElementCreateApplication(running.processIdentifier)
+                    Self.applyMessagingTimeout(appEl)
+                    for win in allWindows(for: appEl) {
+                        Self.applyMessagingTimeout(win)
+                        let wt = (copyStringAttr(win, kAXTitleAttribute) ?? "").lowercased()
+                        if wt.contains(needleTitle) {
+                            AXUIElementSetAttributeValue(win, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+                            AXUIElementPerformAction(win, kAXRaiseAction as CFString)
+                            AXUIElementSetAttributeValue(win, kAXMainAttribute as CFString, kCFBooleanTrue)
+                            break
+                        }
+                    }
+                }
+                return "Reopened & focused \(trimmedApp) (\(msg))"
+            case .failure(let err):
+                return "未找到匹配窗口且唤起失败 (app=\(trimmedApp), title=\(titleContains ?? "*")): \(err.localizedDescription)"
+            }
+        }
+
+        return "未找到匹配窗口 (app=\(appName ?? "*"), title=\(titleContains ?? "*"))"
     }
 
     // MARK: - Low-level AX attribute helpers

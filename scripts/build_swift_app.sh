@@ -26,13 +26,13 @@ mkdir -p "$MACOS_DIR" "$RES_DIR"
 cp "$SWIFT_BIN" "$MACOS_DIR/CopilotSkydive"
 chmod +x "$MACOS_DIR/CopilotSkydive"
 
-# 2. Generate macOS AppIcon.icns using scripts/generate_icon.py (build-time only)
+# 2. Generate macOS 26/27 layered Liquid Glass AppIcon (Assets.car + AppIcon.icns) at build time
 PYTHON_BIN="${SKYDIVE_PYTHON:-$PROJECT_DIR/.venv/bin/python}"
-if [[ ! -x "$PYTHON_BIN" ]]; then
+if [[ ! -x "$PYTHON_BIN" ]] || ! "$PYTHON_BIN" -c "import PIL" 2>/dev/null; then
     PYTHON_BIN="$(command -v python3 || true)"
 fi
 if [[ -n "$PYTHON_BIN" && -f "$PROJECT_DIR/scripts/generate_icon.py" ]]; then
-    "$PYTHON_BIN" "$PROJECT_DIR/scripts/generate_icon.py" "$RES_DIR/AppIcon.icns" || true
+    "$PYTHON_BIN" "$PROJECT_DIR/scripts/generate_icon.py" "$RES_DIR/AppIcon.icns" --assets-dir "$RES_DIR" || true
 fi
 
 # 3. Info.plist with TCC usage descriptions, Dock icon support & project .env hint
@@ -48,6 +48,8 @@ cat > "$CONTENTS/Info.plist" <<EOF
     <key>CFBundleExecutable</key>
     <string>CopilotSkydive</string>
     <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
+    <key>CFBundleIconName</key>
     <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>${BUNDLE_ID}</string>

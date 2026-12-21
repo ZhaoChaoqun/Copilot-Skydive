@@ -14,6 +14,9 @@ public final class NotesWindowController {
     internal var hostingViewSizingOptions: NSHostingSizingOptions? { hostingView?.sizingOptions }
 
     @MainActor
+    internal var windowAppearanceName: NSAppearance.Name? { window?.appearance?.name }
+
+    @MainActor
     public init(state: AppState) {
         self.state = state
     }
@@ -29,7 +32,8 @@ public final class NotesWindowController {
             backing: .buffered,
             defer: false
         )
-        win.appearance = NSAppearance(named: .darkAqua)
+        // Leave appearance nil so AppKit & NSGlassEffectView follow system Light/Dark Mode automatically.
+        win.appearance = nil
         win.title = "历史笔记与摘要"
         win.titlebarAppearsTransparent = true
         win.titleVisibility = .hidden
@@ -63,6 +67,7 @@ public final class NotesWindowController {
 }
 
 private struct NotesWindowView: View {
+    @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var state: AppState
     @State private var copiedNoteID: UUID? = nil
 
@@ -73,35 +78,34 @@ private struct NotesWindowView: View {
     }()
 
     var body: some View {
+        let palette = GlassPalette(colorScheme)
+
         ZStack {
-            LiquidGlassBackground(cornerRadius: 16, clearStyle: false, interactive: true)
+            LiquidGlassBackground(cornerRadius: 16, tintColor: nil, clearStyle: false, interactive: true)
                 .ignoresSafeArea()
 
             RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .fill(
                     LinearGradient(
-                        colors: [
-                            Color(red: 0.11, green: 0.13, blue: 0.19).opacity(0.66),
-                            Color(red: 0.08, green: 0.10, blue: 0.15).opacity(0.74)
-                        ],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
+                        colors: palette.subtleVeilColors,
+                        startPoint: .top,
+                        endPoint: .bottom
                     )
                 )
                 .ignoresSafeArea()
 
             VStack(spacing: 0) {
-                headerBar
+                headerBar(palette: palette)
                 Divider()
-                    .overlay(Color.white.opacity(0.16))
+                    .overlay(palette.hairline)
 
                 if state.notes.isEmpty {
-                    emptyState
+                    emptyState(palette: palette)
                 } else {
                     ScrollView {
                         LazyVStack(spacing: 12) {
                             ForEach(state.notes) { note in
-                                noteCard(note)
+                                noteCard(note, palette: palette)
                             }
                         }
                         .padding(16)
@@ -111,28 +115,45 @@ private struct NotesWindowView: View {
         }
         .overlay(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.18), lineWidth: 0.9)
+                .strokeBorder(
+                    LinearGradient(
+                        colors: [
+                            palette.rimTopLeading,
+                            palette.rimMid,
+                            Color.clear,
+                            palette.rimBottomTrailing
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    lineWidth: 1.0
+                )
                 .ignoresSafeArea()
         )
-        .environment(\.colorScheme, .dark)
-        .preferredColorScheme(.dark)
         .frame(minWidth: 420, minHeight: 380)
     }
 
-    private var headerBar: some View {
+    private func headerBar(palette: GlassPalette) -> some View {
         HStack(spacing: 10) {
             Image(systemName: "note.text")
                 .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(Color.white.opacity(0.82))
+                .foregroundStyle(palette.iconPrimary)
             Text("历史笔记与摘要")
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(Color.white.opacity(0.96))
+                .font(.system(size: 15, weight: .semibold, design: .rounded))
+                .foregroundStyle(palette.primaryText)
             Text("\(state.notes.count)")
                 .font(.system(size: 11, weight: .semibold, design: .rounded))
                 .padding(.horizontal, 7)
                 .padding(.vertical, 2)
-                .background(Capsule().fill(Color.white.opacity(0.14)))
-                .foregroundStyle(Color.white.opacity(0.82))
+                .background(
+                    Capsule()
+                        .fill(palette.controlFill)
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(palette.controlBorder, lineWidth: 0.65)
+                        )
+                )
+                .foregroundStyle(palette.secondaryText)
 
             Spacer()
 
@@ -152,18 +173,18 @@ private struct NotesWindowView: View {
         .padding(.bottom, 12)
     }
 
-    private var emptyState: some View {
+    private func emptyState(palette: GlassPalette) -> some View {
         VStack(spacing: 12) {
             Spacer()
             Image(systemName: "sparkles")
                 .font(.system(size: 36, weight: .light))
-                .foregroundStyle(Color.white.opacity(0.70))
+                .foregroundStyle(palette.iconMuted)
             Text("暂无历史笔记")
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(Color.white.opacity(0.95))
+                .font(.system(size: 15, weight: .semibold, design: .rounded))
+                .foregroundStyle(palette.primaryText)
             Text("通过 ⌥Space 语音对话或 ⌥K 键入指令后，\n问答记录与摘要将自动归档在此处。")
                 .font(.system(size: 12.5))
-                .foregroundStyle(Color.white.opacity(0.72))
+                .foregroundStyle(palette.secondaryText)
                 .multilineTextAlignment(.center)
                 .lineSpacing(3)
             Spacer()
@@ -172,12 +193,12 @@ private struct NotesWindowView: View {
         .padding(24)
     }
 
-    private func noteCard(_ note: ConversationNote) -> some View {
+    private func noteCard(_ note: ConversationNote, palette: GlassPalette) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text(Self.timeFormatter.string(from: note.timestamp))
                     .font(.system(size: 11, weight: .medium, design: .monospaced))
-                    .foregroundStyle(Color.white.opacity(0.68))
+                    .foregroundStyle(palette.tertiaryText)
                 Spacer()
                 Button {
                     copyNote(note)
@@ -194,11 +215,11 @@ private struct NotesWindowView: View {
                 HStack(alignment: .top, spacing: 8) {
                     Image(systemName: "person.fill")
                         .font(.system(size: 11))
-                        .foregroundStyle(Color.white.opacity(0.72))
+                        .foregroundStyle(palette.iconMuted)
                         .padding(.top, 2)
                     Text(note.userPrompt)
                         .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(Color.white.opacity(0.96))
+                        .foregroundStyle(palette.primaryText)
                         .textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -206,15 +227,15 @@ private struct NotesWindowView: View {
 
             if !note.assistantReply.isEmpty {
                 Divider()
-                    .overlay(Color.white.opacity(0.14))
+                    .overlay(palette.hairline)
                 HStack(alignment: .top, spacing: 8) {
                     Image(systemName: "sparkles")
                         .font(.system(size: 11))
-                        .foregroundStyle(Color(red: 0.42, green: 0.78, blue: 1.0))
+                        .foregroundStyle(palette.accentBlue)
                         .padding(.top, 2)
                     Text(note.assistantReply)
                         .font(.system(size: 13))
-                        .foregroundStyle(Color.white.opacity(0.90))
+                        .foregroundStyle(palette.primaryText)
                         .lineSpacing(3)
                         .textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)
@@ -224,11 +245,11 @@ private struct NotesWindowView: View {
         .padding(14)
         .background(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(Color.white.opacity(0.08))
+                .fill(palette.rowSurfaceFill)
         )
         .overlay(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.18), lineWidth: 0.85)
+                .strokeBorder(palette.controlBorder, lineWidth: 0.85)
         )
     }
 
@@ -269,6 +290,9 @@ public final class PermissionsWindowController: NSObject, NSWindowDelegate {
     internal var hostingViewSizingOptions: NSHostingSizingOptions? { hostingView?.sizingOptions }
 
     @MainActor
+    internal var windowAppearanceName: NSAppearance.Name? { window?.appearance?.name }
+
+    @MainActor
     public init(state: AppState) {
         self.state = state
         super.init()
@@ -290,7 +314,8 @@ public final class PermissionsWindowController: NSObject, NSWindowDelegate {
             backing: .buffered,
             defer: false
         )
-        win.appearance = NSAppearance(named: .darkAqua)
+        // Leave appearance nil so AppKit & NSGlassEffectView follow system Light/Dark Mode automatically.
+        win.appearance = nil
         win.title = "系统权限检查"
         win.titlebarAppearsTransparent = true
         win.titleVisibility = .hidden
@@ -348,28 +373,28 @@ public final class PermissionsWindowController: NSObject, NSWindowDelegate {
 }
 
 private struct PermissionsWindowView: View {
+    @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var state: AppState
 
     var body: some View {
+        let palette = GlassPalette(colorScheme)
+
         ZStack {
-            LiquidGlassBackground(cornerRadius: 16, clearStyle: false, interactive: true)
+            LiquidGlassBackground(cornerRadius: 16, tintColor: nil, clearStyle: false, interactive: true)
                 .ignoresSafeArea()
 
             RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .fill(
                     LinearGradient(
-                        colors: [
-                            Color(red: 0.11, green: 0.13, blue: 0.19).opacity(0.66),
-                            Color(red: 0.08, green: 0.10, blue: 0.15).opacity(0.74)
-                        ],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
+                        colors: palette.subtleVeilColors,
+                        startPoint: .top,
+                        endPoint: .bottom
                     )
                 )
                 .ignoresSafeArea()
 
             VStack(alignment: .leading, spacing: 16) {
-                headerSection
+                headerSection(palette: palette)
 
                 VStack(spacing: 10) {
                     permissionRow(
@@ -378,6 +403,7 @@ private struct PermissionsWindowView: View {
                         subtitle: "用于实时语音唤醒与全双工语音对话",
                         granted: state.permissions.microphone,
                         actionTitle: "请求授权",
+                        palette: palette,
                         action: {
                             Task { @MainActor in
                                 let ok = await Permissions.requestMicrophoneIfNeeded()
@@ -395,6 +421,7 @@ private struct PermissionsWindowView: View {
                         subtitle: "用于 ScreenCaptureKit 屏幕感知与 Vision 文字识别",
                         granted: state.permissions.screenRecording,
                         actionTitle: "前往设置",
+                        palette: palette,
                         action: {
                             Permissions.promptScreenRecording()
                             Permissions.openPrivacyPane("screen")
@@ -407,6 +434,7 @@ private struct PermissionsWindowView: View {
                         subtitle: "用于读取窗口控件树并执行点击、键入等桌面操控",
                         granted: state.permissions.accessibility,
                         actionTitle: "前往设置",
+                        palette: palette,
                         action: {
                             Permissions.promptAccessibility()
                             Permissions.openPrivacyPane("accessibility")
@@ -416,7 +444,7 @@ private struct PermissionsWindowView: View {
 
                 Spacer(minLength: 4)
 
-                footerBar
+                footerBar(palette: palette)
             }
             .padding(.top, 36)
             .padding(.horizontal, 20)
@@ -424,27 +452,37 @@ private struct PermissionsWindowView: View {
         }
         .overlay(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.18), lineWidth: 0.9)
+                .strokeBorder(
+                    LinearGradient(
+                        colors: [
+                            palette.rimTopLeading,
+                            palette.rimMid,
+                            Color.clear,
+                            palette.rimBottomTrailing
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    lineWidth: 1.0
+                )
                 .ignoresSafeArea()
         )
-        .environment(\.colorScheme, .dark)
-        .preferredColorScheme(.dark)
         .frame(width: 480, height: 380)
     }
 
-    private var headerSection: some View {
+    private func headerSection(palette: GlassPalette) -> some View {
         HStack(spacing: 12) {
             Image(systemName: state.permissions.allGranted ? "checkmark.shield.fill" : "exclamationmark.shield.fill")
                 .font(.system(size: 28, weight: .medium))
-                .foregroundStyle(state.permissions.allGranted ? Color.green : Color.orange)
+                .foregroundStyle(state.permissions.allGranted ? palette.accentGreen : palette.accentAmber)
 
             VStack(alignment: .leading, spacing: 3) {
                 Text("系统权限检查")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(Color.white.opacity(0.96))
+                    .font(.system(size: 16, weight: .semibold, design: .rounded))
+                    .foregroundStyle(palette.primaryText)
                 Text("授予以下 macOS 隐私权限后，状态会自动刷新为绿色。")
                     .font(.system(size: 12))
-                    .foregroundStyle(Color.white.opacity(0.74))
+                    .foregroundStyle(palette.secondaryText)
             }
         }
     }
@@ -455,28 +493,35 @@ private struct PermissionsWindowView: View {
         subtitle: String,
         granted: Bool,
         actionTitle: String,
+        palette: GlassPalette,
         action: @escaping () -> Void
     ) -> some View {
-        HStack(spacing: 12) {
+        let statusColor = granted ? palette.accentGreen : palette.accentAmber
+
+        return HStack(spacing: 12) {
             ZStack {
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(Color.white.opacity(0.11))
+                    .fill(palette.controlFill)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(palette.controlBorder, lineWidth: 0.7)
+                    )
                     .frame(width: 36, height: 36)
                 Image(systemName: icon)
                     .font(.system(size: 15, weight: .medium))
-                    .foregroundStyle(Color.white.opacity(0.92))
+                    .foregroundStyle(palette.iconPrimary)
             }
 
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
                     Text(title)
-                        .font(.system(size: 13.5, weight: .semibold))
-                        .foregroundStyle(Color.white.opacity(0.96))
-                    statusBadge(granted: granted)
+                        .font(.system(size: 13.5, weight: .semibold, design: .rounded))
+                        .foregroundStyle(palette.primaryText)
+                    statusBadge(granted: granted, palette: palette)
                 }
                 Text(subtitle)
                     .font(.system(size: 11.5))
-                    .foregroundStyle(Color.white.opacity(0.72))
+                    .foregroundStyle(palette.secondaryText)
                     .lineLimit(1)
             }
 
@@ -484,11 +529,14 @@ private struct PermissionsWindowView: View {
 
             if granted {
                 Text("已就绪")
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(Color(red: 0.42, green: 0.94, blue: 0.58))
+                    .font(.system(size: 11.5, weight: .medium, design: .rounded))
+                    .foregroundStyle(palette.accentGreen)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 4)
-                    .background(Capsule().fill(Color.green.opacity(0.18)))
+                    .background(
+                        Capsule()
+                            .fill(palette.accentGreen.opacity(palette.isDark ? 0.18 : 0.14))
+                    )
             } else {
                 Button(actionTitle, action: action)
                     .buttonStyle(.borderedProminent)
@@ -499,36 +547,36 @@ private struct PermissionsWindowView: View {
         .padding(.vertical, 10)
         .background(
             RoundedRectangle(cornerRadius: 13, style: .continuous)
-                .fill(Color.white.opacity(0.08))
+                .fill(palette.rowSurfaceFill)
         )
         .overlay(
             RoundedRectangle(cornerRadius: 13, style: .continuous)
                 .strokeBorder(
-                    granted ? Color.green.opacity(0.36) : Color.orange.opacity(0.36),
+                    statusColor.opacity(palette.isDark ? 0.36 : 0.40),
                     lineWidth: 0.9
                 )
         )
     }
 
-    private func statusBadge(granted: Bool) -> some View {
+    private func statusBadge(granted: Bool, palette: GlassPalette) -> some View {
         HStack(spacing: 3) {
             Image(systemName: granted ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
                 .font(.system(size: 11))
             Text(granted ? "已授权" : "未授权")
-                .font(.system(size: 10.5, weight: .semibold))
+                .font(.system(size: 10.5, weight: .semibold, design: .rounded))
         }
-        .foregroundStyle(granted ? Color(red: 0.42, green: 0.94, blue: 0.58) : Color.orange)
+        .foregroundStyle(granted ? palette.accentGreen : palette.accentAmber)
     }
 
-    private var footerBar: some View {
+    private func footerBar(palette: GlassPalette) -> some View {
         HStack {
             HStack(spacing: 6) {
                 Circle()
-                    .fill(state.permissions.allGranted ? Color.green : Color.orange)
+                    .fill(state.permissions.allGranted ? palette.accentGreen : palette.accentAmber)
                     .frame(width: 7, height: 7)
                 Text(state.permissions.allGranted ? "所有核心权限均已就绪" : "正在实时监测权限变更…")
                     .font(.system(size: 11.5))
-                    .foregroundStyle(Color.white.opacity(0.76))
+                    .foregroundStyle(palette.secondaryText)
             }
             Spacer()
             Button {
