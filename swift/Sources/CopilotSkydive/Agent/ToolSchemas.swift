@@ -220,6 +220,7 @@ public enum ToolSchemas {
                - If searching the literal ASR text returns 0 contacts (e.g. `真牛`, `尤萌`, `John Neo`), treat it as an ASR homophone error, convert to Pinyin with front/back nasal and flat/retroflex near-homophone expansion (`Zhen Niu` -> `Zheng Niu` / `Niu`), and retry automatically.
             6. Closed-loop discipline & Anti-duplicate-click rule: ALWAYS wait for `[WIRE_RESULTS]` + freshly captured post-action screenshot before deciding the next step. NEVER repeat a click merely because a UI transition animation or page load is still settling; use the RED CROSSHAIR reticle and `landed_on` feedback to calibrate the next coordinate or switch to shortcuts.
             7. Respect user interruption immediately if they move the mouse or tap Escape.
+            8. Mid-execution user input: when a `[Mid-execution user input ...]` note appears with executed/skipped command summaries and a fresh screenshot, interpret the user's intent naturally from full context — continue the task if affirming, redirect if correcting, or stop briefly with `say "..."` + `done` if cancelling.
 
             \(SkydiveWire.wireSystemPromptSection())\(shortcutSection)
             """

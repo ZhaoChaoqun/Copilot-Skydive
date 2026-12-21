@@ -271,6 +271,20 @@ final class TerraDirectIntegrationTests: XCTestCase {
         return chunks
     }
 
+    private func extractAllInputTexts(from requestBody: [String: Any]) -> String {
+        guard let input = requestBody["input"] as? [[String: Any]] else { return "" }
+        var texts: [String] = []
+        for item in input {
+            guard let content = item["content"] as? [[String: Any]] else { continue }
+            for part in content {
+                if let text = part["text"] as? String {
+                    texts.append(text)
+                }
+            }
+        }
+        return texts.joined(separator: "\n")
+    }
+
     private func extractLastInputImageJPEG(from requestBody: [String: Any]) -> Data? {
         guard let input = requestBody["input"] as? [[String: Any]] else { return nil }
         var lastData: Data?
@@ -862,5 +876,524 @@ final class TerraDirectIntegrationTests: XCTestCase {
         XCTAssertEqual(usageEvents.count, 4)
         XCTAssertEqual(usageEvents.compactMap { $0["reasoning_effort"] as? String }, ["none", "low", "none", "low"])
         XCTAssertEqual(usageEvents.compactMap { $0["reasoning_tokens"] as? Int }, [0, 18, 0, 15])
+    }
+
+    // MARK: - 6. Mid-Execution Voice Steering (Zero-Keyword-Table, Chain + Task Preserved)
+
+    @MainActor
+    func testMidExecutionVoiceSteeringPreservesChainAndActiveTaskCancelsQueuedWireCommandsAndCapturesFreshScreen() async throws {
+        let cfg = EnvConfig(values: [
+            "SKYDIVE_BACKEND": "terra-direct",
+            "AZURE_OPENAI_ENDPOINT": "https://demo-terra.cognitiveservices.azure.com",
+            "AZURE_OPENAI_API_KEY": "test-key",
+            "SKYDIVE_POINTER_MARKER": "0"
+        ])
+
+        // Request 1 completes as resp_exec_1 with 3 batched clicks (no `done`).
+        // Click 1 succeeds immediately; Click 2 blocks briefly while Click 3 stays queued in pendingToolQueue.
+        // Mid-execution voice input interrupts during Click 2 -> Request 2 must chain on resp_exec_1!
+        let scripts: [[String]] = [
+            try makeWireSSEScript(
+                responseID: "resp_exec_1",
+                deltas: ["click 200 200\n", "click 300 300\n", "click 400 400\n"],
+                inputTokens: 900,
+                cachedTokens: 0,
+                outputTokens: 18,
+                reasoningTokens: 0
+            ),
+            try makeWireSSEScript(
+                responseID: "resp_steered_2",
+                deltas: ["say 好的，改点右下角\n", "done\n"],
+                inputTokens: 1100,
+                cachedTokens: 850,
+                outputTokens: 16,
+                reasoningTokens: 0
+            )
+        ]
+
+        let recorder = ScriptedTerraRequestRecorder(sseScripts: scripts)
+        let mockSTT = MockAzureTranscriptionTransport()
+        let responses = TerraResponsesClient(
+            config: cfg,
+            model: cfg.terraModel,
+            instructions: TerraVoiceDirectTransport.makeSystemInstructions(config: cfg),
+            reasoningEffort: cfg.terraReasoningEffort,
+            maxRetainedScreenshots: cfg.terraMaxRetainedScreenshots,
+            tools: [],
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+            headersProviderOverride: { ["api-key": "test-key"] },
+            streamExecutorOverride: { req in await recorder.handle(req) }
+        )
+        let composite = TerraVoiceDirectTransport(
+            config: cfg,
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+            transcriptionClient: mockSTT,
+            responsesClient: responses
+        )
+
+        let initialFrame = try makeCapturedFrame(r: 230, g: 230, b: 230, thumbByte: 80)
+        let freshPostInterruptFrame = try makeCapturedFrame(r: 120, g: 180, b: 240, thumbByte: 210)
+        let captureFreshFlags = ThreadSafeBox<[Bool]>([])
+        let clickedPoints = ThreadSafeBox<[CGPoint]>([])
+        let click2EnteredExp = expectation(description: "Second queued click entered execution")
+        let steeredTurnDoneExp = expectation(description: "Steered turn completes cleanly")
+
+        let state = AppState()
+        let store = try TaskStore(inMemory: true)
+        let session = AgentSession(
+            state: state,
+            config: cfg,
+            realtime: composite,
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+            taskStore: store,
+            actionGate: ActionGate(),
+            autoSessionRecording: false,
+            captureFrameHook: { fresh in
+                captureFreshFlags.withLock { $0.append(fresh) }
+                return fresh ? freshPostInterruptFrame : initialFrame
+            },
+            dockCheckHook: { _ in false },
+            clickActionHook: { pt, _, _, _ in
+                let count = clickedPoints.withLock { list -> Int in
+                    list.append(pt)
+                    return list.count
+                }
+                if count == 2 {
+                    click2EnteredExp.fulfill()
+                    // Hold inside click #2 long enough for mid-execution voice interruption to land
+                    try? await Task.sleep(nanoseconds: 500_000_000)
+                }
+            },
+            frontmostAppHook: { ("Microsoft Teams", "com.microsoft.teams2", 4242) },
+            activeWindowHook: { _ in CGRect(x: 0, y: 0, width: 1280, height: 720) },
+            lumaChangedHook: { true },
+            interruptCheckHook: { nil },
+            ensureExternalFocusHook: { true },
+            clickTargetGateHook: { _, _, _, _ in .allowed }
+        )
+        session.onTurnCompleted = { _, _ in
+            steeredTurnDoneExp.fulfill()
+        }
+
+        await session.wireRealtimeEventsForTesting()
+        try await composite.connect()
+
+        // Start Turn 1 via voice
+        await mockSTT.emit(.completed(itemID: "v1", transcript: "给 Ethan 发条消息"))
+        await fulfillment(of: [click2EnteredExp], timeout: 5.0)
+
+        let activeTaskBeforeInterrupt = session.taskStateMachine.snapshot().activeTask?.id
+        XCTAssertNotNil(activeTaskBeforeInterrupt)
+
+        // User speaks mid-execution while click #2 is running and click #3 (400, 400) is still queued
+        await mockSTT.emit(.completed(itemID: "v2_steer", transcript: "不对，点右下角"))
+        await fulfillment(of: [steeredTurnDoneExp], timeout: 5.0)
+
+        // Verify click #3 (400, 400) was cancelled and never executed
+        let clicks = clickedPoints.get()
+        XCTAssertFalse(
+            clicks.contains(where: { abs($0.x - 400) < 1 && abs($0.y - 400) < 1 }),
+            "Queued click 400 400 must be cancelled on mid-execution interruption"
+        )
+
+        // Verify fresh screenshot (fresh == true) was captured for the steering turn
+        XCTAssertTrue(
+            captureFreshFlags.get().contains(true),
+            "Mid-execution interruption must capture a fresh post-interruption screenshot"
+        )
+
+        // Verify active task was kept intact (NOT preempted into a duplicate queued stack)
+        let snapshotAfterSteer = session.taskStateMachine.snapshot()
+        XCTAssertTrue(
+            snapshotAfterSteer.queuedTasks.isEmpty,
+            "Mid-execution steering must keep active task instead of preempting into queued duplicate"
+        )
+
+        // Verify Request 2 chained onto Request 1's server response ID with factual executed/skipped prefix
+        let bodies = try await recorder.decodedBodies()
+        XCTAssertEqual(bodies.count, 2, "Expected 2 Terra requests: initial turn + steered turn")
+        XCTAssertEqual(
+            bodies[1]["previous_response_id"] as? String,
+            "resp_exec_1",
+            "Mid-execution voice interruption must preserve previous_response_id chain"
+        )
+        let req2JSON = String(
+            data: try JSONSerialization.data(withJSONObject: bodies[1], options: [.withoutEscapingSlashes]),
+            encoding: .utf8
+        ) ?? ""
+        XCTAssertTrue(req2JSON.contains("[Mid-execution user input"), "Steered request must carry factual interruption boundary prefix")
+        XCTAssertTrue(req2JSON.contains("[Executed before interruption: click 200 200 (ok)]"), "Steered request must list already-executed commands")
+        XCTAssertTrue(req2JSON.contains("[Skipped pending commands: click 400 400]"), "Steered request must list skipped pending commands")
+        XCTAssertTrue(req2JSON.contains("不对，点右下角"))
+        XCTAssertEqual(
+            extractLastInputImageJPEG(from: bodies[1]),
+            freshPostInterruptFrame.jpegData,
+            "Steered request must attach the fresh post-interruption screenshot"
+        )
+        XCTAssertEqual(state.streamingAnswer, "好的，改点右下角")
+    }
+
+    // MARK: - 7. Wire `wait` Captures Fresh Screenshot, Advances Generation, and Records Post Frame
+
+    @MainActor
+    func testWireWaitCapturesFreshFrameUpdatesGenerationAndRecordsPostFrame() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("skydive-wait-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let cfg = EnvConfig(values: [
+            "SKYDIVE_BACKEND": "terra-direct",
+            "AZURE_OPENAI_ENDPOINT": "https://demo-terra.cognitiveservices.azure.com",
+            "AZURE_OPENAI_API_KEY": "test-key",
+            "SKYDIVE_POINTER_MARKER": "0"
+        ])
+        let telemetry = TelemetryLogger(config: cfg, enabledOverride: false)
+        let sessionRecorder = SessionRecorder(
+            config: cfg,
+            telemetry: telemetry,
+            baseDirectory: tempDir,
+            recordingEnabledOverride: true,
+            allowInTestEnvironment: true,
+            bindTelemetry: false
+        )
+
+        let scripts: [[String]] = [
+            try makeWireSSEScript(
+                responseID: "resp_wait_1",
+                deltas: ["wait 0.05\n"],
+                inputTokens: 800,
+                cachedTokens: 0,
+                outputTokens: 8,
+                reasoningTokens: 0
+            ),
+            try makeWireSSEScript(
+                responseID: "resp_wait_2",
+                deltas: ["say 下拉列表已加载\n", "done\n"],
+                inputTokens: 900,
+                cachedTokens: 700,
+                outputTokens: 12,
+                reasoningTokens: 0
+            )
+        ]
+
+        let recorder = ScriptedTerraRequestRecorder(sseScripts: scripts)
+        let mockSTT = MockAzureTranscriptionTransport()
+        let responses = TerraResponsesClient(
+            config: cfg,
+            model: cfg.terraModel,
+            instructions: TerraVoiceDirectTransport.makeSystemInstructions(config: cfg),
+            reasoningEffort: cfg.terraReasoningEffort,
+            maxRetainedScreenshots: cfg.terraMaxRetainedScreenshots,
+            tools: [],
+            telemetry: telemetry,
+            headersProviderOverride: { ["api-key": "test-key"] },
+            streamExecutorOverride: { req in await recorder.handle(req) }
+        )
+        let composite = TerraVoiceDirectTransport(
+            config: cfg,
+            telemetry: telemetry,
+            transcriptionClient: mockSTT,
+            responsesClient: responses
+        )
+
+        let preWaitFrame = try makeCapturedFrame(r: 250, g: 250, b: 250, thumbByte: 50)
+        let postWaitFrame = try makeCapturedFrame(r: 30, g: 120, b: 210, thumbByte: 220)
+        let captureCalls = ThreadSafeBox<[(index: Int, fresh: Bool)]>([])
+        let doneExp = expectation(description: "Wait continuation turn completes")
+
+        let state = AppState()
+        let store = try TaskStore(inMemory: true)
+        let gate = ActionGate(initialGeneration: 0)
+        let session = AgentSession(
+            state: state,
+            config: cfg,
+            realtime: composite,
+            telemetry: telemetry,
+            taskStore: store,
+            actionGate: gate,
+            sessionRecorder: sessionRecorder,
+            autoSessionRecording: false,
+            captureFrameHook: { fresh in
+                let idx = captureCalls.withLock { calls -> Int in
+                    let next = calls.count + 1
+                    calls.append((next, fresh))
+                    return next
+                }
+                return idx == 1 ? preWaitFrame : postWaitFrame
+            },
+            frontmostAppHook: { ("Microsoft Teams", "com.microsoft.teams2", 4242) },
+            activeWindowHook: { _ in CGRect(x: 0, y: 0, width: 1280, height: 720) },
+            ensureExternalFocusHook: { true }
+        )
+        session.onTurnCompleted = { _, _ in
+            doneExp.fulfill()
+        }
+
+        await session.wireRealtimeEventsForTesting()
+        try await composite.connect()
+
+        await mockSTT.emit(.completed(itemID: "wait_turn", transcript: "等下拉列表出现"))
+        await fulfillment(of: [doneExp], timeout: 5.0)
+
+        let calls = captureCalls.get()
+        XCTAssertGreaterThanOrEqual(calls.count, 2, "wait must trigger a fresh screen capture after sleeping")
+        XCTAssertTrue(calls[1].fresh, "wait must call captureScreen(fresh: true)")
+        XCTAssertEqual(gate.currentGeneration, 2, "Changed frame after wait must advance ActionGate generation (1 -> 2)")
+
+        let bodies = try await recorder.decodedBodies()
+        XCTAssertEqual(bodies.count, 2)
+        XCTAssertEqual(
+            extractLastInputImageJPEG(from: bodies[1]),
+            postWaitFrame.jpegData,
+            "Continuation after wait must send the fresh post-wait screenshot, NOT stale pre-wait image"
+        )
+        let req2Text = extractAllInputTexts(from: bodies[1])
+        XCTAssertTrue(req2Text.contains("\"screen_changed\":true"), "Expected screen_changed:true in: \(req2Text)")
+        XCTAssertTrue(req2Text.contains("\"frame_generation\":2"), "Expected frame_generation:2 in: \(req2Text)")
+
+        let savedFiles = try FileManager.default.contentsOfDirectory(atPath: sessionRecorder.framesDir.path)
+        XCTAssertTrue(
+            savedFiles.contains("step-001-post.jpg"),
+            "SessionRecorder must record a post-wait screenshot, found: \(savedFiles)"
+        )
+    }
+
+    // MARK: - 8. Wire `open_app` Drops Stale Batched Coordinate Commands & Logs Telemetry
+
+    @MainActor
+    func testWireOpenAppDropsStaleBatchedCoordinateCommandsAndLogsTelemetry() async throws {
+        let eventsURL = makeTelemetryTempFile()
+        defer { try? FileManager.default.removeItem(at: eventsURL) }
+
+        let telemetry = TelemetryLogger(
+            enabledOverride: true,
+            keepTextOverride: true,
+            saveScreenshotsOverride: false,
+            eventsFileURL: eventsURL
+        )
+        let cfg = EnvConfig(values: [
+            "SKYDIVE_BACKEND": "terra-direct",
+            "AZURE_OPENAI_ENDPOINT": "https://demo-terra.cognitiveservices.azure.com",
+            "AZURE_OPENAI_API_KEY": "test-key",
+            "SKYDIVE_POINTER_MARKER": "0"
+        ])
+
+        let scripts: [[String]] = [
+            try makeWireSSEScript(
+                responseID: "resp_open_1",
+                deltas: [
+                    "open_app \"Microsoft Teams\"\n",
+                    "click 156 127\n",
+                    "double_click 200 200\n",
+                    "right_click 300 300\n",
+                    "drag 100 100 200 200\n",
+                    "scroll 0 -200\n"
+                ],
+                inputTokens: 900,
+                cachedTokens: 0,
+                outputTokens: 30,
+                reasoningTokens: 0
+            ),
+            try makeWireSSEScript(
+                responseID: "resp_open_2",
+                deltas: ["say 已切换到 Teams\n", "done\n"],
+                inputTokens: 1000,
+                cachedTokens: 800,
+                outputTokens: 12,
+                reasoningTokens: 0
+            )
+        ]
+
+        let recorder = ScriptedTerraRequestRecorder(sseScripts: scripts)
+        let mockSTT = MockAzureTranscriptionTransport()
+        let responses = TerraResponsesClient(
+            config: cfg,
+            model: cfg.terraModel,
+            instructions: TerraVoiceDirectTransport.makeSystemInstructions(config: cfg),
+            reasoningEffort: cfg.terraReasoningEffort,
+            maxRetainedScreenshots: cfg.terraMaxRetainedScreenshots,
+            tools: [],
+            telemetry: telemetry,
+            headersProviderOverride: { ["api-key": "test-key"] },
+            streamExecutorOverride: { req in await recorder.handle(req) }
+        )
+        let composite = TerraVoiceDirectTransport(
+            config: cfg,
+            telemetry: telemetry,
+            transcriptionClient: mockSTT,
+            responsesClient: responses
+        )
+
+        let preFrame = try makeCapturedFrame(r: 235, g: 235, b: 235, thumbByte: 70)
+        let postOpenFrame = try makeCapturedFrame(r: 90, g: 100, b: 220, thumbByte: 195)
+        let captureIdx = ThreadSafeBox<Int>(0)
+        let clickCount = ThreadSafeBox<Int>(0)
+        let scrollCount = ThreadSafeBox<Int>(0)
+        let openedApps = ThreadSafeBox<[String]>([])
+        let doneExp = expectation(description: "Post-open_app continuation completes")
+
+        let state = AppState()
+        let store = try TaskStore(inMemory: true)
+        let session = AgentSession(
+            state: state,
+            config: cfg,
+            realtime: composite,
+            telemetry: telemetry,
+            taskStore: store,
+            actionGate: ActionGate(),
+            autoSessionRecording: false,
+            captureFrameHook: { _ in
+                let i = captureIdx.withLock { c -> Int in
+                    c += 1
+                    return c
+                }
+                return i == 1 ? preFrame : postOpenFrame
+            },
+            dockCheckHook: { _ in false },
+            clickActionHook: { _, _, _, _ in
+                clickCount.withLock { $0 += 1 }
+            },
+            frontmostAppHook: { ("Microsoft Teams", "com.microsoft.teams2", 4242) },
+            activeWindowHook: { _ in CGRect(x: 0, y: 0, width: 1280, height: 720) },
+            openAppHook: { appName in
+                openedApps.withLock { $0.append(appName) }
+                return .success("Opened \(appName)")
+            },
+            scrollActionHook: { _, _, _ in
+                scrollCount.withLock { $0 += 1 }
+            },
+            lumaChangedHook: { true },
+            interruptCheckHook: { nil },
+            ensureExternalFocusHook: { true },
+            clickTargetGateHook: { _, _, _, _ in .allowed }
+        )
+        session.onTurnCompleted = { _, _ in
+            doneExp.fulfill()
+        }
+
+        await session.wireRealtimeEventsForTesting()
+        try await composite.connect()
+
+        await mockSTT.emit(.completed(itemID: "open_batch", transcript: "打开 Teams 并点第一个聊天"))
+        await fulfillment(of: [doneExp], timeout: 5.0)
+
+        XCTAssertEqual(openedApps.get(), ["Microsoft Teams"])
+        XCTAssertEqual(clickCount.get(), 0, "Stale batched click/double_click/right_click after open_app must be dropped")
+        XCTAssertEqual(scrollCount.get(), 0, "Stale batched scroll after open_app must be dropped")
+
+        let bodies = try await recorder.decodedBodies()
+        XCTAssertEqual(bodies.count, 2)
+        let req2Text = extractAllInputTexts(from: bodies[1])
+        XCTAssertTrue(req2Text.contains("\"skipped\":true"), "Dropped coordinate commands must be reported to the model, got: \(req2Text)")
+        XCTAssertTrue(req2Text.contains("click 156 127"), "Expected dropped click command in: \(req2Text)")
+
+        let records = try readTelemetryRecords(from: eventsURL)
+        let truncated = records.first(where: { ($0["name"] as? String) == "wire.batch_truncated_after_app_switch" })
+        XCTAssertNotNil(truncated, "Telemetry must log wire.batch_truncated_after_app_switch")
+    }
+
+    // MARK: - 9. Wire `maxToolSteps` Raised to 24 & Explicit Chinese Notice When Limit Reached
+
+    @MainActor
+    func testWireMaxToolStepsDefault24AndSurfacesExplicitChineseNotice() async throws {
+        XCTAssertEqual(AgentSession.defaultMaxToolSteps, 24)
+
+        let eventsURL = makeTelemetryTempFile()
+        defer { try? FileManager.default.removeItem(at: eventsURL) }
+
+        let telemetry = TelemetryLogger(
+            enabledOverride: true,
+            keepTextOverride: true,
+            saveScreenshotsOverride: false,
+            eventsFileURL: eventsURL
+        )
+        let cfg = EnvConfig(values: [
+            "SKYDIVE_BACKEND": "terra-direct",
+            "AZURE_OPENAI_ENDPOINT": "https://demo-terra.cognitiveservices.azure.com",
+            "AZURE_OPENAI_API_KEY": "test-key",
+            "SKYDIVE_POINTER_MARKER": "0"
+        ])
+
+        // Model keeps emitting `say` + `wait` without ever issuing `done`; configured cap = 2 steps.
+        let scripts: [[String]] = [
+            try makeWireSSEScript(
+                responseID: "resp_step_1",
+                deltas: ["say 我正在给 Ethan Zhao 发消息。\n", "wait 0.05\n"],
+                inputTokens: 800,
+                cachedTokens: 0,
+                outputTokens: 12,
+                reasoningTokens: 0
+            ),
+            try makeWireSSEScript(
+                responseID: "resp_step_2",
+                deltas: ["wait 0.05\n"],
+                inputTokens: 850,
+                cachedTokens: 700,
+                outputTokens: 6,
+                reasoningTokens: 0
+            )
+        ]
+
+        let recorder = ScriptedTerraRequestRecorder(sseScripts: scripts)
+        let mockSTT = MockAzureTranscriptionTransport()
+        let responses = TerraResponsesClient(
+            config: cfg,
+            model: cfg.terraModel,
+            instructions: TerraVoiceDirectTransport.makeSystemInstructions(config: cfg),
+            reasoningEffort: cfg.terraReasoningEffort,
+            maxRetainedScreenshots: cfg.terraMaxRetainedScreenshots,
+            tools: [],
+            telemetry: telemetry,
+            headersProviderOverride: { ["api-key": "test-key"] },
+            streamExecutorOverride: { req in await recorder.handle(req) }
+        )
+        let composite = TerraVoiceDirectTransport(
+            config: cfg,
+            telemetry: telemetry,
+            transcriptionClient: mockSTT,
+            responsesClient: responses
+        )
+
+        let frame = try makeCapturedFrame(r: 220, g: 220, b: 220, thumbByte: 100)
+        let doneExp = expectation(description: "Turn stops cleanly with explicit notice at maxToolSteps")
+
+        let state = AppState()
+        let store = try TaskStore(inMemory: true)
+        let session = AgentSession(
+            state: state,
+            config: cfg,
+            realtime: composite,
+            telemetry: telemetry,
+            taskStore: store,
+            actionGate: ActionGate(),
+            autoSessionRecording: false,
+            captureFrameHook: { _ in frame },
+            frontmostAppHook: { ("Microsoft Teams", "com.microsoft.teams2", 4242) },
+            activeWindowHook: { _ in CGRect(x: 0, y: 0, width: 1280, height: 720) },
+            ensureExternalFocusHook: { true },
+            maxToolSteps: 2
+        )
+        session.onTurnCompleted = { _, _ in
+            doneExp.fulfill()
+        }
+
+        await session.wireRealtimeEventsForTesting()
+        try await composite.connect()
+
+        await mockSTT.emit(.completed(itemID: "cap_turn", transcript: "一直等"))
+        await fulfillment(of: [doneExp], timeout: 5.0)
+
+        let bodies = try await recorder.decodedBodies()
+        XCTAssertEqual(bodies.count, 2, "Must stop after reaching maxToolSteps without dispatching another request")
+        XCTAssertTrue(
+            state.streamingAnswer.contains("已达到本轮最大操作步数（2 步）"),
+            "Must replace stale in-progress banner with explicit Chinese notice, got: \(state.streamingAnswer)"
+        )
+        XCTAssertTrue(state.showAnswerPlatter)
+        XCTAssertEqual(state.statusText, "已达步数上限")
+
+        let records = try readTelemetryRecords(from: eventsURL)
+        XCTAssertNotNil(records.first(where: { ($0["name"] as? String) == "wire.max_tool_steps_reached" }))
     }
 }

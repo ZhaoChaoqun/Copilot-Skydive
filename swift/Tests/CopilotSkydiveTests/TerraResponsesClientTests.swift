@@ -1266,4 +1266,162 @@ final class TerraResponsesClientTests: XCTestCase {
             XCTAssertEqual(recoveredID, "resp_recovered_\(statusCode)")
         }
     }
+
+    func testCancelInFlightTurn2PreservesTurn1ServerChainAndRollsBackIncompleteOutput() async throws {
+        let cfg = EnvConfig(values: [
+            "AZURE_OPENAI_ENDPOINT": "https://voice-live-tip-resource.openai.azure.com",
+            "AZURE_OPENAI_API_KEY": "mock-key"
+        ])
+        let recorder = RequestRecorder()
+        let collector = EventCollector()
+        let probe = CancellationProbe()
+
+        let client = TerraResponsesClient(
+            config: cfg,
+            instructions: "SYSTEM_STEER",
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+            headersProviderOverride: { ["api-key": "mock-key"] },
+            streamExecutorOverride: { request in
+                await recorder.record(request)
+                let idx = await recorder.count()
+                switch idx {
+                case 1:
+                    let sse = """
+                    event: response.created
+                    data: {"type":"response.created","response":{"id":"resp_turn_1"}}
+
+                    event: response.output_text.done
+                    data: {"type":"response.output_text.done","text":"click 100 100"}
+
+                    event: response.completed
+                    data: {"type":"response.completed","response":{"id":"resp_turn_1","status":"completed","usage":{"input_tokens":500,"output_tokens":10}}}
+
+                    """
+                    let stream = AsyncThrowingStream<Data, Error> { cont in
+                        cont.yield(Data(sse.utf8))
+                        cont.finish()
+                    }
+                    return TerraHTTPStreamResponse(statusCode: 200, chunks: stream)
+                case 2:
+                    // Turn 2 emits a partial text delta + completed text item, then stalls until cancelled mid-flight.
+                    let stream = AsyncThrowingStream<Data, Error> { cont in
+                        cont.onTermination = { _ in
+                            Task { await probe.markTerminated() }
+                        }
+                        let partialSSE = """
+                        event: response.created
+                        data: {"type":"response.created","response":{"id":"resp_turn_2_aborted"}}
+
+                        event: response.output_text.delta
+                        data: {"type":"response.output_text.delta","delta":"partial_aborted"}
+
+                        event: response.output_text.done
+                        data: {"type":"response.output_text.done","text":"partial_aborted_output"}
+
+                        """
+                        cont.yield(Data(partialSSE.utf8))
+                        // Keep stream open until cancelled
+                    }
+                    return TerraHTTPStreamResponse(statusCode: 200, chunks: stream)
+                case 3:
+                    // Turn 3 (steering) chains onto resp_turn_1 cleanly
+                    let sse = """
+                    event: response.created
+                    data: {"type":"response.created","response":{"id":"resp_turn_3_steered"}}
+
+                    event: response.output_text.done
+                    data: {"type":"response.output_text.done","text":"say 好的，已调整\\ndone"}
+
+                    event: response.completed
+                    data: {"type":"response.completed","response":{"id":"resp_turn_3_steered","status":"completed","usage":{"input_tokens":620,"output_tokens":15}}}
+
+                    """
+                    let stream = AsyncThrowingStream<Data, Error> { cont in
+                        cont.yield(Data(sse.utf8))
+                        cont.finish()
+                    }
+                    return TerraHTTPStreamResponse(statusCode: 200, chunks: stream)
+                case 4:
+                    // Turn 4 simulates expired chain (HTTP 404) to verify fallback still works after cancellation recovery
+                    let stream = AsyncThrowingStream<Data, Error> { cont in
+                        cont.yield(Data(#"{"error":{"message":"Previous response resp_turn_3_steered not found"}}"#.utf8))
+                        cont.finish()
+                    }
+                    return TerraHTTPStreamResponse(statusCode: 404, chunks: stream)
+                default:
+                    let sse = """
+                    event: response.created
+                    data: {"type":"response.created","response":{"id":"resp_turn_4_recovered"}}
+
+                    event: response.output_text.done
+                    data: {"type":"response.output_text.done","text":"recovered_after_404"}
+
+                    event: response.completed
+                    data: {"type":"response.completed","response":{"id":"resp_turn_4_recovered","status":"completed","usage":{"input_tokens":800,"output_tokens":10}}}
+
+                    """
+                    let stream = AsyncThrowingStream<Data, Error> { cont in
+                        cont.yield(Data(sse.utf8))
+                        cont.finish()
+                    }
+                    return TerraHTTPStreamResponse(statusCode: 200, chunks: stream)
+                }
+            }
+        )
+
+        await client.setEventHandler { ev in
+            Task { await collector.append(ev) }
+        }
+
+        // Turn 1 succeeds and establishes chain at resp_turn_1
+        let shot1 = Data([0xFF, 0xD8, 0x11, 0xFF, 0xD9])
+        try await client.sendUserText("发消息给 Ethan", attachedJPEG: shot1, triggerResponse: true)
+        let ridAfterT1 = await client.currentServerResponseID()
+        let syncedAfterT1 = await client.currentSyncedItemCount()
+        XCTAssertEqual(ridAfterT1, "resp_turn_1")
+        XCTAssertEqual(syncedAfterT1, 2)
+
+        // Start Turn 2 and cancel mid-flight after it yields partial assistant output
+        let turn2Task = Task {
+            try await client.sendUserText("继续第二步", attachedJPEG: nil, triggerResponse: true)
+        }
+        await collector.waitForFirstDelta()
+        // Brief yield so output_text.done is processed before cancellation
+        try await Task.sleep(nanoseconds: 30_000_000)
+        await client.cancelResponse()
+        await probe.waitForTermination()
+        try await turn2Task.value
+
+        // Server chain must STILL point to resp_turn_1, and aborted Turn 2 assistant output must be rolled back
+        let ridAfterCancel = await client.currentServerResponseID()
+        let syncedAfterCancel = await client.currentSyncedItemCount()
+        XCTAssertEqual(ridAfterCancel, "resp_turn_1", "Cancelling in-flight Turn 2 must preserve Turn 1 lastServerResponseID")
+        XCTAssertEqual(syncedAfterCancel, 2, "Cancelling in-flight Turn 2 must preserve Turn 1 syncedItemCount")
+        let windowAfterCancel = await client.conversationSnapshot().serializedInput()
+        let windowJSON = String(data: try JSONSerialization.data(withJSONObject: windowAfterCancel), encoding: .utf8) ?? ""
+        XCTAssertFalse(windowJSON.contains("partial_aborted_output"), "Aborted Turn 2 assistant output must be rolled back from conversationWindow")
+        XCTAssertEqual(windowAfterCancel.count, 3, "Window should retain Turn 1 user, Turn 1 assistant, and Turn 2 user only")
+
+        // Turn 3 (mid-execution steering) chains cleanly onto resp_turn_1 with delta-only input
+        let shot3 = Data([0xFF, 0xD8, 0x33, 0xFF, 0xD9])
+        try await client.sendUserText("改成发给 Alice", attachedJPEG: shot3, triggerResponse: true)
+
+        // Turn 4 verifies 404 fallback still retries full window cleanly
+        try await client.sendUserText("再确认一下", attachedJPEG: nil, triggerResponse: true)
+
+        let bodies = try await recorder.decodedBodies()
+        XCTAssertEqual(bodies.count, 5)
+        XCTAssertEqual(bodies[2]["previous_response_id"] as? String, "resp_turn_1", "Turn 3 must chain onto Turn 1 after Turn 2 cancellation")
+        let turn3Input = try XCTUnwrap(bodies[2]["input"] as? [[String: Any]])
+        let turn3JSON = String(data: try JSONSerialization.data(withJSONObject: turn3Input, options: [.withoutEscapingSlashes]), encoding: .utf8) ?? ""
+        XCTAssertTrue(turn3JSON.contains("改成发给 Alice"))
+        XCTAssertTrue(turn3JSON.contains(shot3.base64EncodedString()))
+        XCTAssertFalse(turn3JSON.contains(shot1.base64EncodedString()), "Chained Turn 3 delta must NOT re-send Turn 1 screenshot")
+        XCTAssertFalse(turn3JSON.contains("partial_aborted_output"), "Chained Turn 3 delta must NOT include rolled-back Turn 2 output")
+
+        // Turn 4 fallback retry omitted previous_response_id and recovered
+        XCTAssertNil(bodies[4]["previous_response_id"])
+        let finalRID = await client.currentServerResponseID()
+        XCTAssertEqual(finalRID, "resp_turn_4_recovered")
+    }
 }

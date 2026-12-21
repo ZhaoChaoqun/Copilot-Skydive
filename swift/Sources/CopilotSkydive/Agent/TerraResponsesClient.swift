@@ -308,6 +308,17 @@ public struct TerraConversationWindow: Sendable, Equatable {
         }
     }
 
+    /// Removes items at the specified indices (used to roll back partial assistant/tool-call items
+    /// emitted by an aborted in-flight stream without disturbing user or completed items).
+    @discardableResult
+    public mutating func removeItems(at indices: [Int]) -> Int {
+        let uniqueDescending = Set(indices).filter { $0 >= 0 && $0 < items.count }.sorted(by: >)
+        for idx in uniqueDescending {
+            items.remove(at: idx)
+        }
+        return uniqueDescending.count
+    }
+
     /// Optional opt-in screenshot pruning: disabled (`maxRetainedScreenshots == nil`) by default
     /// so earlier messages remain byte-identical (append-only) and Azure Prompt Cache never busts mid-task.
     private mutating func pruneExcessScreenshotsInPlace() {
@@ -1188,6 +1199,7 @@ public actor TerraResponsesClient: RealtimeTransport {
     private var lastServerResponseID: String?
     private var syncedItemCount: Int = 0
     private var syncedPrunedScreenshotCount: Int = 0
+    private var inFlightResponseAppendedIndices: [Int] = []
 
     public init(
         config: EnvConfig = .shared,
@@ -1361,6 +1373,7 @@ public actor TerraResponsesClient: RealtimeTransport {
 
     public func resetConversation(rotateCacheKey: Bool = false) {
         conversationWindow.resetConversation(rotateCacheKey: rotateCacheKey)
+        inFlightResponseAppendedIndices.removeAll()
         resetServerChain()
     }
 
@@ -1376,6 +1389,15 @@ public actor TerraResponsesClient: RealtimeTransport {
         lastServerResponseID = nil
         syncedItemCount = 0
         syncedPrunedScreenshotCount = 0
+    }
+
+    private func rollbackInFlightResponseItems() {
+        guard !inFlightResponseAppendedIndices.isEmpty else { return }
+        let removed = conversationWindow.removeItems(at: inFlightResponseAppendedIndices)
+        inFlightResponseAppendedIndices.removeAll()
+        if removed > 0, syncedItemCount > conversationWindow.items.count {
+            resetServerChain()
+        }
     }
 
     public func currentPromptCacheKey() -> String {
@@ -1675,13 +1697,10 @@ public actor TerraResponsesClient: RealtimeTransport {
     }
 
     public func cancelResponse() async {
-        let hadActiveStream = (activeStreamTask != nil)
         activeStreamGeneration &+= 1
         activeStreamTask?.cancel()
         activeStreamTask = nil
-        if hadActiveStream {
-            resetServerChain()
-        }
+        rollbackInFlightResponseItems()
     }
 
     public func createResponse() async throws {
@@ -1708,11 +1727,15 @@ public actor TerraResponsesClient: RealtimeTransport {
                 task.cancel()
             }
         } catch is CancellationError {
-            resetServerChain()
+            if activeStreamGeneration == generation {
+                rollbackInFlightResponseItems()
+            }
             clearActiveTaskIfMatching(generation: generation)
             return
         } catch let urlError as URLError where urlError.code == .cancelled {
-            resetServerChain()
+            if activeStreamGeneration == generation {
+                rollbackInFlightResponseItems()
+            }
             clearActiveTaskIfMatching(generation: generation)
             return
         }
@@ -1748,25 +1771,45 @@ public actor TerraResponsesClient: RealtimeTransport {
         do {
             streamResponse = try await executor(request)
         } catch is CancellationError {
-            resetServerChain()
+            if activeStreamGeneration == generation {
+                rollbackInFlightResponseItems()
+            }
             return
         } catch let urlError as URLError where urlError.code == .cancelled {
-            resetServerChain()
+            if activeStreamGeneration == generation {
+                rollbackInFlightResponseItems()
+            }
             return
         } catch {
-            if Task.isCancelled || activeStreamGeneration != generation { return }
+            if Task.isCancelled || activeStreamGeneration != generation {
+                if activeStreamGeneration == generation {
+                    rollbackInFlightResponseItems()
+                }
+                return
+            }
+            inFlightResponseAppendedIndices.removeAll()
             resetServerChain()
             throw error
         }
         lastConnectionActivityAt = nowProvider()
-        guard !Task.isCancelled, activeStreamGeneration == generation else { return }
+        guard !Task.isCancelled, activeStreamGeneration == generation else {
+            if activeStreamGeneration == generation {
+                rollbackInFlightResponseItems()
+            }
+            return
+        }
 
         guard (200..<300).contains(streamResponse.statusCode) else {
             var errorBody = Data()
             let maxErrorBytes = 16 * 1024
             do {
                 for try await chunk in streamResponse.chunks {
-                    if Task.isCancelled || activeStreamGeneration != generation { return }
+                    if Task.isCancelled || activeStreamGeneration != generation {
+                        if activeStreamGeneration == generation {
+                            rollbackInFlightResponseItems()
+                        }
+                        return
+                    }
                     let remaining = maxErrorBytes - errorBody.count
                     if remaining > 0 {
                         errorBody.append(chunk.prefix(remaining))
@@ -1784,6 +1827,7 @@ public actor TerraResponsesClient: RealtimeTransport {
                    detail: detail,
                    previousResponseID: prevID
                ) {
+                inFlightResponseAppendedIndices.removeAll()
                 resetServerChain()
                 telemetry.logEvent("terra.previous_response_id_fallback", fields: [
                     "status_code": streamResponse.statusCode,
@@ -1801,6 +1845,7 @@ public actor TerraResponsesClient: RealtimeTransport {
                 )
                 return
             }
+            inFlightResponseAppendedIndices.removeAll()
             resetServerChain()
             let err = TerraResponsesError.httpError(statusCode: streamResponse.statusCode, message: detail)
             telemetry.logError(err.localizedDescription, context: "TerraResponsesClient.http")
@@ -1815,13 +1860,17 @@ public actor TerraResponsesClient: RealtimeTransport {
         do {
             for try await chunk in streamResponse.chunks {
                 if Task.isCancelled || activeStreamGeneration != generation {
-                    resetServerChain()
+                    if activeStreamGeneration == generation {
+                        rollbackInFlightResponseItems()
+                    }
                     return
                 }
                 let events = parser.feed(chunk)
                 for event in events {
                     if Task.isCancelled || activeStreamGeneration != generation {
-                        resetServerChain()
+                        if activeStreamGeneration == generation {
+                            rollbackInFlightResponseItems()
+                        }
                         return
                     }
                     handleParsedEvent(
@@ -1834,12 +1883,16 @@ public actor TerraResponsesClient: RealtimeTransport {
                 }
             }
             if Task.isCancelled || activeStreamGeneration != generation {
-                resetServerChain()
+                if activeStreamGeneration == generation {
+                    rollbackInFlightResponseItems()
+                }
                 return
             }
             for event in parser.finish() {
                 if Task.isCancelled || activeStreamGeneration != generation {
-                    resetServerChain()
+                    if activeStreamGeneration == generation {
+                        rollbackInFlightResponseItems()
+                    }
                     return
                 }
                 handleParsedEvent(
@@ -1851,17 +1904,28 @@ public actor TerraResponsesClient: RealtimeTransport {
                 )
             }
             if !turnCompletedCleanly {
+                inFlightResponseAppendedIndices.removeAll()
                 resetServerChain()
             }
             lastConnectionActivityAt = nowProvider()
         } catch is CancellationError {
-            resetServerChain()
+            if activeStreamGeneration == generation {
+                rollbackInFlightResponseItems()
+            }
             return
         } catch let urlError as URLError where urlError.code == .cancelled {
-            resetServerChain()
+            if activeStreamGeneration == generation {
+                rollbackInFlightResponseItems()
+            }
             return
         } catch {
-            if Task.isCancelled || activeStreamGeneration != generation { return }
+            if Task.isCancelled || activeStreamGeneration != generation {
+                if activeStreamGeneration == generation {
+                    rollbackInFlightResponseItems()
+                }
+                return
+            }
+            inFlightResponseAppendedIndices.removeAll()
             resetServerChain()
             telemetry.logError(error.localizedDescription, context: "TerraResponsesClient.stream")
             eventHandler?(.error(error.localizedDescription))
@@ -1888,16 +1952,24 @@ public actor TerraResponsesClient: RealtimeTransport {
 
         case .assistantTextDone(let fullText):
             if !fullText.isEmpty {
+                let idx = conversationWindow.items.count
                 conversationWindow.appendAssistantText(fullText)
+                if conversationWindow.items.count > idx {
+                    inFlightResponseAppendedIndices.append(idx)
+                }
             }
             eventHandler?(.assistantTextDone(fullText))
 
         case .functionCall(let callID, let name, let argumentsJSON):
+            let idx = conversationWindow.items.count
             conversationWindow.appendFunctionCall(
                 callID: callID,
                 name: name,
                 argumentsJSON: argumentsJSON
             )
+            if conversationWindow.items.count > idx {
+                inFlightResponseAppendedIndices.append(idx)
+            }
             eventHandler?(.functionCall(callID: callID, name: name, argumentsJSON: argumentsJSON))
 
         case .responseCompleted(let usage):
@@ -1912,6 +1984,7 @@ public actor TerraResponsesClient: RealtimeTransport {
                     reasoningTokens: usage.reasoningTokens
                 )
             }
+            inFlightResponseAppendedIndices.removeAll()
             let resolvedResponseID = turnResponseID ?? parser.lastResponseID
             if !parser.lastResponseWasIncomplete,
                !turnSawError,
@@ -1931,6 +2004,7 @@ public actor TerraResponsesClient: RealtimeTransport {
 
         case .error(let message):
             turnSawError = true
+            inFlightResponseAppendedIndices.removeAll()
             resetServerChain()
             telemetry.logError(message, context: "TerraResponsesClient.sse")
             eventHandler?(.error(message))

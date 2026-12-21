@@ -170,12 +170,25 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
     private var stream: SCStream?
     private var streamDisplayID: CGDirectDisplayID = 0
     private var streamPixelWidth: Int = 0
+    private var streamExcludedSelf: Bool = false
     private var latestPixelBuffer: CVPixelBuffer?
     private var latestTimestamp: CFAbsoluteTime = 0
     private var latestGeometry: DisplayGeometry?
 
     private override init() {
         super.init()
+    }
+
+    /// Returns `true` only when an existing persistent `SCStream` matches `targetDisplayID` AND
+    /// was created with our own process excluded from capture (`streamExcludedSelf == true`).
+    /// Prevents first-frame self-occlusion when `ensureStream()` ran before our floating panel existed.
+    public static func shouldReuseStream(
+        hasStream: Bool,
+        streamDisplayID: CGDirectDisplayID,
+        targetDisplayID: CGDirectDisplayID,
+        streamExcludedSelf: Bool
+    ) -> Bool {
+        hasStream && streamDisplayID == targetDisplayID && streamExcludedSelf
     }
 
     /// Computes crisp capture pixel dimensions honoring both logical display size and Retina backing scale,
@@ -232,6 +245,7 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
         stream = nil
         streamDisplayID = 0
         streamPixelWidth = 0
+        streamExcludedSelf = false
         latestPixelBuffer = nil
         lock.unlock()
         if let active {
@@ -258,16 +272,16 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
         let backingScale = Self.backingScaleFactor(for: displayID)
 
         // Fast path: hot SCStream frame (< 0.45s old) ONLY when fresh is not forced,
-        // no ROI crop is requested, and the hot ring resolution is already sufficient for `targetW`
-        // (never downscale 1600px requests to 1280px).
+        // no ROI crop is requested, the stream excluded our own process, and the hot ring
+        // resolution is already sufficient for `targetW` (never downscale 1600px requests to 1280px).
         if !fresh && roiScreenRect == nil {
             _ = try? await ensureStream(for: displayID)
-            let (pb, ts, dispMatch, ringWidth) = lock.withLock {
-                (latestPixelBuffer, latestTimestamp, streamDisplayID == displayID, streamPixelWidth)
+            let (pb, ts, dispMatch, ringWidth, excludedSelf) = lock.withLock {
+                (latestPixelBuffer, latestTimestamp, streamDisplayID == displayID, streamPixelWidth, streamExcludedSelf)
             }
 
             let minRequiredWidth = min(targetW, max(1, Int(round(bounds.width * backingScale))))
-            if dispMatch, ringWidth >= minRequiredWidth, let pb, (CFAbsoluteTimeGetCurrent() - ts) < 0.45 {
+            if dispMatch, excludedSelf, ringWidth >= minRequiredWidth, let pb, (CFAbsoluteTimeGetCurrent() - ts) < 0.45 {
                 if let rawCG = makeCGImage(from: pb) {
                     return try buildCapturedFrame(
                         rawImage: rawCG,
@@ -281,8 +295,9 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
             }
         }
 
-        // On-demand crisp capture via SCScreenshotManager (excludes our own process)
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        // On-demand crisp capture via SCScreenshotManager (excludes our own process even if our panel
+        // is not yet on-screen by querying with `onScreenWindowsOnly: false`).
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
         guard let scDisplay = content.displays.first(where: { $0.displayID == displayID }) ?? content.displays.first else {
             throw NSError(domain: "CopilotSkydive.Capture", code: -1, userInfo: [
                 NSLocalizedDescriptionKey: "未找到可截取的显示器"
@@ -444,19 +459,34 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
     // MARK: - Persistent SCStream
 
     private func ensureStream(for displayID: CGDirectDisplayID) async throws {
-        let alreadyGood = lock.withLock {
-            stream != nil && streamDisplayID == displayID
+        let (hasStream, currentDisplay, excludedSelf) = lock.withLock {
+            (stream != nil, streamDisplayID, streamExcludedSelf)
         }
-        if alreadyGood { return }
+        if Self.shouldReuseStream(
+            hasStream: hasStream,
+            streamDisplayID: currentDisplay,
+            targetDisplayID: displayID,
+            streamExcludedSelf: excludedSelf
+        ) {
+            return
+        }
 
-        stopStream()
-
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
         guard let scDisplay = content.displays.first(where: { $0.displayID == displayID }) ?? content.displays.first else {
             return
         }
         let myPID = ProcessInfo.processInfo.processIdentifier
         let excludedApps = content.applications.filter { $0.processID == myPID }
+        let hasSelfExclusion = !excludedApps.isEmpty
+
+        // If a stream is already running on this display without self-exclusion and our process is
+        // still absent from SCShareableContent, avoid thrashing-recreating the same filter.
+        if hasStream && currentDisplay == displayID && !excludedSelf && !hasSelfExclusion {
+            return
+        }
+
+        stopStream()
+
         let filter = SCContentFilter(display: scDisplay, excludingApplications: excludedApps, exceptingWindows: [])
 
         let cfg = SCStreamConfiguration()
@@ -482,6 +512,7 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
             self.stream = newStream
             self.streamDisplayID = displayID
             self.streamPixelWidth = pixelSize.width
+            self.streamExcludedSelf = hasSelfExclusion
         }
     }
 
@@ -499,6 +530,7 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
             self.stream = nil
             self.streamDisplayID = 0
             self.streamPixelWidth = 0
+            self.streamExcludedSelf = false
         }
         lock.unlock()
     }

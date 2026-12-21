@@ -149,7 +149,8 @@ public final class AgentSession {
     }
     public private(set) var lastCapturedGeometry: DisplayGeometry?
     private var stepCount = 0
-    private let maxToolSteps = 16
+    private let maxToolSteps: Int
+    public nonisolated static let defaultMaxToolSteps = 24
     private var streamingBuffer = ""
     private var transcriptBuffer = ""
     private var lastVoiceSpeechMs: Double?
@@ -166,11 +167,29 @@ public final class AgentSession {
 
     // Skydive-Wire v1 streaming command state & A/B latency telemetry
     public static let wireObservationTools: Set<String> = ["see_screen", "inspect_ui", "zoom"]
+    public static let wireCoordinateTargetTools: Set<String> = [
+        "click", "double_click", "right_click", "middle_click", "drag", "scroll"
+    ]
+    public static func isCoordinateTargetingWireCommand(toolName: String, argumentsJSON: String) -> Bool {
+        guard wireCoordinateTargetTools.contains(toolName) else { return false }
+        if toolName == "drag" || toolName == "scroll" {
+            return true
+        }
+        guard let data = argumentsJSON.data(using: .utf8),
+              let args = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return true
+        }
+        if args["x"] != nil || args["y"] != nil {
+            return true
+        }
+        return args["element_id"] == nil
+    }
     private var wireParser = SkydiveWireStreamParser()
     private var wireCommandSeq: Int = 0
     private var wireDoneReceivedInResponse = false
     private var wireObservedInResponse = false
     private var wireObservedToolsInResponse: [String] = []
+    private var wireAppSwitchedInResponse = false
     public private(set) var wireIgnoredDoneAfterObservationCount: Int = 0
     private var wireExecutedResults: [WireCommandResult] = []
     private var wireLatestPostActionJPEG: Data? = nil
@@ -242,10 +261,12 @@ public final class AgentSession {
         ensureExternalFocusHook: (@Sendable () async -> Bool)? = nil,
         inspectUIHook: (@Sendable (pid_t, CGRect?, Int) async -> [UIElementInfo])? = nil,
         clickTargetGateHook: (@Sendable (CGPoint, pid_t, String?, Bool) -> ActionGateDecision)? = nil,
-        textInputGateHook: (@Sendable (pid_t?) -> ActionGateDecision)? = nil
+        textInputGateHook: (@Sendable (pid_t?) -> ActionGateDecision)? = nil,
+        maxToolSteps: Int = AgentSession.defaultMaxToolSteps
     ) {
         self.state = state
         self.config = config
+        self.maxToolSteps = max(1, maxToolSteps)
         let auth = AuthProvider(config: config)
         self.auth = auth
         self.realtime = realtime ?? Self.makeDefaultTransport(config: config, auth: auth, telemetry: telemetry)
@@ -485,6 +506,10 @@ public final class AgentSession {
         // BEFORE capturing the screen or querying AXInspector.
         state.onReleaseFocus?()
 
+        let wasMidExecution = responseInFlight || toolRunnerTask != nil || !pendingToolQueue.isEmpty || !wireExecutedResults.isEmpty
+        let executedSnapshot = wasMidExecution ? wireExecutedResults : []
+        let skippedCommands = wasMidExecution ? pendingToolQueue.compactMap { $0.rawWireLine ?? $0.name } : []
+
         actionGate.resetEmergencyStop()
         cancelExecutionTasks()
         let epoch = turnEpoch
@@ -514,13 +539,17 @@ public final class AgentSession {
 
             await self.wireRealtimeEvents()
             do {
+                if wasMidExecution {
+                    await self.realtime.cancelResponse()
+                    guard !Task.isCancelled, self.turnEpoch == epoch else { return }
+                }
                 if !(await self.realtime.connected()) {
                     try await self.realtime.connect()
                 }
                 guard !Task.isCancelled, self.turnEpoch == epoch else { return }
 
-                // Attach crisp current display frame so first-turn answers already see the desktop
-                let frame = await self.captureScreen(fresh: false)
+                // Attach crisp current display frame (always fresh after interrupting mid-execution)
+                let frame = await self.captureScreen(fresh: wasMidExecution)
                 guard !Task.isCancelled, self.turnEpoch == epoch else { return }
                 self.latestFrame = frame
 
@@ -541,11 +570,14 @@ public final class AgentSession {
                     recordUserTextItem: true
                 )
                 guard !Task.isCancelled, self.turnEpoch == epoch else { return }
-                let enriched = Self.formatEnrichedUserMessage(
+                let baseEnriched = Self.formatEnrichedUserMessage(
                     prompt: prompt,
                     app: front,
                     memoryContext: promptContext
                 )
+                let enriched = wasMidExecution
+                    ? "\(Self.formatMidExecutionPrefix(executed: executedSnapshot, skippedCommands: skippedCommands))\n\(baseEnriched)"
+                    : baseEnriched
                 self.responseInFlight = true
                 self.beginProtocolTurnTiming()
                 if frame?.jpegData != nil {
@@ -677,6 +709,46 @@ public final class AgentSession {
         return "[Frontmost app: \(app.name)] \(prompt)"
     }
 
+    /// Formats a concise, strictly factual interruption boundary note prepended when the user
+    /// speaks or types while a prior turn/tool batch is still executing. Semantic intent
+    /// interpretation (continue / redirect / stop) is delegated entirely to the cloud model.
+    private nonisolated static func formatMidExecutionPrefix(
+        executed: [WireCommandResult],
+        skippedCommands: [String]
+    ) -> String {
+        var lines: [String] = [
+            "[Mid-execution user input — continue from current screen state and follow the user's latest instruction (continue, redirect, or stop).]"
+        ]
+        if !executed.isEmpty {
+            let items = executed.map { item -> String in
+                let raw = item.rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+                let label = raw.isEmpty ? item.toolName : raw
+                let status: String
+                if item.ok {
+                    status = "ok"
+                } else if let data = item.summaryJSON.data(using: .utf8),
+                          let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                          let err = dict["error"] as? String,
+                          !err.isEmpty {
+                    status = "err: \(String(err.prefix(80)))"
+                } else {
+                    status = "err"
+                }
+                return "\(label) (\(status))"
+            }
+            lines.append("[Executed before interruption: \(items.joined(separator: "; "))]")
+        }
+        if !skippedCommands.isEmpty {
+            let items = skippedCommands
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            if !items.isEmpty {
+                lines.append("[Skipped pending commands: \(items.joined(separator: "; "))]")
+            }
+        }
+        return lines.joined(separator: "\n")
+    }
+
     /// Formats the voice screenshot attachment caption with onset frontmost app metadata + dynamic shortcut context.
     public nonisolated static func formatVoiceAttachmentCaption(
         app: AppIdentity,
@@ -753,6 +825,7 @@ public final class AgentSession {
         wireDoneReceivedInResponse = false
         wireObservedInResponse = false
         wireObservedToolsInResponse.removeAll()
+        wireAppSwitchedInResponse = false
         wireExecutedResults.removeAll()
         wireLatestPostActionJPEG = nil
         wireLatestPostActionCaption = nil
@@ -1488,11 +1561,7 @@ public final class AgentSession {
                     dispatchWireContinuation(epoch: turnEpoch)
                     return
                 }
-                if !streamingBuffer.isEmpty && latestAssistantReply != streamingBuffer {
-                    recordCleanAssistantReply(streamingBuffer)
-                }
-                resetWireResponseState()
-                finalizeCompletedTurn()
+                handleWireTurnDidStopWithoutContinuation()
                 return
             }
 
@@ -1572,6 +1641,27 @@ public final class AgentSession {
                 }
 
             case .tool(let rawLine, _, let toolName, let argsJSON):
+                if wireAppSwitchedInResponse && Self.isCoordinateTargetingWireCommand(toolName: toolName, argumentsJSON: argsJSON) {
+                    let skippedSummary = encodeJSON([
+                        "ok": false,
+                        "skipped": true,
+                        "reason": "dropped stale coordinate command batched after app/URL switch; inspect fresh screenshot first"
+                    ])
+                    wireExecutedResults.append(
+                        WireCommandResult(
+                            rawLine: rawLine,
+                            toolName: toolName,
+                            ok: false,
+                            summaryJSON: skippedSummary
+                        )
+                    )
+                    telemetry.logEvent("wire.batch_truncated_after_app_switch", fields: [
+                        "trigger_tool": "app_switch",
+                        "dropped_count": 1,
+                        "dropped_commands": rawLine
+                    ])
+                    continue
+                }
                 if Self.wireObservationTools.contains(toolName) {
                     wireObservedInResponse = true
                     if !wireObservedToolsInResponse.contains(toolName) {
@@ -1612,6 +1702,31 @@ public final class AgentSession {
 
     private func shouldSendWireContinuation() -> Bool {
         !wireExecutedResults.isEmpty && (!wireDoneReceivedInResponse || wireObservedInResponse) && stepCount < maxToolSteps
+    }
+
+    private func handleWireTurnDidStopWithoutContinuation() {
+        let hitMaxStepsWithoutDone = !wireExecutedResults.isEmpty
+            && (!wireDoneReceivedInResponse || wireObservedInResponse)
+            && stepCount >= maxToolSteps
+        if hitMaxStepsWithoutDone {
+            let notice = "已达到本轮最大操作步数（\(maxToolSteps) 步），已暂停等待你的下一步指示。"
+            streamingBuffer = notice
+            state.streamingAnswer = notice
+            state.showAnswerPlatter = true
+            state.statusText = "已达步数上限"
+            telemetry.logEvent("wire.max_tool_steps_reached", fields: [
+                "step_count": stepCount,
+                "max_tool_steps": maxToolSteps
+            ])
+        }
+        if !streamingBuffer.isEmpty && latestAssistantReply != streamingBuffer {
+            recordCleanAssistantReply(streamingBuffer)
+        }
+        resetWireResponseState()
+        finalizeCompletedTurn()
+        if hitMaxStepsWithoutDone {
+            state.statusText = "已达步数上限"
+        }
     }
 
     private func dispatchWireContinuation(epoch: UInt64) {
@@ -1712,6 +1827,14 @@ public final class AgentSession {
         state.liveTranscript = ""
         state.lastUserPrompt = trimmed
 
+        let wasMidExecution = responseInFlight || toolRunnerTask != nil || !pendingToolQueue.isEmpty || !wireExecutedResults.isEmpty
+        let executedSnapshot = wasMidExecution ? wireExecutedResults : []
+        let skippedCommands = wasMidExecution ? pendingToolQueue.compactMap { $0.rawWireLine ?? $0.name } : []
+        if wasMidExecution {
+            pendingOnsetTask?.cancel()
+            pendingSpeculative?.cancel()
+        }
+
         actionGate.resetEmergencyStop()
         cancelExecutionTasks(preserveSpeechOnset: true)
         let epoch = turnEpoch
@@ -1734,12 +1857,12 @@ public final class AgentSession {
                 }
             }
 
-            let awaitedOnsetFrame = await pendingOnsetTask?.value
-            let awaitedSpeculativeFrame = await pendingSpeculative?.value
+            let awaitedOnsetFrame: CapturedFrame? = wasMidExecution ? nil : await pendingOnsetTask?.value
+            let awaitedSpeculativeFrame: CapturedFrame? = wasMidExecution ? nil : await pendingSpeculative?.value
             guard !Task.isCancelled, self.turnEpoch == epoch else { return }
 
             let targetApp: AppIdentity
-            if let onset = capturedOnset, onset.onsetAppPID > 0 {
+            if !wasMidExecution, let onset = capturedOnset, onset.onsetAppPID > 0 {
                 targetApp = onset.appIdentity
             } else {
                 targetApp = self.currentFrontmostApp()
@@ -1748,25 +1871,33 @@ public final class AgentSession {
             // Attach fresh/pre-warmed screenshot + user text to TerraResponsesClient.
             await self.wireRealtimeEvents()
             do {
+                if wasMidExecution {
+                    await self.realtime.cancelResponse()
+                    guard !Task.isCancelled, self.turnEpoch == epoch else { return }
+                }
                 if !(await self.realtime.connected()) {
                     try await self.realtime.connect()
                 }
                 guard !Task.isCancelled, self.turnEpoch == epoch else { return }
 
-                let now = CFAbsoluteTimeGetCurrent()
-                let candidates: [CapturedFrame?] = [
-                    self.prewarmedFrame,
-                    awaitedSpeculativeFrame,
-                    capturedOnset?.prewarmedFrame,
-                    awaitedOnsetFrame,
-                    self.latestFrame
-                ]
-                let freshCached = candidates.compactMap { $0 }.first { (now - $0.capturedAt) < 3.0 }
                 let frame: CapturedFrame?
-                if let freshCached {
-                    frame = freshCached
+                if wasMidExecution {
+                    frame = await self.captureScreen(fresh: true)
                 } else {
-                    frame = await self.captureScreen(fresh: false)
+                    let now = CFAbsoluteTimeGetCurrent()
+                    let candidates: [CapturedFrame?] = [
+                        self.prewarmedFrame,
+                        awaitedSpeculativeFrame,
+                        capturedOnset?.prewarmedFrame,
+                        awaitedOnsetFrame,
+                        self.latestFrame
+                    ]
+                    let freshCached = candidates.compactMap { $0 }.first { (now - $0.capturedAt) < 3.0 }
+                    if let freshCached {
+                        frame = freshCached
+                    } else {
+                        frame = await self.captureScreen(fresh: false)
+                    }
                 }
                 guard !Task.isCancelled, self.turnEpoch == epoch else { return }
 
@@ -1786,18 +1917,38 @@ public final class AgentSession {
                     _ = self.telemetry.saveScreenshot(jpeg, step: 0, action: "input")
                 }
 
-                let (_, promptContext) = await self.startNewTask(
-                    request: trimmed,
-                    source: .voice,
-                    frontmostApp: targetApp.name,
-                    recordUserTextItem: true
-                )
+                let promptContext: String
+                if wasMidExecution,
+                   let existingActive = self.taskStateMachine.snapshot().activeTask,
+                   !TaskStateMachine.isExplicitCancellationRequest(trimmed) {
+                    // Keep the active task intact across mid-execution steering instead of stacking
+                    // a duplicate preempted task; cloud gpt-6.1-terra decides whether to continue/redirect/stop.
+                    self.turnOwnedTaskID = existingActive.id
+                    self.latestAssistantReply = ""
+                    self.taskToolsInvokedInTurn = false
+                    self.preserveOpenTasksOnResponseDone = false
+                    self.lastResumedTaskInTurn = nil
+                    self.voiceTaskHasUserText = true
+                    self.syncTaskStateToUI()
+                    promptContext = await self.buildPromptContext()
+                } else {
+                    let (_, ctx) = await self.startNewTask(
+                        request: trimmed,
+                        source: .voice,
+                        frontmostApp: targetApp.name,
+                        recordUserTextItem: true
+                    )
+                    promptContext = ctx
+                }
                 guard !Task.isCancelled, self.turnEpoch == epoch else { return }
-                let enriched = Self.formatEnrichedUserMessage(
+                let baseEnriched = Self.formatEnrichedUserMessage(
                     prompt: trimmed,
                     app: targetApp,
                     memoryContext: promptContext
                 )
+                let enriched = wasMidExecution
+                    ? "\(Self.formatMidExecutionPrefix(executed: executedSnapshot, skippedCommands: skippedCommands))\n\(baseEnriched)"
+                    : baseEnriched
                 self.responseInFlight = true
                 self.beginProtocolTurnTiming()
                 if frame?.jpegData != nil {
@@ -1927,11 +2078,7 @@ public final class AgentSession {
             if shouldSendWireContinuation() {
                 dispatchWireContinuation(epoch: epoch)
             } else {
-                if !streamingBuffer.isEmpty && latestAssistantReply != streamingBuffer {
-                    recordCleanAssistantReply(streamingBuffer)
-                }
-                resetWireResponseState()
-                finalizeCompletedTurn()
+                handleWireTurnDidStopWithoutContinuation()
             }
             return
         }
@@ -2914,10 +3061,29 @@ public final class AgentSession {
 
             case "open_url":
                 let rawURL = (args["url"] as? String) ?? ""
+                let beforeThumb = latestFrame?.thumbnail
                 telemetry.markClock(.action)
                 switch DesktopActions.openURL(rawURL) {
-                case .success(let msg): resultDict = ["ok": true, "message": msg]
-                case .failure(let err): resultDict = ["ok": false, "error": err.localizedDescription]
+                case .success(let msg):
+                    try? await Task.sleep(nanoseconds: 350_000_000)
+                    guard !Task.isCancelled, self.turnEpoch == epoch else { return }
+                    let nextGen = actionGate.advanceGeneration(reason: "open_url")
+                    let (changed, postJPEG) = await capturePostActionFrame(beforeThumbnail: beforeThumb, timeoutMs: 750)
+                    attachedJPEG = postJPEG
+                    logScreenChanged = changed
+                    if let postJPEG {
+                        postFrameRelPath = activeSessionRecorder?.saveStepFrame(step: currentStep, phase: .post, jpegData: postJPEG, action: name)?.relativePath
+                    }
+                    let front = resolveFrontmostApp()
+                    turnDefaultTargetApp = AppIdentity(name: front.name, bundleID: front.bundleID, pid: front.pid)
+                    resultDict = [
+                        "ok": true,
+                        "message": msg,
+                        "screen_changed": changed,
+                        "frame_generation": nextGen
+                    ]
+                case .failure(let err):
+                    resultDict = ["ok": false, "error": err.localizedDescription]
                 }
 
             case "show_card":
@@ -3057,8 +3223,45 @@ public final class AgentSession {
 
             case "wait":
                 let secs = min(3.0, max(0.05, (args["seconds"] as? NSNumber)?.doubleValue ?? 0.6))
+                let preFrame = latestFrame
                 try? await Task.sleep(nanoseconds: UInt64(secs * 1_000_000_000))
-                resultDict = ["ok": true, "waited": secs]
+                guard !Task.isCancelled, self.turnEpoch == epoch else { return }
+
+                var res: [String: Any] = ["ok": true, "waited": secs]
+                if let postFrame = await captureScreen(fresh: true) {
+                    let screenChanged: Bool
+                    if let hook = lumaChangedHook {
+                        screenChanged = await hook()
+                    } else if let preFrame {
+                        if preFrame.thumbnail.count == postFrame.thumbnail.count && !preFrame.thumbnail.isEmpty {
+                            screenChanged = ScreenCaptureManager.thumbnailMAD(preFrame.thumbnail, postFrame.thumbnail) >= 1.6
+                        } else {
+                            screenChanged = (preFrame.jpegData != postFrame.jpegData)
+                        }
+                    } else {
+                        screenChanged = true
+                    }
+
+                    let updatedFrame: CapturedFrame
+                    if screenChanged {
+                        let nextGen = actionGate.advanceGeneration(reason: "wait")
+                        updatedFrame = postFrame.withContext(frameGeneration: nextGen)
+                    } else {
+                        updatedFrame = postFrame.withContext(frameGeneration: actionGate.currentGeneration)
+                    }
+                    latestFrame = updatedFrame
+                    attachedJPEG = updatedFrame.jpegData
+                    logScreenChanged = screenChanged
+                    postFrameRelPath = activeSessionRecorder?.saveStepFrame(
+                        step: currentStep,
+                        phase: .post,
+                        jpegData: updatedFrame.jpegData,
+                        action: name
+                    )?.relativePath
+                    res["screen_changed"] = screenChanged
+                    res["frame_generation"] = updatedFrame.frameGeneration
+                }
+                resultDict = res
 
             case "read_memory":
                 let rawFile = (args["file"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -3349,6 +3552,8 @@ public final class AgentSession {
         )
         onToolExecuted?(toolRecord)
 
+        guard !Task.isCancelled, self.turnEpoch == epoch else { return }
+
         let outJSON = encodeJSON(resultDict)
         if let activeID = activeTaskID, !frontName.isEmpty, frontName != "Unknown" {
             _ = try? taskStore.recordAppUsed(taskID: activeID, appName: frontName)
@@ -3366,6 +3571,42 @@ public final class AgentSession {
             if let jpg = attachedJPEG {
                 wireLatestPostActionJPEG = jpg
                 wireLatestPostActionCaption = attachedCaption
+            }
+            if ok && (name == "open_app" || name == "open_url") {
+                wireAppSwitchedInResponse = true
+                var kept: [PendingToolCall] = []
+                var dropped: [PendingToolCall] = []
+                for queued in pendingToolQueue {
+                    if queued.isWire && Self.isCoordinateTargetingWireCommand(toolName: queued.name, argumentsJSON: queued.argumentsJSON) {
+                        dropped.append(queued)
+                    } else {
+                        kept.append(queued)
+                    }
+                }
+                if !dropped.isEmpty {
+                    pendingToolQueue = kept
+                    for item in dropped {
+                        let rawLine = item.rawWireLine ?? item.name
+                        let skippedSummary = encodeJSON([
+                            "ok": false,
+                            "skipped": true,
+                            "reason": "dropped stale coordinate command batched after \(name); inspect fresh screenshot first"
+                        ])
+                        wireExecutedResults.append(
+                            WireCommandResult(
+                                rawLine: rawLine,
+                                toolName: item.name,
+                                ok: false,
+                                summaryJSON: skippedSummary
+                            )
+                        )
+                    }
+                    telemetry.logEvent("wire.batch_truncated_after_app_switch", fields: [
+                        "trigger_tool": name,
+                        "dropped_count": dropped.count,
+                        "dropped_commands": dropped.map { $0.rawWireLine ?? $0.name }.joined(separator: "; ")
+                    ])
+                }
             }
         } else {
             try? await realtime.sendToolOutput(
