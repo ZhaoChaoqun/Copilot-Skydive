@@ -83,6 +83,11 @@ public struct EnvConfig: Sendable {
         return v
     }
 
+    public func double(_ key: String, default fallback: Double) -> Double {
+        guard let raw = self[key], let v = Double(raw) else { return fallback }
+        return v
+    }
+
     // Typed convenience accessors
     public var azureEndpoint: String? { self["AZURE_OPENAI_ENDPOINT"] }
     public var azureApiKey: String? { self["AZURE_OPENAI_API_KEY"] }
@@ -112,6 +117,27 @@ public struct EnvConfig: Sendable {
     public var telemetryKeepText: Bool { (self["SKYDIVE_TELEMETRY_TEXT"] ?? "1") != "0" }
     public var telemetrySaveScreenshots: Bool { (self["SKYDIVE_TELEMETRY_SCREENSHOTS"] ?? "1") != "0" }
     public var dbPath: String? { self["SKYDIVE_DB_PATH"] }
+
+    // Tiered Vision Pipeline (L0-L3) settings
+    public var visionTieredEnabled: Bool { bool("COPILOT_VISION_TIERED_ENABLED", default: true) }
+    public var visionRadarMinIntervalMs: Int { max(250, int("COPILOT_VISION_RADAR_MIN_INTERVAL_MS", default: 2000)) }
+    public var visionRadarChangeThreshold: Double {
+        min(1.0, max(0.01, double("COPILOT_VISION_RADAR_CHANGE_THRESHOLD", default: 0.15)))
+    }
+    public var visionHighMaxWidth: Int { max(512, int("COPILOT_VISION_HIGH_MAX_WIDTH", default: 1600)) }
+    public var visionBudgetTokens: Int { max(1000, int("COPILOT_VISION_BUDGET_TOKENS", default: 28_000)) }
+    public var visionMaxHighFramesBeforeCompaction: Int { max(1, int("COPILOT_VISION_MAX_HIGH_FRAMES", default: 16)) }
+    /// Sliding-window screenshot retention for transports supporting `conversation.item.delete` (default 3).
+    /// Respects explicit `COPILOT_VISION_KEEP_SCREENSHOTS` or `SKYDIVE_KEEP_SCREENSHOTS` overrides.
+    public var visionKeepScreenshots: Int {
+        if let raw = self["COPILOT_VISION_KEEP_SCREENSHOTS"], let v = Int(raw) {
+            return max(1, v)
+        }
+        if let raw = self["SKYDIVE_KEEP_SCREENSHOTS"], let v = Int(raw) {
+            return max(1, v)
+        }
+        return 3
+    }
 
     /// Extract the Azure resource prefix (e.g. `https://myres.openai.azure.com/` -> `myres`)
     public var azureResourceHostPrefix: String? {
