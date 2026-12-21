@@ -37,29 +37,29 @@ private struct OrbPalette {
     static func forPhase(_ phase: AgentPhase) -> OrbPalette {
         switch phase {
         case .idle:
-            // Serene pearlescent cyan-indigo-violet
+            // Pure crystalline sky-blue / glacial pearl (airy Liquid Glass aesthetic)
             return OrbPalette(
-                colorA: SIMD4<Float>(0.30, 0.28, 0.84, 1.0),
-                colorB: SIMD4<Float>(0.22, 0.78, 0.95, 1.0),
-                colorC: SIMD4<Float>(0.78, 0.70, 0.99, 1.0),
-                rimColor: SIMD4<Float>(0.70, 0.91, 1.00, 1.0),
-                speed: 0.65,
-                turbulence: 0.56,
-                glowIntensity: 0.46,
-                saturation: 0.95,
+                colorA: SIMD4<Float>(0.24, 0.56, 0.98, 1.0),
+                colorB: SIMD4<Float>(0.42, 0.84, 1.00, 1.0),
+                colorC: SIMD4<Float>(0.90, 0.96, 1.00, 1.0),
+                rimColor: SIMD4<Float>(0.84, 0.96, 1.00, 1.0),
+                speed: 0.62,
+                turbulence: 0.52,
+                glowIntensity: 0.52,
+                saturation: 0.94,
                 audioGain: 0.95
             )
         case .listening:
-            // Vivid sky-cyan / electric cobalt / emerald pulse reacting strongly to audioLevel
+            // Vivid sky-azure / luminous cyan / pearl pulse reacting strongly to audioLevel
             return OrbPalette(
-                colorA: SIMD4<Float>(0.07, 0.42, 0.98, 1.0),
-                colorB: SIMD4<Float>(0.08, 0.90, 0.97, 1.0),
-                colorC: SIMD4<Float>(0.12, 0.95, 0.66, 1.0),
-                rimColor: SIMD4<Float>(0.50, 0.99, 1.00, 1.0),
+                colorA: SIMD4<Float>(0.08, 0.48, 1.00, 1.0),
+                colorB: SIMD4<Float>(0.14, 0.88, 0.99, 1.0),
+                colorC: SIMD4<Float>(0.76, 0.98, 1.00, 1.0),
+                rimColor: SIMD4<Float>(0.68, 0.99, 1.00, 1.0),
                 speed: 1.28,
                 turbulence: 0.88,
-                glowIntensity: 0.78,
-                saturation: 1.10,
+                glowIntensity: 0.80,
+                saturation: 1.08,
                 audioGain: 1.55
             )
         case .thinking:

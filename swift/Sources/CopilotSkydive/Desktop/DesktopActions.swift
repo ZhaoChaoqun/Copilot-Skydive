@@ -36,6 +36,36 @@ public struct PasteboardSnapshot: Sendable {
     fileprivate let items: [[(String, Data)]]
 }
 
+/// Pure value representation of a running macOS application used for deterministic candidate filtering and testing.
+public struct RunningAppCandidate: Equatable, Sendable {
+    public let pid: pid_t
+    public let localizedName: String
+    public let bundleIdentifier: String
+    public let bundleURL: URL?
+    public let activationPolicy: NSApplication.ActivationPolicy
+    public let isTerminated: Bool
+
+    public init(
+        pid: pid_t,
+        localizedName: String,
+        bundleIdentifier: String,
+        bundleURL: URL? = nil,
+        activationPolicy: NSApplication.ActivationPolicy,
+        isTerminated: Bool = false
+    ) {
+        self.pid = pid
+        self.localizedName = localizedName
+        self.bundleIdentifier = bundleIdentifier
+        self.bundleURL = bundleURL
+        self.activationPolicy = activationPolicy
+        self.isTerminated = isTerminated
+    }
+
+    public var bundleDisplayName: String {
+        bundleURL?.deletingPathExtension().lastPathComponent ?? ""
+    }
+}
+
 /// Native macOS desktop input executor via `CGEvent`, `NSPasteboard`, and `NSWorkspace`.
 /// All `CGEvent` / `usleep` / `Process` work executes off the main thread on a dedicated serial queue;
 /// `NSPasteboard.general` access is always safely dispatched onto the main thread with a main-thread
@@ -348,33 +378,156 @@ public enum DesktopActions {
         }
     }
 
+    /// Pure candidate selection for `openApp`: strictly restricts matches to non-terminated
+    /// `.regular` GUI applications (never `.accessory` / `.prohibited` WebView, Widget, or Helper processes),
+    /// prioritizing exact `bundleIdentifier` / `localizedName` / bundle-name matches ahead of fuzzy matches.
+    public static func selectRunningAppCandidate(
+        named query: String,
+        from candidates: [RunningAppCandidate]
+    ) -> RunningAppCandidate? {
+        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !needle.isEmpty else { return nil }
+
+        let regular = candidates.filter { !$0.isTerminated && $0.activationPolicy == .regular }
+        guard !regular.isEmpty else { return nil }
+
+        // 1. Exact bundleIdentifier match
+        if let exactBundle = regular.first(where: {
+            !$0.bundleIdentifier.isEmpty && $0.bundleIdentifier.caseInsensitiveCompare(needle) == .orderedSame
+        }) {
+            return exactBundle
+        }
+        // 2. Exact localizedName match
+        if let exactName = regular.first(where: {
+            !$0.localizedName.isEmpty && $0.localizedName.caseInsensitiveCompare(needle) == .orderedSame
+        }) {
+            return exactName
+        }
+        // 3. Exact bundle filename match (e.g. "Calendar" -> /System/Applications/Calendar.app even on Chinese locale)
+        if let exactBundleName = regular.first(where: {
+            let bn = $0.bundleDisplayName
+            return !bn.isEmpty && bn.caseInsensitiveCompare(needle) == .orderedSame
+        }) {
+            return exactBundleName
+        }
+        // 4. LocalizedName prefix match (shortest name wins to prefer primary app over longer variants)
+        let prefixMatches = regular.filter {
+            !$0.localizedName.isEmpty && $0.localizedName.lowercased().hasPrefix(needle.lowercased())
+        }
+        if let bestPrefix = prefixMatches.min(by: { $0.localizedName.count < $1.localizedName.count }) {
+            return bestPrefix
+        }
+        // 5. Fuzzy contains on localizedName -> bundleDisplayName -> bundleIdentifier
+        let nameContains = regular.filter {
+            $0.localizedName.localizedCaseInsensitiveContains(needle)
+        }
+        if let bestName = nameContains.min(by: { $0.localizedName.count < $1.localizedName.count }) {
+            return bestName
+        }
+        let bundleNameContains = regular.filter {
+            !$0.bundleDisplayName.isEmpty && $0.bundleDisplayName.localizedCaseInsensitiveContains(needle)
+        }
+        if let bestBundleName = bundleNameContains.min(by: { $0.bundleDisplayName.count < $1.bundleDisplayName.count }) {
+            return bestBundleName
+        }
+        let bundleIDContains = regular.filter {
+            !$0.bundleIdentifier.isEmpty && $0.bundleIdentifier.localizedCaseInsensitiveContains(needle)
+        }
+        if let bestBundleID = bundleIDContains.min(by: { $0.bundleIdentifier.count < $1.bundleIdentifier.count }) {
+            return bestBundleID
+        }
+        return nil
+    }
+
+    /// Finds the best matching currently running `.regular` `NSRunningApplication` for `query`.
+    public static func findRunningRegularApp(named query: String) -> NSRunningApplication? {
+        let running = NSWorkspace.shared.runningApplications
+        let candidates = running.map {
+            RunningAppCandidate(
+                pid: $0.processIdentifier,
+                localizedName: $0.localizedName ?? "",
+                bundleIdentifier: $0.bundleIdentifier ?? "",
+                bundleURL: $0.bundleURL,
+                activationPolicy: $0.activationPolicy,
+                isTerminated: $0.isTerminated
+            )
+        }
+        guard let selected = selectRunningAppCandidate(named: query, from: candidates) else {
+            return nil
+        }
+        return running.first(where: { $0.processIdentifier == selected.pid && !$0.isTerminated })
+    }
+
+    @discardableResult
+    private static func launchViaOpenCommand(target: String) -> Bool {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+        proc.arguments = ["-a", target]
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+        do {
+            try proc.run()
+            proc.waitUntilExit()
+            return proc.terminationStatus == 0
+        } catch {
+            return false
+        }
+    }
+
     public static func openApp(named name: String) -> Result<String, NSError> {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        // Try bundle identifier first
-        if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: trimmed) {
+        guard !trimmed.isEmpty else {
+            return .failure(NSError(domain: "CopilotSkydive.Actions", code: -1, userInfo: [
+                NSLocalizedDescriptionKey: "应用名称为空"
+            ]))
+        }
+
+        let bundleURLFromID = NSWorkspace.shared.urlForApplication(withBundleIdentifier: trimmed)
+
+        // Match already-running `.regular` app only (never helper/WebView/Widget background processes).
+        let running: NSRunningApplication? = findRunningRegularApp(named: trimmed) ?? {
+            guard let url = bundleURLFromID else { return nil }
+            return NSWorkspace.shared.runningApplications.first { app in
+                !app.isTerminated
+                    && app.activationPolicy == .regular
+                    && (app.bundleURL?.standardizedFileURL == url.standardizedFileURL
+                        || (app.bundleIdentifier?.caseInsensitiveCompare(trimmed) == .orderedSame))
+            }
+        }()
+
+        if let running {
+            let reopenTarget = running.bundleURL?.path ?? running.localizedName ?? trimmed
+            // Trigger standard macOS reopen (`rapp`) event via `/usr/bin/open -a` so closed main windows resurface.
+            let reopened = launchViaOpenCommand(target: reopenTarget)
+            if !reopened, let url = running.bundleURL ?? bundleURLFromID {
+                let cfg = NSWorkspace.OpenConfiguration()
+                cfg.activates = true
+                NSWorkspace.shared.openApplication(at: url, configuration: cfg)
+            }
+            running.unhide()
+            runOnMainSync { NSApp?.yieldActivation(to: running) }
+            running.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
+            _ = AXInspector.shared.unminimizeWindows(pid: running.processIdentifier)
+            // Re-activate once after unminimizing so WindowServer transfers frontmost focus cleanly.
+            runOnMainSync { NSApp?.yieldActivation(to: running) }
+            running.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
+            return .success("Activated \(running.localizedName ?? trimmed)")
+        }
+
+        // Not currently running as a regular app: launch by resolved bundle URL or app name.
+        if let url = bundleURLFromID {
+            if launchViaOpenCommand(target: url.path) {
+                return .success("Opened \(trimmed)")
+            }
             let cfg = NSWorkspace.OpenConfiguration()
             cfg.activates = true
             NSWorkspace.shared.openApplication(at: url, configuration: cfg)
             return .success("Opened \(trimmed)")
         }
-        // Check already running apps by fuzzy localized name
-        if let running = NSWorkspace.shared.runningApplications.first(where: {
-            ($0.localizedName ?? "").localizedCaseInsensitiveContains(trimmed)
-        }) {
-            running.activate(options: [.activateAllWindows])
-            return .success("Activated \(running.localizedName ?? trimmed)")
+
+        if launchViaOpenCommand(target: trimmed) {
+            return .success("Launched \(trimmed)")
         }
-        // Fallback to `/usr/bin/open -a`
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-        proc.arguments = ["-a", trimmed]
-        do {
-            try proc.run()
-            proc.waitUntilExit()
-            if proc.terminationStatus == 0 {
-                return .success("Launched \(trimmed)")
-            }
-        } catch {}
         return .failure(NSError(domain: "CopilotSkydive.Actions", code: -1, userInfo: [
             NSLocalizedDescriptionKey: "无法打开应用：\(trimmed)"
         ]))
