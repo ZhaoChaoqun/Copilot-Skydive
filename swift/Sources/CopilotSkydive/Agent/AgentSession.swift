@@ -14,7 +14,11 @@ private struct PendingToolCall: Sendable {
 @MainActor
 public final class AgentSession {
     public let state: AppState
-    public let telemetry: TelemetryLogger
+    public private(set) var telemetry: TelemetryLogger
+
+    /// Optional evaluation/observability hooks fired on tool completion and end of a text turn.
+    public var onToolExecuted: ((EvalToolCallRecord) -> Void)?
+    public var onTurnCompleted: ((_ reply: String, _ error: String?) -> Void)?
 
     private let config: EnvConfig
     private let realtime: RealtimeTransport
@@ -31,6 +35,8 @@ public final class AgentSession {
     private var turnEpoch: UInt64 = 0
     private var responseInFlight = false
     private var pendingResponseCreateAfterDone = false
+    private var activeTurnAwaitingCompletion = false
+    private var turnToolExecutionIndex = 0
 
     private var prewarmedFrame: CapturedFrame?
     private var latestFrame: CapturedFrame?
@@ -215,6 +221,8 @@ public final class AgentSession {
 
         cancelExecutionTasks()
         let epoch = turnEpoch
+        activeTurnAwaitingCompletion = true
+        turnToolExecutionIndex = 0
 
         state.lastUserPrompt = prompt
         state.composerText = ""
@@ -258,8 +266,28 @@ public final class AgentSession {
                 self.state.statusText = "请求失败"
                 self.state.streamingAnswer = "连接云端实时引擎失败：\(error.localizedDescription)"
                 self.telemetry.logError(error.localizedDescription, context: "submitTextPrompt")
+                self.finishTurnIfAwaiting(reply: self.streamingBuffer, error: error.localizedDescription)
             }
         }
+    }
+
+    public func setTelemetry(_ logger: TelemetryLogger) {
+        telemetry = logger
+        sessionStartLogged = false
+    }
+
+    /// Resets session transport, cached frames, and transient UI between automated evaluation cases.
+    public func resetForNextEvalCase() async {
+        cancelExecutionTasks()
+        latestFrame = nil
+        prewarmedFrame = nil
+        failedClickCoordsByTarget.removeAll()
+        stepCount = 0
+        turnToolExecutionIndex = 0
+        streamingBuffer = ""
+        transcriptBuffer = ""
+        await realtime.disconnect()
+        state.resetCanvasAndTransientUI()
     }
 
     public func shutdown() {
@@ -273,6 +301,12 @@ public final class AgentSession {
     /// Exposes event dispatch for deterministic offline unit testing with a mock `RealtimeTransport`.
     public func dispatchEventForTesting(_ event: RealtimeEvent) {
         handleRealtimeEvent(event)
+    }
+
+    private func finishTurnIfAwaiting(reply: String, error: String?) {
+        guard activeTurnAwaitingCompletion else { return }
+        activeTurnAwaitingCompletion = false
+        onTurnCompleted?(reply, error)
     }
 
     private func logSessionStartIfNeeded() {
@@ -290,6 +324,7 @@ public final class AgentSession {
         pendingToolQueue.removeAll()
         responseInFlight = false
         pendingResponseCreateAfterDone = false
+        activeTurnAwaitingCompletion = false
     }
 
     private func waitForExternalAppFocus() async {
@@ -338,6 +373,7 @@ public final class AgentSession {
             }
 
         case .disconnected(let reason):
+            finishTurnIfAwaiting(reply: streamingBuffer, error: "disconnected: \(reason)")
             cancelExecutionTasks()
             if isVoiceLiveActive {
                 state.statusText = "连接中断：\(reason)"
@@ -453,6 +489,7 @@ public final class AgentSession {
                     } catch {
                         self.responseInFlight = false
                         self.telemetry.logError(error.localizedDescription, context: "deferredCreateResponse")
+                        self.finishTurnIfAwaiting(reply: self.streamingBuffer, error: error.localizedDescription)
                     }
                 }
                 return
@@ -470,6 +507,7 @@ public final class AgentSession {
                 state.phase = .idle
                 state.statusText = "完成"
             }
+            finishTurnIfAwaiting(reply: streamingBuffer, error: state.lastError)
 
         case .error(let msg):
             responseInFlight = false
@@ -478,6 +516,9 @@ public final class AgentSession {
             state.streamingAnswer = "引擎返回错误：\(msg)"
             state.showAnswerPlatter = true
             telemetry.logError(msg, context: "realtime.event")
+            if toolRunnerTask == nil && pendingToolQueue.isEmpty {
+                finishTurnIfAwaiting(reply: streamingBuffer, error: msg)
+            }
         }
     }
 
@@ -522,6 +563,7 @@ public final class AgentSession {
                 if self.turnEpoch == epoch {
                     responseInFlight = false
                     telemetry.logError(error.localizedDescription, context: "toolQueueCreateResponse")
+                    finishTurnIfAwaiting(reply: streamingBuffer, error: error.localizedDescription)
                 }
             }
         }
@@ -953,6 +995,80 @@ public final class AgentSession {
                 state.clearHighlights()
                 resultDict = ["ok": true]
 
+            case "draw_shape":
+                let clearExisting = (args["clear_existing"] as? Bool) ?? (args["clear"] as? Bool) ?? false
+                if clearExisting {
+                    state.clearShapes()
+                }
+                if clearExisting && (args["shape"] as? String) == nil && (args["kind"] as? String) == nil {
+                    resultDict = ["ok": true, "cleared": true, "shape_count": state.drawnShapes.count]
+                } else {
+                    let displayGeometry: DisplayGeometry
+                    if let frameGeo = latestFrame?.geometry {
+                        displayGeometry = frameGeo
+                    } else {
+                        let mainID = CGMainDisplayID()
+                        let bounds = CGDisplayBounds(mainID)
+                        displayGeometry = DisplayGeometry(
+                            displayID: mainID,
+                            originX: Double(bounds.origin.x),
+                            originY: Double(bounds.origin.y),
+                            screenWidth: max(1.0, Double(bounds.width)),
+                            screenHeight: max(1.0, Double(bounds.height)),
+                            imageWidth: max(1, Int(bounds.width.rounded())),
+                            imageHeight: max(1, Int(bounds.height.rounded()))
+                        )
+                    }
+                    switch ShapeGeometryResolver.resolve(args: args, geometry: displayGeometry) {
+                    case .success(let shape):
+                        state.addShape(shape)
+                        var payload: [String: Any] = [
+                            "ok": true,
+                            "shape_id": shape.id.uuidString,
+                            "shape": shape.kind.rawValue,
+                            "color": shape.color.name,
+                            "line_width": Double(shape.lineWidth),
+                            "shape_count": state.drawnShapes.count
+                        ]
+                        if !shape.label.isEmpty {
+                            payload["label"] = shape.label
+                        }
+                        if let c = shape.center {
+                            payload["center_x"] = Int(c.x.rounded())
+                            payload["center_y"] = Int(c.y.rounded())
+                            logX = c.x
+                            logY = c.y
+                        }
+                        if let r = shape.radius {
+                            payload["radius"] = Int(r.rounded())
+                        }
+                        if let rect = shape.rect {
+                            payload["rect"] = [
+                                "x": Int(rect.origin.x.rounded()),
+                                "y": Int(rect.origin.y.rounded()),
+                                "width": Int(rect.width.rounded()),
+                                "height": Int(rect.height.rounded())
+                            ]
+                            logX = rect.midX
+                            logY = rect.midY
+                        }
+                        if let s = shape.startPoint, let e = shape.endPoint {
+                            payload["start"] = ["x": Int(s.x.rounded()), "y": Int(s.y.rounded())]
+                            payload["end"] = ["x": Int(e.x.rounded()), "y": Int(e.y.rounded())]
+                            logX = e.x
+                            logY = e.y
+                        }
+                        logSource = "ink_canvas"
+                        resultDict = payload
+                    case .failure(let err):
+                        resultDict = ["ok": false, "error": err.localizedDescription]
+                    }
+                }
+
+            case "clear_shapes":
+                state.clearShapes()
+                resultDict = ["ok": true, "shape_count": 0]
+
             case "wait":
                 let secs = min(3.0, max(0.05, (args["seconds"] as? NSNumber)?.doubleValue ?? 0.6))
                 try? await Task.sleep(nanoseconds: UInt64(secs * 1_000_000_000))
@@ -984,6 +1100,21 @@ public final class AgentSession {
             error: errStr
         )
 
+        turnToolExecutionIndex += 1
+        let toolRecord = EvalToolCallRecord(
+            index: turnToolExecutionIndex,
+            name: name,
+            argumentsJSON: argsJSON,
+            ok: ok,
+            durationMs: (ms * 10.0).rounded() / 10.0,
+            screenChanged: logScreenChanged,
+            noEffect: (resultDict["no_effect"] as? Bool) ?? false,
+            appSwitchedUnexpectedly: (resultDict["app_switched_unexpectedly"] as? Bool) ?? false,
+            frontmostApp: frontName,
+            error: errStr
+        )
+        onToolExecuted?(toolRecord)
+
         let outJSON = encodeJSON(resultDict)
         try? await realtime.sendToolOutput(
             callID: callID,
@@ -1014,6 +1145,10 @@ public final class AgentSession {
         case "open_app": return "打开 \(args["name"] as? String ?? "")"
         case "show_card": return "固定摘要卡片"
         case "highlight": return "标注屏幕区域"
+        case "draw_shape":
+            let shapeName = (args["shape"] as? String) ?? "图形"
+            return "绘制 \(shapeName)"
+        case "clear_shapes": return "清除屏幕图形"
         default: return "执行 \(name)…"
         }
     }
