@@ -333,11 +333,15 @@ public struct ResponsesConversationWindow: Sendable, Equatable {
     }
 
     /// Serializes conversation items into the Responses API `"input"` JSON array.
-    public func serializedInput() -> [[String: Any]] {
+    /// Pass `fromItemIndex > 0` to serialize only delta items appended since the last synced
+    /// server `previous_response_id`, while still including the latest tail context hints.
+    public func serializedInput(fromItemIndex startIndex: Int = 0) -> [[String: Any]] {
+        let clampedStart = max(0, min(startIndex, items.count))
+        let slice = items[clampedStart...]
         var out: [[String: Any]] = []
-        out.reserveCapacity(items.count + (contextHints.isEmpty ? 0 : 1))
+        out.reserveCapacity(slice.count + (contextHints.isEmpty ? 0 : 1))
 
-        for item in items {
+        for item in slice {
             switch item {
             case .message(let role, let parts):
                 let serializedParts: [[String: Any]] = parts.map { part in
@@ -471,6 +475,8 @@ public struct ResponsesSSEParser: Sendable {
     private var accumulatedText = ""
     private var emittedTextDone = false
     private var emittedResponseCompleted = false
+    public private(set) var lastResponseID: String?
+    public private(set) var lastResponseWasIncomplete = false
     private var pendingFunctionCalls: [String: PendingFunctionCall] = [:]
     private var pendingFunctionCallOrder: [String] = []
     private var emittedFunctionCallKeys: Set<String> = []
@@ -581,6 +587,9 @@ public struct ResponsesSSEParser: Sendable {
         case "response.created":
             let responseObj = json["response"] as? [String: Any]
             let responseID = responseObj?["id"] as? String
+            if let responseID, !responseID.isEmpty {
+                lastResponseID = responseID
+            }
             return [.responseCreated(responseID: responseID)]
 
         case "response.output_text.delta":
@@ -692,6 +701,15 @@ public struct ResponsesSSEParser: Sendable {
 
         case "response.completed", "response.incomplete":
             var events: [ResponsesParsedEvent] = []
+            if let responseObj = json["response"] as? [String: Any] {
+                if let rid = responseObj["id"] as? String, !rid.isEmpty {
+                    lastResponseID = rid
+                }
+                let status = (responseObj["status"] as? String)?.lowercased()
+                lastResponseWasIncomplete = (eventType == "response.incomplete") || (status == "incomplete")
+            } else {
+                lastResponseWasIncomplete = (eventType == "response.incomplete")
+            }
 
             // Flush any text deltas if the stream omitted `response.output_text.done`.
             if !emittedTextDone && !accumulatedText.isEmpty {
@@ -1167,6 +1185,9 @@ public actor ResponsesClient: RealtimeTransport {
     private var lastConnectionActivityAt: CFAbsoluteTime?
     private var prewarmTask: Task<Void, Never>?
     private var prewarmRunCount: Int = 0
+    private var lastServerResponseID: String?
+    private var syncedItemCount: Int = 0
+    private var syncedPrunedScreenshotCount: Int = 0
 
     public init(
         config: EnvConfig = .shared,
@@ -1327,6 +1348,7 @@ public actor ResponsesClient: RealtimeTransport {
 
     public func setInstructions(_ newInstructions: String) {
         conversationWindow.setInstructions(newInstructions)
+        resetServerChain()
     }
 
     public func setTools(_ newTools: [ResponsesToolDefinition]) {
@@ -1339,6 +1361,21 @@ public actor ResponsesClient: RealtimeTransport {
 
     public func resetConversation(rotateCacheKey: Bool = false) {
         conversationWindow.resetConversation(rotateCacheKey: rotateCacheKey)
+        resetServerChain()
+    }
+
+    public func currentServerResponseID() -> String? {
+        lastServerResponseID
+    }
+
+    public func currentSyncedItemCount() -> Int {
+        syncedItemCount
+    }
+
+    private func resetServerChain() {
+        lastServerResponseID = nil
+        syncedItemCount = 0
+        syncedPrunedScreenshotCount = 0
     }
 
     public func currentPromptCacheKey() -> String {
@@ -1352,17 +1389,47 @@ public actor ResponsesClient: RealtimeTransport {
     // MARK: - Request Construction
 
     public func buildRequestPayload() throws -> [String: Any] {
+        try buildRequestPayloadWithChain(forceFullWindow: false).payload
+    }
+
+    private func buildRequestPayloadWithChain(
+        forceFullWindow: Bool
+    ) throws -> (payload: [String: Any], previousResponseID: String?) {
+        let appendOnlyIntact = syncedItemCount <= conversationWindow.items.count
+            && syncedPrunedScreenshotCount == conversationWindow.prunedScreenshotCount
+        var usedPreviousResponseID: String?
+        let serializedInput: [[String: Any]]
+
+        if !forceFullWindow,
+           let prevID = lastServerResponseID,
+           !prevID.isEmpty,
+           appendOnlyIntact {
+            let delta = conversationWindow.serializedInput(fromItemIndex: syncedItemCount)
+            if !delta.isEmpty {
+                usedPreviousResponseID = prevID
+                serializedInput = delta
+            } else {
+                serializedInput = conversationWindow.serializedInput()
+            }
+        } else {
+            serializedInput = conversationWindow.serializedInput()
+        }
+
         var payload: [String: Any] = [
             "model": model,
             "instructions": conversationWindow.instructions,
-            "input": conversationWindow.serializedInput(),
+            "input": serializedInput,
             "stream": true,
-            "store": false,
+            "store": true,
             "prompt_cache_key": conversationWindow.promptCacheKey,
             "reasoning": [
                 "effort": reasoningEffort.rawValue
             ]
         ]
+
+        if let usedPreviousResponseID {
+            payload["previous_response_id"] = usedPreviousResponseID
+        }
 
         if !tools.isEmpty {
             payload["tools"] = try tools.map { try $0.toJSONObject() }
@@ -1373,13 +1440,19 @@ public actor ResponsesClient: RealtimeTransport {
             payload["max_output_tokens"] = maxOutputTokens
         }
 
-        return payload
+        return (payload, usedPreviousResponseID)
     }
 
     public func buildURLRequest() async throws -> URLRequest {
+        try await buildURLRequestWithChain(forceFullWindow: false).request
+    }
+
+    private func buildURLRequestWithChain(
+        forceFullWindow: Bool
+    ) async throws -> (request: URLRequest, previousResponseID: String?) {
         let endpoint = try Self.resolveEndpointURL(config: config, explicitURL: explicitEndpointURL)
         let authHeaders = try await resolveAuthHeaders()
-        let payload = try buildRequestPayload()
+        let (payload, previousResponseID) = try buildRequestPayloadWithChain(forceFullWindow: forceFullWindow)
         let body = try JSONSerialization.data(withJSONObject: payload, options: [])
 
         var request = URLRequest(url: endpoint)
@@ -1391,7 +1464,7 @@ public actor ResponsesClient: RealtimeTransport {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
         request.httpBody = body
-        return request
+        return (request, previousResponseID)
     }
 
     private func resolveAuthHeaders() async throws -> [String: String] {
@@ -1431,6 +1504,7 @@ public actor ResponsesClient: RealtimeTransport {
 
     public func disconnect() async {
         await cancelResponse()
+        resetServerChain()
         prewarmTask?.cancel()
         prewarmTask = nil
         lastConnectionActivityAt = nil
@@ -1601,20 +1675,26 @@ public actor ResponsesClient: RealtimeTransport {
     }
 
     public func cancelResponse() async {
+        let hadActiveStream = (activeStreamTask != nil)
         activeStreamGeneration &+= 1
         activeStreamTask?.cancel()
         activeStreamTask = nil
+        if hadActiveStream {
+            resetServerChain()
+        }
     }
 
     public func createResponse() async throws {
         await cancelResponse()
         let generation = activeStreamGeneration
-        let request = try await buildURLRequest()
+        let (request, previousResponseID) = try await buildURLRequestWithChain(forceFullWindow: false)
         let executor = resolveStreamExecutor()
 
         let task = Task<Void, Error> {
             try await self.runStreamingRequest(
                 request: request,
+                usedPreviousResponseID: previousResponseID,
+                allowPreviousResponseIDFallback: true,
                 generation: generation,
                 executor: executor
             )
@@ -1628,9 +1708,11 @@ public actor ResponsesClient: RealtimeTransport {
                 task.cancel()
             }
         } catch is CancellationError {
+            resetServerChain()
             clearActiveTaskIfMatching(generation: generation)
             return
         } catch let urlError as URLError where urlError.code == .cancelled {
+            resetServerChain()
             clearActiveTaskIfMatching(generation: generation)
             return
         }
@@ -1657,10 +1739,25 @@ public actor ResponsesClient: RealtimeTransport {
 
     private func runStreamingRequest(
         request: URLRequest,
+        usedPreviousResponseID: String?,
+        allowPreviousResponseIDFallback: Bool,
         generation: UInt64,
         executor: ResponsesStreamExecutor
     ) async throws {
-        let streamResponse = try await executor(request)
+        let streamResponse: ResponsesHTTPStreamResponse
+        do {
+            streamResponse = try await executor(request)
+        } catch is CancellationError {
+            resetServerChain()
+            return
+        } catch let urlError as URLError where urlError.code == .cancelled {
+            resetServerChain()
+            return
+        } catch {
+            if Task.isCancelled || activeStreamGeneration != generation { return }
+            resetServerChain()
+            throw error
+        }
         lastConnectionActivityAt = nowProvider()
         guard !Task.isCancelled, activeStreamGeneration == generation else { return }
 
@@ -1680,6 +1777,31 @@ public actor ResponsesClient: RealtimeTransport {
                 // Keep whatever partial error body we collected.
             }
             let detail = Self.formatHTTPErrorDetail(body: errorBody, statusCode: streamResponse.statusCode)
+            if allowPreviousResponseIDFallback,
+               let prevID = usedPreviousResponseID,
+               Self.isPreviousResponseIDError(
+                   statusCode: streamResponse.statusCode,
+                   detail: detail,
+                   previousResponseID: prevID
+               ) {
+                resetServerChain()
+                telemetry.logEvent("responses.previous_response_id_fallback", fields: [
+                    "status_code": streamResponse.statusCode,
+                    "previous_response_id": prevID,
+                    "detail": String(detail.prefix(200))
+                ])
+                let (fallbackRequest, _) = try await buildURLRequestWithChain(forceFullWindow: true)
+                guard !Task.isCancelled, activeStreamGeneration == generation else { return }
+                try await runStreamingRequest(
+                    request: fallbackRequest,
+                    usedPreviousResponseID: nil,
+                    allowPreviousResponseIDFallback: false,
+                    generation: generation,
+                    executor: executor
+                )
+                return
+            }
+            resetServerChain()
             let err = ResponsesError.httpError(statusCode: streamResponse.statusCode, message: detail)
             telemetry.logError(err.localizedDescription, context: "ResponsesClient.http")
             eventHandler?(.error(err.localizedDescription))
@@ -1687,36 +1809,78 @@ public actor ResponsesClient: RealtimeTransport {
         }
 
         var parser = ResponsesSSEParser()
+        var turnResponseID: String?
+        var turnCompletedCleanly = false
+        var turnSawError = false
         do {
             for try await chunk in streamResponse.chunks {
-                if Task.isCancelled || activeStreamGeneration != generation { return }
+                if Task.isCancelled || activeStreamGeneration != generation {
+                    resetServerChain()
+                    return
+                }
                 let events = parser.feed(chunk)
                 for event in events {
-                    if Task.isCancelled || activeStreamGeneration != generation { return }
-                    handleParsedEvent(event)
+                    if Task.isCancelled || activeStreamGeneration != generation {
+                        resetServerChain()
+                        return
+                    }
+                    handleParsedEvent(
+                        event,
+                        parser: parser,
+                        turnResponseID: &turnResponseID,
+                        turnCompletedCleanly: &turnCompletedCleanly,
+                        turnSawError: &turnSawError
+                    )
                 }
             }
-            if Task.isCancelled || activeStreamGeneration != generation { return }
+            if Task.isCancelled || activeStreamGeneration != generation {
+                resetServerChain()
+                return
+            }
             for event in parser.finish() {
-                if Task.isCancelled || activeStreamGeneration != generation { return }
-                handleParsedEvent(event)
+                if Task.isCancelled || activeStreamGeneration != generation {
+                    resetServerChain()
+                    return
+                }
+                handleParsedEvent(
+                    event,
+                    parser: parser,
+                    turnResponseID: &turnResponseID,
+                    turnCompletedCleanly: &turnCompletedCleanly,
+                    turnSawError: &turnSawError
+                )
+            }
+            if !turnCompletedCleanly {
+                resetServerChain()
             }
             lastConnectionActivityAt = nowProvider()
         } catch is CancellationError {
+            resetServerChain()
             return
         } catch let urlError as URLError where urlError.code == .cancelled {
+            resetServerChain()
             return
         } catch {
             if Task.isCancelled || activeStreamGeneration != generation { return }
+            resetServerChain()
             telemetry.logError(error.localizedDescription, context: "ResponsesClient.stream")
             eventHandler?(.error(error.localizedDescription))
             throw error
         }
     }
 
-    private func handleParsedEvent(_ event: ResponsesParsedEvent) {
+    private func handleParsedEvent(
+        _ event: ResponsesParsedEvent,
+        parser: ResponsesSSEParser,
+        turnResponseID: inout String?,
+        turnCompletedCleanly: inout Bool,
+        turnSawError: inout Bool
+    ) {
         switch event {
-        case .responseCreated:
+        case .responseCreated(let responseID):
+            if let responseID, !responseID.isEmpty {
+                turnResponseID = responseID
+            }
             eventHandler?(.responseCreated)
 
         case .assistantTextDelta(let delta):
@@ -1748,15 +1912,51 @@ public actor ResponsesClient: RealtimeTransport {
                     reasoningTokens: usage.reasoningTokens
                 )
             }
+            let resolvedResponseID = turnResponseID ?? parser.lastResponseID
+            if !parser.lastResponseWasIncomplete,
+               !turnSawError,
+               let rid = resolvedResponseID,
+               !rid.isEmpty {
+                // Assistant text & function calls from this turn were already recorded above,
+                // so advancing `syncedItemCount` here guarantees the next chained turn sends
+                // only strictly new user/tool delta items.
+                lastServerResponseID = rid
+                syncedItemCount = conversationWindow.items.count
+                syncedPrunedScreenshotCount = conversationWindow.prunedScreenshotCount
+                turnCompletedCleanly = true
+            } else {
+                resetServerChain()
+            }
             eventHandler?(.responseDone)
 
         case .error(let message):
+            turnSawError = true
+            resetServerChain()
             telemetry.logError(message, context: "ResponsesClient.sse")
             eventHandler?(.error(message))
 
         case .streamDone:
             break
         }
+    }
+
+    private static func isPreviousResponseIDError(
+        statusCode: Int,
+        detail: String,
+        previousResponseID: String
+    ) -> Bool {
+        guard statusCode == 400 || statusCode == 404 else { return false }
+        let lower = detail.lowercased()
+        if lower.contains("previous_response_id") || lower.contains("previous response") {
+            return true
+        }
+        if !previousResponseID.isEmpty && detail.contains(previousResponseID) {
+            return true
+        }
+        if statusCode == 404 && (lower.contains("not found") || lower.contains("not_found") || lower.contains("expired")) {
+            return true
+        }
+        return false
     }
 
     private static func formatHTTPErrorDetail(body: Data, statusCode: Int) -> String {

@@ -157,6 +157,9 @@ public struct SkydiveWireStreamParser: Sendable {
         case "see_screen":
             return makeTool(rawLine: cleaned, verb: "see_screen", toolName: "see_screen", args: [:])
 
+        case "zoom":
+            return parseZoom(rawLine: cleaned, tailTokens: tailTokens)
+
         case "inspect_ui":
             return parseInspectUI(rawLine: cleaned, tailTokens: tailTokens)
 
@@ -427,6 +430,51 @@ public struct SkydiveWireStreamParser: Sendable {
 
         let clamped = ((min(3.0, max(0.05, seconds)) * 1000.0).rounded()) / 1000.0
         return makeTool(rawLine: rawLine, verb: "wait", toolName: "wait", args: ["seconds": clamped])
+    }
+
+    private static func parseZoom(rawLine: String, tailTokens: [Token]) -> SkydiveWireCommand? {
+        let parsed = splitFlags(tailTokens, recognizedKeys: ["x", "y", "w", "h", "width", "height"])
+
+        func parseZoomValue(_ raw: String) -> Any? {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return nil }
+            if trimmed.hasSuffix("%") {
+                let numPart = String(trimmed.dropLast()).trimmingCharacters(in: .whitespaces)
+                guard let pct = Double(numPart), pct.isFinite, pct >= 0 else { return nil }
+                return trimmed
+            }
+            guard let num = Double(trimmed), num.isFinite, num >= 0 else { return nil }
+            return num
+        }
+
+        var args: [String: Any] = [:]
+        if let rawX = parsed.flags["x"], let xVal = parseZoomValue(rawX),
+           let rawY = parsed.flags["y"], let yVal = parseZoomValue(rawY),
+           let rawW = parsed.flags["width"] ?? parsed.flags["w"], let wVal = parseZoomValue(rawW),
+           let rawH = parsed.flags["height"] ?? parsed.flags["h"], let hVal = parseZoomValue(rawH) {
+            args["x"] = xVal
+            args["y"] = yVal
+            args["width"] = wVal
+            args["height"] = hVal
+        } else {
+            let pos = parsed.positionals
+            if pos.count == 4,
+               !pos[0].wasQuoted, !pos[1].wasQuoted, !pos[2].wasQuoted, !pos[3].wasQuoted,
+               let xVal = parseZoomValue(pos[0].text),
+               let yVal = parseZoomValue(pos[1].text),
+               let wVal = parseZoomValue(pos[2].text),
+               let hVal = parseZoomValue(pos[3].text) {
+                args["x"] = xVal
+                args["y"] = yVal
+                args["width"] = wVal
+                args["height"] = hVal
+            }
+        }
+
+        guard args["x"] != nil, args["y"] != nil, args["width"] != nil, args["height"] != nil else {
+            return nil
+        }
+        return makeTool(rawLine: rawLine, verb: "zoom", toolName: "zoom", args: args)
     }
 
     private static func parseInspectUI(rawLine: String, tailTokens: [Token]) -> SkydiveWireCommand? {
@@ -737,7 +785,8 @@ public enum SkydiveWire {
         - open_app "Microsoft Teams"   (Fail-Open: if installed=false, switch to a running browser or open web app via open_url)
         - open_url "https://..."
         - wait 250   (milliseconds; 50–3000)
-        - see_screen   (capture a fresh screenshot without acting)
+        - see_screen   (capture a fresh 1600px high-detail full-screen screenshot without acting)
+        - zoom x y w h   (capture a 1600px high-detail cropped ROI around x y w h — normalized 0–1 or image pixels; next click maps directly onto the zoomed image)
         - inspect_ui ["App"]
         - highlight #12 | highlight x y w h caption="..." | clear_annotations
         - say "面向用户的简短中文回复"   (HUD text only, never spoken)
@@ -745,7 +794,7 @@ public enum SkydiveWire {
 
         RULES:
         - Prefer `hotkey`, direct native pixel/normalized `click x y`, or `inspect_ui` + `click #id`.
-        - NEVER emit `done` in the same response as `see_screen` or `inspect_ui` — inspect the returned result and screenshot first before deciding.
+        - NEVER emit `done` in the same response as `see_screen`, `zoom`, or `inspect_ui` — inspect the returned result and screenshot first before deciding.
         - Never emit `done` in the same response if you still need to inspect the `[WIRE_RESULTS]` screenshot.
         - Post-click screenshots show a RED CROSSHAIR reticle at where the last click landed plus `landed_on` AX feedback; if it missed, self-correct on the next turn.
         """
@@ -754,7 +803,8 @@ public enum SkydiveWire {
     /// Formats compact execution results for the single continuation user turn in `.wire` mode.
     public static func formatWireResultsMessage(
         results: [(rawLine: String, toolName: String, ok: Bool, summaryJSON: String)],
-        hasScreenshot: Bool
+        hasScreenshot: Bool,
+        screenshotCaption: String? = nil
     ) -> String {
         var lines: [String] = ["[WIRE_RESULTS]"]
         for (idx, item) in results.enumerated() {
@@ -762,7 +812,11 @@ public enum SkydiveWire {
             lines.append("\(idx + 1). [\(status)] \(item.rawLine) (\(item.toolName)) -> \(item.summaryJSON)")
         }
         if hasScreenshot {
-            lines.append("Latest settled desktop screenshot is attached. If a red crosshair appears, it marks where the last click/drag landed.")
+            if let caption = screenshotCaption, !caption.isEmpty {
+                lines.append(caption)
+            } else {
+                lines.append("Latest settled desktop screenshot is attached. If a red crosshair appears, it marks where the last click/drag landed.")
+            }
         }
         lines.append("Emit next Skydive-Wire commands, or `say \"...\"` + `done` if the task is finished.")
         return lines.joined(separator: "\n")

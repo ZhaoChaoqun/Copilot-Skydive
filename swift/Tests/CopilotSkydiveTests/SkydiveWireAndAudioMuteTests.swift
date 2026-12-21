@@ -1016,8 +1016,9 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
 
         let wireSpec = SkydiveWire.wireSystemPromptSection()
         XCTAssertTrue(wireSpec.contains("see_screen"))
+        XCTAssertTrue(wireSpec.contains("zoom x y w h"))
         XCTAssertTrue(wireSpec.contains("inspect_ui"))
-        XCTAssertTrue(wireSpec.contains("NEVER emit `done` in the same response as `see_screen` or `inspect_ui`"))
+        XCTAssertTrue(wireSpec.contains("NEVER emit `done` in the same response as `see_screen`, `zoom`, or `inspect_ui`"))
 
         for mode in [CommandProtocolMode.wire, CommandProtocolMode.functionCall] {
             let prompt = ToolSchemas.systemPrompt(protocolMode: mode)
@@ -1026,5 +1027,227 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             XCTAssertTrue(prompt.contains("Niu Zheng"), "Missing surname-first retry cue in \(mode.rawValue)")
             XCTAssertTrue(prompt.contains("Zhen Niu"), "Missing homophone expansion cue in \(mode.rawValue)")
         }
+    }
+
+    @MainActor
+    func testTwoTierCaptureDefault1024AndEscalationOnSeeScreenAndClickNoEffect() async throws {
+        let requestedWidths = ThreadSafeBox<[Int]>([])
+        let shouldScreenChange = ThreadSafeBox<Bool>(true)
+        let cfg = EnvConfig(values: ["SKYDIVE_COMMAND_PROTOCOL": "wire"])
+        let transport = RecordingMockTransport()
+
+        let session = AgentSession(
+            state: AppState(),
+            config: cfg,
+            realtime: transport,
+            audio: AudioCaptureEngine(),
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+            taskStore: try TaskStore(inMemory: true),
+            actionGate: ActionGate(),
+            autoSessionRecording: false,
+            captureFrameWithWidthHook: { _, maxW in
+                requestedWidths.withLock { $0.append(maxW) }
+                let imgH = Int((Double(maxW) * 900.0 / 1600.0).rounded())
+                return try? self.makeCapturedFrame(
+                    width: maxW,
+                    height: imgH,
+                    screenWidth: 1600,
+                    screenHeight: 900,
+                    r: 230,
+                    g: 230,
+                    b: 230
+                )
+            },
+            audioStartHook: {},
+            dockCheckHook: { _ in false },
+            clickActionHook: { _, _, _, _ in },
+            frontmostAppHook: { ("Safari", "com.apple.Safari", 1010) },
+            activeWindowHook: { _ in CGRect(x: 0, y: 0, width: 1600, height: 900) },
+            lumaChangedHook: { shouldScreenChange.withLock { $0 } }
+        )
+
+        // 1. Initial user turn captures at default 1024px standard mode.
+        session.submitTextPrompt("帮我看一下页面")
+        for _ in 0..<80 {
+            if (await transport.userTexts).count >= 1 { break }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        let widthsAfterTurn1 = requestedWidths.withLock { $0 }
+        XCTAssertEqual(widthsAfterTurn1, [1024], "Initial user turn must use default 1024px capture")
+
+        // 2. Normal click with screen_changed=true uses default 1024px post-action capture.
+        shouldScreenChange.withLock { $0 = true }
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("click 512 288\n"))
+        session.dispatchEventForTesting(.responseDone)
+        for _ in 0..<80 {
+            if (await transport.userTexts).count >= 2 { break }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertEqual(requestedWidths.withLock { $0 }, [1024, 1024], "Normal click post-action must stay at 1024px")
+
+        // 3. `see_screen` explicitly escalates to 1600px high-detail capture.
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("see_screen\n"))
+        session.dispatchEventForTesting(.responseDone)
+        for _ in 0..<80 {
+            if (await transport.userTexts).count >= 3 { break }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertEqual(requestedWidths.withLock { $0 }, [1024, 1024, 1600], "see_screen must escalate to 1600px")
+
+        // 4. Click with no_effect (screen_changed=false) escalates retry frame to 1600px.
+        shouldScreenChange.withLock { $0 = false }
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("click 512 288\n"))
+        session.dispatchEventForTesting(.responseDone)
+        for _ in 0..<80 {
+            if (await transport.userTexts).count >= 4 { break }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertEqual(requestedWidths.withLock { $0 }, [1024, 1024, 1600, 1600], "Click no_effect retry must escalate to 1600px")
+    }
+
+    @MainActor
+    func testZoomWireParsingROICoordinateRoundTripAndFullScreenRestore() async throws {
+        // 1. Wire parsing for normalized, pixel, percentage, and key=value forms
+        var parser = SkydiveWireStreamParser()
+        let parsed = parser.feed(
+            """
+            zoom 0.25 0.25 0.5 0.5
+            zoom 256 144 512 288
+            zoom 25% 25% 50% 50%
+            zoom x=0.1 y=0.2 w=0.4 h=0.3
+            """
+        ) + parser.finish()
+        XCTAssertEqual(parsed.count, 4)
+
+        let z0 = try XCTUnwrap(parsed[0].toolCall)
+        XCTAssertEqual(z0.toolName, "zoom")
+        XCTAssertEqual(z0.args["x"] as? Double, 0.25)
+        XCTAssertEqual(z0.args["y"] as? Double, 0.25)
+        XCTAssertEqual(z0.args["width"] as? Double, 0.5)
+        XCTAssertEqual(z0.args["height"] as? Double, 0.5)
+
+        let z1 = try XCTUnwrap(parsed[1].toolCall)
+        XCTAssertEqual(z1.toolName, "zoom")
+        XCTAssertEqual(z1.args["x"] as? Double, 256)
+        XCTAssertEqual(z1.args["height"] as? Double, 288)
+
+        let z2 = try XCTUnwrap(parsed[2].toolCall)
+        XCTAssertEqual(z2.toolName, "zoom")
+        XCTAssertEqual(z2.args["x"] as? String, "25%")
+
+        let z3 = try XCTUnwrap(parsed[3].toolCall)
+        XCTAssertEqual(z3.toolName, "zoom")
+        XCTAssertEqual(z3.args["width"] as? Double, 0.4)
+        XCTAssertEqual(z3.args["height"] as? Double, 0.3)
+
+        // 2. End-to-end ROI zoom -> zoomed click -> screen coordinate round-trip -> full-screen restore
+        let clickedPoints = ThreadSafeBox<[CGPoint]>([])
+        let requestedWidths = ThreadSafeBox<[Int]>([])
+        let transport = RecordingMockTransport()
+        let cfg = EnvConfig(values: ["SKYDIVE_COMMAND_PROTOCOL": "wire"])
+
+        let session = AgentSession(
+            state: AppState(),
+            config: cfg,
+            realtime: transport,
+            audio: AudioCaptureEngine(),
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+            taskStore: try TaskStore(inMemory: true),
+            actionGate: ActionGate(),
+            autoSessionRecording: false,
+            captureFrameWithWidthHook: { _, maxW in
+                requestedWidths.withLock { $0.append(maxW) }
+                // Backing image matches 1600x900 screen geometry at requested width
+                let imgH = Int((Double(maxW) * 900.0 / 1600.0).rounded())
+                return try? self.makeCapturedFrame(
+                    width: maxW,
+                    height: imgH,
+                    screenWidth: 1600,
+                    screenHeight: 900,
+                    r: 220,
+                    g: 220,
+                    b: 220
+                )
+            },
+            audioStartHook: {},
+            dockCheckHook: { _ in false },
+            clickActionHook: { pt, _, _, _ in
+                clickedPoints.withLock { $0.append(pt) }
+            },
+            frontmostAppHook: { ("Safari", "com.apple.Safari", 1011) },
+            activeWindowHook: { _ in CGRect(x: 0, y: 0, width: 1600, height: 900) },
+            lumaChangedHook: { true }
+        )
+
+        // Seed initial full-screen 1024px frame
+        session.submitTextPrompt("放大右上角并点中间")
+        for _ in 0..<60 {
+            if session.lastCapturedGeometry != nil { break }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        let initialGeo = try XCTUnwrap(session.lastCapturedGeometry)
+        XCTAssertEqual(initialGeo.originX, 0, accuracy: 0.5)
+        XCTAssertEqual(initialGeo.screenWidth, 1600, accuracy: 0.5)
+
+        // Zoom onto normalized rect (x=0.25, y=0.25, w=0.5, h=0.5) -> screen rect (400, 225, 800x450).
+        // Also emit a premature `done` in the same response to verify the observation guard protects `zoom`.
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("zoom 0.25 0.25 0.5 0.5\ndone \"提前结束\"\n"))
+        session.dispatchEventForTesting(.responseDone)
+
+        for _ in 0..<60 {
+            if (await transport.userTexts).count >= 2 { break }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+
+        let continuationsAfterZoom = await transport.userTexts
+        XCTAssertEqual(continuationsAfterZoom.count, 2, "zoom + done must ignore premature done and dispatch continuation")
+        XCTAssertTrue(
+            continuationsAfterZoom[1].text.contains("[Zoomed ROI frame"),
+            "Zoom continuation must include [Zoomed ROI frame ...] caption"
+        )
+        XCTAssertTrue(
+            continuationsAfterZoom[1].text.contains("coordinates map directly onto this image"),
+            "Zoom continuation must inform model that coordinates map directly onto the zoomed image"
+        )
+        XCTAssertEqual(session.wireIgnoredDoneAfterObservationCount, 1)
+
+        let zoomedGeo = try XCTUnwrap(session.lastCapturedGeometry)
+        XCTAssertEqual(zoomedGeo.originX, 400, accuracy: 2.0)
+        XCTAssertEqual(zoomedGeo.originY, 225, accuracy: 2.0)
+        XCTAssertEqual(zoomedGeo.screenWidth, 800, accuracy: 2.0)
+        XCTAssertEqual(zoomedGeo.screenHeight, 450, accuracy: 2.0)
+
+        // Click at center (0.5, 0.5) of the zoomed ROI image -> MUST land at exact screen (800, 450),
+        // or click at (0.25, 0.25) of zoomed ROI -> exact screen (400 + 200, 225 + 112.5) = (600, 337.5)
+        // (distinct from full-screen 0.25,0.25 = (400, 225)!).
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("click 0.25 0.25\n"))
+        session.dispatchEventForTesting(.responseDone)
+
+        for _ in 0..<60 {
+            let hasClick = !(clickedPoints.withLock { $0 }).isEmpty
+            let msgCount = (await transport.userTexts).count
+            if hasClick && msgCount >= 3 { break }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+
+        let clicks = clickedPoints.withLock { $0 }
+        XCTAssertEqual(clicks.count, 1)
+        XCTAssertEqual(clicks[0].x, 600, accuracy: 3.0, "Zoomed ROI click (0.25, 0.25) must map to screen x=600, not full-screen x=400")
+        XCTAssertEqual(clicks[0].y, 337.5, accuracy: 3.0, "Zoomed ROI click (0.25, 0.25) must map to screen y=337.5, not full-screen y=225")
+
+        // Post-click capture must restore full-screen geometry automatically.
+        let restoredGeo = try XCTUnwrap(session.lastCapturedGeometry)
+        XCTAssertEqual(restoredGeo.originX, 0, accuracy: 0.5)
+        XCTAssertEqual(restoredGeo.originY, 0, accuracy: 0.5)
+        XCTAssertEqual(restoredGeo.screenWidth, 1600, accuracy: 0.5)
+        XCTAssertEqual(restoredGeo.screenHeight, 900, accuracy: 0.5)
+
+        // Verify capture widths: Turn 1 (1024) -> zoom (1600) -> post-click (1024)
+        XCTAssertEqual(requestedWidths.withLock { $0 }, [1024, 1600, 1024])
     }
 }
