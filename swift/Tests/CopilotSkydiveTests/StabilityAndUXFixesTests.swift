@@ -144,97 +144,28 @@ final class StabilityAndUXFixesTests: XCTestCase {
         XCTAssertEqual(createResponseCount, 1, "sendUserText(triggerResponse: true) should emit response.create once")
     }
 
-    // MARK: Fix 3 — Frontmost app & active window constraints (anti-Dock)
+    // MARK: Fix 3 — Unexpected app-switch detection
 
-    func testCloudGrounderPromptInjectsFrontmostAppWindowBoundsAndAntiDockRule() {
-        let prompt = CloudGrounder.buildPrompt(
-            target: "Calendar",
-            width: 1280,
-            height: 720,
-            excludeCoords: [CGPoint(x: 416, y: 694)],
-            frontmostApp: "Microsoft Teams",
-            activeWindowImageRect: CGRect(x: 40, y: 30, width: 1180, height: 610)
-        )
-        XCTAssertTrue(prompt.contains("Active frontmost app: Microsoft Teams"))
-        XCTAssertTrue(prompt.contains("x in [40, 1220], y in [30, 640]"))
-        XCTAssertTrue(prompt.contains("NEVER click icons in the macOS Dock"))
-        XCTAssertTrue(prompt.contains("Chinese, English, or icon-only"))
-        XCTAssertTrue(prompt.contains("(416, 694)"))
-
-        // When target explicitly names Dock, anti-Dock prohibition should relax
-        let dockPrompt = CloudGrounder.buildPrompt(
-            target: "macOS Dock Calendar icon",
-            width: 1280,
-            height: 720,
-            frontmostApp: "Microsoft Teams",
-            activeWindowImageRect: CGRect(x: 40, y: 30, width: 1180, height: 610)
-        )
-        XCTAssertFalse(dockPrompt.contains("NEVER click icons in the macOS Dock"))
-    }
-
-    func testRankOCRBlocksPrioritizesActiveWindowOverBottomDock() {
-        let geo = DisplayGeometry(
-            displayID: 1,
-            originX: 0,
-            originY: 0,
-            screenWidth: 1280,
-            screenHeight: 720,
-            imageWidth: 1280,
-            imageHeight: 720
-        )
-        let activeWin = CGRect(x: 40, y: 30, width: 1180, height: 600)
-        let inWindow = OCRBlock(text: "Calendar", imageRect: CGRect(x: 60, y: 260, width: 70, height: 22), confidence: 0.95)
-        let dockBlock = OCRBlock(text: "Calendar", imageRect: CGRect(x: 400, y: 685, width: 70, height: 22), confidence: 0.99)
-
-        // Both have identical text; active window bonus (+14) vs Dock penalty (-28) unambiguously picks in-window
-        let picked = ElementGrounder.rankOCRBlocks(
-            [dockBlock, inWindow],
-            needle: "Calendar",
-            hints: .init(),
-            geo: geo,
-            activeWindowImageRect: activeWin,
-            fullQuery: "Calendar"
-        )
-        XCTAssertEqual(picked?.imageRect.minY, inWindow.imageRect.minY)
-
-        // Explicit Dock query with bottom spatial hint still reaches Dock
-        let dockPicked = ElementGrounder.rankOCRBlocks(
-            [dockBlock, inWindow],
-            needle: "Calendar",
-            hints: ElementGrounder.parseSpatialHints("bottom Dock Calendar"),
-            geo: geo,
-            activeWindowImageRect: activeWin,
-            fullQuery: "bottom Dock Calendar"
-        )
-        XCTAssertEqual(dockPicked?.imageRect.minY, dockBlock.imageRect.minY)
-    }
-
-    func testUnexpectedAppSwitchDetectionAndCoordinateExclusion() {
-        var failedCoords: [String: [CGPoint]] = [:]
-
+    func testUnexpectedAppSwitchDetection() {
         // Clicking "Calendar" inside Microsoft Teams accidentally hits Dock -> switches to "日历"
         let outcome = AgentSession.evaluateClickOutcome(
-            source: "cloud-vlm:gpt-5.4",
+            source: "image_pixel",
             screenPoint: CGPoint(x: 666, y: 1110),
-            imagePoint: CGPoint(x: 416, y: 694),
             normalizedY: 694.0 / 720.0,
-            hitDesc: "",
+            landedOn: #"Button "Calendar" (Dock)"#,
             screenChanged: true,
             beforeApp: "Microsoft Teams",
             afterApp: "日历",
-            target: "Calendar",
-            targetKey: "calendar",
-            failedCoordsByTarget: &failedCoords
+            target: "Calendar"
         )
 
         XCTAssertEqual(outcome["app_switched_unexpectedly"] as? Bool, true)
         XCTAssertEqual(outcome["previous_app"] as? String, "Microsoft Teams")
         XCTAssertEqual(outcome["frontmost_app"] as? String, "日历")
+        XCTAssertEqual(outcome["landed_on"] as? String, #"Button "Calendar" (Dock)"#)
         let hint = outcome["hint"] as? String ?? ""
         XCTAssertTrue(hint.contains("Microsoft Teams"))
-        XCTAssertTrue(hint.contains("escalate=true"))
-        XCTAssertEqual(failedCoords["calendar"]?.count, 1)
-        XCTAssertEqual(failedCoords["calendar"]?.first, CGPoint(x: 416, y: 694))
+        XCTAssertTrue(hint.contains("open_app"))
 
         // English macOS Dock Calendar switch (same word as target, but landed in bottom Dock strip)
         XCTAssertTrue(AgentSession.isUnexpectedAppSwitch(

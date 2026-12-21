@@ -1,127 +1,23 @@
 import AVFoundation
 import Accelerate
-import CoreAudio
 import Foundation
 
-/// Classified CoreAudio device transport category used for AEC vs Bluetooth routing decisions.
-public enum AudioTransportKind: String, Sendable, Equatable {
-    case builtIn
-    case wiredOrUSB
-    case bluetooth
-    case bluetoothLE
-    case airPlay
-    case virtual
-    case unknown
-
-    public var isBluetooth: Bool {
-        self == .bluetooth || self == .bluetoothLE
-    }
-}
-
-/// Active audio graph topology selected by `AudioCaptureEngine`.
-public enum AudioEngineTopology: String, Sendable, Equatable {
-    /// Speaker / wired route: single `AVAudioEngine` with pre-VP output wiring + Apple `VoiceProcessingIO` hardware AEC.
-    case singleEngineHardwareAEC
-    /// Bluetooth HFP/A2DP route: capture engine without VP + separate deferred playback engine to avoid CoreAudio HFP crashes.
-    case dualEngineBluetoothSplit
-}
-
-/// Pure, unit-testable decision produced from current input/output CoreAudio transports.
-public struct AudioRouteDecision: Sendable, Equatable {
-    public let inputTransport: AudioTransportKind
-    public let outputTransport: AudioTransportKind
-    public let topology: AudioEngineTopology
-    public let voiceProcessingEnabled: Bool
-    /// When true, read hardware output format and connect `playerNode -> mainMixerNode -> outputNode`
-    /// BEFORE enabling `setVoiceProcessingEnabled(true)` (avoids CoreAudio `-10875` crash).
-    public let preconnectOutputBeforeVP: Bool
-    /// Delay before bringing up the second playback engine on Bluetooth routes so HFP profile switching settles.
-    public let deferredPlaybackDelayMs: Int
-    public let reason: String
-
-    public init(
-        inputTransport: AudioTransportKind,
-        outputTransport: AudioTransportKind,
-        topology: AudioEngineTopology,
-        voiceProcessingEnabled: Bool,
-        preconnectOutputBeforeVP: Bool,
-        deferredPlaybackDelayMs: Int,
-        reason: String
-    ) {
-        self.inputTransport = inputTransport
-        self.outputTransport = outputTransport
-        self.topology = topology
-        self.voiceProcessingEnabled = voiceProcessingEnabled
-        self.preconnectOutputBeforeVP = preconnectOutputBeforeVP
-        self.deferredPlaybackDelayMs = deferredPlaybackDelayMs
-        self.reason = reason
-    }
-}
-
-/// Lightweight diagnostic snapshot of the full-duplex audio pipeline.
-public struct AudioPipelineDiagnostics: Sendable, Equatable {
+/// Lightweight diagnostic snapshot of the capture-only microphone pipeline.
+public struct AudioCaptureDiagnostics: Sendable, Equatable {
     public let isRunning: Bool
-    public let isPlaybackOnly: Bool
     public let isMuted: Bool
-    public let routeDecision: AudioRouteDecision
-    public let voiceProcessingActive: Bool
-    public let separatePlaybackEngineActive: Bool
     public let configChangeRecoveryCount: Int
-    public let playbackSnapshot: PCMPlaybackSnapshot
 
-    public init(
-        isRunning: Bool,
-        isPlaybackOnly: Bool,
-        isMuted: Bool,
-        routeDecision: AudioRouteDecision,
-        voiceProcessingActive: Bool,
-        separatePlaybackEngineActive: Bool,
-        configChangeRecoveryCount: Int,
-        playbackSnapshot: PCMPlaybackSnapshot
-    ) {
+    public init(isRunning: Bool, isMuted: Bool, configChangeRecoveryCount: Int) {
         self.isRunning = isRunning
-        self.isPlaybackOnly = isPlaybackOnly
         self.isMuted = isMuted
-        self.routeDecision = routeDecision
-        self.voiceProcessingActive = voiceProcessingActive
-        self.separatePlaybackEngineActive = separatePlaybackEngineActive
         self.configChangeRecoveryCount = configChangeRecoveryCount
-        self.playbackSnapshot = playbackSnapshot
-    }
-}
-
-/// Deterministic hardware-independent self-check summary for tests and diagnostics.
-public struct AudioSelfCheckReport: Sendable, Equatable {
-    public let routeDecision: AudioRouteDecision
-    public let enqueuedChunks: Int
-    public let convertedSampleFrames: Int
-    public let pendingBeforeFlush: Int
-    public let pendingAfterFlush: Int
-    public let inFlightAfterFlush: Int
-    public let passed: Bool
-
-    public init(
-        routeDecision: AudioRouteDecision,
-        enqueuedChunks: Int,
-        convertedSampleFrames: Int,
-        pendingBeforeFlush: Int,
-        pendingAfterFlush: Int,
-        inFlightAfterFlush: Int,
-        passed: Bool
-    ) {
-        self.routeDecision = routeDecision
-        self.enqueuedChunks = enqueuedChunks
-        self.convertedSampleFrames = convertedSampleFrames
-        self.pendingBeforeFlush = pendingBeforeFlush
-        self.pendingAfterFlush = pendingAfterFlush
-        self.inFlightAfterFlush = inFlightAfterFlush
-        self.passed = passed
     }
 }
 
 /// Reusable capture conversion pipeline normalizing arbitrary CoreAudio input formats
-/// (including macOS `AUVPAggregate` post-VP 9-channel deinterleaved Float32 without channel layout)
-/// into 24 kHz mono Int16 PCM suitable for Realtime / Voice Live uplink.
+/// (mono, stereo, or multi-channel Float32 interleaved/deinterleaved) into 24 kHz mono
+/// Int16 PCM suitable for speech-to-text / Voice Live uplink.
 public struct AudioCaptureConverter: @unchecked Sendable {
     public let inputFormat: AVAudioFormat
     public let converterInputFormat: AVAudioFormat
@@ -159,9 +55,8 @@ public struct AudioZeroPCMWatchdog: Sendable, Equatable {
         consecutiveZeroPCMCount = 0
     }
 
-    /// Observes one capture buffer and returns `true` once per capture session when
-    /// `thresholdBuffers` consecutive non-muted buffers have `inputRMS > minInputRMS`
-    /// while `outputPCM16Peak == 0`.
+    /// Returns `true` once per capture session when `thresholdBuffers` consecutive non-muted
+    /// buffers have `inputRMS > minInputRMS` while `outputPCM16Peak == 0`.
     @discardableResult
     public mutating func observe(isMuted: Bool, inputRMS: Float, outputPCM16Peak: Int) -> Bool {
         if isMuted {
@@ -181,40 +76,27 @@ public struct AudioZeroPCMWatchdog: Sendable, Equatable {
     }
 }
 
-/// Full-duplex macOS CoreAudio capture + playback engine:
-/// - Captures microphone audio, resamples to 24 kHz mono PCM16, emits 100 ms chunks and 60 Hz vDSP RMS/Peak meters.
-/// - Plays back 24 kHz mono PCM16 via `AVAudioPlayerNode` backed by an interruptible `PCMPlaybackQueue`.
-/// - On non-Bluetooth speaker/wired routes, pre-connects `playerNode -> mainMixerNode -> outputNode` using real
-///   hardware output format BEFORE enabling `inputNode.setVoiceProcessingEnabled(true)` to avoid CoreAudio `-10875`.
-/// - On Bluetooth HFP/A2DP routes, disables VP on the capture engine and isolates playback on a separate deferred
-///   `AVAudioEngine`, observing `.AVAudioEngineConfigurationChange` for automatic route recovery.
+/// Capture-only macOS CoreAudio microphone engine for silent text-HUD mode:
+/// - Captures microphone audio without `VoiceProcessingIO` or any playback graph
+///   (avoids the Apple Silicon 9-channel `AUVPAggregate` silent-PCM bug).
+/// - Resamples mono or multi-channel input cleanly to 24 kHz mono PCM16 (100 ms chunks).
+/// - Drives 60 Hz vDSP RMS/peak HUD metering, mute state, and `.AVAudioEngineConfigurationChange` recovery.
 public final class AudioCaptureEngine: @unchecked Sendable {
     public static let targetSampleRate: Double = 24000.0
     public static let chunkBytes: Int = 2400 * 2 // 100 ms @ 24 kHz PCM16 mono
-    public static let defaultBluetoothPlaybackDelayMs: Int = 250
 
-    public let playbackQueue: PCMPlaybackQueue
-
-    private let transportProvider: @Sendable () -> (input: AudioTransportKind, output: AudioTransportKind)
     private let lock = NSLock()
     private static let engineQueueKey = DispatchSpecificKey<UInt8>()
     private let engineQueue: DispatchQueue
 
     private var captureEngine: AVAudioEngine?
-    private var playbackEngine: AVAudioEngine?
-    private var playerNode: AVAudioPlayerNode?
-    private var configObservers: [NSObjectProtocol] = []
+    private var configObserver: NSObjectProtocol?
     private var recoveryWorkItem: DispatchWorkItem?
-    private var deferredPlaybackWorkItem: DispatchWorkItem?
 
     private var engineEpoch: UInt64 = 0
     private var isRunning = false
-    private var isPlaybackOnly = false
     private var isMuted = false
-    private var voiceProcessingActive = false
-    private var separatePlaybackEngineActive = false
     private var configChangeRecoveryCount = 0
-    private var currentRouteDecision: AudioRouteDecision
 
     private var pendingPCM = Data()
     private var lastMeterTime: CFAbsoluteTime = 0
@@ -225,142 +107,17 @@ public final class AudioCaptureEngine: @unchecked Sendable {
     public var onAudioLevel: ((Float, Float) -> Void)?
     public var onAudioDiagnostic: ((String, [String: String]) -> Void)?
 
-    public init(
-        playbackQueue: PCMPlaybackQueue = PCMPlaybackQueue(),
-        transportProvider: (@Sendable () -> (input: AudioTransportKind, output: AudioTransportKind))? = nil
-    ) {
-        self.playbackQueue = playbackQueue
+    public init() {
         let queue = DispatchQueue(label: "copilot.skydive.audio.engine", qos: .userInitiated)
         queue.setSpecific(key: Self.engineQueueKey, value: 1)
         self.engineQueue = queue
-        let resolvedProvider = transportProvider ?? { Self.currentSystemTransports() }
-        self.transportProvider = resolvedProvider
-        let initial = resolvedProvider()
-        self.currentRouteDecision = Self.resolveRoute(
-            inputTransport: initial.input,
-            outputTransport: initial.output
-        )
     }
 
     deinit {
         stop()
     }
 
-    // MARK: - CoreAudio Transport Inspection & Route Decision
-
-    public static func defaultDeviceTransportType(selector: AudioObjectPropertySelector) -> UInt32? {
-        var deviceID = AudioDeviceID(kAudioObjectUnknown)
-        var dataSize = UInt32(MemoryLayout<AudioDeviceID>.size)
-        var deviceAddr = AudioObjectPropertyAddress(
-            mSelector: selector,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-
-        let devStatus = AudioObjectGetPropertyData(
-            AudioObjectID(kAudioObjectSystemObject),
-            &deviceAddr,
-            0,
-            nil,
-            &dataSize,
-            &deviceID
-        )
-        guard devStatus == noErr, deviceID != AudioDeviceID(kAudioObjectUnknown) else {
-            return nil
-        }
-
-        var transportType: UInt32 = 0
-        var transportSize = UInt32(MemoryLayout<UInt32>.size)
-        var transportAddr = AudioObjectPropertyAddress(
-            mSelector: kAudioDevicePropertyTransportType,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        let transportStatus = AudioObjectGetPropertyData(
-            deviceID,
-            &transportAddr,
-            0,
-            nil,
-            &transportSize,
-            &transportType
-        )
-        guard transportStatus == noErr else { return nil }
-        return transportType
-    }
-
-    public static func classifyTransportType(_ rawType: UInt32) -> AudioTransportKind {
-        switch rawType {
-        case kAudioDeviceTransportTypeBuiltIn:
-            return .builtIn
-        case kAudioDeviceTransportTypeBluetooth:
-            return .bluetooth
-        case kAudioDeviceTransportTypeBluetoothLE:
-            return .bluetoothLE
-        case kAudioDeviceTransportTypeAirPlay:
-            return .airPlay
-        case kAudioDeviceTransportTypeVirtual,
-             kAudioDeviceTransportTypeAggregate,
-             kAudioDeviceTransportTypeAutoAggregate:
-            return .virtual
-        case kAudioDeviceTransportTypeUSB,
-             kAudioDeviceTransportTypePCI,
-             kAudioDeviceTransportTypeThunderbolt,
-             kAudioDeviceTransportTypeDisplayPort,
-             kAudioDeviceTransportTypeHDMI,
-             kAudioDeviceTransportTypeFireWire,
-             kAudioDeviceTransportTypeAVB:
-            return .wiredOrUSB
-        default:
-            return .unknown
-        }
-    }
-
-    public static func currentSystemTransports() -> (input: AudioTransportKind, output: AudioTransportKind) {
-        let inputRaw = defaultDeviceTransportType(selector: kAudioHardwarePropertyDefaultInputDevice)
-        let outputRaw = defaultDeviceTransportType(selector: kAudioHardwarePropertyDefaultOutputDevice)
-        return (
-            input: inputRaw.map(classifyTransportType) ?? .unknown,
-            output: outputRaw.map(classifyTransportType) ?? .unknown
-        )
-    }
-
-    public static func resolveRoute(
-        inputTransport: AudioTransportKind,
-        outputTransport: AudioTransportKind
-    ) -> AudioRouteDecision {
-        if inputTransport.isBluetooth || outputTransport.isBluetooth {
-            return AudioRouteDecision(
-                inputTransport: inputTransport,
-                outputTransport: outputTransport,
-                topology: .dualEngineBluetoothSplit,
-                voiceProcessingEnabled: false,
-                preconnectOutputBeforeVP: false,
-                deferredPlaybackDelayMs: defaultBluetoothPlaybackDelayMs,
-                reason: "Bluetooth route detected (\(inputTransport.rawValue)/\(outputTransport.rawValue)); splitting capture and playback across two AVAudioEngines with VoiceProcessingIO disabled"
-            )
-        }
-        return AudioRouteDecision(
-            inputTransport: inputTransport,
-            outputTransport: outputTransport,
-            topology: .singleEngineHardwareAEC,
-            voiceProcessingEnabled: true,
-            preconnectOutputBeforeVP: true,
-            deferredPlaybackDelayMs: 0,
-            reason: "Non-Bluetooth route (\(inputTransport.rawValue)/\(outputTransport.rawValue)); using single AVAudioEngine with pre-VP hardware output graph and VoiceProcessingIO hardware AEC"
-        )
-    }
-
-    // MARK: - Playback & Barge-In Controls
-
-    /// Enqueues 24 kHz mono PCM16 assistant audio for full-duplex playback.
-    public func enqueueOutputPCM16(_ pcm16Data: Data) {
-        playbackQueue.enqueue(pcm16Data)
-    }
-
-    /// Immediately clears all pending playback chunks and stops the player node for zero-tail Barge-In.
-    public func flushPlayback() {
-        playbackQueue.flush()
-    }
+    // MARK: - State & Diagnostics
 
     public func setMuted(_ muted: Bool) {
         lock.lock()
@@ -376,66 +133,29 @@ public final class AudioCaptureEngine: @unchecked Sendable {
         }
     }
 
+    public var muted: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return isMuted
+    }
+
     public var running: Bool {
         lock.lock()
         defer { lock.unlock() }
         return isRunning
     }
 
-    public func diagnostics() -> AudioPipelineDiagnostics {
+    public func diagnostics() -> AudioCaptureDiagnostics {
         lock.lock()
-        let snap = AudioPipelineDiagnostics(
+        defer { lock.unlock() }
+        return AudioCaptureDiagnostics(
             isRunning: isRunning,
-            isPlaybackOnly: isPlaybackOnly,
             isMuted: isMuted,
-            routeDecision: currentRouteDecision,
-            voiceProcessingActive: voiceProcessingActive,
-            separatePlaybackEngineActive: separatePlaybackEngineActive,
-            configChangeRecoveryCount: configChangeRecoveryCount,
-            playbackSnapshot: playbackQueue.snapshot()
-        )
-        lock.unlock()
-        return snap
-    }
-
-    /// Hardware-independent self-check helper validating route selection, PCM16->Float32 conversion, and instant `flush()`.
-    public static func runSelfCheck(
-        inputTransport: AudioTransportKind,
-        outputTransport: AudioTransportKind,
-        sampleChunks: [Data]
-    ) -> AudioSelfCheckReport {
-        let decision = resolveRoute(inputTransport: inputTransport, outputTransport: outputTransport)
-        let queue = PCMPlaybackQueue()
-        for chunk in sampleChunks {
-            queue.enqueue(chunk)
-        }
-        let pendingBefore = queue.pendingChunkCount
-        var convertedFrames = 0
-        if let dequeued = queue.dequeueNextBuffer() {
-            convertedFrames = Int(dequeued.buffer.frameLength)
-        }
-        queue.flush()
-        let after = queue.snapshot()
-        let expectedRouteValid = (inputTransport.isBluetooth || outputTransport.isBluetooth)
-            ? (decision.topology == .dualEngineBluetoothSplit && !decision.voiceProcessingEnabled && decision.deferredPlaybackDelayMs > 0)
-            : (decision.topology == .singleEngineHardwareAEC && decision.voiceProcessingEnabled && decision.preconnectOutputBeforeVP)
-        let passed = expectedRouteValid
-            && after.pendingChunkCount == 0
-            && after.inFlightChunkCount == 0
-            && (sampleChunks.isEmpty || convertedFrames > 0)
-
-        return AudioSelfCheckReport(
-            routeDecision: decision,
-            enqueuedChunks: sampleChunks.count,
-            convertedSampleFrames: convertedFrames,
-            pendingBeforeFlush: pendingBefore,
-            pendingAfterFlush: after.pendingChunkCount,
-            inFlightAfterFlush: after.inFlightChunkCount,
-            passed: passed
+            configChangeRecoveryCount: configChangeRecoveryCount
         )
     }
 
-    // MARK: - Full-Duplex Lifecycle
+    // MARK: - Capture Lifecycle
 
     private func performOnEngineQueue<T>(_ body: () throws -> T) rethrows -> T {
         if DispatchQueue.getSpecific(key: Self.engineQueueKey) != nil {
@@ -446,253 +166,73 @@ public final class AudioCaptureEngine: @unchecked Sendable {
 
     public func start() throws {
         try performOnEngineQueue {
-            try startFullDuplexLocked(resetPlaybackQueue: false)
-        }
-    }
-
-    /// Starts output-only playback (without opening the microphone), useful when receiving audio replies in text mode.
-    public func startPlaybackOnly() throws {
-        try performOnEngineQueue {
-            lock.lock()
-            let alreadyCapture = isRunning
-            let alreadyPlaybackOnly = isPlaybackOnly
-            lock.unlock()
-            if alreadyCapture || alreadyPlaybackOnly { return }
-
-            let transports = transportProvider()
-            let decision = Self.resolveRoute(inputTransport: transports.input, outputTransport: transports.output)
-            let epoch = advanceEpochLocked()
-            try startDedicatedPlaybackEngineLocked(epoch: epoch, route: decision, markPlaybackOnly: true)
+            try startCaptureLocked()
         }
     }
 
     public func stop() {
         performOnEngineQueue {
-            teardownEnginesLocked(flushPlaybackQueue: true)
+            teardownEngineLocked()
         }
         onAudioLevel?(0, 0)
     }
 
-    // MARK: - Engine Setup (engineQueue-isolated)
-
-    private func advanceEpochLocked() -> UInt64 {
-        lock.lock()
-        engineEpoch &+= 1
-        let epoch = engineEpoch
-        lock.unlock()
-        return epoch
-    }
-
-    private func startFullDuplexLocked(resetPlaybackQueue: Bool) throws {
+    private func startCaptureLocked() throws {
         lock.lock()
         if isRunning {
             lock.unlock()
             return
         }
+        engineEpoch &+= 1
+        let epoch = engineEpoch
         lock.unlock()
 
-        // If playback-only was running, tear it down cleanly before establishing full duplex.
-        teardownEnginesLocked(flushPlaybackQueue: resetPlaybackQueue)
-
-        let transports = transportProvider()
-        let decision = Self.resolveRoute(inputTransport: transports.input, outputTransport: transports.output)
-        let epoch = advanceEpochLocked()
-
-        lock.lock()
-        isRunning = true
-        isPlaybackOnly = false
-        currentRouteDecision = decision
-        voiceProcessingActive = false
-        separatePlaybackEngineActive = false
-        pendingPCM.removeAll(keepingCapacity: true)
-        lock.unlock()
-
-        do {
-            switch decision.topology {
-            case .singleEngineHardwareAEC:
-                try startSingleEngineHardwareAECLocked(epoch: epoch, route: decision)
-            case .dualEngineBluetoothSplit:
-                try startDualEngineBluetoothSplitLocked(epoch: epoch, route: decision)
-            }
-        } catch {
-            teardownEnginesLocked(flushPlaybackQueue: false)
-            throw error
-        }
-    }
-
-    /// OpenDive `-10875` avoidance pattern:
-    /// 1. Read real hardware output format BEFORE touching `setVoiceProcessingEnabled(true)`.
-    /// 2. Attach `AVAudioPlayerNode` and explicitly connect `playerNode -> mainMixerNode -> outputNode`.
-    /// 3. Enable Apple `VoiceProcessingIO` hardware AEC on `inputNode` (degrading safely on virtual devices).
-    /// 4. Read post-VP input format, install capture tap, prepare & start single engine.
-    private func startSingleEngineHardwareAECLocked(epoch: UInt64, route: AudioRouteDecision) throws {
         let engine = AVAudioEngine()
-        let player = AVAudioPlayerNode()
-
-        // Step 1 & 2: Pre-connect output graph using actual hardware output format BEFORE enabling VP.
-        let hwOutputFormat = engine.outputNode.outputFormat(forBus: 0)
-        engine.attach(player)
-        engine.connect(player, to: engine.mainMixerNode, format: playbackQueue.playbackFormat)
-        let outputConnectionFormat = (hwOutputFormat.sampleRate > 0 && hwOutputFormat.channelCount > 0) ? hwOutputFormat : nil
-        engine.connect(engine.mainMixerNode, to: engine.outputNode, format: outputConnectionFormat)
-
-        // Step 3: Enable hardware AEC via VoiceProcessingIO.
-        var vpEnabled = false
-        if route.voiceProcessingEnabled {
-            do {
-                try engine.inputNode.setVoiceProcessingEnabled(true)
-                vpEnabled = true
-            } catch {
-                // Virtual/aggregate devices may reject VoiceProcessingIO; keep full-duplex audio running without crashing.
-                vpEnabled = false
-            }
-        }
-
-        // Step 4: Install capture tap using post-VP input node format.
-        try installCaptureTap(on: engine, route: route, vpEnabled: vpEnabled)
-        engine.prepare()
-        try engine.start()
-
-        let adapter = AVAudioPlayerNodeAdapter(node: player)
-        adapter.play()
-
-        lock.lock()
-        captureEngine = engine
-        playbackEngine = nil
-        playerNode = player
-        voiceProcessingActive = vpEnabled
-        separatePlaybackEngineActive = false
-        lock.unlock()
-
-        observeConfigurationChange(for: engine, epoch: epoch)
-        playbackQueue.attach(scheduler: adapter)
-    }
-
-    /// Doppio Bluetooth HFP/A2DP pattern:
-    /// 1. Start capture engine WITHOUT VoiceProcessingIO so Bluetooth HFP profile negotiation stays stable.
-    /// 2. After `deferredPlaybackDelayMs`, spin up a separate `AVAudioEngine` dedicated to `AVAudioPlayerNode`.
-    private func startDualEngineBluetoothSplitLocked(epoch: UInt64, route: AudioRouteDecision) throws {
-        let capture = AVAudioEngine()
-        // Explicitly keep VoiceProcessingIO disabled on Bluetooth routes to avoid HFP audio corruption / crash.
-        try installCaptureTap(on: capture, route: route, vpEnabled: false)
-        capture.prepare()
-        try capture.start()
-
-        lock.lock()
-        captureEngine = capture
-        playbackEngine = nil
-        playerNode = nil
-        voiceProcessingActive = false
-        separatePlaybackEngineActive = false
-        lock.unlock()
-
-        observeConfigurationChange(for: capture, epoch: epoch)
-
-        let delayMs = max(0, route.deferredPlaybackDelayMs)
-        let work = DispatchWorkItem { [weak self] in
-            guard let self else { return }
-            self.lock.lock()
-            let valid = self.isRunning && self.engineEpoch == epoch
-            self.lock.unlock()
-            guard valid else { return }
-            try? self.startDedicatedPlaybackEngineLocked(epoch: epoch, route: route, markPlaybackOnly: false)
-        }
-        deferredPlaybackWorkItem?.cancel()
-        deferredPlaybackWorkItem = work
-        if delayMs == 0 {
-            engineQueue.async(execute: work)
-        } else {
-            engineQueue.asyncAfter(deadline: .now() + .milliseconds(delayMs), execute: work)
-        }
-    }
-
-    private func startDedicatedPlaybackEngineLocked(
-        epoch: UInt64,
-        route: AudioRouteDecision,
-        markPlaybackOnly: Bool
-    ) throws {
-        let engine = AVAudioEngine()
-        let player = AVAudioPlayerNode()
-
-        let hwOutputFormat = engine.outputNode.outputFormat(forBus: 0)
-        engine.attach(player)
-        engine.connect(player, to: engine.mainMixerNode, format: playbackQueue.playbackFormat)
-        let outputConnectionFormat = (hwOutputFormat.sampleRate > 0 && hwOutputFormat.channelCount > 0) ? hwOutputFormat : nil
-        engine.connect(engine.mainMixerNode, to: engine.outputNode, format: outputConnectionFormat)
-
-        engine.prepare()
-        try engine.start()
-
-        let adapter = AVAudioPlayerNodeAdapter(node: player)
-        adapter.play()
-
-        lock.lock()
-        if epoch != engineEpoch {
-            lock.unlock()
-            player.stop()
-            engine.stop()
-            return
-        }
-        playbackEngine = engine
-        playerNode = player
-        separatePlaybackEngineActive = true
-        currentRouteDecision = route
-        if markPlaybackOnly {
-            isPlaybackOnly = true
-        }
-        lock.unlock()
-
-        observeConfigurationChange(for: engine, epoch: epoch)
-        playbackQueue.attach(scheduler: adapter)
-    }
-
-    private func installCaptureTap(
-        on engine: AVAudioEngine,
-        route: AudioRouteDecision,
-        vpEnabled: Bool
-    ) throws {
         let inputNode = engine.inputNode
         let inputFormat = inputNode.outputFormat(forBus: 0)
         let captureConverter = try Self.makeCaptureConverter(from: inputFormat)
 
         lock.lock()
         zeroPCMWatchdog.reset()
+        pendingPCM.removeAll(keepingCapacity: false)
         lock.unlock()
 
         let tapFrames = AVAudioFrameCount(max(512, Int(inputFormat.sampleRate * 0.035)))
         inputNode.removeTap(onBus: 0)
         inputNode.installTap(onBus: 0, bufferSize: tapFrames, format: inputFormat) { [weak self] buffer, _ in
-            self?.processInputBuffer(
-                buffer,
-                captureConverter: captureConverter,
-                routeTopology: route.topology.rawValue,
-                vpEnabled: vpEnabled
-            )
+            self?.processInputBuffer(buffer, captureConverter: captureConverter)
         }
 
-        let diagnosticFields: [String: String] = [
-            "input_channels": String(inputFormat.channelCount),
-            "sample_rate": String(Int(round(inputFormat.sampleRate))),
-            "interleaved": inputFormat.isInterleaved ? "true" : "false",
-            "vp_enabled": vpEnabled ? "true" : "false",
-            "route_topology": route.topology.rawValue,
-            "mono_extracted": captureConverter.extractsChannel0MonoFloat32 ? "true" : "false",
-            "common_format": Self.commonFormatName(inputFormat.commonFormat)
-        ]
-        onAudioDiagnostic?("audio.capture_tap_installed", diagnosticFields)
-    }
+        engine.prepare()
+        do {
+            try engine.start()
+        } catch {
+            inputNode.removeTap(onBus: 0)
+            engine.stop()
+            throw error
+        }
 
-    private func observeConfigurationChange(for engine: AVAudioEngine, epoch: UInt64) {
-        let token = NotificationCenter.default.addObserver(
+        let observer = NotificationCenter.default.addObserver(
             forName: .AVAudioEngineConfigurationChange,
             object: engine,
             queue: nil
         ) { [weak self] _ in
             self?.scheduleConfigurationRecovery(forEpoch: epoch)
         }
+
         lock.lock()
-        configObservers.append(token)
+        captureEngine = engine
+        configObserver = observer
+        isRunning = true
         lock.unlock()
+
+        onAudioDiagnostic?("audio.capture_tap_installed", [
+            "input_channels": String(inputFormat.channelCount),
+            "sample_rate": String(Int(round(inputFormat.sampleRate))),
+            "interleaved": inputFormat.isInterleaved ? "true" : "false",
+            "mono_extracted": captureConverter.extractsChannel0MonoFloat32 ? "true" : "false",
+            "common_format": Self.commonFormatName(inputFormat.commonFormat)
+        ])
     }
 
     private func scheduleConfigurationRecovery(forEpoch epoch: UInt64) {
@@ -702,74 +242,43 @@ public final class AudioCaptureEngine: @unchecked Sendable {
             let work = DispatchWorkItem { [weak self] in
                 guard let self else { return }
                 self.lock.lock()
-                let activeFullDuplex = self.isRunning
-                let activePlaybackOnly = self.isPlaybackOnly
-                let sameEpoch = (self.engineEpoch == epoch)
-                if sameEpoch && (activeFullDuplex || activePlaybackOnly) {
+                let shouldRecover = self.isRunning && self.engineEpoch == epoch
+                if shouldRecover {
                     self.configChangeRecoveryCount += 1
                 }
                 self.lock.unlock()
-                guard sameEpoch else { return }
+                guard shouldRecover else { return }
 
-                if activeFullDuplex {
-                    self.teardownEnginesLocked(flushPlaybackQueue: false)
-                    try? self.startFullDuplexLocked(resetPlaybackQueue: false)
-                } else if activePlaybackOnly {
-                    self.teardownEnginesLocked(flushPlaybackQueue: false)
-                    let transports = self.transportProvider()
-                    let decision = Self.resolveRoute(inputTransport: transports.input, outputTransport: transports.output)
-                    let nextEpoch = self.advanceEpochLocked()
-                    try? self.startDedicatedPlaybackEngineLocked(
-                        epoch: nextEpoch,
-                        route: decision,
-                        markPlaybackOnly: true
-                    )
-                }
+                self.teardownEngineLocked()
+                try? self.startCaptureLocked()
             }
             self.recoveryWorkItem = work
             self.engineQueue.asyncAfter(deadline: .now() + .milliseconds(200), execute: work)
         }
     }
 
-    private func teardownEnginesLocked(flushPlaybackQueue: Bool) {
+    private func teardownEngineLocked() {
         recoveryWorkItem?.cancel()
         recoveryWorkItem = nil
-        deferredPlaybackWorkItem?.cancel()
-        deferredPlaybackWorkItem = nil
 
         lock.lock()
         engineEpoch &+= 1
-        let observers = configObservers
-        configObservers.removeAll()
-        let oldCapture = captureEngine
-        let oldPlayback = playbackEngine
-        let oldPlayer = playerNode
+        let observer = configObserver
+        configObserver = nil
+        let oldEngine = captureEngine
         captureEngine = nil
-        playbackEngine = nil
-        playerNode = nil
         isRunning = false
-        isPlaybackOnly = false
-        voiceProcessingActive = false
-        separatePlaybackEngineActive = false
         pendingPCM.removeAll(keepingCapacity: false)
         zeroPCMWatchdog.reset()
         lock.unlock()
 
-        for observer in observers {
+        if let observer {
             NotificationCenter.default.removeObserver(observer)
         }
-
-        playbackQueue.attach(scheduler: nil)
-        if flushPlaybackQueue {
-            playbackQueue.flush()
+        if let oldEngine {
+            oldEngine.inputNode.removeTap(onBus: 0)
+            oldEngine.stop()
         }
-
-        oldPlayer?.stop()
-        if let oldCapture {
-            oldCapture.inputNode.removeTap(onBus: 0)
-            oldCapture.stop()
-        }
-        oldPlayback?.stop()
     }
 
     // MARK: - Capture Metering & Resampling
@@ -784,9 +293,8 @@ public final class AudioCaptureEngine: @unchecked Sendable {
     }
 
     /// Builds a capture converter targeting 24 kHz mono PCM16.
-    /// Multi-channel Float32 formats (such as macOS `AUVPAggregate` 9ch deinterleaved without channel layout)
-    /// are normalized via channel-0 mono Float32 extraction so CoreAudio never produces an all-zero mix matrix.
-    /// Non-Float32 multi-channel formats fall back to explicit `channelMap = [0]`.
+    /// Multi-channel Float32 inputs are normalized via channel-0 mono extraction so CoreAudio
+    /// never falls back to a silent mix matrix when channel layouts are unspecified.
     public static func makeCaptureConverter(from inputFormat: AVAudioFormat) throws -> AudioCaptureConverter {
         guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
             throw NSError(domain: "CopilotSkydive.Audio", code: -1, userInfo: [
@@ -975,9 +483,7 @@ public final class AudioCaptureEngine: @unchecked Sendable {
 
     internal func processInputBuffer(
         _ buffer: AVAudioPCMBuffer,
-        captureConverter: AudioCaptureConverter,
-        routeTopology: String = AudioEngineTopology.singleEngineHardwareAEC.rawValue,
-        vpEnabled: Bool = false
+        captureConverter: AudioCaptureConverter
     ) {
         let (rms, peak) = Self.computeMeter(buffer)
 
@@ -1013,9 +519,7 @@ public final class AudioCaptureEngine: @unchecked Sendable {
             inputRMS: rms,
             inputPeak: peak,
             outputPCM16Peak: outputPeak,
-            format: buffer.format,
-            routeTopology: routeTopology,
-            vpEnabled: vpEnabled
+            format: buffer.format
         )
 
         guard let frameData, !frameData.isEmpty else { return }
@@ -1039,9 +543,7 @@ public final class AudioCaptureEngine: @unchecked Sendable {
         inputRMS: Float,
         inputPeak: Float,
         outputPCM16Peak: Int,
-        format: AVAudioFormat,
-        routeTopology: String,
-        vpEnabled: Bool
+        format: AVAudioFormat
     ) {
         lock.lock()
         let triggered = zeroPCMWatchdog.observe(
@@ -1059,9 +561,7 @@ public final class AudioCaptureEngine: @unchecked Sendable {
             "input_peak": String(format: "%.5f", inputPeak),
             "input_channels": String(format.channelCount),
             "sample_rate": String(Int(round(format.sampleRate))),
-            "interleaved": format.isInterleaved ? "true" : "false",
-            "vp_enabled": vpEnabled ? "true" : "false",
-            "route_topology": routeTopology
+            "interleaved": format.isInterleaved ? "true" : "false"
         ])
     }
 

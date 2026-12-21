@@ -721,7 +721,7 @@ final class SessionRecorderAndReportTests: XCTestCase {
         let anchor = recorder.recordingAnchorTime
 
         // Populate rich blackbox events across all 6 filter categories (Speech / Tool / Grounding / Screen / Error / WS)
-        telemetry.logSessionStart(backend: "Azure Voice Live", grounder: "gpt-5.4")
+        telemetry.logSessionStart(backend: "Azure Voice Live")
         telemetry.logWSEvent(direction: "recv", eventType: "ws.connect", fields: ["detail": "Voice Live"])
         _ = telemetry.newTurn(
             source: "voice",
@@ -905,7 +905,7 @@ final class SessionRecorderAndReportTests: XCTestCase {
         let createdRecorder = LockedBox<SessionRecorder?>(nil)
         let session = AgentSession(
             state: state,
-            config: EnvConfig(values: ["SKYDIVE_AUTO_RECORD": "1", "SKYDIVE_RECORD_AUDIO": "1"]),
+            config: EnvConfig(values: ["SKYDIVE_BACKEND": "voicelive", "SKYDIVE_AUTO_RECORD": "1", "SKYDIVE_RECORD_AUDIO": "1"]),
             realtime: transport,
             telemetry: logger,
             recorderFactory: { cfg, tel in

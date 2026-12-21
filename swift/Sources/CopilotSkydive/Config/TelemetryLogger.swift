@@ -230,34 +230,33 @@ public final class TelemetryLogger: @unchecked Sendable {
 
     public static let desktopActionTools: Set<String> = [
         "click", "type_text", "press_keys", "scroll", "drag", "draw_shape",
-        "open_app", "open_url", "menu_action", "manage_windows", "run_actions"
+        "open_app", "open_url"
     ]
 
     private static let structuredArgKeys: Set<String> = [
-        "name", "action", "app", "keys", "button", "count", "scan", "limit",
-        "escalate", "submit", "repeat", "dx", "dy", "x", "y",
+        "name", "action", "app", "keys", "button", "count", "limit", "scan",
+        "submit", "repeat", "dx", "dy", "x", "y", "width", "height",
         "from_x", "from_y", "to_x", "to_y", "element_id", "seconds",
-        "modifiers", "path", "badge", "mode"
+        "modifiers", "badge", "mode", "file"
     ]
 
     private static let freeTextArgKeys: Set<String> = [
-        "title", "target", "from_target", "to_target", "text", "body", "caption", "url", "reason"
+        "target", "title", "text", "body", "caption", "url", "reason", "content", "patch"
     ]
 
     private static let structuredResultKeys: Set<String> = [
-        "ok", "blocked", "blocked_dock_click", "app_switched_unexpectedly", "previous_app",
+        "ok", "installed", "running_browsers", "blocked", "blocked_dock_click",
+        "app_switched_unexpectedly", "previous_app",
         "no_effect", "interrupted", "target_app_frontmost", "visible_window_count",
         "window_on_other_display", "other_display_frame", "active_window_visible",
         "count", "frontmost_app", "screen_x", "screen_y", "screen_changed",
         "typed_chars", "submitted", "card_count", "image_width", "image_height", "source",
-        "pointer_marker",
-        "executed_steps", "total_steps", "stopped_at_step", "abort_reason",
-        "saved_round_trips", "total_execution_ms", "frame_generation",
+        "pointer_marker", "frame_generation",
         "format", "added_count", "changed_count", "removed_count"
     ]
 
     private static let textResultKeys: Set<String> = [
-        "message", "error", "warning", "hint", "hit_element"
+        "message", "error", "warning", "hint", "landed_on", "hit_element"
     ]
 
     public static var isRunningUnderXCTest: Bool {
@@ -687,10 +686,8 @@ public final class TelemetryLogger: @unchecked Sendable {
 
     public func logSessionStart(
         backend: String,
-        grounder: String?,
         commandProtocol: String? = nil,
         schemaPromptChars: Int? = nil,
-        outputAudioEnabled: Bool? = nil,
         pointerMarkerEnabled: Bool? = nil
     ) {
         var fields: [String: Any] = [
@@ -699,17 +696,11 @@ public final class TelemetryLogger: @unchecked Sendable {
             "bundle_id": Bundle.main.bundleIdentifier ?? "com.copilot.skydive",
             "backend": backend
         ]
-        if let grounder, !grounder.isEmpty {
-            fields["grounder"] = grounder
-        }
         if let commandProtocol, !commandProtocol.isEmpty {
             fields["command_protocol"] = commandProtocol
         }
         if let schemaPromptChars {
             fields["schema_prompt_chars"] = schemaPromptChars
-        }
-        if let outputAudioEnabled {
-            fields["output_audio_enabled"] = outputAudioEnabled
         }
         if let pointerMarkerEnabled {
             fields["pointer_marker_enabled"] = pointerMarkerEnabled
@@ -1001,9 +992,7 @@ public final class TelemetryLogger: @unchecked Sendable {
     ) {
         recordToolCallCount(count: 1)
         if Self.desktopActionTools.contains(name) {
-            if name != "manage_windows" || ((args?["action"] as? String) == "focus") {
-                _ = markClock(.action)
-            }
+            _ = markClock(.action)
         }
 
         var fields: [String: Any] = [

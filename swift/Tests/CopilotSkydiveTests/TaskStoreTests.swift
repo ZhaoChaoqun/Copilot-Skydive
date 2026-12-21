@@ -125,38 +125,14 @@ final class TaskStoreTests: XCTestCase {
         XCTAssertEqual(try store.foreignKeysEnabled(), true)
 
         let tables = try store.schemaTableNames()
-        let expectedTables: Set<String> = [
-            "state",
-            "tasks",
-            "files",
-            "file_task_refs",
-            "history_session",
-            "history_items",
-            "file_item_refs",
-            "history_blobs"
-        ]
-        XCTAssertTrue(expectedTables.isSubset(of: tables), "Missing tables: \(expectedTables.subtracting(tables))")
+        XCTAssertEqual(tables, ["state", "tasks"])
 
         let indexes = try store.schemaIndexNames()
-        let expectedIndexes: Set<String> = [
-            "task_wire_sizes",
-            "file_wire_sizes",
-            "archive_file_sizes",
-            "file_task_refs_by_task",
-            "history_by_created",
-            "history_retention",
-            "archive_history_order",
-            "file_item_refs_by_item",
-            "blobs_by_item"
-        ]
-        XCTAssertTrue(expectedIndexes.isSubset(of: indexes), "Missing indexes: \(expectedIndexes.subtracting(indexes))")
+        XCTAssertTrue(indexes.contains("task_wire_sizes"))
 
         let state = try store.storeState()
         XCTAssertEqual(state.nextTaskID, 1)
         XCTAssertFalse(state.writerEpoch.isEmpty)
-
-        let session = try store.currentSession()
-        XCTAssertEqual(session.number, 0)
 
         // Verify EnvConfig SKYDIVE_DB_PATH overrides defaultURL
         let cfg = EnvConfig(values: ["SKYDIVE_DB_PATH": dbURL.path])
@@ -227,212 +203,14 @@ final class TaskStoreTests: XCTestCase {
         XCTAssertEqual(state.nextTaskID, 4)
         XCTAssertGreaterThan(state.revision, 4)
 
-        // Searching for 游梦 must refresh task1.last_accessed and NOT touch task2/task3
-        let searchTime = t0 + 500
-        let hits = try store.searchMemory(query: "给游梦发消息", limit: 5, touchLastAccessed: true, now: searchTime)
-        XCTAssertEqual(hits.tasks.first?.task.id, task1.id)
+        let recent = try store.recentTasks(limit: 10)
+        XCTAssertEqual(recent.map(\.id), [task3.id, task2.id, task1.id])
 
-        let refreshedTask1 = try XCTUnwrap(try store.getTask(id: task1.id))
-        let untouchedTask2 = try XCTUnwrap(try store.getTask(id: task2.id))
-        XCTAssertEqual(refreshedTask1.lastAccessed, searchTime, accuracy: 0.001)
-        XCTAssertEqual(untouchedTask2.lastAccessed, t0 + 35, accuracy: 0.001)
+        try store.deleteTask(id: task3.id)
+        XCTAssertNil(try store.getTask(id: task3.id))
     }
 
-    // 3. history_session increment, session<N>/window0/itemXXXXXX IDs, and TTL expiration cleanup
-    func testHistorySessionIncrementItemFormattingAndTTLPurge() throws {
-        let dbURL = try makeTempDBURL()
-        let store = try TaskStore(path: dbURL)
-
-        let t0 = 1_700_100_000.0
-        let s1 = try store.beginSession(now: t0)
-        XCTAssertEqual(s1.number, 1)
-        XCTAssertTrue(s1.confirmed)
-        XCTAssertEqual(s1.writerPID, Int(getpid()))
-
-        let task = try store.createTask(request: "检查日历", source: .text, now: t0)
-        let i1 = try store.appendHistoryItem(kind: .userText, taskIDs: [task.id], text: "检查日历", source: "text", now: t0)
-        let i2 = try store.appendHistoryItem(kind: .command, taskIDs: [task.id], callID: "call_1", toolName: "see_screen", arguments: "{}", now: t0 + 1)
-        let i3 = try store.appendHistoryItem(kind: .commandResult, taskIDs: [task.id], callID: "call_1", toolName: "see_screen", output: "{\"ok\":true}", ok: true, durationMs: 45, now: t0 + 2)
-        let i4 = try store.appendHistoryItem(kind: .assistantReply, taskIDs: [task.id], text: "下午三点有会议", now: t0 + 3)
-
-        XCTAssertEqual(i1.id, "session1/window0/item000001")
-        XCTAssertEqual(i2.id, "session1/window0/item000002")
-        XCTAssertEqual(i3.id, "session1/window0/item000003")
-        XCTAssertEqual(i4.id, "session1/window0/item000004")
-
-        // Verify TTL defaults match original Skydive (30d user_text, 7d command/command_result)
-        XCTAssertEqual(i1.expiresAt - i1.created, 30 * 24 * 3600, accuracy: 0.001)
-        XCTAssertEqual(i2.expiresAt - i2.created, 7 * 24 * 3600, accuracy: 0.001)
-        XCTAssertEqual(i3.expiresAt - i3.created, 7 * 24 * 3600, accuracy: 0.001)
-
-        // Append an item that expires quickly + attach a blob & file_item_ref
-        let expiring = try store.appendHistoryItem(
-            kind: .command,
-            taskIDs: [task.id],
-            callID: "call_exp",
-            toolName: "see_screen",
-            ttl: 60,
-            now: t0 + 4
-        )
-        let blob = try store.saveHistoryBlob(itemID: expiring.id, mediaType: "image/jpeg", data: Data([1, 2, 3, 4]))
-        XCTAssertEqual(blob.byteCount, 4)
-        let noteFile = try store.saveFile(
-            title: "截图笔记",
-            content: "与过期命令关联的笔记",
-            ownerTaskID: task.id,
-            linkedItemIDs: [expiring.id],
-            now: t0 + 5
-        )
-        XCTAssertEqual(try store.blobsForItem(expiring.id).count, 1)
-        XCTAssertEqual(try store.fileIDsLinkedToItem(expiring.id), [noteFile.id])
-
-        // Second session bumps number -> 2 and resets item counter to item000001
-        let s2 = try store.beginSession(now: t0 + 10)
-        XCTAssertEqual(s2.number, 2)
-        let i5 = try store.appendHistoryItem(kind: .userText, taskIDs: [task.id], text: "新会话消息", now: t0 + 11)
-        XCTAssertEqual(i5.id, "session2/window0/item000001")
-
-        // Purge after expiring.expiresAt (t0 + 64) -> removes only the expiring item, cascades its blob & file_item_refs
-        let purged = try store.purgeExpiredHistory(now: t0 + 120)
-        XCTAssertEqual(purged, 1)
-        XCTAssertEqual(try store.blobsForItem(expiring.id).count, 0)
-        XCTAssertEqual(try store.fileIDsLinkedToItem(expiring.id).count, 0)
-        XCTAssertNotNil(try store.getFile(id: noteFile.id), "Purging expired history item must NOT delete the file itself")
-
-        let remaining = try store.recentHistoryItems(limit: 20)
-        XCTAssertEqual(remaining.count, 5)
-        XCTAssertFalse(remaining.contains(where: { $0.id == expiring.id }))
-
-        // Purge at +8 days -> removes 7-day command & command_result items, keeps 30-day user_text & assistant_reply
-        let purgedWeek = try store.purgeExpiredHistory(now: t0 + 8 * 24 * 3600)
-        XCTAssertEqual(purgedWeek, 2)
-        let afterWeek = try store.recentHistoryItems(limit: 20)
-        XCTAssertEqual(Set(afterWeek.map(\.kind)), [.userText, .assistantReply])
-    }
-
-    // 4. files, file_task_refs, revision upsert, blob constraints, and ON DELETE CASCADE
-    func testFilesUpsertRefsBlobValidationAndCascadeDelete() throws {
-        let dbURL = try makeTempDBURL()
-        let store = try TaskStore(path: dbURL)
-
-        let t0 = 1_700_200_000.0
-        _ = try store.beginSession(now: t0)
-        let task = try store.createTask(request: "记录项目联系人", source: .text, now: t0)
-        let item = try store.appendHistoryItem(kind: .command, taskIDs: [task.id], toolName: "save_memory", now: t0)
-
-        let ownedV1 = try store.saveFile(
-            title: "团队联系人",
-            content: "游梦 -> Microsoft Teams",
-            ownerTaskID: task.id,
-            linkedTaskIDs: [task.id],
-            linkedItemIDs: [item.id],
-            now: t0 + 1
-        )
-        XCTAssertEqual(ownedV1.revision, 1)
-        XCTAssertEqual(ownedV1.ownerTaskID, task.id)
-
-        // Upsert by same title increments revision and keeps same UUID
-        let ownedV2 = try store.saveFile(
-            title: "团队联系人",
-            content: "游梦 -> Microsoft Teams；张三 -> Slack",
-            ownerTaskID: task.id,
-            now: t0 + 2
-        )
-        XCTAssertEqual(ownedV2.id, ownedV1.id)
-        XCTAssertEqual(ownedV2.revision, 2)
-        XCTAssertEqual(ownedV2.content, "游梦 -> Microsoft Teams；张三 -> Slack")
-
-        // Independent file (no owner) linked via file_task_refs
-        let sharedFile = try store.saveFile(
-            title: "全局偏好",
-            content: "默认使用简体中文回复",
-            ownerTaskID: nil,
-            linkedTaskIDs: [task.id],
-            now: t0 + 3
-        )
-        XCTAssertEqual(Set(try store.fileIDsLinkedToTask(task.id)), [ownedV1.id, sharedFile.id])
-
-        // Empty blob is rejected
-        XCTAssertThrowsError(try store.saveHistoryBlob(itemID: item.id, mediaType: "image/png", data: Data()))
-
-        // Deleting task cascades owned file + all file_task_refs for task, while keeping unowned sharedFile
-        try store.deleteTask(id: task.id)
-        XCTAssertNil(try store.getTask(id: task.id))
-        XCTAssertNil(try store.getFile(id: ownedV1.id), "Owned file should cascade delete with owner task")
-        XCTAssertNotNil(try store.getFile(id: sharedFile.id), "Unowned file should survive owner task deletion")
-        XCTAssertEqual(try store.fileIDsLinkedToTask(task.id).count, 0)
-        XCTAssertEqual(try store.fileIDsLinkedToItem(item.id).count, 0)
-    }
-
-    // 5. Bilingual Chinese + English keyword + recency/last_accessed ranking
-    func testSearchMemoryBilingualKeywordAndRecencyRanking() throws {
-        let dbURL = try makeTempDBURL()
-        let store = try TaskStore(path: dbURL)
-
-        let now = 1_700_300_000.0
-        let tTeams = try store.createTask(
-            request: "帮我给游梦发一条消息说今天评审推迟半小时",
-            source: .voice,
-            state: .done,
-            appsUsed: ["Microsoft Teams"],
-            summary: "已通过 Microsoft Teams 联系游梦并发送推迟通知",
-            now: now - 3600
-        )
-        let tUnrelated = try store.createTask(
-            request: "在 Safari 中搜索东京天气预报",
-            source: .text,
-            state: .done,
-            appsUsed: ["Safari"],
-            summary: "明天晴 22 度",
-            now: now - 60
-        )
-        let fContact = try store.saveFile(
-            title: "联系人 - 游梦",
-            content: "游梦平时在 Microsoft Teams 沟通，负责音频链路",
-            ownerTaskID: tTeams.id,
-            now: now - 3500
-        )
-
-        // Two tasks matching "周报", differing by recency/last_accessed
-        let tOldReport = try store.createTask(
-            request: "发送周报给团队",
-            source: .text,
-            state: .done,
-            appsUsed: ["Mail"],
-            summary: "已发送周报",
-            now: now - 25 * 86_400
-        )
-        let tRecentReport = try store.createTask(
-            request: "整理本周周报",
-            source: .text,
-            state: .done,
-            appsUsed: ["Notion"],
-            summary: "已完成本周周报草稿",
-            now: now - 120
-        )
-
-        // Natural Chinese voice query without spaces should recall Teams task & contact file
-        let hits = try store.searchMemory(query: "给游梦发条消息", limit: 5, touchLastAccessed: true, now: now)
-        XCTAssertEqual(hits.tasks.first?.task.id, tTeams.id)
-        XCTAssertFalse(hits.tasks.contains(where: { $0.task.id == tUnrelated.id }))
-        XCTAssertEqual(hits.files.first?.file.id, fContact.id)
-
-        let formatted = TaskStore.formatMemoryContext(hits)
-        XCTAssertTrue(formatted.contains("游梦"))
-        XCTAssertTrue(formatted.contains("Microsoft Teams"))
-
-        // Recency tie-breaker: recent report ranks above 25-day-old report
-        let reportHits = try store.searchMemory(query: "周报", limit: 5, touchLastAccessed: false, now: now)
-        XCTAssertEqual(reportHits.tasks.count, 2)
-        XCTAssertEqual(reportHits.tasks[0].task.id, tRecentReport.id)
-        XCTAssertEqual(reportHits.tasks[1].task.id, tOldReport.id)
-
-        // excludeTaskID prevents a newly created task from recalling itself
-        let excluded = try store.searchMemory(query: "周报", limit: 5, excludeTaskID: tRecentReport.id, touchLastAccessed: false, now: now)
-        XCTAssertEqual(excluded.tasks.map(\.task.id), [tOldReport.id])
-    }
-
-    // 6. Reopen persistence across app restarts + AppState.notes hydration
+    // 3. Reopen persistence across app restarts + AppState.notes hydration
     @MainActor
     func testPersistenceAcrossReopenAndAppStateNotesHydration() throws {
         let dbURL = try makeTempDBURL()
@@ -440,10 +218,8 @@ final class TaskStoreTests: XCTestCase {
 
         do {
             let store1 = try TaskStore(path: dbURL)
-            _ = try store1.beginSession(now: t0)
             let task1 = try store1.createTask(request: "第一条历史任务", source: .text, state: .done, summary: "已完成第一条", now: t0 + 1)
             let task2 = try store1.createTask(request: "第二条历史任务", source: .voice, state: .done, summary: "已完成第二条", now: t0 + 10)
-            _ = try store1.saveFile(title: "持久笔记", content: "重启后仍可读取", ownerTaskID: task2.id, now: t0 + 11)
             XCTAssertEqual(task1.id, 1)
             XCTAssertEqual(task2.id, 2)
         }
@@ -451,16 +227,13 @@ final class TaskStoreTests: XCTestCase {
         // Reopen database in a fresh TaskStore instance (simulating app restart)
         let store2 = try TaskStore(path: dbURL)
         XCTAssertEqual(try store2.storeState().nextTaskID, 3)
-        XCTAssertEqual(try store2.currentSession().number, 1)
-        XCTAssertEqual(try store2.listFiles().count, 1)
 
         let state = AppState()
         XCTAssertTrue(state.notes.isEmpty)
         let transport = MemoryTestRealtimeTransport()
         let session = AgentSession(state: state, realtime: transport, taskStore: store2)
 
-        // Starting a fresh AgentSession increments history_session.number and hydrates AppState.notes newest-first
-        XCTAssertEqual(try store2.currentSession().number, 2)
+        // Starting a fresh AgentSession hydrates AppState.notes newest-first
         XCTAssertEqual(state.notes.count, 2)
         XCTAssertEqual(state.notes[0].userPrompt, "第二条历史任务")
         XCTAssertEqual(state.notes[0].assistantReply, "已完成第二条")
@@ -468,7 +241,7 @@ final class TaskStoreTests: XCTestCase {
         _ = session
     }
 
-    // 7. ToolSchemas exposes search_memory & save_memory and systemPrompt instructs using them
+    // 4. ToolSchemas exposes VFS read_memory & patch_memory (old TaskStore search_memory/save_memory purged)
     func testToolSchemasContainsMemoryToolsAndPromptGuidance() {
         let tools = ToolSchemas.realtimeTools()
         let byName = Dictionary(uniqueKeysWithValues: tools.compactMap { dict -> (String, [String: Any])? in
@@ -476,28 +249,34 @@ final class TaskStoreTests: XCTestCase {
             return (name, dict)
         })
 
-        let searchTool = byName["search_memory"]
-        XCTAssertNotNil(searchTool)
-        let searchParams = searchTool?["parameters"] as? [String: Any]
-        let searchRequired = searchParams?["required"] as? [String]
-        XCTAssertEqual(searchRequired, ["query"])
+        XCTAssertNil(byName["search_memory"])
+        XCTAssertNil(byName["save_memory"])
 
-        let saveTool = byName["save_memory"]
-        XCTAssertNotNil(saveTool)
-        let saveParams = saveTool?["parameters"] as? [String: Any]
-        let saveRequired = saveParams?["required"] as? [String]
-        XCTAssertEqual(saveRequired, ["title", "content"])
+        let readTool = byName["read_memory"]
+        XCTAssertNotNil(readTool)
+        let readProps = (readTool?["parameters"] as? [String: Any])?["properties"] as? [String: Any]
+        XCTAssertNotNil(readProps?["file"])
+
+        let patchTool = byName["patch_memory"]
+        XCTAssertNotNil(patchTool)
+        let patchProps = (patchTool?["parameters"] as? [String: Any])?["properties"] as? [String: Any]
+        XCTAssertNotNil(patchProps?["patch"])
+        XCTAssertNotNil(patchProps?["file"])
+        XCTAssertNotNil(patchProps?["content"])
 
         let prompt = ToolSchemas.systemPrompt()
-        XCTAssertTrue(prompt.contains("search_memory"))
-        XCTAssertTrue(prompt.contains("save_memory"))
+        XCTAssertTrue(prompt.contains("read_memory"))
+        XCTAssertTrue(prompt.contains("patch_memory"))
     }
 
-    // 8. End-to-end AgentSession lifecycle: auto memory injection, tool history, search_memory/save_memory, completion & interrupt
+    // 5. End-to-end AgentSession lifecycle: VFS memory tools, TaskStore active -> done, and interrupt -> cancelled
     @MainActor
     func testAgentSessionFullMemoryLifecycleAndTools() async throws {
         let dbURL = try makeTempDBURL()
         let store = try TaskStore(path: dbURL)
+        let vfsDir = dbURL.deletingLastPathComponent().appendingPathComponent("vfs", isDirectory: true)
+        let vfs = VFSMemoryStore(rootDirectory: vfsDir)
+        try await vfs.write(.memory, content: "游梦平时在 Microsoft Teams 上活跃")
 
         let pastTime = Date().timeIntervalSince1970 - 1800
         let priorTask = try store.createTask(
@@ -508,26 +287,22 @@ final class TaskStoreTests: XCTestCase {
             summary: "已在 Microsoft Teams 找到游梦并确认发版时间",
             now: pastTime
         )
-        _ = try store.saveFile(
-            title: "游梦联系方式",
-            content: "游梦在 Microsoft Teams 上活跃",
-            ownerTaskID: priorTask.id,
-            now: pastTime + 1
-        )
 
         let transport = MemoryTestRealtimeTransport()
         let state = AppState()
         let session = AgentSession(
             state: state,
+            config: EnvConfig(values: ["SKYDIVE_BACKEND": "voicelive"]),
             realtime: transport,
             taskStore: store,
+            vfsMemory: vfs,
+            autoSessionRecording: false,
             captureFrameHook: { _ in makeDummyCapturedFrame() }
         )
 
-        XCTAssertEqual(try store.currentSession().number, 1)
         XCTAssertEqual(state.notes.count, 1)
 
-        // Submit a new text prompt mentioning 游梦 -> auto-injects memory & creates active task
+        // Submit a new text prompt -> creates active task in TaskStore
         session.submitTextPrompt("给游梦发条消息说下午两点对齐")
         for _ in 0..<60 {
             let count = await transport.sentUserTexts.count
@@ -538,31 +313,23 @@ final class TaskStoreTests: XCTestCase {
         let sentTexts = await transport.sentUserTexts
         XCTAssertEqual(sentTexts.count, 1)
         XCTAssertTrue(sentTexts[0].text.contains("[Frontmost app:"))
-        XCTAssertTrue(sentTexts[0].text.contains("[Relevant local memory]"))
-        XCTAssertTrue(sentTexts[0].text.contains("游梦"))
-        XCTAssertTrue(sentTexts[0].text.contains("Microsoft Teams"))
 
         let activeID = try XCTUnwrap(session.activeTaskID)
         XCTAssertNotEqual(activeID, priorTask.id)
-        let activeTask = try XCTUnwrap(try store.getTask(id: activeID))
+        let activeTask: TaskRecord = try XCTUnwrap(try store.getTask(id: activeID))
         XCTAssertEqual(activeTask.state, .active)
         XCTAssertEqual(activeTask.source, .text)
-        XCTAssertNotNil(activeTask.originItemID)
 
-        // Auto-retrieval should have refreshed priorTask.last_accessed
-        let refreshedPrior = try XCTUnwrap(try store.getTask(id: priorTask.id))
-        XCTAssertGreaterThan(refreshedPrior.lastAccessed, pastTime + 100)
-
-        // Model invokes save_memory and search_memory tools during the active task
+        // Model invokes patch_memory and read_memory tools during the active task
         session.dispatchEventForTesting(.functionCall(
-            callID: "call_save",
-            name: "save_memory",
-            argumentsJSON: #"{"title":"会议对齐偏好","content":"与游梦的同步默认用 Microsoft Teams 发起"}"#
+            callID: "call_patch",
+            name: "patch_memory",
+            argumentsJSON: #"{"file":"preferences.md","mode":"append","content":"与游梦的同步默认用 Microsoft Teams 发起"}"#
         ))
         session.dispatchEventForTesting(.functionCall(
-            callID: "call_search",
-            name: "search_memory",
-            argumentsJSON: #"{"query":"游梦 Teams","limit":5}"#
+            callID: "call_read",
+            name: "read_memory",
+            argumentsJSON: #"{"file":"preferences.md"}"#
         ))
 
         for _ in 0..<100 {
@@ -573,42 +340,28 @@ final class TaskStoreTests: XCTestCase {
 
         let outputs = await transport.sentToolOutputs
         XCTAssertEqual(outputs.count, 2)
-        XCTAssertEqual(outputs[0].callID, "call_save")
+        XCTAssertEqual(outputs[0].callID, "call_patch")
         XCTAssertTrue(outputs[0].outputJSON.contains("\"ok\":true"))
-        XCTAssertTrue(outputs[0].outputJSON.contains("file_id"))
 
-        XCTAssertEqual(outputs[1].callID, "call_search")
+        XCTAssertEqual(outputs[1].callID, "call_read")
         XCTAssertTrue(outputs[1].outputJSON.contains("\"ok\":true"))
-        XCTAssertTrue(outputs[1].outputJSON.contains("会议对齐偏好"))
         XCTAssertTrue(outputs[1].outputJSON.contains("Microsoft Teams"))
 
-        // Verify file_task_refs links the newly saved file to the active task
-        let linkedFiles = try store.fileIDsLinkedToTask(activeID)
-        XCTAssertEqual(linkedFiles.count, 1)
-
-        // Response #1 (tool-calling response) completes -> triggers deferred response #2; task stays active
+        // Response #1 (tool-calling response) completes -> task stays active while follow-up runs
         session.dispatchEventForTesting(.responseDone)
         XCTAssertEqual(session.activeTaskID, activeID, "Task should remain active while follow-up response after tool outputs is running")
 
-        // Response #2 delivers final assistant reply -> task transitions to done with summary + assistant_reply item
+        // Response #2 delivers final assistant reply -> task transitions to done with summary
         session.dispatchEventForTesting(.responseCreated)
         session.dispatchEventForTesting(.assistantTextDone("已在 Microsoft Teams 通知游梦下午两点对齐。"))
         session.dispatchEventForTesting(.responseDone)
 
         XCTAssertNil(session.activeTaskID)
-        let finishedTask = try XCTUnwrap(try store.getTask(id: activeID))
+        let finishedTask: TaskRecord = try XCTUnwrap(try store.getTask(id: activeID))
         XCTAssertEqual(finishedTask.state, .done)
         XCTAssertEqual(finishedTask.reason, .success)
         XCTAssertNotNil(finishedTask.deactivated)
         XCTAssertEqual(finishedTask.summary, "已在 Microsoft Teams 通知游梦下午两点对齐。")
-
-        // Verify full history item sequence recorded for this task
-        let items = try store.recentHistoryItems(limit: 20)
-        let kinds = items.map(\.kind)
-        XCTAssertTrue(kinds.contains(.userText))
-        XCTAssertTrue(kinds.contains(.command))
-        XCTAssertTrue(kinds.contains(.commandResult))
-        XCTAssertTrue(kinds.contains(.assistantReply))
 
         // Verify interrupt() marks an active task as cancelled/interrupted
         session.submitTextPrompt("第二个会被中断的任务")
@@ -619,12 +372,12 @@ final class TaskStoreTests: XCTestCase {
         let interruptedID = try XCTUnwrap(session.activeTaskID)
         session.interrupt()
         XCTAssertNil(session.activeTaskID)
-        let interruptedTask = try XCTUnwrap(try store.getTask(id: interruptedID))
+        let interruptedTask: TaskRecord = try XCTUnwrap(try store.getTask(id: interruptedID))
         XCTAssertEqual(interruptedTask.state, .cancelled)
         XCTAssertEqual(interruptedTask.reason, .interrupted)
     }
 
-    // 9. Voice turn persistence: speechStopped -> userTranscript(isFinal) -> assistantTextDone -> responseDone
+    // 6. Voice turn persistence: speechStopped -> userTranscript(isFinal) -> error
     @MainActor
     func testAgentSessionVoiceTurnPersistenceAndErrorState() async throws {
         let dbURL = try makeTempDBURL()
@@ -634,8 +387,10 @@ final class TaskStoreTests: XCTestCase {
         let state = AppState()
         let session = AgentSession(
             state: state,
+            config: EnvConfig(values: ["SKYDIVE_BACKEND": "voicelive"]),
             realtime: transport,
             taskStore: store,
+            autoSessionRecording: false,
             captureFrameHook: { _ in makeDummyCapturedFrame() }
         )
 
@@ -650,7 +405,6 @@ final class TaskStoreTests: XCTestCase {
         let updatedVoice = try XCTUnwrap(try store.getTask(id: voiceTaskID))
         XCTAssertEqual(updatedVoice.source, .voice)
         XCTAssertEqual(updatedVoice.request, "帮我查一下今天的日程")
-        XCTAssertNotNil(updatedVoice.originItemID)
 
         // Realtime error marks active task as failed/error
         session.dispatchEventForTesting(.error("Simulated transport failure"))

@@ -288,11 +288,10 @@ public struct EnvConfig: Sendable {
     public var openAIModel: String { self["SKYDIVE_MODEL"] ?? "gpt-realtime-2.1" }
     public var customRealtimeURL: String? { self["SKYDIVE_REALTIME_URL"] }
     public var backend: String {
-        (self["SKYDIVE_BACKEND"] ?? "voicelive")
+        (self["SKYDIVE_BACKEND"] ?? "responses-direct")
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
     }
-    public var isGptLiveBackend: Bool { backend == "gptlive" || backend == "gpt-live" }
     public var isResponsesDirectBackend: Bool {
         switch backend {
         case "responses-direct", "responses", "azure-responses", "responses-direct":
@@ -330,8 +329,24 @@ public struct EnvConfig: Sendable {
     public var responsesReasoningEffort: ResponsesReasoningEffort {
         Self.parseResponsesReasoningEffort(self["SKYDIVE_RESPONSES_REASONING_EFFORT"])
     }
-    public var responsesMaxScreenshots: Int {
-        min(6, max(1, int("SKYDIVE_RESPONSES_MAX_SCREENSHOTS", default: 2)))
+    /// Optional screenshot pruning cap for `ResponsesConversationWindow`.
+    /// Defaults to `nil` (append-only within a task) so mid-history screenshot deletion never invalidates
+    /// Azure Prompt Cache prefix matching. Set `SKYDIVE_RESPONSES_MAX_SCREENSHOTS` to a positive integer
+    /// (e.g. `4`) only if you explicitly want sliding-window pruning.
+    public var responsesMaxRetainedScreenshots: Int? {
+        guard let raw = self["SKYDIVE_RESPONSES_MAX_SCREENSHOTS"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            return nil
+        }
+        switch raw.lowercased() {
+        case "0", "off", "false", "none", "unlimited":
+            return nil
+        default:
+            if let v = Int(raw), v > 0 {
+                return min(ResponsesConversationWindow.maxAllowedRetainedScreenshots, v)
+            }
+            return nil
+        }
     }
     public var transcriptionModel: String {
         if let raw = self["SKYDIVE_TRANSCRIPTION_MODEL"]?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -363,28 +378,18 @@ public struct EnvConfig: Sendable {
             return .clientEnergyVAD
         }
     }
-    public var foundryProjectEndpoint: String? { self["SKYDIVE_FOUNDRY_PROJECT_ENDPOINT"] }
-    public var gptLiveAgentName: String { self["SKYDIVE_GPT_LIVE_AGENT"] ?? "copilot-skydive-live" }
-    public var gptLiveApiVersion: String { self["SKYDIVE_GPT_LIVE_API_VERSION"] ?? "v1" }
-    public var foundryAccessToken: String? { self["SKYDIVE_FOUNDRY_ACCESS_TOKEN"] }
-    public var explicitTLSMax12: Bool? {
-        guard let raw = self["SKYDIVE_TLS_MAX_12"]?.lowercased() else { return nil }
-        return raw == "1" || raw == "true" || raw == "yes"
-    }
-    public var gptLiveSilenceHeartbeatEnabled: Bool { bool("SKYDIVE_GPT_LIVE_SILENCE_HEARTBEAT", default: true) }
     public var voiceLiveApiVersion: String { self["SKYDIVE_VOICELIVE_API_VERSION"] ?? "2025-10-01" }
     public var vadType: String {
         if let explicit = self["SKYDIVE_VAD_TYPE"] { return explicit }
         return backend == "voicelive" ? "azure_semantic_vad" : "server_vad"
     }
     public var vadSilenceMs: Int {
-        int("SKYDIVE_VAD_SILENCE_MS", default: backend == "voicelive" ? 200 : 380)
+        int("SKYDIVE_VAD_SILENCE_MS", default: backend == "openai" ? 380 : 200)
     }
     public var sttEngine: String { self["SKYDIVE_STT"] ?? "azure-speech" }
     public var sttLanguage: String { self["SKYDIVE_STT_LANG"] ?? "zh-CN" }
     public var keepScreenshots: Int { max(1, int("SKYDIVE_KEEP_SCREENSHOTS", default: 2)) }
     public var overlayCapturable: Bool { bool("SKYDIVE_OVERLAY_CAPTURABLE", default: true) }
-    public var fastPathEnabled: Bool { bool("SKYDIVE_FAST_PATH", default: true) }
     public var debugMode: Bool { bool("SKYDIVE_DEBUG", default: false) }
     public var commandProtocol: CommandProtocolMode {
         if let explicit = self["SKYDIVE_COMMAND_PROTOCOL"]?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -394,11 +399,8 @@ public struct EnvConfig: Sendable {
         return isResponsesDirectBackend ? .wire : .functionCall
     }
     public var commandProtocolMode: CommandProtocolMode { commandProtocol }
-    public var outputAudioEnabled: Bool { bool("SKYDIVE_OUTPUT_AUDIO", default: false) }
     public var pointerMarkerEnabled: Bool { bool("SKYDIVE_POINTER_MARKER", default: true) }
     public var strictSafety: Bool { bool("SKYDIVE_STRICT_SAFETY", default: false) }
-    public var grounderDeployment: String? { self["SKYDIVE_GROUNDER"] }
-    public var grounderEffort: String { self["SKYDIVE_GROUNDER_EFFORT"] ?? "low" }
     public var telemetryEnabled: Bool { (self["SKYDIVE_TELEMETRY"] ?? "1") != "0" }
     public var telemetryDir: String? { self["SKYDIVE_TELEMETRY_DIR"] }
     public var telemetryKeepText: Bool { (self["SKYDIVE_TELEMETRY_TEXT"] ?? "1") != "0" }
@@ -410,27 +412,6 @@ public struct EnvConfig: Sendable {
     /// Global voice summon hotkey (`SKYDIVE_VOICE_HOTKEY`, default `opt+shift+space` / `⌥⇧Space`).
     public var voiceHotkey: VoiceHotkeySpec { VoiceHotkeySpec.parse(self["SKYDIVE_VOICE_HOTKEY"]) }
     public var voiceHotkeyDisplayLabel: String { voiceHotkey.displayLabel }
-
-    // Tiered Vision Pipeline (L0-L3) settings
-    public var visionTieredEnabled: Bool { bool("COPILOT_VISION_TIERED_ENABLED", default: true) }
-    public var visionRadarMinIntervalMs: Int { max(250, int("COPILOT_VISION_RADAR_MIN_INTERVAL_MS", default: 2000)) }
-    public var visionRadarChangeThreshold: Double {
-        min(1.0, max(0.01, double("COPILOT_VISION_RADAR_CHANGE_THRESHOLD", default: 0.15)))
-    }
-    public var visionHighMaxWidth: Int { max(512, int("COPILOT_VISION_HIGH_MAX_WIDTH", default: 1600)) }
-    public var visionBudgetTokens: Int { max(1000, int("COPILOT_VISION_BUDGET_TOKENS", default: 28_000)) }
-    public var visionMaxHighFramesBeforeCompaction: Int { max(1, int("COPILOT_VISION_MAX_HIGH_FRAMES", default: 16)) }
-    /// Sliding-window screenshot retention for transports supporting `conversation.item.delete` (default 3).
-    /// Respects explicit `COPILOT_VISION_KEEP_SCREENSHOTS` or `SKYDIVE_KEEP_SCREENSHOTS` overrides.
-    public var visionKeepScreenshots: Int {
-        if let raw = self["COPILOT_VISION_KEEP_SCREENSHOTS"], let v = Int(raw) {
-            return max(1, v)
-        }
-        if let raw = self["SKYDIVE_KEEP_SCREENSHOTS"], let v = Int(raw) {
-            return max(1, v)
-        }
-        return 3
-    }
 
     /// Extract the Azure resource prefix (e.g. `https://myres.openai.azure.com/` -> `myres`)
     public var azureResourceHostPrefix: String? {

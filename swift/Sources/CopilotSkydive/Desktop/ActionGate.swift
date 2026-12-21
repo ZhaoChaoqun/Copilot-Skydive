@@ -730,11 +730,142 @@ public final class ActionGate: @unchecked Sendable {
         )
     }
 
+    // MARK: - Dock & System Chrome Geometry Guard (migrated from ElementGrounder)
+
+    /// Pure AppKit screen geometry snapshot (bottom-left global origin) for deterministic Dock & multi-display math.
+    public struct ScreenMetrics: Equatable, Sendable {
+        public let frame: CGRect
+        public let visibleFrame: CGRect
+
+        public init(frame: CGRect, visibleFrame: CGRect) {
+            self.frame = frame
+            self.visibleFrame = visibleFrame
+        }
+    }
+
+    /// Returns `true` when `query` explicitly refers to macOS system chrome (Dock, Desktop, Menu bar, etc.)
+    /// so anti-Dock guards stay out of the way when the user intentionally clicks system chrome.
+    public static func targetsSystemChrome(_ query: String) -> Bool {
+        let q = query.lowercased()
+        let chromeKeywords = [
+            "dock", "程序坞", "desktop", "桌面", "menu bar", "menubar", "菜单栏",
+            "status bar", "状态栏", "control center", "控制中心", "spotlight",
+            "apple menu", "notification center", "通知中心"
+        ]
+        return chromeKeywords.contains { q.contains($0) }
+    }
+
+    /// Converts an AppKit screen-space rectangle (bottom-left origin relative to the primary display)
+    /// into CoreGraphics global screen coordinates (top-left origin of the primary display).
+    public static func appKitRectToCG(_ rect: CGRect, primaryScreenHeight: CGFloat) -> CGRect {
+        CGRect(
+            x: rect.minX,
+            y: primaryScreenHeight - rect.maxY,
+            width: rect.width,
+            height: rect.height
+        )
+    }
+
+    /// Pure geometry check determining whether `screenPoint` (CoreGraphics top-left global coordinates)
+    /// falls inside the macOS Dock region of a display given AppKit `NSScreen.frame` and `NSScreen.visibleFrame`.
+    /// Supports bottom, left, and right Dock placements while excluding the top menu bar and normal window area.
+    public static func isPointInSystemDock(
+        _ screenPoint: CGPoint,
+        screenFrame: CGRect,
+        visibleFrame: CGRect,
+        primaryScreenHeight: CGFloat? = nil
+    ) -> Bool {
+        guard screenFrame.width > 0, screenFrame.height > 0 else { return false }
+        let refHeight = primaryScreenHeight ?? screenFrame.maxY
+        let screenCG = appKitRectToCG(screenFrame, primaryScreenHeight: refHeight)
+        let visibleCG = appKitRectToCG(visibleFrame, primaryScreenHeight: refHeight)
+
+        guard screenPoint.x >= screenCG.minX,
+              screenPoint.x <= screenCG.maxX,
+              screenPoint.y >= screenCG.minY,
+              screenPoint.y <= screenCG.maxY else {
+            return false
+        }
+
+        let insetThreshold: CGFloat = 2.0
+        let topInset = visibleCG.minY - screenCG.minY
+        let bottomInset = screenCG.maxY - visibleCG.maxY
+        let leftInset = visibleCG.minX - screenCG.minX
+        let rightInset = screenCG.maxX - visibleCG.maxX
+
+        if topInset >= insetThreshold && screenPoint.y < visibleCG.minY {
+            return false
+        }
+        if bottomInset >= insetThreshold && screenPoint.y >= visibleCG.maxY {
+            return true
+        }
+        if leftInset >= insetThreshold && screenPoint.x < visibleCG.minX {
+            return true
+        }
+        if rightInset >= insetThreshold && screenPoint.x >= visibleCG.maxX {
+            return true
+        }
+        return false
+    }
+
+    /// Multi-display pure Dock check: selects the screen containing `screenPoint` (CG top-left coordinates)
+    /// and checks whether the point lands inside that display's Dock strip.
+    public static func isPointInSystemDock(
+        _ screenPoint: CGPoint,
+        screens: [ScreenMetrics]
+    ) -> Bool {
+        guard !screens.isEmpty else { return false }
+        let primary = screens.first(where: { $0.frame.origin == .zero }) ?? screens[0]
+        let primaryHeight = primary.frame.height
+        for screen in screens {
+            let screenCG = appKitRectToCG(screen.frame, primaryScreenHeight: primaryHeight)
+            if screenPoint.x >= screenCG.minX,
+               screenPoint.x <= screenCG.maxX,
+               screenPoint.y >= screenCG.minY,
+               screenPoint.y <= screenCG.maxY {
+                return isPointInSystemDock(
+                    screenPoint,
+                    screenFrame: screen.frame,
+                    visibleFrame: screen.visibleFrame,
+                    primaryScreenHeight: primaryHeight
+                )
+            }
+        }
+        return false
+    }
+
+    /// Live Dock check against all connected `NSScreen` displays (main-thread safe).
+    public static func isPointInLiveSystemDock(_ screenPoint: CGPoint) -> Bool {
+        let metrics: [ScreenMetrics] = DesktopActions.runOnMainSync {
+            NSScreen.screens.map { ScreenMetrics(frame: $0.frame, visibleFrame: $0.visibleFrame) }
+        }
+        return isPointInSystemDock(screenPoint, screens: metrics)
+    }
+
+    /// Resolves the live CG-coordinate full bounds and visible bounds for the screen matching `displayRect`.
+    public static func liveScreenCGMetrics(for displayRect: CGRect) -> (screenCG: CGRect, visibleCG: CGRect)? {
+        let metrics: [ScreenMetrics] = DesktopActions.runOnMainSync {
+            NSScreen.screens.map { ScreenMetrics(frame: $0.frame, visibleFrame: $0.visibleFrame) }
+        }
+        guard !metrics.isEmpty else { return nil }
+        let primary = metrics.first(where: { $0.frame.origin == .zero }) ?? metrics[0]
+        let primaryHeight = primary.frame.height
+        let center = CGPoint(x: displayRect.midX, y: displayRect.midY)
+        for s in metrics {
+            let screenCG = appKitRectToCG(s.frame, primaryScreenHeight: primaryHeight)
+            if screenCG.contains(center) || screenCG.intersection(displayRect).width >= 100 {
+                let visibleCG = appKitRectToCG(s.visibleFrame, primaryScreenHeight: primaryHeight)
+                return (screenCG, visibleCG)
+            }
+        }
+        return nil
+    }
+
     public static func targetAllowsSystemChrome(_ targetDescription: String?) -> Bool {
         guard let raw = targetDescription?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
             return false
         }
-        if ElementGrounder.targetsSystemChrome(raw) {
+        if Self.targetsSystemChrome(raw) {
             return true
         }
         let low = raw.lowercased()

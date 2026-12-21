@@ -71,7 +71,7 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
                 model: config.responsesModel,
                 instructions: Self.makeSystemInstructions(config: config),
                 reasoningEffort: config.responsesReasoningEffort,
-                maxRetainedScreenshots: config.responsesMaxScreenshots,
+                maxRetainedScreenshots: config.responsesMaxRetainedScreenshots,
                 tools: Self.makeToolDefinitions(config: config),
                 telemetry: telemetry
             )
@@ -451,7 +451,6 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
              .userTranscript,
              .responseCreated,
              .assistantTextDelta,
-             .assistantAudioDelta,
              .assistantTextDone,
              .functionCall:
             eventHandler?(event)

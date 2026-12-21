@@ -312,25 +312,28 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
         for rawBackend in ["responses-direct", "responses", "azure-responses", "responses-direct", "  RESPONSES-DIRECT  "] {
             let cfg = EnvConfig(values: ["SKYDIVE_BACKEND": rawBackend])
             XCTAssertTrue(cfg.isResponsesDirectBackend, "Expected \(rawBackend) to activate responses-direct")
-            XCTAssertFalse(cfg.isGptLiveBackend)
             // Unset SKYDIVE_COMMAND_PROTOCOL defaults to .wire on responses-direct
             XCTAssertEqual(cfg.commandProtocol, .wire)
             XCTAssertEqual(cfg.commandProtocolMode, .wire)
-            // Keep audio muted by default & red crosshair enabled by default
-            XCTAssertFalse(cfg.outputAudioEnabled)
+            // Keep red crosshair enabled by default
             XCTAssertTrue(cfg.pointerMarkerEnabled)
-            // Responses & transcription defaults
+            // Responses & transcription defaults (append-only screenshots by default for Prompt Cache)
             XCTAssertEqual(cfg.responsesModel, "gpt-4.1")
             XCTAssertEqual(cfg.responsesReasoningEffort, .none)
-            XCTAssertEqual(cfg.responsesMaxScreenshots, 2)
+            XCTAssertNil(cfg.responsesMaxRetainedScreenshots, "Mid-task screenshot pruning must default to nil (disabled) to preserve Azure Prompt Cache")
             XCTAssertEqual(cfg.transcriptionModel, "azure-streaming-asr")
             XCTAssertEqual(cfg.transcriptionVAD, "client_energy")
             XCTAssertEqual(cfg.transcriptionTurnDetectionMode, .clientEnergyVAD)
         }
 
+        // Default backend (empty SKYDIVE_BACKEND) now activates responses-direct (.wire)
+        let emptyCfg = EnvConfig(values: [:])
+        XCTAssertTrue(emptyCfg.isResponsesDirectBackend)
+        XCTAssertEqual(emptyCfg.commandProtocol, .wire)
+
         // Non-responses backends preserve .functionCall default
-        for nonResponses in ["voicelive", "gptlive", "openai", ""] {
-            let cfg = EnvConfig(values: nonResponses.isEmpty ? [:] : ["SKYDIVE_BACKEND": nonResponses])
+        for nonResponses in ["voicelive", "openai"] {
+            let cfg = EnvConfig(values: ["SKYDIVE_BACKEND": nonResponses])
             XCTAssertFalse(cfg.isResponsesDirectBackend)
             XCTAssertEqual(cfg.commandProtocol, .functionCall)
         }
@@ -358,11 +361,12 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
         ])
         XCTAssertEqual(minimalCfg.responsesReasoningEffort, .none)
 
-        // Max screenshots clamping to 1...6
-        XCTAssertEqual(EnvConfig(values: ["SKYDIVE_RESPONSES_MAX_SCREENSHOTS": "0"]).responsesMaxScreenshots, 1)
-        XCTAssertEqual(EnvConfig(values: ["SKYDIVE_RESPONSES_MAX_SCREENSHOTS": "-3"]).responsesMaxScreenshots, 1)
-        XCTAssertEqual(EnvConfig(values: ["SKYDIVE_RESPONSES_MAX_SCREENSHOTS": "4"]).responsesMaxScreenshots, 4)
-        XCTAssertEqual(EnvConfig(values: ["SKYDIVE_RESPONSES_MAX_SCREENSHOTS": "99"]).responsesMaxScreenshots, 6)
+        // Max screenshots opt-in clamping (0/negative/off disables pruning; positive ints clamp to 1...64)
+        XCTAssertNil(EnvConfig(values: ["SKYDIVE_RESPONSES_MAX_SCREENSHOTS": "0"]).responsesMaxRetainedScreenshots)
+        XCTAssertNil(EnvConfig(values: ["SKYDIVE_RESPONSES_MAX_SCREENSHOTS": "-3"]).responsesMaxRetainedScreenshots)
+        XCTAssertNil(EnvConfig(values: ["SKYDIVE_RESPONSES_MAX_SCREENSHOTS": "off"]).responsesMaxRetainedScreenshots)
+        XCTAssertEqual(EnvConfig(values: ["SKYDIVE_RESPONSES_MAX_SCREENSHOTS": "4"]).responsesMaxRetainedScreenshots, 4)
+        XCTAssertEqual(EnvConfig(values: ["SKYDIVE_RESPONSES_MAX_SCREENSHOTS": "99"]).responsesMaxRetainedScreenshots, ResponsesConversationWindow.maxAllowedRetainedScreenshots)
 
         // VAD mode parsing
         XCTAssertEqual(
@@ -461,7 +465,7 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
             model: cfg.responsesModel,
             instructions: ResponsesVoiceDirectTransport.makeSystemInstructions(config: cfg),
             reasoningEffort: cfg.responsesReasoningEffort,
-            maxRetainedScreenshots: cfg.responsesMaxScreenshots,
+            maxRetainedScreenshots: cfg.responsesMaxRetainedScreenshots,
             tools: ResponsesVoiceDirectTransport.makeToolDefinitions(config: cfg),
             headersProviderOverride: { ["api-key": "test-key"] },
             streamExecutorOverride: { req in await recorder.handle(req) }
@@ -555,8 +559,7 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
             "SKYDIVE_BACKEND": "responses-direct",
             "AZURE_OPENAI_ENDPOINT": "https://demo-responses.cognitiveservices.azure.com",
             "AZURE_OPENAI_API_KEY": "test-key",
-            "SKYDIVE_POINTER_MARKER": "1",
-            "SKYDIVE_FAST_PATH": "1"
+            "SKYDIVE_POINTER_MARKER": "1"
         ])
 
         let sseScript = try makeWireSSEScript(
@@ -574,7 +577,7 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
             model: cfg.responsesModel,
             instructions: ResponsesVoiceDirectTransport.makeSystemInstructions(config: cfg),
             reasoningEffort: cfg.responsesReasoningEffort,
-            maxRetainedScreenshots: cfg.responsesMaxScreenshots,
+            maxRetainedScreenshots: cfg.responsesMaxRetainedScreenshots,
             tools: ResponsesVoiceDirectTransport.makeToolDefinitions(config: cfg),
             telemetry: telemetry,
             headersProviderOverride: { ["api-key": "test-key"] },
@@ -620,15 +623,6 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
             dockCheckHook: { _ in false },
             clickActionHook: { pt, _, _, _ in
                 clickedPoints.withLock { $0.append(pt) }
-            },
-            groundElementHook: { _, _, x, y, _, _, _, _, _ in
-                let sx = x ?? 640
-                let sy = y ?? 360
-                return GroundedPoint(
-                    screenPoint: CGPoint(x: sx, y: sy),
-                    bounds: nil,
-                    source: "direct_coord"
-                )
             },
             frontmostAppHook: { ("Safari", "com.apple.Safari", 4242) },
             activeWindowHook: { _ in CGRect(x: 0, y: 0, width: 1280, height: 720) },
@@ -711,78 +705,7 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
         XCTAssertEqual(responsesUsage["reasoning_tokens"] as? Int, 0)
     }
 
-    // MARK: - 5. Voice FastPath Local Interception (0 Responses Calls)
-
-    @MainActor
-    func testVoiceFinalTranscriptRunsFastPathLocallyWithZeroResponsesCalls() async throws {
-        let cfg = EnvConfig(values: [
-            "SKYDIVE_BACKEND": "responses-direct",
-            "AZURE_OPENAI_ENDPOINT": "https://demo-responses.cognitiveservices.azure.com",
-            "AZURE_OPENAI_API_KEY": "test-key",
-            "SKYDIVE_FAST_PATH": "1"
-        ])
-        let recorder = ScriptedResponsesRequestRecorder(sseScripts: [])
-        let mockSTT = MockAzureTranscriptionTransport()
-        let responses = ResponsesClient(
-            config: cfg,
-            model: cfg.responsesModel,
-            instructions: ResponsesVoiceDirectTransport.makeSystemInstructions(config: cfg),
-            reasoningEffort: cfg.responsesReasoningEffort,
-            maxRetainedScreenshots: cfg.responsesMaxScreenshots,
-            tools: [],
-            headersProviderOverride: { ["api-key": "test-key"] },
-            streamExecutorOverride: { req in await recorder.handle(req) }
-        )
-        let composite = ResponsesVoiceDirectTransport(
-            config: cfg,
-            transcriptionClient: mockSTT,
-            responsesClient: responses
-        )
-
-        let pressedKeys = ThreadSafeBox<[String]>([])
-        let doneExp = expectation(description: "FastPath voice command finishes locally")
-        let sampleFrame = try makeCapturedFrame()
-
-        let state = AppState()
-        let store = try TaskStore(inMemory: true)
-        let session = AgentSession(
-            state: state,
-            config: cfg,
-            realtime: composite,
-            taskStore: store,
-            actionGate: ActionGate(),
-            autoSessionRecording: false,
-            captureFrameHook: { _ in sampleFrame },
-            frontmostAppHook: { ("Notes", "com.apple.Notes", 3001) },
-            pressKeysActionHook: { keys, _ in
-                pressedKeys.withLock { $0.append(keys) }
-                return true
-            },
-            interruptCheckHook: { nil },
-            ensureExternalFocusHook: { true }
-        )
-        session.onTurnCompleted = { _, _ in
-            doneExp.fulfill()
-        }
-
-        await session.wireRealtimeEventsForTesting()
-        try await composite.connect()
-
-        // Hypothesis must not execute keys
-        await mockSTT.emit(.intermediateHypothesis("撤"))
-        try await Task.sleep(nanoseconds: 40_000_000)
-        XCTAssertTrue(pressedKeys.get().isEmpty)
-
-        // Final transcript matches FastPathCommandRouter -> local cmd+z with 0 cloud LLM requests
-        await mockSTT.emit(.completed(itemID: "item_fp", transcript: "撤销"))
-        await fulfillment(of: [doneExp], timeout: 3.0)
-
-        XCTAssertEqual(pressedKeys.get(), ["cmd+z"])
-        let responsesRequests = await recorder.requestCount()
-        XCTAssertEqual(responsesRequests, 0, "FastPath voice command must make 0 calls to ResponsesClient")
-    }
-
-    // MARK: - 6. Dynamic Dual-Speed Reasoning (`none` -> `low` -> `none` -> `low`)
+    // MARK: - 5. Dynamic Dual-Speed Reasoning (`none` -> `low` -> `none` -> `low`)
 
     @MainActor
     func testDynamicDualSpeedReasoningEscalationAndDropBackAcrossPipeline() async throws {
@@ -799,8 +722,7 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
             "SKYDIVE_BACKEND": "responses-direct",
             "AZURE_OPENAI_ENDPOINT": "https://demo-responses.cognitiveservices.azure.com",
             "AZURE_OPENAI_API_KEY": "test-key",
-            "SKYDIVE_POINTER_MARKER": "1",
-            "SKYDIVE_FAST_PATH": "1"
+            "SKYDIVE_POINTER_MARKER": "1"
         ])
 
         // Request 1 (straightforward Turn 1, effort="none"): click 640 360 (no `done` -> triggers continuation)
@@ -850,7 +772,7 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
             model: cfg.responsesModel,
             instructions: ResponsesVoiceDirectTransport.makeSystemInstructions(config: cfg),
             reasoningEffort: cfg.responsesReasoningEffort,
-            maxRetainedScreenshots: cfg.responsesMaxScreenshots,
+            maxRetainedScreenshots: cfg.responsesMaxRetainedScreenshots,
             tools: [],
             telemetry: telemetry,
             headersProviderOverride: { ["api-key": "test-key"] },
@@ -883,15 +805,6 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
             captureFrameHook: { _ in uniformFrame },
             dockCheckHook: { _ in false },
             clickActionHook: { _, _, _, _ in },
-            groundElementHook: { _, _, x, y, _, _, _, _, _ in
-                let sx = x ?? 640
-                let sy = y ?? 360
-                return GroundedPoint(
-                    screenPoint: CGPoint(x: sx, y: sy),
-                    bounds: nil,
-                    source: "direct_coord"
-                )
-            },
             frontmostAppHook: { ("Safari", "com.apple.Safari", 5001) },
             activeWindowHook: { _ in CGRect(x: 0, y: 0, width: 1280, height: 720) },
             lumaChangedHook: { false }, // Forces `"no_effect": true` on Turn 1 click -> triggers retry escalation!

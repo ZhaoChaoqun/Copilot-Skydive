@@ -330,11 +330,38 @@ final class ResponsesClientTests: XCTestCase {
         XCTAssertEqual(totalImages, 2)
     }
 
+    func testConversationWindowDefaultsToAppendOnlyImmutablePrefixForPromptCache() throws {
+        var window = ResponsesConversationWindow(instructions: "STATIC_INSTRUCTIONS", sessionID: "cache-default")
+        XCTAssertNil(window.maxRetainedScreenshots, "Per-turn screenshot pruning must be disabled by default to preserve Azure Prompt Cache prefix")
+
+        let img1 = Data("jpeg-frame-1".utf8)
+        let img2 = Data("jpeg-frame-2".utf8)
+        let img3 = Data("jpeg-frame-3".utf8)
+        let img4 = Data("jpeg-frame-4".utf8)
+
+        window.appendUserMessage(text: "Turn 1", jpegData: img1, imageDetail: .high)
+        window.appendAssistantText("Reply 1")
+        let prefixAfterTurn1 = try JSONSerialization.data(withJSONObject: window.serializedInput(), options: [.sortedKeys])
+
+        window.appendUserMessage(text: "Turn 2", jpegData: img2, imageDetail: .high)
+        window.appendAssistantText("Reply 2")
+        window.appendUserMessage(text: "Turn 3", jpegData: img3, imageDetail: .high)
+        window.appendAssistantText("Reply 3")
+        window.appendScreenAttachment(jpegData: img4, caption: "Turn 4", detail: .high)
+
+        XCTAssertEqual(window.retainedScreenshotCount, 4, "All 4 screenshots must stay intact in default append-only mode")
+        XCTAssertEqual(window.prunedScreenshotCount, 0)
+
+        let fullSerialized = window.serializedInput()
+        let prefixNow = try JSONSerialization.data(withJSONObject: Array(fullSerialized.prefix(2)), options: [.sortedKeys])
+        XCTAssertEqual(prefixAfterTurn1, prefixNow, "Earlier turns must remain byte-for-byte identical so Azure Prompt Cache prefix never invalidates")
+    }
+
     func testConversationWindowClampingHintsAndReset() throws {
         let clampedLow = ResponsesConversationWindow(instructions: "I", maxRetainedScreenshots: 0)
         XCTAssertEqual(clampedLow.maxRetainedScreenshots, 1)
         let clampedHigh = ResponsesConversationWindow(instructions: "I", maxRetainedScreenshots: 99)
-        XCTAssertEqual(clampedHigh.maxRetainedScreenshots, 6)
+        XCTAssertEqual(clampedHigh.maxRetainedScreenshots, ResponsesConversationWindow.maxAllowedRetainedScreenshots)
 
         var window = ResponsesConversationWindow(instructions: "STATIC", sessionID: "stable-key")
         window.appendUserMessage(text: "First turn")
@@ -774,7 +801,7 @@ final class ResponsesClientTests: XCTestCase {
                         data: {"type":"response.created","response":{"id":"r_fc"}}
 
                         event: response.output_item.done
-                        data: {"type":"response.output_item.done","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"call_42","name":"see_screen","arguments":"{\\"reason\\":\\"check\\"}"}}
+                        data: {"type":"response.output_item.done","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"call_42","name":"inspect_ui","arguments":"{\\"app\\":\\"Safari\\"}"}}
 
                         event: response.completed
                         data: {"type":"response.completed","response":{"id":"r_fc","usage":{"input_tokens":500,"output_tokens":20}}}

@@ -267,9 +267,9 @@ public final class EvalRunner {
             }
         }
 
-        // 9. Optional AX + Vision OCR post-action readback
+        // 9. Optional AX post-action readback
         var postAXText: String? = nil
-        var postOCRText: String? = nil
+        let postOCRText: String? = nil
         let needsReadback = (evalCase.postVerify?.readbackAXOCR == true)
             || !(evalCase.assertions.expectedScreenContains ?? []).isEmpty
         if needsReadback {
@@ -280,9 +280,6 @@ public final class EvalRunner {
             }
             if !axText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 postAXText = axText
-            }
-            if let ocr = await Self.runOCROnImageFile(at: afterURL), !ocr.isEmpty {
-                postOCRText = ocr
             }
         }
 
@@ -408,7 +405,7 @@ public final class EvalRunner {
                 toolIdx += 1
                 simulatedTools.append(EvalToolCallRecord(
                     index: toolIdx,
-                    name: "see_screen",
+                    name: "inspect_ui",
                     argumentsJSON: "{\"dry_run\":true}",
                     ok: true,
                     durationMs: 1.0,
@@ -523,15 +520,6 @@ public final class EvalRunner {
                 }
             }
         }
-    }
-
-    private static func runOCROnImageFile(at url: URL) async -> String? {
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-              let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
-            return nil
-        }
-        let blocks = await VisionOCR.recognize(in: cgImage, fast: false)
-        return VisionOCR.formatViewportText(blocks, maxLines: 200)
     }
 
     public static func resolveSuiteURL(path: String) -> URL {

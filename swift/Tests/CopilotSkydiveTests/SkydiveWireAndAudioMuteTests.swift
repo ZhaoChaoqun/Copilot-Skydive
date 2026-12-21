@@ -189,7 +189,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             geometry: geom,
             thumbnail: [UInt8](repeating: thumbByte, count: 64),
             capturedAt: CFAbsoluteTimeGetCurrent(),
-            frameGeneration: 1
+            frameGeneration: 0
         )
     }
 
@@ -210,13 +210,17 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
     // MARK: - 1. EnvConfig & SkydiveWireStreamParser Tests
 
     func testEnvConfigDefaultsAndProtocolAliases() {
+        // Default backend is responses-direct -> defaults to .wire
         let defaults = EnvConfig(values: [:])
-        XCTAssertEqual(defaults.commandProtocol, .functionCall)
-        XCTAssertFalse(defaults.outputAudioEnabled)
+        XCTAssertEqual(defaults.commandProtocol, .wire)
         XCTAssertTrue(defaults.pointerMarkerEnabled)
 
+        // VoiceLive backend defaults to .functionCall
+        let voiceLiveDefaults = EnvConfig(values: ["SKYDIVE_BACKEND": "voicelive"])
+        XCTAssertEqual(voiceLiveDefaults.commandProtocol, .functionCall)
+
         for alias in ["wire", "WIRE", "dsl", "skydive-wire", "skydive_wire"] {
-            let cfg = EnvConfig(values: ["SKYDIVE_COMMAND_PROTOCOL": alias])
+            let cfg = EnvConfig(values: ["SKYDIVE_BACKEND": "voicelive", "SKYDIVE_COMMAND_PROTOCOL": alias])
             XCTAssertEqual(cfg.commandProtocol, .wire, "Expected .wire for alias \(alias)")
         }
 
@@ -225,8 +229,6 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             XCTAssertEqual(cfg.commandProtocol, .functionCall, "Expected .functionCall for alias \(alias)")
         }
 
-        XCTAssertTrue(EnvConfig(values: ["SKYDIVE_OUTPUT_AUDIO": "1"]).outputAudioEnabled)
-        XCTAssertTrue(EnvConfig(values: ["SKYDIVE_OUTPUT_AUDIO": "true"]).outputAudioEnabled)
         XCTAssertFalse(EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"]).pointerMarkerEnabled)
         XCTAssertFalse(EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "false"]).pointerMarkerEnabled)
     }
@@ -236,7 +238,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         let stream = """
         say "正在切到周四"
         click #12
-        click "周四"
+        click 440 280
         done "已切好"
         """
 
@@ -260,7 +262,8 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
 
         let cmd2 = try XCTUnwrap(emittedAtIndex[2].1.toolCall)
         XCTAssertEqual(cmd2.toolName, "click")
-        XCTAssertEqual(cmd2.args["target"] as? String, "周四")
+        XCTAssertEqual(cmd2.args["x"] as? Double, 440)
+        XCTAssertEqual(cmd2.args["y"] as? Double, 280)
 
         // Final line had no trailing '\n' -> emitted cleanly by finish().
         let tail = parser.finish()
@@ -276,9 +279,8 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             "// another comment\n",
             "   \n",
             "- click #12\n",
-            "* click “周四”\n",
             "1. click 610 420 button=right count=2 mod=cmd+shift\n",
-            "double_click \"提交按钮\"\n",
+            "double_click 320 240\n",
             "right_click #7\n",
             "type \"你好，\\\"Copilot\\\"\\n第二行\" submit=true\n",
             "type_submit '会议纪要'\n",
@@ -289,12 +291,9 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             "drag 100 200 400 500\n",
             "open_app \"Microsoft Teams\"\n",
             "open_url \"https://example.com/calendar\"\n",
-            "focus_window \"Teams\" title=\"General\"\n",
-            "menu \"Safari\" \"File>New Tab\"\n",
             "wait 250\n",
-            "see_screen detail=high\n",
             "inspect_ui \"Microsoft Teams\"\n",
-            "highlight \"周四\" label=\"看这里\"\n",
+            "highlight 320 240 label=\"看这里\"\n",
             "clear_annotations\n",
             "say \"面向用户的简短中文回复\"\n",
             "这是一句不带动词前缀的自然语言回复。\n",
@@ -308,134 +307,114 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         }
         all.append(contentsOf: parser.finish())
 
-        XCTAssertEqual(all.count, 24)
+        XCTAssertEqual(all.count, 20)
 
         // 0: click #12
         let c0 = try XCTUnwrap(all[0].toolCall)
         XCTAssertEqual(c0.toolName, "click")
         XCTAssertEqual(c0.args["element_id"] as? Int, 12)
 
-        // 1: click “周四” (smart quotes)
+        // 1: click 610 420 button=right count=2 mod=cmd+shift
         let c1 = try XCTUnwrap(all[1].toolCall)
         XCTAssertEqual(c1.toolName, "click")
-        XCTAssertEqual(c1.args["target"] as? String, "周四")
+        XCTAssertEqual(c1.args["x"] as? Double, 610)
+        XCTAssertEqual(c1.args["y"] as? Double, 420)
+        XCTAssertEqual(c1.args["button"] as? String, "right")
+        XCTAssertEqual(c1.args["count"] as? Int, 2)
+        XCTAssertEqual(c1.args["modifiers"] as? [String], ["cmd", "shift"])
 
-        // 2: click 610 420 button=right count=2 mod=cmd+shift
+        // 2: double_click 320 240
         let c2 = try XCTUnwrap(all[2].toolCall)
         XCTAssertEqual(c2.toolName, "click")
-        XCTAssertEqual(c2.args["x"] as? Double, 610)
-        XCTAssertEqual(c2.args["y"] as? Double, 420)
-        XCTAssertEqual(c2.args["button"] as? String, "right")
+        XCTAssertEqual(c2.args["x"] as? Double, 320)
+        XCTAssertEqual(c2.args["y"] as? Double, 240)
         XCTAssertEqual(c2.args["count"] as? Int, 2)
-        XCTAssertEqual(c2.args["modifiers"] as? [String], ["cmd", "shift"])
 
-        // 3: double_click "提交按钮"
+        // 3: right_click #7
         let c3 = try XCTUnwrap(all[3].toolCall)
         XCTAssertEqual(c3.toolName, "click")
-        XCTAssertEqual(c3.args["target"] as? String, "提交按钮")
-        XCTAssertEqual(c3.args["count"] as? Int, 2)
+        XCTAssertEqual(c3.args["element_id"] as? Int, 7)
+        XCTAssertEqual(c3.args["button"] as? String, "right")
 
-        // 4: right_click #7
+        // 4: type with Chinese, escaped quotes, \n, submit=true
         let c4 = try XCTUnwrap(all[4].toolCall)
-        XCTAssertEqual(c4.toolName, "click")
-        XCTAssertEqual(c4.args["element_id"] as? Int, 7)
-        XCTAssertEqual(c4.args["button"] as? String, "right")
+        XCTAssertEqual(c4.toolName, "type_text")
+        XCTAssertEqual(c4.args["text"] as? String, "你好，\"Copilot\"\n第二行")
+        XCTAssertEqual(c4.args["submit"] as? Bool, true)
 
-        // 5: type with Chinese, escaped quotes, \n, submit=true
+        // 5: type_submit '会议纪要'
         let c5 = try XCTUnwrap(all[5].toolCall)
         XCTAssertEqual(c5.toolName, "type_text")
-        XCTAssertEqual(c5.args["text"] as? String, "你好，\"Copilot\"\n第二行")
+        XCTAssertEqual(c5.args["text"] as? String, "会议纪要")
         XCTAssertEqual(c5.args["submit"] as? Bool, true)
 
-        // 6: type_submit '会议纪要'
+        // 6 & 7: hotkey / press
         let c6 = try XCTUnwrap(all[6].toolCall)
-        XCTAssertEqual(c6.toolName, "type_text")
-        XCTAssertEqual(c6.args["text"] as? String, "会议纪要")
-        XCTAssertEqual(c6.args["submit"] as? Bool, true)
-
-        // 7 & 8: hotkey / press
+        XCTAssertEqual(c6.toolName, "press_keys")
+        XCTAssertEqual(c6.args["keys"] as? String, "cmd+e")
         let c7 = try XCTUnwrap(all[7].toolCall)
         XCTAssertEqual(c7.toolName, "press_keys")
-        XCTAssertEqual(c7.args["keys"] as? String, "cmd+e")
-        let c8 = try XCTUnwrap(all[8].toolCall)
-        XCTAssertEqual(c8.toolName, "press_keys")
-        XCTAssertEqual(c8.args["keys"] as? String, "return")
+        XCTAssertEqual(c7.args["keys"] as? String, "return")
 
-        // 9 & 10: scroll
+        // 8 & 9: scroll
+        let c8 = try XCTUnwrap(all[8].toolCall)
+        XCTAssertEqual(c8.toolName, "scroll")
+        XCTAssertEqual(c8.args["dy"] as? Int, -400)
+        XCTAssertEqual(c8.args["x"] as? Double, 500)
+        XCTAssertEqual(c8.args["y"] as? Double, 300)
         let c9 = try XCTUnwrap(all[9].toolCall)
         XCTAssertEqual(c9.toolName, "scroll")
-        XCTAssertEqual(c9.args["dy"] as? Int, -400)
-        XCTAssertEqual(c9.args["x"] as? Double, 500)
-        XCTAssertEqual(c9.args["y"] as? Double, 300)
+        XCTAssertEqual(c9.args["dx"] as? Int, 0)
+        XCTAssertEqual(c9.args["dy"] as? Int, -240)
+
+        // 10: drag
         let c10 = try XCTUnwrap(all[10].toolCall)
-        XCTAssertEqual(c10.toolName, "scroll")
-        XCTAssertEqual(c10.args["dx"] as? Int, 0)
-        XCTAssertEqual(c10.args["dy"] as? Int, -240)
+        XCTAssertEqual(c10.toolName, "drag")
+        XCTAssertEqual(c10.args["from_x"] as? Double, 100)
+        XCTAssertEqual(c10.args["from_y"] as? Double, 200)
+        XCTAssertEqual(c10.args["to_x"] as? Double, 400)
+        XCTAssertEqual(c10.args["to_y"] as? Double, 500)
 
-        // 11: drag
+        // 11 & 12: open_app, open_url
         let c11 = try XCTUnwrap(all[11].toolCall)
-        XCTAssertEqual(c11.toolName, "drag")
-        XCTAssertEqual(c11.args["from_x"] as? Double, 100)
-        XCTAssertEqual(c11.args["from_y"] as? Double, 200)
-        XCTAssertEqual(c11.args["to_x"] as? Double, 400)
-        XCTAssertEqual(c11.args["to_y"] as? Double, 500)
+        XCTAssertEqual(c11.toolName, "open_app")
+        XCTAssertEqual(c11.args["name"] as? String, "Microsoft Teams")
 
-        // 12, 13, 14: open_app, open_url, focus_window
         let c12 = try XCTUnwrap(all[12].toolCall)
-        XCTAssertEqual(c12.toolName, "open_app")
-        XCTAssertEqual(c12.args["name"] as? String, "Microsoft Teams")
+        XCTAssertEqual(c12.toolName, "open_url")
+        XCTAssertEqual(c12.args["url"] as? String, "https://example.com/calendar")
 
+        // 13: wait 250 -> 0.25s
         let c13 = try XCTUnwrap(all[13].toolCall)
-        XCTAssertEqual(c13.toolName, "open_url")
-        XCTAssertEqual(c13.args["url"] as? String, "https://example.com/calendar")
+        XCTAssertEqual(c13.toolName, "wait")
+        XCTAssertEqual(c13.args["seconds"] as? Double ?? -1, 0.25, accuracy: 0.001)
 
+        // 14: inspect_ui "Microsoft Teams"
         let c14 = try XCTUnwrap(all[14].toolCall)
-        XCTAssertEqual(c14.toolName, "manage_windows")
-        XCTAssertEqual(c14.args["action"] as? String, "focus")
-        XCTAssertEqual(c14.args["app"] as? String, "Teams")
-        XCTAssertEqual(c14.args["title"] as? String, "General")
+        XCTAssertEqual(c14.toolName, "inspect_ui")
+        XCTAssertEqual(c14.args["app"] as? String, "Microsoft Teams")
 
-        // 15: menu
+        // 15 & 16: highlight & clear_annotations
         let c15 = try XCTUnwrap(all[15].toolCall)
-        XCTAssertEqual(c15.toolName, "menu_action")
-        XCTAssertEqual(c15.args["app"] as? String, "Safari")
-        XCTAssertEqual(c15.args["path"] as? [String], ["File", "New Tab"])
+        XCTAssertEqual(c15.toolName, "highlight")
+        XCTAssertEqual(c15.args["x"] as? Double, 320)
+        XCTAssertEqual(c15.args["y"] as? Double, 240)
+        XCTAssertEqual(c15.args["caption"] as? String, "看这里")
 
-        // 16: wait 250 -> 0.25s
         let c16 = try XCTUnwrap(all[16].toolCall)
-        XCTAssertEqual(c16.toolName, "wait")
-        XCTAssertEqual(c16.args["seconds"] as? Double ?? -1, 0.25, accuracy: 0.001)
+        XCTAssertEqual(c16.toolName, "clear_annotations")
 
-        // 17: see_screen detail=high
-        let c17 = try XCTUnwrap(all[17].toolCall)
-        XCTAssertEqual(c17.toolName, "see_screen")
-        XCTAssertEqual(c17.args["detail"] as? String, "high")
+        // 17 & 18: say & plain-prose fallback
+        XCTAssertEqual(all[17], .say("面向用户的简短中文回复"))
+        XCTAssertEqual(all[18], .say("这是一句不带动词前缀的自然语言回复。"))
 
-        // 18: inspect_ui "Microsoft Teams"
-        let c18 = try XCTUnwrap(all[18].toolCall)
-        XCTAssertEqual(c18.toolName, "inspect_ui")
-        XCTAssertEqual(c18.args["app"] as? String, "Microsoft Teams")
-
-        // 19 & 20: highlight & clear_annotations
-        let c19 = try XCTUnwrap(all[19].toolCall)
-        XCTAssertEqual(c19.toolName, "highlight")
-        XCTAssertEqual(c19.args["target"] as? String, "周四")
-        XCTAssertEqual(c19.args["caption"] as? String, "看这里")
-
-        let c20 = try XCTUnwrap(all[20].toolCall)
-        XCTAssertEqual(c20.toolName, "clear_annotations")
-
-        // 21 & 22: say & plain-prose fallback
-        XCTAssertEqual(all[21], .say("面向用户的简短中文回复"))
-        XCTAssertEqual(all[22], .say("这是一句不带动词前缀的自然语言回复。"))
-
-        // 23: bare done
-        XCTAssertEqual(all[23], .done(summary: nil))
+        // 19: bare done
+        XCTAssertEqual(all[19], .done(summary: nil))
     }
 
     func testWireStreamParserResetClearsPartialBuffer() {
         var parser = SkydiveWireStreamParser()
-        XCTAssertTrue(parser.feed("click \"partial").isEmpty)
+        XCTAssertTrue(parser.feed("click 100").isEmpty)
         parser.reset()
         XCTAssertTrue(parser.finish().isEmpty)
         let cmds = parser.feed("open_app \"Safari\"\n")
@@ -469,9 +448,9 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         XCTAssertEqual(fcSession["modalities"] as? [String], ["text"])
         XCTAssertEqual(wireSession["modalities"] as? [String], ["text"])
 
-        // Function-call mode preserves full 22-tool schema and tool_choice="auto".
+        // Function-call mode exposes the slimmed core toolset and tool_choice="auto".
         let fcTools = try XCTUnwrap(fcSession["tools"] as? [[String: Any]])
-        XCTAssertGreaterThanOrEqual(fcTools.count, 20)
+        XCTAssertGreaterThanOrEqual(fcTools.count, 12)
         XCTAssertEqual(fcSession["tool_choice"] as? String, "auto")
 
         // Wire mode sets tools=[] and omits tool_choice, embedding crisp Skydive-Wire DSL spec.
@@ -511,9 +490,9 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             wireSpecChars
         ))
 
-        // Wire payload must be substantially smaller than function_call (>60% reduction).
-        XCTAssertLessThan(wireBytes, fcBytes / 2, "Expected wire payload (\(wireBytes)B) < 50% of function_call (\(fcBytes)B)")
-        XCTAssertLessThan(wireChars, fcChars / 2, "Expected wire schema+prompt (\(wireChars) chars) < 50% of function_call (\(fcChars) chars)")
+        // Wire payload must be substantially smaller than function_call.
+        XCTAssertLessThan(wireBytes, fcBytes, "Expected wire payload (\(wireBytes)B) < function_call (\(fcBytes)B)")
+        XCTAssertLessThan(wireChars, fcChars, "Expected wire schema+prompt (\(wireChars) chars) < function_call (\(fcChars) chars)")
     }
 
     // MARK: - 3. AgentSession Skydive-Wire Mid-Stream Dispatch, Continuation & A/B Telemetry
@@ -528,7 +507,6 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
 
         let cfg = EnvConfig(values: [
             "SKYDIVE_COMMAND_PROTOCOL": "wire",
-            "SKYDIVE_OUTPUT_AUDIO": "0",
             "SKYDIVE_POINTER_MARKER": "1",
         ])
         let telemetry = TelemetryLogger(
@@ -550,7 +528,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             state: state,
             config: cfg,
             realtime: transport,
-            audio: AudioCaptureEngine(transportProvider: { (.builtIn, .builtIn) }),
+            audio: AudioCaptureEngine(),
             telemetry: telemetry,
             taskStore: store,
             autoSessionRecording: false,
@@ -592,11 +570,11 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         XCTAssertEqual(snapshotAfterFirst[0].1["name"] as? String, "Microsoft Teams")
 
         // 3. Stream second command -> also executes mid-stream BEFORE `.responseDone`!
-        session.dispatchEventForTesting(.assistantTextDelta("click \"周四\"\n"))
+        session.dispatchEventForTesting(.assistantTextDelta("click #12\n"))
         await fulfillment(of: [secondToolExecuted], timeout: 2.0)
 
         // Raw DSL lines must NEVER leak into user-visible `streamingAnswer`, even if `.assistantTextDone` arrives.
-        session.dispatchEventForTesting(.assistantTextDone("say \"正在打开 Teams\"\nopen_app \"Microsoft Teams\"\nclick \"周四\"\n"))
+        session.dispatchEventForTesting(.assistantTextDone("say \"正在打开 Teams\"\nopen_app \"Microsoft Teams\"\nclick #12\n"))
         XCTAssertEqual(state.streamingAnswer, "正在打开 Teams")
         XCTAssertFalse(state.streamingAnswer.contains("open_app"))
         XCTAssertFalse(state.streamingAnswer.contains("click"))
@@ -673,7 +651,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             state: AppState(),
             config: wireCfg,
             realtime: RecordingMockTransport(),
-            audio: AudioCaptureEngine(transportProvider: { (.builtIn, .builtIn) }),
+            audio: AudioCaptureEngine(),
             telemetry: TelemetryLogger(config: wireCfg, enabledOverride: true, keepTextOverride: true, saveScreenshotsOverride: false, eventsFileURL: wireLogURL),
             taskStore: try TaskStore(inMemory: true),
             autoSessionRecording: false,
@@ -686,7 +664,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             state: AppState(),
             config: fcCfg,
             realtime: RecordingMockTransport(),
-            audio: AudioCaptureEngine(transportProvider: { (.builtIn, .builtIn) }),
+            audio: AudioCaptureEngine(),
             telemetry: TelemetryLogger(config: fcCfg, enabledOverride: true, keepTextOverride: true, saveScreenshotsOverride: false, eventsFileURL: fcLogURL),
             taskStore: try TaskStore(inMemory: true),
             autoSessionRecording: false,
@@ -734,136 +712,10 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         ))
 
         XCTAssertLessThan(wireMs, fcMs, "Wire mid-stream dispatch (\(wireMs)ms) must beat function_call (\(fcMs)ms)")
-        XCTAssertLessThan(wireSchemaChars, fcSchemaChars / 2)
+        XCTAssertLessThan(wireSchemaChars, fcSchemaChars)
     }
 
-    // MARK: - 4. GptLiveClient & AgentSession Default Silent Output Audio
-
-    func testGptLiveClientDefaultSilentDropsAllAudioDeltasWhilePreservingTextAndTranscript() async throws {
-        let events = ThreadSafeBox<[RealtimeEvent]>([])
-        // Default config omits SKYDIVE_OUTPUT_AUDIO -> outputAudioEnabled == false.
-        let cfg = EnvConfig(values: [
-            "SKYDIVE_BACKEND": "gptlive",
-            "SKYDIVE_FOUNDRY_PROJECT_ENDPOINT": "https://tip.services.ai.azure.com/api/projects/demo",
-            "SKYDIVE_FOUNDRY_ACCESS_TOKEN": "token-abc",
-        ])
-        XCTAssertFalse(cfg.outputAudioEnabled)
-
-        let client = GptLiveClient(
-            config: cfg,
-            auth: AuthProvider(config: cfg),
-            silenceHeartbeatEnabled: false,
-            outboundSenderOverride: { _ in }
-        )
-        await client.setEventHandler { event in
-            events.withLock { $0.append(event) }
-        }
-
-        let validAudio = makePCM16Data([1500, -1500, 900, -900]).base64EncodedString()
-        // Inject all 3 server audio delta variants (including malformed base64 to prove decode is skipped).
-        await client.injectServerMessageForTesting("{\"type\":\"session.output_audio.delta\",\"delta\":\"\(validAudio)\"}")
-        await client.injectServerMessageForTesting("{\"type\":\"session.output_audio.delta\",\"delta\":\"%%%NOT_BASE64%%%\"}")
-        await client.injectServerMessageForTesting("{\"type\":\"response.event\",\"event\":{\"type\":\"response.output_audio.delta\",\"delta\":\"\(validAudio)\"}}")
-        await client.injectServerMessageForTesting("{\"type\":\"response.event\",\"event\":{\"type\":\"response.audio.delta\",\"delta\":\"\(validAudio)\"}}")
-
-        // Transcript and text events MUST continue flowing normally!
-        await client.injectServerMessageForTesting(#"{"type":"response.event","event":{"type":"response.output_audio_transcript.delta","delta":"语音转写"}}"#)
-        await client.injectServerMessageForTesting(#"{"type":"response.event","event":{"type":"response.output_text.delta","delta":"文字回复"}}"#)
-        await client.injectServerMessageForTesting(#"{"type":"response.event","event":{"type":"response.output_text.done","text":"语音转写文字回复"}}"#)
-
-        let received = events.get()
-        var audioCount = 0
-        var textDeltas: [String] = []
-        var textDones: [String] = []
-        for event in received {
-            switch event {
-            case .assistantAudioDelta: audioCount += 1
-            case .assistantTextDelta(let d): textDeltas.append(d)
-            case .assistantTextDone(let t): textDones.append(t)
-            default: break
-            }
-        }
-
-        XCTAssertEqual(audioCount, 0, "Default silent mode must drop all output_audio deltas without emitting")
-        XCTAssertEqual(textDeltas, ["语音转写", "文字回复"])
-        XCTAssertEqual(textDones, ["语音转写文字回复"])
-    }
-
-    func testGptLiveClientAllowsAudioDeltasWhenOutputAudioExplicitlyEnabled() async throws {
-        let events = ThreadSafeBox<[RealtimeEvent]>([])
-        let cfg = EnvConfig(values: [
-            "SKYDIVE_BACKEND": "gptlive",
-            "SKYDIVE_FOUNDRY_PROJECT_ENDPOINT": "https://tip.services.ai.azure.com/api/projects/demo",
-            "SKYDIVE_FOUNDRY_ACCESS_TOKEN": "token-abc",
-            "SKYDIVE_OUTPUT_AUDIO": "true",
-        ])
-        XCTAssertTrue(cfg.outputAudioEnabled)
-
-        let client = GptLiveClient(
-            config: cfg,
-            auth: AuthProvider(config: cfg),
-            silenceHeartbeatEnabled: false,
-            outboundSenderOverride: { _ in }
-        )
-        await client.setEventHandler { event in
-            events.withLock { $0.append(event) }
-        }
-
-        let pcm = makePCM16Data([1600, -1600, 1200, -1200])
-        await client.injectServerMessageForTesting("{\"type\":\"session.output_audio.delta\",\"delta\":\"\(pcm.base64EncodedString())\"}")
-        await client.injectServerMessageForTesting("{\"type\":\"response.event\",\"event\":{\"type\":\"response.output_audio.delta\",\"delta\":\"\(pcm.base64EncodedString())\"}}")
-
-        let audioChunks = events.get().compactMap { event -> Data? in
-            if case .assistantAudioDelta(let d) = event { return d }
-            return nil
-        }
-        XCTAssertEqual(audioChunks.count, 2)
-        XCTAssertEqual(audioChunks[0], pcm)
-        XCTAssertEqual(audioChunks[1], pcm)
-    }
-
-    @MainActor
-    func testAgentSessionDefaultSilentBlocksPlaybackQueueWhileOptInAllowsIt() throws {
-        let pcm = makePCM16Data(Array(repeating: 2000, count: 480))
-
-        // 1. Default (SKYDIVE_OUTPUT_AUDIO unset -> false): never enqueues audio.
-        let silentAudio = AudioCaptureEngine(transportProvider: { (.builtIn, .builtIn) })
-        let silentState = AppState()
-        let silentSession = AgentSession(
-            state: silentState,
-            config: EnvConfig(values: ["SKYDIVE_BACKEND": "gptlive"]),
-            realtime: RecordingMockTransport(),
-            audio: silentAudio,
-            taskStore: try TaskStore(inMemory: true),
-            autoSessionRecording: false,
-            captureFrameHook: { _ in nil },
-            audioStartHook: {}
-        )
-        silentState.phase = .thinking
-        silentSession.dispatchEventForTesting(.assistantAudioDelta(pcm))
-        XCTAssertEqual(silentAudio.playbackQueue.pendingChunkCount, 0)
-        XCTAssertEqual(silentState.phase, .thinking)
-
-        // 2. Opt-in (SKYDIVE_OUTPUT_AUDIO=1 -> true): enqueues audio normally.
-        let enabledAudio = AudioCaptureEngine(transportProvider: { (.builtIn, .builtIn) })
-        let enabledState = AppState()
-        let enabledSession = AgentSession(
-            state: enabledState,
-            config: EnvConfig(values: ["SKYDIVE_BACKEND": "gptlive", "SKYDIVE_OUTPUT_AUDIO": "1"]),
-            realtime: RecordingMockTransport(),
-            audio: enabledAudio,
-            taskStore: try TaskStore(inMemory: true),
-            autoSessionRecording: false,
-            captureFrameHook: { _ in nil },
-            audioStartHook: {}
-        )
-        enabledState.phase = .thinking
-        enabledSession.dispatchEventForTesting(.assistantAudioDelta(pcm))
-        XCTAssertEqual(enabledAudio.playbackQueue.pendingChunkCount, 1)
-        XCTAssertEqual(enabledState.phase, .responding)
-    }
-
-    // MARK: - 5. PointerMarkerAnnotator & Post-Click Self-Calibration Tests
+    // MARK: - 4. PointerMarkerAnnotator & Post-Click Self-Calibration Tests
 
     func testPointerMarkerAnnotatorDrawsVividRedCrosshairAndWhiteHaloOnWhiteAndBlackImages() throws {
         let targetPoint = CGPoint(x: 220, y: 140)
@@ -980,7 +832,6 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             let postFrame = try makeCapturedFrame(width: 640, height: 400, screenWidth: 1280, screenHeight: 800, r: 255, g: 255, b: 255, thumbByte: 220)
             let postOriginalBytes = Data(postFrame.jpegData)
             let captureCounter = ThreadSafeBox<Int>(0)
-            let clickedPoint = CGPoint(x: 440, y: 280) // maps to image (220, 140)
 
             let transport = RecordingMockTransport()
             let cfg = EnvConfig(values: [
@@ -993,9 +844,10 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
                 state: AppState(),
                 config: cfg,
                 realtime: transport,
-                audio: AudioCaptureEngine(transportProvider: { (.builtIn, .builtIn) }),
+                audio: AudioCaptureEngine(),
                 telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
                 taskStore: try TaskStore(inMemory: true),
+                actionGate: ActionGate(),
                 autoSessionRecording: false,
                 captureFrameHook: { _ in
                     let n = captureCounter.withLock { c -> Int in
@@ -1009,22 +861,15 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
                 clickActionHook: { _, _, _, _ in
                     clickFired.fulfill()
                 },
-                groundElementHook: { _, _, _, _, _, _, _, _, _ in
-                    GroundedPoint(
-                        screenPoint: clickedPoint,
-                        bounds: nil,
-                        source: "test_grounder"
-                    )
-                },
                 frontmostAppHook: { (name: "Microsoft Teams", bundleID: "com.microsoft.teams2", pid: 4242) },
                 activeWindowHook: { _ in CGRect(x: 0, y: 0, width: 1280, height: 800) }
             )
 
             session.dispatchEventForTesting(.responseCreated)
             if mode == .functionCall {
-                session.dispatchEventForTesting(.functionCall(callID: "call_click_1", name: "click", argumentsJSON: #"{"target":"周四"}"#))
+                session.dispatchEventForTesting(.functionCall(callID: "call_click_1", name: "click", argumentsJSON: #"{"x":220,"y":140}"#))
             } else {
-                session.dispatchEventForTesting(.assistantTextDelta("click \"周四\"\n"))
+                session.dispatchEventForTesting(.assistantTextDelta("click 220 140\n"))
             }
 
             await fulfillment(of: [clickFired], timeout: 3.0)

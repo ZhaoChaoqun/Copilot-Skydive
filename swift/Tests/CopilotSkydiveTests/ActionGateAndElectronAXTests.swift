@@ -606,6 +606,7 @@ final class ActionGateAndElectronAXTests: XCTestCase {
 
         let session = AgentSession(
             state: state,
+            config: EnvConfig(values: ["SKYDIVE_BACKEND": "voicelive"]),
             realtime: transport,
             telemetry: TelemetryLogger(enabledOverride: false),
             actionGate: gate,
@@ -696,10 +697,9 @@ final class ActionGateAndElectronAXTests: XCTestCase {
         XCTAssertTrue(instructions.contains("Anti-duplicate-click rule"))
     }
 
-    // MARK: - Top 3.2: 1600px high-detail capture resolution & see_screen tool default
+    // MARK: - Top 3.2: 1600px high-detail capture resolution
 
-    @MainActor
-    func testHighDetail1600pxCaptureParametersAndSeeScreenDefault() async throws {
+    func testHighDetail1600pxCaptureParameters() {
         XCTAssertEqual(ScreenCaptureManager.defaultMaxWidth, 1280)
         XCTAssertEqual(ScreenCaptureManager.highDetailMaxWidth, 1600)
         XCTAssertEqual(CaptureQualityMode.standard.maxWidth, 1280)
@@ -748,59 +748,5 @@ final class ActionGateAndElectronAXTests: XCTestCase {
         let backScreen = geom.backingToScreen(pixelX: backingPx.x, pixelY: backingPx.y)
         XCTAssertEqual(backScreen.x, screenPt.x, accuracy: 0.5)
         XCTAssertEqual(backScreen.y, screenPt.y, accuracy: 0.5)
-
-        // AgentSession.resolveSeeScreenMaxWidth defaults to 1600px
-        XCTAssertEqual(AgentSession.resolveSeeScreenMaxWidth(detail: nil, explicitMaxWidth: nil), 1600)
-        XCTAssertEqual(AgentSession.resolveSeeScreenMaxWidth(detail: "high", explicitMaxWidth: nil), 1600)
-        XCTAssertEqual(AgentSession.resolveSeeScreenMaxWidth(detail: "standard", explicitMaxWidth: nil), 1280)
-        XCTAssertEqual(AgentSession.resolveSeeScreenMaxWidth(detail: nil, explicitMaxWidth: 1600), 1600)
-        XCTAssertEqual(AgentSession.resolveSeeScreenMaxWidth(detail: nil, explicitMaxWidth: 4000), 1920) // clamped to 1920 max
-
-        // Verify see_screen tool schema exposes detail / max_width and executes 1600px capture
-        let seeScreenSchema = ToolSchemas.realtimeTools().first { ($0["name"] as? String) == "see_screen" }
-        let paramsObj = seeScreenSchema?["parameters"] as? [String: Any]
-        let props = paramsObj?["properties"] as? [String: Any] ?? [:]
-        XCTAssertNotNil(props["detail"])
-        XCTAssertNotNil(props["max_width"])
-
-        let state = AppState()
-        let transport = GateTestRealtimeTransport()
-        let gate = ActionGate(initialGeneration: 5)
-        let requestedWidths = LockedBox<[Int]>([])
-
-        let session = AgentSession(
-            state: state,
-            realtime: transport,
-            telemetry: TelemetryLogger(enabledOverride: false),
-            actionGate: gate,
-            captureFrameWithWidthHook: { _, width in
-                requestedWidths.mutate { $0.append(width) }
-                return makeTestFrame(generation: gate.currentGeneration, imageWidth: width, imageHeight: 1000)
-            },
-            frontmostAppProvider: { AppIdentity(name: "Microsoft Teams", bundleID: "com.microsoft.teams2", pid: 4201) }
-        )
-
-        session.dispatchEventForTesting(.responseCreated)
-        session.dispatchEventForTesting(.functionCall(callID: "call-see-1600", name: "see_screen", argumentsJSON: "{}"))
-        session.dispatchEventForTesting(.responseDone)
-
-        for _ in 0..<40 {
-            let outputs = await transport.toolOutputs
-            if outputs.count == 1 { break }
-            try? await Task.sleep(nanoseconds: 25_000_000)
-        }
-
-        XCTAssertEqual(requestedWidths.value, [1600])
-        let outputs = await transport.toolOutputs
-        XCTAssertEqual(outputs.count, 1)
-        XCTAssertTrue(outputs[0].hasJPEG)
-        let jsonObj = try XCTUnwrap(
-            JSONSerialization.jsonObject(with: Data(outputs[0].outputJSON.utf8)) as? [String: Any]
-        )
-        XCTAssertEqual(jsonObj["ok"] as? Bool, true)
-        XCTAssertEqual(jsonObj["requested_max_width"] as? Int, 1600)
-        XCTAssertEqual(jsonObj["image_width"] as? Int, 1600)
-        XCTAssertEqual(jsonObj["frame_generation"] as? Int, 5)
-        XCTAssertTrue((jsonObj["app_shortcuts"] as? String)?.contains("Cmd+4") == true)
     }
 }

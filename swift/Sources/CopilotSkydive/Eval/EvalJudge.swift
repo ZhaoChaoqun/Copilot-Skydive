@@ -24,8 +24,9 @@ public final class EvalJudge: @unchecked Sendable {
            !explicit.isEmpty {
             return explicit
         }
-        if let firstGrounder = CloudGrounder.resolveDeployments(from: config.grounderDeployment).first {
-            return firstGrounder
+        let responses = config.responsesModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !responses.isEmpty {
+            return responses
         }
         return "gpt-5.4"
     }

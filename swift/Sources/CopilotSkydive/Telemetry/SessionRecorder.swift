@@ -376,7 +376,7 @@ public final class SessionRecorder: @unchecked Sendable {
         self.config = config
         self.telemetry = telemetry
         self.backend = backend ?? config.backend
-        self.grounder = grounder ?? config.grounderDeployment
+        self.grounder = grounder
         self.recordingEnabledOverride = recordingEnabledOverride
         self.allowInTestEnvironment = allowInTestEnvironment
         self.gracefulStopTimeout = max(0.1, gracefulStopTimeout)

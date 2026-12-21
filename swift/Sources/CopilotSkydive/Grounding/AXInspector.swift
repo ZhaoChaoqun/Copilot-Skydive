@@ -1043,7 +1043,7 @@ public final class AXInspector: @unchecked Sendable {
 
     public static func formatElements(_ elements: [UIElementInfo], limit: Int = 80) -> String {
         if elements.isEmpty {
-            return "(No AX interactive elements found; ensure Accessibility permission is enabled or use visual target/OCR.)"
+            return "(No AX interactive elements found; ensure Accessibility permission is enabled or use pixel coordinates.)"
         }
         return elements.prefix(limit).map { formatSingleElement($0) }.joined(separator: "\n")
     }
@@ -1248,6 +1248,71 @@ public final class AXInspector: @unchecked Sendable {
 
         dfs(initial, depth: 0)
         return bestLeaf ?? bestAny
+    }
+
+    /// Lightweight structured snapshot of the single AX control returned by an O(1) point query.
+    public struct PointElementInfo: Equatable, Sendable {
+        public let role: String
+        public let label: String
+        public let appName: String
+        public let pid: pid_t
+
+        public init(role: String, label: String, appName: String, pid: pid_t) {
+            self.role = role
+            self.label = label
+            self.appName = appName
+            self.pid = pid
+        }
+
+        /// Concise single-line label suitable for returning in a click tool's `landed_on` field.
+        public var formatted: String {
+            let shortRole = role.replacingOccurrences(of: "AX", with: "")
+            let trimmedLabel = label.trimmingCharacters(in: .whitespacesAndNewlines)
+            let base: String
+            if trimmedLabel.isEmpty {
+                base = shortRole.isEmpty ? "Unknown" : shortRole
+            } else {
+                base = "\(shortRole.isEmpty ? "Element" : shortRole) \"\(String(trimmedLabel.prefix(60)))\""
+            }
+            if !appName.isEmpty {
+                return "\(base) (\(appName))"
+            }
+            return base
+        }
+    }
+
+    /// Lightweight ~1ms O(1) single-point AX lookup using `AXUIElementCopyElementAtPosition`.
+    /// Performs zero tree walk / DFS and zero OCR/cloud calls so pure pixel clicks can report
+    /// what control they landed on (`landed_on`) with negligible overhead.
+    public func elementAtScreenPoint(x: Double, y: Double) -> PointElementInfo? {
+        guard AXIsProcessTrusted(), x.isFinite, y.isFinite else { return nil }
+        let sysWide = AXUIElementCreateSystemWide()
+        Self.applyMessagingTimeout(sysWide)
+        var hit: AXUIElement?
+        guard AXUIElementCopyElementAtPosition(sysWide, Float(x), Float(y), &hit) == .success,
+              let el = hit else {
+            return nil
+        }
+        Self.applyMessagingTimeout(el)
+
+        var pid: pid_t = 0
+        AXUIElementGetPid(el, &pid)
+        let role = copyStringAttr(el, kAXRoleAttribute) ?? ""
+        let label = [
+            copyStringAttr(el, kAXTitleAttribute),
+            copyStringAttr(el, kAXDescriptionAttribute),
+            copyStringAttr(el, kAXValueAttribute)
+        ]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first(where: { !$0.isEmpty }) ?? ""
+        let appName = pid > 0 ? (NSRunningApplication(processIdentifier: pid)?.localizedName ?? "") : ""
+        guard !role.isEmpty || !label.isEmpty || !appName.isEmpty else { return nil }
+        return PointElementInfo(role: role, label: label, appName: appName, pid: pid)
+    }
+
+    /// Convenience formatted `landed_on` string for O(1) single-point AX verification.
+    public func landedElementSummary(at screenPoint: CGPoint) -> String? {
+        elementAtScreenPoint(x: Double(screenPoint.x), y: Double(screenPoint.y))?.formatted
     }
 
     /// Probes which AX element exists at a global top-left screen coordinate (for closed-loop `hit_element` verification),

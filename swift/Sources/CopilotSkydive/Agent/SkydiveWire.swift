@@ -2,7 +2,7 @@ import Foundation
 
 /// A single parsed line from the `Skydive-Wire v1` line-streaming command protocol.
 /// Every executable command translates cleanly to an existing Copilot Skydive tool call so
-/// OS execution, `ElementGrounder`, `ActionGate`, `InterruptGuard`, and `TelemetryLogger`
+/// OS execution, `CoordinateResolver`, `ActionGate`, `InterruptGuard`, and `TelemetryLogger`
 /// are reused with zero duplication.
 public enum SkydiveWireCommand: Equatable, Sendable {
     case tool(rawLine: String, verb: String, toolName: String, argumentsJSON: String)
@@ -151,26 +151,11 @@ public struct SkydiveWireStreamParser: Sendable {
         case "open_url":
             return parseOpenURL(rawLine: cleaned, tailTokens: tailTokens)
 
-        case "focus_window":
-            return parseFocusWindow(rawLine: cleaned, tailTokens: tailTokens)
-
-        case "list_windows":
-            return makeTool(rawLine: cleaned, verb: "list_windows", toolName: "manage_windows", args: ["action": "list"])
-
-        case "menu":
-            return parseMenu(rawLine: cleaned, tailTokens: tailTokens)
-
         case "wait":
             return parseWait(rawLine: cleaned, tailTokens: tailTokens)
 
-        case "see_screen":
-            return parseSeeScreen(rawLine: cleaned, tailTokens: tailTokens)
-
         case "inspect_ui":
             return parseInspectUI(rawLine: cleaned, tailTokens: tailTokens)
-
-        case "read_text":
-            return parseReadText(rawLine: cleaned, tailTokens: tailTokens)
 
         case "highlight":
             return parseHighlight(rawLine: cleaned, tailTokens: tailTokens)
@@ -208,7 +193,7 @@ public struct SkydiveWireStreamParser: Sendable {
 
     private static func parseClick(verb: String, rawLine: String, tailTokens: [Token]) -> SkydiveWireCommand? {
         let parsed = splitFlags(tailTokens, recognizedKeys: [
-            "button", "count", "clicks", "mod", "mods", "modifiers", "escalate", "id", "element_id", "target", "x", "y"
+            "button", "count", "clicks", "mod", "mods", "modifiers", "id", "element_id", "x", "y"
         ])
         var args: [String: Any] = [:]
 
@@ -233,42 +218,38 @@ public struct SkydiveWireStreamParser: Sendable {
                 args["modifiers"] = mods
             }
         }
-        if let rawEsc = parsed.flags["escalate"], let esc = parseBool(rawEsc) {
-            args["escalate"] = esc
-        }
         if let rawID = parsed.flags["element_id"] ?? parsed.flags["id"], let id = parseElementID(rawID) {
             args["element_id"] = id
         }
-        if let rawTarget = parsed.flags["target"], !rawTarget.isEmpty {
-            args["target"] = rawTarget
-        }
-        if let rawX = parsed.flags["x"], let x = Double(rawX),
-           let rawY = parsed.flags["y"], let y = Double(rawY) {
-            args["x"] = x
-            args["y"] = y
+        if let rawX = parsed.flags["x"], let rawY = parsed.flags["y"] {
+            if let x = Double(rawX), let y = Double(rawY) {
+                args["x"] = x
+                args["y"] = y
+            } else if CoordinateSpec.parse(xToken: rawX, yToken: rawY) != nil {
+                args["x"] = rawX
+                args["y"] = rawY
+            }
         }
 
         let pos = parsed.positionals
-        if args["element_id"] == nil && args["target"] == nil && args["x"] == nil {
+        if args["element_id"] == nil && args["x"] == nil {
             if pos.count == 1, !pos[0].wasQuoted, let id = parseElementID(pos[0].text) {
                 args["element_id"] = id
             } else if pos.count == 1, !pos[0].wasQuoted, let pair = parseCoordPair(pos[0].text) {
                 args["x"] = pair.x
                 args["y"] = pair.y
-            } else if pos.count == 2,
-                      !pos[0].wasQuoted, !pos[1].wasQuoted,
-                      let x = Double(pos[0].text), let y = Double(pos[1].text) {
-                args["x"] = x
-                args["y"] = y
-            } else if !pos.isEmpty {
-                let targetText = pos.map(\.text).joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
-                if !targetText.isEmpty {
-                    args["target"] = targetText
+            } else if pos.count == 2, !pos[0].wasQuoted, !pos[1].wasQuoted {
+                if let x = Double(pos[0].text), let y = Double(pos[1].text) {
+                    args["x"] = x
+                    args["y"] = y
+                } else if CoordinateSpec.parse(xToken: pos[0].text, yToken: pos[1].text) != nil {
+                    args["x"] = pos[0].text
+                    args["y"] = pos[1].text
                 }
             }
         }
 
-        guard args["element_id"] != nil || args["target"] != nil || (args["x"] != nil && args["y"] != nil) else {
+        guard args["element_id"] != nil || (args["x"] != nil && args["y"] != nil) else {
             return nil
         }
         return makeTool(rawLine: rawLine, verb: verb, toolName: "click", args: args)
@@ -324,7 +305,7 @@ public struct SkydiveWireStreamParser: Sendable {
     }
 
     private static func parseScroll(rawLine: String, tailTokens: [Token]) -> SkydiveWireCommand? {
-        let parsed = splitFlags(tailTokens, recognizedKeys: ["dx", "dy", "at", "target", "x", "y"])
+        let parsed = splitFlags(tailTokens, recognizedKeys: ["dx", "dy", "at", "x", "y"])
         var args: [String: Any] = [:]
         var dx: Int? = parsed.flags["dx"].flatMap { Int($0) ?? Double($0).map { Int($0.rounded()) } }
         var dy: Int? = parsed.flags["dy"].flatMap { Int($0) ?? Double($0).map { Int($0.rounded()) } }
@@ -345,12 +326,6 @@ public struct SkydiveWireStreamParser: Sendable {
         args["dx"] = dx ?? 0
         args["dy"] = dy ?? 320
 
-        if let target = parsed.flags["target"], !target.isEmpty {
-            args["target"] = target
-        } else if let quoted = pos.first(where: \.wasQuoted), !quoted.text.isEmpty {
-            args["target"] = quoted.text
-        }
-
         if let atRaw = parsed.flags["at"], let pair = parseCoordPair(atRaw) {
             args["x"] = pair.x
             args["y"] = pair.y
@@ -365,7 +340,7 @@ public struct SkydiveWireStreamParser: Sendable {
 
     private static func parseDrag(rawLine: String, tailTokens: [Token]) -> SkydiveWireCommand? {
         let parsed = splitFlags(tailTokens, recognizedKeys: [
-            "from_x", "from_y", "to_x", "to_y", "from_target", "to_target", "from", "to"
+            "from_x", "from_y", "to_x", "to_y", "from", "to"
         ])
         var args: [String: Any] = [:]
 
@@ -377,17 +352,14 @@ public struct SkydiveWireStreamParser: Sendable {
             args["from_y"] = fy
             args["to_x"] = tx
             args["to_y"] = ty
-        } else if let fromT = parsed.flags["from_target"] ?? parsed.flags["from"],
-                  let toT = parsed.flags["to_target"] ?? parsed.flags["to"] {
-            if let p1 = parseCoordPair(fromT), let p2 = parseCoordPair(toT) {
-                args["from_x"] = p1.x
-                args["from_y"] = p1.y
-                args["to_x"] = p2.x
-                args["to_y"] = p2.y
-            } else {
-                args["from_target"] = fromT
-                args["to_target"] = toT
-            }
+        } else if let fromT = parsed.flags["from"],
+                  let toT = parsed.flags["to"],
+                  let p1 = parseCoordPair(fromT),
+                  let p2 = parseCoordPair(toT) {
+            args["from_x"] = p1.x
+            args["from_y"] = p1.y
+            args["to_x"] = p2.x
+            args["to_y"] = p2.y
         } else {
             let pos = parsed.positionals
             if pos.count == 4,
@@ -397,23 +369,18 @@ public struct SkydiveWireStreamParser: Sendable {
                 args["from_y"] = y1
                 args["to_x"] = x2
                 args["to_y"] = y2
-            } else if pos.count == 2 {
-                if !pos[0].wasQuoted, !pos[1].wasQuoted,
-                   let p1 = parseCoordPair(pos[0].text), let p2 = parseCoordPair(pos[1].text) {
-                    args["from_x"] = p1.x
-                    args["from_y"] = p1.y
-                    args["to_x"] = p2.x
-                    args["to_y"] = p2.y
-                } else {
-                    args["from_target"] = pos[0].text
-                    args["to_target"] = pos[1].text
-                }
+            } else if pos.count == 2,
+                      !pos[0].wasQuoted, !pos[1].wasQuoted,
+                      let p1 = parseCoordPair(pos[0].text), let p2 = parseCoordPair(pos[1].text) {
+                args["from_x"] = p1.x
+                args["from_y"] = p1.y
+                args["to_x"] = p2.x
+                args["to_y"] = p2.y
             }
         }
 
         let hasCoords = args["from_x"] != nil && args["from_y"] != nil && args["to_x"] != nil && args["to_y"] != nil
-        let hasTargets = args["from_target"] != nil && args["to_target"] != nil
-        guard hasCoords || hasTargets else { return nil }
+        guard hasCoords else { return nil }
         return makeTool(rawLine: rawLine, verb: "drag", toolName: "drag", args: args)
     }
 
@@ -431,52 +398,6 @@ public struct SkydiveWireStreamParser: Sendable {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !url.isEmpty else { return nil }
         return makeTool(rawLine: rawLine, verb: "open_url", toolName: "open_url", args: ["url": url])
-    }
-
-    private static func parseFocusWindow(rawLine: String, tailTokens: [Token]) -> SkydiveWireCommand? {
-        let parsed = splitFlags(tailTokens, recognizedKeys: ["app", "name", "title"])
-        var args: [String: Any] = ["action": "focus"]
-        if let app = parsed.flags["app"] ?? parsed.flags["name"], !app.isEmpty {
-            args["app"] = app
-        } else if let firstPos = parsed.positionals.first, !firstPos.text.isEmpty {
-            args["app"] = firstPos.text
-        }
-        if let title = parsed.flags["title"], !title.isEmpty {
-            args["title"] = title
-        } else if parsed.positionals.count >= 2 && !parsed.positionals[1].text.isEmpty {
-            args["title"] = parsed.positionals[1].text
-        }
-        guard args["app"] != nil || args["title"] != nil else { return nil }
-        return makeTool(rawLine: rawLine, verb: "focus_window", toolName: "manage_windows", args: args)
-    }
-
-    private static func parseMenu(rawLine: String, tailTokens: [Token]) -> SkydiveWireCommand? {
-        let parsed = splitFlags(tailTokens, recognizedKeys: ["app", "path"])
-        var app: String? = parsed.flags["app"]
-        let rawPath: String
-        if let explicitPath = parsed.flags["path"], !explicitPath.isEmpty {
-            rawPath = explicitPath
-        } else if parsed.positionals.count >= 2 {
-            app = app ?? parsed.positionals[0].text
-            rawPath = parsed.positionals.dropFirst().map(\.text).joined(separator: ">")
-        } else if let first = parsed.positionals.first {
-            rawPath = first.text
-        } else {
-            return nil
-        }
-
-        let segments = rawPath
-            .replacingOccurrences(of: "→", with: ">")
-            .split(separator: ">")
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-        guard !segments.isEmpty else { return nil }
-
-        var args: [String: Any] = ["path": segments]
-        if let app = app?.trimmingCharacters(in: .whitespacesAndNewlines), !app.isEmpty {
-            args["app"] = app
-        }
-        return makeTool(rawLine: rawLine, verb: "menu", toolName: "menu_action", args: args)
     }
 
     private static func parseWait(rawLine: String, tailTokens: [Token]) -> SkydiveWireCommand? {
@@ -505,26 +426,6 @@ public struct SkydiveWireStreamParser: Sendable {
         return makeTool(rawLine: rawLine, verb: "wait", toolName: "wait", args: ["seconds": clamped])
     }
 
-    private static func parseSeeScreen(rawLine: String, tailTokens: [Token]) -> SkydiveWireCommand? {
-        let parsed = splitFlags(tailTokens, recognizedKeys: ["detail", "reason", "max_width", "around_cursor"])
-        var args: [String: Any] = [:]
-        if let detail = parsed.flags["detail"]?.lowercased(), ["standard", "high"].contains(detail) {
-            args["detail"] = detail
-        } else if let pos = parsed.positionals.first?.text.lowercased(), ["standard", "high"].contains(pos) {
-            args["detail"] = pos
-        }
-        if let reason = parsed.flags["reason"], !reason.isEmpty {
-            args["reason"] = reason
-        }
-        if let maxW = parsed.flags["max_width"].flatMap(Int.init) {
-            args["max_width"] = maxW
-        }
-        if let around = parsed.flags["around_cursor"].flatMap(parseBool) {
-            args["around_cursor"] = around
-        }
-        return makeTool(rawLine: rawLine, verb: "see_screen", toolName: "see_screen", args: args)
-    }
-
     private static func parseInspectUI(rawLine: String, tailTokens: [Token]) -> SkydiveWireCommand? {
         let parsed = splitFlags(tailTokens, recognizedKeys: ["app", "limit"])
         var args: [String: Any] = [:]
@@ -547,46 +448,64 @@ public struct SkydiveWireStreamParser: Sendable {
         return makeTool(rawLine: rawLine, verb: "inspect_ui", toolName: "inspect_ui", args: args)
     }
 
-    private static func parseReadText(rawLine: String, tailTokens: [Token]) -> SkydiveWireCommand? {
-        let parsed = splitFlags(tailTokens, recognizedKeys: ["scan"])
-        var args: [String: Any] = [:]
-        if let scan = parsed.flags["scan"]?.lowercased(), ["viewport", "full"].contains(scan) {
-            args["scan"] = scan
-        } else if let first = parsed.positionals.first?.text.lowercased(), ["viewport", "full"].contains(first) {
-            args["scan"] = first
-        }
-        return makeTool(rawLine: rawLine, verb: "read_text", toolName: "read_text", args: args)
-    }
-
     private static func parseHighlight(rawLine: String, tailTokens: [Token]) -> SkydiveWireCommand? {
-        let parsed = splitFlags(tailTokens, recognizedKeys: ["id", "element_id", "target", "caption", "label"])
+        let parsed = splitFlags(tailTokens, recognizedKeys: ["id", "element_id", "x", "y", "width", "height", "caption", "label"])
         var args: [String: Any] = [:]
         if let rawID = parsed.flags["element_id"] ?? parsed.flags["id"], let id = parseElementID(rawID) {
             args["element_id"] = id
         }
-        if let target = parsed.flags["target"], !target.isEmpty {
-            args["target"] = target
+        if let x = parsed.flags["x"].flatMap(Double.init),
+           let y = parsed.flags["y"].flatMap(Double.init) {
+            args["x"] = x
+            args["y"] = y
+        }
+        if let w = parsed.flags["width"].flatMap(Double.init) {
+            args["width"] = w
+        }
+        if let h = parsed.flags["height"].flatMap(Double.init) {
+            args["height"] = h
         }
         if let caption = parsed.flags["caption"] ?? parsed.flags["label"], !caption.isEmpty {
             args["caption"] = caption
         }
 
         let pos = parsed.positionals
-        if args["element_id"] == nil && args["target"] == nil, let first = pos.first {
+        if args["element_id"] == nil && args["x"] == nil, let first = pos.first {
             if !first.wasQuoted, let id = parseElementID(first.text) {
                 args["element_id"] = id
-            } else if !first.text.isEmpty {
-                args["target"] = first.text
-            }
-            if args["caption"] == nil && pos.count >= 2 {
-                let cap = pos.dropFirst().map(\.text).joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
-                if !cap.isEmpty {
-                    args["caption"] = cap
+                if args["caption"] == nil && pos.count >= 2 {
+                    let cap = pos.dropFirst().map(\.text).joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !cap.isEmpty {
+                        args["caption"] = cap
+                    }
+                }
+            } else if pos.count >= 4,
+                      let x = Double(pos[0].text), let y = Double(pos[1].text),
+                      let w = Double(pos[2].text), let h = Double(pos[3].text) {
+                args["x"] = x
+                args["y"] = y
+                args["width"] = w
+                args["height"] = h
+                if args["caption"] == nil && pos.count >= 5 {
+                    let cap = pos.dropFirst(4).map(\.text).joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !cap.isEmpty {
+                        args["caption"] = cap
+                    }
+                }
+            } else if pos.count >= 2,
+                      let x = Double(pos[0].text), let y = Double(pos[1].text) {
+                args["x"] = x
+                args["y"] = y
+                if args["caption"] == nil && pos.count >= 3 {
+                    let cap = pos.dropFirst(2).map(\.text).joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !cap.isEmpty {
+                        args["caption"] = cap
+                    }
                 }
             }
         }
 
-        guard args["element_id"] != nil || args["target"] != nil else { return nil }
+        guard args["element_id"] != nil || (args["x"] != nil && args["y"] != nil) else { return nil }
         return makeTool(rawLine: rawLine, verb: "highlight", toolName: "highlight", args: args)
     }
 
@@ -806,25 +725,24 @@ public enum SkydiveWire {
         Commands execute immediately as each newline streams.
 
         VERBS:
-        - click #12 | click "Label" | click 610 420   (optional: button=right count=2 mod=cmd+shift)
-        - double_click <target> | right_click <target>
+        - click 610 420 | click 0.5 0.25 | click #12   (optional: button=right count=2 mod=cmd+shift)
+        - double_click <x y|#id> | right_click <x y|#id>
         - type "text" [submit=true] | type_submit "text"
         - hotkey cmd+e | press return [repeat=2]
         - scroll dy=-400 [dx=0 at=610,420] | scroll 0 -400
         - drag x1 y1 x2 y2
-        - open_app "Microsoft Teams" | open_url "https://..."
-        - focus_window "Teams" [title="..."]
-        - menu "Safari" "File>New Tab"
+        - open_app "Microsoft Teams"   (Fail-Open: if installed=false, switch to a running browser or open web app via open_url)
+        - open_url "https://..."
         - wait 250   (milliseconds; 50–3000)
-        - see_screen [detail=high] | inspect_ui ["App"]
-        - highlight #12 | highlight "Label" caption="..." | clear_annotations
+        - inspect_ui ["App"]
+        - highlight #12 | highlight x y w h caption="..." | clear_annotations
         - say "面向用户的简短中文回复"   (HUD text only, never spoken)
         - done ["完成总结"]   (MUST end turn when no more actions are needed)
 
         RULES:
-        - Prefer `hotkey` / `inspect_ui` + `click #id` / semantic `click "Label"` over raw pixels.
+        - Prefer `hotkey`, direct native pixel/normalized `click x y`, or `inspect_ui` + `click #id`.
         - Never emit `done` in the same response if you still need to inspect the `[WIRE_RESULTS]` screenshot.
-        - Post-click screenshots may show a RED CROSSHAIR reticle at where the last click landed; if it missed the intended target, self-correct on the next turn.
+        - Post-click screenshots show a RED CROSSHAIR reticle at where the last click landed plus `landed_on` AX feedback; if it missed, self-correct on the next turn.
         """
     }
 
