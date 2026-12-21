@@ -366,6 +366,248 @@ final class AudioAECAndGptLiveClientTests: XCTestCase {
         XCTAssertEqual(afterFlush.playbackSnapshot.flushCount, 1)
     }
 
+    // MARK: Multi-Channel Capture Normalization (VPIO 9ch Regression) & Silence Watchdog Tests
+
+    private func makeNineChannelDeinterleavedVPIOFormat(sampleRate: Double = 48000.0) throws -> AVAudioFormat {
+        let layout = try XCTUnwrap(AVAudioChannelLayout(layoutTag: kAudioChannelLayoutTag_Unknown | 9))
+        return AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: sampleRate,
+            interleaved: false,
+            channelLayout: layout
+        )
+    }
+
+    private func pcm16Stats(_ pcm16Data: Data) -> (sampleCount: Int, maxAbs: Int, nonZeroRatio: Double) {
+        let sampleCount = pcm16Data.count / MemoryLayout<Int16>.size
+        guard sampleCount > 0 else { return (0, 0, 0) }
+        var maxAbs = 0
+        var nonZero = 0
+        pcm16Data.withUnsafeBytes { raw in
+            for i in 0..<sampleCount {
+                let sample = raw.loadUnaligned(fromByteOffset: i * MemoryLayout<Int16>.size, as: Int16.self)
+                let mag = Int(abs(Int32(sample)))
+                if mag > 0 { nonZero += 1 }
+                if mag > maxAbs { maxAbs = mag }
+            }
+        }
+        return (sampleCount, maxAbs, Double(nonZero) / Double(sampleCount))
+    }
+
+    func testNineChannelDeinterleavedVPIOBufferConvertsToNonZero24kHzMonoPCM16() throws {
+        // Matches macOS AUVPAggregate post-VoiceProcessingIO input format on Apple Silicon MacBook Pro:
+        // 9 ch, 48000 Hz, Float32, deinterleaved, unknown 9-channel layout (raw AVAudioConverter outputs all zeros).
+        let nineChFormat = try makeNineChannelDeinterleavedVPIOFormat(sampleRate: 48000.0)
+        XCTAssertEqual(nineChFormat.channelCount, 9)
+        XCTAssertEqual(nineChFormat.sampleRate, 48000.0)
+        XCTAssertEqual(nineChFormat.commonFormat, .pcmFormatFloat32)
+        XCTAssertFalse(nineChFormat.isInterleaved)
+        XCTAssertEqual(nineChFormat.channelLayout?.layoutTag, kAudioChannelLayoutTag_Unknown | 9)
+
+        let frameCount: AVAudioFrameCount = 4800 // 100 ms @ 48 kHz
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: nineChFormat, frameCapacity: frameCount))
+        buffer.frameLength = frameCount
+
+        let channelPtrs = try XCTUnwrap(buffer.floatChannelData)
+        let freq: Double = 440.0
+        let amp: Float = 0.25
+        for ch in 0..<9 {
+            let dst = channelPtrs[ch]
+            for i in 0..<Int(frameCount) {
+                dst[i] = amp * Float(sin(2.0 * Double.pi * freq * Double(i) / 48000.0))
+            }
+        }
+
+        let captureConverter = try AudioCaptureEngine.makeCaptureConverter(from: nineChFormat)
+        XCTAssertTrue(captureConverter.extractsChannel0MonoFloat32)
+        XCTAssertEqual(captureConverter.converterInputFormat.channelCount, 1)
+        XCTAssertEqual(captureConverter.converterInputFormat.sampleRate, 48000.0)
+        XCTAssertFalse(captureConverter.converterInputFormat.isInterleaved)
+
+        let pcmData = try XCTUnwrap(
+            AudioCaptureEngine.convertCaptureBufferToPCM16(buffer, using: captureConverter)
+        )
+        let stats = pcm16Stats(pcmData)
+        XCTAssertGreaterThan(stats.sampleCount, 2000)
+        XCTAssertGreaterThan(stats.maxAbs, 4000, "Expected strong PCM16 peak (~8192 for amp=0.25), got \(stats.maxAbs)")
+        XCTAssertGreaterThan(stats.nonZeroRatio, 0.90)
+        XCTAssertEqual(AudioCaptureEngine.maxAbsPCM16(pcmData), stats.maxAbs)
+
+        // End-to-end check through AudioCaptureEngine.processInputBuffer: emits non-zero 100ms chunks & no zero-PCM warning.
+        let engine = AudioCaptureEngine(transportProvider: { (.builtIn, .builtIn) })
+        let emittedChunks = ThreadSafeArray<Data>()
+        let diagnostics = ThreadSafeArray<(String, [String: String])>()
+        engine.onPCMChunk = { emittedChunks.append($0) }
+        engine.onAudioDiagnostic = { event, fields in diagnostics.append((event, fields)) }
+
+        let freshConverter = try AudioCaptureEngine.makeCaptureConverter(from: nineChFormat)
+        engine.processInputBuffer(buffer, captureConverter: freshConverter, vpEnabled: true)
+        engine.processInputBuffer(buffer, captureConverter: freshConverter, vpEnabled: true)
+
+        let chunks = emittedChunks.snapshot()
+        XCTAssertGreaterThanOrEqual(chunks.count, 1)
+        XCTAssertEqual(chunks[0].count, AudioCaptureEngine.chunkBytes)
+        XCTAssertGreaterThan(AudioCaptureEngine.maxAbsPCM16(chunks[0]), 4000)
+        XCTAssertTrue(diagnostics.snapshot().isEmpty)
+    }
+
+    func testMonoAndTwoChannelInterleavedFloat32CaptureConversionAndMetering() throws {
+        let frameCount: AVAudioFrameCount = 4800 // 100 ms @ 48 kHz
+        let freq: Double = 440.0
+        let amp: Float = 0.25
+
+        // 1. Standard 1-channel 48 kHz Float32
+        let monoFormat = try XCTUnwrap(AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: 48000.0,
+            channels: 1,
+            interleaved: false
+        ))
+        let monoBuffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: monoFormat, frameCapacity: frameCount))
+        monoBuffer.frameLength = frameCount
+        let monoPtr = try XCTUnwrap(monoBuffer.floatChannelData?[0])
+        for i in 0..<Int(frameCount) {
+            monoPtr[i] = amp * Float(sin(2.0 * Double.pi * freq * Double(i) / 48000.0))
+        }
+
+        let monoConverter = try AudioCaptureEngine.makeCaptureConverter(from: monoFormat)
+        XCTAssertFalse(monoConverter.extractsChannel0MonoFloat32)
+        let monoPCM = try XCTUnwrap(
+            AudioCaptureEngine.convertCaptureBufferToPCM16(monoBuffer, using: monoConverter)
+        )
+        let monoStats = pcm16Stats(monoPCM)
+        XCTAssertGreaterThan(monoStats.sampleCount, 2000)
+        XCTAssertGreaterThan(monoStats.maxAbs, 4000)
+        XCTAssertGreaterThan(monoStats.nonZeroRatio, 0.90)
+
+        // 2. 2-channel interleaved 48 kHz Float32 (signal on ch0, silence on ch1)
+        let stereoInterleavedFormat = try XCTUnwrap(AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: 48000.0,
+            channels: 2,
+            interleaved: true
+        ))
+        let stereoBuffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: stereoInterleavedFormat, frameCapacity: frameCount))
+        stereoBuffer.frameLength = frameCount
+        let interleavedPtr = try XCTUnwrap(stereoBuffer.floatChannelData?[0])
+        for i in 0..<Int(frameCount) {
+            interleavedPtr[i * 2] = amp * Float(sin(2.0 * Double.pi * freq * Double(i) / 48000.0))
+            interleavedPtr[i * 2 + 1] = 0.0
+        }
+
+        // Verify computeMeter uses channel stride for interleaved Float32 (exact ch0 RMS = amp / sqrt(2) ≈ 0.1768)
+        let meter = AudioCaptureEngine.computeMeter(stereoBuffer)
+        XCTAssertEqual(meter.rms, amp / sqrt(2.0), accuracy: 0.01)
+        XCTAssertEqual(meter.peak, amp, accuracy: 0.01)
+
+        let stereoConverter = try AudioCaptureEngine.makeCaptureConverter(from: stereoInterleavedFormat)
+        XCTAssertTrue(stereoConverter.extractsChannel0MonoFloat32)
+        let stereoPCM = try XCTUnwrap(
+            AudioCaptureEngine.convertCaptureBufferToPCM16(stereoBuffer, using: stereoConverter)
+        )
+        let stereoStats = pcm16Stats(stereoPCM)
+        XCTAssertGreaterThan(stereoStats.sampleCount, 2000)
+        XCTAssertGreaterThan(stereoStats.maxAbs, 4000)
+        XCTAssertGreaterThan(stereoStats.nonZeroRatio, 0.90)
+
+        // 3. Non-Float32 multi-channel fallback (2ch 48 kHz Int16 interleaved) sets channelMap = [0]
+        let int16StereoFormat = try XCTUnwrap(AVAudioFormat(
+            commonFormat: .pcmFormatInt16,
+            sampleRate: 48000.0,
+            channels: 2,
+            interleaved: true
+        ))
+        let int16Buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: int16StereoFormat, frameCapacity: frameCount))
+        int16Buffer.frameLength = frameCount
+        let int16Ptr = try XCTUnwrap(int16Buffer.int16ChannelData?[0])
+        for i in 0..<Int(frameCount) {
+            let sample = Int16(Double(amp) * 32767.0 * sin(2.0 * Double.pi * freq * Double(i) / 48000.0))
+            int16Ptr[i * 2] = sample
+            int16Ptr[i * 2 + 1] = 0
+        }
+
+        let int16Converter = try AudioCaptureEngine.makeCaptureConverter(from: int16StereoFormat)
+        XCTAssertFalse(int16Converter.extractsChannel0MonoFloat32)
+        XCTAssertEqual(int16Converter.converter.channelMap, [0])
+        let int16PCM = try XCTUnwrap(
+            AudioCaptureEngine.convertCaptureBufferToPCM16(int16Buffer, using: int16Converter)
+        )
+        let int16Stats = pcm16Stats(int16PCM)
+        XCTAssertGreaterThan(int16Stats.sampleCount, 2000)
+        XCTAssertGreaterThan(int16Stats.maxAbs, 4000)
+    }
+
+    func testSilenceOutputWatchdogTriggersOneShotWarningAfter20ConsecutiveZeroPCMBuffers() throws {
+        // 1. Pure state machine checks
+        var watchdog = AudioZeroPCMWatchdog()
+        XCTAssertEqual(watchdog.thresholdBuffers, 20)
+
+        // 19 loud-input zero-PCM buffers do not trigger yet
+        for _ in 0..<19 {
+            XCTAssertFalse(watchdog.observe(isMuted: false, inputRMS: 0.05, outputPCM16Peak: 0))
+        }
+        XCTAssertEqual(watchdog.consecutiveZeroPCMCount, 19)
+        XCTAssertFalse(watchdog.warningEmitted)
+
+        // Any valid non-zero PCM resets the consecutive streak
+        XCTAssertFalse(watchdog.observe(isMuted: false, inputRMS: 0.05, outputPCM16Peak: 512))
+        XCTAssertEqual(watchdog.consecutiveZeroPCMCount, 0)
+
+        // Quiet ambient input (<= 0.005) does not trigger even with zero PCM output
+        for _ in 0..<25 {
+            XCTAssertFalse(watchdog.observe(isMuted: false, inputRMS: 0.004, outputPCM16Peak: 0))
+        }
+        XCTAssertEqual(watchdog.consecutiveZeroPCMCount, 0)
+
+        // Muted input does not trigger even with high input RMS
+        for _ in 0..<25 {
+            XCTAssertFalse(watchdog.observe(isMuted: true, inputRMS: 0.2, outputPCM16Peak: 0))
+        }
+        XCTAssertEqual(watchdog.consecutiveZeroPCMCount, 0)
+
+        // 20 consecutive non-muted loud buffers with zero PCM output trigger exactly once
+        for i in 1...25 {
+            let fired = watchdog.observe(isMuted: false, inputRMS: 0.08, outputPCM16Peak: 0)
+            XCTAssertEqual(fired, i == 20, "Expected one-shot trigger on buffer 20, got \(fired) at buffer \(i)")
+        }
+        XCTAssertTrue(watchdog.warningEmitted)
+
+        // Reset re-arms for a new capture session
+        watchdog.reset()
+        XCTAssertFalse(watchdog.warningEmitted)
+        XCTAssertEqual(watchdog.consecutiveZeroPCMCount, 0)
+
+        // 2. AudioCaptureEngine diagnostic callback integration check
+        let nineChFormat = try makeNineChannelDeinterleavedVPIOFormat(sampleRate: 48000.0)
+        let engine = AudioCaptureEngine(transportProvider: { (.builtIn, .builtIn) })
+        let events = ThreadSafeArray<(String, [String: String])>()
+        engine.onAudioDiagnostic = { event, fields in
+            events.append((event, fields))
+        }
+
+        for _ in 0..<25 {
+            engine.evaluateZeroPCMWatchdog(
+                isMuted: false,
+                inputRMS: 0.06,
+                inputPeak: 0.20,
+                outputPCM16Peak: 0,
+                format: nineChFormat,
+                routeTopology: AudioEngineTopology.singleEngineHardwareAEC.rawValue,
+                vpEnabled: true
+            )
+        }
+
+        let captured = events.snapshot()
+        XCTAssertEqual(captured.count, 1)
+        XCTAssertEqual(captured[0].0, "audio.zero_pcm_warning")
+        XCTAssertEqual(captured[0].1["consecutive_buffers"], "20")
+        XCTAssertEqual(captured[0].1["input_channels"], "9")
+        XCTAssertEqual(captured[0].1["sample_rate"], "48000")
+        XCTAssertEqual(captured[0].1["interleaved"], "false")
+        XCTAssertEqual(captured[0].1["vp_enabled"], "true")
+        XCTAssertEqual(captured[0].1["route_topology"], AudioEngineTopology.singleEngineHardwareAEC.rawValue)
+    }
+
     // MARK: - 2. GptLiveClient & AuthProvider Protocol Tests
 
     func testGptLiveURLConstructionAndRequiredPreviewHeader() async throws {
@@ -693,5 +935,64 @@ final class AudioAECAndGptLiveClientTests: XCTestCase {
         session.interrupt()
         XCTAssertEqual(audio.playbackQueue.pendingChunkCount, 0)
         XCTAssertEqual(audio.playbackQueue.flushCount, 2)
+    }
+
+    @MainActor
+    func testAgentSessionWiresAudioDiagnosticsIntoBlackboxTelemetry() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("skydive-audio-diag-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let eventsURL = tmpDir.appendingPathComponent("events.jsonl")
+        let telemetry = TelemetryLogger(
+            config: EnvConfig(values: [:]),
+            enabledOverride: true,
+            keepTextOverride: true,
+            saveScreenshotsOverride: false,
+            eventsFileURL: eventsURL
+        )
+        let state = AppState()
+        let audio = AudioCaptureEngine(transportProvider: { (.builtIn, .builtIn) })
+        let store = try TaskStore(inMemory: true)
+        let session = AgentSession(
+            state: state,
+            config: EnvConfig(values: [:]),
+            realtime: NoOpRealtimeTransport(),
+            audio: audio,
+            telemetry: telemetry,
+            taskStore: store,
+            captureFrameHook: { _ in nil },
+            audioStartHook: {}
+        )
+        _ = session // keep session alive while MainActor diagnostic task flushes
+
+        let nineChFormat = try makeNineChannelDeinterleavedVPIOFormat(sampleRate: 48000.0)
+        for _ in 0..<20 {
+            audio.evaluateZeroPCMWatchdog(
+                isMuted: false,
+                inputRMS: 0.05,
+                inputPeak: 0.15,
+                outputPCM16Peak: 0,
+                format: nineChFormat,
+                routeTopology: AudioEngineTopology.singleEngineHardwareAEC.rawValue,
+                vpEnabled: true
+            )
+        }
+
+        // Allow MainActor Task enqueued by onAudioDiagnostic to append to events.jsonl.
+        try await Task.sleep(nanoseconds: 50_000_000)
+
+        let raw = try String(contentsOf: eventsURL, encoding: .utf8)
+        let lines = raw.split(separator: "\n").map(String.init)
+        let warningLines = lines.filter { $0.contains("\"audio.zero_pcm_warning\"") }
+        XCTAssertEqual(warningLines.count, 1)
+        let payload = try parseJSONObject(try XCTUnwrap(warningLines.first))
+        XCTAssertEqual(payload["name"] as? String, "audio.zero_pcm_warning")
+        XCTAssertEqual(payload["input_channels"] as? String, "9")
+        XCTAssertEqual(payload["sample_rate"] as? String, "48000")
+        XCTAssertEqual(payload["interleaved"] as? String, "false")
+        XCTAssertEqual(payload["vp_enabled"] as? String, "true")
+        XCTAssertEqual(payload["route_topology"] as? String, AudioEngineTopology.singleEngineHardwareAEC.rawValue)
     }
 }

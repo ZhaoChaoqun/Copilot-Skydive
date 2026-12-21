@@ -306,6 +306,12 @@ public final class AgentSession {
                 await self.visionPipeline.enqueueAudioPCM16(data, transport: self.realtime)
             }
         }
+        // Wire audio capture diagnostics -> blackbox TelemetryLogger / events.jsonl (zero hot-path spam)
+        self.audio.onAudioDiagnostic = { [weak self] event, fields in
+            Task { @MainActor [weak self] in
+                self?.telemetry.logEvent(event, fields: fields)
+            }
+        }
         // Register idle compaction callback for transports without item delete (e.g. native gpt-live)
         Task { [weak self] in
             await self?.wireVisionCompactionHandler()
