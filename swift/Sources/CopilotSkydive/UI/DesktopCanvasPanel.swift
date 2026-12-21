@@ -197,6 +197,7 @@ public final class DesktopCanvasPanelController {
         ignoresMouseEvents: Bool,
         movableByBackground: Bool
     ) {
+        panel.appearance = NSAppearance(named: .darkAqua)
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = false
@@ -212,6 +213,7 @@ public final class DesktopCanvasPanelController {
     }
 
     private static func attach<V: View>(hostingView: NSHostingView<V>, to panel: NSPanel) {
+        hostingView.sizingOptions = []
         hostingView.wantsLayer = true
         hostingView.layer?.backgroundColor = NSColor.clear.cgColor
         hostingView.frame = NSRect(origin: .zero, size: panel.frame.size)

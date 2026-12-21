@@ -34,21 +34,29 @@ public final class ComposerPanelController {
     private let hostingView: NSHostingView<ComposerRootView>
     private var cancellables = Set<AnyCancellable>()
     private var hasPositionedOnce = false
+    private var anchorTopCenter: NSPoint = .zero
+    private var isProgrammaticFrameChange = false
+    private var programmaticAnimationCount = 0
 
     // Generous shadow padding so SwiftUI's ambient Liquid Glass shadow (radius 22, y +10) is never clipped.
-    private enum Metrics {
-        static let padX: CGFloat = 28
-        static let padTop: CGFloat = 14
-        static let padBottom: CGFloat = 34
-        static let topMenuBarGap: CGFloat = 18
+    public enum Metrics {
+        public static let padX: CGFloat = 28
+        public static let padTop: CGFloat = 14
+        public static let padBottom: CGFloat = 34
+        public static let topMenuBarGap: CGFloat = 18
 
-        static let orbContentSize = CGSize(width: 68, height: 68)
-        static let pillWidth: CGFloat = 404
-        static let pillHeight: CGFloat = 56
-        static let composingWidth: CGFloat = 468
-        static let composingHeight: CGFloat = 108
-        static let microBarExtraHeight: CGFloat = 42
+        public static let orbContentSize = CGSize(width: 68, height: 68)
+        public static let pillWidth: CGFloat = 404
+        public static let pillHeight: CGFloat = 56
+        public static let composingWidth: CGFloat = 468
+        public static let composingHeight: CGFloat = 108
+        public static let microBarExtraHeight: CGFloat = 42
     }
+
+    internal var panelFrame: NSRect { panel.frame }
+    internal var currentAnchorTopCenter: NSPoint { anchorTopCenter }
+    internal var hostingViewSizingOptions: NSHostingSizingOptions { hostingView.sizingOptions }
+    internal var panelAppearanceName: NSAppearance.Name? { panel.appearance?.name }
 
     public init(state: AppState) {
         self.state = state
@@ -60,6 +68,7 @@ public final class ComposerPanelController {
             backing: .buffered,
             defer: false
         )
+        panel.appearance = NSAppearance(named: .darkAqua)
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = false
@@ -79,6 +88,9 @@ public final class ComposerPanelController {
             padBottom: Metrics.padBottom
         )
         let hostingView = NSHostingView(rootView: rootView)
+        // Prevent AppKit Auto Layout from growing the NSPanel rightwards (keeping origin.x fixed)
+        // when SwiftUI swaps between Orb / Pill / Composing sizes.
+        hostingView.sizingOptions = []
         hostingView.wantsLayer = true
         hostingView.layer?.backgroundColor = NSColor.clear.cgColor
         hostingView.frame = NSRect(origin: .zero, size: initialSize)
@@ -153,14 +165,46 @@ public final class ComposerPanelController {
         ExternalAppTracker.shared.reactivateLastExternalApp()
     }
 
+    nonisolated public static func computeAnchoredFrame(
+        anchorTopCenter: CGPoint,
+        size: CGSize,
+        visibleFrame: CGRect?,
+        padX: CGFloat = Metrics.padX,
+        padBottom: CGFloat = Metrics.padBottom
+    ) -> CGRect {
+        var originX = round(anchorTopCenter.x - size.width / 2.0)
+        var originY = round(anchorTopCenter.y - size.height)
+
+        if let visible = visibleFrame {
+            let minX = visible.minX - padX + 8
+            let maxX = visible.maxX - size.width + padX - 8
+            if minX <= maxX {
+                originX = min(max(originX, minX), maxX)
+            }
+            let minY = visible.minY - padBottom + 8
+            if originY < minY {
+                originY = minY
+            }
+        }
+
+        return CGRect(origin: CGPoint(x: originX, y: originY), size: size)
+    }
+
     public func centerAtTop() {
         let visible = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
             ?? NSRect(x: 0, y: 0, width: 1512, height: 940)
+        // Align visual capsule top (inside padTop) ~18pt below the menu bar and anchor top-center.
+        anchorTopCenter = NSPoint(
+            x: visible.midX,
+            y: visible.maxY - Metrics.topMenuBarGap + Metrics.padTop
+        )
         let targetSize = Self.panelSize(for: state)
-        let originX = round(visible.midX - targetSize.width / 2.0)
-        // Align visual capsule top (inside padTop) ~18pt below the menu bar.
-        let originY = round(visible.maxY - Metrics.topMenuBarGap + Metrics.padTop - targetSize.height)
-        panel.setFrame(NSRect(x: originX, y: originY, width: targetSize.width, height: targetSize.height), display: true)
+        let targetFrame = Self.computeAnchoredFrame(
+            anchorTopCenter: anchorTopCenter,
+            size: targetSize,
+            visibleFrame: visible
+        )
+        applyPanelFrame(targetFrame, animated: false)
         hasPositionedOnce = true
     }
 
@@ -187,6 +231,28 @@ public final class ComposerPanelController {
                 }
             }
             .store(in: &cancellables)
+
+        NotificationCenter.default.publisher(for: NSWindow.didMoveNotification, object: panel)
+            .sink { [weak self] _ in
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated {
+                        self?.handlePanelDidMove()
+                    }
+                } else {
+                    Task { @MainActor [weak self] in
+                        self?.handlePanelDidMove()
+                    }
+                }
+            }
+            .store(in: &cancellables)
+    }
+
+    private func handlePanelDidMove() {
+        guard hasPositionedOnce else { return }
+        guard !isProgrammaticFrameChange && programmaticAnimationCount == 0 else { return }
+        // Only record a new anchor when the user is actively dragging the panel with the mouse.
+        guard (NSEvent.pressedMouseButtons & 1) != 0 else { return }
+        anchorTopCenter = NSPoint(x: panel.frame.midX, y: panel.frame.maxY)
     }
 
     private func handleEscape() {
@@ -217,7 +283,7 @@ public final class ComposerPanelController {
         return false
     }
 
-    private static func panelSize(for state: AppState) -> CGSize {
+    internal static func panelSize(for state: AppState) -> CGSize {
         let contentSize: CGSize
         if !state.isExpanded {
             contentSize = Metrics.orbContentSize
@@ -234,38 +300,52 @@ public final class ComposerPanelController {
         )
     }
 
-    private func resizePanelToFit(animated: Bool) {
-        let newSize = Self.panelSize(for: state)
-        let current = panel.frame
-        if abs(current.width - newSize.width) < 0.5 && abs(current.height - newSize.height) < 0.5 {
+    internal func resizePanelToFit(animated: Bool) {
+        if !hasPositionedOnce {
+            centerAtTop()
             return
         }
 
-        // Keep top-center anchored so expanding/collapsing morphs smoothly in place.
-        var newOriginX = round(current.midX - newSize.width / 2.0)
-        var newOriginY = round(current.maxY - newSize.height)
+        let newSize = Self.panelSize(for: state)
+        let visible = (panel.screen ?? NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
+        let targetFrame = Self.computeAnchoredFrame(
+            anchorTopCenter: anchorTopCenter,
+            size: newSize,
+            visibleFrame: visible
+        )
 
-        if let visible = (panel.screen ?? NSScreen.main ?? NSScreen.screens.first)?.visibleFrame {
-            let minX = visible.minX - Metrics.padX + 8
-            let maxX = visible.maxX - newSize.width + Metrics.padX - 8
-            if minX <= maxX {
-                newOriginX = min(max(newOriginX, minX), maxX)
-            }
-            let minY = visible.minY - Metrics.padBottom + 8
-            if newOriginY < minY {
-                newOriginY = minY
-            }
+        let current = panel.frame
+        if abs(current.origin.x - targetFrame.origin.x) < 0.5 &&
+            abs(current.origin.y - targetFrame.origin.y) < 0.5 &&
+            abs(current.width - targetFrame.width) < 0.5 &&
+            abs(current.height - targetFrame.height) < 0.5 {
+            return
         }
 
-        let targetFrame = NSRect(origin: NSPoint(x: newOriginX, y: newOriginY), size: newSize)
+        // Expand the transparent backing NSPanel immediately so SwiftUI's spring-expanding pill is never clipped.
+        let isExpanding = targetFrame.width > current.width + 0.5 || targetFrame.height > current.height + 0.5
+        applyPanelFrame(targetFrame, animated: animated && !isExpanding)
+    }
+
+    private func applyPanelFrame(_ targetFrame: NSRect, animated: Bool) {
         if animated && panel.isVisible {
-            NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = 0.24
+            programmaticAnimationCount += 1
+            isProgrammaticFrameChange = true
+            NSAnimationContext.runAnimationGroup({ ctx in
+                ctx.duration = 0.22
                 ctx.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
                 panel.animator().setFrame(targetFrame, display: true)
-            }
+            }, completionHandler: { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.programmaticAnimationCount = max(0, self.programmaticAnimationCount - 1)
+                }
+            })
+            isProgrammaticFrameChange = false
         } else {
+            isProgrammaticFrameChange = true
             panel.setFrame(targetFrame, display: true)
+            isProgrammaticFrameChange = false
         }
     }
 }
