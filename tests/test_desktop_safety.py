@@ -6,10 +6,14 @@ live clipboard or post real OS events.
 
 from __future__ import annotations
 
+import json
 import os
+import subprocess
 import sys
+import tempfile
 import types
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from copilot_skydive import desktop, safety
@@ -158,6 +162,22 @@ class TestAccessibility(unittest.TestCase):
         fake_as.AXIsProcessTrustedWithOptions.assert_called_once_with(
             {"AXTrustedCheckOptionPrompt": True}
         )
+
+    def test_prompt_screen_recording_calls_cg_request(self) -> None:
+        with mock.patch.object(desktop._CG, "CGRequestScreenCaptureAccess", return_value=True) as req:
+            self.assertTrue(desktop.prompt_screen_recording())
+        req.assert_called_once_with()
+
+    def test_prompt_screen_recording_falls_back_on_error(self) -> None:
+        with (
+            mock.patch.object(
+                desktop._CG, "CGRequestScreenCaptureAccess", side_effect=OSError("cg failed")
+            ),
+            mock.patch.object(
+                desktop, "permissions", return_value={"screen_recording": False, "accessibility": True}
+            ),
+        ):
+            self.assertFalse(desktop.prompt_screen_recording())
 
     def test_prompt_accessibility_falls_back_on_error(self) -> None:
         fake_as = types.SimpleNamespace(
@@ -713,6 +733,60 @@ class TestSafety(unittest.TestCase):
             with self.assertRaises(safety.Blocked) as ctx:
                 desktop.require_accessibility()
             self.assertEqual(ctx.exception.code, "permission.accessibility")
+
+
+class TestAppBundleLauncher(unittest.TestCase):
+    def test_signed_app_runs_python_in_process_with_bundle_identity(self) -> None:
+        repo_root = Path(__file__).resolve().parents[1]
+        build_script = repo_root / "scripts" / "build_app.sh"
+        with tempfile.TemporaryDirectory() as td:
+            app_dir = Path(td) / "Copilot Skydive.app"
+            env = dict(os.environ)
+            env["SKYDIVE_SKIP_LSREGISTER"] = "1"
+            build = subprocess.run(
+                [str(build_script), str(app_dir)],
+                cwd=str(repo_root),
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(build.returncode, 0, f"build_app.sh failed:\n{build.stdout}\n{build.stderr}")
+
+            verify = subprocess.run(
+                ["codesign", "--verify", "--deep", "--strict", str(app_dir)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(verify.returncode, 0, f"codesign verify failed:\n{verify.stderr}")
+
+            launcher = app_dir / "Contents" / "MacOS" / "CopilotSkydive"
+            expr = (
+                "import json, os, sys, copilot_skydive; "
+                "from Foundation import NSBundle; "
+                "print(json.dumps({"
+                "'bundle': str(NSBundle.mainBundle().bundleIdentifier()), "
+                "'prefix': sys.prefix, "
+                "'executable': sys.executable, "
+                "'module': copilot_skydive.__name__, "
+                "'pid': os.getpid()"
+                "}))"
+            )
+            check = subprocess.run(
+                [str(launcher), "-psn_0_12345", "--py-check", expr],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(check.returncode, 0, f"--py-check failed:\n{check.stdout}\n{check.stderr}")
+            data = json.loads(check.stdout.strip().splitlines()[-1])
+            self.assertEqual(data["bundle"], "com.copilot.skydive")
+            self.assertTrue(
+                Path(data["prefix"]).name == ".venv" or ".venv" in Path(data["prefix"]).parts,
+                f"expected sys.prefix inside .venv, got {data['prefix']!r}",
+            )
+            self.assertEqual(data["module"], "copilot_skydive")
 
 
 if __name__ == "__main__":

@@ -552,6 +552,14 @@ class VoiceSession:
     async def _check_permissions(self) -> dict[str, Any]:
         perms = await asyncio.to_thread(desktop.permissions)
         telemetry.event("startup.permissions", **perms)
+        if not perms.get("screen_recording", True):
+            sr_fn = getattr(desktop, "prompt_screen_recording", None)
+            if callable(sr_fn):
+                try:
+                    await asyncio.to_thread(sr_fn)
+                except Exception as e:  # noqa: BLE001
+                    self.log(f"prompt_screen_recording failed: {e}")
+            self.log("WARNING: Screen Recording permission not granted.")
         if not perms.get("accessibility"):
             self._accessibility_missing = True
             prompt_fn = getattr(desktop, "prompt_accessibility", None)

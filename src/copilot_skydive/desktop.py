@@ -44,6 +44,7 @@ _AS = ctypes.cdll.LoadLibrary(
 _AS.AXIsProcessTrusted.restype = ctypes.c_bool
 _CG = ctypes.cdll.LoadLibrary("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
 _CG.CGPreflightScreenCaptureAccess.restype = ctypes.c_bool
+_CG.CGRequestScreenCaptureAccess.restype = ctypes.c_bool
 _CARBON = ctypes.cdll.LoadLibrary("/System/Library/Frameworks/Carbon.framework/Carbon")
 _CARBON.IsSecureEventInputEnabled.restype = ctypes.c_bool
 
@@ -133,6 +134,14 @@ def prompt_accessibility() -> bool:
         return bool(AS.AXIsProcessTrustedWithOptions({AS.kAXTrustedCheckOptionPrompt: True}))
     except Exception:  # noqa: BLE001 - safe fallback if PyObjC ApplicationServices unavailable
         return permissions()["accessibility"]
+
+
+def prompt_screen_recording() -> bool:
+    """Trigger the macOS Screen Recording prompt if needed and return current access status."""
+    try:
+        return bool(_CG.CGRequestScreenCaptureAccess())
+    except Exception:  # noqa: BLE001 - safe fallback if CoreGraphics call fails
+        return permissions()["screen_recording"]
 
 
 def require_accessibility() -> None:
