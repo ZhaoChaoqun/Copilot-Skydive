@@ -15,6 +15,7 @@ private struct PendingToolCall: Sendable {
 public final class AgentSession {
     public let state: AppState
     public let telemetry: TelemetryLogger
+    public let taskStore: TaskStore
 
     private let config: EnvConfig
     private let realtime: RealtimeTransport
@@ -41,6 +42,10 @@ public final class AgentSession {
     private var transcriptBuffer = ""
     private var isVoiceLiveActive = false
     private var sessionStartLogged = false
+    private var storeSessionStarted = false
+    public private(set) var activeTaskID: Int64?
+    private var latestAssistantReply = ""
+    private var voiceTaskHasUserText = false
 
     public var pendingToolCount: Int { pendingToolQueue.count }
     public var isToolRunnerActive: Bool { toolRunnerTask != nil }
@@ -51,6 +56,7 @@ public final class AgentSession {
         realtime: RealtimeTransport? = nil,
         cloudGrounder: CloudGrounder? = nil,
         telemetry: TelemetryLogger = .shared,
+        taskStore: TaskStore? = nil,
         captureFrameHook: (@Sendable (Bool) async -> CapturedFrame?)? = nil,
         testToolHook: (@Sendable (String, [String: Any]) async -> [String: Any]?)? = nil,
         micPermissionHook: (@Sendable () async -> Bool)? = nil,
@@ -62,11 +68,28 @@ public final class AgentSession {
         self.realtime = realtime ?? RealtimeClient(config: config, auth: auth)
         self.cloudGrounder = cloudGrounder ?? CloudGrounder(config: config, auth: auth)
         self.telemetry = telemetry
+        if let provided = taskStore {
+            self.taskStore = provided
+        } else if config.dbPath != nil, let configured = try? TaskStore(config: config) {
+            self.taskStore = configured
+        } else if NSClassFromString("XCTestCase") != nil,
+                  let ephemeral = try? TaskStore(inMemory: true) {
+            self.taskStore = ephemeral
+        } else {
+            self.taskStore = .shared
+        }
         self.captureFrameHook = captureFrameHook
         self.testToolHook = testToolHook
         self.micPermissionHook = micPermissionHook
         self.audioStartHook = audioStartHook
         self.audio = AudioCaptureEngine()
+
+        // Initialize local SQLite session, clean expired history, and restore recent tasks into AppState.notes.
+        ensureStoreSessionStarted()
+        _ = try? self.taskStore.purgeExpiredHistory()
+        if state.notes.isEmpty, let recent = try? self.taskStore.recentTasks(limit: 80) {
+            state.hydrateNotes(from: recent, limit: 80)
+        }
 
         // Wire audio level -> Metal shader orb amplitude at 60fps
         self.audio.onAudioLevel = { [weak state] rms, peak in
@@ -178,6 +201,7 @@ public final class AgentSession {
         setVoiceLiveActive(false)
         audio.stop()
         cancelExecutionTasks()
+        completeActiveTask(state: .cancelled, reason: .interrupted)
         state.audioRMS = 0
         state.audioPeak = 0
         state.agentCursorVisible = false
@@ -192,6 +216,7 @@ public final class AgentSession {
     public func interrupt() {
         GlassChimes.shared.play(.stop)
         cancelExecutionTasks()
+        completeActiveTask(state: .cancelled, reason: .interrupted)
         state.agentCursorVisible = false
         state.agentActionLabel = nil
         state.phase = isVoiceLiveActive ? (state.isMuted ? .muted : .listening) : .idle
@@ -247,12 +272,24 @@ public final class AgentSession {
                 self.telemetry.newTurn(source: "text", prompt: prompt, frontmostApp: front.name)
                 self.telemetry.logUserInput(source: "text", text: prompt, isFinal: true)
 
-                let enriched = "[Frontmost app: \(front.name)] \(prompt)"
+                let (_, memoryContext) = self.startNewTask(
+                    request: prompt,
+                    source: .text,
+                    frontmostApp: front.name,
+                    recordUserTextItem: true
+                )
+                let enriched: String
+                if memoryContext.isEmpty {
+                    enriched = "[Frontmost app: \(front.name)] \(prompt)"
+                } else {
+                    enriched = "[Frontmost app: \(front.name)]\n\(memoryContext)\nUser request: \(prompt)"
+                }
                 self.responseInFlight = true
                 try await self.realtime.sendUserText(enriched, attachedJPEG: frame?.jpegData, triggerResponse: true)
             } catch {
                 guard !Task.isCancelled, self.turnEpoch == epoch else { return }
                 self.responseInFlight = false
+                self.completeActiveTask(state: .failed, reason: .error, summary: error.localizedDescription)
                 self.state.phase = .idle
                 self.state.lastError = error.localizedDescription
                 self.state.statusText = "请求失败"
@@ -264,6 +301,8 @@ public final class AgentSession {
 
     public func shutdown() {
         cancelExecutionTasks()
+        completeActiveTask(state: .cancelled, reason: .interrupted)
+        _ = try? taskStore.touchSessionActivity()
         setVoiceLiveActive(false)
         audio.stop()
         ScreenCaptureManager.shared.stopStream()
@@ -276,9 +315,78 @@ public final class AgentSession {
     }
 
     private func logSessionStartIfNeeded() {
+        ensureStoreSessionStarted()
         guard !sessionStartLogged else { return }
         sessionStartLogged = true
         telemetry.logSessionStart(backend: config.backend, grounder: config.grounderDeployment)
+    }
+
+    private func ensureStoreSessionStarted() {
+        if !storeSessionStarted {
+            storeSessionStarted = true
+            _ = try? taskStore.beginSession()
+        }
+        _ = try? taskStore.purgeExpiredHistoryIfNeeded()
+    }
+
+    @discardableResult
+    private func startNewTask(
+        request: String,
+        source: TaskSource,
+        frontmostApp: String,
+        recordUserTextItem: Bool
+    ) -> (taskID: Int64?, memoryContext: String) {
+        ensureStoreSessionStarted()
+        if activeTaskID != nil {
+            completeActiveTask(state: .cancelled, reason: .interrupted)
+        }
+        latestAssistantReply = ""
+        let apps = (frontmostApp.isEmpty || frontmostApp == "Unknown") ? [] : [frontmostApp]
+        let task = try? taskStore.createTask(
+            request: request,
+            source: source,
+            state: .active,
+            appsUsed: apps
+        )
+        activeTaskID = task?.id
+        voiceTaskHasUserText = recordUserTextItem
+
+        if let taskID = task?.id, recordUserTextItem {
+            if let item = try? taskStore.appendHistoryItem(
+                kind: .userText,
+                taskIDs: [taskID],
+                text: request,
+                source: source.rawValue,
+                frontmostApp: frontmostApp
+            ) {
+                _ = try? taskStore.updateTask(id: taskID, originItemID: item.id)
+            }
+        }
+
+        let memoryQuery = recordUserTextItem ? request : ""
+        var memoryContext = ""
+        if !memoryQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           let hits = try? taskStore.searchMemory(
+               query: memoryQuery,
+               limit: 5,
+               excludeTaskID: task?.id,
+               touchLastAccessed: true
+           ),
+           !hits.isEmpty {
+            memoryContext = TaskStore.formatMemoryContext(hits)
+        }
+        return (task?.id, memoryContext)
+    }
+
+    private func completeActiveTask(state: TaskState, reason: TaskReason, summary: String? = nil) {
+        guard let taskID = activeTaskID else { return }
+        activeTaskID = nil
+        voiceTaskHasUserText = false
+        let trimmedOverride = summary?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let trimmedReply = latestAssistantReply.trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalSummary: String? = !trimmedOverride.isEmpty ? trimmedOverride : (!trimmedReply.isEmpty ? trimmedReply : nil)
+        _ = try? taskStore.completeTask(id: taskID, state: state, reason: reason, summary: finalSummary)
+        latestAssistantReply = ""
     }
 
     private func cancelExecutionTasks() {
@@ -386,11 +494,21 @@ public final class AgentSession {
                 }
                 let front = AXInspector.shared.frontmostApp()
                 self.telemetry.newTurn(source: "voice", frontmostApp: front.name)
+                let trimmedTranscript = self.transcriptBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
+                let initialRequest = trimmedTranscript.isEmpty ? "(语音指令)" : trimmedTranscript
+                let (_, memoryContext) = self.startNewTask(
+                    request: initialRequest,
+                    source: .voice,
+                    frontmostApp: front.name,
+                    recordUserTextItem: !trimmedTranscript.isEmpty
+                )
                 do {
                     if let jpeg = frame?.jpegData {
+                        let baseCaption = "[Frontmost app: \(front.name)] Current desktop screenshot for the user's voice request"
+                        let caption = memoryContext.isEmpty ? baseCaption : "\(baseCaption)\n\(memoryContext)"
                         try await self.realtime.sendScreenAttachment(
                             jpeg,
-                            caption: "[Frontmost app: \(front.name)] Current desktop screenshot for the user's voice request"
+                            caption: caption
                         )
                     }
                     guard !Task.isCancelled, self.turnEpoch == epoch else { return }
@@ -399,6 +517,7 @@ public final class AgentSession {
                 } catch {
                     guard !Task.isCancelled, self.turnEpoch == epoch else { return }
                     self.responseInFlight = false
+                    self.completeActiveTask(state: .failed, reason: .error, summary: error.localizedDescription)
                     self.state.lastError = error.localizedDescription
                     self.state.statusText = "语音回合触发失败"
                     self.telemetry.logError(error.localizedDescription, context: "speechStopped")
@@ -410,6 +529,23 @@ public final class AgentSession {
                 transcriptBuffer = text
                 state.lastUserPrompt = text
                 telemetry.logUserInput(source: "voice", text: text, isFinal: true)
+                if let taskID = activeTaskID, !voiceTaskHasUserText {
+                    voiceTaskHasUserText = true
+                    _ = try? taskStore.updateTask(
+                        id: taskID,
+                        title: TaskStore.deriveTitle(from: text),
+                        request: text
+                    )
+                    if let item = try? taskStore.appendHistoryItem(
+                        kind: .userText,
+                        taskIDs: [taskID],
+                        text: text,
+                        source: "voice",
+                        frontmostApp: AXInspector.shared.frontmostApp().name
+                    ) {
+                        _ = try? taskStore.updateTask(id: taskID, originItemID: item.id)
+                    }
+                }
             } else {
                 transcriptBuffer += text
                 state.liveTranscript = transcriptBuffer
@@ -429,10 +565,31 @@ public final class AgentSession {
         case .assistantTextDone(let full):
             if !full.isEmpty {
                 streamingBuffer = full
+                latestAssistantReply = full
                 state.streamingAnswer = full
                 state.showAnswerPlatter = true
                 state.appendNote(user: state.lastUserPrompt, assistant: full)
                 telemetry.logAssistantReply(full)
+
+                ensureStoreSessionStarted()
+                if activeTaskID == nil, !state.lastUserPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    let front = AXInspector.shared.frontmostApp().name
+                    _ = startNewTask(
+                        request: state.lastUserPrompt,
+                        source: isVoiceLiveActive ? .voice : .text,
+                        frontmostApp: front,
+                        recordUserTextItem: true
+                    )
+                }
+                let taskIDs = activeTaskID.map { [$0] } ?? []
+                _ = try? taskStore.appendHistoryItem(
+                    kind: .assistantReply,
+                    taskIDs: taskIDs,
+                    text: full
+                )
+                if let taskID = activeTaskID {
+                    _ = try? taskStore.updateTask(id: taskID, summary: full)
+                }
             }
 
         case .functionCall(let callID, let name, let argsJSON):
@@ -461,6 +618,7 @@ public final class AgentSession {
             if toolRunnerTask != nil || !pendingToolQueue.isEmpty {
                 return
             }
+            completeActiveTask(state: .done, reason: .success)
             state.agentCursorVisible = false
             state.agentActionLabel = nil
             if isVoiceLiveActive {
@@ -473,6 +631,7 @@ public final class AgentSession {
 
         case .error(let msg):
             responseInFlight = false
+            completeActiveTask(state: .failed, reason: .error, summary: msg)
             state.lastError = msg
             state.statusText = "错误"
             state.streamingAnswer = "引擎返回错误：\(msg)"
@@ -562,6 +721,18 @@ public final class AgentSession {
         let args = (try? JSONSerialization.jsonObject(with: Data(argsJSON.utf8)) as? [String: Any]) ?? [:]
         state.phase = .working
         state.statusText = toolStatusLabel(name, args: args)
+
+        ensureStoreSessionStarted()
+        let taskIDs = activeTaskID.map { [$0] } ?? []
+        let beforeFrontName = AXInspector.shared.frontmostApp().name
+        let commandItem = try? taskStore.appendHistoryItem(
+            kind: .command,
+            taskIDs: taskIDs,
+            callID: callID,
+            toolName: name,
+            arguments: String(argsJSON.prefix(4000)),
+            frontmostApp: beforeFrontName
+        )
 
         let guardObj = InterruptGuard()
         var attachedJPEG: Data? = nil
@@ -958,6 +1129,85 @@ public final class AgentSession {
                 try? await Task.sleep(nanoseconds: UInt64(secs * 1_000_000_000))
                 resultDict = ["ok": true, "waited": secs]
 
+            case "search_memory":
+                let query = (args["query"] as? String) ?? ""
+                let limit = (args["limit"] as? Int) ?? 5
+                do {
+                    let hits = try taskStore.searchMemory(query: query, limit: limit, touchLastAccessed: true)
+                    let taskEntries: [[String: Any]] = hits.tasks.map { hit in
+                        var entry: [String: Any] = [
+                            "id": hit.task.id,
+                            "title": hit.task.title,
+                            "request": hit.task.request,
+                            "state": hit.task.state.rawValue,
+                            "source": hit.task.source.rawValue,
+                            "apps_used": hit.task.appsUsed,
+                            "last_accessed": hit.task.lastAccessed,
+                            "score": (hit.score * 100.0).rounded() / 100.0
+                        ]
+                        if let summary = hit.task.summary {
+                            entry["summary"] = summary
+                        }
+                        return entry
+                    }
+                    let fileEntries: [[String: Any]] = hits.files.map { hit in
+                        var entry: [String: Any] = [
+                            "id": hit.file.id,
+                            "revision": hit.file.revision,
+                            "title": hit.file.title,
+                            "content": hit.file.content,
+                            "updated": hit.file.updated,
+                            "score": (hit.score * 100.0).rounded() / 100.0
+                        ]
+                        if let owner = hit.file.ownerTaskID {
+                            entry["owner_task_id"] = owner
+                        }
+                        return entry
+                    }
+                    resultDict = [
+                        "ok": true,
+                        "query": hits.query,
+                        "count": hits.totalCount,
+                        "tasks": taskEntries,
+                        "files": fileEntries
+                    ]
+                } catch {
+                    resultDict = ["ok": false, "error": error.localizedDescription]
+                }
+
+            case "save_memory":
+                let title = ((args["title"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let content = ((args["content"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let requestedTaskID = (args["task_id"] as? NSNumber)?.int64Value ?? activeTaskID
+                if content.isEmpty {
+                    resultDict = ["ok": false, "error": "content 不能为空"]
+                } else {
+                    do {
+                        let linkedItems = commandItem.map { [$0.id] } ?? []
+                        let linkedTasks = requestedTaskID.map { [$0] } ?? []
+                        let saved = try taskStore.saveFile(
+                            title: title.isEmpty ? TaskStore.deriveTitle(from: content, maxChars: 36) : title,
+                            content: content,
+                            ownerTaskID: requestedTaskID,
+                            linkedTaskIDs: linkedTasks,
+                            linkedItemIDs: linkedItems
+                        )
+                        var res: [String: Any] = [
+                            "ok": true,
+                            "file_id": saved.id,
+                            "revision": saved.revision,
+                            "title": saved.title,
+                            "wire_bytes": saved.wireBytes
+                        ]
+                        if let owner = saved.ownerTaskID {
+                            res["owner_task_id"] = owner
+                        }
+                        resultDict = res
+                    } catch {
+                        resultDict = ["ok": false, "error": error.localizedDescription]
+                    }
+                }
+
             default:
                 resultDict = ["ok": false, "error": "未知工具：\(name)"]
             }
@@ -985,6 +1235,20 @@ public final class AgentSession {
         )
 
         let outJSON = encodeJSON(resultDict)
+        if let activeID = activeTaskID, !frontName.isEmpty, frontName != "Unknown" {
+            _ = try? taskStore.recordAppUsed(taskID: activeID, appName: frontName)
+        }
+        _ = try? taskStore.appendHistoryItem(
+            kind: .commandResult,
+            taskIDs: activeTaskID.map { [$0] } ?? taskIDs,
+            callID: callID,
+            toolName: name,
+            output: String(outJSON.prefix(4000)),
+            ok: ok,
+            frontmostApp: frontName,
+            durationMs: ms
+        )
+
         try? await realtime.sendToolOutput(
             callID: callID,
             outputJSON: outJSON,
@@ -1014,6 +1278,8 @@ public final class AgentSession {
         case "open_app": return "打开 \(args["name"] as? String ?? "")"
         case "show_card": return "固定摘要卡片"
         case "highlight": return "标注屏幕区域"
+        case "search_memory": return "检索本地记忆…"
+        case "save_memory": return "保存本地记忆…"
         default: return "执行 \(name)…"
         }
     }

@@ -169,6 +169,28 @@ public final class AppState: ObservableObject {
         }
     }
 
+    /// Hydrates `notes` from persisted `TaskRecord`s (newest first) on startup so history survives app restarts.
+    public func hydrateNotes(from tasks: [TaskRecord], limit: Int = 80) {
+        let hydrated: [ConversationNote] = tasks
+            .filter { !$0.hidden }
+            .compactMap { task in
+                let prompt = task.request.trimmingCharacters(in: .whitespacesAndNewlines)
+                let reply = (task.summary ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !prompt.isEmpty || !reply.isEmpty else { return nil }
+                let ts = task.deactivated ?? task.changed
+                return ConversationNote(
+                    timestamp: Date(timeIntervalSince1970: ts),
+                    userPrompt: prompt,
+                    assistantReply: reply
+                )
+            }
+            .prefix(max(0, limit))
+            .map { $0 }
+        if !hydrated.isEmpty {
+            notes = hydrated
+        }
+    }
+
     public func dismissAnswerPlatter() {
         showAnswerPlatter = false
         streamingAnswer = ""

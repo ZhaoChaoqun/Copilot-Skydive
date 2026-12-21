@@ -29,7 +29,8 @@ public enum ToolSchemas {
            - Always inspect the newly captured screenshot after switching dates, tabs, chats, or pages before answering or summarizing content.
            - If `click` returns `screen_changed: false` (`no_effect: true`) or `app_switched_unexpectedly: true`, do NOT blindly repeat the same coordinate and do NOT stop halfway to ask what to do next: refocus the intended app if needed, retry with `escalate: true` (high-precision visual VLM + 2.5x zoom excluding failed coordinates), target a clearer nearby control, or use reliable keyboard shortcuts (e.g. `cmd+e`, `cmd+k`, `cmd+n`, `cmd+l`, `cmd+f`, `tab`, `return`), and keep going until the user's original full request is completed.
         6. Use `show_card` to pin structured takeaways, schedules, checklists, or triage items cleanly onto the desktop canvas when the user asks to summarize, track, or compare items. Use `highlight` to draw attention to a specific screen region when explaining UI elements.
-        7. Respect user interruption immediately if they move the mouse or trigger stop/cancel.
+        7. Local persistent memory: relevant past tasks and memory notes may be attached automatically under `[Relevant local memory]`. Call `search_memory` when you need to recall past tasks, contacts, preferred apps, or saved notes across sessions, and call `save_memory` to save durable facts (such as contact-to-app mappings, workflow habits, or key conclusions).
+        8. Respect user interruption immediately if they move the mouse or trigger stop/cancel.
         """
     }
 
@@ -181,6 +182,25 @@ public enum ToolSchemas {
                     "seconds": prop("number", "Seconds to wait (0.2 to 3.0)")
                 ],
                 required: ["seconds"]
+            ),
+            tool(
+                name: "search_memory",
+                description: "Search local persistent task history and saved memory notes by keywords (Chinese or English) and recency. Automatically refreshes last_accessed on matched tasks.",
+                properties: [
+                    "query": prop("string", "Search query (e.g. contact name, app name, topic, or task keywords)"),
+                    "limit": prop("integer", "Maximum number of matching tasks and notes to return (default 5, max 20)")
+                ],
+                required: ["query"]
+            ),
+            tool(
+                name: "save_memory",
+                description: "Save or update a persistent plaintext memory note (e.g. contact-to-app mapping, user preference, workflow habit, or important takeaway) linked to the current or specified task.",
+                properties: [
+                    "title": prop("string", "Short descriptive title for the memory note (saving with an existing title updates its revision)"),
+                    "content": prop("string", "Plaintext details to remember across sessions"),
+                    "task_id": prop("integer", "Optional task ID to associate this memory with (defaults to the active task)")
+                ],
+                required: ["title", "content"]
             )
         ]
     }

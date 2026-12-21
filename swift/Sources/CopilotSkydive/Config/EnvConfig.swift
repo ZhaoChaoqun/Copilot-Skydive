@@ -110,6 +110,7 @@ public struct EnvConfig: Sendable {
     public var telemetryEnabled: Bool { (self["SKYDIVE_TELEMETRY"] ?? "1") != "0" }
     public var telemetryDir: String? { self["SKYDIVE_TELEMETRY_DIR"] }
     public var telemetryKeepText: Bool { (self["SKYDIVE_TELEMETRY_TEXT"] ?? "1") != "0" }
+    public var dbPath: String? { self["SKYDIVE_DB_PATH"] }
 
     /// Extract the Azure resource prefix (e.g. `https://myres.openai.azure.com/` -> `myres`)
     public var azureResourceHostPrefix: String? {
