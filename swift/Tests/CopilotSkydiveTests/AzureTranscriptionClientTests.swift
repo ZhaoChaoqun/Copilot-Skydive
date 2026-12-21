@@ -275,6 +275,35 @@ final class AzureTranscriptionClientTests: XCTestCase {
         XCTAssertEqual(turnDetection["silence_duration_ms"] as? Int, 320)
     }
 
+    func testStandaloneMaiTranscribeDefaultsToAutoLanguageWhenUnsetOrBlank() throws {
+        let unsetCfg = EnvConfig(values: [:])
+        XCTAssertNil(unsetCfg.transcriptionLanguage)
+        let unsetTransCfg = TerraVoiceDirectTransport.makeTranscriptionConfiguration(config: unsetCfg)
+        XCTAssertNil(unsetTransCfg.language, "Standalone mai-transcribe-2-streaming must omit language by default for auto-detect")
+
+        let unsetPayload = AzureTranscriptionClient.makeSessionUpdatePayload(configuration: unsetTransCfg)
+        let unsetTranscription = try XCTUnwrap(
+            ((unsetPayload["session"] as? [String: Any])?["audio"] as? [String: Any])
+                .flatMap { ($0["input"] as? [String: Any])?["transcription"] as? [String: Any] }
+        )
+        XCTAssertNil(unsetTranscription["language"], "session.update must omit language when SKYDIVE_STT_LANG is unset")
+
+        let blankCfg = EnvConfig(values: ["SKYDIVE_STT_LANG": "   "])
+        XCTAssertNil(blankCfg.transcriptionLanguage)
+        XCTAssertNil(TerraVoiceDirectTransport.makeTranscriptionConfiguration(config: blankCfg).language)
+
+        let explicitCfg = EnvConfig(values: ["SKYDIVE_STT_LANG": "en-US"])
+        XCTAssertEqual(explicitCfg.transcriptionLanguage, "en-US")
+        let explicitTransCfg = TerraVoiceDirectTransport.makeTranscriptionConfiguration(config: explicitCfg)
+        XCTAssertEqual(explicitTransCfg.language, "en-US")
+        let explicitPayload = AzureTranscriptionClient.makeSessionUpdatePayload(configuration: explicitTransCfg)
+        let explicitTranscription = try XCTUnwrap(
+            ((explicitPayload["session"] as? [String: Any])?["audio"] as? [String: Any])
+                .flatMap { ($0["input"] as? [String: Any])?["transcription"] as? [String: Any] }
+        )
+        XCTAssertEqual(explicitTranscription["language"] as? String, "en-US")
+    }
+
     // MARK: - 4. Handshake & Pre-Ready Audio Buffering
 
     func testHandshakeSequenceAndAudioBufferingPriorToSessionUpdated() async throws {

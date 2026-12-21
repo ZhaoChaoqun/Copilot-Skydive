@@ -935,6 +935,7 @@ public struct TerraHTTPStreamResponse: Sendable {
 }
 
 public typealias TerraStreamExecutor = @Sendable (URLRequest) async throws -> TerraHTTPStreamResponse
+public typealias TerraPrewarmHandler = @Sendable (URLRequest) async throws -> Int
 
 /// Bridges `URLSessionDataDelegate` callbacks into an `AsyncThrowingStream<Data, Error>`
 /// so TCP/HTTP2 SSE chunks stream immediately with clean task cancellation.
@@ -1003,6 +1004,15 @@ private final class TerraURLSessionStreamBridge: NSObject, URLSessionDataDelegat
             self.cancelEntry(forTaskID: dataTask.taskIdentifier)
             dataTask.cancel()
         }
+    }
+
+    func prewarm(_ request: URLRequest) async throws -> Int {
+        try Task.checkCancellation()
+        guard let session = currentSession() else {
+            throw URLError(.cancelled)
+        }
+        let (_, response) = try await session.data(for: request)
+        return (response as? HTTPURLResponse)?.statusCode ?? 0
     }
 
     func invalidate() {
@@ -1140,6 +1150,8 @@ public actor TerraResponsesClient: RealtimeTransport {
     private let telemetry: TelemetryLogger
     private let headersProviderOverride: (@Sendable () async throws -> [String: String])?
     private let streamExecutorOverride: TerraStreamExecutor?
+    private let prewarmHandlerOverride: TerraPrewarmHandler?
+    private let nowProvider: @Sendable () -> CFAbsoluteTime
 
     private var conversationWindow: TerraConversationWindow
     private var reasoningEffort: TerraReasoningEffort
@@ -1152,6 +1164,9 @@ public actor TerraResponsesClient: RealtimeTransport {
     private var streamBridge: TerraURLSessionStreamBridge?
     private var activeStreamTask: Task<Void, Error>?
     private var activeStreamGeneration: UInt64 = 0
+    private var lastConnectionActivityAt: CFAbsoluteTime?
+    private var prewarmTask: Task<Void, Never>?
+    private var prewarmRunCount: Int = 0
 
     public init(
         config: EnvConfig = .shared,
@@ -1168,7 +1183,9 @@ public actor TerraResponsesClient: RealtimeTransport {
         telemetry: TelemetryLogger = .shared,
         audioSink: (@Sendable (Data) async -> Void)? = nil,
         headersProviderOverride: (@Sendable () async throws -> [String: String])? = nil,
-        streamExecutorOverride: TerraStreamExecutor? = nil
+        streamExecutorOverride: TerraStreamExecutor? = nil,
+        prewarmHandlerOverride: TerraPrewarmHandler? = nil,
+        nowProvider: @escaping @Sendable () -> CFAbsoluteTime = { CFAbsoluteTimeGetCurrent() }
     ) {
         self.config = config
         self.auth = auth ?? AuthProvider(config: config)
@@ -1189,6 +1206,8 @@ public actor TerraResponsesClient: RealtimeTransport {
         self.audioSink = audioSink
         self.headersProviderOverride = headersProviderOverride
         self.streamExecutorOverride = streamExecutorOverride
+        self.prewarmHandlerOverride = prewarmHandlerOverride
+        self.nowProvider = nowProvider
 
         let retainedLimit = maxRetainedScreenshots ?? config.terraMaxRetainedScreenshots
         self.conversationWindow = TerraConversationWindow(
@@ -1412,9 +1431,93 @@ public actor TerraResponsesClient: RealtimeTransport {
 
     public func disconnect() async {
         await cancelResponse()
+        prewarmTask?.cancel()
+        prewarmTask = nil
+        lastConnectionActivityAt = nil
         streamBridge?.invalidate()
         streamBridge = nil
         isConnected = false
+    }
+
+    public func prewarmExecutionCount() -> Int {
+        prewarmRunCount
+    }
+
+    /// Prewarms AAD/API auth headers and the pooled HTTP/2 + TLS 1.3 connection on the exact same
+    /// `URLSession` instance and `responsesURL` used for streaming `POST /openai/v1/responses`.
+    /// Deduplicates concurrent calls, skips when connection activity happened within `maxIdleSeconds`,
+    /// and never throws or blocks turns.
+    public func prewarmConnection(maxIdleSeconds: TimeInterval = 45) async {
+        let now = nowProvider()
+        if let last = lastConnectionActivityAt, maxIdleSeconds > 0, (now - last) < maxIdleSeconds {
+            return
+        }
+        if let existing = prewarmTask {
+            await existing.value
+            return
+        }
+
+        let startedAt = nowProvider()
+        let task = Task<Void, Never> {
+            await self.performPrewarm(startedAt: startedAt)
+        }
+        prewarmTask = task
+        await task.value
+    }
+
+    private func ensureStreamBridge() -> TerraURLSessionStreamBridge {
+        if let existing = streamBridge {
+            return existing
+        }
+        let bridge = TerraURLSessionStreamBridge()
+        streamBridge = bridge
+        return bridge
+    }
+
+    private func performPrewarm(startedAt: CFAbsoluteTime) async {
+        defer { prewarmTask = nil }
+        do {
+            let endpoint = try Self.resolveEndpointURL(config: config, explicitURL: explicitEndpointURL)
+            let authHeaders = try await resolveAuthHeaders()
+
+            var request = URLRequest(url: endpoint)
+            request.httpMethod = "HEAD"
+            request.timeoutInterval = 5
+            for (key, value) in authHeaders {
+                request.setValue(value, forHTTPHeaderField: key)
+            }
+
+            let statusCode: Int
+            if let override = prewarmHandlerOverride {
+                statusCode = try await override(request)
+            } else if streamExecutorOverride != nil {
+                // Streaming is mocked in tests without a prewarm override: avoid live network traffic
+                // and avoid consuming scripted SSE stream responses.
+                statusCode = 0
+            } else {
+                let bridge = ensureStreamBridge()
+                statusCode = try await bridge.prewarm(request)
+            }
+
+            let finishedAt = nowProvider()
+            lastConnectionActivityAt = finishedAt
+            prewarmRunCount += 1
+            let durationMs = max(0, Int(((finishedAt - startedAt) * 1000.0).rounded()))
+            telemetry.logEvent("terra.prewarm_done", fields: [
+                "status_code": statusCode,
+                "duration_ms": durationMs,
+                "host": endpoint.host ?? ""
+            ])
+        } catch {
+            // Never throw or block turns on prewarm failure; keep lastConnectionActivityAt unchanged
+            // so a future idle trigger can retry once network/auth recovers.
+            let finishedAt = nowProvider()
+            let durationMs = max(0, Int(((finishedAt - startedAt) * 1000.0).rounded()))
+            telemetry.logEvent("terra.prewarm_failed", fields: [
+                "duration_ms": durationMs,
+                "error": String(error.localizedDescription.prefix(160))
+            ])
+        }
     }
 
     public func connected() async -> Bool {
@@ -1540,13 +1643,7 @@ public actor TerraResponsesClient: RealtimeTransport {
         if let override = streamExecutorOverride {
             return override
         }
-        let bridge: TerraURLSessionStreamBridge
-        if let existing = streamBridge {
-            bridge = existing
-        } else {
-            bridge = TerraURLSessionStreamBridge()
-            streamBridge = bridge
-        }
+        let bridge = ensureStreamBridge()
         return { request in
             try await bridge.execute(request)
         }
@@ -1564,6 +1661,7 @@ public actor TerraResponsesClient: RealtimeTransport {
         executor: TerraStreamExecutor
     ) async throws {
         let streamResponse = try await executor(request)
+        lastConnectionActivityAt = nowProvider()
         guard !Task.isCancelled, activeStreamGeneration == generation else { return }
 
         guard (200..<300).contains(streamResponse.statusCode) else {
@@ -1603,6 +1701,7 @@ public actor TerraResponsesClient: RealtimeTransport {
                 if Task.isCancelled || activeStreamGeneration != generation { return }
                 handleParsedEvent(event)
             }
+            lastConnectionActivityAt = nowProvider()
         } catch is CancellationError {
             return
         } catch let urlError as URLError where urlError.code == .cancelled {

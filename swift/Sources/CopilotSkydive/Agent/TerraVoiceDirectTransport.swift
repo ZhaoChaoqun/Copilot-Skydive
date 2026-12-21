@@ -104,7 +104,7 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
     public static func makeTranscriptionConfiguration(config: EnvConfig) -> AzureTranscriptionConfiguration {
         AzureTranscriptionConfiguration(
             rawModel: config.transcriptionModel,
-            language: config["SKYDIVE_STT_LANG"],
+            language: config.transcriptionLanguage,
             sampleRate: 24_000,
             turnDetectionMode: config.transcriptionTurnDetectionMode,
             vadConfiguration: .default
@@ -220,6 +220,12 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
     public func connect() async throws {
         await ensureChildHandlersWired()
         try await responsesClient.connect()
+        // Non-blocking cold-start prewarm: warm TLS 1.3 + HTTP/2 + Auth before Turn 1
+        // in parallel with the transcription WebSocket handshake.
+        let client = responsesClient
+        Task {
+            await client.prewarmConnection()
+        }
         try await transcriptionClient.connect()
         isConnected = true
         eventHandler?(.connected(backend: "Terra Direct (\(config.terraModel))"))
@@ -397,6 +403,11 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
 
         case .speechStarted:
             partialTranscriptBuffer = ""
+            // Re-warm pooled HTTP/2 socket silently while the user speaks if idle > 45s.
+            let client = responsesClient
+            Task {
+                await client.prewarmConnection(maxIdleSeconds: 45)
+            }
             eventHandler?(.speechStarted)
 
         case .speechStopped:
