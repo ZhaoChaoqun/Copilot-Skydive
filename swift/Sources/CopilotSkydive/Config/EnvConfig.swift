@@ -448,7 +448,6 @@ public struct EnvConfig: Sendable {
     public var vadSilenceMs: Int {
         int("SKYDIVE_VAD_SILENCE_MS", default: backend == "openai" ? 380 : 200)
     }
-    public var sttEngine: String { self["SKYDIVE_STT"] ?? "azure-speech" }
     public var sttLanguage: String { self["SKYDIVE_STT_LANG"] ?? "zh-CN" }
     /// Optional explicit language override (`SKYDIVE_STT_LANG`) for standalone `mai-transcribe-2-streaming`.
     /// Returns `nil` when unset or blank so Azure Voice Live v1 uses auto-language detection.
@@ -458,7 +457,6 @@ public struct EnvConfig: Sendable {
     }
     public var keepScreenshots: Int { max(1, int("SKYDIVE_KEEP_SCREENSHOTS", default: 2)) }
     public var overlayCapturable: Bool { bool("SKYDIVE_OVERLAY_CAPTURABLE", default: true) }
-    public var debugMode: Bool { bool("SKYDIVE_DEBUG", default: false) }
     public var commandProtocol: CommandProtocolMode {
         if let explicit = self["SKYDIVE_COMMAND_PROTOCOL"]?.trimmingCharacters(in: .whitespacesAndNewlines),
            !explicit.isEmpty {

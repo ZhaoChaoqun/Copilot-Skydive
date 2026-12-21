@@ -33,10 +33,6 @@ public final class MenuBarController: NSObject {
         return item.title
     }
 
-    public var detectedHotKeyConflicts: [GlobalHotKeyConflict] {
-        hotKeyManager?.detectedConflicts ?? []
-    }
-
     // Global hotkeys (CGEventTap primary + Carbon fallback) & local AppKit Escape monitor
     private let voiceHotKeyID: UInt32 = 1
     private let textHotKeyID: UInt32 = 2
@@ -89,21 +85,6 @@ public final class MenuBarController: NSObject {
             NSStatusBar.system.removeStatusItem(item)
             statusItem = nil
         }
-    }
-
-    /// Re-verifies the global `CGEventTap` and upgrades seamlessly if Accessibility was granted.
-    public func refreshHotKeyTapIfNeeded() {
-        hotKeyManager?.refreshTapIfNeeded()
-    }
-
-    /// Reference-counted pause for global hotkeys (e.g. while recording a custom shortcut).
-    public func suspendHotKeys() {
-        hotKeyManager?.suspend()
-    }
-
-    /// Resumes global hotkeys after a matching `suspendHotKeys()` call.
-    public func resumeHotKeys() {
-        hotKeyManager?.resume()
     }
 
     // MARK: - Status Item & Menu

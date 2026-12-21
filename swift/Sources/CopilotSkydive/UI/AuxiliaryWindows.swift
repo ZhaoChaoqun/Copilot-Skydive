@@ -396,7 +396,7 @@ private struct PermissionsWindowView: View {
                     permissionRow(
                         icon: "mic.fill",
                         title: "麦克风",
-                        subtitle: "用于实时语音唤醒与全双工语音对话",
+                        subtitle: "用于实时语音转写与语音唤醒",
                         granted: state.permissions.microphone,
                         actionTitle: "请求授权",
                         palette: palette,
@@ -414,7 +414,7 @@ private struct PermissionsWindowView: View {
                     permissionRow(
                         icon: "display",
                         title: "屏幕录制",
-                        subtitle: "用于 ScreenCaptureKit 屏幕感知与 Vision 文字识别",
+                        subtitle: "用于 ScreenCaptureKit 实时屏幕感知",
                         granted: state.permissions.screenRecording,
                         actionTitle: "前往设置",
                         palette: palette,

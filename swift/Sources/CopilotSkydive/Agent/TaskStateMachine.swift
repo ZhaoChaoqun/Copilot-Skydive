@@ -10,20 +10,6 @@ public struct TaskQueueSnapshot: Equatable, Sendable {
         activeTask == nil && waitingInputTasks.isEmpty && queuedTasks.isEmpty
     }
 
-    public var openCount: Int {
-        (activeTask == nil ? 0 : 1) + waitingInputTasks.count + queuedTasks.count
-    }
-
-    public var allOpenTasks: [TaskRecord] {
-        var result: [TaskRecord] = []
-        if let activeTask {
-            result.append(activeTask)
-        }
-        result.append(contentsOf: waitingInputTasks)
-        result.append(contentsOf: queuedTasks)
-        return result
-    }
-
     public init(
         activeTask: TaskRecord? = nil,
         waitingInputTasks: [TaskRecord] = [],
@@ -392,19 +378,6 @@ public final class TaskStateMachine: @unchecked Sendable {
             now: now
         )
         return TaskUpdateResult(task: updated, preemptedTask: nil, snapshot: snapshot())
-    }
-
-    /// Demotes the currently active task (if any) into `.queued` with `reason: .preempted`.
-    @discardableResult
-    public func demoteActiveTaskToQueued(
-        reason: TaskReason = .preempted,
-        contextNotes: String? = nil,
-        now: Double = Date().timeIntervalSince1970
-    ) throws -> TaskRecord? {
-        lock.lock()
-        defer { lock.unlock() }
-        guard let current = try store.activeTask() else { return nil }
-        return try store.enqueueTask(id: current.id, reason: reason, contextNotes: contextNotes, now: now)
     }
 
     /// Cancels all non-terminal tasks (`active`, `waiting_input`, `queued`) without auto-resuming.

@@ -925,10 +925,6 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         confirmedModel
     }
 
-    public func activeSessionIdentifier() -> String? {
-        activeSessionID
-    }
-
     public func smartTurnEnabled() -> Bool {
         turnPredictor != nil
     }
@@ -1029,15 +1025,6 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
     public func disconnect() {
         explicitlyDisconnected = true
         teardownConnection(emitDisconnectedReason: nil)
-    }
-
-    /// Deterministic test helper to enter `.awaitingSessionCreated` without opening a real WebSocket.
-    public func simulateSocketOpenedForTesting() {
-        teardownConnection(emitDisconnectedReason: nil)
-        explicitlyDisconnected = false
-        confirmedModel = configuration.model
-        vad.reset()
-        handshakeState = .awaitingSessionCreated
     }
 
     /// Updates session configuration; sends a fresh `session.update` immediately if already ready.

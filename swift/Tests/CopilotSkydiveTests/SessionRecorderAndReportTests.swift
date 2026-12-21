@@ -734,19 +734,6 @@ final class SessionRecorderAndReportTests: XCTestCase {
         _ = telemetry.markClock(.feedback, at: anchor + 0.72)
 
         telemetry.logPointer(kind: "cursor", x: 420, y: 280, label: "Calculator", at: anchor + 0.90)
-        telemetry.logGrounding(
-            target: "Calculator",
-            source: "vision-ocr",
-            ms: 48.5,
-            ok: true,
-            x: 420,
-            y: 280,
-            imgX: 600,
-            imgY: 400,
-            candidates: [["tier": "ocr", "text": "Calculator", "score": 98.0, "img_x": 600, "img_y": 400]],
-            frontmostApp: "Finder",
-            dockBlocked: true
-        )
         telemetry.logDockIntercept(target: "Calculator", blockedCount: 1, chosenInActiveWindow: true, x: 420, y: 885)
         telemetry.logFocusCheck(beforeApp: "Finder", afterApp: "Finder", unexpectedSwitch: false, dockStrip: false, target: "Calculator", x: 420, y: 280)
 

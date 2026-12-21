@@ -40,18 +40,8 @@ public enum ActionGateDecision: Equatable, Sendable {
     case allowed
     case blocked(reason: BlockReason, message: String)
 
-    public var isAllowed: Bool {
-        if case .allowed = self { return true }
-        return false
-    }
-
     public var blockReason: BlockReason? {
         if case .blocked(let reason, _) = self { return reason }
-        return nil
-    }
-
-    public var blockMessage: String? {
-        if case .blocked(_, let message) = self { return message }
         return nil
     }
 }
@@ -257,15 +247,6 @@ public enum TrackedModifier: String, CaseIterable, Hashable, Sendable {
         case .shift:   return 56
         case .option:  return 58
         case .control: return 59
-        }
-    }
-
-    public var eventFlag: CGEventFlags {
-        switch self {
-        case .command: return .maskCommand
-        case .shift:   return .maskShift
-        case .option:  return .maskAlternate
-        case .control: return .maskControl
         }
     }
 
@@ -591,7 +572,6 @@ public final class ActionGate: @unchecked Sendable {
 
     private let lock = NSLock()
     private var _generation: UInt64 = 1
-    private var _lastMutationReason: String = "init"
     private let onInvalidateElementCache: (@Sendable () -> Void)?
 
     public let inputTracker: L2InputTracker
@@ -615,16 +595,6 @@ public final class ActionGate: @unchecked Sendable {
         return _generation
     }
 
-    public var lastMutationReason: String {
-        lock.lock()
-        defer { lock.unlock() }
-        return _lastMutationReason
-    }
-
-    public var isEmergencyStopped: Bool {
-        escapeDetector.isTriggered
-    }
-
     public func resetEmergencyStop() {
         escapeDetector.reset()
     }
@@ -640,11 +610,10 @@ public final class ActionGate: @unchecked Sendable {
 
     /// Monotonically increments the frame generation and invalidates cached `#element_id` references.
     @discardableResult
-    public func advanceGeneration(reason: String = "mutation") -> UInt64 {
+    public func advanceGeneration(reason _: String = "mutation") -> UInt64 {
         lock.lock()
         _generation &+= 1
         if _generation == 0 { _generation = 1 }
-        _lastMutationReason = reason
         let next = _generation
         lock.unlock()
 

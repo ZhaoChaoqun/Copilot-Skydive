@@ -200,7 +200,6 @@ final class TerraResponsesClientTests: XCTestCase {
             telemetry: TelemetryLogger(config: cfg, enabledOverride: false)
         )
 
-        XCTAssertFalse(client.supportsItemDelete)
         XCTAssertEqual(client.recommendedEffort(isRetry: false, multiStepHint: false), .none)
         XCTAssertEqual(client.recommendedEffort(isRetry: true, multiStepHint: false), .low)
 
@@ -366,30 +365,16 @@ final class TerraResponsesClientTests: XCTestCase {
 
         var window = TerraConversationWindow(instructions: "STATIC", sessionID: "stable-key")
         window.appendUserMessage(text: "First turn")
-        window.appendContextHint("Hint 1: Finder active")
-        window.appendContextHint("Hint 2: Teams active")
-        window.appendContextHint("Hint 3: Calendar view")
-        window.appendContextHint("   ") // ignored
 
-        // Capped at latest 2 hints
-        XCTAssertEqual(window.contextHints, ["Hint 2: Teams active", "Hint 3: Calendar view"])
-
-        // Hints serialize at tail of input so Turn 0 prefix stays untouched
         let input = window.serializedInput()
-        XCTAssertEqual(input.count, 2)
+        XCTAssertEqual(input.count, 1)
         let firstContent = try XCTUnwrap(input[0]["content"] as? [[String: Any]])
         XCTAssertEqual(firstContent[0]["text"] as? String, "First turn")
-        let tailContent = try XCTUnwrap(input[1]["content"] as? [[String: Any]])
-        let tailText = try XCTUnwrap(tailContent[0]["text"] as? String)
-        XCTAssertFalse(tailText.contains("Hint 1"))
-        XCTAssertTrue(tailText.contains("Hint 2: Teams active"))
-        XCTAssertTrue(tailText.contains("Hint 3: Calendar view"))
 
         // Preserve cache key by default on reset
         let originalKey = window.promptCacheKey
         window.resetConversation(rotateCacheKey: false)
         XCTAssertTrue(window.items.isEmpty)
-        XCTAssertTrue(window.contextHints.isEmpty)
         XCTAssertEqual(window.promptCacheKey, originalKey)
 
         // Rotate cache key when requested
@@ -598,10 +583,9 @@ final class TerraResponsesClientTests: XCTestCase {
         let jpg1 = Data([0xFF, 0xD8, 0x01, 0xFF, 0xD9])
         try await client.sendUserText("看下日历", attachedJPEG: jpg1, triggerResponse: true)
 
-        // Turn 2: context hint + screen attachment overload + second user turn
-        try await client.sendContextHint("Frontmost: Microsoft Teams")
+        // Turn 2: screen attachment overload + second user turn
         let jpg2 = Data([0xFF, 0xD8, 0x02, 0xFF, 0xD9])
-        try await client.sendScreenAttachment(jpg2, caption: "zoomed view", detail: "low")
+        try await client.sendScreenAttachment(jpg2, caption: "zoomed view", detail: .low)
         try await client.sendUserText("点明天", attachedJPEG: nil, triggerResponse: true)
 
         // Yield briefly for eventHandler Task hops to finish
@@ -628,8 +612,8 @@ final class TerraResponsesClientTests: XCTestCase {
 
         let turn2Input = try XCTUnwrap(bodies[1]["input"] as? [[String: Any]])
         // Turn 2 chains via previous_response_id="r1" and sends ONLY the delta:
-        // [screen(jpg2, detail=low), user2("点明天"), contextHint]
-        XCTAssertEqual(turn2Input.count, 3)
+        // [screen(jpg2, detail=low), user2("点明天")]
+        XCTAssertEqual(turn2Input.count, 2)
         let lowDetailParts = try XCTUnwrap(turn2Input[0]["content"] as? [[String: Any]])
         XCTAssertEqual(lowDetailParts[1]["detail"] as? String, "low")
 
@@ -1089,7 +1073,6 @@ final class TerraResponsesClientTests: XCTestCase {
         let shot3 = Data([0xFF, 0xD8, 0x03, 0x03, 0xFF, 0xD9])
 
         // Turn 1: full send, no previous_response_id
-        try await client.sendContextHint("ActiveApp=Teams")
         try await client.sendUserText("第一步", attachedJPEG: shot1, triggerResponse: true)
         let rid1 = await client.currentServerResponseID()
         let synced1 = await client.currentSyncedItemCount()
@@ -1131,17 +1114,17 @@ final class TerraResponsesClientTests: XCTestCase {
         let bodies = try await recorder.decodedBodies()
         XCTAssertEqual(bodies.count, 5)
 
-        // Body 0 (Turn 1): store=true, no previous_response_id, contains shot1 + context hint
+        // Body 0 (Turn 1): store=true, no previous_response_id, contains shot1
         XCTAssertEqual(bodies[0]["store"] as? Bool, true)
         XCTAssertNil(bodies[0]["previous_response_id"])
         let input0 = try XCTUnwrap(bodies[0]["input"] as? [[String: Any]])
-        XCTAssertEqual(input0.count, 2, "Turn 1 should include user item + tail context hint")
+        XCTAssertEqual(input0.count, 1, "Turn 1 should include user item")
 
-        // Body 1 (Turn 2): chained via resp_turn_1, contains ONLY Turn 2 user delta (shot2) + tail context hint
+        // Body 1 (Turn 2): chained via resp_turn_1, contains ONLY Turn 2 user delta (shot2)
         XCTAssertEqual(bodies[1]["store"] as? Bool, true)
         XCTAssertEqual(bodies[1]["previous_response_id"] as? String, "resp_turn_1")
         let input1 = try XCTUnwrap(bodies[1]["input"] as? [[String: Any]])
-        XCTAssertEqual(input1.count, 2, "Turn 2 delta should contain only Turn 2 user message + tail context hint")
+        XCTAssertEqual(input1.count, 1, "Turn 2 delta should contain only Turn 2 user message")
         XCTAssertEqual(input1[0]["role"] as? String, "user")
         let input1Content = try XCTUnwrap(input1[0]["content"] as? [[String: Any]])
         let input1ImageURL = try XCTUnwrap(input1Content.first(where: { ($0["type"] as? String) == "input_image" })?["image_url"] as? String)
@@ -1150,18 +1133,17 @@ final class TerraResponsesClientTests: XCTestCase {
         let input1Str = String(data: try JSONSerialization.data(withJSONObject: input1, options: [.withoutEscapingSlashes]), encoding: .utf8) ?? ""
         XCTAssertFalse(input1Str.contains(shot1.base64EncodedString()), "Turn 2 delta must NOT re-upload Turn 1 shot1 anywhere")
         XCTAssertFalse(input1Str.contains("click 100 100"), "Turn 2 delta must NOT duplicate Turn 1 assistant output")
-        XCTAssertTrue(input1Str.contains("ActiveApp=Teams"), "Turn 2 delta must still include latest tail context hint")
 
         // Body 3 (Turn 4 after incomplete Turn 3): full window, no previous_response_id
         XCTAssertNil(bodies[3]["previous_response_id"])
         let input3 = try XCTUnwrap(bodies[3]["input"] as? [[String: Any]])
-        XCTAssertGreaterThan(input3.count, 5, "Turn 4 after incomplete must resend full conversation window")
+        XCTAssertGreaterThan(input3.count, 4, "Turn 4 after incomplete must resend full conversation window")
 
         // Body 4 (Turn 5 after setInstructions): full window, no previous_response_id
         XCTAssertNil(bodies[4]["previous_response_id"])
         XCTAssertEqual(bodies[4]["instructions"] as? String, "SYSTEM_V2")
         let input4 = try XCTUnwrap(bodies[4]["input"] as? [[String: Any]])
-        XCTAssertGreaterThan(input4.count, 7, "Turn 5 after setInstructions must resend full conversation window")
+        XCTAssertGreaterThan(input4.count, 6, "Turn 5 after setInstructions must resend full conversation window")
     }
 
     func testPreviousResponseIDFallbackOn400And404RetriesFullWindowOnce() async throws {

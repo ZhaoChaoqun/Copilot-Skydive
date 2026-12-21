@@ -35,7 +35,6 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
     }
 
     private actor RecordingMockTransport: RealtimeTransport {
-        nonisolated var supportsItemDelete: Bool { true }
         private var handler: (@Sendable (RealtimeEvent) -> Void)?
         private var isConnected = true
         private(set) var userTexts: [RecordedUserText] = []
@@ -50,14 +49,12 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         func disconnect() async { isConnected = false }
         func connected() async -> Bool { isConnected }
         func appendAudioPCM16(_ pcmData: Data) async {}
-        func sendContextHint(_ text: String) async throws {}
 
         func sendUserText(_ text: String, attachedJPEG: Data?, triggerResponse: Bool) async throws {
             userTexts.append(RecordedUserText(text: text, attachedJPEG: attachedJPEG, triggerResponse: triggerResponse))
         }
 
         func sendScreenAttachment(_ jpeg: Data, caption: String) async throws {}
-        func sendScreenAttachment(_ jpeg: Data, caption: String, detail: VisionImageDetail) async throws {}
 
         func sendToolOutput(callID: String, outputJSON: String, attachedJPEG: Data?, triggerResponse: Bool) async throws {
             toolOutputs.append(RecordedToolOutput(

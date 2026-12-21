@@ -50,10 +50,6 @@ public struct GlassPalette: Sendable {
         isDark ? Color.white.opacity(0.19) : Color.black.opacity(0.105)
     }
 
-    public var controlPressedFill: Color {
-        isDark ? Color.white.opacity(0.24) : Color.black.opacity(0.15)
-    }
-
     public var controlBorder: Color {
         isDark ? Color.white.opacity(0.17) : Color.black.opacity(0.09)
     }
@@ -68,10 +64,6 @@ public struct GlassPalette: Sendable {
 
     public var inputFieldBorder: Color {
         isDark ? Color.white.opacity(0.16) : Color.black.opacity(0.10)
-    }
-
-    public var chipFill: Color {
-        isDark ? Color.white.opacity(0.09) : Color.white.opacity(0.36)
     }
 
     public var chipHoverFill: Color {
@@ -300,8 +292,3 @@ public func cgPointToAppKit(_ pt: CGPoint) -> NSPoint {
     return NSPoint(x: pt.x, y: primaryHeight - pt.y)
 }
 
-@MainActor
-public func cgRectToAppKit(_ rect: CGRect) -> NSRect {
-    let primaryHeight = NSScreen.screens.first?.frame.height ?? (NSScreen.main?.frame.height ?? 900)
-    return NSRect(x: rect.origin.x, y: primaryHeight - rect.origin.y - rect.size.height, width: rect.size.width, height: rect.size.height)
-}

@@ -175,13 +175,11 @@ public struct TerraConversationWindow: Sendable, Equatable {
     public static let defaultMaxRetainedScreenshots: Int? = nil
     public static let minRetainedScreenshots = 1
     public static let maxAllowedRetainedScreenshots = 64
-    public static let maxRetainedContextHints = 2
 
     public private(set) var instructions: String
     public private(set) var promptCacheKey: String
     public let maxRetainedScreenshots: Int?
     public private(set) var items: [TerraConversationItem]
-    public private(set) var contextHints: [String]
     public private(set) var prunedScreenshotCount: Int
 
     public init(
@@ -193,7 +191,6 @@ public struct TerraConversationWindow: Sendable, Equatable {
         self.promptCacheKey = Self.makePromptCacheKey(sessionID: sessionID)
         self.maxRetainedScreenshots = maxRetainedScreenshots.map(Self.clampScreenshotLimit)
         self.items = []
-        self.contextHints = []
         self.prunedScreenshotCount = 0
     }
 
@@ -228,21 +225,9 @@ public struct TerraConversationWindow: Sendable, Equatable {
 
     public mutating func resetConversation(rotateCacheKey: Bool = false) {
         items.removeAll()
-        contextHints.removeAll()
         prunedScreenshotCount = 0
         if rotateCacheKey {
             promptCacheKey = Self.makePromptCacheKey()
-        }
-    }
-
-    /// Appends a lightweight L1 context hint, keeping at most the latest 2 hints.
-    /// Hints are serialized at the tail of `input` so earlier cached turns remain untouched.
-    public mutating func appendContextHint(_ hint: String) {
-        let trimmed = hint.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        contextHints.append(trimmed)
-        while contextHints.count > Self.maxRetainedContextHints {
-            contextHints.removeFirst()
         }
     }
 
@@ -350,7 +335,7 @@ public struct TerraConversationWindow: Sendable, Equatable {
         let clampedStart = max(0, min(startIndex, items.count))
         let slice = items[clampedStart...]
         var out: [[String: Any]] = []
-        out.reserveCapacity(slice.count + (contextHints.isEmpty ? 0 : 1))
+        out.reserveCapacity(slice.count)
 
         for item in slice {
             switch item {
@@ -398,20 +383,6 @@ public struct TerraConversationWindow: Sendable, Equatable {
             }
         }
 
-        if !contextHints.isEmpty {
-            let block = contextHints.map { "[Context] \($0)" }.joined(separator: "\n")
-            out.append([
-                "type": "message",
-                "role": TerraRole.user.rawValue,
-                "content": [
-                    [
-                        "type": "input_text",
-                        "text": block
-                    ]
-                ]
-            ])
-        }
-
         return out
     }
 }
@@ -440,25 +411,6 @@ public enum TerraParsedEvent: Sendable, Equatable {
     case responseCompleted(usage: TerraResponseUsage?)
     case error(String)
     case streamDone
-
-    public func toRealtimeEvent() -> RealtimeEvent? {
-        switch self {
-        case .responseCreated:
-            return .responseCreated
-        case .assistantTextDelta(let delta):
-            return .assistantTextDelta(delta)
-        case .assistantTextDone(let text):
-            return .assistantTextDone(text)
-        case .functionCall(let callID, let name, let argumentsJSON):
-            return .functionCall(callID: callID, name: name, argumentsJSON: argumentsJSON)
-        case .responseCompleted:
-            return .responseDone
-        case .error(let message):
-            return .error(message)
-        case .streamDone:
-            return nil
-        }
-    }
 }
 
 /// Byte-accurate, zero-dependency incremental SSE parser for Azure `/openai/v1/responses`.
@@ -1167,9 +1119,6 @@ public actor TerraResponsesClient: RealtimeTransport {
     private static let responsesPathSuffix = "/openai/v1/responses"
     private static let openAIV1Suffix = "/openai/v1"
 
-    /// Screenshot pruning is handled client-side in `TerraConversationWindow`.
-    public nonisolated var supportsItemDelete: Bool { false }
-
     private let config: EnvConfig
     private let auth: AuthProvider
     private let explicitEndpointURL: URL?
@@ -1367,10 +1316,6 @@ public actor TerraResponsesClient: RealtimeTransport {
         tools = newTools
     }
 
-    public func setAudioSink(_ sink: (@Sendable (Data) async -> Void)?) {
-        audioSink = sink
-    }
-
     public func resetConversation(rotateCacheKey: Bool = false) {
         conversationWindow.resetConversation(rotateCacheKey: rotateCacheKey)
         inFlightResponseAppendedIndices.removeAll()
@@ -1398,10 +1343,6 @@ public actor TerraResponsesClient: RealtimeTransport {
         if removed > 0, syncedItemCount > conversationWindow.items.count {
             resetServerChain()
         }
-    }
-
-    public func currentPromptCacheKey() -> String {
-        conversationWindow.promptCacheKey
     }
 
     public func conversationSnapshot() -> TerraConversationWindow {
@@ -1625,10 +1566,6 @@ public actor TerraResponsesClient: RealtimeTransport {
         await sink(pcmData)
     }
 
-    public func sendContextHint(_ text: String) async throws {
-        conversationWindow.appendContextHint(text)
-    }
-
     public func sendUserText(_ text: String, attachedJPEG: Data? = nil, triggerResponse: Bool = true) async throws {
         conversationWindow.appendUserMessage(
             text: text,
@@ -1653,16 +1590,6 @@ public actor TerraResponsesClient: RealtimeTransport {
             jpegData: jpeg,
             caption: caption,
             detail: detail
-        )
-    }
-
-    public func sendScreenAttachment(_ jpeg: Data, caption: String, detail: String) async throws {
-        let normalized = detail.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let resolvedDetail = TerraImageDetail(rawValue: normalized) ?? defaultImageDetail
-        conversationWindow.appendScreenAttachment(
-            jpegData: jpeg,
-            caption: caption,
-            detail: resolvedDetail
         )
     }
 

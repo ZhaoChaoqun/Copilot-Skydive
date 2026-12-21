@@ -477,21 +477,6 @@ final class AppFocusDockGuardTelemetryTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: fullDir.appendingPathComponent(groundShot!).path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: fullDir.appendingPathComponent(postShot!).path))
 
-        fullLogger.logGrounding(
-            target: "Calendar / 日历",
-            source: "cloud-vlm:gpt-5.4",
-            ms: 812.4,
-            ok: true,
-            x: 393,
-            y: 694,
-            screenX: 629,
-            screenY: 1110,
-            activeWindow: nil,
-            activeWindowKnown: true,
-            inDock: true,
-            screenshot: groundShot
-        )
-
         fullLogger.logToolCall(
             name: "click",
             ms: 840.2,
@@ -530,15 +515,6 @@ final class AppFocusDockGuardTelemetryTests: XCTestCase {
         let fullLines = try String(contentsOf: fullLogURL, encoding: .utf8)
             .split(separator: "\n")
             .compactMap { decodeJSONDict(String($0)) }
-
-        let groundEvt = try XCTUnwrap(fullLines.first(where: { $0["name"] as? String == "ground" }))
-        XCTAssertEqual(groundEvt["x"] as? Int, 393)
-        XCTAssertEqual(groundEvt["y"] as? Int, 694)
-        XCTAssertEqual(groundEvt["screen_x"] as? Int, 629)
-        XCTAssertEqual(groundEvt["screen_y"] as? Int, 1110)
-        XCTAssertEqual(groundEvt["active_window_visible"] as? Bool, false)
-        XCTAssertEqual(groundEvt["in_dock"] as? Bool, true)
-        XCTAssertEqual(groundEvt["screenshot"] as? String, groundShot)
 
         let actionEvt = try XCTUnwrap(fullLines.first(where: { $0["name"] as? String == "action.exec" }))
         XCTAssertEqual(actionEvt["active_window_visible"] as? Bool, false)

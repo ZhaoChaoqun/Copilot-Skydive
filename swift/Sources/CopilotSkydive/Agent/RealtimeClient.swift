@@ -1,12 +1,5 @@
 import Foundation
 
-/// Image detail level for multimodal `input_image` attachments.
-public enum VisionImageDetail: String, Equatable, Sendable {
-    case low
-    case high
-    case auto
-}
-
 public enum RealtimeEvent: Sendable {
     case connected(backend: String)
     case disconnected(reason: String)
@@ -24,20 +17,13 @@ public enum RealtimeEvent: Sendable {
 /// Abstract Realtime transport implemented by `TerraVoiceDirectTransport` (primary) and
 /// `RealtimeClient` (lightweight Voice Live text-mode fallback), mockable in unit tests.
 public protocol RealtimeTransport: Sendable {
-    /// Indicates whether the transport supports `conversation.item.delete` for sliding-window
-    /// screenshot pruning (`true` for Voice Live / OpenAI Realtime; `false` for `terra-direct`).
-    var supportsItemDelete: Bool { get }
     func setEventHandler(_ handler: @escaping @Sendable (RealtimeEvent) -> Void) async
     func connect() async throws
     func disconnect() async
     func connected() async -> Bool
     func appendAudioPCM16(_ pcmData: Data) async
-    /// Sends a lightweight, non-triggering L1 text context hint (zero image bytes).
-    func sendContextHint(_ text: String) async throws
     func sendUserText(_ text: String, attachedJPEG: Data?, triggerResponse: Bool) async throws
     func sendScreenAttachment(_ jpeg: Data, caption: String) async throws
-    /// Sends a screenshot attachment with explicit `input_image.detail` (`"low"` | `"high"` | `"auto"`).
-    func sendScreenAttachment(_ jpeg: Data, caption: String, detail: VisionImageDetail) async throws
     func sendToolOutput(callID: String, outputJSON: String, attachedJPEG: Data?, triggerResponse: Bool) async throws
     func createResponse() async throws
     func cancelResponse() async
@@ -47,22 +33,12 @@ public protocol RealtimeTransport: Sendable {
 
 /// Default no-op / forwarding implementations so existing transport mocks keep compiling with zero changes.
 public extension RealtimeTransport {
-    var supportsItemDelete: Bool { true }
-
     nonisolated func consumeLastEndpointLatencyMs() -> Double? { nil }
-
-    func sendContextHint(_ text: String) async throws {}
-
-    func sendScreenAttachment(_ jpeg: Data, caption: String, detail: VisionImageDetail) async throws {
-        try await sendScreenAttachment(jpeg, caption: caption)
-    }
 }
 
 /// Native `URLSessionWebSocketTask` Realtime client supporting Azure Voice Live,
 /// Azure OpenAI Realtime, and OpenAI Realtime APIs with zero external packages.
 public actor RealtimeClient: RealtimeTransport {
-    public nonisolated var supportsItemDelete: Bool { true }
-
     private let config: EnvConfig
     private let auth: AuthProvider
     private let telemetry: TelemetryLogger?
@@ -73,8 +49,6 @@ public actor RealtimeClient: RealtimeTransport {
     private var isConnected = false
     private var eventHandler: (@Sendable (RealtimeEvent) -> Void)?
     private var sentScreenshotItemIDs: [String] = []
-    private var sentContextHintItemIDs: [String] = []
-    private static let keepContextHints: Int = 2
 
     public init(
         config: EnvConfig = .shared,
@@ -204,7 +178,6 @@ public actor RealtimeClient: RealtimeTransport {
         self.task = ws
         self.isConnected = true
         self.sentScreenshotItemIDs.removeAll()
-        self.sentContextHintItemIDs.removeAll()
 
         try await sendSessionUpdate(isVoiceLive: target.isVoiceLive)
         let backendLabel = target.isVoiceLive ? "Voice Live" : "Realtime"
@@ -226,7 +199,6 @@ public actor RealtimeClient: RealtimeTransport {
         session = nil
         isConnected = false
         sentScreenshotItemIDs.removeAll()
-        sentContextHintItemIDs.removeAll()
         if wasConnected {
             telemetry?.logWSEvent(direction: "send", eventType: "ws.disconnect")
         }
@@ -259,26 +231,6 @@ public actor RealtimeClient: RealtimeTransport {
         ])
     }
 
-    /// Sends a tiny, non-triggering foreground UI context hint (`ctx_*` item) with zero image bytes,
-    /// keeping a sliding pruning cap of the latest 2 hints so context notes never accumulate unboundedly.
-    public func sendContextHint(_ text: String) async throws {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        let itemID = makeItemID(prefix: "ctx")
-        try await sendJSON([
-            "type": "conversation.item.create",
-            "item": [
-                "id": itemID,
-                "type": "message",
-                "role": "user",
-                "content": [
-                    ["type": "input_text", "text": trimmed]
-                ]
-            ]
-        ])
-        await pruneOldContextHints(afterAdding: itemID)
-    }
-
     public func sendUserText(_ text: String, attachedJPEG: Data? = nil, triggerResponse: Bool = true) async throws {
         // Send the user's text as its own permanent item (NEVER added to `sentScreenshotItemIDs`)
         // so subsequent screenshot pruning can NEVER delete the user's original prompt.
@@ -295,7 +247,7 @@ public actor RealtimeClient: RealtimeTransport {
             ]
         ])
         if let jpg = attachedJPEG {
-            try await sendScreenAttachment(jpg, caption: "[Current screen attached for user request]", detail: .high)
+            try await sendScreenAttachment(jpg, caption: "[Current screen attached for user request]")
         }
         if triggerResponse {
             try await createResponse()
@@ -303,10 +255,6 @@ public actor RealtimeClient: RealtimeTransport {
     }
 
     public func sendScreenAttachment(_ jpeg: Data, caption: String) async throws {
-        try await sendScreenAttachment(jpeg, caption: caption, detail: .high)
-    }
-
-    public func sendScreenAttachment(_ jpeg: Data, caption: String, detail: VisionImageDetail) async throws {
         let itemID = makeItemID(prefix: "img")
         let dataURL = "data:image/jpeg;base64,\(jpeg.base64EncodedString())"
         try await sendJSON([
@@ -317,7 +265,7 @@ public actor RealtimeClient: RealtimeTransport {
                 "role": "user",
                 "content": [
                     ["type": "input_text", "text": caption],
-                    ["type": "input_image", "image_url": dataURL, "detail": detail.rawValue]
+                    ["type": "input_image", "image_url": dataURL, "detail": "high"]
                 ]
             ]
         ])
@@ -334,7 +282,7 @@ public actor RealtimeClient: RealtimeTransport {
             ]
         ])
         if let jpg = attachedJPEG {
-            try await sendScreenAttachment(jpg, caption: "[Fresh screenshot attached after tool execution]", detail: .high)
+            try await sendScreenAttachment(jpg, caption: "[Fresh screenshot attached after tool execution]")
         }
         if triggerResponse {
             try await createResponse()
@@ -365,20 +313,6 @@ public actor RealtimeClient: RealtimeTransport {
             existingIDs: &sentScreenshotItemIDs,
             newID: newID,
             keepLimit: config.keepScreenshots
-        )
-        for oldID in evicted {
-            try? await sendJSON([
-                "type": "conversation.item.delete",
-                "item_id": oldID
-            ])
-        }
-    }
-
-    private func pruneOldContextHints(afterAdding newID: String) async {
-        let evicted = Self.itemsToPrune(
-            existingIDs: &sentContextHintItemIDs,
-            newID: newID,
-            keepLimit: Self.keepContextHints
         )
         for oldID in evicted {
             try? await sendJSON([
