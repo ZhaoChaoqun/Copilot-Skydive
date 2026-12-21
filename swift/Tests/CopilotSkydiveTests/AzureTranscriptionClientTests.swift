@@ -1,0 +1,862 @@
+import Foundation
+import XCTest
+@testable import CopilotSkydive
+
+private actor TranscriptionOutboundRecorder {
+    var rawPayloads: [String] = []
+
+    func record(_ payload: String) {
+        rawPayloads.append(payload)
+    }
+
+    func decodedPayloads() -> [[String: Any]] {
+        rawPayloads.compactMap { raw in
+            guard let data = raw.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                return nil
+            }
+            return obj
+        }
+    }
+
+    func count() -> Int {
+        rawPayloads.count
+    }
+
+    func reset() {
+        rawPayloads.removeAll()
+    }
+}
+
+private final class TranscriptionEventCollector: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: [AzureTranscriptionEvent] = []
+
+    func append(_ event: AzureTranscriptionEvent) {
+        lock.lock()
+        storage.append(event)
+        lock.unlock()
+    }
+
+    var events: [AzureTranscriptionEvent] {
+        lock.lock()
+        defer { lock.unlock() }
+        return storage
+    }
+
+    func clear() {
+        lock.lock()
+        storage.removeAll()
+        lock.unlock()
+    }
+}
+
+final class AzureTranscriptionClientTests: XCTestCase {
+
+    // MARK: - PCM16 Helpers
+
+    /// Generates a deterministic 24 kHz mono PCM16 chunk with a uniform sample amplitude in `[0, 1]`.
+    private func makePCM16Chunk(durationMs: Int = 100, sampleRate: Int = 24_000, amplitude: Double) -> Data {
+        let sampleCount = (sampleRate * durationMs) / 1000
+        let clamped = min(1.0, max(0.0, amplitude))
+        let intSample = Int16(clamping: Int((clamped * 32767.0).rounded()))
+        var data = Data(capacity: sampleCount * 2)
+        for i in 0..<sampleCount {
+            // Alternate sign so DC offset is zero while RMS equals `amplitude`.
+            let signedSample: Int16 = (i % 2 == 0) ? intSample : -intSample
+            var littleEndian = signedSample.littleEndian
+            withUnsafeBytes(of: &littleEndian) { data.append(contentsOf: $0) }
+        }
+        return data
+    }
+
+    private func makeTaggedSilenceChunk(tag: UInt8, durationMs: Int = 100, sampleRate: Int = 24_000) -> Data {
+        // Sample value `tag` (e.g. 1..5 -> RMS ~ 0.00015, well below VAD threshold) lets tests verify exact pre-roll order.
+        let sampleCount = (sampleRate * durationMs) / 1000
+        let sample = Int16(tag)
+        var data = Data(capacity: sampleCount * 2)
+        var littleEndian = sample.littleEndian
+        let bytes = withUnsafeBytes(of: &littleEndian) { Array($0) }
+        for _ in 0..<sampleCount {
+            data.append(contentsOf: bytes)
+        }
+        return data
+    }
+
+    // MARK: - 1. Supported Models
+
+    func testSupportedTranscriptionModels() {
+        XCTAssertEqual(AzureTranscriptionModel.default, .streamingASR)
+        XCTAssertEqual(AzureTranscriptionModel.default.rawValue, "azure-streaming-asr")
+
+        let allRawValues = Set(AzureTranscriptionModel.allCases.map(\.rawValue))
+        let expected: Set<String> = [
+            "azure-streaming-asr",
+            "azure-streaming-asr-v25",
+            "azure-batch-asr",
+            "azure-speech",
+            "azure-speech-streaming",
+            "gpt-4o-transcribe"
+        ]
+        XCTAssertEqual(allRawValues, expected)
+        XCTAssertTrue(AzureTranscriptionModel.streamingASR.supportsStreamingPartials)
+        XCTAssertTrue(AzureTranscriptionModel.streamingASR.prefersClientCommit)
+        XCTAssertTrue(AzureTranscriptionModel.azureSpeechStreaming.supportsStreamingPartials)
+        XCTAssertFalse(AzureTranscriptionModel.gpt4oTranscribe.supportsStreamingPartials)
+    }
+
+    // MARK: - 2. Endpoint URL Builder & Auth Headers
+
+    func testBuildWebSocketURLFromEnvConfigNormalizesOpenAIHost() throws {
+        let cfg = EnvConfig(values: [
+            "AZURE_OPENAI_ENDPOINT": "https://example-resource.openai.azure.com/"
+        ])
+        let url = try AzureTranscriptionClient.buildWebSocketURL(config: cfg)
+        XCTAssertEqual(
+            url.absoluteString,
+            "wss://example-resource.cognitiveservices.azure.com/voice-live/realtime?api-version=v1&intent=transcription"
+        )
+        XCTAssertNil(URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "model" }))
+    }
+
+    func testBuildWebSocketURLFromCognitiveServicesAndFoundryEndpoints() throws {
+        let cogCfg = EnvConfig(values: [
+            "AZURE_OPENAI_ENDPOINT": "https://example-resource.cognitiveservices.azure.com"
+        ])
+        let cogURL = try AzureTranscriptionClient.buildWebSocketURL(config: cogCfg)
+        XCTAssertEqual(
+            cogURL.absoluteString,
+            "wss://example-resource.cognitiveservices.azure.com/voice-live/realtime?api-version=v1&intent=transcription"
+        )
+
+        let foundryURL = try AzureTranscriptionClient.buildWebSocketURL(
+            config: EnvConfig(values: [:]),
+            endpoint: "https://my-foundry.services.ai.azure.com/"
+        )
+        XCTAssertEqual(
+            foundryURL.absoluteString,
+            "wss://my-foundry.cognitiveservices.azure.com/voice-live/realtime?api-version=v1&intent=transcription"
+        )
+
+        let prefixURL = try AzureTranscriptionClient.buildWebSocketURL(
+            config: EnvConfig(values: [:]),
+            endpoint: "example-resource"
+        )
+        XCTAssertEqual(
+            prefixURL.absoluteString,
+            "wss://example-resource.cognitiveservices.azure.com/voice-live/realtime?api-version=v1&intent=transcription"
+        )
+    }
+
+    func testBuildWebSocketURLLocalhostAndCustomURLStripsModelQuery() throws {
+        let localEndpointURL = try AzureTranscriptionClient.buildWebSocketURL(
+            config: EnvConfig(values: [:]),
+            endpoint: "http://localhost:8080"
+        )
+        XCTAssertEqual(
+            localEndpointURL.absoluteString,
+            "ws://localhost:8080/voice-live/realtime?api-version=v1&intent=transcription"
+        )
+
+        let customWithModel = try AzureTranscriptionClient.buildWebSocketURL(
+            config: EnvConfig(values: ["AZURE_OPENAI_ENDPOINT": "https://ignored.openai.azure.com/"]),
+            endpoint: "https://also-ignored.openai.azure.com/",
+            customURL: "https://example-resource.openai.azure.com/voice-live/realtime?api-version=v1&model=azure-streaming-asr&trace=1"
+        )
+        XCTAssertEqual(
+            customWithModel.absoluteString,
+            "wss://example-resource.cognitiveservices.azure.com/voice-live/realtime?api-version=v1&intent=transcription&trace=1"
+        )
+
+        let localCustomPath = try AzureTranscriptionClient.buildWebSocketURL(
+            config: EnvConfig(values: [:]),
+            customURL: "http://localhost:9001/proxy/ws?model=gpt-4o-transcribe"
+        )
+        XCTAssertEqual(
+            localCustomPath.absoluteString,
+            "ws://localhost:9001/proxy/ws?api-version=v1&intent=transcription"
+        )
+    }
+
+    func testBuildWebSocketURLErrors() {
+        XCTAssertThrowsError(
+            try AzureTranscriptionClient.buildWebSocketURL(config: EnvConfig(values: [:]))
+        ) { error in
+            XCTAssertEqual(error as? AzureTranscriptionError, .missingEndpoint)
+        }
+
+        XCTAssertThrowsError(
+            try AzureTranscriptionClient.buildWebSocketURL(
+                config: EnvConfig(values: [:]),
+                customURL: "ftp://example-resource.cognitiveservices.azure.com"
+            )
+        ) { error in
+            guard case .invalidURL = error as? AzureTranscriptionError else {
+                return XCTFail("Expected AzureTranscriptionError.invalidURL, got \(error)")
+            }
+        }
+
+        XCTAssertThrowsError(
+            try AzureTranscriptionClient.buildWebSocketURL(
+                config: EnvConfig(values: [:]),
+                customURL: "https://"
+            )
+        ) { error in
+            guard case .invalidURL = error as? AzureTranscriptionError else {
+                return XCTFail("Expected AzureTranscriptionError.invalidURL, got \(error)")
+            }
+        }
+    }
+
+    func testAuthHeadersDelegateToAuthProvider() async throws {
+        let cfg = EnvConfig(values: [
+            "AZURE_OPENAI_ENDPOINT": "https://example-resource.cognitiveservices.azure.com",
+            "AZURE_OPENAI_API_KEY": "test-key-123"
+        ])
+        let client = AzureTranscriptionClient(config: cfg, auth: AuthProvider(config: cfg))
+        let headers = try await client.resolveRequestHeaders()
+        XCTAssertEqual(headers, ["api-key": "test-key-123"])
+    }
+
+    // MARK: - 3. session.update Payloads
+
+    func testMakeSessionUpdatePayloadWithTurnDetectionNull() throws {
+        let payload = AzureTranscriptionClient.makeSessionUpdatePayload(
+            model: AzureTranscriptionModel.streamingASR.rawValue,
+            language: nil,
+            sampleRate: 24_000,
+            turnDetectionMode: .clientEnergyVAD
+        )
+
+        XCTAssertEqual(payload["type"] as? String, "session.update")
+        let session = try XCTUnwrap(payload["session"] as? [String: Any])
+        XCTAssertEqual(session["type"] as? String, "transcription")
+
+        let audio = try XCTUnwrap(session["audio"] as? [String: Any])
+        let input = try XCTUnwrap(audio["input"] as? [String: Any])
+
+        let format = try XCTUnwrap(input["format"] as? [String: Any])
+        XCTAssertEqual(format["type"] as? String, "audio/pcm")
+        XCTAssertEqual(format["rate"] as? Int, 24_000)
+
+        let transcription = try XCTUnwrap(input["transcription"] as? [String: Any])
+        XCTAssertEqual(transcription["model"] as? String, "azure-streaming-asr")
+        XCTAssertNil(transcription["language"], "Language should be omitted when nil")
+
+        // Verify explicit JSON null rather than omitted key.
+        XCTAssertTrue(input.keys.contains("turn_detection"))
+        XCTAssertTrue(input["turn_detection"] is NSNull)
+
+        let jsonData = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
+        let jsonString = try XCTUnwrap(String(data: jsonData, encoding: .utf8))
+        XCTAssertTrue(jsonString.contains("\"turn_detection\":null"), "Serialized JSON must carry explicit null: \(jsonString)")
+    }
+
+    func testMakeSessionUpdatePayloadWithLanguageAndServerVAD() throws {
+        let config = AzureTranscriptionConfiguration(
+            model: .azureSpeechStreaming,
+            language: "zh-CN",
+            sampleRate: 24_000,
+            turnDetectionMode: .serverVAD(type: "azure_semantic_vad", silenceDurationMs: 320)
+        )
+        XCTAssertTrue(config.serverVADEnabled)
+
+        let payload = AzureTranscriptionClient.makeSessionUpdatePayload(configuration: config)
+        let session = try XCTUnwrap(payload["session"] as? [String: Any])
+        let audio = try XCTUnwrap(session["audio"] as? [String: Any])
+        let input = try XCTUnwrap(audio["input"] as? [String: Any])
+
+        let transcription = try XCTUnwrap(input["transcription"] as? [String: Any])
+        XCTAssertEqual(transcription["model"] as? String, "azure-speech-streaming")
+        XCTAssertEqual(transcription["language"] as? String, "zh-CN")
+
+        let turnDetection = try XCTUnwrap(input["turn_detection"] as? [String: Any])
+        XCTAssertEqual(turnDetection["type"] as? String, "azure_semantic_vad")
+        XCTAssertEqual(turnDetection["silence_duration_ms"] as? Int, 320)
+    }
+
+    // MARK: - 4. Handshake & Pre-Ready Audio Buffering
+
+    func testHandshakeSequenceAndAudioBufferingPriorToSessionUpdated() async throws {
+        let recorder = TranscriptionOutboundRecorder()
+        let collector = TranscriptionEventCollector()
+        let cfg = EnvConfig(values: [
+            "AZURE_OPENAI_ENDPOINT": "https://example-resource.cognitiveservices.azure.com"
+        ])
+        let clientConfig = AzureTranscriptionConfiguration(
+            model: .streamingASR,
+            language: "zh-CN",
+            turnDetectionMode: .manualCommit
+        )
+        let client = AzureTranscriptionClient(
+            config: cfg,
+            configuration: clientConfig,
+            outboundSenderOverride: { payload in
+                await recorder.record(payload)
+            }
+        )
+        await client.setEventHandler { collector.append($0) }
+
+        try await client.connect()
+        let initialState = await client.currentHandshakeState()
+        XCTAssertEqual(initialState, .awaitingSessionCreated)
+        let isConnectedBeforeReady = await client.connected()
+        XCTAssertFalse(isConnectedBeforeReady)
+
+        // Buffer audio BEFORE `session.created` — nothing may be sent over the wire yet.
+        let chunk1 = Data([0x10, 0x20, 0x30, 0x40])
+        let chunk2 = Data([0x50, 0x60, 0x70, 0x80])
+        await client.appendAudioPCM16(chunk1)
+        let outboundCount1 = await recorder.count()
+        XCTAssertEqual(outboundCount1, 0, "No outbound frames before session.created")
+
+        // Server emits `session.created` -> client MUST send `session.update` and still withhold audio.
+        await client.handleServerEventJSON(#"{"type":"session.created","session":{"id":"sess_001"}}"#)
+        let awaitingUpdatedState = await client.currentHandshakeState()
+        XCTAssertEqual(awaitingUpdatedState, .awaitingSessionUpdated)
+
+        await client.appendAudioPCM16(chunk2)
+        try await client.commitAudioBuffer()
+
+        let bufferedBeforeUpdated = await client.bufferedChunkCount()
+        XCTAssertEqual(bufferedBeforeUpdated, 2)
+
+        let midPayloads = await recorder.decodedPayloads()
+        XCTAssertEqual(midPayloads.count, 1, "Only session.update should be sent before session.updated")
+        XCTAssertEqual(midPayloads[0]["type"] as? String, "session.update")
+        XCTAssertTrue(collector.events.isEmpty, ".connected must wait for session.updated")
+
+        // Server emits `session.updated` -> emit `.connected`, flush queued chunks + commit in exact FIFO order.
+        let updatedJSON = """
+        {
+          "type": "session.updated",
+          "session": {
+            "id": "sess_001",
+            "type": "transcription",
+            "audio": {
+              "input": {
+                "transcription": { "model": "azure-streaming-asr" }
+              }
+            }
+          }
+        }
+        """
+        await client.handleServerEventJSON(updatedJSON)
+
+        let readyState = await client.currentHandshakeState()
+        XCTAssertEqual(readyState, .ready)
+        let isConnectedAfterReady = await client.connected()
+        XCTAssertTrue(isConnectedAfterReady)
+        let bufferedAfterReady = await client.bufferedChunkCount()
+        XCTAssertEqual(bufferedAfterReady, 0)
+
+        XCTAssertEqual(collector.events, [.connected(model: "azure-streaming-asr")])
+
+        let finalPayloads = await recorder.decodedPayloads()
+        XCTAssertEqual(finalPayloads.count, 4)
+        XCTAssertEqual(finalPayloads[0]["type"] as? String, "session.update")
+        XCTAssertEqual(finalPayloads[1]["type"] as? String, "input_audio_buffer.append")
+        XCTAssertEqual(finalPayloads[1]["audio"] as? String, chunk1.base64EncodedString())
+        XCTAssertEqual(finalPayloads[2]["type"] as? String, "input_audio_buffer.append")
+        XCTAssertEqual(finalPayloads[2]["audio"] as? String, chunk2.base64EncodedString())
+        XCTAssertEqual(finalPayloads[3]["type"] as? String, "input_audio_buffer.commit")
+
+        // After disconnect, new audio is ignored and state resets.
+        await client.disconnect()
+        await client.appendAudioPCM16(chunk1)
+        let afterDisconnectCount = await recorder.count()
+        XCTAssertEqual(afterDisconnectCount, 4)
+        let afterDisconnectBuffered = await client.bufferedChunkCount()
+        XCTAssertEqual(afterDisconnectBuffered, 0)
+    }
+
+    func testPreReadyAudioBufferEnforcesMaxBufferedChunksCap() async throws {
+        let recorder = TranscriptionOutboundRecorder()
+        let cfg = EnvConfig(values: ["AZURE_OPENAI_ENDPOINT": "https://res.cognitiveservices.azure.com"])
+        let clientConfig = AzureTranscriptionConfiguration(
+            model: .streamingASR,
+            turnDetectionMode: .manualCommit,
+            maxBufferedChunks: 2
+        )
+        let client = AzureTranscriptionClient(
+            config: cfg,
+            configuration: clientConfig,
+            outboundSenderOverride: { await recorder.record($0) }
+        )
+
+        try await client.connect()
+        let c1 = Data([0x01, 0x00])
+        let c2 = Data([0x02, 0x00])
+        let c3 = Data([0x03, 0x00])
+        await client.appendAudioPCM16(c1)
+        await client.appendAudioPCM16(c2)
+        await client.appendAudioPCM16(c3)
+
+        let buffered = await client.bufferedChunkCount()
+        XCTAssertEqual(buffered, 2)
+
+        await client.handleServerEventJSON(#"{"type":"session.created"}"#)
+        await client.handleServerEventJSON(#"{"type":"session.updated"}"#)
+
+        let appends = await recorder.decodedPayloads().filter { ($0["type"] as? String) == "input_audio_buffer.append" }
+        XCTAssertEqual(appends.count, 2)
+        XCTAssertEqual(appends[0]["audio"] as? String, c2.base64EncodedString())
+        XCTAssertEqual(appends[1]["audio"] as? String, c3.base64EncodedString())
+    }
+
+    func testWaitUntilReadyResolvesOnSessionUpdatedAndFailsOnServerError() async throws {
+        let cfg = EnvConfig(values: ["AZURE_OPENAI_ENDPOINT": "https://res.cognitiveservices.azure.com"])
+        let client = AzureTranscriptionClient(
+            config: cfg,
+            outboundSenderOverride: { _ in }
+        )
+        try await client.connect()
+
+        let waiter = Task {
+            try await client.waitUntilReady(timeoutSeconds: 2.0)
+        }
+        try await Task.sleep(nanoseconds: 20_000_000)
+        await client.handleServerEventJSON(#"{"type":"session.created"}"#)
+        await client.handleServerEventJSON(#"{"type":"session.updated"}"#)
+        try await waiter.value
+
+        // Error during handshake fails waiter immediately.
+        let failingClient = AzureTranscriptionClient(
+            config: cfg,
+            outboundSenderOverride: { _ in }
+        )
+        try await failingClient.connect()
+        let failWaiter = Task {
+            try await failingClient.waitUntilReady(timeoutSeconds: 2.0)
+        }
+        try await Task.sleep(nanoseconds: 20_000_000)
+        await failingClient.handleServerEventJSON(#"{"type":"error","error":{"code":"invalid_model","message":"Model unavailable"}}"#)
+
+        do {
+            try await failWaiter.value
+            XCTFail("Expected waitUntilReady to throw serverError")
+        } catch let error as AzureTranscriptionError {
+            XCTAssertEqual(error, .serverError(code: "invalid_model", message: "Model unavailable"))
+        }
+    }
+
+    // MARK: - 5. Server Event Decoding
+
+    func testServerEventDecodingIntermediateDeltaCompletedCorrelationAndErrors() async {
+        let collector = TranscriptionEventCollector()
+        let client = AzureTranscriptionClient(
+            config: EnvConfig(values: [:]),
+            outboundSenderOverride: { _ in }
+        )
+        await client.setEventHandler { collector.append($0) }
+
+        await client.handleServerEventJSON(#"{"type":"input_audio_buffer.speech_started"}"#)
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.intermediate","transcript":"  打开  "}"#)
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.intermediate","delta":"打开 Microsoft Teams"}"#)
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.delta","delta":"Open"}"#)
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.delta","delta":" Safari"}"#)
+        await client.handleServerEventJSON(#"{"type":"input_audio_buffer.speech_stopped"}"#)
+
+        // Two committed turns: first completion omits item_id (correlates FIFO to item_001);
+        // second completion specifies explicit item_id (item_002).
+        await client.handleServerEventJSON(#"{"type":"input_audio_buffer.committed","item_id":"item_001"}"#)
+        await client.handleServerEventJSON(#"{"type":"input_audio_buffer.committed","item_id":"item_002"}"#)
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.completed","transcript":"  打开 Microsoft Teams \n"}"#)
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"item_002","transcript":"Open Safari"}"#)
+
+        // Whitespace-only completed transcript should not emit an empty completed event.
+        await client.handleServerEventJSON(#"{"type":"input_audio_buffer.committed","item_id":"item_003"}"#)
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.completed","transcript":"   "}"#)
+
+        // Transcription failed & top-level error events.
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.failed","item_id":"item_004","error":{"code":"audio_too_short","message":"Buffer too short"}}"#)
+        await client.handleServerEventJSON(#"{"type":"error","error":{"code":"rate_limit_exceeded","message":"Too many requests"}}"#)
+        await client.handleServerEventJSON(#"{"type":"error","error":{"message":"Generic failure without code"}}"#)
+
+        XCTAssertEqual(collector.events, [
+            .speechStarted,
+            .intermediateHypothesis("打开"),
+            .intermediateHypothesis("打开 Microsoft Teams"),
+            .delta("Open"),
+            .delta(" Safari"),
+            .speechStopped,
+            .completed(itemID: "item_001", transcript: "打开 Microsoft Teams"),
+            .completed(itemID: "item_002", transcript: "Open Safari"),
+            .error(code: "audio_too_short", message: "Buffer too short"),
+            .error(code: "rate_limit_exceeded", message: "Too many requests"),
+            .error(code: nil, message: "Generic failure without code")
+        ])
+    }
+
+    // MARK: - 6. ClientEnergyVAD Pure Logic & Client Integration
+
+    func testClientEnergyVADEnergyAndThresholdMath() {
+        let silence = makePCM16Chunk(durationMs: 100, amplitude: 0.0)
+        let silenceEnergy = ClientEnergyVAD.computeEnergy(pcm16Data: silence)
+        XCTAssertEqual(silenceEnergy.rms, 0.0, accuracy: 1e-9)
+        XCTAssertEqual(silenceEnergy.dBFS, -120.0, accuracy: 1e-6)
+
+        let loud = makePCM16Chunk(durationMs: 100, amplitude: 0.25)
+        let loudEnergy = ClientEnergyVAD.computeEnergy(pcm16Data: loud)
+        XCTAssertEqual(loudEnergy.rms, 0.25, accuracy: 1e-3)
+        XCTAssertEqual(loudEnergy.dBFS, 20.0 * log10(0.25), accuracy: 0.1)
+
+        // Negative dBFS threshold converts identically to normalized linear RMS.
+        let dbfsConfig = ClientEnergyVAD.Configuration(speechStartThreshold: -20.0)
+        XCTAssertEqual(dbfsConfig.effectiveStartRMS, 0.1, accuracy: 1e-6)
+    }
+
+    func testClientEnergyVADPreRollSpeechDetectionAndAutoCommit() {
+        let vadConfig = ClientEnergyVAD.Configuration(
+            sampleRate: 24_000,
+            speechStartThreshold: 0.05,
+            silenceDurationMs: 300,
+            minSpeechMs: 200,
+            maxTurnSeconds: 10.0,
+            preRollChunks: 2
+        )
+        var vad = ClientEnergyVAD(configuration: vadConfig)
+
+        let s1 = makeTaggedSilenceChunk(tag: 1)
+        let s2 = makeTaggedSilenceChunk(tag: 2)
+        let s3 = makeTaggedSilenceChunk(tag: 3)
+        let v1 = makePCM16Chunk(durationMs: 100, amplitude: 0.20)
+        let v2 = makePCM16Chunk(durationMs: 100, amplitude: 0.18)
+        let v3 = makePCM16Chunk(durationMs: 100, amplitude: 0.22)
+        let q1 = makePCM16Chunk(durationMs: 100, amplitude: 0.0)
+
+        // 3 silent chunks -> ring buffer keeps only the newest 2 (`s2`, `s3`), nothing transmitted yet.
+        XCTAssertTrue(vad.process(s1).chunksToSend.isEmpty)
+        XCTAssertTrue(vad.process(s2).chunksToSend.isEmpty)
+        let d3 = vad.process(s3)
+        XCTAssertTrue(d3.chunksToSend.isEmpty)
+        XCTAssertEqual(vad.preRollCount, 2)
+
+        // First speech frame flushes `[s2, s3, v1]` and signals speech start.
+        let startDecision = vad.process(v1)
+        XCTAssertTrue(startDecision.didStartSpeech)
+        XCTAssertTrue(startDecision.isSpeaking)
+        XCTAssertFalse(startDecision.shouldCommit)
+        XCTAssertEqual(startDecision.chunksToSend, [s2, s3, v1])
+
+        // Brief 100 ms pause (< 300 ms silenceDurationMs) does NOT end speech.
+        let pauseDecision = vad.process(q1)
+        XCTAssertTrue(pauseDecision.isSpeaking)
+        XCTAssertFalse(pauseDecision.didEndSpeech)
+        XCTAssertFalse(pauseDecision.shouldCommit)
+        XCTAssertEqual(pauseDecision.chunksToSend, [q1])
+
+        // Resuming speech resets trailing silence counter and meets minSpeechMs (300 ms total speech).
+        let resume1 = vad.process(v2)
+        XCTAssertTrue(resume1.isSpeaking)
+        XCTAssertEqual(vad.trailingSilenceMs, 0.0, accuracy: 1e-6)
+        _ = vad.process(v3)
+
+        // 300 ms of trailing silence (3 x 100 ms) triggers speech end + commit.
+        XCTAssertFalse(vad.process(q1).shouldCommit)
+        XCTAssertFalse(vad.process(q1).shouldCommit)
+        let endDecision = vad.process(q1)
+        XCTAssertTrue(endDecision.didEndSpeech)
+        XCTAssertFalse(endDecision.isSpeaking)
+        XCTAssertTrue(endDecision.shouldCommit)
+        XCTAssertFalse(endDecision.shouldClearBuffer)
+        XCTAssertEqual(endDecision.chunksToSend, [q1])
+    }
+
+    func testClientEnergyVADRejectsShortClickBelowMinSpeechMs() {
+        var vad = ClientEnergyVAD(configuration: .init(
+            sampleRate: 24_000,
+            speechStartThreshold: 0.05,
+            silenceDurationMs: 200,
+            minSpeechMs: 250,
+            maxTurnSeconds: 10.0,
+            preRollChunks: 1
+        ))
+
+        let click = makePCM16Chunk(durationMs: 100, amplitude: 0.30)
+        let silence = makePCM16Chunk(durationMs: 100, amplitude: 0.0)
+
+        let dStart = vad.process(click)
+        XCTAssertTrue(dStart.didStartSpeech)
+
+        _ = vad.process(silence)
+        let dEnd = vad.process(silence)
+        XCTAssertTrue(dEnd.didEndSpeech)
+        XCTAssertFalse(dEnd.shouldCommit, "100 ms burst below 250 ms minSpeechMs must not commit")
+        XCTAssertTrue(dEnd.shouldClearBuffer, "Short burst should clear server input audio buffer")
+        XCTAssertTrue(dEnd.chunksToSend.isEmpty)
+    }
+
+    func testClientEnergyVADForcesCommitAtMaxTurnSeconds() {
+        var vad = ClientEnergyVAD(configuration: .init(
+            sampleRate: 24_000,
+            speechStartThreshold: 0.05,
+            silenceDurationMs: 600,
+            minSpeechMs: 100,
+            maxTurnSeconds: 0.4,
+            preRollChunks: 0
+        ))
+
+        let speech = makePCM16Chunk(durationMs: 100, amplitude: 0.20)
+        XCTAssertFalse(vad.process(speech).shouldCommit) // 100 ms
+        XCTAssertFalse(vad.process(speech).shouldCommit) // 200 ms
+        XCTAssertFalse(vad.process(speech).shouldCommit) // 300 ms
+
+        let capDecision = vad.process(speech) // 400 ms == maxTurnSeconds
+        XCTAssertTrue(capDecision.didEndSpeech)
+        XCTAssertTrue(capDecision.shouldCommit)
+        XCTAssertFalse(capDecision.isSpeaking)
+        XCTAssertEqual(capDecision.chunksToSend, [speech])
+    }
+
+    func testClientEndToEndClientEnergyVADAutoCommitAndServerTranscriptionFlow() async throws {
+        let recorder = TranscriptionOutboundRecorder()
+        let collector = TranscriptionEventCollector()
+
+        let cfg = EnvConfig(values: [
+            "AZURE_OPENAI_ENDPOINT": "https://example-resource.openai.azure.com/"
+        ])
+        let vadCfg = ClientEnergyVAD.Configuration(
+            sampleRate: 24_000,
+            speechStartThreshold: 0.05,
+            silenceDurationMs: 200,
+            minSpeechMs: 200,
+            maxTurnSeconds: 10.0,
+            preRollChunks: 1
+        )
+        let clientConfig = AzureTranscriptionConfiguration(
+            model: .streamingASR,
+            language: "zh-CN",
+            turnDetectionMode: .clientEnergyVAD,
+            vadConfiguration: vadCfg
+        )
+        let client = AzureTranscriptionClient(
+            config: cfg,
+            configuration: clientConfig,
+            outboundSenderOverride: { await recorder.record($0) }
+        )
+        await client.setEventHandler { collector.append($0) }
+
+        // Complete GA v1 handshake.
+        try await client.connect()
+        await client.handleServerEventJSON(#"{"type":"session.created","session":{"id":"sess_vad"}}"#)
+        await client.handleServerEventJSON(#"{"type":"session.updated","session":{"id":"sess_vad","audio":{"input":{"transcription":{"model":"azure-streaming-asr"}}}}}"#)
+
+        let preRoll = makeTaggedSilenceChunk(tag: 4)
+        let speech1 = makePCM16Chunk(durationMs: 100, amplitude: 0.25)
+        let speech2 = makePCM16Chunk(durationMs: 100, amplitude: 0.25)
+        let silence1 = makePCM16Chunk(durationMs: 100, amplitude: 0.0)
+        let silence2 = makePCM16Chunk(durationMs: 100, amplitude: 0.0)
+
+        await client.appendAudioPCM16(preRoll)  // Buffered locally as pre-roll (not yet sent)
+        let countAfterPreRoll = await recorder.count()
+        XCTAssertEqual(countAfterPreRoll, 1, "Only session.update sent while silent")
+
+        await client.appendAudioPCM16(speech1)  // Flushes preRoll + speech1
+        await client.appendAudioPCM16(speech2)  // Sends speech2
+        await client.appendAudioPCM16(silence1) // Sends silence1 (100 ms)
+        await client.appendAudioPCM16(silence2) // Sends silence2 (200 ms) + auto-commits!
+
+        let outbound = await recorder.decodedPayloads()
+        // Expected: session.update, append(preRoll), append(speech1), append(speech2), append(silence1), append(silence2), commit
+        XCTAssertEqual(outbound.count, 7)
+        XCTAssertEqual(outbound[0]["type"] as? String, "session.update")
+        XCTAssertEqual(outbound[1]["type"] as? String, "input_audio_buffer.append")
+        XCTAssertEqual(outbound[1]["audio"] as? String, preRoll.base64EncodedString())
+        XCTAssertEqual(outbound[2]["audio"] as? String, speech1.base64EncodedString())
+        XCTAssertEqual(outbound[3]["audio"] as? String, speech2.base64EncodedString())
+        XCTAssertEqual(outbound[4]["audio"] as? String, silence1.base64EncodedString())
+        XCTAssertEqual(outbound[5]["audio"] as? String, silence2.base64EncodedString())
+        XCTAssertEqual(outbound[6]["type"] as? String, "input_audio_buffer.commit")
+
+        // Server acknowledges commit and streams intermediate + completed transcript.
+        await client.handleServerEventJSON(#"{"type":"input_audio_buffer.committed","item_id":"item_vad_1"}"#)
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.intermediate","transcript":"打开日历"}"#)
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.completed","transcript":"打开日历查看明天会议"}"#)
+
+        XCTAssertEqual(collector.events, [
+            .connected(model: "azure-streaming-asr"),
+            .speechStarted,
+            .speechStopped,
+            .intermediateHypothesis("打开日历"),
+            .completed(itemID: "item_vad_1", transcript: "打开日历查看明天会议")
+        ])
+    }
+
+    func testServerVADModeStreamsAllFramesDirectlyWithoutClientCommit() async throws {
+        let recorder = TranscriptionOutboundRecorder()
+        let collector = TranscriptionEventCollector()
+        let cfg = EnvConfig(values: ["AZURE_OPENAI_ENDPOINT": "https://res.cognitiveservices.azure.com"])
+        let clientConfig = AzureTranscriptionConfiguration(
+            model: .azureSpeechStreaming,
+            turnDetectionMode: .serverVAD(type: "server_vad", silenceDurationMs: 400)
+        )
+        let client = AzureTranscriptionClient(
+            config: cfg,
+            configuration: clientConfig,
+            outboundSenderOverride: { await recorder.record($0) }
+        )
+        await client.setEventHandler { collector.append($0) }
+
+        try await client.connect()
+        await client.handleServerEventJSON(#"{"type":"session.created"}"#)
+        await client.handleServerEventJSON(#"{"type":"session.updated"}"#)
+
+        let silence = makePCM16Chunk(durationMs: 100, amplitude: 0.0)
+        let speech = makePCM16Chunk(durationMs: 100, amplitude: 0.25)
+        await client.appendAudioPCM16(silence)
+        await client.appendAudioPCM16(speech)
+        await client.appendAudioPCM16(silence)
+
+        let payloads = await recorder.decodedPayloads()
+        let types = payloads.compactMap { $0["type"] as? String }
+        XCTAssertEqual(types, [
+            "session.update",
+            "input_audio_buffer.append",
+            "input_audio_buffer.append",
+            "input_audio_buffer.append"
+        ])
+
+        await client.handleServerEventJSON(#"{"type":"input_audio_buffer.speech_started"}"#)
+        await client.handleServerEventJSON(#"{"type":"input_audio_buffer.speech_stopped"}"#)
+        XCTAssertEqual(collector.events, [
+            .connected(model: "azure-speech-streaming"),
+            .speechStarted,
+            .speechStopped
+        ])
+    }
+
+    func testFlushTurnIfSpeakingCommitsInProgressUtterance() async throws {
+        let recorder = TranscriptionOutboundRecorder()
+        let collector = TranscriptionEventCollector()
+        let cfg = EnvConfig(values: ["AZURE_OPENAI_ENDPOINT": "https://res.cognitiveservices.azure.com"])
+        let clientConfig = AzureTranscriptionConfiguration(
+            model: .streamingASR,
+            turnDetectionMode: .clientEnergyVAD,
+            vadConfiguration: .init(speechStartThreshold: 0.05, silenceDurationMs: 600, minSpeechMs: 150, preRollChunks: 0)
+        )
+        let client = AzureTranscriptionClient(
+            config: cfg,
+            configuration: clientConfig,
+            outboundSenderOverride: { await recorder.record($0) }
+        )
+        await client.setEventHandler { collector.append($0) }
+
+        try await client.connect()
+        await client.handleServerEventJSON(#"{"type":"session.created"}"#)
+        await client.handleServerEventJSON(#"{"type":"session.updated"}"#)
+
+        let speech = makePCM16Chunk(durationMs: 100, amplitude: 0.25)
+        await client.appendAudioPCM16(speech)
+        await client.appendAudioPCM16(speech)
+
+        // User taps mute before trailing silence finishes -> flushTurnIfSpeaking commits immediately.
+        try await client.flushTurnIfSpeaking()
+
+        let types = await recorder.decodedPayloads().compactMap { $0["type"] as? String }
+        XCTAssertEqual(types, [
+            "session.update",
+            "input_audio_buffer.append",
+            "input_audio_buffer.append",
+            "input_audio_buffer.commit"
+        ])
+        XCTAssertEqual(collector.events, [
+            .connected(model: "azure-streaming-asr"),
+            .speechStarted,
+            .speechStopped
+        ])
+    }
+
+    func testBufferedSpeechPriorToSessionUpdatedFlushesThroughClientEnergyVAD() async throws {
+        let recorder = TranscriptionOutboundRecorder()
+        let collector = TranscriptionEventCollector()
+        let cfg = EnvConfig(values: ["AZURE_OPENAI_ENDPOINT": "https://res.cognitiveservices.azure.com"])
+        let clientConfig = AzureTranscriptionConfiguration(
+            model: .streamingASR,
+            turnDetectionMode: .clientEnergyVAD,
+            vadConfiguration: .init(
+                sampleRate: 24_000,
+                speechStartThreshold: 0.05,
+                silenceDurationMs: 200,
+                minSpeechMs: 200,
+                maxTurnSeconds: 10.0,
+                preRollChunks: 1
+            )
+        )
+        let client = AzureTranscriptionClient(
+            config: cfg,
+            configuration: clientConfig,
+            outboundSenderOverride: { await recorder.record($0) }
+        )
+        await client.setEventHandler { collector.append($0) }
+
+        try await client.connect()
+        await client.handleServerEventJSON(#"{"type":"session.created"}"#)
+
+        // Entire utterance arrives before `session.updated` completes.
+        let preRoll = makeTaggedSilenceChunk(tag: 2)
+        let speech = makePCM16Chunk(durationMs: 100, amplitude: 0.25)
+        let silence = makePCM16Chunk(durationMs: 100, amplitude: 0.0)
+        await client.appendAudioPCM16(preRoll)
+        await client.appendAudioPCM16(speech)
+        await client.appendAudioPCM16(speech)
+        await client.appendAudioPCM16(silence)
+        await client.appendAudioPCM16(silence)
+
+        let beforeUpdatedCount = await recorder.count()
+        XCTAssertEqual(beforeUpdatedCount, 1, "Only session.update should be sent prior to session.updated")
+        XCTAssertTrue(collector.events.isEmpty)
+
+        // Once `session.updated` arrives, `.connected` fires first, then buffered chunks flush through VAD & auto-commit.
+        await client.handleServerEventJSON(#"{"type":"session.updated"}"#)
+
+        let types = await recorder.decodedPayloads().compactMap { $0["type"] as? String }
+        XCTAssertEqual(types, [
+            "session.update",
+            "input_audio_buffer.append", // preRoll
+            "input_audio_buffer.append", // speech 1
+            "input_audio_buffer.append", // speech 2
+            "input_audio_buffer.append", // silence 1
+            "input_audio_buffer.append", // silence 2
+            "input_audio_buffer.commit"
+        ])
+        XCTAssertEqual(collector.events, [
+            .connected(model: "azure-streaming-asr"),
+            .speechStarted,
+            .speechStopped
+        ])
+    }
+
+    func testUpdateSessionAfterReadySendsUpdatedPayloadWithoutDuplicateConnectedEvent() async throws {
+        let recorder = TranscriptionOutboundRecorder()
+        let collector = TranscriptionEventCollector()
+        let cfg = EnvConfig(values: ["AZURE_OPENAI_ENDPOINT": "https://res.cognitiveservices.azure.com"])
+        let client = AzureTranscriptionClient(
+            config: cfg,
+            configuration: AzureTranscriptionConfiguration(model: .streamingASR),
+            outboundSenderOverride: { await recorder.record($0) }
+        )
+        await client.setEventHandler { collector.append($0) }
+
+        try await client.connect()
+        await client.handleServerEventJSON(#"{"type":"session.created"}"#)
+        await client.handleServerEventJSON(#"{"type":"session.updated"}"#)
+
+        let updatedConfig = AzureTranscriptionConfiguration(
+            model: .streamingASRV25,
+            language: "en-US",
+            turnDetectionMode: .serverVAD(type: "server_vad", silenceDurationMs: 450)
+        )
+        try await client.updateSession(updatedConfig)
+        await client.handleServerEventJSON(#"{"type":"session.updated","session":{"audio":{"input":{"transcription":{"model":"azure-streaming-asr-v25"}}}}}"#)
+
+        let activeModel = await client.activeModelName()
+        XCTAssertEqual(activeModel, "azure-streaming-asr-v25")
+        XCTAssertEqual(collector.events, [.connected(model: "azure-streaming-asr")])
+
+        let payloads = await recorder.decodedPayloads()
+        XCTAssertEqual(payloads.count, 2)
+        XCTAssertEqual(payloads[0]["type"] as? String, "session.update")
+        XCTAssertEqual(payloads[1]["type"] as? String, "session.update")
+    }
+}
