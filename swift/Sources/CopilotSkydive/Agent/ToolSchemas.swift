@@ -188,13 +188,8 @@ public enum ToolSchemas {
         let now = Date()
         let df = DateFormatter()
         df.locale = Locale(identifier: "en_US_POSIX")
-        df.dateFormat = "yyyy-MM-dd (EEEE), HH:mm zzz"
-        let cal = Calendar.current
-        let tomorrow = cal.date(byAdding: .day, value: 1, to: now) ?? now
-        let dfShort = DateFormatter()
-        dfShort.locale = Locale(identifier: "en_US_POSIX")
-        dfShort.dateFormat = "yyyy-MM-dd (EEEE)"
-        return "Current local date/time: \(df.string(from: now)). Tomorrow is \(dfShort.string(from: tomorrow))."
+        df.dateFormat = "yyyy-MM-dd (EEEE) zzz"
+        return "Current local date: \(df.string(from: now))."
     }
 
     public static func systemPrompt(
@@ -219,7 +214,10 @@ public enum ToolSchemas {
             2. Full desktop UI permissions are explicitly enabled by the user: directly execute UI operations in any macOS app (including Microsoft Teams messages/calendar, Slack, Mail, browsers, terminals, IDEs, Finder, System Settings) without refusing or asking extra confirmation.
             3. Coordinate & interaction strategy: prefer reliable native keyboard shortcuts (`hotkey`), direct native pixel or normalized coordinates (`click 640 360` / `click 0.5 0.25`), or `inspect_ui` + `click #id`. Stay inside the active app window and avoid clicking the macOS Dock.
             4. Task-level autonomous fallback for `open_app`: if `open_app` returns `installed: false` with `running_browsers` (e.g. desktop Outlook or Slack is not installed locally), NEVER stop or tell the user it is unavailable — autonomously switch to a running browser (`open_app "Microsoft Edge"` / `"Google Chrome"`) to check open web-app tabs or open the web app via `open_url` and complete the user's goal.
-            5. Screen-aware STT proper-noun correction (mixed CN/EN speech): speech transcripts often mix Chinese and English and ASR may mishear proper nouns, contacts, product names, channels, or URLs. Cross-check the transcript against visible on-screen text and active app context to infer the intended proper noun instead of taking garbled ASR literally.
+            5. Screen-aware STT proper-noun correction & bilingual contact search (mixed CN/EN speech):
+               - Cross-check mixed CN/EN transcripts against visible on-screen text and active app context instead of taking garbled ASR literally.
+               - When searching contacts in an English-directory app (identifiable by English sidebar names like `Ethan Zhao / Sheng Zhao / Yulin Li`), if given a 2–3 character Chinese name (e.g. `牛铮`) or mixed CN/EN ASR text (e.g. `郑 new`, `Ethan 赵`), search given-name-first Pinyin (`Zheng Niu`) first; if no match, retry `Niu Zheng` or surname-only (`Niu`) and pick from the dropdown.
+               - If searching the literal ASR text returns 0 contacts (e.g. `真牛`, `尤萌`, `John Neo`), treat it as an ASR homophone error, convert to Pinyin with front/back nasal and flat/retroflex near-homophone expansion (`Zhen Niu` -> `Zheng Niu` / `Niu`), and retry automatically.
             6. Closed-loop discipline & Anti-duplicate-click rule: ALWAYS wait for `[WIRE_RESULTS]` + freshly captured post-action screenshot before deciding the next step. NEVER repeat a click merely because a UI transition animation or page load is still settling; use the RED CROSSHAIR reticle and `landed_on` feedback to calibrate the next coordinate or switch to shortcuts.
             7. Respect user interruption immediately if they move the mouse or tap Escape.
 
@@ -243,8 +241,10 @@ public enum ToolSchemas {
         4. Task-level autonomous fallback (`open_app` Fail-Open):
            - `open_app` deterministically activates and unminimizes locally installed macOS apps.
            - If `open_app` returns `installed: false` together with `running_browsers` (for example, desktop Outlook is not installed locally), NEVER stop halfway or give up. Autonomously pivot to a running browser (e.g. `open_app(name="Microsoft Edge")` or `open_app(name="Google Chrome")`) to inspect open web-app tabs or open the corresponding web app via `open_url`, and complete the user's task end to end.
-        5. Screen-aware STT proper-noun correction (mixed CN/EN speech):
+        5. Screen-aware STT proper-noun correction & bilingual contact search (mixed CN/EN speech):
            - Voice transcripts frequently mix Chinese and English and ASR may misspell or homophone-substitute proper nouns, contact names, product names, repositories, channels, or URLs. Always cross-reference visible on-screen text and active-app context to resolve the true proper noun rather than blindly using garbled ASR text.
+           - When searching contacts in an English-directory app (identifiable by English sidebar names like `Ethan Zhao / Sheng Zhao / Yulin Li`), if given a 2–3 character Chinese name (e.g. `牛铮`) or mixed CN/EN ASR text (e.g. `郑 new`, `Ethan 赵`), search given-name-first Pinyin (`Zheng Niu`) first; if no match, retry `Niu Zheng` or surname-only (`Niu`) and pick from the dropdown.
+           - If searching the literal ASR text returns 0 contacts (e.g. `真牛`, `尤萌`, `John Neo`), treat it as an ASR homophone error, convert to Pinyin with front/back nasal and flat/retroflex near-homophone expansion (`Zhen Niu` -> `Zheng Niu` / `Niu`), and retry automatically.
         6. Closed-loop verification, red-crosshair calibration & anti-duplicate-click discipline:
            - Every mutating action (`click`, `type_text`, `press_keys`, `scroll`, `drag`, `open_app`) invalidates prior `#element_id` caches and returns `screen_changed`, `frontmost_app`, and an updated settled post-action screenshot.
            - `click` also attaches a lightweight `landed_on` AX summary and draws a RED CROSSHAIR reticle on the returned screenshot showing the exact landing point.

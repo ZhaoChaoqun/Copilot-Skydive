@@ -412,7 +412,8 @@ public struct AzureTranscriptionConfiguration: Sendable, Equatable {
         maxBufferedChunks: Int = 120
     ) {
         self.model = rawModel
-        self.language = language
+        let trimmedLang = language?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.language = (trimmedLang?.isEmpty == false) ? trimmedLang : nil
         self.sampleRate = max(1, sampleRate)
         self.turnDetectionMode = turnDetectionMode
         self.vadConfiguration = vadConfiguration

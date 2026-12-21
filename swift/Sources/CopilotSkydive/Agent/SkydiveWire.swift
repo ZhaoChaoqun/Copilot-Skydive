@@ -154,6 +154,9 @@ public struct SkydiveWireStreamParser: Sendable {
         case "wait":
             return parseWait(rawLine: cleaned, tailTokens: tailTokens)
 
+        case "see_screen":
+            return makeTool(rawLine: cleaned, verb: "see_screen", toolName: "see_screen", args: [:])
+
         case "inspect_ui":
             return parseInspectUI(rawLine: cleaned, tailTokens: tailTokens)
 
@@ -734,6 +737,7 @@ public enum SkydiveWire {
         - open_app "Microsoft Teams"   (Fail-Open: if installed=false, switch to a running browser or open web app via open_url)
         - open_url "https://..."
         - wait 250   (milliseconds; 50–3000)
+        - see_screen   (capture a fresh screenshot without acting)
         - inspect_ui ["App"]
         - highlight #12 | highlight x y w h caption="..." | clear_annotations
         - say "面向用户的简短中文回复"   (HUD text only, never spoken)
@@ -741,6 +745,7 @@ public enum SkydiveWire {
 
         RULES:
         - Prefer `hotkey`, direct native pixel/normalized `click x y`, or `inspect_ui` + `click #id`.
+        - NEVER emit `done` in the same response as `see_screen` or `inspect_ui` — inspect the returned result and screenshot first before deciding.
         - Never emit `done` in the same response if you still need to inspect the `[WIRE_RESULTS]` screenshot.
         - Post-click screenshots show a RED CROSSHAIR reticle at where the last click landed plus `landed_on` AX feedback; if it missed, self-correct on the next turn.
         """

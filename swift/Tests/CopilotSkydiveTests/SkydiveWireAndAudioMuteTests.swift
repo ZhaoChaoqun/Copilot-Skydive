@@ -920,4 +920,111 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             XCTAssertGreaterThan(redPixels, 80, "Expected red crosshair at image (220,140) in \(mode.rawValue) mode")
         }
     }
+
+    // MARK: - 5. Hard Wire Observation Guard & Prompt Stability Tests
+
+    @MainActor
+    func testWireObservationGuardIgnoresSameTurnDoneForSeeScreenAndInspectUI() async throws {
+        let logURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("skydive-wire-obs-guard-\(UUID().uuidString).jsonl")
+        defer { try? FileManager.default.removeItem(at: logURL) }
+
+        let freshFrame = try makeCapturedFrame(width: 640, height: 400, r: 240, g: 245, b: 250, thumbByte: 180)
+        let transport = RecordingMockTransport()
+        let cfg = EnvConfig(values: ["SKYDIVE_COMMAND_PROTOCOL": "wire"])
+        let state = AppState()
+
+        let session = AgentSession(
+            state: state,
+            config: cfg,
+            realtime: transport,
+            audio: AudioCaptureEngine(),
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: true, keepTextOverride: true, saveScreenshotsOverride: false, eventsFileURL: logURL),
+            taskStore: try TaskStore(inMemory: true),
+            actionGate: ActionGate(),
+            autoSessionRecording: false,
+            captureFrameHook: { _ in freshFrame },
+            audioStartHook: {},
+            frontmostAppHook: { (name: "Microsoft Teams", bundleID: "com.microsoft.teams2", pid: 7777) },
+            inspectUIHook: { _, _, _ in
+                [UIElementInfo(id: 1, role: "AXButton", label: "Search", value: "", frame: CGRect(x: 120, y: 80, width: 100, height: 32))]
+            }
+        )
+
+        // Response 1: `see_screen` + premature `done` in the SAME response.
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("see_screen\ndone \"提前结束屏幕\"\n"))
+        session.dispatchEventForTesting(.responseDone)
+
+        for _ in 0..<60 {
+            if (await transport.userTexts).count >= 1 { break }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+
+        let continuationsAfterSee = await transport.userTexts
+        XCTAssertEqual(continuationsAfterSee.count, 1, "see_screen + done must ignore done and dispatch [WIRE_RESULTS] continuation")
+        XCTAssertTrue(continuationsAfterSee[0].text.contains("[WIRE_RESULTS]"))
+        XCTAssertTrue(continuationsAfterSee[0].text.contains("see_screen"))
+        XCTAssertNotNil(continuationsAfterSee[0].attachedJPEG, "see_screen continuation must attach fresh screenshot")
+        XCTAssertFalse(state.streamingAnswer.contains("提前结束屏幕"), "Premature done summary must NOT surface to HUD")
+        XCTAssertEqual(session.wireIgnoredDoneAfterObservationCount, 1)
+
+        // Response 2: `inspect_ui` + premature `done` in the SAME response.
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("inspect_ui\ndone \"提前结束控件\"\n"))
+        session.dispatchEventForTesting(.responseDone)
+
+        for _ in 0..<60 {
+            if (await transport.userTexts).count >= 2 { break }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+
+        let continuationsAfterInspect = await transport.userTexts
+        XCTAssertEqual(continuationsAfterInspect.count, 2, "inspect_ui + done must ignore done and dispatch [WIRE_RESULTS] continuation")
+        XCTAssertTrue(continuationsAfterInspect[1].text.contains("inspect_ui"))
+        XCTAssertNotNil(continuationsAfterInspect[1].attachedJPEG)
+        XCTAssertFalse(state.streamingAnswer.contains("提前结束控件"), "Premature done summary must NOT surface to HUD")
+        XCTAssertEqual(session.wireIgnoredDoneAfterObservationCount, 2)
+
+        // Response 3: clean `say` + `done` with NO observation commands -> completes normally without continuation.
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("say \"已确认屏幕内容\"\ndone \"任务完成\"\n"))
+        session.dispatchEventForTesting(.responseDone)
+
+        try await Task.sleep(nanoseconds: 80_000_000)
+        let finalContinuations = await transport.userTexts
+        XCTAssertEqual(finalContinuations.count, 2, "Follow-up clean done must NOT trigger another continuation")
+        XCTAssertTrue(state.streamingAnswer.contains("已确认屏幕内容"))
+        XCTAssertTrue(state.streamingAnswer.contains("任务完成"))
+
+        // Verify telemetry recorded `wire.done_ignored_after_observation`.
+        let logContent = try String(contentsOf: logURL, encoding: .utf8)
+        let ignoredEvents = logContent
+            .split(separator: "\n")
+            .compactMap { try? parseJSONObject(String($0)) }
+            .filter { ($0["name"] as? String) == "wire.done_ignored_after_observation" }
+        XCTAssertEqual(ignoredEvents.count, 2)
+    }
+
+    func testPromptContainsDateOnlyContextBilingualContactStrategyAndWireObservationRule() {
+        let dateLine = ToolSchemas.dateContext()
+        XCTAssertTrue(dateLine.hasPrefix("Current local date: "), "Unexpected dateContext: \(dateLine)")
+        XCTAssertFalse(dateLine.contains("Tomorrow"), "dateContext must omit Tomorrow for compact prompt cache prefix")
+        // Verify no HH:mm clock time inside the date value (only the single colon after "Current local date")
+        let afterPrefix = String(dateLine.dropFirst("Current local date: ".count))
+        XCTAssertFalse(afterPrefix.contains(":"), "dateContext must omit HH:mm to stay byte-identical all day: \(dateLine)")
+
+        let wireSpec = SkydiveWire.wireSystemPromptSection()
+        XCTAssertTrue(wireSpec.contains("see_screen"))
+        XCTAssertTrue(wireSpec.contains("inspect_ui"))
+        XCTAssertTrue(wireSpec.contains("NEVER emit `done` in the same response as `see_screen` or `inspect_ui`"))
+
+        for mode in [CommandProtocolMode.wire, CommandProtocolMode.functionCall] {
+            let prompt = ToolSchemas.systemPrompt(protocolMode: mode)
+            XCTAssertTrue(prompt.contains("Ethan Zhao / Sheng Zhao / Yulin Li"), "Missing English-directory cue in \(mode.rawValue)")
+            XCTAssertTrue(prompt.contains("Zheng Niu"), "Missing given-name-first Pinyin cue in \(mode.rawValue)")
+            XCTAssertTrue(prompt.contains("Niu Zheng"), "Missing surname-first retry cue in \(mode.rawValue)")
+            XCTAssertTrue(prompt.contains("Zhen Niu"), "Missing homophone expansion cue in \(mode.rawValue)")
+        }
+    }
 }

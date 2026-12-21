@@ -862,4 +862,132 @@ final class ResponsesClientTests: XCTestCase {
         XCTAssertEqual(lastItem["type"] as? String, "message")
         XCTAssertEqual(lastItem["role"] as? String, "user")
     }
+
+    // MARK: - Prewarm Connection (Cold Start, Throttle, Idle Re-run, Concurrent Dedup)
+
+    func testPrewarmConnectionColdStartThrottleIdleReRunAndConcurrentDedup() async throws {
+        final class FakeClock: @unchecked Sendable {
+            private let lock = NSLock()
+            private var current: CFAbsoluteTime
+            init(_ initial: CFAbsoluteTime) { self.current = initial }
+            func now() -> CFAbsoluteTime {
+                lock.lock(); defer { lock.unlock() }
+                return current
+            }
+            func advance(by seconds: TimeInterval) {
+                lock.lock(); defer { lock.unlock() }
+                current += seconds
+            }
+        }
+
+        actor PrewarmProbe {
+            private(set) var requests: [URLRequest] = []
+            private var delayNanoseconds: UInt64 = 0
+
+            func setDelay(nanoseconds: UInt64) {
+                delayNanoseconds = nanoseconds
+            }
+
+            func handle(_ request: URLRequest) async throws -> Int {
+                requests.append(request)
+                let delay = delayNanoseconds
+                if delay > 0 {
+                    try? await Task.sleep(nanoseconds: delay)
+                }
+                // Azure /openai/v1/responses returns 405 Method Not Allowed on HEAD — proves socket warm.
+                return 405
+            }
+
+            func count() -> Int { requests.count }
+            func lastRequest() -> URLRequest? { requests.last }
+        }
+
+        let clock = FakeClock(1_000.0)
+        let probe = PrewarmProbe()
+        let authCounter = RequestRecorder()
+        let cfg = EnvConfig(values: [
+            "AZURE_OPENAI_ENDPOINT": "https://example-resource.cognitiveservices.azure.com",
+            "AZURE_OPENAI_API_KEY": "mock-key"
+        ])
+
+        let client = ResponsesClient(
+            config: cfg,
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+            headersProviderOverride: {
+                // Track auth header warmups alongside HEAD requests.
+                var marker = URLRequest(url: URL(string: "https://auth.local")!)
+                marker.httpMethod = "AUTH"
+                await authCounter.record(marker)
+                return ["api-key": "mock-key"]
+            },
+            streamExecutorOverride: { _ in
+                let sse = """
+                event: response.created
+                data: {"type":"response.created","response":{"id":"r_warm"}}
+
+                event: response.output_text.done
+                data: {"type":"response.output_text.done","text":"ok"}
+
+                event: response.completed
+                data: {"type":"response.completed","response":{"id":"r_warm","usage":{"input_tokens":10,"output_tokens":2}}}
+
+                """
+                let stream = AsyncThrowingStream<Data, Error> { cont in
+                    cont.yield(Data(sse.utf8))
+                    cont.finish()
+                }
+                return ResponsesHTTPStreamResponse(statusCode: 200, chunks: stream)
+            },
+            prewarmHandlerOverride: { request in
+                try await probe.handle(request)
+            },
+            nowProvider: { clock.now() }
+        )
+
+        // 1. Cold start executes HEAD + auth warmup on exact responsesURL with 5s timeout.
+        await client.prewarmConnection(maxIdleSeconds: 45)
+        let count1 = await probe.count()
+        XCTAssertEqual(count1, 1)
+        let maybeFirstReq = await probe.lastRequest()
+        let firstReq = try XCTUnwrap(maybeFirstReq)
+        XCTAssertEqual(firstReq.httpMethod, "HEAD")
+        XCTAssertEqual(firstReq.url?.absoluteString, "https://example-resource.openai.azure.com/openai/v1/responses")
+        XCTAssertEqual(firstReq.value(forHTTPHeaderField: "api-key"), "mock-key")
+        XCTAssertEqual(firstReq.timeoutInterval, 5, accuracy: 0.01)
+
+        // 2. Within maxIdleSeconds (30s < 45s): throttled (no extra HEAD).
+        clock.advance(by: 30)
+        await client.prewarmConnection(maxIdleSeconds: 45)
+        let count2 = await probe.count()
+        XCTAssertEqual(count2, 1, "Prewarm within maxIdleSeconds must be throttled")
+
+        // 3. Past maxIdleSeconds (total 50s >= 45s): re-runs HEAD.
+        clock.advance(by: 20)
+        await client.prewarmConnection(maxIdleSeconds: 45)
+        let count3 = await probe.count()
+        XCTAssertEqual(count3, 2, "Prewarm after idle threshold must re-run")
+
+        // 4. Real request refreshes lastConnectionActivityAt so subsequent prewarm within 45s is skipped.
+        clock.advance(by: 40)
+        try await client.sendUserText("ping", attachedJPEG: nil, triggerResponse: true)
+        clock.advance(by: 20) // only 20s since real request (< 45s)
+        await client.prewarmConnection(maxIdleSeconds: 45)
+        let count4 = await probe.count()
+        XCTAssertEqual(count4, 2, "Real streaming request must refresh lastConnectionActivityAt")
+
+        // 5. Concurrent calls past idle threshold deduplicate to exactly ONE HEAD call.
+        clock.advance(by: 50)
+        await probe.setDelay(nanoseconds: 60_000_000)
+        await withTaskGroup(of: Void.self) { group in
+            for _ in 0..<4 {
+                group.addTask {
+                    await client.prewarmConnection(maxIdleSeconds: 45)
+                }
+            }
+        }
+        let count5 = await probe.count()
+        XCTAssertEqual(count5, 3, "Concurrent prewarmConnection calls must deduplicate into a single in-flight HEAD")
+        let execCount = await client.prewarmExecutionCount()
+        XCTAssertEqual(execCount, 3)
+    }
 }

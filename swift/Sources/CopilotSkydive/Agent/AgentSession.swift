@@ -160,9 +160,13 @@ public final class AgentSession {
     private var voiceTaskHasUserText = false
 
     // Skydive-Wire v1 streaming command state & A/B latency telemetry
+    public static let wireObservationTools: Set<String> = ["see_screen", "inspect_ui"]
     private var wireParser = SkydiveWireStreamParser()
     private var wireCommandSeq: Int = 0
     private var wireDoneReceivedInResponse = false
+    private var wireObservedInResponse = false
+    private var wireObservedToolsInResponse: [String] = []
+    public private(set) var wireIgnoredDoneAfterObservationCount: Int = 0
     private var wireExecutedResults: [WireCommandResult] = []
     private var wireLatestPostActionJPEG: Data? = nil
     private var turnPromptSentAt: CFAbsoluteTime? = nil
@@ -741,6 +745,8 @@ public final class AgentSession {
     private func resetWireResponseState() {
         wireParser.reset()
         wireDoneReceivedInResponse = false
+        wireObservedInResponse = false
+        wireObservedToolsInResponse.removeAll()
         wireExecutedResults.removeAll()
         wireLatestPostActionJPEG = nil
         wireDidConsumeDeltaInResponse = false
@@ -1529,6 +1535,18 @@ public final class AgentSession {
                 state.showAnswerPlatter = true
 
             case .done(let summary):
+                if wireObservedInResponse {
+                    wireDoneReceivedInResponse = false
+                    wireIgnoredDoneAfterObservationCount += 1
+                    var fields: [String: Any] = [
+                        "observed_tools": wireObservedToolsInResponse.joined(separator: ",")
+                    ]
+                    if let summary = summary?.trimmingCharacters(in: .whitespacesAndNewlines), !summary.isEmpty {
+                        fields["ignored_summary"] = String(summary.prefix(200))
+                    }
+                    telemetry.logEvent("wire.done_ignored_after_observation", fields: fields)
+                    continue
+                }
                 wireDoneReceivedInResponse = true
                 if let summary = summary?.trimmingCharacters(in: .whitespacesAndNewlines), !summary.isEmpty {
                     if state.phase == .thinking || state.phase == .listening {
@@ -1546,6 +1564,20 @@ public final class AgentSession {
                 }
 
             case .tool(let rawLine, _, let toolName, let argsJSON):
+                if Self.wireObservationTools.contains(toolName) {
+                    wireObservedInResponse = true
+                    if !wireObservedToolsInResponse.contains(toolName) {
+                        wireObservedToolsInResponse.append(toolName)
+                    }
+                    if wireDoneReceivedInResponse {
+                        wireDoneReceivedInResponse = false
+                        wireIgnoredDoneAfterObservationCount += 1
+                        telemetry.logEvent("wire.done_ignored_after_observation", fields: [
+                            "observed_tools": wireObservedToolsInResponse.joined(separator: ","),
+                            "order": "done_before_observation"
+                        ])
+                    }
+                }
                 wireCommandSeq += 1
                 let callID = "wire_\(wireCommandSeq)"
                 telemetry.logWSEvent(
@@ -1571,7 +1603,7 @@ public final class AgentSession {
     }
 
     private func shouldSendWireContinuation() -> Bool {
-        !wireExecutedResults.isEmpty && !wireDoneReceivedInResponse && stepCount < maxToolSteps
+        !wireExecutedResults.isEmpty && (!wireDoneReceivedInResponse || wireObservedInResponse) && stepCount < maxToolSteps
     }
 
     private func dispatchWireContinuation(epoch: UInt64) {
@@ -2058,6 +2090,21 @@ public final class AgentSession {
             )?.relativePath
         }
 
+        if call.isWire && Self.wireObservationTools.contains(name) {
+            wireObservedInResponse = true
+            if !wireObservedToolsInResponse.contains(name) {
+                wireObservedToolsInResponse.append(name)
+            }
+            if wireDoneReceivedInResponse {
+                wireDoneReceivedInResponse = false
+                wireIgnoredDoneAfterObservationCount += 1
+                telemetry.logEvent("wire.done_ignored_after_observation", fields: [
+                    "observed_tools": wireObservedToolsInResponse.joined(separator: ","),
+                    "order": "execution_guard"
+                ])
+            }
+        }
+
         if let hook = testToolHook, let custom = await hook(name, args) {
             if isMutatingAction {
                 telemetry.markClock(.action)
@@ -2093,6 +2140,22 @@ public final class AgentSession {
             resultDict = custom
         } else {
             switch name {
+            case "see_screen":
+                let front = currentFrontmostApp()
+                guard let frame = await captureScreen(fresh: true) else {
+                    resultDict = ["ok": false, "error": "屏幕捕获失败"]
+                    break
+                }
+                latestFrame = frame
+                attachedJPEG = frame.jpegData
+                resultDict = [
+                    "ok": true,
+                    "frontmost_app": front.name,
+                    "image_width": frame.geometry.imageWidth,
+                    "image_height": frame.geometry.imageHeight,
+                    "frame_generation": frame.frameGeneration
+                ]
+
             case "inspect_ui":
                 let limit = (args["limit"] as? Int) ?? 60
                 let requestedApp = (args["app"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -3215,6 +3278,7 @@ public final class AgentSession {
 
     private func toolStatusLabel(_ name: String, args: [String: Any]) -> String {
         switch name {
+        case "see_screen": return "查看屏幕…"
         case "inspect_ui": return "解析窗口控件…"
         case "click":
             if let id = args["element_id"] as? Int { return "点击 #\(id)" }
