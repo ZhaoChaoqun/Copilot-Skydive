@@ -610,8 +610,7 @@ final class TerraDirectIntegrationTests: XCTestCase {
             activeWindowHook: { _ in CGRect(x: 0, y: 0, width: 1280, height: 720) },
             lumaChangedHook: { true },
             interruptCheckHook: { nil },
-            ensureExternalFocusHook: { true },
-            clickTargetGateHook: { _, _, _, _ in .allowed }
+            ensureExternalFocusHook: { true }
         )
         session.onToolExecuted = { record in
             toolRecords.withLock { $0.append(record) }
@@ -790,8 +789,7 @@ final class TerraDirectIntegrationTests: XCTestCase {
             activeWindowHook: { _ in CGRect(x: 0, y: 0, width: 1280, height: 720) },
             lumaChangedHook: { false }, // Forces `"no_effect": true` on Turn 1 click -> triggers retry escalation!
             interruptCheckHook: { nil },
-            ensureExternalFocusHook: { true },
-            clickTargetGateHook: { _, _, _, _ in .allowed }
+            ensureExternalFocusHook: { true }
         )
         session.onTurnCompleted = { _, _ in
             let n = completedTurnCount.withLock { c -> Int in
@@ -934,8 +932,7 @@ final class TerraDirectIntegrationTests: XCTestCase {
             activeWindowHook: { _ in CGRect(x: 0, y: 0, width: 1280, height: 720) },
             lumaChangedHook: { true },
             interruptCheckHook: { nil },
-            ensureExternalFocusHook: { true },
-            clickTargetGateHook: { _, _, _, _ in .allowed }
+            ensureExternalFocusHook: { true }
         )
         session.onTurnCompleted = { _, _ in
             steeredTurnDoneExp.fulfill()
@@ -1229,8 +1226,7 @@ final class TerraDirectIntegrationTests: XCTestCase {
             },
             lumaChangedHook: { true },
             interruptCheckHook: { nil },
-            ensureExternalFocusHook: { true },
-            clickTargetGateHook: { _, _, _, _ in .allowed }
+            ensureExternalFocusHook: { true }
         )
         session.onTurnCompleted = { _, _ in
             doneExp.fulfill()

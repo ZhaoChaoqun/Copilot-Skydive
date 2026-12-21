@@ -73,7 +73,8 @@ public struct SpeechOnsetSnapshot: Sendable {
 /// `TaskStore`, `TelemetryLogger`, and the native Liquid Glass UI (`AppState`).
 @MainActor
 public final class AgentSession {
-    public static let preClickCursorSleepNs: UInt64 = 35_000_000
+    public nonisolated static let fastPostActionSettleNs: UInt64 = 100_000_000
+    public nonisolated static let windowTransitionSettleNs: UInt64 = 280_000_000
 
     public let state: AppState
     public private(set) var telemetry: TelemetryLogger
@@ -84,7 +85,6 @@ public final class AgentSession {
     public let vfsMemory: VFSMemoryStore
     public let actionGate: ActionGate
     public let motionDetector: FrameMotionDetector
-    public let settleTracker: AdaptiveSettleTracker
 
     /// Optional evaluation/observability hooks fired on tool completion and end of a text turn.
     public var onToolExecuted: ((EvalToolCallRecord) -> Void)?
@@ -240,7 +240,7 @@ public final class AgentSession {
     private let interruptCheckHook: (@Sendable () -> String?)?
     private let ensureExternalFocusHook: (@Sendable () async -> Bool)?
     private let inspectUIHook: (@Sendable (pid_t, CGRect?, Int) async -> [UIElementInfo])?
-    private let clickTargetGateHook: (@Sendable (CGPoint, pid_t, String?, Bool) -> ActionGateDecision)?
+    private let postActionSleepHook: (@Sendable (UInt64) async -> Void)?
     private let textInputGateHook: (@Sendable (pid_t?) -> ActionGateDecision)?
 
     private var activeTurnTask: Task<Void, Never>?
@@ -379,7 +379,6 @@ public final class AgentSession {
         vfsMemory: VFSMemoryStore? = nil,
         actionGate: ActionGate = .shared,
         motionDetector: FrameMotionDetector = FrameMotionDetector(),
-        settleTracker: AdaptiveSettleTracker? = nil,
         sessionRecorder: SessionRecorder? = nil,
         screenHistory: ScreenHistoryArchive? = nil,
         recorderFactory: (@Sendable (EnvConfig, TelemetryLogger) -> SessionRecorder)? = nil,
@@ -411,7 +410,7 @@ public final class AgentSession {
         interruptCheckHook: (@Sendable () -> String?)? = nil,
         ensureExternalFocusHook: (@Sendable () async -> Bool)? = nil,
         inspectUIHook: (@Sendable (pid_t, CGRect?, Int) async -> [UIElementInfo])? = nil,
-        clickTargetGateHook: (@Sendable (CGPoint, pid_t, String?, Bool) -> ActionGateDecision)? = nil,
+        postActionSleepHook: (@Sendable (UInt64) async -> Void)? = nil,
         textInputGateHook: (@Sendable (pid_t?) -> ActionGateDecision)? = nil,
         maxToolSteps: Int = AgentSession.defaultMaxToolSteps
     ) {
@@ -424,7 +423,6 @@ public final class AgentSession {
         self.telemetry = telemetry
         self.actionGate = actionGate
         self.motionDetector = motionDetector
-        self.settleTracker = settleTracker ?? AdaptiveSettleTracker(detector: motionDetector)
         self.activeSessionRecorder = sessionRecorder
         self.screenHistory = screenHistory ?? ScreenHistoryArchive(directory: sessionRecorder?.framesDir)
         self.recorderFactory = recorderFactory
@@ -477,7 +475,7 @@ public final class AgentSession {
         self.interruptCheckHook = interruptCheckHook
         self.ensureExternalFocusHook = ensureExternalFocusHook
         self.inspectUIHook = inspectUIHook
-        self.clickTargetGateHook = clickTargetGateHook
+        self.postActionSleepHook = postActionSleepHook
         self.textInputGateHook = textInputGateHook
         self.audio = audio ?? AudioCaptureEngine()
         self.state.backendLabel = "Terra Direct (\(config.terraModel))"
@@ -2183,45 +2181,44 @@ public final class AgentSession {
         }
     }
 
-    /// Post-action L0 settle detection wired directly to `FrameMotionDetector` + `AdaptiveSettleTracker`.
+    /// Fast fixed-delay post-action capture (100ms for interactive actions, 280ms for window transitions)
+    /// with cheap single-pass thumbnail diffing (zero polling loop, no redundant high-detail re-capture).
     private func capturePostActionFrame(
         beforeThumbnail: [UInt8]?,
-        timeoutMs: Int = 900,
-        escalateHighDetailOnNoChange: Bool = false
+        settleNs: UInt64 = AgentSession.fastPostActionSettleNs
     ) async -> (changed: Bool, jpeg: Data?) {
-        let hasTestCaptureHook = (captureFrameHook != nil || captureFrameWithWidthHook != nil)
+        if settleNs > 0 {
+            if let sleepHook = postActionSleepHook {
+                await sleepHook(settleNs)
+            } else {
+                try? await Task.sleep(nanoseconds: settleNs)
+            }
+        }
+        if Task.isCancelled { return (false, nil) }
+
+        guard let after = await captureScreen(fresh: true) else {
+            return (false, nil)
+        }
+        setLatestFrame(after)
+
         let changed: Bool
         if let hook = lumaChangedHook {
             changed = await hook()
-        } else if let thumb = beforeThumbnail, !hasTestCaptureHook {
-            let beforeFP = motionDetector.fingerprint(fromLuma: thumb, width: 32, height: 20)
-            let detector = motionDetector
-            let settle = await settleTracker.waitUntilSettled(
-                before: beforeFP,
-                timeoutMs: timeoutMs
-            ) {
-                guard let liveThumb = await ScreenCaptureManager.shared.quickThumbnail() else {
-                    return nil
-                }
-                return detector.fingerprint(fromLuma: liveThumb, width: 32, height: 20)
+        } else if let beforeThumb = beforeThumbnail,
+                  !beforeThumb.isEmpty,
+                  beforeThumb.count == after.thumbnail.count {
+            let madChanged = ScreenCaptureManager.thumbnailMAD(beforeThumb, after.thumbnail) >= 1.6
+            if madChanged {
+                changed = true
+            } else {
+                let beforeFP = motionDetector.fingerprint(fromLuma: beforeThumb, width: 32, height: 20)
+                let afterFP = motionDetector.fingerprint(fromLuma: after.thumbnail, width: 32, height: 20)
+                changed = motionDetector.compare(beforeFP, afterFP).changedRatio >= 0.015
             }
-            changed = settle.screenChanged
         } else {
-            try? await Task.sleep(nanoseconds: 120_000_000)
             changed = true
         }
-        if Task.isCancelled { return (changed, nil) }
-        let targetMaxWidth: Int? = (escalateHighDetailOnNoChange && !changed)
-            ? ScreenCaptureManager.highDetailMaxWidth
-            : nil
-        let targetQuality: CGFloat? = (escalateHighDetailOnNoChange && !changed)
-            ? CaptureQualityMode.highDetail.jpegQuality
-            : nil
-        if let after = await captureScreen(fresh: true, maxWidth: targetMaxWidth, jpegQuality: targetQuality) {
-            setLatestFrame(after)
-            return (changed, after.jpegData)
-        }
-        return (changed, nil)
+        return (changed, after.jpegData)
     }
 
     // MARK: - Coordinate Resolution Helpers
@@ -2760,7 +2757,6 @@ public final class AgentSession {
                     state.agentCursorVisible = true
                     state.agentActionLabel = clickLabel
                     state.agentCursorTarget = screenPoint
-                    try? await Task.sleep(nanoseconds: Self.preClickCursorSleepNs)
 
                     if Task.isCancelled || self.turnEpoch != epoch { return }
                     if guardObj.checkInterrupted() {
@@ -2775,44 +2771,9 @@ public final class AgentSession {
 
                     await enforceExternalAppFocusBeforeMutation()
 
-                    // Final ~1ms pre-click verification: confirm AX element at (x, y) belongs to target PID
-                    let hitCheck: ActionGateDecision
-                    if let gateHook = clickTargetGateHook {
-                        hitCheck = gateHook(screenPoint, front.pid, nil, false)
-                    } else {
-                        hitCheck = await DesktopActions.performOffMain { [actionGate = self.actionGate] in
-                            actionGate.verifyClickTarget(
-                                at: screenPoint,
-                                expectedPID: front.pid,
-                                targetDescription: nil,
-                                allowSystemChrome: false
-                            )
-                        }
-                    }
-                    if case .blocked(let reason, let message) = hitCheck {
-                        if let fresh = await captureScreen(fresh: true, maxWidth: ScreenCaptureManager.highDetailMaxWidth) {
-                            setLatestFrame(fresh)
-                            attachedJPEG = fresh.jpegData
-                        }
-                        resultDict = [
-                            "ok": false,
-                            "blocked": true,
-                            "reason": reason.rawValue,
-                            "error": message,
-                            "frontmost_app": currentFrontmostApp().name
-                        ]
-                        break
-                    }
-
                     state.triggerClickRipple(at: screenPoint)
                     GlassChimes.shared.play(.click)
-                    if let landedHook = landedElementHook {
-                        landedDesc = landedHook(screenPoint) ?? ""
-                    } else {
-                        landedDesc = await DesktopActions.performOffMain {
-                            AXInspector.shared.landedElementSummary(at: screenPoint)
-                        } ?? ""
-                    }
+                    landedDesc = landedElementHook?(screenPoint) ?? ""
                     telemetry.markClock(.action)
                     let clickedOK = await DesktopActions.clickAsync(
                         at: screenPoint,
@@ -2836,8 +2797,7 @@ public final class AgentSession {
 
                 let (changed, postJPEG) = await capturePostActionFrame(
                     beforeThumbnail: beforeThumb,
-                    timeoutMs: 750,
-                    escalateHighDetailOnNoChange: true
+                    settleNs: Self.fastPostActionSettleNs
                 )
                 let (outboundPostJPEG, pointerMarkerHint) = Self.prepareOutboundPointerMarker(
                     postFrame: latestFrame,
@@ -2964,7 +2924,7 @@ public final class AgentSession {
                 }
                 let (changed, postJPEG) = await capturePostActionFrame(
                     beforeThumbnail: beforeThumb,
-                    timeoutMs: 500
+                    settleNs: Self.fastPostActionSettleNs
                 )
                 attachedJPEG = postJPEG
                 logScreenChanged = changed
@@ -3063,7 +3023,10 @@ public final class AgentSession {
                     }
                     AXInspector.shared.invalidateCache()
                     let nextGen = actionGate.advanceGeneration(reason: "type_text")
-                    let (changed, postJPEG) = await capturePostActionFrame(beforeThumbnail: beforeThumb, timeoutMs: 600)
+                    let (changed, postJPEG) = await capturePostActionFrame(
+                        beforeThumbnail: beforeThumb,
+                        settleNs: Self.fastPostActionSettleNs
+                    )
                     attachedJPEG = postJPEG
                     logScreenChanged = changed
                     if let postJPEG {
@@ -3111,7 +3074,10 @@ public final class AgentSession {
                 }
                 AXInspector.shared.invalidateCache()
                 let nextGen = actionGate.advanceGeneration(reason: "press_keys")
-                let (changed, postJPEG) = await capturePostActionFrame(beforeThumbnail: beforeThumb, timeoutMs: 650)
+                let (changed, postJPEG) = await capturePostActionFrame(
+                    beforeThumbnail: beforeThumb,
+                    settleNs: Self.fastPostActionSettleNs
+                )
                 attachedJPEG = postJPEG
                 logScreenChanged = changed
                 if let postJPEG {
@@ -3141,7 +3107,10 @@ public final class AgentSession {
                     await DesktopActions.scrollAsync(at: pt, dx: dx, dy: dy, guard: guardObj)
                 }
                 let nextGen = actionGate.advanceGeneration(reason: "scroll")
-                let (changed, postJPEG) = await capturePostActionFrame(beforeThumbnail: beforeThumb, timeoutMs: 550)
+                let (changed, postJPEG) = await capturePostActionFrame(
+                    beforeThumbnail: beforeThumb,
+                    settleNs: Self.fastPostActionSettleNs
+                )
                 attachedJPEG = postJPEG
                 logScreenChanged = changed
                 if let postJPEG {
@@ -3175,7 +3144,6 @@ public final class AgentSession {
                         ]
                         break
                     }
-                    let front = currentFrontmostApp()
                     let p1 = resolveCoordinatePoint(args: args, frame: frame, xKey: "from_x", yKey: "from_y")
                     let p2 = resolveCoordinatePoint(args: args, frame: frame, xKey: "to_x", yKey: "to_y")
                     if let a = p1, let b = p2 {
@@ -3188,19 +3156,11 @@ public final class AgentSession {
                             ]
                             break
                         }
-                        let hitCheck = await DesktopActions.performOffMain { [actionGate = self.actionGate] in
-                            actionGate.verifyClickTarget(
-                                at: a,
-                                expectedPID: front.pid,
-                                targetDescription: nil
-                            )
-                        }
-                        if case .blocked(let reason, let message) = hitCheck {
+                        if isPointInDock(a) {
                             resultDict = [
                                 "ok": false,
-                                "blocked": true,
-                                "reason": reason.rawValue,
-                                "error": message
+                                "blocked_dock_click": true,
+                                "error": "拖拽起点位于 macOS Dock 区域，已拦截。"
                             ]
                             break
                         }
@@ -3209,7 +3169,6 @@ public final class AgentSession {
                         state.agentActionLabel = "拖拽"
                         state.agentCursorTarget = a
                         telemetry.logPointer(kind: "cursor", x: a.x, y: a.y, label: "拖拽")
-                        try? await Task.sleep(nanoseconds: 100_000_000)
                         if Task.isCancelled || self.turnEpoch != epoch { return }
                         state.agentCursorTarget = b
                         telemetry.markClock(.action)
@@ -3224,7 +3183,10 @@ public final class AgentSession {
                         }
                         AXInspector.shared.invalidateCache()
                         let nextGen = actionGate.advanceGeneration(reason: "drag")
-                        let (changed, postJPEG) = await capturePostActionFrame(beforeThumbnail: beforeThumb, timeoutMs: 650)
+                        let (changed, postJPEG) = await capturePostActionFrame(
+                            beforeThumbnail: beforeThumb,
+                            settleNs: Self.fastPostActionSettleNs
+                        )
                         let (outboundPostJPEG, pointerMarkerHint) = Self.prepareOutboundPointerMarker(
                             postFrame: latestFrame,
                             postJPEG: postJPEG,
@@ -3268,11 +3230,11 @@ public final class AgentSession {
                 }
                 switch openResult {
                 case .success(let msg):
-                    if openAppHook == nil {
-                        try? await Task.sleep(nanoseconds: 350_000_000)
-                    }
                     let nextGen = actionGate.advanceGeneration(reason: "open_app")
-                    let (changed, postJPEG) = await capturePostActionFrame(beforeThumbnail: beforeThumb, timeoutMs: 750)
+                    let (changed, postJPEG) = await capturePostActionFrame(
+                        beforeThumbnail: beforeThumb,
+                        settleNs: Self.windowTransitionSettleNs
+                    )
                     attachedJPEG = postJPEG
                     logScreenChanged = changed
                     if let postJPEG {
@@ -3315,10 +3277,12 @@ public final class AgentSession {
                 telemetry.markClock(.action)
                 switch DesktopActions.openURL(rawURL) {
                 case .success(let msg):
-                    try? await Task.sleep(nanoseconds: 350_000_000)
                     guard !Task.isCancelled, self.turnEpoch == epoch else { return }
                     let nextGen = actionGate.advanceGeneration(reason: "open_url")
-                    let (changed, postJPEG) = await capturePostActionFrame(beforeThumbnail: beforeThumb, timeoutMs: 750)
+                    let (changed, postJPEG) = await capturePostActionFrame(
+                        beforeThumbnail: beforeThumb,
+                        settleNs: Self.windowTransitionSettleNs
+                    )
                     attachedJPEG = postJPEG
                     logScreenChanged = changed
                     if let postJPEG {
@@ -3394,10 +3358,12 @@ public final class AgentSession {
                 }
                 switch focusRes {
                 case .success(let info):
-                    try? await Task.sleep(nanoseconds: 250_000_000)
                     guard !Task.isCancelled, self.turnEpoch == epoch else { return }
                     let nextGen = actionGate.advanceGeneration(reason: "focus_window")
-                    let (changed, postJPEG) = await capturePostActionFrame(beforeThumbnail: beforeThumb, timeoutMs: 750)
+                    let (changed, postJPEG) = await capturePostActionFrame(
+                        beforeThumbnail: beforeThumb,
+                        settleNs: Self.windowTransitionSettleNs
+                    )
                     attachedJPEG = postJPEG
                     logScreenChanged = changed
                     if let postJPEG {

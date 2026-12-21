@@ -220,7 +220,8 @@ final class CommandAccelerationTests: XCTestCase {
 
         XCTAssertEqual(ClickPacing.deliberate.singleClickOverheadUs, 78_000)
         XCTAssertLessThan(ClickPacing.fast.singleClickOverheadUs, ClickPacing.deliberate.singleClickOverheadUs)
-        XCTAssertEqual(AgentSession.preClickCursorSleepNs, 35_000_000)
+        XCTAssertEqual(AgentSession.fastPostActionSettleNs, 100_000_000)
+        XCTAssertEqual(AgentSession.windowTransitionSettleNs, 280_000_000)
     }
 
     func testSyntheticAppFocusEnforcerReactivatesExternalApp() async {

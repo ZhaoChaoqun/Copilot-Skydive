@@ -2,36 +2,6 @@ import Foundation
 import XCTest
 @testable import CopilotSkydive
 
-private final class SettleClock: @unchecked Sendable {
-    private let lock = NSLock()
-    private var current: TimeInterval
-
-    init(_ start: TimeInterval = 1_000.0) {
-        self.current = start
-    }
-
-    var now: TimeInterval {
-        lock.lock()
-        defer { lock.unlock() }
-        return current
-    }
-
-    func advance(by delta: TimeInterval) {
-        lock.lock()
-        current += delta
-        lock.unlock()
-    }
-}
-
-private actor SettleSampleIndex {
-    private var value: Int = 0
-    func next() -> Int {
-        let cur = value
-        value += 1
-        return cur
-    }
-}
-
 final class FrameMotionDetectorTests: XCTestCase {
 
     private static func makePatternThumbnail(
@@ -83,78 +53,5 @@ final class FrameMotionDetectorTests: XCTestCase {
         let uiDiff = detector.compare(baseFP, uiFP)
         XCTAssertEqual(uiDiff.changedBlocks, 40)
         XCTAssertEqual(uiDiff.changedRatio, 40.0 / 256.0, accuracy: 0.001)
-    }
-
-    func testL0AdaptiveSettleTrackerExitsImmediatelyAfterStabilizationAndCapsAtTimeout() async {
-        let detector = FrameMotionDetector()
-        let tracker = AdaptiveSettleTracker(
-            detector: detector,
-            pollIntervalMs: 85,
-            motionThreshold: 0.03,
-            settleThreshold: 0.015,
-            requiredStableTicks: 2,
-            defaultTimeoutMs: 900
-        )
-
-        let beforeFP = detector.fingerprint(fromLuma: Self.makePatternThumbnail(base: 50), width: 32, height: 32)
-        let anim1FP = detector.fingerprint(
-            fromLuma: Self.makePatternThumbnail(base: 50, mutatedBlocks16x16: Set(0..<30), mutationDelta: 100),
-            width: 32,
-            height: 32
-        )
-        let settledFP = detector.fingerprint(
-            fromLuma: Self.makePatternThumbnail(base: 50, mutatedBlocks16x16: Set(0..<80), mutationDelta: 120),
-            width: 32,
-            height: 32
-        )
-
-        let clock = SettleClock(100.0)
-        let sequence = [anim1FP, settledFP, settledFP, settledFP, settledFP]
-        let idxActor = SettleSampleIndex()
-
-        let result = await tracker.waitUntilSettled(
-            before: beforeFP,
-            timeoutMs: 900,
-            sleep: { ns in
-                clock.advance(by: Double(ns) / 1_000_000_000.0)
-            },
-            now: { clock.now },
-            sampleProvider: {
-                let idx = await idxActor.next()
-                return sequence[min(idx, sequence.count - 1)]
-            }
-        )
-
-        XCTAssertTrue(result.screenChanged)
-        XCTAssertTrue(result.settled, "Tracker must resolve as soon as 2 consecutive ticks stabilize")
-        XCTAssertFalse(result.timedOut)
-        XCTAssertEqual(result.pollCount, 4)
-        XCTAssertLessThan(result.elapsedMs, 450.0, "Must exit early instead of burning full 900ms cap")
-        XCTAssertEqual(result.finalFingerprint, settledFP)
-
-        // Hard timeout cap when UI keeps changing continuously
-        let clock2 = SettleClock(200.0)
-        let idxActor2 = SettleSampleIndex()
-        let timeoutRes = await tracker.waitUntilSettled(
-            before: beforeFP,
-            timeoutMs: 900,
-            sleep: { ns in
-                clock2.advance(by: Double(ns) / 1_000_000_000.0)
-            },
-            now: { clock2.now },
-            sampleProvider: {
-                let idx = await idxActor2.next()
-                let blocks = Set((idx * 12)..<min(256, (idx * 12) + 40))
-                return detector.fingerprint(
-                    fromLuma: Self.makePatternThumbnail(base: 50, mutatedBlocks16x16: blocks, mutationDelta: 110),
-                    width: 32,
-                    height: 32
-                )
-            }
-        )
-        XCTAssertTrue(timeoutRes.screenChanged)
-        XCTAssertFalse(timeoutRes.settled)
-        XCTAssertTrue(timeoutRes.timedOut)
-        XCTAssertGreaterThanOrEqual(timeoutRes.elapsedMs, 890.0)
     }
 }
