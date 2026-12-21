@@ -56,6 +56,7 @@ public final class AgentSession {
     public let taskStore: TaskStore
     public let taskStateMachine: TaskStateMachine
     public let actionGate: ActionGate
+    public let visionPipeline: TieredVisionPipeline
 
     /// Optional evaluation/observability hooks fired on tool completion and end of a text turn.
     public var onToolExecuted: ((EvalToolCallRecord) -> Void)?
@@ -81,7 +82,7 @@ public final class AgentSession {
     private let listWindowsHook: (@Sendable () -> [WindowEntry])?
 
     private var activeTurnTask: Task<Void, Never>?
-    private var speechPrewarmTask: Task<CapturedFrame?, Never>?
+    private var speechOnsetTask: Task<CapturedFrame?, Never>?
     private var toolRunnerTask: Task<Void, Never>?
     private var escapeMonitor: GlobalEscapeMonitor?
     private var pendingToolQueue: [PendingToolCall] = []
@@ -89,6 +90,8 @@ public final class AgentSession {
     private var responseInFlight = false
     private var pendingResponseCreateAfterDone = false
     private var activeTurnAwaitingCompletion = false
+    private var isSpeechActive = false
+    private var compactionInProgress = false
     private var turnToolExecutionIndex = 0
 
     public private(set) var speechOnsetSnapshot: SpeechOnsetSnapshot?
@@ -145,7 +148,8 @@ public final class AgentSession {
         frontmostAppHook: (@Sendable () -> (name: String, bundleID: String, pid: pid_t))? = nil,
         activeWindowHook: (@Sendable (pid_t) -> CGRect?)? = nil,
         openAppHook: (@Sendable (String) async -> Result<String, NSError>)? = nil,
-        listWindowsHook: (@Sendable () -> [WindowEntry])? = nil
+        listWindowsHook: (@Sendable () -> [WindowEntry])? = nil,
+        visionPipeline: TieredVisionPipeline? = nil
     ) {
         self.state = state
         self.config = config
@@ -185,6 +189,79 @@ public final class AgentSession {
             self.state.backendLabel = "GPT Live"
         }
 
+        if let providedPipeline = visionPipeline {
+            self.visionPipeline = providedPipeline
+        } else {
+            let hookWidthCapture = captureFrameWithWidthHook
+            let hookCapture = captureFrameHook
+            let hookFront = frontmostAppHook
+            let hookFrontProvider = frontmostAppProvider
+            let gate = actionGate
+            self.visionPipeline = TieredVisionPipeline(
+                config: config,
+                telemetry: telemetry,
+                captureProvider: { fresh, maxWidth, jpegQuality, roiScreenRect in
+                    let raw: CapturedFrame?
+                    if let hookWidthCapture {
+                        raw = await hookWidthCapture(fresh, maxWidth)
+                    } else if let hookCapture {
+                        raw = await hookCapture(fresh)
+                    } else {
+                        let mode: CaptureQualityMode = maxWidth >= ScreenCaptureManager.highDetailMaxWidth ? .highDetail : .standard
+                        raw = try? await ScreenCaptureManager.shared.captureFrame(
+                            fresh: fresh,
+                            maxWidth: maxWidth,
+                            mode: mode,
+                            jpegQuality: jpegQuality,
+                            roiScreenRect: roiScreenRect
+                        )
+                    }
+                    guard let base = raw else { return nil }
+                    let cropped: CapturedFrame
+                    if let roi = roiScreenRect, (hookWidthCapture != nil || hookCapture != nil) {
+                        cropped = (try? ScreenCaptureManager.cropFrame(
+                            base,
+                            roiScreenRect: roi,
+                            maxWidth: maxWidth,
+                            jpegQuality: jpegQuality
+                        )) ?? base
+                    } else {
+                        cropped = base
+                    }
+                    if cropped.frameGeneration == 0 {
+                        let frontPID: pid_t?
+                        if let hookFront {
+                            let pid = hookFront().pid
+                            frontPID = pid > 0 ? pid : nil
+                        } else if let hookFrontProvider {
+                            let pid = hookFrontProvider().pid
+                            frontPID = pid > 0 ? pid : nil
+                        } else {
+                            frontPID = nil
+                        }
+                        return cropped.withContext(
+                            frameGeneration: gate.currentGeneration,
+                            activeWindowID: cropped.activeWindowID,
+                            activeAppPID: cropped.activeAppPID ?? frontPID,
+                            windowFrame: cropped.windowFrame
+                        )
+                    }
+                    return cropped
+                },
+                contextProvider: {
+                    if let hookFront {
+                        let app = hookFront()
+                        return ScreenContextSnapshot(appName: app.name)
+                    }
+                    if let hookFrontProvider {
+                        let app = hookFrontProvider()
+                        return ScreenContextSnapshot(appName: app.name)
+                    }
+                    return ScreenContextSummary.captureLiveSnapshot()
+                }
+            )
+        }
+
         // Initialize local SQLite session, clean expired history, and restore recent tasks into AppState.notes.
         ensureStoreSessionStarted()
         _ = try? self.taskStore.purgeExpiredHistory()
@@ -200,12 +277,16 @@ public final class AgentSession {
                 state?.audioPeak = peak
             }
         }
-        // Wire 24kHz PCM16 chunks -> Realtime WebSocket
+        // Wire 24kHz PCM16 chunks -> Realtime WebSocket via L3 P0 audio lane
         self.audio.onPCMChunk = { [weak self] data in
             guard let self else { return }
             Task {
-                await self.realtime.appendAudioPCM16(data)
+                await self.visionPipeline.enqueueAudioPCM16(data, transport: self.realtime)
             }
+        }
+        // Register idle compaction callback for transports without item delete (e.g. native gpt-live)
+        Task { [weak self] in
+            await self?.wireVisionCompactionHandler()
         }
     }
 
@@ -287,6 +368,7 @@ public final class AgentSession {
                 if isVoiceLiveActive {
                     state.phase = state.isMuted ? .muted : .listening
                     state.statusText = state.isMuted ? "已静音" : "正在聆听…"
+                    await startBackgroundRadarIfEnabled()
                 }
             } catch {
                 audio.stop()
@@ -314,6 +396,7 @@ public final class AgentSession {
         state.phase = .idle
         state.statusText = "就绪 · ⌥Space 唤醒"
         Task {
+            await visionPipeline.stopBackgroundRadar()
             await realtime.cancelResponse()
         }
     }
@@ -334,7 +417,9 @@ public final class AgentSession {
         state.phase = isVoiceLiveActive ? (state.isMuted ? .muted : .listening) : .idle
         state.statusText = isVoiceLiveActive ? "已打断 · 继续聆听" : "已中断"
         telemetry.logEvent("turn.interrupt")
+        syncVisionActivity()
         Task {
+            await visionPipeline.transportQueue.dropPendingRadar(reason: .interrupted)
             await realtime.cancelResponse()
         }
     }
@@ -368,6 +453,11 @@ public final class AgentSession {
 
         activeTurnTask = Task { [weak self] in
             guard let self else { return }
+            defer {
+                if self.turnEpoch == epoch {
+                    self.activeTurnTask = nil
+                }
+            }
             await self.waitForExternalAppFocus()
             guard !Task.isCancelled, self.turnEpoch == epoch else { return }
 
@@ -403,10 +493,20 @@ public final class AgentSession {
                     memoryContext: promptContext
                 )
                 self.responseInFlight = true
+                self.syncVisionActivity()
                 try await self.realtime.sendUserText(enriched, attachedJPEG: frame?.jpegData, triggerResponse: true)
+                if let frame {
+                    _ = await self.visionPipeline.recordExternalFrameSent(
+                        trigger: .explicitSniper,
+                        tier: .highSniper,
+                        frame: frame,
+                        supportsItemDelete: self.realtime.supportsItemDelete
+                    )
+                }
             } catch {
                 guard !Task.isCancelled, self.turnEpoch == epoch else { return }
                 self.responseInFlight = false
+                self.syncVisionActivity()
                 self.completeActiveTask(state: .failed, reason: .error, summary: error.localizedDescription, autoResumeQueued: false)
                 self.state.phase = .idle
                 self.state.lastError = error.localizedDescription
@@ -439,6 +539,8 @@ public final class AgentSession {
         turnToolExecutionIndex = 0
         streamingBuffer = ""
         transcriptBuffer = ""
+        await visionPipeline.stopBackgroundRadar()
+        await visionPipeline.resetAfterCompaction()
         await realtime.disconnect()
         state.resetCanvasAndTransientUI()
     }
@@ -452,7 +554,10 @@ public final class AgentSession {
         setVoiceLiveActive(false)
         audio.stop()
         ScreenCaptureManager.shared.stopStream()
-        Task { await realtime.disconnect() }
+        Task {
+            await visionPipeline.stopBackgroundRadar()
+            await realtime.disconnect()
+        }
     }
 
     /// Exposes event dispatch for deterministic offline unit testing with a mock `RealtimeTransport`.
@@ -735,12 +840,15 @@ public final class AgentSession {
         return result
     }
 
-    private func cancelExecutionTasks() {
+    private func cancelExecutionTasks(preserveSpeechOnset: Bool = false) {
         turnEpoch &+= 1
         activeTurnTask?.cancel()
         activeTurnTask = nil
-        speechPrewarmTask?.cancel()
-        speechPrewarmTask = nil
+        if !preserveSpeechOnset {
+            speechOnsetTask?.cancel()
+            speechOnsetTask = nil
+            isSpeechActive = false
+        }
         toolRunnerTask?.cancel()
         toolRunnerTask = nil
         pendingToolQueue.removeAll()
@@ -767,30 +875,145 @@ public final class AgentSession {
         }
     }
 
+    private func enrichFrameContext(_ frame: CapturedFrame) -> CapturedFrame {
+        guard frame.frameGeneration == 0 else { return frame }
+        let front = currentFrontmostApp()
+        return frame.withContext(
+            frameGeneration: actionGate.currentGeneration,
+            activeWindowID: frame.activeWindowID,
+            activeAppPID: frame.activeAppPID ?? (front.pid > 0 ? front.pid : nil),
+            windowFrame: frame.windowFrame
+        )
+    }
+
     private func captureScreen(
         fresh: Bool,
-        maxWidth: Int = ScreenCaptureManager.defaultMaxWidth
+        maxWidth: Int? = nil,
+        jpegQuality: CGFloat? = nil,
+        roiScreenRect: CGRect? = nil
     ) async -> CapturedFrame? {
+        let resolvedMaxW = maxWidth ?? (config.visionTieredEnabled ? config.visionHighMaxWidth : ScreenCaptureManager.defaultMaxWidth)
         let raw: CapturedFrame?
         if let widthHook = captureFrameWithWidthHook {
-            raw = await widthHook(fresh, maxWidth)
+            raw = await widthHook(fresh, resolvedMaxW)
         } else if let hook = captureFrameHook {
             raw = await hook(fresh)
         } else {
-            let mode: CaptureQualityMode = maxWidth >= ScreenCaptureManager.highDetailMaxWidth ? .highDetail : .standard
-            raw = try? await ScreenCaptureManager.shared.captureFrame(fresh: fresh, maxWidth: maxWidth, mode: mode)
-        }
-        guard let frame = raw else { return nil }
-        if frame.frameGeneration == 0 {
-            let front = currentFrontmostApp()
-            return frame.withContext(
-                frameGeneration: actionGate.currentGeneration,
-                activeWindowID: frame.activeWindowID,
-                activeAppPID: frame.activeAppPID ?? (front.pid > 0 ? front.pid : nil),
-                windowFrame: frame.windowFrame
+            let mode: CaptureQualityMode = resolvedMaxW >= ScreenCaptureManager.highDetailMaxWidth ? .highDetail : .standard
+            raw = try? await ScreenCaptureManager.shared.captureFrame(
+                fresh: fresh,
+                maxWidth: resolvedMaxW,
+                mode: mode,
+                jpegQuality: jpegQuality,
+                roiScreenRect: roiScreenRect
             )
         }
-        return frame
+        guard let base = raw else { return nil }
+        let finalFrame: CapturedFrame
+        if let roi = roiScreenRect, (captureFrameWithWidthHook != nil || captureFrameHook != nil) {
+            finalFrame = (try? ScreenCaptureManager.cropFrame(
+                base,
+                roiScreenRect: roi,
+                maxWidth: resolvedMaxW,
+                jpegQuality: jpegQuality ?? 0.78
+            )) ?? base
+        } else {
+            finalFrame = base
+        }
+        return enrichFrameContext(finalFrame)
+    }
+
+    // MARK: - L3 Vision activity sync & idle session compaction
+
+    private func wireVisionCompactionHandler() async {
+        await visionPipeline.setCompactionHandler { [weak self] snapshot in
+            await self?.performIdleCompaction(snapshot: snapshot)
+        }
+    }
+
+    private func startBackgroundRadarIfEnabled() async {
+        guard config.visionTieredEnabled && audioStartHook == nil else { return }
+        let isListening: @MainActor @Sendable () -> Bool = { [weak self] in
+            self?.isVoiceLiveActive ?? false
+        }
+        let isMuted: @MainActor @Sendable () -> Bool = { [weak self] in
+            self?.state.isMuted ?? true
+        }
+        await visionPipeline.startBackgroundRadar(
+            transport: realtime,
+            isVoiceListeningProvider: { await isListening() },
+            isMutedProvider: { await isMuted() }
+        )
+    }
+
+    private func syncVisionActivity() {
+        let midSpeech = isSpeechActive
+        let respBusy = responseInFlight || pendingResponseCreateAfterDone
+        let toolBusy = toolRunnerTask != nil || !pendingToolQueue.isEmpty
+        let supportsDelete = realtime.supportsItemDelete
+        Task { [weak self] in
+            guard let self else { return }
+            _ = await self.visionPipeline.updateSessionActivity(
+                isMidSpeech: midSpeech,
+                responseInFlight: respBusy,
+                toolExecutionInFlight: toolBusy,
+                supportsItemDelete: supportsDelete
+            )
+        }
+    }
+
+    /// Seamless idle session compaction / reconnect for transports lacking `conversation.item.delete`
+    /// (such as native `gpt-live`): reconnects cleanly while idle, carries forward current task context
+    /// + recent memory summary via `sendContextHint(_:)` and attaches 1 fresh latest screenshot.
+    public func performIdleCompaction(snapshot: VisionBudgetSnapshot) async {
+        guard !compactionInProgress,
+              !isSpeechActive,
+              activeTurnTask == nil,
+              !responseInFlight,
+              !pendingResponseCreateAfterDone,
+              toolRunnerTask == nil,
+              pendingToolQueue.isEmpty else {
+            return
+        }
+        guard await realtime.connected() else { return }
+
+        compactionInProgress = true
+        defer { compactionInProgress = false }
+
+        var summaryLines: [String] = []
+        let front = resolveFrontmostApp()
+        summaryLines.append("[Session Compacted] Frontmost app: \(front.name)")
+        if !state.lastUserPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            summaryLines.append("Last user request: \(state.lastUserPrompt.prefix(240))")
+        }
+        if let recent = try? taskStore.recentTasks(limit: 3), !recent.isEmpty {
+            let taskSummary = recent.map { t in
+                let detail = (t.summary ?? t.request).prefix(120)
+                return "- \(t.title): \(detail)"
+            }.joined(separator: "\n")
+            summaryLines.append("Recent tasks:\n\(taskSummary)")
+        }
+        let carryForwardText = summaryLines.joined(separator: "\n")
+
+        do {
+            await realtime.disconnect()
+            try await realtime.connect()
+            await wireRealtimeEvents()
+            try await realtime.sendContextHint(carryForwardText)
+
+            let spec = await visionPipeline.highSniperSpec()
+            if let fresh = await captureScreen(fresh: true, maxWidth: spec.maxWidth, jpegQuality: spec.jpegQuality) {
+                latestFrame = fresh
+                try await realtime.sendScreenAttachment(
+                    fresh.jpegData,
+                    caption: "[Frontmost app: \(front.name)] Post-compaction refreshed desktop screenshot",
+                    detail: spec.detail
+                )
+            }
+            await visionPipeline.resetAfterCompaction()
+        } catch {
+            telemetry.logError(error.localizedDescription, context: "vision.idleCompaction")
+        }
     }
 
     private func resolveFrontmostApp() -> (name: String, bundleID: String, pid: pid_t) {
@@ -849,6 +1072,8 @@ public final class AgentSession {
             finishTurnIfAwaiting(reply: streamingBuffer, error: "disconnected: \(reason)")
             audio.flushPlayback()
             cancelExecutionTasks()
+            syncVisionActivity()
+            Task { await self.visionPipeline.stopBackgroundRadar() }
             if isVoiceLiveActive {
                 state.statusText = "连接中断：\(reason)"
                 state.phase = .idle
@@ -860,8 +1085,9 @@ public final class AgentSession {
         case .speechStarted:
             // Zero-tail instant Barge-In: immediately clear pending PCM queue & stop AVAudioPlayerNode
             audio.flushPlayback()
-            // Immediately snapshot the onset app PID & speculatively prewarm a hot frame at speech start
-            // so moving the cursor away while talking never causes target context drift.
+            // Unify C's SpeechOnsetSnapshot (locks onsetAppPID to prevent mouse/focus drift) with
+            // E's L2 Trigger 1a (`speechOnset` single capture + upload on P1, avoiding double capture).
+            isSpeechActive = true
             transcriptBuffer = ""
             streamingBuffer = ""
             state.phase = .listening
@@ -877,28 +1103,51 @@ public final class AgentSession {
                 prewarmedFrame: nil
             )
             speechOnsetSnapshot = initialSnapshot
-            speechPrewarmTask?.cancel()
-            speechPrewarmTask = Task { [weak self] in
-                guard let self else { return nil }
-                let captured = await self.captureScreen(fresh: false)
-                guard !Task.isCancelled else { return nil }
-                self.prewarmedFrame = captured
-                if self.speechOnsetSnapshot?.capturedAt == onsetTime {
-                    self.speechOnsetSnapshot = self.speechOnsetSnapshot?.withPrewarmedFrame(captured)
+            speechOnsetTask?.cancel()
+            if config.visionTieredEnabled {
+                let onsetCaption = Self.formatVoiceAttachmentCaption(app: onsetFront)
+                speechOnsetTask = Task { [weak self] in
+                    guard let self else { return nil }
+                    let rawFrame = await self.visionPipeline.handleSpeechOnset(
+                        transport: self.realtime,
+                        frontmostApp: onsetFront.name,
+                        caption: onsetCaption
+                    )
+                    guard !Task.isCancelled else { return nil }
+                    let frame = rawFrame.map { self.enrichFrameContext($0) }
+                    if let frame {
+                        self.prewarmedFrame = frame
+                        self.latestFrame = frame
+                    }
+                    if self.speechOnsetSnapshot?.capturedAt == onsetTime {
+                        self.speechOnsetSnapshot = self.speechOnsetSnapshot?.withPrewarmedFrame(frame)
+                    }
+                    return frame
                 }
-                return captured
+            } else {
+                speechOnsetTask = Task { [weak self] in
+                    guard let self else { return nil }
+                    let captured = await self.captureScreen(fresh: false)
+                    guard !Task.isCancelled else { return nil }
+                    self.prewarmedFrame = captured
+                    if self.speechOnsetSnapshot?.capturedAt == onsetTime {
+                        self.speechOnsetSnapshot = self.speechOnsetSnapshot?.withPrewarmedFrame(captured)
+                    }
+                    return captured
+                }
             }
 
         case .speechStopped:
             // Voice first-turn closed loop: consume speech-onset snapshot (onsetAppPID + prewarmed frame)
-            // before explicitly sending `response.create` (since `turn_detection.create_response = false`).
+            // and L2 Trigger 1b (`speechStopped` dedup when changedRatio < 0.08) before `response.create`.
             let capturedOnset = speechOnsetSnapshot
-            let inflightPrewarm = speechPrewarmTask
+            let pendingOnset = speechOnsetTask
             speechOnsetSnapshot = nil
-            speechPrewarmTask = nil
+            speechOnsetTask = nil
+            isSpeechActive = false
 
             actionGate.resetEmergencyStop()
-            cancelExecutionTasks()
+            cancelExecutionTasks(preserveSpeechOnset: true)
             let epoch = turnEpoch
             stepCount = 0
             failedClickCoordsByTarget.removeAll()
@@ -908,31 +1157,14 @@ public final class AgentSession {
 
             activeTurnTask = Task { [weak self] in
                 guard let self else { return }
+                defer {
+                    if self.turnEpoch == epoch {
+                        self.activeTurnTask = nil
+                    }
+                }
+                let awaitedOnsetFrame = await pendingOnset?.value
                 guard !Task.isCancelled, self.turnEpoch == epoch else { return }
 
-                let now = CFAbsoluteTimeGetCurrent()
-                let resolvedPrewarm: CapturedFrame?
-                if let snapFrame = capturedOnset?.prewarmedFrame, (now - snapFrame.capturedAt) < 4.0 {
-                    resolvedPrewarm = snapFrame
-                } else if let pre = self.prewarmedFrame, (now - pre.capturedAt) < 4.0 {
-                    resolvedPrewarm = pre
-                } else if let inflight = inflightPrewarm {
-                    resolvedPrewarm = await inflight.value
-                } else {
-                    resolvedPrewarm = nil
-                }
-                self.prewarmedFrame = nil
-
-                let frame: CapturedFrame?
-                if let resolvedPrewarm {
-                    frame = resolvedPrewarm
-                } else {
-                    frame = await self.captureScreen(fresh: false)
-                }
-                guard !Task.isCancelled, self.turnEpoch == epoch else { return }
-                if let frame {
-                    self.latestFrame = frame
-                }
                 // Prefer the speech-onset application identity (captured the instant the user began speaking)
                 // over the current mouse/focus state at speechStopped to prevent context drift.
                 let targetApp: AppIdentity
@@ -944,9 +1176,6 @@ public final class AgentSession {
                 self.turnDefaultTargetApp = targetApp
 
                 self.telemetry.newTurn(source: "voice", frontmostApp: targetApp.name)
-                if let jpeg = frame?.jpegData {
-                    _ = self.telemetry.saveScreenshot(jpeg, step: 0, action: "input")
-                }
                 let trimmedTranscript = self.transcriptBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
                 let initialRequest = trimmedTranscript.isEmpty ? "(语音指令)" : trimmedTranscript
                 let (_, promptContext) = self.startNewTask(
@@ -955,22 +1184,73 @@ public final class AgentSession {
                     frontmostApp: targetApp.name,
                     recordUserTextItem: !trimmedTranscript.isEmpty
                 )
+
                 do {
-                    if let jpeg = frame?.jpegData {
-                        try await self.realtime.sendScreenAttachment(
-                            jpeg,
-                            caption: Self.formatVoiceAttachmentCaption(
-                                app: targetApp,
-                                memoryContext: promptContext
-                            )
+                    if self.config.visionTieredEnabled {
+                        var voiceContextParts: [String] = []
+                        if let shortcuts = ToolSchemas.shortcutContext(bundleID: targetApp.bundleID, appName: targetApp.name) {
+                            voiceContextParts.append(shortcuts)
+                        }
+                        if !promptContext.isEmpty {
+                            voiceContextParts.append(promptContext)
+                        }
+                        let outcome = await self.visionPipeline.handleSpeechStopped(
+                            transport: self.realtime,
+                            frontmostApp: targetApp.name,
+                            memoryContext: voiceContextParts.joined(separator: "\n")
                         )
+                        guard !Task.isCancelled, self.turnEpoch == epoch else { return }
+                        switch outcome {
+                        case .sentInitialFrame(let f), .sentDiffFrame(let f, _):
+                            let enrichedFrame = self.enrichFrameContext(f)
+                            self.latestFrame = enrichedFrame
+                            self.prewarmedFrame = nil
+                            _ = self.telemetry.saveScreenshot(enrichedFrame.jpegData, step: 0, action: "input")
+                        case .skippedUnchanged(let f, _):
+                            if let f {
+                                let enrichedFrame = self.enrichFrameContext(f)
+                                self.latestFrame = enrichedFrame
+                                _ = self.telemetry.saveScreenshot(enrichedFrame.jpegData, step: 0, action: "input")
+                            }
+                            self.prewarmedFrame = nil
+                        case .noFrameAvailable:
+                            self.prewarmedFrame = nil
+                        }
+                    } else {
+                        let now = CFAbsoluteTimeGetCurrent()
+                        let resolvedPrewarm: CapturedFrame?
+                        if let snapFrame = capturedOnset?.prewarmedFrame, (now - snapFrame.capturedAt) < 4.0 {
+                            resolvedPrewarm = snapFrame
+                        } else if let pre = self.prewarmedFrame, (now - pre.capturedAt) < 4.0 {
+                            resolvedPrewarm = pre
+                        } else if let awaited = awaitedOnsetFrame, (now - awaited.capturedAt) < 4.0 {
+                            resolvedPrewarm = awaited
+                        } else {
+                            resolvedPrewarm = nil
+                        }
+                        self.prewarmedFrame = nil
+                        let frame = resolvedPrewarm ?? (await self.captureScreen(fresh: false))
+                        guard !Task.isCancelled, self.turnEpoch == epoch else { return }
+                        if let frame {
+                            self.latestFrame = frame
+                            _ = self.telemetry.saveScreenshot(frame.jpegData, step: 0, action: "input")
+                            try await self.realtime.sendScreenAttachment(
+                                frame.jpegData,
+                                caption: Self.formatVoiceAttachmentCaption(
+                                    app: targetApp,
+                                    memoryContext: promptContext
+                                )
+                            )
+                        }
                     }
                     guard !Task.isCancelled, self.turnEpoch == epoch else { return }
                     self.responseInFlight = true
+                    self.syncVisionActivity()
                     try await self.realtime.createResponse()
                 } catch {
                     guard !Task.isCancelled, self.turnEpoch == epoch else { return }
                     self.responseInFlight = false
+                    self.syncVisionActivity()
                     self.completeActiveTask(state: .failed, reason: .error, summary: error.localizedDescription, autoResumeQueued: false)
                     self.state.lastError = error.localizedDescription
                     self.state.statusText = "语音回合触发失败"
@@ -1058,6 +1338,7 @@ public final class AgentSession {
 
         case .responseCreated:
             responseInFlight = true
+            syncVisionActivity()
 
         case .assistantTextDelta(let delta):
             if state.phase == .thinking || state.phase == .listening {
@@ -1124,12 +1405,20 @@ public final class AgentSession {
                 pendingResponseCreateAfterDone = false
                 let epoch = turnEpoch
                 activeTurnTask = Task { [weak self] in
-                    guard let self, !Task.isCancelled, self.turnEpoch == epoch else { return }
+                    guard let self else { return }
+                    defer {
+                        if self.turnEpoch == epoch {
+                            self.activeTurnTask = nil
+                        }
+                    }
+                    guard !Task.isCancelled, self.turnEpoch == epoch else { return }
                     self.responseInFlight = true
+                    self.syncVisionActivity()
                     do {
                         try await self.realtime.createResponse()
                     } catch {
                         self.responseInFlight = false
+                        self.syncVisionActivity()
                         self.telemetry.logError(error.localizedDescription, context: "deferredCreateResponse")
                         self.finishTurnIfAwaiting(reply: self.streamingBuffer, error: error.localizedDescription)
                     }
@@ -1138,6 +1427,7 @@ public final class AgentSession {
             }
             // Keep working UI active while queued tool calls are still draining.
             if toolRunnerTask != nil || !pendingToolQueue.isEmpty {
+                syncVisionActivity()
                 return
             }
             var resumedForUI = lastResumedTaskInTurn
@@ -1178,6 +1468,7 @@ public final class AgentSession {
                     state.statusText = "完成"
                 }
             }
+            syncVisionActivity()
             finishTurnIfAwaiting(reply: streamingBuffer, error: state.lastError)
 
         case .error(let msg):
@@ -1188,6 +1479,7 @@ public final class AgentSession {
             state.streamingAnswer = "引擎返回错误：\(msg)"
             state.showAnswerPlatter = true
             telemetry.logError(msg, context: "realtime.event")
+            syncVisionActivity()
             if toolRunnerTask == nil && pendingToolQueue.isEmpty {
                 finishTurnIfAwaiting(reply: streamingBuffer, error: msg)
             }
@@ -1201,6 +1493,7 @@ public final class AgentSession {
         toolRunnerTask = Task { [weak self] in
             await self?.drainToolQueue(epoch: epoch)
         }
+        syncVisionActivity()
     }
 
     private func drainToolQueue(epoch: UInt64) async {
@@ -1219,6 +1512,7 @@ public final class AgentSession {
         }
 
         guard executedAny, !Task.isCancelled, self.turnEpoch == epoch, pendingToolQueue.isEmpty else {
+            syncVisionActivity()
             return
         }
 
@@ -1227,13 +1521,16 @@ public final class AgentSession {
         // defer until `.responseDone` so we never trigger `active response in progress`.
         if responseInFlight {
             pendingResponseCreateAfterDone = true
+            syncVisionActivity()
         } else {
             responseInFlight = true
+            syncVisionActivity()
             do {
                 try await realtime.createResponse()
             } catch {
                 if self.turnEpoch == epoch {
                     responseInFlight = false
+                    syncVisionActivity()
                     telemetry.logError(error.localizedDescription, context: "toolQueueCreateResponse")
                     finishTurnIfAwaiting(reply: streamingBuffer, error: error.localizedDescription)
                 }
@@ -1241,9 +1538,26 @@ public final class AgentSession {
         }
     }
 
-    private func capturePostActionFrame(beforeThumbnail: [UInt8]?, timeoutMs: Int = 700) async -> (changed: Bool, jpeg: Data?) {
+    private func capturePostActionFrame(beforeThumbnail: [UInt8]?, timeoutMs: Int = 900) async -> (changed: Bool, jpeg: Data?) {
+        let hasTestCaptureHook = (captureFrameHook != nil || captureFrameWithWidthHook != nil)
+        if config.visionTieredEnabled && !hasTestCaptureHook {
+            let (changed, afterFrame, _) = await visionPipeline.capturePostActionSettled(
+                beforeFrame: latestFrame,
+                beforeThumbnail: beforeThumbnail,
+                timeoutMs: timeoutMs,
+                skipLivePolling: false
+            )
+            if Task.isCancelled { return (changed, nil) }
+            if let afterFrame {
+                let enriched = enrichFrameContext(afterFrame)
+                latestFrame = enriched
+                return (changed, enriched.jpegData)
+            }
+            return (changed, nil)
+        }
+
         let changed: Bool
-        if let thumb = beforeThumbnail, captureFrameHook == nil {
+        if let thumb = beforeThumbnail, !hasTestCaptureHook {
             changed = await ScreenCaptureManager.shared.waitSettled(beforeThumbnail: thumb, timeoutMs: timeoutMs)
         } else {
             try? await Task.sleep(nanoseconds: 120_000_000)
@@ -1308,7 +1622,28 @@ public final class AgentSession {
                 let detail = args["detail"] as? String
                 let explicitMaxW = (args["max_width"] as? NSNumber)?.intValue
                 let requestedWidth = Self.resolveSeeScreenMaxWidth(detail: detail, explicitMaxWidth: explicitMaxW)
-                if let frame = await captureScreen(fresh: true, maxWidth: requestedWidth) {
+                let roiRect: CGRect?
+                if let rx = (args["roi_x"] as? NSNumber)?.doubleValue,
+                   let ry = (args["roi_y"] as? NSNumber)?.doubleValue,
+                   let rw = (args["roi_width"] as? NSNumber)?.doubleValue,
+                   let rh = (args["roi_height"] as? NSNumber)?.doubleValue,
+                   rw >= 16, rh >= 16 {
+                    roiRect = CGRect(x: rx, y: ry, width: rw, height: rh)
+                } else {
+                    roiRect = nil
+                }
+                let aroundCursor = (args["around_cursor"] as? Bool) ?? false
+                let captured: CapturedFrame?
+                if config.visionTieredEnabled {
+                    captured = await visionPipeline.captureExplicitSniper(
+                        roiScreenRect: roiRect,
+                        aroundCursor: aroundCursor,
+                        maxWidth: requestedWidth
+                    )
+                } else {
+                    captured = await captureScreen(fresh: true, maxWidth: requestedWidth, roiScreenRect: roiRect)
+                }
+                if let frame = captured.map({ enrichFrameContext($0) }) {
                     latestFrame = frame
                     attachedJPEG = frame.jpegData
                     let front = currentFrontmostApp()
@@ -2355,6 +2690,15 @@ public final class AgentSession {
             attachedJPEG: attachedJPEG,
             triggerResponse: false
         )
+        if attachedJPEG != nil, let frame = latestFrame {
+            let trigger: VisionFrameTrigger = (name == "see_screen") ? .explicitSniper : .postActionSettled
+            _ = await visionPipeline.recordExternalFrameSent(
+                trigger: trigger,
+                tier: .highSniper,
+                frame: frame,
+                supportsItemDelete: realtime.supportsItemDelete
+            )
+        }
     }
 
     private func ensureFrame() async -> CapturedFrame? {
