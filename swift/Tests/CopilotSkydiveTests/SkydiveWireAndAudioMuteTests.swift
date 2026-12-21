@@ -814,7 +814,8 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         XCTAssertTrue(wireSpec.contains("see_screen"))
         XCTAssertTrue(wireSpec.contains("zoom x y w h"))
         XCTAssertTrue(wireSpec.contains("inspect_ui"))
-        XCTAssertTrue(wireSpec.contains("NEVER emit `done` in the same response as `see_screen`, `zoom`, `inspect_ui`, `wait`, `read_memory`, `read_clipboard`, `list_windows`, or `task_list`"))
+        XCTAssertTrue(wireSpec.contains("NEVER emit `done` in the same response as `see_screen`, `recall_screen`, `zoom`, `inspect_ui`, `wait`, `read_memory`, `read_clipboard`, `list_windows`, or `task_list`"))
+        XCTAssertTrue(wireSpec.contains("HISTORICAL RECALL (ZERO SWITCHING)"))
         XCTAssertTrue(wireSpec.contains("NEVER emit `see_screen` immediately after `open_app`, `wait`, or another action"))
         XCTAssertTrue(wireSpec.contains("For overview queries (calendars, lists, tables)"))
         XCTAssertTrue(wireSpec.contains("one `- ` bullet per item"))
@@ -1173,7 +1174,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
     func testWireObservationGuardIncludesWaitReadMemoryAndTaskList() async throws {
         XCTAssertEqual(
             AgentSession.wireObservationTools,
-            ["see_screen", "inspect_ui", "zoom", "wait", "read_memory", "read_clipboard", "list_windows", "task_list"]
+            ["see_screen", "recall_screen", "inspect_ui", "zoom", "wait", "read_memory", "read_clipboard", "list_windows", "task_list"]
         )
 
         let freshFrame = try makeCapturedFrame(width: 640, height: 400, r: 230, g: 240, b: 250, thumbByte: 160)
@@ -1233,8 +1234,8 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         XCTAssertEqual(session.wireIgnoredDoneAfterObservationCount, 3)
     }
 
-    func testWireParserCoversAll30ExecutorToolsAndNewVerbs() throws {
-        XCTAssertEqual(AgentSession.supportedToolNames.count, 30)
+    func testWireParserCoversAll31ExecutorToolsAndNewVerbs() throws {
+        XCTAssertEqual(AgentSession.supportedToolNames.count, 31)
         XCTAssertEqual(
             SkydiveWire.supportedToolNames,
             AgentSession.supportedToolNames,
@@ -1243,6 +1244,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
 
         let sampleWireLines: [String: String] = [
             "see_screen": "see_screen",
+            "recall_screen": "recall_screen last 10m Teams",
             "zoom": "zoom 0.25 0.25 0.5 0.5",
             "inspect_ui": "inspect_ui \"Finder\"",
             "click": "click 0.5 0.5",
@@ -1287,7 +1289,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             XCTAssertNotNil(try? parseJSONObject(argsJSON), "Invalid JSON args for '\(wireLine)'")
 
             // Verify every aligned verb is explicitly documented in the Wire prompt.
-            if ["hover", "read_clipboard", "write_clipboard", "list_windows", "focus_window", "undo_shape",
+            if ["recall_screen", "hover", "read_clipboard", "write_clipboard", "list_windows", "focus_window", "undo_shape",
                 "draw_shape", "clear_shapes", "show_card", "clear_cards", "clear_highlights",
                 "read_memory", "patch_memory", "task_create", "task_update", "task_complete", "task_list"].contains(expectedTool) {
                 XCTAssertTrue(wirePrompt.contains(expectedTool), "Wire system prompt missing documentation for '\(expectedTool)'")
@@ -1638,5 +1640,248 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         XCTAssertTrue(cont.text.contains("2 step screenshots are attached in chronological order"))
         XCTAssertTrue(cont.text.contains("周三评审 | Organizer: Alice"), "Step 1 popover_text must be included in [WIRE_RESULTS]")
         XCTAssertTrue(cont.text.contains("周四站会 | Organizer: Bob"), "Step 3 popover_text must be included in [WIRE_RESULTS]")
+    }
+
+    func testScreenHistoryArchiveIndexingQueriesUniformSamplingAndPruneMarkers() throws {
+        // 1. Verify all recall_screen Wire syntax variants
+        func parseRecall(_ line: String) throws -> [String: Any] {
+            guard case .tool(_, _, let name, let argsJSON) = SkydiveWireStreamParser.parseLine(line) else {
+                XCTFail("Failed to parse: \(line)")
+                return [:]
+            }
+            XCTAssertEqual(name, "recall_screen")
+            return try parseJSONObject(argsJSON)
+        }
+
+        let listAll = try parseRecall("recall_screen list")
+        XCTAssertEqual(listAll["mode"] as? String, "list")
+        XCTAssertNil(listAll["filter"])
+
+        let listFiltered = try parseRecall("recall_screen list Microsoft Teams")
+        XCTAssertEqual(listFiltered["mode"] as? String, "list")
+        XCTAssertEqual(listFiltered["filter"] as? String, "Microsoft Teams")
+
+        let explicitFrames = try parseRecall("recall_screen #3 #4 #5")
+        XCTAssertEqual(explicitFrames["mode"] as? String, "frames")
+        XCTAssertEqual((explicitFrames["seqs"] as? [NSNumber])?.map(\.intValue), [3, 4, 5])
+
+        let rangeFrames = try parseRecall("recall_screen 2-5")
+        XCTAssertEqual(rangeFrames["mode"] as? String, "frames")
+        XCTAssertEqual((rangeFrames["seqs"] as? [NSNumber])?.map(\.intValue), [2, 3, 4, 5])
+
+        let lastWindow = try parseRecall("recall_screen last 10m Teams")
+        XCTAssertEqual(lastWindow["mode"] as? String, "last")
+        XCTAssertEqual((lastWindow["seconds"] as? NSNumber)?.doubleValue, 600)
+        XCTAssertEqual(lastWindow["filter"] as? String, "Teams")
+
+        let lastSeconds = try parseRecall("recall_screen last 90s")
+        XCTAssertEqual(lastSeconds["mode"] as? String, "last")
+        XCTAssertEqual((lastSeconds["seconds"] as? NSNumber)?.doubleValue, 90)
+
+        let clockRange = try parseRecall("recall_screen 19:45:00 19:55:00 Calendar")
+        XCTAssertEqual(clockRange["mode"] as? String, "range")
+        XCTAssertEqual(clockRange["start"] as? String, "19:45:00")
+        XCTAssertEqual(clockRange["end"] as? String, "19:55:00")
+        XCTAssertEqual(clockRange["filter"] as? String, "Calendar")
+
+        let shortClockRange = try parseRecall("recall_screen 19:45 19:55")
+        XCTAssertEqual(shortClockRange["mode"] as? String, "range")
+        XCTAssertEqual(shortClockRange["start"] as? String, "19:45:00")
+        XCTAssertEqual(shortClockRange["end"] as? String, "19:55:59")
+
+        // 2. Verify archive indexing, disk JPEG storage, queries, and 4-frame uniform sampling cap
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = .current
+        let baseDate = cal.date(from: DateComponents(year: 2026, month: 12, day: 23, hour: 19, minute: 40, second: 0))!
+        let archive = ScreenHistoryArchive(sessionStart: baseDate)
+
+        var entries: [ScreenHistoryEntry] = []
+        for i in 1...9 {
+            let isTeams = i <= 6
+            let ts = baseDate.addingTimeInterval(Double(i * 60)) // 19:41:00 .. 19:49:00
+            let e = try XCTUnwrap(archive.record(
+                jpegData: Data("jpeg-frame-\(i)".utf8),
+                app: isTeams ? "Microsoft Teams" : "Google Chrome",
+                windowTitle: isTeams ? "Calendar" : "GitHub PRs",
+                action: isTeams ? "click 0.\(i) 0.5" : "user_input",
+                hint: i == 4 ? "周三下午 14:00 评审 | Organizer: Alice" : "",
+                at: ts
+            ))
+            entries.append(e)
+        }
+
+        XCTAssertEqual(archive.count, 9)
+        XCTAssertEqual(entries[3].seq, 4)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: entries[3].fileURL.path))
+        XCTAssertTrue(
+            entries[3].pruneMarker.contains("[screenshot #4 pruned |") &&
+            entries[3].pruneMarker.contains("Microsoft Teams") &&
+            entries[3].pruneMarker.contains("use recall_screen #4]"),
+            "Unexpected pruneMarker: \(entries[3].pruneMarker)"
+        )
+
+        // Filter query on Teams matches frames #1..#6
+        let teamsMatched = archive.query(.list(filter: "teams"))
+        XCTAssertEqual(teamsMatched.map(\.seq), [1, 2, 3, 4, 5, 6])
+
+        // Filter query by hint matches #4
+        let aliceMatched = archive.query(.list(filter: "Alice"))
+        XCTAssertEqual(aliceMatched.map(\.seq), [4])
+
+        // Relative time window `last 5m` from 19:50:00 matches 19:45..19:49 (#5..#9)
+        let nowRef = baseDate.addingTimeInterval(600) // 19:50:00
+        let last5m = archive.query(.last(seconds: 300, filter: nil), now: nowRef)
+        XCTAssertEqual(last5m.map(\.seq), [5, 6, 7, 8, 9])
+
+        // Clock range 19:42:00..19:45:00 matches #2..#5
+        let rangeMatched = archive.query(.timeRange(startHHMMSS: "19:42:00", endHHMMSS: "19:45:00", filter: nil))
+        XCTAssertEqual(rangeMatched.map(\.seq), [2, 3, 4, 5])
+
+        // Uniform 4-frame sampling over 9 entries must keep first (#1) and last (#9) and cap at 4
+        let sampled = ScreenHistoryArchive.sampleUniformly(entries, maxCount: 4)
+        XCTAssertEqual(sampled.count, 4)
+        XCTAssertEqual(sampled.first?.seq, 1)
+        XCTAssertEqual(sampled.last?.seq, 9)
+
+        // loadAttachments loads real bytes from disk with recalled captions
+        let loaded = archive.loadAttachments(for: teamsMatched, maxImages: 4)
+        XCTAssertEqual(loaded.count, 4)
+        XCTAssertEqual(loaded[0].attachment.jpegData, Data("jpeg-frame-1".utf8))
+        XCTAssertEqual(loaded[3].attachment.jpegData, Data("jpeg-frame-6".utf8))
+        XCTAssertTrue(loaded[0].attachment.caption?.contains("[Recalled frame #1 |") == true)
+
+        // 3. Verify ResponsesConversationWindow emits the entry's custom #seq pruneMarker when pruning excess images
+        var window = ResponsesConversationWindow(maxRetainedScreenshots: 1)
+        window.appendUserMessage(
+            text: "first",
+            images: [ScreenImageAttachment(jpegData: Data("img1".utf8), pruneMarker: entries[3].pruneMarker)]
+        )
+        window.appendUserMessage(
+            text: "second",
+            images: [ScreenImageAttachment(jpegData: Data("img2".utf8), pruneMarker: entries[4].pruneMarker)]
+        )
+        guard case .message(_, let firstMsgParts) = window.items[0] else {
+            return XCTFail("Expected message item at index 0")
+        }
+        XCTAssertTrue(
+            firstMsgParts.contains(where: {
+                if case .inputText(let t) = $0 { return t == entries[3].pruneMarker }
+                return false
+            }),
+            "Pruned screenshot must preserve exact #seq recall anchor marker"
+        )
+    }
+
+    @MainActor
+    func testRecallScreenEndToEndZeroDesktopDisturbanceTeamsThenChromeDemo() async throws {
+        let captureCalls = ThreadSafeBox<Int>(0)
+        let openAppCalls = ThreadSafeBox<Int>(0)
+        let clickCalls = ThreadSafeBox<Int>(0)
+
+        let teamsFrame = try makeCapturedFrame(width: 800, height: 500, r: 90, g: 110, b: 220, thumbByte: 111)
+        let chromeFrame = try makeCapturedFrame(width: 800, height: 500, r: 240, g: 240, b: 240, thumbByte: 222)
+        let currentApp = ThreadSafeBox<(String, String, pid_t)>(("Microsoft Teams", "com.microsoft.teams2", 501))
+        let currentTitle = ThreadSafeBox<String>("Calendar")
+        let transport = RecordingMockTransport()
+        let cfg = EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "false"])
+        let state = AppState()
+
+        let session = AgentSession(
+            state: state,
+            config: cfg,
+            realtime: transport,
+            audio: AudioCaptureEngine(),
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+            taskStore: try TaskStore(inMemory: true),
+            actionGate: ActionGate(),
+            autoSessionRecording: false,
+            captureFrameHook: { _ in
+                captureCalls.withLock { $0 += 1 }
+                return currentApp.withLock { $0.0 } == "Microsoft Teams" ? teamsFrame : chromeFrame
+            },
+            audioStartHook: {},
+            dockCheckHook: { _ in false },
+            clickActionHook: { _, _, _, _ in
+                clickCalls.withLock { $0 += 1 }
+            },
+            popoverExcerptHook: { _, _ in
+                "周三 14:00 AI Review | Organizer: David Chen"
+            },
+            frontmostAppHook: { currentApp.withLock { $0 } },
+            frontmostWindowTitleHook: { _ in currentTitle.withLock { $0 } },
+            openAppHook: { _ in
+                openAppCalls.withLock { $0 += 1 }
+                return .success("ok")
+            },
+            lumaChangedHook: { true }
+        )
+
+        // Phase 1: User inspected Teams Calendar (click opens meeting card -> archived as #1)
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("click 0.62 0.58\n"))
+        session.dispatchEventForTesting(.responseDone)
+        for _ in 0..<60 {
+            if (await transport.userTexts).count >= 1 { break }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertEqual(session.screenHistory.count, 1)
+        let teamsEntry = try XCTUnwrap(session.screenHistory.allEntries().first)
+        XCTAssertEqual(teamsEntry.seq, 1)
+        XCTAssertEqual(teamsEntry.app, "Microsoft Teams")
+        XCTAssertEqual(teamsEntry.windowTitle, "Calendar")
+        XCTAssertTrue(teamsEntry.hint.contains("David Chen"))
+
+        // Phase 2: User moved to Google Chrome for later browsing
+        currentApp.withLock { $0 = ("Google Chrome", "com.google.Chrome", 602) }
+        currentTitle.withLock { $0 = "Copilot Skydive PR" }
+        session.submitTextPrompt("刚才周三下午那个会是谁组织的？")
+        for _ in 0..<60 {
+            if (await transport.userTexts).count >= 2 { break }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertEqual(session.screenHistory.count, 2, "Chrome user_input frame should be archived as #2")
+
+        // Snapshot live desktop counters BEFORE recall_screen runs
+        let capturesBeforeRecall = captureCalls.withLock { $0 }
+        let clicksBeforeRecall = clickCalls.withLock { $0 }
+        let opensBeforeRecall = openAppCalls.withLock { $0 }
+
+        // Phase 3a: `recall_screen list` -> catalog only, ZERO images, ZERO screen captures, ZERO app switches
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("recall_screen list\n"))
+        session.dispatchEventForTesting(.responseDone)
+        for _ in 0..<60 {
+            if (await transport.userTexts).count >= 3 { break }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+
+        let listContinuation = (await transport.userTexts)[2]
+        XCTAssertTrue(listContinuation.attachedImages.isEmpty, "recall_screen list must NOT attach images or trigger a fresh screenshot")
+        XCTAssertTrue(listContinuation.text.contains("Microsoft Teams"))
+        XCTAssertTrue(listContinuation.text.contains("David Chen"))
+        XCTAssertEqual(captureCalls.withLock { $0 }, capturesBeforeRecall, "recall_screen list must NOT capture screen")
+        XCTAssertEqual(clickCalls.withLock { $0 }, clicksBeforeRecall)
+        XCTAssertEqual(openAppCalls.withLock { $0 }, opensBeforeRecall)
+
+        // Phase 3b: `recall_screen last 10m Teams` + premature `done` -> observation guard drops premature done,
+        // returns EXACT historical Teams JPEG bytes with ZERO screen captures and ZERO app switching!
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("recall_screen last 10m Teams\ndone \"过早结束\"\n"))
+        session.dispatchEventForTesting(.responseDone)
+        for _ in 0..<60 {
+            if (await transport.userTexts).count >= 4 { break }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+
+        let recallContinuation = (await transport.userTexts)[3]
+        XCTAssertEqual(session.wireIgnoredDoneAfterObservationCount, 1, "Observation guard must protect recall_screen from premature done")
+        XCTAssertEqual(recallContinuation.attachedImages.count, 1)
+        XCTAssertEqual(recallContinuation.attachedImages[0].jpegData, teamsFrame.jpegData, "Must return exact historical Teams JPEG bytes from archive")
+        XCTAssertTrue(recallContinuation.attachedImages[0].caption?.contains("[Recalled frame #1 |") == true)
+        XCTAssertTrue(recallContinuation.attachedImages[0].caption?.contains("Microsoft Teams") == true)
+        XCTAssertTrue(recallContinuation.text.contains("historical screenshot"), "Continuation text must clarify image is recalled historical frame")
+        XCTAssertEqual(captureCalls.withLock { $0 }, capturesBeforeRecall, "recall_screen must NEVER capture a fresh desktop screenshot")
+        XCTAssertEqual(clickCalls.withLock { $0 }, clicksBeforeRecall, "recall_screen must NEVER click")
+        XCTAssertEqual(openAppCalls.withLock { $0 }, opensBeforeRecall, "recall_screen must NEVER switch apps")
     }
 }
