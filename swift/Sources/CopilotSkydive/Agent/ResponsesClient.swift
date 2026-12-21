@@ -1637,15 +1637,14 @@ public actor ResponsesClient: RealtimeTransport {
         case .responseCompleted(let usage):
             if let usage {
                 usageTotals.record(usage)
-                telemetry.logEvent("responses.usage", fields: [
-                    "model": model,
-                    "effort": reasoningEffort.rawValue,
-                    "input_tokens": usage.inputTokens,
-                    "output_tokens": usage.outputTokens,
-                    "cached_tokens": usage.cachedTokens,
-                    "reasoning_tokens": usage.reasoningTokens,
-                    "cache_hit_rate": (usage.cacheHitRate * 1000.0).rounded() / 1000.0
-                ])
+                telemetry.logResponsesUsage(
+                    model: model,
+                    reasoningEffort: reasoningEffort.rawValue,
+                    inputTokens: usage.inputTokens,
+                    cachedTokens: usage.cachedTokens,
+                    outputTokens: usage.outputTokens,
+                    reasoningTokens: usage.reasoningTokens
+                )
             }
             eventHandler?(.responseDone)
 

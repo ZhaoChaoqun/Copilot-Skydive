@@ -251,6 +251,7 @@ final class CommandAccelerationTests: XCTestCase {
                 await log.append("press_keys:\(keys):x\(count)")
                 return true
             },
+            interruptCheckHook: { nil },
             ensureExternalFocusHook: {
                 await focusCounter.increment()
                 return false
