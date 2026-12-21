@@ -64,16 +64,16 @@ public final class DesktopCanvasPanelController {
 
     private var cancellables = Set<AnyCancellable>()
     private var isShown: Bool = false
-    private var measuredAnswerContentHeight: CGFloat = 220
+    private var measuredAnswerContentHeight: CGFloat = 64
     private var measuredCardsContentHeight: CGFloat = 280
 
-    private enum Metrics {
+    internal enum Metrics {
         static let padX: CGFloat = 26
         static let padTop: CGFloat = 14
         static let padBottom: CGFloat = 32
 
         static let answerWidth: CGFloat = 504
-        static let answerMinHeight: CGFloat = 112
+        static let answerMinHeight: CGFloat = 44
         static let answerMaxHeight: CGFloat = 390
 
         static let cardsWidth: CGFloat = 304
@@ -110,7 +110,7 @@ public final class DesktopCanvasPanelController {
         // 2. Interactive AnswerPlatterPanel
         let initialAnswerSize = CGSize(
             width: Metrics.answerWidth + Metrics.padX * 2,
-            height: 220 + Metrics.padTop + Metrics.padBottom
+            height: 64 + Metrics.padTop + Metrics.padBottom
         )
         let answerPanel = InteractiveOverlayPanel(
             contentRect: NSRect(origin: .zero, size: initialAnswerSize),
@@ -140,7 +140,7 @@ public final class DesktopCanvasPanelController {
             rootView: AnswerPlatterRootView(
                 state: state,
                 platterWidth: Metrics.answerWidth,
-                maxBodyHeight: Metrics.answerMaxHeight - 96,
+                maxBodyHeight: Metrics.answerMaxHeight,
                 padX: Metrics.padX,
                 padTop: Metrics.padTop,
                 padBottom: Metrics.padBottom
@@ -228,7 +228,6 @@ public final class DesktopCanvasPanelController {
         Publishers.MergeMany(
             state.$showAnswerPlatter.map { _ in () }.eraseToAnyPublisher(),
             state.$streamingAnswer.map { _ in () }.eraseToAnyPublisher(),
-            state.$lastUserPrompt.map { _ in () }.eraseToAnyPublisher(),
             state.$isExpanded.map { _ in () }.eraseToAnyPublisher(),
             state.$isTextComposing.map { _ in () }.eraseToAnyPublisher(),
             state.$phase.map { _ in () }.eraseToAnyPublisher()
@@ -870,7 +869,7 @@ private struct ClickRippleView: View {
     }
 }
 
-// MARK: - 2. Interactive Answer Platter View
+// MARK: - 2. Minimalist Answer-Only Platter View
 
 private struct AnswerPlatterRootView: View {
     @Environment(\.colorScheme) private var colorScheme
@@ -882,67 +881,38 @@ private struct AnswerPlatterRootView: View {
     let padBottom: CGFloat
     let onHeightMeasured: (CGFloat) -> Void
 
+    @State private var isHoveringPlatter = false
     @State private var copiedRecently = false
     @State private var isHoveringCopy = false
     @State private var isHoveringClose = false
 
-    private func statusDotColor(palette: GlassPalette) -> Color {
-        switch state.phase {
-        case .working, .thinking:
-            return palette.accentViolet
-        case .responding:
-            return palette.accentGreen
-        case .listening:
-            return palette.accentCyan
-        default:
-            return palette.accentBlue
-        }
-    }
-
-    private var isStreamingPhase: Bool {
-        state.phase == .working || state.phase == .thinking || state.phase == .responding
-    }
-
     var body: some View {
         let palette = GlassPalette(colorScheme)
-        let dotColor = statusDotColor(palette: palette)
 
-        VStack(alignment: .leading, spacing: 0) {
-            // Header
-            HStack(spacing: 8) {
-                BrandMarkView(
-                    phase: state.phase,
-                    audioLevel: state.audioRMS,
-                    size: 22,
-                    showPhaseRing: false
-                )
-
-                Text("Copilot Skydive")
-                    .font(.system(size: 13, weight: .semibold, design: .rounded))
-                    .foregroundStyle(palette.primaryText)
-
-                if isStreamingPhase {
-                    Text(state.phase == .responding ? "生成中" : "处理中")
-                        .font(.system(size: 10, weight: .semibold, design: .rounded))
-                        .foregroundStyle(dotColor)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
-                        .background(
-                            Capsule()
-                                .fill(dotColor.opacity(palette.isDark ? 0.16 : 0.13))
-                        )
-                }
-
-                Spacer()
-
-                // Copy button
+        ScrollView(.vertical, showsIndicators: true) {
+            markdownText(state.streamingAnswer)
+                .font(.system(size: 13.5, weight: .regular))
+                .foregroundStyle(palette.primaryText)
+                .lineSpacing(4.5)
+                .multilineTextAlignment(.leading)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+        }
+        .frame(maxHeight: maxBodyHeight)
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(width: platterWidth, alignment: .leading)
+        .overlay(alignment: .topTrailing) {
+            HStack(spacing: 4) {
                 Button {
                     copyAnswerToPasteboard()
                 } label: {
                     Image(systemName: copiedRecently ? "checkmark" : "doc.on.doc")
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(copiedRecently ? palette.accentGreen : palette.iconPrimary)
-                        .frame(width: 26, height: 26)
+                        .frame(width: 22, height: 22)
+                        .background(.ultraThinMaterial, in: Circle())
                         .background(
                             Circle()
                                 .fill(isHoveringCopy ? palette.controlHoverFill : palette.controlFill)
@@ -957,16 +927,16 @@ private struct AnswerPlatterRootView: View {
                 }
                 .help("复制回答内容")
 
-                // Close button
                 Button {
                     withAnimation(.easeOut(duration: 0.18)) {
                         state.dismissAnswerPlatter()
                     }
                 } label: {
                     Image(systemName: "xmark")
-                        .font(.system(size: 11, weight: .bold))
+                        .font(.system(size: 10, weight: .bold))
                         .foregroundStyle(palette.iconPrimary)
-                        .frame(width: 26, height: 26)
+                        .frame(width: 22, height: 22)
+                        .background(.ultraThinMaterial, in: Circle())
                         .background(
                             Circle()
                                 .fill(isHoveringClose ? palette.controlHoverFill : palette.controlFill)
@@ -981,60 +951,16 @@ private struct AnswerPlatterRootView: View {
                 }
                 .help("关闭回答卡片")
             }
-            .padding(.horizontal, 16)
-            .padding(.top, 13)
-            .padding(.bottom, 10)
-
-            // User prompt echo
-            if !state.lastUserPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                HStack(alignment: .top, spacing: 6) {
-                    Image(systemName: "person.fill")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(palette.iconMuted)
-                        .padding(.top, 2)
-
-                    Text(state.lastUserPrompt)
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(palette.secondaryText)
-                        .lineLimit(2)
-                        .truncationMode(.tail)
-                }
-                .padding(.horizontal, 11)
-                .padding(.vertical, 7)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(
-                    RoundedRectangle(cornerRadius: 11, style: .continuous)
-                        .fill(palette.rowSurfaceFill)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 11, style: .continuous)
-                                .strokeBorder(palette.controlBorder, lineWidth: 0.65)
-                        )
-                )
-                .padding(.horizontal, 14)
-                .padding(.bottom, 10)
-            }
-
-            Divider()
-                .overlay(palette.hairline)
-                .padding(.horizontal, 14)
-
-            // Scrollable Markdown / Attributed body
-            ScrollView(.vertical, showsIndicators: true) {
-                markdownText(state.streamingAnswer)
-                    .font(.system(size: 13.5, weight: .regular))
-                    .foregroundStyle(palette.primaryText)
-                    .lineSpacing(4.5)
-                    .multilineTextAlignment(.leading)
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 13)
-            }
-            .frame(maxHeight: maxBodyHeight)
-            .fixedSize(horizontal: false, vertical: true)
+            .padding(.top, 8)
+            .padding(.trailing, 8)
+            .opacity(isHoveringPlatter || copiedRecently ? 1 : 0)
+            .allowsHitTesting(isHoveringPlatter || copiedRecently)
+            .animation(.easeOut(duration: 0.16), value: isHoveringPlatter)
         }
-        .frame(width: platterWidth)
-        .liquidGlassPlatter(cornerRadius: 22, tint: nil, interactive: true)
+        .liquidGlassPlatter(cornerRadius: 18, tint: nil, interactive: true)
+        .onHover { hovering in
+            isHoveringPlatter = hovering
+        }
         .background(
             GeometryReader { geo in
                 Color.clear
