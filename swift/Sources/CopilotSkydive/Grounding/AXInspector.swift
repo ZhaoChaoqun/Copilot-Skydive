@@ -3,7 +3,7 @@ import ApplicationServices
 import CoreGraphics
 import Foundation
 
-public struct UIElementInfo: Sendable {
+public struct UIElementInfo: Equatable, Sendable {
     public let id: Int
     public let role: String
     public let subrole: String
@@ -12,6 +12,291 @@ public struct UIElementInfo: Sendable {
     public let frame: CGRect // global top-left screen coordinates
     public let focused: Bool
     public let enabled: Bool
+
+    public init(
+        id: Int,
+        role: String,
+        subrole: String = "",
+        label: String,
+        value: String = "",
+        frame: CGRect,
+        focused: Bool = false,
+        enabled: Bool = true
+    ) {
+        self.id = id
+        self.role = role
+        self.subrole = subrole
+        self.label = label
+        self.value = value
+        self.frame = frame
+        self.focused = focused
+        self.enabled = enabled
+    }
+}
+
+/// Output mode for `inspect_ui`, allowing automatic compact diffs for consecutive inspections of the same app.
+public enum InspectUIMode: String, Equatable, Sendable {
+    case auto
+    case full
+    case diff
+}
+
+public struct AXElementChange: Equatable, Sendable {
+    public let previous: UIElementInfo
+    public let current: UIElementInfo
+
+    public init(previous: UIElementInfo, current: UIElementInfo) {
+        self.previous = previous
+        self.current = current
+    }
+}
+
+public struct AXTreeDiff: Equatable, Sendable {
+    public let added: [UIElementInfo]
+    public let changed: [AXElementChange]
+    public let removed: [UIElementInfo]
+    public let unchangedCount: Int
+
+    public init(
+        added: [UIElementInfo],
+        changed: [AXElementChange],
+        removed: [UIElementInfo],
+        unchangedCount: Int
+    ) {
+        self.added = added
+        self.changed = changed
+        self.removed = removed
+        self.unchangedCount = unchangedCount
+    }
+
+    public var totalChangeCount: Int {
+        added.count + changed.count + removed.count
+    }
+
+    public var isEmpty: Bool {
+        totalChangeCount == 0
+    }
+}
+
+public struct AXTreeRenderResult: Equatable, Sendable {
+    public let format: String // "full" or "diff"
+    public let text: String
+    public let elementCount: Int
+    public let addedCount: Int
+    public let changedCount: Int
+    public let removedCount: Int
+    public let diff: AXTreeDiff?
+}
+
+/// Pure, thread-safe incremental AX tree diff engine inspired by native Skydive's `UIElementRenderDifference`.
+/// Computes added (`+`), changed (`~`), and removed (`-`) UI elements across consecutive inspections of the same PID
+/// while resetting cleanly whenever the active PID changes.
+public final class AXTreeDiffEngine: @unchecked Sendable {
+    /// Under `.auto` mode, emit an incremental diff when `totalChangeCount < fullCount * autoDiffMaxRatio`.
+    public static let autoDiffMaxRatio: Double = 0.60
+
+    private let lock = NSLock()
+    private var lastPID: pid_t = 0
+    private var lastSnapshot: [UIElementInfo] = []
+
+    public init() {}
+
+    public func reset() {
+        lock.lock()
+        lastPID = 0
+        lastSnapshot = []
+        lock.unlock()
+    }
+
+    /// Computes added, changed, and removed elements between two snapshots of the same application.
+    public static func computeDiff(previous: [UIElementInfo], current: [UIElementInfo]) -> AXTreeDiff {
+        var matchedPrev = Set<Int>()
+        var matchedCurr = Set<Int>()
+        var changed: [AXElementChange] = []
+        var unchangedCount = 0
+
+        func frameDistance(_ a: CGRect, _ b: CGRect) -> CGFloat {
+            hypot(a.midX - b.midX, a.midY - b.midY) + 0.5 * (abs(a.width - b.width) + abs(a.height - b.height))
+        }
+
+        func hasSemanticChange(prev: UIElementInfo, curr: UIElementInfo) -> Bool {
+            prev.label != curr.label ||
+            prev.value != curr.value ||
+            prev.focused != curr.focused ||
+            prev.enabled != curr.enabled ||
+            hypot(prev.frame.midX - curr.frame.midX, prev.frame.midY - curr.frame.midY) > 8.0 ||
+            abs(prev.frame.width - curr.frame.width) > 8.0 ||
+            abs(prev.frame.height - curr.frame.height) > 8.0
+        }
+
+        // Pass 1: Match by (role, subrole, label) within 36pt frame distance
+        for ci in current.indices {
+            let curr = current[ci]
+            var bestPI: Int? = nil
+            var bestDist: CGFloat = 36.001
+            for pi in previous.indices where !matchedPrev.contains(pi) {
+                let prev = previous[pi]
+                guard prev.role == curr.role, prev.subrole == curr.subrole, prev.label == curr.label else {
+                    continue
+                }
+                let d = frameDistance(prev.frame, curr.frame)
+                if d < bestDist {
+                    bestDist = d
+                    bestPI = pi
+                }
+            }
+            if let pi = bestPI {
+                matchedPrev.insert(pi)
+                matchedCurr.insert(ci)
+                if hasSemanticChange(prev: previous[pi], curr: curr) {
+                    changed.append(AXElementChange(previous: previous[pi], current: curr))
+                } else {
+                    unchangedCount += 1
+                }
+            }
+        }
+
+        // Pass 2: Match remaining elements at the exact same slot (<= 12pt) whose label changed in place
+        for ci in current.indices where !matchedCurr.contains(ci) {
+            let curr = current[ci]
+            var bestPI: Int? = nil
+            var bestDist: CGFloat = 12.001
+            for pi in previous.indices where !matchedPrev.contains(pi) {
+                let prev = previous[pi]
+                guard prev.role == curr.role, prev.subrole == curr.subrole else {
+                    continue
+                }
+                let d = frameDistance(prev.frame, curr.frame)
+                if d < bestDist {
+                    bestDist = d
+                    bestPI = pi
+                }
+            }
+            if let pi = bestPI {
+                matchedPrev.insert(pi)
+                matchedCurr.insert(ci)
+                changed.append(AXElementChange(previous: previous[pi], current: curr))
+            }
+        }
+
+        let added = current.indices.compactMap { matchedCurr.contains($0) ? nil : current[$0] }
+        let removed = previous.indices.compactMap { matchedPrev.contains($0) ? nil : previous[$0] }
+
+        return AXTreeDiff(
+            added: added,
+            changed: changed,
+            removed: removed,
+            unchangedCount: unchangedCount
+        )
+    }
+
+    /// Formats an `AXTreeDiff` into compact `+`, `~`, `-` incremental lines using shortened URLs.
+    public static func formatDiff(_ diff: AXTreeDiff) -> String {
+        if diff.isEmpty {
+            return "(No UI changes since last inspect_ui for this app; all prior #id references remain valid.)"
+        }
+        var lines: [String] = []
+        lines.reserveCapacity(diff.totalChangeCount + 1)
+        lines.append("[AX diff: +\(diff.added.count) ~\(diff.changed.count) -\(diff.removed.count), unchanged=\(diff.unchangedCount)]")
+
+        for el in diff.added {
+            lines.append("+ \(AXInspector.formatSingleElement(el))")
+        }
+        for ch in diff.changed {
+            var details: [String] = []
+            if ch.previous.label != ch.current.label {
+                details.append("label changed")
+            }
+            if ch.previous.value != ch.current.value {
+                let oldVal = AXInspector.shortenURL(ch.previous.value)
+                let newVal = AXInspector.shortenURL(ch.current.value)
+                details.append("val: \"\(oldVal)\"->\"\(newVal)\"")
+            }
+            if ch.previous.focused != ch.current.focused {
+                details.append(ch.current.focused ? "gained focus" : "lost focus")
+            }
+            if ch.previous.enabled != ch.current.enabled {
+                details.append(ch.current.enabled ? "enabled" : "disabled")
+            }
+            let suffix = details.isEmpty ? "" : " (\(details.joined(separator: ", ")))"
+            lines.append("~ \(AXInspector.formatSingleElement(ch.current))\(suffix)")
+        }
+        for el in diff.removed {
+            let roleShort = el.role.replacingOccurrences(of: "AX", with: "")
+            let shortLabel = AXInspector.shortenURL(el.label)
+            lines.append("- #\(el.id) \(roleShort) \"\(shortLabel)\"")
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    /// Records the latest snapshot for `pid` and returns either a full list or compact incremental diff
+    /// according to `mode`. Switching to a new `pid` always resets baseline and returns `"full"`.
+    public func recordAndRender(
+        pid: pid_t,
+        elements: [UIElementInfo],
+        mode: InspectUIMode = .auto,
+        limit: Int = 80
+    ) -> AXTreeRenderResult {
+        let visible = Array(elements.prefix(max(1, limit)))
+
+        lock.lock()
+        let prevPID = lastPID
+        let prevElements = lastSnapshot
+        lastPID = pid
+        lastSnapshot = visible
+        lock.unlock()
+
+        let hasBaselineForSamePID = (pid > 0 && prevPID == pid && !prevElements.isEmpty)
+
+        guard hasBaselineForSamePID else {
+            return AXTreeRenderResult(
+                format: "full",
+                text: AXInspector.formatElements(visible),
+                elementCount: visible.count,
+                addedCount: visible.count,
+                changedCount: 0,
+                removedCount: 0,
+                diff: nil
+            )
+        }
+
+        let diff = Self.computeDiff(previous: prevElements, current: visible)
+
+        let emitDiff: Bool = {
+            switch mode {
+            case .full:
+                return false
+            case .diff:
+                return true
+            case .auto:
+                guard !diff.isEmpty else { return false }
+                let threshold = Double(max(1, visible.count)) * Self.autoDiffMaxRatio
+                return Double(diff.totalChangeCount) < threshold
+            }
+        }()
+
+        if emitDiff {
+            return AXTreeRenderResult(
+                format: "diff",
+                text: Self.formatDiff(diff),
+                elementCount: visible.count,
+                addedCount: diff.added.count,
+                changedCount: diff.changed.count,
+                removedCount: diff.removed.count,
+                diff: diff
+            )
+        } else {
+            return AXTreeRenderResult(
+                format: "full",
+                text: AXInspector.formatElements(visible),
+                elementCount: visible.count,
+                addedCount: diff.added.count,
+                changedCount: diff.changed.count,
+                removedCount: diff.removed.count,
+                diff: diff
+            )
+        }
+    }
 }
 
 public struct WindowEntry: Sendable {
@@ -305,6 +590,7 @@ public final class AXInspector: @unchecked Sendable {
     private var enhancedPIDs: Set<pid_t> = []
     private let cacheTTL: CFAbsoluteTime = 4.0
     private let sparseElementThreshold: Int = 6
+    public let diffEngine = AXTreeDiffEngine()
 
     private static let interactiveRoles: Set<String> = [
         "AXButton", "AXTextField", "AXTextArea", "AXSearchField", "AXComboBox",
@@ -358,6 +644,10 @@ public final class AXInspector: @unchecked Sendable {
         cachedAt = 0
         cachedFrameGeneration = 0
         lock.unlock()
+    }
+
+    public func resetDiffHistory() {
+        diffEngine.reset()
     }
 
     public func cacheGeneration() -> UInt64 {
@@ -610,8 +900,10 @@ public final class AXInspector: @unchecked Sendable {
                         if role != "AXWebArea" {
                             let isFocused = focusedEl != nil && CFEqual(el, focusedEl!)
                             let enabled = copyBoolAttr(el, kAXEnabledAttribute) ?? true
-                            let displayLabel = combinedLabel.isEmpty ? String(val.prefix(80)) : String(combinedLabel.prefix(80))
-                            let displayVal = isEditable ? String(val.prefix(60)) : ""
+                            let displayLabel = combinedLabel.isEmpty
+                                ? String(Self.shortenURL(val).prefix(80))
+                                : String(Self.shortenURL(combinedLabel).prefix(80))
+                            let displayVal = isEditable ? String(Self.shortenURL(val).prefix(60)) : ""
                             results.append(UIElementInfo(
                                 id: results.count + 1,
                                 role: role,
@@ -662,16 +954,102 @@ public final class AXInspector: @unchecked Sendable {
         return results
     }
 
-    public func formatInspectUI(_ elements: [UIElementInfo], limit: Int = 80) -> String {
+    private static let urlRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: "https?://[^\\s\"'<>\\)\\]]+",
+        options: [.caseInsensitive]
+    )
+
+    /// Collapses verbose `http(s)://` URLs (especially those with long query parameters or fragments)
+    /// into compact `host/path…` labels so browser/Electron AX trees don't waste hundreds of tokens
+    /// (inspired by native Skydive's `UIElementURLShortener`).
+    public static func shortenURL(_ raw: String, maxLength: Int = 52) -> String {
+        guard raw.range(of: "http://", options: .caseInsensitive) != nil
+                || raw.range(of: "https://", options: .caseInsensitive) != nil,
+              let regex = urlRegex else {
+            return raw
+        }
+
+        let ns = raw as NSString
+        let matches = regex.matches(in: raw, options: [], range: NSRange(location: 0, length: ns.length))
+        guard !matches.isEmpty else { return raw }
+
+        let result = NSMutableString(string: raw)
+        let trailingPunct = CharacterSet(charactersIn: ".,;:")
+
+        for match in matches.reversed() {
+            var token = ns.substring(with: match.range)
+            var suffix = ""
+            while let last = token.unicodeScalars.last, trailingPunct.contains(last) {
+                suffix = String(last) + suffix
+                token.removeLast()
+            }
+            let compact = compactSingleURL(token, maxLength: maxLength) + suffix
+            result.replaceCharacters(in: match.range, with: compact)
+        }
+        return result as String
+    }
+
+    private static func compactSingleURL(_ rawURL: String, maxLength: Int) -> String {
+        let limit = max(12, maxLength)
+        let hasQueryOrFragment = rawURL.contains("?") || rawURL.contains("#")
+
+        if let comps = URLComponents(string: rawURL), let host = comps.host, !host.isEmpty {
+            let hostPart = comps.port.map { "\(host):\($0)" } ?? host
+            let rawPath = comps.path
+            var trimmedPath = rawPath
+            while trimmedPath.count > 1 && trimmedPath.hasSuffix("/") {
+                trimmedPath.removeLast()
+            }
+            if trimmedPath == "/" {
+                trimmedPath = ""
+            }
+
+            if trimmedPath.isEmpty {
+                return hasQueryOrFragment ? "\(hostPart)/…" : hostPart
+            }
+
+            let base = "\(hostPart)\(trimmedPath)"
+            if base.count > limit {
+                return String(base.prefix(limit - 1)) + "…"
+            }
+            return hasQueryOrFragment ? "\(base)…" : base
+        }
+
+        var stripped = rawURL
+        if let schemeRange = stripped.range(of: "://") {
+            stripped = String(stripped[schemeRange.upperBound...])
+        }
+        if let qIdx = stripped.firstIndex(where: { $0 == "?" || $0 == "#" }) {
+            let prefix = String(stripped[..<qIdx]).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            if prefix.count >= limit {
+                return String(prefix.prefix(limit - 1)) + "…"
+            }
+            return prefix + "…"
+        }
+        if stripped.count > limit {
+            return String(stripped.prefix(limit - 1)) + "…"
+        }
+        return stripped
+    }
+
+    public static func formatSingleElement(_ e: UIElementInfo) -> String {
+        let roleShort = e.role.replacingOccurrences(of: "AX", with: "")
+        let focusMark = e.focused ? " [FOCUSED]" : ""
+        let shortLabel = shortenURL(e.label)
+        let shortVal = e.value.isEmpty ? "" : shortenURL(e.value)
+        let valPart = shortVal.isEmpty ? "" : " val=\"\(shortVal)\""
+        return "#\(e.id) \(roleShort) \"\(shortLabel)\"\(valPart)\(focusMark) @(\(Int(e.frame.midX)),\(Int(e.frame.midY)) \(Int(e.frame.width))x\(Int(e.frame.height)))"
+    }
+
+    public static func formatElements(_ elements: [UIElementInfo], limit: Int = 80) -> String {
         if elements.isEmpty {
             return "(No AX interactive elements found; ensure Accessibility permission is enabled or use visual target/OCR.)"
         }
-        return elements.prefix(limit).map { e in
-            let roleShort = e.role.replacingOccurrences(of: "AX", with: "")
-            let focusMark = e.focused ? " [FOCUSED]" : ""
-            let valPart = e.value.isEmpty ? "" : " val=\"\(e.value)\""
-            return "#\(e.id) \(roleShort) \"\(e.label)\"\(valPart)\(focusMark) @(\(Int(e.frame.midX)),\(Int(e.frame.midY)) \(Int(e.frame.width))x\(Int(e.frame.height)))"
-        }.joined(separator: "\n")
+        return elements.prefix(limit).map { formatSingleElement($0) }.joined(separator: "\n")
+    }
+
+    public func formatInspectUI(_ elements: [UIElementInfo], limit: Int = 80) -> String {
+        Self.formatElements(elements, limit: limit)
     }
 
     /// Reads full structured AX text from the focused/cross-Space merged windows

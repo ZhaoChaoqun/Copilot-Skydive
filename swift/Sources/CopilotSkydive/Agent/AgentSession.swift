@@ -69,11 +69,29 @@ public struct SpeechOnsetSnapshot: Sendable {
     }
 }
 
+/// Per-step execution timing recorded inside `run_actions` (modeled after native Skydive's `CommandTiming`).
+public struct CommandTiming: Equatable, Sendable {
+    public let stepIndex: Int
+    public let type: String
+    public let executionMs: Double
+    public let ok: Bool
+
+    public init(stepIndex: Int, type: String, executionMs: Double, ok: Bool) {
+        self.stepIndex = stepIndex
+        self.type = type
+        self.executionMs = executionMs
+        self.ok = ok
+    }
+}
+
 /// End-to-end single-process Agent session orchestrator bridging AudioCaptureEngine,
 /// RealtimeClient, ScreenCaptureManager, AXInspector, VisionOCR, ElementGrounder,
 /// CloudGrounder, DesktopActions, ActionGate, TelemetryLogger, and the native Liquid Glass UI (`AppState`).
 @MainActor
 public final class AgentSession {
+    public static let preClickCursorSleepNs: UInt64 = 35_000_000
+    public static let maxBatchActions: Int = 8
+
     public let state: AppState
     public private(set) var telemetry: TelemetryLogger
     public private(set) var activeSessionRecorder: SessionRecorder?
@@ -81,6 +99,7 @@ public final class AgentSession {
     public let taskStateMachine: TaskStateMachine
     public let actionGate: ActionGate
     public let visionPipeline: TieredVisionPipeline
+    public private(set) var lastBatchTimings: [CommandTiming] = []
 
     /// Optional evaluation/observability hooks fired on tool completion and end of a text turn.
     public var onToolExecuted: ((EvalToolCallRecord) -> Void)?
@@ -106,6 +125,16 @@ public final class AgentSession {
     private let activeWindowHook: (@Sendable (pid_t) -> CGRect?)?
     private let openAppHook: (@Sendable (String) async -> Result<String, NSError>)?
     private let listWindowsHook: (@Sendable () -> [WindowEntry])?
+    private let typeTextActionHook: (@Sendable (String, Bool) async -> Bool)?
+    private let pressKeysActionHook: (@Sendable (String, Int) async -> Bool)?
+    private let scrollActionHook: (@Sendable (CGPoint?, Int, Int) async -> Void)?
+    private let focusWindowActionHook: (@Sendable (String?, String?) async -> String)?
+    private let lumaChangedHook: (@Sendable () async -> Bool)?
+    private let interruptCheckHook: (@Sendable () -> String?)?
+    private let ensureExternalFocusHook: (@Sendable () async -> Bool)?
+    private let inspectUIHook: (@Sendable (pid_t, CGRect?, Int) async -> [UIElementInfo])?
+    private let clickTargetGateHook: (@Sendable (CGPoint, pid_t, String?, Bool) -> ActionGateDecision)?
+    private let textInputGateHook: (@Sendable (pid_t?) -> ActionGateDecision)?
 
     private var activeTurnTask: Task<Void, Never>?
     private var speechOnsetTask: Task<CapturedFrame?, Never>?
@@ -195,7 +224,17 @@ public final class AgentSession {
         activeWindowHook: (@Sendable (pid_t) -> CGRect?)? = nil,
         openAppHook: (@Sendable (String) async -> Result<String, NSError>)? = nil,
         listWindowsHook: (@Sendable () -> [WindowEntry])? = nil,
-        visionPipeline: TieredVisionPipeline? = nil
+        visionPipeline: TieredVisionPipeline? = nil,
+        typeTextActionHook: (@Sendable (String, Bool) async -> Bool)? = nil,
+        pressKeysActionHook: (@Sendable (String, Int) async -> Bool)? = nil,
+        scrollActionHook: (@Sendable (CGPoint?, Int, Int) async -> Void)? = nil,
+        focusWindowActionHook: (@Sendable (String?, String?) async -> String)? = nil,
+        lumaChangedHook: (@Sendable () async -> Bool)? = nil,
+        interruptCheckHook: (@Sendable () -> String?)? = nil,
+        ensureExternalFocusHook: (@Sendable () async -> Bool)? = nil,
+        inspectUIHook: (@Sendable (pid_t, CGRect?, Int) async -> [UIElementInfo])? = nil,
+        clickTargetGateHook: (@Sendable (CGPoint, pid_t, String?, Bool) -> ActionGateDecision)? = nil,
+        textInputGateHook: (@Sendable (pid_t?) -> ActionGateDecision)? = nil
     ) {
         self.state = state
         self.config = config
@@ -233,6 +272,16 @@ public final class AgentSession {
         self.activeWindowHook = activeWindowHook
         self.openAppHook = openAppHook
         self.listWindowsHook = listWindowsHook
+        self.typeTextActionHook = typeTextActionHook
+        self.pressKeysActionHook = pressKeysActionHook
+        self.scrollActionHook = scrollActionHook
+        self.focusWindowActionHook = focusWindowActionHook
+        self.lumaChangedHook = lumaChangedHook
+        self.interruptCheckHook = interruptCheckHook
+        self.ensureExternalFocusHook = ensureExternalFocusHook
+        self.inspectUIHook = inspectUIHook
+        self.clickTargetGateHook = clickTargetGateHook
+        self.textInputGateHook = textInputGateHook
         self.audio = audio ?? AudioCaptureEngine()
 
         if config.isGptLiveBackend {
@@ -528,6 +577,22 @@ public final class AgentSession {
             await self.waitForExternalAppFocus()
             guard !Task.isCancelled, self.turnEpoch == epoch else { return }
 
+            let fastFront = self.currentFrontmostApp()
+            let taskSnap = self.taskStateMachine.snapshot()
+            let hasOpenMultiTurnTask = !taskSnap.waitingInputTasks.isEmpty
+                || taskSnap.activeTask != nil
+                || !taskSnap.queuedTasks.isEmpty
+            if self.config.fastPathEnabled,
+               let fastCmd = FastPathCommandRouter.match(
+                   prompt,
+                   frontmostBundleID: fastFront.bundleID,
+                   frontmostAppName: fastFront.name,
+                   hasWaitingInputTask: hasOpenMultiTurnTask
+               ) {
+                await self.executeFastPathCommand(fastCmd, prompt: prompt, front: fastFront, epoch: epoch)
+                return
+            }
+
             await self.wireRealtimeEvents()
             do {
                 if !(await self.realtime.connected()) {
@@ -612,6 +677,8 @@ public final class AgentSession {
         latestFrame = nil
         prewarmedFrame = nil
         failedClickCoordsByTarget.removeAll()
+        lastBatchTimings.removeAll()
+        AXInspector.shared.resetDiffHistory()
         stepCount = 0
         turnToolExecutionIndex = 0
         streamingBuffer = ""
@@ -2192,38 +2259,61 @@ public final class AgentSession {
             case "inspect_ui":
                 let limit = (args["limit"] as? Int) ?? 60
                 let requestedApp = (args["app"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let modeRaw = ((args["mode"] as? String) ?? "auto")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .lowercased()
+                let mode = InspectUIMode(rawValue: modeRaw) ?? .auto
                 let front = currentFrontmostApp()
                 let resolvedPID: pid_t
                 let inspectedAppName: String
+                let inspectedBundleID: String
                 if let requestedApp, !requestedApp.isEmpty,
                    let running = DesktopActions.findRunningRegularApp(named: requestedApp) {
                     resolvedPID = running.processIdentifier
                     inspectedAppName = running.localizedName ?? requestedApp
+                    inspectedBundleID = running.bundleIdentifier ?? front.bundleID
                 } else {
                     resolvedPID = front.pid
                     inspectedAppName = front.name
+                    inspectedBundleID = front.bundleID
                 }
                 let frame = await captureScreen(fresh: false)
                 if let frame { latestFrame = frame }
                 let displayRect = frame?.geometry.screenRect
                 let frameGen = frame?.frameGeneration ?? actionGate.currentGeneration
                 let maxEls = max(20, min(180, limit))
-                let elements = await DesktopActions.performOffMain {
-                    AXInspector.shared.inspectUI(
-                        pid: resolvedPID,
-                        displayRect: displayRect,
-                        maxElements: maxEls,
-                        frameGeneration: frameGen
-                    )
+                let elements: [UIElementInfo]
+                if let hook = inspectUIHook {
+                    elements = await hook(resolvedPID, displayRect, maxEls)
+                    AXInspector.shared.storeCachedElements(elements, pid: resolvedPID, frameGeneration: frameGen)
+                } else {
+                    elements = await DesktopActions.performOffMain {
+                        AXInspector.shared.inspectUI(
+                            pid: resolvedPID,
+                            displayRect: displayRect,
+                            maxElements: maxEls,
+                            frameGeneration: frameGen
+                        )
+                    }
                 }
+                let rendered = AXInspector.shared.diffEngine.recordAndRender(
+                    pid: resolvedPID,
+                    elements: elements,
+                    mode: mode,
+                    limit: limit
+                )
                 var res: [String: Any] = [
                     "ok": true,
                     "frontmost_app": inspectedAppName,
                     "frame_generation": frameGen,
                     "count": elements.count,
-                    "elements": AXInspector.shared.formatInspectUI(elements, limit: limit)
+                    "format": rendered.format,
+                    "added_count": rendered.addedCount,
+                    "changed_count": rendered.changedCount,
+                    "removed_count": rendered.removedCount,
+                    "elements": rendered.text
                 ]
-                if let shortcuts = ToolSchemas.shortcutContext(bundleID: front.bundleID, appName: front.name) {
+                if let shortcuts = ToolSchemas.shortcutContext(bundleID: inspectedBundleID, appName: inspectedAppName) {
                     res["app_shortcuts"] = shortcuts
                 }
                 resultDict = res
@@ -2382,7 +2472,7 @@ public final class AgentSession {
                         state.agentCursorVisible = true
                         state.agentActionLabel = clickLabel
                         state.agentCursorTarget = grounded.screenPoint
-                        try? await Task.sleep(nanoseconds: 140_000_000)
+                        try? await Task.sleep(nanoseconds: Self.preClickCursorSleepNs)
 
                         if Task.isCancelled || self.turnEpoch != epoch { return }
                         if guardObj.checkInterrupted() {
@@ -2395,14 +2485,21 @@ public final class AgentSession {
                             break
                         }
 
+                        await enforceExternalAppFocusBeforeMutation()
+
                         // Final 1ms pre-click hard verification: confirm AX element at (x, y) belongs to target PID
-                        let hitCheck = await DesktopActions.performOffMain { [actionGate = self.actionGate] in
-                            actionGate.verifyClickTarget(
-                                at: grounded.screenPoint,
-                                expectedPID: front.pid,
-                                targetDescription: target,
-                                allowSystemChrome: allowSystemChrome
-                            )
+                        let hitCheck: ActionGateDecision
+                        if let gateHook = clickTargetGateHook {
+                            hitCheck = gateHook(grounded.screenPoint, front.pid, target, allowSystemChrome)
+                        } else {
+                            hitCheck = await DesktopActions.performOffMain { [actionGate = self.actionGate] in
+                                actionGate.verifyClickTarget(
+                                    at: grounded.screenPoint,
+                                    expectedPID: front.pid,
+                                    targetDescription: target,
+                                    allowSystemChrome: allowSystemChrome
+                                )
+                            }
                         }
                         if case .blocked(let reason, let message) = hitCheck {
                             if let fresh = await captureScreen(fresh: true, maxWidth: ScreenCaptureManager.highDetailMaxWidth) {
@@ -2430,6 +2527,7 @@ public final class AgentSession {
                             button: button,
                             count: count,
                             modifiers: mods,
+                            pacing: .fast,
                             guard: guardObj
                         )
                         if !clickedOK {
@@ -2520,10 +2618,19 @@ public final class AgentSession {
                     break
                 }
 
+                await enforceExternalAppFocusBeforeMutation()
+
                 let front = currentFrontmostApp()
                 // Pre-typing focused control hard check (editable control required; password fields unconditionally blocked)
-                let focusCheck = await DesktopActions.performOffMain { [actionGate = self.actionGate] in
-                    actionGate.verifyTextInputTarget(expectedPID: front.pid > 0 ? front.pid : nil)
+                let focusCheck: ActionGateDecision
+                if let gateHook = textInputGateHook {
+                    focusCheck = gateHook(front.pid > 0 ? front.pid : nil)
+                } else if typeTextActionHook != nil {
+                    focusCheck = .allowed
+                } else {
+                    focusCheck = await DesktopActions.performOffMain { [actionGate = self.actionGate] in
+                        actionGate.verifyTextInputTarget(expectedPID: front.pid > 0 ? front.pid : nil)
+                    }
                 }
                 if case .blocked(let reason, let message) = focusCheck {
                     resultDict = [
@@ -2536,8 +2643,14 @@ public final class AgentSession {
                 } else {
                     let beforeThumb = latestFrame?.thumbnail
                     telemetry.markClock(.action)
-                    let typedOK = await DesktopActions.typeTextAsync(text, submit: submit, guard: guardObj)
+                    let typedOK: Bool
+                    if let hook = typeTextActionHook {
+                        typedOK = await hook(text, submit)
+                    } else {
+                        typedOK = await DesktopActions.typeTextAsync(text, submit: submit, guard: guardObj)
+                    }
                     if !typedOK {
+                        _ = actionGate.inputTracker.releaseAllHeldInputsAtomically()
                         resultDict = [
                             "ok": false,
                             "interrupted": true,
@@ -2575,10 +2688,17 @@ public final class AgentSession {
                     ]
                     break
                 }
+                await enforceExternalAppFocusBeforeMutation()
                 let beforeThumb = latestFrame?.thumbnail
                 telemetry.markClock(.action)
-                let pressedOK = await DesktopActions.pressKeysAsync(keys, repeatCount: rep, guard: guardObj)
+                let pressedOK: Bool
+                if let hook = pressKeysActionHook {
+                    pressedOK = await hook(keys, rep)
+                } else {
+                    pressedOK = await DesktopActions.pressKeysAsync(keys, repeatCount: rep, guard: guardObj)
+                }
                 if !pressedOK {
+                    _ = actionGate.inputTracker.releaseAllHeldInputsAtomically()
                     resultDict = [
                         "ok": false,
                         "interrupted": true,
@@ -2608,6 +2728,7 @@ public final class AgentSession {
                 let target = args["target"] as? String
                 let rx = (args["x"] as? NSNumber)?.doubleValue
                 let ry = (args["y"] as? NSNumber)?.doubleValue
+                await enforceExternalAppFocusBeforeMutation()
                 let beforeThumb = latestFrame?.thumbnail
                 var pt: CGPoint? = nil
                 if let t = target, let frame = await ensureFrame() {
@@ -2630,7 +2751,11 @@ public final class AgentSession {
                     pt = frame.geometry.toScreen(imgX: rx, imgY: ry)
                 }
                 telemetry.markClock(.action)
-                await DesktopActions.scrollAsync(at: pt, dx: dx, dy: dy, guard: guardObj)
+                if let hook = scrollActionHook {
+                    await hook(pt, dx, dy)
+                } else {
+                    await DesktopActions.scrollAsync(at: pt, dx: dx, dy: dy, guard: guardObj)
+                }
                 let nextGen = actionGate.advanceGeneration(reason: "scroll")
                 let (changed, postJPEG) = await capturePostActionFrame(beforeThumbnail: beforeThumb, timeoutMs: 550)
                 attachedJPEG = postJPEG
@@ -3048,6 +3173,19 @@ public final class AgentSession {
                 state.clearShapes()
                 resultDict = ["ok": true, "shape_count": 0]
 
+            case "run_actions":
+                let batch = await executeRunActions(
+                    args: args,
+                    currentStep: currentStep,
+                    guardObj: guardObj,
+                    epoch: epoch
+                )
+                if Task.isCancelled || self.turnEpoch != epoch { return }
+                resultDict = batch.result
+                attachedJPEG = batch.attachedJPEG
+                logScreenChanged = batch.screenChanged
+                postFrameRelPath = batch.postFrameRelPath
+
             case "wait":
                 let secs = min(3.0, max(0.05, (args["seconds"] as? NSNumber)?.doubleValue ?? 0.6))
                 try? await Task.sleep(nanoseconds: UInt64(secs * 1_000_000_000))
@@ -3396,9 +3534,667 @@ public final class AgentSession {
         }
     }
 
+    private func enforceExternalAppFocusBeforeMutation() async {
+        if let hook = ensureExternalFocusHook {
+            _ = await hook()
+            return
+        }
+        guard clickActionHook == nil
+                && pressKeysActionHook == nil
+                && typeTextActionHook == nil
+                && scrollActionHook == nil else {
+            return
+        }
+        _ = await SyntheticAppFocusEnforcer.ensureExternalAppFocusedAsync()
+    }
+
+    private func executeFastPathCommand(
+        _ cmd: FastPathCommand,
+        prompt: String,
+        front: AppIdentity,
+        epoch: UInt64
+    ) async {
+        let t0 = CFAbsoluteTimeGetCurrent()
+        turnDefaultTargetApp = front
+        telemetry.newTurn(source: "text_fast_path", prompt: prompt, frontmostApp: front.name)
+        hasActiveTurn = true
+        telemetry.markClock(.endpoint, explicitMs: 0.0)
+        telemetry.logUserInput(source: "text", text: prompt, isFinal: true)
+
+        state.phase = .working
+        state.statusText = cmd.statusLabel
+
+        let guardObj = InterruptGuard(escapeDetector: actionGate.escapeDetector)
+        if let intReason = interruptCheckHook?() ?? (guardObj.checkInterrupted() ? (guardObj.interruptReason ?? "用户打断操作") : nil) {
+            _ = actionGate.inputTracker.releaseAllHeldInputsAtomically()
+            state.phase = .idle
+            state.statusText = "已中断"
+            state.streamingAnswer = intReason
+            telemetry.logToolCall(name: "fast_path.\(cmd.id)", ms: 0, ok: false, error: intReason)
+            telemetry.finishTurn(status: "interrupted", error: intReason)
+            hasActiveTurn = false
+            finishTurnIfAwaiting(reply: intReason, error: nil)
+            return
+        }
+
+        await enforceExternalAppFocusBeforeMutation()
+        guard !Task.isCancelled, self.turnEpoch == epoch else { return }
+
+        telemetry.markClock(.action)
+        var actionOK = true
+        switch cmd.action {
+        case .pressKeys(let keys):
+            if let hook = pressKeysActionHook {
+                actionOK = await hook(keys, 1)
+            } else {
+                actionOK = await DesktopActions.pressKeysAsync(keys, repeatCount: 1, guard: guardObj)
+            }
+        case .scroll(let dx, let dy):
+            if let hook = scrollActionHook {
+                await hook(nil, dx, dy)
+            } else {
+                await DesktopActions.scrollAsync(at: nil, dx: dx, dy: dy, guard: guardObj)
+            }
+        }
+
+        if !actionOK {
+            _ = actionGate.inputTracker.releaseAllHeldInputsAtomically()
+        }
+
+        AXInspector.shared.invalidateCache()
+        _ = actionGate.advanceGeneration(reason: "fast_path.\(cmd.id)")
+        let elapsedMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+        telemetry.logToolCall(
+            name: "fast_path.\(cmd.id)",
+            ms: elapsedMs,
+            ok: actionOK,
+            error: actionOK ? nil : "interrupted"
+        )
+        telemetry.finishTurn(status: actionOK ? "ok" : "interrupted", error: actionOK ? nil : "interrupted")
+        hasActiveTurn = false
+
+        let replyText = actionOK ? cmd.statusLabel : (guardObj.interruptReason ?? "用户打断操作")
+        state.streamingAnswer = replyText
+        state.statusText = actionOK ? "已完成" : "已中断"
+        state.phase = .idle
+        finishTurnIfAwaiting(reply: replyText, error: nil)
+    }
+
+    private func checkBatchStepLumaChanged(beforeThumbnail: [UInt8]?) async -> Bool {
+        if let hook = lumaChangedHook {
+            return await hook()
+        }
+        guard let before = beforeThumbnail else { return true }
+        try? await Task.sleep(nanoseconds: 60_000_000)
+        guard let after = await ScreenCaptureManager.shared.quickThumbnail() else { return true }
+        return ScreenCaptureManager.thumbnailMAD(before, after) >= 1.6
+    }
+
+    private func executeRunActions(
+        args: [String: Any],
+        currentStep: Int,
+        guardObj: InterruptGuard,
+        epoch: UInt64
+    ) async -> (result: [String: Any], attachedJPEG: Data?, screenChanged: Bool?, postFrameRelPath: String?) {
+        let actions = (args["actions"] as? [[String: Any]]) ?? []
+        let reason = args["reason"] as? String
+
+        if actions.isEmpty {
+            lastBatchTimings = []
+            return (
+                [
+                    "ok": false,
+                    "error": "actions 不能为空（需提供 1 到 \(Self.maxBatchActions) 步动作）",
+                    "executed_steps": 0,
+                    "total_steps": 0,
+                    "step_results": [],
+                    "saved_round_trips": 0
+                ],
+                nil,
+                nil,
+                nil
+            )
+        }
+        if actions.count > Self.maxBatchActions {
+            lastBatchTimings = []
+            return (
+                [
+                    "ok": false,
+                    "error": "单次 run_actions 最多支持 \(Self.maxBatchActions) 步，当前收到 \(actions.count) 步，请拆分为较短批次",
+                    "executed_steps": 0,
+                    "total_steps": actions.count,
+                    "step_results": [],
+                    "saved_round_trips": 0
+                ],
+                nil,
+                nil,
+                nil
+            )
+        }
+
+        let batchStart = CFAbsoluteTimeGetCurrent()
+        let batchStartThumb = latestFrame?.thumbnail
+        var stepResults: [[String: Any]] = []
+        stepResults.reserveCapacity(actions.count)
+        var timings: [CommandTiming] = []
+        timings.reserveCapacity(actions.count)
+
+        var executedSteps = 0
+        var stoppedAtStep: Int? = nil
+        var abortReason: String? = nil
+        var batchMutated = false
+        var lastPointerScreenPoint: CGPoint? = nil
+        var lastActionGen = actionGate.currentGeneration
+        var lastStepAdvancedGen = false
+        var currentFront = currentFrontmostApp()
+        let dockCheckFn = self.dockCheckHook
+
+        func pollInterrupt() -> String? {
+            if let reason = interruptCheckHook?() {
+                return reason
+            }
+            if guardObj.checkInterrupted() {
+                return guardObj.interruptReason ?? "用户打断操作"
+            }
+            return nil
+        }
+
+        for (idx, step) in actions.enumerated() {
+            let stepType = ((step["type"] as? String) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+
+            if Task.isCancelled || self.turnEpoch != epoch {
+                _ = actionGate.inputTracker.releaseAllHeldInputsAtomically()
+                stoppedAtStep = idx
+                abortReason = "cancelled"
+                break
+            }
+
+            if let intReason = pollInterrupt() {
+                _ = actionGate.inputTracker.releaseAllHeldInputsAtomically()
+                let timing = CommandTiming(stepIndex: idx, type: stepType, executionMs: 0.0, ok: false)
+                timings.append(timing)
+                stepResults.append([
+                    "step": idx,
+                    "type": stepType,
+                    "ok": false,
+                    "interrupted": true,
+                    "reason": intReason,
+                    "execution_ms": 0.0
+                ])
+                stoppedAtStep = idx
+                abortReason = "interrupted"
+                break
+            }
+
+            let stepStart = CFAbsoluteTimeGetCurrent()
+            let expectChange = (step["expect_screen_change"] as? Bool) ?? false
+            var stepBeforeThumb: [UInt8]? = nil
+            if expectChange && lumaChangedHook == nil {
+                stepBeforeThumb = await ScreenCaptureManager.shared.quickThumbnail() ?? latestFrame?.thumbnail
+            }
+
+            var stepDict: [String: Any] = [:]
+            var stepOK = true
+            var stepAbortReason: String? = nil
+
+            switch stepType {
+            case "open_app":
+                let appName = ((step["name"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if appName.isEmpty {
+                    stepOK = false
+                    stepDict["error"] = "open_app 缺少应用名称 name"
+                    stepAbortReason = "invalid_arguments"
+                } else {
+                    telemetry.markClock(.action)
+                    let openResult: Result<String, NSError>
+                    if let hook = openAppHook {
+                        openResult = await hook(appName)
+                    } else {
+                        openResult = await DesktopActions.openAppAsync(named: appName)
+                    }
+                    switch openResult {
+                    case .success(let msg):
+                        if openAppHook == nil {
+                            try? await Task.sleep(nanoseconds: 220_000_000)
+                        }
+                        AXInspector.shared.invalidateCache()
+                        lastActionGen = actionGate.advanceGeneration(reason: "run_actions.open_app")
+                        lastStepAdvancedGen = true
+                        batchMutated = true
+                        currentFront = currentFrontmostApp()
+                        turnDefaultTargetApp = currentFront
+                        stepDict["message"] = msg
+                        stepDict["frontmost_app"] = currentFront.name
+                    case .failure(let err):
+                        stepOK = false
+                        stepDict["error"] = err.localizedDescription
+                        stepAbortReason = "open_app_failed"
+                    }
+                }
+
+            case "focus_window":
+                let appArg = step["app"] as? String
+                let titleArg = step["title"] as? String
+                telemetry.markClock(.action)
+                let msg: String
+                if let hook = focusWindowActionHook {
+                    msg = await hook(appArg, titleArg)
+                } else {
+                    msg = await DesktopActions.performOffMain {
+                        AXInspector.shared.focusWindow(appName: appArg, titleContains: titleArg)
+                    }
+                }
+                if focusWindowActionHook == nil && msg.hasPrefix("未找到") {
+                    stepOK = false
+                    stepDict["error"] = msg
+                    stepAbortReason = "focus_window_not_found"
+                } else {
+                    AXInspector.shared.invalidateCache()
+                    lastActionGen = actionGate.advanceGeneration(reason: "run_actions.focus_window")
+                    lastStepAdvancedGen = true
+                    batchMutated = true
+                    currentFront = currentFrontmostApp()
+                    turnDefaultTargetApp = currentFront
+                    stepDict["message"] = msg
+                    stepDict["frontmost_app"] = currentFront.name
+                }
+
+            case "click":
+                let target = step["target"] as? String
+                let elID = step["element_id"] as? Int
+                let rx = (step["x"] as? NSNumber)?.doubleValue
+                let ry = (step["y"] as? NSNumber)?.doubleValue
+                let button = (step["button"] as? String) ?? "left"
+                let count = (step["count"] as? Int) ?? 1
+                let mods = (step["modifiers"] as? [String]) ?? []
+                let explicitEscalate = (step["escalate"] as? Bool) ?? false
+
+                guard let frame = await ensureFrame() else {
+                    stepOK = false
+                    stepDict["error"] = "无可用屏幕帧"
+                    stepAbortReason = "no_frame"
+                    break
+                }
+
+                let allowSystemChrome = ActionGate.targetAllowsSystemChrome(target)
+                let liveWindowSnap: WindowSnapshot? = clickActionHook == nil
+                    ? await DesktopActions.performOffMain { ActionGate.captureActiveWindowSnapshot() }
+                    : nil
+                let frameCheck = actionGate.validateFrame(
+                    frame,
+                    currentWindow: liveWindowSnap,
+                    allowWindowChange: allowSystemChrome
+                )
+                if case .blocked(let reason, let message) = frameCheck {
+                    stepOK = false
+                    stepDict["blocked"] = true
+                    stepDict["reason"] = reason.rawValue
+                    stepDict["error"] = message
+                    stepAbortReason = reason.rawValue
+                    break
+                }
+
+                let grounded: GroundedPoint?
+                if let hook = groundElementHook {
+                    grounded = await hook(target, elID, rx, ry, frame, currentFront.pid, currentFront.name, explicitEscalate, [])
+                } else {
+                    grounded = await ElementGrounder.locate(
+                        target: target,
+                        elementID: elID,
+                        rawX: rx,
+                        rawY: ry,
+                        frame: frame,
+                        pid: currentFront.pid,
+                        frontmostAppName: currentFront.name,
+                        escalate: explicitEscalate,
+                        excludeCoords: [],
+                        cloudGrounder: cloudGrounder,
+                        telemetry: telemetry,
+                        groundScreenshot: nil,
+                        dockCheck: dockCheckFn
+                    )
+                }
+
+                guard let grounded else {
+                    stepOK = false
+                    stepDict["error"] = "未能定位目标元素：\(target ?? elID.map { "#\($0)" } ?? "unknown")"
+                    stepAbortReason = "grounding_failed"
+                    break
+                }
+
+                if !ElementGrounder.targetsSystemChrome(target ?? "") && isPointInDock(grounded.screenPoint) {
+                    stepOK = false
+                    stepDict["blocked"] = true
+                    stepDict["blocked_dock_click"] = true
+                    stepDict["screen_x"] = Int(round(grounded.screenPoint.x))
+                    stepDict["screen_y"] = Int(round(grounded.screenPoint.y))
+                    stepDict["error"] = "定位落点位于 macOS Dock 区域而非目标应用窗口内，已拦截"
+                    stepAbortReason = "blocked_dock_click"
+                    break
+                }
+
+                let clickExpectedPID = currentFront.pid
+                let hitCheck: ActionGateDecision
+                if let gateHook = clickTargetGateHook {
+                    hitCheck = gateHook(grounded.screenPoint, clickExpectedPID, target, allowSystemChrome)
+                } else if clickActionHook == nil {
+                    hitCheck = await DesktopActions.performOffMain { [actionGate = self.actionGate] in
+                        actionGate.verifyClickTarget(
+                            at: grounded.screenPoint,
+                            expectedPID: clickExpectedPID,
+                            targetDescription: target,
+                            allowSystemChrome: allowSystemChrome
+                        )
+                    }
+                } else {
+                    hitCheck = .allowed
+                }
+                if case .blocked(let reason, let message) = hitCheck {
+                    stepOK = false
+                    stepDict["blocked"] = true
+                    stepDict["reason"] = reason.rawValue
+                    stepDict["error"] = message
+                    stepAbortReason = reason.rawValue
+                    break
+                }
+
+                await enforceExternalAppFocusBeforeMutation()
+
+                let clickLabel = target ?? (elID.map { "#\($0)" } ?? "点击")
+                telemetry.logPointer(
+                    kind: "cursor",
+                    x: grounded.screenPoint.x,
+                    y: grounded.screenPoint.y,
+                    label: clickLabel
+                )
+                if let clickHook = clickActionHook {
+                    telemetry.markClock(.action)
+                    await clickHook(grounded.screenPoint, button, count, mods)
+                } else {
+                    let savedCursor = DesktopActions.currentCursor()
+                    state.agentCursorVisible = true
+                    state.agentActionLabel = clickLabel
+                    state.agentCursorTarget = grounded.screenPoint
+                    try? await Task.sleep(nanoseconds: Self.preClickCursorSleepNs)
+                    if let intReason = pollInterrupt() {
+                        _ = actionGate.inputTracker.releaseAllHeldInputsAtomically()
+                        stepOK = false
+                        stepDict["interrupted"] = true
+                        stepDict["reason"] = intReason
+                        stepAbortReason = "interrupted"
+                        break
+                    }
+                    state.triggerClickRipple(at: grounded.screenPoint)
+                    GlassChimes.shared.play(.click)
+                    telemetry.markClock(.action)
+                    let clickedOK = await DesktopActions.clickAsync(
+                        at: grounded.screenPoint,
+                        button: button,
+                        count: count,
+                        modifiers: mods,
+                        pacing: .fast,
+                        guard: guardObj
+                    )
+                    await DesktopActions.restoreCursorAsync(savedCursor)
+                    if !clickedOK {
+                        _ = actionGate.inputTracker.releaseAllHeldInputsAtomically()
+                        stepOK = false
+                        stepDict["interrupted"] = true
+                        stepDict["reason"] = guardObj.interruptReason ?? "用户打断操作"
+                        stepAbortReason = "interrupted"
+                        break
+                    }
+                }
+                AXInspector.shared.invalidateCache()
+                batchMutated = true
+                lastStepAdvancedGen = false
+                lastPointerScreenPoint = grounded.screenPoint
+                stepDict["source"] = grounded.source
+                stepDict["screen_x"] = Int(round(grounded.screenPoint.x))
+                stepDict["screen_y"] = Int(round(grounded.screenPoint.y))
+
+            case "type_text":
+                let text = (step["text"] as? String) ?? ""
+                let submit = (step["submit"] as? Bool) ?? false
+                await enforceExternalAppFocusBeforeMutation()
+
+                let typeExpectedPID: pid_t? = currentFront.pid > 0 ? currentFront.pid : nil
+                let focusCheck: ActionGateDecision
+                if let gateHook = textInputGateHook {
+                    focusCheck = gateHook(typeExpectedPID)
+                } else if typeTextActionHook != nil {
+                    focusCheck = .allowed
+                } else {
+                    focusCheck = await DesktopActions.performOffMain { [actionGate = self.actionGate] in
+                        actionGate.verifyTextInputTarget(expectedPID: typeExpectedPID)
+                    }
+                }
+                if case .blocked(let reason, let message) = focusCheck {
+                    stepOK = false
+                    stepDict["blocked"] = true
+                    stepDict["reason"] = reason.rawValue
+                    stepDict["error"] = message
+                    stepAbortReason = reason.rawValue
+                    break
+                }
+
+                telemetry.markClock(.action)
+                let typedOK: Bool
+                if let hook = typeTextActionHook {
+                    typedOK = await hook(text, submit)
+                } else {
+                    typedOK = await DesktopActions.typeTextAsync(text, submit: submit, guard: guardObj)
+                }
+                if !typedOK {
+                    _ = actionGate.inputTracker.releaseAllHeldInputsAtomically()
+                    stepOK = false
+                    stepDict["interrupted"] = true
+                    stepDict["reason"] = guardObj.interruptReason ?? "用户打断操作"
+                    stepAbortReason = "interrupted"
+                    break
+                }
+                AXInspector.shared.invalidateCache()
+                batchMutated = true
+                lastStepAdvancedGen = false
+                stepDict["typed_chars"] = text.count
+                stepDict["submitted"] = submit
+
+            case "press_keys":
+                let keys = ((step["keys"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let rep = (step["repeat"] as? Int) ?? 1
+                if keys.isEmpty {
+                    stepOK = false
+                    stepDict["error"] = "press_keys 缺少按键组合 keys"
+                    stepAbortReason = "invalid_arguments"
+                    break
+                }
+                await enforceExternalAppFocusBeforeMutation()
+                telemetry.markClock(.action)
+                let pressedOK: Bool
+                if let hook = pressKeysActionHook {
+                    pressedOK = await hook(keys, rep)
+                } else {
+                    pressedOK = await DesktopActions.pressKeysAsync(keys, repeatCount: rep, guard: guardObj)
+                }
+                if !pressedOK {
+                    _ = actionGate.inputTracker.releaseAllHeldInputsAtomically()
+                    stepOK = false
+                    stepDict["interrupted"] = true
+                    stepDict["reason"] = guardObj.interruptReason ?? "用户打断操作"
+                    stepAbortReason = "interrupted"
+                    break
+                }
+                AXInspector.shared.invalidateCache()
+                batchMutated = true
+                lastStepAdvancedGen = false
+                stepDict["keys"] = keys
+
+            case "scroll":
+                let dy = (step["dy"] as? Int) ?? 320
+                let dx = (step["dx"] as? Int) ?? 0
+                let target = step["target"] as? String
+                await enforceExternalAppFocusBeforeMutation()
+                var pt: CGPoint? = nil
+                if let t = target, let frame = latestFrame {
+                    if let hook = groundElementHook {
+                        pt = (await hook(t, nil, nil, nil, frame, currentFront.pid, currentFront.name, false, []))?.screenPoint
+                    } else {
+                        pt = (await ElementGrounder.locate(
+                            target: t,
+                            elementID: nil,
+                            rawX: nil,
+                            rawY: nil,
+                            frame: frame,
+                            pid: currentFront.pid,
+                            frontmostAppName: currentFront.name,
+                            cloudGrounder: cloudGrounder,
+                            telemetry: telemetry,
+                            groundScreenshot: nil,
+                            dockCheck: dockCheckFn
+                        ))?.screenPoint
+                    }
+                }
+                telemetry.markClock(.action)
+                if let hook = scrollActionHook {
+                    await hook(pt, dx, dy)
+                } else {
+                    await DesktopActions.scrollAsync(at: pt, dx: dx, dy: dy, guard: guardObj)
+                }
+                batchMutated = true
+                lastStepAdvancedGen = false
+                stepDict["dx"] = dx
+                stepDict["dy"] = dy
+
+            case "wait":
+                let secs = min(3.0, max(0.05, (step["seconds"] as? NSNumber)?.doubleValue ?? 0.25))
+                try? await Task.sleep(nanoseconds: UInt64(secs * 1_000_000_000))
+                if let intReason = pollInterrupt() {
+                    _ = actionGate.inputTracker.releaseAllHeldInputsAtomically()
+                    stepOK = false
+                    stepDict["interrupted"] = true
+                    stepDict["reason"] = intReason
+                    stepAbortReason = "interrupted"
+                    break
+                }
+                stepDict["waited"] = secs
+
+            default:
+                stepOK = false
+                stepDict["error"] = "不支持的批量动作类型：\(stepType)"
+                stepAbortReason = "unsupported_step_type"
+            }
+
+            if stepOK && expectChange {
+                let changed = await checkBatchStepLumaChanged(beforeThumbnail: stepBeforeThumb)
+                stepDict["screen_changed"] = changed
+                if !changed {
+                    stepOK = false
+                    stepDict["expect_screen_change_failed"] = true
+                    stepDict["error"] = "步骤 #\(idx) (\(stepType)) 期望屏幕发生变化 (expect_screen_change=true)，但画面未变化，已中止剩余步骤"
+                    stepAbortReason = "expect_screen_change_unmet"
+                }
+            }
+
+            let stepMs = (CFAbsoluteTimeGetCurrent() - stepStart) * 1000.0
+            let roundedStepMs = (stepMs * 10.0).rounded() / 10.0
+            stepDict["step"] = idx
+            stepDict["type"] = stepType
+            stepDict["ok"] = stepOK
+            stepDict["execution_ms"] = roundedStepMs
+            stepResults.append(stepDict)
+            timings.append(CommandTiming(stepIndex: idx, type: stepType, executionMs: stepMs, ok: stepOK))
+
+            if stepOK {
+                executedSteps += 1
+            } else {
+                stoppedAtStep = idx
+                abortReason = stepAbortReason ?? "step_failed"
+                break
+            }
+        }
+
+        lastBatchTimings = timings
+        if stoppedAtStep != nil {
+            _ = actionGate.inputTracker.releaseAllHeldInputsAtomically()
+        }
+        if batchMutated && !lastStepAdvancedGen {
+            lastActionGen = actionGate.advanceGeneration(reason: "run_actions")
+        }
+
+        let (changed, postJPEG) = await capturePostActionFrame(beforeThumbnail: batchStartThumb, timeoutMs: 700)
+        var postRelPath: String? = nil
+        if let postJPEG {
+            postRelPath = activeSessionRecorder?.saveStepFrame(
+                step: currentStep,
+                phase: .post,
+                jpegData: postJPEG,
+                action: "run_actions"
+            )?.relativePath
+        }
+        let outboundPostJPEG: Data?
+        let pointerMarkerHint: String?
+        if let pointerPoint = lastPointerScreenPoint {
+            let annotated = Self.prepareOutboundPointerMarker(
+                postFrame: latestFrame,
+                postJPEG: postJPEG,
+                screenPoint: pointerPoint,
+                enabled: config.pointerMarkerEnabled
+            )
+            outboundPostJPEG = annotated.jpeg
+            pointerMarkerHint = annotated.markerHint
+        } else {
+            outboundPostJPEG = postJPEG
+            pointerMarkerHint = nil
+        }
+
+        let totalMs = (CFAbsoluteTimeGetCurrent() - batchStart) * 1000.0
+        let roundedTotalMs = (totalMs * 10.0).rounded() / 10.0
+        let savedRoundTrips = max(0, executedSteps - 1)
+        let finalFront = currentFrontmostApp().name
+        let batchOK = (stoppedAtStep == nil && executedSteps == actions.count)
+
+        telemetry.logActionBatch(
+            totalSteps: actions.count,
+            executedSteps: executedSteps,
+            savedRoundTrips: savedRoundTrips,
+            totalMs: totalMs,
+            stepTimingsMs: timings.map(\.executionMs),
+            ok: batchOK,
+            stoppedAtStep: stoppedAtStep,
+            abortReason: abortReason,
+            screenChanged: changed,
+            frontmostApp: finalFront,
+            reason: reason
+        )
+
+        var res: [String: Any] = [
+            "ok": batchOK,
+            "executed_steps": executedSteps,
+            "total_steps": actions.count,
+            "step_results": stepResults,
+            "saved_round_trips": savedRoundTrips,
+            "total_execution_ms": roundedTotalMs,
+            "screen_changed": changed,
+            "frame_generation": lastActionGen,
+            "frontmost_app": finalFront
+        ]
+        if let stoppedAtStep {
+            res["stopped_at_step"] = stoppedAtStep
+        }
+        if let abortReason {
+            res["abort_reason"] = abortReason
+        }
+        if let pointerMarkerHint {
+            res["pointer_marker"] = pointerMarkerHint
+        }
+        return (res, outboundPostJPEG, changed, postRelPath)
+    }
+
     private static func isDesktopActionTool(_ name: String, args: [String: Any]) -> Bool {
         switch name {
-        case "click", "type_text", "press_keys", "scroll", "drag", "draw_shape", "open_app", "open_url", "menu_action":
+        case "click", "type_text", "press_keys", "scroll", "drag", "draw_shape", "open_app", "open_url", "menu_action", "run_actions":
             return true
         case "manage_windows":
             return ((args["action"] as? String) ?? "list") == "focus"
@@ -3426,6 +4222,12 @@ public final class AgentSession {
         case "type_text": return "输入文本…"
         case "press_keys": return "快捷键 \(args["keys"] as? String ?? "")"
         case "open_app": return "打开 \(args["name"] as? String ?? "")"
+        case "run_actions":
+            if let reason = args["reason"] as? String, !reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return "批量执行：\(reason)"
+            }
+            let count = (args["actions"] as? [[String: Any]])?.count ?? 0
+            return count > 0 ? "批量执行 \(count) 步操作…" : "批量执行操作…"
         case "show_card": return "固定摘要卡片"
         case "highlight": return "标注屏幕区域"
         case "draw_shape":

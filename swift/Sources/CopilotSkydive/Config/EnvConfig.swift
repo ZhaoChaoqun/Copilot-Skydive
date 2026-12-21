@@ -310,6 +310,7 @@ public struct EnvConfig: Sendable {
     public var sttLanguage: String { self["SKYDIVE_STT_LANG"] ?? "zh-CN" }
     public var keepScreenshots: Int { max(1, int("SKYDIVE_KEEP_SCREENSHOTS", default: 2)) }
     public var overlayCapturable: Bool { bool("SKYDIVE_OVERLAY_CAPTURABLE", default: true) }
+    public var fastPathEnabled: Bool { bool("SKYDIVE_FAST_PATH", default: true) }
     public var debugMode: Bool { bool("SKYDIVE_DEBUG", default: false) }
     public var commandProtocol: CommandProtocolMode { CommandProtocolMode.parse(self["SKYDIVE_COMMAND_PROTOCOL"]) }
     public var outputAudioEnabled: Bool { bool("SKYDIVE_OUTPUT_AUDIO", default: false) }
