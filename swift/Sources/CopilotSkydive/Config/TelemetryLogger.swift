@@ -249,7 +249,8 @@ public final class TelemetryLogger: @unchecked Sendable {
         "no_effect", "interrupted", "target_app_frontmost", "visible_window_count",
         "window_on_other_display", "other_display_frame", "active_window_visible",
         "count", "frontmost_app", "screen_x", "screen_y", "screen_changed",
-        "typed_chars", "submitted", "card_count", "image_width", "image_height", "source"
+        "typed_chars", "submitted", "card_count", "image_width", "image_height", "source",
+        "pointer_marker"
     ]
 
     private static let textResultKeys: Set<String> = [
@@ -681,7 +682,14 @@ public final class TelemetryLogger: @unchecked Sendable {
 
     // MARK: - Structured Blackbox Events
 
-    public func logSessionStart(backend: String, grounder: String?) {
+    public func logSessionStart(
+        backend: String,
+        grounder: String?,
+        commandProtocol: String? = nil,
+        schemaPromptChars: Int? = nil,
+        outputAudioEnabled: Bool? = nil,
+        pointerMarkerEnabled: Bool? = nil
+    ) {
         var fields: [String: Any] = [
             "kind": "swift",
             "pid": Int(getpid()),
@@ -691,10 +699,50 @@ public final class TelemetryLogger: @unchecked Sendable {
         if let grounder, !grounder.isEmpty {
             fields["grounder"] = grounder
         }
+        if let commandProtocol, !commandProtocol.isEmpty {
+            fields["command_protocol"] = commandProtocol
+        }
+        if let schemaPromptChars {
+            fields["schema_prompt_chars"] = schemaPromptChars
+        }
+        if let outputAudioEnabled {
+            fields["output_audio_enabled"] = outputAudioEnabled
+        }
+        if let pointerMarkerEnabled {
+            fields["pointer_marker_enabled"] = pointerMarkerEnabled
+        }
         if let framesDir = framesDirURL {
             fields["frames_dir"] = framesDir.lastPathComponent
         }
         logEvent("session.start", fields: fields)
+    }
+
+    /// Records A/B protocol latency milestones (`first_token_ms`, `first_command_dispatch_ms`, `schema_prompt_chars`)
+    /// so `wire` vs `function_call` turns can be compared quantitatively in `events.jsonl`.
+    public func logProtocolTiming(
+        commandProtocol: String,
+        schemaPromptChars: Int,
+        firstTokenMs: Double? = nil,
+        firstCommandDispatchMs: Double? = nil,
+        stage: String,
+        toolName: String? = nil,
+        at timestamp: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
+    ) {
+        var fields: [String: Any] = [
+            "command_protocol": commandProtocol,
+            "schema_prompt_chars": schemaPromptChars,
+            "stage": stage
+        ]
+        if let firstTokenMs {
+            fields["first_token_ms"] = Self.round1(max(0.0, firstTokenMs))
+        }
+        if let firstCommandDispatchMs {
+            fields["first_command_dispatch_ms"] = Self.round1(max(0.0, firstCommandDispatchMs))
+        }
+        if let toolName, !toolName.isEmpty {
+            fields["tool"] = toolName
+        }
+        logEvent("protocol.ab_timing", fields: fields, timestamp: timestamp)
     }
 
     @discardableResult

@@ -6,6 +6,29 @@ private struct PendingToolCall: Sendable {
     let callID: String
     let name: String
     let argumentsJSON: String
+    let isWire: Bool
+    let rawWireLine: String?
+
+    init(
+        callID: String,
+        name: String,
+        argumentsJSON: String,
+        isWire: Bool = false,
+        rawWireLine: String? = nil
+    ) {
+        self.callID = callID
+        self.name = name
+        self.argumentsJSON = argumentsJSON
+        self.isWire = isWire
+        self.rawWireLine = rawWireLine
+    }
+}
+
+private struct WireCommandResult: Sendable {
+    let rawLine: String
+    let toolName: String
+    let ok: Bool
+    let summaryJSON: String
 }
 
 /// Captures the exact application identity & prewarmed frame at the moment speech starts
@@ -118,6 +141,17 @@ public final class AgentSession {
     private var lastResumedTaskInTurn: TaskRecord?
     private var latestAssistantReply = ""
     private var voiceTaskHasUserText = false
+
+    // Skydive-Wire v1 streaming command state & A/B latency telemetry
+    private var wireParser = SkydiveWireStreamParser()
+    private var wireCommandSeq: Int = 0
+    private var wireDoneReceivedInResponse = false
+    private var wireExecutedResults: [WireCommandResult] = []
+    private var wireLatestPostActionJPEG: Data? = nil
+    private var turnPromptSentAt: CFAbsoluteTime? = nil
+    private var turnFirstTokenRecorded = false
+    private var turnFirstCommandDispatchRecorded = false
+    private var wireDidConsumeDeltaInResponse = false
 
     public var pendingToolCount: Int { pendingToolQueue.count }
     public var isToolRunnerActive: Bool { toolRunnerTask != nil }
@@ -528,6 +562,7 @@ public final class AgentSession {
                     memoryContext: promptContext
                 )
                 self.responseInFlight = true
+                self.beginProtocolTurnTiming()
                 self.syncVisionActivity()
                 if frame?.jpegData != nil {
                     self.telemetry.recordFrameToModel()
@@ -673,6 +708,23 @@ public final class AgentSession {
         return parts.joined(separator: "\n")
     }
 
+    /// Produces the outbound post-action JPEG copy (annotated with a red crosshair when enabled)
+    /// and optional `pointer_marker` hint without ever mutating `postFrame`.
+    public nonisolated static func prepareOutboundPointerMarker(
+        postFrame: CapturedFrame?,
+        postJPEG: Data?,
+        screenPoint: CGPoint,
+        enabled: Bool
+    ) -> (jpeg: Data?, markerHint: String?) {
+        guard enabled, postJPEG != nil, let postFrame else {
+            return (postJPEG, nil)
+        }
+        guard let annotated = PointerMarkerAnnotator.annotate(frame: postFrame, screenPoint: screenPoint) else {
+            return (postJPEG, nil)
+        }
+        return (annotated, PointerMarkerAnnotator.markerHint(screenPoint: screenPoint))
+    }
+
     /// Resolves the target capture width for `see_screen` (defaults to 1600px crisp detail).
     public nonisolated static func resolveSeeScreenMaxWidth(detail: String?, explicitMaxWidth: Int?) -> Int {
         if let explicit = explicitMaxWidth {
@@ -695,7 +747,77 @@ public final class AgentSession {
         ensureStoreSessionStarted()
         guard !sessionStartLogged else { return }
         sessionStartLogged = true
-        telemetry.logSessionStart(backend: config.backend, grounder: config.grounderDeployment)
+        let front = currentFrontmostApp()
+        let schemaChars = currentSchemaPromptChars(frontmostBundleID: front.bundleID, frontmostAppName: front.name)
+        telemetry.logSessionStart(
+            backend: config.backend,
+            grounder: config.grounderDeployment,
+            commandProtocol: config.commandProtocol.rawValue,
+            schemaPromptChars: schemaChars,
+            outputAudioEnabled: config.outputAudioEnabled,
+            pointerMarkerEnabled: config.pointerMarkerEnabled
+        )
+    }
+
+    private func currentSchemaPromptChars(
+        frontmostBundleID: String? = nil,
+        frontmostAppName: String? = nil
+    ) -> Int {
+        RealtimeClient.schemaAndPromptCharCount(
+            config: config,
+            isVoiceLive: !config.isGptLiveBackend,
+            frontmostBundleID: frontmostBundleID,
+            frontmostAppName: frontmostAppName
+        )
+    }
+
+    private func beginProtocolTurnTiming(at timestamp: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()) {
+        turnPromptSentAt = timestamp
+        turnFirstTokenRecorded = false
+        turnFirstCommandDispatchRecorded = false
+        resetWireResponseState()
+    }
+
+    private func resetWireResponseState() {
+        wireParser.reset()
+        wireDoneReceivedInResponse = false
+        wireExecutedResults.removeAll()
+        wireLatestPostActionJPEG = nil
+        wireDidConsumeDeltaInResponse = false
+    }
+
+    private func recordFirstTokenTimingIfNeeded(at timestamp: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()) {
+        guard !turnFirstTokenRecorded else { return }
+        turnFirstTokenRecorded = true
+        let anchor = turnPromptSentAt ?? timestamp
+        let ms = max(0.0, (timestamp - anchor) * 1000.0)
+        let front = currentFrontmostApp()
+        telemetry.logProtocolTiming(
+            commandProtocol: config.commandProtocol.rawValue,
+            schemaPromptChars: currentSchemaPromptChars(frontmostBundleID: front.bundleID, frontmostAppName: front.name),
+            firstTokenMs: ms,
+            stage: "first_token",
+            at: timestamp
+        )
+    }
+
+    private func recordFirstCommandDispatchTimingIfNeeded(
+        toolName: String,
+        at timestamp: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
+    ) {
+        guard !turnFirstCommandDispatchRecorded else { return }
+        turnFirstCommandDispatchRecorded = true
+        let anchor = turnPromptSentAt ?? timestamp
+        let ms = max(0.0, (timestamp - anchor) * 1000.0)
+        let front = currentFrontmostApp()
+        telemetry.logProtocolTiming(
+            commandProtocol: config.commandProtocol.rawValue,
+            schemaPromptChars: currentSchemaPromptChars(frontmostBundleID: front.bundleID, frontmostAppName: front.name),
+            firstCommandDispatchMs: ms,
+            stage: "first_command_dispatch",
+            toolName: toolName,
+            at: timestamp
+        )
     }
 
     private func ensureSessionRecorderStarted() {
@@ -930,6 +1052,7 @@ public final class AgentSession {
         responseInFlight = false
         pendingResponseCreateAfterDone = false
         activeTurnAwaitingCompletion = false
+        resetWireResponseState()
     }
 
     private func waitForExternalAppFocus() async {
@@ -1350,6 +1473,7 @@ public final class AgentSession {
                     }
                     guard !Task.isCancelled, self.turnEpoch == epoch else { return }
                     self.responseInFlight = true
+                    self.beginProtocolTurnTiming()
                     self.syncVisionActivity()
                     try await self.realtime.createResponse()
                 } catch {
@@ -1448,23 +1572,41 @@ public final class AgentSession {
 
         case .responseCreated:
             responseInFlight = true
+            if turnPromptSentAt == nil {
+                turnPromptSentAt = CFAbsoluteTimeGetCurrent()
+                turnFirstTokenRecorded = false
+                turnFirstCommandDispatchRecorded = false
+            }
+            if config.commandProtocol == .wire {
+                resetWireResponseState()
+            }
             telemetry.logWSEvent(direction: "recv", eventType: "response.created")
             telemetry.markClock(.feedback)
             syncVisionActivity()
 
         case .assistantTextDelta(let delta):
-            if state.phase == .thinking || state.phase == .listening {
-                state.phase = .responding
+            recordFirstTokenTimingIfNeeded()
+            if config.commandProtocol == .wire {
+                wireDidConsumeDeltaInResponse = true
+                let commands = wireParser.feed(delta)
+                if !commands.isEmpty {
+                    handleWireCommands(commands)
+                }
+            } else {
+                if state.phase == .thinking || state.phase == .listening {
+                    state.phase = .responding
+                }
+                let isFirstToken = streamingBuffer.isEmpty
+                streamingBuffer += delta
+                if isFirstToken {
+                    telemetry.logAssistantFirstToken(delta)
+                }
+                state.streamingAnswer = streamingBuffer
+                state.showAnswerPlatter = true
             }
-            let isFirstToken = streamingBuffer.isEmpty
-            streamingBuffer += delta
-            if isFirstToken {
-                telemetry.logAssistantFirstToken(delta)
-            }
-            state.streamingAnswer = streamingBuffer
-            state.showAnswerPlatter = true
 
         case .assistantAudioDelta(let pcmData):
+            guard config.outputAudioEnabled else { break }
             if state.phase == .thinking || state.phase == .listening {
                 state.phase = .responding
             }
@@ -1474,40 +1616,22 @@ public final class AgentSession {
             audio.enqueueOutputPCM16(pcmData)
 
         case .assistantTextDone(let full):
-            if !full.isEmpty {
+            if config.commandProtocol == .wire {
+                // Never overwrite user-facing `streamingAnswer` with raw Skydive-Wire DSL lines.
+                // Fallback only if a transport delivered `.assistantTextDone` without prior deltas.
+                if !wireDidConsumeDeltaInResponse && !full.isEmpty {
+                    recordFirstTokenTimingIfNeeded()
+                    var fallbackCommands = wireParser.feed(full)
+                    fallbackCommands.append(contentsOf: wireParser.finish())
+                    if !fallbackCommands.isEmpty {
+                        handleWireCommands(fallbackCommands)
+                    }
+                }
+            } else if !full.isEmpty {
                 streamingBuffer = full
-                latestAssistantReply = full
                 state.streamingAnswer = full
                 state.showAnswerPlatter = true
-                state.appendNote(user: state.lastUserPrompt, assistant: full)
-                telemetry.logAssistantReply(full)
-
-                ensureStoreSessionStarted()
-                if activeTaskID == nil
-                    && !taskToolsInvokedInTurn
-                    && !preserveOpenTasksOnResponseDone
-                    && taskStateMachine.snapshot().isEmpty
-                    && !state.lastUserPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    let front = resolveFrontmostApp().name
-                    _ = startNewTask(
-                        request: state.lastUserPrompt,
-                        source: isVoiceLiveActive ? .voice : .text,
-                        frontmostApp: front,
-                        recordUserTextItem: true
-                    )
-                }
-                let taskIDs = activeTaskID.map { [$0] } ?? []
-                _ = try? taskStore.appendHistoryItem(
-                    kind: .assistantReply,
-                    taskIDs: taskIDs,
-                    text: full
-                )
-                if !taskToolsInvokedInTurn,
-                   !preserveOpenTasksOnResponseDone,
-                   let taskID = activeTaskID,
-                   turnOwnedTaskID == nil || turnOwnedTaskID == taskID {
-                    _ = try? taskStore.updateTask(id: taskID, summary: full)
-                }
+                recordCleanAssistantReply(full)
             }
 
         case .functionCall(let callID, let name, let argsJSON):
@@ -1517,12 +1641,35 @@ public final class AgentSession {
                 fields: ["detail": "\(name) (\(callID))", "tool": name, "call_id": callID]
             )
             telemetry.markClock(.feedback)
+            recordFirstCommandDispatchTimingIfNeeded(toolName: name)
             pendingToolQueue.append(PendingToolCall(callID: callID, name: name, argumentsJSON: argsJSON))
             startToolRunnerIfNeeded(epoch: turnEpoch)
 
         case .responseDone:
             responseInFlight = false
             telemetry.logWSEvent(direction: "recv", eventType: "response.done")
+
+            if config.commandProtocol == .wire {
+                let flushed = wireParser.finish()
+                if !flushed.isEmpty {
+                    handleWireCommands(flushed)
+                }
+                if toolRunnerTask != nil || !pendingToolQueue.isEmpty {
+                    syncVisionActivity()
+                    return
+                }
+                if shouldSendWireContinuation() {
+                    dispatchWireContinuation(epoch: turnEpoch)
+                    return
+                }
+                if !streamingBuffer.isEmpty && latestAssistantReply != streamingBuffer {
+                    recordCleanAssistantReply(streamingBuffer)
+                }
+                resetWireResponseState()
+                finalizeCompletedTurn()
+                return
+            }
+
             // If all tools already drained while the prior response was still open, send the single deferred response.create now.
             if pendingResponseCreateAfterDone && pendingToolQueue.isEmpty && toolRunnerTask == nil {
                 pendingResponseCreateAfterDone = false
@@ -1553,55 +1700,11 @@ public final class AgentSession {
                 syncVisionActivity()
                 return
             }
-            if hasActiveTurn {
-                telemetry.finishTurn(status: "completed")
-                hasActiveTurn = false
-            }
-            if let recorder = activeSessionRecorder {
-                state.lastSessionReportURL = recorder.writeSummaryAndReport(outcome: "active").reportURL
-            }
-            var resumedForUI = lastResumedTaskInTurn
-            if !taskToolsInvokedInTurn && !preserveOpenTasksOnResponseDone {
-                if let ownedID = turnOwnedTaskID,
-                   let owned = try? taskStore.getTask(id: ownedID),
-                   owned.state == .active {
-                    let res = completeActiveTask(state: .done, reason: .success, autoResumeQueued: true)
-                    if let r = res?.resumedTask {
-                        resumedForUI = r
-                    }
-                } else if turnOwnedTaskID == nil, activeTaskID != nil {
-                    let res = completeActiveTask(state: .done, reason: .success, autoResumeQueued: true)
-                    if let r = res?.resumedTask {
-                        resumedForUI = r
-                    }
-                } else {
-                    syncTaskStateToUI(resumedTask: resumedForUI)
-                }
-            } else {
-                syncTaskStateToUI(resumedTask: resumedForUI)
-            }
-            turnOwnedTaskID = nil
-            taskToolsInvokedInTurn = false
-            preserveOpenTasksOnResponseDone = false
-            lastResumedTaskInTurn = nil
-            state.agentCursorVisible = false
-            state.agentActionLabel = nil
-            if isVoiceLiveActive {
-                state.phase = state.isMuted ? .muted : .listening
-                state.statusText = state.isMuted ? "已静音" : "正在聆听…"
-            } else {
-                state.phase = .idle
-                if let resumed = resumedForUI {
-                    state.statusText = "已恢复任务 #\(resumed.id)"
-                } else {
-                    state.statusText = "完成"
-                }
-            }
-            syncVisionActivity()
-            finishTurnIfAwaiting(reply: streamingBuffer, error: state.lastError)
+            finalizeCompletedTurn()
 
         case .error(let msg):
             responseInFlight = false
+            resetWireResponseState()
             completeActiveTask(state: .failed, reason: .error, summary: msg, autoResumeQueued: false)
             state.lastError = msg
             state.statusText = "错误"
@@ -1618,6 +1721,201 @@ public final class AgentSession {
                 finishTurnIfAwaiting(reply: streamingBuffer, error: msg)
             }
         }
+    }
+
+    // MARK: - Skydive-Wire v1 streaming command dispatch & continuation
+
+    private func handleWireCommands(_ commands: [SkydiveWireCommand]) {
+        for command in commands {
+            switch command {
+            case .say(let text):
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { continue }
+                if state.phase == .thinking || state.phase == .listening {
+                    state.phase = .responding
+                }
+                let isFirst = streamingBuffer.isEmpty
+                streamingBuffer = isFirst ? trimmed : "\(streamingBuffer)\n\(trimmed)"
+                if isFirst {
+                    telemetry.logAssistantFirstToken(trimmed)
+                }
+                state.streamingAnswer = streamingBuffer
+                state.showAnswerPlatter = true
+
+            case .done(let summary):
+                wireDoneReceivedInResponse = true
+                if let summary = summary?.trimmingCharacters(in: .whitespacesAndNewlines), !summary.isEmpty {
+                    if state.phase == .thinking || state.phase == .listening {
+                        state.phase = .responding
+                    }
+                    let isFirst = streamingBuffer.isEmpty
+                    if streamingBuffer != summary {
+                        streamingBuffer = isFirst ? summary : "\(streamingBuffer)\n\(summary)"
+                    }
+                    if isFirst {
+                        telemetry.logAssistantFirstToken(summary)
+                    }
+                    state.streamingAnswer = streamingBuffer
+                    state.showAnswerPlatter = true
+                }
+
+            case .tool(let rawLine, _, let toolName, let argsJSON):
+                wireCommandSeq += 1
+                let callID = "wire_\(wireCommandSeq)"
+                telemetry.logWSEvent(
+                    direction: "recv",
+                    eventType: "wire.command",
+                    fields: ["detail": rawLine, "tool": toolName, "call_id": callID]
+                )
+                telemetry.markClock(.feedback)
+                recordFirstCommandDispatchTimingIfNeeded(toolName: toolName)
+                pendingToolQueue.append(
+                    PendingToolCall(
+                        callID: callID,
+                        name: toolName,
+                        argumentsJSON: argsJSON,
+                        isWire: true,
+                        rawWireLine: rawLine
+                    )
+                )
+                // Dispatch immediately during token streaming — NEVER wait for `.responseDone`.
+                startToolRunnerIfNeeded(epoch: turnEpoch)
+            }
+        }
+    }
+
+    private func shouldSendWireContinuation() -> Bool {
+        !wireExecutedResults.isEmpty && !wireDoneReceivedInResponse && stepCount < maxToolSteps
+    }
+
+    private func dispatchWireContinuation(epoch: UInt64) {
+        let resultsSnapshot = wireExecutedResults
+        let postJPEG = wireLatestPostActionJPEG
+        resetWireResponseState()
+
+        activeTurnTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if self.turnEpoch == epoch {
+                    self.activeTurnTask = nil
+                }
+            }
+            guard !Task.isCancelled, self.turnEpoch == epoch else { return }
+
+            var resolvedJPEG = postJPEG
+            if resolvedJPEG == nil {
+                if let cached = self.latestFrame?.jpegData {
+                    resolvedJPEG = cached
+                } else if self.captureFrameHook != nil || self.captureFrameWithWidthHook != nil {
+                    resolvedJPEG = (await self.captureScreen(fresh: false))?.jpegData
+                }
+            }
+            guard !Task.isCancelled, self.turnEpoch == epoch else { return }
+
+            let payload = SkydiveWire.formatWireResultsMessage(
+                results: resultsSnapshot.map { ($0.rawLine, $0.toolName, $0.ok, $0.summaryJSON) },
+                hasScreenshot: resolvedJPEG != nil
+            )
+            self.beginProtocolTurnTiming()
+            self.responseInFlight = true
+            self.syncVisionActivity()
+            do {
+                try await self.realtime.sendUserText(payload, attachedJPEG: resolvedJPEG, triggerResponse: true)
+            } catch {
+                guard self.turnEpoch == epoch else { return }
+                self.responseInFlight = false
+                self.syncVisionActivity()
+                self.telemetry.logError(error.localizedDescription, context: "wireContinuation")
+                self.finishTurnIfAwaiting(reply: self.streamingBuffer, error: error.localizedDescription)
+            }
+        }
+    }
+
+    private func recordCleanAssistantReply(_ full: String) {
+        let trimmed = full.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        latestAssistantReply = trimmed
+        state.appendNote(user: state.lastUserPrompt, assistant: trimmed)
+        telemetry.logAssistantReply(trimmed)
+
+        ensureStoreSessionStarted()
+        if activeTaskID == nil
+            && !taskToolsInvokedInTurn
+            && !preserveOpenTasksOnResponseDone
+            && taskStateMachine.snapshot().isEmpty
+            && !state.lastUserPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let front = resolveFrontmostApp().name
+            _ = startNewTask(
+                request: state.lastUserPrompt,
+                source: isVoiceLiveActive ? .voice : .text,
+                frontmostApp: front,
+                recordUserTextItem: true
+            )
+        }
+        let taskIDs = activeTaskID.map { [$0] } ?? []
+        _ = try? taskStore.appendHistoryItem(
+            kind: .assistantReply,
+            taskIDs: taskIDs,
+            text: trimmed
+        )
+        if !taskToolsInvokedInTurn,
+           !preserveOpenTasksOnResponseDone,
+           let taskID = activeTaskID,
+           turnOwnedTaskID == nil || turnOwnedTaskID == taskID {
+            _ = try? taskStore.updateTask(id: taskID, summary: trimmed)
+        }
+    }
+
+    private func finalizeCompletedTurn() {
+        if hasActiveTurn {
+            telemetry.finishTurn(status: "completed")
+            hasActiveTurn = false
+        }
+        if let recorder = activeSessionRecorder {
+            state.lastSessionReportURL = recorder.writeSummaryAndReport(outcome: "active").reportURL
+        }
+        var resumedForUI = lastResumedTaskInTurn
+        if !taskToolsInvokedInTurn && !preserveOpenTasksOnResponseDone {
+            if let ownedID = turnOwnedTaskID,
+               let owned = try? taskStore.getTask(id: ownedID),
+               owned.state == .active {
+                let res = completeActiveTask(state: .done, reason: .success, autoResumeQueued: true)
+                if let r = res?.resumedTask {
+                    resumedForUI = r
+                }
+            } else if turnOwnedTaskID == nil, activeTaskID != nil {
+                let res = completeActiveTask(state: .done, reason: .success, autoResumeQueued: true)
+                if let r = res?.resumedTask {
+                    resumedForUI = r
+                }
+            } else {
+                syncTaskStateToUI(resumedTask: resumedForUI)
+            }
+        } else {
+            syncTaskStateToUI(resumedTask: resumedForUI)
+        }
+        turnOwnedTaskID = nil
+        taskToolsInvokedInTurn = false
+        preserveOpenTasksOnResponseDone = false
+        lastResumedTaskInTurn = nil
+        turnPromptSentAt = nil
+        turnFirstTokenRecorded = false
+        turnFirstCommandDispatchRecorded = false
+        state.agentCursorVisible = false
+        state.agentActionLabel = nil
+        if isVoiceLiveActive {
+            state.phase = state.isMuted ? .muted : .listening
+            state.statusText = state.isMuted ? "已静音" : "正在聆听…"
+        } else {
+            state.phase = .idle
+            if let resumed = resumedForUI {
+                state.statusText = "已恢复任务 #\(resumed.id)"
+            } else {
+                state.statusText = "完成"
+            }
+        }
+        syncVisionActivity()
+        finishTurnIfAwaiting(reply: streamingBuffer, error: state.lastError)
     }
 
     // MARK: - Strict FIFO serial tool execution loop
@@ -1647,6 +1945,24 @@ public final class AgentSession {
 
         guard executedAny, !Task.isCancelled, self.turnEpoch == epoch, pendingToolQueue.isEmpty else {
             syncVisionActivity()
+            return
+        }
+
+        if config.commandProtocol == .wire {
+            // In Skydive-Wire mode, wait for `.responseDone` so we observe all streamed commands and any `done`.
+            if responseInFlight {
+                syncVisionActivity()
+                return
+            }
+            if shouldSendWireContinuation() {
+                dispatchWireContinuation(epoch: epoch)
+            } else {
+                if !streamingBuffer.isEmpty && latestAssistantReply != streamingBuffer {
+                    recordCleanAssistantReply(streamingBuffer)
+                }
+                resetWireResponseState()
+                finalizeCompletedTurn()
+            }
             return
         }
 
@@ -1717,7 +2033,18 @@ public final class AgentSession {
         if stepCount > maxToolSteps {
             let err = encodeJSON(["ok": false, "error": "达到单回合最大操作步数 (\(maxToolSteps))"])
             telemetry.logToolCall(name: name, ms: 0, ok: false, error: "max_tool_steps")
-            try? await realtime.sendToolOutput(callID: callID, outputJSON: err, attachedJPEG: nil, triggerResponse: false)
+            if call.isWire {
+                wireExecutedResults.append(
+                    WireCommandResult(
+                        rawLine: call.rawWireLine ?? name,
+                        toolName: name,
+                        ok: false,
+                        summaryJSON: err
+                    )
+                )
+            } else {
+                try? await realtime.sendToolOutput(callID: callID, outputJSON: err, attachedJPEG: nil, triggerResponse: false)
+            }
             return
         }
 
@@ -1864,7 +2191,18 @@ public final class AgentSession {
 
             case "inspect_ui":
                 let limit = (args["limit"] as? Int) ?? 60
+                let requestedApp = (args["app"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
                 let front = currentFrontmostApp()
+                let resolvedPID: pid_t
+                let inspectedAppName: String
+                if let requestedApp, !requestedApp.isEmpty,
+                   let running = DesktopActions.findRunningRegularApp(named: requestedApp) {
+                    resolvedPID = running.processIdentifier
+                    inspectedAppName = running.localizedName ?? requestedApp
+                } else {
+                    resolvedPID = front.pid
+                    inspectedAppName = front.name
+                }
                 let frame = await captureScreen(fresh: false)
                 if let frame { latestFrame = frame }
                 let displayRect = frame?.geometry.screenRect
@@ -1872,7 +2210,7 @@ public final class AgentSession {
                 let maxEls = max(20, min(180, limit))
                 let elements = await DesktopActions.performOffMain {
                     AXInspector.shared.inspectUI(
-                        pid: front.pid,
+                        pid: resolvedPID,
                         displayRect: displayRect,
                         maxElements: maxEls,
                         frameGeneration: frameGen
@@ -1880,7 +2218,7 @@ public final class AgentSession {
                 }
                 var res: [String: Any] = [
                     "ok": true,
-                    "frontmost_app": front.name,
+                    "frontmost_app": inspectedAppName,
                     "frame_generation": frameGen,
                     "count": elements.count,
                     "elements": AXInspector.shared.formatInspectUI(elements, limit: limit)
@@ -2107,7 +2445,13 @@ public final class AgentSession {
                     }
 
                     let (changed, postJPEG) = await capturePostActionFrame(beforeThumbnail: beforeThumb, timeoutMs: 750)
-                    attachedJPEG = postJPEG
+                    let (outboundPostJPEG, pointerMarkerHint) = Self.prepareOutboundPointerMarker(
+                        postFrame: latestFrame,
+                        postJPEG: postJPEG,
+                        screenPoint: grounded.screenPoint,
+                        enabled: config.pointerMarkerEnabled
+                    )
+                    attachedJPEG = outboundPostJPEG
                     logScreenChanged = changed
                     if let postJPEG {
                         postFrameRelPath = activeSessionRecorder?.saveStepFrame(
@@ -2134,6 +2478,9 @@ public final class AgentSession {
                         failedCoordsByTarget: &failedClickCoordsByTarget
                     )
                     outcome["frame_generation"] = nextGen
+                    if let pointerMarkerHint {
+                        outcome["pointer_marker"] = pointerMarkerHint
+                    }
                     let unexpectedSwitch = (outcome["app_switched_unexpectedly"] as? Bool) ?? false
                     telemetry.logFocusCheck(
                         beforeApp: beforeApp,
@@ -2259,6 +2606,8 @@ public final class AgentSession {
                 let dy = (args["dy"] as? Int) ?? 320
                 let dx = (args["dx"] as? Int) ?? 0
                 let target = args["target"] as? String
+                let rx = (args["x"] as? NSNumber)?.doubleValue
+                let ry = (args["y"] as? NSNumber)?.doubleValue
                 let beforeThumb = latestFrame?.thumbnail
                 var pt: CGPoint? = nil
                 if let t = target, let frame = await ensureFrame() {
@@ -2277,6 +2626,8 @@ public final class AgentSession {
                         groundScreenshot: groundScreenshot,
                         dockCheck: dockCheckFn
                     ))?.screenPoint
+                } else if let rx, let ry, let frame = await ensureFrame() {
+                    pt = frame.geometry.toScreen(imgX: rx, imgY: ry)
                 }
                 telemetry.markClock(.action)
                 await DesktopActions.scrollAsync(at: pt, dx: dx, dy: dy, guard: guardObj)
@@ -2397,17 +2748,27 @@ public final class AgentSession {
                         AXInspector.shared.invalidateCache()
                         let nextGen = actionGate.advanceGeneration(reason: "drag")
                         let (changed, postJPEG) = await capturePostActionFrame(beforeThumbnail: beforeThumb, timeoutMs: 650)
-                        attachedJPEG = postJPEG
+                        let (outboundPostJPEG, pointerMarkerHint) = Self.prepareOutboundPointerMarker(
+                            postFrame: latestFrame,
+                            postJPEG: postJPEG,
+                            screenPoint: b,
+                            enabled: config.pointerMarkerEnabled
+                        )
+                        attachedJPEG = outboundPostJPEG
                         logScreenChanged = changed
                         if let postJPEG {
                             postFrameRelPath = activeSessionRecorder?.saveStepFrame(step: currentStep, phase: .post, jpegData: postJPEG, action: name)?.relativePath
                         }
-                        resultDict = [
+                        var dragResult: [String: Any] = [
                             "ok": true,
                             "screen_changed": changed,
                             "frame_generation": nextGen,
                             "frontmost_app": currentFrontmostApp().name
                         ]
+                        if let pointerMarkerHint {
+                            dragResult["pointer_marker"] = pointerMarkerHint
+                        }
+                        resultDict = dragResult
                     } else {
                         resultDict = ["ok": false, "error": "无法解析拖拽起点或终点"]
                     }
@@ -2473,8 +2834,16 @@ public final class AgentSession {
 
             case "menu_action":
                 let path = (args["path"] as? [String]) ?? []
+                let requestedApp = (args["app"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
                 let beforeThumb = latestFrame?.thumbnail
                 telemetry.markClock(.action)
+                if let requestedApp, !requestedApp.isEmpty,
+                   !currentFrontmostApp().name.lowercased().contains(requestedApp.lowercased()) {
+                    _ = await DesktopActions.performOffMain {
+                        AXInspector.shared.focusWindow(appName: requestedApp, titleContains: nil)
+                    }
+                    try? await Task.sleep(nanoseconds: 120_000_000)
+                }
                 let res = await DesktopActions.performOffMain {
                     AXInspector.shared.triggerMenuAction(path: path)
                 }
@@ -2599,6 +2968,11 @@ public final class AgentSession {
             case "clear_highlights":
                 state.clearHighlights()
                 resultDict = ["ok": true]
+
+            case "clear_annotations":
+                state.clearHighlights()
+                state.clearShapes()
+                resultDict = ["ok": true, "cleared": true]
 
             case "draw_shape":
                 let clearExisting = (args["clear_existing"] as? Bool) ?? (args["clear"] as? Bool) ?? false
@@ -2991,12 +3365,26 @@ public final class AgentSession {
             durationMs: ms
         )
 
-        try? await realtime.sendToolOutput(
-            callID: callID,
-            outputJSON: outJSON,
-            attachedJPEG: attachedJPEG,
-            triggerResponse: false
-        )
+        if call.isWire {
+            wireExecutedResults.append(
+                WireCommandResult(
+                    rawLine: call.rawWireLine ?? name,
+                    toolName: name,
+                    ok: ok,
+                    summaryJSON: String(outJSON.prefix(1200))
+                )
+            )
+            if let jpg = attachedJPEG {
+                wireLatestPostActionJPEG = jpg
+            }
+        } else {
+            try? await realtime.sendToolOutput(
+                callID: callID,
+                outputJSON: outJSON,
+                attachedJPEG: attachedJPEG,
+                triggerResponse: false
+            )
+        }
         if attachedJPEG != nil, let frame = latestFrame {
             let trigger: VisionFrameTrigger = (name == "see_screen") ? .explicitSniper : .postActionSettled
             _ = await visionPipeline.recordExternalFrameSent(
@@ -3044,6 +3432,7 @@ public final class AgentSession {
             let shapeName = (args["shape"] as? String) ?? "图形"
             return "绘制 \(shapeName)"
         case "clear_shapes": return "清除屏幕图形"
+        case "clear_annotations": return "清除屏幕标注"
         case "search_memory": return "检索本地记忆…"
         case "save_memory": return "保存本地记忆…"
         case "task_create": return "创建任务…"
