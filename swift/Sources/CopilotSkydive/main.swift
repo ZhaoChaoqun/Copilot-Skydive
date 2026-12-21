@@ -1,6 +1,24 @@
 import AppKit
 import Foundation
 
+public enum AppLifecycle {
+    /// Regular activation policy so Copilot Skydive appears in the macOS Dock (matching native ChatGPT Skydive),
+    /// while non-activating floating panels + `ExternalAppTracker` keep focus on the user's active external app.
+    public static let activationPolicy: NSApplication.ActivationPolicy = .regular
+
+    @MainActor
+    public static func handleDockReopen(state: AppState, composerPanel: ComposerPanelController) {
+        if !composerPanel.isPanelVisible {
+            composerPanel.show()
+        } else if !state.isExpanded {
+            state.isExpanded = true
+            composerPanel.show()
+        } else {
+            composerPanel.show()
+        }
+    }
+}
+
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private let state = AppState()
@@ -20,8 +38,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        // Accessory app: lives in menu bar + floating Liquid Glass overlays (no Dock icon clutter)
-        NSApp.setActivationPolicy(.accessory)
+        // Show in the macOS Dock (like native ChatGPT Skydive) while keeping floating overlays non-activating
+        NSApp.setActivationPolicy(AppLifecycle.activationPolicy)
         ExternalAppTracker.shared.startObserving()
 
         session = AgentSession(state: state)
@@ -33,7 +51,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         // Wire callbacks between UI panels and single-process AgentSession
         state.onToggleVoice = { [weak self] in
-            self?.session.toggleListening()
+            guard let self else { return }
+            self.composerPanel.show()
+            self.session.toggleListening()
         }
         state.onToggleMute = { [weak self] in
             self?.session.toggleMute()
@@ -49,6 +69,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         state.onReleaseFocus = { [weak self] in
             self?.composerPanel.releaseFocusAndRestoreExternalApp()
+        }
+        state.onDismissOverlay = { [weak self] in
+            guard let self else { return }
+            if self.state.isVoiceActive {
+                self.session.stopVoiceSession()
+            }
+            self.composerPanel.hide()
         }
         state.onOpenNotes = { [weak self] in
             self?.notesWindow.show()
@@ -100,6 +127,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
         }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if let composerPanel {
+            AppLifecycle.handleDockReopen(state: state, composerPanel: composerPanel)
+        }
+        return true
     }
 
     func applicationWillTerminate(_ notification: Notification) {

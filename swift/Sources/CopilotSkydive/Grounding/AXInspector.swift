@@ -235,7 +235,9 @@ public final class AXInspector: @unchecked Sendable {
     private var cachedElements: [UIElementInfo] = []
     private var cachedPID: pid_t = 0
     private var cachedAt: CFAbsoluteTime = 0
+    private var enabledAccessibilityPIDs: Set<pid_t> = []
     private let cacheTTL: CFAbsoluteTime = 4.0
+    private let sparseElementThreshold: Int = 6
 
     private static let interactiveRoles: Set<String> = [
         "AXButton", "AXTextField", "AXTextArea", "AXSearchField", "AXComboBox",
@@ -266,10 +268,42 @@ public final class AXInspector: @unchecked Sendable {
         return (app.name, app.bundleID, app.pid)
     }
 
-    private func enableAppAccessibility(_ appEl: AXUIElement) {
+    /// Returns the screen-coordinate bounding rectangle of the focused/main window
+    /// for `pid` (defaulting to the active external frontmost app), falling back to
+    /// the topmost layer-0 window for that PID from `listWindows()`.
+    public func activeWindowFrame(pid: pid_t? = nil) -> CGRect? {
+        let targetPID = pid ?? frontmostApp().pid
+        guard targetPID > 0, !ExternalAppTracker.shared.isSelfApp(pid: targetPID) else { return nil }
+
+        if AXIsProcessTrusted() {
+            let appEl = AXUIElementCreateApplication(targetPID)
+            if let win = copyElementAttr(appEl, kAXFocusedWindowAttribute)
+                ?? copyElementAttr(appEl, kAXMainWindowAttribute) {
+                let rect = copyFrame(win)
+                if rect.width >= 60 && rect.height >= 40 {
+                    return rect
+                }
+            }
+        }
+
+        if let fallback = listWindows().first(where: { $0.pid == targetPID }) {
+            return fallback.frame
+        }
+        return nil
+    }
+
+    @discardableResult
+    private func enableAppAccessibility(_ appEl: AXUIElement, pid: pid_t) -> Bool {
         // Enable WebKit/Chromium/Electron/Teams/Slack/VS Code accessibility trees
         AXUIElementSetAttributeValue(appEl, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
         AXUIElementSetAttributeValue(appEl, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        lock.lock()
+        if enabledAccessibilityPIDs.count > 256 {
+            enabledAccessibilityPIDs.removeAll(keepingCapacity: true)
+        }
+        let isFirstEnable = enabledAccessibilityPIDs.insert(pid).inserted
+        lock.unlock()
+        return isFirstEnable
     }
 
     /// Walks the frontmost (or given PID) window AX tree and returns indexed interactive elements.
@@ -287,76 +321,93 @@ public final class AXInspector: @unchecked Sendable {
         lock.unlock()
 
         let appEl = AXUIElementCreateApplication(targetPID)
-        enableAppAccessibility(appEl)
+        let firstEnable = enableAppAccessibility(appEl, pid: targetPID)
 
-        let root: AXUIElement = copyElementAttr(appEl, kAXFocusedWindowAttribute)
-            ?? copyElementAttr(appEl, kAXMainWindowAttribute)
-            ?? appEl
+        func collectElements() -> [UIElementInfo] {
+            let root: AXUIElement = copyElementAttr(appEl, kAXFocusedWindowAttribute)
+                ?? copyElementAttr(appEl, kAXMainWindowAttribute)
+                ?? appEl
 
-        let focusedEl = copyElementAttr(appEl, kAXFocusedUIElementAttribute)
-        var results: [UIElementInfo] = []
-        var visited = 0
-        let maxVisit = 2500
-        let deadline = CFAbsoluteTimeGetCurrent() + 0.80
+            let focusedEl = copyElementAttr(appEl, kAXFocusedUIElementAttribute)
+            var results: [UIElementInfo] = []
+            var visited = 0
+            let maxVisit = 2500
+            let deadline = CFAbsoluteTimeGetCurrent() + 0.80
 
-        func walk(_ el: AXUIElement, depth: Int) {
-            if results.count >= maxElements || visited >= maxVisit || depth > 22 || CFAbsoluteTimeGetCurrent() > deadline {
-                return
-            }
-            visited += 1
+            func walk(_ el: AXUIElement, depth: Int) {
+                if results.count >= maxElements || visited >= maxVisit || depth > 22 || CFAbsoluteTimeGetCurrent() > deadline {
+                    return
+                }
+                visited += 1
 
-            let role = copyStringAttr(el, kAXRoleAttribute) ?? ""
-            let subrole = copyStringAttr(el, kAXSubroleAttribute) ?? ""
-            let title = copyStringAttr(el, kAXTitleAttribute) ?? ""
-            let desc = copyStringAttr(el, kAXDescriptionAttribute) ?? ""
-            let placeholder = copyStringAttr(el, kAXPlaceholderValueAttribute) ?? ""
-            let val = copyStringAttr(el, kAXValueAttribute) ?? ""
-            let frame = copyFrame(el)
+                let role = copyStringAttr(el, kAXRoleAttribute) ?? ""
+                let subrole = copyStringAttr(el, kAXSubroleAttribute) ?? ""
+                let title = copyStringAttr(el, kAXTitleAttribute) ?? ""
+                let desc = copyStringAttr(el, kAXDescriptionAttribute) ?? ""
+                let placeholder = copyStringAttr(el, kAXPlaceholderValueAttribute) ?? ""
+                let val = copyStringAttr(el, kAXValueAttribute) ?? ""
+                let frame = copyFrame(el)
 
-            let combinedLabel = [title, desc, placeholder]
-                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                .first(where: { !$0.isEmpty }) ?? ""
+                let combinedLabel = [title, desc, placeholder]
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .first(where: { !$0.isEmpty }) ?? ""
 
-            let isUsefulRole = Self.interactiveRoles.contains(role)
-            let onScreen = frame.width >= 4 && frame.height >= 4 && (displayRect == nil || frame.intersects(displayRect!))
+                let isUsefulRole = Self.interactiveRoles.contains(role)
+                let onScreen = frame.width >= 4 && frame.height >= 4 && (displayRect == nil || frame.intersects(displayRect!))
 
-            if isUsefulRole && onScreen && (!combinedLabel.isEmpty || !val.isEmpty || role == "AXTextField" || role == "AXTextArea" || role == "AXSearchField") {
-                // Skip giant container static text unless actionable
-                let isEditable = (role == "AXTextField" || role == "AXTextArea" || role == "AXSearchField" || role == "AXComboBox")
-                if role != "AXStaticText" || (!combinedLabel.isEmpty || !val.isEmpty) {
-                    if role != "AXWebArea" {
-                        let isFocused = focusedEl != nil && CFEqual(el, focusedEl!)
-                        let enabled = copyBoolAttr(el, kAXEnabledAttribute) ?? true
-                        let displayLabel = combinedLabel.isEmpty ? String(val.prefix(80)) : String(combinedLabel.prefix(80))
-                        let displayVal = isEditable ? String(val.prefix(60)) : ""
-                        results.append(UIElementInfo(
-                            id: results.count + 1,
-                            role: role,
-                            subrole: subrole,
-                            label: displayLabel,
-                            value: displayVal,
-                            frame: frame,
-                            focused: isFocused,
-                            enabled: enabled
-                        ))
+                if isUsefulRole && onScreen && (!combinedLabel.isEmpty || !val.isEmpty || role == "AXTextField" || role == "AXTextArea" || role == "AXSearchField") {
+                    // Skip giant container static text unless actionable
+                    let isEditable = (role == "AXTextField" || role == "AXTextArea" || role == "AXSearchField" || role == "AXComboBox")
+                    if role != "AXStaticText" || (!combinedLabel.isEmpty || !val.isEmpty) {
+                        if role != "AXWebArea" {
+                            let isFocused = focusedEl != nil && CFEqual(el, focusedEl!)
+                            let enabled = copyBoolAttr(el, kAXEnabledAttribute) ?? true
+                            let displayLabel = combinedLabel.isEmpty ? String(val.prefix(80)) : String(combinedLabel.prefix(80))
+                            let displayVal = isEditable ? String(val.prefix(60)) : ""
+                            results.append(UIElementInfo(
+                                id: results.count + 1,
+                                role: role,
+                                subrole: subrole,
+                                label: displayLabel,
+                                value: displayVal,
+                                frame: frame,
+                                focused: isFocused,
+                                enabled: enabled
+                            ))
+                        }
+                    }
+                }
+
+                for child in copyChildren(el) {
+                    walk(child, depth: depth + 1)
+                    if results.count >= maxElements || visited >= maxVisit || CFAbsoluteTimeGetCurrent() > deadline {
+                        break
                     }
                 }
             }
 
-            for child in copyChildren(el) {
-                walk(child, depth: depth + 1)
-                if results.count >= maxElements || visited >= maxVisit || CFAbsoluteTimeGetCurrent() > deadline {
-                    break
-                }
-            }
+            walk(root, depth: 0)
+            return results
         }
 
-        walk(root, depth: 0)
+        var results = collectElements()
+
+        // Electron / Chromium / WebView2 apps (Teams, VS Code, Slack) materialize their accessibility DOM
+        // asynchronously after `AXManualAccessibility` is enabled for the first time. Give them ~90ms once.
+        if firstEnable && results.count <= sparseElementThreshold && !Thread.isMainThread {
+            usleep(90_000)
+            let retried = collectElements()
+            if retried.count > results.count {
+                results = retried
+            }
+        }
 
         lock.lock()
         cachedElements = results
         cachedPID = targetPID
-        cachedAt = CFAbsoluteTimeGetCurrent()
+        // Avoid caching empty/sparse trees for the full 4s TTL so Electron apps get re-inspected fresh,
+        // while keeping `cachedElements` available for immediate `cachedElement(byID:)` lookups.
+        cachedAt = results.count > sparseElementThreshold ? CFAbsoluteTimeGetCurrent() : 0
         lock.unlock()
 
         return results
@@ -381,7 +432,7 @@ public final class AXInspector: @unchecked Sendable {
         guard targetPID > 0, !ExternalAppTracker.shared.isSelfApp(pid: targetPID) else { return "" }
 
         let appEl = AXUIElementCreateApplication(targetPID)
-        enableAppAccessibility(appEl)
+        enableAppAccessibility(appEl, pid: targetPID)
         let root = copyElementAttr(appEl, kAXFocusedWindowAttribute)
             ?? copyElementAttr(appEl, kAXMainWindowAttribute)
             ?? appEl

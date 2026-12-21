@@ -193,7 +193,9 @@ public final class CloudGrounder: @unchecked Sendable {
         width: Int,
         height: Int,
         isZoomCrop: Bool = false,
-        excludeCoords: [CGPoint] = []
+        excludeCoords: [CGPoint] = [],
+        frontmostApp: String? = nil,
+        activeWindowImageRect: CGRect? = nil
     ) -> String {
         let base: String
         if isZoomCrop {
@@ -209,11 +211,30 @@ public final class CloudGrounder: @unchecked Sendable {
             Read the grid lines carefully and pay close attention to spatial words (left/right/top/bottom, mini calendar vs main grid, etc.).
             """
         }
-        var extra = ""
+
+        var contextLines: [String] = []
+        let cleanApp = frontmostApp?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !cleanApp.isEmpty && cleanApp != "Unknown" {
+            contextLines.append("Active frontmost app: \(cleanApp).")
+        }
+        if !isZoomCrop, let winRect = activeWindowImageRect, winRect.width >= 20, winRect.height >= 20 {
+            let x0 = max(0, Int(floor(winRect.minX)))
+            let y0 = max(0, Int(floor(winRect.minY)))
+            let x1 = min(width, Int(ceil(winRect.maxX)))
+            let y1 = min(height, Int(ceil(winRect.maxY)))
+            contextLines.append("Active window region in screenshot pixels: x in [\(x0), \(x1)], y in [\(y0), \(y1)].")
+        }
+        if !isZoomCrop && !ElementGrounder.targetsSystemChrome(target) {
+            contextLines.append(
+                "IMPORTANT: Unless the target explicitly asks for the macOS Dock, Desktop, Menu bar, or switching to another application, NEVER click icons in the macOS Dock along the bottom edge of the screen — always look inside the active frontmost app window first. Note that UI labels may be in Chinese, English, or icon-only (for example, \"Calendar\" may match a \"Calendar\" button, a \"日历\" button, or a sidebar calendar icon inside the active app)."
+            )
+        }
         if !excludeCoords.isEmpty {
             let pts = excludeCoords.map { "(\(Int(round($0.x))), \(Int(round($0.y))))" }.joined(separator: ", ")
-            extra = "\nCRITICAL: Previous clicks near \(pts) had NO effect. Do NOT return a coordinate within 20px of those points — pick a different clickable spot for the target."
+            contextLines.append("CRITICAL: Previous clicks near \(pts) had NO effect or clicked the wrong app. Do NOT return a coordinate within 20px of those points — pick a different clickable spot for the target.")
         }
+
+        let extra = contextLines.isEmpty ? "" : "\n" + contextLines.joined(separator: "\n")
         return base + extra + "\nReply with ONLY valid JSON: {\"x\": <int>, \"y\": <int>}. If truly not visible, reply {\"x\": -1, \"y\": -1}."
     }
 
@@ -244,6 +265,8 @@ public final class CloudGrounder: @unchecked Sendable {
         in image: CGImage,
         refine: Bool = false,
         excludeCoords: [CGPoint] = [],
+        frontmostApp: String? = nil,
+        activeWindowImageRect: CGRect? = nil,
         telemetry: TelemetryLogger = .shared
     ) async -> Result? {
         let deployments = Self.resolveDeployments(from: config.grounderDeployment)
@@ -257,7 +280,9 @@ public final class CloudGrounder: @unchecked Sendable {
                     image: image,
                     target: target,
                     isZoomCrop: false,
-                    excludeCoords: excludeCoords
+                    excludeCoords: excludeCoords,
+                    frontmostApp: frontmostApp,
+                    activeWindowImageRect: activeWindowImageRect
                 ) else {
                     continue
                 }
@@ -285,7 +310,9 @@ public final class CloudGrounder: @unchecked Sendable {
                             image: zoomed,
                             target: target,
                             isZoomCrop: true,
-                            excludeCoords: cropExcludes
+                            excludeCoords: cropExcludes,
+                            frontmostApp: frontmostApp,
+                            activeWindowImageRect: nil
                         ) {
                             finalPoint = Self.mapZoomedPoint(fine, cropRect: cropRect, zoom: zoom)
                             didRefine = true
@@ -325,7 +352,9 @@ public final class CloudGrounder: @unchecked Sendable {
         image: CGImage,
         target: String,
         isZoomCrop: Bool,
-        excludeCoords: [CGPoint]
+        excludeCoords: [CGPoint],
+        frontmostApp: String?,
+        activeWindowImageRect: CGRect?
     ) async throws -> CGPoint? {
         let gridded = Self.drawRulerGrid(on: image, step: 100) ?? image
         guard let jpeg = Self.encodeJPEG(gridded, quality: 0.88) else { return nil }
@@ -335,7 +364,9 @@ public final class CloudGrounder: @unchecked Sendable {
             width: gridded.width,
             height: gridded.height,
             isZoomCrop: isZoomCrop,
-            excludeCoords: excludeCoords
+            excludeCoords: excludeCoords,
+            frontmostApp: frontmostApp,
+            activeWindowImageRect: activeWindowImageRect
         )
 
         let (url, headers) = try await endpointAndHeaders()

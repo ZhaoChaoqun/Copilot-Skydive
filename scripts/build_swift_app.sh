@@ -35,7 +35,7 @@ if [[ -n "$PYTHON_BIN" && -f "$PROJECT_DIR/scripts/generate_icon.py" ]]; then
     "$PYTHON_BIN" "$PROJECT_DIR/scripts/generate_icon.py" "$RES_DIR/AppIcon.icns" || true
 fi
 
-# 3. Info.plist with TCC usage descriptions, Liquid Glass accessory mode & project .env hint
+# 3. Info.plist with TCC usage descriptions, Dock icon support & project .env hint
 cat > "$CONTENTS/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -65,8 +65,6 @@ cat > "$CONTENTS/Info.plist" <<EOF
     <string>${PROJECT_DIR}</string>
     <key>LSMinimumSystemVersion</key>
     <string>15.0</string>
-    <key>LSUIElement</key>
-    <true/>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSMicrophoneUsageDescription</key>

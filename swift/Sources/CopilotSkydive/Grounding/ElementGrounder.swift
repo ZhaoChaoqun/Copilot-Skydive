@@ -43,6 +43,32 @@ public enum ElementGrounder {
         }
     }
 
+    /// Returns `true` when `query` explicitly refers to macOS system chrome (Dock, Desktop, Menu bar, etc.)
+    /// so window-preference bonuses/penalties and anti-Dock guards stay out of the way.
+    public static func targetsSystemChrome(_ query: String) -> Bool {
+        let q = query.lowercased()
+        let chromeKeywords = [
+            "dock", "程序坞", "desktop", "桌面", "menu bar", "menubar", "菜单栏",
+            "status bar", "状态栏", "control center", "控制中心", "spotlight",
+            "apple menu", "notification center", "通知中心"
+        ]
+        return chromeKeywords.contains { q.contains($0) }
+    }
+
+    /// Maps a screen-space rectangle into clamped screenshot image pixel coordinates.
+    public static func screenRectToImageRect(_ screenRect: CGRect, geometry: DisplayGeometry) -> CGRect? {
+        let clipped = screenRect.intersection(geometry.screenRect)
+        guard !clipped.isNull, clipped.width >= 20, clipped.height >= 20 else { return nil }
+        let tl = geometry.toImage(screenX: clipped.minX, screenY: clipped.minY)
+        let br = geometry.toImage(screenX: clipped.maxX, screenY: clipped.maxY)
+        let x0 = max(0.0, min(Double(geometry.imageWidth), tl.x))
+        let y0 = max(0.0, min(Double(geometry.imageHeight), tl.y))
+        let x1 = max(x0, min(Double(geometry.imageWidth), br.x))
+        let y1 = max(y0, min(Double(geometry.imageHeight), br.y))
+        let rect = CGRect(x: x0, y: y0, width: x1 - x0, height: y1 - y0)
+        return (rect.width >= 20 && rect.height >= 20) ? rect : nil
+    }
+
     public static func locate(
         target: String?,
         elementID: Int?,
@@ -50,6 +76,7 @@ public enum ElementGrounder {
         rawY: Double?,
         frame: CapturedFrame,
         pid: pid_t,
+        frontmostAppName: String? = nil,
         escalate: Bool = false,
         excludeCoords: [CGPoint] = [],
         cloudGrounder: CloudGrounder? = nil,
@@ -83,6 +110,15 @@ public enum ElementGrounder {
             return nil
         }
 
+        let resolvedAppName: String = {
+            if let name = frontmostAppName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+                return name
+            }
+            return AXInspector.shared.frontmostApp().name
+        }()
+        let activeWindowScreenRect = AXInspector.shared.activeWindowFrame(pid: pid)
+        let activeWindowImgRect = activeWindowScreenRect.flatMap { screenRectToImageRect($0, geometry: frame.geometry) }
+
         // Escalated path: bypass local guesses and go directly to Cloud VLM with 2.5x zoom refine + excludeCoords
         if escalate, let cloud = cloudGrounder, cloud.isConfigured {
             if let vlm = await cloud.locate(
@@ -90,6 +126,8 @@ public enum ElementGrounder {
                 in: frame.cgImage,
                 refine: true,
                 excludeCoords: excludeCoords,
+                frontmostApp: resolvedAppName,
+                activeWindowImageRect: activeWindowImgRect,
                 telemetry: telemetry
             ) {
                 let screenPt = frame.geometry.toScreen(imgX: vlm.imagePoint.x, imgY: vlm.imagePoint.y)
@@ -102,8 +140,12 @@ public enum ElementGrounder {
         let hints = parseSpatialHints(query)
         let screenExcludes = excludeCoords.map { frame.geometry.toScreen(imgX: $0.x, imgY: $0.y) }
 
-        // 2. AX tree match (ultra-fast, sub-millisecond on cached tree)
-        let axElements = AXInspector.shared.inspectUI(pid: pid, displayRect: frame.geometry.screenRect)
+        // 2. AX tree match (run off MainActor/cooperative pool so Electron first-enable retry never stalls)
+        let axElements: [UIElementInfo] = await withCheckedContinuation { cont in
+            DispatchQueue.global(qos: .userInitiated).async {
+                cont.resume(returning: AXInspector.shared.inspectUI(pid: pid, displayRect: frame.geometry.screenRect))
+            }
+        }
         if let bestAX = rankAXElements(
             axElements,
             needle: needle,
@@ -128,14 +170,16 @@ public enum ElementGrounder {
             )
         }
 
-        // 3. Apple Vision OCR match (Neural Engine accelerated)
+        // 3. Apple Vision OCR match (Neural Engine accelerated, prioritizing active frontmost window)
         let ocrBlocks = await VisionOCR.recognize(in: frame.cgImage, fast: false)
         if let bestOCR = rankOCRBlocks(
             ocrBlocks,
             needle: needle,
             hints: hints,
             geo: frame.geometry,
-            excludeImagePoints: excludeCoords
+            excludeImagePoints: excludeCoords,
+            activeWindowImageRect: activeWindowImgRect,
+            fullQuery: query
         ) {
             let screenPt = frame.geometry.toScreen(imgX: bestOCR.center.x, imgY: bestOCR.center.y)
             let tl = frame.geometry.toScreen(imgX: bestOCR.imageRect.minX, imgY: bestOCR.imageRect.minY)
@@ -160,6 +204,8 @@ public enum ElementGrounder {
                 in: frame.cgImage,
                 refine: useRefine,
                 excludeCoords: excludeCoords,
+                frontmostApp: resolvedAppName,
+                activeWindowImageRect: activeWindowImgRect,
                 telemetry: telemetry
             ) {
                 let screenPt = frame.geometry.toScreen(imgX: vlm.imagePoint.x, imgY: vlm.imagePoint.y)
@@ -375,10 +421,15 @@ public enum ElementGrounder {
         hints: SpatialHints,
         geo: DisplayGeometry,
         excludeImagePoints: [CGPoint] = [],
-        ambiguityMargin: Double = 8.0
+        ambiguityMargin: Double = 8.0,
+        activeWindowImageRect: CGRect? = nil,
+        fullQuery: String = ""
     ) -> OCRBlock? {
         let trimmedNeedle = needle.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedNeedle.isEmpty else { return nil }
+
+        let preferActiveWindow = activeWindowImageRect != nil
+            && !targetsSystemChrome(fullQuery.isEmpty ? trimmedNeedle : fullQuery)
 
         var scored: [(block: OCRBlock, score: Double)] = []
         for b in blocks {
@@ -393,6 +444,15 @@ public enum ElementGrounder {
             if hints.right { score += nx * 18.0 }
             if hints.top { score += (1.0 - ny) * 18.0 }
             if hints.bottom { score += ny * 18.0 }
+
+            if preferActiveWindow, let winRect = activeWindowImageRect {
+                if winRect.contains(b.center) {
+                    score += 14.0
+                } else {
+                    // Demote text outside the active window, especially along the bottom macOS Dock strip
+                    score -= (ny > 0.88 ? 28.0 : 20.0)
+                }
+            }
 
             scored.append((b, score))
         }

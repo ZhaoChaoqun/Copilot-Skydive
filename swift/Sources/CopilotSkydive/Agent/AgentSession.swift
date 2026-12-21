@@ -22,6 +22,8 @@ public final class AgentSession {
     private let audio: AudioCaptureEngine
     private let captureFrameHook: (@Sendable (Bool) async -> CapturedFrame?)?
     private let testToolHook: (@Sendable (String, [String: Any]) async -> [String: Any]?)?
+    private let micPermissionHook: (@Sendable () async -> Bool)?
+    private let audioStartHook: (@Sendable () throws -> Void)?
 
     private var activeTurnTask: Task<Void, Never>?
     private var toolRunnerTask: Task<Void, Never>?
@@ -50,7 +52,9 @@ public final class AgentSession {
         cloudGrounder: CloudGrounder? = nil,
         telemetry: TelemetryLogger = .shared,
         captureFrameHook: (@Sendable (Bool) async -> CapturedFrame?)? = nil,
-        testToolHook: (@Sendable (String, [String: Any]) async -> [String: Any]?)? = nil
+        testToolHook: (@Sendable (String, [String: Any]) async -> [String: Any]?)? = nil,
+        micPermissionHook: (@Sendable () async -> Bool)? = nil,
+        audioStartHook: (@Sendable () throws -> Void)? = nil
     ) {
         self.state = state
         self.config = config
@@ -60,6 +64,8 @@ public final class AgentSession {
         self.telemetry = telemetry
         self.captureFrameHook = captureFrameHook
         self.testToolHook = testToolHook
+        self.micPermissionHook = micPermissionHook
+        self.audioStartHook = audioStartHook
         self.audio = AudioCaptureEngine()
 
         // Wire audio level -> Metal shader orb amplitude at 60fps
@@ -88,6 +94,13 @@ public final class AgentSession {
         }
     }
 
+    private func setVoiceLiveActive(_ active: Bool) {
+        isVoiceLiveActive = active
+        if state.isVoiceActive != active {
+            state.isVoiceActive = active
+        }
+    }
+
     public func toggleMute() {
         state.isMuted.toggle()
         audio.setMuted(state.isMuted)
@@ -102,22 +115,36 @@ public final class AgentSession {
 
     public func startVoiceSession() {
         GlassChimes.shared.play(.start)
+        // Always leave text composing mode and expand the pill so the user immediately sees
+        // live listening feedback & waveform reactivity instead of a covered TextField.
+        if state.isTextComposing {
+            state.isTextComposing = false
+            state.onReleaseFocus?()
+        }
+        state.isExpanded = true
         state.phase = .listening
         state.isMuted = false
         state.statusText = "正在连接语音引擎…"
         state.lastError = nil
-        isVoiceLiveActive = true
+        setVoiceLiveActive(true)
 
-        ScreenCaptureManager.shared.warmUp()
+        if audioStartHook == nil {
+            ScreenCaptureManager.shared.warmUp()
+        }
         logSessionStartIfNeeded()
 
         Task {
-            let micOK = await Permissions.requestMicrophoneIfNeeded()
+            let micOK: Bool
+            if let hook = self.micPermissionHook {
+                micOK = await hook()
+            } else {
+                micOK = await Permissions.requestMicrophoneIfNeeded()
+            }
             if !micOK {
                 state.phase = .idle
                 state.lastError = "麦克风权限未开启"
                 state.statusText = "需要麦克风权限"
-                isVoiceLiveActive = false
+                setVoiceLiveActive(false)
                 return
             }
 
@@ -126,14 +153,21 @@ public final class AgentSession {
                 if !(await realtime.connected()) {
                     try await realtime.connect()
                 }
-                try audio.start()
-                state.phase = .listening
-                state.statusText = "正在聆听…"
+                if let hook = self.audioStartHook {
+                    try hook()
+                } else {
+                    try audio.start()
+                }
+                if isVoiceLiveActive {
+                    state.phase = state.isMuted ? .muted : .listening
+                    state.statusText = state.isMuted ? "已静音" : "正在聆听…"
+                }
             } catch {
+                audio.stop()
                 state.phase = .idle
                 state.lastError = error.localizedDescription
                 state.statusText = "连接失败"
-                isVoiceLiveActive = false
+                setVoiceLiveActive(false)
                 telemetry.logError(error.localizedDescription, context: "startVoiceSession")
             }
         }
@@ -141,7 +175,7 @@ public final class AgentSession {
 
     public func stopVoiceSession() {
         GlassChimes.shared.play(.stop)
-        isVoiceLiveActive = false
+        setVoiceLiveActive(false)
         audio.stop()
         cancelExecutionTasks()
         state.audioRMS = 0
@@ -230,6 +264,7 @@ public final class AgentSession {
 
     public func shutdown() {
         cancelExecutionTasks()
+        setVoiceLiveActive(false)
         audio.stop()
         ScreenCaptureManager.shared.stopStream()
         Task { await realtime.disconnect() }
@@ -307,7 +342,7 @@ public final class AgentSession {
             if isVoiceLiveActive {
                 state.statusText = "连接中断：\(reason)"
                 state.phase = .idle
-                isVoiceLiveActive = false
+                setVoiceLiveActive(false)
                 audio.stop()
             }
             telemetry.logEvent("realtime.disconnected", fields: ["reason": reason])
@@ -604,6 +639,7 @@ public final class AgentSession {
                     break
                 }
                 let front = AXInspector.shared.frontmostApp()
+                let beforeApp = front.name
                 let targetKey = (target ?? elID.map { "#\($0)" } ?? "")
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                     .lowercased()
@@ -618,6 +654,7 @@ public final class AgentSession {
                     rawY: ry,
                     frame: frame,
                     pid: front.pid,
+                    frontmostAppName: beforeApp,
                     escalate: shouldEscalate,
                     excludeCoords: excludeCoords,
                     cloudGrounder: cloudGrounder,
@@ -654,29 +691,23 @@ public final class AgentSession {
                     attachedJPEG = postJPEG
                     logScreenChanged = changed
 
-                    if !changed && !targetKey.isEmpty {
-                        let imgPt = frame.geometry.toImage(screenX: grounded.screenPoint.x, screenY: grounded.screenPoint.y)
-                        var prev = failedClickCoordsByTarget[targetKey] ?? []
-                        prev.append(imgPt)
-                        failedClickCoordsByTarget[targetKey] = prev
-                    } else if changed && !targetKey.isEmpty {
-                        failedClickCoordsByTarget.removeValue(forKey: targetKey)
-                    }
-
-                    var res: [String: Any] = [
-                        "ok": true,
-                        "source": grounded.source,
-                        "screen_x": Int(grounded.screenPoint.x),
-                        "screen_y": Int(grounded.screenPoint.y),
-                        "hit_element": hitDesc ?? "",
-                        "screen_changed": changed,
-                        "frontmost_app": AXInspector.shared.frontmostApp().name
-                    ]
-                    if !changed {
-                        res["no_effect"] = true
-                        res["hint"] = "Click produced no visible screen change; retry with escalate=true, a different target, or a keyboard shortcut."
-                    }
-                    resultDict = res
+                    let afterApp = AXInspector.shared.frontmostApp().name
+                    let imgPt = frame.geometry.toImage(screenX: grounded.screenPoint.x, screenY: grounded.screenPoint.y)
+                    let normalizedY = imgPt.y / Double(max(1, frame.geometry.imageHeight))
+                    let outcome = Self.evaluateClickOutcome(
+                        source: grounded.source,
+                        screenPoint: grounded.screenPoint,
+                        imagePoint: imgPt,
+                        normalizedY: normalizedY,
+                        hitDesc: hitDesc ?? "",
+                        screenChanged: changed,
+                        beforeApp: beforeApp,
+                        afterApp: afterApp,
+                        target: target,
+                        targetKey: targetKey,
+                        failedCoordsByTarget: &failedClickCoordsByTarget
+                    )
+                    resultDict = outcome
                 } else {
                     resultDict = ["ok": false, "error": "未能定位目标元素：\(target ?? "unknown")"]
                 }
@@ -734,6 +765,7 @@ public final class AgentSession {
                         rawY: nil,
                         frame: frame,
                         pid: front.pid,
+                        frontmostAppName: front.name,
                         cloudGrounder: cloudGrounder,
                         telemetry: telemetry
                     ))?.screenPoint
@@ -761,6 +793,7 @@ public final class AgentSession {
                         rawY: (args["from_y"] as? NSNumber)?.doubleValue,
                         frame: frame,
                         pid: front.pid,
+                        frontmostAppName: front.name,
                         cloudGrounder: cloudGrounder,
                         telemetry: telemetry
                     )
@@ -771,6 +804,7 @@ public final class AgentSession {
                         rawY: (args["to_y"] as? NSNumber)?.doubleValue,
                         frame: frame,
                         pid: front.pid,
+                        frontmostAppName: front.name,
                         cloudGrounder: cloudGrounder,
                         telemetry: telemetry
                     )
@@ -898,6 +932,7 @@ public final class AgentSession {
                         rawY: nil,
                         frame: frame,
                         pid: front.pid,
+                        frontmostAppName: front.name,
                         cloudGrounder: cloudGrounder,
                         telemetry: telemetry
                     ) {
@@ -981,6 +1016,91 @@ public final class AgentSession {
         case "highlight": return "标注屏幕区域"
         default: return "执行 \(name)…"
         }
+    }
+
+    // MARK: - Click outcome & unexpected app-switch detection
+
+    /// Returns `true` when clicking changed the frontmost application unexpectedly (e.g. hitting a macOS Dock icon
+    /// or stray background window while operating inside `beforeApp`).
+    public nonisolated static func isUnexpectedAppSwitch(
+        beforeApp: String,
+        afterApp: String,
+        target: String?,
+        normalizedY: Double
+    ) -> Bool {
+        let before = beforeApp.trimmingCharacters(in: .whitespacesAndNewlines)
+        let after = afterApp.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !before.isEmpty, !after.isEmpty, before != "Unknown", after != "Unknown" else {
+            return false
+        }
+        if before.caseInsensitiveCompare(after) == .orderedSame {
+            return false
+        }
+
+        let t = (target ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if ElementGrounder.targetsSystemChrome(t) {
+            return false
+        }
+
+        // If the user/agent explicitly named the destination app AND the click did NOT land in the
+        // bottom macOS Dock strip, treat it as an intentional cross-window click (e.g. side-by-side window).
+        if !t.isEmpty,
+           t.localizedCaseInsensitiveContains(after),
+           normalizedY <= 0.88 {
+            return false
+        }
+
+        return true
+    }
+
+    public nonisolated static func evaluateClickOutcome(
+        source: String,
+        screenPoint: CGPoint,
+        imagePoint: CGPoint,
+        normalizedY: Double,
+        hitDesc: String,
+        screenChanged: Bool,
+        beforeApp: String,
+        afterApp: String,
+        target: String?,
+        targetKey: String,
+        failedCoordsByTarget: inout [String: [CGPoint]]
+    ) -> [String: Any] {
+        let unexpectedSwitch = isUnexpectedAppSwitch(
+            beforeApp: beforeApp,
+            afterApp: afterApp,
+            target: target,
+            normalizedY: normalizedY
+        )
+
+        if (!screenChanged || unexpectedSwitch) && !targetKey.isEmpty {
+            var prev = failedCoordsByTarget[targetKey] ?? []
+            prev.append(imagePoint)
+            failedCoordsByTarget[targetKey] = prev
+        } else if screenChanged && !unexpectedSwitch && !targetKey.isEmpty {
+            failedCoordsByTarget.removeValue(forKey: targetKey)
+        }
+
+        var res: [String: Any] = [
+            "ok": true,
+            "source": source,
+            "screen_x": Int(screenPoint.x),
+            "screen_y": Int(screenPoint.y),
+            "hit_element": hitDesc,
+            "screen_changed": screenChanged,
+            "frontmost_app": afterApp
+        ]
+
+        if unexpectedSwitch {
+            res["app_switched_unexpectedly"] = true
+            res["previous_app"] = beforeApp
+            res["hint"] = "Click switched focus from \(beforeApp) to \(afterApp) (likely hit Dock or another window). Refocus \(beforeApp), inspect_ui or retry inside \(beforeApp) window with escalate=true, and continue completing the user's original request."
+        } else if !screenChanged {
+            res["no_effect"] = true
+            res["hint"] = "Click produced no visible screen change; retry with escalate=true, a different target, or a keyboard shortcut."
+        }
+
+        return res
     }
 
     private func encodeJSON(_ dict: [String: Any]) -> String {

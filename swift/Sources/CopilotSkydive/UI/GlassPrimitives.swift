@@ -128,7 +128,9 @@ public extension View {
     }
 }
 
-/// Configures window sharing type so screenshots/recordings ignore our overlay unless `SKYDIVE_OVERLAY_CAPTURABLE=1`.
+/// Configures window sharing type so macOS user screenshots (Cmd+Shift+4/5) capture our overlay
+/// by default while `ScreenCaptureManager` excludes our own PID internally via `SCContentFilter`.
+/// Set `SKYDIVE_OVERLAY_CAPTURABLE=0` to hide our windows from all screen capture.
 @MainActor
 public func applyOverlaySharingType(to window: NSWindow) {
     window.sharingType = EnvConfig.shared.overlayCapturable ? .readOnly : .none

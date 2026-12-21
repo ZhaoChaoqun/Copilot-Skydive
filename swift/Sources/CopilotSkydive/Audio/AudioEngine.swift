@@ -35,6 +35,12 @@ public final class AudioCaptureEngine: @unchecked Sendable {
         }
     }
 
+    public var running: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return isRunning
+    }
+
     public func start() throws {
         lock.lock()
         if isRunning {
@@ -46,33 +52,47 @@ public final class AudioCaptureEngine: @unchecked Sendable {
         lock.unlock()
 
         let inputNode = engine.inputNode
-        let inputFormat = inputNode.outputFormat(forBus: 0)
-        guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
-            throw NSError(domain: "CopilotSkydive.Audio", code: -1, userInfo: [
-                NSLocalizedDescriptionKey: "未检测到可用的麦克风输入设备"
-            ])
-        }
+        var tapInstalled = false
+        do {
+            let inputFormat = inputNode.outputFormat(forBus: 0)
+            guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
+                throw NSError(domain: "CopilotSkydive.Audio", code: -1, userInfo: [
+                    NSLocalizedDescriptionKey: "未检测到可用的麦克风输入设备"
+                ])
+            }
 
-        guard let targetFormat = AVAudioFormat(
-            commonFormat: .pcmFormatInt16,
-            sampleRate: Self.targetSampleRate,
-            channels: 1,
-            interleaved: true
-        ), let converter = AVAudioConverter(from: inputFormat, to: targetFormat) else {
-            throw NSError(domain: "CopilotSkydive.Audio", code: -2, userInfo: [
-                NSLocalizedDescriptionKey: "无法初始化 24 kHz PCM16 音频转换器"
-            ])
-        }
+            guard let targetFormat = AVAudioFormat(
+                commonFormat: .pcmFormatInt16,
+                sampleRate: Self.targetSampleRate,
+                channels: 1,
+                interleaved: true
+            ), let converter = AVAudioConverter(from: inputFormat, to: targetFormat) else {
+                throw NSError(domain: "CopilotSkydive.Audio", code: -2, userInfo: [
+                    NSLocalizedDescriptionKey: "无法初始化 24 kHz PCM16 音频转换器"
+                ])
+            }
 
-        // Tap ~40 ms frames for ultra-responsive Metal orb voice reactivity
-        let tapFrames = AVAudioFrameCount(max(512, Int(inputFormat.sampleRate * 0.035)))
-        inputNode.removeTap(onBus: 0)
-        inputNode.installTap(onBus: 0, bufferSize: tapFrames, format: inputFormat) { [weak self] buffer, _ in
-            self?.processInputBuffer(buffer, converter: converter, targetFormat: targetFormat)
-        }
+            // Tap ~40 ms frames for ultra-responsive Metal orb voice reactivity
+            let tapFrames = AVAudioFrameCount(max(512, Int(inputFormat.sampleRate * 0.035)))
+            inputNode.removeTap(onBus: 0)
+            inputNode.installTap(onBus: 0, bufferSize: tapFrames, format: inputFormat) { [weak self] buffer, _ in
+                self?.processInputBuffer(buffer, converter: converter, targetFormat: targetFormat)
+            }
+            tapInstalled = true
 
-        engine.prepare()
-        try engine.start()
+            engine.prepare()
+            try engine.start()
+        } catch {
+            if tapInstalled {
+                inputNode.removeTap(onBus: 0)
+            }
+            engine.stop()
+            lock.lock()
+            isRunning = false
+            pendingPCM.removeAll(keepingCapacity: false)
+            lock.unlock()
+            throw error
+        }
     }
 
     public func stop() {
