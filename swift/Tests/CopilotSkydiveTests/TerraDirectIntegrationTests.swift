@@ -1293,11 +1293,11 @@ final class TerraDirectIntegrationTests: XCTestCase {
         XCTAssertNotNil(truncated, "Telemetry must log wire.batch_truncated_after_app_switch")
     }
 
-    // MARK: - 9. Wire `maxToolSteps` Raised to 24 & Explicit Chinese Notice When Limit Reached
+    // MARK: - 9. Wire `maxToolSteps` Raised to 40, Final Summary-Only Wrap-Up Turn & Fallback Notice
 
     @MainActor
-    func testWireMaxToolStepsDefault24AndSurfacesExplicitChineseNotice() async throws {
-        XCTAssertEqual(AgentSession.defaultMaxToolSteps, 24)
+    func testWireMaxToolStepsDefault40DispatchesFinalSummaryTurnAndIgnoresTools() async throws {
+        XCTAssertEqual(AgentSession.defaultMaxToolSteps, 40)
 
         let eventsURL = makeTelemetryTempFile()
         defer { try? FileManager.default.removeItem(at: eventsURL) }
@@ -1315,11 +1315,13 @@ final class TerraDirectIntegrationTests: XCTestCase {
             "SKYDIVE_POINTER_MARKER": "0"
         ])
 
-        // Model keeps emitting `say` + `wait` without ever issuing `done`; configured cap = 2 steps.
+        // Steps 1 & 2 exhaust maxToolSteps (2) without `done`.
+        // Step 3 is the final summary-only wrap-up turn: any attempted `.tool` command must be ignored,
+        // while the model's multiline `say "..."` + `done` is presented to the user.
         let scripts: [[String]] = [
             try makeWireSSEScript(
                 responseID: "resp_step_1",
-                deltas: ["say 我正在给 Ethan Zhao 发消息。\n", "wait 0.05\n"],
+                deltas: ["say 我正在查看本周三的会议。\n", "wait 0.05\n"],
                 inputTokens: 800,
                 cachedTokens: 0,
                 outputTokens: 12,
@@ -1331,6 +1333,18 @@ final class TerraDirectIntegrationTests: XCTestCase {
                 inputTokens: 850,
                 cachedTokens: 700,
                 outputTokens: 6,
+                reasoningTokens: 0
+            ),
+            try makeWireSSEScript(
+                responseID: "resp_wrapup_3",
+                deltas: [
+                    "click 500 500\n",
+                    #"say "本周三（12月23日）会议：\n- **11:00–11:25** bi-day voice agent dev sync\n- **14:05–15:00** AI Productivity Series - MAI""# + "\n",
+                    "done\n"
+                ],
+                inputTokens: 900,
+                cachedTokens: 750,
+                outputTokens: 30,
                 reasoningTokens: 0
             )
         ]
@@ -1356,7 +1370,114 @@ final class TerraDirectIntegrationTests: XCTestCase {
         )
 
         let frame = try makeCapturedFrame(r: 220, g: 220, b: 220, thumbByte: 100)
-        let doneExp = expectation(description: "Turn stops cleanly with explicit notice at maxToolSteps")
+        let doneExp = expectation(description: "Turn dispatches one summary-only wrap-up turn and finishes cleanly")
+        let executedClicks = ThreadSafeBox<Int>(0)
+
+        let state = AppState()
+        let store = try TaskStore(inMemory: true)
+        let session = AgentSession(
+            state: state,
+            config: cfg,
+            realtime: composite,
+            telemetry: telemetry,
+            taskStore: store,
+            actionGate: ActionGate(),
+            autoSessionRecording: false,
+            captureFrameHook: { _ in frame },
+            clickActionHook: { _, _, _, _ in
+                executedClicks.withLock { $0 += 1 }
+            },
+            frontmostAppHook: { ("Microsoft Teams", "com.microsoft.teams2", 4242) },
+            activeWindowHook: { _ in CGRect(x: 0, y: 0, width: 1280, height: 720) },
+            ensureExternalFocusHook: { true },
+            maxToolSteps: 2
+        )
+        session.onTurnCompleted = { _, _ in
+            doneExp.fulfill()
+        }
+
+        await session.wireRealtimeEventsForTesting()
+        try await composite.connect()
+
+        await mockSTT.emit(.completed(itemID: "cap_turn", transcript: "看看本周三有什么会议"))
+        await fulfillment(of: [doneExp], timeout: 5.0)
+
+        let bodies = try await recorder.decodedBodies()
+        XCTAssertEqual(bodies.count, 3, "Must dispatch exactly one final summary-only continuation turn after reaching maxToolSteps")
+        let wrapUpText = extractAllInputTexts(from: bodies[2])
+        XCTAssertTrue(wrapUpText.contains("[Step budget reached]"), "Wrap-up prompt must signal step budget reached")
+        XCTAssertTrue(wrapUpText.contains("Do NOT emit any more action commands"))
+        XCTAssertEqual(executedClicks.get(), 0, "Any tool command emitted during the wrap-up summary turn must be ignored")
+        XCTAssertTrue(state.streamingAnswer.contains("本周三（12月23日）会议："))
+        XCTAssertTrue(state.streamingAnswer.contains("\n- **11:00–11:25** bi-day voice agent dev sync"))
+        XCTAssertFalse(state.streamingAnswer.contains("已达到本轮最大操作步数"), "Non-empty wrap-up summary must not be overwritten by static fallback")
+        XCTAssertTrue(state.showAnswerPlatter)
+
+        let records = try readTelemetryRecords(from: eventsURL)
+        XCTAssertNotNil(records.first(where: { ($0["name"] as? String) == "wire.max_tool_steps_reached" }))
+        XCTAssertNotNil(records.first(where: { ($0["name"] as? String) == "wire.tool_ignored_in_final_summary" }))
+    }
+
+    @MainActor
+    func testWireMaxToolStepsEmptyFinalSummaryFallsBackToStaticChineseNotice() async throws {
+        let cfg = EnvConfig(values: [
+            "SKYDIVE_BACKEND": "terra-direct",
+            "AZURE_OPENAI_ENDPOINT": "https://demo-terra.cognitiveservices.azure.com",
+            "AZURE_OPENAI_API_KEY": "test-key",
+            "SKYDIVE_POINTER_MARKER": "0"
+        ])
+
+        // Request 3 (wrap-up) emits only an ignored tool + bare `done` (empty streamingBuffer) -> static Chinese fallback.
+        let scripts: [[String]] = [
+            try makeWireSSEScript(
+                responseID: "resp_empty_1",
+                deltas: ["say 我正在处理。\n", "wait 0.05\n"],
+                inputTokens: 700,
+                cachedTokens: 0,
+                outputTokens: 10,
+                reasoningTokens: 0
+            ),
+            try makeWireSSEScript(
+                responseID: "resp_empty_2",
+                deltas: ["wait 0.05\n"],
+                inputTokens: 750,
+                cachedTokens: 600,
+                outputTokens: 6,
+                reasoningTokens: 0
+            ),
+            try makeWireSSEScript(
+                responseID: "resp_empty_wrapup_3",
+                deltas: ["wait 0.05\n", "done\n"],
+                inputTokens: 800,
+                cachedTokens: 650,
+                outputTokens: 6,
+                reasoningTokens: 0
+            )
+        ]
+
+        let recorder = ScriptedTerraRequestRecorder(sseScripts: scripts)
+        let mockSTT = MockAzureTranscriptionTransport()
+        let telemetry = TelemetryLogger(config: cfg, enabledOverride: false)
+        let responses = TerraResponsesClient(
+            config: cfg,
+            model: cfg.terraModel,
+            instructions: TerraVoiceDirectTransport.makeSystemInstructions(config: cfg),
+            reasoningEffort: cfg.terraReasoningEffort,
+            maxRetainedScreenshots: cfg.terraMaxRetainedScreenshots,
+            tools: [],
+            telemetry: telemetry,
+            headersProviderOverride: { ["api-key": "test-key"] },
+            streamExecutorOverride: { req in await recorder.handle(req) }
+        )
+        let composite = TerraVoiceDirectTransport(
+            config: cfg,
+            telemetry: telemetry,
+            transcriptionClient: mockSTT,
+            responsesClient: responses
+        )
+
+        let frame = try makeCapturedFrame(r: 220, g: 220, b: 220, thumbByte: 100)
+        let doneExp = expectation(description: "Empty wrap-up turn falls back to static Chinese max-steps notice")
 
         let state = AppState()
         let store = try TaskStore(inMemory: true)
@@ -1381,20 +1502,17 @@ final class TerraDirectIntegrationTests: XCTestCase {
         await session.wireRealtimeEventsForTesting()
         try await composite.connect()
 
-        await mockSTT.emit(.completed(itemID: "cap_turn", transcript: "一直等"))
+        await mockSTT.emit(.completed(itemID: "cap_empty_wrapup", transcript: "一直等"))
         await fulfillment(of: [doneExp], timeout: 5.0)
 
         let bodies = try await recorder.decodedBodies()
-        XCTAssertEqual(bodies.count, 2, "Must stop after reaching maxToolSteps without dispatching another request")
+        XCTAssertEqual(bodies.count, 3)
         XCTAssertTrue(
             state.streamingAnswer.contains("已达到本轮最大操作步数（2 步）"),
-            "Must replace stale in-progress banner with explicit Chinese notice, got: \(state.streamingAnswer)"
+            "Empty wrap-up turn must fall back to static Chinese max-steps notice, got: \(state.streamingAnswer)"
         )
         XCTAssertTrue(state.showAnswerPlatter)
         XCTAssertEqual(state.statusText, "已达步数上限")
-
-        let records = try readTelemetryRecords(from: eventsURL)
-        XCTAssertNotNil(records.first(where: { ($0["name"] as? String) == "wire.max_tool_steps_reached" }))
     }
 
     // MARK: - 10. Unified End-of-Batch Fresh Screenshot & `inspect_ui` Fresh Full-Screen Capture

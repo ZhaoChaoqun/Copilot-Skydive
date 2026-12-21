@@ -1019,6 +1019,9 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         XCTAssertTrue(wireSpec.contains("zoom x y w h"))
         XCTAssertTrue(wireSpec.contains("inspect_ui"))
         XCTAssertTrue(wireSpec.contains("NEVER emit `done` in the same response as `see_screen`, `zoom`, or `inspect_ui`"))
+        XCTAssertTrue(wireSpec.contains("NEVER emit `see_screen` immediately after `open_app`, `wait`, or another action"))
+        XCTAssertTrue(wireSpec.contains("For overview queries (calendars, lists, tables)"))
+        XCTAssertTrue(wireSpec.contains("one `- ` bullet per item"))
 
         for mode in [CommandProtocolMode.wire, CommandProtocolMode.functionCall] {
             let prompt = ToolSchemas.systemPrompt(protocolMode: mode)
@@ -1027,6 +1030,30 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             XCTAssertTrue(prompt.contains("Niu Zheng"), "Missing surname-first retry cue in \(mode.rawValue)")
             XCTAssertTrue(prompt.contains("Zhen Niu"), "Missing homophone expansion cue in \(mode.rawValue)")
         }
+    }
+
+    func testWireMultilineSayPreservesNewlinesAndMarkdownBullets() {
+        var parser = SkydiveWireStreamParser()
+        let line = #"say "本周三（12月23日）会议：\n- **11:00–11:25** bi-day voice agent dev sync\n- **14:05–15:00** AI Productivity Series - MAI""# + "\ndone\n"
+        let cmds = parser.feed(line) + parser.finish()
+        XCTAssertEqual(cmds.count, 2)
+
+        guard case .say(let body) = cmds[0] else {
+            return XCTFail("Expected .say command, got \(cmds[0])")
+        }
+        let lines = body.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        XCTAssertEqual(lines.count, 3, "Multiline say must preserve internal \\n line breaks, got: \(body)")
+        XCTAssertEqual(lines[0], "本周三（12月23日）会议：")
+        XCTAssertEqual(lines[1], "- **11:00–11:25** bi-day voice agent dev sync")
+        XCTAssertEqual(lines[2], "- **14:05–15:00** AI Productivity Series - MAI")
+
+        // Unquoted say fallback also unescapes literal \n so bullet lists stay multiline
+        var unquotedParser = SkydiveWireStreamParser()
+        let unquotedCmds = unquotedParser.feed(#"say 待办：\n- 第一项\n- 第二项"# + "\n") + unquotedParser.finish()
+        guard case .say(let unquotedBody) = unquotedCmds.first else {
+            return XCTFail("Expected unquoted .say command")
+        }
+        XCTAssertEqual(unquotedBody, "待办：\n- 第一项\n- 第二项")
     }
 
     @MainActor

@@ -320,10 +320,16 @@ final class StabilityAndUXFixesTests: XCTestCase {
         XCTAssertFalse(CollapsedOrbStyle.usesDarkPlatter, "Collapsed fluid orb must float cleanly without a dark circular platter")
         XCTAssertGreaterThanOrEqual(CollapsedOrbStyle.orbDimension, 58)
         XCTAssertEqual(CollapsedOrbStyle.closeButtonDimension, 18)
+        XCTAssertTrue(CollapsedOrbStyle.showsCloseButtonOnlyOnHover, "Top-left close button must stay hidden until hovered")
+        XCTAssertFalse(CollapsedOrbStyle.shouldShowCloseButton(isOrbHovering: false, isCloseHovering: false))
+        XCTAssertTrue(CollapsedOrbStyle.shouldShowCloseButton(isOrbHovering: true, isCloseHovering: false))
+        XCTAssertTrue(CollapsedOrbStyle.shouldShowCloseButton(isOrbHovering: false, isCloseHovering: true))
+        XCTAssertTrue(CollapsedOrbStyle.shouldShowCloseButton(isOrbHovering: true, isCloseHovering: true))
 
         let state = AppState()
         state.isExpanded = false
         let controller = ComposerPanelController(state: state)
+        XCTAssertTrue(controller.panelAcceptsMouseMovedEvents, "FloatingKeyPanel must accept mouse-moved events for hover reveal while unfocused")
         state.onDismissOverlay = { [weak controller] in
             controller?.hide()
         }

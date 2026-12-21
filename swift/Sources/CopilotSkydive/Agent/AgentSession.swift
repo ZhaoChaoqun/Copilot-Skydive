@@ -157,7 +157,7 @@ public final class AgentSession {
     }
     private var stepCount = 0
     private let maxToolSteps: Int
-    public nonisolated static let defaultMaxToolSteps = 24
+    public nonisolated static let defaultMaxToolSteps = 40
     private var streamingBuffer = ""
     private var transcriptBuffer = ""
     private var lastVoiceSpeechMs: Double?
@@ -200,6 +200,7 @@ public final class AgentSession {
     private var wireObservedToolsInResponse: [String] = []
     private var wireAppSwitchedInResponse = false
     private var wireBatchFailedInResponse = false
+    private var wireFinalSummaryRequested = false
     public private(set) var wireIgnoredDoneAfterObservationCount: Int = 0
     private var wireExecutedResults: [WireCommandResult] = []
     private var wireLatestPostActionJPEG: Data? = nil
@@ -534,6 +535,7 @@ public final class AgentSession {
         state.lastError = nil
         streamingBuffer = ""
         stepCount = 0
+        wireFinalSummaryRequested = false
 
         activeTurnTaskID &+= 1
         let taskID = activeTurnTaskID
@@ -635,6 +637,7 @@ public final class AgentSession {
         pendingTerraVoiceEndpointTimestamp = nil
         AXInspector.shared.resetDiffHistory()
         stepCount = 0
+        wireFinalSummaryRequested = false
         turnToolExecutionIndex = 0
         streamingBuffer = ""
         transcriptBuffer = ""
@@ -694,25 +697,12 @@ public final class AgentSession {
         return AppIdentity(name: front.name, bundleID: front.bundleID, pid: front.pid)
     }
 
-    /// Formats the user prompt with frontmost app metadata, dynamic shortcut context, and optional local memory context.
+    /// Formats the user prompt with frontmost app metadata and optional local memory context.
     public nonisolated static func formatEnrichedUserMessage(
         prompt: String,
         app: AppIdentity,
         memoryContext: String = ""
     ) -> String {
-        let shortcuts = ToolSchemas.shortcutContext(bundleID: app.bundleID, appName: app.name)
-        var lines: [String] = []
-        if let shortcuts {
-            lines.append("[Frontmost app: \(app.name)]")
-            lines.append(shortcuts)
-            if !memoryContext.isEmpty {
-                lines.append(memoryContext)
-                lines.append("User request: \(prompt)")
-            } else {
-                lines.append(prompt)
-            }
-            return lines.joined(separator: "\n")
-        }
         if !memoryContext.isEmpty {
             return "[Frontmost app: \(app.name)]\n\(memoryContext)\nUser request: \(prompt)"
         }
@@ -759,15 +749,12 @@ public final class AgentSession {
         return lines.joined(separator: "\n")
     }
 
-    /// Formats the voice screenshot attachment caption with onset frontmost app metadata + dynamic shortcut context.
+    /// Formats the voice screenshot attachment caption with onset frontmost app metadata and optional local memory context.
     public nonisolated static func formatVoiceAttachmentCaption(
         app: AppIdentity,
         memoryContext: String = ""
     ) -> String {
         var parts = ["[Frontmost app: \(app.name)] Current desktop screenshot for the user's voice request"]
-        if let shortcuts = ToolSchemas.shortcutContext(bundleID: app.bundleID, appName: app.name) {
-            parts.append(shortcuts)
-        }
         if !memoryContext.isEmpty {
             parts.append(memoryContext)
         }
@@ -1060,6 +1047,7 @@ public final class AgentSession {
         pendingResponseCreateAfterDone = false
         awaitingCancelledResponseDone = false
         activeTurnAwaitingCompletion = false
+        wireFinalSummaryRequested = false
         resetWireResponseState()
     }
 
@@ -1269,6 +1257,7 @@ public final class AgentSession {
             awaitingCancelledResponseDone = hadActiveResponse
             let epoch = turnEpoch
             stepCount = 0
+            wireFinalSummaryRequested = false
             streamingBuffer = ""
             state.phase = .thinking
             state.statusText = "理解中…"
@@ -1585,6 +1574,7 @@ public final class AgentSession {
             responseInFlight = false
             pendingResponseCreateAfterDone = false
             awaitingCancelledResponseDone = false
+            wireFinalSummaryRequested = false
             resetWireResponseState()
             completeActiveTask(state: .failed, reason: .error, summary: msg, autoResumeQueued: false)
             state.lastError = msg
@@ -1652,6 +1642,13 @@ public final class AgentSession {
                 }
 
             case .tool(let rawLine, _, let toolName, let argsJSON):
+                if wireFinalSummaryRequested {
+                    telemetry.logEvent("wire.tool_ignored_in_final_summary", fields: [
+                        "tool": toolName,
+                        "detail": rawLine
+                    ])
+                    continue
+                }
                 if wireBatchFailedInResponse {
                     let skippedSummary = encodeJSON([
                         "ok": false,
@@ -1740,24 +1737,106 @@ public final class AgentSession {
         let hitMaxStepsWithoutDone = !wireExecutedResults.isEmpty
             && (!wireDoneReceivedInResponse || wireObservedInResponse)
             && stepCount >= maxToolSteps
-        if hitMaxStepsWithoutDone {
+        if hitMaxStepsWithoutDone && !wireFinalSummaryRequested {
+            wireFinalSummaryRequested = true
+            telemetry.logEvent("wire.max_tool_steps_reached", fields: [
+                "step_count": stepCount,
+                "max_tool_steps": maxToolSteps,
+                "wrap_up_summary_requested": true
+            ])
+            dispatchWireFinalSummaryContinuation(epoch: turnEpoch)
+            return
+        }
+
+        let wasFinalSummaryTurn = wireFinalSummaryRequested
+        wireFinalSummaryRequested = false
+        let wrapUpFinishedEmpty = wasFinalSummaryTurn
+            && streamingBuffer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let showStaticMaxStepsNotice = wrapUpFinishedEmpty || hitMaxStepsWithoutDone
+
+        if showStaticMaxStepsNotice {
             let notice = "已达到本轮最大操作步数（\(maxToolSteps) 步），已暂停等待你的下一步指示。"
             streamingBuffer = notice
             state.streamingAnswer = notice
             state.showAnswerPlatter = true
             state.statusText = "已达步数上限"
-            telemetry.logEvent("wire.max_tool_steps_reached", fields: [
-                "step_count": stepCount,
-                "max_tool_steps": maxToolSteps
-            ])
+            if !wasFinalSummaryTurn {
+                telemetry.logEvent("wire.max_tool_steps_reached", fields: [
+                    "step_count": stepCount,
+                    "max_tool_steps": maxToolSteps,
+                    "wrap_up_summary_requested": false
+                ])
+            }
         }
         if !streamingBuffer.isEmpty && latestAssistantReply != streamingBuffer {
             recordCleanAssistantReply(streamingBuffer)
         }
         resetWireResponseState()
         finalizeCompletedTurn()
-        if hitMaxStepsWithoutDone {
+        if showStaticMaxStepsNotice {
             state.statusText = "已达步数上限"
+        }
+    }
+
+    private func dispatchWireFinalSummaryContinuation(epoch: UInt64) {
+        let resultsSnapshot = wireExecutedResults
+        let postJPEG = wireLatestPostActionJPEG
+        let postCaption = wireLatestPostActionCaption
+        resetWireResponseState()
+        streamingBuffer = ""
+        state.statusText = "整理总结中…"
+
+        activeTurnTaskID &+= 1
+        let taskID = activeTurnTaskID
+        activeTurnTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if self.activeTurnTaskID == taskID {
+                    self.activeTurnTask = nil
+                }
+            }
+            guard !Task.isCancelled, self.turnEpoch == epoch else { return }
+
+            var resolvedJPEG = postJPEG
+            var resolvedCaption = postCaption
+            if resolvedJPEG == nil {
+                if let fresh = await self.captureScreen(fresh: true) {
+                    guard !Task.isCancelled, self.turnEpoch == epoch else { return }
+                    self.setLatestFrame(fresh, isROI: false)
+                    resolvedJPEG = fresh.jpegData
+                    resolvedCaption = nil
+                } else if let cached = self.latestFrame?.jpegData {
+                    resolvedJPEG = cached
+                }
+            }
+            guard !Task.isCancelled, self.turnEpoch == epoch else { return }
+
+            let resultsBlock = SkydiveWire.formatWireResultsMessage(
+                results: resultsSnapshot.map { ($0.rawLine, $0.toolName, $0.ok, $0.summaryJSON) },
+                hasScreenshot: resolvedJPEG != nil,
+                screenshotCaption: resolvedCaption
+            )
+            let wrapUpDirective = #"[Step budget reached] Do NOT emit any more action commands. Immediately summarize everything you have observed so far for the user using say "..." (with \n and - bullets for lists) followed by done."#
+            let payload = "\(resultsBlock)\n\(wrapUpDirective)"
+
+            self.beginProtocolTurnTiming()
+            self.responseInFlight = true
+            do {
+                try await self.realtime.sendUserText(payload, attachedJPEG: resolvedJPEG, triggerResponse: true)
+            } catch {
+                guard self.turnEpoch == epoch else { return }
+                self.responseInFlight = false
+                self.wireFinalSummaryRequested = false
+                self.telemetry.logError(error.localizedDescription, context: "wireFinalSummaryContinuation")
+                if self.streamingBuffer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    let notice = "已达到本轮最大操作步数（\(self.maxToolSteps) 步），已暂停等待你的下一步指示。"
+                    self.streamingBuffer = notice
+                    self.state.streamingAnswer = notice
+                    self.state.showAnswerPlatter = true
+                    self.state.statusText = "已达步数上限"
+                }
+                self.finishTurnIfAwaiting(reply: self.streamingBuffer, error: error.localizedDescription)
+            }
         }
     }
 
@@ -1877,6 +1956,7 @@ public final class AgentSession {
         activeTurnAwaitingCompletion = true
         turnToolExecutionIndex = 0
         stepCount = 0
+        wireFinalSummaryRequested = false
         streamingBuffer = ""
         state.streamingAnswer = ""
         state.lastError = nil
@@ -2475,16 +2555,13 @@ public final class AgentSession {
                 let front = currentFrontmostApp()
                 let resolvedPID: pid_t
                 let inspectedAppName: String
-                let inspectedBundleID: String
                 if let requestedApp, !requestedApp.isEmpty,
                    let running = DesktopActions.findRunningRegularApp(named: requestedApp) {
                     resolvedPID = running.processIdentifier
                     inspectedAppName = running.localizedName ?? requestedApp
-                    inspectedBundleID = running.bundleIdentifier ?? front.bundleID
                 } else {
                     resolvedPID = front.pid
                     inspectedAppName = front.name
-                    inspectedBundleID = front.bundleID
                 }
                 let frame = await captureScreen(fresh: true)
                 if let frame { setLatestFrame(frame, isROI: false) }
@@ -2511,7 +2588,7 @@ public final class AgentSession {
                     mode: mode,
                     limit: limit
                 )
-                var res: [String: Any] = [
+                let res: [String: Any] = [
                     "ok": true,
                     "frontmost_app": inspectedAppName,
                     "frame_generation": frameGen,
@@ -2522,9 +2599,6 @@ public final class AgentSession {
                     "removed_count": rendered.removedCount,
                     "elements": rendered.text
                 ]
-                if let shortcuts = ToolSchemas.shortcutContext(bundleID: inspectedBundleID, appName: inspectedAppName) {
-                    res["app_shortcuts"] = shortcuts
-                }
                 resultDict = res
 
             case "click":

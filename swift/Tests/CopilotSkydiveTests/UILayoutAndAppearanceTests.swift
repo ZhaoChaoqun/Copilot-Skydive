@@ -382,6 +382,11 @@ final class UILayoutAndAppearanceTests: XCTestCase {
         let controller = AgentCursorPanelController(state: state)
         XCTAssertFalse(controller.isPanelVisible, "Agent cursor must stay hidden at launch when agentCursorVisible is false")
         XCTAssertEqual(controller.panelAlphaValue, 0.0, accuracy: 0.001)
+        XCTAssertEqual(
+            controller.panelFrameSize,
+            CGSize(width: 56, height: 64),
+            "Arrow-only cursor panel must stay compact without a trailing white companion pill"
+        )
 
         // Setting state.agentCursorVisible = true reveals the cursor reactively
         state.agentCursorVisible = true

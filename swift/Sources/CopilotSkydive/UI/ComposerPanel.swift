@@ -142,6 +142,7 @@ public final class ComposerPanelController {
     internal var currentAnchorTopCenter: NSPoint { anchorTopCenter }
     internal var hostingViewSizingOptions: NSHostingSizingOptions { hostingView.sizingOptions }
     internal var panelAppearanceName: NSAppearance.Name? { panel.appearance?.name }
+    internal var panelAcceptsMouseMovedEvents: Bool { panel.acceptsMouseMovedEvents }
 
     public init(state: AppState) {
         self.state = state
@@ -161,6 +162,7 @@ public final class ComposerPanelController {
         panel.level = .floating
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         panel.isMovableByWindowBackground = true
+        panel.acceptsMouseMovedEvents = true
         panel.hidesOnDeactivate = false
         panel.isReleasedWhenClosed = false
         panel.animationBehavior = .none
@@ -515,6 +517,12 @@ public enum CollapsedOrbStyle {
     public static let usesDarkPlatter: Bool = false
     public static let orbDimension: CGFloat = 64
     public static let closeButtonDimension: CGFloat = 18
+    /// Top-left dismiss button stays hidden by default and reveals only on pointer hover.
+    public static let showsCloseButtonOnlyOnHover: Bool = true
+
+    public static func shouldShowCloseButton(isOrbHovering: Bool, isCloseHovering: Bool) -> Bool {
+        isOrbHovering || isCloseHovering
+    }
 
     @MainActor
     public static func handleCloseTap(state: AppState) {
@@ -522,13 +530,13 @@ public enum CollapsedOrbStyle {
     }
 }
 
-// MARK: - Collapsed Orb Mode (Borderless Floating Fluid Orb + Top-Left Close Button)
+// MARK: - Collapsed Orb Mode (Borderless Floating Fluid Orb + Hover-Only Top-Left Close Button)
 
 private struct CollapsedOrbView: View {
     @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var state: AppState
     @State private var pulse = false
-    @State private var isHovering = false
+    @State private var isOrbHovering = false
     @State private var isCloseHovering = false
 
     private var isActivePhase: Bool {
@@ -561,6 +569,10 @@ private struct CollapsedOrbView: View {
         let closeFill = palette.isDark
             ? Color(white: 0.16, opacity: isCloseHovering ? 0.88 : 0.58)
             : Color.white.opacity(isCloseHovering ? 0.94 : 0.78)
+        let showsCloseButton = CollapsedOrbStyle.shouldShowCloseButton(
+            isOrbHovering: isOrbHovering,
+            isCloseHovering: isCloseHovering
+        )
 
         ZStack(alignment: .topLeading) {
             // Purely transparent floating brand badge (no dark circular platter / black border)
@@ -583,7 +595,7 @@ private struct CollapsedOrbView: View {
                         size: 52,
                         showPhaseRing: true
                     )
-                    .scaleEffect(isHovering ? 1.06 : 1.0)
+                    .scaleEffect(isOrbHovering ? 1.06 : 1.0)
                     .shadow(color: activeRing.opacity(isActivePhase ? 0.34 : 0.18), radius: 10, y: 2)
                 }
                 .frame(
@@ -593,14 +605,9 @@ private struct CollapsedOrbView: View {
                 .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
             }
             .buttonStyle(.plain)
-            .onHover { hovering in
-                withAnimation(.easeOut(duration: 0.16)) {
-                    isHovering = hovering
-                }
-            }
             .help("展开 Copilot Skydive")
 
-            // Top-left circular '×' dismiss button (matches native ChatGPT Skydive)
+            // Top-left circular '×' dismiss button — hidden at rest, revealed cleanly on hover
             Button {
                 CollapsedOrbStyle.handleCloseTap(state: state)
             } label: {
@@ -620,10 +627,13 @@ private struct CollapsedOrbView: View {
                             )
                             .shadow(color: palette.contactShadowColor, radius: 3, y: 1)
                     )
-                    .scaleEffect(isCloseHovering ? 1.08 : 1.0)
             }
             .buttonStyle(.plain)
             .offset(x: 1, y: 1)
+            .opacity(showsCloseButton ? 1 : 0)
+            .scaleEffect(showsCloseButton ? (isCloseHovering ? 1.08 : 1.0) : 0.85)
+            .allowsHitTesting(showsCloseButton)
+            .animation(.easeOut(duration: 0.14), value: showsCloseButton)
             .onHover { hovering in
                 withAnimation(.easeOut(duration: 0.14)) {
                     isCloseHovering = hovering
@@ -635,10 +645,20 @@ private struct CollapsedOrbView: View {
             width: ComposerPanelController.Metrics.orbContentSize.width,
             height: ComposerPanelController.Metrics.orbContentSize.height
         )
+        .contentShape(Rectangle())
+        .onHover { hovering in
+            withAnimation(.easeOut(duration: 0.14)) {
+                isOrbHovering = hovering
+            }
+        }
         .onAppear {
             withAnimation(.easeInOut(duration: 1.4).repeatForever(autoreverses: true)) {
                 pulse = true
             }
+        }
+        .onDisappear {
+            isOrbHovering = false
+            isCloseHovering = false
         }
     }
 }
