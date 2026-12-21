@@ -393,10 +393,14 @@ public final class TaskStore: @unchecked Sendable {
         title: String? = nil,
         source: TaskSource = .text,
         state: TaskState = .active,
+        reason: TaskReason? = nil,
         appsUsed: [String] = [],
         summary: String? = nil,
         hidden: Bool = false,
         originItemID: String? = nil,
+        pendingInputPrompt: String? = nil,
+        contextNotes: String? = nil,
+        preemptedOrder: Int64? = nil,
         now: Double = Date().timeIntervalSince1970
     ) throws -> TaskRecord {
         try inTransaction {
@@ -408,20 +412,26 @@ public final class TaskStore: @unchecked Sendable {
                 resolvedTitle = Self.deriveTitle(from: request)
             }
             let dedupedApps = Self.dedupeApps(appsUsed)
+            let resolvedReason = reason ?? (state == .waitingInput ? .awaitingUserContent : nil)
+            let cleanedPending = Self.cleanOptionalText(pendingInputPrompt)
+            let cleanedNotes = Self.cleanOptionalText(contextNotes)
             let record = TaskRecord(
                 id: taskID,
                 title: resolvedTitle,
                 request: request,
                 state: state,
-                reason: nil,
+                reason: resolvedReason,
                 source: source,
                 hidden: hidden,
                 appsUsed: dedupedApps,
                 summary: summary,
                 originItemID: originItemID,
+                pendingInputPrompt: state == .waitingInput ? cleanedPending : nil,
+                contextNotes: cleanedNotes,
+                preemptedOrder: state == .queued ? preemptedOrder : nil,
                 created: now,
                 activated: state == .active ? now : nil,
-                deactivated: (state == .done || state == .failed || state == .cancelled) ? now : nil,
+                deactivated: state.isTerminal ? now : nil,
                 changed: now,
                 lastAccessed: now
             )
@@ -442,6 +452,150 @@ public final class TaskStore: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return try fetchTaskLocked(id: id)
+    }
+
+    /// Queries all non-terminal tasks (`active`, `waiting_input`, `queued`), ordered with
+    /// active first, then waiting_input (newest changed first), then queued (resume priority order).
+    public func openTasks(includeHidden: Bool = false) throws -> [TaskRecord] {
+        lock.lock()
+        defer { lock.unlock() }
+        return try fetchOpenTasksLocked(includeHidden: includeHidden)
+    }
+
+    /// Queries tasks matching any state in `states`.
+    public func tasks(inStates states: Set<TaskState>, includeHidden: Bool = false) throws -> [TaskRecord] {
+        lock.lock()
+        defer { lock.unlock() }
+        let all = try fetchAllTasksLocked(includeHidden: includeHidden)
+        return all.filter { states.contains($0.state) }
+    }
+
+    /// Returns the currently active task, if any (most recently changed/highest id if multiple exist).
+    public func activeTask(includeHidden: Bool = false) throws -> TaskRecord? {
+        lock.lock()
+        defer { lock.unlock() }
+        return try fetchActiveTaskLocked(includeHidden: includeHidden)
+    }
+
+    /// Peeks the next `.queued` task that would be resumed (preempted LIFO stack first, then regular FIFO).
+    public func nextQueuedTask(includeHidden: Bool = false) throws -> TaskRecord? {
+        lock.lock()
+        defer { lock.unlock() }
+        let queued = try fetchQueuedTasksOrderedLocked(includeHidden: includeHidden)
+        return queued.first
+    }
+
+    /// Demotes a non-terminal task (typically `.active`) into `.queued`, preserving context notes and
+    /// assigning a monotonic preemption order when `reason == .preempted` so nested preemptions resume LIFO.
+    @discardableResult
+    public func enqueueTask(
+        id: Int64,
+        reason: TaskReason = .preempted,
+        contextNotes: String? = nil,
+        appendNotes: Bool = true,
+        now: Double = Date().timeIntervalSince1970
+    ) throws -> TaskRecord {
+        try inTransaction {
+            guard var task = try fetchTaskLocked(id: id) else {
+                throw TaskStoreError.notFound("task \(id)")
+            }
+            guard !task.state.isTerminal else {
+                throw TaskStoreError.invalidInput("Cannot enqueue terminal task #\(id) in state \(task.state.rawValue)")
+            }
+            task.state = .queued
+            task.reason = reason
+            task.deactivated = nil
+            task.pendingInputPrompt = nil
+            if reason == .preempted {
+                task.preemptedOrder = try nextPreemptedOrderLocked()
+            } else if task.preemptedOrder == nil {
+                task.preemptedOrder = nil
+            }
+            if let cleaned = Self.cleanOptionalText(contextNotes) {
+                task.contextNotes = Self.mergeNotes(existing: task.contextNotes, incoming: cleaned, append: appendNotes)
+            }
+            task.changed = now
+            task.lastAccessed = max(task.lastAccessed, now)
+            try saveTaskRecordLocked(task, isInsert: false, now: now)
+            return task
+        }
+    }
+
+    /// Atomically promotes the highest-priority `.queued` task to `.active` (with `reason = .resumed`)
+    /// if no `.active` task is currently running. Preempted tasks resume in LIFO order before FIFO backlog tasks.
+    @discardableResult
+    public func resumeNextQueuedTask(now: Double = Date().timeIntervalSince1970) throws -> TaskRecord? {
+        try inTransaction {
+            if try fetchActiveTaskLocked(includeHidden: false) != nil {
+                return nil
+            }
+            guard var candidate = try fetchQueuedTasksOrderedLocked(includeHidden: false).first else {
+                return nil
+            }
+            candidate.state = .active
+            candidate.reason = .resumed
+            candidate.preemptedOrder = nil
+            candidate.pendingInputPrompt = nil
+            candidate.deactivated = nil
+            if candidate.activated == nil {
+                candidate.activated = now
+            }
+            candidate.changed = now
+            candidate.lastAccessed = max(candidate.lastAccessed, now)
+            try saveTaskRecordLocked(candidate, isInsert: false, now: now)
+            return candidate
+        }
+    }
+
+    /// Updates supplemental details / pending input prompt / context notes on a `waiting_input` (or open) task,
+    /// optionally transitioning it straight into `.active` once missing user content has been supplied.
+    @discardableResult
+    public func updateWaitingInputTask(
+        id: Int64,
+        description: String? = nil,
+        pendingInputPrompt: String? = nil,
+        contextNotes: String? = nil,
+        activate: Bool = false,
+        reason: TaskReason? = nil,
+        now: Double = Date().timeIntervalSince1970
+    ) throws -> TaskRecord {
+        try inTransaction {
+            guard var task = try fetchTaskLocked(id: id) else {
+                throw TaskStoreError.notFound("task \(id)")
+            }
+            guard !task.state.isTerminal else {
+                throw TaskStoreError.invalidInput("Cannot update terminal task #\(id)")
+            }
+            if let desc = Self.cleanOptionalText(description) {
+                task.contextNotes = Self.mergeNotes(existing: task.contextNotes, incoming: desc, append: true)
+                if activate, !task.request.contains(desc) {
+                    task.request = task.request.isEmpty ? desc : "\(task.request) — \(desc)"
+                }
+            }
+            if let notes = Self.cleanOptionalText(contextNotes) {
+                task.contextNotes = Self.mergeNotes(existing: task.contextNotes, incoming: notes, append: true)
+            }
+            if activate {
+                task.state = .active
+                task.reason = reason ?? .resumed
+                task.pendingInputPrompt = nil
+                task.preemptedOrder = nil
+                task.deactivated = nil
+                if task.activated == nil {
+                    task.activated = now
+                }
+            } else {
+                task.state = .waitingInput
+                task.reason = reason ?? task.reason ?? .awaitingUserContent
+                if let prompt = Self.cleanOptionalText(pendingInputPrompt) {
+                    task.pendingInputPrompt = prompt
+                }
+            }
+            task.changed = now
+            task.lastAccessed = max(task.lastAccessed, now)
+            try saveTaskRecordLocked(task, isInsert: false, now: now)
+            return task
+        }
     }
 
     @discardableResult
@@ -493,6 +647,13 @@ public final class TaskStore: @unchecked Sendable {
         addApp: String? = nil,
         originItemID: String? = nil,
         hidden: Bool? = nil,
+        pendingInputPrompt: String? = nil,
+        clearPendingInputPrompt: Bool = false,
+        contextNotes: String? = nil,
+        appendContextNotes: Bool = false,
+        preemptedOrder: Int64? = nil,
+        clearPreemptedOrder: Bool = false,
+        clearReason: Bool = false,
         now: Double = Date().timeIntervalSince1970
     ) throws -> TaskRecord {
         try inTransaction {
@@ -507,14 +668,33 @@ public final class TaskStore: @unchecked Sendable {
             }
             if let state {
                 task.state = state
-                if state == .active && task.activated == nil {
-                    task.activated = now
-                }
-                if state == .done || state == .failed || state == .cancelled {
+                if state == .active {
+                    if task.activated == nil {
+                        task.activated = now
+                    }
+                    task.deactivated = nil
+                    task.preemptedOrder = nil
+                    if pendingInputPrompt == nil {
+                        task.pendingInputPrompt = nil
+                    }
+                } else if state == .waitingInput {
+                    task.deactivated = nil
+                    task.preemptedOrder = nil
+                    if reason == nil && task.reason == nil {
+                        task.reason = .awaitingUserContent
+                    }
+                } else if state == .queued {
+                    task.deactivated = nil
+                    task.pendingInputPrompt = nil
+                } else if state.isTerminal {
                     task.deactivated = now
+                    task.pendingInputPrompt = nil
+                    task.preemptedOrder = nil
                 }
             }
-            if let reason {
+            if clearReason {
+                task.reason = nil
+            } else if let reason {
                 task.reason = reason
             }
             if let summary {
@@ -532,6 +712,21 @@ public final class TaskStore: @unchecked Sendable {
             }
             if let hidden {
                 task.hidden = hidden
+            }
+            if clearPendingInputPrompt {
+                task.pendingInputPrompt = nil
+            } else if let cleanedPrompt = Self.cleanOptionalText(pendingInputPrompt) {
+                task.pendingInputPrompt = cleanedPrompt
+            }
+            if let cleanedNotes = Self.cleanOptionalText(contextNotes) {
+                task.contextNotes = Self.mergeNotes(existing: task.contextNotes, incoming: cleanedNotes, append: appendContextNotes)
+            }
+            if clearPreemptedOrder {
+                task.preemptedOrder = nil
+            } else if let order = preemptedOrder {
+                task.preemptedOrder = order
+            } else if task.state == .queued && task.reason == .preempted && task.preemptedOrder == nil {
+                task.preemptedOrder = try nextPreemptedOrderLocked()
             }
             task.changed = now
             task.lastAccessed = max(task.lastAccessed, now)
@@ -590,6 +785,71 @@ public final class TaskStore: @unchecked Sendable {
             }
         }
         return tasks
+    }
+
+    private func fetchActiveTaskLocked(includeHidden: Bool) throws -> TaskRecord? {
+        let all = try fetchAllTasksLocked(includeHidden: includeHidden)
+        return all
+            .filter { $0.state == .active }
+            .sorted { lhs, rhs in
+                if lhs.changed != rhs.changed { return lhs.changed > rhs.changed }
+                return lhs.id > rhs.id
+            }
+            .first
+    }
+
+    /// Orders `.queued` tasks by resume priority:
+    /// 1. Preempted tasks (`preemptedOrder != nil`) in LIFO order (`preemptedOrder DESC`, then `changed DESC`, `id DESC`)
+    /// 2. Regular queued tasks (`preemptedOrder == nil`) in FIFO order (`created ASC`, then `id ASC`)
+    private func fetchQueuedTasksOrderedLocked(includeHidden: Bool) throws -> [TaskRecord] {
+        let all = try fetchAllTasksLocked(includeHidden: includeHidden)
+        let queued = all.filter { $0.state == .queued }
+        return queued.sorted { lhs, rhs in
+            switch (lhs.preemptedOrder, rhs.preemptedOrder) {
+            case let (l?, r?):
+                if l != r { return l > r }
+                if lhs.changed != rhs.changed { return lhs.changed > rhs.changed }
+                return lhs.id > rhs.id
+            case (.some, .none):
+                return true
+            case (.none, .some):
+                return false
+            case (.none, .none):
+                if lhs.created != rhs.created { return lhs.created < rhs.created }
+                return lhs.id < rhs.id
+            }
+        }
+    }
+
+    private func fetchOpenTasksLocked(includeHidden: Bool) throws -> [TaskRecord] {
+        let all = try fetchAllTasksLocked(includeHidden: includeHidden)
+        let actives = all
+            .filter { $0.state == .active }
+            .sorted { lhs, rhs in
+                if lhs.changed != rhs.changed { return lhs.changed > rhs.changed }
+                return lhs.id > rhs.id
+            }
+        let waiting = all
+            .filter { $0.state == .waitingInput }
+            .sorted { lhs, rhs in
+                if lhs.changed != rhs.changed { return lhs.changed > rhs.changed }
+                return lhs.id > rhs.id
+            }
+        let queued = try fetchQueuedTasksOrderedLocked(includeHidden: includeHidden)
+        return actives + waiting + queued
+    }
+
+    private func nextPreemptedOrderLocked() throws -> Int64 {
+        let revStmt = try prepare("SELECT revision FROM state WHERE singleton = 1;")
+        defer { sqlite3_finalize(revStmt) }
+        var currentRevision: Int64 = 0
+        if sqlite3_step(revStmt) == SQLITE_ROW {
+            currentRevision = sqlite3_column_int64(revStmt, 0)
+        }
+        let existingMax = try fetchAllTasksLocked(includeHidden: true)
+            .compactMap(\.preemptedOrder)
+            .max() ?? 0
+        return max(currentRevision + 1, existingMax + 1)
     }
 
     private func saveTaskRecordLocked(_ record: TaskRecord, isInsert: Bool, now: Double) throws {
@@ -1091,7 +1351,8 @@ public final class TaskStore: @unchecked Sendable {
                         (task.title, 3.0),
                         (task.appsUsed.joined(separator: " "), 2.5),
                         (task.request, 2.0),
-                        (task.summary ?? "", 1.5)
+                        (task.summary ?? "", 1.5),
+                        (task.contextNotes ?? "", 1.2)
                     ]
                 )
                 if lexical > 0 {
@@ -1367,6 +1628,22 @@ public final class TaskStore: @unchecked Sendable {
             .joined(separator: " ")
         if collapsed.count <= maxChars { return collapsed }
         return String(collapsed.prefix(maxChars - 1)) + "…"
+    }
+
+    private static func cleanOptionalText(_ text: String?) -> String? {
+        guard let text else { return nil }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private static func mergeNotes(existing: String?, incoming: String, append: Bool) -> String {
+        guard append, let existing = cleanOptionalText(existing) else {
+            return incoming
+        }
+        if existing.contains(incoming) {
+            return existing
+        }
+        return "\(existing)\n\(incoming)"
     }
 
     // MARK: - Low-level SQLite Helpers

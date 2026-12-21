@@ -558,6 +558,12 @@ public final class AppState: ObservableObject {
     @Published public var notes: [ConversationNote] = []
     @Published public var permissions: PermissionStatus = Permissions.current()
 
+    // Explicit task state machine UI mirror
+    @Published public var activeTask: TaskRecord? = nil
+    @Published public var queuedTasks: [TaskRecord] = []
+    @Published public var waitingInputTasks: [TaskRecord] = []
+    @Published public var taskStatusSummary: String = ""
+
     // Action callbacks wired by AppController
     public var onToggleVoice: (() -> Void)?
     public var onToggleMute: (() -> Void)?
@@ -662,6 +668,42 @@ public final class AppState: ObservableObject {
         isTextComposing = false
         phase = .idle
         statusText = "就绪 · ⌥Space 唤醒"
+        activeTask = nil
+        queuedTasks = []
+        waitingInputTasks = []
+        taskStatusSummary = ""
+    }
+
+    /// Synchronizes the explicit task state machine snapshot into observable UI state
+    /// without mutating pill frame geometry.
+    public func syncTaskSnapshot(_ snapshot: TaskQueueSnapshot, resumedTask: TaskRecord? = nil) {
+        activeTask = snapshot.activeTask
+        queuedTasks = snapshot.queuedTasks
+        waitingInputTasks = snapshot.waitingInputTasks
+
+        var parts: [String] = []
+        if let resumed = resumedTask {
+            parts.append("恢复 #\(resumed.id) \(Self.shortTaskLabel(resumed.title))")
+        } else if let active = snapshot.activeTask {
+            parts.append("#\(active.id) \(Self.shortTaskLabel(active.title))")
+        }
+        if !snapshot.waitingInputTasks.isEmpty {
+            if let first = snapshot.waitingInputTasks.first, snapshot.waitingInputTasks.count == 1 {
+                parts.append("待补全 #\(first.id) \(Self.shortTaskLabel(first.title))")
+            } else {
+                parts.append("待补全 \(snapshot.waitingInputTasks.count)")
+            }
+        }
+        if !snapshot.queuedTasks.isEmpty {
+            parts.append("排队 \(snapshot.queuedTasks.count)")
+        }
+        taskStatusSummary = parts.joined(separator: " · ")
+    }
+
+    private static func shortTaskLabel(_ title: String, maxChars: Int = 18) -> String {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.count <= maxChars { return trimmed }
+        return String(trimmed.prefix(maxChars - 1)) + "…"
     }
 
     public func appendNote(user: String, assistant: String) {

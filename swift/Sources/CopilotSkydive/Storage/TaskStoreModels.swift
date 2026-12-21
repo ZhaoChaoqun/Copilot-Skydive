@@ -5,9 +5,38 @@ import Foundation
 public enum TaskState: String, Codable, Equatable, Sendable {
     case queued
     case active
+    case waitingInput = "waiting_input"
     case done
     case failed
     case cancelled
+
+    public var isTerminal: Bool {
+        switch self {
+        case .done, .failed, .cancelled:
+            return true
+        case .queued, .active, .waitingInput:
+            return false
+        }
+    }
+
+    public static func parse(_ raw: String) -> TaskState? {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "queued":
+            return .queued
+        case "active":
+            return .active
+        case "waiting_input", "waitinginput", "waiting-input":
+            return .waitingInput
+        case "done", "completed":
+            return .done
+        case "failed", "error":
+            return .failed
+        case "cancelled", "canceled":
+            return .cancelled
+        default:
+            return nil
+        }
+    }
 }
 
 public enum TaskReason: String, Codable, Equatable, Sendable {
@@ -15,6 +44,33 @@ public enum TaskReason: String, Codable, Equatable, Sendable {
     case interrupted
     case error
     case paused
+    case preempted
+    case awaitingUserContent = "awaiting_user_content"
+    case userCancelled = "user_cancelled"
+    case resumed
+
+    public static func parse(_ raw: String) -> TaskReason? {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "success":
+            return .success
+        case "interrupted":
+            return .interrupted
+        case "error":
+            return .error
+        case "paused":
+            return .paused
+        case "preempted":
+            return .preempted
+        case "awaiting_user_content", "awaitingusercontent", "awaiting-user-content":
+            return .awaitingUserContent
+        case "user_cancelled", "user_canceled", "usercancelled":
+            return .userCancelled
+        case "resumed":
+            return .resumed
+        default:
+            return nil
+        }
+    }
 }
 
 public enum TaskSource: String, Codable, Equatable, Sendable {
@@ -37,6 +93,9 @@ public struct TaskRecord: Codable, Equatable, Sendable, Identifiable {
     public var appsUsed: [String]
     public var summary: String?
     public var originItemID: String?
+    public var pendingInputPrompt: String?
+    public var contextNotes: String?
+    public var preemptedOrder: Int64?
     public var created: Double
     public var activated: Double?
     public var deactivated: Double?
@@ -54,6 +113,9 @@ public struct TaskRecord: Codable, Equatable, Sendable, Identifiable {
         case appsUsed = "apps_used"
         case summary
         case originItemID = "origin_item_id"
+        case pendingInputPrompt = "pending_input_prompt"
+        case contextNotes = "context_notes"
+        case preemptedOrder = "preempted_order"
         case created
         case activated
         case deactivated
@@ -72,6 +134,9 @@ public struct TaskRecord: Codable, Equatable, Sendable, Identifiable {
         appsUsed: [String] = [],
         summary: String? = nil,
         originItemID: String? = nil,
+        pendingInputPrompt: String? = nil,
+        contextNotes: String? = nil,
+        preemptedOrder: Int64? = nil,
         created: Double,
         activated: Double? = nil,
         deactivated: Double? = nil,
@@ -88,6 +153,9 @@ public struct TaskRecord: Codable, Equatable, Sendable, Identifiable {
         self.appsUsed = appsUsed
         self.summary = summary
         self.originItemID = originItemID
+        self.pendingInputPrompt = pendingInputPrompt
+        self.contextNotes = contextNotes
+        self.preemptedOrder = preemptedOrder
         self.created = created
         self.activated = activated
         self.deactivated = deactivated
