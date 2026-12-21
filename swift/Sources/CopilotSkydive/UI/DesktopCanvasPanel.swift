@@ -580,15 +580,11 @@ private struct DrawnShapeOverlayView: View {
         case .polyline:
             let localPoints = (shape.points ?? []).map { geometry.localPoint(fromCG: $0) }
             if localPoints.count >= 2 {
-                let polylinePath = Path { path in
-                    path.move(to: localPoints[0])
-                    for pt in localPoints.dropFirst() {
-                        path.addLine(to: pt)
-                    }
-                    if shape.closed {
-                        path.closeSubpath()
-                    }
-                }
+                let polylinePath = InkPathBuilder.polylinePath(
+                    points: localPoints,
+                    closed: shape.closed,
+                    smooth: shape.smooth
+                )
                 ZStack {
                     if shape.closed && shape.fillOpacity > 0.001 {
                         polylinePath.fill(strokeColor.opacity(shape.fillOpacity))
@@ -599,6 +595,52 @@ private struct DrawnShapeOverlayView: View {
                             style: StrokeStyle(lineWidth: shape.lineWidth, lineCap: .round, lineJoin: .round)
                         )
                         .shadow(color: strokeColor.opacity(0.75), radius: 8)
+                }
+            }
+        }
+    }
+}
+
+/// Builds smooth (quadratic midpoint Bézier) or straight SwiftUI `Path`s for `DrawnShapeKind.polyline`.
+public enum InkPathBuilder {
+    public static func polylinePath(points: [CGPoint], closed: Bool, smooth: Bool) -> Path {
+        guard points.count >= 2 else { return Path() }
+        return Path { path in
+            if smooth && points.count >= 3 {
+                if closed {
+                    let n = points.count
+                    let startMid = CGPoint(
+                        x: (points[n - 1].x + points[0].x) * 0.5,
+                        y: (points[n - 1].y + points[0].y) * 0.5
+                    )
+                    path.move(to: startMid)
+                    for i in 0..<n {
+                        let next = points[(i + 1) % n]
+                        let mid = CGPoint(
+                            x: (points[i].x + next.x) * 0.5,
+                            y: (points[i].y + next.y) * 0.5
+                        )
+                        path.addQuadCurve(to: mid, control: points[i])
+                    }
+                    path.closeSubpath()
+                } else {
+                    path.move(to: points[0])
+                    for i in 1..<(points.count - 1) {
+                        let mid = CGPoint(
+                            x: (points[i].x + points[i + 1].x) * 0.5,
+                            y: (points[i].y + points[i + 1].y) * 0.5
+                        )
+                        path.addQuadCurve(to: mid, control: points[i])
+                    }
+                    path.addLine(to: points[points.count - 1])
+                }
+            } else {
+                path.move(to: points[0])
+                for pt in points.dropFirst() {
+                    path.addLine(to: pt)
+                }
+                if closed {
+                    path.closeSubpath()
                 }
             }
         }

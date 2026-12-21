@@ -102,6 +102,10 @@ public final class AgentSession {
     private let audioStartHook: (@Sendable () throws -> Void)?
     private let dockCheckHook: (@Sendable (CGPoint) -> Bool)?
     private let clickActionHook: (@Sendable (CGPoint, String, Int, [String]) async -> Void)?
+    private let hoverActionHook: (@Sendable (CGPoint) async -> Void)?
+    private let readClipboardHook: (@Sendable () -> String?)?
+    private let writeClipboardHook: (@Sendable (String) -> Void)?
+    private let focusWindowHook: (@Sendable (String, String?, Int?) async -> Result<(app: String, title: String, pid: pid_t), NSError>)?
     private let landedElementHook: (@Sendable (CGPoint) -> String?)?
     private let frontmostAppHook: (@Sendable () -> (name: String, bundleID: String, pid: pid_t))?
     private let activeWindowHook: (@Sendable (pid_t) -> CGRect?)?
@@ -171,19 +175,20 @@ public final class AgentSession {
     /// Must stay 100% aligned with `SkydiveWire.supportedToolNames`.
     public nonisolated static let supportedToolNames: Set<String> = [
         "see_screen", "zoom", "inspect_ui",
-        "click", "type_text", "press_keys", "scroll", "drag",
-        "open_app", "open_url", "wait",
+        "click", "hover", "type_text", "press_keys", "scroll", "drag",
+        "read_clipboard", "write_clipboard",
+        "open_app", "open_url", "list_windows", "focus_window", "wait",
         "show_card", "clear_cards",
         "highlight", "clear_highlights", "clear_annotations",
-        "draw_shape", "clear_shapes",
+        "draw_shape", "undo_shape", "clear_shapes",
         "read_memory", "patch_memory",
         "task_create", "task_update", "task_complete", "task_list"
     ]
     public static let wireObservationTools: Set<String> = [
-        "see_screen", "inspect_ui", "zoom", "wait", "read_memory", "task_list"
+        "see_screen", "inspect_ui", "zoom", "wait", "read_memory", "read_clipboard", "list_windows", "task_list"
     ]
     public static let wireCoordinateTargetTools: Set<String> = [
-        "click", "double_click", "right_click", "middle_click", "drag", "scroll"
+        "click", "hover", "double_click", "right_click", "middle_click", "drag", "scroll"
     ]
     public static func isCoordinateTargetingWireCommand(toolName: String, argumentsJSON: String) -> Bool {
         guard wireCoordinateTargetTools.contains(toolName) else { return false }
@@ -255,6 +260,10 @@ public final class AgentSession {
         audioStartHook: (@Sendable () throws -> Void)? = nil,
         dockCheckHook: (@Sendable (CGPoint) -> Bool)? = nil,
         clickActionHook: (@Sendable (CGPoint, String, Int, [String]) async -> Void)? = nil,
+        hoverActionHook: (@Sendable (CGPoint) async -> Void)? = nil,
+        readClipboardHook: (@Sendable () -> String?)? = nil,
+        writeClipboardHook: (@Sendable (String) -> Void)? = nil,
+        focusWindowHook: (@Sendable (String, String?, Int?) async -> Result<(app: String, title: String, pid: pid_t), NSError>)? = nil,
         landedElementHook: (@Sendable (CGPoint) -> String?)? = nil,
         frontmostAppHook: (@Sendable () -> (name: String, bundleID: String, pid: pid_t))? = nil,
         activeWindowHook: (@Sendable (pid_t) -> CGRect?)? = nil,
@@ -314,6 +323,10 @@ public final class AgentSession {
         self.audioStartHook = audioStartHook
         self.dockCheckHook = dockCheckHook
         self.clickActionHook = clickActionHook
+        self.hoverActionHook = hoverActionHook
+        self.readClipboardHook = readClipboardHook
+        self.writeClipboardHook = writeClipboardHook
+        self.focusWindowHook = focusWindowHook
         self.landedElementHook = landedElementHook
         self.frontmostAppHook = frontmostAppHook
         self.activeWindowHook = activeWindowHook
@@ -2538,6 +2551,101 @@ public final class AgentSession {
                 }
                 resultDict = outcome
 
+            case "hover":
+                if guardObj.checkInterrupted() {
+                    _ = actionGate.inputTracker.releaseAllHeldInputsAtomically()
+                    resultDict = [
+                        "ok": false,
+                        "interrupted": true,
+                        "reason": guardObj.interruptReason ?? "用户打断操作"
+                    ]
+                    break
+                }
+                guard let frame = await ensureFrame() else {
+                    resultDict = ["ok": false, "error": "无法获取屏幕图像"]
+                    break
+                }
+                let beforeThumb = frame.thumbnail
+                var screenPoint: CGPoint?
+                var resolvedSource = "coords"
+                if let eid = args["element_id"] as? Int {
+                    if let cached = AXInspector.shared.cachedElement(byID: eid) {
+                        screenPoint = CGPoint(x: cached.frame.midX, y: cached.frame.midY)
+                        resolvedSource = "ax_id"
+                    } else {
+                        resultDict = ["ok": false, "error": "未找到元素 #\(eid)，请先 inspect_ui"]
+                        break
+                    }
+                } else if let coordPt = resolveCoordinatePoint(args: args, frame: frame) {
+                    screenPoint = coordPt
+                }
+                guard let pt = screenPoint else {
+                    resultDict = ["ok": false, "error": "hover 需要有效坐标 (x, y) 或 element_id"]
+                    break
+                }
+                logX = pt.x
+                logY = pt.y
+                logSource = resolvedSource
+                telemetry.markClock(.action)
+                if let hook = hoverActionHook {
+                    await hook(pt)
+                } else {
+                    let movedOK = await DesktopActions.moveAsync(to: pt, guard: guardObj)
+                    if !movedOK {
+                        resultDict = [
+                            "ok": false,
+                            "interrupted": true,
+                            "reason": guardObj.interruptReason ?? "用户打断操作"
+                        ]
+                        break
+                    }
+                }
+                let (changed, postJPEG) = await capturePostActionFrame(
+                    beforeThumbnail: beforeThumb,
+                    timeoutMs: 500
+                )
+                attachedJPEG = postJPEG
+                logScreenChanged = changed
+                if let postJPEG {
+                    postFrameRelPath = activeSessionRecorder?.saveStepFrame(
+                        step: currentStep,
+                        phase: .post,
+                        jpegData: postJPEG,
+                        action: name
+                    )?.relativePath
+                }
+                resultDict = [
+                    "ok": true,
+                    "x": Int(pt.x.rounded()),
+                    "y": Int(pt.y.rounded()),
+                    "source": resolvedSource,
+                    "screen_changed": changed,
+                    "frame_generation": actionGate.currentGeneration
+                ]
+
+            case "read_clipboard":
+                let text = readClipboardHook?() ?? DesktopActions.readClipboardString()
+                let clipped = text.map { String($0.prefix(6000)) } ?? ""
+                resultDict = [
+                    "ok": true,
+                    "has_text": !clipped.isEmpty,
+                    "length": text?.count ?? 0,
+                    "truncated": (text?.count ?? 0) > 6000,
+                    "text": clipped
+                ]
+
+            case "write_clipboard":
+                let text = (args["text"] as? String) ?? ""
+                if let hook = writeClipboardHook {
+                    hook(text)
+                } else {
+                    _ = DesktopActions.setClipboardString(text)
+                }
+                resultDict = [
+                    "ok": true,
+                    "length": text.count
+                ]
+
             case "type_text":
                 let text = (args["text"] as? String) ?? ""
                 let submit = (args["submit"] as? Bool) ?? false
@@ -2866,6 +2974,93 @@ public final class AgentSession {
                     resultDict = ["ok": false, "error": err.localizedDescription]
                 }
 
+            case "list_windows":
+                let filterApp = (args["app"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let front = resolveFrontmostApp()
+                let rawWindows = listWindowsHook?() ?? AXInspector.shared.listWindows()
+                let filtered: [WindowEntry]
+                if filterApp.isEmpty {
+                    filtered = rawWindows
+                } else {
+                    filtered = rawWindows.filter {
+                        $0.appName.localizedCaseInsensitiveContains(filterApp)
+                            || $0.title.localizedCaseInsensitiveContains(filterApp)
+                    }
+                }
+                let serialized: [[String: Any]] = filtered.prefix(40).enumerated().map { idx, win in
+                    [
+                        "index": idx,
+                        "app": win.appName,
+                        "pid": Int(win.pid),
+                        "title": win.title,
+                        "frontmost": win.isFrontmost || win.pid == front.pid,
+                        "bounds": [
+                            "x": Int(win.frame.origin.x.rounded()),
+                            "y": Int(win.frame.origin.y.rounded()),
+                            "width": Int(win.frame.width.rounded()),
+                            "height": Int(win.frame.height.rounded())
+                        ]
+                    ]
+                }
+                resultDict = [
+                    "ok": true,
+                    "frontmost_app": front.name,
+                    "count": serialized.count,
+                    "windows": serialized
+                ]
+
+            case "focus_window":
+                let appName = ((args["app"] as? String) ?? (args["name"] as? String) ?? "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let titleFilter = (args["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let windowIndex = args["index"] as? Int
+                guard !appName.isEmpty else {
+                    resultDict = ["ok": false, "error": "focus_window 需要指定应用名称"]
+                    break
+                }
+                let beforeThumb = latestFrame?.thumbnail
+                telemetry.markClock(.action)
+                let focusRes: Result<(app: String, title: String, pid: pid_t), NSError>
+                if let hook = focusWindowHook {
+                    focusRes = await hook(appName, titleFilter, windowIndex)
+                } else {
+                    focusRes = await DesktopActions.focusWindowAsync(
+                        appName: appName,
+                        titleContains: titleFilter,
+                        windowIndex: windowIndex
+                    )
+                }
+                switch focusRes {
+                case .success(let info):
+                    try? await Task.sleep(nanoseconds: 250_000_000)
+                    guard !Task.isCancelled, self.turnEpoch == epoch else { return }
+                    let nextGen = actionGate.advanceGeneration(reason: "focus_window")
+                    let (changed, postJPEG) = await capturePostActionFrame(beforeThumbnail: beforeThumb, timeoutMs: 750)
+                    attachedJPEG = postJPEG
+                    logScreenChanged = changed
+                    if let postJPEG {
+                        postFrameRelPath = activeSessionRecorder?.saveStepFrame(
+                            step: currentStep,
+                            phase: .post,
+                            jpegData: postJPEG,
+                            action: name
+                        )?.relativePath
+                    }
+                    let front = resolveFrontmostApp()
+                    turnDefaultTargetApp = AppIdentity(name: front.name, bundleID: front.bundleID, pid: front.pid)
+                    resultDict = [
+                        "ok": true,
+                        "app": info.app,
+                        "title": info.title,
+                        "pid": Int(info.pid),
+                        "frontmost_app": front.name,
+                        "screen_changed": changed,
+                        "frame_generation": nextGen
+                    ]
+                case .failure(let err):
+                    resultDict = ["ok": false, "error": err.localizedDescription]
+                }
+
             case "show_card":
                 let title = (args["title"] as? String) ?? "摘要"
                 let body = (args["body"] as? String) ?? ""
@@ -2993,6 +3188,7 @@ public final class AgentSession {
                         if let pts = shape.points, !pts.isEmpty {
                             payload["point_count"] = pts.count
                             payload["closed"] = shape.closed
+                            payload["smooth"] = shape.smooth
                             if logX == nil, let first = pts.first {
                                 logX = first.x
                                 logY = first.y
@@ -3003,6 +3199,21 @@ public final class AgentSession {
                     case .failure(let err):
                         resultDict = ["ok": false, "error": err.localizedDescription]
                     }
+                }
+
+            case "undo_shape":
+                if let removed = state.undoLastShape() {
+                    resultDict = [
+                        "ok": true,
+                        "undone_shape": removed.kind.rawValue,
+                        "remaining_shape_count": state.drawnShapes.count
+                    ]
+                } else {
+                    resultDict = [
+                        "ok": true,
+                        "undone_shape": "",
+                        "remaining_shape_count": 0
+                    ]
                 }
 
             case "clear_shapes":
@@ -3389,7 +3600,7 @@ public final class AgentSession {
                     "dropped_commands": dropped.map { $0.rawWireLine ?? $0.name }.joined(separator: "; ")
                 ])
             }
-        } else if name == "open_app" || name == "open_url" {
+        } else if name == "open_app" || name == "open_url" || name == "focus_window" {
             wireAppSwitchedInResponse = true
             var kept: [PendingToolCall] = []
             var dropped: [PendingToolCall] = []
@@ -3467,12 +3678,18 @@ public final class AgentSession {
             return "执行点击…"
         case "type_text": return "输入文本…"
         case "press_keys": return "快捷键 \(args["keys"] as? String ?? "")"
+        case "hover": return "悬停鼠标指针"
+        case "read_clipboard": return "读取剪贴板…"
+        case "write_clipboard": return "写入剪贴板…"
+        case "list_windows": return "列举当前窗口…"
+        case "focus_window": return "聚焦窗口 \(args["app"] as? String ?? "")"
         case "open_app": return "打开 \(args["name"] as? String ?? "")"
         case "show_card": return "固定摘要卡片"
         case "highlight": return "标注屏幕区域"
         case "draw_shape":
             let shapeName = (args["shape"] as? String) ?? "图形"
             return "绘制 \(shapeName)"
+        case "undo_shape": return "撤销上一笔画"
         case "clear_shapes": return "清除屏幕图形"
         case "clear_annotations": return "清除屏幕标注"
         case "read_memory": return "读取本地记忆…"
