@@ -19,6 +19,7 @@ import os
 import re
 import time
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlparse
 
@@ -35,6 +36,77 @@ _MIC_BLOCK = 960  # 40 ms capture block for smooth ~25 Hz waveform metering
 _LEVEL_INTERVAL_S = 0.035  # throttle Overlay.set_audio_level updates (~28 Hz max)
 
 _ACCESSIBILITY_WARNING = "⚠︎ 未授权辅助功能：请在系统设置→隐私与安全性→辅助功能中开启 Copilot Skydive"
+_TEXT_ONLY_STATUS = "⌨ 纯文字模式（语音已关）"
+_DEFAULT_PREFS_PATH = Path.home() / ".config" / "copilot-skydive" / "prefs.json"
+_TRUTHY = {"1", "true", "yes", "on"}
+_FALSY = {"0", "false", "no", "off"}
+
+
+def _prefs_path() -> Path:
+    override = (os.environ.get("SKYDIVE_PREFS_PATH") or "").strip()
+    if override:
+        return Path(override).expanduser()
+    return _DEFAULT_PREFS_PATH
+
+
+def load_voice_enabled() -> bool | None:
+    """Load persisted `voice_enabled` preference, or None if missing/corrupt."""
+    path = _prefs_path()
+    try:
+        raw = path.read_text(encoding="utf-8")
+        data = json.loads(raw)
+    except (OSError, json.JSONDecodeError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    val = data.get("voice_enabled")
+    return val if isinstance(val, bool) else None
+
+
+def save_voice_enabled(enabled: bool) -> bool:
+    """Persist `voice_enabled` to prefs.json (best-effort, preserves other keys)."""
+    path = _prefs_path()
+    data: dict[str, Any] = {}
+    try:
+        existing = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(existing, dict):
+            data = existing
+    except (OSError, json.JSONDecodeError, ValueError):
+        pass
+    data["voice_enabled"] = bool(enabled)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+        return True
+    except OSError:
+        return False
+
+
+def resolve_voice_enabled(explicit: bool | None = None, *, audio_file: str | None = None) -> bool:
+    """Resolve initial voice state: explicit CLI/arg > env > prefs.json > default (True).
+
+    In `audio_file` test mode, defaults to True unless `explicit` overrides it.
+    """
+    if explicit is not None:
+        return bool(explicit)
+    if audio_file:
+        return True
+    env_voice = (os.environ.get("SKYDIVE_VOICE") or "").strip().lower()
+    if env_voice in _FALSY:
+        return False
+    if env_voice in _TRUTHY:
+        return True
+    env_text_only = (os.environ.get("SKYDIVE_TEXT_ONLY") or "").strip().lower()
+    if env_text_only in _TRUTHY:
+        return False
+    if env_text_only in _FALSY:
+        return True
+    saved = load_voice_enabled()
+    if saved is not None:
+        return saved
+    return True
 
 
 def pcm_rms_level(data: bytes) -> float:
@@ -136,7 +208,13 @@ CARD_TOOLS: list[dict[str, Any]] = [
 
 
 class VoiceSession:
-    def __init__(self, overlay: Overlay, audio_file: str | None = None, log=print) -> None:
+    def __init__(
+        self,
+        overlay: Overlay,
+        audio_file: str | None = None,
+        log=print,
+        voice_enabled: bool | None = None,
+    ) -> None:
         self.ov = overlay
         self.audio_file = audio_file
         self.log = log
@@ -166,7 +244,10 @@ class VoiceSession:
         self._backend = os.environ.get("SKYDIVE_BACKEND", "voicelive").lower()
         self.failed_coords: dict[str, list[tuple[int, int]]] = {}
         self._accessibility_missing = False
-        self.muted = False
+        self.muted = not resolve_voice_enabled(voice_enabled, audio_file=audio_file)
+        self._voice_wake: asyncio.Event | None = None
+        self._mic_queue: asyncio.Queue[bytes | None] | None = None
+        self._clear_task: asyncio.Task | None = None
         self._last_level_ts = 0.0
         self._text_task: asyncio.Task | None = None
 
@@ -185,6 +266,14 @@ class VoiceSession:
         if callable(fn):
             try:
                 fn(bool(active))
+            except Exception:  # noqa: BLE001 - UI state sync is best-effort
+                pass
+
+    def _set_voice_enabled_ui(self, enabled: bool) -> None:
+        fn = getattr(self.ov, "set_voice_enabled", None)
+        if callable(fn):
+            try:
+                fn(bool(enabled))
             except Exception:  # noqa: BLE001 - UI state sync is best-effort
                 pass
 
@@ -211,43 +300,123 @@ class VoiceSession:
         except Exception:  # noqa: BLE001 - visual highlight is best-effort
             pass
 
+    def _is_busy(self) -> bool:
+        return bool((self.work and not self.work.done()) or self.response_active)
+
+    def _signal_mic_state(self) -> None:
+        if self._voice_wake is not None:
+            self._voice_wake.set()
+        q = self._mic_queue
+        if q is not None and self.muted:
+            try:
+                q.put_nowait(None)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _schedule_clear_input_audio(self) -> None:
+        if self.rt is None or not (self.loop and self.loop.is_running()):
+            return
+
+        async def _clear() -> None:
+            if self.rt is None:
+                return
+            try:
+                await self.rt.send({"type": "input_audio_buffer.clear"})
+            except Exception:  # noqa: BLE001 - best-effort clear on mute
+                pass
+
+        self._clear_task = asyncio.create_task(_clear())
+
+    def _apply_voice_enabled(
+        self,
+        enabled: bool,
+        persist: bool = True,
+        *,
+        status_override: str | None = None,
+    ) -> None:
+        target = bool(enabled)
+        self.muted = not target
+        if persist and not self.audio_file:
+            save_voice_enabled(target)
+        busy = self._is_busy()
+        if not target:
+            self._stop_hot_frame_loop()
+            self._stop_partial_stt_loop()
+            self._set_audio_level(0.0)
+            self._signal_mic_state()
+            self._schedule_clear_input_audio()
+            self._set_voice_enabled_ui(False)
+            if not busy:
+                self._set_listening(False)
+                if status_override is not None:
+                    self.ov.status(status_override)
+                else:
+                    self.ov.status(_ACCESSIBILITY_WARNING if self._accessibility_missing else _TEXT_ONLY_STATUS)
+        else:
+            self._signal_mic_state()
+            self._set_voice_enabled_ui(True)
+            if not busy:
+                self._set_listening(True)
+                if status_override is not None:
+                    self.ov.status(status_override)
+                else:
+                    self.ov.status(
+                        _ACCESSIBILITY_WARNING if self._accessibility_missing else "● 正在聆听… 直接说话"
+                    )
+
+    def set_voice_enabled(self, enabled: bool, *, persist: bool = True) -> bool:
+        """Enable or disable voice listening (thread-safe). Returns the new enabled state."""
+        target = bool(enabled)
+        self.muted = not target
+        if self.loop and self.loop.is_running():
+            try:
+                running = asyncio.get_running_loop()
+            except RuntimeError:
+                running = None
+            if running is self.loop:
+                self._apply_voice_enabled(target, persist=persist)
+            else:
+                self.loop.call_soon_threadsafe(self._apply_voice_enabled, target, persist)
+        else:
+            self._apply_voice_enabled(target, persist=persist)
+        return target
+
     def _set_idle_or_listening(self) -> None:
         if self.muted:
             self._set_audio_level(0.0)
+            self._set_voice_enabled_ui(False)
             self._set_listening(False)
+            self.ov.status(_ACCESSIBILITY_WARNING if self._accessibility_missing else _TEXT_ONLY_STATUS)
         else:
-            self.ov.status("● 正在聆听…")
+            self._set_voice_enabled_ui(True)
+            self.ov.status(_ACCESSIBILITY_WARNING if self._accessibility_missing else "● 正在聆听…")
 
     def request_stop(self) -> None:
         """Overlay Stop button (main thread)."""
-        if self.loop:
+        if self.loop and self.loop.is_running():
             self.loop.call_soon_threadsafe(self._handle_stop)
         else:
             self._handle_stop()
 
     def _handle_stop(self) -> None:
-        busy = bool((self.work and not self.work.done()) or self.response_active)
-        if busy:
+        if self._is_busy():
             self._interrupt("已停止")
+            return
+        self._hide_pointer()
+        if not self.muted:
+            self._apply_voice_enabled(False, persist=True, status_override="■ 已停止")
             return
         self._stop_hot_frame_loop()
         self._stop_partial_stt_loop()
-        self.muted = True
         self._set_audio_level(0.0)
-        self._hide_pointer()
+        self._set_voice_enabled_ui(False)
         self._set_listening(False)
         self.ov.status("■ 已停止")
 
     def toggle_mic(self) -> bool:
-        """Toggle microphone mute/unmute from the Overlay pill (main thread safe).
+        """Toggle microphone mute/unmute from the Overlay pill/menu (main thread safe).
         Returns True when listening (unmuted), False when muted."""
-        self.muted = not self.muted
-        if self.muted:
-            self._set_audio_level(0.0)
-            self._set_listening(False)
-        else:
-            self._set_listening(True)
-        return not self.muted
+        return self.set_voice_enabled(self.muted)
 
     def submit_text(self, text: str) -> None:
         """Submit a typed prompt from the Overlay pill composer (main thread safe)."""
@@ -293,6 +462,12 @@ class VoiceSession:
             "partial_lead_ms": None,
         }
         self.ov.status("◌ 思考中…")
+        try:
+            front = await asyncio.to_thread(desktop.frontmost_app)
+            if front.get("pid") == os.getpid():
+                await asyncio.sleep(0.06)
+        except Exception:  # noqa: BLE001 - best-effort focus settle
+            pass
         await self._screenshot_item(fresh=True, first_turn=True)
         await self.rt.add_item({
             "type": "message",
@@ -627,11 +802,18 @@ class VoiceSession:
                 }
             await self.rt.send({"type": "session.update", "session": sess})
             await self.rt.expect("session.updated")
+            self._voice_wake = asyncio.Event()
             if self._accessibility_missing:
                 perms_now = await asyncio.to_thread(desktop.permissions)
                 self._accessibility_missing = not perms_now.get("accessibility")
-            self.ov.status(_ACCESSIBILITY_WARNING if self._accessibility_missing else "● 正在聆听… 直接说话")
-            self.log(f"listening ({self._backend}, vad={td['type']})")
+            self._set_voice_enabled_ui(not self.muted)
+            if self.muted:
+                self._set_listening(False)
+                self.ov.status(_ACCESSIBILITY_WARNING if self._accessibility_missing else _TEXT_ONLY_STATUS)
+                self.log("ready (text-only mode, voice muted)")
+            else:
+                self.ov.status(_ACCESSIBILITY_WARNING if self._accessibility_missing else "● 正在聆听… 直接说话")
+                self.log(f"listening ({self._backend}, vad={td['type']})")
             feeder = asyncio.create_task(self._feed_audio())
             feeder.add_done_callback(self._feeder_done)
             try:
@@ -640,6 +822,8 @@ class VoiceSession:
                 self._stop_hot_frame_loop()
                 self._stop_partial_stt_loop()
                 feeder.cancel()
+                if self._clear_task and not self._clear_task.done():
+                    self._clear_task.cancel()
                 if self._text_task and not self._text_task.done():
                     self._text_task.cancel()
                 if getattr(self, "_bg", None) and not self._bg.done():
@@ -711,21 +895,49 @@ class VoiceSession:
                 await asyncio.sleep(0.1)
         import sounddevice as sd
 
-        q: asyncio.Queue[bytes] = asyncio.Queue()
         loop = asyncio.get_running_loop()
+        if self._voice_wake is None:
+            self._voice_wake = asyncio.Event()
 
-        def cb(indata, frames, t, status):  # PortAudio thread
-            raw = bytes(indata)
-            self._emit_audio_level(raw)
-            loop.call_soon_threadsafe(q.put_nowait, raw)
+        while True:
+            if self.muted:
+                self._set_audio_level(0.0)
+                self._voice_wake.clear()
+                if self.muted:
+                    await self._voice_wake.wait()
+                continue
 
-        buf = bytearray()
-        with sd.RawInputStream(samplerate=RATE, channels=1, dtype="int16", blocksize=_MIC_BLOCK, callback=cb):
-            while True:
-                buf += await q.get()
-                if len(buf) >= CHUNK * 2:
-                    await self._append(bytes(buf[:CHUNK * 2]))
-                    del buf[:CHUNK * 2]
+            q: asyncio.Queue[bytes | None] = asyncio.Queue()
+            self._mic_queue = q
+
+            def cb(indata, frames, t, status):  # PortAudio thread
+                if self.muted:
+                    return
+                raw = bytes(indata)
+                self._emit_audio_level(raw)
+                loop.call_soon_threadsafe(q.put_nowait, raw)
+
+            buf = bytearray()
+            try:
+                with sd.RawInputStream(
+                    samplerate=RATE,
+                    channels=1,
+                    dtype="int16",
+                    blocksize=_MIC_BLOCK,
+                    callback=cb,
+                ):
+                    while not self.muted:
+                        chunk = await q.get()
+                        if chunk is None or self.muted:
+                            break
+                        buf += chunk
+                        if len(buf) >= CHUNK * 2:
+                            await self._append(bytes(buf[:CHUNK * 2]))
+                            del buf[:CHUNK * 2]
+            finally:
+                if self._mic_queue is q:
+                    self._mic_queue = None
+                self._set_audio_level(0.0)
 
     async def _events(self) -> None:
         new_text = True
@@ -736,6 +948,8 @@ class VoiceSession:
             if debug and not t.endswith(".delta"):
                 self.log(f"<- {t}")
             if t == "input_audio_buffer.speech_started":
+                if self.muted:
+                    continue
                 self.speech_start_ms = int(ev.get("audio_start_ms", 0))
                 telemetry.event("voice.speech_started", audio_ms=self.speech_start_ms,
                                 agent_busy=bool(self.work and not self.work.done()))
@@ -1086,7 +1300,11 @@ def actions_keep() -> int:
     return int(os.environ.get("SKYDIVE_KEEP_SCREENSHOTS", "2"))
 
 
-def main(audio_file: str | None = None, exit_after_reply: bool = False) -> None:
+def main(
+    audio_file: str | None = None,
+    exit_after_reply: bool = False,
+    voice_enabled: bool | None = None,
+) -> None:
     from .overlay import run_app
 
     telemetry.start("voice")
@@ -1096,7 +1314,9 @@ def main(audio_file: str | None = None, exit_after_reply: bool = False) -> None:
         desktop.warm_capture()
         local_ground.prewarm()
         grounding.warm_local_model()
+    initial_voice = resolve_voice_enabled(voice_enabled, audio_file=audio_file)
     ov = Overlay()
+    ov._voice_enabled = initial_voice
     holder: dict[str, VoiceSession] = {}
     ov.on_stop = lambda: holder["s"].request_stop() if "s" in holder else None
     ov.on_text_submit = lambda text: holder["s"].submit_text(text) if "s" in holder else None
@@ -1104,7 +1324,7 @@ def main(audio_file: str | None = None, exit_after_reply: bool = False) -> None:
 
     def worker() -> None:
         ov.ready.wait()
-        s = VoiceSession(ov, audio_file=audio_file)
+        s = VoiceSession(ov, audio_file=audio_file, voice_enabled=voice_enabled)
         holder["s"] = s
 
         async def go():

@@ -37,6 +37,8 @@ from AppKit import (
     NSBezierPath,
     NSColor,
     NSCompositingOperationDestinationOut,
+    NSControlStateValueOff,
+    NSControlStateValueOn,
     NSFocusRingTypeNone,
     NSFont,
     NSFontAttributeName,
@@ -67,6 +69,7 @@ from AppKit import (
     NSVisualEffectMaterialPopover,
     NSVisualEffectStateActive,
     NSVisualEffectView,
+    NSWorkspace,
 )
 from Foundation import NSObject, NSRunLoop, NSRunLoopCommonModes, NSTimer
 from PyObjCTools import AppHelper
@@ -144,6 +147,21 @@ def classify_status(text: str) -> StatusInfo:
             chip_text="",
             tone="neutral",
             menu_label="Copilot Skydive · 就绪",
+        )
+
+    if (
+        raw.startswith("⌨")
+        or "纯文字模式" in raw
+        or "语音已关" in raw
+        or "text-only" in low
+    ):
+        return StatusInfo(
+            mode="idle",
+            is_active=False,
+            show_chip=False,
+            chip_text="",
+            tone="neutral",
+            menu_label="Copilot Skydive · 纯文字模式（语音已关）",
         )
 
     if raw.startswith("■") or "已停止" in raw or low.startswith("stopped") or low == "stop":
@@ -576,6 +594,12 @@ class _ComposerPanel(NSPanel):
     def canBecomeMainWindow(self):
         return False
 
+    def mouseDown_(self, event):
+        ov = getattr(self, "_overlay", None)
+        if ov is not None:
+            ov._focus_input_field()
+        objc.super(_ComposerPanel, self).mouseDown_(event)
+
 
 class _GlassCapsuleView(NSView):
     """Frosted Liquid Glass capsule surface tint, top specular edge, hairline border, and focus ring."""
@@ -649,7 +673,7 @@ class _GlassCapsuleView(NSView):
 
 
 class _MicButtonView(NSView):
-    """Minimal monochrome vector microphone button (26x26pt) for the idle pill state."""
+    """Minimal monochrome vector microphone button (26x26pt), with muted slash state."""
 
     def initWithFrame_callback_(self, frame, cb: Callable[[], None]):
         self = objc.super(_MicButtonView, self).initWithFrame_(frame)
@@ -657,6 +681,8 @@ class _MicButtonView(NSView):
             return None
         self._cb = cb
         self._pressed = False
+        self._muted = False
+        self.setToolTip_("点击开启语音")
         return self
 
     def isFlipped(self):
@@ -664,6 +690,14 @@ class _MicButtonView(NSView):
 
     def acceptsFirstMouse_(self, event):
         return True
+
+    def setMuted_(self, muted: bool):
+        flag = bool(muted)
+        self._muted = flag
+        self.setToolTip_(
+            "语音已关闭（纯文字模式），点击开启语音" if flag else "点击开启语音"
+        )
+        self.setNeedsDisplay_(True)
 
     def mouseDown_(self, event):
         self._pressed = True
@@ -685,17 +719,31 @@ class _MicButtonView(NSView):
         cx = float(b.size.width) * 0.5
         cy = float(b.size.height) * 0.5
 
-        if self._pressed:
+        if self._muted:
+            bg = NSBezierPath.bezierPathWithOvalInRect_(NSMakeRect(0.5, 0.5, 25.0, 25.0))
+            NSColor.colorWithRed_green_blue_alpha_(
+                0.86, 0.30, 0.25, 0.16 if self._pressed else 0.09
+            ).setFill()
+            bg.fill()
+        elif self._pressed:
             bg = NSBezierPath.bezierPathWithOvalInRect_(NSMakeRect(0.5, 0.5, 25.0, 25.0))
             NSColor.colorWithWhite_alpha_(0.0, 0.09).setFill()
             bg.fill()
 
-        ink = NSColor.colorWithRed_green_blue_alpha_(
-            0.14 if self._pressed else 0.227,
-            0.14 if self._pressed else 0.227,
-            0.16 if self._pressed else 0.235,
-            1.0,
-        )
+        if self._muted:
+            ink = NSColor.colorWithRed_green_blue_alpha_(
+                0.42 if self._pressed else 0.48,
+                0.42 if self._pressed else 0.48,
+                0.46 if self._pressed else 0.52,
+                0.92,
+            )
+        else:
+            ink = NSColor.colorWithRed_green_blue_alpha_(
+                0.14 if self._pressed else 0.227,
+                0.14 if self._pressed else 0.227,
+                0.16 if self._pressed else 0.235,
+                1.0,
+            )
         ink.setFill()
         ink.setStroke()
 
@@ -723,6 +771,29 @@ class _MicButtonView(NSView):
         stem.moveToPoint_(NSMakePoint(cx - 2.8, cy + 7.2))
         stem.lineToPoint_(NSMakePoint(cx + 2.8, cy + 7.2))
         stem.stroke()
+
+        if self._muted:
+            # Subtle light halo + crisp warm coral diagonal slash
+            halo = NSBezierPath.bezierPath()
+            halo.setLineWidth_(3.2)
+            halo.setLineCapStyle_(NSLineCapStyleRound)
+            halo.moveToPoint_(NSMakePoint(cx - 6.8, cy - 6.4))
+            halo.lineToPoint_(NSMakePoint(cx + 6.8, cy + 6.4))
+            NSColor.colorWithWhite_alpha_(1.0, 0.78).setStroke()
+            halo.stroke()
+
+            slash = NSBezierPath.bezierPath()
+            slash.setLineWidth_(1.75)
+            slash.setLineCapStyle_(NSLineCapStyleRound)
+            slash.moveToPoint_(NSMakePoint(cx - 6.8, cy - 6.4))
+            slash.lineToPoint_(NSMakePoint(cx + 6.8, cy + 6.4))
+            NSColor.colorWithRed_green_blue_alpha_(
+                0.78 if self._pressed else 0.84,
+                0.24 if self._pressed else 0.29,
+                0.21 if self._pressed else 0.25,
+                0.94,
+            ).setStroke()
+            slash.stroke()
 
 
 class _StopButtonView(NSView):
@@ -776,17 +847,51 @@ class _StopButtonView(NSView):
 
 
 class _WaveformView(NSView):
-    """4-dot animated equalizer/waveform indicator drawn with crisp rounded capsules."""
+    """Clickable 4-dot animated equalizer/waveform indicator that toggles voice OFF/ON."""
 
     def initWithFrame_(self, frame):
+        return self.initWithFrame_callback_(frame, None)
+
+    def initWithFrame_callback_(self, frame, cb: Callable[[], None] | None):
         self = objc.super(_WaveformView, self).initWithFrame_(frame)
         if self is None:
             return None
+        self._cb = cb
+        self._pressed = False
+        self._voice_enabled = True
         self._heights: list[float] = [WAVE_MIN_H] * WAVE_NUM_DOTS
+        self.setToolTip_("点击关闭语音（切为纯文字模式）")
         return self
 
     def isFlipped(self):
         return True
+
+    def acceptsFirstMouse_(self, event):
+        return True
+
+    def setVoiceEnabled_(self, enabled: bool):
+        flag = bool(enabled)
+        self._voice_enabled = flag
+        self.setToolTip_(
+            "点击关闭语音（切为纯文字模式）" if flag else "语音已关闭，点击开启语音"
+        )
+
+    def mouseDown_(self, event):
+        if self._cb is None:
+            return
+        self._pressed = True
+        self.setNeedsDisplay_(True)
+
+    def mouseUp_(self, event):
+        was_pressed = self._pressed
+        self._pressed = False
+        self.setNeedsDisplay_(True)
+        if not was_pressed or self._cb is None:
+            return
+        pt = self.convertPoint_fromView_(event.locationInWindow(), None)
+        b = self.bounds()
+        if 0.0 <= pt.x <= b.size.width and 0.0 <= pt.y <= b.size.height:
+            self._cb()
 
     def setHeights_(self, heights):
         self._heights = list(heights)
@@ -795,6 +900,12 @@ class _WaveformView(NSView):
     def drawRect_(self, dirty_rect):
         b = self.bounds()
         w, h = float(b.size.width), float(b.size.height)
+        if self._pressed:
+            bg = NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(
+                NSMakeRect(0.5, 1.0, w - 1.0, h - 2.0), 8.0, 8.0
+            )
+            NSColor.colorWithWhite_alpha_(0.0, 0.09).setFill()
+            bg.fill()
         n = len(self._heights)
         if n == 0:
             return
@@ -849,6 +960,24 @@ class _DotIndicatorView(NSView):
         dot.fill()
 
 
+class _ComposerTextField(NSTextField):
+    """Borderless editable field that reliably gains key focus (and IME) on click."""
+
+    def initWithFrame_overlay_(self, frame, overlay: "Overlay"):
+        self = objc.super(_ComposerTextField, self).initWithFrame_(frame)
+        if self is None:
+            return None
+        self._overlay = overlay
+        return self
+
+    def acceptsFirstMouse_(self, event):
+        return True
+
+    def mouseDown_(self, event):
+        self._overlay._begin_text_activation()
+        objc.super(_ComposerTextField, self).mouseDown_(event)
+
+
 class _ComposerTextDelegate(NSObject):
     """Handles typing resize, Return submit, Escape cancel/stop, and focus ring state."""
 
@@ -875,6 +1004,8 @@ class _ComposerTextDelegate(NSObject):
             else str(commandSelector)
         )
         if sel == "insertNewline:":
+            if textView is not None and textView.hasMarkedText():
+                return False
             self._overlay._handle_text_submit()
             return True
         if sel == "cancelOperation:":
@@ -1002,8 +1133,10 @@ class Overlay:
         self._display: Rect = (0.0, 0.0, 1280.0, 800.0)
         self._built = False
         self._composer_visible = True
+        self._voice_enabled = True
         self._active = False
         self._text_focused = False
+        self._prev_app = None
         self._audio_level = 0.0
         self._smoothed_level = 0.0
         self._wave_phase = 0.0
@@ -1031,6 +1164,7 @@ class Overlay:
         self._status_item = None
         self._status_menu = None
         self._menu_status_item = None
+        self._menu_voice_item = None
 
     def _default_quit(self) -> None:
         try:
@@ -1053,7 +1187,8 @@ class Overlay:
         if self.on_toggle_mic is not None:
             self.on_toggle_mic()
         else:
-            self._set_active_on_main(not self._active)
+            self._apply_voice_enabled_on_main(not self._voice_enabled)
+            self._set_active_on_main(self._voice_enabled)
 
     def _retain_target(self, cb: Callable[[], None]) -> _CallbackTarget:
         t = _CallbackTarget.alloc().initWithCallback_(cb)
@@ -1100,6 +1235,7 @@ class Overlay:
             shadow=True,
             interactive=True,
         )
+        self.hud._overlay = self
         fx = NSVisualEffectView.alloc().initWithFrame_(NSMakeRect(0.0, 0.0, PILL_MIN_W, PILL_H))
         fx.setMaterial_(NSVisualEffectMaterialPopover)
         fx.setAppearance_(NSAppearance.appearanceNamed_(NSAppearanceNameVibrantLight))
@@ -1118,7 +1254,9 @@ class Overlay:
 
         # Borderless editable text field inside pill
         self._text_delegate = _ComposerTextDelegate.alloc().initWithOverlay_(self)
-        tf = NSTextField.alloc().initWithFrame_(NSMakeRect(16.0, 8.0, 200.0, 22.0))
+        tf = _ComposerTextField.alloc().initWithFrame_overlay_(
+            NSMakeRect(16.0, 8.0, 200.0, 22.0), self
+        )
         tf.setBordered_(False)
         tf.setBezeled_(False)
         tf.setDrawsBackground_(False)
@@ -1136,20 +1274,25 @@ class Overlay:
         self.input_field = tf
         fx.addSubview_(tf)
 
-        # Idle state right control: monochrome vector Microphone button
+        # Idle state right control: monochrome vector Microphone button (with muted slash state)
         self._mic_btn = _MicButtonView.alloc().initWithFrame_callback_(
             NSMakeRect(0.0, 0.0, 26.0, 26.0), self._invoke_toggle_mic
         )
+        self._mic_btn.setMuted_(not self._voice_enabled)
         fx.addSubview_(self._mic_btn)
 
-        # Active state right controls: 4-dot animated equalizer + solid dark Stop button
-        self._wave_view = _WaveformView.alloc().initWithFrame_(NSMakeRect(0.0, 0.0, 28.0, 26.0))
+        # Active state right controls: clickable 4-dot animated equalizer + solid dark Stop button
+        self._wave_view = _WaveformView.alloc().initWithFrame_callback_(
+            NSMakeRect(0.0, 0.0, 28.0, 26.0), self._invoke_toggle_mic
+        )
+        self._wave_view.setVoiceEnabled_(self._voice_enabled)
         self._wave_view.setHidden_(True)
         fx.addSubview_(self._wave_view)
 
         self._stop_btn = _StopButtonView.alloc().initWithFrame_callback_(
             NSMakeRect(0.0, 0.0, 26.0, 26.0), self._invoke_stop
         )
+        self._stop_btn.setToolTip_("停止当前操作 / 关闭语音")
         self._stop_btn.setHidden_(True)
         fx.addSubview_(self._stop_btn)
 
@@ -1164,6 +1307,7 @@ class Overlay:
         self._mic_btn.setHidden_(self._active)
         self._wave_view.setHidden_(not self._active)
         self._stop_btn.setHidden_(not self._active)
+        self._sync_voice_menu_item()
         self._update_placeholder()
         self._update_focus_ring()
         if self._active:
@@ -1198,6 +1342,14 @@ class Overlay:
         mi_toggle.setEnabled_(True)
         menu.addItem_(mi_toggle)
 
+        t_voice = self._retain_target(self._invoke_toggle_mic)
+        mi_voice = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+            "语音监听（麦克风已开）", "fire:", ""
+        )
+        mi_voice.setTarget_(t_voice)
+        mi_voice.setEnabled_(True)
+        menu.addItem_(mi_voice)
+
         t_stop = self._retain_target(self._invoke_stop)
         mi_stop = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
             "停止当前操作", "fire:", ""
@@ -1220,13 +1372,50 @@ class Overlay:
         self._status_item = item
         self._status_menu = menu
         self._menu_status_item = header
+        self._menu_voice_item = mi_voice
+        self._sync_voice_menu_item()
 
     # ------------------------------------------------------------------ composer state & layout (main thread)
+
+    def _sync_voice_menu_item(self) -> None:
+        item = self._menu_voice_item
+        if item is None:
+            return
+        if self._voice_enabled:
+            item.setState_(NSControlStateValueOn)
+            item.setTitle_("语音监听（麦克风已开）")
+        else:
+            item.setState_(NSControlStateValueOff)
+            item.setTitle_("语音监听（已关闭 · 纯文字模式）")
+
+    def _apply_voice_enabled_on_main(self, enabled: bool) -> None:
+        flag = bool(enabled)
+        self._voice_enabled = flag
+        if self._built:
+            self._mic_btn.setMuted_(not flag)
+            self._wave_view.setVoiceEnabled_(flag)
+        self._sync_voice_menu_item()
+        self._update_placeholder()
+        if not flag and self._status_info.mode == "listening":
+            self._status_info = classify_status("⌨ 纯文字模式（语音已关）")
+            if self._menu_status_item is not None:
+                self._menu_status_item.setTitle_(self._status_info.menu_label)
+            self._set_active_on_main(False)
+            self._layout_chips()
+
+    def _placeholder_text(self) -> str:
+        if not self._voice_enabled and not self._active:
+            return "纯文字模式：输入指令按回车…"
+        if not self._voice_enabled and self._active:
+            return "输入新指令按回车…"
+        if self._active:
+            return "说话或输入指令…"
+        return "点击麦克风或输入指令…"
 
     def _update_placeholder(self) -> None:
         if not self._built:
             return
-        text = "Talk or type" if self._active else "Control computer"
+        text = self._placeholder_text()
         attrs = {
             NSFontAttributeName: NSFont.systemFontOfSize_weight_(14.0, NSFontWeightRegular),
             NSForegroundColorAttributeName: NSColor.colorWithRed_green_blue_alpha_(
@@ -1236,6 +1425,29 @@ class Overlay:
         self.input_field.setPlaceholderAttributedString_(
             NSAttributedString.alloc().initWithString_attributes_(text, attrs)
         )
+
+    def _begin_text_activation(self) -> None:
+        front = NSWorkspace.sharedWorkspace().frontmostApplication()
+        if front is not None and int(front.processIdentifier()) != os.getpid():
+            self._prev_app = front
+        NSApplication.sharedApplication().activateIgnoringOtherApps_(True)
+        if self._built:
+            self.hud.makeKeyAndOrderFront_(None)
+
+    def _focus_input_field(self) -> None:
+        self._begin_text_activation()
+        if self._built:
+            self.hud.makeFirstResponder_(self.input_field)
+
+    def _restore_prev_app(self) -> None:
+        prev = self._prev_app
+        self._prev_app = None
+        if prev is not None:
+            try:
+                if not prev.isTerminated():
+                    prev.activateWithOptions_(0)
+            except Exception:  # noqa: BLE001 - best-effort focus restore
+                pass
 
     def _update_focus_ring(self) -> None:
         if not self._built:
@@ -1258,6 +1470,7 @@ class Overlay:
         self._text_focused = False
         self._update_focus_ring()
         self._layout_composer()
+        self._restore_prev_app()
         if text and self.on_text_submit is not None:
             self.on_text_submit(text)
 
@@ -1267,6 +1480,7 @@ class Overlay:
         self.hud.makeFirstResponder_(None)
         self._text_focused = False
         self._update_focus_ring()
+        self._restore_prev_app()
         self._invoke_stop()
 
     def _toggle_composer_visible(self) -> None:
@@ -1479,6 +1693,14 @@ class Overlay:
 
         self._ui(go)
 
+    def set_voice_enabled(self, enabled: bool) -> None:
+        flag = bool(enabled)
+
+        def go():
+            self._apply_voice_enabled_on_main(flag)
+
+        self._ui(go)
+
     def set_listening(self, active: bool) -> None:
         def go():
             flag = bool(active)
@@ -1487,7 +1709,9 @@ class Overlay:
                     self._status_info = classify_status("● 正在聆听…")
             else:
                 if self._status_info.is_active:
-                    self._status_info = classify_status("")
+                    self._status_info = classify_status(
+                        "⌨ 纯文字模式（语音已关）" if not self._voice_enabled else ""
+                    )
             if self._menu_status_item is not None:
                 self._menu_status_item.setTitle_(self._status_info.menu_label)
             self._set_active_on_main(flag)
