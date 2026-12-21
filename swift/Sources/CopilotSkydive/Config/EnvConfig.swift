@@ -1,6 +1,24 @@
 import Carbon
 import Foundation
 
+/// Selects the agent-to-OS command protocol for A/B latency testing.
+public enum CommandProtocolMode: String, Equatable, Sendable {
+    case functionCall = "function_call"
+    case wire = "wire"
+
+    public static func parse(_ raw: String?) -> CommandProtocolMode {
+        guard let raw else { return .functionCall }
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "wire", "dsl", "skydive-wire", "skydive_wire":
+            return .wire
+        case "function_call", "function-call", "fc", "tools", "tool_call":
+            return .functionCall
+        default:
+            return .functionCall
+        }
+    }
+}
+
 /// Parsed macOS Carbon global hotkey specification (default `opt+shift+space` -> `⌥⇧Space`).
 public struct VoiceHotkeySpec: Equatable, Sendable {
     public static let defaultRaw = "opt+shift+space"
@@ -293,6 +311,9 @@ public struct EnvConfig: Sendable {
     public var keepScreenshots: Int { max(1, int("SKYDIVE_KEEP_SCREENSHOTS", default: 2)) }
     public var overlayCapturable: Bool { bool("SKYDIVE_OVERLAY_CAPTURABLE", default: true) }
     public var debugMode: Bool { bool("SKYDIVE_DEBUG", default: false) }
+    public var commandProtocol: CommandProtocolMode { CommandProtocolMode.parse(self["SKYDIVE_COMMAND_PROTOCOL"]) }
+    public var outputAudioEnabled: Bool { bool("SKYDIVE_OUTPUT_AUDIO", default: false) }
+    public var pointerMarkerEnabled: Bool { bool("SKYDIVE_POINTER_MARKER", default: true) }
     public var strictSafety: Bool { bool("SKYDIVE_STRICT_SAFETY", default: false) }
     public var grounderDeployment: String? { self["SKYDIVE_GROUNDER"] }
     public var grounderEffort: String { self["SKYDIVE_GROUNDER_EFFORT"] ?? "low" }

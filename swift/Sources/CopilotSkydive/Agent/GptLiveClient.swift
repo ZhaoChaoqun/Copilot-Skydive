@@ -516,6 +516,7 @@ public actor GptLiveClient: RealtimeTransport {
             }
 
         case "session.output_audio.delta":
+            guard config.outputAudioEnabled else { return }
             let b64 = (obj["delta"] as? String) ?? (obj["audio"] as? String) ?? ""
             handleOutputAudioBase64(b64)
 
@@ -585,6 +586,7 @@ public actor GptLiveClient: RealtimeTransport {
             emit(.assistantTextDone(text))
 
         case "response.output_audio.delta", "response.audio.delta":
+            guard config.outputAudioEnabled else { return }
             let b64 = (event["delta"] as? String) ?? (event["audio"] as? String) ?? ""
             handleOutputAudioBase64(b64)
 

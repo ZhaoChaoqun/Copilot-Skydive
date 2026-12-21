@@ -112,17 +112,25 @@ public actor RealtimeClient: RealtimeTransport {
             turnDetection["remove_filler_words"] = true
         }
 
+        let protocolMode = config.commandProtocol
         var sessionPayload: [String: Any] = [
             "modalities": ["text"],
             "instructions": ToolSchemas.systemPrompt(
                 frontmostBundleID: frontmostBundleID,
-                frontmostAppName: frontmostAppName
+                frontmostAppName: frontmostAppName,
+                protocolMode: protocolMode
             ),
             "input_audio_format": "pcm16",
-            "turn_detection": turnDetection,
-            "tools": ToolSchemas.realtimeTools(),
-            "tool_choice": "auto"
+            "turn_detection": turnDetection
         ]
+        switch protocolMode {
+        case .wire:
+            // Zero tool-schema prompt bloat in Skydive-Wire v1 mode; omit `tool_choice`.
+            sessionPayload["tools"] = [] as [[String: Any]]
+        case .functionCall:
+            sessionPayload["tools"] = ToolSchemas.realtimeTools()
+            sessionPayload["tool_choice"] = "auto"
+        }
         if isVoiceLive {
             sessionPayload["input_audio_transcription"] = [
                 "model": "azure-speech",
@@ -138,6 +146,34 @@ public actor RealtimeClient: RealtimeTransport {
             "type": "session.update",
             "session": sessionPayload
         ]
+    }
+
+    /// Computes total UTF-8 character footprint of `instructions` + serialized `tools` JSON
+    /// for A/B prompt-bloat comparison between `function_call` and `wire`.
+    public static func schemaAndPromptCharCount(
+        config: EnvConfig,
+        isVoiceLive: Bool = true,
+        frontmostBundleID: String? = nil,
+        frontmostAppName: String? = nil
+    ) -> Int {
+        let payload = makeSessionUpdatePayload(
+            config: config,
+            isVoiceLive: isVoiceLive,
+            frontmostBundleID: frontmostBundleID,
+            frontmostAppName: frontmostAppName
+        )
+        guard let session = payload["session"] as? [String: Any] else { return 0 }
+        let instructionsChars = (session["instructions"] as? String)?.count ?? 0
+        let toolsChars: Int
+        if let tools = session["tools"],
+           JSONSerialization.isValidJSONObject(tools),
+           let data = try? JSONSerialization.data(withJSONObject: tools),
+           let str = String(data: data, encoding: .utf8) {
+            toolsChars = str.count
+        } else {
+            toolsChars = 0
+        }
+        return instructionsChars + toolsChars
     }
 
     public func connect() async throws {

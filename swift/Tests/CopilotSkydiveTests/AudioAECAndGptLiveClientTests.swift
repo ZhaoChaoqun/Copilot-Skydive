@@ -774,6 +774,7 @@ final class AudioAECAndGptLiveClientTests: XCTestCase {
             "SKYDIVE_BACKEND": "gptlive",
             "SKYDIVE_FOUNDRY_PROJECT_ENDPOINT": "https://tip.services.ai.azure.com/api/projects/demo",
             "SKYDIVE_FOUNDRY_ACCESS_TOKEN": "token-abc",
+            "SKYDIVE_OUTPUT_AUDIO": "1",
         ])
         let client = GptLiveClient(
             config: cfg,
@@ -900,7 +901,10 @@ final class AudioAECAndGptLiveClientTests: XCTestCase {
     @MainActor
     func testAgentSessionRoutesAssistantAudioDeltaToPlaybackQueueAndFlushesOnBargeIn() throws {
         let state = AppState()
-        let cfg = EnvConfig(values: ["SKYDIVE_BACKEND": "gptlive"])
+        let cfg = EnvConfig(values: [
+            "SKYDIVE_BACKEND": "gptlive",
+            "SKYDIVE_OUTPUT_AUDIO": "1",
+        ])
         let audio = AudioCaptureEngine(transportProvider: { (.builtIn, .builtIn) })
         let store = try TaskStore(inMemory: true)
         let session = AgentSession(

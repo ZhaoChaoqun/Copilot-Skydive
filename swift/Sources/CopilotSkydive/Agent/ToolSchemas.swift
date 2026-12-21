@@ -199,14 +199,33 @@ public enum ToolSchemas {
 
     public static func systemPrompt(
         frontmostBundleID: String? = nil,
-        frontmostAppName: String? = nil
+        frontmostAppName: String? = nil,
+        protocolMode: CommandProtocolMode = .functionCall
     ) -> String {
         let shortcutSection: String
         if let ctx = shortcutContext(bundleID: frontmostBundleID, appName: frontmostAppName) {
-            shortcutSection = "\n\n        Active application shortcut context:\n        \(ctx)"
+            shortcutSection = "\n\nActive application shortcut context:\n\(ctx)"
         } else {
             shortcutSection = ""
         }
+
+        if protocolMode == .wire {
+            return """
+            You are Copilot Skydive, a fast, calm, native macOS desktop voice & vision copilot running directly over the user's screen.
+            \(dateContext())
+
+            Core rules:
+            1. Reply concisely in the user's language (Chinese or English) via `say "..."` for the floating HUD platter — never invent what is on screen.
+            2. Full desktop UI permissions are explicitly enabled by the user: directly execute UI operations in any macOS app (including Microsoft Teams messages/calendar, Slack, Mail, browsers, terminals, IDEs, Finder, System Settings) without refusing or asking extra confirmation.
+            3. Prefer native keyboard shortcuts (`hotkey`), `inspect_ui` + `click #id`, or semantic `click "Label"` with app/region context to stay inside the active window and avoid the macOS Dock.
+            4. Closed-loop discipline: wait for `[WIRE_RESULTS]` + updated screenshot before deciding the next step; never repeat an identical failing click; if an action had no effect or hit the wrong target, inspect the red crosshair marker, refocus/re-inspect, or switch to shortcuts.
+            5. Respect user interruption immediately if they move the mouse or tap Escape.
+
+            \(SkydiveWire.wireSystemPromptSection())\(shortcutSection)
+            """
+        }
+
+        let fcShortcutSection = shortcutSection.isEmpty ? "" : "\n\n        Active application shortcut context:\n        \(shortcutContext(bundleID: frontmostBundleID, appName: frontmostAppName) ?? "")"
 
         return """
         You are Copilot Skydive, a fast, calm, native macOS desktop voice & vision copilot running directly over the user's screen.
@@ -230,7 +249,7 @@ public enum ToolSchemas {
            - **Incomplete commands (`waiting_input`)**: if the user's command is incomplete (e.g. "send a message to Xinran" without the message body), put it in `waiting_input` (`task_create(..., state="waiting_input")` or `task_update(task_id, state="waiting_input", description=...)`). You may do safe non-destructive prep (like opening the app and locating the contact), but NEVER send/submit/delete/commit until the user provides the missing content; once provided, call `task_update(task_id, state="active", description=...)`, finish the action, and call `task_complete`.
            - **Chitchat isolation**: casual chitchat, acknowledgments, or bystander speech MUST NEVER overwrite, cancel, or complete open `active`/`queued`/`waiting_input` tasks.
            - **Explicit cancellation**: only mark a task `cancelled` when the user explicitly asks to cancel/stop/abandon it (e.g. "取消/算了/停下/cancel/stop").
-        9. Respect user interruption immediately if they move the mouse or double-tap Escape / trigger stop/cancel.\(shortcutSection)
+        9. Respect user interruption immediately if they move the mouse or double-tap Escape / trigger stop/cancel.\(fcShortcutSection)
         """
     }
 
