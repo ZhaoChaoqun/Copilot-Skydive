@@ -169,11 +169,6 @@ private actor RecorderTestMockTransport: RealtimeTransport {
 
     func sendScreenAttachment(_ jpeg: Data, caption: String) async throws {}
 
-    func sendToolOutput(callID: String, outputJSON: String, attachedJPEG: Data?, triggerResponse: Bool) async throws {
-        toolOutputsCount += 1
-        if triggerResponse { createResponseCount += 1 }
-    }
-
     func createResponse() async throws {
         createResponseCount += 1
     }
@@ -892,7 +887,7 @@ final class SessionRecorderAndReportTests: XCTestCase {
         let createdRecorder = LockedBox<SessionRecorder?>(nil)
         let session = AgentSession(
             state: state,
-            config: EnvConfig(values: ["SKYDIVE_BACKEND": "voicelive", "SKYDIVE_AUTO_RECORD": "1", "SKYDIVE_RECORD_AUDIO": "1"]),
+            config: EnvConfig(values: ["SKYDIVE_AUTO_RECORD": "1", "SKYDIVE_RECORD_AUDIO": "1"]),
             realtime: transport,
             telemetry: logger,
             recorderFactory: { cfg, tel in
@@ -935,13 +930,14 @@ final class SessionRecorderAndReportTests: XCTestCase {
         XCTAssertTrue(state.isRecording)
         XCTAssertEqual(state.activeSessionDir, recorder.sessionDir.path)
 
-        // Emit a tool call -> responseDone triggers follow-up response.create -> assistant reply + final responseDone
-        await transport.emit(.functionCall(callID: "call_e2e_1", name: "click", argumentsJSON: "{\"target\":\"新建\"}"))
+        // Emit a Wire tool call -> responseDone triggers continuation -> assistant reply + final done
+        await transport.emit(.responseCreated)
+        await transport.emit(.assistantTextDelta("click 320 200\n"))
         try await Task.sleep(nanoseconds: 120_000_000)
-        await transport.emit(.responseDone) // closes tool-call response and triggers follow-up response
+        await transport.emit(.responseDone)
         try await Task.sleep(nanoseconds: 60_000_000)
-        await transport.emit(.assistantTextDelta("好的，"))
-        await transport.emit(.assistantTextDone("好的，已经点击新建。"))
+        await transport.emit(.responseCreated)
+        await transport.emit(.assistantTextDelta("say \"好的，已经点击新建。\"\ndone\n"))
         await transport.emit(.responseDone)
         try await Task.sleep(nanoseconds: 80_000_000)
 

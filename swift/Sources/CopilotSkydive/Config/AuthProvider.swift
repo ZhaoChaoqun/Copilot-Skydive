@@ -1,6 +1,6 @@
 import Foundation
 
-/// Resolves authentication headers for Azure OpenAI / Azure Voice Live / OpenAI.
+/// Resolves authentication headers for Azure OpenAI / Azure Voice Live transcription / OpenAI.
 /// Caches Entra ID bearer tokens per resource fetched via `az account get-access-token` to avoid repeated CLI latency.
 public actor AuthProvider {
     public static let cognitiveServicesResource = "https://cognitiveservices.azure.com"
@@ -25,47 +25,12 @@ public actor AuthProvider {
         return ["Authorization": "Bearer \(token)"]
     }
 
-    public func realtimeTarget() async throws -> (url: URL, headers: [String: String], isVoiceLive: Bool) {
-        if let azureEp = config.azureEndpoint {
-            let headers = try await azureHeaders()
-            let dep = config.azureRealtimeDeployment.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? config.azureRealtimeDeployment
-            if config.backend == "voicelive", let prefix = config.azureResourceHostPrefix {
-                let apiVer = config.voiceLiveApiVersion
-                let urlStr = config.customRealtimeURL ?? "wss://\(prefix).cognitiveservices.azure.com/voice-live/realtime?api-version=\(apiVer)&model=\(dep)"
-                guard let url = URL(string: urlStr) else {
-                    throw AuthError.invalidURL(urlStr)
-                }
-                return (url, headers, true)
-            } else {
-                let host = URL(string: azureEp)?.host ?? azureEp.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-                let urlStr = config.customRealtimeURL ?? "wss://\(host)/openai/v1/realtime?model=\(dep)"
-                guard let url = URL(string: urlStr) else {
-                    throw AuthError.invalidURL(urlStr)
-                }
-                return (url, headers, false)
-            }
-        }
-        if let key = config.openAIApiKey {
-            let model = config.openAIModel.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? config.openAIModel
-            let urlStr = config.customRealtimeURL ?? "wss://api.openai.com/v1/realtime?model=\(model)"
-            guard let url = URL(string: urlStr) else {
-                throw AuthError.invalidURL(urlStr)
-            }
-            return (url, ["Authorization": "Bearer \(key)"], false)
-        }
-        throw AuthError.missingCredentials
-    }
-
     /// Identifies which Entra token resource `prewarm()` will fetch for the given config, or `nil` when not applicable.
     public static func prewarmTargetIdentifier(for config: EnvConfig) -> String? {
-        if config.isResponsesDirectBackend {
-            guard config.azureApiKey == nil,
-                  (config.azureEndpoint != nil || config["SKYDIVE_TRANSCRIPTION_URL"] != nil) else {
-                return nil
-            }
-            return Self.cognitiveServicesResource
+        guard config.azureApiKey == nil,
+              (config.azureEndpoint != nil || config["SKYDIVE_TRANSCRIPTION_URL"] != nil) else {
+            return nil
         }
-        guard config.azureEndpoint != nil && config.azureApiKey == nil else { return nil }
         return Self.cognitiveServicesResource
     }
 

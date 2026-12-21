@@ -38,13 +38,6 @@ private actor AccelMockTransport: RealtimeTransport {
 
     func sendScreenAttachment(_ jpeg: Data, caption: String) async throws {}
 
-    func sendToolOutput(callID: String, outputJSON: String, attachedJPEG: Data?, triggerResponse: Bool) async throws {
-        toolOutputs.append(
-            ToolOutput(callID: callID, outputJSON: outputJSON, hasJPEG: attachedJPEG != nil, triggerResponse: triggerResponse)
-        )
-        if triggerResponse { createResponseCount += 1 }
-    }
-
     func createResponse() async throws { createResponseCount += 1 }
     func cancelResponse() async {}
 }
@@ -123,28 +116,38 @@ private func decodeAccelJSON(_ json: String) -> [String: Any]? {
     return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
 }
 
+private func extractFirstWireJSON(from wireResultsText: String) -> String? {
+    for line in wireResultsText.split(separator: "\n", omittingEmptySubsequences: true) {
+        if let arrow = line.range(of: " -> ") {
+            return String(line[arrow.upperBound...])
+        }
+    }
+    return nil
+}
+
 @MainActor
-private func runToolCall(
+private func runWireInspectUI(
     on session: AgentSession,
     transport: AccelMockTransport,
-    callID: String,
-    name: String,
-    arguments: [String: Any],
+    wireLine: String,
     timeoutSeconds: TimeInterval = 4.0
-) async throws -> AccelMockTransport.ToolOutput {
-    let priorCount = await transport.toolOutputs.count
-    let argsJSON = try encodeAccelJSON(arguments)
-    session.dispatchEventForTesting(.functionCall(callID: callID, name: name, argumentsJSON: argsJSON))
+) async throws -> String {
+    let priorCount = await transport.sentUserTexts.count
+    session.dispatchEventForTesting(.responseCreated)
+    session.dispatchEventForTesting(.assistantTextDelta("\(wireLine)\n"))
+    session.dispatchEventForTesting(.responseDone)
 
     let deadline = Date().addingTimeInterval(timeoutSeconds)
     while Date() < deadline {
-        let outputs = await transport.toolOutputs
-        if outputs.count > priorCount && !session.isToolRunnerActive {
-            return outputs[outputs.count - 1]
+        let texts = await transport.sentUserTexts
+        if texts.count > priorCount && !session.isToolRunnerActive {
+            if let json = extractFirstWireJSON(from: texts[texts.count - 1].text) {
+                return json
+            }
         }
         try await Task.sleep(nanoseconds: 15_000_000)
     }
-    XCTFail("Timed out waiting for tool call \(name) (\(callID))")
+    XCTFail("Timed out waiting for wire command \(wireLine)")
     throw NSError(domain: "CommandAccelerationTests", code: 1)
 }
 
@@ -181,24 +184,24 @@ final class CommandAccelerationTests: XCTestCase {
     // MARK: 1. Tool Schemas & System Prompt
 
     func testInspectUIModeSchemaAndLegacyToolsPurged() {
-        let tools = ToolSchemas.realtimeTools()
-        let byName = Dictionary(uniqueKeysWithValues: tools.compactMap { tool -> (String, [String: Any])? in
-            guard let name = tool["name"] as? String else { return nil }
-            return (name, tool)
-        })
+        let supported = SkydiveWire.supportedToolNames
 
         // Purged legacy black-box tools
-        XCTAssertNil(byName["run_actions"])
-        XCTAssertNil(byName["see_screen"])
-        XCTAssertNil(byName["menu_action"])
-        XCTAssertNil(byName["manage_windows"])
-        XCTAssertNil(byName["read_text"])
+        XCTAssertFalse(supported.contains("run_actions"))
+        XCTAssertFalse(supported.contains("menu_action"))
+        XCTAssertFalse(supported.contains("manage_windows"))
+        XCTAssertFalse(supported.contains("read_text"))
 
-        // inspect_ui mode enum
-        let inspectUI = byName["inspect_ui"]
-        let inspectProps = (inspectUI?["parameters"] as? [String: Any])?["properties"] as? [String: Any]
-        let modeProp = inspectProps?["mode"] as? [String: Any]
-        XCTAssertEqual(modeProp?["enum"] as? [String], ["auto", "full", "diff"])
+        // inspect_ui supports mode=full / diff / auto in Wire parser
+        var parser = SkydiveWireStreamParser()
+        let cmds = parser.feed("inspect_ui mode=full\n") + parser.finish()
+        XCTAssertEqual(cmds.count, 1)
+        if case .tool(_, _, let name, let argsJSON) = cmds[0] {
+            XCTAssertEqual(name, "inspect_ui")
+            XCTAssertEqual(decodeAccelJSON(argsJSON)?["mode"] as? String, "full")
+        } else {
+            XCTFail("Expected inspect_ui tool command")
+        }
 
         let prompt = ToolSchemas.systemPrompt()
         XCTAssertTrue(prompt.contains("inspect_ui"))
@@ -365,14 +368,14 @@ final class CommandAccelerationTests: XCTestCase {
         )
 
         // First inspect_ui -> format: "full"
-        let out1 = try await runToolCall(on: session, transport: transport, callID: "call-ui-1", name: "inspect_ui", arguments: [:])
-        let r1 = try XCTUnwrap(decodeAccelJSON(out1.outputJSON))
+        let out1 = try await runWireInspectUI(on: session, transport: transport, wireLine: "inspect_ui")
+        let r1 = try XCTUnwrap(decodeAccelJSON(out1))
         XCTAssertEqual(r1["format"] as? String, "full")
         XCTAssertEqual(r1["count"] as? Int, 8)
 
         // Second inspect_ui (same PID, 1 changed / 8 total) -> format: "diff"
-        let out2 = try await runToolCall(on: session, transport: transport, callID: "call-ui-2", name: "inspect_ui", arguments: [:])
-        let r2 = try XCTUnwrap(decodeAccelJSON(out2.outputJSON))
+        let out2 = try await runWireInspectUI(on: session, transport: transport, wireLine: "inspect_ui")
+        let r2 = try XCTUnwrap(decodeAccelJSON(out2))
         XCTAssertEqual(r2["format"] as? String, "diff")
         XCTAssertEqual(r2["changed_count"] as? Int, 1)
         XCTAssertEqual(r2["added_count"] as? Int, 0)
@@ -382,8 +385,8 @@ final class CommandAccelerationTests: XCTestCase {
         XCTAssertEqual(AXInspector.shared.cachedElement(byID: 3)?.value, "Selected")
 
         // Third inspect_ui with explicit mode="full" -> format: "full"
-        let out3 = try await runToolCall(on: session, transport: transport, callID: "call-ui-3", name: "inspect_ui", arguments: ["mode": "full"])
-        let r3 = try XCTUnwrap(decodeAccelJSON(out3.outputJSON))
+        let out3 = try await runWireInspectUI(on: session, transport: transport, wireLine: "inspect_ui mode=full")
+        let r3 = try XCTUnwrap(decodeAccelJSON(out3))
         XCTAssertEqual(r3["format"] as? String, "full")
     }
 }

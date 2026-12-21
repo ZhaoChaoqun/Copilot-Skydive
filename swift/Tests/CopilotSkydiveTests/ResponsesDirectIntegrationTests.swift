@@ -322,13 +322,10 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
     // MARK: - 1. EnvConfig Defaults, Aliases & Guards
 
     func testEnvConfigResponsesDirectDefaultsAliasesAndGuards() {
-        // Canonical backend + all supported aliases
-        for rawBackend in ["responses-direct", "responses", "azure-responses", "responses-direct", "  RESPONSES-DIRECT  "] {
-            let cfg = EnvConfig(values: ["SKYDIVE_BACKEND": rawBackend])
-            XCTAssertTrue(cfg.isResponsesDirectBackend, "Expected \(rawBackend) to activate responses-direct")
-            // Unset SKYDIVE_COMMAND_PROTOCOL defaults to .wire on responses-direct
-            XCTAssertEqual(cfg.commandProtocol, .wire)
-            XCTAssertEqual(cfg.commandProtocolMode, .wire)
+        // Canonical backend & legacy aliases always resolve to responses-direct
+        for rawBackend in ["responses-direct", "responses", "azure-responses", "responses-direct", "  RESPONSES-DIRECT  ", ""] {
+            let cfg = EnvConfig(values: rawBackend.isEmpty ? [:] : ["SKYDIVE_BACKEND": rawBackend])
+            XCTAssertEqual(cfg.backend, "responses-direct", "Expected \(rawBackend) to resolve to responses-direct")
             // Keep red crosshair enabled by default
             XCTAssertTrue(cfg.pointerMarkerEnabled)
             // Responses & transcription defaults (append-only screenshots by default for Prompt Cache)
@@ -339,26 +336,6 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
             XCTAssertEqual(cfg.transcriptionVAD, "client_energy")
             XCTAssertEqual(cfg.transcriptionTurnDetectionMode, .clientEnergyVAD)
         }
-
-        // Default backend (empty SKYDIVE_BACKEND) now activates responses-direct (.wire)
-        let emptyCfg = EnvConfig(values: [:])
-        XCTAssertTrue(emptyCfg.isResponsesDirectBackend)
-        XCTAssertEqual(emptyCfg.commandProtocol, .wire)
-
-        // Non-responses backends preserve .functionCall default
-        for nonResponses in ["voicelive", "openai"] {
-            let cfg = EnvConfig(values: ["SKYDIVE_BACKEND": nonResponses])
-            XCTAssertFalse(cfg.isResponsesDirectBackend)
-            XCTAssertEqual(cfg.commandProtocol, .functionCall)
-        }
-
-        // Explicit SKYDIVE_COMMAND_PROTOCOL overrides responses-direct's .wire default
-        let overrideFC = EnvConfig(values: [
-            "SKYDIVE_BACKEND": "responses-direct",
-            "SKYDIVE_COMMAND_PROTOCOL": "function_call"
-        ])
-        XCTAssertEqual(overrideFC.commandProtocol, .functionCall)
-        XCTAssertEqual(overrideFC.commandProtocolMode, .functionCall)
 
         // Reasoning effort sanitization: "minimal" -> .none (live endpoint rejects "minimal" with HTTP 400)
         XCTAssertEqual(EnvConfig.parseResponsesReasoningEffort("minimal"), .none)
@@ -440,16 +417,9 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
         )
         XCTAssertTrue(transport is ResponsesVoiceDirectTransport)
 
-        // System prompt & tool definitions follow .wire vs .functionCall
+        // System prompt embeds Skydive-Wire v1 protocol
         let wirePrompt = ResponsesVoiceDirectTransport.makeSystemInstructions(config: apiKeyCfg)
         XCTAssertTrue(wirePrompt.contains("[SKYDIVE-WIRE v1 PROTOCOL]"))
-        XCTAssertTrue(ResponsesVoiceDirectTransport.makeToolDefinitions(config: apiKeyCfg).isEmpty)
-
-        let fcCfg = EnvConfig(values: [
-            "SKYDIVE_BACKEND": "responses-direct",
-            "SKYDIVE_COMMAND_PROTOCOL": "function_call"
-        ])
-        XCTAssertFalse(ResponsesVoiceDirectTransport.makeToolDefinitions(config: fcCfg).isEmpty)
 
         // AgentSession sets backendLabel to "Responses Direct (<model>)"
         let customModelCfg = EnvConfig(values: [
@@ -480,7 +450,6 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
             instructions: ResponsesVoiceDirectTransport.makeSystemInstructions(config: cfg),
             reasoningEffort: cfg.responsesReasoningEffort,
             maxRetainedScreenshots: cfg.responsesMaxRetainedScreenshots,
-            tools: ResponsesVoiceDirectTransport.makeToolDefinitions(config: cfg),
             headersProviderOverride: { ["api-key": "test-key"] },
             streamExecutorOverride: { req in await recorder.handle(req) }
         )
@@ -592,7 +561,6 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
             instructions: ResponsesVoiceDirectTransport.makeSystemInstructions(config: cfg),
             reasoningEffort: cfg.responsesReasoningEffort,
             maxRetainedScreenshots: cfg.responsesMaxRetainedScreenshots,
-            tools: ResponsesVoiceDirectTransport.makeToolDefinitions(config: cfg),
             telemetry: telemetry,
             headersProviderOverride: { ["api-key": "test-key"] },
             streamExecutorOverride: { req in await recorder.handle(req) }
@@ -787,7 +755,6 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
             instructions: ResponsesVoiceDirectTransport.makeSystemInstructions(config: cfg),
             reasoningEffort: cfg.responsesReasoningEffort,
             maxRetainedScreenshots: cfg.responsesMaxRetainedScreenshots,
-            tools: [],
             telemetry: telemetry,
             headersProviderOverride: { ["api-key": "test-key"] },
             streamExecutorOverride: { req in await recorder.handle(req) }
@@ -919,7 +886,6 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
             instructions: ResponsesVoiceDirectTransport.makeSystemInstructions(config: cfg),
             reasoningEffort: cfg.responsesReasoningEffort,
             maxRetainedScreenshots: cfg.responsesMaxRetainedScreenshots,
-            tools: [],
             telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
             headersProviderOverride: { ["api-key": "test-key"] },
             streamExecutorOverride: { req in await recorder.handle(req) }
@@ -1085,7 +1051,6 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
             instructions: ResponsesVoiceDirectTransport.makeSystemInstructions(config: cfg),
             reasoningEffort: cfg.responsesReasoningEffort,
             maxRetainedScreenshots: cfg.responsesMaxRetainedScreenshots,
-            tools: [],
             telemetry: telemetry,
             headersProviderOverride: { ["api-key": "test-key"] },
             streamExecutorOverride: { req in await recorder.handle(req) }
@@ -1213,7 +1178,6 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
             instructions: ResponsesVoiceDirectTransport.makeSystemInstructions(config: cfg),
             reasoningEffort: cfg.responsesReasoningEffort,
             maxRetainedScreenshots: cfg.responsesMaxRetainedScreenshots,
-            tools: [],
             telemetry: telemetry,
             headersProviderOverride: { ["api-key": "test-key"] },
             streamExecutorOverride: { req in await recorder.handle(req) }
@@ -1357,7 +1321,6 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
             instructions: ResponsesVoiceDirectTransport.makeSystemInstructions(config: cfg),
             reasoningEffort: cfg.responsesReasoningEffort,
             maxRetainedScreenshots: cfg.responsesMaxRetainedScreenshots,
-            tools: [],
             telemetry: telemetry,
             headersProviderOverride: { ["api-key": "test-key"] },
             streamExecutorOverride: { req in await recorder.handle(req) }
@@ -1464,7 +1427,6 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
             instructions: ResponsesVoiceDirectTransport.makeSystemInstructions(config: cfg),
             reasoningEffort: cfg.responsesReasoningEffort,
             maxRetainedScreenshots: cfg.responsesMaxRetainedScreenshots,
-            tools: [],
             telemetry: telemetry,
             headersProviderOverride: { ["api-key": "test-key"] },
             streamExecutorOverride: { req in await recorder.handle(req) }
@@ -1562,7 +1524,6 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
             instructions: ResponsesVoiceDirectTransport.makeSystemInstructions(config: cfg),
             reasoningEffort: cfg.responsesReasoningEffort,
             maxRetainedScreenshots: cfg.responsesMaxRetainedScreenshots,
-            tools: [],
             telemetry: telemetry,
             headersProviderOverride: { ["api-key": "test-key"] },
             streamExecutorOverride: { req in await recorder.handle(req) }
@@ -1693,7 +1654,6 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
             instructions: ResponsesVoiceDirectTransport.makeSystemInstructions(config: cfg),
             reasoningEffort: cfg.responsesReasoningEffort,
             maxRetainedScreenshots: cfg.responsesMaxRetainedScreenshots,
-            tools: [],
             telemetry: telemetry,
             headersProviderOverride: { ["api-key": "test-key"] },
             streamExecutorOverride: { req in await recorder.handle(req) }

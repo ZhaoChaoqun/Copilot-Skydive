@@ -62,18 +62,6 @@ private actor MockRealtimeTransport: RealtimeTransport {
         screenAttachments.append(ScreenAttachmentCall(caption: caption, byteCount: jpeg.count))
     }
 
-    func sendToolOutput(callID: String, outputJSON: String, attachedJPEG: Data?, triggerResponse: Bool) async throws {
-        toolOutputs.append(ToolOutputCall(
-            callID: callID,
-            outputJSON: outputJSON,
-            hasJPEG: attachedJPEG != nil,
-            triggerResponse: triggerResponse
-        ))
-        if triggerResponse {
-            createResponseCount += 1
-        }
-    }
-
     func createResponse() async throws {
         createResponseCount += 1
     }
@@ -265,7 +253,7 @@ final class UpgradeTests: XCTestCase {
             telemetry: telemetry,
             captureFrameHook: { _ in makeSyntheticFrame() },
             testToolHook: { name, args in
-                let label = (args["id"] as? String) ?? name
+                let label = (args["title"] as? String) ?? name
                 await recorder.enter(label)
                 try? await Task.sleep(nanoseconds: 45_000_000)
                 await recorder.leave()
@@ -273,33 +261,33 @@ final class UpgradeTests: XCTestCase {
             }
         )
 
-        // Server starts one response emitting 3 tool calls in a single turn
+        // Server starts one response emitting 3 Wire commands in a single turn
         session.dispatchEventForTesting(.responseCreated)
-        session.dispatchEventForTesting(.functionCall(callID: "c1", name: "custom", argumentsJSON: "{\"id\":\"t1\"}"))
-        session.dispatchEventForTesting(.functionCall(callID: "c2", name: "custom", argumentsJSON: "{\"id\":\"t2\"}"))
-        session.dispatchEventForTesting(.functionCall(callID: "c3", name: "custom", argumentsJSON: "{\"id\":\"t3\"}"))
+        session.dispatchEventForTesting(.assistantTextDelta("show_card \"t1\" \"b1\"\nshow_card \"t2\" \"b2\"\nshow_card \"t3\" \"b3\"\n"))
         session.dispatchEventForTesting(.responseDone)
 
-        // Wait until queue drains cleanly
+        // Wait until queue drains cleanly and sends one consolidated [WIRE_RESULTS] continuation
         for _ in 0..<60 {
             if !session.isToolRunnerActive && session.pendingToolCount == 0 {
-                let outputs = await mockRT.toolOutputs
+                let texts = await mockRT.userTexts
                 let creates = await mockRT.createResponseCount
-                if outputs.count == 3 && creates >= 1 { break }
+                if texts.count == 1 && creates >= 1 { break }
             }
             try await Task.sleep(nanoseconds: 25_000_000)
         }
 
         let maxConcurrent = await recorder.maxInFlight
         let order = await recorder.executionOrder
-        let outputs = await mockRT.toolOutputs
+        let texts = await mockRT.userTexts
         let createCount = await mockRT.createResponseCount
 
         XCTAssertEqual(maxConcurrent, 1, "Tool calls must NEVER execute concurrently")
         XCTAssertEqual(order, ["t1", "t2", "t3"], "Tool calls must run in strict FIFO order")
-        XCTAssertEqual(outputs.map(\.callID), ["c1", "c2", "c3"])
-        XCTAssertTrue(outputs.allSatisfy { !$0.triggerResponse }, "Individual tool outputs must defer response.create until queue drains")
-        XCTAssertEqual(createCount, 1, "Exactly one response.create must be sent after draining the tool batch")
+        XCTAssertEqual(texts.count, 1)
+        XCTAssertTrue(texts[0].text.contains("t1"))
+        XCTAssertTrue(texts[0].text.contains("t2"))
+        XCTAssertTrue(texts[0].text.contains("t3"))
+        XCTAssertEqual(createCount, 1, "Exactly one continuation must be sent after draining the tool batch")
     }
 
     @MainActor
@@ -315,7 +303,7 @@ final class UpgradeTests: XCTestCase {
             telemetry: telemetry,
             captureFrameHook: { _ in makeSyntheticFrame() },
             testToolHook: { _, args in
-                let label = (args["id"] as? String) ?? "x"
+                let label = (args["title"] as? String) ?? "x"
                 await recorder.enter(label)
                 try? await Task.sleep(nanoseconds: 180_000_000)
                 await recorder.leave()
@@ -324,9 +312,7 @@ final class UpgradeTests: XCTestCase {
         )
 
         session.dispatchEventForTesting(.responseCreated)
-        session.dispatchEventForTesting(.functionCall(callID: "c1", name: "custom", argumentsJSON: "{\"id\":\"a1\"}"))
-        session.dispatchEventForTesting(.functionCall(callID: "c2", name: "custom", argumentsJSON: "{\"id\":\"a2\"}"))
-        session.dispatchEventForTesting(.functionCall(callID: "c3", name: "custom", argumentsJSON: "{\"id\":\"a3\"}"))
+        session.dispatchEventForTesting(.assistantTextDelta("show_card \"a1\" \"b1\"\nshow_card \"a2\" \"b2\"\nshow_card \"a3\" \"b3\"\n"))
 
         // Let a1 start, then interrupt immediately
         try await Task.sleep(nanoseconds: 35_000_000)
@@ -337,48 +323,42 @@ final class UpgradeTests: XCTestCase {
         let order = await recorder.executionOrder
         let cancelCount = await mockRT.cancelResponseCount
         let createCount = await mockRT.createResponseCount
-        let outputs = await mockRT.toolOutputs
+        let texts = await mockRT.userTexts
 
         XCTAssertEqual(session.pendingToolCount, 0)
         XCTAssertFalse(session.isToolRunnerActive)
         XCTAssertEqual(order, ["a1"], "Queued tools a2 and a3 must not start after interrupt()")
-        XCTAssertEqual(outputs.count, 0, "Cancelled tool output must not be posted after interrupt()")
+        XCTAssertEqual(texts.count, 0, "Cancelled tool output must not be posted after interrupt()")
         XCTAssertGreaterThanOrEqual(cancelCount, 1)
         XCTAssertEqual(createCount, 0)
     }
 
     @MainActor
-    func testVoiceFirstTurnAttachesScreenshotAndSessionUpdateDisablesAutoCreateResponse() async throws {
-        let cfg = EnvConfig.load(searchPaths: [])
-        for isVoiceLive in [true, false] {
-            let payload = RealtimeClient.makeSessionUpdatePayload(config: cfg, isVoiceLive: isVoiceLive)
-            let sessionObj = payload["session"] as? [String: Any]
-            let turnDet = sessionObj?["turn_detection"] as? [String: Any]
-            XCTAssertEqual(turnDet?["create_response"] as? Bool, false, "Voice turn_detection.create_response must be false")
-        }
-
+    func testVoiceFirstTurnAttachesScreenshotOnFinalTranscript() async throws {
         let mockRT = MockRealtimeTransport()
         let telemetry = TelemetryLogger(enabledOverride: false)
         let state = AppState()
         let session = AgentSession(
             state: state,
-            config: EnvConfig(values: ["SKYDIVE_BACKEND": "voicelive"]),
+            config: EnvConfig(values: [:]),
             realtime: mockRT,
             telemetry: telemetry,
             captureFrameHook: { _ in makeSyntheticFrame() }
         )
 
         session.dispatchEventForTesting(.speechStopped)
+        session.dispatchEventForTesting(.userTranscript("帮我看下当前屏幕", isFinal: true))
 
         for _ in 0..<40 {
             if await mockRT.createResponseCount >= 1 { break }
             try await Task.sleep(nanoseconds: 20_000_000)
         }
 
-        let attachments = await mockRT.screenAttachments
+        let texts = await mockRT.userTexts
         let creates = await mockRT.createResponseCount
-        XCTAssertEqual(attachments.count, 1, "speechStopped must attach a fresh screenshot before response.create")
-        XCTAssertTrue(attachments[0].caption.contains("[Frontmost app:"))
+        XCTAssertEqual(texts.count, 1, "Final voice transcript must send enriched prompt with fresh screenshot")
+        XCTAssertTrue(texts[0].hasJPEG)
+        XCTAssertTrue(texts[0].text.contains("[Frontmost app:"))
         XCTAssertEqual(creates, 1)
     }
 
@@ -412,33 +392,21 @@ final class UpgradeTests: XCTestCase {
         XCTAssertTrue(texts[0].text.contains("[Frontmost app:"))
     }
 
-    func testRealtimeScreenshotPruningKeepsLatestLimit() {
-        var tracked: [String] = []
-        XCTAssertEqual(RealtimeClient.itemsToPrune(existingIDs: &tracked, newID: "img_1", keepLimit: 2), [])
-        XCTAssertEqual(RealtimeClient.itemsToPrune(existingIDs: &tracked, newID: "img_2", keepLimit: 2), [])
-        XCTAssertEqual(RealtimeClient.itemsToPrune(existingIDs: &tracked, newID: "img_3", keepLimit: 2), ["img_1"])
-        XCTAssertEqual(RealtimeClient.itemsToPrune(existingIDs: &tracked, newID: "img_4", keepLimit: 2), ["img_2"])
-        XCTAssertEqual(tracked, ["img_3", "img_4"])
-    }
-
     // MARK: P0-6 Unrestricted permissions & defaults
 
     func testUnrestrictedPromptAndDefaults() {
         let cfg = EnvConfig.load(searchPaths: [])
         XCTAssertFalse(cfg.strictSafety, "strictSafety must default to false (unrestricted UI)")
-        XCTAssertEqual(cfg.keepScreenshots, 2, "keepScreenshots should default to 2")
 
         let prompt = ToolSchemas.systemPrompt()
         XCTAssertFalse(prompt.contains("NEVER send external messages"))
         XCTAssertFalse(prompt.contains("without explicit user confirmation"))
         XCTAssertTrue(prompt.contains("Full desktop UI permissions are explicitly enabled"))
 
-        let clickTool = ToolSchemas.realtimeTools().first { ($0["name"] as? String) == "click" }
-        let params = clickTool?["parameters"] as? [String: Any]
-        let props = params?["properties"] as? [String: Any]
-        XCTAssertNotNil(props?["x"], "click tool must expose x coordinate")
-        XCTAssertNotNil(props?["y"], "click tool must expose y coordinate")
-        XCTAssertNotNil(props?["element_id"], "click tool must expose element_id")
+        // Wire click supports both coordinates and #element_id
+        var parser = SkydiveWireStreamParser()
+        let cmds = parser.feed("click 100 200\nclick #5\n") + parser.finish()
+        XCTAssertEqual(cmds.count, 2)
     }
 
     // MARK: P1-1 TelemetryLogger JSONL persistence

@@ -1,24 +1,6 @@
 import Carbon
 import Foundation
 
-/// Selects the agent-to-OS command protocol for A/B latency testing.
-public enum CommandProtocolMode: String, Equatable, Sendable {
-    case functionCall = "function_call"
-    case wire = "wire"
-
-    public static func parse(_ raw: String?) -> CommandProtocolMode {
-        guard let raw else { return .functionCall }
-        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-        case "wire", "dsl", "skydive-wire", "skydive_wire":
-            return .wire
-        case "function_call", "function-call", "fc", "tools", "tool_call":
-            return .functionCall
-        default:
-            return .functionCall
-        }
-    }
-}
-
 /// Parsed macOS Carbon global hotkey specification (default `opt+shift+space` -> `⌥⇧Space`).
 public struct VoiceHotkeySpec: Equatable, Sendable {
     public static let defaultRaw = "opt+shift+space"
@@ -345,23 +327,8 @@ public struct EnvConfig: Sendable {
     // Typed convenience accessors
     public var azureEndpoint: String? { self["AZURE_OPENAI_ENDPOINT"] }
     public var azureApiKey: String? { self["AZURE_OPENAI_API_KEY"] }
-    public var azureRealtimeDeployment: String { self["AZURE_OPENAI_REALTIME_DEPLOYMENT"] ?? "gpt-realtime-1.5" }
     public var openAIApiKey: String? { self["OPENAI_API_KEY"] }
-    public var openAIModel: String { self["SKYDIVE_MODEL"] ?? "gpt-realtime-2.1" }
-    public var customRealtimeURL: String? { self["SKYDIVE_REALTIME_URL"] }
-    public var backend: String {
-        (self["SKYDIVE_BACKEND"] ?? "responses-direct")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-    }
-    public var isResponsesDirectBackend: Bool {
-        switch backend {
-        case "responses-direct", "responses", "azure-responses", "responses-direct":
-            return true
-        default:
-            return false
-        }
-    }
+    public var backend: String { "responses-direct" }
     public var responsesModel: String {
         if let raw = self["SKYDIVE_RESPONSES_MODEL"]?.trimmingCharacters(in: .whitespacesAndNewlines),
            !raw.isEmpty {
@@ -440,31 +407,16 @@ public struct EnvConfig: Sendable {
             return .clientEnergyVAD
         }
     }
-    public var voiceLiveApiVersion: String { self["SKYDIVE_VOICELIVE_API_VERSION"] ?? "2025-10-01" }
-    public var vadType: String {
-        if let explicit = self["SKYDIVE_VAD_TYPE"] { return explicit }
-        return backend == "voicelive" ? "azure_semantic_vad" : "server_vad"
-    }
     public var vadSilenceMs: Int {
-        int("SKYDIVE_VAD_SILENCE_MS", default: backend == "openai" ? 380 : 200)
+        int("SKYDIVE_VAD_SILENCE_MS", default: 200)
     }
-    public var sttLanguage: String { self["SKYDIVE_STT_LANG"] ?? "zh-CN" }
     /// Optional explicit language override (`SKYDIVE_STT_LANG`) for standalone `azure-streaming-asr`.
     /// Returns `nil` when unset or blank so Azure Voice Live v1 uses auto-language detection.
     public var transcriptionLanguage: String? {
         let raw = self["SKYDIVE_STT_LANG"]?.trimmingCharacters(in: .whitespacesAndNewlines)
         return (raw?.isEmpty == false) ? raw : nil
     }
-    public var keepScreenshots: Int { max(1, int("SKYDIVE_KEEP_SCREENSHOTS", default: 2)) }
     public var overlayCapturable: Bool { bool("SKYDIVE_OVERLAY_CAPTURABLE", default: true) }
-    public var commandProtocol: CommandProtocolMode {
-        if let explicit = self["SKYDIVE_COMMAND_PROTOCOL"]?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !explicit.isEmpty {
-            return CommandProtocolMode.parse(explicit)
-        }
-        return isResponsesDirectBackend ? .wire : .functionCall
-    }
-    public var commandProtocolMode: CommandProtocolMode { commandProtocol }
     public var pointerMarkerEnabled: Bool { bool("SKYDIVE_POINTER_MARKER", default: true) }
     public var strictSafety: Bool { bool("SKYDIVE_STRICT_SAFETY", default: false) }
     public var telemetryEnabled: Bool { (self["SKYDIVE_TELEMETRY"] ?? "1") != "0" }

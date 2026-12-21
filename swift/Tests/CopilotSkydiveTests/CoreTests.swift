@@ -169,40 +169,26 @@ final class CoreTests: XCTestCase {
         )
     }
 
-    func testToolSchemasValidity() throws {
-        let tools = ToolSchemas.realtimeTools()
-        XCTAssertFalse(tools.isEmpty)
-        XCTAssertTrue(JSONSerialization.isValidJSONObject(tools))
+    func testWireSystemPromptAndToolAlignment() {
+        let prompt = ToolSchemas.systemPrompt()
+        XCTAssertFalse(prompt.isEmpty)
+        XCTAssertTrue(prompt.contains("[SKYDIVE-WIRE v1 PROTOCOL]"))
 
-        let jsonData = try JSONSerialization.data(withJSONObject: tools, options: [])
-        XCTAssertGreaterThan(jsonData.count, 0)
-
-        let decoded = try JSONSerialization.jsonObject(with: jsonData, options: []) as? [[String: Any]]
-        XCTAssertEqual(decoded?.count, tools.count)
-
-        let names = Set(tools.compactMap { $0["name"] as? String })
         let expectedCoreTools: Set<String> = [
             "inspect_ui",
             "click",
             "open_app",
             "show_card",
             "highlight",
+            "draw_shape",
             "read_memory",
             "patch_memory"
         ]
         XCTAssertTrue(
-            expectedCoreTools.isSubset(of: names),
-            "Missing expected core tools: \(expectedCoreTools.subtracting(names))"
+            expectedCoreTools.isSubset(of: SkydiveWire.supportedToolNames),
+            "Missing expected core tools: \(expectedCoreTools.subtracting(SkydiveWire.supportedToolNames))"
         )
-
-        for tool in tools {
-            XCTAssertEqual(tool["type"] as? String, "function")
-            XCTAssertNotNil(tool["name"] as? String)
-            XCTAssertNotNil(tool["description"] as? String)
-            let params = tool["parameters"] as? [String: Any]
-            XCTAssertEqual(params?["type"] as? String, "object")
-            XCTAssertNotNil(params?["properties"] as? [String: Any])
-        }
+        XCTAssertEqual(SkydiveWire.supportedToolNames, AgentSession.supportedToolNames)
     }
 
     func testParseDotEnvStripsInlineCommentsAndParsesRepoEnvExampleCleanly() throws {
@@ -236,10 +222,11 @@ final class CoreTests: XCTestCase {
         let exampleParsed = EnvConfig.parseDotEnv(envExampleContent)
         let cfg = EnvConfig(values: exampleParsed)
         XCTAssertEqual(cfg.backend, "responses-direct")
-        XCTAssertTrue(cfg.isResponsesDirectBackend)
         XCTAssertEqual(cfg.responsesModel, "gpt-4.1")
         XCTAssertNil(exampleParsed["SKYDIVE_MAX_WIDTH"])
         XCTAssertNil(exampleParsed["SKYDIVE_KEEP_SCREENSHOTS"])
         XCTAssertNil(exampleParsed["SKYDIVE_REASONING_EFFORT"])
+        XCTAssertNil(exampleParsed["SKYDIVE_COMMAND_PROTOCOL"])
+        XCTAssertNil(exampleParsed["SKYDIVE_REALTIME_URL"])
     }
 }
