@@ -396,4 +396,385 @@ final class UILayoutAndAppearanceTests: XCTestCase {
         state.agentCursorVisible = false
         XCTAssertFalse(controller.isPanelVisible)
     }
+
+    func testNativeHUDStatusPillPresentationAcrossPhasesAndLiveTranscript() {
+        // Idle without errors: no status pill at all (pure floating orb only)
+        XCTAssertNil(
+            NativeHUDStatusPillPresentation.resolve(
+                phase: .idle,
+                liveTranscript: "",
+                lastError: nil,
+                isTextComposing: false
+            )
+        )
+
+        // Composing without active work: no status pill
+        XCTAssertNil(
+            NativeHUDStatusPillPresentation.resolve(
+                phase: .composing,
+                liveTranscript: "",
+                lastError: nil,
+                isTextComposing: true
+            )
+        )
+
+        // Listening without live transcript -> short "Listening" label + audio-reactive indicator
+        let listening = NativeHUDStatusPillPresentation.resolve(
+            phase: .listening,
+            liveTranscript: "   ",
+            lastError: nil,
+            isTextComposing: false
+        )
+        XCTAssertEqual(listening?.label, "Listening")
+        XCTAssertEqual(listening?.indicatorStyle, .audioReactive)
+        XCTAssertEqual(listening?.tapAction, .stopVoice)
+        XCTAssertEqual(listening?.isLiveTranscript, false)
+        XCTAssertEqual(listening?.requiresExpandedWidth, false)
+
+        // Listening with live transcript -> compact single-line transcript preview
+        let transcript = NativeHUDStatusPillPresentation.resolve(
+            phase: .listening,
+            liveTranscript: "  打开 Safari 并总结当前页面  ",
+            lastError: nil,
+            isTextComposing: false
+        )
+        XCTAssertEqual(transcript?.label, "打开 Safari 并总结当前页面")
+        XCTAssertEqual(transcript?.indicatorStyle, .audioReactive)
+        XCTAssertEqual(transcript?.isLiveTranscript, true)
+        XCTAssertEqual(transcript?.requiresExpandedWidth, true)
+
+        // Listening while typing text falls back cleanly to compact "Listening"
+        let listeningWhileComposing = NativeHUDStatusPillPresentation.resolve(
+            phase: .listening,
+            liveTranscript: "正在说话",
+            lastError: nil,
+            isTextComposing: true
+        )
+        XCTAssertEqual(listeningWhileComposing?.label, "Listening")
+        XCTAssertEqual(listeningWhileComposing?.isLiveTranscript, false)
+
+        // Thinking / Working / Responding -> concise native labels + pulsing stop indicator
+        let thinking = NativeHUDStatusPillPresentation.resolve(
+            phase: .thinking,
+            liveTranscript: "",
+            lastError: nil,
+            isTextComposing: false
+        )
+        XCTAssertEqual(thinking?.label, "Thinking")
+        XCTAssertEqual(thinking?.indicatorStyle, .pulsing)
+        XCTAssertEqual(thinking?.tapAction, .interrupt)
+
+        let working = NativeHUDStatusPillPresentation.resolve(
+            phase: .working,
+            liveTranscript: "",
+            lastError: nil,
+            isTextComposing: false
+        )
+        XCTAssertEqual(working?.label, "Working")
+        XCTAssertEqual(working?.indicatorStyle, .pulsing)
+        XCTAssertEqual(working?.tapAction, .interrupt)
+
+        let responding = NativeHUDStatusPillPresentation.resolve(
+            phase: .responding,
+            liveTranscript: "",
+            lastError: nil,
+            isTextComposing: false
+        )
+        XCTAssertEqual(responding?.label, "Responding")
+        XCTAssertEqual(responding?.indicatorStyle, .pulsing)
+        XCTAssertEqual(responding?.tapAction, .interrupt)
+
+        // Muted -> concise "Muted" pill
+        let muted = NativeHUDStatusPillPresentation.resolve(
+            phase: .muted,
+            liveTranscript: "",
+            lastError: nil,
+            isTextComposing: false
+        )
+        XCTAssertEqual(muted?.label, "Muted")
+        XCTAssertEqual(muted?.indicatorStyle, .muted)
+        XCTAssertEqual(muted?.tapAction, .stopVoice)
+
+        // Idle error surfaces compact error pill only when not composing
+        let errPill = NativeHUDStatusPillPresentation.resolve(
+            phase: .idle,
+            liveTranscript: "",
+            lastError: "麦克风权限被拒绝",
+            isTextComposing: false
+        )
+        XCTAssertEqual(errPill?.label, "麦克风权限被拒绝")
+        XCTAssertEqual(errPill?.indicatorStyle, .error)
+        XCTAssertEqual(errPill?.tapAction, .dismissError)
+        XCTAssertEqual(errPill?.requiresExpandedWidth, true)
+
+        XCTAssertNil(
+            NativeHUDStatusPillPresentation.resolve(
+                phase: .idle,
+                liveTranscript: "",
+                lastError: "麦克风权限被拒绝",
+                isTextComposing: true
+            )
+        )
+    }
+
+    @MainActor
+    func testNativeHUDCompactLayoutMetricsAndZeroBloatDimensions() {
+        let m = ComposerPanelController.Metrics.self
+
+        // Orb diameter strictly 42–46pt; micro status pill strictly 22–24pt; visual orb-to-pill gap 4–6pt
+        XCTAssertTrue((42...46).contains(m.orbCoreDiameter), "Orb core diameter must stay within 42–46pt")
+        XCTAssertTrue((22...24).contains(m.statusPillHeight), "Status pill height must stay within 22–24pt")
+        let visualOrbBottomToPillTop = ((m.orbContentSize.height - m.orbCoreDiameter) * 0.5) + m.statusPillTopSpacing
+        XCTAssertTrue((4...6).contains(visualOrbBottomToPillTop), "Visual gap between orb and status pill must be 4–6pt, got \(visualOrbBottomToPillTop)")
+
+        let state = AppState()
+        state.phase = .idle
+        state.isTextComposing = false
+        state.lastError = nil
+
+        // Idle state stays identically minimal (pure orb, no legacy wide bar or 3-chip micro-bar) regardless of isExpanded
+        state.isExpanded = true
+        let idleExpandedSize = ComposerPanelController.panelSize(for: state, isHovering: false)
+        state.isExpanded = false
+        let idleCollapsedSize = ComposerPanelController.panelSize(for: state, isHovering: false)
+        XCTAssertEqual(idleExpandedSize, idleCollapsedSize)
+        XCTAssertEqual(idleExpandedSize.width, m.orbContentSize.width + m.padX * 2, accuracy: 0.5)
+        XCTAssertEqual(idleExpandedSize.height, m.orbContentSize.height + m.padTop + m.padBottom, accuracy: 0.5)
+
+        // Active Listening / Working grows only to fit the compact micro status pill underneath
+        state.phase = .working
+        let workingSize = ComposerPanelController.panelSize(for: state, isHovering: false)
+        XCTAssertEqual(workingSize.width, m.statusPillCompactWidth + m.padX * 2, accuracy: 0.5)
+        XCTAssertEqual(
+            workingSize.height,
+            m.orbContentSize.height + m.statusPillTopSpacing + m.statusPillHeight + m.padTop + m.padBottom,
+            accuracy: 0.5
+        )
+
+        // Live transcript smoothly allows compact single-line width without bloating into a full toolbar
+        state.phase = .listening
+        state.liveTranscript = "帮我整理当前网页的重点"
+        let transcriptSize = ComposerPanelController.panelSize(for: state, isHovering: false)
+        XCTAssertEqual(transcriptSize.width, m.statusPillExpandedWidth + m.padX * 2, accuracy: 0.5)
+        XCTAssertLessThan(transcriptSize.width - m.padX * 2, 260)
+
+        // Inline single-line text composer stays sleek and single-row
+        state.phase = .composing
+        state.liveTranscript = ""
+        state.isTextComposing = true
+        let composingSize = ComposerPanelController.panelSize(for: state, isHovering: false)
+        XCTAssertEqual(composingSize.width, m.composingWidth + m.padX * 2, accuracy: 0.5)
+        XCTAssertEqual(composingSize.height, m.composingHeight + m.padTop + m.padBottom, accuracy: 0.5)
+    }
+
+    @MainActor
+    func testNativeHUDHoverMicroControlsVisibilityAndZeroDrift() async {
+        _ = NSApplication.shared
+
+        // At rest (not hovering): zero extra buttons
+        let idleRest = NativeHUDHoverPresentation.resolve(
+            isPointerHovering: false,
+            isTextComposing: false,
+            phase: .idle,
+            isVoiceActive: false,
+            isMuted: false
+        )
+        XCTAssertFalse(idleRest.showsMicroControls)
+
+        // Hovering in idle -> reveals restrained controls with unlit mic
+        let idleHover = NativeHUDHoverPresentation.resolve(
+            isPointerHovering: true,
+            isTextComposing: false,
+            phase: .idle,
+            isVoiceActive: false,
+            isMuted: false
+        )
+        XCTAssertTrue(idleHover.showsMicroControls)
+        XCTAssertEqual(idleHover.primaryActionSystemName, "mic")
+        XCTAssertFalse(idleHover.primaryActionIsInterrupt)
+        XCTAssertFalse(idleHover.primaryActionIsLit)
+
+        // Hovering while listening -> lit mic.fill
+        let listeningHover = NativeHUDHoverPresentation.resolve(
+            isPointerHovering: true,
+            isTextComposing: false,
+            phase: .listening,
+            isVoiceActive: true,
+            isMuted: false
+        )
+        XCTAssertTrue(listeningHover.showsMicroControls)
+        XCTAssertEqual(listeningHover.primaryActionSystemName, "mic.fill")
+        XCTAssertTrue(listeningHover.primaryActionIsLit)
+
+        // Hovering while working -> interrupt stop.fill
+        let workingHover = NativeHUDHoverPresentation.resolve(
+            isPointerHovering: true,
+            isTextComposing: false,
+            phase: .working,
+            isVoiceActive: false,
+            isMuted: false
+        )
+        XCTAssertTrue(workingHover.showsMicroControls)
+        XCTAssertEqual(workingHover.primaryActionSystemName, "stop.fill")
+        XCTAssertTrue(workingHover.primaryActionIsInterrupt)
+
+        // Hover controls stay suppressed while inline text composer is open
+        let composingHover = NativeHUDHoverPresentation.resolve(
+            isPointerHovering: true,
+            isTextComposing: true,
+            phase: .composing,
+            isVoiceActive: false,
+            isMuted: false
+        )
+        XCTAssertFalse(composingHover.showsMicroControls)
+
+        // Controller expands symmetrically for hover controls and shrinks back with zero center drift
+        let state = AppState()
+        state.phase = .idle
+        let controller = ComposerPanelController(state: state)
+        let baselineMidX = controller.panelFrame.midX
+        let baselineMaxY = controller.panelFrame.maxY
+        let baselineWidth = controller.panelFrame.width
+
+        controller.setHoveringForTesting(true)
+        XCTAssertTrue(controller.isHoveringControls)
+        XCTAssertEqual(
+            controller.panelFrame.width,
+            ComposerPanelController.Metrics.hoverContentWidth + ComposerPanelController.Metrics.padX * 2,
+            accuracy: 0.5
+        )
+        XCTAssertEqual(controller.panelFrame.midX, baselineMidX, accuracy: 0.5)
+        XCTAssertEqual(controller.panelFrame.maxY, baselineMaxY, accuracy: 0.5)
+
+        controller.setHoveringForTesting(false)
+        XCTAssertFalse(controller.isHoveringControls)
+        XCTAssertEqual(controller.panelFrame.width, baselineWidth, accuracy: 0.5)
+        XCTAssertEqual(controller.panelFrame.midX, baselineMidX, accuracy: 0.5)
+        XCTAssertEqual(controller.panelFrame.maxY, baselineMaxY, accuracy: 0.5)
+    }
+
+    @MainActor
+    func testNativeHUDOrbTapStatusPillTapAndTextComposerExpandCollapse() async {
+        _ = NSApplication.shared
+        let state = AppState()
+        let controller = ComposerPanelController(state: state)
+
+        var voiceToggleCount = 0
+        var interruptCount = 0
+        var releaseFocusCount = 0
+        var submittedPrompts: [String] = []
+
+        state.onToggleVoice = { voiceToggleCount += 1 }
+        state.onInterrupt = { interruptCount += 1 }
+        state.onReleaseFocus = { releaseFocusCount += 1 }
+        state.onSubmitText = { submittedPrompts.append($0) }
+
+        // 1) Tapping orb when idle/listening/muted toggles voice; when busy interrupts
+        state.phase = .idle
+        NativeHUDInteraction.handleOrbTap(state: state)
+        XCTAssertEqual(voiceToggleCount, 1)
+        XCTAssertEqual(interruptCount, 0)
+
+        state.phase = .working
+        NativeHUDInteraction.handleOrbTap(state: state)
+        XCTAssertEqual(voiceToggleCount, 1)
+        XCTAssertEqual(interruptCount, 1)
+
+        state.phase = .thinking
+        NativeHUDInteraction.handleOrbTap(state: state)
+        XCTAssertEqual(interruptCount, 2)
+
+        // 2) Tapping status pill triggers the matching action
+        if let listeningPill = NativeHUDStatusPillPresentation.resolve(
+            phase: .listening,
+            liveTranscript: "",
+            lastError: nil,
+            isTextComposing: false
+        ) {
+            NativeHUDInteraction.handleStatusPillTap(presentation: listeningPill, state: state)
+            XCTAssertEqual(voiceToggleCount, 2)
+        } else {
+            XCTFail("Expected Listening status pill")
+        }
+
+        if let workingPill = NativeHUDStatusPillPresentation.resolve(
+            phase: .working,
+            liveTranscript: "",
+            lastError: nil,
+            isTextComposing: false
+        ) {
+            NativeHUDInteraction.handleStatusPillTap(presentation: workingPill, state: state)
+            XCTAssertEqual(interruptCount, 3)
+        } else {
+            XCTFail("Expected Working status pill")
+        }
+
+        state.phase = .idle
+        state.lastError = "测试错误"
+        if let errorPill = NativeHUDStatusPillPresentation.resolve(for: state) {
+            NativeHUDInteraction.handleStatusPillTap(presentation: errorPill, state: state)
+            XCTAssertNil(state.lastError)
+        } else {
+            XCTFail("Expected Error status pill")
+        }
+
+        // 3) ⌥K (focusTextInput) expands compact inline text composer and clears hover
+        controller.setHoveringForTesting(true)
+        controller.focusTextInput()
+        await Task.yield()
+        try? await Task.sleep(nanoseconds: 25_000_000)
+        XCTAssertTrue(state.isTextComposing)
+        XCTAssertEqual(state.phase, .composing)
+        XCTAssertFalse(controller.isHoveringControls)
+        XCTAssertEqual(
+            controller.panelFrame.width,
+            ComposerPanelController.Metrics.composingWidth + ComposerPanelController.Metrics.padX * 2,
+            accuracy: 0.5
+        )
+
+        // Empty/whitespace submit is ignored and keeps composer open
+        state.composerText = "   \n  "
+        XCTAssertFalse(NativeHUDInteraction.submitComposerText(state: state))
+        XCTAssertTrue(state.isTextComposing)
+        XCTAssertTrue(submittedPrompts.isEmpty)
+
+        // Non-empty submit triggers ink wave, submits text, releases focus, and immediately collapses back to orb
+        let initialInk = state.submitInkTrigger
+        let preSubmitMidX = controller.panelFrame.midX
+        let preSubmitMaxY = controller.panelFrame.maxY
+        state.composerText = "总结当前屏幕重点"
+        XCTAssertTrue(NativeHUDInteraction.submitComposerText(state: state))
+        await Task.yield()
+        try? await Task.sleep(nanoseconds: 320_000_000)
+        await Task.yield()
+        XCTAssertEqual(submittedPrompts, ["总结当前屏幕重点"])
+        XCTAssertEqual(state.composerText, "")
+        XCTAssertFalse(state.isTextComposing)
+        XCTAssertEqual(state.phase, .idle)
+        XCTAssertEqual(state.submitInkTrigger, initialInk + 1)
+        XCTAssertGreaterThanOrEqual(releaseFocusCount, 1)
+        XCTAssertEqual(
+            controller.panelFrame.width,
+            ComposerPanelController.Metrics.orbContentSize.width + ComposerPanelController.Metrics.padX * 2,
+            accuracy: 0.5
+        )
+        XCTAssertEqual(controller.panelFrame.midX, preSubmitMidX, accuracy: 0.5)
+        XCTAssertEqual(controller.panelFrame.maxY, preSubmitMaxY, accuracy: 0.5)
+
+        // 4) Escape collapses text composing without interrupting active background work
+        state.phase = .working
+        controller.focusTextInput()
+        XCTAssertTrue(state.isTextComposing)
+        let interruptsBeforeEsc = interruptCount
+        controller.handleEscapeForTesting()
+        XCTAssertFalse(state.isTextComposing)
+        XCTAssertEqual(state.phase, .working)
+        XCTAssertEqual(interruptCount, interruptsBeforeEsc, "First Escape should dismiss text input rather than cancel active work")
+
+        // Second Escape while not composing interrupts active work
+        controller.handleEscapeForTesting()
+        XCTAssertEqual(interruptCount, interruptsBeforeEsc + 1)
+
+        controller.hide()
+    }
 }
