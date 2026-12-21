@@ -108,7 +108,7 @@ final class UILayoutAndAppearanceTests: XCTestCase {
 
         let controller = ComposerPanelController(state: state)
         XCTAssertEqual(controller.hostingViewSizingOptions, [], "NSHostingView must disable automatic window resizing")
-        XCTAssertEqual(controller.panelAppearanceName, .darkAqua, "Composer panel must force darkAqua appearance")
+        XCTAssertNil(controller.panelAppearanceName, "Composer panel must follow adaptive system Light/Dark appearance")
 
         let initialMidX = controller.panelFrame.midX
         let initialMaxY = controller.panelFrame.maxY
@@ -168,28 +168,51 @@ final class UILayoutAndAppearanceTests: XCTestCase {
     }
 
     @MainActor
-    func testAuxiliaryWindowsConfigureDarkAppearanceAndDisableHostingAutoSizing() {
+    func testAuxiliaryWindowsUseAdaptiveAppearanceAndDisableHostingAutoSizing() {
         _ = NSApplication.shared
         let state = AppState()
 
         let permissionsController = PermissionsWindowController(state: state)
         let permissionsWindow = permissionsController.ensureWindow()
-        XCTAssertEqual(
+        XCTAssertNil(
             permissionsWindow.appearance?.name,
-            .darkAqua,
-            "PermissionsWindow must use darkAqua so text/controls remain legible over LiquidGlassBackground"
+            "PermissionsWindow must follow adaptive system Light/Dark appearance over LiquidGlassBackground"
         )
         XCTAssertEqual(permissionsController.hostingViewSizingOptions, [])
         permissionsController.close()
 
         let notesController = NotesWindowController(state: state)
         let notesWindow = notesController.ensureWindow()
-        XCTAssertEqual(
+        XCTAssertNil(
             notesWindow.appearance?.name,
-            .darkAqua,
-            "NotesWindow must use darkAqua so text/controls remain legible over LiquidGlassBackground"
+            "NotesWindow must follow adaptive system Light/Dark appearance over LiquidGlassBackground"
         )
         XCTAssertEqual(notesController.hostingViewSizingOptions, [])
         notesController.close()
+    }
+
+    @MainActor
+    func testGlassPaletteContrastAndSubmittedInkTrigger() {
+        let light = GlassPalette(.light)
+        let dark = GlassPalette(.dark)
+
+        XCTAssertFalse(light.isDark)
+        XCTAssertTrue(dark.isDark)
+
+        // Contrast-balanced semantic tokens must distinguish Light and Dark Liquid Glass surfaces.
+        XCTAssertNotEqual(light.primaryText, dark.primaryText)
+        XCTAssertNotEqual(light.secondaryText, dark.secondaryText)
+        XCTAssertNotEqual(light.controlFill, dark.controlFill)
+        XCTAssertNotEqual(light.accentBlue, dark.accentBlue)
+        XCTAssertNotEqual(light.accentCyan, dark.accentCyan)
+        XCTAssertNotEqual(light.subtleVeilColors, dark.subtleVeilColors)
+        XCTAssertNotEqual(light.ambientShadowColor, dark.ambientShadowColor)
+
+        let state = AppState()
+        let initialTrigger = state.submitInkTrigger
+        state.triggerSubmittedInk()
+        XCTAssertEqual(state.submitInkTrigger, initialTrigger + 1)
+        state.triggerSubmittedInk()
+        XCTAssertEqual(state.submitInkTrigger, initialTrigger + 2)
     }
 }
