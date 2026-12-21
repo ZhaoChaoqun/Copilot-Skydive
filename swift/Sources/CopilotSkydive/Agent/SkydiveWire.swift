@@ -133,8 +133,17 @@ public struct SkydiveWireStreamParser: Sendable {
         case "click", "double_click", "right_click", "middle_click":
             return parseClick(verb: verb, rawLine: cleaned, tailTokens: tailTokens)
 
+        case "hover", "move":
+            return parseHover(verb: verb, rawLine: cleaned, tailTokens: tailTokens)
+
         case "type", "type_submit", "type_text":
             return parseType(verb: verb, rawLine: cleaned, tailTokens: tailTokens)
+
+        case "read_clipboard":
+            return makeTool(rawLine: cleaned, verb: "read_clipboard", toolName: "read_clipboard", args: [:])
+
+        case "write_clipboard":
+            return parseWriteClipboard(rawLine: cleaned, tailTokens: tailTokens)
 
         case "hotkey", "press", "press_keys":
             return parseHotkey(verb: verb, rawLine: cleaned, tailTokens: tailTokens)
@@ -150,6 +159,12 @@ public struct SkydiveWireStreamParser: Sendable {
 
         case "open_url":
             return parseOpenURL(rawLine: cleaned, tailTokens: tailTokens)
+
+        case "list_windows":
+            return parseListWindows(rawLine: cleaned, tailTokens: tailTokens)
+
+        case "focus_window":
+            return parseFocusWindow(rawLine: cleaned, tailTokens: tailTokens)
 
         case "wait":
             return parseWait(rawLine: cleaned, tailTokens: tailTokens)
@@ -195,6 +210,9 @@ public struct SkydiveWireStreamParser: Sendable {
 
         case "clear_shapes":
             return makeTool(rawLine: cleaned, verb: "clear_shapes", toolName: "clear_shapes", args: [:])
+
+        case "undo_shape":
+            return makeTool(rawLine: cleaned, verb: "undo_shape", toolName: "undo_shape", args: [:])
 
         case "clear_cards":
             return makeTool(rawLine: cleaned, verb: "clear_cards", toolName: "clear_cards", args: [:])
@@ -283,6 +301,97 @@ public struct SkydiveWireStreamParser: Sendable {
             return nil
         }
         return makeTool(rawLine: rawLine, verb: verb, toolName: "click", args: args)
+    }
+
+    private static func parseHover(verb: String, rawLine: String, tailTokens: [Token]) -> SkydiveWireCommand? {
+        let parsed = splitFlags(tailTokens, recognizedKeys: ["id", "element_id", "x", "y"])
+        var args: [String: Any] = [:]
+
+        if let rawID = parsed.flags["element_id"] ?? parsed.flags["id"], let id = parseElementID(rawID) {
+            args["element_id"] = id
+        }
+        if let rawX = parsed.flags["x"], let rawY = parsed.flags["y"] {
+            if let x = Double(rawX), let y = Double(rawY) {
+                args["x"] = x
+                args["y"] = y
+            } else if CoordinateSpec.parse(xToken: rawX, yToken: rawY) != nil {
+                args["x"] = rawX
+                args["y"] = rawY
+            }
+        }
+
+        let pos = parsed.positionals
+        if args["element_id"] == nil && args["x"] == nil {
+            if pos.count == 1, !pos[0].wasQuoted, let id = parseElementID(pos[0].text) {
+                args["element_id"] = id
+            } else if pos.count == 1, !pos[0].wasQuoted, let pair = parseCoordPair(pos[0].text) {
+                args["x"] = pair.x
+                args["y"] = pair.y
+            } else if pos.count == 2, !pos[0].wasQuoted, !pos[1].wasQuoted {
+                if let x = Double(pos[0].text), let y = Double(pos[1].text) {
+                    args["x"] = x
+                    args["y"] = y
+                } else if CoordinateSpec.parse(xToken: pos[0].text, yToken: pos[1].text) != nil {
+                    args["x"] = pos[0].text
+                    args["y"] = pos[1].text
+                }
+            }
+        }
+
+        guard args["element_id"] != nil || (args["x"] != nil && args["y"] != nil) else {
+            return nil
+        }
+        return makeTool(rawLine: rawLine, verb: verb, toolName: "hover", args: args)
+    }
+
+    private static func parseWriteClipboard(rawLine: String, tailTokens: [Token]) -> SkydiveWireCommand? {
+        let parsed = splitFlags(tailTokens, recognizedKeys: ["text"])
+        let text: String
+        if let explicit = parsed.flags["text"] {
+            text = explicit
+        } else if parsed.positionals.count == 1 {
+            text = parsed.positionals[0].text
+        } else if !parsed.positionals.isEmpty {
+            text = parsed.positionals.map(\.text).joined(separator: " ")
+        } else {
+            return nil
+        }
+        return makeTool(rawLine: rawLine, verb: "write_clipboard", toolName: "write_clipboard", args: ["text": text])
+    }
+
+    private static func parseListWindows(rawLine: String, tailTokens: [Token]) -> SkydiveWireCommand? {
+        let parsed = splitFlags(tailTokens, recognizedKeys: ["app"])
+        var args: [String: Any] = [:]
+        if let app = parsed.flags["app"], !app.isEmpty {
+            args["app"] = app
+        } else if !parsed.positionals.isEmpty {
+            let app = parsed.positionals.map(\.text).joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !app.isEmpty {
+                args["app"] = app
+            }
+        }
+        return makeTool(rawLine: rawLine, verb: "list_windows", toolName: "list_windows", args: args)
+    }
+
+    private static func parseFocusWindow(rawLine: String, tailTokens: [Token]) -> SkydiveWireCommand? {
+        let parsed = splitFlags(tailTokens, recognizedKeys: ["app", "name", "title", "index"])
+        var args: [String: Any] = [:]
+        if let title = parsed.flags["title"], !title.isEmpty {
+            args["title"] = title
+        }
+        if let rawIndex = parsed.flags["index"], let idx = Int(rawIndex), idx >= 0 {
+            args["index"] = idx
+        }
+        if let explicitApp = parsed.flags["app"] ?? parsed.flags["name"], !explicitApp.isEmpty {
+            args["app"] = explicitApp
+        } else if !parsed.positionals.isEmpty {
+            let appName = parsed.positionals.map(\.text).joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !appName.isEmpty {
+                args["app"] = appName
+            }
+        }
+        guard (args["app"] as? String)?.isEmpty == false else { return nil }
+        return makeTool(rawLine: rawLine, verb: "focus_window", toolName: "focus_window", args: args)
     }
 
     private static func parseType(verb: String, rawLine: String, tailTokens: [Token]) -> SkydiveWireCommand? {
@@ -655,7 +764,7 @@ public struct SkydiveWireStreamParser: Sendable {
             "coordinate_space", "space", "position", "pos",
             "x", "y", "center_x", "center_y", "radius", "r", "width", "w", "height", "h",
             "x1", "y1", "x2", "y2", "from_x", "from_y", "to_x", "to_y", "start_x", "start_y", "end_x", "end_y",
-            "from", "to", "points", "closed",
+            "from", "to", "points", "closed", "smooth",
             "label", "caption", "duration", "clear_existing", "clear"
         ])
         var args: [String: Any] = [:]
@@ -725,6 +834,9 @@ public struct SkydiveWireStreamParser: Sendable {
         }
         if let rawClosed = parsed.flags["closed"], let b = parseBool(rawClosed) {
             args["closed"] = b
+        }
+        if let rawSmooth = parsed.flags["smooth"], let b = parseBool(rawSmooth) {
+            args["smooth"] = b
         }
         if let rawClear = parsed.flags["clear_existing"] ?? parsed.flags["clear"], let b = parseBool(rawClear) {
             args["clear_existing"] = b
@@ -1067,16 +1179,17 @@ public enum SkydiveWire {
     /// Must stay 100% aligned with `AgentSession.supportedToolNames`.
     public static let supportedToolNames: Set<String> = [
         "see_screen", "zoom", "inspect_ui",
-        "click", "type_text", "press_keys", "scroll", "drag",
-        "open_app", "open_url", "wait",
+        "click", "hover", "type_text", "press_keys", "scroll", "drag",
+        "read_clipboard", "write_clipboard",
+        "open_app", "open_url", "list_windows", "focus_window", "wait",
         "show_card", "clear_cards",
         "highlight", "clear_highlights", "clear_annotations",
-        "draw_shape", "clear_shapes",
+        "draw_shape", "undo_shape", "clear_shapes",
         "read_memory", "patch_memory",
         "task_create", "task_update", "task_complete", "task_list"
     ]
 
-    /// Crisp line-DSL specification covering all 24 executor tools in `.wire` mode.
+    /// Crisp line-DSL specification covering all 30 executor tools in `.wire` mode.
     public static func wireSystemPromptSection() -> String {
         """
         [SKYDIVE-WIRE v1 PROTOCOL]
@@ -1086,20 +1199,25 @@ public enum SkydiveWire {
         VERBS:
         - click 610 420 | click 0.5 0.25 | click #12   (optional: button=right count=2 mod=cmd+shift)
         - double_click <x y|#id> | right_click <x y|#id>
+        - hover 610 420 | hover 0.5 0.25 | hover #12   (alias: `move`; moves pointer without clicking to reveal hover menus, tooltips, or hover buttons)
         - type "text" [submit=true] | type_submit "text"
+        - read_clipboard   (reads current macOS clipboard text cleanly without typing)
+        - write_clipboard "text"   (writes long text, code, or Chinese/Unicode cleanly to macOS clipboard before `hotkey cmd+v`)
         - hotkey cmd+e | press return [repeat=2]
         - scroll dy=400 [dx=0 at=610,420] | scroll 0 400   (dy > 0 scrolls down, dy < 0 scrolls up; dx > 0 right, dx < 0 left)
         - drag x1 y1 x2 y2
         - open_app "Microsoft Teams"   (Fail-Open: if installed=false, switch to a running browser or open web app via open_url)
         - open_url "https://..."
+        - list_windows ["App"]   (enumerates visible windows with app name, title, bounds, and frontmost flag)
+        - focus_window "App" [title="substring" index=0]   (activates app and raises a specific window)
         - wait 250   (milliseconds; 50–3000)
         - see_screen   (capture a fresh 1600px high-detail full-screen screenshot without acting)
         - zoom x y w h   (capture a 1600px high-detail cropped ROI around x y w h — normalized 0–1 or image pixels; next click maps directly onto the zoomed image)
         - inspect_ui ["App"]
         - draw_shape circle x y radius [color=red line_width=4 fill_opacity=0.15 label="..." duration=0 clear_existing=false]
         - draw_shape rect x y w h [color=blue ...] | draw_shape arrow x1 y1 x2 y2 [color=cyan ...] | draw_shape line x1 y1 x2 y2 [color=green ...]
-        - draw_shape polyline points="0.4,0.5;0.5,0.35;0.6,0.5" [closed=true color=pink fill_opacity=0.25 line_width=4 label="..."]   (use draw_shape on the live desktop ink canvas whenever the user asks to draw shapes, curves, diagrams, or artwork on screen — never substitute an emoji reply)
-        - clear_shapes | highlight #12 | highlight x y w h caption="..." | clear_highlights | clear_annotations
+        - draw_shape polyline points="0.4,0.5;0.5,0.35;0.6,0.5" [closed=true smooth=true color=pink fill_opacity=0.25 line_width=4 label="..."]   (renders smooth curves on the live desktop ink canvas; use draw_shape whenever asked to draw shapes, curves, diagrams, or artwork on screen — never substitute an emoji reply)
+        - undo_shape | clear_shapes | highlight #12 | highlight x y w h caption="..." | clear_highlights | clear_annotations
         - show_card title="..." body="..." [badge="INSIGHT"] | clear_cards
         - read_memory [notes.md|memory.md|preferences.md]
         - patch_memory file=notes.md content="..." [mode=append|replace] | patch_memory patch="*** Begin Patch\\n...\\n*** End Patch"
@@ -1111,10 +1229,11 @@ public enum SkydiveWire {
         - done ["完成总结"]   (MUST end turn when no more actions are needed)
 
         RULES:
+        - MULTI-COMMAND BATCHING: When consecutive steps are deterministic and do NOT depend on intermediate visual inspection, batch them on consecutive lines in a SINGLE response to cut round-trips and latency — e.g., `click 0.5 0.12` + `type_submit "hello"`, `hotkey cmd+e` + `wait 300` + `type_submit "Ethan"`, `write_clipboard "..."` + `hotkey cmd+v`, or emitting multiple `draw_shape` lines together in one turn to draw a complete diagram or flower. Stop and wait for the fresh screenshot before clicking coordinates after any UI transition (opening an app/URL/window, submitting a search, or switching views).
         - Prefer `hotkey`, direct native pixel/normalized `click x y`, or `inspect_ui` + `click #id`.
         - Every action and `wait` already attaches a fresh post-action screenshot — NEVER emit `see_screen` immediately after `open_app`, `wait`, or another action.
         - For overview queries (calendars, lists, tables), read directly from the full-screen or `zoom` screenshot; only click individual items when essential titles or times are truncated, and do not waste turns clicking blank space to dismiss popovers between items.
-        - NEVER emit `done` in the same response as `see_screen`, `zoom`, `inspect_ui`, `wait`, `read_memory`, or `task_list` — inspect the returned result and screenshot first before deciding.
+        - NEVER emit `done` in the same response as `see_screen`, `zoom`, `inspect_ui`, `wait`, `read_memory`, `read_clipboard`, `list_windows`, or `task_list` — inspect the returned result and screenshot first before deciding.
         - Never emit `done` in the same response if you still need to inspect the `[WIRE_RESULTS]` screenshot.
         - Post-click screenshots show a RED CROSSHAIR reticle at where the last click landed plus `landed_on` AX feedback; if it missed, self-correct on the next turn.
         """

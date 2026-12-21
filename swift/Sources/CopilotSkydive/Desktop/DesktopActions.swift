@@ -258,6 +258,18 @@ public enum DesktopActions {
         `guard`?.settle(at: point)
     }
 
+    /// Pure pointer move off the main thread without clicking (triggers hover menus, tooltips, and hover-reveal UI).
+    @discardableResult
+    public static func moveAsync(to point: CGPoint, guard: InterruptGuard? = nil) async -> Bool {
+        await performOffMain {
+            if `guard`?.checkInterrupted() == true {
+                return false
+            }
+            move(to: point, guard: `guard`)
+            return true
+        }
+    }
+
     @discardableResult
     public static func click(
         at point: CGPoint,
@@ -534,6 +546,13 @@ public enum DesktopActions {
                 }
             }
             return PasteboardSnapshot(items: allItems)
+        }
+    }
+
+    /// Reads the current plain-text string from `pasteboard` (default `.general`) safely on the main thread.
+    public static func readClipboardString(pasteboard: NSPasteboard = .general) -> String? {
+        runOnMainSync {
+            pasteboard.string(forType: .string)
         }
     }
 
@@ -1008,6 +1027,48 @@ public enum DesktopActions {
     public static func openAppAsync(named name: String) async -> Result<String, NSError> {
         await performOffMain {
             openApp(named: name)
+        }
+    }
+
+    /// Activates a running regular macOS application and raises a specific window (matched by optional
+    /// title substring or 0-based window index).
+    public static func focusWindow(
+        appName: String,
+        titleContains: String? = nil,
+        windowIndex: Int? = nil
+    ) -> Result<(app: String, title: String, pid: pid_t), NSError> {
+        let trimmed = appName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return .failure(NSError(domain: "CopilotSkydive.Actions", code: -3, userInfo: [
+                NSLocalizedDescriptionKey: "请指定要聚焦的应用名称"
+            ]))
+        }
+        guard let running = findRunningRegularApp(named: trimmed) else {
+            return .failure(NSError(domain: "CopilotSkydive.Actions", code: -4, userInfo: [
+                NSLocalizedDescriptionKey: "未找到正在运行的应用：\(trimmed)"
+            ]))
+        }
+        running.unhide()
+        runOnMainSync { NSApp?.yieldActivation(to: running) }
+        running.activate(options: [.activateAllWindows])
+        let raised = AXInspector.shared.raiseWindow(
+            pid: running.processIdentifier,
+            titleContains: titleContains,
+            windowIndex: windowIndex
+        )
+        runOnMainSync { NSApp?.yieldActivation(to: running) }
+        running.activate(options: [.activateAllWindows])
+        let resolvedApp = running.localizedName ?? trimmed
+        return .success((app: resolvedApp, title: raised.title, pid: running.processIdentifier))
+    }
+
+    public static func focusWindowAsync(
+        appName: String,
+        titleContains: String? = nil,
+        windowIndex: Int? = nil
+    ) async -> Result<(app: String, title: String, pid: pid_t), NSError> {
+        await performOffMain {
+            focusWindow(appName: appName, titleContains: titleContains, windowIndex: windowIndex)
         }
     }
 

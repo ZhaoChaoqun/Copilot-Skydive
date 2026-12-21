@@ -1161,6 +1161,45 @@ public final class AXInspector: @unchecked Sendable {
         return unminimizedCount
     }
 
+    /// Raises and focuses a specific AX window belonging to `pid` (matched by optional 0-based `windowIndex`
+    /// or case-insensitive `titleContains` substring, falling back to the app's main or first window).
+    public func raiseWindow(
+        pid: pid_t,
+        titleContains: String? = nil,
+        windowIndex: Int? = nil
+    ) -> (raised: Bool, title: String) {
+        guard AXIsProcessTrusted(), pid > 0, !ExternalAppTracker.shared.isSelfApp(pid: pid) else {
+            return (false, "")
+        }
+        let appEl = AXUIElementCreateApplication(pid)
+        Self.applyMessagingTimeout(appEl)
+        let windows = allWindows(for: appEl)
+        guard !windows.isEmpty else { return (false, "") }
+
+        let target: AXUIElement?
+        if let idx = windowIndex, idx >= 0, idx < windows.count {
+            target = windows[idx]
+        } else if let query = titleContains?.trimmingCharacters(in: .whitespacesAndNewlines), !query.isEmpty {
+            target = windows.first { win in
+                Self.applyMessagingTimeout(win)
+                let title = copyStringAttr(win, kAXTitleAttribute) ?? ""
+                return title.localizedCaseInsensitiveContains(query)
+            } ?? windows.first
+        } else {
+            target = copyElementAttr(appEl, kAXMainWindowAttribute) ?? windows.first
+        }
+
+        guard let win = target else { return (false, "") }
+        Self.applyMessagingTimeout(win)
+        if copyBoolAttr(win, kAXMinimizedAttribute) == true {
+            AXUIElementSetAttributeValue(win, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+        }
+        AXUIElementSetAttributeValue(win, kAXMainAttribute as CFString, kCFBooleanTrue)
+        AXUIElementPerformAction(win, kAXRaiseAction as CFString)
+        let title = copyStringAttr(win, kAXTitleAttribute) ?? ""
+        return (true, title)
+    }
+
     // MARK: - Low-level AX attribute helpers
 
     private func copyStringAttr(_ el: AXUIElement, _ attr: String) -> String? {

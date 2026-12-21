@@ -196,6 +196,7 @@ public struct DrawnShape: Identifiable, Equatable, Codable, Sendable {
     public let endPoint: CGPoint?
     public let points: [CGPoint]?
     public let closed: Bool
+    public let smooth: Bool
     public let label: String
     public let durationSeconds: Double?
     public let createdAt: Date
@@ -213,6 +214,7 @@ public struct DrawnShape: Identifiable, Equatable, Codable, Sendable {
         endPoint: CGPoint? = nil,
         points: [CGPoint]? = nil,
         closed: Bool = false,
+        smooth: Bool = true,
         label: String = "",
         durationSeconds: Double? = nil,
         createdAt: Date = Date()
@@ -229,6 +231,7 @@ public struct DrawnShape: Identifiable, Equatable, Codable, Sendable {
         self.endPoint = endPoint
         self.points = points
         self.closed = closed
+        self.smooth = smooth
         self.label = label
         self.durationSeconds = durationSeconds
         self.createdAt = createdAt
@@ -259,6 +262,8 @@ public enum ShapeGeometryResolver {
         let rawKindLower = rawKind.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let closedFlag = (args["closed"] as? Bool)
             ?? (rawKindLower == "polygon" || rawKindLower == "多边形")
+        let smoothFlag = (args["smooth"] as? Bool)
+            ?? (rawKindLower != "polygon" && rawKindLower != "多边形")
         let defaultFill: Double = (kind == .circle || kind == .rect || (kind == .polyline && closedFlag))
             ? ((fillBool == false) ? 0.0 : 0.10)
             : 0.0
@@ -478,6 +483,7 @@ public enum ShapeGeometryResolver {
                 endPoint: mapped.last,
                 points: mapped,
                 closed: closedFlag,
+                smooth: smoothFlag,
                 label: label,
                 durationSeconds: duration
             ))
@@ -737,6 +743,14 @@ public final class AppState: ObservableObject {
         shapeExpiryTasks[id]?.cancel()
         shapeExpiryTasks.removeValue(forKey: id)
         drawnShapes.removeAll { $0.id == id }
+    }
+
+    @discardableResult
+    public func undoLastShape() -> DrawnShape? {
+        guard let last = drawnShapes.popLast() else { return nil }
+        shapeExpiryTasks[last.id]?.cancel()
+        shapeExpiryTasks.removeValue(forKey: last.id)
+        return last
     }
 
     public func clearShapes() {

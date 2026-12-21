@@ -808,7 +808,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         XCTAssertTrue(wireSpec.contains("see_screen"))
         XCTAssertTrue(wireSpec.contains("zoom x y w h"))
         XCTAssertTrue(wireSpec.contains("inspect_ui"))
-        XCTAssertTrue(wireSpec.contains("NEVER emit `done` in the same response as `see_screen`, `zoom`, `inspect_ui`, `wait`, `read_memory`, or `task_list`"))
+        XCTAssertTrue(wireSpec.contains("NEVER emit `done` in the same response as `see_screen`, `zoom`, `inspect_ui`, `wait`, `read_memory`, `read_clipboard`, `list_windows`, or `task_list`"))
         XCTAssertTrue(wireSpec.contains("NEVER emit `see_screen` immediately after `open_app`, `wait`, or another action"))
         XCTAssertTrue(wireSpec.contains("For overview queries (calendars, lists, tables)"))
         XCTAssertTrue(wireSpec.contains("one `- ` bullet per item"))
@@ -1167,7 +1167,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
     func testWireObservationGuardIncludesWaitReadMemoryAndTaskList() async throws {
         XCTAssertEqual(
             AgentSession.wireObservationTools,
-            ["see_screen", "inspect_ui", "zoom", "wait", "read_memory", "task_list"]
+            ["see_screen", "inspect_ui", "zoom", "wait", "read_memory", "read_clipboard", "list_windows", "task_list"]
         )
 
         let freshFrame = try makeCapturedFrame(width: 640, height: 400, r: 230, g: 240, b: 250, thumbByte: 160)
@@ -1227,8 +1227,8 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         XCTAssertEqual(session.wireIgnoredDoneAfterObservationCount, 3)
     }
 
-    func testWireParserCoversAll24ExecutorToolsAndNewVerbs() throws {
-        XCTAssertEqual(AgentSession.supportedToolNames.count, 24)
+    func testWireParserCoversAll30ExecutorToolsAndNewVerbs() throws {
+        XCTAssertEqual(AgentSession.supportedToolNames.count, 30)
         XCTAssertEqual(
             SkydiveWire.supportedToolNames,
             AgentSession.supportedToolNames,
@@ -1240,12 +1240,17 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             "zoom": "zoom 0.25 0.25 0.5 0.5",
             "inspect_ui": "inspect_ui \"Finder\"",
             "click": "click 0.5 0.5",
+            "hover": "hover 0.4 0.3",
             "type_text": "type \"hello world\" submit=true",
             "press_keys": "hotkey cmd+k",
             "scroll": "scroll dy=400 dx=0",
             "drag": "drag 0.2 0.2 0.8 0.8",
+            "read_clipboard": "read_clipboard",
+            "write_clipboard": "write_clipboard \"复制到剪贴板的中文内容\"",
             "open_app": "open_app \"Safari\"",
             "open_url": "open_url \"https://example.com\"",
+            "list_windows": "list_windows \"Safari\"",
+            "focus_window": "focus_window \"Safari\" title=\"Calendar\" index=0",
             "wait": "wait 250",
             "show_card": "show_card title=\"标题\" body=\"内容\"",
             "clear_cards": "clear_cards",
@@ -1253,6 +1258,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             "clear_highlights": "clear_highlights",
             "clear_annotations": "clear_annotations",
             "draw_shape": "draw_shape circle 0.5 0.5 120 color=red label=\"红圈\"",
+            "undo_shape": "undo_shape",
             "clear_shapes": "clear_shapes",
             "read_memory": "read_memory notes.md",
             "patch_memory": "patch_memory file=notes.md content=\"记住这条\" mode=append",
@@ -1264,6 +1270,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         XCTAssertEqual(Set(sampleWireLines.keys), AgentSession.supportedToolNames)
 
         let wirePrompt = SkydiveWire.wireSystemPromptSection()
+        XCTAssertTrue(wirePrompt.contains("MULTI-COMMAND BATCHING"), "Wire prompt must include multi-command batching guidance")
         for (expectedTool, wireLine) in sampleWireLines {
             let parsed = SkydiveWireStreamParser.parseLine(wireLine)
             guard case .tool(_, _, let parsedTool, let argsJSON) = parsed else {
@@ -1273,22 +1280,34 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             XCTAssertEqual(parsedTool, expectedTool, "Wire line '\(wireLine)' mapped to wrong tool")
             XCTAssertNotNil(try? parseJSONObject(argsJSON), "Invalid JSON args for '\(wireLine)'")
 
-            // Verify every newly aligned & previously missing verb is explicitly documented in the Wire prompt.
-            if ["draw_shape", "clear_shapes", "show_card", "clear_cards", "clear_highlights",
+            // Verify every aligned verb is explicitly documented in the Wire prompt.
+            if ["hover", "read_clipboard", "write_clipboard", "list_windows", "focus_window", "undo_shape",
+                "draw_shape", "clear_shapes", "show_card", "clear_cards", "clear_highlights",
                 "read_memory", "patch_memory", "task_create", "task_update", "task_complete", "task_list"].contains(expectedTool) {
                 XCTAssertTrue(wirePrompt.contains(expectedTool), "Wire system prompt missing documentation for '\(expectedTool)'")
             }
         }
 
-        // Verify detailed parsing of the 5 newly added Wire verbs.
+        // Verify `move` alias maps to `hover` tool with both coordinates and #id.
+        if case .tool(_, let verb, let name, let argsJSON) = SkydiveWireStreamParser.parseLine("move #9") {
+            XCTAssertEqual(verb, "move")
+            XCTAssertEqual(name, "hover")
+            let args = try parseJSONObject(argsJSON)
+            XCTAssertEqual(args["element_id"] as? Int, 9)
+        } else {
+            XCTFail("move #9 alias failed to parse")
+        }
+
+        // Verify detailed parsing of the newly added Wire verbs including smooth polyline.
         if case .tool(_, _, let name, let argsJSON) = SkydiveWireStreamParser.parseLine(
-            "draw_shape polyline points=\"0.3,0.6;0.5,0.3;0.7,0.6\" closed=true color=pink fill_opacity=0.25 label=\"花瓣\""
+            "draw_shape polyline points=\"0.3,0.6;0.5,0.3;0.7,0.6\" closed=true smooth=true color=pink fill_opacity=0.25 label=\"花瓣\""
         ) {
             XCTAssertEqual(name, "draw_shape")
             let args = try parseJSONObject(argsJSON)
             XCTAssertEqual(args["shape"] as? String, "polyline")
             XCTAssertEqual(args["points"] as? String, "0.3,0.6;0.5,0.3;0.7,0.6")
             XCTAssertEqual(args["closed"] as? Bool, true)
+            XCTAssertEqual(args["smooth"] as? Bool, true)
             XCTAssertEqual(args["color"] as? String, "pink")
             XCTAssertEqual(args["label"] as? String, "花瓣")
         } else {
@@ -1372,5 +1391,124 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         XCTAssertEqual(state.drawnShapes[1].kind, .polyline)
         XCTAssertEqual(state.drawnShapes[1].points?.count, 3)
         XCTAssertEqual(state.drawnShapes[1].closed, true)
+        XCTAssertEqual(state.drawnShapes[1].smooth, true)
+    }
+
+    @MainActor
+    func testWireNewGeneralCommandsHoverClipboardUndoShapeListAndFocusWindows() async throws {
+        // 1. Verify smooth vs straight polyline path geometry
+        let pts = [CGPoint(x: 10, y: 100), CGPoint(x: 50, y: 20), CGPoint(x: 90, y: 100)]
+        var smoothHasQuad = false
+        InkPathBuilder.polylinePath(points: pts, closed: false, smooth: true).forEach { elem in
+            if case .quadCurve = elem { smoothHasQuad = true }
+        }
+        XCTAssertTrue(smoothHasQuad, "Smooth polyline with >=3 points must emit quadratic Bézier curves")
+
+        var straightHasQuad = false
+        InkPathBuilder.polylinePath(points: pts, closed: true, smooth: false).forEach { elem in
+            if case .quadCurve = elem { straightHasQuad = true }
+        }
+        XCTAssertFalse(straightHasQuad, "Non-smooth polyline must use straight line segments")
+
+        // 2. End-to-end execution of hover, write/read_clipboard, undo_shape, list_windows, focus_window
+        let freshFrame = try makeCapturedFrame(width: 1000, height: 600, screenWidth: 1000, screenHeight: 600)
+        let transport = RecordingMockTransport()
+        let cfg = EnvConfig(values: [:])
+        let state = AppState()
+
+        let hoveredPoints = ThreadSafeBox<[CGPoint]>([])
+        let clipboardStore = ThreadSafeBox<String>("初始剪贴板")
+        let focusedArgs = ThreadSafeBox<[(String, String?, Int?)]>([])
+        let clickedAfterFocus = ThreadSafeBox<[CGPoint]>([])
+
+        let mockWindows = [
+            WindowEntry(appName: "Safari", pid: 201, title: "Docs - GitHub", frame: CGRect(x: 0, y: 25, width: 1000, height: 575), isFrontmost: true),
+            WindowEntry(appName: "Microsoft Teams", pid: 302, title: "Calendar", frame: CGRect(x: 40, y: 40, width: 900, height: 540), isFrontmost: false)
+        ]
+
+        let session = AgentSession(
+            state: state,
+            config: cfg,
+            realtime: transport,
+            audio: AudioCaptureEngine(),
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+            taskStore: try TaskStore(inMemory: true),
+            actionGate: ActionGate(),
+            autoSessionRecording: false,
+            captureFrameHook: { _ in freshFrame },
+            audioStartHook: {},
+            dockCheckHook: { _ in false },
+            clickActionHook: { pt, _, _, _ in
+                clickedAfterFocus.withLock { $0.append(pt) }
+            },
+            hoverActionHook: { pt in
+                hoveredPoints.withLock { $0.append(pt) }
+            },
+            readClipboardHook: {
+                clipboardStore.withLock { $0 }
+            },
+            writeClipboardHook: { newText in
+                clipboardStore.withLock { $0 = newText }
+            },
+            focusWindowHook: { app, title, idx in
+                focusedArgs.withLock { $0.append((app, title, idx)) }
+                return .success((app: app, title: title ?? "Calendar", pid: 302))
+            },
+            frontmostAppHook: { ("Safari", "com.apple.Safari", 201) },
+            listWindowsHook: { mockWindows },
+            lumaChangedHook: { true }
+        )
+
+        // Batch: draw 2 shapes + undo_shape -> 1 shape left; hover 0.5 0.5; write_clipboard + read_clipboard; list_windows
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("""
+        draw_shape circle 0.5 0.5 40 color=cyan label="A"
+        draw_shape polyline points="0.2,0.5;0.5,0.2;0.8,0.5" smooth=true color=pink label="B"
+        undo_shape
+        hover 0.5 0.5
+        write_clipboard "跨应用中文长文本"
+        read_clipboard
+        list_windows
+        """))
+        session.dispatchEventForTesting(.responseDone)
+
+        for _ in 0..<60 {
+            if (await transport.userTexts).count >= 1 { break }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+
+        XCTAssertEqual(state.drawnShapes.count, 1, "undo_shape must pop the second drawn shape")
+        XCTAssertEqual(state.drawnShapes[0].label, "A")
+        let hovers = hoveredPoints.withLock { $0 }
+        XCTAssertEqual(hovers.count, 1)
+        XCTAssertEqual(hovers[0].x, 500, accuracy: 2.0)
+        XCTAssertEqual(hovers[0].y, 300, accuracy: 2.0)
+
+        let cont1 = (await transport.userTexts)[0].text
+        XCTAssertTrue(cont1.contains("跨应用中文长文本"), "read_clipboard continuation must return written clipboard text")
+        XCTAssertTrue(cont1.contains("Docs - GitHub"), "list_windows continuation must list visible windows")
+        XCTAssertTrue(cont1.contains("Microsoft Teams"))
+
+        // Verify focus_window raises window AND drops stale coordinate click batched right after it.
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("""
+        focus_window "Microsoft Teams" title="Calendar" index=0
+        click 0.5 0.5
+        """))
+        session.dispatchEventForTesting(.responseDone)
+
+        for _ in 0..<60 {
+            if (await transport.userTexts).count >= 2 { break }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+
+        let focusCalls = focusedArgs.withLock { $0 }
+        XCTAssertEqual(focusCalls.count, 1)
+        XCTAssertEqual(focusCalls[0].0, "Microsoft Teams")
+        XCTAssertEqual(focusCalls[0].1, "Calendar")
+        XCTAssertEqual(focusCalls[0].2, 0)
+        XCTAssertTrue(clickedAfterFocus.withLock { $0 }.isEmpty, "Stale coordinate click batched after focus_window must be dropped")
+        let cont2 = (await transport.userTexts)[1].text
+        XCTAssertTrue(cont2.contains("dropped stale coordinate command batched after focus_window"))
     }
 }
