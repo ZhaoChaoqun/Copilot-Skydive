@@ -2031,23 +2031,61 @@ public final class AgentSession {
         }
     }
 
-    /// Fast fixed-delay post-action capture (100ms for interactive actions, 280ms for window transitions)
-    /// with cheap single-pass thumbnail MAD diffing (zero polling loop, no redundant high-detail re-capture).
     private func capturePostActionFrame(
         beforeThumbnail: [UInt8]?,
         settleNs: UInt64 = AgentSession.fastPostActionSettleNs
     ) async -> (changed: Bool, jpeg: Data?) {
-        if settleNs > 0 {
-            if let sleepHook = env.postActionSleep {
-                await sleepHook(settleNs)
-            } else {
-                try? await Task.sleep(nanoseconds: settleNs)
-            }
-        }
-        if Task.isCancelled { return (false, nil) }
+        let res = await capturePostActionFrame(
+            beforeThumbnail: beforeThumbnail,
+            settleNs: settleNs,
+            pointerMarkerScreenPoint: nil
+        )
+        return (res.changed, res.jpeg)
+    }
 
-        guard let after = await captureScreen(fresh: true) else {
-            return (false, nil)
+    /// Fast fixed-delay post-action capture (100ms for interactive actions, 280ms for window transitions)
+    /// with cheap single-pass thumbnail MAD diffing and optional fused single-JPEG pointer marker annotation.
+    private func capturePostActionFrame(
+        beforeThumbnail: [UInt8]?,
+        settleNs: UInt64 = AgentSession.fastPostActionSettleNs,
+        pointerMarkerScreenPoint: CGPoint?
+    ) async -> (changed: Bool, jpeg: Data?, markerHint: String?) {
+        await sleepForActionSettle(settleNs)
+        if Task.isCancelled { return (false, nil, nil) }
+
+        let after: CapturedFrame
+        let outboundJPEG: Data
+        let markerHint: String?
+
+        if let pt = pointerMarkerScreenPoint,
+           config.pointerMarkerEnabled,
+           env.captureFrame == nil,
+           env.captureFrameWithWidth == nil,
+           let fused = try? await ScreenCaptureManager.shared.captureAnnotatedFrame(screenPoint: pt, fresh: true) {
+            after = enrichFrameContext(fused.frame)
+            outboundJPEG = fused.annotatedJPEG
+            markerHint = PointerMarkerAnnotator.markerHint(screenPoint: pt)
+            lastOutboundAnnotatedJPEG = outboundJPEG
+        } else if let captured = await captureScreen(fresh: true) {
+            after = captured
+            if let pt = pointerMarkerScreenPoint {
+                let (annotated, hint) = Self.prepareOutboundPointerMarker(
+                    postFrame: captured,
+                    postJPEG: captured.jpegData,
+                    screenPoint: pt,
+                    enabled: config.pointerMarkerEnabled
+                )
+                outboundJPEG = annotated ?? captured.jpegData
+                markerHint = hint
+                if hint != nil {
+                    lastOutboundAnnotatedJPEG = outboundJPEG
+                }
+            } else {
+                outboundJPEG = captured.jpegData
+                markerHint = nil
+            }
+        } else {
+            return (false, nil, nil)
         }
         setLatestFrame(after)
 
@@ -2061,7 +2099,7 @@ public final class AgentSession {
         } else {
             changed = true
         }
-        return (changed, after.jpegData)
+        return (changed, outboundJPEG, markerHint)
     }
 
     // MARK: - Coordinate Resolution Helpers
@@ -2488,19 +2526,11 @@ public final class AgentSession {
                     break
                 }
 
-                let (changed, postJPEG) = await capturePostActionFrame(
+                let (changed, outboundPostJPEG, pointerMarkerHint) = await capturePostActionFrame(
                     beforeThumbnail: beforeThumb,
-                    settleNs: Self.fastPostActionSettleNs
+                    settleNs: Self.fastPostActionSettleNs,
+                    pointerMarkerScreenPoint: screenPoint
                 )
-                let (outboundPostJPEG, pointerMarkerHint) = Self.prepareOutboundPointerMarker(
-                    postFrame: latestFrame,
-                    postJPEG: postJPEG,
-                    screenPoint: screenPoint,
-                    enabled: config.pointerMarkerEnabled
-                )
-                if pointerMarkerHint != nil {
-                    lastOutboundAnnotatedJPEG = outboundPostJPEG
-                }
                 attachedJPEG = outboundPostJPEG
                 logScreenChanged = changed
 
@@ -2759,19 +2789,11 @@ public final class AgentSession {
                             ]
                             break
                         }
-                        let (changed, postJPEG) = await capturePostActionFrame(
+                        let (changed, outboundPostJPEG, pointerMarkerHint) = await capturePostActionFrame(
                             beforeThumbnail: beforeThumb,
-                            settleNs: Self.fastPostActionSettleNs
+                            settleNs: Self.fastPostActionSettleNs,
+                            pointerMarkerScreenPoint: b
                         )
-                        let (outboundPostJPEG, pointerMarkerHint) = Self.prepareOutboundPointerMarker(
-                            postFrame: latestFrame,
-                            postJPEG: postJPEG,
-                            screenPoint: b,
-                            enabled: config.pointerMarkerEnabled
-                        )
-                        if pointerMarkerHint != nil {
-                            lastOutboundAnnotatedJPEG = outboundPostJPEG
-                        }
                         attachedJPEG = outboundPostJPEG
                         logScreenChanged = changed
                         var dragResult: [String: Any] = [

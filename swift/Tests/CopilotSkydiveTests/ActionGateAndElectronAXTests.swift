@@ -338,9 +338,9 @@ final class ActionGateAndElectronAXTests: XCTestCase {
     // MARK: - Top 3.2: 1600px high-detail capture resolution
 
     func testHighDetail1600pxCaptureParameters() {
-        XCTAssertEqual(ScreenCaptureManager.defaultMaxWidth, 1024)
+        XCTAssertEqual(ScreenCaptureManager.defaultMaxWidth, 1280)
         XCTAssertEqual(ScreenCaptureManager.highDetailMaxWidth, 1600)
-        XCTAssertEqual(CaptureQualityMode.standard.maxWidth, 1024)
+        XCTAssertEqual(CaptureQualityMode.standard.maxWidth, 1280)
         XCTAssertEqual(CaptureQualityMode.standard.jpegQuality, 0.65, accuracy: 0.0001)
         XCTAssertEqual(CaptureQualityMode.highDetail.maxWidth, 1600)
         XCTAssertEqual(CaptureQualityMode.highDetail.jpegQuality, 0.82, accuracy: 0.0001)
