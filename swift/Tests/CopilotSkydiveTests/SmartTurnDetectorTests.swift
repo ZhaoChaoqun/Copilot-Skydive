@@ -217,10 +217,10 @@ final class SmartTurnDetectorTests: XCTestCase {
         _ = vad.process(pre1)
         _ = vad.process(pre2)
 
-        // 300 ms speech (6 x 50 ms >= 250 ms minSpeechMs)
-        for _ in 0..<6 {
+        // 300 ms speech (6 x 50 ms >= 250 ms minSpeechMs); frame 0 is tentative onset, frame 1+ confirms isSpeaking
+        for idx in 0..<6 {
             let d = vad.process(speech)
-            XCTAssertTrue(d.isSpeaking)
+            XCTAssertEqual(d.isSpeaking, idx >= 1)
             XCTAssertFalse(d.shouldCommit)
             XCTAssertNil(d.smartTurnProbe)
         }
@@ -421,6 +421,8 @@ final class SmartTurnDetectorTests: XCTestCase {
         let click = makePCM16Chunk(durationMs: 100, amplitude: 0.30)
         let silence = makePCM16Chunk(durationMs: 100, amplitude: 0.0)
 
+        // Two 100ms frames (= 200ms) pass 2-frame onset, still below 250ms minSpeechMs
+        _ = vad.process(click)
         _ = vad.process(click)
         XCTAssertFalse(vad.process(silence).shouldClearBuffer)
         let discard = vad.process(silence)

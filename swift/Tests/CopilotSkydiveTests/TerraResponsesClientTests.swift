@@ -167,9 +167,9 @@ final class TerraResponsesClientTests: XCTestCase {
         }
     }
 
-    // MARK: 2. Reasoning Effort Safety & Heuristic
+    // MARK: 2. Reasoning Effort Safety & Prompt-Cache Locking
 
-    func testReasoningEffortExcludesMinimalAndRecommendsEffort() {
+    func testReasoningEffortExcludesMinimalAndLocksRecommendedEffortToNone() {
         XCTAssertNil(
             TerraReasoningEffort(rawValue: "minimal"),
             "Live Azure Responses endpoint rejects 'minimal' with HTTP 400; it must never be constructible"
@@ -181,9 +181,9 @@ final class TerraResponsesClientTests: XCTestCase {
         XCTAssertFalse(TerraReasoningEffort.allCases.map(\.rawValue).contains("minimal"))
 
         XCTAssertEqual(TerraResponsesClient.recommendedEffort(isRetry: false, multiStepHint: false), .none)
-        XCTAssertEqual(TerraResponsesClient.recommendedEffort(isRetry: true, multiStepHint: false), .low)
-        XCTAssertEqual(TerraResponsesClient.recommendedEffort(isRetry: false, multiStepHint: true), .low)
-        XCTAssertEqual(TerraResponsesClient.recommendedEffort(isRetry: true, multiStepHint: true), .low)
+        XCTAssertEqual(TerraResponsesClient.recommendedEffort(isRetry: true, multiStepHint: false), .none)
+        XCTAssertEqual(TerraResponsesClient.recommendedEffort(isRetry: false, multiStepHint: true), .none)
+        XCTAssertEqual(TerraResponsesClient.recommendedEffort(isRetry: true, multiStepHint: true), .none)
     }
 
     // MARK: 3. Request Payload Contract & Headers
@@ -201,7 +201,7 @@ final class TerraResponsesClientTests: XCTestCase {
         )
 
         XCTAssertEqual(client.recommendedEffort(isRetry: false, multiStepHint: false), .none)
-        XCTAssertEqual(client.recommendedEffort(isRetry: true, multiStepHint: false), .low)
+        XCTAssertEqual(client.recommendedEffort(isRetry: true, multiStepHint: false), .none)
 
         try await client.sendUserText("你好", attachedJPEG: nil, triggerResponse: false)
 
@@ -1350,5 +1350,106 @@ final class TerraResponsesClientTests: XCTestCase {
         let parts = try XCTUnwrap(input[0]["content"] as? [[String: Any]])
         let imageParts = parts.filter { ($0["type"] as? String) == "input_image" }
         XCTAssertEqual(imageParts.count, 2)
+    }
+
+    func testTransientStaleConnectionErrorRetriesOnceBeforeFirstDeltaAndSucceeds() async throws {
+        actor AttemptCounter {
+            var attempts = 0
+            func next() -> Int {
+                attempts += 1
+                return attempts
+            }
+            func count() -> Int { attempts }
+        }
+
+        let cfg = EnvConfig(values: [
+            "AZURE_OPENAI_ENDPOINT": "https://voice-live-tip-resource.openai.azure.com",
+            "AZURE_OPENAI_API_KEY": "mock-key"
+        ])
+        let counter = AttemptCounter()
+        let collector = EventCollector()
+
+        let client = TerraResponsesClient(
+            config: cfg,
+            instructions: "STATIC",
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+            headersProviderOverride: { ["api-key": "mock-key"] },
+            streamExecutorOverride: { _ in
+                let attempt = await counter.next()
+                if attempt == 1 {
+                    throw URLError(.networkConnectionLost)
+                }
+                let sse =
+                    "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_retry_ok\"}}\n\n" +
+                    "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"say 重连成功\\n\"}\n\n" +
+                    "event: response.output_text.done\ndata: {\"type\":\"response.output_text.done\",\"text\":\"say 重连成功\\n\"}\n\n" +
+                    "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_retry_ok\",\"status\":\"completed\"}}\n\n" +
+                    "data: [DONE]\n\n"
+                let stream = AsyncThrowingStream<Data, Error> { cont in
+                    cont.yield(Data(sse.utf8))
+                    cont.finish()
+                }
+                return TerraHTTPStreamResponse(statusCode: 200, chunks: stream)
+            }
+        )
+        await client.setEventHandler { event in
+            Task { await collector.append(event) }
+        }
+        try await client.connect()
+        try await client.sendUserText("你好", attachedJPEG: nil, triggerResponse: true)
+
+        let totalAttempts = await counter.count()
+        XCTAssertEqual(totalAttempts, 2, "Must transparently retry once on transient URLError(.networkConnectionLost)")
+        let serverRID = await client.currentServerResponseID()
+        XCTAssertEqual(serverRID, "resp_retry_ok")
+
+        // Verify classifier recognizes transient errors and rejects cancellation/non-transient errors
+        XCTAssertTrue(TerraResponsesClient.isTransientTransportError(URLError(.networkConnectionLost)))
+        XCTAssertTrue(TerraResponsesClient.isTransientTransportError(URLError(.cannotConnectToHost)))
+        XCTAssertTrue(TerraResponsesClient.isTransientTransportError(URLError(.timedOut)))
+        XCTAssertTrue(TerraResponsesClient.isTransientTransportError(NSError(domain: NSPOSIXErrorDomain, code: Int(ECONNRESET))))
+        XCTAssertFalse(TerraResponsesClient.isTransientTransportError(URLError(.cancelled)))
+        XCTAssertFalse(TerraResponsesClient.isTransientTransportError(CancellationError()))
+    }
+
+    func testTransientErrorAfterFirstDeltaDoesNotRetryAndDuplicateOutput() async throws {
+        actor AttemptCounter {
+            var attempts = 0
+            func next() -> Int {
+                attempts += 1
+                return attempts
+            }
+            func count() -> Int { attempts }
+        }
+
+        let cfg = EnvConfig(values: [
+            "AZURE_OPENAI_ENDPOINT": "https://voice-live-tip-resource.openai.azure.com",
+            "AZURE_OPENAI_API_KEY": "mock-key"
+        ])
+        let counter = AttemptCounter()
+        let client = TerraResponsesClient(
+            config: cfg,
+            instructions: "STATIC",
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+            headersProviderOverride: { ["api-key": "mock-key"] },
+            streamExecutorOverride: { _ in
+                _ = await counter.next()
+                let deltaChunk = "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"click 100 100\\n\"}\n\n"
+                let stream = AsyncThrowingStream<Data, Error> { cont in
+                    cont.yield(Data(deltaChunk.utf8))
+                    cont.finish(throwing: URLError(.networkConnectionLost))
+                }
+                return TerraHTTPStreamResponse(statusCode: 200, chunks: stream)
+            }
+        )
+        try await client.connect()
+        do {
+            try await client.sendUserText("你好", attachedJPEG: nil, triggerResponse: true)
+            XCTFail("Expected mid-stream URLError(.networkConnectionLost) to throw without retrying after first delta")
+        } catch let err as URLError {
+            XCTAssertEqual(err.code, .networkConnectionLost)
+        }
+        let totalAttempts = await counter.count()
+        XCTAssertEqual(totalAttempts, 1, "Must NEVER retry once any SSE delta has already been emitted")
     }
 }

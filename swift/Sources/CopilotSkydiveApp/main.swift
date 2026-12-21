@@ -5,6 +5,7 @@ import Foundation
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private let state = AppState()
+    private var transport: TerraVoiceDirectTransport!
     private var session: AgentSession!
     private var composerPanel: ComposerPanelController!
     private var canvasPanel: DesktopCanvasPanelController!
@@ -24,7 +25,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.setActivationPolicy(AppLifecycle.activationPolicy)
         ExternalAppTracker.shared.startObserving()
 
-        session = AgentSession(state: state, config: .shared)
+        transport = TerraVoiceDirectTransport(config: .shared, telemetry: .shared)
+        session = AgentSession(state: state, config: .shared, realtime: transport)
         composerPanel = ComposerPanelController(state: state)
         canvasPanel = DesktopCanvasPanelController(state: state)
         agentCursorPanel = AgentCursorPanelController(state: state)
@@ -105,8 +107,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         } else {
             state.refreshPermissions()
-            Task { [weak self] in
-                await self?.session.prewarmAuth()
+            if let session = self.session, let transport = self.transport {
+                Task {
+                    async let authPrewarm: Void = session.prewarmAuth()
+                    async let http2Prewarm: Void = transport.prewarmResponsesConnection()
+                    _ = await (authPrewarm, http2Prewarm)
+                }
             }
             if state.permissions.screenRecording {
                 ScreenCaptureManager.shared.warmUp()

@@ -542,7 +542,8 @@ final class AzureTranscriptionClientTests: XCTestCase {
             silenceDurationMs: 300,
             minSpeechMs: 200,
             maxTurnSeconds: 10.0,
-            preRollChunks: 2
+            preRollChunks: 2,
+            minOnsetFrames: 1
         )
         var vad = ClientEnergyVAD(configuration: vadConfig)
 
@@ -599,7 +600,8 @@ final class AzureTranscriptionClientTests: XCTestCase {
             silenceDurationMs: 200,
             minSpeechMs: 250,
             maxTurnSeconds: 10.0,
-            preRollChunks: 1
+            preRollChunks: 1,
+            minOnsetFrames: 1
         ))
 
         let click = makePCM16Chunk(durationMs: 100, amplitude: 0.30)
@@ -614,6 +616,185 @@ final class AzureTranscriptionClientTests: XCTestCase {
         XCTAssertFalse(dEnd.shouldCommit, "100 ms burst below 250 ms minSpeechMs must not commit")
         XCTAssertTrue(dEnd.shouldClearBuffer, "Short burst should clear server input audio buffer")
         XCTAssertTrue(dEnd.chunksToSend.isEmpty)
+    }
+
+    /// Generates a 40 ms PCM16 chunk containing a crisp short keyboard impulse (e.g. 1.5 ms spike)
+    /// whose RMS exceeds `0.018` while its crest factor (`peak / rms`) exceeds `4.5`.
+    private func makeKeyboardImpulseChunk(
+        durationMs: Int = 40,
+        impulseMs: Double = 1.5,
+        sampleRate: Int = 24_000,
+        peakAmplitude: Double = 0.70
+    ) -> Data {
+        let totalSamples = (sampleRate * durationMs) / 1000
+        let impulseSamples = max(1, Int((Double(sampleRate) * impulseMs / 1000.0).rounded()))
+        let peakInt = Int16(clamping: Int((min(1.0, peakAmplitude) * 32767.0).rounded()))
+        var data = Data(capacity: totalSamples * 2)
+        for i in 0..<totalSamples {
+            let sample: Int16
+            if i < impulseSamples {
+                sample = (i % 2 == 0) ? peakInt : -peakInt
+            } else {
+                sample = 0
+            }
+            var le = sample.littleEndian
+            withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+        }
+        return data
+    }
+
+    /// Generates a realistic 40 ms voiced speech sine-wave chunk (crest factor ~= 1.414 <= 4.5).
+    private func makeVoicedSineChunk(
+        durationMs: Int = 40,
+        sampleRate: Int = 24_000,
+        frequencyHz: Double = 220.0,
+        amplitude: Double = 0.16
+    ) -> Data {
+        let sampleCount = (sampleRate * durationMs) / 1000
+        var data = Data(capacity: sampleCount * 2)
+        for i in 0..<sampleCount {
+            let v = amplitude * sin(2.0 * .pi * frequencyHz * Double(i) / Double(sampleRate))
+            let sample = Int16(clamping: Int((v * 32767.0).rounded()))
+            var le = sample.littleEndian
+            withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+        }
+        return data
+    }
+
+    func testKeyboardImpulseFilteredByCrestFactorAndConsecutiveFramesWhileSpeechTriggersCleanly() {
+        var vad = ClientEnergyVAD(configuration: .default)
+        XCTAssertEqual(vad.configuration.minOnsetFrames, 2)
+        XCTAssertEqual(vad.configuration.maxOnsetCrestFactor, 4.5, accuracy: 1e-6)
+
+        // 1. Sharp mechanical keyboard clicks (high crest factor > 4.5) must NEVER trigger speech onset,
+        //    even when RMS exceeds the static speechStartThreshold (0.018).
+        let keyClick = makeKeyboardImpulseChunk(durationMs: 40, impulseMs: 1.5, peakAmplitude: 0.70)
+        let metrics = ClientEnergyVAD.computeEnergyMetrics(pcm16Data: keyClick)
+        XCTAssertGreaterThan(metrics.rms, vad.configuration.effectiveStartRMS)
+        XCTAssertGreaterThan(metrics.crestFactor, 4.5, "Keyboard spike must exhibit crest factor > 4.5")
+
+        for _ in 0..<5 {
+            let d = vad.process(keyClick)
+            XCTAssertFalse(d.didStartSpeech, "High-crest keyboard spike must not trigger speechStarted")
+            XCTAssertFalse(d.isSpeaking)
+            XCTAssertTrue(d.chunksToSend.isEmpty)
+        }
+
+        // 2. Single-frame (40ms) dull thud (crest factor <= 4.5) followed by silence must NOT trigger speech onset
+        //    because minOnsetFrames requires 2 consecutive active frames (80ms).
+        let dullThud = makeVoicedSineChunk(durationMs: 40, amplitude: 0.20)
+        let silence40 = makePCM16Chunk(durationMs: 40, amplitude: 0.0)
+        let thudDecision = vad.process(dullThud)
+        XCTAssertFalse(thudDecision.didStartSpeech, "Single 40ms frame must stay tentative until 2nd consecutive frame")
+        XCTAssertFalse(thudDecision.isSpeaking)
+        XCTAssertTrue(thudDecision.chunksToSend.isEmpty)
+        XCTAssertEqual(vad.pendingOnsetCount, 1)
+
+        let postThudSilence = vad.process(silence40)
+        XCTAssertFalse(postThudSilence.didStartSpeech)
+        XCTAssertFalse(postThudSilence.isSpeaking)
+        XCTAssertEqual(vad.pendingOnsetCount, 0)
+
+        // 3. Normal 40ms human speech (2 consecutive frames = 80ms) triggers didStartSpeech and flushes pre-roll + both onset frames!
+        vad.reset()
+        let pre1 = makeTaggedSilenceChunk(tag: 1, durationMs: 40)
+        let pre2 = makeTaggedSilenceChunk(tag: 2, durationMs: 40)
+        let voice1 = makeVoicedSineChunk(durationMs: 40, frequencyHz: 180, amplitude: 0.14)
+        let voice2 = makeVoicedSineChunk(durationMs: 40, frequencyHz: 240, amplitude: 0.16)
+
+        _ = vad.process(pre1)
+        _ = vad.process(pre2)
+        let d1 = vad.process(voice1)
+        XCTAssertFalse(d1.didStartSpeech)
+        XCTAssertFalse(d1.isSpeaking)
+        XCTAssertTrue(d1.chunksToSend.isEmpty)
+
+        let d2 = vad.process(voice2)
+        XCTAssertTrue(d2.didStartSpeech, "2nd consecutive 40ms voiced frame must confirm speech onset")
+        XCTAssertTrue(d2.isSpeaking)
+        XCTAssertEqual(d2.chunksToSend, [pre1, pre2, voice1, voice2], "Must flush pre-roll + both onset frames without clipping")
+        XCTAssertEqual(vad.speechDurationMs, 80.0, accuracy: 1e-3)
+    }
+
+    func testDynamicNoiseFloorElevatesOnsetThresholdUnderSteadyAmbientHum() {
+        var vad = ClientEnergyVAD(configuration: .default)
+        // 60 frames (2.4s) of steady 0.015 RMS background fan hum (< static 0.018)
+        let fanHum = makePCM16Chunk(durationMs: 40, amplitude: 0.015)
+        for _ in 0..<60 {
+            let d = vad.process(fanHum)
+            XCTAssertFalse(d.isSpeaking)
+        }
+        XCTAssertGreaterThan(vad.noiseFloorRMS, 0.012)
+        XCTAssertGreaterThan(vad.effectiveOnsetThreshold, 0.030, "Steady ambient hum should smoothly elevate onset threshold")
+
+        // Slight hum fluctuation (0.025) does not false-trigger; clear speech (0.12) triggers cleanly in 2 frames.
+        let humSpike = makePCM16Chunk(durationMs: 40, amplitude: 0.025)
+        XCTAssertFalse(vad.process(humSpike).isSpeaking)
+        XCTAssertFalse(vad.process(humSpike).isSpeaking)
+
+        let speech = makeVoicedSineChunk(durationMs: 40, amplitude: 0.12)
+        _ = vad.process(speech)
+        let onset = vad.process(speech)
+        XCTAssertTrue(onset.didStartSpeech)
+        XCTAssertTrue(onset.isSpeaking)
+    }
+
+    func testShortNoiseClearBufferNeverEmitsSpeechStoppedPreventingHUDFreeze() async throws {
+        let recorder = TranscriptionOutboundRecorder()
+        let collector = TranscriptionEventCollector()
+        let cfg = EnvConfig(values: ["AZURE_OPENAI_ENDPOINT": "https://res.cognitiveservices.azure.com"])
+        let vadCfg = ClientEnergyVAD.Configuration(
+            sampleRate: 24_000,
+            speechStartThreshold: 0.05,
+            silenceDurationMs: 120,
+            minSpeechMs: 250,
+            maxTurnSeconds: 10.0,
+            preRollChunks: 1,
+            minOnsetFrames: 2
+        )
+        let client = AzureTranscriptionClient(
+            config: cfg,
+            configuration: AzureTranscriptionConfiguration(
+                model: .maiTranscribe2Streaming,
+                turnDetectionMode: .clientEnergyVAD,
+                vadConfiguration: vadCfg
+            ),
+            outboundSenderOverride: { await recorder.record($0) }
+        )
+        await client.setEventHandler { collector.append($0) }
+
+        try await client.connect()
+        await client.handleServerEventJSON(#"{"type":"session.created"}"#)
+        await client.handleServerEventJSON(#"{"type":"session.updated"}"#)
+
+        // 3 x 40ms (= 120ms) passes 2-frame onset, emits .speechStarted, but remains < 250ms minSpeechMs.
+        let shortNoise = makeVoicedSineChunk(durationMs: 40, amplitude: 0.20)
+        let silence40 = makePCM16Chunk(durationMs: 40, amplitude: 0.0)
+        await client.appendAudioPCM16(shortNoise)
+        await client.appendAudioPCM16(shortNoise)
+        await client.appendAudioPCM16(shortNoise)
+
+        // 3 x 40ms (= 120ms) silence triggers shouldClearBuffer == true.
+        await client.appendAudioPCM16(silence40)
+        await client.appendAudioPCM16(silence40)
+        await client.appendAudioPCM16(silence40)
+
+        let types = await recorder.decodedPayloads().compactMap { $0["type"] as? String }
+        XCTAssertTrue(types.contains("input_audio_buffer.clear"), "Short noise below minSpeechMs must clear server buffer")
+        XCTAssertFalse(types.contains("input_audio_buffer.commit"), "Short noise must NOT commit")
+        XCTAssertEqual(collector.events.filter { $0 == .speechStarted }.count, 1)
+        XCTAssertEqual(
+            collector.events.filter { $0 == .speechStopped }.count,
+            0,
+            "shouldClearBuffer must NEVER emit .speechStopped (otherwise AgentSession HUD stalls permanently in '转写中…')"
+        )
+
+        // Also verify flushTurnIfSpeaking on < minSpeechMs clears silently without emitting .speechStopped.
+        collector.clear()
+        await client.appendAudioPCM16(shortNoise)
+        await client.appendAudioPCM16(shortNoise) // 80ms < 250ms
+        try await client.flushTurnIfSpeaking()
+        XCTAssertEqual(collector.events.filter { $0 == .speechStopped }.count, 0)
     }
 
     func testClientEnergyVADForcesCommitAtMaxTurnSeconds() {
@@ -1098,17 +1279,21 @@ final class AzureTranscriptionClientTests: XCTestCase {
         await client.appendAudioPCM16(s2)
         await client.appendAudioPCM16(s3)
 
-        // Speech onset immediately emits `.speechStarted`, queues `[s2, s3, speech1]` as rawAudio, and starts reconnect.
+        // Speech onset requires 2 consecutive active frames (no false wake on single keyboard click).
         await client.appendAudioPCM16(speech1)
+        let stateAfterFirstFrame = await client.currentHandshakeState()
+        XCTAssertEqual(stateAfterFirstFrame, .dormant, "Single frame stays tentative while dormant")
+
+        // Second consecutive active frame confirms speech onset, emits `.speechStarted`, queues `[s2, s3, speech1, speech2]` as rawAudio, and starts reconnect.
+        await client.appendAudioPCM16(speech2)
         let stateAfterOnset = await client.currentHandshakeState()
         let reconnectsAfterOnset = await client.totalReconnectCount()
         let bufferedAfterOnset = await client.bufferedChunkCount()
         XCTAssertEqual(stateAfterOnset, .awaitingSessionCreated)
         XCTAssertEqual(reconnectsAfterOnset, 1)
-        XCTAssertEqual(bufferedAfterOnset, 3, "Must buffer pre-roll [s2, s3] + onset speech1 without clipping")
+        XCTAssertEqual(bufferedAfterOnset, 4, "Must buffer pre-roll [s2, s3] + onset [speech1, speech2] without clipping")
 
-        // Remaining utterance + trailing silence arrive while handshake is still in flight.
-        await client.appendAudioPCM16(speech2)
+        // Trailing silence arrives while handshake is still in flight.
         await client.appendAudioPCM16(silence1)
         await client.appendAudioPCM16(silence2)
 

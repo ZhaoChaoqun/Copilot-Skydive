@@ -217,16 +217,14 @@ public final class ExternalAppTracker: @unchecked Sendable {
     }
 }
 
-/// Detects if the user physically moves their mouse (>28px) OR triggers the global double-Escape
-/// emergency brake while the agent is acting (user input always wins).
+/// Detects if the user triggers the global double-Escape emergency brake while the agent is acting.
+/// Retains historical `threshold` / `cursorProvider` / `settle(at:)` signatures for compatibility
+/// without falsely aborting actions on 28px cursor jitter.
 public final class InterruptGuard: @unchecked Sendable {
     public static let defaultMovementThreshold: CGFloat = 28.0
 
     private let lock = NSLock()
-    private var expectedPoint: CGPoint
-    private let threshold: CGFloat
     private let escapeDetector: DoubleEscapeDetector?
-    private let cursorProvider: @Sendable () -> CGPoint
     private var _interruptReason: String?
 
     public init(
@@ -234,11 +232,9 @@ public final class InterruptGuard: @unchecked Sendable {
         escapeDetector: DoubleEscapeDetector? = ActionGate.shared.escapeDetector,
         cursorProvider: (@Sendable () -> CGPoint)? = nil
     ) {
-        self.threshold = threshold
+        _ = threshold
+        _ = cursorProvider
         self.escapeDetector = escapeDetector
-        let provider = cursorProvider ?? { CGEvent(source: nil)?.location ?? .zero }
-        self.cursorProvider = provider
-        self.expectedPoint = provider()
     }
 
     public var interruptReason: String? {
@@ -248,10 +244,7 @@ public final class InterruptGuard: @unchecked Sendable {
     }
 
     public func settle(at point: CGPoint? = nil) {
-        let pt = point ?? cursorProvider()
-        lock.lock()
-        expectedPoint = pt
-        lock.unlock()
+        _ = point
     }
 
     public func checkInterrupted() -> Bool {
@@ -261,25 +254,12 @@ public final class InterruptGuard: @unchecked Sendable {
             lock.unlock()
             return true
         }
-        let cur = cursorProvider()
-        lock.lock()
-        let exp = expectedPoint
-        lock.unlock()
-        let dx = cur.x - exp.x
-        let dy = cur.y - exp.y
-        if hypot(dx, dy) > threshold {
-            lock.lock()
-            _interruptReason = "用户移动鼠标超过 \(Int(threshold))px 打断操作"
-            lock.unlock()
-            return true
-        }
         return false
     }
 }
 
 /// Tunable click timing cadence (modeled after native Skydive's `ClickPacing`).
-/// `.fast` trims single-click fixed sleep overhead from ~78ms to ~36ms while preserving
-/// macOS/Electron double-click recognition; `.deliberate` retains the conservative 78ms fallback.
+/// `.fast` keeps single-click fixed sleep overhead at ~36ms while preserving macOS/Electron double-click recognition.
 public struct ClickPacing: Equatable, Sendable {
     public let preClickSettleUs: UInt32
     public let mouseDownHoldUs: UInt32
@@ -304,14 +284,6 @@ public struct ClickPacing: Equatable, Sendable {
         mouseDownHoldUs: 14_000,
         interClickDelayUs: 18_000,
         postClickSettleUs: 12_000
-    )
-
-    /// Conservative legacy cadence (~78ms single click, ~134ms double click) for ultra-slow legacy apps.
-    public static let deliberate = ClickPacing(
-        preClickSettleUs: 22_000,
-        mouseDownHoldUs: 24_000,
-        interClickDelayUs: 32_000,
-        postClickSettleUs: 32_000
     )
 
     /// Fixed sleep overhead for a single click (`pre + downHold + post`) in microseconds.
@@ -375,9 +347,24 @@ public enum TextInputStrategy: Equatable, Sendable {
     case clipboardPaste
 }
 
-/// Snapshot of `NSPasteboard.general` items so clipboard paste never clobbers the user's prior copy buffer.
-public struct PasteboardSnapshot: Sendable {
-    fileprivate let items: [[(String, Data)]]
+/// Lightweight plain-text snapshot of `NSPasteboard.general` so clipboard paste restores prior text
+/// without scanning/cloning heavy multi-type binary UTI blobs across the main thread.
+public struct PasteboardSnapshot: Sendable, Equatable {
+    fileprivate let stringValue: String?
+
+    public init(stringValue: String? = nil) {
+        self.stringValue = stringValue
+    }
+}
+
+/// Execution path planned by `DesktopActions.resolveOpenAppPath(runningPID:windows:)`.
+public enum OpenAppExecutionPath: Equatable, Sendable {
+    /// Target regular app is already running with an on-screen window (<3ms direct activation).
+    case directActivate
+    /// Target regular app is running but has no visible on-screen window (reopen via `/usr/bin/open -a`).
+    case reopenViaOpenCommand
+    /// Target app is not currently running (launch via `/usr/bin/open -a`).
+    case launchNewProcess
 }
 
 /// Pure value representation of a running macOS application used for deterministic candidate filtering and testing.
@@ -417,6 +404,10 @@ public struct RunningAppCandidate: Equatable, Sendable {
 public enum DesktopActions {
     public static let directUnicodeMaxLength: Int = 80
     public static let unicodeChunkSize: Int = 20
+    public static let dragStepCount: Int = 8
+    public static let dragStepDelayUs: UInt32 = 6_000
+    public static let clipboardPasteSettleUs: UInt32 = 35_000
+    public static let clipboardRestoreGraceUs: UInt32 = 20_000
     public static let transientPasteboardType = NSPasteboard.PasteboardType("org.nspasteboard.TransientType")
     public static let autoGeneratedPasteboardType = NSPasteboard.PasteboardType("org.nspasteboard.AutoGeneratedType")
 
@@ -568,6 +559,22 @@ public enum DesktopActions {
         }
     }
 
+    /// Interpolated waypoints for `drag(from:to:)` (8 steps by default).
+    public static func dragWaypoints(
+        from start: CGPoint,
+        to end: CGPoint,
+        steps: Int = DesktopActions.dragStepCount
+    ) -> [CGPoint] {
+        let count = max(1, steps)
+        return (1...count).map { i in
+            let t = CGFloat(i) / CGFloat(count)
+            return CGPoint(
+                x: start.x + (end.x - start.x) * t,
+                y: start.y + (end.y - start.y) * t
+            )
+        }
+    }
+
     @discardableResult
     public static func drag(
         from start: CGPoint,
@@ -581,7 +588,6 @@ public enum DesktopActions {
         }
 
         move(to: start, guard: `guard`)
-        usleep(25_000)
 
         if `guard`?.checkInterrupted() == true {
             inputTracker.releaseAllHeldInputsAtomically()
@@ -594,20 +600,17 @@ public enum DesktopActions {
             down.post(tap: .cghidEventTap)
         }
 
-        let steps = 16
-        for i in 1...steps {
+        for p in dragWaypoints(from: start, to: end, steps: Self.dragStepCount) {
             if `guard`?.checkInterrupted() == true {
                 inputTracker.releaseAllHeldInputsAtomically()
                 return false
             }
-            let t = CGFloat(i) / CGFloat(steps)
-            let p = CGPoint(x: start.x + (end.x - start.x) * t, y: start.y + (end.y - start.y) * t)
             if let drag = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDragged, mouseCursorPosition: p, mouseButton: .left) {
                 drag.post(tap: .cghidEventTap)
             }
             inputTracker.updateMousePosition(p, for: .left)
             `guard`?.settle(at: p)
-            usleep(12_000)
+            usleep(Self.dragStepDelayUs)
         }
 
         if let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: end, mouseButton: .left) {
@@ -669,44 +672,17 @@ public enum DesktopActions {
         return chunks
     }
 
-    /// Returns `true` when macOS automatic double-space-to-period substitution
-    /// (`NSAutomaticPeriodSubstitutionEnabled`) could rewrite consecutive spaces (`"  "`) in `text`
-    /// into `". "` during direct keyboard Unicode posting, signalling callers to preserve spaces
-    /// verbatim via transient clipboard paste instead.
-    public static func periodSubstitutionGuard(
-        for text: String,
-        automaticPeriodSubstitutionEnabled: Bool? = nil
-    ) -> Bool {
-        guard text.contains("  ") else { return false }
-        if let override = automaticPeriodSubstitutionEnabled {
-            return override
-        }
-        if let globalDomain = UserDefaults.standard.persistentDomain(forName: UserDefaults.globalDomain),
-           let raw = globalDomain["NSAutomaticPeriodSubstitutionEnabled"] as? NSNumber {
-            return raw.boolValue
-        }
-        return true
-    }
-
     /// Decides whether `text` should use zero-clipboard direct UTF-16 Unicode posting
     /// (single-line, <= 80 characters, no newlines, including CJK/English mix) or fall back
-    /// to transient-marked clipboard paste (long text, multi-line text, or consecutive spaces
-    /// when macOS automatic period substitution is active).
+    /// to transient-marked clipboard paste (long text or multi-line text).
     public static func chooseTextInputStrategy(
         for text: String,
         maxDirectLength: Int = directUnicodeMaxLength,
-        chunkSize: Int = unicodeChunkSize,
-        automaticPeriodSubstitutionEnabled: Bool? = nil
+        chunkSize: Int = unicodeChunkSize
     ) -> TextInputStrategy {
         let normalized = text
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
-        if periodSubstitutionGuard(
-            for: normalized,
-            automaticPeriodSubstitutionEnabled: automaticPeriodSubstitutionEnabled
-        ) {
-            return .clipboardPaste
-        }
         if !normalized.contains("\n") && normalized.count <= maxDirectLength {
             return .unicodeDirect(chunks: chunkUTF16(normalized, maxUnitsPerChunk: chunkSize))
         }
@@ -744,29 +720,58 @@ public enum DesktopActions {
         return tokens
     }
 
-    /// Captures all current items/types from `pasteboard` (default `.general`) safely on the main thread.
+    /// Captures the current plain-text string from `pasteboard` (default `.general`) safely on the main thread.
     public static func snapshotPasteboard(pasteboard: NSPasteboard = .general) -> PasteboardSnapshot {
-        runOnMainSync {
-            var allItems: [[(String, Data)]] = []
-            for item in pasteboard.pasteboardItems ?? [] {
-                var pairs: [(String, Data)] = []
-                for type in item.types {
-                    if let data = item.data(forType: type) {
-                        pairs.append((type.rawValue, data))
-                    }
-                }
-                if !pairs.isEmpty {
-                    allItems.append(pairs)
-                }
-            }
-            return PasteboardSnapshot(items: allItems)
-        }
+        PasteboardSnapshot(stringValue: readClipboardString(pasteboard: pasteboard))
     }
 
     /// Reads the current plain-text string from `pasteboard` (default `.general`) safely on the main thread.
     public static func readClipboardString(pasteboard: NSPasteboard = .general) -> String? {
         runOnMainSync {
             pasteboard.string(forType: .string)
+        }
+    }
+
+    private static func writeClipboardStringOnMain(
+        _ str: String,
+        markTransient: Bool,
+        pasteboard: NSPasteboard
+    ) -> Int {
+        pasteboard.clearContents()
+        if markTransient {
+            let item = NSPasteboardItem()
+            item.setString(str, forType: .string)
+            item.setData(Data(), forType: Self.transientPasteboardType)
+            item.setData(Data(), forType: Self.autoGeneratedPasteboardType)
+            pasteboard.writeObjects([item])
+        } else {
+            pasteboard.setString(str, forType: .string)
+        }
+        return pasteboard.changeCount
+    }
+
+    private static func restoreClipboardSnapshotOnMain(
+        _ snapshot: PasteboardSnapshot,
+        ifChangeCountEquals expectedChangeCount: Int,
+        pasteboard: NSPasteboard
+    ) {
+        guard pasteboard.changeCount == expectedChangeCount else { return }
+        pasteboard.clearContents()
+        if let str = snapshot.stringValue {
+            pasteboard.setString(str, forType: .string)
+        }
+    }
+
+    /// Atomically reads the prior plain-text string and writes `str` in a single main-thread hop.
+    public static func swapClipboardString(
+        _ str: String,
+        markTransient: Bool = false,
+        pasteboard: NSPasteboard = .general
+    ) -> (previous: PasteboardSnapshot, changeCount: Int) {
+        runOnMainSync {
+            let previous = PasteboardSnapshot(stringValue: pasteboard.string(forType: .string))
+            let count = writeClipboardStringOnMain(str, markTransient: markTransient, pasteboard: pasteboard)
+            return (previous, count)
         }
     }
 
@@ -780,21 +785,11 @@ public enum DesktopActions {
         pasteboard: NSPasteboard = .general
     ) -> Int {
         runOnMainSync {
-            pasteboard.clearContents()
-            if markTransient {
-                let item = NSPasteboardItem()
-                item.setString(str, forType: .string)
-                item.setData(Data(), forType: Self.transientPasteboardType)
-                item.setData(Data(), forType: Self.autoGeneratedPasteboardType)
-                pasteboard.writeObjects([item])
-            } else {
-                pasteboard.setString(str, forType: .string)
-            }
-            return pasteboard.changeCount
+            writeClipboardStringOnMain(str, markTransient: markTransient, pasteboard: pasteboard)
         }
     }
 
-    /// Restores a previously captured `PasteboardSnapshot` on `pasteboard` (default `.general`)
+    /// Restores a previously captured lightweight `PasteboardSnapshot` on `pasteboard` (default `.general`)
     /// if nobody else modified it since `expectedChangeCount`.
     public static func restorePasteboard(
         _ snapshot: PasteboardSnapshot,
@@ -802,31 +797,19 @@ public enum DesktopActions {
         pasteboard: NSPasteboard = .general
     ) {
         runOnMainSync {
-            guard pasteboard.changeCount == expectedChangeCount else { return }
-            pasteboard.clearContents()
-            guard !snapshot.items.isEmpty else { return }
-            var restored: [NSPasteboardItem] = []
-            for pairs in snapshot.items {
-                let item = NSPasteboardItem()
-                for (rawType, data) in pairs {
-                    item.setData(data, forType: NSPasteboard.PasteboardType(rawType))
-                }
-                restored.append(item)
-            }
-            pasteboard.writeObjects(restored)
+            restoreClipboardSnapshotOnMain(snapshot, ifChangeCountEquals: expectedChangeCount, pasteboard: pasteboard)
         }
     }
 
-    /// Temporarily places `str` on `pasteboard` (default `.general`), invokes `operation()`, and restores the prior clipboard.
-    /// Safe to invoke from BOTH main thread (`@MainActor`) and background threads without deadlocking.
+    /// Temporarily places `str` on `pasteboard` (default `.general`), invokes `operation()`, and restores the prior clipboard string.
+    /// Combines save + write into a single main-thread hop; safe from both `@MainActor` and background threads.
     public static func withTemporaryClipboardString(
         _ str: String,
         markTransient: Bool = false,
         pasteboard: NSPasteboard = .general,
         operation: () -> Void
     ) {
-        let saved = snapshotPasteboard(pasteboard: pasteboard)
-        let writtenChangeCount = setClipboardString(str, markTransient: markTransient, pasteboard: pasteboard)
+        let (saved, writtenChangeCount) = swapClipboardString(str, markTransient: markTransient, pasteboard: pasteboard)
         operation()
         restorePasteboard(saved, ifChangeCountEquals: writtenChangeCount, pasteboard: pasteboard)
     }
@@ -901,11 +884,7 @@ public enum DesktopActions {
             let tokens = tokenizeTypeText(text)
             guard !tokens.isEmpty else { return true }
 
-            let hasTextSegments = tokens.contains {
-                if case .text = $0 { return true }
-                return false
-            }
-            let saved = hasTextSegments ? snapshotPasteboard() : nil
+            var saved: PasteboardSnapshot?
             var lastWrittenChangeCount: Int?
             var completed = true
 
@@ -917,32 +896,44 @@ public enum DesktopActions {
                 }
                 switch token {
                 case .text(let seg):
-                    lastWrittenChangeCount = setClipboardString(seg, markTransient: true)
+                    if saved == nil {
+                        let swapped = swapClipboardString(seg, markTransient: true)
+                        saved = swapped.previous
+                        lastWrittenChangeCount = swapped.changeCount
+                    } else {
+                        lastWrittenChangeCount = setClipboardString(seg, markTransient: true)
+                    }
                     if !pressKeys("cmd+v", repeatCount: 1, guard: `guard`, inputTracker: inputTracker) {
                         completed = false
                         break
                     }
-                    usleep(95_000)
+                    usleep(Self.clipboardPasteSettleUs)
                 case .returnKey:
                     if !pressKeys("return", repeatCount: 1, guard: `guard`, inputTracker: inputTracker) {
                         completed = false
                         break
                     }
-                    usleep(35_000)
+                    usleep(20_000)
                 case .tabKey:
                     if !pressKeys("tab", repeatCount: 1, guard: `guard`, inputTracker: inputTracker) {
                         completed = false
                         break
                     }
-                    usleep(35_000)
+                    usleep(20_000)
                 }
                 if !completed { break }
             }
 
             if let saved, let expected = lastWrittenChangeCount {
-                // Brief grace period so target apps finish reading pasteboard asynchronously before restoration.
-                usleep(60_000)
-                restorePasteboard(saved, ifChangeCountEquals: expected)
+                // Brief grace period so target apps finish reading pasteboard before lightweight string restoration.
+                usleep(Self.clipboardRestoreGraceUs)
+                if Thread.isMainThread {
+                    restoreClipboardSnapshotOnMain(saved, ifChangeCountEquals: expected, pasteboard: .general)
+                } else {
+                    DispatchQueue.main.async {
+                        restoreClipboardSnapshotOnMain(saved, ifChangeCountEquals: expected, pasteboard: .general)
+                    }
+                }
             }
             return completed
         }
@@ -1178,6 +1169,27 @@ public enum DesktopActions {
         }
     }
 
+    /// Returns `true` when `pid` has at least one visible on-screen layer-0 window in `windows`.
+    public static func hasVisibleWindow(forPID pid: pid_t, in windows: [WindowEntry]) -> Bool {
+        guard pid > 0 else { return false }
+        return windows.contains { $0.pid == pid }
+    }
+
+    /// Pure planner deciding whether `openApp` can take the <3ms direct activation fast path
+    /// (already running regular app with a visible on-screen window) or must invoke `/usr/bin/open`
+    /// (running with no visible window, or not yet running).
+    public static func resolveOpenAppPath(
+        runningPID: pid_t?,
+        windows: [WindowEntry]
+    ) -> OpenAppExecutionPath {
+        guard let pid = runningPID, pid > 0 else {
+            return .launchNewProcess
+        }
+        return hasVisibleWindow(forPID: pid, in: windows)
+            ? .directActivate
+            : .reopenViaOpenCommand
+    }
+
     public static func openApp(named name: String) -> Result<String, NSError> {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
@@ -1200,13 +1212,19 @@ public enum DesktopActions {
         }()
 
         if let running {
-            let reopenTarget = running.bundleURL?.path ?? running.localizedName ?? trimmed
-            // Trigger standard macOS reopen (`rapp`) event via `/usr/bin/open -a` so closed main windows resurface.
-            let reopened = launchViaOpenCommand(target: reopenTarget)
-            if !reopened, let url = running.bundleURL ?? bundleURLFromID {
-                let cfg = NSWorkspace.OpenConfiguration()
-                cfg.activates = true
-                NSWorkspace.shared.openApplication(at: url, configuration: cfg)
+            let executionPath = resolveOpenAppPath(
+                runningPID: running.processIdentifier,
+                windows: listWindows()
+            )
+            if executionPath == .reopenViaOpenCommand {
+                let reopenTarget = running.bundleURL?.path ?? running.localizedName ?? trimmed
+                // App is running with no visible on-screen window: trigger macOS reopen (`rapp`) via `/usr/bin/open -a`.
+                let reopened = launchViaOpenCommand(target: reopenTarget)
+                if !reopened, let url = running.bundleURL ?? bundleURLFromID {
+                    let cfg = NSWorkspace.OpenConfiguration()
+                    cfg.activates = true
+                    NSWorkspace.shared.openApplication(at: url, configuration: cfg)
+                }
             }
             running.unhide()
             runOnMainSync { NSApp?.yieldActivation(to: running) }
@@ -1355,6 +1373,7 @@ public enum DesktopActions {
             case "shift": flags.insert(.maskShift)
             case "alt", "opt", "option": flags.insert(.maskAlternate)
             case "ctrl", "control": flags.insert(.maskControl)
+            case "fn", "function", "globe": flags.insert(.maskSecondaryFn)
             default: keyName = p
             }
         }
@@ -1369,6 +1388,7 @@ public enum DesktopActions {
             case "shift": f.insert(.maskShift)
             case "alt", "opt", "option": f.insert(.maskAlternate)
             case "ctrl", "control": f.insert(.maskControl)
+            case "fn", "function", "globe": f.insert(.maskSecondaryFn)
             default: break
             }
         }

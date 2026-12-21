@@ -165,19 +165,19 @@ final class ActionGateAndElectronAXTests: XCTestCase {
         XCTAssertTrue(guardWithEsc.checkInterrupted())
         XCTAssertTrue(guardWithEsc.interruptReason?.contains("Esc") == true)
 
-        // Reset Esc -> mouse steal >28px triggers InterruptGuard
+        // Reset Esc -> mouse jitter >28px must NOT cause false interruption (only double-Esc interrupts)
         detector.reset()
         let guardMouse = InterruptGuard(
             threshold: 28.0,
             escapeDetector: detector,
             cursorProvider: { cursor.value }
         )
-        cursor.value = CGPoint(x: 310, y: 310) // ~14.1px <= 28px
+        cursor.value = CGPoint(x: 310, y: 310)
         XCTAssertFalse(guardMouse.checkInterrupted())
 
-        cursor.value = CGPoint(x: 330, y: 300) // 30px > 28px
-        XCTAssertTrue(guardMouse.checkInterrupted())
-        XCTAssertTrue(guardMouse.interruptReason?.contains("28px") == true)
+        cursor.value = CGPoint(x: 380, y: 300)
+        XCTAssertFalse(guardMouse.checkInterrupted())
+        XCTAssertNil(guardMouse.interruptReason)
     }
 
     // MARK: - Top 1.6: Short Unicode direct posting vs long/multiline clipboard paste & transient pasteboard markers
@@ -390,34 +390,15 @@ final class ActionGateAndElectronAXTests: XCTestCase {
         XCTAssertEqual(backScreen.y, screenPt.y, accuracy: 0.5)
     }
 
-    // MARK: - Double-space automatic period substitution guard
+    // MARK: - Short single-line text stays on zero-clipboard unicodeDirect fast path
 
-    func testPeriodSubstitutionGuardPreservesConsecutiveSpacesViaClipboardPaste() {
-        // Single spaces never trigger the guard and remain on the zero-clipboard unicodeDirect fast path.
-        XCTAssertFalse(DesktopActions.periodSubstitutionGuard(for: "hello world", automaticPeriodSubstitutionEnabled: true))
-        if case .unicodeDirect = DesktopActions.chooseTextInputStrategy(for: "hello world", automaticPeriodSubstitutionEnabled: true) {
-            // expected
-        } else {
-            XCTFail("Single-space short text must keep unicodeDirect strategy")
+    func testShortSingleLineTextWithConsecutiveSpacesUsesUnicodeDirectWithoutUserDefaults() {
+        for sample in ["hello world", "hello  world", "  indented"] {
+            guard case .unicodeDirect(let chunks) = DesktopActions.chooseTextInputStrategy(for: sample) else {
+                return XCTFail("Short single-line text '\(sample)' must keep unicodeDirect strategy")
+            }
+            let reconstructed = String(utf16CodeUnits: chunks.flatMap { $0 }, count: chunks.reduce(0) { $0 + $1.count })
+            XCTAssertEqual(reconstructed, sample)
         }
-
-        // Consecutive spaces ("  ") trigger the guard when macOS period substitution is enabled -> clipboardPaste preserves verbatim.
-        XCTAssertTrue(DesktopActions.periodSubstitutionGuard(for: "hello  world", automaticPeriodSubstitutionEnabled: true))
-        XCTAssertTrue(DesktopActions.periodSubstitutionGuard(for: "  indented", automaticPeriodSubstitutionEnabled: true))
-        XCTAssertEqual(
-            DesktopActions.chooseTextInputStrategy(for: "hello  world", automaticPeriodSubstitutionEnabled: true),
-            .clipboardPaste
-        )
-
-        // When automatic period substitution is explicitly disabled, consecutive spaces stay on unicodeDirect without loss.
-        XCTAssertFalse(DesktopActions.periodSubstitutionGuard(for: "hello  world", automaticPeriodSubstitutionEnabled: false))
-        guard case .unicodeDirect(let chunks) = DesktopActions.chooseTextInputStrategy(
-            for: "hello  world",
-            automaticPeriodSubstitutionEnabled: false
-        ) else {
-            return XCTFail("Expected unicodeDirect when automaticPeriodSubstitutionEnabled is false")
-        }
-        let reconstructed = String(utf16CodeUnits: chunks.flatMap { $0 }, count: chunks.reduce(0) { $0 + $1.count })
-        XCTAssertEqual(reconstructed, "hello  world")
     }
 }
