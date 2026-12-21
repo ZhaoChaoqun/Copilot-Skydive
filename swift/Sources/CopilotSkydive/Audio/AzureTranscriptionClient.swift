@@ -668,15 +668,22 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         case awaitingSessionCreated
         case awaitingSessionUpdated
         case ready
+        case dormant
     }
 
     private enum PendingAction: Sendable {
+        /// Pre-VAD audio buffered during cold-start handshake.
         case audio(Data)
+        /// Already-VAD-processed audio (pre-roll + speech frames) queued during dormant wake-up;
+        /// flushed directly via `sendAudioAppend` without running `vad.process` a second time.
+        case rawAudio(Data)
         case commit
+        case clear
     }
 
     private static let defaultRealtimePath = "/voice-live/realtime"
     private static let maxTrackedCommittedItemIDs = 64
+    public static let defaultReconnectBackoffSeconds: [Double] = [0.5, 1.5, 3.0]
 
     private let config: EnvConfig
     private var configuration: AzureTranscriptionConfiguration
@@ -685,14 +692,18 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
     private let outboundSenderOverride: (@Sendable (String) async throws -> Void)?
     private let turnPredictor: (any AcousticTurnPredictor)?
     private let telemetry: TelemetryLogger
+    private let reconnectBackoffSeconds: [Double]
 
     private var session: URLSession?
     private var task: URLSessionWebSocketTask?
     private var receiveLoopTask: Task<Void, Never>?
+    private var reconnectTask: Task<Void, Never>?
 
     private var handshakeState: HandshakeState = .idle
     private var explicitlyDisconnected = false
+    private var wakingFromDormant = false
     private var isFlushingPending = false
+    private var reconnectCount = 0
     private var pendingActions: [PendingAction] = []
     private var committedItemIDs: [String] = []
     private var lastCommittedItemID: String?
@@ -715,7 +726,8 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         outboundSenderOverride: (@Sendable (String) async throws -> Void)? = nil,
         turnPredictor: (any AcousticTurnPredictor)? = nil,
         useDefaultTurnPredictor: Bool? = nil,
-        telemetry: TelemetryLogger = .shared
+        telemetry: TelemetryLogger = .shared,
+        reconnectBackoffSeconds: [Double] = AzureTranscriptionClient.defaultReconnectBackoffSeconds
     ) {
         self.config = config
         self.configuration = configuration
@@ -723,6 +735,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         self.headersOverride = headersOverride
         self.outboundSenderOverride = outboundSenderOverride
         self.telemetry = telemetry
+        self.reconnectBackoffSeconds = reconnectBackoffSeconds
         self.confirmedModel = configuration.model
 
         let resolvedPredictor: (any AcousticTurnPredictor)?
@@ -907,17 +920,23 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
     }
 
     public func connected() -> Bool {
-        handshakeState == .ready
+        handshakeState == .ready || handshakeState == .dormant
     }
 
     public func currentHandshakeState() -> HandshakeState {
         handshakeState
     }
 
+    public func totalReconnectCount() -> Int {
+        reconnectCount
+    }
+
     public func bufferedChunkCount() -> Int {
         pendingActions.reduce(0) { count, action in
-            if case .audio = action { return count + 1 }
-            return count
+            switch action {
+            case .audio, .rawAudio: return count + 1
+            case .commit, .clear: return count
+            }
         }
     }
 
@@ -932,11 +951,18 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
     // MARK: - Connection Lifecycle
 
     public func connect() async throws {
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        wakingFromDormant = false
         teardownConnection(emitDisconnectedReason: nil)
         explicitlyDisconnected = false
         confirmedModel = configuration.model
         vad.reset()
 
+        try await openWebSocketConnection()
+    }
+
+    private func openWebSocketConnection() async throws {
         let url = try Self.buildWebSocketURL(
             config: config,
             endpoint: configuration.endpoint,
@@ -948,11 +974,13 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
             if let headersOverride {
                 _ = try await headersOverride()
             }
+            guard !explicitlyDisconnected else { return }
             handshakeState = .awaitingSessionCreated
             return
         }
 
         let headers = try await resolveRequestHeaders()
+        guard !explicitlyDisconnected else { return }
 
         var request = URLRequest(url: url)
         request.timeoutInterval = 30
@@ -1024,6 +1052,9 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
 
     public func disconnect() {
         explicitlyDisconnected = true
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        wakingFromDormant = false
         teardownConnection(emitDisconnectedReason: nil)
     }
 
@@ -1042,23 +1073,38 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
     // MARK: - Audio Streaming & Commits
 
     /// Streams 24 kHz mono PCM16 audio chunks.
-    /// Chunks received prior to `session.updated` are queued in FIFO order and flushed automatically once ready.
+    /// - When `.ready`: runs local VAD / streams directly.
+    /// - When `.dormant`: runs local VAD with rolling `preRollBuffer`; stays dormant on silence
+    ///   (zero idle reconnects/cost) and triggers a zero-clipping non-blocking reconnect on speech onset.
+    /// - When handshaking: buffers frames cleanly in FIFO order (processing through VAD once during
+    ///   dormant wake-up so `flushPendingActions()` never double-VADs).
     public func appendAudioPCM16(_ pcmData: Data) async {
-        guard !pcmData.isEmpty else { return }
+        guard !pcmData.isEmpty, !explicitlyDisconnected else { return }
 
         if handshakeState == .ready && !isFlushingPending {
             await processReadyAudioChunk(pcmData)
             return
         }
 
+        if handshakeState == .dormant {
+            await processDormantAudioChunk(pcmData)
+            return
+        }
+
         if shouldBufferBeforeReady() {
-            enqueuePendingAudio(pcmData)
+            if wakingFromDormant && configuration.turnDetectionMode == .clientEnergyVAD {
+                processVADAndQueueRawActions(pcmData)
+            } else {
+                enqueuePendingAudio(pcmData)
+            }
         }
     }
 
     /// Explicitly commits the server's input audio buffer (`{"type": "input_audio_buffer.commit"}`).
     /// Used in `.manualCommit` mode or when forcing an early commit.
     public func commitAudioBuffer() async throws {
+        guard !explicitlyDisconnected else { throw AzureTranscriptionError.notConnected }
+
         if handshakeState == .ready && !isFlushingPending {
             if configuration.turnDetectionMode == .clientEnergyVAD && vad.isSpeaking {
                 let measuredMs = vad.trailingSilenceMs
@@ -1067,6 +1113,18 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                 eventHandler?(.speechStopped)
             }
             try await sendJSON(["type": "input_audio_buffer.commit"])
+            return
+        }
+
+        if handshakeState == .dormant {
+            if configuration.turnDetectionMode == .clientEnergyVAD && vad.isSpeaking {
+                let measuredMs = vad.trailingSilenceMs
+                vad.reset()
+                endpointLatencyQueue.push(measuredMs)
+                eventHandler?(.speechStopped)
+            }
+            pendingActions.append(.commit)
+            triggerDormantReconnectIfNeeded()
             return
         }
 
@@ -1083,6 +1141,11 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         vad.reset()
         if handshakeState == .ready && !isFlushingPending {
             try await sendJSON(["type": "input_audio_buffer.clear"])
+            return
+        }
+
+        if handshakeState == .dormant {
+            pendingActions.removeAll()
             return
         }
 
@@ -1149,6 +1212,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                 activeSessionID = id
             }
             let wasReady = (handshakeState == .ready)
+            wakingFromDormant = false
             handshakeState = .ready
             explicitlyDisconnected = false
             resumeAllReadyWaiters()
@@ -1205,6 +1269,10 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
 
         case "error":
             let (code, message) = extractErrorInfo(from: json, fallbackMessage: "Azure transcription error")
+            if Self.isSessionIdleTimeoutError(code: code, message: message) {
+                enterDormantState(reason: code ?? "session_idle_timeout")
+                return
+            }
             eventHandler?(.error(code: code, message: message))
             if handshakeState != .ready {
                 failAllReadyWaiters(error: AzureTranscriptionError.serverError(code: code, message: message))
@@ -1213,6 +1281,230 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         default:
             break
         }
+    }
+
+    /// Simulates a WebSocket receive-loop EOF/close for deterministic unit testing
+    /// (such as the ~30ms follow-up close after `session_idle_timeout`, or an unexpected transient drop).
+    public func simulateTransportDropForTesting(reason: String = "WebSocket closed") async {
+        await handleTransportDrop(reason: reason)
+    }
+
+    /// Pure classifier for Azure Voice Live 900s idle-timeout errors that should transition into silent dormancy.
+    public static func isSessionIdleTimeoutError(code: String?, message: String) -> Bool {
+        if let code = code?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           code == "session_idle_timeout" || code == "idle_timeout" {
+            return true
+        }
+        let lowerMsg = message.lowercased()
+        return lowerMsg.contains("session_idle_timeout")
+            || lowerMsg.contains("idle timeout")
+            || lowerMsg.contains("inactivity timeout")
+    }
+
+    // MARK: - Dormancy & Reconnect Pipeline
+
+    private func enterDormantState(reason: String) {
+        guard !explicitlyDisconnected else { return }
+        telemetry.logEvent("transcription.dormant", fields: [
+            "reason": reason
+        ])
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        closeWebSocketOnly()
+        handshakeState = .dormant
+        wakingFromDormant = false
+        isFlushingPending = false
+        // Keep `vad` intact so `preRollBuffer` continues rolling across dormancy!
+        pendingActions.removeAll()
+        committedItemIDs.removeAll()
+        lastCommittedItemID = nil
+        activeSessionID = nil
+        failAllReadyWaiters(error: AzureTranscriptionError.serverError(code: reason, message: "Session entered dormant state"))
+    }
+
+    private func processDormantAudioChunk(_ pcmData: Data) async {
+        switch configuration.turnDetectionMode {
+        case .clientEnergyVAD:
+            let triggeredSpeech = processVADAndQueueRawActions(pcmData)
+            if triggeredSpeech {
+                triggerDormantReconnectIfNeeded()
+            }
+
+        case .serverVAD:
+            let (rms, _) = ClientEnergyVAD.computeEnergy(pcm16Data: pcmData)
+            guard rms >= configuration.vadConfiguration.effectiveStartRMS && rms > 0.0 else {
+                return
+            }
+            enqueuePendingRawAudio(pcmData)
+            triggerDormantReconnectIfNeeded()
+
+        case .manualCommit:
+            enqueuePendingRawAudio(pcmData)
+            triggerDormantReconnectIfNeeded()
+        }
+    }
+
+    /// Runs `vad.process(pcmData)` once and queues resulting pre-roll/speech chunks as `.rawAudio`
+    /// (plus `.commit`/`.clear` if the turn ends) so `flushPendingActions()` never runs VAD twice.
+    /// Returns `true` if speech activity occurred (meaning wake-up reconnect is needed).
+    @discardableResult
+    private func processVADAndQueueRawActions(_ pcmData: Data) -> Bool {
+        let decision = vad.process(pcmData)
+        if let probe = decision.smartTurnProbe {
+            logSmartTurnProbe(probe)
+        }
+        guard decision.didStartSpeech || !decision.chunksToSend.isEmpty || decision.didEndSpeech else {
+            return false
+        }
+        if decision.didStartSpeech {
+            eventHandler?(.speechStarted)
+        }
+        for chunk in decision.chunksToSend {
+            enqueuePendingRawAudio(chunk)
+        }
+        if decision.didEndSpeech {
+            endpointLatencyQueue.push(decision.endpointLatencyMs)
+            eventHandler?(.speechStopped)
+        }
+        if decision.shouldCommit {
+            pendingActions.append(.commit)
+        } else if decision.shouldClearBuffer {
+            pendingActions.append(.clear)
+        }
+        return true
+    }
+
+    private func triggerDormantReconnectIfNeeded() {
+        guard !explicitlyDisconnected, handshakeState == .dormant, reconnectTask == nil else {
+            return
+        }
+        wakingFromDormant = true
+        handshakeState = .awaitingSessionCreated
+        reconnectCount += 1
+        telemetry.logEvent("transcription.wake_reconnect", fields: [
+            "attempt": reconnectCount
+        ])
+
+        if outboundSenderOverride != nil {
+            if let headersOverride {
+                reconnectTask = Task { [weak self] in
+                    guard let self else { return }
+                    do {
+                        _ = try await headersOverride()
+                    } catch {
+                        await self.handleDormantReconnectFailure(error)
+                    }
+                    await self.clearReconnectTaskIfFinished()
+                }
+            }
+            return
+        }
+
+        reconnectTask = Task { [weak self] in
+            await self?.runReconnectWithBackoff(
+                reason: "dormant_wake",
+                immediateFirstAttempt: true,
+                fallbackDisconnectReason: "Failed to reconnect transcription after dormant wake-up"
+            )
+        }
+    }
+
+    private func handleDormantReconnectFailure(_ error: Error) {
+        guard !explicitlyDisconnected else { return }
+        wakingFromDormant = false
+        teardownConnection(emitDisconnectedReason: error.localizedDescription)
+    }
+
+    private func clearReconnectTaskIfFinished() {
+        reconnectTask = nil
+    }
+
+    private func runReconnectWithBackoff(
+        reason: String,
+        immediateFirstAttempt: Bool,
+        fallbackDisconnectReason: String
+    ) async {
+        defer { reconnectTask = nil }
+
+        let delays: [Double] = immediateFirstAttempt
+            ? ([0.0] + reconnectBackoffSeconds)
+            : reconnectBackoffSeconds
+
+        var lastError: String = fallbackDisconnectReason
+
+        for (index, delay) in delays.enumerated() {
+            guard !Task.isCancelled, !explicitlyDisconnected else { return }
+
+            if delay > 0 {
+                let nanos = UInt64(max(0.0, delay) * 1_000_000_000)
+                try? await Task.sleep(nanoseconds: nanos)
+                guard !Task.isCancelled, !explicitlyDisconnected else { return }
+            }
+
+            if index > 0 || !immediateFirstAttempt {
+                reconnectCount += 1
+            }
+
+            do {
+                closeWebSocketOnly()
+                try await openWebSocketConnection()
+                if outboundSenderOverride != nil {
+                    telemetry.logEvent("transcription.reconnected", fields: [
+                        "reason": reason,
+                        "attempt": index + 1
+                    ])
+                    return
+                }
+                try await waitUntilReady(timeoutSeconds: 10.0)
+                telemetry.logEvent("transcription.reconnected", fields: [
+                    "reason": reason,
+                    "attempt": index + 1
+                ])
+                return
+            } catch {
+                lastError = error.localizedDescription
+                closeWebSocketOnly()
+            }
+        }
+
+        guard !Task.isCancelled, !explicitlyDisconnected else { return }
+        wakingFromDormant = false
+        teardownConnection(emitDisconnectedReason: lastError)
+    }
+
+    private func handleReceiveLoopFailure(from ws: URLSessionWebSocketTask, reason: String) async {
+        // Ignore stale EOF/close callbacks from an older socket after dormancy or reconnect.
+        guard ws === self.task else { return }
+        await handleTransportDrop(reason: reason)
+    }
+
+    private func handleTransportDrop(reason: String) async {
+        // Suppress follow-up EOF/close errors after explicit disconnect or silent dormancy.
+        guard !explicitlyDisconnected, handshakeState != .dormant else { return }
+        guard reconnectTask == nil else { return }
+
+        closeWebSocketOnly()
+        handshakeState = .idle
+        telemetry.logEvent("transcription.transient_drop", fields: [
+            "reason": reason
+        ])
+
+        reconnectTask = Task { [weak self] in
+            await self?.runReconnectWithBackoff(
+                reason: "transient_drop",
+                immediateFirstAttempt: false,
+                fallbackDisconnectReason: reason
+            )
+        }
+    }
+
+    private func closeWebSocketOnly() {
+        receiveLoopTask?.cancel()
+        receiveLoopTask = nil
+        task?.cancel(with: .goingAway, reason: nil)
+        task = nil
+        session?.invalidateAndCancel()
+        session = nil
     }
 
     // MARK: - Private Pipeline Helpers
@@ -1226,18 +1518,29 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
             // Allow deterministic pre-handshake buffering in test mode (when outboundSenderOverride is injected)
             // unless disconnect() was explicitly called.
             return outboundSenderOverride != nil && !explicitlyDisconnected
-        case .ready:
+        case .ready, .dormant:
             return false
         }
     }
 
     private func enqueuePendingAudio(_ pcmData: Data) {
         pendingActions.append(.audio(pcmData))
+        trimPendingAudioIfNeeded()
+    }
+
+    private func enqueuePendingRawAudio(_ pcmData: Data) {
+        pendingActions.append(.rawAudio(pcmData))
+        trimPendingAudioIfNeeded()
+    }
+
+    private func trimPendingAudioIfNeeded() {
         var audioCount = bufferedChunkCount()
         while audioCount > configuration.maxBufferedChunks {
             if let oldestAudioIndex = pendingActions.firstIndex(where: {
-                if case .audio = $0 { return true }
-                return false
+                switch $0 {
+                case .audio, .rawAudio: return true
+                case .commit, .clear: return false
+                }
             }) {
                 pendingActions.remove(at: oldestAudioIndex)
                 audioCount -= 1
@@ -1257,6 +1560,8 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
             switch next {
             case .audio(let chunk):
                 await processReadyAudioChunk(chunk)
+            case .rawAudio(let chunk):
+                await sendAudioAppend(chunk)
             case .commit:
                 if configuration.turnDetectionMode == .clientEnergyVAD && vad.isSpeaking {
                     let measuredMs = vad.trailingSilenceMs
@@ -1265,6 +1570,8 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                     eventHandler?(.speechStopped)
                 }
                 try? await sendJSON(["type": "input_audio_buffer.commit"])
+            case .clear:
+                try? await sendJSON(["type": "input_audio_buffer.clear"])
             }
         }
     }
@@ -1359,7 +1666,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                     } else {
                         closeNote = error.localizedDescription
                     }
-                    teardownConnection(emitDisconnectedReason: closeNote)
+                    await handleReceiveLoopFailure(from: ws, reason: closeNote)
                 }
                 break
             }
@@ -1367,13 +1674,9 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
     }
 
     private func teardownConnection(emitDisconnectedReason reason: String?) {
-        receiveLoopTask?.cancel()
-        receiveLoopTask = nil
-        task?.cancel(with: .goingAway, reason: nil)
-        task = nil
-        session?.invalidateAndCancel()
-        session = nil
+        closeWebSocketOnly()
         handshakeState = .idle
+        wakingFromDormant = false
         isFlushingPending = false
         pendingActions.removeAll()
         committedItemIDs.removeAll()
