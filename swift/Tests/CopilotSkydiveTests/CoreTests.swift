@@ -66,6 +66,14 @@ final class CoreTests: XCTestCase {
         let optSpace = DesktopActions.parseChord("opt + space")
         XCTAssertEqual(optSpace.keyCode, 49)
         XCTAssertEqual(optSpace.flags, [.maskAlternate])
+
+        let fnF11 = DesktopActions.parseChord("fn+f11")
+        XCTAssertEqual(fnF11.keyCode, 103)
+        XCTAssertTrue(fnF11.flags.contains(.maskSecondaryFn))
+
+        let globeF11 = DesktopActions.parseChord("globe+f11")
+        XCTAssertEqual(globeF11.keyCode, 103)
+        XCTAssertTrue(globeF11.flags.contains(.maskSecondaryFn))
     }
 
     func testDisplayGeometryCoordinateMapping() {

@@ -1351,4 +1351,105 @@ final class ResponsesClientTests: XCTestCase {
         let imageParts = parts.filter { ($0["type"] as? String) == "input_image" }
         XCTAssertEqual(imageParts.count, 2)
     }
+
+    func testTransientStaleConnectionErrorRetriesOnceBeforeFirstDeltaAndSucceeds() async throws {
+        actor AttemptCounter {
+            var attempts = 0
+            func next() -> Int {
+                attempts += 1
+                return attempts
+            }
+            func count() -> Int { attempts }
+        }
+
+        let cfg = EnvConfig(values: [
+            "AZURE_OPENAI_ENDPOINT": "https://example-resource.openai.azure.com",
+            "AZURE_OPENAI_API_KEY": "mock-key"
+        ])
+        let counter = AttemptCounter()
+        let collector = EventCollector()
+
+        let client = ResponsesClient(
+            config: cfg,
+            instructions: "STATIC",
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+            headersProviderOverride: { ["api-key": "mock-key"] },
+            streamExecutorOverride: { _ in
+                let attempt = await counter.next()
+                if attempt == 1 {
+                    throw URLError(.networkConnectionLost)
+                }
+                let sse =
+                    "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_retry_ok\"}}\n\n" +
+                    "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"say 重连成功\\n\"}\n\n" +
+                    "event: response.output_text.done\ndata: {\"type\":\"response.output_text.done\",\"text\":\"say 重连成功\\n\"}\n\n" +
+                    "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_retry_ok\",\"status\":\"completed\"}}\n\n" +
+                    "data: [DONE]\n\n"
+                let stream = AsyncThrowingStream<Data, Error> { cont in
+                    cont.yield(Data(sse.utf8))
+                    cont.finish()
+                }
+                return ResponsesHTTPStreamResponse(statusCode: 200, chunks: stream)
+            }
+        )
+        await client.setEventHandler { event in
+            Task { await collector.append(event) }
+        }
+        try await client.connect()
+        try await client.sendUserText("你好", attachedJPEG: nil, triggerResponse: true)
+
+        let totalAttempts = await counter.count()
+        XCTAssertEqual(totalAttempts, 2, "Must transparently retry once on transient URLError(.networkConnectionLost)")
+        let serverRID = await client.currentServerResponseID()
+        XCTAssertEqual(serverRID, "resp_retry_ok")
+
+        // Verify classifier recognizes transient errors and rejects cancellation/non-transient errors
+        XCTAssertTrue(ResponsesClient.isTransientTransportError(URLError(.networkConnectionLost)))
+        XCTAssertTrue(ResponsesClient.isTransientTransportError(URLError(.cannotConnectToHost)))
+        XCTAssertTrue(ResponsesClient.isTransientTransportError(URLError(.timedOut)))
+        XCTAssertTrue(ResponsesClient.isTransientTransportError(NSError(domain: NSPOSIXErrorDomain, code: Int(ECONNRESET))))
+        XCTAssertFalse(ResponsesClient.isTransientTransportError(URLError(.cancelled)))
+        XCTAssertFalse(ResponsesClient.isTransientTransportError(CancellationError()))
+    }
+
+    func testTransientErrorAfterFirstDeltaDoesNotRetryAndDuplicateOutput() async throws {
+        actor AttemptCounter {
+            var attempts = 0
+            func next() -> Int {
+                attempts += 1
+                return attempts
+            }
+            func count() -> Int { attempts }
+        }
+
+        let cfg = EnvConfig(values: [
+            "AZURE_OPENAI_ENDPOINT": "https://example-resource.openai.azure.com",
+            "AZURE_OPENAI_API_KEY": "mock-key"
+        ])
+        let counter = AttemptCounter()
+        let client = ResponsesClient(
+            config: cfg,
+            instructions: "STATIC",
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+            headersProviderOverride: { ["api-key": "mock-key"] },
+            streamExecutorOverride: { _ in
+                _ = await counter.next()
+                let deltaChunk = "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"click 100 100\\n\"}\n\n"
+                let stream = AsyncThrowingStream<Data, Error> { cont in
+                    cont.yield(Data(deltaChunk.utf8))
+                    cont.finish(throwing: URLError(.networkConnectionLost))
+                }
+                return ResponsesHTTPStreamResponse(statusCode: 200, chunks: stream)
+            }
+        )
+        try await client.connect()
+        do {
+            try await client.sendUserText("你好", attachedJPEG: nil, triggerResponse: true)
+            XCTFail("Expected mid-stream URLError(.networkConnectionLost) to throw without retrying after first delta")
+        } catch let err as URLError {
+            XCTAssertEqual(err.code, .networkConnectionLost)
+        }
+        let totalAttempts = await counter.count()
+        XCTAssertEqual(totalAttempts, 1, "Must NEVER retry once any SSE delta has already been emitted")
+    }
 }
