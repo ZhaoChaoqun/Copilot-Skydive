@@ -14,6 +14,7 @@ public final class MenuBarController: NSObject {
 
     private var statusItem: NSStatusItem?
     private var statusHeaderItem: NSMenuItem?
+    private var hotkeyConflictMenuItem: NSMenuItem?
     private var voiceMenuItem: NSMenuItem?
     private var interruptMenuItem: NSMenuItem?
     private var cancellables: Set<AnyCancellable> = []
@@ -26,13 +27,20 @@ public final class MenuBarController: NSObject {
     @MainActor
     public var voiceMenuState: NSControl.StateValue? { voiceMenuItem?.state }
 
-    // Carbon global hotkeys & local AppKit Escape monitor
-    private let hotKeySignature: OSType = 0x534B5944 // 'SKYD'
+    @MainActor
+    public var hotkeyConflictWarningTitle: String? {
+        guard let item = hotkeyConflictMenuItem, !item.isHidden else { return nil }
+        return item.title
+    }
+
+    public var detectedHotKeyConflicts: [GlobalHotKeyConflict] {
+        hotKeyManager?.detectedConflicts ?? []
+    }
+
+    // Global hotkeys (CGEventTap primary + Carbon fallback) & local AppKit Escape monitor
     private let voiceHotKeyID: UInt32 = 1
     private let textHotKeyID: UInt32 = 2
-    private var eventHandlerRef: EventHandlerRef?
-    private var voiceHotKeyRef: EventHotKeyRef?
-    private var textHotKeyRef: EventHotKeyRef?
+    private var hotKeyManager: GlobalHotKeyManager?
     private var localKeyMonitor: Any?
 
     @MainActor
@@ -50,14 +58,15 @@ public final class MenuBarController: NSObject {
 
         setupStatusItem()
         observeState()
-        registerHotKeys()
+        setupHotKeyManager()
         installLocalKeyMonitor()
     }
 
     deinit {
         activePulseTimer?.invalidate()
         activePulseTimer = nil
-        unregisterHotKeysSync()
+        hotKeyManager?.stop()
+        hotKeyManager = nil
         if let monitor = localKeyMonitor {
             NSEvent.removeMonitor(monitor)
             localKeyMonitor = nil
@@ -69,7 +78,8 @@ public final class MenuBarController: NSObject {
     @MainActor
     public func stop() {
         stopActivePulseTimer()
-        unregisterHotKeysSync()
+        hotKeyManager?.stop()
+        hotKeyManager = nil
         if let monitor = localKeyMonitor {
             NSEvent.removeMonitor(monitor)
             localKeyMonitor = nil
@@ -79,6 +89,21 @@ public final class MenuBarController: NSObject {
             NSStatusBar.system.removeStatusItem(item)
             statusItem = nil
         }
+    }
+
+    /// Re-verifies the global `CGEventTap` and upgrades seamlessly if Accessibility was granted.
+    public func refreshHotKeyTapIfNeeded() {
+        hotKeyManager?.refreshTapIfNeeded()
+    }
+
+    /// Reference-counted pause for global hotkeys (e.g. while recording a custom shortcut).
+    public func suspendHotKeys() {
+        hotKeyManager?.suspend()
+    }
+
+    /// Resumes global hotkeys after a matching `suspendHotKeys()` call.
+    public func resumeHotKeys() {
+        hotKeyManager?.resume()
     }
 
     // MARK: - Status Item & Menu
@@ -95,6 +120,12 @@ public final class MenuBarController: NSObject {
         header.isEnabled = false
         statusHeaderItem = header
         menu.addItem(header)
+
+        let conflictItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+        conflictItem.isEnabled = false
+        conflictItem.isHidden = true
+        hotkeyConflictMenuItem = conflictItem
+        menu.addItem(conflictItem)
 
         menu.addItem(NSMenuItem.separator())
 
@@ -180,6 +211,16 @@ public final class MenuBarController: NSObject {
             }
         }
         .store(in: &cancellables)
+
+        state.$permissions
+            .map(\.accessibility)
+            .removeDuplicates()
+            .filter { $0 }
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                self?.hotKeyManager?.refreshTapIfNeeded()
+            }
+            .store(in: &cancellables)
     }
 
     @MainActor
@@ -450,88 +491,54 @@ public final class MenuBarController: NSObject {
         }
     }
 
-    // MARK: - Global Carbon Hotkeys & Local Monitors
+    // MARK: - Global Hotkeys & Local Monitors
 
-    private func registerHotKeys() {
-        var eventType = EventTypeSpec(
-            eventClass: OSType(kEventClassKeyboard),
-            eventKind: UInt32(kEventHotKeyPressed)
-        )
-
-        let callback: EventHandlerUPP = { _, eventRef, userData -> OSStatus in
-            guard let eventRef, let userData else {
-                return OSStatus(eventNotHandledErr)
-            }
-            var hotKeyID = EventHotKeyID()
-            let status = GetEventParameter(
-                eventRef,
-                EventParamName(kEventParamDirectObject),
-                EventParamType(typeEventHotKeyID),
-                nil,
-                MemoryLayout<EventHotKeyID>.size,
-                nil,
-                &hotKeyID
-            )
-            guard status == noErr else { return status }
-
-            let controller = Unmanaged<MenuBarController>.fromOpaque(userData).takeUnretainedValue()
-            let firedID = hotKeyID.id
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    controller.dispatchHotKey(id: firedID)
-                }
-            }
-            return noErr
-        }
-
-        let selfPtr = Unmanaged.passUnretained(self).toOpaque()
-        let installStatus = InstallEventHandler(
-            GetApplicationEventTarget(),
-            callback,
-            1,
-            &eventType,
-            selfPtr,
-            &eventHandlerRef
-        )
-        guard installStatus == noErr else { return }
-
-        // Configurable Voice summon hotkey (default Option + Shift + Space / ⌥⇧Space) -> Toggle Voice
+    @MainActor
+    private func setupHotKeyManager() {
         let hotkey = config.voiceHotkey
-        let voiceID = EventHotKeyID(signature: hotKeySignature, id: voiceHotKeyID)
-        let voiceStatus = RegisterEventHotKey(
-            hotkey.keyCode,
-            hotkey.carbonModifiers,
-            voiceID,
-            GetApplicationEventTarget(),
-            0,
-            &voiceHotKeyRef
-        )
-        if voiceStatus != noErr {
-            NSLog(
-                "[CopilotSkydive] Warning: RegisterEventHotKey failed for voice hotkey %@ (keyCode=%u, mods=0x%X, OSStatus=%d)",
-                hotkey.displayLabel,
-                hotkey.keyCode,
-                hotkey.carbonModifiers,
-                Int(voiceStatus)
+        let bindings: [GlobalHotKeyMatcher.Binding] = [
+            // Configurable Voice summon hotkey (default Option + Shift + Space / ⌥⇧Space) -> Toggle Voice
+            GlobalHotKeyMatcher.Binding(
+                id: voiceHotKeyID,
+                keyCode: hotkey.keyCode,
+                modifiers: hotkey.cgEventModifierFlags,
+                label: hotkey.displayLabel
+            ),
+            // Option + K (keyCode 40) -> Focus Text Composer
+            GlobalHotKeyMatcher.Binding(
+                id: textHotKeyID,
+                keyCode: UInt32(kVK_ANSI_K),
+                modifiers: .maskAlternate,
+                label: "⌥K"
             )
+        ]
+
+        let manager = GlobalHotKeyManager(bindings: bindings) { [weak self] firedID in
+            self?.dispatchHotKey(id: firedID)
+        }
+        hotKeyManager = manager
+        manager.start()
+        updateHotKeyConflictMenuItem(manager.detectedConflicts)
+    }
+
+    @MainActor
+    internal func updateHotKeyConflictMenuItem(_ conflicts: [GlobalHotKeyConflict]) {
+        guard let item = hotkeyConflictMenuItem else { return }
+        guard !conflicts.isEmpty else {
+            item.title = ""
+            item.toolTip = nil
+            item.isHidden = true
+            return
         }
 
-        // Option + K (keyCode 40) -> Focus Text Composer
-        let textID = EventHotKeyID(signature: hotKeySignature, id: textHotKeyID)
-        let textStatus = RegisterEventHotKey(
-            UInt32(kVK_ANSI_K),
-            UInt32(optionKey),
-            textID,
-            GetApplicationEventTarget(),
-            0,
-            &textHotKeyRef
-        )
-        if textStatus != noErr {
-            NSLog(
-                "[CopilotSkydive] Warning: RegisterEventHotKey failed for text hotkey ⌥K (OSStatus=%d)",
-                Int(textStatus)
-            )
-        }
+        let summary = conflicts
+            .map { "\($0.bindingLabel) (\($0.ownerDisplayName))" }
+            .joined(separator: "、")
+        item.title = "⚠️ 热键冲突：\(summary)"
+        item.toolTip = conflicts
+            .map { "\($0.bindingLabel) 与 \($0.ownerDisplayName) 冲突：\($0.detail)。可通过 SKYDIVE_VOICE_HOTKEY 更换。" }
+            .joined(separator: "\n")
+        item.isHidden = false
     }
 
     @MainActor
@@ -543,21 +550,6 @@ public final class MenuBarController: NSObject {
             onFocusText()
         default:
             break
-        }
-    }
-
-    private func unregisterHotKeysSync() {
-        if let ref = voiceHotKeyRef {
-            UnregisterEventHotKey(ref)
-            voiceHotKeyRef = nil
-        }
-        if let ref = textHotKeyRef {
-            UnregisterEventHotKey(ref)
-            textHotKeyRef = nil
-        }
-        if let handler = eventHandlerRef {
-            RemoveEventHandler(handler)
-            eventHandlerRef = nil
         }
     }
 
