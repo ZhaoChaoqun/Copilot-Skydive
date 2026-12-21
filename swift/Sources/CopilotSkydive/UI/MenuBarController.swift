@@ -14,6 +14,7 @@ public final class MenuBarController: NSObject {
 
     private var statusItem: NSStatusItem?
     private var statusHeaderItem: NSMenuItem?
+    private var hotkeyConflictMenuItem: NSMenuItem?
     private var voiceMenuItem: NSMenuItem?
     private var interruptMenuItem: NSMenuItem?
     private var cancellables: Set<AnyCancellable> = []
@@ -25,6 +26,16 @@ public final class MenuBarController: NSObject {
 
     @MainActor
     public var voiceMenuState: NSControl.StateValue? { voiceMenuItem?.state }
+
+    @MainActor
+    public var hotkeyConflictWarningTitle: String? {
+        guard let item = hotkeyConflictMenuItem, !item.isHidden else { return nil }
+        return item.title
+    }
+
+    public var detectedHotKeyConflicts: [GlobalHotKeyConflict] {
+        hotKeyManager?.detectedConflicts ?? []
+    }
 
     // Global hotkeys (CGEventTap primary + Carbon fallback) & local AppKit Escape monitor
     private let voiceHotKeyID: UInt32 = 1
@@ -85,6 +96,16 @@ public final class MenuBarController: NSObject {
         hotKeyManager?.refreshTapIfNeeded()
     }
 
+    /// Reference-counted pause for global hotkeys (e.g. while recording a custom shortcut).
+    public func suspendHotKeys() {
+        hotKeyManager?.suspend()
+    }
+
+    /// Resumes global hotkeys after a matching `suspendHotKeys()` call.
+    public func resumeHotKeys() {
+        hotKeyManager?.resume()
+    }
+
     // MARK: - Status Item & Menu
 
     @MainActor
@@ -99,6 +120,12 @@ public final class MenuBarController: NSObject {
         header.isEnabled = false
         statusHeaderItem = header
         menu.addItem(header)
+
+        let conflictItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+        conflictItem.isEnabled = false
+        conflictItem.isHidden = true
+        hotkeyConflictMenuItem = conflictItem
+        menu.addItem(conflictItem)
 
         menu.addItem(NSMenuItem.separator())
 
@@ -491,6 +518,27 @@ public final class MenuBarController: NSObject {
         }
         hotKeyManager = manager
         manager.start()
+        updateHotKeyConflictMenuItem(manager.detectedConflicts)
+    }
+
+    @MainActor
+    internal func updateHotKeyConflictMenuItem(_ conflicts: [GlobalHotKeyConflict]) {
+        guard let item = hotkeyConflictMenuItem else { return }
+        guard !conflicts.isEmpty else {
+            item.title = ""
+            item.toolTip = nil
+            item.isHidden = true
+            return
+        }
+
+        let summary = conflicts
+            .map { "\($0.bindingLabel) (\($0.ownerDisplayName))" }
+            .joined(separator: "、")
+        item.title = "⚠️ 热键冲突：\(summary)"
+        item.toolTip = conflicts
+            .map { "\($0.bindingLabel) 与 \($0.ownerDisplayName) 冲突：\($0.detail)。可通过 SKYDIVE_VOICE_HOTKEY 更换。" }
+            .joined(separator: "\n")
+        item.isHidden = false
     }
 
     @MainActor
