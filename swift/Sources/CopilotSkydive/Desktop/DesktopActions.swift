@@ -757,17 +757,16 @@ public enum DesktopActions {
         let parsed = parseChord(chord)
         guard let keyCode = parsed.keyCode else { return true }
         let reps = max(1, min(20, repeatCount))
+        let source = CGEventSource(stateID: .hidSystemState)
         for _ in 0..<reps {
             if `guard`?.checkInterrupted() == true {
                 inputTracker.releaseAllHeldInputsAtomically()
                 return false
             }
-            if let down = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: true),
-               let up = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: false) {
-                if !parsed.flags.isEmpty {
-                    down.flags = parsed.flags
-                    up.flags = parsed.flags
-                }
+            if let down = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true),
+               let up = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false) {
+                down.flags = parsed.flags
+                up.flags = parsed.flags
                 inputTracker.beginL2Commit()
                 inputTracker.recordModifiersDown(parsed.flags)
                 inputTracker.recordKeyDown(keyCode)

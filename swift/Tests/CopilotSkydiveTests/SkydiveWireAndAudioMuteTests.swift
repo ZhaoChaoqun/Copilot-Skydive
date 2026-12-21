@@ -919,7 +919,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         }
         XCTAssertEqual(requestedWidths.withLock { $0 }, [1024, 1024, 1600], "see_screen must escalate to 1600px")
 
-        // 4. Click with no_effect (screen_changed=false) escalates retry frame to 1600px.
+        // 4. Click with no_effect (screen_changed=false) keeps fast 1024px single post-action capture (no redundant 1600px re-capture).
         shouldScreenChange.withLock { $0 = false }
         session.dispatchEventForTesting(.responseCreated)
         session.dispatchEventForTesting(.assistantTextDelta("click 512 288\n"))
@@ -928,7 +928,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             if (await transport.userTexts).count >= 4 { break }
             try await Task.sleep(nanoseconds: 20_000_000)
         }
-        XCTAssertEqual(requestedWidths.withLock { $0 }, [1024, 1024, 1600, 1600], "Click no_effect retry must escalate to 1600px")
+        XCTAssertEqual(requestedWidths.withLock { $0 }, [1024, 1024, 1600, 1024], "Click must stay at fast 1024px without redundant 1600px re-capture")
     }
 
     @MainActor
@@ -2258,6 +2258,108 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         XCTAssertTrue(wirePrompt.contains("FLOATING HUD & CANVAS OVERLAYS"))
         XCTAssertTrue(wirePrompt.contains("style_answer"))
         XCTAssertTrue(wirePrompt.contains("scale_shapes"))
+    }
+
+    @MainActor
+    func testFast100msPostActionCaptureSingleThumbnailDiffAndGeometryOnlyDockGuard() async throws {
+        let sleepDurations = ThreadSafeBox<[UInt64]>([])
+        let frameIndex = ThreadSafeBox<Int>(0)
+        let clickedPoints = ThreadSafeBox<[CGPoint]>([])
+
+        let initialFrame = try makeCapturedFrame(width: 1000, height: 600, screenWidth: 1000, screenHeight: 600, r: 80, g: 80, b: 80, thumbByte: 80)
+        let sameAfterFrame = try makeCapturedFrame(width: 1000, height: 600, screenWidth: 1000, screenHeight: 600, r: 80, g: 80, b: 80, thumbByte: 80)
+        let changedAfterFrame = try makeCapturedFrame(width: 1000, height: 600, screenWidth: 1000, screenHeight: 600, r: 220, g: 220, b: 220, thumbByte: 220)
+        let frames = [initialFrame, sameAfterFrame, changedAfterFrame, changedAfterFrame]
+
+        let transport = RecordingMockTransport()
+        let cfg = EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"])
+        let session = AgentSession(
+            state: AppState(),
+            config: cfg,
+            realtime: transport,
+            audio: AudioCaptureEngine(),
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+            taskStore: try TaskStore(inMemory: true),
+            actionGate: ActionGate(),
+            autoSessionRecording: false,
+            captureFrameHook: { _ in
+                let idx = frameIndex.withLock { i -> Int in
+                    let cur = i
+                    i += 1
+                    return cur
+                }
+                return frames[min(idx, frames.count - 1)]
+            },
+            dockCheckHook: { pt in pt.y >= 540 },
+            clickActionHook: { pt, _, _, _ in
+                clickedPoints.withLock { $0.append(pt) }
+            },
+            frontmostAppHook: { ("Safari", "com.apple.Safari", 3001) },
+            activeWindowHook: { _ in CGRect(x: 0, y: 0, width: 1000, height: 540) },
+            openAppHook: { app in .success("Opened \(app)") },
+            postActionSleepHook: { ns in
+                sleepDurations.withLock { $0.append(ns) }
+            }
+        )
+
+        // Seed initial frame
+        session.submitTextPrompt("点屏幕中间")
+        for _ in 0..<60 {
+            if (await transport.userTexts).count >= 1 { break }
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+
+        // 1. Click with identical post-frame thumbnail -> 100ms single settle & cheap thumbnail diff returns screen_changed=false
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("click 0.5 0.5\n"))
+        session.dispatchEventForTesting(.responseDone)
+        for _ in 0..<60 {
+            if (await transport.userTexts).count >= 2 { break }
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+        let turn1 = (await transport.userTexts)[1].text
+        XCTAssertTrue(turn1.contains("\"screen_changed\":false"), "Unchanged post thumbnail must report screen_changed=false: \(turn1)")
+        XCTAssertEqual(sleepDurations.withLock { $0 }, [100_000_000], "Click must wait exactly 100ms once before single post-action capture")
+
+        // 2. Click with visually changed post-frame thumbnail -> 100ms single settle & screen_changed=true
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("click 0.4 0.4\n"))
+        session.dispatchEventForTesting(.responseDone)
+        for _ in 0..<60 {
+            if (await transport.userTexts).count >= 3 { break }
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+        let turn2 = (await transport.userTexts)[2].text
+        XCTAssertTrue(turn2.contains("\"screen_changed\":true"), "Changed post thumbnail must report screen_changed=true: \(turn2)")
+        XCTAssertEqual(sleepDurations.withLock { $0 }, [100_000_000, 100_000_000])
+
+        // 3. Pure-geometry Dock guard blocks Dock strip click immediately with zero sleep and zero click posted
+        let clicksBeforeDock = clickedPoints.withLock { $0.count }
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("click 0.5 0.95\n"))
+        session.dispatchEventForTesting(.responseDone)
+        for _ in 0..<60 {
+            if (await transport.userTexts).count >= 4 { break }
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+        let dockTurn = (await transport.userTexts)[3].text
+        XCTAssertTrue(dockTurn.contains("\"blocked_dock_click\":true"), "Geometry Dock guard must block bottom Dock strip click: \(dockTurn)")
+        XCTAssertEqual(clickedPoints.withLock { $0.count }, clicksBeforeDock, "Blocked Dock click must never post CGEvent")
+        XCTAssertEqual(sleepDurations.withLock { $0 }.count, 2, "Blocked Dock click must not sleep")
+
+        // 4. Window transition (`open_app`) uses single 280ms settle (no duplicate 350ms + 750ms waits)
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("open_app \"Microsoft Teams\"\n"))
+        session.dispatchEventForTesting(.responseDone)
+        for _ in 0..<60 {
+            if (await transport.userTexts).count >= 5 { break }
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+        XCTAssertEqual(
+            sleepDurations.withLock { $0 },
+            [100_000_000, 100_000_000, 280_000_000],
+            "open_app must use a single 280ms window-transition settle"
+        )
     }
 }
 
