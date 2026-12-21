@@ -33,6 +33,7 @@ public protocol RealtimeTransport: Sendable {
 public actor RealtimeClient: RealtimeTransport {
     private let config: EnvConfig
     private let auth: AuthProvider
+    private let telemetry: TelemetryLogger?
     private let outboundSenderOverride: (@Sendable (String) async throws -> Void)?
     private var session: URLSession?
     private var task: URLSessionWebSocketTask?
@@ -44,10 +45,12 @@ public actor RealtimeClient: RealtimeTransport {
     public init(
         config: EnvConfig = .shared,
         auth: AuthProvider? = nil,
+        telemetry: TelemetryLogger? = nil,
         outboundSenderOverride: (@Sendable (String) async throws -> Void)? = nil
     ) {
         self.config = config
         self.auth = auth ?? AuthProvider(config: config)
+        self.telemetry = telemetry
         self.outboundSenderOverride = outboundSenderOverride
     }
 
@@ -126,6 +129,7 @@ public actor RealtimeClient: RealtimeTransport {
 
         try await sendSessionUpdate(isVoiceLive: target.isVoiceLive)
         let backendLabel = target.isVoiceLive ? "Voice Live" : "Realtime"
+        telemetry?.logWSEvent(direction: "recv", eventType: "ws.connect", fields: ["detail": backendLabel])
         eventHandler?(.connected(backend: backendLabel))
 
         receiveLoopTask = Task { [weak self] in
@@ -134,6 +138,7 @@ public actor RealtimeClient: RealtimeTransport {
     }
 
     public func disconnect() {
+        let wasConnected = isConnected
         receiveLoopTask?.cancel()
         receiveLoopTask = nil
         task?.cancel(with: .goingAway, reason: nil)
@@ -142,6 +147,9 @@ public actor RealtimeClient: RealtimeTransport {
         session = nil
         isConnected = false
         sentScreenshotItemIDs.removeAll()
+        if wasConnected {
+            telemetry?.logWSEvent(direction: "send", eventType: "ws.disconnect")
+        }
     }
 
     public func connected() -> Bool {
@@ -257,6 +265,19 @@ public actor RealtimeClient: RealtimeTransport {
     // MARK: - Low-level WebSocket IO
 
     private func sendJSON(_ obj: [String: Any]) async throws {
+        if let telemetry, let wsType = obj["type"] as? String, wsType != "input_audio_buffer.append" {
+            var meta: [String: Any] = [:]
+            if let item = obj["item"] as? [String: Any] {
+                if let itemType = item["type"] as? String { meta["item_type"] = itemType }
+                if let itemID = item["id"] as? String { meta["item_id"] = itemID }
+                if let callID = item["call_id"] as? String { meta["call_id"] = callID }
+                if let content = item["content"] as? [[String: Any]] {
+                    meta["has_image"] = content.contains { ($0["type"] as? String) == "input_image" }
+                }
+            }
+            if let delID = obj["item_id"] as? String { meta["item_id"] = delID }
+            telemetry.logWSEvent(direction: "send", eventType: wsType, fields: meta)
+        }
         let data = try JSONSerialization.data(withJSONObject: obj, options: [])
         guard let text = String(data: data, encoding: .utf8) else { return }
         if let override = outboundSenderOverride {

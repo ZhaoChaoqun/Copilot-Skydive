@@ -107,6 +107,11 @@ public final class AppState: ObservableObject {
     @Published public var notes: [ConversationNote] = []
     @Published public var permissions: PermissionStatus = Permissions.current()
 
+    // Auto-recording & replay report state
+    @Published public var isRecording: Bool = false
+    @Published public var activeSessionDir: String? = nil
+    @Published public var lastSessionReportURL: URL? = nil
+
     // Action callbacks wired by AppController
     public var onToggleVoice: (() -> Void)?
     public var onToggleMute: (() -> Void)?
