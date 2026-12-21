@@ -1522,13 +1522,14 @@ public enum SkydiveWire {
         - say "回复" [color size bold] (lists: `\n` + one `- ` bullet per item) | done ["总结"]
 
         RULES:
-        - HOW TO CONTINUE VS FINISH (`done` SEMANTICS): To continue after a batch of actions, simply STOP outputting lines — do NOT emit `done`! Emit `say "..."` + `done` ONLY when 100% done; NEVER with `open_app`/`open_url`/`focus_window`/search/intermediate clicks.
+        - HOW TO CONTINUE VS FINISH (`done` SEMANTICS): To continue after a batch of actions, simply STOP outputting lines — do NOT emit `done`!
+        - NEVER emit `say` or `done` in the same response as `open_app`, `open_url`, `focus_window`, `scroll`, `wait`, `zoom`, `recall_screen`, `see_screen`, `read_memory`, `read_clipboard`, `list_windows`, `task_list`, or intermediate navigation clicks.
+        - Never narrate intermediate status ("正在打开/正在查看"); emit the single final `say "..."` + `done` ONLY on the final turn after seeing the result and needing no further actions.
         - MULTI-COMMAND BATCHING: Batch deterministic lines in ONE response (`click` + `type_submit`, multiple `draw_shape`); stop after UI transitions.
         - BATCH INSPECTION: Batch read-only inspection clicks in ONE response to get ALL changed step screenshots; keep edits single-step.
         - FLOATING HUD & CANVAS OVERLAYS: `say`, `label` & `draw_shape` float over screen (see `[Visible ...]`). Restyle text via `style_answer` + `done`; resize drawings via `scale_shapes` + `done`. For names/tags/scores above people on FaceTime/Photo Booth/video, ALWAYS use `label <id> <x> <y> "文本" track=face` (never `highlight`/`draw_shape rect`), reusing `<id>` to update in place.
         - HISTORICAL RECALL (ZERO SWITCHING): For previously viewed content, never switch apps first — answer from context or call `recall_screen`.
         - NEVER emit `see_screen` immediately after `open_app`, `wait`, or another action. For overview queries (calendars, lists, tables), read from full-screen or `zoom` screenshots.
-        - NEVER emit `done` in the same response as `see_screen`, `recall_screen`, `zoom`, `wait`, `read_memory`, `read_clipboard`, `list_windows`, or `task_list`.
         - Tasks (`[Task State Snapshot]`): preempt via `task_create`, park sends/deletes in `waiting_input`, isolate chitchat, cancel only on explicit cancel, call `task_complete` when done.
         """
     }
