@@ -493,4 +493,100 @@ final class DrawShapeAndEvalTests: XCTestCase {
         XCTAssertEqual(skipped.status, "skipped")
         XCTAssertNil(skipped.passed)
     }
+
+    // MARK: - Polyline Shape & Eval Storage Isolation
+
+    @MainActor
+    func testDrawShapePolylineResolutionAndShapeCap64() {
+        let geo = DisplayGeometry(
+            displayID: 1,
+            originX: 0,
+            originY: 0,
+            screenWidth: 1440,
+            screenHeight: 900,
+            imageWidth: 1440,
+            imageHeight: 900
+        )
+        XCTAssertEqual(DrawnShapeKind.parse("polyline"), .polyline)
+        XCTAssertEqual(DrawnShapeKind.parse("polygon"), .polyline)
+        let maxShapes = AppState.maxDrawnShapes
+        XCTAssertEqual(maxShapes, 64)
+
+        let res = ShapeGeometryResolver.resolve(
+            args: [
+                "shape": "polygon",
+                "points": "0.25,0.5;0.5,0.25;0.75,0.5",
+                "color": "pink",
+                "fill_opacity": 0.25,
+                "label": "花瓣"
+            ],
+            geometry: geo
+        )
+        guard case .success(let shape) = res else {
+            return XCTFail("Expected polyline resolution success, got \(res)")
+        }
+        XCTAssertEqual(shape.kind, .polyline)
+        XCTAssertTrue(shape.closed, "polygon alias should default closed=true")
+        XCTAssertEqual(shape.points?.count, 3)
+        XCTAssertEqual(shape.points?[0].x ?? 0, 360, accuracy: 0.5)
+        XCTAssertEqual(shape.points?[1].y ?? 0, 225, accuracy: 0.5)
+        XCTAssertEqual(shape.label, "花瓣")
+
+        // Reject single-point polyline
+        let bad = ShapeGeometryResolver.resolve(
+            args: ["shape": "polyline", "points": "0.5,0.5"],
+            geometry: geo
+        )
+        if case .success = bad {
+            XCTFail("Polyline with <2 points must fail")
+        }
+    }
+
+    func testEvalRunnerRejectsProductionStorageAndIsolatesLiveRuns() throws {
+        let isolated = try EvalRunner.makeIsolatedStorage(runID: "unit-isolation")
+        defer { isolated.cleanup() }
+
+        XCTAssertNoThrow(
+            try EvalRunner.assertIsolatedStorage(
+                taskStore: isolated.taskStore,
+                vfsMemory: isolated.vfsMemory,
+                config: EnvConfig(values: [:])
+            )
+        )
+
+        // Default VFSMemoryStore pointing at `~/.copilot-skydive/vfs` MUST be rejected.
+        let prodVFS = VFSMemoryStore()
+        XCTAssertThrowsError(
+            try EvalRunner.assertIsolatedStorage(
+                taskStore: isolated.taskStore,
+                vfsMemory: prodVFS,
+                config: EnvConfig(values: [:])
+            )
+        ) { error in
+            guard case EvalRunnerError.unisolatedProductionStorage = error else {
+                return XCTFail("Expected EvalRunnerError.unisolatedProductionStorage, got \(error)")
+            }
+        }
+
+        // TaskStore pointing at configured production DB path MUST be rejected.
+        let fakeProdDB = FileManager.default.temporaryDirectory
+            .appendingPathComponent("copilot-skydive-fake-prod-\(UUID().uuidString)/primary.sqlite3")
+        let fakeProdStore = try TaskStore(path: fakeProdDB)
+        defer {
+            fakeProdStore.close()
+            try? FileManager.default.removeItem(at: fakeProdDB.deletingLastPathComponent())
+        }
+        let cfgWithProdDB = EnvConfig(values: ["SKYDIVE_DB_PATH": fakeProdDB.path])
+        XCTAssertThrowsError(
+            try EvalRunner.assertIsolatedStorage(
+                taskStore: fakeProdStore,
+                vfsMemory: isolated.vfsMemory,
+                config: cfgWithProdDB
+            )
+        ) { error in
+            guard case EvalRunnerError.unisolatedProductionStorage = error else {
+                return XCTFail("Expected EvalRunnerError.unisolatedProductionStorage, got \(error)")
+            }
+        }
+    }
 }

@@ -247,17 +247,79 @@ public struct EnvConfig: Sendable {
             let cleanLine = line.hasPrefix("export ") ? String(line.dropFirst(7)) : line
             guard let eq = cleanLine.firstIndex(of: "=") else { continue }
             let key = String(cleanLine[..<eq]).trimmingCharacters(in: .whitespaces)
-            var val = String(cleanLine[cleanLine.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
-            if (val.hasPrefix("\"") && val.hasSuffix("\"")) || (val.hasPrefix("'") && val.hasSuffix("'")) {
-                if val.count >= 2 {
-                    val = String(val.dropFirst().dropLast())
-                }
-            }
+            let rawVal = String(cleanLine[cleanLine.index(after: eq)...])
+            let val = parseDotEnvValue(rawVal)
             if !key.isEmpty {
                 result[key] = val
             }
         }
         return result
+    }
+
+    /// Parses a single `.env` value following standard dotenv rules:
+    /// - Quoted values (`"..."` / `'...'`) preserve internal `#` characters and ignore trailing `# ...` comments after the closing quote.
+    /// - Unquoted values strip inline comments starting at `#` when preceded by whitespace (` ` / `\t`), while keeping `#` inside tokens (e.g. URL fragments or hex colors like `COLOR=#00ff00`).
+    private static func parseDotEnvValue(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespaces)
+        guard let first = trimmed.first else { return "" }
+
+        if first == "\"" || first == "'" {
+            let quote = first
+            var out = ""
+            var idx = trimmed.index(after: trimmed.startIndex)
+            var closed = false
+            while idx < trimmed.endIndex {
+                let ch = trimmed[idx]
+                if quote == "\"" && ch == "\\" {
+                    let next = trimmed.index(after: idx)
+                    if next < trimmed.endIndex {
+                        let esc = trimmed[next]
+                        switch esc {
+                        case "\"": out.append("\"")
+                        case "\\": out.append("\\")
+                        case "n": out.append("\n")
+                        case "t": out.append("\t")
+                        case "r": out.append("\r")
+                        default:
+                            out.append("\\")
+                            out.append(esc)
+                        }
+                        idx = trimmed.index(after: next)
+                        continue
+                    }
+                }
+                if ch == quote {
+                    closed = true
+                    break
+                }
+                out.append(ch)
+                idx = trimmed.index(after: idx)
+            }
+            if closed {
+                return out
+            }
+            return trimmed
+        }
+
+        // Unquoted value: if the trimmed value starts with `#` alone or `# ` / `#\t`, treat it
+        // as an empty value with a comment (while preserving hex colors like `COLOR=#00ff00`).
+        if trimmed == "#" || trimmed.hasPrefix("# ") || trimmed.hasPrefix("#\t") {
+            return ""
+        }
+
+        // Scan `raw` (preserving leading whitespace after `=`) so `KEY= # comment` strips
+        // the comment while `COLOR=#00ff00` and URL `#fragment` stay intact.
+        var idx = raw.startIndex
+        var prevWasWhitespace = false
+        while idx < raw.endIndex {
+            let ch = raw[idx]
+            if ch == "#" && prevWasWhitespace {
+                return String(raw[..<idx]).trimmingCharacters(in: .whitespaces)
+            }
+            prevWasWhitespace = (ch == " " || ch == "\t")
+            idx = raw.index(after: idx)
+        }
+        return trimmed
     }
 
     public subscript(_ key: String) -> String? {

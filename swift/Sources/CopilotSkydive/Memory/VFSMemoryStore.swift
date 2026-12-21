@@ -473,16 +473,20 @@ public enum VFSPatchParser {
 /// Guarantees whitelisted path isolation, atomic temp-file rename writes, transactional multi-file patch rollback,
 /// and deterministic Prompt Cache snapshot rendering.
 public actor VFSMemoryStore {
+    public nonisolated static var defaultRootDirectory: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".copilot-skydive", isDirectory: true)
+            .appendingPathComponent("vfs", isDirectory: true)
+            .standardizedFileURL
+    }
+
     public nonisolated let rootDirectory: URL
 
     public init(rootDirectory: URL? = nil) {
         if let rootDirectory {
             self.rootDirectory = rootDirectory.standardizedFileURL
         } else {
-            self.rootDirectory = FileManager.default.homeDirectoryForCurrentUser
-                .appendingPathComponent(".copilot-skydive", isDirectory: true)
-                .appendingPathComponent("vfs", isDirectory: true)
-                .standardizedFileURL
+            self.rootDirectory = Self.defaultRootDirectory
         }
     }
 

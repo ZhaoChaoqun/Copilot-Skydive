@@ -41,11 +41,15 @@ public protocol RealtimeTransport: Sendable {
     func sendToolOutput(callID: String, outputJSON: String, attachedJPEG: Data?, triggerResponse: Bool) async throws
     func createResponse() async throws
     func cancelResponse() async
+    /// Pops the real measured client-side endpointing latency (ms) associated with the most recent `.speechStopped` event, or `nil` when server-side VAD fired.
+    nonisolated func consumeLastEndpointLatencyMs() -> Double?
 }
 
 /// Default no-op / forwarding implementations so existing transport mocks keep compiling with zero changes.
 public extension RealtimeTransport {
     var supportsItemDelete: Bool { true }
+
+    nonisolated func consumeLastEndpointLatencyMs() -> Double? { nil }
 
     func sendContextHint(_ text: String) async throws {}
 

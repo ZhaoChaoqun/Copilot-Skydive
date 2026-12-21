@@ -176,6 +176,9 @@ public struct ClientEnergyVAD: Sendable {
         public let shouldClearBuffer: Bool
         public let chunksToSend: [Data]
         public let smartTurnProbe: SmartTurnProbeResult?
+        /// Actual measured speech endpointing latency in ms when `didEndSpeech == true`
+        /// (trailing silence + CoreML Smart-Turn inference time, or accumulated VAD silence).
+        public let endpointLatencyMs: Double?
 
         public init(
             rms: Double,
@@ -187,7 +190,8 @@ public struct ClientEnergyVAD: Sendable {
             shouldCommit: Bool,
             shouldClearBuffer: Bool,
             chunksToSend: [Data],
-            smartTurnProbe: SmartTurnProbeResult? = nil
+            smartTurnProbe: SmartTurnProbeResult? = nil,
+            endpointLatencyMs: Double? = nil
         ) {
             self.rms = rms
             self.dBFS = dBFS
@@ -199,6 +203,7 @@ public struct ClientEnergyVAD: Sendable {
             self.shouldClearBuffer = shouldClearBuffer
             self.chunksToSend = chunksToSend
             self.smartTurnProbe = smartTurnProbe
+            self.endpointLatencyMs = endpointLatencyMs
         }
     }
 
@@ -339,10 +344,12 @@ public struct ClientEnergyVAD: Sendable {
         let epsilon = 1e-6
         let maxTurnMs = configuration.maxTurnSeconds * 1000.0
         let hitMaxTurnLimit = turnDurationMs + epsilon >= maxTurnMs
+        var measuredEndpointLatencyMs: Double? = nil
 
         if let predictor {
             if hitMaxTurnLimit {
                 didEndSpeech = true
+                measuredEndpointLatencyMs = trailingSilenceMs
                 if speechDurationMs >= Double(configuration.minSpeechMs) {
                     shouldCommit = true
                 } else {
@@ -356,6 +363,7 @@ public struct ClientEnergyVAD: Sendable {
                 if speechDurationMs < Double(configuration.minSpeechMs) {
                     if trailingSilenceMs + epsilon >= Double(configuration.silenceDurationMs) {
                         didEndSpeech = true
+                        measuredEndpointLatencyMs = trailingSilenceMs
                         shouldClearBuffer = true
                         chunksToSend.removeAll()
                         resetActiveTurnState()
@@ -363,6 +371,7 @@ public struct ClientEnergyVAD: Sendable {
                 } else if trailingSilenceMs + epsilon >= Double(configuration.smartTurnMaxSilenceMs) {
                     didEndSpeech = true
                     shouldCommit = true
+                    measuredEndpointLatencyMs = trailingSilenceMs
                     smartTurnProbe = SmartTurnProbeResult(
                         probability: nil,
                         inferenceMs: 0.0,
@@ -378,6 +387,7 @@ public struct ClientEnergyVAD: Sendable {
                             if prediction.probability >= configuration.smartTurnThreshold {
                                 didEndSpeech = true
                                 shouldCommit = true
+                                measuredEndpointLatencyMs = trailingSilenceMs + prediction.inferenceMs
                                 smartTurnProbe = SmartTurnProbeResult(
                                     probability: prediction.probability,
                                     inferenceMs: prediction.inferenceMs,
@@ -405,6 +415,7 @@ public struct ClientEnergyVAD: Sendable {
                             if hitFallbackSilence {
                                 didEndSpeech = true
                                 shouldCommit = true
+                                measuredEndpointLatencyMs = trailingSilenceMs
                                 resetActiveTurnState()
                             } else {
                                 nextSmartTurnProbeSilenceMs = trailingSilenceMs + Double(configuration.smartTurnRecheckIntervalMs)
@@ -417,6 +428,7 @@ public struct ClientEnergyVAD: Sendable {
             let hitSilenceLimit = !isSpeechFrame && trailingSilenceMs >= Double(configuration.silenceDurationMs)
             if hitSilenceLimit || hitMaxTurnLimit {
                 didEndSpeech = true
+                measuredEndpointLatencyMs = trailingSilenceMs
                 if speechDurationMs >= Double(configuration.minSpeechMs) {
                     shouldCommit = true
                 } else {
@@ -440,7 +452,8 @@ public struct ClientEnergyVAD: Sendable {
             shouldCommit: shouldCommit,
             shouldClearBuffer: shouldClearBuffer,
             chunksToSend: chunksToSend,
-            smartTurnProbe: smartTurnProbe
+            smartTurnProbe: smartTurnProbe,
+            endpointLatencyMs: measuredEndpointLatencyMs
         )
     }
 
@@ -461,6 +474,7 @@ public struct ClientEnergyVAD: Sendable {
         }
 
         let commit = speechDurationMs >= Double(configuration.minSpeechMs)
+        let measuredMs = trailingSilenceMs
         resetActiveTurnState()
 
         return Decision(
@@ -472,7 +486,8 @@ public struct ClientEnergyVAD: Sendable {
             didEndSpeech: true,
             shouldCommit: commit,
             shouldClearBuffer: !commit,
-            chunksToSend: []
+            chunksToSend: [],
+            endpointLatencyMs: measuredMs
         )
     }
 
@@ -614,6 +629,33 @@ public protocol AzureTranscriptionTransport: Sendable {
     func appendAudioPCM16(_ pcmData: Data) async
     func commitAudioBuffer() async throws
     func clearAudioBuffer() async throws
+    /// Pops the measured client-side endpointing latency (ms) associated with the most recent `.speechStopped` event, or `nil` when server-side VAD fired.
+    nonisolated func consumeLastEndpointLatencyMs() -> Double?
+}
+
+public extension AzureTranscriptionTransport {
+    nonisolated func consumeLastEndpointLatencyMs() -> Double? { nil }
+}
+
+private final class EndpointLatencyQueue: @unchecked Sendable {
+    private let lock = NSLock()
+    private var entries: [Double?] = []
+
+    func push(_ value: Double?) {
+        lock.lock()
+        defer { lock.unlock() }
+        if entries.count >= 16 {
+            entries.removeFirst()
+        }
+        entries.append(value)
+    }
+
+    func pop() -> Double? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !entries.isEmpty else { return nil }
+        return entries.removeFirst()
+    }
 }
 
 // MARK: - AzureTranscriptionClient
@@ -657,8 +699,13 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
     private var confirmedModel: String
     private var activeSessionID: String?
     private var vad: ClientEnergyVAD
+    private let endpointLatencyQueue = EndpointLatencyQueue()
     private var eventHandler: (@Sendable (AzureTranscriptionEvent) -> Void)?
     private var readyWaiters: [UUID: CheckedContinuation<Void, Error>] = [:]
+
+    public nonisolated func consumeLastEndpointLatencyMs() -> Double? {
+        endpointLatencyQueue.pop()
+    }
 
     public init(
         config: EnvConfig = .shared,
@@ -1027,7 +1074,9 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
     public func commitAudioBuffer() async throws {
         if handshakeState == .ready && !isFlushingPending {
             if configuration.turnDetectionMode == .clientEnergyVAD && vad.isSpeaking {
+                let measuredMs = vad.trailingSilenceMs
                 vad.reset()
+                endpointLatencyQueue.push(measuredMs)
                 eventHandler?(.speechStopped)
             }
             try await sendJSON(["type": "input_audio_buffer.commit"])
@@ -1064,6 +1113,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         guard configuration.turnDetectionMode == .clientEnergyVAD else { return }
         let decision = vad.forceEndTurn()
         if decision.didEndSpeech {
+            endpointLatencyQueue.push(decision.endpointLatencyMs)
             eventHandler?(.speechStopped)
         }
         guard handshakeState == .ready else { return }
@@ -1124,6 +1174,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
             eventHandler?(.speechStarted)
 
         case "input_audio_buffer.speech_stopped":
+            endpointLatencyQueue.push(nil)
             eventHandler?(.speechStopped)
 
         case "input_audio_buffer.committed":
@@ -1221,7 +1272,9 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                 await processReadyAudioChunk(chunk)
             case .commit:
                 if configuration.turnDetectionMode == .clientEnergyVAD && vad.isSpeaking {
+                    let measuredMs = vad.trailingSilenceMs
                     vad.reset()
+                    endpointLatencyQueue.push(measuredMs)
                     eventHandler?(.speechStopped)
                 }
                 try? await sendJSON(["type": "input_audio_buffer.commit"])
@@ -1243,6 +1296,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                 await sendAudioAppend(chunk)
             }
             if decision.didEndSpeech {
+                endpointLatencyQueue.push(decision.endpointLatencyMs)
                 eventHandler?(.speechStopped)
             }
             if decision.shouldCommit {

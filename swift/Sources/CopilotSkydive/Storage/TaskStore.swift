@@ -116,6 +116,10 @@ public final class TaskStore: @unchecked Sendable {
         try seedSingletons(now: Date().timeIntervalSince1970)
     }
 
+    // NOTE: Schema v5 only manages `state` and `tasks`. Earlier v4 databases may also contain
+    // legacy `files` / `history` tables that are NOT auto-migrated into `VFSMemoryStore`.
+    // Keep `createSchema()` strictly additive (`CREATE TABLE IF NOT EXISTS`) and never drop
+    // legacy tables or delete existing user databases.
     private func createSchema() throws {
         let ddl = """
         CREATE TABLE IF NOT EXISTS state (

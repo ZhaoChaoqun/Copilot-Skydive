@@ -32,6 +32,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private var demoVariant: String?
     private var evalOptions: EvalCLIOptions?
+    private var evalIsolatedStorage: EvalIsolatedStorage?
 
     init(demoVariant: String?, evalOptions: EvalCLIOptions?) {
         self.demoVariant = demoVariant
@@ -45,7 +46,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.setActivationPolicy(evalOptions != nil ? .accessory : AppLifecycle.activationPolicy)
         ExternalAppTracker.shared.startObserving()
 
-        session = AgentSession(state: state, config: .shared)
+        if evalOptions != nil {
+            do {
+                let isolated = try EvalRunner.makeIsolatedStorage()
+                evalIsolatedStorage = isolated
+                session = AgentSession(
+                    state: state,
+                    config: .shared,
+                    taskStore: isolated.taskStore,
+                    vfsMemory: isolated.vfsMemory
+                )
+            } catch {
+                let msg = "[CopilotSkydive Eval] Failed to initialize isolated eval storage: \(error.localizedDescription)\n"
+                if let data = msg.data(using: .utf8) {
+                    FileHandle.standardError.write(data)
+                }
+                exit(2)
+            }
+        } else {
+            session = AgentSession(state: state, config: .shared)
+        }
         composerPanel = ComposerPanelController(state: state)
         canvasPanel = DesktopCanvasPanelController(state: state)
         agentCursorPanel = AgentCursorPanelController(state: state)
@@ -130,6 +150,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 do {
                     let report = try await runner.run()
                     self.session.shutdown()
+                    self.evalIsolatedStorage?.cleanup()
                     exit(report.failedCases == 0 ? 0 : 1)
                 } catch {
                     let msg = "[CopilotSkydive Eval] Fatal error: \(error.localizedDescription)\n"
@@ -137,6 +158,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         FileHandle.standardError.write(data)
                     }
                     self.session.shutdown()
+                    self.evalIsolatedStorage?.cleanup()
                     exit(2)
                 }
             }

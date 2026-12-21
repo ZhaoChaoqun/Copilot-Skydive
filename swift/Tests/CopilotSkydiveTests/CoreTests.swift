@@ -204,4 +204,42 @@ final class CoreTests: XCTestCase {
             XCTAssertNotNil(params?["properties"] as? [String: Any])
         }
     }
+
+    func testParseDotEnvStripsInlineCommentsAndParsesRepoEnvExampleCleanly() throws {
+        let sample = """
+        # Full-line comment
+        SKYDIVE_BACKEND=terra-direct          # inline comment after spaces
+        SKYDIVE_TERRA_MODEL=gpt-6.1-terra\t# inline comment after tab
+        QUOTED_HASH="keep # inside double quotes"   # trailing comment
+        SINGLE_HASH='#ff3b30' # trailing color comment
+        URL_FRAGMENT=https://example.com/docs#section-1 # trailing url comment
+        HEX_UNQUOTED=#00ff00
+        COMMENT_ONLY=# empty value
+        """
+        let parsed = EnvConfig.parseDotEnv(sample)
+        XCTAssertEqual(parsed["SKYDIVE_BACKEND"], "terra-direct")
+        XCTAssertEqual(parsed["SKYDIVE_TERRA_MODEL"], "gpt-6.1-terra")
+        XCTAssertEqual(parsed["QUOTED_HASH"], "keep # inside double quotes")
+        XCTAssertEqual(parsed["SINGLE_HASH"], "#ff3b30")
+        XCTAssertEqual(parsed["URL_FRAGMENT"], "https://example.com/docs#section-1")
+        XCTAssertEqual(parsed["HEX_UNQUOTED"], "#00ff00")
+        XCTAssertEqual(parsed["COMMENT_ONLY"], "")
+
+        // Verify the actual repository `.env.example` resolves cleanly to `terra-direct` + `gpt-6.1-terra`.
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let envExampleURL = repoRoot.appendingPathComponent(".env.example")
+        let envExampleContent = try String(contentsOf: envExampleURL, encoding: .utf8)
+        let exampleParsed = EnvConfig.parseDotEnv(envExampleContent)
+        let cfg = EnvConfig(values: exampleParsed)
+        XCTAssertEqual(cfg.backend, "terra-direct")
+        XCTAssertTrue(cfg.isTerraDirectBackend)
+        XCTAssertEqual(cfg.terraModel, "gpt-6.1-terra")
+        XCTAssertNil(exampleParsed["SKYDIVE_MAX_WIDTH"])
+        XCTAssertNil(exampleParsed["SKYDIVE_KEEP_SCREENSHOTS"])
+        XCTAssertNil(exampleParsed["SKYDIVE_REASONING_EFFORT"])
+    }
 }

@@ -332,6 +332,10 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
         await responsesClient.currentUsageSummary()
     }
 
+    public nonisolated func consumeLastEndpointLatencyMs() -> Double? {
+        transcriptionClient.consumeLastEndpointLatencyMs()
+    }
+
     public func updateInstructions(frontmostBundleID: String? = nil, frontmostAppName: String? = nil) async {
         let updated = Self.makeSystemInstructions(
             config: config,
