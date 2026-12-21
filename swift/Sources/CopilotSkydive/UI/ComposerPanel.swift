@@ -737,10 +737,6 @@ private struct ExpandedPillView: View {
         state.phase == .thinking || state.phase == .working || state.phase == .responding
     }
 
-    private var showMuteControl: Bool {
-        state.isVoiceActive
-    }
-
     private var pillCornerRadius: CGFloat {
         state.isTextComposing ? 24 : 28
     }
@@ -973,7 +969,7 @@ private struct ExpandedPillView: View {
             : (micUI.isMutedStyle ? palette.accentAmber : nil)
 
         return HStack(spacing: 6) {
-            // Voice toggle button (ALWAYS visible; ONLY lit when voice is actively recording)
+            // Single voice toggle button (ONLY lit when voice is actively recording)
             GlassCircleIconButton(
                 systemName: micUI.systemName,
                 tint: micTint,
@@ -982,18 +978,6 @@ private struct ExpandedPillView: View {
             ) {
                 withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
                     VoiceMicButtonPresentation.handleVoiceButtonTap(state: state)
-                }
-            }
-
-            // Mute toggle (shown only while voice session is active)
-            if showMuteControl {
-                GlassCircleIconButton(
-                    systemName: state.isMuted ? "speaker.slash.fill" : "mic.slash",
-                    tint: state.isMuted ? palette.accentAmber : nil,
-                    isProminentTint: state.isMuted,
-                    helpText: state.isMuted ? "取消静音" : "静音麦克风"
-                ) {
-                    state.onToggleMute?()
                 }
             }
 
