@@ -408,11 +408,6 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
         )
     }
 
-    public func quickThumbnail() async -> [UInt8]? {
-        guard let frame = try? await captureFrame(fresh: false, maxWidth: 640) else { return nil }
-        return frame.thumbnail
-    }
-
     /// Computes mean absolute difference (0..255) between two 32x20 luma thumbnails.
     public static func thumbnailMAD(_ a: [UInt8], _ b: [UInt8]) -> Double {
         guard a.count == b.count, !a.isEmpty else { return 255.0 }
