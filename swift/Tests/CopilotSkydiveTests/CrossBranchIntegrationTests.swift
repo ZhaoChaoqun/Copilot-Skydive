@@ -1,4 +1,7 @@
+import CoreGraphics
 import Foundation
+import ImageIO
+import UniformTypeIdentifiers
 import XCTest
 @testable import CopilotSkydive
 
@@ -267,5 +270,181 @@ final class CrossBranchIntegrationTests: XCTestCase {
         XCTAssertTrue(rawLog.contains("\"event\":\"ws.connect\"") || rawLog.contains("ws.connect"), "GptLiveClient must log ws.connect")
         XCTAssertTrue(rawLog.contains("GPT Live"), "ws.connect detail should record GPT Live")
         XCTAssertTrue(rawLog.contains("session.commentary.append"), "GptLiveClient outbound sends must log WS telemetry")
+    }
+
+    // MARK: - 5. run_actions × PointerMarkerAnnotator red crosshair on post-batch screenshot
+
+    private actor BatchToolOutputRecorder: RealtimeTransport {
+        nonisolated var supportsItemDelete: Bool { true }
+        private var isConnected = true
+        private(set) var outputs: [(callID: String, outputJSON: String, attachedJPEG: Data?)] = []
+
+        func setEventHandler(_ handler: @escaping @Sendable (RealtimeEvent) -> Void) async {}
+        func connect() async throws { isConnected = true }
+        func disconnect() async { isConnected = false }
+        func connected() async -> Bool { isConnected }
+        func appendAudioPCM16(_ pcmData: Data) async {}
+        func sendContextHint(_ text: String) async throws {}
+        func sendUserText(_ text: String, attachedJPEG: Data?, triggerResponse: Bool) async throws {}
+        func sendScreenAttachment(_ jpeg: Data, caption: String) async throws {}
+        func sendScreenAttachment(_ jpeg: Data, caption: String, detail: VisionImageDetail) async throws {}
+        func sendToolOutput(callID: String, outputJSON: String, attachedJPEG: Data?, triggerResponse: Bool) async throws {
+            outputs.append((callID: callID, outputJSON: outputJSON, attachedJPEG: attachedJPEG))
+        }
+        func createResponse() async throws {}
+        func cancelResponse() async {}
+    }
+
+    private func makeRealJPEGFrame(width: Int = 640, height: Int = 400, screenWidth: Double = 1280, screenHeight: Double = 800, thumbByte: UInt8) throws -> CapturedFrame {
+        let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        let pixels = [UInt8](repeating: 255, count: width * height * 4)
+        let provider = try XCTUnwrap(CGDataProvider(data: Data(pixels) as CFData))
+        let cgImage = try XCTUnwrap(CGImage(
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bytesPerRow: width * 4,
+            space: cs,
+            bitmapInfo: CGBitmapInfo(rawValue: bitmapInfo),
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: false,
+            intent: .defaultIntent
+        ))
+        let out = NSMutableData()
+        let dest = try XCTUnwrap(CGImageDestinationCreateWithData(out, UTType.jpeg.identifier as CFString, 1, nil))
+        CGImageDestinationAddImage(dest, cgImage, [kCGImageDestinationLossyCompressionQuality: 0.85] as CFDictionary)
+        XCTAssertTrue(CGImageDestinationFinalize(dest))
+        return CapturedFrame(
+            cgImage: cgImage,
+            jpegData: out as Data,
+            geometry: DisplayGeometry(
+                displayID: 1,
+                originX: 0,
+                originY: 0,
+                screenWidth: screenWidth,
+                screenHeight: screenHeight,
+                imageWidth: width,
+                imageHeight: height
+            ),
+            thumbnail: [UInt8](repeating: thumbByte, count: 32 * 20),
+            capturedAt: CFAbsoluteTimeGetCurrent()
+        )
+    }
+
+    private func countRedCrosshairPixels(inJPEG data: Data, centerX: Int, centerY: Int, radius: Int = 26) throws -> Int {
+        let source = try XCTUnwrap(CGImageSourceCreateWithData(data as CFData, nil))
+        let cgImage = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
+        let width = cgImage.width
+        let height = cgImage.height
+        var bytes = [UInt8](repeating: 0, count: width * height * 4)
+        let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        let ctx = try XCTUnwrap(CGContext(
+            data: &bytes,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: cs,
+            bitmapInfo: bitmapInfo
+        ))
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+        var count = 0
+        for y in max(0, centerY - radius)...min(height - 1, centerY + radius) {
+            for x in max(0, centerX - radius)...min(width - 1, centerX + radius) {
+                let offset = (y * width + x) * 4
+                let r = Int(bytes[offset])
+                let g = Int(bytes[offset + 1])
+                let b = Int(bytes[offset + 2])
+                if r > 180 && g < 85 && b < 85 {
+                    count += 1
+                }
+            }
+        }
+        return count
+    }
+
+    @MainActor
+    func testRunActionsClickAnnotatesPostBatchScreenshotWithRedCrosshairWhenEnabled() async throws {
+        let clickedPoint = CGPoint(x: 440, y: 280) // maps to image (220, 140) on 1280x800 -> 640x400
+
+        for markerEnabled in [true, false] {
+            let postFrame = try makeRealJPEGFrame(thumbByte: 220)
+            let rawPostBytes = Data(postFrame.jpegData)
+            let transport = BatchToolOutputRecorder()
+            let cfg = EnvConfig(values: [
+                "SKYDIVE_POINTER_MARKER": markerEnabled ? "1" : "0",
+                "SKYDIVE_FAST_PATH": "1",
+            ])
+            let clickFired = expectation(description: "run_actions click fired (marker=\(markerEnabled))")
+
+            let session = AgentSession(
+                state: AppState(),
+                config: cfg,
+                realtime: transport,
+                audio: AudioCaptureEngine(transportProvider: { (.builtIn, .builtIn) }),
+                telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+                taskStore: try TaskStore(inMemory: true),
+                actionGate: ActionGate(),
+                autoSessionRecording: false,
+                captureFrameHook: { _ in postFrame },
+                audioStartHook: {},
+                dockCheckHook: { _ in false },
+                clickActionHook: { _, _, _, _ in clickFired.fulfill() },
+                groundElementHook: { _, _, _, _, _, _, _, _, _ in
+                    GroundedPoint(screenPoint: clickedPoint, bounds: nil, source: "test_grounder")
+                },
+                frontmostAppHook: { (name: "Microsoft Teams", bundleID: "com.microsoft.teams2", pid: 4242) },
+                activeWindowHook: { _ in CGRect(x: 0, y: 0, width: 1280, height: 800) },
+                typeTextActionHook: { _, _ in true },
+                ensureExternalFocusHook: { false }
+            )
+
+            let args: [String: Any] = [
+                "reason": "Click input and type greeting",
+                "actions": [
+                    ["type": "click", "target": "Search box"],
+                    ["type": "type_text", "text": "hello", "submit": false],
+                ],
+            ]
+            let argsData = try JSONSerialization.data(withJSONObject: args)
+            let argsJSON = String(data: argsData, encoding: .utf8) ?? "{}"
+
+            session.dispatchEventForTesting(.responseCreated)
+            session.dispatchEventForTesting(.functionCall(callID: "call-batch-click-\(markerEnabled)", name: "run_actions", argumentsJSON: argsJSON))
+
+            await fulfillment(of: [clickFired], timeout: 3.0)
+            session.dispatchEventForTesting(.responseDone)
+
+            for _ in 0..<60 {
+                if !(await transport.outputs).isEmpty { break }
+                try await Task.sleep(nanoseconds: 20_000_000)
+            }
+
+            let outputs = await transport.outputs
+            let record = try XCTUnwrap(outputs.first)
+            let outboundJPEG = try XCTUnwrap(record.attachedJPEG)
+            let parsed = try XCTUnwrap(
+                JSONSerialization.jsonObject(with: Data(record.outputJSON.utf8)) as? [String: Any]
+            )
+            XCTAssertEqual(parsed["ok"] as? Bool, true)
+            XCTAssertEqual(parsed["executed_steps"] as? Int, 2)
+            // Stored frame bytes must never be mutated in either mode.
+            XCTAssertEqual(postFrame.jpegData, rawPostBytes)
+
+            let redPixels = try countRedCrosshairPixels(inJPEG: outboundJPEG, centerX: 220, centerY: 140)
+            if markerEnabled {
+                XCTAssertEqual(parsed["pointer_marker"] as? String, "red_crosshair_at_(440,280)")
+                XCTAssertNotEqual(outboundJPEG, rawPostBytes)
+                XCTAssertGreaterThan(redPixels, 80, "Expected red crosshair pixels on run_actions post-batch screenshot")
+            } else {
+                XCTAssertNil(parsed["pointer_marker"])
+                XCTAssertEqual(outboundJPEG, rawPostBytes)
+                XCTAssertEqual(redPixels, 0)
+            }
+        }
     }
 }

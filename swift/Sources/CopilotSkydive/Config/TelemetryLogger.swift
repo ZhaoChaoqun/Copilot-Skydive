@@ -230,27 +230,30 @@ public final class TelemetryLogger: @unchecked Sendable {
 
     public static let desktopActionTools: Set<String> = [
         "click", "type_text", "press_keys", "scroll", "drag", "draw_shape",
-        "open_app", "open_url", "menu_action", "manage_windows"
+        "open_app", "open_url", "menu_action", "manage_windows", "run_actions"
     ]
 
     private static let structuredArgKeys: Set<String> = [
         "name", "action", "app", "keys", "button", "count", "scan", "limit",
         "escalate", "submit", "repeat", "dx", "dy", "x", "y",
         "from_x", "from_y", "to_x", "to_y", "element_id", "seconds",
-        "modifiers", "path", "badge"
+        "modifiers", "path", "badge", "mode"
     ]
 
     private static let freeTextArgKeys: Set<String> = [
-        "title", "target", "from_target", "to_target", "text", "body", "caption", "url"
+        "title", "target", "from_target", "to_target", "text", "body", "caption", "url", "reason"
     ]
 
     private static let structuredResultKeys: Set<String> = [
-        "ok", "blocked_dock_click", "app_switched_unexpectedly", "previous_app",
+        "ok", "blocked", "blocked_dock_click", "app_switched_unexpectedly", "previous_app",
         "no_effect", "interrupted", "target_app_frontmost", "visible_window_count",
         "window_on_other_display", "other_display_frame", "active_window_visible",
         "count", "frontmost_app", "screen_x", "screen_y", "screen_changed",
         "typed_chars", "submitted", "card_count", "image_width", "image_height", "source",
-        "pointer_marker"
+        "pointer_marker",
+        "executed_steps", "total_steps", "stopped_at_step", "abort_reason",
+        "saved_round_trips", "total_execution_ms", "frame_generation",
+        "format", "added_count", "changed_count", "removed_count"
     ]
 
     private static let textResultKeys: Set<String> = [
@@ -1037,6 +1040,37 @@ public final class TelemetryLogger: @unchecked Sendable {
             fields["screenshot"] = screenshot
         }
         logEvent("action.exec", fields: fields)
+    }
+
+    public func logActionBatch(
+        totalSteps: Int,
+        executedSteps: Int,
+        savedRoundTrips: Int,
+        totalMs: Double,
+        stepTimingsMs: [Double],
+        ok: Bool,
+        stoppedAtStep: Int? = nil,
+        abortReason: String? = nil,
+        screenChanged: Bool? = nil,
+        frontmostApp: String? = nil,
+        reason: String? = nil
+    ) {
+        var fields: [String: Any] = [
+            "total_steps": totalSteps,
+            "executed_steps": executedSteps,
+            "saved_round_trips": savedRoundTrips,
+            "total_ms": Self.round1(totalMs),
+            "step_timings_ms": stepTimingsMs.map { Self.round1($0) },
+            "ok": ok
+        ]
+        if let stoppedAtStep { fields["stopped_at_step"] = stoppedAtStep }
+        if let abortReason, !abortReason.isEmpty { fields["abort_reason"] = abortReason }
+        if let screenChanged { fields["screen_changed"] = screenChanged }
+        if let frontmostApp, !frontmostApp.isEmpty { fields["frontmost_app"] = frontmostApp }
+        if let reason, !reason.isEmpty, keepText {
+            fields["reason"] = Self.truncate(reason, limit: 180)
+        }
+        logEvent("action.batch", fields: fields)
     }
 
     public func logAssistantFirstToken(_ preview: String? = nil, at timestamp: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()) {

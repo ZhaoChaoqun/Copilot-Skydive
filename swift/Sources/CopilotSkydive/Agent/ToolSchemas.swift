@@ -249,7 +249,11 @@ public enum ToolSchemas {
            - **Incomplete commands (`waiting_input`)**: if the user's command is incomplete (e.g. "send a message to Xinran" without the message body), put it in `waiting_input` (`task_create(..., state="waiting_input")` or `task_update(task_id, state="waiting_input", description=...)`). You may do safe non-destructive prep (like opening the app and locating the contact), but NEVER send/submit/delete/commit until the user provides the missing content; once provided, call `task_update(task_id, state="active", description=...)`, finish the action, and call `task_complete`.
            - **Chitchat isolation**: casual chitchat, acknowledgments, or bystander speech MUST NEVER overwrite, cancel, or complete open `active`/`queued`/`waiting_input` tasks.
            - **Explicit cancellation**: only mark a task `cancelled` when the user explicitly asks to cancel/stop/abandon it (e.g. "取消/算了/停下/cancel/stop").
-        9. Respect user interruption immediately if they move the mouse or double-tap Escape / trigger stop/cancel.\(fcShortcutSection)
+        9. Action batching & incremental UI inspection (`run_actions`, `inspect_ui`):
+           - Prefer `run_actions` for deterministic multi-step sequences (up to 8 steps) instead of paying one full LLM round-trip per micro-action — for example: `open_app("Microsoft Teams") -> press_keys("cmd+e") -> wait(0.25) -> type_text("Ethan Zhao", submit=true)`, `click(element_id=...) -> type_text("...") -> press_keys("return")`, or `press_keys("cmd+l") -> type_text("https://...", submit=true)`.
+           - Every step in `run_actions` still enforces full safety checks (user interruption, Dock/stale-frame/PID/password-field guards) and aborts immediately on failure, block, interruption, or failed `expect_screen_change`, returning one post-batch screenshot and per-step `execution_ms` timings.
+           - `inspect_ui` defaults to `mode="auto"` and automatically emits compact incremental diffs (`+`, `~`, `-`) when inspecting the same app consecutively with small changes; pass `mode="full"` only when you need the complete element listing refreshed.
+        10. Respect user interruption immediately if they move the mouse or double-tap Escape / trigger stop/cancel.\(fcShortcutSection)
         """
     }
 
@@ -279,10 +283,51 @@ public enum ToolSchemas {
             ),
             tool(
                 name: "inspect_ui",
-                description: "Inspect interactive UI elements in the frontmost application window via macOS Accessibility tree, returning indexed #id labels and screen coordinates.",
+                description: "Inspect interactive UI elements in the frontmost application window via macOS Accessibility tree, returning indexed #id labels and screen coordinates (automatically emits a compact incremental diff under mode='auto' for consecutive inspections of the same app).",
                 properties: [
-                    "limit": prop("integer", "Maximum number of interactive elements to list (default 60)")
+                    "limit": prop("integer", "Maximum number of interactive elements to list (default 60)"),
+                    "mode": prop("string", "Output format mode: 'auto' (default, compact diff when same app has small changes), 'full' (complete list), or 'diff' (incremental diff)", enumVals: ["auto", "full", "diff"])
                 ]
+            ),
+            tool(
+                name: "run_actions",
+                description: "Execute a deterministic sequential batch of up to 8 desktop actions (open_app, click, type_text, press_keys, scroll, wait, focus_window) in a single turn without intermediate screenshots or extra LLM round-trips. Captures one settled post-batch screenshot at the end (or immediately on early circuit-breaker abort if any step fails, is blocked, is interrupted, or violates expect_screen_change).",
+                properties: [
+                    "actions": [
+                        "type": "array",
+                        "description": "Ordered list of 1 to 8 action step objects to execute sequentially.",
+                        "minItems": 1,
+                        "maxItems": 8,
+                        "items": [
+                            "type": "object",
+                            "properties": [
+                                "type": prop("string", "Step action type", enumVals: ["open_app", "click", "type_text", "press_keys", "scroll", "wait", "focus_window"]),
+                                "name": prop("string", "Application name or bundle ID (for open_app)"),
+                                "target": prop("string", "Visible label or concise description (for click/scroll)"),
+                                "element_id": prop("integer", "Element #id from inspect_ui (for click)"),
+                                "x": prop("number", "Fallback image X coordinate (for click)"),
+                                "y": prop("number", "Fallback image Y coordinate (for click)"),
+                                "button": prop("string", "Mouse button (for click)", enumVals: ["left", "right", "middle"]),
+                                "count": prop("integer", "Click count 1-3 (for click)"),
+                                "modifiers": ["type": "array", "items": ["type": "string"], "description": "Modifier keys e.g. ['cmd'] (for click)"],
+                                "escalate": prop("boolean", "Force high-precision visual grounding (for click)"),
+                                "text": prop("string", "Exact text to type (for type_text)"),
+                                "submit": prop("boolean", "Press Return after typing (for type_text)"),
+                                "keys": prop("string", "Key chord e.g. 'cmd+e', 'return' (for press_keys)"),
+                                "repeat": prop("integer", "Key repeat count (for press_keys)"),
+                                "dx": prop("integer", "Horizontal scroll pixels (for scroll)"),
+                                "dy": prop("integer", "Vertical scroll pixels (for scroll)"),
+                                "seconds": prop("number", "Wait duration in seconds 0.05-3.0 (for wait)"),
+                                "app": prop("string", "Application name filter (for focus_window)"),
+                                "title": prop("string", "Window title substring filter (for focus_window)"),
+                                "expect_screen_change": prop("boolean", "If true, verify via quick luma check that the screen visually changed after this step; abort remaining steps if unchanged.")
+                            ],
+                            "required": ["type"]
+                        ]
+                    ],
+                    "reason": prop("string", "Optional brief summary of the action sequence")
+                ],
+                required: ["actions"]
             ),
             tool(
                 name: "click",

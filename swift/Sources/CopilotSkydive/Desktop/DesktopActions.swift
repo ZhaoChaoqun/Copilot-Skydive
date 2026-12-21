@@ -63,6 +63,110 @@ public final class InterruptGuard: @unchecked Sendable {
     }
 }
 
+/// Tunable click timing cadence (modeled after native Skydive's `ClickPacing`).
+/// `.fast` trims single-click fixed sleep overhead from ~78ms to ~36ms while preserving
+/// macOS/Electron double-click recognition; `.deliberate` retains the conservative 78ms fallback.
+public struct ClickPacing: Equatable, Sendable {
+    public let preClickSettleUs: UInt32
+    public let mouseDownHoldUs: UInt32
+    public let interClickDelayUs: UInt32
+    public let postClickSettleUs: UInt32
+
+    public init(
+        preClickSettleUs: UInt32,
+        mouseDownHoldUs: UInt32,
+        interClickDelayUs: UInt32,
+        postClickSettleUs: UInt32
+    ) {
+        self.preClickSettleUs = preClickSettleUs
+        self.mouseDownHoldUs = mouseDownHoldUs
+        self.interClickDelayUs = interClickDelayUs
+        self.postClickSettleUs = postClickSettleUs
+    }
+
+    /// Snappy default cadence tuned for macOS & Electron reliability (~36ms single click, ~68ms double click).
+    public static let fast = ClickPacing(
+        preClickSettleUs: 10_000,
+        mouseDownHoldUs: 14_000,
+        interClickDelayUs: 18_000,
+        postClickSettleUs: 12_000
+    )
+
+    /// Conservative legacy cadence (~78ms single click, ~134ms double click) for ultra-slow legacy apps.
+    public static let deliberate = ClickPacing(
+        preClickSettleUs: 22_000,
+        mouseDownHoldUs: 24_000,
+        interClickDelayUs: 32_000,
+        postClickSettleUs: 32_000
+    )
+
+    /// Fixed sleep overhead for a single click (`pre + downHold + post`) in microseconds.
+    public var singleClickOverheadUs: UInt32 {
+        preClickSettleUs + mouseDownHoldUs + postClickSettleUs
+    }
+
+    /// Fixed sleep overhead for a double click (`pre + downHold + inter + downHold + post`) in microseconds.
+    public var doubleClickOverheadUs: UInt32 {
+        preClickSettleUs + mouseDownHoldUs + interClickDelayUs + mouseDownHoldUs + postClickSettleUs
+    }
+}
+
+/// Guards mutating keyboard/click actions against accidental self-focus drift (inspired by native Skydive's
+/// `SyntheticAppFocusEnforcer`): if `CopilotSkydive` itself holds frontmost focus, reactivates the last
+/// external application briefly before injecting synthetic events so input is never swallowed by our overlay.
+public enum SyntheticAppFocusEnforcer {
+    public static let defaultReactivationSettleUs: UInt32 = 25_000
+
+    /// Returns `true` if self-focus drift was detected and external app reactivation was triggered.
+    @discardableResult
+    public static func ensureExternalAppFocused(
+        isSelfFrontmost: () -> Bool = {
+            guard let front = NSWorkspace.shared.frontmostApplication else { return false }
+            return ExternalAppTracker.shared.isSelfApp(
+                pid: front.processIdentifier,
+                bundleID: front.bundleIdentifier,
+                name: front.localizedName
+            )
+        },
+        reactivateExternalApp: () -> Bool = {
+            ExternalAppTracker.shared.reactivateLastExternalApp()
+        },
+        settleUs: UInt32 = SyntheticAppFocusEnforcer.defaultReactivationSettleUs,
+        sleepFn: (UInt32) -> Void = { us in
+            if us > 0 { usleep(us) }
+        }
+    ) -> Bool {
+        guard isSelfFrontmost() else { return false }
+        let reactivated = reactivateExternalApp()
+        if reactivated && settleUs > 0 {
+            sleepFn(settleUs)
+        }
+        return reactivated
+    }
+
+    @discardableResult
+    public static func ensureExternalAppFocusedAsync(
+        settleUs: UInt32 = SyntheticAppFocusEnforcer.defaultReactivationSettleUs
+    ) async -> Bool {
+        let isSelf: Bool = await MainActor.run {
+            guard let front = NSWorkspace.shared.frontmostApplication else { return false }
+            return ExternalAppTracker.shared.isSelfApp(
+                pid: front.processIdentifier,
+                bundleID: front.bundleIdentifier,
+                name: front.localizedName
+            )
+        }
+        guard isSelf else { return false }
+        let reactivated: Bool = await MainActor.run {
+            ExternalAppTracker.shared.reactivateLastExternalApp()
+        }
+        if reactivated && settleUs > 0 {
+            try? await Task.sleep(nanoseconds: UInt64(settleUs) * 1_000)
+        }
+        return reactivated
+    }
+}
+
 /// Tokenized segment for `DesktopActions.typeText`, supporting `\n` (Return) and `\t` (Tab).
 public enum TypeTextToken: Equatable, Sendable {
     case text(String)
@@ -181,6 +285,7 @@ public enum DesktopActions {
         button: String = "left",
         count: Int = 1,
         modifiers: [String] = [],
+        pacing: ClickPacing = .fast,
         guard: InterruptGuard? = nil,
         inputTracker: L2InputTracker = .shared
     ) -> Bool {
@@ -200,9 +305,12 @@ public enum DesktopActions {
         }()
 
         move(to: point, guard: `guard`)
-        usleep(22_000)
+        if pacing.preClickSettleUs > 0 {
+            usleep(pacing.preClickSettleUs)
+        }
 
-        for clickNum in 1...max(1, min(3, count)) {
+        let totalClicks = max(1, min(3, count))
+        for clickNum in 1...totalClicks {
             if `guard`?.checkInterrupted() == true {
                 inputTracker.releaseAllHeldInputsAtomically()
                 return false
@@ -221,12 +329,20 @@ public enum DesktopActions {
                 inputTracker.recordModifiersDown(flags)
                 inputTracker.recordMouseDown(trackedBtn, at: point)
                 down.post(tap: .cghidEventTap)
-                usleep(24_000)
+                if pacing.mouseDownHoldUs > 0 {
+                    usleep(pacing.mouseDownHoldUs)
+                }
                 up.post(tap: .cghidEventTap)
                 inputTracker.recordMouseUp(trackedBtn)
                 inputTracker.recordModifiersUp(flags)
                 inputTracker.endL2Commit()
-                usleep(32_000)
+                if clickNum < totalClicks {
+                    if pacing.interClickDelayUs > 0 {
+                        usleep(pacing.interClickDelayUs)
+                    }
+                } else if pacing.postClickSettleUs > 0 {
+                    usleep(pacing.postClickSettleUs)
+                }
             }
         }
         `guard`?.settle(at: point)
@@ -239,10 +355,11 @@ public enum DesktopActions {
         button: String = "left",
         count: Int = 1,
         modifiers: [String] = [],
+        pacing: ClickPacing = .fast,
         guard: InterruptGuard? = nil
     ) async -> Bool {
         await performOffMain {
-            click(at: point, button: button, count: count, modifiers: modifiers, guard: `guard`)
+            click(at: point, button: button, count: count, modifiers: modifiers, pacing: pacing, guard: `guard`)
         }
     }
 
