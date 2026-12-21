@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 import Foundation
 
@@ -14,6 +15,17 @@ public struct GroundedPoint: Sendable {
 /// 3) Hardware-accelerated Apple Vision OCR exact/word-boundary/fuzzy text match
 /// 4) Cloud VLM visual fallback (`CloudGrounder`) with 100px red ruler grid & optional 2.5x zoom refine
 public enum ElementGrounder {
+    /// Pure AppKit screen geometry snapshot (bottom-left global origin) for deterministic Dock & multi-display math.
+    public struct ScreenMetrics: Equatable, Sendable {
+        public let frame: CGRect
+        public let visibleFrame: CGRect
+
+        public init(frame: CGRect, visibleFrame: CGRect) {
+            self.frame = frame
+            self.visibleFrame = visibleFrame
+        }
+    }
+
     public struct SpatialHints: Equatable, Sendable {
         public var left = false
         public var right = false
@@ -55,6 +67,117 @@ public enum ElementGrounder {
         return chromeKeywords.contains { q.contains($0) }
     }
 
+    /// Converts an AppKit screen-space rectangle (bottom-left origin relative to the primary display)
+    /// into CoreGraphics global screen coordinates (top-left origin of the primary display).
+    public static func appKitRectToCG(_ rect: CGRect, primaryScreenHeight: CGFloat) -> CGRect {
+        CGRect(
+            x: rect.minX,
+            y: primaryScreenHeight - rect.maxY,
+            width: rect.width,
+            height: rect.height
+        )
+    }
+
+    /// Pure geometry check determining whether `screenPoint` (CoreGraphics top-left global coordinates)
+    /// falls inside the macOS Dock region of a display given AppKit `NSScreen.frame` and `NSScreen.visibleFrame`.
+    /// Supports bottom, left, and right Dock placements while excluding the top menu bar and normal window area.
+    public static func isPointInSystemDock(
+        _ screenPoint: CGPoint,
+        screenFrame: CGRect,
+        visibleFrame: CGRect,
+        primaryScreenHeight: CGFloat? = nil
+    ) -> Bool {
+        guard screenFrame.width > 0, screenFrame.height > 0 else { return false }
+        let refHeight = primaryScreenHeight ?? screenFrame.maxY
+        let screenCG = appKitRectToCG(screenFrame, primaryScreenHeight: refHeight)
+        let visibleCG = appKitRectToCG(visibleFrame, primaryScreenHeight: refHeight)
+
+        // Point must belong to this display (inclusive of edges)
+        guard screenPoint.x >= screenCG.minX,
+              screenPoint.x <= screenCG.maxX,
+              screenPoint.y >= screenCG.minY,
+              screenPoint.y <= screenCG.maxY else {
+            return false
+        }
+
+        let insetThreshold: CGFloat = 2.0
+        let topInset = visibleCG.minY - screenCG.minY
+        let bottomInset = screenCG.maxY - visibleCG.maxY
+        let leftInset = visibleCG.minX - screenCG.minX
+        let rightInset = screenCG.maxX - visibleCG.maxX
+
+        // Top menu bar is NOT the Dock
+        if topInset >= insetThreshold && screenPoint.y < visibleCG.minY {
+            return false
+        }
+        // Bottom Dock
+        if bottomInset >= insetThreshold && screenPoint.y >= visibleCG.maxY {
+            return true
+        }
+        // Left Dock
+        if leftInset >= insetThreshold && screenPoint.x < visibleCG.minX {
+            return true
+        }
+        // Right Dock
+        if rightInset >= insetThreshold && screenPoint.x >= visibleCG.maxX {
+            return true
+        }
+        return false
+    }
+
+    /// Multi-display pure Dock check: selects the screen containing `screenPoint` (CG top-left coordinates)
+    /// and checks whether the point lands inside that display's Dock strip.
+    public static func isPointInSystemDock(
+        _ screenPoint: CGPoint,
+        screens: [ScreenMetrics]
+    ) -> Bool {
+        guard !screens.isEmpty else { return false }
+        let primary = screens.first(where: { $0.frame.origin == .zero }) ?? screens[0]
+        let primaryHeight = primary.frame.height
+        for screen in screens {
+            let screenCG = appKitRectToCG(screen.frame, primaryScreenHeight: primaryHeight)
+            if screenPoint.x >= screenCG.minX,
+               screenPoint.x <= screenCG.maxX,
+               screenPoint.y >= screenCG.minY,
+               screenPoint.y <= screenCG.maxY {
+                return isPointInSystemDock(
+                    screenPoint,
+                    screenFrame: screen.frame,
+                    visibleFrame: screen.visibleFrame,
+                    primaryScreenHeight: primaryHeight
+                )
+            }
+        }
+        return false
+    }
+
+    /// Live Dock check against all connected `NSScreen` displays (main-thread safe).
+    public static func isPointInLiveSystemDock(_ screenPoint: CGPoint) -> Bool {
+        let metrics: [ScreenMetrics] = DesktopActions.runOnMainSync {
+            NSScreen.screens.map { ScreenMetrics(frame: $0.frame, visibleFrame: $0.visibleFrame) }
+        }
+        return isPointInSystemDock(screenPoint, screens: metrics)
+    }
+
+    /// Resolves the live CG-coordinate full bounds and visible bounds for the screen matching `displayRect`.
+    public static func liveScreenCGMetrics(for displayRect: CGRect) -> (screenCG: CGRect, visibleCG: CGRect)? {
+        let metrics: [ScreenMetrics] = DesktopActions.runOnMainSync {
+            NSScreen.screens.map { ScreenMetrics(frame: $0.frame, visibleFrame: $0.visibleFrame) }
+        }
+        guard !metrics.isEmpty else { return nil }
+        let primary = metrics.first(where: { $0.frame.origin == .zero }) ?? metrics[0]
+        let primaryHeight = primary.frame.height
+        let center = CGPoint(x: displayRect.midX, y: displayRect.midY)
+        for s in metrics {
+            let screenCG = appKitRectToCG(s.frame, primaryScreenHeight: primaryHeight)
+            if screenCG.contains(center) || screenCG.intersection(displayRect).width >= 100 {
+                let visibleCG = appKitRectToCG(s.visibleFrame, primaryScreenHeight: primaryHeight)
+                return (screenCG, visibleCG)
+            }
+        }
+        return nil
+    }
+
     /// Maps a screen-space rectangle into clamped screenshot image pixel coordinates.
     public static func screenRectToImageRect(_ screenRect: CGRect, geometry: DisplayGeometry) -> CGRect? {
         let clipped = screenRect.intersection(geometry.screenRect)
@@ -80,21 +203,32 @@ public enum ElementGrounder {
         escalate: Bool = false,
         excludeCoords: [CGPoint] = [],
         cloudGrounder: CloudGrounder? = nil,
-        telemetry: TelemetryLogger = .shared
+        telemetry: TelemetryLogger = .shared,
+        groundScreenshot: String? = nil,
+        dockCheck: (@Sendable (CGPoint) -> Bool)? = nil
     ) async -> GroundedPoint? {
         let t0 = CFAbsoluteTimeGetCurrent()
+        let checkDock: @Sendable (CGPoint) -> Bool = dockCheck ?? { isPointInLiveSystemDock($0) }
+        let activeWindowScreenRect = AXInspector.shared.activeWindowFrame(pid: pid)
 
         // 0. Direct element_id or "#12" shorthand (unless explicitly escalating to visual VLM)
         if !escalate, let id = elementID ?? parseHashID(target) {
             if let el = AXInspector.shared.cachedElement(byID: id) {
                 let pt = CGPoint(x: el.frame.midX, y: el.frame.midY)
+                let imgPt = frame.geometry.toImage(screenX: pt.x, screenY: pt.y)
                 telemetry.logGrounding(
                     target: target ?? "#\(id)",
                     source: "ax:#\(id)",
                     ms: (CFAbsoluteTimeGetCurrent() - t0) * 1000.0,
                     ok: true,
-                    x: pt.x,
-                    y: pt.y
+                    x: imgPt.x,
+                    y: imgPt.y,
+                    screenX: pt.x,
+                    screenY: pt.y,
+                    activeWindow: activeWindowScreenRect,
+                    activeWindowKnown: true,
+                    inDock: checkDock(pt),
+                    screenshot: groundScreenshot
                 )
                 return GroundedPoint(screenPoint: pt, bounds: el.frame, source: "ax:#\(id)")
             }
@@ -103,6 +237,20 @@ public enum ElementGrounder {
         // 1. Direct coordinates if provided without target
         if !escalate, let rx = rawX, let ry = rawY, (target == nil || target!.isEmpty) {
             let pt = frame.geometry.toScreen(imgX: rx, imgY: ry)
+            telemetry.logGrounding(
+                target: "coords",
+                source: "coords",
+                ms: (CFAbsoluteTimeGetCurrent() - t0) * 1000.0,
+                ok: true,
+                x: rx,
+                y: ry,
+                screenX: pt.x,
+                screenY: pt.y,
+                activeWindow: activeWindowScreenRect,
+                activeWindowKnown: true,
+                inDock: checkDock(pt),
+                screenshot: groundScreenshot
+            )
             return GroundedPoint(screenPoint: pt, bounds: nil, source: "coords")
         }
 
@@ -116,7 +264,6 @@ public enum ElementGrounder {
             }
             return AXInspector.shared.frontmostApp().name
         }()
-        let activeWindowScreenRect = AXInspector.shared.activeWindowFrame(pid: pid)
         let activeWindowImgRect = activeWindowScreenRect.flatMap { screenRectToImageRect($0, geometry: frame.geometry) }
 
         // Escalated path: bypass local guesses and go directly to Cloud VLM with 2.5x zoom refine + excludeCoords
@@ -128,7 +275,11 @@ public enum ElementGrounder {
                 excludeCoords: excludeCoords,
                 frontmostApp: resolvedAppName,
                 activeWindowImageRect: activeWindowImgRect,
-                telemetry: telemetry
+                telemetry: telemetry,
+                geometry: frame.geometry,
+                activeWindowScreenRect: activeWindowScreenRect,
+                dockCheck: checkDock,
+                groundScreenshot: groundScreenshot
             ) {
                 let screenPt = frame.geometry.toScreen(imgX: vlm.imagePoint.x, imgY: vlm.imagePoint.y)
                 let src = vlm.refined ? "cloud-vlm-zoom:\(vlm.deployment)" : "cloud-vlm:\(vlm.deployment)"
@@ -155,13 +306,20 @@ public enum ElementGrounder {
             excludeScreenPoints: screenExcludes
         ) {
             let pt = CGPoint(x: bestAX.frame.midX, y: bestAX.frame.midY)
+            let imgPt = frame.geometry.toImage(screenX: pt.x, screenY: pt.y)
             telemetry.logGrounding(
                 target: query,
                 source: "ax:\(bestAX.role)",
                 ms: (CFAbsoluteTimeGetCurrent() - t0) * 1000.0,
                 ok: true,
-                x: pt.x,
-                y: pt.y
+                x: imgPt.x,
+                y: imgPt.y,
+                screenX: pt.x,
+                screenY: pt.y,
+                activeWindow: activeWindowScreenRect,
+                activeWindowKnown: true,
+                inDock: checkDock(pt),
+                screenshot: groundScreenshot
             )
             return GroundedPoint(
                 screenPoint: pt,
@@ -190,8 +348,14 @@ public enum ElementGrounder {
                 source: "vision-ocr",
                 ms: (CFAbsoluteTimeGetCurrent() - t0) * 1000.0,
                 ok: true,
-                x: screenPt.x,
-                y: screenPt.y
+                x: bestOCR.center.x,
+                y: bestOCR.center.y,
+                screenX: screenPt.x,
+                screenY: screenPt.y,
+                activeWindow: activeWindowScreenRect,
+                activeWindowKnown: true,
+                inDock: checkDock(screenPt),
+                screenshot: groundScreenshot
             )
             return GroundedPoint(screenPoint: screenPt, bounds: screenBounds, source: "vision-ocr")
         }
@@ -206,7 +370,11 @@ public enum ElementGrounder {
                 excludeCoords: excludeCoords,
                 frontmostApp: resolvedAppName,
                 activeWindowImageRect: activeWindowImgRect,
-                telemetry: telemetry
+                telemetry: telemetry,
+                geometry: frame.geometry,
+                activeWindowScreenRect: activeWindowScreenRect,
+                dockCheck: checkDock,
+                groundScreenshot: groundScreenshot
             ) {
                 let screenPt = frame.geometry.toScreen(imgX: vlm.imagePoint.x, imgY: vlm.imagePoint.y)
                 let src = vlm.refined ? "cloud-vlm-zoom:\(vlm.deployment)" : "cloud-vlm:\(vlm.deployment)"
@@ -217,6 +385,20 @@ public enum ElementGrounder {
         // 5. Fallback to raw coordinates if model passed both target and x/y
         if let rx = rawX, let ry = rawY {
             let pt = frame.geometry.toScreen(imgX: rx, imgY: ry)
+            telemetry.logGrounding(
+                target: query,
+                source: "coords-fallback",
+                ms: (CFAbsoluteTimeGetCurrent() - t0) * 1000.0,
+                ok: true,
+                x: rx,
+                y: ry,
+                screenX: pt.x,
+                screenY: pt.y,
+                activeWindow: activeWindowScreenRect,
+                activeWindowKnown: true,
+                inDock: checkDock(pt),
+                screenshot: groundScreenshot
+            )
             return GroundedPoint(screenPoint: pt, bounds: nil, source: "coords-fallback")
         }
 
@@ -225,6 +407,9 @@ public enum ElementGrounder {
             source: "miss",
             ms: (CFAbsoluteTimeGetCurrent() - t0) * 1000.0,
             ok: false,
+            activeWindow: activeWindowScreenRect,
+            activeWindowKnown: true,
+            screenshot: groundScreenshot,
             escalate: escalate
         )
         return nil
