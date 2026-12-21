@@ -11,17 +11,32 @@ import ctypes
 import io
 import math
 import os
+import re
 import subprocess
 import tempfile
 import time
 from dataclasses import dataclass
+from typing import Any
 
 import Quartz
-from AppKit import NSRunningApplication
+from AppKit import (
+    NSApplicationActivateAllWindows,
+    NSApplicationActivateIgnoringOtherApps,
+    NSPasteboard,
+    NSPasteboardItem,
+    NSPasteboardTypeString,
+    NSRunningApplication,
+    NSWorkspace,
+)
+from Foundation import NSData
 from PIL import Image
+
+from . import safety
 
 MAX_WIDTH = int(os.environ.get("SKYDIVE_MAX_WIDTH", "960"))
 JPEG_QUALITY = int(os.environ.get("SKYDIVE_JPEG_QUALITY", "64"))
+_PASTE_LENGTH_THRESHOLD = 20
+_PASTE_SETTLE_S = 0.08
 
 _AS = ctypes.cdll.LoadLibrary(
     "/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices"
@@ -110,9 +125,78 @@ def permissions() -> dict:
     }
 
 
+def prompt_accessibility() -> bool:
+    """Trigger the macOS Accessibility prompt if needed and return current trust status."""
+    try:
+        import ApplicationServices as AS
+
+        return bool(AS.AXIsProcessTrustedWithOptions({AS.kAXTrustedCheckOptionPrompt: True}))
+    except Exception:  # noqa: BLE001 - safe fallback if PyObjC ApplicationServices unavailable
+        return permissions()["accessibility"]
+
+
+def require_accessibility() -> None:
+    """Raise safety.Blocked if this process lacks macOS Accessibility permission."""
+    if not permissions()["accessibility"]:
+        raise safety.Blocked(
+            "permission.accessibility",
+            "macOS Accessibility permission is not granted for this process. "
+            "Enable it in System Settings → Privacy & Security → Accessibility "
+            "and restart Copilot Skydive.",
+        )
+
+
 def secure_input_enabled() -> bool:
     """True while a password field (or similar) holds Secure Event Input."""
     return bool(_CARBON.IsSecureEventInputEnabled())
+
+
+def _display_index_for(x: float, y: float, ds: list[tuple[float, float, float, float]]) -> int:
+    for idx, d in enumerate(ds):
+        if d[0] <= x < d[0] + d[2] and d[1] <= y < d[1] + d[3]:
+            return idx
+    return 0
+
+
+def list_windows() -> list[dict[str, Any]]:
+    """List on-screen normal (layer 0) windows with owner, bundle ID, bounds, and display index."""
+    opts = Quartz.kCGWindowListOptionOnScreenOnly | Quartz.kCGWindowListExcludeDesktopElements
+    raw_windows = Quartz.CGWindowListCopyWindowInfo(opts, Quartz.kCGNullWindowID) or []
+    ds = displays()
+    bundle_cache: dict[int, str] = {}
+    out: list[dict[str, Any]] = []
+    for w in raw_windows:
+        if w.get("kCGWindowLayer", 1) != 0:
+            continue
+        name = str(w.get("kCGWindowOwnerName", "") or "")
+        if not name.strip():
+            continue
+        b = w.get("kCGWindowBounds")
+        if not b:
+            continue
+        bx = float(b.get("X", 0.0))
+        by = float(b.get("Y", 0.0))
+        bw = float(b.get("Width", 0.0))
+        bh = float(b.get("Height", 0.0))
+        if bw <= 0 or bh <= 0:
+            continue
+        pid = int(w.get("kCGWindowOwnerPID", 0))
+        if pid not in bundle_cache:
+            app = NSRunningApplication.runningApplicationWithProcessIdentifier_(pid) if pid else None
+            bundle_cache[pid] = (
+                str(app.bundleIdentifier()) if app and app.bundleIdentifier() else ""
+            )
+        cx, cy = bx + bw / 2.0, by + bh / 2.0
+        out.append({
+            "name": name,
+            "bundle_id": bundle_cache[pid],
+            "pid": pid,
+            "window_title": str(w.get("kCGWindowName", "") or ""),
+            "window_id": int(w.get("kCGWindowNumber", 0)),
+            "bounds": (bx, by, bw, bh),
+            "display_index": _display_index_for(cx, cy, ds),
+        })
+    return out
 
 
 def frontmost_app() -> dict:
@@ -237,6 +321,7 @@ def _glide(x: float, y: float, ev_type=Quartz.kCGEventMouseMoved, button=Quartz.
 
 
 def move(x: float, y: float) -> None:
+    require_accessibility()
     _glide(x, y)
 
 
@@ -254,6 +339,7 @@ def restore_cursor(x: float, y: float) -> None:
 
 
 def click(x: float, y: float, button: str = "left", count: int = 1, modifiers: list[str] | None = None) -> None:
+    require_accessibility()
     down_t, up_t, _, btn = _BUTTONS[button]
     flags = _mod_flags(modifiers or [])
     _glide(x, y)
@@ -272,6 +358,7 @@ def click(x: float, y: float, button: str = "left", count: int = 1, modifiers: l
 
 
 def drag(points: list[tuple[float, float]], button: str = "left") -> None:
+    require_accessibility()
     down_t, up_t, drag_t, btn = _BUTTONS[button]
     _glide(*points[0])
     _post(Quartz.CGEventCreateMouseEvent(None, down_t, points[0], btn))
@@ -284,6 +371,7 @@ def drag(points: list[tuple[float, float]], button: str = "left") -> None:
 
 def scroll(x: float, y: float, dx: int = 0, dy: int = 0) -> None:
     """dy > 0 scrolls DOWN (content moves up), dx > 0 scrolls RIGHT. Units: screen points."""
+    require_accessibility()
     cx, cy = cursor()
     if math.hypot(x - cx, y - cy) > 12.0:
         _glide(x, y)
@@ -340,6 +428,7 @@ def _mod_flags(mods: list[str]) -> int:
 
 def press(combo: str) -> None:
     """Key chord like 'cmd+l', 'cmd+shift+4', 'return', 'down'."""
+    require_accessibility()
     parts = [p for p in combo.replace(" ", "").lower().split("+") if p]
     if not parts:
         raise ValueError("empty key combo")
@@ -363,15 +452,53 @@ def press(combo: str) -> None:
     time.sleep(0.015)
 
 
-def type_text(text: str) -> None:
-    """Types arbitrary Unicode (CJK, emoji) independent of the active keyboard layout."""
-    for ch in text:
-        if ch == "\n":
-            press("return")
-            continue
-        if ch == "\t":
-            press("tab")
-            continue
+def _snapshot_pasteboard(pb) -> tuple[list[dict[Any, bytes]], str | None]:
+    saved_items: list[dict[Any, bytes]] = []
+    items_fn = getattr(pb, "pasteboardItems", None)
+    if callable(items_fn):
+        for item in items_fn() or []:
+            entry: dict[Any, bytes] = {}
+            for ptype in item.types() or []:
+                data = item.dataForType_(ptype)
+                if data is not None:
+                    entry[ptype] = bytes(data)
+            if entry:
+                saved_items.append(entry)
+    fallback_str: str | None = pb.stringForType_(NSPasteboardTypeString)
+    return saved_items, fallback_str
+
+
+def _restore_pasteboard(pb, saved_items: list[dict[Any, bytes]], fallback_str: str | None) -> None:
+    pb.clearContents()
+    if saved_items:
+        restored = []
+        for entry in saved_items:
+            item = NSPasteboardItem.alloc().init()
+            for ptype, raw in entry.items():
+                item.setData_forType_(NSData.dataWithBytes_length_(raw, len(raw)), ptype)
+            restored.append(item)
+        ok = pb.writeObjects_(restored)
+        if ok is False and fallback_str is not None:
+            pb.clearContents()
+            pb.setString_forType_(fallback_str, NSPasteboardTypeString)
+    elif fallback_str is not None:
+        pb.setString_forType_(fallback_str, NSPasteboardTypeString)
+
+
+def _paste_segment(segment: str) -> None:
+    pb = NSPasteboard.generalPasteboard()
+    saved_items, fallback_str = _snapshot_pasteboard(pb)
+    try:
+        pb.clearContents()
+        pb.setString_forType_(segment, NSPasteboardTypeString)
+        press("cmd+v")
+        time.sleep(_PASTE_SETTLE_S)
+    finally:
+        _restore_pasteboard(pb, saved_items, fallback_str)
+
+
+def _type_unicode(segment: str) -> None:
+    for ch in segment:
         n = len(ch.encode("utf-16-le")) // 2
         for down in (True, False):
             ev = Quartz.CGEventCreateKeyboardEvent(None, 0, down)
@@ -380,7 +507,158 @@ def type_text(text: str) -> None:
         time.sleep(0.002)
 
 
+def type_text(text: str) -> None:
+    """Types arbitrary Unicode (CJK, emoji) reliably across native and Electron/WebView apps.
+
+    Uses clipboard paste with backup/restore for non-ASCII or long segments (>20 chars) unless
+    SKYDIVE_PASTE_INPUT=0, while preserving '\\n' -> Return and '\\t' -> Tab semantics.
+    """
+    require_accessibility()
+    if not text:
+        return
+    paste_mode = os.environ.get("SKYDIVE_PASTE_INPUT", "1").strip().lower()
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    for part in re.split(r"([\n\t])", normalized):
+        if not part:
+            continue
+        if part == "\n":
+            press("return")
+            continue
+        if part == "\t":
+            press("tab")
+            continue
+        should_paste = paste_mode != "0" and (
+            paste_mode == "always"
+            or not part.isascii()
+            or len(part) > _PASTE_LENGTH_THRESHOLD
+        )
+        if should_paste:
+            _paste_segment(part)
+        else:
+            _type_unicode(part)
+
+
 # --------------------------------------------------------------------------- apps
+
+
+def _find_running_app(app_name: str):
+    needle = app_name.strip().lower()
+    if not needle:
+        return None
+    apps = NSWorkspace.sharedWorkspace().runningApplications() or []
+    exact: list[tuple[int, int, Any]] = []
+    partial: list[tuple[int, Any]] = []
+    for app in apps:
+        name = str(app.localizedName() or "").lower()
+        bid = str(app.bundleIdentifier() or "").lower()
+        bundle_name = ""
+        bundle_fn = getattr(app, "bundleURL", None)
+        url = bundle_fn() if callable(bundle_fn) else None
+        if url is not None:
+            comp_fn = getattr(url, "lastPathComponent", None)
+            if callable(comp_fn):
+                bundle_name = str(comp_fn() or "").lower().removesuffix(".app")
+        pol_fn = getattr(app, "activationPolicy", None)
+        policy = int(pol_fn()) if callable(pol_fn) else 0
+        if needle in (name, bid, bundle_name):
+            exact.append((policy, len(bid), app))
+        elif policy == 0 and (needle in name or needle in bid or needle in bundle_name):
+            partial.append((len(name or bundle_name), app))
+    if exact:
+        exact.sort(key=lambda item: (item[0], item[1]))
+        return exact[0][2]
+    if partial:
+        partial.sort(key=lambda item: item[0])
+        return partial[0][1]
+    return None
+
+
+def _raise_ax_window(pid: int, title_contains: str) -> str | None:
+    try:
+        import ApplicationServices as AS
+    except Exception:  # noqa: BLE001
+        return None
+    needle = title_contains.lower()
+    ax_app = AS.AXUIElementCreateApplication(pid)
+    try:
+        AS.AXUIElementSetMessagingTimeout(ax_app, 1.0)
+    except Exception:  # noqa: BLE001
+        pass
+    err, wins = AS.AXUIElementCopyAttributeValue(ax_app, "AXWindows", None)
+    if err != 0 or not wins:
+        return None
+    for win in wins:
+        t_err, title = AS.AXUIElementCopyAttributeValue(win, "AXTitle", None)
+        if t_err == 0 and title and needle in str(title).lower():
+            try:
+                m_err, minimized = AS.AXUIElementCopyAttributeValue(win, "AXMinimized", None)
+                if m_err == 0 and minimized:
+                    AS.AXUIElementSetAttributeValue(win, "AXMinimized", False)
+            except Exception:  # noqa: BLE001
+                pass
+            AS.AXUIElementPerformAction(win, "AXRaise")
+            AS.AXUIElementSetAttributeValue(win, "AXMain", True)
+            return str(title)
+    return None
+
+
+def focus_window(app_name: str, title_contains: str | None = None) -> dict[str, Any]:
+    """Activate a running app (or launch it) and optionally raise a window matching title_contains."""
+    if not app_name or not app_name.strip():
+        raise ValueError("app_name must not be empty")
+    app = _find_running_app(app_name)
+    if app is None:
+        open_app(app_name)
+        time.sleep(0.15)
+        app = _find_running_app(app_name)
+
+    matched_title: str | None = None
+    pid = 0
+    if app is not None:
+        pid = int(app.processIdentifier())
+        unhide_fn = getattr(app, "unhide", None)
+        hidden_fn = getattr(app, "isHidden", None)
+        if callable(hidden_fn) and callable(unhide_fn) and hidden_fn():
+            unhide_fn()
+        if title_contains and permissions()["accessibility"]:
+            matched_title = _raise_ax_window(pid, title_contains)
+        opts = (
+            NSApplicationActivateIgnoringOtherApps
+            if matched_title is not None
+            else (NSApplicationActivateIgnoringOtherApps | NSApplicationActivateAllWindows)
+        )
+        app.activateWithOptions_(opts)
+        time.sleep(0.1)
+
+    front = frontmost_app()
+    if pid and front.get("pid") == pid:
+        if matched_title and not front.get("window_title"):
+            front = dict(front, window_title=matched_title)
+        return front
+    if matched_title is not None and app is not None:
+        bounds = None
+        for w in list_windows():
+            if w["pid"] == pid and title_contains and title_contains.lower() in w["window_title"].lower():
+                bounds = w["bounds"]
+                break
+        return {
+            "name": str(app.localizedName() or app_name),
+            "bundle_id": str(app.bundleIdentifier() or ""),
+            "pid": pid,
+            "window_title": matched_title,
+            "bounds": bounds,
+        }
+    if front.get("pid"):
+        return front
+    if app is not None:
+        return {
+            "name": str(app.localizedName() or app_name),
+            "bundle_id": str(app.bundleIdentifier() or ""),
+            "pid": pid,
+            "window_title": matched_title or "",
+            "bounds": None,
+        }
+    return front
 
 
 def open_app(name: str) -> None:
