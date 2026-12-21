@@ -532,13 +532,14 @@ final class UILayoutAndAppearanceTests: XCTestCase {
         state.isTextComposing = false
         state.lastError = nil
 
-        // Idle state stays identically minimal (pure orb, no legacy wide bar or 3-chip micro-bar) regardless of isExpanded
+        // Idle state stays identically minimal and reserves fixed hoverContentWidth on NSPanel
+        // (transparent wings click through) so hovering NEVER resizes/moves the panel or flickers.
         state.isExpanded = true
         let idleExpandedSize = ComposerPanelController.panelSize(for: state, isHovering: false)
         state.isExpanded = false
         let idleCollapsedSize = ComposerPanelController.panelSize(for: state, isHovering: false)
         XCTAssertEqual(idleExpandedSize, idleCollapsedSize)
-        XCTAssertEqual(idleExpandedSize.width, m.orbContentSize.width + m.padX * 2, accuracy: 0.5)
+        XCTAssertEqual(idleExpandedSize.width, m.hoverContentWidth + m.padX * 2, accuracy: 0.5)
         XCTAssertEqual(idleExpandedSize.height, m.orbContentSize.height + m.padTop + m.padBottom, accuracy: 0.5)
 
         // Active Listening / Working grows only to fit the compact micro status pill underneath
@@ -628,29 +629,24 @@ final class UILayoutAndAppearanceTests: XCTestCase {
         )
         XCTAssertFalse(composingHover.showsMicroControls)
 
-        // Controller expands symmetrically for hover controls and shrinks back with zero center drift
+        // Controller keeps NSPanel frame 100% invariant on hover enter/exit (zero resize/move -> zero NSTrackingArea flicker)
         let state = AppState()
         state.phase = .idle
         let controller = ComposerPanelController(state: state)
-        let baselineMidX = controller.panelFrame.midX
-        let baselineMaxY = controller.panelFrame.maxY
-        let baselineWidth = controller.panelFrame.width
-
-        controller.setHoveringForTesting(true)
-        XCTAssertTrue(controller.isHoveringControls)
+        let baselineFrame = controller.panelFrame
         XCTAssertEqual(
-            controller.panelFrame.width,
+            baselineFrame.width,
             ComposerPanelController.Metrics.hoverContentWidth + ComposerPanelController.Metrics.padX * 2,
             accuracy: 0.5
         )
-        XCTAssertEqual(controller.panelFrame.midX, baselineMidX, accuracy: 0.5)
-        XCTAssertEqual(controller.panelFrame.maxY, baselineMaxY, accuracy: 0.5)
+
+        controller.setHoveringForTesting(true)
+        XCTAssertTrue(controller.isHoveringControls)
+        XCTAssertEqual(controller.panelFrame, baselineFrame)
 
         controller.setHoveringForTesting(false)
         XCTAssertFalse(controller.isHoveringControls)
-        XCTAssertEqual(controller.panelFrame.width, baselineWidth, accuracy: 0.5)
-        XCTAssertEqual(controller.panelFrame.midX, baselineMidX, accuracy: 0.5)
-        XCTAssertEqual(controller.panelFrame.maxY, baselineMaxY, accuracy: 0.5)
+        XCTAssertEqual(controller.panelFrame, baselineFrame)
     }
 
     @MainActor
@@ -755,7 +751,7 @@ final class UILayoutAndAppearanceTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(releaseFocusCount, 1)
         XCTAssertEqual(
             controller.panelFrame.width,
-            ComposerPanelController.Metrics.orbContentSize.width + ComposerPanelController.Metrics.padX * 2,
+            ComposerPanelController.Metrics.hoverContentWidth + ComposerPanelController.Metrics.padX * 2,
             accuracy: 0.5
         )
         XCTAssertEqual(controller.panelFrame.midX, preSubmitMidX, accuracy: 0.5)

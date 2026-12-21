@@ -51,6 +51,17 @@ internal final class HUDHoverCoordinator: ObservableObject {
         }
     }
 
+    /// Secondary hover zones (close '×' and side micro-controls) keep hover active once the pointer
+    /// has entered via the orb, without allowing invisible side wings to wake hover at rest.
+    func setSecondaryZone(_ zone: String, hovering: Bool) {
+        if hovering {
+            guard isHovering else { return }
+            setZone(zone, hovering: true)
+        } else {
+            setZone(zone, hovering: false)
+        }
+    }
+
     func setHoveringImmediately(_ hovering: Bool) {
         dismissWorkItem?.cancel()
         dismissWorkItem = nil
@@ -435,8 +446,7 @@ public final class ComposerPanelController {
                 .map { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
                 .removeDuplicates()
                 .map { _ in () }
-                .eraseToAnyPublisher(),
-            hoverCoordinator.$isHovering.removeDuplicates().map { _ in () }.eraseToAnyPublisher()
+                .eraseToAnyPublisher()
         )
         .sink { [weak self] in
             Task { @MainActor [weak self] in
@@ -514,6 +524,7 @@ public final class ComposerPanelController {
     }
 
     internal static func panelSize(for state: AppState, isHovering: Bool = false) -> CGSize {
+        _ = isHovering
         let statusPill = NativeHUDStatusPillPresentation.resolve(for: state)
         let pillExtraHeight: CGFloat = statusPill != nil
             ? (Metrics.statusPillTopSpacing + Metrics.statusPillHeight)
@@ -526,10 +537,9 @@ public final class ComposerPanelController {
                 height: Metrics.composingHeight + pillExtraHeight
             )
         } else {
-            var width = Metrics.orbContentSize.width
-            if isHovering {
-                width = max(width, Metrics.hoverContentWidth)
-            }
+            // Keep NSPanel width >= hoverContentWidth at all times (transparent wings click through)
+            // so hovering over the orb NEVER resizes/moves the panel or resets NSTrackingAreas.
+            var width = max(Metrics.orbContentSize.width, Metrics.hoverContentWidth)
             if let statusPill {
                 let pillWidth = statusPill.requiresExpandedWidth
                     ? Metrics.statusPillExpandedWidth
@@ -1003,15 +1013,13 @@ private struct NativeFloatingOrbRow: View {
         let primaryTint: Color? = hoverUI.primaryActionIsInterrupt
             ? palette.accentCoral
             : (hoverUI.primaryActionIsLit ? palette.accentCyan : (hoverUI.primaryActionIsMuted ? palette.accentAmber : nil))
-        let rowWidth: CGFloat = hoverUI.showsMicroControls
-            ? ComposerPanelController.Metrics.hoverContentWidth
-            : ComposerPanelController.Metrics.orbContentSize.width
+        let showControls = hoverUI.showsMicroControls
 
         ZStack {
             // Centered 46pt Liquid Glass Floating Orb — strictly locked to horizontal center (midX)
             NativeFloatingOrbView(
                 state: state,
-                isHovered: hoverUI.showsMicroControls,
+                isHovered: showControls,
                 dragBridge: dragBridge,
                 onOrbHoverChange: { hovering in
                     hoverCoordinator.setZone("orb", hovering: hovering)
@@ -1021,86 +1029,92 @@ private struct NativeFloatingOrbRow: View {
                 }
             )
 
-            // Top-left 18pt dismiss '×' micro-button — hidden at rest, fades in on hover
-            if hoverUI.showsMicroControls {
-                Button {
-                    hoverCoordinator.reset()
-                    CollapsedOrbStyle.handleCloseTap(state: state)
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 8.5, weight: .bold))
-                        .foregroundStyle(isCloseHovering ? palette.primaryText : palette.iconPrimary)
-                        .frame(
-                            width: CollapsedOrbStyle.closeButtonDimension,
-                            height: CollapsedOrbStyle.closeButtonDimension
-                        )
-                        .background(
-                            Circle()
-                                .fill(
-                                    palette.isDark
-                                        ? Color(white: 0.18, opacity: isCloseHovering ? 0.92 : 0.72)
-                                        : Color.white.opacity(isCloseHovering ? 0.96 : 0.86)
-                                )
-                                .overlay(
-                                    Circle()
-                                        .strokeBorder(palette.controlBorder, lineWidth: 0.75)
-                                )
-                                .shadow(color: palette.contactShadowColor, radius: 3, y: 1)
-                        )
-                }
-                .buttonStyle(.plain)
-                .contentShape(Circle())
-                .offset(x: -17, y: -17)
-                .scaleEffect(isCloseHovering ? 1.08 : 1.0)
-                .transition(.scale(scale: 0.7).combined(with: .opacity))
-                .onHover { hovering in
-                    withAnimation(.easeOut(duration: 0.12)) {
-                        isCloseHovering = hovering
-                    }
-                    hoverCoordinator.setZone("close", hovering: hovering)
-                }
-                .help("隐藏悬浮球")
-
-                // Left micro-control: Voice toggle or Interrupt when busy
-                HoverMicroCircleButton(
-                    systemName: hoverUI.primaryActionSystemName,
-                    tint: primaryTint,
-                    isProminentTint: hoverUI.primaryActionIsLit,
-                    helpText: hoverUI.primaryActionHelpText,
-                    onHoverChanged: { hovering in
-                        hoverCoordinator.setZone("left", hovering: hovering)
-                    }
-                ) {
-                    if hoverUI.primaryActionIsInterrupt {
-                        state.onInterrupt?()
-                    } else {
-                        VoiceMicButtonPresentation.handleVoiceButtonTap(state: state)
-                    }
-                }
-                .offset(x: -sideOffset, y: 0)
-                .transition(.scale(scale: 0.72).combined(with: .opacity))
-
-                // Right micro-control: Inline text composer (⌥K)
-                HoverMicroCircleButton(
-                    systemName: "keyboard",
-                    tint: nil,
-                    isProminentTint: false,
-                    helpText: "键入文字指令 (⌥K)",
-                    onHoverChanged: { hovering in
-                        hoverCoordinator.setZone("right", hovering: hovering)
-                    }
-                ) {
-                    hoverCoordinator.reset()
-                    withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
-                        VoiceMicButtonPresentation.handleKeyboardButtonTap(state: state)
-                    }
-                }
-                .offset(x: sideOffset, y: 0)
-                .transition(.scale(scale: 0.72).combined(with: .opacity))
+            // Top-left 18pt dismiss '×' micro-button — permanently mounted with stable geometry (zero tracking-area thrash)
+            Button {
+                hoverCoordinator.reset()
+                CollapsedOrbStyle.handleCloseTap(state: state)
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 8.5, weight: .bold))
+                    .foregroundStyle(isCloseHovering ? palette.primaryText : palette.iconPrimary)
+                    .frame(
+                        width: CollapsedOrbStyle.closeButtonDimension,
+                        height: CollapsedOrbStyle.closeButtonDimension
+                    )
+                    .background(
+                        Circle()
+                            .fill(
+                                palette.isDark
+                                    ? Color(white: 0.18, opacity: isCloseHovering ? 0.92 : 0.72)
+                                    : Color.white.opacity(isCloseHovering ? 0.96 : 0.86)
+                            )
+                            .overlay(
+                                Circle()
+                                    .strokeBorder(palette.controlBorder, lineWidth: 0.75)
+                            )
+                            .shadow(color: palette.contactShadowColor, radius: 3, y: 1)
+                    )
             }
+            .buttonStyle(.plain)
+            .contentShape(Circle())
+            .offset(x: -17, y: -17)
+            .scaleEffect(showControls ? (isCloseHovering ? 1.08 : 1.0) : 0.76)
+            .opacity(showControls ? 1 : 0)
+            .allowsHitTesting(showControls)
+            .onHover { hovering in
+                withAnimation(.easeOut(duration: 0.12)) {
+                    isCloseHovering = showControls && hovering
+                }
+                hoverCoordinator.setSecondaryZone("close", hovering: hovering)
+            }
+            .help("隐藏悬浮球")
+
+            // Left micro-control: Voice toggle or Interrupt when busy
+            HoverMicroCircleButton(
+                systemName: hoverUI.primaryActionSystemName,
+                tint: primaryTint,
+                isProminentTint: hoverUI.primaryActionIsLit,
+                helpText: hoverUI.primaryActionHelpText,
+                onHoverChanged: { hovering in
+                    hoverCoordinator.setSecondaryZone("left", hovering: hovering)
+                }
+            ) {
+                if hoverUI.primaryActionIsInterrupt {
+                    state.onInterrupt?()
+                } else {
+                    VoiceMicButtonPresentation.handleVoiceButtonTap(state: state)
+                }
+            }
+            .offset(x: -sideOffset, y: 0)
+            .scaleEffect(showControls ? 1.0 : 0.76)
+            .opacity(showControls ? 1 : 0)
+            .allowsHitTesting(showControls)
+
+            // Right micro-control: Inline text composer (⌥K)
+            HoverMicroCircleButton(
+                systemName: "keyboard",
+                tint: nil,
+                isProminentTint: false,
+                helpText: "键入文字指令 (⌥K)",
+                onHoverChanged: { hovering in
+                    hoverCoordinator.setSecondaryZone("right", hovering: hovering)
+                }
+            ) {
+                hoverCoordinator.reset()
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
+                    VoiceMicButtonPresentation.handleKeyboardButtonTap(state: state)
+                }
+            }
+            .offset(x: sideOffset, y: 0)
+            .scaleEffect(showControls ? 1.0 : 0.76)
+            .opacity(showControls ? 1 : 0)
+            .allowsHitTesting(showControls)
         }
-        .frame(width: rowWidth, height: ComposerPanelController.Metrics.orbContentSize.height)
-        .animation(.spring(response: 0.22, dampingFraction: 0.82), value: hoverUI.showsMicroControls)
+        .frame(
+            width: ComposerPanelController.Metrics.hoverContentWidth,
+            height: ComposerPanelController.Metrics.orbContentSize.height
+        )
+        .animation(.spring(response: 0.22, dampingFraction: 0.82), value: showControls)
         .onDisappear {
             isCloseHovering = false
         }
