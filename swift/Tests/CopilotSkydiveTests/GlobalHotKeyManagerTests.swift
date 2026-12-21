@@ -331,9 +331,6 @@ final class GlobalHotKeyManagerTests: XCTestCase {
         XCTAssertNotNil(registered["cg_event_tap_active"] as? Bool)
         XCTAssertNotNil(registered["ax_trusted"] as? Bool)
         XCTAssertNotNil(registered["carbon_registered_count"] as? Int)
-        let loggedBindings = try XCTUnwrap(registered["bindings"] as? [[String: Any]])
-        XCTAssertEqual(loggedBindings.count, 1)
-        XCTAssertEqual(loggedBindings.first?["label"] as? String, "⌥⇧Space")
 
         let triggered = try XCTUnwrap(events.first(where: { ($0["name"] as? String) == "hotkey.triggered" }))
         XCTAssertEqual(triggered["source"] as? String, "cg_event_tap")
@@ -341,146 +338,10 @@ final class GlobalHotKeyManagerTests: XCTestCase {
         XCTAssertEqual(triggered["label"] as? String, "⌥⇧Space")
     }
 
-    // MARK: - Read-Only Conflict Detection
-
-    func testConflictDetectorIdentifiesSymbolicRaycastAndClaudeConflicts() {
-        let optSpace = GlobalHotKeyMatcher.Binding(
-            id: 1,
-            keyCode: UInt32(kVK_Space),
-            modifiers: [.maskAlternate],
-            label: "⌥Space"
-        )
-        let cmdShiftK = GlobalHotKeyMatcher.Binding(
-            id: 2,
-            keyCode: UInt32(kVK_ANSI_K),
-            modifiers: [.maskCommand, .maskShift],
-            label: "⇧⌘K"
-        )
-        let optShiftSpace = GlobalHotKeyMatcher.Binding(
-            id: 3,
-            keyCode: UInt32(kVK_Space),
-            modifiers: [.maskAlternate, .maskShift],
-            label: "⌥⇧Space"
-        )
-
-        // Include extra Fn bit (0x20000) as returned by live CopySymbolicHotKeys on F-keys/shortcuts,
-        // plus a disabled matching entry that must be ignored.
-        let snapshot = GlobalHotKeyConflictDetector.EnvironmentSnapshot(
-            symbolicHotKeys: [
-                .init(
-                    keyCode: UInt32(kVK_Space),
-                    carbonModifiers: UInt32(optionKey) | 0x20000,
-                    isEnabled: true
-                ),
-                .init(
-                    keyCode: UInt32(kVK_Space),
-                    carbonModifiers: UInt32(optionKey | shiftKey),
-                    isEnabled: false
-                )
-            ],
-            raycastGlobalHotkey: "Option-49",
-            claudeDesktopShortcut: "CommandOrControl+Shift+K"
-        )
-
-        let conflicts = GlobalHotKeyConflictDetector.detectConflicts(
-            for: [optSpace, cmdShiftK, optShiftSpace],
-            in: snapshot
-        )
-
-        XCTAssertEqual(conflicts.count, 3)
-        XCTAssertTrue(conflicts.contains(where: { $0.bindingID == 1 && $0.source == .macOSSymbolicHotKey }))
-        XCTAssertTrue(conflicts.contains(where: { $0.bindingID == 1 && $0.source == .raycast }))
-        XCTAssertTrue(conflicts.contains(where: { $0.bindingID == 2 && $0.source == .claudeDesktop }))
-        XCTAssertFalse(conflicts.contains(where: { $0.bindingID == 3 }))
-
-        // Verify strict parser handles Unicode / Electron / Raycast forms and rejects bare modifiers
-        let parsedRaycast = GlobalHotKeyConflictDetector.parseRaycastHotKey("Command-Shift-40")
-        XCTAssertEqual(parsedRaycast?.keyCode, UInt32(kVK_ANSI_K))
-        XCTAssertEqual(parsedRaycast?.modifiers, [.maskCommand, .maskShift])
-
-        let parsedUnicode = GlobalHotKeyConflictDetector.parseLauncherShortcut("⌥⇧Space")
-        XCTAssertEqual(parsedUnicode?.keyCode, UInt32(kVK_Space))
-        XCTAssertEqual(parsedUnicode?.modifiers, [.maskAlternate, .maskShift])
-
-        XCTAssertNil(GlobalHotKeyConflictDetector.parseRaycastHotKey("Option-notanumber"))
-        XCTAssertNil(GlobalHotKeyConflictDetector.parseRaycastHotKey("49"))
-        XCTAssertNil(GlobalHotKeyConflictDetector.parseLauncherShortcut("DoubleOption"))
-        XCTAssertNil(GlobalHotKeyConflictDetector.parseLauncherShortcut("Fn"))
-        XCTAssertNil(GlobalHotKeyConflictDetector.parseLauncherShortcut(""))
-        XCTAssertNil(GlobalHotKeyConflictDetector.parseLauncherShortcut("Space"))
-    }
+    // MARK: - Secure Event Input & TIS Input Source Deduplication
 
     @MainActor
-    func testManagerConflictTelemetryAndMenuBarWarningItem() throws {
-        let tmpDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("skydive-hotkey-conflict-\(UUID().uuidString)", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: tmpDir) }
-
-        let telemetry = TelemetryLogger(
-            config: EnvConfig(values: ["SKYDIVE_TELEMETRY": "1"]),
-            directory: tmpDir,
-            enabledOverride: true
-        )
-
-        let conflictSnapshot = GlobalHotKeyConflictDetector.EnvironmentSnapshot(
-            symbolicHotKeys: [],
-            raycastGlobalHotkey: "Option-49",
-            claudeDesktopShortcut: nil
-        )
-
-        let manager = GlobalHotKeyManager(
-            bindings: [
-                GlobalHotKeyMatcher.Binding(
-                    id: 1,
-                    keyCode: UInt32(kVK_Space),
-                    modifiers: [.maskAlternate],
-                    label: "⌥Space"
-                )
-            ],
-            hotKeySignature: 0x54535433, // 'TST3'
-            telemetry: telemetry,
-            conflictSnapshotProvider: { conflictSnapshot },
-            onTrigger: { _ in }
-        )
-
-        manager.start()
-        defer { manager.stop() }
-
-        XCTAssertEqual(manager.detectedConflicts.count, 1)
-        XCTAssertEqual(manager.detectedConflicts.first?.source, .raycast)
-
-        let events = try readTelemetryEvents(from: telemetry)
-        let conflictEvent = try XCTUnwrap(events.first(where: { ($0["name"] as? String) == "hotkey.conflict_detected" }))
-        XCTAssertEqual(conflictEvent["source"] as? String, "raycast")
-        XCTAssertEqual(conflictEvent["owner"] as? String, "Raycast")
-        XCTAssertEqual(conflictEvent["label"] as? String, "⌥Space")
-
-        // Verify MenuBarController non-blocking warning item toggles visibility cleanly
-        let state = AppState()
-        let menuBar = MenuBarController(
-            state: state,
-            config: EnvConfig(values: [:]),
-            onToggleComposer: {},
-            onFocusText: {}
-        )
-        defer { menuBar.stop() }
-
-        menuBar.updateHotKeyConflictMenuItem([])
-        XCTAssertNil(menuBar.hotkeyConflictWarningTitle)
-
-        menuBar.updateHotKeyConflictMenuItem(manager.detectedConflicts)
-        let warningTitle = try XCTUnwrap(menuBar.hotkeyConflictWarningTitle)
-        XCTAssertTrue(warningTitle.contains("热键冲突"))
-        XCTAssertTrue(warningTitle.contains("Raycast"))
-
-        menuBar.updateHotKeyConflictMenuItem([])
-        XCTAssertNil(menuBar.hotkeyConflictWarningTitle)
-    }
-
-    // MARK: - Secure Event Input & TIS Input Source Awareness
-
-    @MainActor
-    func testSecureEventInputAndInputSourceChangeHandling() throws {
+    func testSecureEventInputAndDeduplicatedInputSourceChangeHandling() throws {
         final class MutableBoolBox: @unchecked Sendable {
             var value: Bool
             init(_ value: Bool) { self.value = value }
@@ -509,7 +370,6 @@ final class GlobalHotKeyManagerTests: XCTestCase {
             hotKeySignature: 0x54535434, // 'TST4'
             telemetry: telemetry,
             secureInputCheck: { secureBox.value },
-            conflictSnapshotProvider: { .init() },
             onTrigger: { _ in }
         )
 
@@ -521,8 +381,10 @@ final class GlobalHotKeyManagerTests: XCTestCase {
         // Wake while Secure Event Input is active defers tap recreation instead of thrashing
         manager.handleSystemWake()
 
-        // Input source switch logs TIS identifier and records lastKnownInputSourceID
-        manager.handleInputSourceChanged(overrideInputSourceID: "com.sogou.inputmethod.sogou.pinyin")
+        // Repeated identical TIS notifications (e.g. Sogou Pinyin) update once and emit zero spam telemetry
+        for _ in 0..<25 {
+            manager.handleInputSourceChanged(overrideInputSourceID: "com.sogou.inputmethod.sogou.pinyin")
+        }
         XCTAssertEqual(manager.lastKnownInputSourceID, "com.sogou.inputmethod.sogou.pinyin")
 
         // Leaving Secure Event Input allows normal wake recreation
@@ -539,215 +401,13 @@ final class GlobalHotKeyManagerTests: XCTestCase {
         XCTAssertTrue(contexts.contains("start"))
         XCTAssertTrue(contexts.contains("wake_deferred"))
 
-        let inputEvent = try XCTUnwrap(events.first(where: { ($0["name"] as? String) == "hotkey.input_source_changed" }))
-        XCTAssertEqual(inputEvent["input_source_id"] as? String, "com.sogou.inputmethod.sogou.pinyin")
-        XCTAssertEqual(inputEvent["secure_event_input"] as? Bool, true)
+        let tisSpamEvents = events.filter { ($0["name"] as? String) == "hotkey.input_source_changed" }
+        XCTAssertEqual(tisSpamEvents.count, 0, "Identical TIS notifications must never spam JSONL telemetry")
 
         let wakeReenabled = try XCTUnwrap(events.first(where: {
             ($0["name"] as? String) == "hotkey.tap_reenabled" && ($0["reason"] as? String) == "wake"
         }))
         XCTAssertEqual(wakeReenabled["secure_event_input"] as? Bool, false)
-    }
-
-    // MARK: - Reference-Counted Suspend / Resume
-
-    @MainActor
-    func testSuspendAndResumeReferenceCountingAndSuppression() throws {
-        let tmpDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("skydive-hotkey-suspend-\(UUID().uuidString)", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: tmpDir) }
-
-        let telemetry = TelemetryLogger(
-            config: EnvConfig(values: ["SKYDIVE_TELEMETRY": "1"]),
-            directory: tmpDir,
-            enabledOverride: true
-        )
-
-        var triggeredIDs: [UInt32] = []
-        let manager = GlobalHotKeyManager(
-            bindings: [
-                GlobalHotKeyMatcher.Binding(
-                    id: 1,
-                    keyCode: UInt32(kVK_Space),
-                    modifiers: [.maskAlternate, .maskShift],
-                    label: "⌥⇧Space"
-                )
-            ],
-            hotKeySignature: 0x54535435, // 'TST5'
-            telemetry: telemetry,
-            conflictSnapshotProvider: { .init() },
-            onTrigger: { id in triggeredIDs.append(id) }
-        )
-
-        manager.start()
-        defer { manager.stop() }
-
-        XCTAssertFalse(manager.isSuspended)
-        XCTAssertEqual(manager.suspensionDepth, 0)
-        XCTAssertEqual(manager.carbonRegisteredCount, 1)
-
-        // Nested suspend: 0 -> 1 -> 2
-        manager.suspend()
-        XCTAssertTrue(manager.isSuspended)
-        XCTAssertEqual(manager.suspensionDepth, 1)
-        XCTAssertEqual(manager.carbonRegisteredCount, 0)
-        XCTAssertFalse(manager.isCGEventTapActive)
-
-        manager.suspend()
-        XCTAssertEqual(manager.suspensionDepth, 2)
-
-        // Keystrokes pass through untouched & triggers do not fire while suspended
-        XCTAssertFalse(
-            manager.processKeyDown(
-                keyCode: UInt32(kVK_Space),
-                flags: [.maskAlternate, .maskShift],
-                isAutoRepeat: false
-            )
-        )
-        XCTAssertFalse(
-            manager.processKeyDown(
-                keyCode: UInt32(kVK_Space),
-                flags: [.maskAlternate, .maskShift],
-                isAutoRepeat: true
-            )
-        )
-        manager.deliverTrigger(id: 1, label: "⌥⇧Space", source: .carbon)
-        XCTAssertEqual(triggeredIDs, [])
-
-        // First resume: 2 -> 1 (still suspended)
-        manager.resume()
-        XCTAssertTrue(manager.isSuspended)
-        XCTAssertEqual(manager.suspensionDepth, 1)
-        XCTAssertEqual(manager.carbonRegisteredCount, 0)
-
-        // Final resume: 1 -> 0 (restores Carbon bindings and re-enables triggers)
-        manager.resume()
-        XCTAssertFalse(manager.isSuspended)
-        XCTAssertEqual(manager.suspensionDepth, 0)
-        XCTAssertEqual(manager.carbonRegisteredCount, 1)
-
-        // Extra resume must not underflow
-        manager.resume()
-        XCTAssertEqual(manager.suspensionDepth, 0)
-
-        manager.deliverTrigger(id: 1, label: "⌥⇧Space", source: .carbon)
-        XCTAssertEqual(triggeredIDs, [1])
-
-        let events = try readTelemetryEvents(from: telemetry)
-        XCTAssertEqual(events.filter { ($0["name"] as? String) == "hotkey.suspended" }.count, 1)
-        XCTAssertEqual(events.filter { ($0["name"] as? String) == "hotkey.resumed" }.count, 1)
-    }
-
-    // MARK: - Release Tracking (keyUp + flagsChanged)
-
-    @MainActor
-    func testReleaseTrackingViaKeyUpAndFlagsChanged() async throws {
-        final class FakeClock: @unchecked Sendable {
-            var now: TimeInterval = 50.0
-        }
-
-        let tmpDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("skydive-hotkey-release-\(UUID().uuidString)", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: tmpDir) }
-
-        let telemetry = TelemetryLogger(
-            config: EnvConfig(values: ["SKYDIVE_TELEMETRY": "1"]),
-            directory: tmpDir,
-            enabledOverride: true
-        )
-        let fakeClock = FakeClock()
-        var triggers: [UInt32] = []
-        var releases: [(UInt32, TimeInterval)] = []
-
-        let manager = GlobalHotKeyManager(
-            bindings: [
-                GlobalHotKeyMatcher.Binding(
-                    id: 1,
-                    keyCode: UInt32(kVK_Space),
-                    modifiers: [.maskAlternate, .maskShift],
-                    label: "⌥⇧Space"
-                )
-            ],
-            hotKeySignature: 0x54535436, // 'TST6'
-            deduplicator: GlobalHotKeyDeduplicator(window: 0.150, clock: { fakeClock.now }),
-            telemetry: telemetry,
-            clock: { fakeClock.now },
-            conflictSnapshotProvider: { .init() },
-            onRelease: { id, duration in
-                releases.append((id, duration))
-            },
-            onTrigger: { id in
-                triggers.append(id)
-            }
-        )
-
-        manager.start()
-        defer { manager.stop() }
-
-        // 1) Press -> auto-repeat -> unrelated keyUp -> matching keyUp
-        XCTAssertTrue(
-            manager.processKeyDown(
-                keyCode: UInt32(kVK_Space),
-                flags: [.maskAlternate, .maskShift],
-                isAutoRepeat: false
-            )
-        )
-        fakeClock.now = 50.10
-        XCTAssertTrue(
-            manager.processKeyDown(
-                keyCode: UInt32(kVK_Space),
-                flags: [.maskAlternate, .maskShift],
-                isAutoRepeat: true
-            )
-        )
-        // Unrelated keyUp passes through and does not release the active hotkey
-        XCTAssertFalse(manager.processKeyUp(keyCode: UInt32(kVK_ANSI_A)))
-
-        fakeClock.now = 50.42
-        XCTAssertTrue(manager.processKeyUp(keyCode: UInt32(kVK_Space)))
-
-        // Drain main queue async deliveries
-        await Task.yield()
-        try await Task.sleep(nanoseconds: 20_000_000)
-
-        XCTAssertEqual(triggers, [1])
-        XCTAssertEqual(releases.count, 1)
-        XCTAssertEqual(releases[0].0, 1)
-        XCTAssertEqual(releases[0].1, 0.42, accuracy: 0.001)
-
-        // 2) Second press released by lifting a required modifier (flagsChanged)
-        fakeClock.now = 60.0
-        XCTAssertTrue(
-            manager.processKeyDown(
-                keyCode: UInt32(kVK_Space),
-                flags: [.maskAlternate, .maskShift],
-                isAutoRepeat: false
-            )
-        )
-        // Both required modifiers still held (plus CapsLock noise) -> stays active
-        fakeClock.now = 60.20
-        manager.processFlagsChanged(flags: [.maskAlternate, .maskShift, .maskAlphaShift])
-
-        // Option lifted (only Shift remains) -> fires release
-        fakeClock.now = 60.75
-        manager.processFlagsChanged(flags: [.maskShift])
-
-        // Subsequent Space keyUp after modifier release passes through and does not double-fire
-        XCTAssertFalse(manager.processKeyUp(keyCode: UInt32(kVK_Space)))
-
-        await Task.yield()
-        try await Task.sleep(nanoseconds: 20_000_000)
-
-        XCTAssertEqual(triggers, [1, 1])
-        XCTAssertEqual(releases.count, 2)
-        XCTAssertEqual(releases[1].0, 1)
-        XCTAssertEqual(releases[1].1, 0.75, accuracy: 0.001)
-
-        let events = try readTelemetryEvents(from: telemetry)
-        let releaseEvents = events.filter { ($0["name"] as? String) == "hotkey.released" }
-        XCTAssertEqual(releaseEvents.count, 2)
-        XCTAssertEqual(releaseEvents[0]["hold_ms"] as? Int, 420)
-        XCTAssertEqual(releaseEvents[1]["hold_ms"] as? Int, 750)
     }
 
     // MARK: - Helpers

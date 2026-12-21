@@ -149,338 +149,6 @@ public final class GlobalHotKeyDeduplicator: @unchecked Sendable {
     }
 }
 
-// MARK: - Read-Only Hotkey Conflict Detector
-
-/// Describes a detected conflict between a Copilot Skydive global hotkey and a macOS system
-/// shortcut or popular third-party launcher. Strictly read-only (never mutates system plists).
-public struct GlobalHotKeyConflict: Equatable, Sendable {
-    public enum Source: String, Equatable, Sendable {
-        case macOSSymbolicHotKey = "macos_symbolic_hotkey"
-        case raycast = "raycast"
-        case claudeDesktop = "claude_desktop"
-    }
-
-    public let bindingID: UInt32
-    public let bindingLabel: String
-    public let source: Source
-    public let ownerDisplayName: String
-    public let detail: String
-
-    public init(
-        bindingID: UInt32,
-        bindingLabel: String,
-        source: Source,
-        ownerDisplayName: String,
-        detail: String
-    ) {
-        self.bindingID = bindingID
-        self.bindingLabel = bindingLabel
-        self.source = source
-        self.ownerDisplayName = ownerDisplayName
-        self.detail = detail
-    }
-}
-
-/// Inspects enabled macOS symbolic hotkeys (`CopySymbolicHotKeys`) and read-only preferences
-/// for Raycast (`com.raycast.macos`) and Claude Desktop (`com.anthropic.claudefordesktop`).
-public enum GlobalHotKeyConflictDetector {
-    public struct SymbolicHotKeyEntry: Equatable, Sendable {
-        public let keyCode: UInt32
-        public let carbonModifiers: UInt32
-        public let isEnabled: Bool
-
-        public init(keyCode: UInt32, carbonModifiers: UInt32, isEnabled: Bool) {
-            self.keyCode = keyCode
-            self.carbonModifiers = carbonModifiers
-            self.isEnabled = isEnabled
-        }
-    }
-
-    public struct EnvironmentSnapshot: Equatable, Sendable {
-        public let symbolicHotKeys: [SymbolicHotKeyEntry]
-        public let raycastGlobalHotkey: String?
-        public let claudeDesktopShortcut: String?
-
-        public init(
-            symbolicHotKeys: [SymbolicHotKeyEntry] = [],
-            raycastGlobalHotkey: String? = nil,
-            claudeDesktopShortcut: String? = nil
-        ) {
-            self.symbolicHotKeys = symbolicHotKeys
-            self.raycastGlobalHotkey = raycastGlobalHotkey
-            self.claudeDesktopShortcut = claudeDesktopShortcut
-        }
-    }
-
-    private static let primaryCarbonModifierMask = UInt32(cmdKey | optionKey | shiftKey | controlKey)
-    private static let claudeShortcutKeys = [
-        "quickEntryShortcut",
-        "claude_desktop_shortcut",
-        "claude_desktop_crtcut"
-    ]
-
-    /// Captures a live, read-only snapshot of macOS symbolic hotkeys and launcher shortcuts.
-    /// Note: `CopySymbolicHotKeys` is documented as not thread-safe; call from the main thread.
-    public static func captureLiveSnapshot() -> EnvironmentSnapshot {
-        var symbolicEntries: [SymbolicHotKeyEntry] = []
-        var hotKeysRef: Unmanaged<CFArray>?
-        if CopySymbolicHotKeys(&hotKeysRef) == noErr,
-           let rawEntries = hotKeysRef?.takeRetainedValue() as? [[String: Any]] {
-            symbolicEntries.reserveCapacity(rawEntries.count)
-            for dict in rawEntries {
-                let isEnabled = (dict[kHISymbolicHotKeyEnabled] as? Bool) ?? false
-                guard let codeNum = dict[kHISymbolicHotKeyCode] as? NSNumber,
-                      let modsNum = dict[kHISymbolicHotKeyModifiers] as? NSNumber,
-                      codeNum.int64Value >= 0,
-                      modsNum.int64Value >= 0 else {
-                    continue
-                }
-                let keyCode = UInt32(truncatingIfNeeded: codeNum.uint64Value)
-                let mods = UInt32(truncatingIfNeeded: modsNum.uint64Value) & primaryCarbonModifierMask
-                symbolicEntries.append(
-                    SymbolicHotKeyEntry(
-                        keyCode: keyCode,
-                        carbonModifiers: mods,
-                        isEnabled: isEnabled
-                    )
-                )
-            }
-        }
-
-        let raycastRaw = UserDefaults(suiteName: "com.raycast.macos")?
-            .string(forKey: "raycastGlobalHotkey")
-
-        var claudeRaw: String? = nil
-        if let claudeDefaults = UserDefaults(suiteName: "com.anthropic.claudefordesktop") {
-            for key in claudeShortcutKeys {
-                if let value = claudeDefaults.string(forKey: key),
-                   !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    claudeRaw = value
-                    break
-                }
-            }
-        }
-
-        return EnvironmentSnapshot(
-            symbolicHotKeys: symbolicEntries,
-            raycastGlobalHotkey: raycastRaw,
-            claudeDesktopShortcut: claudeRaw
-        )
-    }
-
-    /// Detects conflicts between `bindings` and the provided (or live) environment snapshot.
-    public static func detectConflicts(
-        for bindings: [GlobalHotKeyMatcher.Binding],
-        in snapshot: EnvironmentSnapshot = captureLiveSnapshot()
-    ) -> [GlobalHotKeyConflict] {
-        var conflicts: [GlobalHotKeyConflict] = []
-
-        let raycastParsed = parseLauncherShortcut(snapshot.raycastGlobalHotkey)
-        let claudeParsed = parseLauncherShortcut(snapshot.claudeDesktopShortcut)
-
-        for binding in bindings {
-            let expectedCarbonMods = binding.carbonModifiers & primaryCarbonModifierMask
-            if snapshot.symbolicHotKeys.contains(where: { entry in
-                entry.isEnabled
-                    && entry.keyCode == binding.keyCode
-                    && (entry.carbonModifiers & primaryCarbonModifierMask) == expectedCarbonMods
-            }) {
-                conflicts.append(
-                    GlobalHotKeyConflict(
-                        bindingID: binding.id,
-                        bindingLabel: binding.label,
-                        source: .macOSSymbolicHotKey,
-                        ownerDisplayName: "macOS 系统快捷键",
-                        detail: describeSymbolicShortcut(keyCode: binding.keyCode, modifiers: binding.modifiers)
-                    )
-                )
-            }
-
-            if let raycast = raycastParsed,
-               raycast.keyCode == binding.keyCode,
-               raycast.modifiers == binding.modifiers {
-                conflicts.append(
-                    GlobalHotKeyConflict(
-                        bindingID: binding.id,
-                        bindingLabel: binding.label,
-                        source: .raycast,
-                        ownerDisplayName: "Raycast",
-                        detail: "com.raycast.macos raycastGlobalHotkey (\(snapshot.raycastGlobalHotkey ?? ""))"
-                    )
-                )
-            }
-
-            if let claude = claudeParsed,
-               claude.keyCode == binding.keyCode,
-               claude.modifiers == binding.modifiers {
-                conflicts.append(
-                    GlobalHotKeyConflict(
-                        bindingID: binding.id,
-                        bindingLabel: binding.label,
-                        source: .claudeDesktop,
-                        ownerDisplayName: "Claude Desktop",
-                        detail: "Claude Desktop shortcut (\(snapshot.claudeDesktopShortcut ?? ""))"
-                    )
-                )
-            }
-        }
-
-        return conflicts
-    }
-
-    /// Parses Raycast's `raycastGlobalHotkey` preference format, e.g. `"Option-49"`, `"Command-Shift-49"`.
-    public static func parseRaycastHotKey(_ raw: String?) -> (keyCode: UInt32, modifiers: CGEventFlags)? {
-        guard let raw else { return nil }
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-
-        let parts = trimmed.split(separator: "-").map { $0.trimmingCharacters(in: .whitespaces) }
-        guard parts.count >= 2,
-              let keyToken = parts.last,
-              let keyCode = UInt32(keyToken) else {
-            return nil
-        }
-
-        var flags: CGEventFlags = []
-        for modToken in parts.dropLast() {
-            guard let flag = parseModifierToken(modToken) else {
-                return nil
-            }
-            flags.insert(flag)
-        }
-        guard !flags.isEmpty else { return nil }
-        return (keyCode: keyCode, modifiers: flags)
-    }
-
-    /// Strictly parses launcher shortcut strings (Raycast `"Option-49"` or Electron/human accelerators
-    /// such as `"Option+Space"`, `"Alt+Space"`, `"CommandOrControl+Shift+Space"`, `"⌥Space"`).
-    /// Returns `nil` on unknown/bare-modifier values (never falls back to a default hotkey).
-    public static func parseLauncherShortcut(_ raw: String?) -> (keyCode: UInt32, modifiers: CGEventFlags)? {
-        if let raycast = parseRaycastHotKey(raw) {
-            return raycast
-        }
-        guard let raw else { return nil }
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-
-        let expanded = trimmed
-            .replacingOccurrences(of: "⌃", with: " ctrl ")
-            .replacingOccurrences(of: "⌥", with: " opt ")
-            .replacingOccurrences(of: "⇧", with: " shift ")
-            .replacingOccurrences(of: "⌘", with: " cmd ")
-
-        let tokens = expanded
-            .lowercased()
-            .components(separatedBy: CharacterSet(charactersIn: "+- \t"))
-            .filter { !$0.isEmpty }
-        guard tokens.count >= 2 else { return nil }
-
-        var flags: CGEventFlags = []
-        var keyCode: UInt32? = nil
-
-        for token in tokens {
-            if let flag = parseModifierToken(token) {
-                flags.insert(flag)
-            } else if keyCode == nil, let mapped = mapStrictKeyToken(token) {
-                keyCode = mapped
-            } else {
-                return nil
-            }
-        }
-
-        guard !flags.isEmpty, let resolvedKeyCode = keyCode else { return nil }
-        return (keyCode: resolvedKeyCode, modifiers: flags)
-    }
-
-    private static func parseModifierToken(_ token: String) -> CGEventFlags? {
-        switch token.lowercased() {
-        case "cmd", "command", "meta", "super", "commandorcontrol", "cmdorctrl", "⌘":
-            return .maskCommand
-        case "opt", "option", "alt", "⌥":
-            return .maskAlternate
-        case "shift", "⇧":
-            return .maskShift
-        case "ctrl", "control", "⌃":
-            return .maskControl
-        default:
-            return nil
-        }
-    }
-
-    private static func mapStrictKeyToken(_ token: String) -> UInt32? {
-        switch token {
-        case "space", "spacebar": return UInt32(kVK_Space)
-        case "return", "enter": return UInt32(kVK_Return)
-        case "tab": return UInt32(kVK_Tab)
-        case "f1": return UInt32(kVK_F1)
-        case "f2": return UInt32(kVK_F2)
-        case "f3": return UInt32(kVK_F3)
-        case "f4": return UInt32(kVK_F4)
-        case "f5": return UInt32(kVK_F5)
-        case "f6": return UInt32(kVK_F6)
-        case "f7": return UInt32(kVK_F7)
-        case "f8": return UInt32(kVK_F8)
-        case "f9": return UInt32(kVK_F9)
-        case "f10": return UInt32(kVK_F10)
-        case "f11": return UInt32(kVK_F11)
-        case "f12": return UInt32(kVK_F12)
-        case "a": return UInt32(kVK_ANSI_A)
-        case "b": return UInt32(kVK_ANSI_B)
-        case "c": return UInt32(kVK_ANSI_C)
-        case "d": return UInt32(kVK_ANSI_D)
-        case "e": return UInt32(kVK_ANSI_E)
-        case "f": return UInt32(kVK_ANSI_F)
-        case "g": return UInt32(kVK_ANSI_G)
-        case "h": return UInt32(kVK_ANSI_H)
-        case "i": return UInt32(kVK_ANSI_I)
-        case "j": return UInt32(kVK_ANSI_J)
-        case "k": return UInt32(kVK_ANSI_K)
-        case "l": return UInt32(kVK_ANSI_L)
-        case "m": return UInt32(kVK_ANSI_M)
-        case "n": return UInt32(kVK_ANSI_N)
-        case "o": return UInt32(kVK_ANSI_O)
-        case "p": return UInt32(kVK_ANSI_P)
-        case "q": return UInt32(kVK_ANSI_Q)
-        case "r": return UInt32(kVK_ANSI_R)
-        case "s": return UInt32(kVK_ANSI_S)
-        case "t": return UInt32(kVK_ANSI_T)
-        case "u": return UInt32(kVK_ANSI_U)
-        case "v": return UInt32(kVK_ANSI_V)
-        case "w": return UInt32(kVK_ANSI_W)
-        case "x": return UInt32(kVK_ANSI_X)
-        case "y": return UInt32(kVK_ANSI_Y)
-        case "z": return UInt32(kVK_ANSI_Z)
-        case "0": return UInt32(kVK_ANSI_0)
-        case "1": return UInt32(kVK_ANSI_1)
-        case "2": return UInt32(kVK_ANSI_2)
-        case "3": return UInt32(kVK_ANSI_3)
-        case "4": return UInt32(kVK_ANSI_4)
-        case "5": return UInt32(kVK_ANSI_5)
-        case "6": return UInt32(kVK_ANSI_6)
-        case "7": return UInt32(kVK_ANSI_7)
-        case "8": return UInt32(kVK_ANSI_8)
-        case "9": return UInt32(kVK_ANSI_9)
-        default:
-            return nil
-        }
-    }
-
-    private static func describeSymbolicShortcut(keyCode: UInt32, modifiers: CGEventFlags) -> String {
-        if keyCode == UInt32(kVK_Space) {
-            if modifiers == [.maskCommand] {
-                return "Spotlight Search (⌘Space)"
-            }
-            if modifiers == [.maskControl] || modifiers == [.maskControl, .maskAlternate] {
-                return "Input Source Switch"
-            }
-            if modifiers == [.maskCommand, .maskAlternate] {
-                return "Finder Search Window (⌥⌘Space)"
-            }
-        }
-        return "Enabled macOS symbolic hotkey"
-    }
-}
-
 // MARK: - Dual-Layer Global Hotkey Manager
 
 /// Global hotkey manager backed by an active `CGEvent.tapCreate` (swallowing matching keystrokes
@@ -493,33 +161,22 @@ public final class GlobalHotKeyManager: @unchecked Sendable {
         case carbon = "carbon"
     }
 
-    private struct ActivePress {
-        let binding: GlobalHotKeyMatcher.Binding
-        let pressedAt: TimeInterval
-    }
-
     public let matcher: GlobalHotKeyMatcher
     public let hotKeySignature: OSType
 
     private let deduplicator: GlobalHotKeyDeduplicator
     private let telemetry: TelemetryLogger
-    private let clock: @Sendable () -> TimeInterval
     private let secureInputCheck: @Sendable () -> Bool
-    private let conflictSnapshotProvider: @Sendable () -> GlobalHotKeyConflictDetector.EnvironmentSnapshot
     private let onTrigger: @MainActor (UInt32) -> Void
-    private let onRelease: (@MainActor (UInt32, TimeInterval) -> Void)?
 
     private let stateLock = NSLock()
     private var isActive: Bool = false
-    private var suspendCount: Int = 0
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
     private var eventHandlerRef: EventHandlerRef?
     private var carbonHotKeyRefs: [EventHotKeyRef] = []
     private var wakeObserver: NSObjectProtocol?
     private var inputSourceObserver: NSObjectProtocol?
-    private var activePress: ActivePress?
-    private var _detectedConflicts: [GlobalHotKeyConflict] = []
     private var _lastKnownInputSourceID: String?
 
     public var bindings: [GlobalHotKeyMatcher.Binding] {
@@ -539,26 +196,8 @@ public final class GlobalHotKeyManager: @unchecked Sendable {
         return carbonHotKeyRefs.count
     }
 
-    public var isSuspended: Bool {
-        stateLock.lock()
-        defer { stateLock.unlock() }
-        return suspendCount > 0
-    }
-
-    public var suspensionDepth: Int {
-        stateLock.lock()
-        defer { stateLock.unlock() }
-        return suspendCount
-    }
-
     public var isSecureEventInputEnabled: Bool {
         secureInputCheck()
-    }
-
-    public var detectedConflicts: [GlobalHotKeyConflict] {
-        stateLock.lock()
-        defer { stateLock.unlock() }
-        return _detectedConflicts
     }
 
     public var lastKnownInputSourceID: String? {
@@ -567,8 +206,7 @@ public final class GlobalHotKeyManager: @unchecked Sendable {
         return _lastKnownInputSourceID
     }
 
-    /// Reads the current macOS keyboard input source identifier via TIS (e.g. `com.apple.keylayout.ABC`
-    /// or `com.sogou.inputmethod.sogou.pinyin`).
+    /// Reads the current macOS keyboard input source identifier via TIS.
     public static func currentKeyboardInputSourceID() -> String? {
         guard let source = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue(),
               let rawPtr = TISGetInputSourceProperty(source, kTISPropertyInputSourceID) else {
@@ -582,22 +220,14 @@ public final class GlobalHotKeyManager: @unchecked Sendable {
         hotKeySignature: OSType = 0x534B5944, // 'SKYD'
         deduplicator: GlobalHotKeyDeduplicator = GlobalHotKeyDeduplicator(),
         telemetry: TelemetryLogger = .shared,
-        clock: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
         secureInputCheck: @escaping @Sendable () -> Bool = { IsSecureEventInputEnabled() },
-        conflictSnapshotProvider: @escaping @Sendable () -> GlobalHotKeyConflictDetector.EnvironmentSnapshot = {
-            GlobalHotKeyConflictDetector.captureLiveSnapshot()
-        },
-        onRelease: (@MainActor (UInt32, TimeInterval) -> Void)? = nil,
         onTrigger: @escaping @MainActor (UInt32) -> Void
     ) {
         self.matcher = GlobalHotKeyMatcher(bindings: bindings)
         self.hotKeySignature = hotKeySignature
         self.deduplicator = deduplicator
         self.telemetry = telemetry
-        self.clock = clock
         self.secureInputCheck = secureInputCheck
-        self.conflictSnapshotProvider = conflictSnapshotProvider
-        self.onRelease = onRelease
         self.onTrigger = onTrigger
     }
 
@@ -606,7 +236,7 @@ public final class GlobalHotKeyManager: @unchecked Sendable {
     }
 
     /// Starts both the primary `CGEventTap` (when Accessibility is available) and the Carbon fallback,
-    /// runs read-only conflict detection, and subscribes to wake and input-source notifications.
+    /// and subscribes to wake and input-source notifications.
     public func start() {
         stateLock.lock()
         if isActive {
@@ -615,17 +245,10 @@ public final class GlobalHotKeyManager: @unchecked Sendable {
             return
         }
         isActive = true
-        let currentlySuspended = suspendCount > 0
         stateLock.unlock()
 
-        _ = refreshConflicts()
         installWakeObserver()
         installInputSourceObserver()
-
-        if currentlySuspended {
-            logRegistrationTelemetry(cgEventTapActive: false, carbonRegisteredCount: 0)
-            return
-        }
 
         let tapActive = installCGEventTap()
         let carbonCount = installCarbonFallback()
@@ -640,98 +263,11 @@ public final class GlobalHotKeyManager: @unchecked Sendable {
         )
     }
 
-    /// Runs read-only conflict detection against macOS symbolic hotkeys and common launchers,
-    /// updating `detectedConflicts` and logging `hotkey.conflict_detected` telemetry.
-    @discardableResult
-    public func refreshConflicts() -> [GlobalHotKeyConflict] {
-        let snapshot = conflictSnapshotProvider()
-        let conflicts = GlobalHotKeyConflictDetector.detectConflicts(for: matcher.bindings, in: snapshot)
-
-        stateLock.lock()
-        _detectedConflicts = conflicts
-        stateLock.unlock()
-
-        for conflict in conflicts {
-            telemetry.logEvent("hotkey.conflict_detected", fields: [
-                "id": Int(conflict.bindingID),
-                "label": conflict.bindingLabel,
-                "source": conflict.source.rawValue,
-                "owner": conflict.ownerDisplayName,
-                "detail": conflict.detail
-            ])
-        }
-        return conflicts
-    }
-
-    /// Reference-counted suspension for hotkey-recorder or modal flows so pressing a bound shortcut
-    /// passes straight through to the foreground UI without self-triggering.
-    public func suspend() {
-        stateLock.lock()
-        suspendCount += 1
-        let newDepth = suspendCount
-        let shouldPauseNow = (newDepth == 1 && isActive)
-        let tap = shouldPauseNow ? eventTap : nil
-        let refs = shouldPauseNow ? carbonHotKeyRefs : []
-        if shouldPauseNow {
-            carbonHotKeyRefs.removeAll()
-            activePress = nil
-        }
-        stateLock.unlock()
-
-        guard shouldPauseNow else { return }
-
-        if let tap, CFMachPortIsValid(tap) {
-            CGEvent.tapEnable(tap: tap, enable: false)
-        }
-        for ref in refs {
-            UnregisterEventHotKey(ref)
-        }
-
-        telemetry.logEvent("hotkey.suspended", fields: [
-            "depth": newDepth
-        ])
-    }
-
-    /// Balances a prior `suspend()` call. Restores `CGEventTap` and Carbon registrations once the
-    /// suspension depth returns to `0`. Safe to call even if not currently suspended.
-    public func resume() {
-        stateLock.lock()
-        guard suspendCount > 0 else {
-            stateLock.unlock()
-            return
-        }
-        suspendCount -= 1
-        let shouldResumeNow = (suspendCount == 0 && isActive)
-        let existingTap = shouldResumeNow ? eventTap : nil
-        stateLock.unlock()
-
-        guard shouldResumeNow else { return }
-
-        var tapActive = false
-        if let existingTap, CFMachPortIsValid(existingTap) {
-            CGEvent.tapEnable(tap: existingTap, enable: true)
-            tapActive = CGEvent.tapIsEnabled(tap: existingTap)
-        } else if !secureInputCheck() {
-            if existingTap != nil {
-                tearDownCGEventTap()
-            }
-            tapActive = installCGEventTap()
-        } else {
-            logSecureInputTelemetry(context: "resume_deferred")
-        }
-
-        let carbonCount = registerCarbonHotKeyBindings()
-        telemetry.logEvent("hotkey.resumed", fields: [
-            "cg_event_tap_active": tapActive,
-            "carbon_registered_count": carbonCount
-        ])
-    }
-
     /// Re-verifies the `CGEventTap` and upgrades seamlessly if Accessibility was granted after startup.
     /// Avoids thrashing tap creation while macOS Secure Event Input (e.g. password field) is active.
     public func refreshTapIfNeeded() {
         stateLock.lock()
-        guard isActive, suspendCount == 0 else {
+        guard isActive else {
             stateLock.unlock()
             return
         }
@@ -752,7 +288,6 @@ public final class GlobalHotKeyManager: @unchecked Sendable {
                 logSecureInputTelemetry(context: "refresh_deferred")
                 return
             }
-            // Existing port became invalid; tear it down before re-creating.
             tearDownCGEventTap()
         } else if secureInputActive {
             logSecureInputTelemetry(context: "refresh_deferred")
@@ -773,8 +308,6 @@ public final class GlobalHotKeyManager: @unchecked Sendable {
         stateLock.lock()
         let wasActive = isActive
         isActive = false
-        suspendCount = 0
-        activePress = nil
         let tap = eventTap
         let source = runLoopSource
         let handler = eventHandlerRef
@@ -821,7 +354,7 @@ public final class GlobalHotKeyManager: @unchecked Sendable {
     @discardableResult
     private func installCGEventTap() -> Bool {
         stateLock.lock()
-        guard isActive, suspendCount == 0, eventTap == nil else {
+        guard isActive, eventTap == nil else {
             let active = eventTap.map { CFMachPortIsValid($0) && CGEvent.tapIsEnabled(tap: $0) } ?? false
             stateLock.unlock()
             return active
@@ -837,10 +370,7 @@ public final class GlobalHotKeyManager: @unchecked Sendable {
         }
 
         let selfPtr = Unmanaged.passUnretained(self).toOpaque()
-        let eventMask: CGEventMask =
-            (CGEventMask(1) << CGEventType.keyDown.rawValue)
-            | (CGEventMask(1) << CGEventType.keyUp.rawValue)
-            | (CGEventMask(1) << CGEventType.flagsChanged.rawValue)
+        let eventMask: CGEventMask = (CGEventMask(1) << CGEventType.keyDown.rawValue)
         guard let tap = CGEvent.tapCreate(
             tap: .cgSessionEventTap,
             place: .headInsertEventTap,
@@ -858,7 +388,7 @@ public final class GlobalHotKeyManager: @unchecked Sendable {
         }
 
         stateLock.lock()
-        guard isActive, suspendCount == 0, eventTap == nil else {
+        guard isActive, eventTap == nil else {
             stateLock.unlock()
             CFMachPortInvalidate(tap)
             return false
@@ -880,7 +410,6 @@ public final class GlobalHotKeyManager: @unchecked Sendable {
         let source = runLoopSource
         eventTap = nil
         runLoopSource = nil
-        activePress = nil
         stateLock.unlock()
 
         if let tap {
@@ -902,34 +431,17 @@ public final class GlobalHotKeyManager: @unchecked Sendable {
             return Unmanaged.passUnretained(event)
         }
 
-        switch type {
-        case .keyDown:
-            guard let keyCode = UInt32(exactly: event.getIntegerValueField(.keyboardEventKeycode)) else {
-                return Unmanaged.passUnretained(event)
-            }
-            let isAutoRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
-            let shouldSwallow = processKeyDown(
-                keyCode: keyCode,
-                flags: event.flags,
-                isAutoRepeat: isAutoRepeat
-            )
-            return shouldSwallow ? nil : Unmanaged.passUnretained(event)
-
-        case .keyUp:
-            guard let keyCode = UInt32(exactly: event.getIntegerValueField(.keyboardEventKeycode)) else {
-                return Unmanaged.passUnretained(event)
-            }
-            let shouldSwallow = processKeyUp(keyCode: keyCode)
-            return shouldSwallow ? nil : Unmanaged.passUnretained(event)
-
-        case .flagsChanged:
-            processFlagsChanged(flags: event.flags)
-            // Never swallow flagsChanged so system/app modifier state stays consistent.
-            return Unmanaged.passUnretained(event)
-
-        default:
+        guard type == .keyDown,
+              let keyCode = UInt32(exactly: event.getIntegerValueField(.keyboardEventKeycode)) else {
             return Unmanaged.passUnretained(event)
         }
+        let isAutoRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
+        let shouldSwallow = processKeyDown(
+            keyCode: keyCode,
+            flags: event.flags,
+            isAutoRepeat: isAutoRepeat
+        )
+        return shouldSwallow ? nil : Unmanaged.passUnretained(event)
     }
 
     /// Evaluates a `keyDown` event; returns `true` when the event should be swallowed.
@@ -947,17 +459,13 @@ public final class GlobalHotKeyManager: @unchecked Sendable {
             return false
         case .swallowOnly:
             stateLock.lock()
-            let canSwallow = isActive && suspendCount == 0
+            let canSwallow = isActive
             stateLock.unlock()
             return canSwallow
         case .triggerAndSwallow(let binding):
             stateLock.lock()
-            let canDeliver = isActive && suspendCount == 0
-            if canDeliver {
-                activePress = ActivePress(binding: binding, pressedAt: clock())
-            }
+            let canDeliver = isActive
             stateLock.unlock()
-
             guard canDeliver else { return false }
 
             DispatchQueue.main.async { [weak self] in
@@ -967,53 +475,9 @@ public final class GlobalHotKeyManager: @unchecked Sendable {
         }
     }
 
-    /// Evaluates a `keyUp` event; returns `true` only when releasing the currently active hotkey's key.
-    internal func processKeyUp(keyCode: UInt32) -> Bool {
-        stateLock.lock()
-        guard let press = activePress, press.binding.keyCode == keyCode else {
-            stateLock.unlock()
-            return false
-        }
-        activePress = nil
-        let canDeliver = isActive && suspendCount == 0
-        stateLock.unlock()
-
-        guard canDeliver else { return false }
-
-        let holdDuration = max(0.0, clock() - press.pressedAt)
-        DispatchQueue.main.async { [weak self] in
-            self?.deliverRelease(id: press.binding.id, label: press.binding.label, holdDuration: holdDuration)
-        }
-        return true
-    }
-
-    /// Evaluates a `flagsChanged` event to detect when a required modifier of an active hotkey is lifted.
-    internal func processFlagsChanged(flags: CGEventFlags) {
-        stateLock.lock()
-        guard let press = activePress else {
-            stateLock.unlock()
-            return
-        }
-        let normalized = flags.intersection(GlobalHotKeyMatcher.relevantModifiers)
-        guard !normalized.isSuperset(of: press.binding.modifiers) else {
-            stateLock.unlock()
-            return
-        }
-        activePress = nil
-        let canDeliver = isActive && suspendCount == 0
-        stateLock.unlock()
-
-        guard canDeliver else { return }
-
-        let holdDuration = max(0.0, clock() - press.pressedAt)
-        DispatchQueue.main.async { [weak self] in
-            self?.deliverRelease(id: press.binding.id, label: press.binding.label, holdDuration: holdDuration)
-        }
-    }
-
     private func reenableTapAfterSystemDisable(reason: String) {
         stateLock.lock()
-        let active = isActive && suspendCount == 0
+        let active = isActive
         let tap = eventTap
         stateLock.unlock()
 
@@ -1030,7 +494,6 @@ public final class GlobalHotKeyManager: @unchecked Sendable {
                 )
             }
         } else if secureInputActive {
-            // Password field / secure input is active; avoid thrashing tap re-creation.
             DispatchQueue.main.async { [weak self] in
                 self?.logSecureInputTelemetry(context: "tap_disabled_\(reason)")
             }
@@ -1095,10 +558,6 @@ public final class GlobalHotKeyManager: @unchecked Sendable {
             &installedHandler
         )
         guard installStatus == noErr, let installedHandler else {
-            NSLog(
-                "[CopilotSkydive] Warning: InstallEventHandler(GetEventDispatcherTarget) failed (OSStatus=%d)",
-                Int(installStatus)
-            )
             return 0
         }
 
@@ -1116,7 +575,7 @@ public final class GlobalHotKeyManager: @unchecked Sendable {
 
     private func registerCarbonHotKeyBindings() -> Int {
         stateLock.lock()
-        guard isActive, suspendCount == 0 else {
+        guard isActive else {
             stateLock.unlock()
             return 0
         }
@@ -1146,19 +605,11 @@ public final class GlobalHotKeyManager: @unchecked Sendable {
             )
             if status == noErr, let ref {
                 registeredRefs.append(ref)
-            } else {
-                NSLog(
-                    "[CopilotSkydive] Warning: RegisterEventHotKey failed for %@ (keyCode=%u, mods=0x%X, OSStatus=%d)",
-                    binding.label,
-                    binding.keyCode,
-                    binding.carbonModifiers,
-                    Int(status)
-                )
             }
         }
 
         stateLock.lock()
-        guard isActive, suspendCount == 0, carbonHotKeyRefs.isEmpty else {
+        guard isActive, carbonHotKeyRefs.isEmpty else {
             let existingCount = carbonHotKeyRefs.count
             stateLock.unlock()
             for ref in registeredRefs {
@@ -1217,52 +668,44 @@ public final class GlobalHotKeyManager: @unchecked Sendable {
 
     internal func handleSystemWake() {
         stateLock.lock()
-        let active = isActive && suspendCount == 0
+        let active = isActive
         stateLock.unlock()
         guard active else { return }
 
         if secureInputCheck() {
-            // Lock-screen password entry right after wake enables Secure Event Input; avoid thrashing.
             logSecureInputTelemetry(context: "wake_deferred")
             return
         }
 
-        // Always recreate the CGEventTap on wake so stale WindowServer Mach ports are never kept.
         tearDownCGEventTap()
         let tapActive = installCGEventTap()
         logTapReenabledTelemetry(reason: "wake", active: tapActive, secureEventInput: false)
     }
 
     internal func handleInputSourceChanged(overrideInputSourceID: String? = nil) {
+        let inputSourceID = overrideInputSourceID ?? Self.currentKeyboardInputSourceID() ?? "unknown"
+
         stateLock.lock()
         let active = isActive
-        let suspended = suspendCount > 0
-        stateLock.unlock()
-        guard active else { return }
-
-        let inputSourceID = overrideInputSourceID ?? Self.currentKeyboardInputSourceID() ?? "unknown"
-        let secureInputActive = secureInputCheck()
-
-        stateLock.lock()
-        _lastKnownInputSourceID = inputSourceID
+        let unchanged = (_lastKnownInputSourceID == inputSourceID)
+        if active && !unchanged {
+            _lastKnownInputSourceID = inputSourceID
+        }
         stateLock.unlock()
 
-        if !suspended && !secureInputActive {
+        // Deduplicate identical TIS notifications (e.g. Sogou Pinyin firing repeated identical events).
+        guard active, !unchanged else { return }
+
+        if !secureInputCheck() {
             refreshTapIfNeeded()
         }
-
-        telemetry.logEvent("hotkey.input_source_changed", fields: [
-            "input_source_id": inputSourceID,
-            "cg_event_tap_active": isCGEventTapActive,
-            "secure_event_input": secureInputActive
-        ])
     }
 
-    // MARK: - Trigger / Release Dispatch & Telemetry
+    // MARK: - Trigger Dispatch & Telemetry
 
     internal func deliverTrigger(id: UInt32, label: String, source: TriggerSource) {
         stateLock.lock()
-        let canDeliver = isActive && suspendCount == 0
+        let canDeliver = isActive
         stateLock.unlock()
         guard canDeliver else { return }
 
@@ -1273,35 +716,9 @@ public final class GlobalHotKeyManager: @unchecked Sendable {
             "id": Int(id),
             "label": label
         ])
-        if !telemetry.enabled && !TelemetryLogger.isRunningUnderXCTest {
-            NSLog(
-                "[CopilotSkydive] Hotkey triggered (source=%@, id=%u, label=%@)",
-                source.rawValue,
-                id,
-                label
-            )
-        }
 
         MainActor.assumeIsolated {
             onTrigger(id)
-        }
-    }
-
-    internal func deliverRelease(id: UInt32, label: String, holdDuration: TimeInterval) {
-        stateLock.lock()
-        let canDeliver = isActive && suspendCount == 0
-        stateLock.unlock()
-        guard canDeliver else { return }
-
-        telemetry.logEvent("hotkey.released", fields: [
-            "id": Int(id),
-            "label": label,
-            "hold_ms": Int((holdDuration * 1000.0).rounded())
-        ])
-
-        guard let onRelease else { return }
-        MainActor.assumeIsolated {
-            onRelease(id, holdDuration)
         }
     }
 
@@ -1311,33 +728,12 @@ public final class GlobalHotKeyManager: @unchecked Sendable {
     ) {
         let axTrusted = AXIsProcessTrusted()
         let secureInputActive = secureInputCheck()
-        let bindingDescriptors: [[String: Any]] = matcher.bindings.map { binding in
-            [
-                "id": Int(binding.id),
-                "key_code": Int(binding.keyCode),
-                "modifiers": Int(binding.modifiers.rawValue),
-                "label": binding.label
-            ]
-        }
-
         telemetry.logEvent("hotkey.registered", fields: [
             "cg_event_tap_active": cgEventTapActive,
             "ax_trusted": axTrusted,
             "secure_event_input": secureInputActive,
-            "carbon_registered_count": carbonRegisteredCount,
-            "bindings": bindingDescriptors
+            "carbon_registered_count": carbonRegisteredCount
         ])
-
-        if (!cgEventTapActive && !secureInputActive)
-            || (!telemetry.enabled && !TelemetryLogger.isRunningUnderXCTest) {
-            NSLog(
-                "[CopilotSkydive] Hotkeys registered (cg_event_tap_active=%@, ax_trusted=%@, secure_event_input=%@, carbon_registered_count=%d)",
-                cgEventTapActive ? "true" : "false",
-                axTrusted ? "true" : "false",
-                secureInputActive ? "true" : "false",
-                carbonRegisteredCount
-            )
-        }
     }
 
     private func logTapReenabledTelemetry(
@@ -1350,14 +746,6 @@ public final class GlobalHotKeyManager: @unchecked Sendable {
             "cg_event_tap_active": active,
             "secure_event_input": secureEventInput
         ])
-        if !telemetry.enabled && !TelemetryLogger.isRunningUnderXCTest {
-            NSLog(
-                "[CopilotSkydive] CGEventTap re-enabled (reason=%@, active=%@, secure_event_input=%@)",
-                reason,
-                active ? "true" : "false",
-                secureEventInput ? "true" : "false"
-            )
-        }
     }
 
     private func logSecureInputTelemetry(context: String) {

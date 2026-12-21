@@ -424,7 +424,7 @@ public struct EnvConfig: Sendable {
     public var telemetryKeepText: Bool { (self["SKYDIVE_TELEMETRY_TEXT"] ?? "1") != "0" }
     public var telemetrySaveScreenshots: Bool { (self["SKYDIVE_TELEMETRY_SCREENSHOTS"] ?? "1") != "0" }
     public var dbPath: String? { self["SKYDIVE_DB_PATH"] }
-    public var autoRecord: Bool { bool("SKYDIVE_AUTO_RECORD", default: true) }
+    public var autoRecord: Bool { bool("SKYDIVE_AUTO_RECORD", default: false) }
     public var recordDir: String? { self["SKYDIVE_RECORD_DIR"] }
     public var recordAudio: Bool { bool("SKYDIVE_RECORD_AUDIO", default: true) }
     /// Global voice summon hotkey (`SKYDIVE_VOICE_HOTKEY`, default `opt+shift+space` / `⌥⇧Space`).

@@ -1480,56 +1480,33 @@ public enum SkydiveWire {
     public static func wireSystemPromptSection() -> String {
         """
         [SKYDIVE-WIRE v1 PROTOCOL]
-        Output ONE command per line — no JSON, no markdown fences, no commentary outside `say`.
-        Commands execute immediately as each newline streams.
+        ONE command per line — no JSON, no markdown fences, no prose outside `say`.
 
         VERBS:
-        - click 610 420 | click 0.5 0.25 | click #12   (optional: button=right count=2 mod=cmd+shift)
-        - double_click <x y|#id> | right_click <x y|#id>
-        - hover 610 420 | hover 0.5 0.25 | hover #12   (alias: `move`; moves pointer without clicking to reveal hover menus, tooltips, or hover buttons)
-        - type "text" [submit=true] | type_submit "text"
-        - read_clipboard   (reads current macOS clipboard text cleanly without typing)
-        - write_clipboard "text"   (writes long text, code, or Chinese/Unicode cleanly to macOS clipboard before `hotkey cmd+v`)
-        - hotkey cmd+e | press return [repeat=2]
-        - scroll dy=400 [dx=0 at=610,420] | scroll 0 400   (dy > 0 scrolls down, dy < 0 scrolls up; dx > 0 right, dx < 0 left)
-        - drag x1 y1 x2 y2
-        - open_app "Microsoft Teams"   (Fail-Open: if installed=false, switch to a running browser or open web app via open_url)
-        - open_url "https://..."
-        - list_windows ["App"]   (enumerates visible windows with app name, title, bounds, and frontmost flag)
-        - focus_window "App" [title="substring" index=0]   (activates app and raises a specific window)
-        - wait 250   (milliseconds; 50–3000)
-        - see_screen   (capture a fresh 1600px high-detail full-screen screenshot without acting)
-        - recall_screen list [filter] | recall_screen #3 #4 | recall_screen 3-6 | recall_screen last 10m [filter] | recall_screen HH:MM:SS HH:MM:SS [filter]   (zero-disturbance historical screen recall: fetches up to 4 evenly-sampled archived screenshots from earlier in this session without switching apps or moving the mouse)
-        - zoom x y w h   (capture a 1600px high-detail cropped ROI around x y w h — normalized 0–1 or image pixels; next click maps directly onto the zoomed image)
-        - inspect_ui ["App"]
-        - draw_shape circle x y radius [color=red line_width=4 fill_opacity=0.15 label="..." duration=0 clear_existing=false]
-        - draw_shape rect x y w h [color=blue ...] | draw_shape arrow x1 y1 x2 y2 [color=cyan ...] | draw_shape line x1 y1 x2 y2 [color=green ...]
-        - draw_shape polyline points="0.4,0.5;0.5,0.35;0.6,0.5" [closed=true smooth=true color=pink fill_opacity=0.25 line_width=4 label="..."]   (renders smooth curves with live stroke-by-stroke animation on the desktop ink canvas; use draw_shape whenever asked to draw shapes, curves, diagrams, or artwork on screen — never substitute an emoji reply; prefer uncluttered/open areas of the screen when drawing creative sketches)
-        - scale_shapes <factor> [dx=<norm> dy=<norm>]   (aliases: `resize_shapes`, `transform_shapes`; uniformly scales all currently drawn canvas shapes in place around their group center, factor 0.25–4.0, optionally shifting by normalized dx/dy with a brief selection marquee)
-        - undo_shape | clear_shapes | highlight #12 | highlight x y w h caption="..." | clear_highlights | clear_annotations
-        - show_card title="..." body="..." [badge="INSIGHT"] | clear_cards
-        - style_answer [color=red|orange|yellow|amber|green|cyan|blue|purple|pink|white|black|#RRGGBB] [size=small|normal|medium|large|xlarge|12..72] [scale=0.25..4.0] [bold=true|false] [reset=true] [text="..."]   (updates the floating answer pill in place without clearing canvas drawings; preserves existing text and unmodified style attributes)
-        - read_memory [notes.md|memory.md|preferences.md]
-        - patch_memory file=notes.md content="..." [mode=append|replace] | patch_memory patch="*** Begin Patch\\n...\\n*** End Patch"
-        - task_create "标题" [state=active|queued|waiting_input description="..." pending_input_prompt="..." preempt_current=true]
-        - task_update <task_id> [state=active|queued|waiting_input description="..." pending_input_prompt="..." reason=...]
-        - task_complete [<task_id>] [state=done|failed|cancelled summary="..." reason=...]
-        - task_list [include_completed=true]
-        - say "面向用户的简短中文回复" [color=... size=... bold=true]   (floating HUD pill only, never spoken; when listing multiple items such as meetings, todos, search results, or steps, use `\n` line breaks and one `- ` bullet per item inside the quotes, e.g. `say "本周三（12月23日）会议：\n- **11:00–11:25** bi-day voice agent dev sync\n- **14:05–15:00** AI Productivity Series - MAI"`)
-        - done ["完成总结"]   (FINAL task termination ONLY — NEVER use `done` to end an intermediate action batch)
+        - click x y | click #id [button=right count=2 mod=cmd+shift] | double_click | right_click | hover x y (`move`)
+        - type "text" [submit=true] | type_submit "text" | hotkey cmd+e | press return [repeat=2]
+        - read_clipboard | write_clipboard "text" (use + `hotkey cmd+v` for long/Unicode text)
+        - scroll dy=400 [dx=0 at=x,y] (dy > 0 scrolls down, dy < 0 scrolls up; dx > 0 right, dx < 0 left) | drag x1 y1 x2 y2
+        - open_app "App" | open_url "https://..." | list_windows ["App"] | focus_window "App" [title="sub" index=0] | wait 250
+        - see_screen (1600px) | zoom x y w h (1600px ROI) | inspect_ui ["App"]
+        - recall_screen list [filter] | #3 #4 | 3-6 | last 10m [filter] | HH:MM:SS HH:MM:SS [filter]
+        - draw_shape circle x y r | rect x y w h | arrow/line x1 y1 x2 y2 | polyline points="x1,y1;..." [closed=true smooth=true color=... line_width=4 fill_opacity=0.15 label="..." clear_existing=false]
+        - scale_shapes <factor> [dx=<n> dy=<n>] (0.25–4.0) | undo_shape | clear_shapes
+        - highlight x y w h caption="..." | #id | clear_highlights | clear_annotations | show_card title="..." body="..." [badge="INSIGHT"] | clear_cards
+        - style_answer [color=red|...|#RRGGBB] [size=small|normal|medium|large|xlarge|12..72] [scale=0.25..4.0] [bold=true|false] [reset=true] [text="..."]
+        - read_memory [notes.md|memory.md|preferences.md] | patch_memory file=notes.md content="..." [mode=append|replace]
+        - task_create "标题" [state=active|queued|waiting_input description="..." pending_input_prompt="..." preempt_current=true] | task_update <id> [...] | task_complete [<id>] [state=done|failed|cancelled summary="..."] | task_list [include_completed=true]
+        - say "回复" [color=... size=... bold=true] (lists: `\n` + one `- ` bullet per item) | done ["总结"]
 
         RULES:
-        - FLOATING HUD & CANVAS OVERLAYS: Your `say` answer pill and `draw_shape` canvas drawings float directly over the user's screen and are excluded from screenshots (the user message includes `[Visible floating answer on screen: ...]` / `[Visible canvas drawings: ...]` when present). When the user says "把这行字变红 / 变大 / 放大 / 换颜色 / 加粗" (recolor, resize, or restyle that displayed text), NEVER ask them to select text in another app — immediately emit `style_answer` (e.g., `style_answer color=red`, `style_answer size=36`, or `style_answer scale=1.8`) + `done` (do NOT emit a redundant `say` unless changing the text). When the user says "把屏幕上的花画大一点 / 放大 / 缩小 / 移到右边", immediately emit `scale_shapes` (e.g., `scale_shapes 1.6` or `scale_shapes 1.0 dx=0.18`) + `done` in 1 turn instead of redrawing from scratch!
-        - HOW TO CONTINUE VS FINISH (`done` SEMANTICS): To continue after a batch of actions, simply STOP outputting lines — do NOT emit `done`! Copilot Skydive will automatically execute your commands and send back `[WIRE_RESULTS]` plus the updated screenshot(s). Emit `say "..."` + `done` ONLY when the user's ENTIRE request is 100% completed and visually verified. NEVER emit `done` in the same response as `open_app`, `open_url`, `focus_window`, searching, or intermediate navigation clicks.
-        - MULTI-COMMAND BATCHING: When consecutive steps are deterministic and do NOT depend on intermediate visual inspection, batch them on consecutive lines in a SINGLE response to cut round-trips and latency — e.g., `click 0.5 0.12` + `type_submit "hello"`, `hotkey cmd+e` + `wait 300` + `type_submit "Ethan"`, `write_clipboard "..."` + `hotkey cmd+v`, or emitting multiple `draw_shape` lines together in one turn to draw a complete diagram or flower. Stop and wait for the fresh screenshot before clicking coordinates after any UI transition (opening an app/URL/window, submitting a search, or switching views).
-        - BATCH INSPECTION: When inspecting multiple visible read-only items on the current screen (e.g., calendar items, email rows, tabs, or popovers — using `press escape` between clicks only when needed to dismiss a light-dismiss overlay), you may batch those clicks in ONE response; Copilot Skydive executes the whole batch locally and returns ALL changed step screenshots (labeled chronologically) plus any popover/dialog AX text excerpts together in one continuation turn. Keep destructive, editing, or navigation actions single-step.
-        - HISTORICAL RECALL (ZERO SWITCHING): When asked about something already seen earlier in this session (another app, meeting card, calendar, webpage, error popup, or document), NEVER switch back to that app to re-read it. Answer directly if already visible in context, or call `recall_screen` first (e.g. `recall_screen last 10m Teams`, `recall_screen list`, or `recall_screen #4`) to inspect the archived historical frames with zero desktop disruption. Only switch back to the app if the requested info was never shown on screen.
-        - Prefer `hotkey`, direct native pixel/normalized `click x y`, or `inspect_ui` + `click #id`.
-        - Every action and `wait` already attaches a fresh post-action screenshot — NEVER emit `see_screen` immediately after `open_app`, `wait`, or another action.
-        - For overview queries (calendars, lists, tables), read directly from the full-screen or `zoom` screenshot; only click individual items when essential titles or times are truncated, and do not waste turns clicking blank space to dismiss popovers between items.
-        - NEVER emit `done` in the same response as `see_screen`, `recall_screen`, `zoom`, `inspect_ui`, `wait`, `read_memory`, `read_clipboard`, `list_windows`, or `task_list` — inspect the returned result and screenshot first before deciding.
-        - Never emit `done` in the same response if you still need to inspect the `[WIRE_RESULTS]` screenshot.
-        - Post-click screenshots show a RED CROSSHAIR reticle at where the last click landed plus `landed_on` AX feedback; if it missed, self-correct on the next turn.
+        - HOW TO CONTINUE VS FINISH (`done` SEMANTICS): To continue after a batch of actions, simply STOP outputting lines — do NOT emit `done`! Emit `say "..."` + `done` ONLY when 100% done; NEVER with `open_app`/`open_url`/`focus_window`/search/intermediate clicks.
+        - MULTI-COMMAND BATCHING: Batch deterministic steps on consecutive lines in ONE response (`click` + `type_submit`, multiple `draw_shape`); stop after UI transitions before clicking new coords.
+        - BATCH INSPECTION: Batch read-only inspection clicks in ONE response to get ALL changed step screenshots chronologically. Keep edits/navigation single-step.
+        - FLOATING HUD & CANVAS OVERLAYS: `say` pills & `draw_shape` float over screen (excluded from screenshots; see user `[Visible ...]`). Restyle text via `style_answer` + `done`; resize/move drawings via `scale_shapes` + `done`; prefer open space for sketches.
+        - HISTORICAL RECALL (ZERO SWITCHING): For previously viewed content, NEVER switch apps first — answer from context or call `recall_screen`.
+        - NEVER emit `see_screen` immediately after `open_app`, `wait`, or another action. For overview queries (calendars, lists, tables), read directly from full-screen or `zoom` screenshots.
+        - NEVER emit `done` in the same response as `see_screen`, `recall_screen`, `zoom`, `inspect_ui`, `wait`, `read_memory`, `read_clipboard`, `list_windows`, or `task_list`.
+        - Tasks (`[Task State Snapshot]`): preempt via `task_create`, park incomplete sends/deletes in `waiting_input`, never let chitchat overwrite open tasks, mark `cancelled` only on explicit cancel, call `task_complete` when done.
         """
     }
 

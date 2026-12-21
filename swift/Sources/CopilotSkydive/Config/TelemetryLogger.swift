@@ -280,6 +280,9 @@ public final class TelemetryLogger: @unchecked Sendable {
 
     private let startTime: CFAbsoluteTime
     private let lock = NSLock()
+    private let ioQueue = DispatchQueue(label: "com.copilot.skydive.telemetry.io", qos: .utility)
+    private var openHandles: [URL: FileHandle] = [:]
+    private var createdFramesDirs: Set<URL> = []
     private var videoAnchorTime: CFAbsoluteTime
     private var sessionEventsURL: URL?
     private var turnCounter: Int = 0
@@ -288,6 +291,19 @@ public final class TelemetryLogger: @unchecked Sendable {
     private var speechStartedAt: CFAbsoluteTime?
     private var sessionFramesToModel: Int = 0
     private var sessionToolCallsCount: Int = 0
+
+    deinit {
+        let handles = openHandles
+        openHandles.removeAll()
+        for handle in handles.values {
+            try? handle.close()
+        }
+    }
+
+    /// Synchronously drains all queued async JSONL and screenshot writes (primarily for tests & clean shutdown).
+    public func flush() {
+        ioQueue.sync {}
+    }
 
     public init(
         config: EnvConfig = .shared,
@@ -430,15 +446,20 @@ public final class TelemetryLogger: @unchecked Sendable {
         }
 
         let destURL = framesDir.appendingPathComponent(filename)
-        lock.lock()
-        defer { lock.unlock() }
-        try? FileManager.default.createDirectory(at: framesDir, withIntermediateDirectories: true)
-        do {
-            try jpegData.write(to: destURL, options: .atomic)
-            return "\(framesDir.lastPathComponent)/\(filename)"
-        } catch {
-            return nil
+        let relPath = "\(framesDir.lastPathComponent)/\(filename)"
+        let writeBlock = {
+            if !self.createdFramesDirs.contains(framesDir) {
+                try? FileManager.default.createDirectory(at: framesDir, withIntermediateDirectories: true)
+                self.createdFramesDirs.insert(framesDir)
+            }
+            try? jpegData.write(to: destURL, options: .atomic)
         }
+        if Self.isRunningUnderXCTest {
+            ioQueue.sync(execute: writeBlock)
+        } else {
+            ioQueue.async(execute: writeBlock)
+        }
+        return relPath
     }
 
     public var boundSessionEventsURL: URL? {
@@ -474,8 +495,18 @@ public final class TelemetryLogger: @unchecked Sendable {
 
     public func unbindSessionOutput() {
         lock.lock()
+        let oldSessionURL = sessionEventsURL
         sessionEventsURL = nil
         lock.unlock()
+
+        if let oldSessionURL {
+            let key = oldSessionURL.standardizedFileURL
+            ioQueue.sync {
+                if let handle = self.openHandles.removeValue(forKey: key) {
+                    try? handle.close()
+                }
+            }
+        }
     }
 
     /// Updates the monotonic recording start anchor used to compute `video_offset_sec`.
@@ -1206,29 +1237,44 @@ public final class TelemetryLogger: @unchecked Sendable {
         line.append("\n")
         guard let lineData = line.data(using: .utf8) else { return }
 
-        lock.lock()
-        defer { lock.unlock() }
-        for url in destinations {
-            Self.appendLine(lineData, to: url)
+        let writeBlock = {
+            for url in destinations {
+                self.appendLineOnIOQueue(lineData, to: url)
+            }
+        }
+        if Self.isRunningUnderXCTest {
+            ioQueue.sync(execute: writeBlock)
+        } else {
+            ioQueue.async(execute: writeBlock)
         }
     }
 
     // MARK: - Helpers
 
-    private static func appendLine(_ lineData: Data, to url: URL) {
-        if FileManager.default.fileExists(atPath: url.path) {
-            if let handle = try? FileHandle(forWritingTo: url) {
-                _ = try? handle.seekToEnd()
-                try? handle.write(contentsOf: lineData)
-                try? handle.close()
+    private func appendLineOnIOQueue(_ lineData: Data, to url: URL) {
+        let key = url.standardizedFileURL
+        if let existing = openHandles[key] {
+            do {
+                try existing.write(contentsOf: lineData)
+                return
+            } catch {
+                try? existing.close()
+                openHandles.removeValue(forKey: key)
             }
-        } else {
-            try? FileManager.default.createDirectory(
-                at: url.deletingLastPathComponent(),
+        }
+
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: key.path) {
+            try? fm.createDirectory(
+                at: key.deletingLastPathComponent(),
                 withIntermediateDirectories: true
             )
-            try? lineData.write(to: url, options: .atomic)
+            fm.createFile(atPath: key.path, contents: nil)
         }
+        guard let handle = try? FileHandle(forWritingTo: key) else { return }
+        _ = try? handle.seekToEnd()
+        try? handle.write(contentsOf: lineData)
+        openHandles[key] = handle
     }
 
     private func sanitizeDict(_ dict: [String: Any], depth: Int = 0) -> [String: Any] {

@@ -822,10 +822,11 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         XCTAssertTrue(wireSpec.contains("dy > 0 scrolls down, dy < 0 scrolls up"))
 
         let prompt = ToolSchemas.systemPrompt()
-        XCTAssertTrue(prompt.contains("Ethan Zhao / Sheng Zhao / Yulin Li"), "Missing English-directory cue")
-        XCTAssertTrue(prompt.contains("Zheng Niu"), "Missing given-name-first Pinyin cue")
-        XCTAssertTrue(prompt.contains("Niu Zheng"), "Missing surname-first retry cue")
-        XCTAssertTrue(prompt.contains("Zhen Niu"), "Missing homophone expansion cue")
+        XCTAssertLessThanOrEqual(prompt.count, 4600, "Slimmed system prompt must stay compact (<= 4600 chars), got \(prompt.count)")
+        XCTAssertTrue(prompt.contains("Pinyin"), "Missing generic bilingual Pinyin contact search rule")
+        XCTAssertFalse(prompt.contains("Ethan Zhao"), "Hardcoded colleague names must not appear in system prompt")
+        XCTAssertFalse(prompt.contains("牛铮"), "Hardcoded colleague names must not appear in system prompt")
+        XCTAssertFalse(prompt.contains("12月23日"), "Hardcoded meeting examples must not appear in system prompt")
     }
 
     func testWireMultilineSayPreservesNewlinesAndMarkdownBullets() {
@@ -2360,6 +2361,96 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             [100_000_000, 100_000_000, 280_000_000],
             "open_app must use a single 280ms window-transition settle"
         )
+    }
+
+    @MainActor
+    func testWireConsecutiveDuplicateDedupAndOpenApp0msShortCircuit() async throws {
+        let clickedPoints = ThreadSafeBox<[CGPoint]>([])
+        let scrollCalls = ThreadSafeBox<Int>(0)
+        let openAppCalls = ThreadSafeBox<[String]>([])
+        let sleepDurations = ThreadSafeBox<[UInt64]>([])
+
+        let frame = try makeCapturedFrame(width: 1000, height: 600, screenWidth: 1000, screenHeight: 600, thumbByte: 100)
+        let transport = RecordingMockTransport()
+        let cfg = EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"])
+        let teamsWindow = WindowEntry(
+            appName: "Microsoft Teams",
+            pid: 4242,
+            title: "Calendar | Microsoft Teams",
+            frame: CGRect(x: 0, y: 25, width: 1000, height: 575),
+            isFrontmost: true
+        )
+        let session = AgentSession(
+            state: AppState(),
+            config: cfg,
+            realtime: transport,
+            audio: AudioCaptureEngine(),
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+            taskStore: try TaskStore(inMemory: true),
+            actionGate: ActionGate(),
+            autoSessionRecording: false,
+            captureFrameHook: { _ in frame },
+            dockCheckHook: { _ in false },
+            clickActionHook: { pt, _, _, _ in
+                clickedPoints.withLock { $0.append(pt) }
+            },
+            frontmostAppHook: { ("Microsoft Teams", "com.microsoft.teams2", 4242) },
+            openAppHook: { app in
+                openAppCalls.withLock { $0.append(app) }
+                return .success("Opened \(app)")
+            },
+            listWindowsHook: { [teamsWindow] },
+            scrollActionHook: { _, _, _ in
+                scrollCalls.withLock { $0 += 1 }
+            },
+            postActionSleepHook: { ns in
+                sleepDurations.withLock { $0.append(ns) }
+            }
+        )
+
+        // Seed initial frame
+        session.submitTextPrompt("打开 Teams 并翻页")
+        for _ in 0..<60 {
+            if (await transport.userTexts).count >= 1 { break }
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+
+        // Batch contains:
+        // - consecutive duplicate `open_app "Microsoft Teams"` (2nd dropped silently; 1st short-circuits in 0ms!)
+        // - consecutive duplicate `click 0.5 0.5` (2nd dropped silently!)
+        // - consecutive intentional `scroll dy=400` x2 (BOTH execute!)
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta(
+            """
+            open_app "Microsoft Teams"
+            open_app "Microsoft Teams"
+            click 0.5 0.5
+            click 0.5 0.5
+            scroll dy=400
+            scroll dy=400
+
+            """
+        ))
+        session.dispatchEventForTesting(.responseDone)
+
+        for _ in 0..<60 {
+            if (await transport.userTexts).count >= 2 { break }
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+
+        XCTAssertEqual(openAppCalls.withLock { $0 }.count, 0, "open_app must short-circuit in 0ms when target app is already frontmost with a visible window")
+        XCTAssertEqual(clickedPoints.withLock { $0 }.count, 1, "Consecutive identical click must be deduplicated")
+        XCTAssertEqual(scrollCalls.withLock { $0 }, 2, "Consecutive scroll commands must remain allowed")
+        // Sleep durations: 0ms for short-circuited open_app + 100ms for 1 click + 100ms*2 for 2 scrolls = 3 sleeps
+        XCTAssertEqual(sleepDurations.withLock { $0 }, [100_000_000, 100_000_000, 100_000_000])
+
+        let wireResults = (await transport.userTexts)[1].text
+        XCTAssertTrue(wireResults.contains("\"already_frontmost\":true"))
+        XCTAssertTrue(wireResults.contains("1. [OK] open_app"))
+        XCTAssertTrue(wireResults.contains("2. [OK] click 0.5 0.5"))
+        XCTAssertTrue(wireResults.contains("3. [OK] scroll dy=400"))
+        XCTAssertTrue(wireResults.contains("4. [OK] scroll dy=400"))
+        XCTAssertFalse(wireResults.contains("5. ["), "Dropped duplicates must NOT appear in [WIRE_RESULTS]")
     }
 }
 

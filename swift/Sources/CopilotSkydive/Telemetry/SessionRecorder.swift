@@ -344,6 +344,7 @@ public final class SessionRecorder: @unchecked Sendable {
     private let headlessCheck: @Sendable () -> Bool
 
     private let lock = NSLock()
+    private let ioQueue = DispatchQueue(label: "com.copilot.skydive.recorder.io", qos: .utility)
     private let createdAtDate: Date
     private let createdAtMonotonic: CFAbsoluteTime
     private var recordingAnchorMonotonic: CFAbsoluteTime
@@ -763,11 +764,15 @@ public final class SessionRecorder: @unchecked Sendable {
         guard !jpegData.isEmpty else { return nil }
         let fileName = String(format: "step-%03d-%@.jpg", max(1, step), phase.rawValue)
         let url = framesDir.appendingPathComponent(fileName)
-        do {
-            try FileManager.default.createDirectory(at: framesDir, withIntermediateDirectories: true)
-            try jpegData.write(to: url, options: .atomic)
-        } catch {
-            return nil
+        let targetDir = framesDir
+        let writeBlock = {
+            try? FileManager.default.createDirectory(at: targetDir, withIntermediateDirectories: true)
+            try? jpegData.write(to: url, options: .atomic)
+        }
+        if Self.isRunningUnderTests() {
+            ioQueue.sync(execute: writeBlock)
+        } else {
+            ioQueue.async(execute: writeBlock)
         }
 
         let nowMonotonic = CFAbsoluteTimeGetCurrent()
@@ -904,6 +909,8 @@ public final class SessionRecorder: @unchecked Sendable {
 
     @discardableResult
     public func writeSummaryAndReport(outcome: String = "active") -> SessionArtifacts {
+        ioQueue.sync {}
+        telemetry?.flush()
         let events = Self.readEventsJSONL(from: eventsURL)
         let summary = buildSummary(outcome: outcome, parsedEvents: events)
 

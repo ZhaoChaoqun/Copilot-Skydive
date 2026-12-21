@@ -330,27 +330,67 @@ public final class AgentSession {
         }
         return args["element_id"] == nil
     }
-    private var wireParser = SkydiveWireStreamParser()
+    private struct WireTurnState {
+        var parser = SkydiveWireStreamParser()
+        var doneReceived = false
+        var didEmitSay = false
+        var doneSummary: String? = nil
+        var observed = false
+        var observedTools: [String] = []
+        var appSwitched = false
+        var batchFailed = false
+        var batchTruncated = false
+        var executedResults: [WireCommandResult] = []
+        var batchScreenshots: [WireBatchScreenshot] = []
+        var recalledAttachments: [ScreenImageAttachment] = []
+        var skipFallbackScreenshot = false
+        var didConsumeDelta = false
+        var lastDedupKey: String? = nil
+
+        mutating func reset() {
+            parser.reset()
+            doneReceived = false
+            didEmitSay = false
+            doneSummary = nil
+            observed = false
+            observedTools.removeAll()
+            appSwitched = false
+            batchFailed = false
+            batchTruncated = false
+            executedResults.removeAll()
+            batchScreenshots.removeAll()
+            recalledAttachments.removeAll()
+            skipFallbackScreenshot = false
+            didConsumeDelta = false
+            lastDedupKey = nil
+        }
+
+        /// Silently drops consecutive identical navigation/idempotent or same-coordinate click
+        /// commands within a single Wire response batch without adding them to `[WIRE_RESULTS]`.
+        mutating func shouldDropConsecutiveDuplicate(toolName: String, argumentsJSON: String) -> Bool {
+            let dedupKey: String?
+            switch toolName {
+            case "open_app", "focus_window", "open_url", "click":
+                dedupKey = "\(toolName):\(argumentsJSON)"
+            default:
+                dedupKey = nil
+            }
+            if let dedupKey, dedupKey == lastDedupKey {
+                return true
+            }
+            lastDedupKey = dedupKey
+            return false
+        }
+    }
+
+    private var wireState = WireTurnState()
     private var wireCommandSeq: Int = 0
-    private var wireDoneReceivedInResponse = false
-    private var wireDidEmitSayInResponse = false
-    private var wireDoneSummaryInResponse: String? = nil
-    private var wireObservedInResponse = false
-    private var wireObservedToolsInResponse: [String] = []
-    private var wireAppSwitchedInResponse = false
-    private var wireBatchFailedInResponse = false
-    private var wireBatchTruncatedInResponse = false
     private var wireFinalSummaryRequested = false
     public private(set) var wireIgnoredDoneAfterObservationCount: Int = 0
     public private(set) var wireIgnoredPrematureDoneCount: Int = 0
-    private var wireExecutedResults: [WireCommandResult] = []
-    private var wireBatchScreenshots: [WireBatchScreenshot] = []
-    private var wireRecalledAttachments: [ScreenImageAttachment] = []
-    private var wireSkipFallbackScreenshot = false
     private var turnPromptSentAt: CFAbsoluteTime? = nil
     private var turnFirstTokenRecorded = false
     private var turnFirstCommandDispatchRecorded = false
-    private var wireDidConsumeDeltaInResponse = false
     public private(set) var lastOutboundAnnotatedJPEG: Data? = nil
 
     public var pendingToolCount: Int { pendingToolQueue.count }
@@ -427,7 +467,7 @@ public final class AgentSession {
         self.screenHistory = screenHistory ?? ScreenHistoryArchive(directory: sessionRecorder?.framesDir)
         self.recorderFactory = recorderFactory
         self.autoSessionRecording = autoSessionRecording
-            ?? (sessionRecorder != nil || recorderFactory != nil || !SessionRecorder.isRunningUnderTests())
+            ?? (sessionRecorder != nil || recorderFactory != nil || (!SessionRecorder.isRunningUnderTests() && config.autoRecord))
         if let provided = taskStore {
             self.taskStore = provided
         } else if config.dbPath != nil, let configured = try? TaskStore(config: config) {
@@ -659,8 +699,8 @@ public final class AgentSession {
         // BEFORE capturing the screen or querying AXInspector.
         state.onReleaseFocus?()
 
-        let wasMidExecution = responseInFlight || toolRunnerTask != nil || !pendingToolQueue.isEmpty || !wireExecutedResults.isEmpty
-        let executedSnapshot = wasMidExecution ? wireExecutedResults : []
+        let wasMidExecution = responseInFlight || toolRunnerTask != nil || !pendingToolQueue.isEmpty || !wireState.executedResults.isEmpty
+        let executedSnapshot = wasMidExecution ? wireState.executedResults : []
         let skippedCommands = wasMidExecution ? pendingToolQueue.compactMap { $0.rawWireLine ?? $0.name } : []
 
         actionGate.resetEmergencyStop()
@@ -993,20 +1033,7 @@ public final class AgentSession {
     }
 
     private func resetWireResponseState() {
-        wireParser.reset()
-        wireDoneReceivedInResponse = false
-        wireDidEmitSayInResponse = false
-        wireDoneSummaryInResponse = nil
-        wireObservedInResponse = false
-        wireObservedToolsInResponse.removeAll()
-        wireAppSwitchedInResponse = false
-        wireBatchFailedInResponse = false
-        wireBatchTruncatedInResponse = false
-        wireExecutedResults.removeAll()
-        wireBatchScreenshots.removeAll()
-        wireRecalledAttachments.removeAll()
-        wireSkipFallbackScreenshot = false
-        wireDidConsumeDeltaInResponse = false
+        wireState.reset()
     }
 
     private func recordFirstTokenTimingIfNeeded(at timestamp: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()) {
@@ -1432,8 +1459,8 @@ public final class AgentSession {
 
         case .assistantTextDelta(let delta):
             recordFirstTokenTimingIfNeeded()
-            wireDidConsumeDeltaInResponse = true
-            let commands = wireParser.feed(delta)
+            wireState.didConsumeDelta = true
+            let commands = wireState.parser.feed(delta)
             if !commands.isEmpty {
                 handleWireCommands(commands)
             }
@@ -1441,10 +1468,10 @@ public final class AgentSession {
         case .assistantTextDone(let full):
             // Never overwrite user-facing `streamingAnswer` with raw Skydive-Wire DSL lines.
             // Fallback only if a transport delivered `.assistantTextDone` without prior deltas.
-            if !wireDidConsumeDeltaInResponse && !full.isEmpty {
+            if !wireState.didConsumeDelta && !full.isEmpty {
                 recordFirstTokenTimingIfNeeded()
-                var fallbackCommands = wireParser.feed(full)
-                fallbackCommands.append(contentsOf: wireParser.finish())
+                var fallbackCommands = wireState.parser.feed(full)
+                fallbackCommands.append(contentsOf: wireState.parser.finish())
                 if !fallbackCommands.isEmpty {
                     handleWireCommands(fallbackCommands)
                 }
@@ -1454,7 +1481,7 @@ public final class AgentSession {
             responseInFlight = false
             telemetry.logWSEvent(direction: "recv", eventType: "response.done")
 
-            let flushed = wireParser.finish()
+            let flushed = wireState.parser.finish()
             if !flushed.isEmpty {
                 handleWireCommands(flushed)
             }
@@ -1496,7 +1523,7 @@ public final class AgentSession {
             case .say(let text):
                 let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !trimmed.isEmpty else { continue }
-                wireDidEmitSayInResponse = true
+                wireState.didEmitSay = true
                 if state.phase == .thinking || state.phase == .listening {
                     state.phase = .responding
                 }
@@ -1509,11 +1536,11 @@ public final class AgentSession {
                 state.showAnswerPlatter = true
 
             case .done(let summary):
-                if wireObservedInResponse {
-                    wireDoneReceivedInResponse = false
+                if wireState.observed {
+                    wireState.doneReceived = false
                     wireIgnoredDoneAfterObservationCount += 1
                     var fields: [String: Any] = [
-                        "observed_tools": wireObservedToolsInResponse.joined(separator: ",")
+                        "observed_tools": wireState.observedTools.joined(separator: ",")
                     ]
                     if let summary = summary?.trimmingCharacters(in: .whitespacesAndNewlines), !summary.isEmpty {
                         fields["ignored_summary"] = String(summary.prefix(200))
@@ -1521,13 +1548,13 @@ public final class AgentSession {
                     telemetry.logEvent("wire.done_ignored_after_observation", fields: fields)
                     continue
                 }
-                if wireBatchFailedInResponse || wireBatchTruncatedInResponse || wireExecutedResults.contains(where: { !$0.ok }) {
-                    wireDoneReceivedInResponse = false
+                if wireState.batchFailed || wireState.batchTruncated || wireState.executedResults.contains(where: { !$0.ok }) {
+                    wireState.doneReceived = false
                     wireIgnoredPrematureDoneCount += 1
                     var fields: [String: Any] = [
-                        "failed_count": wireExecutedResults.filter { !$0.ok }.count,
-                        "app_switched": wireAppSwitchedInResponse,
-                        "batch_truncated": wireBatchTruncatedInResponse
+                        "failed_count": wireState.executedResults.filter { !$0.ok }.count,
+                        "app_switched": wireState.appSwitched,
+                        "batch_truncated": wireState.batchTruncated
                     ]
                     if let summary = summary?.trimmingCharacters(in: .whitespacesAndNewlines), !summary.isEmpty {
                         fields["ignored_summary"] = String(summary.prefix(200))
@@ -1535,9 +1562,9 @@ public final class AgentSession {
                     telemetry.logEvent("wire.done_ignored_after_batch_failure", fields: fields)
                     continue
                 }
-                wireDoneReceivedInResponse = true
+                wireState.doneReceived = true
                 if let summary = summary?.trimmingCharacters(in: .whitespacesAndNewlines), !summary.isEmpty {
-                    wireDoneSummaryInResponse = summary
+                    wireState.doneSummary = summary
                     if state.phase == .thinking || state.phase == .listening {
                         state.phase = .responding
                     }
@@ -1560,14 +1587,17 @@ public final class AgentSession {
                     ])
                     continue
                 }
-                if wireBatchFailedInResponse {
-                    wireBatchTruncatedInResponse = true
+                if wireState.shouldDropConsecutiveDuplicate(toolName: toolName, argumentsJSON: argsJSON) {
+                    continue
+                }
+                if wireState.batchFailed {
+                    wireState.batchTruncated = true
                     let skippedSummary = encodeJSON([
                         "ok": false,
                         "skipped": true,
                         "reason": "skipped because prior command failed"
                     ])
-                    wireExecutedResults.append(
+                    wireState.executedResults.append(
                         WireCommandResult(
                             rawLine: rawLine,
                             toolName: toolName,
@@ -1582,14 +1612,14 @@ public final class AgentSession {
                     ])
                     continue
                 }
-                if wireAppSwitchedInResponse && Self.isCoordinateTargetingWireCommand(toolName: toolName, argumentsJSON: argsJSON) {
-                    wireBatchTruncatedInResponse = true
+                if wireState.appSwitched && Self.isCoordinateTargetingWireCommand(toolName: toolName, argumentsJSON: argsJSON) {
+                    wireState.batchTruncated = true
                     let skippedSummary = encodeJSON([
                         "ok": false,
                         "skipped": true,
                         "reason": "dropped stale coordinate command batched after app/URL switch; inspect fresh screenshot first"
                     ])
-                    wireExecutedResults.append(
+                    wireState.executedResults.append(
                         WireCommandResult(
                             rawLine: rawLine,
                             toolName: toolName,
@@ -1605,15 +1635,15 @@ public final class AgentSession {
                     continue
                 }
                 if Self.wireObservationTools.contains(toolName) {
-                    wireObservedInResponse = true
-                    if !wireObservedToolsInResponse.contains(toolName) {
-                        wireObservedToolsInResponse.append(toolName)
+                    wireState.observed = true
+                    if !wireState.observedTools.contains(toolName) {
+                        wireState.observedTools.append(toolName)
                     }
-                    if wireDoneReceivedInResponse {
-                        wireDoneReceivedInResponse = false
+                    if wireState.doneReceived {
+                        wireState.doneReceived = false
                         wireIgnoredDoneAfterObservationCount += 1
                         telemetry.logEvent("wire.done_ignored_after_observation", fields: [
-                            "observed_tools": wireObservedToolsInResponse.joined(separator: ","),
+                            "observed_tools": wireState.observedTools.joined(separator: ","),
                             "order": "done_before_observation"
                         ])
                     }
@@ -1642,34 +1672,34 @@ public final class AgentSession {
     }
 
     private func shouldForceWireContinuationDespiteDone(logTelemetry: Bool) -> Bool {
-        if wireObservedInResponse {
+        if wireState.observed {
             return true
         }
-        let hasFailureOrTruncation = wireBatchFailedInResponse
-            || wireBatchTruncatedInResponse
-            || wireExecutedResults.contains { !$0.ok }
+        let hasFailureOrTruncation = wireState.batchFailed
+            || wireState.batchTruncated
+            || wireState.executedResults.contains { !$0.ok }
         if hasFailureOrTruncation {
-            if logTelemetry && wireDoneReceivedInResponse {
+            if logTelemetry && wireState.doneReceived {
                 wireIgnoredPrematureDoneCount += 1
                 telemetry.logEvent("wire.done_ignored_after_batch_failure", fields: [
-                    "failed_count": wireExecutedResults.filter { !$0.ok }.count,
-                    "app_switched": wireAppSwitchedInResponse,
-                    "batch_truncated": wireBatchTruncatedInResponse
+                    "failed_count": wireState.executedResults.filter { !$0.ok }.count,
+                    "app_switched": wireState.appSwitched,
+                    "batch_truncated": wireState.batchTruncated
                 ])
             }
             return true
         }
-        let isBareDone = wireDoneReceivedInResponse
-            && !wireDidEmitSayInResponse
-            && (wireDoneSummaryInResponse?.isEmpty ?? true)
-            && !wireExecutedResults.contains { $0.toolName == "task_complete" }
-        let ranInteractiveUIAction = wireExecutedResults.contains {
+        let isBareDone = wireState.doneReceived
+            && !wireState.didEmitSay
+            && (wireState.doneSummary?.isEmpty ?? true)
+            && !wireState.executedResults.contains { $0.toolName == "task_complete" }
+        let ranInteractiveUIAction = wireState.executedResults.contains {
             Self.wireInteractiveUIActionTools.contains($0.toolName)
         }
         if isBareDone && ranInteractiveUIAction {
             if logTelemetry {
                 wireIgnoredPrematureDoneCount += 1
-                let actions = wireExecutedResults
+                let actions = wireState.executedResults
                     .map(\.toolName)
                     .filter { Self.wireInteractiveUIActionTools.contains($0) }
                 telemetry.logEvent("wire.done_ignored_bare_after_ui_action", fields: [
@@ -1682,14 +1712,14 @@ public final class AgentSession {
     }
 
     private func shouldSendWireContinuation() -> Bool {
-        guard !wireExecutedResults.isEmpty, stepCount < maxToolSteps else { return false }
-        if !wireDoneReceivedInResponse { return true }
+        guard !wireState.executedResults.isEmpty, stepCount < maxToolSteps else { return false }
+        if !wireState.doneReceived { return true }
         return shouldForceWireContinuationDespiteDone(logTelemetry: true)
     }
 
     private func handleWireTurnDidStopWithoutContinuation() {
-        let hitMaxStepsWithoutDone = !wireExecutedResults.isEmpty
-            && (!wireDoneReceivedInResponse || shouldForceWireContinuationDespiteDone(logTelemetry: false))
+        let hitMaxStepsWithoutDone = !wireState.executedResults.isEmpty
+            && (!wireState.doneReceived || shouldForceWireContinuationDespiteDone(logTelemetry: false))
             && stepCount >= maxToolSteps
         if hitMaxStepsWithoutDone && !wireFinalSummaryRequested {
             wireFinalSummaryRequested = true
@@ -1733,10 +1763,10 @@ public final class AgentSession {
     }
 
     private func dispatchWireFinalSummaryContinuation(epoch: UInt64) {
-        let resultsSnapshot = wireExecutedResults
-        let batchScreenshots = wireBatchScreenshots
-        let recalledSnapshot = wireRecalledAttachments
-        let skipFallback = wireSkipFallbackScreenshot
+        let resultsSnapshot = wireState.executedResults
+        let batchScreenshots = wireState.batchScreenshots
+        let recalledSnapshot = wireState.recalledAttachments
+        let skipFallback = wireState.skipFallbackScreenshot
         resetWireResponseState()
         streamingBuffer = ""
         state.statusText = "整理总结中…"
@@ -1805,10 +1835,10 @@ public final class AgentSession {
     }
 
     private func dispatchWireContinuation(epoch: UInt64) {
-        let resultsSnapshot = wireExecutedResults
-        let batchScreenshots = wireBatchScreenshots
-        let recalledSnapshot = wireRecalledAttachments
-        let skipFallback = wireSkipFallbackScreenshot
+        let resultsSnapshot = wireState.executedResults
+        let batchScreenshots = wireState.batchScreenshots
+        let recalledSnapshot = wireState.recalledAttachments
+        let skipFallback = wireState.skipFallbackScreenshot
         resetWireResponseState()
 
         activeTurnTaskID &+= 1
@@ -1917,8 +1947,8 @@ public final class AgentSession {
         state.liveTranscript = ""
         state.lastUserPrompt = trimmed
 
-        let wasMidExecution = responseInFlight || toolRunnerTask != nil || !pendingToolQueue.isEmpty || !wireExecutedResults.isEmpty
-        let executedSnapshot = wasMidExecution ? wireExecutedResults : []
+        let wasMidExecution = responseInFlight || toolRunnerTask != nil || !pendingToolQueue.isEmpty || !wireState.executedResults.isEmpty
+        let executedSnapshot = wasMidExecution ? wireState.executedResults : []
         let skippedCommands = wasMidExecution ? pendingToolQueue.compactMap { $0.rawWireLine ?? $0.name } : []
         if wasMidExecution {
             pendingOnsetTask?.cancel()
@@ -2096,9 +2126,6 @@ public final class AgentSession {
         if hasActiveTurn {
             telemetry.finishTurn(status: "completed")
             hasActiveTurn = false
-        }
-        if let recorder = activeSessionRecorder {
-            state.lastSessionReportURL = recorder.writeSummaryAndReport(outcome: "active").reportURL
         }
         var resumedForUI = lastResumedTaskInTurn
         if !taskToolsInvokedInTurn && !preserveOpenTasksOnResponseDone {
@@ -2347,7 +2374,7 @@ public final class AgentSession {
         if stepCount > maxToolSteps {
             let err = encodeJSON(["ok": false, "error": "达到单回合最大操作步数 (\(maxToolSteps))"])
             telemetry.logToolCall(name: name, ms: 0, ok: false, error: "max_tool_steps")
-            wireExecutedResults.append(
+            wireState.executedResults.append(
                 WireCommandResult(
                     rawLine: call.rawWireLine ?? name,
                     toolName: name,
@@ -2379,29 +2406,21 @@ public final class AgentSession {
         var logImgH: Int? = nil
         var logScreenChanged: Bool? = nil
         var logTarget: String? = (args["element_id"] as? Int).map { "#\($0)" }
-        var preFrameRelPath: String? = nil
+        let preFrameRelPath: String? = nil
         var postFrameRelPath: String? = nil
 
         let isMutatingAction = Self.isDesktopActionTool(name, args: args)
-        if isMutatingAction && name != "click", let preJPEG = latestFrame?.jpegData {
-            preFrameRelPath = activeSessionRecorder?.saveStepFrame(
-                step: currentStep,
-                phase: .pre,
-                jpegData: preJPEG,
-                action: name
-            )?.relativePath
-        }
 
         if Self.wireObservationTools.contains(name) {
-            wireObservedInResponse = true
-            if !wireObservedToolsInResponse.contains(name) {
-                wireObservedToolsInResponse.append(name)
+            wireState.observed = true
+            if !wireState.observedTools.contains(name) {
+                wireState.observedTools.append(name)
             }
-            if wireDoneReceivedInResponse {
-                wireDoneReceivedInResponse = false
+            if wireState.doneReceived {
+                wireState.doneReceived = false
                 wireIgnoredDoneAfterObservationCount += 1
                 telemetry.logEvent("wire.done_ignored_after_observation", fields: [
-                    "observed_tools": wireObservedToolsInResponse.joined(separator: ","),
+                    "observed_tools": wireState.observedTools.joined(separator: ","),
                     "order": "execution_guard"
                 ])
             }
@@ -2415,29 +2434,9 @@ public final class AgentSession {
                 let hx = (custom["screen_x"] as? NSNumber)?.doubleValue ?? (args["x"] as? NSNumber)?.doubleValue
                 let hy = (custom["screen_y"] as? NSNumber)?.doubleValue ?? (args["y"] as? NSNumber)?.doubleValue
                 telemetry.logPointer(kind: name == "highlight" ? "highlight" : "cursor", x: hx, y: hy, label: logTarget ?? name)
-                if name == "click", let preJPEG = latestFrame?.jpegData {
-                    preFrameRelPath = activeSessionRecorder?.saveStepFrame(
-                        step: currentStep,
-                        phase: .pre,
-                        jpegData: preJPEG,
-                        action: name,
-                        clickX: hx.map { Int(round($0)) },
-                        clickY: hy.map { Int(round($0)) },
-                        imageWidth: latestFrame?.geometry.imageWidth,
-                        imageHeight: latestFrame?.geometry.imageHeight
-                    )?.relativePath
-                }
             }
             if let sc = custom["screen_changed"] as? Bool {
                 logScreenChanged = sc
-                if let postJPEG = latestFrame?.jpegData {
-                    postFrameRelPath = activeSessionRecorder?.saveStepFrame(
-                        step: currentStep,
-                        phase: .post,
-                        jpegData: postJPEG,
-                        action: name
-                    )?.relativePath
-                }
             }
             resultDict = custom
         } else {
@@ -2465,7 +2464,7 @@ public final class AgentSession {
             case "recall_screen":
                 // Zero-disturbance historical screen recall: never switches apps, never moves cursor,
                 // and never triggers a fresh live desktop screenshot capture.
-                wireSkipFallbackScreenshot = true
+                wireState.skipFallbackScreenshot = true
                 let mode = ((args["mode"] as? String) ?? "list").lowercased()
                 let filter = args["filter"] as? String
                 let query: ScreenHistoryQuery
@@ -2508,7 +2507,7 @@ public final class AgentSession {
                         maxImages: ScreenHistoryArchive.maxRecalledImages
                     )
                     for item in loaded {
-                        wireRecalledAttachments.append(item.attachment)
+                        wireState.recalledAttachments.append(item.attachment)
                     }
                     if !loaded.isEmpty {
                         telemetry.recordFrameToModel()
@@ -2664,7 +2663,6 @@ public final class AgentSession {
 
                 let front = currentFrontmostApp()
                 let beforeApp = front.name
-                let activeWinFrame = resolveActiveWindowFrame(pid: front.pid)
 
                 var resolvedPoint: CGPoint? = nil
                 var resolvedSource = "coords"
@@ -2692,21 +2690,11 @@ public final class AgentSession {
                 logImgW = frame.geometry.imageWidth
                 logImgH = frame.geometry.imageHeight
 
-                preFrameRelPath = activeSessionRecorder?.saveStepFrame(
-                    step: currentStep,
-                    phase: .pre,
-                    jpegData: frame.jpegData,
-                    action: name,
-                    clickX: logImgX,
-                    clickY: logImgY,
-                    imageWidth: logImgW,
-                    imageHeight: logImgH
-                )?.relativePath
-
                 // Hard guard BEFORE posting any mouse event: block accidental macOS Dock clicks
                 // unless the caller explicitly targeted macOS Dock / system chrome.
                 let clickContextLabel = (args["label"] as? String) ?? (args["target"] as? String) ?? ""
                 if isPointInDock(screenPoint) && !ActionGate.targetsSystemChrome(clickContextLabel) {
+                    let activeWinFrame = resolveActiveWindowFrame(pid: front.pid)
                     attachedJPEG = frame.jpegData
                     logScreenChanged = false
                     let sx = Int(round(screenPoint.x))
@@ -2810,14 +2798,6 @@ public final class AgentSession {
                 }
                 attachedJPEG = outboundPostJPEG
                 logScreenChanged = changed
-                if let postJPEG {
-                    postFrameRelPath = activeSessionRecorder?.saveStepFrame(
-                        step: currentStep,
-                        phase: .post,
-                        jpegData: postJPEG,
-                        action: name
-                    )?.relativePath
-                }
 
                 let afterFront = currentFrontmostApp()
                 let afterApp = afterFront.name
@@ -2836,18 +2816,9 @@ public final class AgentSession {
                 if let pointerMarkerHint {
                     outcome["pointer_marker"] = pointerMarkerHint
                 }
-                let popoverExcerpt: String?
-                if let hook = popoverExcerptHook {
-                    popoverExcerpt = hook(screenPoint, afterFront.pid)
-                } else if clickActionHook == nil && changed {
-                    let targetPID = afterFront.pid
-                    popoverExcerpt = await DesktopActions.performOffMain {
-                        AXInspector.shared.popoverOrDialogTextExcerpt(near: screenPoint, pid: targetPID)
-                    }
-                } else {
-                    popoverExcerpt = nil
-                }
-                if let excerpt = popoverExcerpt?.trimmingCharacters(in: .whitespacesAndNewlines), !excerpt.isEmpty {
+                if let hook = popoverExcerptHook,
+                   let excerpt = hook(screenPoint, afterFront.pid)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !excerpt.isEmpty {
                     outcome["popover_text"] = excerpt
                 }
                 let unexpectedSwitch = (outcome["app_switched_unexpectedly"] as? Bool) ?? false
@@ -2928,14 +2899,6 @@ public final class AgentSession {
                 )
                 attachedJPEG = postJPEG
                 logScreenChanged = changed
-                if let postJPEG {
-                    postFrameRelPath = activeSessionRecorder?.saveStepFrame(
-                        step: currentStep,
-                        phase: .post,
-                        jpegData: postJPEG,
-                        action: name
-                    )?.relativePath
-                }
                 resultDict = [
                     "ok": true,
                     "x": Int(pt.x.rounded()),
@@ -3029,9 +2992,6 @@ public final class AgentSession {
                     )
                     attachedJPEG = postJPEG
                     logScreenChanged = changed
-                    if let postJPEG {
-                        postFrameRelPath = activeSessionRecorder?.saveStepFrame(step: currentStep, phase: .post, jpegData: postJPEG, action: name)?.relativePath
-                    }
                     resultDict = [
                         "ok": true,
                         "typed_chars": text.count,
@@ -3080,9 +3040,6 @@ public final class AgentSession {
                 )
                 attachedJPEG = postJPEG
                 logScreenChanged = changed
-                if let postJPEG {
-                    postFrameRelPath = activeSessionRecorder?.saveStepFrame(step: currentStep, phase: .post, jpegData: postJPEG, action: name)?.relativePath
-                }
                 resultDict = [
                     "ok": true,
                     "keys": keys,
@@ -3113,9 +3070,6 @@ public final class AgentSession {
                 )
                 attachedJPEG = postJPEG
                 logScreenChanged = changed
-                if let postJPEG {
-                    postFrameRelPath = activeSessionRecorder?.saveStepFrame(step: currentStep, phase: .post, jpegData: postJPEG, action: name)?.relativePath
-                }
                 resultDict = [
                     "ok": true,
                     "dx": dx,
@@ -3198,9 +3152,6 @@ public final class AgentSession {
                         }
                         attachedJPEG = outboundPostJPEG
                         logScreenChanged = changed
-                        if let postJPEG {
-                            postFrameRelPath = activeSessionRecorder?.saveStepFrame(step: currentStep, phase: .post, jpegData: postJPEG, action: name)?.relativePath
-                        }
                         var dragResult: [String: Any] = [
                             "ok": true,
                             "screen_changed": changed,
@@ -3220,6 +3171,31 @@ public final class AgentSession {
 
             case "open_app":
                 let appName = (args["name"] as? String) ?? ""
+                let preFront = resolveFrontmostApp()
+                let preWindows = resolveWindowsList()
+                let already = Self.isAppAlreadyFrontmostAndVisible(
+                    requestedApp: appName,
+                    frontmost: preFront,
+                    windows: preWindows
+                )
+                if already.matched {
+                    turnDefaultTargetApp = AppIdentity(name: preFront.name, bundleID: preFront.bundleID, pid: preFront.pid)
+                    attachedJPEG = latestFrame?.jpegData
+                    logScreenChanged = false
+                    resultDict = [
+                        "ok": true,
+                        "installed": true,
+                        "already_frontmost": true,
+                        "target_app_frontmost": true,
+                        "visible_window_count": already.visibleWindowCount,
+                        "frontmost_app": preFront.name,
+                        "screen_changed": false,
+                        "frame_generation": actionGate.currentGeneration,
+                        "message": "\(preFront.name) 已在前台显示"
+                    ]
+                    break
+                }
+
                 let beforeThumb = latestFrame?.thumbnail
                 telemetry.markClock(.action)
                 let openResult: Result<String, NSError>
@@ -3237,9 +3213,6 @@ public final class AgentSession {
                     )
                     attachedJPEG = postJPEG
                     logScreenChanged = changed
-                    if let postJPEG {
-                        postFrameRelPath = activeSessionRecorder?.saveStepFrame(step: currentStep, phase: .post, jpegData: postJPEG, action: name)?.relativePath
-                    }
                     let front = resolveFrontmostApp()
                     turnDefaultTargetApp = AppIdentity(name: front.name, bundleID: front.bundleID, pid: front.pid)
                     let running = openAppHook == nil ? DesktopActions.findRunningRegularApp(named: appName) : nil
@@ -3285,9 +3258,6 @@ public final class AgentSession {
                     )
                     attachedJPEG = postJPEG
                     logScreenChanged = changed
-                    if let postJPEG {
-                        postFrameRelPath = activeSessionRecorder?.saveStepFrame(step: currentStep, phase: .post, jpegData: postJPEG, action: name)?.relativePath
-                    }
                     let front = resolveFrontmostApp()
                     turnDefaultTargetApp = AppIdentity(name: front.name, bundleID: front.bundleID, pid: front.pid)
                     resultDict = [
@@ -3366,14 +3336,6 @@ public final class AgentSession {
                     )
                     attachedJPEG = postJPEG
                     logScreenChanged = changed
-                    if let postJPEG {
-                        postFrameRelPath = activeSessionRecorder?.saveStepFrame(
-                            step: currentStep,
-                            phase: .post,
-                            jpegData: postJPEG,
-                            action: name
-                        )?.relativePath
-                    }
                     let front = resolveFrontmostApp()
                     turnDefaultTargetApp = AppIdentity(name: front.name, bundleID: front.bundleID, pid: front.pid)
                     resultDict = [
@@ -3475,7 +3437,7 @@ public final class AgentSession {
                     reset: reset
                 )
                 if let textArg, !textArg.isEmpty {
-                    wireDidEmitSayInResponse = true
+                    wireState.didEmitSay = true
                     if state.phase == .thinking || state.phase == .listening {
                         state.phase = .responding
                     }
@@ -3652,12 +3614,6 @@ public final class AgentSession {
                     setLatestFrame(updatedFrame)
                     attachedJPEG = updatedFrame.jpegData
                     logScreenChanged = screenChanged
-                    postFrameRelPath = activeSessionRecorder?.saveStepFrame(
-                        step: currentStep,
-                        phase: .post,
-                        jpegData: updatedFrame.jpegData,
-                        action: name
-                    )?.relativePath
                     res["screen_changed"] = screenChanged
                     res["frame_generation"] = updatedFrame.frameGeneration
                 }
@@ -3889,10 +3845,27 @@ public final class AgentSession {
         let errStr = resultDict["error"] as? String
         let postFront = resolveFrontmostApp()
         let frontName = (resultDict["frontmost_app"] as? String) ?? postFront.name
-        let activeWin = resolveActiveWindowFrame(pid: postFront.pid)
-        let screenMetrics = latestFrame.flatMap { ActionGate.liveScreenCGMetrics(for: $0.geometry.screenRect) }
-        let postScreenshot = attachedJPEG.flatMap {
-            telemetry.saveScreenshot($0, step: stepCount, action: name, stage: "post")
+
+        // Persist at most ONE shared post-step JPEG asynchronously (eliminating multi-copy I/O).
+        let postScreenshot: String?
+        if let jpeg = attachedJPEG, !jpeg.isEmpty {
+            if let recorder = activeSessionRecorder {
+                postFrameRelPath = recorder.saveStepFrame(
+                    step: currentStep,
+                    phase: .post,
+                    jpegData: jpeg,
+                    action: name,
+                    clickX: logImgX,
+                    clickY: logImgY,
+                    imageWidth: logImgW,
+                    imageHeight: logImgH
+                )?.relativePath
+                postScreenshot = postFrameRelPath
+            } else {
+                postScreenshot = telemetry.saveScreenshot(jpeg, step: stepCount, action: name, stage: "post")
+            }
+        } else {
+            postScreenshot = nil
         }
 
         if let sc = logScreenChanged {
@@ -3926,10 +3899,10 @@ public final class AgentSession {
             imgY: logImgY.map(Double.init),
             imageWidth: logImgW,
             imageHeight: logImgH,
-            activeWindow: activeWin,
-            activeWindowKnown: true,
-            screenBounds: screenMetrics?.screenCG ?? latestFrame?.geometry.screenRect,
-            visibleBounds: screenMetrics?.visibleCG,
+            activeWindow: nil,
+            activeWindowKnown: false,
+            screenBounds: latestFrame?.geometry.screenRect,
+            visibleBounds: nil,
             screenshot: postScreenshot
         )
 
@@ -3960,7 +3933,7 @@ public final class AgentSession {
         }
 
         let rawStepLine = call.rawWireLine ?? name
-        wireExecutedResults.append(
+        wireState.executedResults.append(
             WireCommandResult(
                 rawLine: rawStepLine,
                 toolName: name,
@@ -3980,9 +3953,9 @@ public final class AgentSession {
                 action: rawStepLine,
                 hint: hintText
             )
-            wireBatchScreenshots.append(
+            wireState.batchScreenshots.append(
                 WireBatchScreenshot(
-                    stepIndex: wireExecutedResults.count,
+                    stepIndex: wireState.executedResults.count,
                     rawLine: rawStepLine,
                     toolName: name,
                     jpegData: jpg,
@@ -3993,10 +3966,10 @@ public final class AgentSession {
             )
         }
         if !ok {
-            wireBatchFailedInResponse = true
+            wireState.batchFailed = true
             let dropped = pendingToolQueue
             if !dropped.isEmpty {
-                wireBatchTruncatedInResponse = true
+                wireState.batchTruncated = true
                 pendingToolQueue.removeAll()
                 for item in dropped {
                     let rawLine = item.rawWireLine ?? item.name
@@ -4005,7 +3978,7 @@ public final class AgentSession {
                         "skipped": true,
                         "reason": "skipped because prior command failed"
                     ])
-                    wireExecutedResults.append(
+                    wireState.executedResults.append(
                         WireCommandResult(
                             rawLine: rawLine,
                             toolName: item.name,
@@ -4020,8 +3993,9 @@ public final class AgentSession {
                     "dropped_commands": dropped.map { $0.rawWireLine ?? $0.name }.joined(separator: "; ")
                 ])
             }
-        } else if name == "open_app" || name == "open_url" || name == "focus_window" {
-            wireAppSwitchedInResponse = true
+        } else if (name == "open_app" || name == "open_url" || name == "focus_window")
+            && ((resultDict["already_frontmost"] as? Bool) != true) {
+            wireState.appSwitched = true
             var kept: [PendingToolCall] = []
             var dropped: [PendingToolCall] = []
             for queued in pendingToolQueue {
@@ -4032,7 +4006,7 @@ public final class AgentSession {
                 }
             }
             if !dropped.isEmpty {
-                wireBatchTruncatedInResponse = true
+                wireState.batchTruncated = true
                 pendingToolQueue = kept
                 for item in dropped {
                     let rawLine = item.rawWireLine ?? item.name
@@ -4041,7 +4015,7 @@ public final class AgentSession {
                         "skipped": true,
                         "reason": "dropped stale coordinate command batched after \(name); inspect fresh screenshot first"
                     ])
-                    wireExecutedResults.append(
+                    wireState.executedResults.append(
                         WireCommandResult(
                             rawLine: rawLine,
                             toolName: item.name,
@@ -4208,6 +4182,31 @@ public final class AgentSession {
     }
 
     // MARK: - Open-app visibility verification
+
+    /// Returns `(matched: true, visibleWindowCount)` when the requested app is already frontmost
+    /// with at least one on-screen visible window, enabling a 0ms `open_app` short-circuit.
+    public nonisolated static func isAppAlreadyFrontmostAndVisible(
+        requestedApp: String,
+        frontmost: (name: String, bundleID: String, pid: pid_t),
+        windows: [WindowEntry]
+    ) -> (matched: Bool, visibleWindowCount: Int) {
+        guard frontmost.pid > 0 else { return (false, 0) }
+        let req = requestedApp.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !req.isEmpty else { return (false, 0) }
+        let frontName = frontmost.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let frontBundle = frontmost.bundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let nameMatches: Bool = {
+            if frontName == req || frontBundle == req { return true }
+            if !frontName.isEmpty && (frontName.contains(req) || req.contains(frontName)) { return true }
+            if req == "vs code" && frontName == "code" { return true }
+            return false
+        }()
+        guard nameMatches else { return (false, 0) }
+        let visible = windows.filter {
+            $0.pid == frontmost.pid && $0.frame.width >= 80 && $0.frame.height >= 80
+        }
+        return (!visible.isEmpty, visible.count)
+    }
 
     /// Evaluates whether the requested app actually became frontmost and has at least one layer-0
     /// on-screen window on the captured display, detecting multi-display placement and emitting

@@ -298,16 +298,16 @@ final class SessionRecorderAndReportTests: XCTestCase {
 
     func testEnvConfigRecordingDefaultsAndOverrides() {
         let defaults = EnvConfig(values: [:])
-        XCTAssertTrue(defaults.autoRecord)
+        XCTAssertFalse(defaults.autoRecord)
         XCTAssertTrue(defaults.recordAudio)
         XCTAssertNil(defaults.recordDir)
 
         let custom = EnvConfig(values: [
-            "SKYDIVE_AUTO_RECORD": "0",
+            "SKYDIVE_AUTO_RECORD": "1",
             "SKYDIVE_RECORD_AUDIO": "false",
             "SKYDIVE_RECORD_DIR": "/tmp/custom-skydive-logs"
         ])
-        XCTAssertFalse(custom.autoRecord)
+        XCTAssertTrue(custom.autoRecord)
         XCTAssertFalse(custom.recordAudio)
         XCTAssertEqual(custom.recordDir, "/tmp/custom-skydive-logs")
         XCTAssertEqual(
@@ -941,12 +941,13 @@ final class SessionRecorderAndReportTests: XCTestCase {
         await transport.emit(.responseDone)
         try await Task.sleep(nanoseconds: 80_000_000)
 
-        // Live report should already be generated after turn completion
-        XCTAssertEqual(state.lastSessionReportURL, recorder.reportURL)
-        XCTAssertTrue(FileManager.default.fileExists(atPath: recorder.reportURL.path))
+        // Hot path must NOT regenerate report.html synchronously on @MainActor after every turn
+        XCTAssertNil(state.lastSessionReportURL)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: recorder.reportURL.path))
 
-        // Shutdown finalizes recording cleanly via SIGINT and regenerates final summary + report
+        // Shutdown finalizes recording cleanly via SIGINT and generates final summary + report
         session.shutdown()
+        XCTAssertEqual(state.lastSessionReportURL, recorder.reportURL)
         XCTAssertFalse(state.isRecording)
         XCTAssertEqual(mockHandle.receivedSignals, ["SIGINT"])
         XCTAssertTrue(FileManager.default.fileExists(atPath: recorder.recordingURL.path))
