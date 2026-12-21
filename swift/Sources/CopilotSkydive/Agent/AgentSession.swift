@@ -1,6 +1,7 @@
 import AppKit
 import CoreGraphics
 import Foundation
+import ImageIO
 
 private struct PendingToolCall: Sendable {
     let callID: String
@@ -92,6 +93,120 @@ public final class AgentSession {
     private let auth: AuthProvider
     private let realtime: RealtimeTransport
     public let audio: AudioCaptureEngine
+    public struct WireBatchScreenshot: Sendable, Equatable {
+        public let stepIndex: Int
+        public let rawLine: String
+        public let toolName: String
+        public let jpegData: Data
+        public let caption: String?
+        public let screenChanged: Bool
+
+        public init(
+            stepIndex: Int,
+            rawLine: String,
+            toolName: String,
+            jpegData: Data,
+            caption: String? = nil,
+            screenChanged: Bool
+        ) {
+            self.stepIndex = stepIndex
+            self.rawLine = rawLine
+            self.toolName = toolName
+            self.jpegData = jpegData
+            self.caption = caption
+            self.screenChanged = screenChanged
+        }
+    }
+
+    public nonisolated static let maxWireBatchScreenshots: Int = 5
+
+    /// Selects chronological screenshots from a Wire batch for multi-image continuation:
+    /// retains every step where `screenChanged == true` (plus observation tools `zoom`/`see_screen`)
+    /// and ALWAYS includes the final captured screenshot, capped at `maxCount` with uniform sampling.
+    public nonisolated static func selectBatchScreenshots(
+        _ captured: [WireBatchScreenshot],
+        maxCount: Int = maxWireBatchScreenshots
+    ) -> [ScreenImageAttachment] {
+        guard !captured.isEmpty else { return [] }
+        let lastIndex = captured.count - 1
+        var selected: [WireBatchScreenshot] = []
+        selected.reserveCapacity(captured.count)
+        for (idx, item) in captured.enumerated() where !item.jpegData.isEmpty {
+            if item.screenChanged || item.toolName == "zoom" || item.toolName == "see_screen" || idx == lastIndex {
+                selected.append(item)
+            }
+        }
+        guard !selected.isEmpty else { return [] }
+
+        let cap = max(1, maxCount)
+        if selected.count > cap {
+            if cap == 1 {
+                selected = [selected[selected.count - 1]]
+            } else {
+                var sampled: [WireBatchScreenshot] = []
+                sampled.reserveCapacity(cap)
+                var lastPicked = -1
+                for slot in 0..<cap {
+                    var idx = Int((Double(slot) * Double(selected.count - 1) / Double(cap - 1)).rounded())
+                    if slot == cap - 1 {
+                        idx = selected.count - 1
+                    } else if idx <= lastPicked {
+                        idx = min(selected.count - 1, lastPicked + 1)
+                    }
+                    sampled.append(selected[idx])
+                    lastPicked = idx
+                }
+                selected = sampled
+            }
+        }
+
+        if selected.count == 1 {
+            let only = selected[0]
+            return [ScreenImageAttachment(jpegData: only.jpegData, caption: only.caption)]
+        }
+
+        return selected.enumerated().map { idx, item in
+            let isFinal = (idx == selected.count - 1)
+            let data = isFinal
+                ? item.jpegData
+                : downscaleIntermediateBatchJPEG(item.jpegData, maxDimension: 768)
+            let stepLabel = "[Step \(item.stepIndex) screenshot after: \(item.rawLine)]"
+            let caption: String
+            if let existing = item.caption?.trimmingCharacters(in: .whitespacesAndNewlines), !existing.isEmpty {
+                caption = "\(stepLabel) \(existing)"
+            } else {
+                caption = stepLabel
+            }
+            return ScreenImageAttachment(jpegData: data, caption: caption)
+        }
+    }
+
+    /// Downscales intermediate batch screenshots to keep multi-image payloads fast and compact,
+    /// leaving small or non-image (synthetic test) byte buffers untouched.
+    private nonisolated static func downscaleIntermediateBatchJPEG(_ data: Data, maxDimension: Int) -> Data {
+        guard data.count > 24_000,
+              let source = CGImageSourceCreateWithData(data as CFData, nil) else {
+            return data
+        }
+        let thumbOpts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxDimension,
+            kCGImageSourceCreateThumbnailWithTransform: true
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOpts as CFDictionary) else {
+            return data
+        }
+        let out = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(out, "public.jpeg" as CFString, 1, nil) else {
+            return data
+        }
+        CGImageDestinationAddImage(dest, cgImage, [kCGImageDestinationLossyCompressionQuality: 0.60] as CFDictionary)
+        guard CGImageDestinationFinalize(dest), out.length > 0, out.length < data.count else {
+            return data
+        }
+        return out as Data
+    }
+
     private let recorderFactory: (@Sendable (EnvConfig, TelemetryLogger) -> SessionRecorder)?
     private let autoSessionRecording: Bool
     private let captureFrameHook: (@Sendable (Bool) async -> CapturedFrame?)?
@@ -107,6 +222,7 @@ public final class AgentSession {
     private let writeClipboardHook: (@Sendable (String) -> Void)?
     private let focusWindowHook: (@Sendable (String, String?, Int?) async -> Result<(app: String, title: String, pid: pid_t), NSError>)?
     private let landedElementHook: (@Sendable (CGPoint) -> String?)?
+    private let popoverExcerptHook: (@Sendable (CGPoint, pid_t) -> String?)?
     private let frontmostAppHook: (@Sendable () -> (name: String, bundleID: String, pid: pid_t))?
     private let activeWindowHook: (@Sendable (pid_t) -> CGRect?)?
     private let openAppHook: (@Sendable (String) async -> Result<String, NSError>)?
@@ -214,8 +330,7 @@ public final class AgentSession {
     private var wireFinalSummaryRequested = false
     public private(set) var wireIgnoredDoneAfterObservationCount: Int = 0
     private var wireExecutedResults: [WireCommandResult] = []
-    private var wireLatestPostActionJPEG: Data? = nil
-    private var wireLatestPostActionCaption: String? = nil
+    private var wireBatchScreenshots: [WireBatchScreenshot] = []
     private var turnPromptSentAt: CFAbsoluteTime? = nil
     private var turnFirstTokenRecorded = false
     private var turnFirstCommandDispatchRecorded = false
@@ -265,6 +380,7 @@ public final class AgentSession {
         writeClipboardHook: (@Sendable (String) -> Void)? = nil,
         focusWindowHook: (@Sendable (String, String?, Int?) async -> Result<(app: String, title: String, pid: pid_t), NSError>)? = nil,
         landedElementHook: (@Sendable (CGPoint) -> String?)? = nil,
+        popoverExcerptHook: (@Sendable (CGPoint, pid_t) -> String?)? = nil,
         frontmostAppHook: (@Sendable () -> (name: String, bundleID: String, pid: pid_t))? = nil,
         activeWindowHook: (@Sendable (pid_t) -> CGRect?)? = nil,
         openAppHook: (@Sendable (String) async -> Result<String, NSError>)? = nil,
@@ -328,6 +444,7 @@ public final class AgentSession {
         self.writeClipboardHook = writeClipboardHook
         self.focusWindowHook = focusWindowHook
         self.landedElementHook = landedElementHook
+        self.popoverExcerptHook = popoverExcerptHook
         self.frontmostAppHook = frontmostAppHook
         self.activeWindowHook = activeWindowHook
         self.openAppHook = openAppHook
@@ -817,8 +934,7 @@ public final class AgentSession {
         wireAppSwitchedInResponse = false
         wireBatchFailedInResponse = false
         wireExecutedResults.removeAll()
-        wireLatestPostActionJPEG = nil
-        wireLatestPostActionCaption = nil
+        wireBatchScreenshots.removeAll()
         wireDidConsumeDeltaInResponse = false
     }
 
@@ -1486,8 +1602,7 @@ public final class AgentSession {
 
     private func dispatchWireFinalSummaryContinuation(epoch: UInt64) {
         let resultsSnapshot = wireExecutedResults
-        let postJPEG = wireLatestPostActionJPEG
-        let postCaption = wireLatestPostActionCaption
+        let batchScreenshots = wireBatchScreenshots
         resetWireResponseState()
         streamingBuffer = ""
         state.statusText = "整理总结中…"
@@ -1503,24 +1618,23 @@ public final class AgentSession {
             }
             guard !Task.isCancelled, self.turnEpoch == epoch else { return }
 
-            var resolvedJPEG = postJPEG
-            var resolvedCaption = postCaption
-            if resolvedJPEG == nil {
+            var attachments = Self.selectBatchScreenshots(batchScreenshots)
+            if attachments.isEmpty {
                 if let fresh = await self.captureScreen(fresh: true) {
                     guard !Task.isCancelled, self.turnEpoch == epoch else { return }
                     self.setLatestFrame(fresh, isROI: false)
-                    resolvedJPEG = fresh.jpegData
-                    resolvedCaption = nil
+                    attachments = [ScreenImageAttachment(jpegData: fresh.jpegData)]
                 } else if let cached = self.latestFrame?.jpegData {
-                    resolvedJPEG = cached
+                    attachments = [ScreenImageAttachment(jpegData: cached)]
                 }
             }
             guard !Task.isCancelled, self.turnEpoch == epoch else { return }
 
             let resultsBlock = SkydiveWire.formatWireResultsMessage(
                 results: resultsSnapshot.map { ($0.rawLine, $0.toolName, $0.ok, $0.summaryJSON) },
-                hasScreenshot: resolvedJPEG != nil,
-                screenshotCaption: resolvedCaption
+                hasScreenshot: !attachments.isEmpty,
+                screenshotCaption: attachments.count == 1 ? attachments[0].caption : nil,
+                screenshotCount: attachments.count
             )
             let wrapUpDirective = #"[Step budget reached] Do NOT emit any more action commands. Immediately summarize everything you have observed so far for the user using say "..." (with \n and - bullets for lists) followed by done."#
             let payload = "\(resultsBlock)\n\(wrapUpDirective)"
@@ -1528,7 +1642,7 @@ public final class AgentSession {
             self.beginProtocolTurnTiming()
             self.responseInFlight = true
             do {
-                try await self.realtime.sendUserText(payload, attachedJPEG: resolvedJPEG, triggerResponse: true)
+                try await self.realtime.sendUserText(payload, attachedImages: attachments, triggerResponse: true)
             } catch {
                 guard self.turnEpoch == epoch else { return }
                 self.responseInFlight = false
@@ -1548,8 +1662,7 @@ public final class AgentSession {
 
     private func dispatchWireContinuation(epoch: UInt64) {
         let resultsSnapshot = wireExecutedResults
-        let postJPEG = wireLatestPostActionJPEG
-        let postCaption = wireLatestPostActionCaption
+        let batchScreenshots = wireBatchScreenshots
         resetWireResponseState()
 
         activeTurnTaskID &+= 1
@@ -1563,29 +1676,28 @@ public final class AgentSession {
             }
             guard !Task.isCancelled, self.turnEpoch == epoch else { return }
 
-            var resolvedJPEG = postJPEG
-            var resolvedCaption = postCaption
-            if resolvedJPEG == nil {
+            var attachments = Self.selectBatchScreenshots(batchScreenshots)
+            if attachments.isEmpty {
                 if let fresh = await self.captureScreen(fresh: true) {
                     guard !Task.isCancelled, self.turnEpoch == epoch else { return }
                     self.setLatestFrame(fresh, isROI: false)
-                    resolvedJPEG = fresh.jpegData
-                    resolvedCaption = nil
+                    attachments = [ScreenImageAttachment(jpegData: fresh.jpegData)]
                 } else if let cached = self.latestFrame?.jpegData {
-                    resolvedJPEG = cached
+                    attachments = [ScreenImageAttachment(jpegData: cached)]
                 }
             }
             guard !Task.isCancelled, self.turnEpoch == epoch else { return }
 
             let payload = SkydiveWire.formatWireResultsMessage(
                 results: resultsSnapshot.map { ($0.rawLine, $0.toolName, $0.ok, $0.summaryJSON) },
-                hasScreenshot: resolvedJPEG != nil,
-                screenshotCaption: resolvedCaption
+                hasScreenshot: !attachments.isEmpty,
+                screenshotCaption: attachments.count == 1 ? attachments[0].caption : nil,
+                screenshotCount: attachments.count
             )
             self.beginProtocolTurnTiming()
             self.responseInFlight = true
             do {
-                try await self.realtime.sendUserText(payload, attachedJPEG: resolvedJPEG, triggerResponse: true)
+                try await self.realtime.sendUserText(payload, attachedImages: attachments, triggerResponse: true)
             } catch {
                 guard self.turnEpoch == epoch else { return }
                 self.responseInFlight = false
@@ -2512,7 +2624,8 @@ public final class AgentSession {
                     )?.relativePath
                 }
 
-                let afterApp = currentFrontmostApp().name
+                let afterFront = currentFrontmostApp()
+                let afterApp = afterFront.name
                 let normalizedY = imgPt.y / Double(max(1, frame.geometry.imageHeight))
                 var outcome = Self.evaluateClickOutcome(
                     source: resolvedSource,
@@ -2527,6 +2640,20 @@ public final class AgentSession {
                 outcome["frame_generation"] = nextGen
                 if let pointerMarkerHint {
                     outcome["pointer_marker"] = pointerMarkerHint
+                }
+                let popoverExcerpt: String?
+                if let hook = popoverExcerptHook {
+                    popoverExcerpt = hook(screenPoint, afterFront.pid)
+                } else if clickActionHook == nil && changed {
+                    let targetPID = afterFront.pid
+                    popoverExcerpt = await DesktopActions.performOffMain {
+                        AXInspector.shared.popoverOrDialogTextExcerpt(near: screenPoint, pid: targetPID)
+                    }
+                } else {
+                    popoverExcerpt = nil
+                }
+                if let excerpt = popoverExcerpt?.trimmingCharacters(in: .whitespacesAndNewlines), !excerpt.isEmpty {
+                    outcome["popover_text"] = excerpt
                 }
                 let unexpectedSwitch = (outcome["app_switched_unexpectedly"] as? Bool) ?? false
                 telemetry.logFocusCheck(
@@ -3558,20 +3685,26 @@ public final class AgentSession {
             _ = try? taskStore.recordAppUsed(taskID: activeID, appName: frontName)
         }
 
+        let rawStepLine = call.rawWireLine ?? name
         wireExecutedResults.append(
             WireCommandResult(
-                rawLine: call.rawWireLine ?? name,
+                rawLine: rawStepLine,
                 toolName: name,
                 ok: ok,
                 summaryJSON: String(outJSON.prefix(8192))
             )
         )
-        if let jpg = attachedJPEG {
-            wireLatestPostActionJPEG = jpg
-            wireLatestPostActionCaption = attachedCaption
-        } else {
-            wireLatestPostActionJPEG = nil
-            wireLatestPostActionCaption = nil
+        if let jpg = attachedJPEG, !jpg.isEmpty {
+            wireBatchScreenshots.append(
+                WireBatchScreenshot(
+                    stepIndex: wireExecutedResults.count,
+                    rawLine: rawStepLine,
+                    toolName: name,
+                    jpegData: jpg,
+                    caption: attachedCaption,
+                    screenChanged: logScreenChanged ?? true
+                )
+            )
         }
         if !ok {
             wireBatchFailedInResponse = true

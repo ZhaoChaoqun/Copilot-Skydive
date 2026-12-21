@@ -1,5 +1,19 @@
 import Foundation
 
+/// Single image attachment carried in a multimodal user turn (with optional per-image caption
+/// and optional pruned-placeholder anchor used when screenshot pruning is configured).
+public struct ScreenImageAttachment: Sendable, Equatable {
+    public let jpegData: Data
+    public let caption: String?
+    public let pruneMarker: String?
+
+    public init(jpegData: Data, caption: String? = nil, pruneMarker: String? = nil) {
+        self.jpegData = jpegData
+        self.caption = caption
+        self.pruneMarker = pruneMarker
+    }
+}
+
 public enum RealtimeEvent: Sendable {
     case connected(backend: String)
     case disconnected(reason: String)
@@ -22,6 +36,7 @@ public protocol RealtimeTransport: Sendable {
     func connected() async -> Bool
     func appendAudioPCM16(_ pcmData: Data) async
     func sendUserText(_ text: String, attachedJPEG: Data?, triggerResponse: Bool) async throws
+    func sendUserText(_ text: String, attachedImages: [ScreenImageAttachment], triggerResponse: Bool) async throws
     func sendScreenAttachment(_ jpeg: Data, caption: String) async throws
     func createResponse() async throws
     func cancelResponse() async
@@ -29,7 +44,11 @@ public protocol RealtimeTransport: Sendable {
     nonisolated func consumeLastEndpointLatencyMs() -> Double?
 }
 
-/// Default no-op implementations so transport mocks keep compiling cleanly.
+/// Default implementations so single-image transport mocks keep compiling cleanly.
 public extension RealtimeTransport {
+    func sendUserText(_ text: String, attachedImages: [ScreenImageAttachment], triggerResponse: Bool) async throws {
+        try await sendUserText(text, attachedJPEG: attachedImages.last?.jpegData, triggerResponse: triggerResponse)
+    }
+
     nonisolated func consumeLastEndpointLatencyMs() -> Double? { nil }
 }
