@@ -167,9 +167,9 @@ final class ResponsesClientTests: XCTestCase {
         }
     }
 
-    // MARK: 2. Reasoning Effort Safety & Heuristic
+    // MARK: 2. Reasoning Effort Safety & Prompt-Cache Locking
 
-    func testReasoningEffortExcludesMinimalAndRecommendsEffort() {
+    func testReasoningEffortExcludesMinimalAndLocksRecommendedEffortToNone() {
         XCTAssertNil(
             ResponsesReasoningEffort(rawValue: "minimal"),
             "Live Azure Responses endpoint rejects 'minimal' with HTTP 400; it must never be constructible"
@@ -181,9 +181,9 @@ final class ResponsesClientTests: XCTestCase {
         XCTAssertFalse(ResponsesReasoningEffort.allCases.map(\.rawValue).contains("minimal"))
 
         XCTAssertEqual(ResponsesClient.recommendedEffort(isRetry: false, multiStepHint: false), .none)
-        XCTAssertEqual(ResponsesClient.recommendedEffort(isRetry: true, multiStepHint: false), .low)
-        XCTAssertEqual(ResponsesClient.recommendedEffort(isRetry: false, multiStepHint: true), .low)
-        XCTAssertEqual(ResponsesClient.recommendedEffort(isRetry: true, multiStepHint: true), .low)
+        XCTAssertEqual(ResponsesClient.recommendedEffort(isRetry: true, multiStepHint: false), .none)
+        XCTAssertEqual(ResponsesClient.recommendedEffort(isRetry: false, multiStepHint: true), .none)
+        XCTAssertEqual(ResponsesClient.recommendedEffort(isRetry: true, multiStepHint: true), .none)
     }
 
     // MARK: 3. Request Payload Contract & Headers
@@ -201,7 +201,7 @@ final class ResponsesClientTests: XCTestCase {
         )
 
         XCTAssertEqual(client.recommendedEffort(isRetry: false, multiStepHint: false), .none)
-        XCTAssertEqual(client.recommendedEffort(isRetry: true, multiStepHint: false), .low)
+        XCTAssertEqual(client.recommendedEffort(isRetry: true, multiStepHint: false), .none)
 
         try await client.sendUserText("你好", attachedJPEG: nil, triggerResponse: false)
 

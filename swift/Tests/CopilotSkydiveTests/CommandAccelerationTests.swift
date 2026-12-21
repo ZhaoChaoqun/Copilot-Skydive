@@ -190,10 +190,71 @@ final class CommandAccelerationTests: XCTestCase {
         XCTAssertEqual(ClickPacing.fast.singleClickOverheadUs, 36_000)
         XCTAssertEqual(ClickPacing.fast.doubleClickOverheadUs, 68_000)
 
-        XCTAssertEqual(ClickPacing.deliberate.singleClickOverheadUs, 78_000)
-        XCTAssertLessThan(ClickPacing.fast.singleClickOverheadUs, ClickPacing.deliberate.singleClickOverheadUs)
         XCTAssertEqual(AgentSession.fastPostActionSettleNs, 100_000_000)
         XCTAssertEqual(AgentSession.windowTransitionSettleNs, 280_000_000)
+    }
+
+    func testFastDragAndClipboardPasteTimingAndLightweightStringSwap() {
+        // B10: drag 8 steps x 6ms = 48ms (down from 16 x 12ms + 25ms = 217ms)
+        XCTAssertEqual(DesktopActions.dragStepCount, 8)
+        XCTAssertEqual(DesktopActions.dragStepDelayUs, 6_000)
+        let waypoints = DesktopActions.dragWaypoints(
+            from: CGPoint(x: 100, y: 200),
+            to: CGPoint(x: 500, y: 600)
+        )
+        XCTAssertEqual(waypoints.count, 8)
+        XCTAssertEqual(waypoints[0].x, 150, accuracy: 0.001)
+        XCTAssertEqual(waypoints[0].y, 250, accuracy: 0.001)
+        XCTAssertEqual(waypoints[7].x, 500, accuracy: 0.001)
+        XCTAssertEqual(waypoints[7].y, 600, accuracy: 0.001)
+
+        // B10: clipboardPaste waits tightened to 35ms + 20ms
+        XCTAssertEqual(DesktopActions.clipboardPasteSettleUs, 35_000)
+        XCTAssertEqual(DesktopActions.clipboardRestoreGraceUs, 20_000)
+
+        // Lightweight string swap + restore on isolated pasteboard (1 hop for save+write)
+        let pb = DesktopActions.runOnMainSync {
+            NSPasteboard(name: .init("skydive-b10-test-\(UUID().uuidString)"))
+        }
+        defer { DesktopActions.runOnMainSync { pb.releaseGlobally() } }
+
+        DesktopActions.setClipboardString("prior-user-text", pasteboard: pb)
+        let (saved, changeCount) = DesktopActions.swapClipboardString("pasted-payload", markTransient: true, pasteboard: pb)
+        XCTAssertEqual(DesktopActions.readClipboardString(pasteboard: pb), "pasted-payload")
+        DesktopActions.restorePasteboard(saved, ifChangeCountEquals: changeCount, pasteboard: pb)
+        XCTAssertEqual(DesktopActions.readClipboardString(pasteboard: pb), "prior-user-text")
+    }
+
+    func testOpenAppFastPathSkipsOpenCommandWhenVisibleWindowExists() {
+        let windows = [
+            WindowEntry(
+                appName: "Google Chrome",
+                pid: 4242,
+                title: "GitHub",
+                frame: CGRect(x: 0, y: 25, width: 1280, height: 800),
+                isFrontmost: false
+            )
+        ]
+
+        // Running regular app WITH visible on-screen window -> <3ms directActivate (no `/usr/bin/open` spawn)
+        XCTAssertTrue(DesktopActions.hasVisibleWindow(forPID: 4242, in: windows))
+        XCTAssertEqual(
+            DesktopActions.resolveOpenAppPath(runningPID: 4242, windows: windows),
+            .directActivate
+        )
+
+        // Running regular app with NO visible window (e.g. Cmd+W closed all windows) -> reopenViaOpenCommand
+        XCTAssertFalse(DesktopActions.hasVisibleWindow(forPID: 9999, in: windows))
+        XCTAssertEqual(
+            DesktopActions.resolveOpenAppPath(runningPID: 9999, windows: windows),
+            .reopenViaOpenCommand
+        )
+
+        // App not currently running -> launchNewProcess
+        XCTAssertEqual(
+            DesktopActions.resolveOpenAppPath(runningPID: nil, windows: windows),
+            .launchNewProcess
+        )
     }
 
     func testSyntheticAppFocusEnforcerReactivatesExternalApp() async {

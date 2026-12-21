@@ -1,5 +1,7 @@
+import AppKit
 import CoreGraphics
 import Foundation
+import ImageIO
 import XCTest
 @testable import CopilotSkydive
 
@@ -227,5 +229,168 @@ final class CoreTests: XCTestCase {
         XCTAssertNil(exampleParsed["SKYDIVE_REASONING_EFFORT"])
         XCTAssertNil(exampleParsed["SKYDIVE_COMMAND_PROTOCOL"])
         XCTAssertNil(exampleParsed["SKYDIVE_REALTIME_URL"])
+    }
+
+    // MARK: - A3: SCContentFilter Cache, 15fps SCStream & Single-Pass Crosshair Encoding
+
+    func testDisplayContentFilterCacheReuseDisplaySwitchAndScreenParametersInvalidation() async throws {
+        let center = NotificationCenter()
+        let cache = DisplayContentFilterCache<String>(notificationCenter: center)
+        var buildCount = 0
+
+        // 1. Initial lookup misses and builds once
+        let r1 = try await cache.getOrBuild(for: 101) {
+            buildCount += 1
+            return (entry: "filter-101-v\(buildCount)", excludedSelf: true)
+        }
+        XCTAssertFalse(r1.fromCache)
+        XCTAssertEqual(r1.entry, "filter-101-v1")
+        XCTAssertEqual(buildCount, 1)
+
+        // 2. Repeated lookup on same display hits cache with 0 extra builds
+        let r2 = try await cache.getOrBuild(for: 101) {
+            buildCount += 1
+            return (entry: "should-not-run", excludedSelf: true)
+        }
+        XCTAssertTrue(r2.fromCache)
+        XCTAssertEqual(r2.entry, "filter-101-v1")
+        XCTAssertEqual(buildCount, 1)
+
+        // 3. Switching target display invalidates & rebuilds for the new display
+        let r3 = try await cache.getOrBuild(for: 202) {
+            buildCount += 1
+            return (entry: "filter-202-v\(buildCount)", excludedSelf: true)
+        }
+        XCTAssertFalse(r3.fromCache)
+        XCTAssertEqual(r3.entry, "filter-202-v2")
+        XCTAssertEqual(cache.currentCachedDisplayID, 202)
+        XCTAssertEqual(buildCount, 2)
+
+        // 4. NSApplication.didChangeScreenParametersNotification invalidates cache automatically
+        center.post(name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        XCTAssertNil(cache.currentCachedDisplayID)
+        let r4 = try await cache.getOrBuild(for: 202) {
+            buildCount += 1
+            return (entry: "filter-202-v\(buildCount)", excludedSelf: true)
+        }
+        XCTAssertFalse(r4.fromCache)
+        XCTAssertEqual(r4.entry, "filter-202-v3")
+        XCTAssertEqual(buildCount, 3)
+
+        // 5. Entry with excludedSelf == false is NOT blindly reused on subsequent lookups
+        _ = try await cache.getOrBuild(for: 303) {
+            buildCount += 1
+            return (entry: "unexcluded", excludedSelf: false)
+        }
+        XCTAssertNil(cache.entry(for: 303))
+    }
+
+    func testScreenCaptureDefaultFrameRateIs15FPSAndRestoresAfterFaceTracking() {
+        XCTAssertEqual(ScreenCaptureManager.defaultStreamFrameRate, 15)
+        XCTAssertEqual(ScreenCaptureManager.faceTrackingStreamFrameRate, 30)
+        XCTAssertEqual(ScreenCaptureManager.shared.currentDesiredFrameRate, 15)
+        XCTAssertEqual(ScreenCaptureManager.resolvedStreamFrameRate(liveTrackingEnabled: false), 15)
+        XCTAssertEqual(ScreenCaptureManager.resolvedStreamFrameRate(liveTrackingEnabled: true, requestedFPS: 30), 30)
+        XCTAssertEqual(ScreenCaptureManager.resolvedStreamFrameRate(liveTrackingEnabled: true, requestedFPS: 6), 15)
+    }
+
+    func testFusedSinglePassCrosshairEncodingAndCleanCGImagePreservation() throws {
+        // Build a 1600x900 solid white CGImage (no prior JPEG encoding!)
+        let width = 1600
+        let height = 900
+        let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        let ctx = try XCTUnwrap(CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: cs,
+            bitmapInfo: bitmapInfo
+        ))
+        ctx.setFillColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 1.0)
+        ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        let rawImage = try XCTUnwrap(ctx.makeImage())
+
+        // 1. Direct single-pass downscale (1600 -> 1024) + crosshair + single JPEG encode
+        let singlePassJPEG = try XCTUnwrap(
+            PointerMarkerAnnotator.annotateAndEncodeSinglePass(
+                cgImage: rawImage,
+                imagePoint: CGPoint(x: 800, y: 450),
+                maxWidth: 1024,
+                jpegQuality: 0.78
+            )
+        )
+        XCTAssertEqual(singlePassJPEG[0], 0xFF)
+        XCTAssertEqual(singlePassJPEG[1], 0xD8)
+
+        let source = try XCTUnwrap(CGImageSourceCreateWithData(singlePassJPEG as CFData, nil))
+        let decoded = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
+        XCTAssertEqual(decoded.width, 1024)
+        XCTAssertEqual(decoded.height, 576)
+
+        // Check vivid red crosshair pixels around scaled center (512, 288)
+        var rgba = [UInt8](repeating: 0, count: decoded.width * decoded.height * 4)
+        let readCtx = try XCTUnwrap(CGContext(
+            data: &rgba,
+            width: decoded.width,
+            height: decoded.height,
+            bitsPerComponent: 8,
+            bytesPerRow: decoded.width * 4,
+            space: cs,
+            bitmapInfo: bitmapInfo
+        ))
+        readCtx.draw(decoded, in: CGRect(x: 0, y: 0, width: decoded.width, height: decoded.height))
+        var redCount = 0
+        for y in 264...312 {
+            for x in 488...536 {
+                let off = (y * decoded.width + x) * 4
+                if Int(rgba[off]) > 180 && Int(rgba[off + 1]) < 90 && Int(rgba[off + 2]) < 90 {
+                    redCount += 1
+                }
+            }
+        }
+        XCTAssertGreaterThan(redCount, 60, "Single-pass JPEG must contain vivid red crosshair at scaled center")
+
+        // 2. ScreenCaptureManager.buildAnnotatedFrameSinglePass keeps frame.cgImage unmutated while encoding JPEG once
+        let (frame, annotatedJPEG) = try ScreenCaptureManager.shared.buildAnnotatedFrameSinglePass(
+            rawImage: rawImage,
+            displayID: 1,
+            bounds: CGRect(x: 0, y: 0, width: 1600, height: 900),
+            backingScale: 1.0,
+            maxWidth: 1024,
+            jpegQuality: 0.78,
+            screenPoint: CGPoint(x: 800, y: 450),
+            captureWindowContext: false
+        )
+        XCTAssertEqual(frame.cgImage.width, 1024)
+        XCTAssertEqual(frame.cgImage.height, 576)
+        XCTAssertEqual(annotatedJPEG[0], 0xFF)
+        XCTAssertEqual(annotatedJPEG[1], 0xD8)
+        XCTAssertFalse(frame.thumbnail.isEmpty)
+
+        // Verify frame.cgImage itself stays completely white (0 red pixels baked into stored CGImage)
+        var cleanRGBA = [UInt8](repeating: 0, count: frame.cgImage.width * frame.cgImage.height * 4)
+        let cleanCtx = try XCTUnwrap(CGContext(
+            data: &cleanRGBA,
+            width: frame.cgImage.width,
+            height: frame.cgImage.height,
+            bitsPerComponent: 8,
+            bytesPerRow: frame.cgImage.width * 4,
+            space: cs,
+            bitmapInfo: bitmapInfo
+        ))
+        cleanCtx.draw(frame.cgImage, in: CGRect(x: 0, y: 0, width: frame.cgImage.width, height: frame.cgImage.height))
+        var cleanRedCount = 0
+        for y in 264...312 {
+            for x in 488...536 {
+                let off = (y * frame.cgImage.width + x) * 4
+                if Int(cleanRGBA[off]) > 180 && Int(cleanRGBA[off + 1]) < 90 && Int(cleanRGBA[off + 2]) < 90 {
+                    cleanRedCount += 1
+                }
+            }
+        }
+        XCTAssertEqual(cleanRedCount, 0, "frame.cgImage must remain unmutated without baked crosshair")
     }
 }
