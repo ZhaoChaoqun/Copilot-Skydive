@@ -172,6 +172,9 @@ public struct SkydiveWireStreamParser: Sendable {
         case "see_screen":
             return makeTool(rawLine: cleaned, verb: "see_screen", toolName: "see_screen", args: [:])
 
+        case "recall_screen":
+            return parseRecallScreen(rawLine: cleaned, tailTokens: tailTokens)
+
         case "zoom":
             return parseZoom(rawLine: cleaned, tailTokens: tailTokens)
 
@@ -983,6 +986,132 @@ public struct SkydiveWireStreamParser: Sendable {
         return makeTool(rawLine: rawLine, verb: "show_card", toolName: "show_card", args: args)
     }
 
+    private static func parseRecallScreen(rawLine: String, tailTokens: [Token]) -> SkydiveWireCommand? {
+        let parsed = splitFlags(tailTokens, recognizedKeys: ["mode", "filter", "seqs", "last", "start", "end"])
+        let pos = parsed.positionals
+        var args: [String: Any] = [:]
+
+        // Explicit flag shortcuts
+        if let lastFlag = parsed.flags["last"], let secs = ScreenHistoryArchive.parseDurationSeconds(lastFlag) {
+            args["mode"] = "last"
+            args["seconds"] = secs
+            let filter = parsed.flags["filter"] ?? pos.map(\.text).joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !filter.isEmpty { args["filter"] = filter }
+            return makeTool(rawLine: rawLine, verb: "recall_screen", toolName: "recall_screen", args: args)
+        }
+        if let startFlag = parsed.flags["start"], let endFlag = parsed.flags["end"],
+           let startNorm = ScreenHistoryArchive.normalizeClockBound(startFlag, isEnd: false),
+           let endNorm = ScreenHistoryArchive.normalizeClockBound(endFlag, isEnd: true) {
+            args["mode"] = "range"
+            args["start"] = startNorm
+            args["end"] = endNorm
+            let filter = parsed.flags["filter"] ?? pos.map(\.text).joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !filter.isEmpty { args["filter"] = filter }
+            return makeTool(rawLine: rawLine, verb: "recall_screen", toolName: "recall_screen", args: args)
+        }
+        if let seqsFlag = parsed.flags["seqs"] {
+            let parsedSeqs = parseRecallSeqTokens(seqsFlag.split(separator: ",").map(String.init))
+            if !parsedSeqs.isEmpty {
+                args["mode"] = "frames"
+                args["seqs"] = parsedSeqs
+                return makeTool(rawLine: rawLine, verb: "recall_screen", toolName: "recall_screen", args: args)
+            }
+        }
+
+        // No positional args -> list all
+        guard let first = pos.first else {
+            args["mode"] = parsed.flags["mode"] ?? "list"
+            if let f = parsed.flags["filter"], !f.isEmpty { args["filter"] = f }
+            return makeTool(rawLine: rawLine, verb: "recall_screen", toolName: "recall_screen", args: args)
+        }
+
+        let headLower = first.text.lowercased()
+
+        // 1. `recall_screen list [filter...]`
+        if !first.wasQuoted && headLower == "list" {
+            args["mode"] = "list"
+            let filter = parsed.flags["filter"]
+                ?? pos.dropFirst().map(\.text).joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !filter.isEmpty { args["filter"] = filter }
+            return makeTool(rawLine: rawLine, verb: "recall_screen", toolName: "recall_screen", args: args)
+        }
+
+        // 2. `recall_screen last 10m [filter...]` (also handles `last 10 m [filter...]`)
+        if !first.wasQuoted && headLower == "last" {
+            guard pos.count >= 2 else { return nil }
+            var secs = ScreenHistoryArchive.parseDurationSeconds(pos[1].text)
+            var filterStartIdx = 2
+            if secs == nil, pos.count >= 3,
+               let combined = ScreenHistoryArchive.parseDurationSeconds(pos[1].text + pos[2].text) {
+                secs = combined
+                filterStartIdx = 3
+            }
+            guard let resolvedSecs = secs else { return nil }
+            args["mode"] = "last"
+            args["seconds"] = resolvedSecs
+            let filter = parsed.flags["filter"]
+                ?? pos.dropFirst(filterStartIdx).map(\.text).joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !filter.isEmpty { args["filter"] = filter }
+            return makeTool(rawLine: rawLine, verb: "recall_screen", toolName: "recall_screen", args: args)
+        }
+
+        // 3. `recall_screen HH:MM:SS HH:MM:SS [filter...]` (also accepts `HH:MM HH:MM`)
+        if pos.count >= 2,
+           let startNorm = ScreenHistoryArchive.normalizeClockBound(pos[0].text, isEnd: false),
+           let endNorm = ScreenHistoryArchive.normalizeClockBound(pos[1].text, isEnd: true) {
+            args["mode"] = "range"
+            args["start"] = startNorm
+            args["end"] = endNorm
+            let filter = parsed.flags["filter"]
+                ?? pos.dropFirst(2).map(\.text).joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !filter.isEmpty { args["filter"] = filter }
+            return makeTool(rawLine: rawLine, verb: "recall_screen", toolName: "recall_screen", args: args)
+        }
+
+        // 4. `recall_screen #3 #4 #5` or `recall_screen 3-6` or `recall_screen #3-#6`
+        let seqs = parseRecallSeqTokens(pos.map(\.text))
+        if !seqs.isEmpty {
+            args["mode"] = "frames"
+            args["seqs"] = seqs
+            return makeTool(rawLine: rawLine, verb: "recall_screen", toolName: "recall_screen", args: args)
+        }
+
+        // Fallback: treat unparsed words as `list <filter>` so typos still return a helpful index
+        args["mode"] = "list"
+        let filter = pos.map(\.text).joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !filter.isEmpty { args["filter"] = filter }
+        return makeTool(rawLine: rawLine, verb: "recall_screen", toolName: "recall_screen", args: args)
+    }
+
+    /// Parses `#3`, `4`, `3-6`, `#3-#6`, `3,4,5` into sorted unique positive frame numbers.
+    private static func parseRecallSeqTokens(_ tokens: [String]) -> [Int] {
+        var result: [Int] = []
+        var seen = Set<Int>()
+
+        for rawToken in tokens {
+            for piece in rawToken.split(separator: ",") {
+                let s = piece.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !s.isEmpty else { continue }
+                if let dashIdx = s.firstIndex(of: "-"), dashIdx > s.startIndex, dashIdx < s.index(before: s.endIndex) {
+                    let leftStr = String(s[..<dashIdx]).trimmingCharacters(in: CharacterSet(charactersIn: "# "))
+                    let rightStr = String(s[s.index(after: dashIdx)...]).trimmingCharacters(in: CharacterSet(charactersIn: "# "))
+                    guard let lo = Int(leftStr), let hi = Int(rightStr), lo > 0, hi >= lo else { return [] }
+                    let clampedHi = min(hi, lo + 200)
+                    for n in lo...clampedHi where seen.insert(n).inserted {
+                        result.append(n)
+                    }
+                } else {
+                    let cleaned = s.hasPrefix("#") ? String(s.dropFirst()) : s
+                    guard let n = Int(cleaned), n > 0 else { return [] }
+                    if seen.insert(n).inserted {
+                        result.append(n)
+                    }
+                }
+            }
+        }
+        return result.sorted()
+    }
+
     // MARK: - Tokenization & Helpers
 
     private static func stripLeadingListPrefix(_ line: String) -> String {
@@ -1178,7 +1307,7 @@ public enum SkydiveWire {
     /// Complete set of executor tool names reachable via `SkydiveWireStreamParser`.
     /// Must stay 100% aligned with `AgentSession.supportedToolNames`.
     public static let supportedToolNames: Set<String> = [
-        "see_screen", "zoom", "inspect_ui",
+        "see_screen", "recall_screen", "zoom", "inspect_ui",
         "click", "hover", "type_text", "press_keys", "scroll", "drag",
         "read_clipboard", "write_clipboard",
         "open_app", "open_url", "list_windows", "focus_window", "wait",
@@ -1189,7 +1318,7 @@ public enum SkydiveWire {
         "task_create", "task_update", "task_complete", "task_list"
     ]
 
-    /// Crisp line-DSL specification covering all 30 executor tools in `.wire` mode.
+    /// Crisp line-DSL specification covering all 31 executor tools in `.wire` mode.
     public static func wireSystemPromptSection() -> String {
         """
         [SKYDIVE-WIRE v1 PROTOCOL]
@@ -1212,6 +1341,7 @@ public enum SkydiveWire {
         - focus_window "App" [title="substring" index=0]   (activates app and raises a specific window)
         - wait 250   (milliseconds; 50–3000)
         - see_screen   (capture a fresh 1600px high-detail full-screen screenshot without acting)
+        - recall_screen list [filter] | recall_screen #3 #4 | recall_screen 3-6 | recall_screen last 10m [filter] | recall_screen HH:MM:SS HH:MM:SS [filter]   (zero-disturbance historical screen recall: fetches up to 4 evenly-sampled archived screenshots from earlier in this session without switching apps or moving the mouse)
         - zoom x y w h   (capture a 1600px high-detail cropped ROI around x y w h — normalized 0–1 or image pixels; next click maps directly onto the zoomed image)
         - inspect_ui ["App"]
         - draw_shape circle x y radius [color=red line_width=4 fill_opacity=0.15 label="..." duration=0 clear_existing=false]
@@ -1231,10 +1361,11 @@ public enum SkydiveWire {
         RULES:
         - MULTI-COMMAND BATCHING: When consecutive steps are deterministic and do NOT depend on intermediate visual inspection, batch them on consecutive lines in a SINGLE response to cut round-trips and latency — e.g., `click 0.5 0.12` + `type_submit "hello"`, `hotkey cmd+e` + `wait 300` + `type_submit "Ethan"`, `write_clipboard "..."` + `hotkey cmd+v`, or emitting multiple `draw_shape` lines together in one turn to draw a complete diagram or flower. Stop and wait for the fresh screenshot before clicking coordinates after any UI transition (opening an app/URL/window, submitting a search, or switching views).
         - BATCH INSPECTION: When inspecting multiple visible read-only items on the current screen (e.g., calendar items, email rows, tabs, or popovers — using `press escape` between clicks only when needed to dismiss a light-dismiss overlay), you may batch those clicks in ONE response; Copilot Skydive executes the whole batch locally and returns ALL changed step screenshots (labeled chronologically) plus any popover/dialog AX text excerpts together in one continuation turn. Keep destructive, editing, or navigation actions single-step.
+        - HISTORICAL RECALL (ZERO SWITCHING): When asked about something already seen earlier in this session (another app, meeting card, calendar, webpage, error popup, or document), NEVER switch back to that app to re-read it. Answer directly if already visible in context, or call `recall_screen` first (e.g. `recall_screen last 10m Teams`, `recall_screen list`, or `recall_screen #4`) to inspect the archived historical frames with zero desktop disruption. Only switch back to the app if the requested info was never shown on screen.
         - Prefer `hotkey`, direct native pixel/normalized `click x y`, or `inspect_ui` + `click #id`.
         - Every action and `wait` already attaches a fresh post-action screenshot — NEVER emit `see_screen` immediately after `open_app`, `wait`, or another action.
         - For overview queries (calendars, lists, tables), read directly from the full-screen or `zoom` screenshot; only click individual items when essential titles or times are truncated, and do not waste turns clicking blank space to dismiss popovers between items.
-        - NEVER emit `done` in the same response as `see_screen`, `zoom`, `inspect_ui`, `wait`, `read_memory`, `read_clipboard`, `list_windows`, or `task_list` — inspect the returned result and screenshot first before deciding.
+        - NEVER emit `done` in the same response as `see_screen`, `recall_screen`, `zoom`, `inspect_ui`, `wait`, `read_memory`, `read_clipboard`, `list_windows`, or `task_list` — inspect the returned result and screenshot first before deciding.
         - Never emit `done` in the same response if you still need to inspect the `[WIRE_RESULTS]` screenshot.
         - Post-click screenshots show a RED CROSSHAIR reticle at where the last click landed plus `landed_on` AX feedback; if it missed, self-correct on the next turn.
         """
@@ -1245,7 +1376,8 @@ public enum SkydiveWire {
         results: [(rawLine: String, toolName: String, ok: Bool, summaryJSON: String)],
         hasScreenshot: Bool,
         screenshotCaption: String? = nil,
-        screenshotCount: Int = 1
+        screenshotCount: Int = 1,
+        recalledOnly: Bool = false
     ) -> String {
         var lines: [String] = ["[WIRE_RESULTS]"]
         for (idx, item) in results.enumerated() {
@@ -1253,7 +1385,9 @@ public enum SkydiveWire {
             lines.append("\(idx + 1). [\(status)] \(item.rawLine) (\(item.toolName)) -> \(item.summaryJSON)")
         }
         if hasScreenshot {
-            if screenshotCount > 1 {
+            if recalledOnly {
+                lines.append("\(screenshotCount) recalled historical screenshot(s) are attached with timestamps and frame IDs (zero desktop interaction performed).")
+            } else if screenshotCount > 1 {
                 lines.append("\(screenshotCount) step screenshots are attached in chronological order with step labels. If a red crosshair appears, it marks where that step's click/drag landed.")
             } else if let caption = screenshotCaption, !caption.isEmpty {
                 lines.append(caption)

@@ -78,6 +78,7 @@ public final class AgentSession {
     public let state: AppState
     public private(set) var telemetry: TelemetryLogger
     public private(set) var activeSessionRecorder: SessionRecorder?
+    public let screenHistory: ScreenHistoryArchive
     public let taskStore: TaskStore
     public let taskStateMachine: TaskStateMachine
     public let vfsMemory: VFSMemoryStore
@@ -99,6 +100,7 @@ public final class AgentSession {
         public let toolName: String
         public let jpegData: Data
         public let caption: String?
+        public let pruneMarker: String?
         public let screenChanged: Bool
 
         public init(
@@ -107,6 +109,7 @@ public final class AgentSession {
             toolName: String,
             jpegData: Data,
             caption: String? = nil,
+            pruneMarker: String? = nil,
             screenChanged: Bool
         ) {
             self.stepIndex = stepIndex
@@ -114,6 +117,7 @@ public final class AgentSession {
             self.toolName = toolName
             self.jpegData = jpegData
             self.caption = caption
+            self.pruneMarker = pruneMarker
             self.screenChanged = screenChanged
         }
     }
@@ -162,7 +166,7 @@ public final class AgentSession {
 
         if selected.count == 1 {
             let only = selected[0]
-            return [ScreenImageAttachment(jpegData: only.jpegData, caption: only.caption)]
+            return [ScreenImageAttachment(jpegData: only.jpegData, caption: only.caption, pruneMarker: only.pruneMarker)]
         }
 
         return selected.enumerated().map { idx, item in
@@ -177,7 +181,7 @@ public final class AgentSession {
             } else {
                 caption = stepLabel
             }
-            return ScreenImageAttachment(jpegData: data, caption: caption)
+            return ScreenImageAttachment(jpegData: data, caption: caption, pruneMarker: item.pruneMarker)
         }
     }
 
@@ -224,6 +228,7 @@ public final class AgentSession {
     private let landedElementHook: (@Sendable (CGPoint) -> String?)?
     private let popoverExcerptHook: (@Sendable (CGPoint, pid_t) -> String?)?
     private let frontmostAppHook: (@Sendable () -> (name: String, bundleID: String, pid: pid_t))?
+    private let frontmostWindowTitleHook: (@Sendable (pid_t) -> String?)?
     private let activeWindowHook: (@Sendable (pid_t) -> CGRect?)?
     private let openAppHook: (@Sendable (String) async -> Result<String, NSError>)?
     private let runningBrowsersHook: (@Sendable () -> [String])?
@@ -290,7 +295,7 @@ public final class AgentSession {
     /// Complete set of tools implemented by `executeSingleTool`.
     /// Must stay 100% aligned with `SkydiveWire.supportedToolNames`.
     public nonisolated static let supportedToolNames: Set<String> = [
-        "see_screen", "zoom", "inspect_ui",
+        "see_screen", "recall_screen", "zoom", "inspect_ui",
         "click", "hover", "type_text", "press_keys", "scroll", "drag",
         "read_clipboard", "write_clipboard",
         "open_app", "open_url", "list_windows", "focus_window", "wait",
@@ -301,7 +306,7 @@ public final class AgentSession {
         "task_create", "task_update", "task_complete", "task_list"
     ]
     public static let wireObservationTools: Set<String> = [
-        "see_screen", "inspect_ui", "zoom", "wait", "read_memory", "read_clipboard", "list_windows", "task_list"
+        "see_screen", "recall_screen", "inspect_ui", "zoom", "wait", "read_memory", "read_clipboard", "list_windows", "task_list"
     ]
     public static let wireCoordinateTargetTools: Set<String> = [
         "click", "hover", "double_click", "right_click", "middle_click", "drag", "scroll"
@@ -331,6 +336,8 @@ public final class AgentSession {
     public private(set) var wireIgnoredDoneAfterObservationCount: Int = 0
     private var wireExecutedResults: [WireCommandResult] = []
     private var wireBatchScreenshots: [WireBatchScreenshot] = []
+    private var wireRecalledAttachments: [ScreenImageAttachment] = []
+    private var wireSkipFallbackScreenshot = false
     private var turnPromptSentAt: CFAbsoluteTime? = nil
     private var turnFirstTokenRecorded = false
     private var turnFirstCommandDispatchRecorded = false
@@ -365,6 +372,7 @@ public final class AgentSession {
         motionDetector: FrameMotionDetector = FrameMotionDetector(),
         settleTracker: AdaptiveSettleTracker? = nil,
         sessionRecorder: SessionRecorder? = nil,
+        screenHistory: ScreenHistoryArchive? = nil,
         recorderFactory: (@Sendable (EnvConfig, TelemetryLogger) -> SessionRecorder)? = nil,
         autoSessionRecording: Bool? = nil,
         captureFrameHook: (@Sendable (Bool) async -> CapturedFrame?)? = nil,
@@ -382,6 +390,7 @@ public final class AgentSession {
         landedElementHook: (@Sendable (CGPoint) -> String?)? = nil,
         popoverExcerptHook: (@Sendable (CGPoint, pid_t) -> String?)? = nil,
         frontmostAppHook: (@Sendable () -> (name: String, bundleID: String, pid: pid_t))? = nil,
+        frontmostWindowTitleHook: (@Sendable (pid_t) -> String?)? = nil,
         activeWindowHook: (@Sendable (pid_t) -> CGRect?)? = nil,
         openAppHook: (@Sendable (String) async -> Result<String, NSError>)? = nil,
         runningBrowsersHook: (@Sendable () -> [String])? = nil,
@@ -408,6 +417,7 @@ public final class AgentSession {
         self.motionDetector = motionDetector
         self.settleTracker = settleTracker ?? AdaptiveSettleTracker(detector: motionDetector)
         self.activeSessionRecorder = sessionRecorder
+        self.screenHistory = screenHistory ?? ScreenHistoryArchive(directory: sessionRecorder?.framesDir)
         self.recorderFactory = recorderFactory
         self.autoSessionRecording = autoSessionRecording
             ?? (sessionRecorder != nil || recorderFactory != nil || !SessionRecorder.isRunningUnderTests())
@@ -446,6 +456,7 @@ public final class AgentSession {
         self.landedElementHook = landedElementHook
         self.popoverExcerptHook = popoverExcerptHook
         self.frontmostAppHook = frontmostAppHook
+        self.frontmostWindowTitleHook = frontmostWindowTitleHook
         self.activeWindowHook = activeWindowHook
         self.openAppHook = openAppHook
         self.runningBrowsersHook = runningBrowsersHook
@@ -715,10 +726,20 @@ public final class AgentSession {
                     : baseEnriched
                 self.responseInFlight = true
                 self.beginProtocolTurnTiming()
-                if frame?.jpegData != nil {
+                if let jpeg = frame?.jpegData, !jpeg.isEmpty {
                     self.telemetry.recordFrameToModel()
+                    let entry = self.archiveOutboundFrame(
+                        jpegData: jpeg,
+                        app: front.name,
+                        pid: front.pid,
+                        action: "user_input",
+                        hint: prompt
+                    )
+                    let attachment = ScreenImageAttachment(jpegData: jpeg, pruneMarker: entry?.pruneMarker)
+                    try await self.realtime.sendUserText(enriched, attachedImages: [attachment], triggerResponse: true)
+                } else {
+                    try await self.realtime.sendUserText(enriched, attachedImages: [], triggerResponse: true)
                 }
-                try await self.realtime.sendUserText(enriched, attachedJPEG: frame?.jpegData, triggerResponse: true)
             } catch {
                 guard !Task.isCancelled, self.turnEpoch == epoch else { return }
                 self.responseInFlight = false
@@ -935,6 +956,8 @@ public final class AgentSession {
         wireBatchFailedInResponse = false
         wireExecutedResults.removeAll()
         wireBatchScreenshots.removeAll()
+        wireRecalledAttachments.removeAll()
+        wireSkipFallbackScreenshot = false
         wireDidConsumeDeltaInResponse = false
     }
 
@@ -984,6 +1007,7 @@ public final class AgentSession {
         if recorder.recordingStatus == .idle {
             _ = recorder.startRecording()
         }
+        screenHistory.setStorageDirectory(recorder.framesDir)
         state.isRecording = recorder.isRecording
         state.activeSessionDir = recorder.sessionDir.path
     }
@@ -1603,6 +1627,8 @@ public final class AgentSession {
     private func dispatchWireFinalSummaryContinuation(epoch: UInt64) {
         let resultsSnapshot = wireExecutedResults
         let batchScreenshots = wireBatchScreenshots
+        let recalledSnapshot = wireRecalledAttachments
+        let skipFallback = wireSkipFallbackScreenshot
         resetWireResponseState()
         streamingBuffer = ""
         state.statusText = "整理总结中…"
@@ -1618,12 +1644,21 @@ public final class AgentSession {
             }
             guard !Task.isCancelled, self.turnEpoch == epoch else { return }
 
-            var attachments = Self.selectBatchScreenshots(batchScreenshots)
-            if attachments.isEmpty {
+            var attachments = Self.selectBatchScreenshots(batchScreenshots) + recalledSnapshot
+            let recalledOnly = batchScreenshots.isEmpty && !recalledSnapshot.isEmpty
+            if attachments.isEmpty && !skipFallback {
                 if let fresh = await self.captureScreen(fresh: true) {
                     guard !Task.isCancelled, self.turnEpoch == epoch else { return }
                     self.setLatestFrame(fresh, isROI: false)
-                    attachments = [ScreenImageAttachment(jpegData: fresh.jpegData)]
+                    let front = self.currentFrontmostApp()
+                    let entry = self.archiveOutboundFrame(
+                        jpegData: fresh.jpegData,
+                        app: front.name,
+                        pid: front.pid,
+                        action: "continuation",
+                        hint: ""
+                    )
+                    attachments = [ScreenImageAttachment(jpegData: fresh.jpegData, pruneMarker: entry?.pruneMarker)]
                 } else if let cached = self.latestFrame?.jpegData {
                     attachments = [ScreenImageAttachment(jpegData: cached)]
                 }
@@ -1634,7 +1669,8 @@ public final class AgentSession {
                 results: resultsSnapshot.map { ($0.rawLine, $0.toolName, $0.ok, $0.summaryJSON) },
                 hasScreenshot: !attachments.isEmpty,
                 screenshotCaption: attachments.count == 1 ? attachments[0].caption : nil,
-                screenshotCount: attachments.count
+                screenshotCount: attachments.count,
+                recalledOnly: recalledOnly
             )
             let wrapUpDirective = #"[Step budget reached] Do NOT emit any more action commands. Immediately summarize everything you have observed so far for the user using say "..." (with \n and - bullets for lists) followed by done."#
             let payload = "\(resultsBlock)\n\(wrapUpDirective)"
@@ -1663,6 +1699,8 @@ public final class AgentSession {
     private func dispatchWireContinuation(epoch: UInt64) {
         let resultsSnapshot = wireExecutedResults
         let batchScreenshots = wireBatchScreenshots
+        let recalledSnapshot = wireRecalledAttachments
+        let skipFallback = wireSkipFallbackScreenshot
         resetWireResponseState()
 
         activeTurnTaskID &+= 1
@@ -1676,12 +1714,21 @@ public final class AgentSession {
             }
             guard !Task.isCancelled, self.turnEpoch == epoch else { return }
 
-            var attachments = Self.selectBatchScreenshots(batchScreenshots)
-            if attachments.isEmpty {
+            var attachments = Self.selectBatchScreenshots(batchScreenshots) + recalledSnapshot
+            let recalledOnly = batchScreenshots.isEmpty && !recalledSnapshot.isEmpty
+            if attachments.isEmpty && !skipFallback {
                 if let fresh = await self.captureScreen(fresh: true) {
                     guard !Task.isCancelled, self.turnEpoch == epoch else { return }
                     self.setLatestFrame(fresh, isROI: false)
-                    attachments = [ScreenImageAttachment(jpegData: fresh.jpegData)]
+                    let front = self.currentFrontmostApp()
+                    let entry = self.archiveOutboundFrame(
+                        jpegData: fresh.jpegData,
+                        app: front.name,
+                        pid: front.pid,
+                        action: "continuation",
+                        hint: ""
+                    )
+                    attachments = [ScreenImageAttachment(jpegData: fresh.jpegData, pruneMarker: entry?.pruneMarker)]
                 } else if let cached = self.latestFrame?.jpegData {
                     attachments = [ScreenImageAttachment(jpegData: cached)]
                 }
@@ -1692,7 +1739,8 @@ public final class AgentSession {
                 results: resultsSnapshot.map { ($0.rawLine, $0.toolName, $0.ok, $0.summaryJSON) },
                 hasScreenshot: !attachments.isEmpty,
                 screenshotCaption: attachments.count == 1 ? attachments[0].caption : nil,
-                screenshotCount: attachments.count
+                screenshotCount: attachments.count,
+                recalledOnly: recalledOnly
             )
             self.beginProtocolTurnTiming()
             self.responseInFlight = true
@@ -1888,10 +1936,20 @@ public final class AgentSession {
                     : baseEnriched
                 self.responseInFlight = true
                 self.beginProtocolTurnTiming()
-                if frame?.jpegData != nil {
+                if let jpeg = frame?.jpegData, !jpeg.isEmpty {
                     self.telemetry.recordFrameToModel()
+                    let entry = self.archiveOutboundFrame(
+                        jpegData: jpeg,
+                        app: targetApp.name,
+                        pid: targetApp.pid,
+                        action: "voice_input",
+                        hint: trimmed
+                    )
+                    let attachment = ScreenImageAttachment(jpegData: jpeg, pruneMarker: entry?.pruneMarker)
+                    try await self.realtime.sendUserText(enriched, attachedImages: [attachment], triggerResponse: true)
+                } else {
+                    try await self.realtime.sendUserText(enriched, attachedImages: [], triggerResponse: true)
                 }
-                try await self.realtime.sendUserText(enriched, attachedJPEG: frame?.jpegData, triggerResponse: true)
             } catch {
                 guard !Task.isCancelled, self.turnEpoch == epoch else { return }
                 self.responseInFlight = false
@@ -2295,6 +2353,72 @@ public final class AgentSession {
                     "image_height": frame.geometry.imageHeight,
                     "frame_generation": frame.frameGeneration
                 ]
+
+            case "recall_screen":
+                // Zero-disturbance historical screen recall: never switches apps, never moves cursor,
+                // and never triggers a fresh live desktop screenshot capture.
+                wireSkipFallbackScreenshot = true
+                let mode = ((args["mode"] as? String) ?? "list").lowercased()
+                let filter = args["filter"] as? String
+                let query: ScreenHistoryQuery
+                switch mode {
+                case "frames":
+                    let seqs: [Int]
+                    if let intArr = args["seqs"] as? [Int] {
+                        seqs = intArr
+                    } else if let numArr = args["seqs"] as? [NSNumber] {
+                        seqs = numArr.map(\.intValue)
+                    } else {
+                        seqs = []
+                    }
+                    query = .frames(seqs)
+                case "last":
+                    let secs = (args["seconds"] as? NSNumber)?.doubleValue ?? 600.0
+                    query = .last(seconds: secs, filter: filter)
+                case "range":
+                    let start = (args["start"] as? String) ?? "00:00:00"
+                    let end = (args["end"] as? String) ?? "23:59:59"
+                    query = .timeRange(startHHMMSS: start, endHHMMSS: end, filter: filter)
+                default:
+                    query = .list(filter: filter)
+                }
+
+                let matched = screenHistory.query(query)
+                let catalogLines = matched.map(\.catalogLine)
+
+                if mode == "list" {
+                    resultDict = [
+                        "ok": true,
+                        "mode": "list",
+                        "total_archived": screenHistory.count,
+                        "matched_count": matched.count,
+                        "frames": catalogLines
+                    ]
+                } else {
+                    let loaded = screenHistory.loadAttachments(
+                        for: matched,
+                        maxImages: ScreenHistoryArchive.maxRecalledImages
+                    )
+                    for item in loaded {
+                        wireRecalledAttachments.append(item.attachment)
+                    }
+                    if !loaded.isEmpty {
+                        telemetry.recordFrameToModel()
+                    }
+                    var dict: [String: Any] = [
+                        "ok": true,
+                        "mode": mode,
+                        "total_archived": screenHistory.count,
+                        "matched_count": matched.count,
+                        "returned_count": loaded.count,
+                        "returned_seqs": loaded.map(\.entry.seq),
+                        "frames": catalogLines
+                    ]
+                    if matched.isEmpty {
+                        dict["hint"] = "No archived screenshots matched that query. Use `recall_screen list` to inspect available frames."
+                    }
+                    resultDict = dict
+                }
 
             case "zoom":
                 let front = currentFrontmostApp()
@@ -3695,6 +3819,17 @@ public final class AgentSession {
             )
         )
         if let jpg = attachedJPEG, !jpg.isEmpty {
+            let hintText = (resultDict["popover_text"] as? String)
+                ?? attachedCaption
+                ?? ""
+            let frontNow = currentFrontmostApp()
+            let archived = archiveOutboundFrame(
+                jpegData: jpg,
+                app: frontNow.name,
+                pid: frontNow.pid,
+                action: rawStepLine,
+                hint: hintText
+            )
             wireBatchScreenshots.append(
                 WireBatchScreenshot(
                     stepIndex: wireExecutedResults.count,
@@ -3702,6 +3837,7 @@ public final class AgentSession {
                     toolName: name,
                     jpegData: jpg,
                     caption: attachedCaption,
+                    pruneMarker: archived?.pruneMarker,
                     screenChanged: logScreenChanged ?? true
                 )
             )
@@ -3801,9 +3937,58 @@ public final class AgentSession {
         return captured
     }
 
+    private func currentFrontmostWindowTitle(pid: pid_t) -> String {
+        if let hook = frontmostWindowTitleHook {
+            return hook(pid) ?? ""
+        }
+        // Avoid querying live WindowServer during headless unit tests using mock hooks.
+        if captureFrameHook != nil || captureFrameWithWidthHook != nil || clickActionHook != nil {
+            return ""
+        }
+        guard pid > 0,
+              let infoList = CGWindowListCopyWindowInfo(
+                  [.optionOnScreenOnly, .excludeDesktopElements],
+                  kCGNullWindowID
+              ) as? [[String: Any]] else {
+            return ""
+        }
+        for info in infoList {
+            guard let ownerPID = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+                  ownerPID == pid,
+                  let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue,
+                  layer == 0,
+                  let title = info[kCGWindowName as String] as? String else {
+                continue
+            }
+            let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                return trimmed
+            }
+        }
+        return ""
+    }
+
+    @discardableResult
+    private func archiveOutboundFrame(
+        jpegData: Data,
+        app: String,
+        pid: pid_t,
+        action: String,
+        hint: String
+    ) -> ScreenHistoryEntry? {
+        screenHistory.record(
+            jpegData: jpegData,
+            app: app,
+            windowTitle: currentFrontmostWindowTitle(pid: pid),
+            action: action,
+            hint: hint
+        )
+    }
+
     private func toolStatusLabel(_ name: String, args: [String: Any]) -> String {
         switch name {
         case "see_screen": return "查看屏幕…"
+        case "recall_screen": return "回溯历史画面…"
         case "zoom": return "放大查看局部…"
         case "inspect_ui": return "解析窗口控件…"
         case "click":
