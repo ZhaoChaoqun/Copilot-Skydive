@@ -16,6 +16,7 @@ public final class AgentSession {
     public let state: AppState
     public private(set) var telemetry: TelemetryLogger
     public let taskStore: TaskStore
+    public let taskStateMachine: TaskStateMachine
 
     /// Optional evaluation/observability hooks fired on tool completion and end of a text turn.
     public var onToolExecuted: ((EvalToolCallRecord) -> Void)?
@@ -57,6 +58,10 @@ public final class AgentSession {
     private var sessionStartLogged = false
     private var storeSessionStarted = false
     public private(set) var activeTaskID: Int64?
+    private var turnOwnedTaskID: Int64?
+    private var taskToolsInvokedInTurn = false
+    private var preserveOpenTasksOnResponseDone = false
+    private var lastResumedTaskInTurn: TaskRecord?
     private var latestAssistantReply = ""
     private var voiceTaskHasUserText = false
 
@@ -98,6 +103,7 @@ public final class AgentSession {
         } else {
             self.taskStore = .shared
         }
+        self.taskStateMachine = TaskStateMachine(store: self.taskStore)
         self.captureFrameHook = captureFrameHook
         self.testToolHook = testToolHook
         self.micPermissionHook = micPermissionHook
@@ -117,6 +123,7 @@ public final class AgentSession {
         if state.notes.isEmpty, let recent = try? self.taskStore.recentTasks(limit: 80) {
             state.hydrateNotes(from: recent, limit: 80)
         }
+        syncTaskStateToUI()
 
         // Wire audio level -> Metal shader orb amplitude at 60fps
         self.audio.onAudioLevel = { [weak state] rms, peak in
@@ -304,24 +311,24 @@ public final class AgentSession {
                 }
                 self.telemetry.logUserInput(source: "text", text: prompt, isFinal: true)
 
-                let (_, memoryContext) = self.startNewTask(
+                let (_, promptContext) = self.startNewTask(
                     request: prompt,
                     source: .text,
                     frontmostApp: front.name,
                     recordUserTextItem: true
                 )
                 let enriched: String
-                if memoryContext.isEmpty {
+                if promptContext.isEmpty {
                     enriched = "[Frontmost app: \(front.name)] \(prompt)"
                 } else {
-                    enriched = "[Frontmost app: \(front.name)]\n\(memoryContext)\nUser request: \(prompt)"
+                    enriched = "[Frontmost app: \(front.name)]\n\(promptContext)\nUser request: \(prompt)"
                 }
                 self.responseInFlight = true
                 try await self.realtime.sendUserText(enriched, attachedJPEG: frame?.jpegData, triggerResponse: true)
             } catch {
                 guard !Task.isCancelled, self.turnEpoch == epoch else { return }
                 self.responseInFlight = false
-                self.completeActiveTask(state: .failed, reason: .error, summary: error.localizedDescription)
+                self.completeActiveTask(state: .failed, reason: .error, summary: error.localizedDescription, autoResumeQueued: false)
                 self.state.phase = .idle
                 self.state.lastError = error.localizedDescription
                 self.state.statusText = "请求失败"
@@ -340,7 +347,12 @@ public final class AgentSession {
     /// Resets session transport, cached frames, and transient UI between automated evaluation cases.
     public func resetForNextEvalCase() async {
         cancelExecutionTasks()
-        completeActiveTask(state: .cancelled, reason: .interrupted)
+        _ = try? taskStateMachine.cancelAllOpenTasks(reason: .interrupted)
+        turnOwnedTaskID = nil
+        taskToolsInvokedInTurn = false
+        preserveOpenTasksOnResponseDone = false
+        lastResumedTaskInTurn = nil
+        syncTaskStateToUI()
         latestFrame = nil
         prewarmedFrame = nil
         failedClickCoordsByTarget.removeAll()
@@ -354,7 +366,7 @@ public final class AgentSession {
 
     public func shutdown() {
         cancelExecutionTasks()
-        completeActiveTask(state: .cancelled, reason: .interrupted)
+        completeActiveTask(state: .cancelled, reason: .interrupted, autoResumeQueued: false)
         _ = try? taskStore.touchSessionActivity()
         setVoiceLiveActive(false)
         audio.stop()
@@ -388,29 +400,139 @@ public final class AgentSession {
         _ = try? taskStore.purgeExpiredHistoryIfNeeded()
     }
 
+    private func syncTaskStateToUI(resumedTask: TaskRecord? = nil) {
+        let snap = taskStateMachine.snapshot()
+        activeTaskID = snap.activeTask?.id
+        state.syncTaskSnapshot(snap, resumedTask: resumedTask)
+    }
+
+    private func buildPromptContext(
+        memoryQuery: String,
+        excludeTaskID: Int64?,
+        resumedTaskNotice: TaskRecord? = nil
+    ) -> String {
+        var sections: [String] = []
+        let trimmedQuery = memoryQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedQuery.isEmpty,
+           let hits = try? taskStore.searchMemory(
+               query: trimmedQuery,
+               limit: 5,
+               excludeTaskID: excludeTaskID,
+               touchLastAccessed: true
+           ),
+           !hits.isEmpty {
+            let mem = TaskStore.formatMemoryContext(hits)
+            if !mem.isEmpty {
+                sections.append(mem)
+            }
+        }
+        let taskSnapshotText = taskStateMachine.snapshotSummaryForPrompt()
+        if !taskSnapshotText.isEmpty {
+            sections.append(taskSnapshotText)
+        }
+        if let resumed = resumedTaskNotice {
+            sections.append("[Resumed queued task] Task #\(resumed.id) (\(resumed.title)) is now ACTIVE again. Continue it unless the user directs otherwise.")
+        }
+        return sections.joined(separator: "\n")
+    }
+
     @discardableResult
     private func startNewTask(
         request: String,
         source: TaskSource,
         frontmostApp: String,
         recordUserTextItem: Bool
-    ) -> (taskID: Int64?, memoryContext: String) {
+    ) -> (taskID: Int64?, promptContext: String) {
         ensureStoreSessionStarted()
-        if activeTaskID != nil {
-            completeActiveTask(state: .cancelled, reason: .interrupted)
-        }
         latestAssistantReply = ""
+        taskToolsInvokedInTurn = false
+        preserveOpenTasksOnResponseDone = false
+        turnOwnedTaskID = nil
+        lastResumedTaskInTurn = nil
+
+        let existingSnap = taskStateMachine.snapshot()
+
+        // 1. Explicit cancellation ("取消", "算了", "停下", "cancel", "cancel all")
+        if recordUserTextItem && !existingSnap.isEmpty && TaskStateMachine.isExplicitCancellationRequest(request) {
+            preserveOpenTasksOnResponseDone = true
+            var resumed: TaskRecord?
+            var cancelledIDs: [Int64] = []
+            if TaskStateMachine.isExplicitCancelAllRequest(request) {
+                let cancelled = (try? taskStateMachine.cancelAllOpenTasks(reason: .userCancelled)) ?? []
+                cancelledIDs = cancelled.map(\.id)
+            } else if let currentActive = existingSnap.activeTask {
+                cancelledIDs = [currentActive.id]
+                let res = try? taskStateMachine.completeTask(
+                    id: currentActive.id,
+                    state: .cancelled,
+                    reason: .userCancelled,
+                    autoResumeQueued: true
+                )
+                resumed = res?.resumedTask
+            } else if let waiting = existingSnap.waitingInputTasks.first {
+                cancelledIDs = [waiting.id]
+                let res = try? taskStateMachine.completeTask(
+                    id: waiting.id,
+                    state: .cancelled,
+                    reason: .userCancelled,
+                    autoResumeQueued: true
+                )
+                resumed = res?.resumedTask
+            }
+            lastResumedTaskInTurn = resumed
+            voiceTaskHasUserText = true
+            syncTaskStateToUI(resumedTask: resumed)
+
+            _ = try? taskStore.appendHistoryItem(
+                kind: .userText,
+                taskIDs: cancelledIDs,
+                text: request,
+                source: source.rawValue,
+                frontmostApp: frontmostApp
+            )
+            let context = buildPromptContext(
+                memoryQuery: "",
+                excludeTaskID: activeTaskID,
+                resumedTaskNotice: resumed
+            )
+            return (activeTaskID, context)
+        }
+
+        // 2. Bystander / casual chitchat isolation: never disrupt active/queued/waiting_input tasks.
+        if recordUserTextItem && !existingSnap.isEmpty && TaskStateMachine.isLikelyChitchatOrBystander(request) {
+            preserveOpenTasksOnResponseDone = true
+            voiceTaskHasUserText = true
+            syncTaskStateToUI()
+            _ = try? taskStore.appendHistoryItem(
+                kind: .userText,
+                taskIDs: activeTaskID.map { [$0] } ?? [],
+                text: request,
+                source: source.rawValue,
+                frontmostApp: frontmostApp
+            )
+            let context = buildPromptContext(
+                memoryQuery: "",
+                excludeTaskID: activeTaskID
+            )
+            return (activeTaskID, context)
+        }
+
+        // 3. Normal task request: preempt any running active task into `.queued` (LIFO) instead of cancelling it.
         let apps = (frontmostApp.isEmpty || frontmostApp == "Unknown") ? [] : [frontmostApp]
-        let task = try? taskStore.createTask(
-            request: request,
+        let created = try? taskStateMachine.createTask(
+            title: TaskStore.deriveTitle(from: request),
+            description: request,
+            initialState: .active,
+            preemptCurrent: true,
             source: source,
-            state: .active,
             appsUsed: apps
         )
-        activeTaskID = task?.id
+        let taskID = created?.task.id
+        turnOwnedTaskID = taskID
         voiceTaskHasUserText = recordUserTextItem
+        syncTaskStateToUI()
 
-        if let taskID = task?.id, recordUserTextItem {
+        if let taskID, recordUserTextItem {
             if let item = try? taskStore.appendHistoryItem(
                 kind: .userText,
                 taskIDs: [taskID],
@@ -422,30 +544,38 @@ public final class AgentSession {
             }
         }
 
-        let memoryQuery = recordUserTextItem ? request : ""
-        var memoryContext = ""
-        if !memoryQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-           let hits = try? taskStore.searchMemory(
-               query: memoryQuery,
-               limit: 5,
-               excludeTaskID: task?.id,
-               touchLastAccessed: true
-           ),
-           !hits.isEmpty {
-            memoryContext = TaskStore.formatMemoryContext(hits)
-        }
-        return (task?.id, memoryContext)
+        let promptContext = buildPromptContext(
+            memoryQuery: recordUserTextItem ? request : "",
+            excludeTaskID: taskID
+        )
+        return (taskID, promptContext)
     }
 
-    private func completeActiveTask(state: TaskState, reason: TaskReason, summary: String? = nil) {
-        guard let taskID = activeTaskID else { return }
-        activeTaskID = nil
+    @discardableResult
+    private func completeActiveTask(
+        state: TaskState,
+        reason: TaskReason,
+        summary: String? = nil,
+        autoResumeQueued: Bool = false
+    ) -> TaskCompleteResult? {
+        guard let taskID = activeTaskID ?? taskStateMachine.activeTaskID else { return nil }
         voiceTaskHasUserText = false
         let trimmedOverride = summary?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let trimmedReply = latestAssistantReply.trimmingCharacters(in: .whitespacesAndNewlines)
         let finalSummary: String? = !trimmedOverride.isEmpty ? trimmedOverride : (!trimmedReply.isEmpty ? trimmedReply : nil)
-        _ = try? taskStore.completeTask(id: taskID, state: state, reason: reason, summary: finalSummary)
+        let result = try? taskStateMachine.completeTask(
+            id: taskID,
+            state: state,
+            reason: reason,
+            summary: finalSummary,
+            autoResumeQueued: autoResumeQueued
+        )
         latestAssistantReply = ""
+        if let resumed = result?.resumedTask {
+            lastResumedTaskInTurn = resumed
+        }
+        syncTaskStateToUI(resumedTask: result?.resumedTask)
+        return result
     }
 
     private func cancelExecutionTasks() {
@@ -588,7 +718,7 @@ public final class AgentSession {
                 }
                 let trimmedTranscript = self.transcriptBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
                 let initialRequest = trimmedTranscript.isEmpty ? "(语音指令)" : trimmedTranscript
-                let (_, memoryContext) = self.startNewTask(
+                let (_, promptContext) = self.startNewTask(
                     request: initialRequest,
                     source: .voice,
                     frontmostApp: front.name,
@@ -597,7 +727,7 @@ public final class AgentSession {
                 do {
                     if let jpeg = frame?.jpegData {
                         let baseCaption = "[Frontmost app: \(front.name)] Current desktop screenshot for the user's voice request"
-                        let caption = memoryContext.isEmpty ? baseCaption : "\(baseCaption)\n\(memoryContext)"
+                        let caption = promptContext.isEmpty ? baseCaption : "\(baseCaption)\n\(promptContext)"
                         try await self.realtime.sendScreenAttachment(
                             jpeg,
                             caption: caption
@@ -609,7 +739,7 @@ public final class AgentSession {
                 } catch {
                     guard !Task.isCancelled, self.turnEpoch == epoch else { return }
                     self.responseInFlight = false
-                    self.completeActiveTask(state: .failed, reason: .error, summary: error.localizedDescription)
+                    self.completeActiveTask(state: .failed, reason: .error, summary: error.localizedDescription, autoResumeQueued: false)
                     self.state.lastError = error.localizedDescription
                     self.state.statusText = "语音回合触发失败"
                     self.telemetry.logError(error.localizedDescription, context: "speechStopped")
@@ -623,19 +753,70 @@ public final class AgentSession {
                 telemetry.logUserInput(source: "voice", text: text, isFinal: true)
                 if let taskID = activeTaskID, !voiceTaskHasUserText {
                     voiceTaskHasUserText = true
-                    _ = try? taskStore.updateTask(
-                        id: taskID,
-                        title: TaskStore.deriveTitle(from: text),
-                        request: text
-                    )
-                    if let item = try? taskStore.appendHistoryItem(
-                        kind: .userText,
-                        taskIDs: [taskID],
-                        text: text,
-                        source: "voice",
-                        frontmostApp: resolveFrontmostApp().name
-                    ) {
-                        _ = try? taskStore.updateTask(id: taskID, originItemID: item.id)
+                    // If a placeholder voice task was created before final transcript arrived,
+                    // reconcile explicit cancellation or bystander chitchat without corrupting prior tasks.
+                    if turnOwnedTaskID == taskID && TaskStateMachine.isExplicitCancellationRequest(text) {
+                        preserveOpenTasksOnResponseDone = true
+                        _ = try? taskStore.updateTask(id: taskID, hidden: true)
+                        _ = try? taskStateMachine.completeTask(
+                            id: taskID,
+                            state: .cancelled,
+                            reason: .userCancelled,
+                            autoResumeQueued: false
+                        )
+                        var resumed: TaskRecord?
+                        if TaskStateMachine.isExplicitCancelAllRequest(text) {
+                            _ = try? taskStateMachine.cancelAllOpenTasks(reason: .userCancelled)
+                        } else if let nextPrev = try? taskStore.nextQueuedTask() {
+                            let res = try? taskStateMachine.completeTask(
+                                id: nextPrev.id,
+                                state: .cancelled,
+                                reason: .userCancelled,
+                                autoResumeQueued: true
+                            )
+                            resumed = res?.resumedTask
+                        } else if let waiting = taskStateMachine.snapshot().waitingInputTasks.first {
+                            let res = try? taskStateMachine.completeTask(
+                                id: waiting.id,
+                                state: .cancelled,
+                                reason: .userCancelled,
+                                autoResumeQueued: true
+                            )
+                            resumed = res?.resumedTask
+                        }
+                        lastResumedTaskInTurn = resumed
+                        turnOwnedTaskID = nil
+                        syncTaskStateToUI(resumedTask: resumed)
+                    } else if turnOwnedTaskID == taskID
+                        && TaskStateMachine.isLikelyChitchatOrBystander(text)
+                        && (!taskStateMachine.snapshot().queuedTasks.isEmpty
+                            || !taskStateMachine.snapshot().waitingInputTasks.isEmpty) {
+                        preserveOpenTasksOnResponseDone = true
+                        _ = try? taskStore.updateTask(id: taskID, hidden: true)
+                        let res = try? taskStateMachine.completeTask(
+                            id: taskID,
+                            state: .cancelled,
+                            reason: .interrupted,
+                            autoResumeQueued: true
+                        )
+                        turnOwnedTaskID = nil
+                        syncTaskStateToUI(resumedTask: res?.resumedTask)
+                    } else {
+                        _ = try? taskStore.updateTask(
+                            id: taskID,
+                            title: TaskStore.deriveTitle(from: text),
+                            request: text
+                        )
+                        if let item = try? taskStore.appendHistoryItem(
+                            kind: .userText,
+                            taskIDs: [taskID],
+                            text: text,
+                            source: "voice",
+                            frontmostApp: resolveFrontmostApp().name
+                        ) {
+                            _ = try? taskStore.updateTask(id: taskID, originItemID: item.id)
+                        }
+                        syncTaskStateToUI()
                     }
                 }
             } else {
@@ -664,7 +845,11 @@ public final class AgentSession {
                 telemetry.logAssistantReply(full)
 
                 ensureStoreSessionStarted()
-                if activeTaskID == nil, !state.lastUserPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                if activeTaskID == nil
+                    && !taskToolsInvokedInTurn
+                    && !preserveOpenTasksOnResponseDone
+                    && taskStateMachine.snapshot().isEmpty
+                    && !state.lastUserPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     let front = resolveFrontmostApp().name
                     _ = startNewTask(
                         request: state.lastUserPrompt,
@@ -679,7 +864,10 @@ public final class AgentSession {
                     taskIDs: taskIDs,
                     text: full
                 )
-                if let taskID = activeTaskID {
+                if !taskToolsInvokedInTurn,
+                   !preserveOpenTasksOnResponseDone,
+                   let taskID = activeTaskID,
+                   turnOwnedTaskID == nil || turnOwnedTaskID == taskID {
                     _ = try? taskStore.updateTask(id: taskID, summary: full)
                 }
             }
@@ -711,7 +899,31 @@ public final class AgentSession {
             if toolRunnerTask != nil || !pendingToolQueue.isEmpty {
                 return
             }
-            completeActiveTask(state: .done, reason: .success)
+            var resumedForUI = lastResumedTaskInTurn
+            if !taskToolsInvokedInTurn && !preserveOpenTasksOnResponseDone {
+                if let ownedID = turnOwnedTaskID,
+                   let owned = try? taskStore.getTask(id: ownedID),
+                   owned.state == .active {
+                    let res = completeActiveTask(state: .done, reason: .success, autoResumeQueued: true)
+                    if let r = res?.resumedTask {
+                        resumedForUI = r
+                    }
+                } else if turnOwnedTaskID == nil, activeTaskID != nil {
+                    let res = completeActiveTask(state: .done, reason: .success, autoResumeQueued: true)
+                    if let r = res?.resumedTask {
+                        resumedForUI = r
+                    }
+                } else {
+                    syncTaskStateToUI(resumedTask: resumedForUI)
+                }
+            } else {
+                syncTaskStateToUI(resumedTask: resumedForUI)
+            }
+            turnOwnedTaskID = nil
+            taskToolsInvokedInTurn = false
+            preserveOpenTasksOnResponseDone = false
+            lastResumedTaskInTurn = nil
+
             state.agentCursorVisible = false
             state.agentActionLabel = nil
             if isVoiceLiveActive {
@@ -719,13 +931,17 @@ public final class AgentSession {
                 state.statusText = state.isMuted ? "已静音" : "正在聆听…"
             } else {
                 state.phase = .idle
-                state.statusText = "完成"
+                if let resumed = resumedForUI {
+                    state.statusText = "已恢复任务 #\(resumed.id)"
+                } else {
+                    state.statusText = "完成"
+                }
             }
             finishTurnIfAwaiting(reply: streamingBuffer, error: state.lastError)
 
         case .error(let msg):
             responseInFlight = false
-            completeActiveTask(state: .failed, reason: .error, summary: msg)
+            completeActiveTask(state: .failed, reason: .error, summary: msg, autoResumeQueued: false)
             state.lastError = msg
             state.statusText = "错误"
             state.streamingAnswer = "引擎返回错误：\(msg)"
@@ -1473,6 +1689,147 @@ public final class AgentSession {
                     }
                 }
 
+            case "task_create":
+                let title = ((args["title"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let description = args["description"] as? String
+                let pendingInputPrompt = args["pending_input_prompt"] as? String
+                let rawState = (args["state"] as? String) ?? "active"
+                let preemptCurrent = (args["preempt_current"] as? Bool) ?? true
+                guard !title.isEmpty else {
+                    resultDict = ["ok": false, "error": "title 不能为空"]
+                    break
+                }
+                guard let parsedState = TaskState.parse(rawState), !parsedState.isTerminal else {
+                    resultDict = ["ok": false, "error": "state 必须为 active / queued / waiting_input"]
+                    break
+                }
+                do {
+                    let frontAppName = resolveFrontmostApp().name
+                    let apps = (frontAppName.isEmpty || frontAppName == "Unknown") ? [] : [frontAppName]
+                    let res = try taskStateMachine.createTask(
+                        title: title,
+                        description: description,
+                        initialState: parsedState,
+                        preemptCurrent: preemptCurrent,
+                        source: isVoiceLiveActive ? .voice : .text,
+                        appsUsed: apps,
+                        pendingInputPrompt: pendingInputPrompt
+                    )
+                    taskToolsInvokedInTurn = true
+                    syncTaskStateToUI()
+                    var out: [String: Any] = [
+                        "ok": true,
+                        "task": TaskStateMachine.serializeTask(res.task),
+                        "task_snapshot": TaskStateMachine.serializeSnapshot(res.snapshot),
+                        "snapshot_summary": taskStateMachine.snapshotSummaryForPrompt(),
+                    ]
+                    if let preempted = res.preemptedTask {
+                        out["preempted_task"] = TaskStateMachine.serializeTask(preempted)
+                    }
+                    resultDict = out
+                } catch {
+                    resultDict = ["ok": false, "error": error.localizedDescription]
+                }
+
+            case "task_update":
+                guard let taskID = parseInt64Arg(args["task_id"]) else {
+                    resultDict = ["ok": false, "error": "task_id 必须为整数"]
+                    break
+                }
+                var parsedState: TaskState?
+                if let rawState = args["state"] as? String, !rawState.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    guard let s = TaskState.parse(rawState), !s.isTerminal else {
+                        resultDict = ["ok": false, "error": "task_update 的 state 必须为 active / queued / waiting_input（终结任务请使用 task_complete）"]
+                        break
+                    }
+                    parsedState = s
+                }
+                let description = args["description"] as? String
+                let pendingInputPrompt = args["pending_input_prompt"] as? String
+                let preemptCurrent = (args["preempt_current"] as? Bool) ?? true
+                let parsedReason = (args["reason"] as? String).flatMap(TaskReason.parse)
+                do {
+                    let res = try taskStateMachine.updateTask(
+                        id: taskID,
+                        state: parsedState,
+                        description: description,
+                        pendingInputPrompt: pendingInputPrompt,
+                        reason: parsedReason,
+                        preemptCurrent: preemptCurrent
+                    )
+                    taskToolsInvokedInTurn = true
+                    syncTaskStateToUI()
+                    var out: [String: Any] = [
+                        "ok": true,
+                        "task": TaskStateMachine.serializeTask(res.task),
+                        "task_snapshot": TaskStateMachine.serializeSnapshot(res.snapshot),
+                        "snapshot_summary": taskStateMachine.snapshotSummaryForPrompt(),
+                    ]
+                    if let preempted = res.preemptedTask {
+                        out["preempted_task"] = TaskStateMachine.serializeTask(preempted)
+                    }
+                    resultDict = out
+                } catch {
+                    resultDict = ["ok": false, "error": error.localizedDescription]
+                }
+
+            case "task_complete":
+                let explicitID = parseInt64Arg(args["task_id"])
+                let rawState = (args["state"] as? String) ?? "done"
+                guard let parsedState = TaskState.parse(rawState), parsedState.isTerminal else {
+                    resultDict = ["ok": false, "error": "task_complete 的 state 必须为 done / failed / cancelled"]
+                    break
+                }
+                let summary = args["summary"] as? String
+                let parsedReason = (args["reason"] as? String).flatMap(TaskReason.parse)
+                do {
+                    let res = try taskStateMachine.completeTask(
+                        id: explicitID,
+                        state: parsedState,
+                        reason: parsedReason,
+                        summary: summary,
+                        autoResumeQueued: true
+                    )
+                    taskToolsInvokedInTurn = true
+                    lastResumedTaskInTurn = res.resumedTask
+                    syncTaskStateToUI(resumedTask: res.resumedTask)
+                    var out: [String: Any] = [
+                        "ok": true,
+                        "completed_task": TaskStateMachine.serializeTask(res.completedTask),
+                        "task_snapshot": TaskStateMachine.serializeSnapshot(res.snapshot),
+                        "snapshot_summary": taskStateMachine.snapshotSummaryForPrompt(),
+                    ]
+                    if let resumed = res.resumedTask {
+                        out["resumed_task"] = TaskStateMachine.serializeTask(resumed)
+                        out["resumed_message"] = "Automatically resumed queued task #\(resumed.id) (\(resumed.title)). Continue executing it now."
+                    }
+                    resultDict = out
+                } catch {
+                    resultDict = ["ok": false, "error": error.localizedDescription]
+                }
+
+            case "task_list":
+                let includeCompleted = (args["include_completed"] as? Bool) ?? false
+                do {
+                    let tasks = try taskStateMachine.listTasks(includeCompleted: includeCompleted)
+                    let snap = taskStateMachine.snapshot()
+                    var out: [String: Any] = [
+                        "ok": true,
+                        "count": tasks.count,
+                        "tasks": tasks.map(TaskStateMachine.serializeTask),
+                        "waiting_input_tasks": snap.waitingInputTasks.map(TaskStateMachine.serializeTask),
+                        "queued_tasks": snap.queuedTasks.map(TaskStateMachine.serializeTask),
+                        "task_snapshot": TaskStateMachine.serializeSnapshot(snap),
+                        "snapshot_summary": taskStateMachine.snapshotSummaryForPrompt(),
+                    ]
+                    if let active = snap.activeTask {
+                        out["active_task"] = TaskStateMachine.serializeTask(active)
+                    }
+                    resultDict = out
+                } catch {
+                    resultDict = ["ok": false, "error": error.localizedDescription]
+                }
+
             default:
                 resultDict = ["ok": false, "error": "未知工具：\(name)"]
             }
@@ -1577,8 +1934,27 @@ public final class AgentSession {
         case "clear_shapes": return "清除屏幕图形"
         case "search_memory": return "检索本地记忆…"
         case "save_memory": return "保存本地记忆…"
+        case "task_create": return "创建任务…"
+        case "task_update": return "更新任务状态…"
+        case "task_complete": return "完成任务…"
+        case "task_list": return "查看任务队列…"
         default: return "执行 \(name)…"
         }
+    }
+
+    private func parseInt64Arg(_ raw: Any?) -> Int64? {
+        guard let raw, !(raw is Bool) else { return nil }
+        if let v = raw as? Int64 { return v }
+        if let v = raw as? Int { return Int64(v) }
+        if let num = raw as? NSNumber {
+            // Avoid bridging CFBoolean as NSNumber (0/1)
+            if CFGetTypeID(num) == CFBooleanGetTypeID() { return nil }
+            return num.int64Value
+        }
+        if let str = raw as? String {
+            return Int64(str.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        return nil
     }
 
     // MARK: - Open-app visibility verification
