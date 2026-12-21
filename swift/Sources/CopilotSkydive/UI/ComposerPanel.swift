@@ -854,6 +854,9 @@ private struct ExpandedPillView: View {
         if !state.liveTranscript.isEmpty && state.phase != .idle {
             return state.liveTranscript
         }
+        if !state.taskStatusSummary.isEmpty {
+            return state.taskStatusSummary
+        }
         return nil
     }
 
