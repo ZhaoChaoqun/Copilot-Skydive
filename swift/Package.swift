@@ -28,7 +28,8 @@ let package = Package(
                 .linkedFramework("Vision"),
                 .linkedFramework("ApplicationServices"),
                 .linkedFramework("CoreGraphics"),
-                .linkedFramework("Carbon")
+                .linkedFramework("Carbon"),
+                .linkedLibrary("sqlite3")
             ]
         ),
         .testTarget(
