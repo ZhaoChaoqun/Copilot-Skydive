@@ -1884,4 +1884,121 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         XCTAssertEqual(clickCalls.withLock { $0 }, clicksBeforeRecall, "recall_screen must NEVER click")
         XCTAssertEqual(openAppCalls.withLock { $0 }, opensBeforeRecall, "recall_screen must NEVER switch apps")
     }
+
+    @MainActor
+    func testWirePrematureDoneGuardsForTruncatedBatchFailureBareDoneAfterUIAndCleanCompletion() async throws {
+        // Verify updated `done` semantics prompt wording (no longer telling model `done` ends every turn).
+        let wireSpec = SkydiveWire.wireSystemPromptSection()
+        XCTAssertFalse(wireSpec.contains("MUST end turn when no more actions are needed"))
+        XCTAssertTrue(wireSpec.contains("HOW TO CONTINUE VS FINISH (`done` SEMANTICS)"))
+        XCTAssertTrue(wireSpec.contains("simply STOP outputting lines — do NOT emit `done`"))
+
+        let logURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("skydive-done-guard-\(UUID().uuidString).jsonl")
+        defer { try? FileManager.default.removeItem(at: logURL) }
+
+        let freshFrame = try makeCapturedFrame(width: 1000, height: 600, screenWidth: 1000, screenHeight: 600)
+        let transport = RecordingMockTransport()
+        let cfg = EnvConfig(values: [:])
+        let telemetry = TelemetryLogger(
+            config: cfg,
+            enabledOverride: true,
+            keepTextOverride: true,
+            saveScreenshotsOverride: false,
+            eventsFileURL: logURL
+        )
+        let state = AppState()
+
+        final class LockedBool: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = false
+            func get() -> Bool { lock.lock(); defer { lock.unlock() }; return value }
+            func set(_ v: Bool) { lock.lock(); defer { lock.unlock() }; value = v }
+        }
+        let failNextClick = LockedBool()
+        let session = AgentSession(
+            state: state,
+            config: cfg,
+            realtime: transport,
+            audio: AudioCaptureEngine(),
+            telemetry: telemetry,
+            taskStore: try TaskStore(inMemory: true),
+            actionGate: ActionGate(),
+            autoSessionRecording: false,
+            captureFrameHook: { _ in freshFrame },
+            testToolHook: { name, args in
+                if name == "click", failNextClick.get() {
+                    return ["ok": false, "error": "element not clickable"]
+                }
+                return ["ok": true, "tool": name, "args_count": args.count, "screen_changed": true]
+            },
+            audioStartHook: {},
+            frontmostAppHook: { ("Microsoft Teams", "com.microsoft.teams2", 404) }
+        )
+
+        // 1. Live bug T5: `open_app` + truncated `click 17 93` + `done` MUST force continuation!
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("open_app \"Microsoft Teams\"\nclick 17 93\ndone\n"))
+        session.dispatchEventForTesting(.responseDone)
+
+        for _ in 0..<60 {
+            if (await transport.userTexts).count >= 1 { break }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        let afterT5 = await transport.userTexts
+        XCTAssertEqual(afterT5.count, 1, "open_app + truncated click + done MUST force [WIRE_RESULTS] continuation")
+        XCTAssertTrue(afterT5[0].text.contains("dropped stale coordinate command"))
+        XCTAssertFalse(afterT5[0].attachedImages.isEmpty, "Continuation must deliver fresh post-app-switch screenshot")
+
+        // 2. Failed command + `say` + `done` MUST also force continuation so model can recover!
+        failNextClick.set(true)
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("click 0.5 0.5\nsay \"已点击\"\ndone\n"))
+        session.dispatchEventForTesting(.responseDone)
+
+        for _ in 0..<60 {
+            if (await transport.userTexts).count >= 2 { break }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        let afterFailure = await transport.userTexts
+        XCTAssertEqual(afterFailure.count, 2, "Failed command + done MUST force continuation")
+        XCTAssertTrue(afterFailure[1].text.contains("element not clickable"))
+        failNextClick.set(false)
+
+        // 3. Live bug T2: `open_app` + `hotkey` + `type` + bare `done` (no `say`, no `done "..."`) MUST force continuation!
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("open_app \"Microsoft Teams\"\nhotkey cmd+e\ntype \"You Meng\"\ndone\n"))
+        session.dispatchEventForTesting(.responseDone)
+
+        for _ in 0..<60 {
+            if (await transport.userTexts).count >= 3 { break }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        let afterT2 = await transport.userTexts
+        XCTAssertEqual(afterT2.count, 3, "open_app + hotkey + type + bare done MUST force continuation")
+        XCTAssertTrue(afterT2[2].text.contains("You Meng"))
+        XCTAssertEqual(session.wireIgnoredPrematureDoneCount, 3)
+
+        // 4a. Pure canvas `draw_shape` + `say` + `done` finishes cleanly in 1 turn without looping!
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("draw_shape circle 0.5 0.5 40 color=yellow\nsay \"已画好圆\"\ndone\n"))
+        session.dispatchEventForTesting(.responseDone)
+        try await Task.sleep(nanoseconds: 120_000_000)
+        let afterDraw = await transport.userTexts
+        XCTAssertEqual(afterDraw.count, 3, "draw_shape + say + done must finish cleanly in 1 turn without looping")
+
+        // 4b. Confirmed interactive `click` + `say` + `done` (all ok: true, zero truncation) finishes cleanly in 1 turn!
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("click 0.6 0.8\nsay \"已点击发送按钮\"\ndone\n"))
+        session.dispatchEventForTesting(.responseDone)
+        try await Task.sleep(nanoseconds: 120_000_000)
+        let afterConfirmedClick = await transport.userTexts
+        XCTAssertEqual(afterConfirmedClick.count, 3, "Successful click + say + done must finish cleanly in 1 turn without looping")
+
+        // Verify telemetry logged `wire.done_ignored_bare_after_ui_action` and `wire.done_ignored_after_batch_failure`.
+        let rawLogs = try String(contentsOf: logURL, encoding: .utf8)
+        XCTAssertTrue(rawLogs.contains("wire.done_ignored_bare_after_ui_action"))
+        XCTAssertTrue(rawLogs.contains("wire.done_ignored_after_batch_failure"))
+    }
 }
+
