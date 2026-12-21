@@ -220,31 +220,37 @@ final class CommandAccelerationTests: XCTestCase {
         XCTAssertEqual(AgentSession.preClickCursorSleepNs, 35_000_000)
     }
 
-    func testSyntheticAppFocusEnforcerReactivatesExternalApp() {
+    func testSyntheticAppFocusEnforcerReactivatesExternalApp() async {
+        actor Counter {
+            var count = 0
+            func inc() { count += 1 }
+        }
         // Case 1: External app already frontmost -> no reactivation needed
-        var reactivatedCount = 0
-        let didReactivateExternal = SyntheticAppFocusEnforcer.ensureExternalAppFocused(
+        let counter = Counter()
+        let didReactivateExternal = await SyntheticAppFocusEnforcer.ensureExternalAppFocusedAsync(
             isSelfFrontmost: { false },
             reactivateExternalApp: {
-                reactivatedCount += 1
+                await counter.inc()
                 return true
             },
             settleUs: 0
         )
         XCTAssertFalse(didReactivateExternal)
-        XCTAssertEqual(reactivatedCount, 0)
+        let countAfterExternal = await counter.count
+        XCTAssertEqual(countAfterExternal, 0)
 
         // Case 2: CopilotSkydive itself is frontmost -> reactivates last external app
-        let didReactivateSelf = SyntheticAppFocusEnforcer.ensureExternalAppFocused(
+        let didReactivateSelf = await SyntheticAppFocusEnforcer.ensureExternalAppFocusedAsync(
             isSelfFrontmost: { true },
             reactivateExternalApp: {
-                reactivatedCount += 1
+                await counter.inc()
                 return true
             },
             settleUs: 0
         )
         XCTAssertTrue(didReactivateSelf)
-        XCTAssertEqual(reactivatedCount, 1)
+        let countAfterSelf = await counter.count
+        XCTAssertEqual(countAfterSelf, 1)
     }
 
     // MARK: 5. AXInspector URL Shortener & AXTreeDiffEngine

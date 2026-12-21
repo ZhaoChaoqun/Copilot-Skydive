@@ -119,47 +119,26 @@ public enum SyntheticAppFocusEnforcer {
 
     /// Returns `true` if self-focus drift was detected and external app reactivation was triggered.
     @discardableResult
-    public static func ensureExternalAppFocused(
-        isSelfFrontmost: () -> Bool = {
-            guard let front = NSWorkspace.shared.frontmostApplication else { return false }
-            return ExternalAppTracker.shared.isSelfApp(
-                pid: front.processIdentifier,
-                bundleID: front.bundleIdentifier,
-                name: front.localizedName
-            )
-        },
-        reactivateExternalApp: () -> Bool = {
-            ExternalAppTracker.shared.reactivateLastExternalApp()
-        },
-        settleUs: UInt32 = SyntheticAppFocusEnforcer.defaultReactivationSettleUs,
-        sleepFn: (UInt32) -> Void = { us in
-            if us > 0 { usleep(us) }
-        }
-    ) -> Bool {
-        guard isSelfFrontmost() else { return false }
-        let reactivated = reactivateExternalApp()
-        if reactivated && settleUs > 0 {
-            sleepFn(settleUs)
-        }
-        return reactivated
-    }
-
-    @discardableResult
     public static func ensureExternalAppFocusedAsync(
+        isSelfFrontmost: @Sendable () async -> Bool = {
+            await MainActor.run {
+                guard let front = NSWorkspace.shared.frontmostApplication else { return false }
+                return ExternalAppTracker.shared.isSelfApp(
+                    pid: front.processIdentifier,
+                    bundleID: front.bundleIdentifier,
+                    name: front.localizedName
+                )
+            }
+        },
+        reactivateExternalApp: @Sendable () async -> Bool = {
+            await MainActor.run {
+                ExternalAppTracker.shared.reactivateLastExternalApp()
+            }
+        },
         settleUs: UInt32 = SyntheticAppFocusEnforcer.defaultReactivationSettleUs
     ) async -> Bool {
-        let isSelf: Bool = await MainActor.run {
-            guard let front = NSWorkspace.shared.frontmostApplication else { return false }
-            return ExternalAppTracker.shared.isSelfApp(
-                pid: front.processIdentifier,
-                bundleID: front.bundleIdentifier,
-                name: front.localizedName
-            )
-        }
-        guard isSelf else { return false }
-        let reactivated: Bool = await MainActor.run {
-            ExternalAppTracker.shared.reactivateLastExternalApp()
-        }
+        guard await isSelfFrontmost() else { return false }
+        let reactivated = await reactivateExternalApp()
         if reactivated && settleUs > 0 {
             try? await Task.sleep(nanoseconds: UInt64(settleUs) * 1_000)
         }

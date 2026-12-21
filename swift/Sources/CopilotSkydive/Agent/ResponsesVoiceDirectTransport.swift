@@ -15,8 +15,6 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
         case responses(RealtimeEvent)
     }
 
-    public nonisolated var supportsItemDelete: Bool { false }
-
     public let transcriptionClient: any AzureTranscriptionTransport
     public let responsesClient: ResponsesClient
 
@@ -255,10 +253,6 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
         try await transcriptionClient.clearAudioBuffer()
     }
 
-    public func sendContextHint(_ text: String) async throws {
-        try await responsesClient.sendContextHint(text)
-    }
-
     public func sendUserText(_ text: String, attachedJPEG: Data? = nil, triggerResponse: Bool = true) async throws {
         if text.hasPrefix("[WIRE_RESULTS]") {
             let isRetry = Self.containsFailureOrRetrySignal(text) || lastTurnFailed
@@ -314,16 +308,6 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
 
     // MARK: - Introspection & Dynamic Control
 
-    @discardableResult
-    public func applyDynamicReasoningEffort(
-        isRetry: Bool = false,
-        multiStepHint: Bool = false
-    ) async -> ResponsesReasoningEffort {
-        let effort = Self.evaluateEffort(base: baseReasoningEffort, isRetry: isRetry, multiStepHint: multiStepHint)
-        await applyEffort(effort)
-        return effort
-    }
-
     public func currentReasoningEffort() async -> ResponsesReasoningEffort {
         await responsesClient.currentReasoningEffort()
     }
@@ -334,15 +318,6 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
 
     public nonisolated func consumeLastEndpointLatencyMs() -> Double? {
         transcriptionClient.consumeLastEndpointLatencyMs()
-    }
-
-    public func updateInstructions(frontmostBundleID: String? = nil, frontmostAppName: String? = nil) async {
-        let updated = Self.makeSystemInstructions(
-            config: config,
-            frontmostBundleID: frontmostBundleID,
-            frontmostAppName: frontmostAppName
-        )
-        await responsesClient.setInstructions(updated)
     }
 
     public func resetConversation(rotateCacheKey: Bool = false) async {

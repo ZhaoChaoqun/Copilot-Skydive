@@ -445,11 +445,6 @@ public final class TaskStore: @unchecked Sendable {
     }
 
     @discardableResult
-    public func activateTask(id: Int64, now: Double = Date().timeIntervalSince1970) throws -> TaskRecord {
-        try updateTask(id: id, state: .active, now: now)
-    }
-
-    @discardableResult
     public func completeTask(
         id: Int64,
         state: TaskState = .done,
@@ -468,18 +463,6 @@ public final class TaskStore: @unchecked Sendable {
             throw TaskStoreError.notFound("task \(taskID)")
         }
         return try updateTask(id: taskID, addApp: cleaned, now: now)
-    }
-
-    @discardableResult
-    public func touchTaskAccess(id: Int64, now: Double = Date().timeIntervalSince1970) throws -> TaskRecord {
-        try inTransaction {
-            guard var task = try fetchTaskLocked(id: id) else {
-                throw TaskStoreError.notFound("task \(id)")
-            }
-            task.lastAccessed = now
-            try saveTaskRecordLocked(task, isInsert: false, now: now)
-            return task
-        }
     }
 
     @discardableResult

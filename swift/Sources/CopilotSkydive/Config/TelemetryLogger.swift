@@ -866,57 +866,6 @@ public final class TelemetryLogger: @unchecked Sendable {
         logEvent("ui.pointer", fields: fields, timestamp: timestamp)
     }
 
-    public func logGrounding(
-        target: String,
-        source: String,
-        ms: Double,
-        ok: Bool,
-        x: Double? = nil,
-        y: Double? = nil,
-        screenX: Double? = nil,
-        screenY: Double? = nil,
-        activeWindow: CGRect? = nil,
-        activeWindowKnown: Bool = false,
-        inDock: Bool? = nil,
-        screenshot: String? = nil,
-        escalate: Bool = false,
-        error: String? = nil,
-        imgX: Double? = nil,
-        imgY: Double? = nil,
-        candidates: [[String: Any]]? = nil,
-        excludeCoords: [[String: Int]]? = nil,
-        frontmostApp: String? = nil,
-        dockBlocked: Bool? = nil
-    ) {
-        var fields: [String: Any] = [
-            "target": target,
-            "source": source,
-            "ms": Self.round1(ms),
-            "ok": ok,
-            "escalate": escalate
-        ]
-        if let x { fields["x"] = Int(round(x)) }
-        if let y { fields["y"] = Int(round(y)) }
-        if let screenX { fields["screen_x"] = Int(round(screenX)) }
-        if let screenY { fields["screen_y"] = Int(round(screenY)) }
-        if let imgX { fields["img_x"] = Int(round(imgX)) }
-        if let imgY { fields["img_y"] = Int(round(imgY)) }
-        if let activeWindow {
-            fields["active_window"] = Self.rectArray(activeWindow)
-            fields["active_window_visible"] = true
-        } else if activeWindowKnown {
-            fields["active_window_visible"] = false
-        }
-        if let inDock { fields["in_dock"] = inDock }
-        if let screenshot, !screenshot.isEmpty { fields["screenshot"] = screenshot }
-        if let candidates, !candidates.isEmpty { fields["candidates"] = candidates }
-        if let excludeCoords, !excludeCoords.isEmpty { fields["exclude_coords"] = excludeCoords }
-        if let frontmostApp, !frontmostApp.isEmpty { fields["frontmost_app"] = frontmostApp }
-        if let dockBlocked { fields["dock_blocked"] = dockBlocked }
-        if let error, !error.isEmpty { fields["error"] = String(error.prefix(300)) }
-        logEvent("ground", fields: fields)
-    }
-
     public func logDockIntercept(
         target: String,
         blockedCount: Int = 1,
@@ -1069,37 +1018,6 @@ public final class TelemetryLogger: @unchecked Sendable {
             fields["screenshot"] = screenshot
         }
         logEvent("action.exec", fields: fields)
-    }
-
-    public func logActionBatch(
-        totalSteps: Int,
-        executedSteps: Int,
-        savedRoundTrips: Int,
-        totalMs: Double,
-        stepTimingsMs: [Double],
-        ok: Bool,
-        stoppedAtStep: Int? = nil,
-        abortReason: String? = nil,
-        screenChanged: Bool? = nil,
-        frontmostApp: String? = nil,
-        reason: String? = nil
-    ) {
-        var fields: [String: Any] = [
-            "total_steps": totalSteps,
-            "executed_steps": executedSteps,
-            "saved_round_trips": savedRoundTrips,
-            "total_ms": Self.round1(totalMs),
-            "step_timings_ms": stepTimingsMs.map { Self.round1($0) },
-            "ok": ok
-        ]
-        if let stoppedAtStep { fields["stopped_at_step"] = stoppedAtStep }
-        if let abortReason, !abortReason.isEmpty { fields["abort_reason"] = abortReason }
-        if let screenChanged { fields["screen_changed"] = screenChanged }
-        if let frontmostApp, !frontmostApp.isEmpty { fields["frontmost_app"] = frontmostApp }
-        if let reason, !reason.isEmpty, keepText {
-            fields["reason"] = Self.truncate(reason, limit: 180)
-        }
-        logEvent("action.batch", fields: fields)
     }
 
     public func logAssistantFirstToken(_ preview: String? = nil, at timestamp: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()) {

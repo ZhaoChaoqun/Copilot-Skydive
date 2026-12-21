@@ -552,11 +552,6 @@ final class ActionGateAndElectronAXTests: XCTestCase {
         XCTAssertEqual(ActionGate.messagingTimeout, 0.25, accuracy: 0.0001)
         XCTAssertEqual(AXInspector.electronMaterializationRetryDelaysMs, [60, 120])
 
-        XCTAssertTrue(AXInspector.isElectronOrChromiumApp(bundleID: "com.microsoft.teams2", appName: "Microsoft Teams"))
-        XCTAssertTrue(AXInspector.isElectronOrChromiumApp(bundleID: "com.microsoft.VSCode", appName: "Code"))
-        XCTAssertTrue(AXInspector.isElectronOrChromiumApp(bundleID: "com.tinyspeck.slackmacgap", appName: "Slack"))
-        XCTAssertFalse(AXInspector.isElectronOrChromiumApp(bundleID: "com.apple.finder", appName: "Finder"))
-
         let inspector = AXInspector()
         let teamsPID: pid_t = 4201
         XCTAssertFalse(inspector.isEnhancedPID(teamsPID))
@@ -610,9 +605,9 @@ final class ActionGateAndElectronAXTests: XCTestCase {
         XCTAssertEqual(sparseSlept, [60, 120])
     }
 
-    // MARK: - Top 2.2: Cross-Space window merge & elementOrDeepest smallest-area leaf DFS
+    // MARK: - Top 2.2: Cross-Space window merge
 
-    func testCrossSpaceWindowMergeAndDeepestLeafSelection() {
+    func testCrossSpaceWindowMerge() {
         // Cross-Space scenario: kAXWindowsAttribute returns empty, while main/focused/focusedElement windows exist
         let merged = AXInspector.mergeCrossSpaceWindows(
             axWindows: [String](),
@@ -632,40 +627,6 @@ final class ActionGateAndElectronAXTests: XCTestCase {
             isEqual: ==
         )
         XCTAssertEqual(mergedWithList, ["win-1", "win-2", "win-3"])
-
-        // Deepest leaf selection picks the smallest-area leaf containing target point
-        let bigOverlay = AXHitNode(id: "overlay", role: "AXGroup", frame: CGRect(x: 100, y: 100, width: 600, height: 400))
-        let sendBtn = AXHitNode(id: "btn-send", role: "AXButton", label: "Send", frame: CGRect(x: 240, y: 210, width: 64, height: 28))
-        let innerPanel = AXHitNode(
-            id: "panel",
-            role: "AXGroup",
-            frame: CGRect(x: 200, y: 180, width: 300, height: 120),
-            children: [sendBtn]
-        )
-        let root = AXHitNode(
-            id: "window",
-            role: "AXWindow",
-            frame: CGRect(x: 0, y: 0, width: 1280, height: 800),
-            children: [bigOverlay, innerPanel]
-        )
-
-        let hit = AXInspector.selectDeepestLeaf(root: root, at: CGPoint(x: 260, y: 222))
-        XCTAssertEqual(hit.node.id, "btn-send")
-        XCTAssertEqual(hit.node.role, "AXButton")
-
-        // Verify DFS node cap (default 3000) stops traversal cleanly
-        XCTAssertEqual(AXInspector.deepestHitMaxNodes, 3000)
-        var manyChildren: [AXHitNode] = []
-        for idx in 0..<40 {
-            manyChildren.append(
-                AXHitNode(id: "leaf-\(idx)", role: "AXButton", frame: CGRect(x: 10, y: 10, width: CGFloat(100 - idx), height: 40))
-            )
-        }
-        let wideRoot = AXHitNode(id: "root", role: "AXWindow", frame: CGRect(x: 0, y: 0, width: 400, height: 400), children: manyChildren)
-        // With maxNodes=6 (root + 5 children: leaf-0..leaf-4), smallest among first 5 is leaf-4
-        let cappedHit = AXInspector.selectDeepestLeaf(root: wideRoot, at: CGPoint(x: 20, y: 20), maxNodes: 6)
-        XCTAssertEqual(cappedHit.node.id, "leaf-4")
-        XCTAssertEqual(cappedHit.visitedNodes, 6)
     }
 
     // MARK: - Top 2.3: speechStarted onset snapshot prevents mouse/focus drift

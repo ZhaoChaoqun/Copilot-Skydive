@@ -137,7 +137,6 @@ public final class AgentSession {
     private var pendingResponseCreateAfterDone = false
     private var awaitingCancelledResponseDone = false
     private var activeTurnAwaitingCompletion = false
-    private var isSpeechActive = false
     private var turnToolExecutionIndex = 0
 
     public private(set) var speechOnsetSnapshot: SpeechOnsetSnapshot?
@@ -1050,7 +1049,6 @@ public final class AgentSession {
             pendingResponsesVoiceOnsetTask = nil
             pendingResponsesVoiceEndpointTimestamp = nil
             pendingResponsesVoiceEndpointLatencyMs = nil
-            isSpeechActive = false
         }
         toolRunnerTask?.cancel()
         toolRunnerTask = nil
@@ -1201,7 +1199,6 @@ public final class AgentSession {
 
         case .speechStarted:
             // Lock onsetAppPID and prewarm a single display frame at speech onset to prevent focus drift.
-            isSpeechActive = true
             transcriptBuffer = ""
             streamingBuffer = ""
             lastVoiceSpeechMs = nil
@@ -1254,7 +1251,6 @@ public final class AgentSession {
                 pendingResponsesVoiceEndpointLatencyMs = measuredEndpointMs
                 speechOnsetSnapshot = nil
                 speechOnsetTask = nil
-                isSpeechActive = false
                 state.phase = .thinking
                 state.statusText = "转写中…"
                 scheduleSpeculativePrewarmIfStale()
@@ -1265,7 +1261,6 @@ public final class AgentSession {
             let pendingOnset = speechOnsetTask
             speechOnsetSnapshot = nil
             speechOnsetTask = nil
-            isSpeechActive = false
 
             let hadActiveResponse = responseInFlight
             actionGate.resetEmergencyStop()
@@ -1951,7 +1946,6 @@ public final class AgentSession {
         speechOnsetSnapshot = nil
         speechOnsetTask = nil
         speculativePrewarmTask = nil
-        isSpeechActive = false
 
         guard !trimmed.isEmpty else {
             state.liveTranscript = ""

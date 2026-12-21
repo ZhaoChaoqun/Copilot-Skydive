@@ -525,28 +525,6 @@ private struct AXElementBox: Hashable {
     }
 }
 
-/// Lightweight tree node model used for deterministic unit testing and pure selection logic
-/// of `AXInspector.selectDeepestLeaf(root:at:maxNodes:)`.
-public struct AXHitNode: Equatable, Sendable {
-    public let id: String
-    public let role: String
-    public let label: String
-    public let frame: CGRect
-    public let children: [AXHitNode]
-
-    public init(id: String, role: String, label: String = "", frame: CGRect, children: [AXHitNode] = []) {
-        self.id = id
-        self.role = role
-        self.label = label
-        self.frame = frame
-        self.children = children
-    }
-
-    public var area: CGFloat {
-        max(0, frame.width) * max(0, frame.height)
-    }
-}
-
 /// Diagnostic result of Electron/Chromium accessibility activation & bounded materialization retry.
 public struct ElectronActivationResult: Equatable, Sendable {
     public let wasCached: Bool
@@ -573,15 +551,6 @@ public final class AXInspector: @unchecked Sendable {
     /// Bounded Electron/Chromium AX DOM materialization retry schedule (first access only).
     public static let electronMaterializationRetryDelaysMs: [Int] = [60, 120]
 
-    /// Maximum DFS nodes inspected during `elementOrDeepest(at:)` coarse-container refinement.
-    public static let deepestHitMaxNodes: Int = 3000
-
-    /// Coarse AX container roles that trigger `elementOrDeepest(at:)` leaf-node refinement.
-    public static let coarseContainerRoles: Set<String> = [
-        "AXWindow", "AXGroup", "AXScrollArea", "AXSplitGroup", "AXWebArea",
-        "AXApplication", "AXSheet", "AXLayoutArea", "AXUnknown"
-    ]
-
     private let lock = NSLock()
     private var cachedElements: [UIElementInfo] = []
     private var cachedPID: pid_t = 0
@@ -605,25 +574,6 @@ public final class AXInspector: @unchecked Sendable {
     /// Applies the 0.25s anti-hang messaging timeout to any `AXUIElement` (`systemWide`, `appElement`, `windowElement`).
     public static func applyMessagingTimeout(_ element: AXUIElement, timeout: Float = AXInspector.defaultMessagingTimeout) {
         AXUIElementSetMessagingTimeout(element, timeout)
-    }
-
-    /// Identifies Electron / Chromium / WebView2 apps that need `AXManualAccessibility` -> `AXEnhancedUserInterface`
-    /// activation and bounded first-access materialization retries.
-    public static func isElectronOrChromiumApp(bundleID: String?, appName: String? = nil) -> Bool {
-        let bid = (bundleID ?? "").lowercased()
-        let name = (appName ?? "").lowercased()
-        let electronBundleMarkers = [
-            "com.microsoft.teams", "com.microsoft.vscode", "com.tinyspeck.slackmacgap",
-            "com.google.chrome", "com.microsoft.edgemac", "com.hnc.discord",
-            "notion.id", "md.obsidian", "com.figma.desktop", "com.linear",
-            "com.todesktop", "com.brave.browser", "company.thebrowser.browser",
-            "com.spotify.client", "org.chromium", "com.github.electron"
-        ]
-        if electronBundleMarkers.contains(where: { bid.hasPrefix($0) || bid.contains($0) }) {
-            return true
-        }
-        let nameMarkers = ["teams", "electron", "visual studio code", "vs code", "slack", "chrome", "edge", "discord", "cursor", "notion", "obsidian", "figma"]
-        return nameMarkers.contains(where: { name.contains($0) })
     }
 
     public func isEnhancedPID(_ pid: pid_t) -> Bool {
@@ -1089,167 +1039,6 @@ public final class AXInspector: @unchecked Sendable {
         return lines.prefix(260).joined(separator: "\n")
     }
 
-    /// Pure bounded-DFS deepest leaf selector used for testing and matching `elementOrDeepest(at:)`:
-    /// traverses at most `maxNodes` (default 3000) nodes and selects the smallest-area leaf node containing `point`.
-    public static func selectDeepestLeaf(
-        root: AXHitNode,
-        at point: CGPoint,
-        maxNodes: Int = AXInspector.deepestHitMaxNodes
-    ) -> (node: AXHitNode, visitedNodes: Int) {
-        let cap = max(1, maxNodes)
-        var visited = 0
-        var bestLeaf: AXHitNode?
-        var bestLeafArea: CGFloat = .greatestFiniteMagnitude
-        var bestLeafDepth = -1
-        var bestAny: AXHitNode = root
-        var bestAnyArea: CGFloat = root.area > 0 ? root.area : .greatestFiniteMagnitude
-        var bestAnyDepth = 0
-
-        func dfs(_ node: AXHitNode, depth: Int) {
-            if visited >= cap { return }
-            visited += 1
-
-            let hasValidFrame = node.frame.width > 0 && node.frame.height > 0
-            let containsPt = hasValidFrame && node.frame.contains(point)
-
-            // Prune non-empty bounding boxes that cannot contain the point (keep zero-size virtual wrappers)
-            if hasValidFrame && !containsPt && depth > 0 {
-                return
-            }
-
-            if containsPt {
-                let area = node.area
-                if area < bestAnyArea || (area == bestAnyArea && depth > bestAnyDepth) {
-                    bestAny = node
-                    bestAnyArea = area
-                    bestAnyDepth = depth
-                }
-            }
-
-            var childContained = false
-            for child in node.children {
-                if visited >= cap { break }
-                let cf = child.frame
-                let childValid = cf.width > 0 && cf.height > 0
-                if !childValid || cf.contains(point) {
-                    if childValid && cf.contains(point) {
-                        childContained = true
-                    }
-                    dfs(child, depth: depth + 1)
-                }
-            }
-
-            if containsPt && (node.children.isEmpty || !childContained) {
-                let area = node.area
-                let isBetter: Bool
-                if bestLeaf == nil {
-                    isBetter = true
-                } else if area < bestLeafArea {
-                    isBetter = true
-                } else if area == bestLeafArea {
-                    let currentCoarse = Self.coarseContainerRoles.contains(bestLeaf!.role)
-                    let candCoarse = Self.coarseContainerRoles.contains(node.role)
-                    if currentCoarse && !candCoarse {
-                        isBetter = true
-                    } else if currentCoarse == candCoarse && depth > bestLeafDepth {
-                        isBetter = true
-                    } else {
-                        isBetter = false
-                    }
-                } else {
-                    isBetter = false
-                }
-                if isBetter {
-                    bestLeaf = node
-                    bestLeafArea = area
-                    bestLeafDepth = depth
-                }
-            }
-        }
-
-        dfs(root, depth: 0)
-        return (bestLeaf ?? bestAny, visited)
-    }
-
-    /// Deepest AX hit-test at `screenPoint`:
-    /// Calls `AXUIElementCopyElementAtPosition(systemWide, x, y)` (with 0.25s timeout); if the returned
-    /// element is only a coarse container (`AXWindow`/`AXGroup`/`AXScrollArea`/etc.), executes a bounded
-    /// 3000-node DFS to select the smallest-area leaf control containing `screenPoint`.
-    public func elementOrDeepest(at screenPoint: CGPoint, maxNodes: Int = AXInspector.deepestHitMaxNodes) -> AXUIElement? {
-        guard AXIsProcessTrusted() else { return nil }
-        let sysWide = AXUIElementCreateSystemWide()
-        Self.applyMessagingTimeout(sysWide)
-        var hit: AXUIElement?
-        guard AXUIElementCopyElementAtPosition(sysWide, Float(screenPoint.x), Float(screenPoint.y), &hit) == .success,
-              let initial = hit else { return nil }
-
-        Self.applyMessagingTimeout(initial)
-        let initialRole = copyStringAttr(initial, kAXRoleAttribute) ?? ""
-        if !Self.coarseContainerRoles.contains(initialRole) {
-            return initial
-        }
-
-        let cap = max(1, maxNodes)
-        let deadline = CFAbsoluteTimeGetCurrent() + Double(Self.defaultMessagingTimeout)
-        var visited = 0
-        var bestLeaf: AXUIElement?
-        var bestLeafArea: CGFloat = .greatestFiniteMagnitude
-        var bestLeafDepth = -1
-        var bestAny: AXUIElement = initial
-        let initFrame = copyFrame(initial)
-        var bestAnyArea: CGFloat = (initFrame.width > 0 && initFrame.height > 0)
-            ? initFrame.width * initFrame.height
-            : .greatestFiniteMagnitude
-        var bestAnyDepth = 0
-
-        func dfs(_ el: AXUIElement, depth: Int) {
-            if visited >= cap || depth > 28 || CFAbsoluteTimeGetCurrent() > deadline { return }
-            visited += 1
-
-            let frame = copyFrame(el)
-            let hasValidFrame = frame.width > 0 && frame.height > 0
-            let containsPt = hasValidFrame && frame.contains(screenPoint)
-            if hasValidFrame && !containsPt && depth > 0 {
-                return
-            }
-
-            if containsPt {
-                let area = frame.width * frame.height
-                if area < bestAnyArea || (area == bestAnyArea && depth > bestAnyDepth) {
-                    bestAny = el
-                    bestAnyArea = area
-                    bestAnyDepth = depth
-                }
-            }
-
-            let children = copyChildren(el)
-            var childContained = false
-            for child in children {
-                if visited >= cap || CFAbsoluteTimeGetCurrent() > deadline { break }
-                let cf = copyFrame(child)
-                let childValid = cf.width > 0 && cf.height > 0
-                if !childValid || cf.contains(screenPoint) {
-                    if childValid && cf.contains(screenPoint) {
-                        childContained = true
-                    }
-                    dfs(child, depth: depth + 1)
-                }
-            }
-
-            if containsPt && (children.isEmpty || !childContained) {
-                let area = frame.width * frame.height
-                if bestLeaf == nil || area < bestLeafArea || (area == bestLeafArea && depth > bestLeafDepth) {
-                    bestLeaf = el
-                    bestLeafArea = area
-                    bestLeafDepth = depth
-                }
-            }
-        }
-
-        dfs(initial, depth: 0)
-        return bestLeaf ?? bestAny
-    }
-
     /// Lightweight structured snapshot of the single AX control returned by an O(1) point query.
     public struct PointElementInfo: Equatable, Sendable {
         public let role: String
@@ -1315,57 +1104,7 @@ public final class AXInspector: @unchecked Sendable {
         elementAtScreenPoint(x: Double(screenPoint.x), y: Double(screenPoint.y))?.formatted
     }
 
-    /// Probes which AX element exists at a global top-left screen coordinate (for closed-loop `hit_element` verification),
-    /// using `elementOrDeepest(at:)` so coarse `AXWindow`/`AXGroup` containers resolve down to the true leaf control.
-    public func elementAt(screenPoint: CGPoint) -> String? {
-        guard let el = elementOrDeepest(at: screenPoint) else { return nil }
-        let role = (copyStringAttr(el, kAXRoleAttribute) ?? "").replacingOccurrences(of: "AX", with: "")
-        let label = [
-            copyStringAttr(el, kAXTitleAttribute),
-            copyStringAttr(el, kAXDescriptionAttribute),
-            copyStringAttr(el, kAXValueAttribute)
-        ].compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }.first(where: { !$0.isEmpty }) ?? ""
-        return label.isEmpty ? role : "\(role) \"\(label.prefix(60))\""
-    }
-
-    /// Clicks a menu bar item by path, e.g. `["File", "New Window"]` or `"File > New Window"`.
-    public func triggerMenuAction(path: [String], pid: pid_t? = nil) -> Result<String, NSError> {
-        guard AXIsProcessTrusted() else {
-            return .failure(NSError(domain: "CopilotSkydive.AX", code: -1, userInfo: [NSLocalizedDescriptionKey: "未授权辅助功能"]))
-        }
-        let targetPID = pid ?? frontmostApp().pid
-        let appEl = AXUIElementCreateApplication(targetPID)
-        Self.applyMessagingTimeout(appEl)
-        guard let menuBar = copyElementAttr(appEl, kAXMenuBarAttribute) else {
-            return .failure(NSError(domain: "CopilotSkydive.AX", code: -2, userInfo: [NSLocalizedDescriptionKey: "无法读取应用菜单栏"]))
-        }
-        Self.applyMessagingTimeout(menuBar)
-        var current: AXUIElement = menuBar
-        for (idx, step) in path.enumerated() {
-            let needle = step.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
-            var candidates = copyChildren(current)
-            // Menu bar items hold an AXMenu child containing the submenu's items
-            if candidates.count == 1, copyStringAttr(candidates[0], kAXRoleAttribute) == "AXMenu" {
-                candidates = copyChildren(candidates[0])
-            }
-            guard let matched = candidates.first(where: {
-                let t = (copyStringAttr($0, kAXTitleAttribute) ?? "").lowercased()
-                return t == needle || t.contains(needle)
-            }) else {
-                return .failure(NSError(domain: "CopilotSkydive.AX", code: -3, userInfo: [
-                    NSLocalizedDescriptionKey: "未找到菜单项 \"\(step)\""
-                ]))
-            }
-            if idx == path.count - 1 {
-                AXUIElementPerformAction(matched, kAXPressAction as CFString)
-                return .success("Pressed menu: \(path.joined(separator: " > "))")
-            }
-            current = matched
-        }
-        return .failure(NSError(domain: "CopilotSkydive.AX", code: -4, userInfo: [NSLocalizedDescriptionKey: "空菜单路径"]))
-    }
-
-    /// Lists visible on-screen windows or focuses a matching window.
+    /// Lists visible on-screen windows.
     public func listWindows() -> [WindowEntry] {
         guard let infoList = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
             return []
@@ -1420,77 +1159,6 @@ public final class AXInspector: @unchecked Sendable {
             AXUIElementSetAttributeValue(primary, kAXMainAttribute as CFString, kCFBooleanTrue)
         }
         return unminimizedCount
-    }
-
-    public func focusWindow(appName: String?, titleContains: String?) -> String {
-        let trimmedApp = appName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let trimmedTitle = titleContains?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let needleApp = trimmedApp.lowercased()
-        let needleTitle = trimmedTitle.lowercased()
-        let wins = listWindows()
-        let matched = wins.first { w in
-            let appOK = needleApp.isEmpty || w.appName.lowercased().contains(needleApp)
-            let titleOK = needleTitle.isEmpty || w.title.lowercased().contains(needleTitle)
-            return appOK && titleOK
-        }
-
-        if let target = matched {
-            _ = unminimizeWindows(pid: target.pid)
-            if let running = NSRunningApplication(processIdentifier: target.pid) {
-                running.unhide()
-                DesktopActions.runOnMainSync { NSApp?.yieldActivation(to: running) }
-                running.activate(options: [.activateAllWindows])
-            }
-            if AXIsProcessTrusted() {
-                let appEl = AXUIElementCreateApplication(target.pid)
-                Self.applyMessagingTimeout(appEl)
-                for win in allWindows(for: appEl) {
-                    Self.applyMessagingTimeout(win)
-                    let wt = (copyStringAttr(win, kAXTitleAttribute) ?? "").lowercased()
-                    if needleTitle.isEmpty || wt.contains(needleTitle) {
-                        if copyBoolAttr(win, kAXMinimizedAttribute) == true {
-                            AXUIElementSetAttributeValue(win, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
-                        }
-                        AXUIElementPerformAction(win, kAXRaiseAction as CFString)
-                        AXUIElementSetAttributeValue(win, kAXMainAttribute as CFString, kCFBooleanTrue)
-                        break
-                    }
-                }
-            }
-            return "Focused \(target.appName) (\(target.title))"
-        }
-
-        // Zero matching on-screen windows: try unminimizing & reopening via DesktopActions.openApp when appName is given.
-        if !trimmedApp.isEmpty {
-            if let running = DesktopActions.findRunningRegularApp(named: trimmedApp) {
-                running.unhide()
-                _ = unminimizeWindows(pid: running.processIdentifier)
-            }
-            switch DesktopActions.openApp(named: trimmedApp) {
-            case .success(let msg):
-                if !needleTitle.isEmpty, AXIsProcessTrusted(),
-                   let running = DesktopActions.findRunningRegularApp(named: trimmedApp) {
-                    usleep(180_000)
-                    let appEl = AXUIElementCreateApplication(running.processIdentifier)
-                    Self.applyMessagingTimeout(appEl)
-                    for win in allWindows(for: appEl) {
-                        Self.applyMessagingTimeout(win)
-                        let wt = (copyStringAttr(win, kAXTitleAttribute) ?? "").lowercased()
-                        if wt.contains(needleTitle) {
-                            AXUIElementSetAttributeValue(win, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
-                            AXUIElementPerformAction(win, kAXRaiseAction as CFString)
-                            AXUIElementSetAttributeValue(win, kAXMainAttribute as CFString, kCFBooleanTrue)
-                            break
-                        }
-                    }
-                }
-                return "Reopened & focused \(trimmedApp) (\(msg))"
-            case .failure(let err):
-                return "未找到匹配窗口且唤起失败 (app=\(trimmedApp), title=\(titleContains ?? "*")): \(err.localizedDescription)"
-            }
-        }
-
-        return "未找到匹配窗口 (app=\(appName ?? "*"), title=\(titleContains ?? "*"))"
     }
 
     // MARK: - Low-level AX attribute helpers

@@ -459,7 +459,6 @@ final class UpgradeTests: XCTestCase {
         let turn = logger.newTurn(source: "text", prompt: "Click 23", frontmostApp: "Microsoft Teams")
         XCTAssertEqual(turn, 1)
         logger.logUserInput(source: "text", text: "Click 23", isFinal: true)
-        logger.logGrounding(target: "23", source: "cloud-vlm:gpt-5.4", ms: 412.3, ok: true, x: 420, y: 215, escalate: true)
         logger.logToolCall(
             name: "click",
             ms: 520.6,
@@ -476,19 +475,19 @@ final class UpgradeTests: XCTestCase {
 
         let content = try String(contentsOf: url, encoding: .utf8)
         let lines = content.split(separator: "\n").map(String.init)
-        XCTAssertEqual(lines.count, 7)
+        XCTAssertEqual(lines.count, 6)
 
         let records: [[String: Any]] = try lines.map { line in
             let data = Data(line.utf8)
             return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
         }
         XCTAssertEqual(records.map { $0["name"] as? String }, [
-            "session.start", "turn.start", "user.input", "ground", "action.exec", "assistant.reply", "error"
+            "session.start", "turn.start", "user.input", "action.exec", "assistant.reply", "error"
         ])
-        XCTAssertEqual(records[4]["source"] as? String, "cloud-vlm:gpt-5.4")
-        XCTAssertEqual(records[4]["screen_changed"] as? Bool, true)
-        XCTAssertEqual(records[4]["frontmost_app"] as? String, "Microsoft Teams")
-        XCTAssertEqual(records[5]["reply"] as? String, "Switched to April 23.")
+        XCTAssertEqual(records[3]["source"] as? String, "cloud-vlm:gpt-5.4")
+        XCTAssertEqual(records[3]["screen_changed"] as? Bool, true)
+        XCTAssertEqual(records[3]["frontmost_app"] as? String, "Microsoft Teams")
+        XCTAssertEqual(records[4]["reply"] as? String, "Switched to April 23.")
 
         // Disabled logger writes nothing
         let disabled = TelemetryLogger(directory: tmpDir, enabledOverride: false, keepTextOverride: true)

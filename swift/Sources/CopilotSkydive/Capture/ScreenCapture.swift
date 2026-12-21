@@ -423,39 +423,6 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
         return Double(sum) / Double(a.count)
     }
 
-    /// Wait briefly after a mutating action until the screen changes and settles (up to `timeoutMs`).
-    public func waitSettled(beforeThumbnail: [UInt8]?, timeoutMs: Int = 900) async -> Bool {
-        guard let before = beforeThumbnail else {
-            try? await Task.sleep(nanoseconds: 180_000_000)
-            return true
-        }
-        let deadline = CFAbsoluteTimeGetCurrent() + Double(timeoutMs) / 1000.0
-        var changed = false
-        var prev = before
-        var stableTicks = 0
-
-        while CFAbsoluteTimeGetCurrent() < deadline {
-            try? await Task.sleep(nanoseconds: 90_000_000)
-            guard let cur = await quickThumbnail() else { continue }
-            if !changed {
-                if Self.thumbnailMAD(before, cur) >= 1.6 {
-                    changed = true
-                    prev = cur
-                    stableTicks = 0
-                }
-            } else {
-                if Self.thumbnailMAD(prev, cur) < 0.8 {
-                    stableTicks += 1
-                    if stableTicks >= 2 { return true }
-                } else {
-                    stableTicks = 0
-                }
-                prev = cur
-            }
-        }
-        return changed
-    }
-
     // MARK: - Persistent SCStream
 
     private func ensureStream(for displayID: CGDirectDisplayID) async throws {
