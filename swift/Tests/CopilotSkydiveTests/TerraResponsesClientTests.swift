@@ -1,0 +1,838 @@
+import Foundation
+import XCTest
+@testable import CopilotSkydive
+
+// MARK: - Deterministic Test Helpers
+
+private actor EventCollector {
+    private(set) var events: [RealtimeEvent] = []
+    private var deltaWaiter: CheckedContinuation<Void, Never>?
+
+    func append(_ event: RealtimeEvent) {
+        events.append(event)
+        if case .assistantTextDelta = event, let waiter = deltaWaiter {
+            deltaWaiter = nil
+            waiter.resume()
+        }
+    }
+
+    func waitForFirstDelta() async {
+        if events.contains(where: {
+            if case .assistantTextDelta = $0 { return true }
+            return false
+        }) {
+            return
+        }
+        await withCheckedContinuation { cont in
+            deltaWaiter = cont
+        }
+    }
+}
+
+private actor RequestRecorder {
+    private(set) var requests: [URLRequest] = []
+
+    func record(_ request: URLRequest) {
+        requests.append(request)
+    }
+
+    func count() -> Int {
+        requests.count
+    }
+
+    func decodedBodies() throws -> [[String: Any]] {
+        try requests.map { req in
+            let body = try XCTUnwrap(req.httpBody)
+            let obj = try JSONSerialization.jsonObject(with: body, options: [])
+            return try XCTUnwrap(obj as? [String: Any])
+        }
+    }
+}
+
+private actor AudioSinkRecorder {
+    private(set) var chunks: [Data] = []
+
+    func append(_ data: Data) {
+        chunks.append(data)
+    }
+}
+
+private actor CancellationProbe {
+    private(set) var didTerminate = false
+    private var termWaiter: CheckedContinuation<Void, Never>?
+
+    func markTerminated() {
+        didTerminate = true
+        if let w = termWaiter {
+            termWaiter = nil
+            w.resume()
+        }
+    }
+
+    func waitForTermination() async {
+        if didTerminate { return }
+        await withCheckedContinuation { cont in
+            termWaiter = cont
+        }
+    }
+}
+
+// MARK: - TerraResponsesClientTests
+
+final class TerraResponsesClientTests: XCTestCase {
+
+    // MARK: 1. Endpoint Normalization
+
+    func testEndpointNormalizationAndNoDoubleAppend() throws {
+        // Normalize .cognitiveservices.azure.com -> .openai.azure.com
+        let fromCogSvc = try TerraResponsesClient.resolveEndpointURL(
+            from: "https://voice-live-tip-resource.cognitiveservices.azure.com/"
+        )
+        XCTAssertEqual(
+            fromCogSvc.absoluteString,
+            "https://voice-live-tip-resource.openai.azure.com/openai/v1/responses"
+        )
+
+        // Preserve .openai.azure.com host
+        let fromOpenAI = try TerraResponsesClient.resolveEndpointURL(
+            from: "https://voice-live-tip-resource.openai.azure.com"
+        )
+        XCTAssertEqual(
+            fromOpenAI.absoluteString,
+            "https://voice-live-tip-resource.openai.azure.com/openai/v1/responses"
+        )
+
+        // Never double-append /openai/v1/responses (with or without trailing slash)
+        let alreadyFull = try TerraResponsesClient.resolveEndpointURL(
+            from: "https://voice-live-tip-resource.openai.azure.com/openai/v1/responses"
+        )
+        XCTAssertEqual(
+            alreadyFull.absoluteString,
+            "https://voice-live-tip-resource.openai.azure.com/openai/v1/responses"
+        )
+
+        let alreadyFullTrailingSlash = try TerraResponsesClient.resolveEndpointURL(
+            from: "https://voice-live-tip-resource.cognitiveservices.azure.com/openai/v1/responses/"
+        )
+        XCTAssertEqual(
+            alreadyFullTrailingSlash.absoluteString,
+            "https://voice-live-tip-resource.openai.azure.com/openai/v1/responses"
+        )
+
+        // Handle /openai/v1 prefix cleanly
+        let fromV1 = try TerraResponsesClient.resolveEndpointURL(
+            from: "https://voice-live-tip-resource.openai.azure.com/openai/v1/"
+        )
+        XCTAssertEqual(
+            fromV1.absoluteString,
+            "https://voice-live-tip-resource.openai.azure.com/openai/v1/responses"
+        )
+
+        // Handle bare host without scheme
+        let bareHost = try TerraResponsesClient.resolveEndpointURL(
+            from: "voice-live-tip-resource.cognitiveservices.azure.com"
+        )
+        XCTAssertEqual(
+            bareHost.absoluteString,
+            "https://voice-live-tip-resource.openai.azure.com/openai/v1/responses"
+        )
+
+        // Explicit endpointURL preserves explicit host & port without rewriting
+        let explicitFoundry = try TerraResponsesClient.resolveEndpointURL(
+            config: EnvConfig(values: [:]),
+            explicitURL: URL(string: "https://custom-foundry.services.ai.azure.com")!
+        )
+        XCTAssertEqual(
+            explicitFoundry.absoluteString,
+            "https://custom-foundry.services.ai.azure.com/openai/v1/responses"
+        )
+
+        let explicitLocal = try TerraResponsesClient.resolveEndpointURL(
+            config: EnvConfig(values: [:]),
+            explicitURL: URL(string: "http://127.0.0.1:8080/openai/v1/responses")!
+        )
+        XCTAssertEqual(
+            explicitLocal.absoluteString,
+            "http://127.0.0.1:8080/openai/v1/responses"
+        )
+
+        // Missing credentials throws AuthError.missingCredentials
+        XCTAssertThrowsError(
+            try TerraResponsesClient.resolveEndpointURL(config: EnvConfig(values: [:]), explicitURL: nil)
+        ) { error in
+            guard case AuthError.missingCredentials = error else {
+                XCTFail("Expected AuthError.missingCredentials, got \(error)")
+                return
+            }
+        }
+    }
+
+    // MARK: 2. Reasoning Effort Safety & Heuristic
+
+    func testReasoningEffortExcludesMinimalAndRecommendsEffort() {
+        XCTAssertNil(
+            TerraReasoningEffort(rawValue: "minimal"),
+            "Live Azure Responses endpoint rejects 'minimal' with HTTP 400; it must never be constructible"
+        )
+        XCTAssertEqual(
+            TerraReasoningEffort.allCases.map(\.rawValue),
+            ["none", "low", "medium", "high"]
+        )
+        XCTAssertFalse(TerraReasoningEffort.allCases.map(\.rawValue).contains("minimal"))
+
+        XCTAssertEqual(TerraResponsesClient.recommendedEffort(isRetry: false, multiStepHint: false), .none)
+        XCTAssertEqual(TerraResponsesClient.recommendedEffort(isRetry: true, multiStepHint: false), .low)
+        XCTAssertEqual(TerraResponsesClient.recommendedEffort(isRetry: false, multiStepHint: true), .low)
+        XCTAssertEqual(TerraResponsesClient.recommendedEffort(isRetry: true, multiStepHint: true), .low)
+    }
+
+    // MARK: 3. Request Payload Contract & Headers
+
+    func testRequestJSONContractAndHeaders() async throws {
+        let cfg = EnvConfig(values: [
+            "AZURE_OPENAI_ENDPOINT": "https://voice-live-tip-resource.cognitiveservices.azure.com",
+            "AZURE_OPENAI_API_KEY": "test-azure-key"
+        ])
+        let client = TerraResponsesClient(
+            config: cfg,
+            instructions: "STATIC_WIRE_SYSTEM_PROMPT",
+            sessionID: "sess42",
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: false)
+        )
+
+        XCTAssertFalse(client.supportsItemDelete)
+        XCTAssertEqual(client.recommendedEffort(isRetry: false, multiStepHint: false), .none)
+        XCTAssertEqual(client.recommendedEffort(isRetry: true, multiStepHint: false), .low)
+
+        try await client.sendUserText("你好", attachedJPEG: nil, triggerResponse: false)
+
+        let reqNone = try await client.buildURLRequest()
+        XCTAssertEqual(reqNone.httpMethod, "POST")
+        XCTAssertEqual(
+            reqNone.url?.absoluteString,
+            "https://voice-live-tip-resource.openai.azure.com/openai/v1/responses"
+        )
+        XCTAssertEqual(reqNone.value(forHTTPHeaderField: "api-key"), "test-azure-key")
+        XCTAssertEqual(reqNone.value(forHTTPHeaderField: "Content-Type"), "application/json")
+        XCTAssertEqual(reqNone.value(forHTTPHeaderField: "Accept"), "text/event-stream")
+
+        let payloadNone = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: try XCTUnwrap(reqNone.httpBody)) as? [String: Any]
+        )
+        XCTAssertEqual(payloadNone["model"] as? String, "gpt-6.1-terra")
+        XCTAssertEqual(payloadNone["instructions"] as? String, "STATIC_WIRE_SYSTEM_PROMPT")
+        XCTAssertEqual(payloadNone["stream"] as? Bool, true)
+        XCTAssertEqual(payloadNone["store"] as? Bool, false)
+        XCTAssertEqual(payloadNone["prompt_cache_key"] as? String, "skydive-terra-sess42")
+        let reasoningNone = try XCTUnwrap(payloadNone["reasoning"] as? [String: Any])
+        XCTAssertEqual(reasoningNone["effort"] as? String, "none")
+        XCTAssertNil(payloadNone["tools"], "Default wire/text mode must omit tools")
+        XCTAssertNil(payloadNone["audio"], "Pure text/DSL streaming must have zero audio config")
+        XCTAssertNil(payloadNone["voice"])
+        XCTAssertNil(payloadNone["modalities"])
+
+        // Switch effort to .low and enable function tools
+        await client.setReasoningEffort(.low)
+        await client.setTools(TerraToolDefinition.fromRealtimeTools())
+        let payloadLow = try await client.buildRequestPayload()
+        let reasoningLow = try XCTUnwrap(payloadLow["reasoning"] as? [String: Any])
+        XCTAssertEqual(reasoningLow["effort"] as? String, "low")
+        let tools = try XCTUnwrap(payloadLow["tools"] as? [[String: Any]])
+        XCTAssertEqual(tools.count, ToolSchemas.realtimeTools().count)
+        XCTAssertEqual(payloadLow["tool_choice"] as? String, "auto")
+
+        // Verify Entra Bearer header injection works cleanly
+        let bearerClient = TerraResponsesClient(
+            config: EnvConfig(values: ["AZURE_OPENAI_ENDPOINT": "https://voice-live-tip-resource.openai.azure.com"]),
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+            headersProviderOverride: { ["Authorization": "Bearer entra-test-token"] }
+        )
+        let bearerReq = try await bearerClient.buildURLRequest()
+        XCTAssertEqual(bearerReq.value(forHTTPHeaderField: "Authorization"), "Bearer entra-test-token")
+    }
+
+    // MARK: 4. TerraConversationWindow Sliding Screenshot Pruning
+
+    func testConversationWindowPrunesOlderScreenshotsPreservingTextAndAlignment() throws {
+        var window = TerraConversationWindow(
+            instructions: "STATIC_INSTRUCTIONS",
+            sessionID: "cache01",
+            maxRetainedScreenshots: 2
+        )
+
+        let img1 = Data("jpeg-frame-1".utf8)
+        let img2 = Data("jpeg-frame-2".utf8)
+        let img3 = Data("jpeg-frame-3".utf8)
+        let img4 = Data("jpeg-frame-4".utf8)
+
+        window.appendUserMessage(text: "Turn 1 user prompt", jpegData: img1, imageDetail: .low)
+        window.appendAssistantText("Turn 1 assistant reply")
+        window.appendUserMessage(text: "Turn 2 user prompt", jpegData: img2, imageDetail: .auto)
+        window.appendAssistantText("Turn 2 assistant reply")
+        window.appendUserMessage(text: "Turn 3 user prompt", jpegData: img3, imageDetail: .high)
+        window.appendAssistantText("Turn 3 assistant reply")
+        window.appendScreenAttachment(jpegData: img4, caption: "Turn 4 fresh frame", detail: .high)
+
+        XCTAssertEqual(window.retainedScreenshotCount, 2)
+        XCTAssertEqual(window.prunedScreenshotCount, 2)
+        XCTAssertEqual(window.instructions, "STATIC_INSTRUCTIONS")
+        XCTAssertEqual(window.promptCacheKey, "skydive-terra-cache01")
+
+        let serialized = window.serializedInput()
+        XCTAssertEqual(serialized.count, 7, "All 7 turns must remain aligned in exact chronological order")
+
+        // Turn 1: user text preserved, img1 replaced in-place with pruned marker
+        let t1Content = try XCTUnwrap(serialized[0]["content"] as? [[String: Any]])
+        XCTAssertEqual(serialized[0]["role"] as? String, "user")
+        XCTAssertEqual(t1Content.count, 2)
+        XCTAssertEqual(t1Content[0]["type"] as? String, "input_text")
+        XCTAssertEqual(t1Content[0]["text"] as? String, "Turn 1 user prompt")
+        XCTAssertEqual(t1Content[1]["type"] as? String, "input_text")
+        XCTAssertEqual(t1Content[1]["text"] as? String, TerraConversationWindow.prunedScreenshotMarker)
+
+        // Turn 2: assistant prior turn serialized as output_text
+        let t2Content = try XCTUnwrap(serialized[1]["content"] as? [[String: Any]])
+        XCTAssertEqual(serialized[1]["role"] as? String, "assistant")
+        XCTAssertEqual(t2Content[0]["type"] as? String, "output_text")
+        XCTAssertEqual(t2Content[0]["text"] as? String, "Turn 1 assistant reply")
+
+        // Turn 3 (index 2): user text preserved, img2 replaced in-place with pruned marker
+        let t3Content = try XCTUnwrap(serialized[2]["content"] as? [[String: Any]])
+        XCTAssertEqual(t3Content[0]["text"] as? String, "Turn 2 user prompt")
+        XCTAssertEqual(t3Content[1]["type"] as? String, "input_text")
+        XCTAssertEqual(t3Content[1]["text"] as? String, TerraConversationWindow.prunedScreenshotMarker)
+
+        // Turn 5 (index 4): img3 retained with high detail
+        let t5Content = try XCTUnwrap(serialized[4]["content"] as? [[String: Any]])
+        XCTAssertEqual(t5Content[0]["text"] as? String, "Turn 3 user prompt")
+        XCTAssertEqual(t5Content[1]["type"] as? String, "input_image")
+        XCTAssertEqual(
+            t5Content[1]["image_url"] as? String,
+            "data:image/jpeg;base64,\(img3.base64EncodedString())"
+        )
+        XCTAssertEqual(t5Content[1]["detail"] as? String, "high")
+
+        // Turn 7 (index 6): img4 retained with high detail
+        let t7Content = try XCTUnwrap(serialized[6]["content"] as? [[String: Any]])
+        XCTAssertEqual(t7Content[0]["text"] as? String, "Turn 4 fresh frame")
+        XCTAssertEqual(t7Content[1]["type"] as? String, "input_image")
+        XCTAssertEqual(
+            t7Content[1]["image_url"] as? String,
+            "data:image/jpeg;base64,\(img4.base64EncodedString())"
+        )
+        XCTAssertEqual(t7Content[1]["detail"] as? String, "high")
+
+        // Total input_image parts across entire input array must equal 2
+        let totalImages = serialized.reduce(into: 0) { acc, item in
+            let parts = (item["content"] as? [[String: Any]]) ?? []
+            acc += parts.filter { ($0["type"] as? String) == "input_image" }.count
+        }
+        XCTAssertEqual(totalImages, 2)
+    }
+
+    func testConversationWindowClampingHintsAndReset() throws {
+        let clampedLow = TerraConversationWindow(instructions: "I", maxRetainedScreenshots: 0)
+        XCTAssertEqual(clampedLow.maxRetainedScreenshots, 1)
+        let clampedHigh = TerraConversationWindow(instructions: "I", maxRetainedScreenshots: 99)
+        XCTAssertEqual(clampedHigh.maxRetainedScreenshots, 6)
+
+        var window = TerraConversationWindow(instructions: "STATIC", sessionID: "stable-key")
+        window.appendUserMessage(text: "First turn")
+        window.appendContextHint("Hint 1: Finder active")
+        window.appendContextHint("Hint 2: Teams active")
+        window.appendContextHint("Hint 3: Calendar view")
+        window.appendContextHint("   ") // ignored
+
+        // Capped at latest 2 hints
+        XCTAssertEqual(window.contextHints, ["Hint 2: Teams active", "Hint 3: Calendar view"])
+
+        // Hints serialize at tail of input so Turn 0 prefix stays untouched
+        let input = window.serializedInput()
+        XCTAssertEqual(input.count, 2)
+        let firstContent = try XCTUnwrap(input[0]["content"] as? [[String: Any]])
+        XCTAssertEqual(firstContent[0]["text"] as? String, "First turn")
+        let tailContent = try XCTUnwrap(input[1]["content"] as? [[String: Any]])
+        let tailText = try XCTUnwrap(tailContent[0]["text"] as? String)
+        XCTAssertFalse(tailText.contains("Hint 1"))
+        XCTAssertTrue(tailText.contains("Hint 2: Teams active"))
+        XCTAssertTrue(tailText.contains("Hint 3: Calendar view"))
+
+        // Preserve cache key by default on reset
+        let originalKey = window.promptCacheKey
+        window.resetConversation(rotateCacheKey: false)
+        XCTAssertTrue(window.items.isEmpty)
+        XCTAssertTrue(window.contextHints.isEmpty)
+        XCTAssertEqual(window.promptCacheKey, originalKey)
+
+        // Rotate cache key when requested
+        window.resetConversation(rotateCacheKey: true)
+        XCTAssertNotEqual(window.promptCacheKey, originalKey)
+        XCTAssertTrue(window.promptCacheKey.hasPrefix("skydive-terra-"))
+        XCTAssertLessThanOrEqual(window.promptCacheKey.count, 64)
+    }
+
+    // MARK: 5. Incremental SSE Parser (Fragmented Chunks & Split Multi-Byte UTF-8)
+
+    func testSSEParserFragmentedUTF8ChineseAndImmediateDeltaEmission() {
+        let ssePayload =
+            "\u{FEFF}" +
+            ": keep-alive\r\n\r\n" +
+            "event: response.created\r\n" +
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_001\"}}\r\n\r\n" +
+            "event: response.output_text.delta\r\n" +
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"你好，\"}\r\n\r\n" +
+            "event: response.output_text.delta\n" +
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"明天10点评审🎯\"}\n\n" +
+            "event: response.output_text.done\n" +
+            "data: {\"type\":\"response.output_text.done\",\"text\":\"你好，明天10点评审🎯\"}\n\n" +
+            "event: response.completed\n" +
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_001\",\"usage\":{\"input_tokens\":1500,\"input_tokens_details\":{\"cached_tokens\":1200},\"output_tokens\":42,\"output_tokens_details\":{\"reasoning_tokens\":0}}}}\n\n" +
+            "data: [DONE]\n\n"
+
+        let allBytes = Array(ssePayload.utf8)
+
+        // Feed in 1-byte slices to deliberately split the 3-byte UTF-8 BOM, 3-byte Chinese characters,
+        // 4-byte emoji, and \r\n CRLF pairs across chunk boundaries.
+        var parser = TerraSSEParser()
+        var collected: [TerraParsedEvent] = []
+        var firstDeltaIndexInStream: Int?
+        var completedIndexInStream: Int?
+
+        for idx in 0..<allBytes.count {
+            let slice = Data([allBytes[idx]])
+            let events = parser.feed(slice)
+            for ev in events {
+                if case .assistantTextDelta = ev, firstDeltaIndexInStream == nil {
+                    firstDeltaIndexInStream = idx + 1
+                }
+                if case .responseCompleted = ev {
+                    completedIndexInStream = idx + 1
+                }
+                collected.append(ev)
+            }
+        }
+        collected.append(contentsOf: parser.finish())
+
+        // Verify immediate emission: first delta emitted long before stream completed
+        XCTAssertNotNil(firstDeltaIndexInStream)
+        XCTAssertNotNil(completedIndexInStream)
+        if let first = firstDeltaIndexInStream, let done = completedIndexInStream {
+            XCTAssertLessThan(first, done, "assistantTextDelta must emit immediately upon receiving its SSE frame")
+        }
+
+        XCTAssertEqual(collected, [
+            .responseCreated(responseID: "resp_001"),
+            .assistantTextDelta("你好，"),
+            .assistantTextDelta("明天10点评审🎯"),
+            .assistantTextDone("你好，明天10点评审🎯"),
+            .responseCompleted(usage: TerraResponseUsage(
+                inputTokens: 1500,
+                outputTokens: 42,
+                cachedTokens: 1200,
+                reasoningTokens: 0
+            )),
+            .streamDone
+        ])
+
+        if case .responseCompleted(let usage) = collected[4], let usage {
+            XCTAssertEqual(usage.cacheHitRate, 0.8, accuracy: 1e-6)
+            XCTAssertEqual(usage.totalTokens, 1542)
+        } else {
+            XCTFail("Expected responseCompleted usage")
+        }
+    }
+
+    // MARK: 6. SSE Parser Function Calls & Error Frames
+
+    func testSSEParserFunctionCallStreamingAndDeduplication() {
+        let sse = """
+        event: response.created
+        data: {"type":"response.created","response":{"id":"resp_fc"}}
+
+        event: response.output_item.added
+        data: {"type":"response.output_item.added","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"call_click_1","name":"click","arguments":""}}
+
+        event: response.function_call_arguments.delta
+        data: {"type":"response.function_call_arguments.delta","item_id":"fc_1","output_index":0,"delta":"{\\"target\\":"}
+
+        event: response.function_call_arguments.delta
+        data: {"type":"response.function_call_arguments.delta","item_id":"fc_1","output_index":0,"delta":"\\"Calendar\\"}"}
+
+        event: response.function_call_arguments.done
+        data: {"type":"response.function_call_arguments.done","item_id":"fc_1","output_index":0,"arguments":"{\\"target\\":\\"Calendar\\"}"}
+
+        event: response.output_item.done
+        data: {"type":"response.output_item.done","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"call_click_1","name":"click","arguments":""}}
+
+        event: response.completed
+        data: {"type":"response.completed","response":{"id":"resp_fc","usage":{"input_tokens":800,"input_tokens_details":{"cached_tokens":600},"output_tokens":90,"output_tokens_details":{"reasoning_tokens":64}}}}
+
+        """
+
+        var parser = TerraSSEParser()
+        var events = parser.feed(Data(sse.utf8))
+        events.append(contentsOf: parser.finish())
+
+        XCTAssertEqual(events, [
+            .responseCreated(responseID: "resp_fc"),
+            .functionCall(callID: "call_click_1", name: "click", argumentsJSON: "{\"target\":\"Calendar\"}"),
+            .responseCompleted(usage: TerraResponseUsage(
+                inputTokens: 800,
+                outputTokens: 90,
+                cachedTokens: 600,
+                reasoningTokens: 64
+            ))
+        ])
+    }
+
+    func testSSEParserErrorAndResponseFailedFrames() {
+        let sse = """
+        event: response.failed
+        data: {"type":"response.failed","response":{"status":"failed","error":{"code":"server_error","message":"Upstream timeout"}}}
+
+        event: error
+        data: {"type":"error","error":{"code":"rate_limit_exceeded","message":"Too many requests"}}
+
+        event: error
+        data: raw unparsed error frame
+
+        """
+
+        var parser = TerraSSEParser()
+        var events = parser.feed(Data(sse.utf8))
+        events.append(contentsOf: parser.finish())
+
+        XCTAssertEqual(events, [
+            .error("[server_error] Upstream timeout"),
+            .error("[rate_limit_exceeded] Too many requests"),
+            .error("raw unparsed error frame")
+        ])
+    }
+
+    // MARK: 7. End-to-End Mocked Streaming Flow & Multi-Turn Cache Continuity
+
+    func testClientEndToEndMockedStreamingFlowAndMultiTurnHistory() async throws {
+        let cfg = EnvConfig(values: [
+            "AZURE_OPENAI_ENDPOINT": "https://voice-live-tip-resource.cognitiveservices.azure.com",
+            "AZURE_OPENAI_API_KEY": "mock-key"
+        ])
+        let collector = EventCollector()
+        let recorder = RequestRecorder()
+        let audioRecorder = AudioSinkRecorder()
+
+        let client = TerraResponsesClient(
+            config: cfg,
+            instructions: "STATIC_SKYDIVE_WIRE_PROMPT",
+            maxRetainedScreenshots: 2,
+            sessionID: "e2e01",
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+            audioSink: { pcm in
+                await audioRecorder.append(pcm)
+            },
+            streamExecutorOverride: { request in
+                await recorder.record(request)
+                let turnIndex = await recorder.count()
+                let stream = AsyncThrowingStream<Data, Error> { continuation in
+                    let reply = turnIndex == 1 ? "已看到日历" : "已点击明天"
+                    let cached = turnIndex == 1 ? 0 : 1100
+                    let chunks = [
+                        "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"r\(turnIndex)\"}}\n\n",
+                        "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"\(String(reply.prefix(2)))\"}\n\n",
+                        "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"\(String(reply.dropFirst(2)))\"}\n\n",
+                        "event: response.output_text.done\ndata: {\"type\":\"response.output_text.done\",\"text\":\"\(reply)\"}\n\n",
+                        "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\(turnIndex)\",\"usage\":{\"input_tokens\":1400,\"input_tokens_details\":{\"cached_tokens\":\(cached)},\"output_tokens\":20,\"output_tokens_details\":{\"reasoning_tokens\":0}}}}\n\n",
+                        "data: [DONE]\n\n"
+                    ]
+                    for c in chunks {
+                        continuation.yield(Data(c.utf8))
+                    }
+                    continuation.finish()
+                }
+                return TerraHTTPStreamResponse(statusCode: 200, chunks: stream)
+            }
+        )
+
+        await client.setEventHandler { event in
+            Task { await collector.append(event) }
+        }
+
+        try await client.connect()
+        let isConn = await client.connected()
+        XCTAssertTrue(isConn)
+
+        // Verify audio sink forwarding for AzureTranscriptionClient wiring
+        let fakePCM = Data([0x01, 0x02, 0x03, 0x04])
+        await client.appendAudioPCM16(fakePCM)
+        let recordedAudio = await audioRecorder.chunks
+        XCTAssertEqual(recordedAudio, [fakePCM])
+
+        // Turn 1: user text + JPEG
+        let jpg1 = Data([0xFF, 0xD8, 0x01, 0xFF, 0xD9])
+        try await client.sendUserText("看下日历", attachedJPEG: jpg1, triggerResponse: true)
+
+        // Turn 2: context hint + screen attachment overload + second user turn
+        try await client.sendContextHint("Frontmost: Microsoft Teams")
+        let jpg2 = Data([0xFF, 0xD8, 0x02, 0xFF, 0xD9])
+        try await client.sendScreenAttachment(jpg2, caption: "zoomed view", detail: "low")
+        try await client.sendUserText("点明天", attachedJPEG: nil, triggerResponse: true)
+
+        // Yield briefly for eventHandler Task hops to finish
+        try await Task.sleep(nanoseconds: 50_000_000)
+
+        let usage = await client.currentUsageSummary()
+        XCTAssertEqual(usage.responseCount, 2)
+        XCTAssertEqual(usage.inputTokens, 2800)
+        XCTAssertEqual(usage.outputTokens, 40)
+        XCTAssertEqual(usage.cachedTokens, 1100)
+        XCTAssertEqual(usage.reasoningTokens, 0)
+        XCTAssertEqual(usage.lastUsage?.cachedTokens, 1100)
+
+        // Inspect both serialized HTTP request bodies
+        let bodies = try await recorder.decodedBodies()
+        XCTAssertEqual(bodies.count, 2)
+        XCTAssertEqual(bodies[0]["prompt_cache_key"] as? String, "skydive-terra-e2e01")
+        XCTAssertEqual(bodies[1]["prompt_cache_key"] as? String, "skydive-terra-e2e01")
+        XCTAssertEqual(bodies[0]["instructions"] as? String, bodies[1]["instructions"] as? String)
+
+        let turn2Input = try XCTUnwrap(bodies[1]["input"] as? [[String: Any]])
+        // Turn 2 input contains: [user1+jpg1, assistant1("已看到日历"), screen(jpg2, detail=low), user2("点明天"), contextHint]
+        XCTAssertEqual(turn2Input.count, 5)
+        XCTAssertEqual(turn2Input[1]["role"] as? String, "assistant")
+        let assistantParts = try XCTUnwrap(turn2Input[1]["content"] as? [[String: Any]])
+        XCTAssertEqual(assistantParts[0]["type"] as? String, "output_text")
+        XCTAssertEqual(assistantParts[0]["text"] as? String, "已看到日历")
+
+        let lowDetailParts = try XCTUnwrap(turn2Input[2]["content"] as? [[String: Any]])
+        XCTAssertEqual(lowDetailParts[1]["detail"] as? String, "low")
+
+        // Verify emitted RealtimeEvents include connected, deltas, done, and responseDone
+        let events = await collector.events
+        var deltas: [String] = []
+        var dones: [String] = []
+        var responseDoneCount = 0
+        var connectedBackend: String?
+        for ev in events {
+            switch ev {
+            case .connected(let backend):
+                connectedBackend = backend
+            case .assistantTextDelta(let d):
+                deltas.append(d)
+            case .assistantTextDone(let full):
+                dones.append(full)
+            case .responseDone:
+                responseDoneCount += 1
+            case .error(let msg):
+                XCTFail("Unexpected error event: \(msg)")
+            default:
+                break
+            }
+        }
+        XCTAssertEqual(connectedBackend, "Azure Terra (gpt-6.1-terra)")
+        XCTAssertEqual(deltas, ["已看", "到日历", "已点", "击明天"])
+        XCTAssertEqual(dones, ["已看到日历", "已点击明天"])
+        XCTAssertEqual(responseDoneCount, 2)
+
+        await client.disconnect()
+        let isStillConnected = await client.connected()
+        XCTAssertFalse(isStillConnected)
+    }
+
+    // MARK: 8. In-Flight Cancellation
+
+    func testCancelResponseAbortsInFlightStreamCleanly() async throws {
+        let cfg = EnvConfig(values: [
+            "AZURE_OPENAI_ENDPOINT": "https://voice-live-tip-resource.openai.azure.com",
+            "AZURE_OPENAI_API_KEY": "mock-key"
+        ])
+        let collector = EventCollector()
+        let probe = CancellationProbe()
+
+        let client = TerraResponsesClient(
+            config: cfg,
+            instructions: "STATIC",
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+            streamExecutorOverride: { _ in
+                let stream = AsyncThrowingStream<Data, Error> { continuation in
+                    continuation.onTermination = { _ in
+                        Task { await probe.markTerminated() }
+                    }
+                    continuation.yield(Data(
+                        "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"r_slow\"}}\n\n".utf8
+                    ))
+                    continuation.yield(Data(
+                        "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"半截输出\"}\n\n".utf8
+                    ))
+                    // Intentionally keep stream open until cancelled
+                }
+                return TerraHTTPStreamResponse(statusCode: 200, chunks: stream)
+            }
+        )
+
+        await client.setEventHandler { event in
+            Task { await collector.append(event) }
+        }
+
+        let inFlight = Task {
+            try await client.sendUserText("慢速长任务", attachedJPEG: nil, triggerResponse: true)
+        }
+
+        await collector.waitForFirstDelta()
+        await client.cancelResponse()
+        await probe.waitForTermination()
+
+        // In-flight task must finish cleanly without throwing or hanging
+        try await inFlight.value
+
+        try await Task.sleep(nanoseconds: 40_000_000)
+
+        let terminated = await probe.didTerminate
+        XCTAssertTrue(terminated, "cancelResponse() must abort the underlying streaming task")
+
+        let events = await collector.events
+        for ev in events {
+            if case .responseDone = ev {
+                XCTFail("Cancelled response must not emit .responseDone")
+            }
+            if case .error(let msg) = ev {
+                XCTFail("Cancelled response must not emit spurious .error(\(msg))")
+            }
+        }
+
+        // Cancelled partial output must not pollute conversation history
+        let snapshot = await client.conversationSnapshot()
+        XCTAssertEqual(snapshot.items.count, 1, "Only the user prompt should exist; cancelled partial reply must not be stored")
+    }
+
+    // MARK: 9. HTTP Error & Function Call Tool Output Round-Trip
+
+    func testHTTPErrorEmitsErrorEventAndThrows() async {
+        let cfg = EnvConfig(values: [
+            "AZURE_OPENAI_ENDPOINT": "https://voice-live-tip-resource.openai.azure.com",
+            "AZURE_OPENAI_API_KEY": "mock-key"
+        ])
+        let collector = EventCollector()
+
+        let client = TerraResponsesClient(
+            config: cfg,
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+            streamExecutorOverride: { _ in
+                let stream = AsyncThrowingStream<Data, Error> { continuation in
+                    continuation.yield(Data(
+                        "{\"error\":{\"code\":\"unsupported_value\",\"message\":\"Unsupported reasoning effort\"}}".utf8
+                    ))
+                    continuation.finish()
+                }
+                return TerraHTTPStreamResponse(statusCode: 400, chunks: stream)
+            }
+        )
+
+        await client.setEventHandler { event in
+            Task { await collector.append(event) }
+        }
+
+        do {
+            try await client.sendUserText("test", attachedJPEG: nil, triggerResponse: true)
+            XCTFail("Expected TerraResponsesError.httpError")
+        } catch let err as TerraResponsesError {
+            guard case .httpError(let status, let message) = err else {
+                XCTFail("Expected httpError, got \(err)")
+                return
+            }
+            XCTAssertEqual(status, 400)
+            XCTAssertTrue(message.contains("Unsupported reasoning effort"))
+        } catch {
+            XCTFail("Unexpected error type: \(error)")
+        }
+
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        let events = await collector.events
+        let sawError = events.contains {
+            if case .error(let msg) = $0 { return msg.contains("400") }
+            return false
+        }
+        XCTAssertTrue(sawError, "HTTP 400 must surface .error event to handler")
+    }
+
+    func testToolOutputHandlesFunctionCallAndWireModeFallback() async throws {
+        let cfg = EnvConfig(values: [
+            "AZURE_OPENAI_ENDPOINT": "https://voice-live-tip-resource.openai.azure.com",
+            "AZURE_OPENAI_API_KEY": "mock-key"
+        ])
+        let recorder = RequestRecorder()
+
+        let client = TerraResponsesClient(
+            config: cfg,
+            tools: TerraToolDefinition.fromRealtimeTools(),
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+            streamExecutorOverride: { request in
+                await recorder.record(request)
+                let count = await recorder.count()
+                let stream = AsyncThrowingStream<Data, Error> { continuation in
+                    if count == 1 {
+                        let sse = """
+                        event: response.created
+                        data: {"type":"response.created","response":{"id":"r_fc"}}
+
+                        event: response.output_item.done
+                        data: {"type":"response.output_item.done","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"call_42","name":"see_screen","arguments":"{\\"reason\\":\\"check\\"}"}}
+
+                        event: response.completed
+                        data: {"type":"response.completed","response":{"id":"r_fc","usage":{"input_tokens":500,"output_tokens":20}}}
+
+                        """
+                        continuation.yield(Data(sse.utf8))
+                    } else {
+                        let sse = """
+                        event: response.created
+                        data: {"type":"response.created","response":{"id":"r_done"}}
+
+                        event: response.output_text.done
+                        data: {"type":"response.output_text.done","text":"Done"}
+
+                        event: response.completed
+                        data: {"type":"response.completed","response":{"id":"r_done","usage":{"input_tokens":600,"output_tokens":10}}}
+
+                        """
+                        continuation.yield(Data(sse.utf8))
+                    }
+                    continuation.finish()
+                }
+                return TerraHTTPStreamResponse(statusCode: 200, chunks: stream)
+            }
+        )
+
+        try await client.sendUserText("看屏幕", attachedJPEG: nil, triggerResponse: true)
+        // Matched function_call -> emits Responses API function_call_output + attached screenshot
+        let freshJPEG = Data([0xFF, 0xD8, 0x09, 0xFF, 0xD9])
+        try await client.sendToolOutput(
+            callID: "call_42",
+            outputJSON: "{\"ok\":true}",
+            attachedJPEG: freshJPEG,
+            triggerResponse: true
+        )
+
+        // Unmatched wire-mode callID -> safely serializes as user input_text (never breaks Responses API)
+        try await client.sendToolOutput(
+            callID: "wire_step_1",
+            outputJSON: "{\"clicked\":true}",
+            attachedJPEG: nil,
+            triggerResponse: false
+        )
+
+        let bodies = try await recorder.decodedBodies()
+        XCTAssertEqual(bodies.count, 2)
+        let secondInput = try XCTUnwrap(bodies[1]["input"] as? [[String: Any]])
+        XCTAssertEqual(secondInput[1]["type"] as? String, "function_call")
+        XCTAssertEqual(secondInput[1]["call_id"] as? String, "call_42")
+        XCTAssertEqual(secondInput[2]["type"] as? String, "function_call_output")
+        XCTAssertEqual(secondInput[2]["call_id"] as? String, "call_42")
+        XCTAssertEqual(secondInput[2]["output"] as? String, "{\"ok\":true}")
+        XCTAssertEqual(secondInput[3]["role"] as? String, "user")
+
+        let finalSnapshot = await client.conversationSnapshot()
+        let finalSerialized = finalSnapshot.serializedInput()
+        let lastItem = try XCTUnwrap(finalSerialized.last)
+        XCTAssertEqual(lastItem["type"] as? String, "message")
+        XCTAssertEqual(lastItem["role"] as? String, "user")
+    }
+}
