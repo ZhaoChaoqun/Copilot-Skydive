@@ -17,16 +17,16 @@ private final class InteractiveOverlayPanel: NSPanel {
 
 /// Observable screen frame holder so full-screen InkOverlayView accurately maps CoreGraphics coordinates after display changes.
 @MainActor
-private final class CanvasGeometryModel: ObservableObject {
-    @Published var panelFrame: CGRect
-    @Published var primaryScreenHeight: CGFloat
+public final class CanvasGeometryModel: ObservableObject {
+    @Published public var panelFrame: CGRect
+    @Published public var primaryScreenHeight: CGFloat
 
-    init(panelFrame: CGRect, primaryScreenHeight: CGFloat) {
+    public init(panelFrame: CGRect, primaryScreenHeight: CGFloat) {
         self.panelFrame = panelFrame
         self.primaryScreenHeight = primaryScreenHeight
     }
 
-    func update(panelFrame: CGRect, primaryScreenHeight: CGFloat) {
+    public func update(panelFrame: CGRect, primaryScreenHeight: CGFloat) {
         if self.panelFrame != panelFrame {
             self.panelFrame = panelFrame
         }
@@ -36,14 +36,14 @@ private final class CanvasGeometryModel: ObservableObject {
     }
 
     /// Maps a CoreGraphics global top-left point to SwiftUI top-left coordinates inside `panelFrame`.
-    func localPoint(fromCG point: CGPoint) -> CGPoint {
+    public func localPoint(fromCG point: CGPoint) -> CGPoint {
         let localX = point.x - panelFrame.minX
         let localY = (panelFrame.maxY - primaryScreenHeight) + point.y
         return CGPoint(x: localX, y: localY)
     }
 
     /// Maps a CoreGraphics global top-left rect to SwiftUI top-left coordinates inside `panelFrame`.
-    func localRect(fromCG rect: CGRect) -> CGRect {
+    public func localRect(fromCG rect: CGRect) -> CGRect {
         let origin = localPoint(fromCG: rect.origin)
         return CGRect(origin: origin, size: rect.size)
     }
@@ -400,6 +400,14 @@ private struct InkOverlayCanvasView: View {
         ZStack(alignment: .topLeading) {
             Color.clear
 
+            ForEach(state.drawnShapes) { shape in
+                DrawnShapeOverlayView(
+                    shape: shape,
+                    geometry: geometry,
+                    canvasBounds: CGRect(origin: .zero, size: geometry.panelFrame.size)
+                )
+            }
+
             ForEach(state.highlights) { highlight in
                 let localRect = geometry.localRect(fromCG: highlight.screenRect)
                 HighlightCalloutView(
@@ -418,6 +426,166 @@ private struct InkOverlayCanvasView: View {
         .frame(width: geometry.panelFrame.width, height: geometry.panelFrame.height)
         .ignoresSafeArea()
         .allowsHitTesting(false)
+    }
+}
+
+private struct DrawnShapeOverlayView: View {
+    let shape: DrawnShape
+    @ObservedObject var geometry: CanvasGeometryModel
+    let canvasBounds: CGRect
+
+    @State private var appeared = false
+
+    private var strokeColor: Color {
+        shape.color.swiftUIColor
+    }
+
+    private var localBounds: CGRect {
+        if let rect = shape.rect {
+            return geometry.localRect(fromCG: rect)
+        }
+        if let c = shape.center, let r = shape.radius {
+            let localCenter = geometry.localPoint(fromCG: c)
+            return CGRect(x: localCenter.x - r, y: localCenter.y - r, width: r * 2, height: r * 2)
+        }
+        return .zero
+    }
+
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            shapeBody
+                .opacity(appeared ? 1.0 : 0.0)
+                .scaleEffect(appeared ? 1.0 : 0.96)
+
+            if !shape.label.isEmpty {
+                let bounds = localBounds
+                let labelX = max(12, min(bounds.minX, canvasBounds.width - 180))
+                let placeAbove = bounds.minY >= 38
+                let labelY = placeAbove ? (bounds.minY - 34) : min(canvasBounds.height - 36, bounds.maxY + 10)
+
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(strokeColor)
+                        .frame(width: 7, height: 7)
+                        .shadow(color: strokeColor.opacity(0.85), radius: 4)
+
+                    Text(shape.label)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Color.white.opacity(0.96))
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .liquidGlassPlatter(
+                    cornerRadius: 11,
+                    tint: NSColor(
+                        calibratedRed: shape.color.red,
+                        green: shape.color.green,
+                        blue: shape.color.blue,
+                        alpha: 0.28
+                    ),
+                    interactive: false
+                )
+                .offset(x: labelX, y: max(10, labelY))
+                .opacity(appeared ? 1.0 : 0.0)
+            }
+        }
+        .frame(width: canvasBounds.width, height: canvasBounds.height, alignment: .topLeading)
+        .onAppear {
+            withAnimation(.spring(response: 0.26, dampingFraction: 0.82)) {
+                appeared = true
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var shapeBody: some View {
+        switch shape.kind {
+        case .circle:
+            let center = geometry.localPoint(fromCG: shape.center ?? CGPoint(x: shape.rect?.midX ?? 0, y: shape.rect?.midY ?? 0))
+            let radius = max(8, shape.radius ?? ((shape.rect?.width ?? 120) / 2.0))
+            let diameter = radius * 2.0
+            ZStack {
+                if shape.fillOpacity > 0.001 {
+                    Circle()
+                        .fill(strokeColor.opacity(shape.fillOpacity))
+                }
+                Circle()
+                    .strokeBorder(strokeColor, lineWidth: shape.lineWidth)
+                    .shadow(color: strokeColor.opacity(0.75), radius: 10)
+                Circle()
+                    .strokeBorder(Color.white.opacity(0.32), lineWidth: max(0.8, shape.lineWidth * 0.22))
+                    .padding(shape.lineWidth * 0.45)
+            }
+            .frame(width: diameter, height: diameter)
+            .position(x: center.x, y: center.y)
+
+        case .rect:
+            let localRect = localBounds
+            let w = max(12, localRect.width)
+            let h = max(12, localRect.height)
+            ZStack {
+                if shape.fillOpacity > 0.001 {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(strokeColor.opacity(shape.fillOpacity))
+                }
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(strokeColor, lineWidth: shape.lineWidth)
+                    .shadow(color: strokeColor.opacity(0.75), radius: 10)
+            }
+            .frame(width: w, height: h)
+            .position(x: localRect.minX + w / 2.0, y: localRect.minY + h / 2.0)
+
+        case .line:
+            let start = geometry.localPoint(fromCG: shape.startPoint ?? localBounds.origin)
+            let end = geometry.localPoint(fromCG: shape.endPoint ?? CGPoint(x: localBounds.maxX, y: localBounds.maxY))
+            Path { path in
+                path.move(to: start)
+                path.addLine(to: end)
+            }
+            .stroke(
+                strokeColor,
+                style: StrokeStyle(lineWidth: shape.lineWidth, lineCap: .round, lineJoin: .round)
+            )
+            .shadow(color: strokeColor.opacity(0.75), radius: 8)
+
+        case .arrow:
+            let start = geometry.localPoint(fromCG: shape.startPoint ?? localBounds.origin)
+            let end = geometry.localPoint(fromCG: shape.endPoint ?? CGPoint(x: localBounds.maxX, y: localBounds.maxY))
+            ArrowVectorShape(start: start, end: end, headLength: max(16, shape.lineWidth * 4.0))
+                .stroke(
+                    strokeColor,
+                    style: StrokeStyle(lineWidth: shape.lineWidth, lineCap: .round, lineJoin: .round)
+                )
+                .shadow(color: strokeColor.opacity(0.80), radius: 9)
+        }
+    }
+}
+
+private struct ArrowVectorShape: Shape {
+    let start: CGPoint
+    let end: CGPoint
+    let headLength: CGFloat
+
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        path.move(to: start)
+        path.addLine(to: end)
+
+        let angle = atan2(end.y - start.y, end.x - start.x)
+        let wingAngle: CGFloat = .pi / 6.2
+        let p1 = CGPoint(
+            x: end.x - headLength * cos(angle - wingAngle),
+            y: end.y - headLength * sin(angle - wingAngle)
+        )
+        let p2 = CGPoint(
+            x: end.x - headLength * cos(angle + wingAngle),
+            y: end.y - headLength * sin(angle + wingAngle)
+        )
+        path.move(to: p1)
+        path.addLine(to: end)
+        path.addLine(to: p2)
+        return path
     }
 }
 
