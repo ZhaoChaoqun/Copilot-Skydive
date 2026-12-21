@@ -395,9 +395,6 @@ final class UpgradeTests: XCTestCase {
     // MARK: P0-6 Unrestricted permissions & defaults
 
     func testUnrestrictedPromptAndDefaults() {
-        let cfg = EnvConfig.load(searchPaths: [])
-        XCTAssertFalse(cfg.strictSafety, "strictSafety must default to false (unrestricted UI)")
-
         let prompt = ToolSchemas.systemPrompt()
         XCTAssertFalse(prompt.contains("NEVER send external messages"))
         XCTAssertFalse(prompt.contains("without explicit user confirmation"))
@@ -420,26 +417,17 @@ final class UpgradeTests: XCTestCase {
         guard let url = logger.fileURL else {
             return XCTFail("Expected telemetry fileURL")
         }
-        XCTAssertTrue(url.lastPathComponent.contains("-swift-"))
+        XCTAssertTrue(url.lastPathComponent.hasPrefix("events-"))
         XCTAssertTrue(url.lastPathComponent.hasSuffix(".jsonl"))
 
-        logger.logSessionStart(backend: "azure-voicelive")
-        let turn = logger.newTurn(source: "text", prompt: "Click 23", frontmostApp: "Microsoft Teams")
-        XCTAssertEqual(turn, 1)
+        logger.logSessionStart(backend: "terra-direct", model: "gpt-6.1-terra", voiceHotkey: "⌃⌥Space")
+        logger.newTurn(source: "text", prompt: "Click 23", frontmostApp: "Microsoft Teams")
+        XCTAssertEqual(logger.currentTurn, 1)
         logger.logUserInput(source: "text", text: "Click 23", isFinal: true)
-        logger.logToolCall(
-            name: "click",
-            ms: 520.6,
-            ok: true,
-            source: "cloud-vlm:gpt-5.4",
-            x: 420,
-            y: 215,
-            screenChanged: true,
-            frontmostApp: "Microsoft Teams",
-            target: "23"
-        )
+        logger.logToolCall(step: 1, tool: "click", ok: true, durationMs: 520.6, frontmostApp: "Microsoft Teams", screenChanged: true)
         logger.logAssistantReply("Switched to April 23.")
         logger.logError("sample err", context: "unitTest")
+        logger.flush()
 
         let content = try String(contentsOf: url, encoding: .utf8)
         let lines = content.split(separator: "\n").map(String.init)
@@ -450,28 +438,27 @@ final class UpgradeTests: XCTestCase {
             return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
         }
         XCTAssertEqual(records.map { $0["name"] as? String }, [
-            "session.start", "turn.start", "user.input", "action.exec", "assistant.reply", "error"
+            "session.start", "turn.start", "user.input", "tool.call", "assistant.reply", "error"
         ])
-        XCTAssertEqual(records[3]["source"] as? String, "cloud-vlm:gpt-5.4")
         XCTAssertEqual(records[3]["screen_changed"] as? Bool, true)
         XCTAssertEqual(records[3]["frontmost_app"] as? String, "Microsoft Teams")
-        XCTAssertEqual(records[4]["reply"] as? String, "Switched to April 23.")
+        XCTAssertEqual(records[4]["text"] as? String, "Switched to April 23.")
 
         // Disabled logger writes nothing
         let disabled = TelemetryLogger(directory: tmpDir, enabledOverride: false, keepTextOverride: true)
         XCTAssertNil(disabled.fileURL)
 
-        // Redacted text logger omits free-text fields while retaining structured metrics
-        let redacted = TelemetryLogger(directory: tmpDir, enabledOverride: true, keepTextOverride: false)
+        // Redacted text logger masks free-text fields while retaining structured metadata
+        let redactedURL = tmpDir.appendingPathComponent("redacted.jsonl")
+        let redacted = TelemetryLogger(enabledOverride: true, keepTextOverride: false, eventsFileURL: redactedURL)
         redacted.logUserInput(source: "text", text: "secret text")
         redacted.logAssistantReply("secret reply")
-        let redactedURL = try XCTUnwrap(redacted.fileURL)
+        redacted.flush()
         let redactedLines = try String(contentsOf: redactedURL, encoding: .utf8).split(separator: "\n")
         XCTAssertEqual(redactedLines.count, 2)
         let r0 = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(redactedLines[0].utf8)) as? [String: Any])
         let r1 = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(redactedLines[1].utf8)) as? [String: Any])
-        XCTAssertNil(r0["transcript"])
-        XCTAssertNil(r1["reply"])
-        XCTAssertEqual(r1["chars"] as? Int, "secret reply".count)
+        XCTAssertEqual(r0["text"] as? String, "<redacted:11>")
+        XCTAssertEqual(r1["text"] as? String, "<redacted:12>")
     }
 }

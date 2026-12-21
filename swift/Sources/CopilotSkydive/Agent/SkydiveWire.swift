@@ -184,18 +184,6 @@ public struct SkydiveWireStreamParser: Sendable {
         case "patch_memory":
             return parsePatchMemory(rawLine: cleaned, tailTokens: tailTokens)
 
-        case "task_create":
-            return parseTaskCreate(rawLine: cleaned, tailTokens: tailTokens)
-
-        case "task_update":
-            return parseTaskUpdate(rawLine: cleaned, tailTokens: tailTokens)
-
-        case "task_complete":
-            return parseTaskComplete(rawLine: cleaned, tailTokens: tailTokens)
-
-        case "task_list":
-            return parseTaskList(rawLine: cleaned, tailTokens: tailTokens)
-
         case "highlight":
             return parseHighlight(rawLine: cleaned, tailTokens: tailTokens)
 
@@ -647,93 +635,6 @@ public struct SkydiveWireStreamParser: Sendable {
         return makeTool(rawLine: rawLine, verb: "patch_memory", toolName: "patch_memory", args: args)
     }
 
-    private static func parseTaskCreate(rawLine: String, tailTokens: [Token]) -> SkydiveWireCommand? {
-        let parsed = splitFlags(tailTokens, recognizedKeys: [
-            "title", "description", "desc", "state", "preempt_current", "preempt", "pending_input_prompt", "prompt"
-        ])
-        let title = (parsed.flags["title"] ?? parsed.positionals.map(\.text).joined(separator: " "))
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !title.isEmpty else { return nil }
-
-        var args: [String: Any] = ["title": title]
-        if let desc = parsed.flags["description"] ?? parsed.flags["desc"], !desc.isEmpty {
-            args["description"] = desc
-        }
-        if let state = parsed.flags["state"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !state.isEmpty {
-            args["state"] = state
-        }
-        if let rawPreempt = parsed.flags["preempt_current"] ?? parsed.flags["preempt"], let b = parseBool(rawPreempt) {
-            args["preempt_current"] = b
-        }
-        if let pendingPrompt = parsed.flags["pending_input_prompt"] ?? parsed.flags["prompt"], !pendingPrompt.isEmpty {
-            args["pending_input_prompt"] = pendingPrompt
-        }
-        return makeTool(rawLine: rawLine, verb: "task_create", toolName: "task_create", args: args)
-    }
-
-    private static func parseTaskUpdate(rawLine: String, tailTokens: [Token]) -> SkydiveWireCommand? {
-        let parsed = splitFlags(tailTokens, recognizedKeys: [
-            "task_id", "id", "state", "description", "desc", "pending_input_prompt", "prompt", "reason", "preempt_current", "preempt"
-        ])
-        var args: [String: Any] = [:]
-
-        let rawID = parsed.flags["task_id"] ?? parsed.flags["id"] ?? parsed.positionals.first?.text
-        guard let rawID, let taskID = parseTaskID(rawID) else { return nil }
-        args["task_id"] = taskID
-
-        if let state = parsed.flags["state"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !state.isEmpty {
-            args["state"] = state
-        }
-        if let desc = parsed.flags["description"] ?? parsed.flags["desc"], !desc.isEmpty {
-            args["description"] = desc
-        }
-        if let pendingPrompt = parsed.flags["pending_input_prompt"] ?? parsed.flags["prompt"], !pendingPrompt.isEmpty {
-            args["pending_input_prompt"] = pendingPrompt
-        }
-        if let reason = parsed.flags["reason"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !reason.isEmpty {
-            args["reason"] = reason
-        }
-        if let rawPreempt = parsed.flags["preempt_current"] ?? parsed.flags["preempt"], let b = parseBool(rawPreempt) {
-            args["preempt_current"] = b
-        }
-        return makeTool(rawLine: rawLine, verb: "task_update", toolName: "task_update", args: args)
-    }
-
-    private static func parseTaskComplete(rawLine: String, tailTokens: [Token]) -> SkydiveWireCommand? {
-        let parsed = splitFlags(tailTokens, recognizedKeys: ["task_id", "id", "state", "summary", "reason"])
-        var args: [String: Any] = [:]
-
-        var remaining = parsed.positionals
-        if let explicitID = parsed.flags["task_id"] ?? parsed.flags["id"], let id = parseTaskID(explicitID) {
-            args["task_id"] = id
-        } else if let first = remaining.first, !first.wasQuoted, let id = parseTaskID(first.text) {
-            args["task_id"] = id
-            remaining.removeFirst()
-        }
-
-        if let state = parsed.flags["state"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !state.isEmpty {
-            args["state"] = state
-        } else if let first = remaining.first, !first.wasQuoted,
-                  ["done", "failed", "cancelled", "canceled"].contains(first.text.lowercased()) {
-            args["state"] = first.text.lowercased() == "canceled" ? "cancelled" : first.text.lowercased()
-            remaining.removeFirst()
-        }
-
-        if let summary = parsed.flags["summary"], !summary.isEmpty {
-            args["summary"] = summary
-        } else if !remaining.isEmpty {
-            let text = remaining.map(\.text).joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
-            if !text.isEmpty {
-                args["summary"] = text
-            }
-        }
-
-        if let reason = parsed.flags["reason"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !reason.isEmpty {
-            args["reason"] = reason
-        }
-        return makeTool(rawLine: rawLine, verb: "task_complete", toolName: "task_complete", args: args)
-    }
-
     private static func parseDrawShape(rawLine: String, tailTokens: [Token]) -> SkydiveWireCommand? {
         let parsed = splitFlags(tailTokens, recognizedKeys: [
             "shape", "kind", "color", "line_width", "fill", "fill_opacity",
@@ -1083,29 +984,6 @@ public struct SkydiveWireStreamParser: Sendable {
         }
         guard !args.isEmpty else { return nil }
         return makeTool(rawLine: rawLine, verb: "say", toolName: "style_answer", args: args)
-    }
-
-    private static func parseTaskID(_ raw: String) -> Int? {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.hasPrefix("#") {
-            return Int(trimmed.dropFirst())
-        }
-        return Int(trimmed)
-    }
-
-    private static func parseTaskList(rawLine: String, tailTokens: [Token]) -> SkydiveWireCommand? {
-        let parsed = splitFlags(tailTokens, recognizedKeys: ["include_completed", "all"])
-        var args: [String: Any] = [:]
-        let rawFlag = parsed.flags["include_completed"] ?? parsed.flags["all"] ?? parsed.positionals.first?.text
-        if let rawFlag {
-            let lower = rawFlag.lowercased()
-            if lower == "true" || lower == "1" || lower == "yes" || lower == "all" {
-                args["include_completed"] = true
-            } else if lower == "false" || lower == "0" || lower == "no" {
-                args["include_completed"] = false
-            }
-        }
-        return makeTool(rawLine: rawLine, verb: "task_list", toolName: "task_list", args: args)
     }
 
     private static func parseHighlight(rawLine: String, tailTokens: [Token]) -> SkydiveWireCommand? {
@@ -1494,11 +1372,10 @@ public enum SkydiveWire {
         "show_card", "clear_cards", "style_answer", "label", "clear_labels",
         "highlight", "clear_highlights", "clear_annotations",
         "draw_shape", "scale_shapes", "undo_shape", "clear_shapes",
-        "read_memory", "patch_memory",
-        "task_create", "task_update", "task_complete", "task_list"
+        "read_memory", "patch_memory"
     ]
 
-    /// Crisp pure-vision line-DSL specification covering all 34 executor tools in `.wire` mode.
+    /// Crisp pure-vision line-DSL specification covering all 30 executor tools in `.wire` mode.
     public static func wireSystemPromptSection() -> String {
         """
         [SKYDIVE-WIRE v1 PROTOCOL]
@@ -1518,19 +1395,17 @@ public enum SkydiveWire {
         - highlight x y w h caption="..." | clear_highlights | clear_annotations | show_card title="..." body="..." [badge] | clear_cards
         - style_answer [color size=12..72 scale=0.25..4.0 bold reset text]
         - read_memory [notes.md|memory.md|preferences.md] | patch_memory file=notes.md content="..." [mode=append|replace]
-        - task_create "标题" [state description pending_input_prompt preempt_current] | task_update <id> [...] | task_complete [<id>] [state summary] | task_list [include_completed=true]
         - say "回复" [color size bold] (lists: `\n` + one `- ` bullet per item) | done ["总结"]
 
         RULES:
         - HOW TO CONTINUE VS FINISH (`done` SEMANTICS): To continue after a batch of actions, simply STOP outputting lines — do NOT emit `done`!
-        - NEVER emit `say` or `done` in the same response as `open_app`, `open_url`, `focus_window`, `scroll`, `wait`, `zoom`, `recall_screen`, `see_screen`, `read_memory`, `read_clipboard`, `list_windows`, `task_list`, or intermediate navigation clicks.
+        - NEVER emit `say` or `done` in the same response as `open_app`, `open_url`, `focus_window`, `scroll`, `wait`, `zoom`, `recall_screen`, `see_screen`, `read_memory`, `read_clipboard`, `list_windows`, or intermediate navigation clicks.
         - Never narrate intermediate status ("正在打开/正在查看"); emit the single final `say "..."` + `done` ONLY on the final turn after seeing the result and needing no further actions.
         - MULTI-COMMAND BATCHING: Batch deterministic lines in ONE response (`click` + `type_submit`, multiple `draw_shape`); stop after UI transitions.
         - BATCH INSPECTION: Batch read-only inspection clicks in ONE response to get ALL changed step screenshots; keep edits single-step.
         - FLOATING HUD & CANVAS OVERLAYS: `say`, `label` & `draw_shape` float over screen (see `[Visible ...]`). Restyle text via `style_answer` + `done`; resize drawings via `scale_shapes` + `done`. For names/tags/scores above people on FaceTime/Photo Booth/video, ALWAYS use `label <id> <x> <y> "文本" track=face` (never `highlight`/`draw_shape rect`), reusing `<id>` to update in place.
         - HISTORICAL RECALL (ZERO SWITCHING): For previously viewed content, never switch apps first — answer from context or call `recall_screen`.
         - NEVER emit `see_screen` immediately after `open_app`, `wait`, or another action. For overview queries (calendars, lists, tables), read from full-screen or `zoom` screenshots.
-        - Tasks (`[Task State Snapshot]`): preempt via `task_create`, park sends/deletes in `waiting_input`, isolate chitchat, cancel only on explicit cancel, call `task_complete` when done.
         """
     }
 

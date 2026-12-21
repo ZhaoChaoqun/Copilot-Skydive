@@ -21,7 +21,6 @@ let package = Package(
                 .linkedFramework("AppKit"),
                 .linkedFramework("SwiftUI"),
                 .linkedFramework("Metal"),
-                .linkedFramework("MetalKit"),
                 .linkedFramework("QuartzCore"),
                 .linkedFramework("AVFoundation"),
                 .linkedFramework("CoreAudio"),
@@ -30,8 +29,7 @@ let package = Package(
                 .linkedFramework("Vision"),
                 .linkedFramework("ApplicationServices"),
                 .linkedFramework("CoreGraphics"),
-                .linkedFramework("Carbon"),
-                .linkedLibrary("sqlite3")
+                .linkedFramework("Carbon")
             ]
         ),
         .executableTarget(

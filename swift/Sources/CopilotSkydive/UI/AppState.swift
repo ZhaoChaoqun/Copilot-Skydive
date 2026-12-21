@@ -1054,8 +1054,6 @@ public final class AppState: ObservableObject {
     // 60Hz Metal shader uniforms driven by AVAudioEngine/vDSP
     @Published public var audioRMS: Float = 0.0
     @Published public var audioPeak: Float = 0.0
-    /// Incremented whenever the user submits a prompt or voice turn, triggering the luminous border ink wave.
-    @Published public var submitInkTrigger: UInt64 = 0
 
     // Desktop Canvas overlays
     @Published public var pinnedCards: [PinnedCard] = []
@@ -1079,17 +1077,6 @@ public final class AppState: ObservableObject {
     // Notes & Permissions
     @Published public var notes: [ConversationNote] = []
     @Published public var permissions: PermissionStatus = Permissions.current()
-
-    // Explicit task state machine UI mirror
-    @Published public var activeTask: TaskRecord? = nil
-    @Published public var queuedTasks: [TaskRecord] = []
-    @Published public var waitingInputTasks: [TaskRecord] = []
-    @Published public var taskStatusSummary: String = ""
-
-    // Auto-recording & replay report state
-    @Published public var isRecording: Bool = false
-    @Published public var activeSessionDir: String? = nil
-    @Published public var lastSessionReportURL: URL? = nil
 
     // Action callbacks wired by AppController
     public var onToggleVoice: (() -> Void)?
@@ -1365,42 +1352,6 @@ public final class AppState: ObservableObject {
         isTextComposing = false
         phase = .idle
         statusText = "就绪 · \(voiceHotkeyLabel) 唤醒"
-        activeTask = nil
-        queuedTasks = []
-        waitingInputTasks = []
-        taskStatusSummary = ""
-    }
-
-    /// Synchronizes the explicit task state machine snapshot into observable UI state
-    /// without mutating pill frame geometry.
-    public func syncTaskSnapshot(_ snapshot: TaskQueueSnapshot, resumedTask: TaskRecord? = nil) {
-        activeTask = snapshot.activeTask
-        queuedTasks = snapshot.queuedTasks
-        waitingInputTasks = snapshot.waitingInputTasks
-
-        var parts: [String] = []
-        if let resumed = resumedTask {
-            parts.append("恢复 #\(resumed.id) \(Self.shortTaskLabel(resumed.title))")
-        } else if let active = snapshot.activeTask {
-            parts.append("#\(active.id) \(Self.shortTaskLabel(active.title))")
-        }
-        if !snapshot.waitingInputTasks.isEmpty {
-            if let first = snapshot.waitingInputTasks.first, snapshot.waitingInputTasks.count == 1 {
-                parts.append("待补全 #\(first.id) \(Self.shortTaskLabel(first.title))")
-            } else {
-                parts.append("待补全 \(snapshot.waitingInputTasks.count)")
-            }
-        }
-        if !snapshot.queuedTasks.isEmpty {
-            parts.append("排队 \(snapshot.queuedTasks.count)")
-        }
-        taskStatusSummary = parts.joined(separator: " · ")
-    }
-
-    private static func shortTaskLabel(_ title: String, maxChars: Int = 18) -> String {
-        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.count <= maxChars { return trimmed }
-        return String(trimmed.prefix(maxChars - 1)) + "…"
     }
 
     public func appendNote(user: String, assistant: String) {
@@ -1408,32 +1359,6 @@ public final class AppState: ObservableObject {
         notes.insert(entry, at: 0)
         if notes.count > 80 {
             notes.removeLast(notes.count - 80)
-        }
-    }
-
-    public func triggerSubmittedInk() {
-        submitInkTrigger &+= 1
-    }
-
-    /// Hydrates `notes` from persisted `TaskRecord`s (newest first) on startup so history survives app restarts.
-    public func hydrateNotes(from tasks: [TaskRecord], limit: Int = 80) {
-        let hydrated: [ConversationNote] = tasks
-            .filter { !$0.hidden }
-            .compactMap { task in
-                let prompt = task.request.trimmingCharacters(in: .whitespacesAndNewlines)
-                let reply = (task.summary ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !prompt.isEmpty || !reply.isEmpty else { return nil }
-                let ts = task.deactivated ?? task.changed
-                return ConversationNote(
-                    timestamp: Date(timeIntervalSince1970: ts),
-                    userPrompt: prompt,
-                    assistantReply: reply
-                )
-            }
-            .prefix(max(0, limit))
-            .map { $0 }
-        if !hydrated.isEmpty {
-            notes = hydrated
         }
     }
 
@@ -1548,7 +1473,6 @@ public final class AppState: ObservableObject {
             agentCursorTarget = CGPoint(x: screen.width * 0.14 + 145, y: screen.height * 0.28 + 55)
             agentActionLabel = "查看会议详情"
             triggerClickRipple(at: agentCursorTarget)
-            triggerSubmittedInk()
         }
     }
 }

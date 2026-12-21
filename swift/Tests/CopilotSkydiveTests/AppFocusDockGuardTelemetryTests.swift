@@ -450,18 +450,18 @@ final class AppFocusDockGuardTelemetryTests: XCTestCase {
         XCTAssertNil(allowedPayload?["blocked_dock_click"])
     }
 
-    // MARK: Fix 3 — Full diagnostic telemetry, screenshot persistence, privacy redaction, & pruning
+    // MARK: Fix 3 — Compact async telemetry, screenshot persistence, & XCTest default off
 
-    func testTelemetryLoggerRichFieldsScreenshotsPrivacyAndXCTestDefaultOff() throws {
+    func testTelemetryLoggerScreenshotsAndXCTestDefaultOff() throws {
         let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("skydive-telemetry-rich-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: tmpDir) }
 
-        // Default under XCTest must disable screenshot saving so tests never pollute ~/Library/Logs
+        // Default under XCTest must disable screenshot saving so tests never pollute ~/Library/Application Support
         let defaultLogger = TelemetryLogger(directory: tmpDir, enabledOverride: true, keepTextOverride: true)
         XCTAssertFalse(defaultLogger.saveScreenshots)
-        XCTAssertNil(defaultLogger.saveScreenshot(Data([0xFF, 0xD8, 0xFF, 0xD9]), step: 1, action: "click", stage: "post"))
+        XCTAssertNil(defaultLogger.saveScreenshot(Data([0xFF, 0xD8, 0xFF, 0xD9]), step: 1, action: "click"))
 
-        // Full diagnostic mode (keepText: true, saveScreenshotsOverride: true)
+        // Explicit screenshot persistence writes cleanly on serial ioQueue
         let fullDir = tmpDir.appendingPathComponent("full")
         let fullLogger = TelemetryLogger(
             directory: fullDir,
@@ -473,178 +473,29 @@ final class AppFocusDockGuardTelemetryTests: XCTestCase {
         fullLogger.newTurn(source: "voice", prompt: "查看 Teams 周四日程", frontmostApp: "Microsoft Teams")
 
         let fakeJPEG = Data([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0xFF, 0xD9])
-        let groundShot = fullLogger.saveScreenshot(fakeJPEG, step: 2, action: "ground")
-        let postShot = fullLogger.saveScreenshot(fakeJPEG, step: 2, action: "click", stage: "post")
-        XCTAssertNotNil(groundShot)
-        XCTAssertNotNil(postShot)
-        XCTAssertTrue(groundShot!.hasSuffix("/turn01-step02-ground.jpg"))
-        XCTAssertTrue(postShot!.hasSuffix("/turn01-step02-click-post.jpg"))
-        XCTAssertTrue(FileManager.default.fileExists(atPath: fullDir.appendingPathComponent(groundShot!).path))
-        XCTAssertTrue(FileManager.default.fileExists(atPath: fullDir.appendingPathComponent(postShot!).path))
-
+        let postShot = try XCTUnwrap(fullLogger.saveScreenshot(fakeJPEG, step: 2, action: "click"))
         fullLogger.logToolCall(
-            name: "click",
-            ms: 840.2,
+            step: 2,
+            tool: "click",
             ok: false,
-            source: "cloud-vlm:gpt-5.4",
-            x: 629,
-            y: 1110,
-            screenChanged: false,
+            durationMs: 840.2,
             frontmostApp: "Microsoft Teams",
-            target: "Calendar / 日历",
-            error: "blocked in Dock",
-            args: [
-                "target": "Calendar / 日历",
-                "button": "left",
-                "count": 1,
-                "name": "Microsoft Teams"
-            ],
-            result: [
-                "ok": false,
-                "blocked_dock_click": true,
-                "visible_window_count": 0,
-                "target_app_frontmost": false,
-                "window_on_other_display": false,
-                "warning": "No visible window",
-                "error": "blocked in Dock",
-                "windows": ["w1", "w2", "w3", "w4", "w5", "w6", "w7", "w8", "w9", "w10"]
-            ],
-            activeWindow: nil,
-            activeWindowKnown: true,
-            screenBounds: CGRect(x: 0, y: 0, width: 2048, height: 1152),
-            visibleBounds: CGRect(x: 0, y: 33, width: 2048, height: 1037),
-            screenshot: postShot
+            screenChanged: false,
+            screenshot: postShot.lastPathComponent,
+            error: "blocked in Dock"
         )
+        fullLogger.flush()
 
+        XCTAssertTrue(FileManager.default.fileExists(atPath: postShot.path))
         let fullLogURL = try XCTUnwrap(fullLogger.fileURL)
         let fullLines = try String(contentsOf: fullLogURL, encoding: .utf8)
             .split(separator: "\n")
             .compactMap { decodeJSONDict(String($0)) }
+        let toolEvt = try XCTUnwrap(fullLines.first(where: { $0["name"] as? String == "tool.call" }))
+        XCTAssertEqual(toolEvt["tool"] as? String, "click")
+        XCTAssertEqual(toolEvt["screenshot"] as? String, postShot.lastPathComponent)
 
-        let actionEvt = try XCTUnwrap(fullLines.first(where: { $0["name"] as? String == "action.exec" }))
-        XCTAssertEqual(actionEvt["active_window_visible"] as? Bool, false)
-        XCTAssertEqual(actionEvt["screen_bounds"] as? [Int], [0, 0, 2048, 1152])
-        XCTAssertEqual(actionEvt["screen_visible_bounds"] as? [Int], [0, 33, 2048, 1037])
-        let dockInsets = actionEvt["dock_insets"] as? [String: Int]
-        XCTAssertEqual(dockInsets?["top"], 33)
-        XCTAssertEqual(dockInsets?["bottom"], 82)
-        XCTAssertEqual(actionEvt["screenshot"] as? String, postShot)
-
-        let loggedArgs = actionEvt["args"] as? [String: Any]
-        XCTAssertEqual(loggedArgs?["target"] as? String, "Calendar / 日历")
-        XCTAssertEqual(loggedArgs?["button"] as? String, "left")
-        XCTAssertEqual(loggedArgs?["count"] as? Int, 1)
-
-        let loggedResult = actionEvt["result"] as? [String: Any]
-        XCTAssertEqual(loggedResult?["blocked_dock_click"] as? Bool, true)
-        XCTAssertEqual(loggedResult?["visible_window_count"] as? Int, 0)
-        XCTAssertEqual(loggedResult?["target_app_frontmost"] as? Bool, false)
-        XCTAssertEqual((loggedResult?["windows"] as? [String])?.count, 8, "Should cap windows preview to 8 entries")
-
-        // Privacy mode (keepText: false) must redact free-text fields in args/result while keeping control metadata
-        let privDir = tmpDir.appendingPathComponent("priv")
-        let privLogger = TelemetryLogger(
-            directory: privDir,
-            enabledOverride: true,
-            keepTextOverride: false,
-            saveScreenshotsOverride: false
-        )
-        privLogger.logToolCall(
-            name: "type_text",
-            ms: 25.0,
-            ok: true,
-            target: "SuperSecretTarget",
-            args: [
-                "text": "my-secret-password-123",
-                "target": "SuperSecretTarget",
-                "action": "focus",
-                "button": "left",
-                "count": 2,
-                "scan": "viewport"
-            ],
-            result: [
-                "ok": true,
-                "message": "typed confidential text",
-                "visible_window_count": 1,
-                "target_app_frontmost": true
-            ],
-            activeWindow: CGRect(x: 40, y: 60, width: 1200, height: 800),
-            activeWindowKnown: true
-        )
-
-        let privLogURL = try XCTUnwrap(privLogger.fileURL)
-        let privLines = try String(contentsOf: privLogURL, encoding: .utf8)
-            .split(separator: "\n")
-            .compactMap { decodeJSONDict(String($0)) }
-        let privAction = try XCTUnwrap(privLines.first(where: { $0["name"] as? String == "action.exec" }))
-        XCTAssertEqual(privAction["active_window"] as? [Int], [40, 60, 1200, 800])
-        XCTAssertEqual(privAction["active_window_visible"] as? Bool, true)
-        XCTAssertNil(privAction["target"], "Top-level target text must be omitted when keepText=false")
-
-        let privArgs = privAction["args"] as? [String: Any]
-        XCTAssertEqual(privArgs?["text"] as? String, "[redacted]")
-        XCTAssertEqual(privArgs?["target"] as? String, "[redacted]")
-        XCTAssertEqual(privArgs?["action"] as? String, "focus")
-        XCTAssertEqual(privArgs?["button"] as? String, "left")
-        XCTAssertEqual(privArgs?["count"] as? Int, 2)
-        XCTAssertEqual(privArgs?["scan"] as? String, "viewport")
-
-        let privResult = privAction["result"] as? [String: Any]
-        XCTAssertEqual(privResult?["ok"] as? Bool, true)
-        XCTAssertEqual(privResult?["visible_window_count"] as? Int, 1)
-        XCTAssertEqual(privResult?["message"] as? String, "[redacted]")
-    }
-
-    func testTelemetryLoggerPrunesOldFrameDirectoriesKeepingMostRecentTwenty() throws {
-        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("skydive-prune-\(UUID().uuidString)")
-        defer { try? FileManager.default.removeItem(at: tmpDir) }
-        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
-
-        let fm = FileManager.default
-        let baseDate = Date(timeIntervalSince1970: 1_700_000_000)
-
-        // Pre-populate 25 historical `*-frames` directories with monotonically increasing mtimes
-        for i in 1...25 {
-            let name = String(format: "20261201-0000%02d-swift-old%02d-frames", i, i)
-            let dir = tmpDir.appendingPathComponent(name)
-            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
-            let mtime = baseDate.addingTimeInterval(Double(i * 60))
-            try fm.setAttributes([.modificationDate: mtime], ofItemAtPath: dir.path)
-        }
-        // Plus one unrelated directory that must never be deleted
-        let unrelatedDir = tmpDir.appendingPathComponent("keep-me-unrelated")
-        try fm.createDirectory(at: unrelatedDir, withIntermediateDirectories: true)
-
-        // Creating a new TelemetryLogger with saveScreenshots enabled triggers pruning (keeping 20 including current)
-        let logger = TelemetryLogger(
-            directory: tmpDir,
-            enabledOverride: true,
-            keepTextOverride: true,
-            saveScreenshotsOverride: true,
-            maxFrameDirsToKeep: 20
-        )
-        _ = logger.saveScreenshot(Data([0xFF, 0xD8, 0xFF, 0xD9]), step: 1, action: "click", stage: "post")
-
-        let entries = try fm.contentsOfDirectory(atPath: tmpDir.path)
-        let frameDirs = entries.filter { $0.hasSuffix("-frames") }
-
-        XCTAssertEqual(frameDirs.count, 20, "Must retain at most 20 *-frames directories")
-        let currentFramesName = try XCTUnwrap(logger.framesDirURL?.lastPathComponent)
-        XCTAssertTrue(frameDirs.contains(currentFramesName), "Current session frames directory must be preserved")
-        XCTAssertTrue(entries.contains("keep-me-unrelated"), "Unrelated directories must never be pruned")
-
-        // Verify EnvConfig toggle for SKYDIVE_TELEMETRY_SCREENSHOTS
         XCTAssertTrue(EnvConfig(values: [:]).telemetrySaveScreenshots)
         XCTAssertFalse(EnvConfig(values: ["SKYDIVE_TELEMETRY_SCREENSHOTS": "0"]).telemetrySaveScreenshots)
-
-        // The 6 oldest directories (old01..old06) should have been pruned; newest old07..old25 (19 dirs) + current = 20
-        for i in 1...6 {
-            let oldName = String(format: "20261201-0000%02d-swift-old%02d-frames", i, i)
-            XCTAssertFalse(frameDirs.contains(oldName), "Old directory \(oldName) should have been pruned")
-        }
-        for i in 7...25 {
-            let keptName = String(format: "20261201-0000%02d-swift-old%02d-frames", i, i)
-            XCTAssertTrue(frameDirs.contains(keptName), "Recent directory \(keptName) should be kept")
-        }
     }
 }

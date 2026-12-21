@@ -541,7 +541,6 @@ final class DrawShapeAndEvalTests: XCTestCase {
 
         XCTAssertNoThrow(
             try EvalRunner.assertIsolatedStorage(
-                taskStore: isolated.taskStore,
                 vfsMemory: isolated.vfsMemory,
                 config: EnvConfig(values: [:])
             )
@@ -551,30 +550,8 @@ final class DrawShapeAndEvalTests: XCTestCase {
         let prodVFS = VFSMemoryStore()
         XCTAssertThrowsError(
             try EvalRunner.assertIsolatedStorage(
-                taskStore: isolated.taskStore,
                 vfsMemory: prodVFS,
                 config: EnvConfig(values: [:])
-            )
-        ) { error in
-            guard case EvalRunnerError.unisolatedProductionStorage = error else {
-                return XCTFail("Expected EvalRunnerError.unisolatedProductionStorage, got \(error)")
-            }
-        }
-
-        // TaskStore pointing at configured production DB path MUST be rejected.
-        let fakeProdDB = FileManager.default.temporaryDirectory
-            .appendingPathComponent("copilot-skydive-fake-prod-\(UUID().uuidString)/primary.sqlite3")
-        let fakeProdStore = try TaskStore(path: fakeProdDB)
-        defer {
-            fakeProdStore.close()
-            try? FileManager.default.removeItem(at: fakeProdDB.deletingLastPathComponent())
-        }
-        let cfgWithProdDB = EnvConfig(values: ["SKYDIVE_DB_PATH": fakeProdDB.path])
-        XCTAssertThrowsError(
-            try EvalRunner.assertIsolatedStorage(
-                taskStore: fakeProdStore,
-                vfsMemory: isolated.vfsMemory,
-                config: cfgWithProdDB
             )
         ) { error in
             guard case EvalRunnerError.unisolatedProductionStorage = error else {

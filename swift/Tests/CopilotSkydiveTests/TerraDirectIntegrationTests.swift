@@ -429,8 +429,7 @@ final class TerraDirectIntegrationTests: XCTestCase {
             "AZURE_OPENAI_API_KEY": "test-key"
         ])
         let state = AppState()
-        let store = try TaskStore(inMemory: true)
-        _ = AgentSession(state: state, config: customModelCfg, realtime: transport, taskStore: store, autoSessionRecording: false)
+        _ = AgentSession(state: state, config: customModelCfg, realtime: transport)
         XCTAssertEqual(state.backendLabel, "Terra Direct (gpt-6.1-terra)")
     }
 
@@ -583,15 +582,12 @@ final class TerraDirectIntegrationTests: XCTestCase {
         let turnDoneExp = expectation(description: "Turn completes after wire click + say + done")
 
         let state = AppState()
-        let store = try TaskStore(inMemory: true)
         let session = AgentSession(
             state: state,
             config: cfg,
             realtime: composite,
             telemetry: telemetry,
-            taskStore: store,
             actionGate: ActionGate(),
-            autoSessionRecording: false,
             captureFrameHook: { _ in
                 let idx = captureCount.withLock { c -> Int in
                     c += 1
@@ -773,15 +769,12 @@ final class TerraDirectIntegrationTests: XCTestCase {
         let completedTurnCount = ThreadSafeBox<Int>(0)
 
         let state = AppState()
-        let store = try TaskStore(inMemory: true)
         let session = AgentSession(
             state: state,
             config: cfg,
             realtime: composite,
             telemetry: telemetry,
-            taskStore: store,
             actionGate: ActionGate(),
-            autoSessionRecording: false,
             captureFrameHook: { _ in uniformFrame },
             dockCheckHook: { _ in false },
             clickActionHook: { _, _, _, _ in },
@@ -903,15 +896,12 @@ final class TerraDirectIntegrationTests: XCTestCase {
         let steeredTurnDoneExp = expectation(description: "Steered turn completes cleanly")
 
         let state = AppState()
-        let store = try TaskStore(inMemory: true)
         let session = AgentSession(
             state: state,
             config: cfg,
             realtime: composite,
             telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
-            taskStore: store,
             actionGate: ActionGate(),
-            autoSessionRecording: false,
             captureFrameHook: { fresh in
                 captureFreshFlags.withLock { $0.append(fresh) }
                 return fresh ? freshPostInterruptFrame : initialFrame
@@ -945,9 +935,6 @@ final class TerraDirectIntegrationTests: XCTestCase {
         await mockSTT.emit(.completed(itemID: "v1", transcript: "给 Ethan 发条消息"))
         await fulfillment(of: [click2EnteredExp], timeout: 5.0)
 
-        let activeTaskBeforeInterrupt = session.taskStateMachine.snapshot().activeTask?.id
-        XCTAssertNotNil(activeTaskBeforeInterrupt)
-
         // User speaks mid-execution while click #2 is running and click #3 (400, 400) is still queued
         await mockSTT.emit(.completed(itemID: "v2_steer", transcript: "不对，点右下角"))
         await fulfillment(of: [steeredTurnDoneExp], timeout: 5.0)
@@ -963,13 +950,6 @@ final class TerraDirectIntegrationTests: XCTestCase {
         XCTAssertTrue(
             captureFreshFlags.get().contains(true),
             "Mid-execution interruption must capture a fresh post-interruption screenshot"
-        )
-
-        // Verify active task was kept intact (NOT preempted into a duplicate queued stack)
-        let snapshotAfterSteer = session.taskStateMachine.snapshot()
-        XCTAssertTrue(
-            snapshotAfterSteer.queuedTasks.isEmpty,
-            "Mid-execution steering must keep active task instead of preempting into queued duplicate"
         )
 
         // Verify Request 2 chained onto Request 1's server response ID with factual executed/skipped prefix
@@ -1011,14 +991,12 @@ final class TerraDirectIntegrationTests: XCTestCase {
             "AZURE_OPENAI_API_KEY": "test-key",
             "SKYDIVE_POINTER_MARKER": "0"
         ])
-        let telemetry = TelemetryLogger(config: cfg, enabledOverride: false)
-        let sessionRecorder = SessionRecorder(
+        let telemetry = TelemetryLogger(
             config: cfg,
-            telemetry: telemetry,
-            baseDirectory: tempDir,
-            recordingEnabledOverride: true,
-            allowInTestEnvironment: true,
-            bindTelemetry: false
+            directory: tempDir,
+            enabledOverride: true,
+            keepTextOverride: true,
+            saveScreenshotsOverride: true
         )
 
         let scripts: [[String]] = [
@@ -1065,17 +1043,13 @@ final class TerraDirectIntegrationTests: XCTestCase {
         let doneExp = expectation(description: "Wait continuation turn completes")
 
         let state = AppState()
-        let store = try TaskStore(inMemory: true)
-        let gate = ActionGate(initialGeneration: 0)
+        let gate = ActionGate()
         let session = AgentSession(
             state: state,
             config: cfg,
             realtime: composite,
             telemetry: telemetry,
-            taskStore: store,
             actionGate: gate,
-            sessionRecorder: sessionRecorder,
-            autoSessionRecording: false,
             captureFrameHook: { fresh in
                 let idx = captureCalls.withLock { calls -> Int in
                     let next = calls.count + 1
@@ -1097,11 +1071,11 @@ final class TerraDirectIntegrationTests: XCTestCase {
 
         await mockSTT.emit(.completed(itemID: "wait_turn", transcript: "等下拉列表出现"))
         await fulfillment(of: [doneExp], timeout: 5.0)
+        telemetry.flush()
 
         let calls = captureCalls.get()
         XCTAssertGreaterThanOrEqual(calls.count, 2, "wait must trigger a fresh screen capture after sleeping")
         XCTAssertTrue(calls[1].fresh, "wait must call captureScreen(fresh: true)")
-        XCTAssertEqual(gate.currentGeneration, 2, "Changed frame after wait must advance ActionGate generation (1 -> 2)")
 
         let bodies = try await recorder.decodedBodies()
         XCTAssertEqual(bodies.count, 2)
@@ -1112,12 +1086,12 @@ final class TerraDirectIntegrationTests: XCTestCase {
         )
         let req2Text = extractAllInputTexts(from: bodies[1])
         XCTAssertTrue(req2Text.contains("\"screen_changed\":true"), "Expected screen_changed:true in: \(req2Text)")
-        XCTAssertTrue(req2Text.contains("\"frame_generation\":2"), "Expected frame_generation:2 in: \(req2Text)")
 
-        let savedFiles = try FileManager.default.contentsOfDirectory(atPath: sessionRecorder.framesDir.path)
+        let framesDir = try XCTUnwrap(telemetry.framesDirURL)
+        let savedFiles = try FileManager.default.contentsOfDirectory(atPath: framesDir.path)
         XCTAssertTrue(
-            savedFiles.contains("step-001-post.jpg"),
-            "SessionRecorder must record a post-wait screenshot, found: \(savedFiles)"
+            savedFiles.contains(where: { $0.contains("wait") && $0.hasSuffix(".jpg") }),
+            "TelemetryLogger must persist a post-wait screenshot, found: \(savedFiles)"
         )
     }
 
@@ -1195,15 +1169,12 @@ final class TerraDirectIntegrationTests: XCTestCase {
         let doneExp = expectation(description: "Post-open_app continuation completes")
 
         let state = AppState()
-        let store = try TaskStore(inMemory: true)
         let session = AgentSession(
             state: state,
             config: cfg,
             realtime: composite,
             telemetry: telemetry,
-            taskStore: store,
             actionGate: ActionGate(),
-            autoSessionRecording: false,
             captureFrameHook: { _ in
                 let i = captureIdx.withLock { c -> Int in
                     c += 1
@@ -1333,15 +1304,12 @@ final class TerraDirectIntegrationTests: XCTestCase {
         let executedClicks = ThreadSafeBox<Int>(0)
 
         let state = AppState()
-        let store = try TaskStore(inMemory: true)
         let session = AgentSession(
             state: state,
             config: cfg,
             realtime: composite,
             telemetry: telemetry,
-            taskStore: store,
             actionGate: ActionGate(),
-            autoSessionRecording: false,
             captureFrameHook: { _ in frame },
             clickActionHook: { _, _, _, _ in
                 executedClicks.withLock { $0 += 1 }
@@ -1438,15 +1406,12 @@ final class TerraDirectIntegrationTests: XCTestCase {
         let doneExp = expectation(description: "Empty wrap-up turn falls back to static Chinese max-steps notice")
 
         let state = AppState()
-        let store = try TaskStore(inMemory: true)
         let session = AgentSession(
             state: state,
             config: cfg,
             realtime: composite,
             telemetry: telemetry,
-            taskStore: store,
             actionGate: ActionGate(),
-            autoSessionRecording: false,
             captureFrameHook: { _ in frame },
             frontmostAppHook: { ("Microsoft Teams", "com.microsoft.teams2", 4242) },
             activeWindowHook: { _ in CGRect(x: 0, y: 0, width: 1280, height: 720) },
@@ -1496,7 +1461,7 @@ final class TerraDirectIntegrationTests: XCTestCase {
             ),
             try makeWireSSEScript(
                 responseID: "resp_fresh_2",
-                deltas: ["task_list\n"],
+                deltas: ["read_memory\n"],
                 inputTokens: 950,
                 cachedTokens: 700,
                 outputTokens: 8,
@@ -1539,15 +1504,12 @@ final class TerraDirectIntegrationTests: XCTestCase {
         let doneExp = expectation(description: "list_windows + task_list continuations complete with fresh screenshots")
 
         let state = AppState()
-        let store = try TaskStore(inMemory: true)
         let session = AgentSession(
             state: state,
             config: cfg,
             realtime: composite,
             telemetry: telemetry,
-            taskStore: store,
             actionGate: ActionGate(),
-            autoSessionRecording: false,
             captureFrameHook: { fresh in
                 let idx = captureCalls.withLock { calls -> Int in
                     let n = calls.count
@@ -1652,15 +1614,12 @@ final class TerraDirectIntegrationTests: XCTestCase {
         let doneExp = expectation(description: "Fail-fast continuation completes")
 
         let state = AppState()
-        let store = try TaskStore(inMemory: true)
         let session = AgentSession(
             state: state,
             config: cfg,
             realtime: composite,
             telemetry: telemetry,
-            taskStore: store,
             actionGate: ActionGate(),
-            autoSessionRecording: false,
             captureFrameHook: { fresh in
                 let idx = captureCalls.withLock { calls -> Int in
                     let n = calls.count

@@ -26,7 +26,6 @@ final class EvalAppDelegate: NSObject, NSApplicationDelegate {
             let session = AgentSession(
                 state: state,
                 config: .shared,
-                taskStore: isolated.taskStore,
                 vfsMemory: isolated.vfsMemory
             )
             self.session = session

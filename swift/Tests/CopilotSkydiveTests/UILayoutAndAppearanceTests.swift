@@ -208,13 +208,6 @@ final class UILayoutAndAppearanceTests: XCTestCase {
         XCTAssertNotEqual(light.accentCyan, dark.accentCyan)
         XCTAssertNotEqual(light.subtleVeilColors, dark.subtleVeilColors)
         XCTAssertNotEqual(light.ambientShadowColor, dark.ambientShadowColor)
-
-        let state = AppState()
-        let initialTrigger = state.submitInkTrigger
-        state.triggerSubmittedInk()
-        XCTAssertEqual(state.submitInkTrigger, initialTrigger + 1)
-        state.triggerSubmittedInk()
-        XCTAssertEqual(state.submitInkTrigger, initialTrigger + 2)
     }
 
     func testVoiceHotkeyDefaultAndEnvConfigOverrides() {
@@ -734,8 +727,7 @@ final class UILayoutAndAppearanceTests: XCTestCase {
         XCTAssertTrue(state.isTextComposing)
         XCTAssertTrue(submittedPrompts.isEmpty)
 
-        // Non-empty submit triggers ink wave, submits text, releases focus, and immediately collapses back to orb
-        let initialInk = state.submitInkTrigger
+        // Non-empty submit submits text, releases focus, and immediately collapses back to orb
         let preSubmitMidX = controller.panelFrame.midX
         let preSubmitMaxY = controller.panelFrame.maxY
         state.composerText = "总结当前屏幕重点"
@@ -747,7 +739,6 @@ final class UILayoutAndAppearanceTests: XCTestCase {
         XCTAssertEqual(state.composerText, "")
         XCTAssertFalse(state.isTextComposing)
         XCTAssertEqual(state.phase, .idle)
-        XCTAssertEqual(state.submitInkTrigger, initialInk + 1)
         XCTAssertGreaterThanOrEqual(releaseFocusCount, 1)
         XCTAssertEqual(
             controller.panelFrame.width,

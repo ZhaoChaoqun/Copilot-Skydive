@@ -829,7 +829,6 @@ public enum NativeHUDInteraction {
     public static func submitComposerText(state: AppState) -> Bool {
         let prompt = state.composerText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prompt.isEmpty else { return false }
-        state.triggerSubmittedInk()
         state.composerText = ""
         state.isTextComposing = false
         if state.phase == .composing {
@@ -1738,15 +1737,6 @@ private struct NativeHUDTextComposerBar: View {
             clearStyle: false,
             interactive: true,
             shadowScale: 0.72
-        )
-        .overlay(
-            SubmittedInkOverlayView(
-                cornerRadius: cornerRadius,
-                isActive: state.phase == .thinking || state.phase == .working,
-                trigger: state.submitInkTrigger
-            )
-            .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-            .allowsHitTesting(false)
         )
         .frame(height: ComposerPanelController.Metrics.composingHeight)
     }

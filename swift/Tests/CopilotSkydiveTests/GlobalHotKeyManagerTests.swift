@@ -266,160 +266,25 @@ final class GlobalHotKeyManagerTests: XCTestCase {
         manager.refreshTapIfNeeded()
 
         // CGEventTap fires followed 5ms later by Carbon fallback -> must trigger only once
-        manager.deliverTrigger(id: 1, label: "⌥⇧Space", source: .cgEventTap)
+        manager.deliverTrigger(id: 1, source: .cgEventTap)
         fakeClock.now = 10.005
-        manager.deliverTrigger(id: 1, label: "⌥⇧Space", source: .carbon)
+        manager.deliverTrigger(id: 1, source: .carbon)
         XCTAssertEqual(triggeredIDs, [1])
 
         // Different hotkey fires immediately
-        manager.deliverTrigger(id: 2, label: "⌥K", source: .carbon)
+        manager.deliverTrigger(id: 2, source: .carbon)
         XCTAssertEqual(triggeredIDs, [1, 2])
 
         // Same hotkey fires again after 150ms window
         fakeClock.now = 10.200
-        manager.deliverTrigger(id: 1, label: "⌥⇧Space", source: .cgEventTap)
+        manager.deliverTrigger(id: 1, source: .cgEventTap)
         XCTAssertEqual(triggeredIDs, [1, 2, 1])
 
         // After stop(), triggers are ignored and repeated stop() is safe
         manager.stop()
         fakeClock.now = 11.000
-        manager.deliverTrigger(id: 1, label: "⌥⇧Space", source: .cgEventTap)
+        manager.deliverTrigger(id: 1, source: .cgEventTap)
         XCTAssertEqual(triggeredIDs, [1, 2, 1])
         manager.stop()
-    }
-
-    @MainActor
-    func testManagerLogsRegistrationAndTriggerTelemetry() throws {
-        let tmpDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("skydive-hotkey-telemetry-\(UUID().uuidString)", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: tmpDir) }
-
-        let telemetry = TelemetryLogger(
-            config: EnvConfig(values: ["SKYDIVE_TELEMETRY": "1"]),
-            directory: tmpDir,
-            enabledOverride: true
-        )
-
-        let manager = GlobalHotKeyManager(
-            bindings: [
-                GlobalHotKeyMatcher.Binding(
-                    id: 1,
-                    keyCode: UInt32(kVK_Space),
-                    modifiers: [.maskAlternate, .maskShift],
-                    label: "⌥⇧Space"
-                )
-            ],
-            hotKeySignature: 0x54535432, // 'TST2'
-            telemetry: telemetry,
-            onTrigger: { _ in }
-        )
-
-        manager.start()
-        manager.deliverTrigger(id: 1, label: "⌥⇧Space", source: .cgEventTap)
-        manager.stop()
-
-        let fileURL = try XCTUnwrap(telemetry.fileURL)
-        let text = try String(contentsOf: fileURL, encoding: .utf8)
-        let events = text
-            .split(separator: "\n")
-            .compactMap { line -> [String: Any]? in
-                guard let data = line.data(using: .utf8) else { return nil }
-                return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-            }
-
-        let registered = try XCTUnwrap(events.first(where: { ($0["name"] as? String) == "hotkey.registered" }))
-        XCTAssertNotNil(registered["cg_event_tap_active"] as? Bool)
-        XCTAssertNotNil(registered["ax_trusted"] as? Bool)
-        XCTAssertNotNil(registered["carbon_registered_count"] as? Int)
-
-        let triggered = try XCTUnwrap(events.first(where: { ($0["name"] as? String) == "hotkey.triggered" }))
-        XCTAssertEqual(triggered["source"] as? String, "cg_event_tap")
-        XCTAssertEqual(triggered["id"] as? Int, 1)
-        XCTAssertEqual(triggered["label"] as? String, "⌥⇧Space")
-    }
-
-    // MARK: - Secure Event Input & TIS Input Source Deduplication
-
-    @MainActor
-    func testSecureEventInputAndDeduplicatedInputSourceChangeHandling() throws {
-        final class MutableBoolBox: @unchecked Sendable {
-            var value: Bool
-            init(_ value: Bool) { self.value = value }
-        }
-
-        let tmpDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("skydive-hotkey-secure-tis-\(UUID().uuidString)", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: tmpDir) }
-
-        let telemetry = TelemetryLogger(
-            config: EnvConfig(values: ["SKYDIVE_TELEMETRY": "1"]),
-            directory: tmpDir,
-            enabledOverride: true
-        )
-        let secureBox = MutableBoolBox(true)
-
-        let manager = GlobalHotKeyManager(
-            bindings: [
-                GlobalHotKeyMatcher.Binding(
-                    id: 1,
-                    keyCode: UInt32(kVK_Space),
-                    modifiers: [.maskAlternate, .maskShift],
-                    label: "⌥⇧Space"
-                )
-            ],
-            hotKeySignature: 0x54535434, // 'TST4'
-            telemetry: telemetry,
-            secureInputCheck: { secureBox.value },
-            onTrigger: { _ in }
-        )
-
-        manager.start()
-        defer { manager.stop() }
-
-        XCTAssertTrue(manager.isSecureEventInputEnabled)
-
-        // Wake while Secure Event Input is active defers tap recreation instead of thrashing
-        manager.handleSystemWake()
-
-        // Repeated identical TIS notifications (e.g. Sogou Pinyin) update once and emit zero spam telemetry
-        for _ in 0..<25 {
-            manager.handleInputSourceChanged(overrideInputSourceID: "com.sogou.inputmethod.sogou.pinyin")
-        }
-        XCTAssertEqual(manager.lastKnownInputSourceID, "com.sogou.inputmethod.sogou.pinyin")
-
-        // Leaving Secure Event Input allows normal wake recreation
-        secureBox.value = false
-        XCTAssertFalse(manager.isSecureEventInputEnabled)
-        manager.handleSystemWake()
-
-        let events = try readTelemetryEvents(from: telemetry)
-        let registered = try XCTUnwrap(events.first(where: { ($0["name"] as? String) == "hotkey.registered" }))
-        XCTAssertEqual(registered["secure_event_input"] as? Bool, true)
-
-        let secureEvents = events.filter { ($0["name"] as? String) == "hotkey.secure_input_active" }
-        let contexts = Set(secureEvents.compactMap { $0["context"] as? String })
-        XCTAssertTrue(contexts.contains("start"))
-        XCTAssertTrue(contexts.contains("wake_deferred"))
-
-        let tisSpamEvents = events.filter { ($0["name"] as? String) == "hotkey.input_source_changed" }
-        XCTAssertEqual(tisSpamEvents.count, 0, "Identical TIS notifications must never spam JSONL telemetry")
-
-        let wakeReenabled = try XCTUnwrap(events.first(where: {
-            ($0["name"] as? String) == "hotkey.tap_reenabled" && ($0["reason"] as? String) == "wake"
-        }))
-        XCTAssertEqual(wakeReenabled["secure_event_input"] as? Bool, false)
-    }
-
-    // MARK: - Helpers
-
-    private func readTelemetryEvents(from telemetry: TelemetryLogger) throws -> [[String: Any]] {
-        let fileURL = try XCTUnwrap(telemetry.fileURL)
-        let text = try String(contentsOf: fileURL, encoding: .utf8)
-        return text
-            .split(separator: "\n")
-            .compactMap { line -> [String: Any]? in
-                guard let data = line.data(using: .utf8) else { return nil }
-                return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-            }
     }
 }
