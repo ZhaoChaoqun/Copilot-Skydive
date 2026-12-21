@@ -45,7 +45,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.setActivationPolicy(evalOptions != nil ? .accessory : AppLifecycle.activationPolicy)
         ExternalAppTracker.shared.startObserving()
 
-        session = AgentSession(state: state)
+        session = AgentSession(state: state, config: .shared)
         composerPanel = ComposerPanelController(state: state)
         canvasPanel = DesktopCanvasPanelController(state: state)
         agentCursorPanel = AgentCursorPanelController(state: state)
@@ -152,6 +152,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         } else {
             state.refreshPermissions()
+            Task { [weak self] in
+                await self?.session.prewarmAuth()
+            }
             // Warm up ScreenCaptureKit hot stream if Screen Recording is already granted
             if state.permissions.screenRecording {
                 ScreenCaptureManager.shared.warmUp()
