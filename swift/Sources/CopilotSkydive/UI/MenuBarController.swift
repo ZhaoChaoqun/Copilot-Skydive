@@ -237,25 +237,31 @@ public final class MenuBarController: NSObject {
     @MainActor
     private func startActivePulseTimerIfNeeded() {
         guard activePulseTimer == nil else { return }
-        let timer = Timer(timeInterval: 0.14, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated {
-                guard let self else { return }
-                guard Self.isActivePhase(self.state.phase) else {
-                    self.stopActivePulseTimer()
-                    return
-                }
-                self.activePulsePhase = (self.activePulsePhase + 0.22).truncatingRemainder(dividingBy: .pi * 2.0)
-                if let button = self.statusItem?.button {
-                    button.image = Self.makeMenuBarIcon(
-                        for: self.state.phase,
-                        isMuted: self.state.isMuted,
-                        pulsePhase: self.activePulsePhase
-                    )
-                }
-            }
-        }
+        let timer = Timer(
+            timeInterval: 0.14,
+            target: self,
+            selector: #selector(handleActivePulseTick(_:)),
+            userInfo: nil,
+            repeats: true
+        )
         RunLoop.main.add(timer, forMode: .common)
         activePulseTimer = timer
+    }
+
+    @MainActor
+    @objc private func handleActivePulseTick(_ timer: Timer) {
+        guard Self.isActivePhase(self.state.phase) else {
+            self.stopActivePulseTimer()
+            return
+        }
+        self.activePulsePhase = (self.activePulsePhase + 0.22).truncatingRemainder(dividingBy: .pi * 2.0)
+        if let button = self.statusItem?.button {
+            button.image = Self.makeMenuBarIcon(
+                for: self.state.phase,
+                isMuted: self.state.isMuted,
+                pulsePhase: self.activePulsePhase
+            )
+        }
     }
 
     @MainActor

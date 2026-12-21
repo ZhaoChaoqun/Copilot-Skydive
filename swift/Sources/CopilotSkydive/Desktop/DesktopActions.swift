@@ -765,11 +765,11 @@ public enum DesktopActions {
             }
             running.unhide()
             runOnMainSync { NSApp?.yieldActivation(to: running) }
-            running.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
+            running.activate(options: [.activateAllWindows])
             _ = AXInspector.shared.unminimizeWindows(pid: running.processIdentifier)
             // Re-activate once after unminimizing so WindowServer transfers frontmost focus cleanly.
             runOnMainSync { NSApp?.yieldActivation(to: running) }
-            running.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
+            running.activate(options: [.activateAllWindows])
             return .success("Activated \(running.localizedName ?? trimmed)")
         }
 

@@ -30,14 +30,26 @@ public enum GptLiveError: LocalizedError, Sendable {
 /// - Continuous audio clock: streams 24 kHz PCM16 via `session.input_audio.append` and sends 100 ms silence frames
 ///   while muted or in text mode to keep the server's audio clock alive.
 public actor GptLiveClient: RealtimeTransport {
+    /// Native `gpt-live` exposes 10 client events and does not support `conversation.item.delete`.
+    /// Returning `false` activates L3 idle-only session compaction in `VisionBudgetController`.
+    public nonisolated var supportsItemDelete: Bool { false }
+
     public static let silenceChunkBytes = 4800 // 100 ms @ 24 kHz mono PCM16
     public static let silenceChunkIntervalSeconds: TimeInterval = 0.1
     public static let realAudioSuppressionWindowSeconds: TimeInterval = 0.2
     public static let defaultTrailingSilenceSuppressionThreshold = 8
     public static let silenceChunkBase64: String = Data(count: silenceChunkBytes).base64EncodedString()
 
+    private enum OutboundLane {
+        case audioPCM(byteCount: Int)
+        case controlAndSniper
+        case lowRadar
+    }
+
     private let config: EnvConfig
     private let auth: AuthProvider
+    private let telemetry: TelemetryLogger?
+    public let transportQueue: PriorityTransportQueue
     private let silenceHeartbeatEnabled: Bool
     private let trailingSilenceThreshold: Int
     private let outboundSenderOverride: (@Sendable (String) async throws -> Void)?
@@ -62,12 +74,16 @@ public actor GptLiveClient: RealtimeTransport {
     public init(
         config: EnvConfig = .shared,
         auth: AuthProvider? = nil,
+        telemetry: TelemetryLogger? = nil,
+        transportQueue: PriorityTransportQueue? = nil,
         silenceHeartbeatEnabled: Bool? = nil,
         trailingSilenceThreshold: Int = defaultTrailingSilenceSuppressionThreshold,
         outboundSenderOverride: (@Sendable (String) async throws -> Void)? = nil
     ) {
         self.config = config
         self.auth = auth ?? AuthProvider(config: config)
+        self.telemetry = telemetry
+        self.transportQueue = transportQueue ?? PriorityTransportQueue()
         self.silenceHeartbeatEnabled = silenceHeartbeatEnabled ?? config.gptLiveSilenceHeartbeatEnabled
         self.trailingSilenceThreshold = trailingSilenceThreshold
         self.outboundSenderOverride = outboundSenderOverride
@@ -127,6 +143,7 @@ public actor GptLiveClient: RealtimeTransport {
 
     public func connect() async throws {
         disconnect()
+        await transportQueue.cancelAllPending()
 
         let (url, headers) = try await auth.gptLiveTarget()
         let cfg = Self.makeURLSessionConfiguration(for: url, explicitTLSMax12: config.explicitTLSMax12)
@@ -154,6 +171,7 @@ public actor GptLiveClient: RealtimeTransport {
     }
 
     public func disconnect() {
+        let wasOpen = isOpen
         isOpen = false
         sessionStarted = false
 
@@ -176,6 +194,15 @@ public actor GptLiveClient: RealtimeTransport {
 
         urlSession?.invalidateAndCancel()
         urlSession = nil
+
+        let queue = transportQueue
+        Task {
+            await queue.cancelAllPending()
+            await queue.setSessionBusy(responseInFlight: false, toolExecutionInFlight: false)
+        }
+        if wasOpen {
+            telemetry?.logWSEvent(direction: "send", eventType: "ws.disconnect")
+        }
     }
 
     // MARK: - Outbound Protocol Operations
@@ -192,7 +219,19 @@ public actor GptLiveClient: RealtimeTransport {
         try? await sendJSON([
             "type": "session.input_audio.append",
             "audio": pcmData.base64EncodedString(),
-        ])
+        ], lane: .audioPCM(byteCount: pcmData.count))
+    }
+
+    /// Emits an unscoped `session.commentary.append` event so `gpt-live-1.1` foreground speech
+    /// receives lightweight L1 zero-image `[UI]` foreground radar awareness.
+    public func sendContextHint(_ text: String) async throws {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        try await sendJSON([
+            "type": "session.commentary.append",
+            "event_id": nextEventID(),
+            "content": trimmed,
+        ], lane: .controlAndSniper)
     }
 
     public func sendUserText(_ text: String, attachedJPEG: Data? = nil, triggerResponse: Bool = true) async throws {
@@ -203,6 +242,7 @@ public actor GptLiveClient: RealtimeTransport {
             content.append([
                 "type": "input_image",
                 "image_url": "data:image/jpeg;base64,\(jpeg.base64EncodedString())",
+                "detail": VisionImageDetail.high.rawValue,
             ])
         }
         try await sendJSON([
@@ -213,18 +253,51 @@ public actor GptLiveClient: RealtimeTransport {
                 "role": "user",
                 "content": content,
             ],
-        ])
+        ], lane: .controlAndSniper)
         if triggerResponse {
             try await createResponse()
         }
     }
 
     public func sendScreenAttachment(_ jpeg: Data, caption: String) async throws {
-        try await sendUserText(caption, attachedJPEG: jpeg, triggerResponse: false)
+        try await sendScreenAttachment(jpeg, caption: caption, detail: .high, triggerResponse: false)
+    }
+
+    public func sendScreenAttachment(_ jpeg: Data, caption: String, detail: VisionImageDetail) async throws {
+        try await sendScreenAttachment(jpeg, caption: caption, detail: detail, triggerResponse: false)
     }
 
     public func sendScreenAttachment(_ jpeg: Data, caption: String, triggerResponse: Bool) async throws {
-        try await sendUserText(caption, attachedJPEG: jpeg, triggerResponse: triggerResponse)
+        try await sendScreenAttachment(jpeg, caption: caption, detail: .high, triggerResponse: triggerResponse)
+    }
+
+    public func sendScreenAttachment(
+        _ jpeg: Data,
+        caption: String,
+        detail: VisionImageDetail,
+        triggerResponse: Bool
+    ) async throws {
+        let content: [[String: Any]] = [
+            ["type": "input_text", "text": caption],
+            [
+                "type": "input_image",
+                "image_url": "data:image/jpeg;base64,\(jpeg.base64EncodedString())",
+                "detail": detail.rawValue,
+            ],
+        ]
+        let lane: OutboundLane = (detail == .low && !triggerResponse) ? .lowRadar : .controlAndSniper
+        try await sendJSON([
+            "type": "response.item.create",
+            "event_id": nextEventID(),
+            "item": [
+                "type": "message",
+                "role": "user",
+                "content": content,
+            ],
+        ], lane: lane)
+        if triggerResponse {
+            try await createResponse()
+        }
     }
 
     public func sendToolOutput(
@@ -240,6 +313,7 @@ public actor GptLiveClient: RealtimeTransport {
                 [
                     "type": "input_image",
                     "image_url": "data:image/jpeg;base64,\(jpeg.base64EncodedString())",
+                    "detail": VisionImageDetail.high.rawValue,
                 ],
             ]
         } else {
@@ -254,7 +328,7 @@ public actor GptLiveClient: RealtimeTransport {
                 "call_id": callID,
                 "output": outputPayload,
             ],
-        ])
+        ], lane: .controlAndSniper)
 
         if triggerResponse {
             try await createResponse()
@@ -265,7 +339,7 @@ public actor GptLiveClient: RealtimeTransport {
         try await sendJSON([
             "type": "response.create",
             "event_id": nextEventID(),
-        ])
+        ], lane: .controlAndSniper)
     }
 
     /// Native GPT Live handles barge-in interruption server-side and rejects `response.cancel`.
@@ -322,7 +396,7 @@ public actor GptLiveClient: RealtimeTransport {
         try? await sendJSON([
             "type": "session.input_audio.append",
             "audio": Self.silenceChunkBase64,
-        ])
+        ], lane: .audioPCM(byteCount: Self.silenceChunkBytes))
     }
 
     // MARK: - WebSocket Receive Loop & Startup Barrier
@@ -417,10 +491,13 @@ public actor GptLiveClient: RealtimeTransport {
             consecutiveSilentOutputChunks = 0
             resolveConnectIfPending()
             startSilenceHeartbeat()
+            telemetry?.logWSEvent(direction: "recv", eventType: "ws.connect", fields: ["detail": "GPT Live"])
             emit(.connected(backend: "GPT Live"))
 
         case "session.input_audio.speech_started":
             consecutiveSilentOutputChunks = 0
+            let queue = transportQueue
+            Task { await queue.dropPendingRadar(reason: .interrupted) }
             emit(.speechStarted)
 
         case "session.input_audio.speech_stopped":
@@ -470,6 +547,8 @@ public actor GptLiveClient: RealtimeTransport {
             isOpen = false
             heartbeatTask?.cancel()
             heartbeatTask = nil
+            let queue = transportQueue
+            Task { await queue.setSessionBusy(responseInFlight: false) }
             if !sessionStarted {
                 failConnectIfPending(GptLiveError.closedBeforeStart(reason))
             }
@@ -486,6 +565,8 @@ public actor GptLiveClient: RealtimeTransport {
         switch type {
         case "response.created":
             consecutiveSilentOutputChunks = 0
+            let queue = transportQueue
+            Task { await queue.setSessionBusy(responseInFlight: true) }
             emit(.responseCreated)
 
         case "response.output_text.delta",
@@ -533,11 +614,15 @@ public actor GptLiveClient: RealtimeTransport {
                 let errMsg = extractErrorMessage(from: response)
                 emit(.error(errMsg))
             }
+            let queue = transportQueue
+            Task { await queue.setSessionBusy(responseInFlight: false) }
             emit(.responseDone)
 
         case "response.failed":
             let errMsg = extractErrorMessage(from: event)
             emit(.error(errMsg))
+            let queue = transportQueue
+            Task { await queue.setSessionBusy(responseInFlight: false) }
             emit(.responseDone)
 
         default:
@@ -594,18 +679,76 @@ public actor GptLiveClient: RealtimeTransport {
         onEvent?(event)
     }
 
-    private func sendJSON(_ payload: [String: Any]) async throws {
+    private func sendJSON(_ payload: [String: Any], lane: OutboundLane = .controlAndSniper) async throws {
         let data = try JSONSerialization.data(withJSONObject: payload, options: [])
         guard let text = String(data: data, encoding: .utf8) else { return }
+
+        let sender: @Sendable (String) async throws -> Void
         if let override = outboundSenderOverride {
-            try await override(text)
-            return
-        }
-        guard let ws, isOpen else {
+            sender = override
+        } else if let ws, isOpen {
+            let socket = ws
+            sender = { msg in
+                try await socket.send(.string(msg))
+            }
+        } else {
             throw NSError(domain: "CopilotSkydive.GptLive", code: -1, userInfo: [
                 NSLocalizedDescriptionKey: "GPT Live WebSocket 未连接"
             ])
         }
-        try await ws.send(.string(text))
+
+        // Extract Sendable telemetry metadata before crossing actor boundaries.
+        let wsType = (payload["type"] as? String) ?? ""
+        let eventID = payload["event_id"] as? String
+        var itemType: String?
+        var callID: String?
+        var hasImage: Bool?
+        var imageDetail: String?
+        if let item = payload["item"] as? [String: Any] {
+            itemType = item["type"] as? String
+            callID = item["call_id"] as? String
+            let parts = (item["content"] as? [[String: Any]]) ?? (item["output"] as? [[String: Any]])
+            if let parts {
+                if let img = parts.first(where: { ($0["type"] as? String) == "input_image" }) {
+                    hasImage = true
+                    imageDetail = img["detail"] as? String
+                } else {
+                    hasImage = false
+                }
+            }
+        }
+
+        let capturedItemType = itemType
+        let capturedCallID = callID
+        let capturedHasImage = hasImage
+        let capturedImageDetail = imageDetail
+        let logger = telemetry
+        let logSend: @Sendable () -> Void = {
+            guard let logger, !wsType.isEmpty, wsType != "session.input_audio.append" else { return }
+            var meta: [String: Any] = [:]
+            if let eventID { meta["event_id"] = eventID }
+            if let capturedItemType { meta["item_type"] = capturedItemType }
+            if let capturedCallID { meta["call_id"] = capturedCallID }
+            if let capturedHasImage { meta["has_image"] = capturedHasImage }
+            if let capturedImageDetail { meta["detail"] = capturedImageDetail }
+            logger.logWSEvent(direction: "send", eventType: wsType, fields: meta)
+        }
+
+        switch lane {
+        case .audioPCM(let byteCount):
+            await transportQueue.enqueueAudioPCMAndWait(byteCount: byteCount) {
+                try? await sender(text)
+            }
+        case .controlAndSniper:
+            try await transportQueue.enqueueControlAndSniper(label: wsType) {
+                logSend()
+                try await sender(text)
+            }
+        case .lowRadar:
+            _ = await transportQueue.enqueueLowRadarAndWait(label: wsType) {
+                logSend()
+                try? await sender(text)
+            }
+        }
     }
 }

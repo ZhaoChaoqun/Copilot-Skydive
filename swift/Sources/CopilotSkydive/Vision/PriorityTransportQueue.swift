@@ -64,6 +64,7 @@ public actor PriorityTransportQueue {
     private struct AudioJob {
         let byteCount: Int
         let work: @Sendable () async -> Void
+        let cancel: @Sendable () -> Void
     }
 
     private struct ControlJob {
@@ -75,6 +76,8 @@ public actor PriorityTransportQueue {
     private struct RadarJob {
         let label: String
         let work: @Sendable () async -> Void
+        let cancel: @Sendable (RadarDropReason) -> Void
+        let superseded: @Sendable () -> Void
     }
 
     public let maxAudioBacklogMs: Double
@@ -177,13 +180,40 @@ public actor PriorityTransportQueue {
     ) {
         let safeBytes = max(0, byteCount)
         queuedAudioBytes += safeBytes
-        p0Queue.append(AudioJob(byteCount: safeBytes, work: operation))
+        p0Queue.append(AudioJob(byteCount: safeBytes, work: operation, cancel: {}))
 
         // If audio backlog now exceeds threshold, evict any queued P2 radar frame immediately.
         if estimatedAudioBacklogMs > maxAudioBacklogMs, p2Slot != nil {
             dropQueuedRadar(reason: .audioBacklog)
         }
         startDrainIfNeeded()
+    }
+
+    /// Enqueues a P0 audio PCM16 chunk and awaits completion of its own P0 slot.
+    /// Guarantees strict P0 priority ahead of P1/P2 while preserving deterministic ordering for awaiting callers.
+    public func enqueueAudioPCMAndWait(
+        byteCount: Int,
+        _ operation: @escaping @Sendable () async -> Void
+    ) async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let safeBytes = max(0, byteCount)
+            queuedAudioBytes += safeBytes
+            p0Queue.append(AudioJob(
+                byteCount: safeBytes,
+                work: {
+                    await operation()
+                    continuation.resume()
+                },
+                cancel: {
+                    continuation.resume()
+                }
+            ))
+
+            if estimatedAudioBacklogMs > maxAudioBacklogMs, p2Slot != nil {
+                dropQueuedRadar(reason: .audioBacklog)
+            }
+            startDrainIfNeeded()
+        }
     }
 
     /// Enqueues a P1 control, tool output, L1 text hint, or high-res sniper frame operation
@@ -234,8 +264,10 @@ public actor PriorityTransportQueue {
             return .dropped(reason)
         }
 
-        let hadExisting = (p2Slot != nil)
-        p2Slot = RadarJob(label: label, work: operation)
+        let evicted = p2Slot
+        let hadExisting = (evicted != nil)
+        p2Slot = RadarJob(label: label, work: operation, cancel: { _ in }, superseded: {})
+        evicted?.superseded()
         if hadExisting {
             coalescedRadarCount += 1
             startDrainIfNeeded()
@@ -243,6 +275,43 @@ public actor PriorityTransportQueue {
         }
         startDrainIfNeeded()
         return .enqueued
+    }
+
+    /// Enqueues a P2 low-res radar frame into the single-slot coalescing buffer and awaits its outcome
+    /// (sent, superseded by a newer radar frame, or dropped to protect P0 audio / active turn).
+    @discardableResult
+    public func enqueueLowRadarAndWait(
+        label: String = "low_radar",
+        _ operation: @escaping @Sendable () async -> Void
+    ) async -> LowRadarEnqueueOutcome {
+        if let reason = radarSuppressionReason() {
+            recordRadarDrop(reason: reason)
+            return .dropped(reason)
+        }
+
+        return await withCheckedContinuation { (continuation: CheckedContinuation<LowRadarEnqueueOutcome, Never>) in
+            let evicted = p2Slot
+            let hadExisting = (evicted != nil)
+            let outcome: LowRadarEnqueueOutcome = hadExisting ? .coalesced : .enqueued
+            p2Slot = RadarJob(
+                label: label,
+                work: {
+                    await operation()
+                    continuation.resume(returning: outcome)
+                },
+                cancel: { reason in
+                    continuation.resume(returning: .dropped(reason))
+                },
+                superseded: {
+                    continuation.resume(returning: .coalesced)
+                }
+            )
+            evicted?.superseded()
+            if hadExisting {
+                coalescedRadarCount += 1
+            }
+            startDrainIfNeeded()
+        }
     }
 
     /// Cancels all queued (not yet started) P1/P2 items (e.g. on disconnect).
@@ -255,8 +324,12 @@ public actor PriorityTransportQueue {
         for job in pendingP1 {
             job.cancel()
         }
+        let pendingP0 = p0Queue
         p0Queue.removeAll()
         queuedAudioBytes = 0
+        for job in pendingP0 {
+            job.cancel()
+        }
         isAudioCongested = false
     }
 
@@ -289,8 +362,10 @@ public actor PriorityTransportQueue {
     }
 
     private func dropQueuedRadar(reason: RadarDropReason) {
+        let evicted = p2Slot
         p2Slot = nil
         recordRadarDrop(reason: reason)
+        evicted?.cancel(reason)
     }
 
     private func recordRadarDrop(reason: RadarDropReason) {

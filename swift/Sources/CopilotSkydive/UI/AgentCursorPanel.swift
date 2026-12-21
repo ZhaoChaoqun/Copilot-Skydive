@@ -183,6 +183,7 @@ private struct AgentCursorContentView: View {
 // MARK: - Public AgentCursorPanelController
 
 /// Manages the floating, click-through agent cursor overlay with 60Hz spring-damped motion.
+@MainActor
 public final class AgentCursorPanelController {
     private static let panelSize = CGSize(width: 340, height: 104)
     private static let tipOffset = CGPoint(x: 14, y: 14)
@@ -197,7 +198,7 @@ public final class AgentCursorPanelController {
     private let panel: NSPanel
     private var cancellables: Set<AnyCancellable> = []
 
-    private var motionTimer: Timer?
+    private nonisolated(unsafe) var motionTimer: Timer?
     private var isVisible: Bool = false
     private var currentTipPoint: CGPoint
     private var targetTipPoint: CGPoint

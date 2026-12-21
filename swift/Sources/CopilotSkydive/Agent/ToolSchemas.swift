@@ -239,11 +239,16 @@ public enum ToolSchemas {
         [
             tool(
                 name: "see_screen",
-                description: "Capture a fresh high-detail screenshot (1600px by default) of the active macOS display (excluding the Copilot Skydive overlay) and return it visually.",
+                description: "Capture a fresh high-detail screenshot (1600px by default) of the active macOS display (excluding the Copilot Skydive overlay), optionally cropped to an ROI or around the cursor, and return it visually.",
                 properties: [
                     "reason": prop("string", "Brief reason for capturing the screen"),
                     "detail": prop("string", "Resolution mode: 'high' (1600px crisp detail, default) or 'standard' (1280px)", enumVals: ["high", "standard"]),
-                    "max_width": prop("integer", "Optional explicit capture max width in pixels (640-1920, defaults to 1600)")
+                    "max_width": prop("integer", "Optional explicit capture max width in pixels (640-1920, defaults to 1600)"),
+                    "roi_x": prop("number", "Optional ROI crop origin X in screen coordinates"),
+                    "roi_y": prop("number", "Optional ROI crop origin Y in screen coordinates"),
+                    "roi_width": prop("number", "Optional ROI crop width in screen points"),
+                    "roi_height": prop("number", "Optional ROI crop height in screen points"),
+                    "around_cursor": prop("boolean", "Optional: crop a crisp high-res ROI centered around the current cursor")
                 ]
             ),
             tool(
