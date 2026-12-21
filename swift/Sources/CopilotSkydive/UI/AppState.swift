@@ -3,6 +3,24 @@ import CoreGraphics
 import Foundation
 import SwiftUI
 
+public enum AppLifecycle {
+    /// Regular activation policy so Copilot Skydive appears in the macOS Dock (matching native ChatGPT Skydive),
+    /// while non-activating floating panels + `ExternalAppTracker` keep focus on the user's active external app.
+    public static let activationPolicy: NSApplication.ActivationPolicy = .regular
+
+    @MainActor
+    public static func handleDockReopen(state: AppState, composerPanel: ComposerPanelController) {
+        if !composerPanel.isPanelVisible {
+            composerPanel.show()
+        } else if !state.isExpanded {
+            state.isExpanded = true
+            composerPanel.show()
+        } else {
+            composerPanel.show()
+        }
+    }
+}
+
 public enum AgentPhase: String, Sendable {
     case idle
     case listening

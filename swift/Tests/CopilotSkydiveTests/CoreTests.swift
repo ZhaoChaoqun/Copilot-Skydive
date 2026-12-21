@@ -175,7 +175,6 @@ final class CoreTests: XCTestCase {
         XCTAssertTrue(prompt.contains("[SKYDIVE-WIRE v1 PROTOCOL]"))
 
         let expectedCoreTools: Set<String> = [
-            "inspect_ui",
             "click",
             "open_app",
             "show_card",

@@ -132,29 +132,13 @@ final class ActionGateAndElectronAXTests: XCTestCase {
     // MARK: - Top 1.1: Frame generation invalidation & window drift blocking
 
     func testFrameGenerationInvalidationAndWindowDriftBlocking() {
-        let inspector = AXInspector()
         let cacheInvalidated = LockedBox(0)
         let gate = ActionGate(
             initialGeneration: 10,
             onInvalidateElementCache: {
                 cacheInvalidated.mutate { $0 += 1 }
-                inspector.invalidateCache()
             }
         )
-
-        let elem = UIElementInfo(
-            id: 7,
-            role: "AXButton",
-            subrole: "",
-            label: "Send",
-            value: "",
-            frame: CGRect(x: 420, y: 310, width: 80, height: 32),
-            focused: false,
-            enabled: true
-        )
-        inspector.storeCachedElements([elem], pid: 4201, frameGeneration: gate.currentGeneration)
-        XCTAssertNotNil(inspector.cachedElement(byID: 7, expectedGeneration: 10))
-        XCTAssertNil(inspector.cachedElement(byID: 7, expectedGeneration: 11), "Mismatched generation must reject cached #element_id")
 
         let frame = makeTestFrame(
             generation: gate.currentGeneration,
@@ -189,196 +173,25 @@ final class ActionGateAndElectronAXTests: XCTestCase {
         )
         XCTAssertEqual(gate.validateFrame(frame, currentWindow: movedWindow).blockReason, .windowDrifted)
 
-        // Mutating action advances generation monotonically and invalidates #element_id cache
+        // Mutating action advances generation monotonically
         let nextGen = gate.advanceGeneration(reason: "click")
         XCTAssertEqual(nextGen, 11)
         XCTAssertEqual(cacheInvalidated.value, 1)
-        XCTAssertNil(inspector.cachedElement(byID: 7), "Advancing generation must invalidate cached #element_id entries")
         XCTAssertTrue(gate.isFrameStale(frame))
         XCTAssertEqual(gate.validateFrame(frame, currentWindow: slightJitter).blockReason, .staleFrame)
     }
 
-    // MARK: - Top 1.2: Final-1ms pre-click PID verification & system chrome allowlist
+    // MARK: - Top 1.3: Fast Carbon SecureInput hard blocking (zero AX IPC)
 
-    func testFinal1msVerifyClickTargetAndSystemChromeAllowlist() {
+    func testVerifyTextInputTargetHardBlocksSecureInput() {
         let gate = ActionGate()
-        let pt = CGPoint(x: 640, y: 420)
-
-        // Matching PID -> allowed
-        let sameApp = ClickHitProbe(pid: 4201, role: "AXButton", subrole: "", title: "Calendar", bundleID: "com.microsoft.teams2", appName: "Microsoft Teams")
-        XCTAssertEqual(gate.verifyClickTarget(at: pt, expectedPID: 4201, allowSystemChrome: false, probe: sameApp), .allowed)
-
-        // Notification banner / modal popup from another PID -> hard blocked
-        let bannerHit = ClickHitProbe(pid: 7777, role: "AXWindow", subrole: "AXSystemDialog", title: "Banner", bundleID: "com.apple.notificationcenterui", appName: "Notification Center")
-        if case .blocked(let reason, let msg) = gate.verifyClickTarget(at: pt, expectedPID: 4201, allowSystemChrome: false, probe: bannerHit) {
-            XCTAssertEqual(reason, .hitTargetMismatch)
-            XCTAssertTrue(msg.contains("Notification Center"))
-        } else {
-            XCTFail("Expected notification banner occlusion to be blocked")
-        }
-
-        // Dock hit is blocked by default, allowed ONLY when explicitly permitted
-        let dockHit = ClickHitProbe(pid: 500, role: "AXDockItem", subrole: "", title: "Finder", bundleID: "com.apple.dock", appName: "Dock")
-        if case .blocked(let reason, _) = gate.verifyClickTarget(at: pt, expectedPID: 4201, allowSystemChrome: false, probe: dockHit) {
-            XCTAssertEqual(reason, .hitTargetMismatch)
-        } else {
-            XCTFail("Expected Dock click to be blocked unless allowSystemChrome is true")
-        }
-        XCTAssertEqual(gate.verifyClickTarget(at: pt, expectedPID: 4201, allowSystemChrome: true, probe: dockHit), .allowed)
-
-        // Finder / Menu bar allowlist when explicitly targeting system chrome
-        let finderHit = ClickHitProbe(pid: 501, role: "AXButton", subrole: "", title: "Desktop", bundleID: "com.apple.finder", appName: "Finder")
-        XCTAssertEqual(gate.verifyClickTarget(at: pt, expectedPID: 4201, allowSystemChrome: true, probe: finderHit), .allowed)
-        XCTAssertTrue(ActionGate.targetAllowsSystemChrome("Dock 中的 Chrome 图标"))
-        XCTAssertTrue(ActionGate.targetAllowsSystemChrome("Finder 侧边栏"))
-        XCTAssertFalse(ActionGate.targetAllowsSystemChrome("Teams 发送按钮"))
-
-        // Even with allowSystemChrome=true, arbitrary background app must STILL be blocked
-        let randomBgApp = ClickHitProbe(pid: 8888, role: "AXWindow", subrole: "", title: "Slack", bundleID: "com.tinyspeck.slackmacgap", appName: "Slack")
-        if case .blocked(let reason, _) = gate.verifyClickTarget(at: pt, expectedPID: 4201, allowSystemChrome: true, probe: randomBgApp) {
-            XCTAssertEqual(reason, .hitTargetMismatch)
-        } else {
-            XCTFail("Arbitrary background app must remain blocked even when allowSystemChrome=true")
-        }
-    }
-
-    // MARK: - Top 1.3: Pre-typing focused control validation & password field hard blocking
-
-    func testVerifyTextInputTargetHardBlocksPasswordFieldsAndValidatesRoles() {
-        let gate = ActionGate()
-
-        // Hard block kAXSecureTextFieldSubrole
-        let secureSubrole = FocusedControlInfo(
-            pid: 4201,
-            role: "AXTextField",
-            subrole: kAXSecureTextFieldSubrole as String,
-            isValueSettable: true,
-            isEditable: true
-        )
         XCTAssertEqual(
-            gate.verifyTextInputTarget(focusedControl: secureSubrole, expectedPID: 4201).blockReason,
+            gate.verifyTextInputTarget(secureInputEnabled: true).blockReason,
             .securePasswordField
         )
-
-        // Hard block AXSecureTextField role
-        let secureRole = FocusedControlInfo(pid: 4201, role: "AXSecureTextField", subrole: "", isValueSettable: true, isEditable: true)
         XCTAssertEqual(
-            gate.verifyTextInputTarget(focusedControl: secureRole, expectedPID: 4201).blockReason,
-            .securePasswordField
-        )
-
-        // Hard block macOS IsSecureEventInputEnabled() even if role looks normal
-        let normalField = FocusedControlInfo(pid: 4201, role: "AXTextField", subrole: "", isValueSettable: true, isEditable: true)
-        XCTAssertEqual(
-            gate.verifyTextInputTarget(focusedControl: normalField, expectedPID: 4201, secureInputEnabled: true).blockReason,
-            .securePasswordField
-        )
-
-        // Reject nil focused control & non-editable roles
-        XCTAssertEqual(
-            gate.verifyTextInputTarget(focusedControl: nil, expectedPID: 4201).blockReason,
-            .noFocusedEditableControl
-        )
-
-        let buttonFocus = FocusedControlInfo(pid: 4201, role: "AXButton", subrole: "", isValueSettable: false, isEditable: false)
-        XCTAssertEqual(
-            gate.verifyTextInputTarget(focusedControl: buttonFocus, expectedPID: 4201).blockReason,
-            .noFocusedEditableControl
-        )
-
-        // Reject cross-app PID drift
-        let wrongPIDField = FocusedControlInfo(pid: 9999, role: "AXTextField", subrole: "", isValueSettable: true, isEditable: true)
-        XCTAssertEqual(
-            gate.verifyTextInputTarget(focusedControl: wrongPIDField, expectedPID: 4201).blockReason,
-            .windowDrifted
-        )
-
-        // Accept all supported editable text roles
-        for role in ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField", "AXWebArea", "AXDocument"] {
-            let info = FocusedControlInfo(pid: 4201, role: role, subrole: "", isValueSettable: false, isEditable: false)
-            XCTAssertEqual(
-                gate.verifyTextInputTarget(focusedControl: info, expectedPID: 4201),
-                .allowed,
-                "Expected editable role \(role) to be allowed"
-            )
-        }
-
-        // Accept custom editable control whose value is settable
-        let customEditable = FocusedControlInfo(pid: 4201, role: "AXGroup", subrole: "", isValueSettable: true, isEditable: true)
-        XCTAssertEqual(gate.verifyTextInputTarget(focusedControl: customEditable, expectedPID: 4201), .allowed)
-    }
-
-    func testProbeFocusedControlElectronAncestorWalkAndPasswordSecurityInvariant() throws {
-        let gate = ActionGate()
-
-        // 1. Electron/Chromium ARIA combobox (e.g. Teams recipient box after Cmd+A):
-        //    leaf is AXStaticText, ancestor is same-PID AXComboBox -> allowed!
-        let electronComboChain = [
-            ActionGate.FocusedAXChainNode(pid: 4201, role: "AXStaticText", subrole: "", isValueSettable: false, isEditableAttr: false),
-            ActionGate.FocusedAXChainNode(pid: 4201, role: "AXGroup", subrole: "", isValueSettable: false, isEditableAttr: false),
-            ActionGate.FocusedAXChainNode(pid: 4201, role: "AXComboBox", subrole: "", isValueSettable: false, isEditableAttr: nil)
-        ]
-        let comboResolved = try XCTUnwrap(ActionGate.resolveFocusedControlFromChain(electronComboChain))
-        XCTAssertTrue(comboResolved.isEditable)
-        XCTAssertTrue(comboResolved.isValueSettable)
-        XCTAssertNotEqual(comboResolved.subrole, kAXSecureTextFieldSubrole as String)
-        XCTAssertEqual(gate.verifyTextInputTarget(focusedControl: comboResolved, expectedPID: 4201), .allowed)
-
-        // 2. WebKit/Electron contenteditable div: leaf is AXGroup, ancestor has AXEditable == true -> allowed!
-        let contentEditableChain = [
-            ActionGate.FocusedAXChainNode(pid: 4201, role: "AXGroup", subrole: "", isValueSettable: false, isEditableAttr: false),
-            ActionGate.FocusedAXChainNode(pid: 4201, role: "AXGroup", subrole: "", isValueSettable: false, isEditableAttr: true)
-        ]
-        let ceResolved = try XCTUnwrap(ActionGate.resolveFocusedControlFromChain(contentEditableChain))
-        XCTAssertEqual(gate.verifyTextInputTarget(focusedControl: ceResolved, expectedPID: 4201), .allowed)
-
-        // 3. Non-editable AXStaticText inside a read-only AXWebArea MUST remain blocked!
-        let readOnlyWebTextChain = [
-            ActionGate.FocusedAXChainNode(pid: 4201, role: "AXStaticText", subrole: "", isValueSettable: false, isEditableAttr: false),
-            ActionGate.FocusedAXChainNode(pid: 4201, role: "AXGroup", subrole: "", isValueSettable: false, isEditableAttr: false),
-            ActionGate.FocusedAXChainNode(pid: 4201, role: "AXWebArea", subrole: "", isValueSettable: false, isEditableAttr: false)
-        ]
-        let readOnlyResolved = try XCTUnwrap(ActionGate.resolveFocusedControlFromChain(readOnlyWebTextChain))
-        XCTAssertFalse(readOnlyResolved.isEditable)
-        XCTAssertEqual(
-            gate.verifyTextInputTarget(focusedControl: readOnlyResolved, expectedPID: 4201).blockReason,
-            .noFocusedEditableControl
-        )
-
-        // 4. Cross-PID editable ancestor must NOT authorize leaf from another PID
-        let crossPIDAncestorChain = [
-            ActionGate.FocusedAXChainNode(pid: 4201, role: "AXStaticText", subrole: "", isValueSettable: false, isEditableAttr: false),
-            ActionGate.FocusedAXChainNode(pid: 9999, role: "AXTextField", subrole: "", isValueSettable: true, isEditableAttr: true)
-        ]
-        let crossPIDResolved = try XCTUnwrap(ActionGate.resolveFocusedControlFromChain(crossPIDAncestorChain))
-        XCTAssertEqual(
-            gate.verifyTextInputTarget(focusedControl: crossPIDResolved, expectedPID: 4201).blockReason,
-            .noFocusedEditableControl
-        )
-
-        // 5. Security invariant: ANY password node anywhere in the chain (even above an editable child)
-        //    must hard-block with .securePasswordField!
-        let nestedPasswordSubroleChain = [
-            ActionGate.FocusedAXChainNode(pid: 4201, role: "AXStaticText", subrole: "", isValueSettable: false, isEditableAttr: false),
-            ActionGate.FocusedAXChainNode(pid: 4201, role: "AXGroup", subrole: "", isValueSettable: true, isEditableAttr: true),
-            ActionGate.FocusedAXChainNode(pid: 4201, role: "AXTextField", subrole: kAXSecureTextFieldSubrole as String, isValueSettable: true, isEditableAttr: true)
-        ]
-        let pwdSubroleResolved = try XCTUnwrap(ActionGate.resolveFocusedControlFromChain(nestedPasswordSubroleChain))
-        XCTAssertEqual(pwdSubroleResolved.subrole, kAXSecureTextFieldSubrole as String)
-        XCTAssertEqual(
-            gate.verifyTextInputTarget(focusedControl: pwdSubroleResolved, expectedPID: 4201).blockReason,
-            .securePasswordField
-        )
-
-        let nestedPasswordRoleChain = [
-            ActionGate.FocusedAXChainNode(pid: 4201, role: "AXStaticText", subrole: "", isValueSettable: false, isEditableAttr: false),
-            ActionGate.FocusedAXChainNode(pid: 4201, role: "AXSecureTextField", subrole: "", isValueSettable: true, isEditableAttr: true)
-        ]
-        let pwdRoleResolved = try XCTUnwrap(ActionGate.resolveFocusedControlFromChain(nestedPasswordRoleChain))
-        XCTAssertEqual(pwdRoleResolved.role, "AXSecureTextField")
-        XCTAssertEqual(
-            gate.verifyTextInputTarget(focusedControl: pwdRoleResolved, expectedPID: 4201).blockReason,
-            .securePasswordField
+            gate.verifyTextInputTarget(secureInputEnabled: false),
+            .allowed
         )
     }
 
@@ -538,90 +351,6 @@ final class ActionGateAndElectronAXTests: XCTestCase {
 
         let restored = DesktopActions.runOnMainSync { pb.string(forType: .string) }
         XCTAssertEqual(restored, sentinel, "Original clipboard content must be restored after temporary paste")
-    }
-
-    // MARK: - Top 2.1: Electron/Teams AX 0.25s timeout, activation order, 60/120ms retries & cache hit
-
-    func testElectronAXTimeoutActivationOrderRetryAndCacheHit() {
-        XCTAssertEqual(AXInspector.defaultMessagingTimeout, 0.25, accuracy: 0.0001)
-        XCTAssertEqual(ActionGate.messagingTimeout, 0.25, accuracy: 0.0001)
-        XCTAssertEqual(AXInspector.electronMaterializationRetryDelaysMs, [60, 120])
-
-        let inspector = AXInspector()
-        let teamsPID: pid_t = 4201
-        XCTAssertFalse(inspector.isEnhancedPID(teamsPID))
-
-        // First access: sparse initially (2), materializes on 1st retry (60ms) -> 24 elements
-        var setOrder: [String] = []
-        var slept: [Int] = []
-        var collectAttempt = 0
-        let firstResult = inspector.activateAndCollectWithRetry(
-            pid: teamsPID,
-            setAttribute: { attr in setOrder.append(attr) },
-            collectCount: {
-                collectAttempt += 1
-                return collectAttempt == 1 ? 2 : 24
-            },
-            sleepMs: { ms in slept.append(ms) }
-        )
-
-        XCTAssertFalse(firstResult.wasCached)
-        XCTAssertEqual(firstResult.setAttributeOrder, ["AXManualAccessibility", "AXEnhancedUserInterface"])
-        XCTAssertEqual(setOrder, ["AXManualAccessibility", "AXEnhancedUserInterface"])
-        XCTAssertEqual(firstResult.retryDelaysMs, [60])
-        XCTAssertEqual(slept, [60])
-        XCTAssertEqual(firstResult.finalElementCount, 24)
-        XCTAssertTrue(inspector.isEnhancedPID(teamsPID))
-
-        // Subsequent access for cached PID: zero attribute writes & zero sleep waits
-        var secondSetOrder: [String] = []
-        var secondSlept: [Int] = []
-        let secondResult = inspector.activateAndCollectWithRetry(
-            pid: teamsPID,
-            setAttribute: { attr in secondSetOrder.append(attr) },
-            collectCount: { 24 },
-            sleepMs: { ms in secondSlept.append(ms) }
-        )
-        XCTAssertTrue(secondResult.wasCached)
-        XCTAssertTrue(secondSetOrder.isEmpty)
-        XCTAssertTrue(secondSlept.isEmpty)
-        XCTAssertEqual(secondResult.retryDelaysMs, [])
-
-        // Another uncached Electron PID that stays sparse -> bounded retries strictly [60, 120]
-        var sparseSlept: [Int] = []
-        let sparseResult = inspector.activateAndCollectWithRetry(
-            pid: 4202,
-            setAttribute: { _ in },
-            collectCount: { 1 },
-            sleepMs: { ms in sparseSlept.append(ms) }
-        )
-        XCTAssertFalse(sparseResult.wasCached)
-        XCTAssertEqual(sparseResult.retryDelaysMs, [60, 120])
-        XCTAssertEqual(sparseSlept, [60, 120])
-    }
-
-    // MARK: - Top 2.2: Cross-Space window merge
-
-    func testCrossSpaceWindowMerge() {
-        // Cross-Space scenario: kAXWindowsAttribute returns empty, while main/focused/focusedElement windows exist
-        let merged = AXInspector.mergeCrossSpaceWindows(
-            axWindows: [String](),
-            mainWindow: "win-main",
-            focusedWindow: "win-main", // duplicate of mainWindow
-            focusedElementWindow: "win-popup",
-            isEqual: ==
-        )
-        XCTAssertEqual(merged, ["win-main", "win-popup"])
-
-        // When kAXWindowsAttribute is populated, duplicates across attributes are stripped in discovery order
-        let mergedWithList = AXInspector.mergeCrossSpaceWindows(
-            axWindows: ["win-1", "win-2"],
-            mainWindow: "win-2",
-            focusedWindow: "win-3",
-            focusedElementWindow: "win-1",
-            isEqual: ==
-        )
-        XCTAssertEqual(mergedWithList, ["win-1", "win-2", "win-3"])
     }
 
     // MARK: - Top 2.3: speechStarted onset snapshot prevents mouse/focus drift

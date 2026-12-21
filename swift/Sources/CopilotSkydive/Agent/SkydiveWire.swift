@@ -178,9 +178,6 @@ public struct SkydiveWireStreamParser: Sendable {
         case "zoom":
             return parseZoom(rawLine: cleaned, tailTokens: tailTokens)
 
-        case "inspect_ui":
-            return parseInspectUI(rawLine: cleaned, tailTokens: tailTokens)
-
         case "read_memory":
             return parseReadMemory(rawLine: cleaned, tailTokens: tailTokens)
 
@@ -246,7 +243,7 @@ public struct SkydiveWireStreamParser: Sendable {
 
     private static func parseClick(verb: String, rawLine: String, tailTokens: [Token]) -> SkydiveWireCommand? {
         let parsed = splitFlags(tailTokens, recognizedKeys: [
-            "button", "count", "clicks", "mod", "mods", "modifiers", "id", "element_id", "x", "y", "label"
+            "button", "count", "clicks", "mod", "mods", "modifiers", "x", "y", "label"
         ])
         var args: [String: Any] = [:]
 
@@ -274,9 +271,6 @@ public struct SkydiveWireStreamParser: Sendable {
                 args["modifiers"] = mods
             }
         }
-        if let rawID = parsed.flags["element_id"] ?? parsed.flags["id"], let id = parseElementID(rawID) {
-            args["element_id"] = id
-        }
         if let rawX = parsed.flags["x"], let rawY = parsed.flags["y"] {
             if let x = Double(rawX), let y = Double(rawY) {
                 args["x"] = x
@@ -288,10 +282,8 @@ public struct SkydiveWireStreamParser: Sendable {
         }
 
         let pos = parsed.positionals
-        if args["element_id"] == nil && args["x"] == nil {
-            if pos.count == 1, !pos[0].wasQuoted, let id = parseElementID(pos[0].text) {
-                args["element_id"] = id
-            } else if pos.count == 1, !pos[0].wasQuoted, let pair = parseCoordPair(pos[0].text) {
+        if args["x"] == nil {
+            if pos.count == 1, !pos[0].wasQuoted, let pair = parseCoordPair(pos[0].text) {
                 args["x"] = pair.x
                 args["y"] = pair.y
             } else if pos.count == 2, !pos[0].wasQuoted, !pos[1].wasQuoted {
@@ -305,19 +297,16 @@ public struct SkydiveWireStreamParser: Sendable {
             }
         }
 
-        guard args["element_id"] != nil || (args["x"] != nil && args["y"] != nil) else {
+        guard args["x"] != nil && args["y"] != nil else {
             return nil
         }
         return makeTool(rawLine: rawLine, verb: verb, toolName: "click", args: args)
     }
 
     private static func parseHover(verb: String, rawLine: String, tailTokens: [Token]) -> SkydiveWireCommand? {
-        let parsed = splitFlags(tailTokens, recognizedKeys: ["id", "element_id", "x", "y"])
+        let parsed = splitFlags(tailTokens, recognizedKeys: ["x", "y"])
         var args: [String: Any] = [:]
 
-        if let rawID = parsed.flags["element_id"] ?? parsed.flags["id"], let id = parseElementID(rawID) {
-            args["element_id"] = id
-        }
         if let rawX = parsed.flags["x"], let rawY = parsed.flags["y"] {
             if let x = Double(rawX), let y = Double(rawY) {
                 args["x"] = x
@@ -329,10 +318,8 @@ public struct SkydiveWireStreamParser: Sendable {
         }
 
         let pos = parsed.positionals
-        if args["element_id"] == nil && args["x"] == nil {
-            if pos.count == 1, !pos[0].wasQuoted, let id = parseElementID(pos[0].text) {
-                args["element_id"] = id
-            } else if pos.count == 1, !pos[0].wasQuoted, let pair = parseCoordPair(pos[0].text) {
+        if args["x"] == nil {
+            if pos.count == 1, !pos[0].wasQuoted, let pair = parseCoordPair(pos[0].text) {
                 args["x"] = pair.x
                 args["y"] = pair.y
             } else if pos.count == 2, !pos[0].wasQuoted, !pos[1].wasQuoted {
@@ -346,7 +333,7 @@ public struct SkydiveWireStreamParser: Sendable {
             }
         }
 
-        guard args["element_id"] != nil || (args["x"] != nil && args["y"] != nil) else {
+        guard args["x"] != nil && args["y"] != nil else {
             return nil
         }
         return makeTool(rawLine: rawLine, verb: verb, toolName: "hover", args: args)
@@ -616,31 +603,6 @@ public struct SkydiveWireStreamParser: Sendable {
             return nil
         }
         return makeTool(rawLine: rawLine, verb: "zoom", toolName: "zoom", args: args)
-    }
-
-    private static func parseInspectUI(rawLine: String, tailTokens: [Token]) -> SkydiveWireCommand? {
-        let parsed = splitFlags(tailTokens, recognizedKeys: ["app", "limit", "mode"])
-        var args: [String: Any] = [:]
-        if let limit = parsed.flags["limit"].flatMap(Int.init) {
-            args["limit"] = max(20, min(180, limit))
-        }
-        if let mode = parsed.flags["mode"]?.lowercased(), ["auto", "full", "diff"].contains(mode) {
-            args["mode"] = mode
-        }
-        if let app = parsed.flags["app"], !app.isEmpty {
-            args["app"] = app
-        } else if !parsed.positionals.isEmpty {
-            let first = parsed.positionals[0]
-            if !first.wasQuoted, let limit = Int(first.text) {
-                args["limit"] = max(20, min(180, limit))
-            } else {
-                let appName = parsed.positionals.map(\.text).joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
-                if !appName.isEmpty {
-                    args["app"] = appName
-                }
-            }
-        }
-        return makeTool(rawLine: rawLine, verb: "inspect_ui", toolName: "inspect_ui", args: args)
     }
 
     private static func parseReadMemory(rawLine: String, tailTokens: [Token]) -> SkydiveWireCommand? {
@@ -1068,11 +1030,8 @@ public struct SkydiveWireStreamParser: Sendable {
     }
 
     private static func parseHighlight(rawLine: String, tailTokens: [Token]) -> SkydiveWireCommand? {
-        let parsed = splitFlags(tailTokens, recognizedKeys: ["id", "element_id", "x", "y", "width", "height", "caption", "label"])
+        let parsed = splitFlags(tailTokens, recognizedKeys: ["x", "y", "width", "height", "caption", "label"])
         var args: [String: Any] = [:]
-        if let rawID = parsed.flags["element_id"] ?? parsed.flags["id"], let id = parseElementID(rawID) {
-            args["element_id"] = id
-        }
         if let x = parsed.flags["x"].flatMap(Double.init),
            let y = parsed.flags["y"].flatMap(Double.init) {
             args["x"] = x
@@ -1089,18 +1048,10 @@ public struct SkydiveWireStreamParser: Sendable {
         }
 
         let pos = parsed.positionals
-        if args["element_id"] == nil && args["x"] == nil, let first = pos.first {
-            if !first.wasQuoted, let id = parseElementID(first.text) {
-                args["element_id"] = id
-                if args["caption"] == nil && pos.count >= 2 {
-                    let cap = pos.dropFirst().map(\.text).joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !cap.isEmpty {
-                        args["caption"] = cap
-                    }
-                }
-            } else if pos.count >= 4,
-                      let x = Double(pos[0].text), let y = Double(pos[1].text),
-                      let w = Double(pos[2].text), let h = Double(pos[3].text) {
+        if args["x"] == nil {
+            if pos.count >= 4,
+               let x = Double(pos[0].text), let y = Double(pos[1].text),
+               let w = Double(pos[2].text), let h = Double(pos[3].text) {
                 args["x"] = x
                 args["y"] = y
                 args["width"] = w
@@ -1124,7 +1075,7 @@ public struct SkydiveWireStreamParser: Sendable {
             }
         }
 
-        guard args["element_id"] != nil || (args["x"] != nil && args["y"] != nil) else { return nil }
+        guard args["x"] != nil && args["y"] != nil else { return nil }
         return makeTool(rawLine: rawLine, verb: "highlight", toolName: "highlight", args: args)
     }
 
@@ -1415,14 +1366,6 @@ public struct SkydiveWireStreamParser: Sendable {
         return remainder.replacingOccurrences(of: "\\n", with: "\n")
     }
 
-    private static func parseElementID(_ raw: String) -> Int? {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.hasPrefix("#") {
-            return Int(trimmed.dropFirst())
-        }
-        return nil
-    }
-
     private static func parseCoordPair(_ raw: String) -> (x: Double, y: Double)? {
         let cleaned = raw.trimmingCharacters(in: CharacterSet(charactersIn: "()[] "))
         let parts = cleaned.split(separator: ",")
@@ -1465,7 +1408,7 @@ public enum SkydiveWire {
     /// Complete set of executor tool names reachable via `SkydiveWireStreamParser`.
     /// Must stay 100% aligned with `AgentSession.supportedToolNames`.
     public static let supportedToolNames: Set<String> = [
-        "see_screen", "recall_screen", "zoom", "inspect_ui",
+        "see_screen", "recall_screen", "zoom",
         "click", "hover", "type_text", "press_keys", "scroll", "drag",
         "read_clipboard", "write_clipboard",
         "open_app", "open_url", "list_windows", "focus_window", "wait",
@@ -1476,23 +1419,23 @@ public enum SkydiveWire {
         "task_create", "task_update", "task_complete", "task_list"
     ]
 
-    /// Crisp line-DSL specification covering all 33 executor tools in `.wire` mode.
+    /// Crisp pure-vision line-DSL specification covering all 32 executor tools in `.wire` mode.
     public static func wireSystemPromptSection() -> String {
         """
         [SKYDIVE-WIRE v1 PROTOCOL]
         ONE command per line — no JSON, no markdown fences, no prose outside `say`.
 
         VERBS:
-        - click x y | click #id [button=right count=2 mod=cmd+shift] | double_click | right_click | hover x y (`move`)
+        - click x y [button=right count=2 mod=cmd+shift] | double_click x y | right_click x y | hover x y (`move`)
         - type "text" [submit=true] | type_submit "text" | hotkey cmd+e | press return [repeat=2]
         - read_clipboard | write_clipboard "text" (use + `hotkey cmd+v` for long/Unicode text)
         - scroll dy=400 [dx=0 at=x,y] (dy > 0 scrolls down, dy < 0 scrolls up; dx > 0 right, dx < 0 left) | drag x1 y1 x2 y2
         - open_app "App" | open_url "https://..." | list_windows ["App"] | focus_window "App" [title="sub" index=0] | wait 250
-        - see_screen (1600px) | zoom x y w h (1600px ROI) | inspect_ui ["App"]
+        - see_screen (1600px) | zoom x y w h (1600px ROI)
         - recall_screen list [filter] | #3 #4 | 3-6 | last 10m [filter] | HH:MM:SS HH:MM:SS [filter]
         - draw_shape circle x y r | rect x y w h | arrow/line x1 y1 x2 y2 | polyline points="x1,y1;..." [closed=true smooth=true color=... line_width=4 fill_opacity=0.15 label="..." clear_existing=false]
         - scale_shapes <factor> [dx=<n> dy=<n>] (0.25–4.0) | undo_shape | clear_shapes
-        - highlight x y w h caption="..." | #id | clear_highlights | clear_annotations | show_card title="..." body="..." [badge="INSIGHT"] | clear_cards
+        - highlight x y w h caption="..." | clear_highlights | clear_annotations | show_card title="..." body="..." [badge="INSIGHT"] | clear_cards
         - style_answer [color=red|...|#RRGGBB] [size=small|normal|medium|large|xlarge|12..72] [scale=0.25..4.0] [bold=true|false] [reset=true] [text="..."]
         - read_memory [notes.md|memory.md|preferences.md] | patch_memory file=notes.md content="..." [mode=append|replace]
         - task_create "标题" [state=active|queued|waiting_input description="..." pending_input_prompt="..." preempt_current=true] | task_update <id> [...] | task_complete [<id>] [state=done|failed|cancelled summary="..."] | task_list [include_completed=true]
@@ -1505,7 +1448,7 @@ public enum SkydiveWire {
         - FLOATING HUD & CANVAS OVERLAYS: `say` pills & `draw_shape` float over screen (excluded from screenshots; see user `[Visible ...]`). Restyle text via `style_answer` + `done`; resize/move drawings via `scale_shapes` + `done`; prefer open space for sketches.
         - HISTORICAL RECALL (ZERO SWITCHING): For previously viewed content, NEVER switch apps first — answer from context or call `recall_screen`.
         - NEVER emit `see_screen` immediately after `open_app`, `wait`, or another action. For overview queries (calendars, lists, tables), read directly from full-screen or `zoom` screenshots.
-        - NEVER emit `done` in the same response as `see_screen`, `recall_screen`, `zoom`, `inspect_ui`, `wait`, `read_memory`, `read_clipboard`, `list_windows`, or `task_list`.
+        - NEVER emit `done` in the same response as `see_screen`, `recall_screen`, `zoom`, `wait`, `read_memory`, `read_clipboard`, `list_windows`, or `task_list`.
         - Tasks (`[Task State Snapshot]`): preempt via `task_create`, park incomplete sends/deletes in `waiting_input`, never let chitchat overwrite open tasks, mark `cancelled` only on explicit cancel, call `task_complete` when done.
         """
     }

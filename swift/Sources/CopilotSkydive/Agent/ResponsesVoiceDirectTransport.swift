@@ -99,19 +99,13 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
         )
     }
 
-    /// Resolves dynamic dual-speed reasoning effort via `ResponsesClient.recommendedEffort(...)`.
-    /// Escalates to at least `.low` when retrying / recovering from an error or handling multi-step planning,
-    /// and returns to `base` (default `.none`) for straightforward steps.
+    /// Resolves dynamic reasoning effort: `.none` by default, escalating to at least `.low` on retry/failure.
     public static func evaluateEffort(
         base: ResponsesReasoningEffort,
-        isRetry: Bool,
-        multiStepHint: Bool
+        isRetry: Bool
     ) -> ResponsesReasoningEffort {
-        let recommended = ResponsesClient.recommendedEffort(
-            isRetry: isRetry,
-            multiStepHint: multiStepHint
-        )
-        if isRetry || multiStepHint {
+        let recommended = ResponsesClient.recommendedEffort(isRetry: isRetry)
+        if isRetry {
             return effortRank(recommended) > effortRank(base) ? recommended : base
         }
         return base
@@ -147,55 +141,6 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
             return true
         }
         return false
-    }
-
-    /// Detects explicit multi-step planning cues in the raw user request portion (ignoring `[Frontmost app: ...]` scaffolding).
-    public static func containsMultiStepPlanningHint(_ enrichedOrRawText: String) -> Bool {
-        let userPortion = extractUserRequestPortion(from: enrichedOrRawText).lowercased()
-        guard !userPortion.isEmpty else { return false }
-
-        let cnCues = [
-            "然后", "接着", "再帮我", "第一步", "第二步", "分步骤",
-            "规划", "计划", "对比", "总结所有", "批量", "并发送", "并保存"
-        ]
-        if cnCues.contains(where: { userPortion.contains($0) }) {
-            return true
-        }
-        if userPortion.contains("先") && userPortion.contains("再") {
-            return true
-        }
-
-        let enCues = [
-            "and then", "step by step", "after that", "multi-step"
-        ]
-        if enCues.contains(where: { userPortion.contains($0) }) {
-            return true
-        }
-        if userPortion.contains("first ") && userPortion.contains("then ") {
-            return true
-        }
-        if userPortion.contains("compare ") && userPortion.contains("and ") {
-            return true
-        }
-        return false
-    }
-
-    private static func extractUserRequestPortion(from text: String) -> String {
-        if let range = text.range(of: "User request:", options: .backwards) {
-            return String(text[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        // Strip leading `[Frontmost app: ...]` tag when present on a single-line prompt.
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.hasPrefix("[Frontmost app:"), let closeBracket = trimmed.firstIndex(of: "]") {
-            let after = trimmed.index(after: closeBracket)
-            let remainder = String(trimmed[after...]).trimmingCharacters(in: .whitespacesAndNewlines)
-            if let lastLine = remainder.components(separatedBy: .newlines).last,
-               !lastLine.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                return lastLine.trimmingCharacters(in: .whitespacesAndNewlines)
-            }
-            return remainder
-        }
-        return trimmed
     }
 
     // MARK: - RealtimeTransport Conformance
@@ -255,12 +200,10 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
     ) async throws {
         if text.hasPrefix("[WIRE_RESULTS]") {
             let isRetry = Self.containsFailureOrRetrySignal(text) || lastTurnFailed
-            let effort = Self.evaluateEffort(base: baseReasoningEffort, isRetry: isRetry, multiStepHint: false)
+            let effort = Self.evaluateEffort(base: baseReasoningEffort, isRetry: isRetry)
             await applyEffort(effort)
         } else {
-            let isRetry = lastTurnFailed
-            let multiStep = Self.containsMultiStepPlanningHint(text)
-            let effort = Self.evaluateEffort(base: baseReasoningEffort, isRetry: isRetry, multiStepHint: multiStep)
+            let effort = Self.evaluateEffort(base: baseReasoningEffort, isRetry: lastTurnFailed)
             await applyEffort(effort)
         }
         try await responsesClient.sendUserText(text, attachedImages: attachedImages, triggerResponse: triggerResponse)
@@ -275,8 +218,7 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
     }
 
     public func createResponse() async throws {
-        let isRetry = lastTurnFailed
-        let effort = Self.evaluateEffort(base: baseReasoningEffort, isRetry: isRetry, multiStepHint: false)
+        let effort = Self.evaluateEffort(base: baseReasoningEffort, isRetry: lastTurnFailed)
         await applyEffort(effort)
         try await responsesClient.createResponse()
     }

@@ -216,7 +216,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         var parser = SkydiveWireStreamParser()
         let stream = """
         say "正在切到周四"
-        click #12
+        click 0.25 0.50
         click 440 280
         done "已切好"
         """
@@ -237,7 +237,8 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
 
         let cmd1 = try XCTUnwrap(emittedAtIndex[1].1.toolCall)
         XCTAssertEqual(cmd1.toolName, "click")
-        XCTAssertEqual(cmd1.args["element_id"] as? Int, 12)
+        XCTAssertEqual(cmd1.args["x"] as? Double, 0.25)
+        XCTAssertEqual(cmd1.args["y"] as? Double, 0.50)
 
         let cmd2 = try XCTUnwrap(emittedAtIndex[2].1.toolCall)
         XCTAssertEqual(cmd2.toolName, "click")
@@ -257,10 +258,10 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             "# this is a comment line\n",
             "// another comment\n",
             "   \n",
-            "- click #12\n",
+            "- click 0.25 0.50\n",
             "1. click 610 420 button=right count=2 mod=cmd+shift\n",
             "double_click 320 240\n",
-            "right_click #7\n",
+            "right_click 0.7 0.3\n",
             "type \"你好，\\\"Copilot\\\"\\n第二行\" submit=true\n",
             "type_submit '会议纪要'\n",
             "hotkey cmd+e\n",
@@ -271,7 +272,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             "open_app \"Microsoft Teams\"\n",
             "open_url \"https://example.com/calendar\"\n",
             "wait 250\n",
-            "inspect_ui \"Microsoft Teams\"\n",
+            "list_windows \"Microsoft Teams\"\n",
             "highlight 320 240 label=\"看这里\"\n",
             "clear_annotations\n",
             "say \"面向用户的简短中文回复\"\n",
@@ -288,10 +289,11 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
 
         XCTAssertEqual(all.count, 20)
 
-        // 0: click #12
+        // 0: click 0.25 0.50
         let c0 = try XCTUnwrap(all[0].toolCall)
         XCTAssertEqual(c0.toolName, "click")
-        XCTAssertEqual(c0.args["element_id"] as? Int, 12)
+        XCTAssertEqual(c0.args["x"] as? Double, 0.25)
+        XCTAssertEqual(c0.args["y"] as? Double, 0.50)
 
         // 1: click 610 420 button=right count=2 mod=cmd+shift
         let c1 = try XCTUnwrap(all[1].toolCall)
@@ -309,10 +311,11 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         XCTAssertEqual(c2.args["y"] as? Double, 240)
         XCTAssertEqual(c2.args["count"] as? Int, 2)
 
-        // 3: right_click #7
+        // 3: right_click 0.7 0.3
         let c3 = try XCTUnwrap(all[3].toolCall)
         XCTAssertEqual(c3.toolName, "click")
-        XCTAssertEqual(c3.args["element_id"] as? Int, 7)
+        XCTAssertEqual(c3.args["x"] as? Double, 0.7)
+        XCTAssertEqual(c3.args["y"] as? Double, 0.3)
         XCTAssertEqual(c3.args["button"] as? String, "right")
 
         // 4: type with Chinese, escaped quotes, \n, submit=true
@@ -368,9 +371,9 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         XCTAssertEqual(c13.toolName, "wait")
         XCTAssertEqual(c13.args["seconds"] as? Double ?? -1, 0.25, accuracy: 0.001)
 
-        // 14: inspect_ui "Microsoft Teams"
+        // 14: list_windows "Microsoft Teams"
         let c14 = try XCTUnwrap(all[14].toolCall)
-        XCTAssertEqual(c14.toolName, "inspect_ui")
+        XCTAssertEqual(c14.toolName, "list_windows")
         XCTAssertEqual(c14.args["app"] as? String, "Microsoft Teams")
 
         // 15 & 16: highlight & clear_annotations
@@ -476,14 +479,14 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         XCTAssertEqual(snapshotAfterFirst[0].1["name"] as? String, "Microsoft Teams")
 
         // 3. Stream second command -> also executes mid-stream BEFORE `.responseDone`!
-        session.dispatchEventForTesting(.assistantTextDelta("click #12\n"))
+        session.dispatchEventForTesting(.assistantTextDelta("hotkey cmd+e\n"))
         await fulfillment(of: [secondToolExecuted], timeout: 2.0)
 
         // Raw DSL lines must NEVER leak into user-visible `streamingAnswer`, even if `.assistantTextDone` arrives.
-        session.dispatchEventForTesting(.assistantTextDone("say \"正在打开 Teams\"\nopen_app \"Microsoft Teams\"\nclick #12\n"))
+        session.dispatchEventForTesting(.assistantTextDone("say \"正在打开 Teams\"\nopen_app \"Microsoft Teams\"\nhotkey cmd+e\n"))
         XCTAssertEqual(state.streamingAnswer, "正在打开 Teams")
         XCTAssertFalse(state.streamingAnswer.contains("open_app"))
-        XCTAssertFalse(state.streamingAnswer.contains("click"))
+        XCTAssertFalse(state.streamingAnswer.contains("hotkey"))
 
         // 4. Now emit `.responseDone` (without `done` command) -> continuation must send ONE `[WIRE_RESULTS]` turn with screenshot!
         session.dispatchEventForTesting(.responseDone)
@@ -499,7 +502,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         XCTAssertTrue(continuation.triggerResponse)
         XCTAssertTrue(continuation.text.hasPrefix("[WIRE_RESULTS]"))
         XCTAssertTrue(continuation.text.contains("open_app"))
-        XCTAssertTrue(continuation.text.contains("click"))
+        XCTAssertTrue(continuation.text.contains("press_keys"))
         XCTAssertNotNil(continuation.attachedJPEG, "Wire continuation should attach the latest screenshot")
 
         // 5. Round 2 emits `say` + non-newline-terminated `done` -> `.responseDone` flushes `done` and stops cleanly!
@@ -742,9 +745,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             captureFrameHook: { _ in freshFrame },
             audioStartHook: {},
             frontmostAppHook: { (name: "Microsoft Teams", bundleID: "com.microsoft.teams2", pid: 7777) },
-            inspectUIHook: { _, _, _ in
-                [UIElementInfo(id: 1, role: "AXButton", label: "Search", value: "", frame: CGRect(x: 120, y: 80, width: 100, height: 32))]
-            }
+            listWindowsHook: { [] }
         )
 
         // Response 1: `see_screen` + premature `done` in the SAME response.
@@ -765,9 +766,9 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         XCTAssertFalse(state.streamingAnswer.contains("提前结束屏幕"), "Premature done summary must NOT surface to HUD")
         XCTAssertEqual(session.wireIgnoredDoneAfterObservationCount, 1)
 
-        // Response 2: `inspect_ui` + premature `done` in the SAME response.
+        // Response 2: `list_windows` + premature `done` in the SAME response.
         session.dispatchEventForTesting(.responseCreated)
-        session.dispatchEventForTesting(.assistantTextDelta("inspect_ui\ndone \"提前结束控件\"\n"))
+        session.dispatchEventForTesting(.assistantTextDelta("list_windows\ndone \"提前结束窗口\"\n"))
         session.dispatchEventForTesting(.responseDone)
 
         for _ in 0..<60 {
@@ -775,11 +776,11 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             try await Task.sleep(nanoseconds: 20_000_000)
         }
 
-        let continuationsAfterInspect = await transport.userTexts
-        XCTAssertEqual(continuationsAfterInspect.count, 2, "inspect_ui + done must ignore done and dispatch [WIRE_RESULTS] continuation")
-        XCTAssertTrue(continuationsAfterInspect[1].text.contains("inspect_ui"))
-        XCTAssertNotNil(continuationsAfterInspect[1].attachedJPEG)
-        XCTAssertFalse(state.streamingAnswer.contains("提前结束控件"), "Premature done summary must NOT surface to HUD")
+        let continuationsAfterList = await transport.userTexts
+        XCTAssertEqual(continuationsAfterList.count, 2, "list_windows + done must ignore done and dispatch [WIRE_RESULTS] continuation")
+        XCTAssertTrue(continuationsAfterList[1].text.contains("list_windows"))
+        XCTAssertNotNil(continuationsAfterList[1].attachedJPEG)
+        XCTAssertFalse(state.streamingAnswer.contains("提前结束窗口"), "Premature done summary must NOT surface to HUD")
         XCTAssertEqual(session.wireIgnoredDoneAfterObservationCount, 2)
 
         // Response 3: clean `say` + `done` with NO observation commands -> completes normally without continuation.
@@ -813,8 +814,8 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         let wireSpec = SkydiveWire.wireSystemPromptSection()
         XCTAssertTrue(wireSpec.contains("see_screen"))
         XCTAssertTrue(wireSpec.contains("zoom x y w h"))
-        XCTAssertTrue(wireSpec.contains("inspect_ui"))
-        XCTAssertTrue(wireSpec.contains("NEVER emit `done` in the same response as `see_screen`, `recall_screen`, `zoom`, `inspect_ui`, `wait`, `read_memory`, `read_clipboard`, `list_windows`, or `task_list`"))
+        XCTAssertFalse(wireSpec.contains("inspect_ui"))
+        XCTAssertTrue(wireSpec.contains("NEVER emit `done` in the same response as `see_screen`, `recall_screen`, `zoom`, `wait`, `read_memory`, `read_clipboard`, `list_windows`, or `task_list`"))
         XCTAssertTrue(wireSpec.contains("HISTORICAL RECALL (ZERO SWITCHING)"))
         XCTAssertTrue(wireSpec.contains("NEVER emit `see_screen` immediately after `open_app`, `wait`, or another action"))
         XCTAssertTrue(wireSpec.contains("For overview queries (calendars, lists, tables)"))
@@ -1175,7 +1176,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
     func testWireObservationGuardIncludesWaitReadMemoryAndTaskList() async throws {
         XCTAssertEqual(
             AgentSession.wireObservationTools,
-            ["see_screen", "recall_screen", "inspect_ui", "zoom", "wait", "read_memory", "read_clipboard", "list_windows", "task_list"]
+            ["see_screen", "recall_screen", "zoom", "wait", "read_memory", "read_clipboard", "list_windows", "task_list"]
         )
 
         let freshFrame = try makeCapturedFrame(width: 640, height: 400, r: 230, g: 240, b: 250, thumbByte: 160)
@@ -1235,8 +1236,8 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         XCTAssertEqual(session.wireIgnoredDoneAfterObservationCount, 3)
     }
 
-    func testWireParserCoversAll33ExecutorToolsAndNewVerbs() throws {
-        XCTAssertEqual(AgentSession.supportedToolNames.count, 33)
+    func testWireParserCoversAll32ExecutorToolsAndNewVerbs() throws {
+        XCTAssertEqual(AgentSession.supportedToolNames.count, 32)
         XCTAssertEqual(
             SkydiveWire.supportedToolNames,
             AgentSession.supportedToolNames,
@@ -1247,7 +1248,6 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             "see_screen": "see_screen",
             "recall_screen": "recall_screen last 10m Teams",
             "zoom": "zoom 0.25 0.25 0.5 0.5",
-            "inspect_ui": "inspect_ui \"Finder\"",
             "click": "click 0.5 0.5",
             "hover": "hover 0.4 0.3",
             "type_text": "type \"hello world\" submit=true",
@@ -1264,7 +1264,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             "show_card": "show_card title=\"标题\" body=\"内容\"",
             "clear_cards": "clear_cards",
             "style_answer": "style_answer color=red size=36 bold=true",
-            "highlight": "highlight #12",
+            "highlight": "highlight 0.5 0.5 0.2 0.1 caption=\"关注\"",
             "clear_highlights": "clear_highlights",
             "clear_annotations": "clear_annotations",
             "draw_shape": "draw_shape circle 0.5 0.5 120 color=red label=\"红圈\"",
@@ -1300,14 +1300,15 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             }
         }
 
-        // Verify `move` alias maps to `hover` tool with both coordinates and #id.
-        if case .tool(_, let verb, let name, let argsJSON) = SkydiveWireStreamParser.parseLine("move #9") {
+        // Verify `move` alias maps to `hover` tool with coordinates.
+        if case .tool(_, let verb, let name, let argsJSON) = SkydiveWireStreamParser.parseLine("move 0.45 0.55") {
             XCTAssertEqual(verb, "move")
             XCTAssertEqual(name, "hover")
             let args = try parseJSONObject(argsJSON)
-            XCTAssertEqual(args["element_id"] as? Int, 9)
+            XCTAssertEqual(args["x"] as? Double, 0.45)
+            XCTAssertEqual(args["y"] as? Double, 0.55)
         } else {
-            XCTFail("move #9 alias failed to parse")
+            XCTFail("move 0.45 0.55 alias failed to parse")
         }
 
         // Verify detailed parsing of the newly added Wire verbs including smooth polyline.
@@ -1604,14 +1605,6 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             audioStartHook: {},
             dockCheckHook: { _ in false },
             clickActionHook: { _, _, _, _ in },
-            popoverExcerptHook: { pt, _ in
-                if pt.x < 350 {
-                    return "周三评审 | Organizer: Alice"
-                } else if pt.x > 650 {
-                    return "周四站会 | Organizer: Bob"
-                }
-                return nil
-            },
             frontmostAppHook: { ("Microsoft Teams", "com.microsoft.teams2", 404) },
             lumaChangedHook: {
                 let idx = lumaIdx.withLock { v -> Int in
@@ -1642,8 +1635,6 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         XCTAssertTrue(cont.attachedImages[0].caption?.contains("[Step 1 screenshot after: click 0.25 0.40]") == true)
         XCTAssertTrue(cont.attachedImages[1].caption?.contains("[Step 3 screenshot after: click 0.75 0.40]") == true)
         XCTAssertTrue(cont.text.contains("2 step screenshots are attached in chronological order"))
-        XCTAssertTrue(cont.text.contains("周三评审 | Organizer: Alice"), "Step 1 popover_text must be included in [WIRE_RESULTS]")
-        XCTAssertTrue(cont.text.contains("周四站会 | Organizer: Bob"), "Step 3 popover_text must be included in [WIRE_RESULTS]")
     }
 
     func testScreenHistoryArchiveIndexingQueriesUniformSamplingAndPruneMarkers() throws {
@@ -1808,9 +1799,6 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             clickActionHook: { _, _, _, _ in
                 clickCalls.withLock { $0 += 1 }
             },
-            popoverExcerptHook: { _, _ in
-                "周三 14:00 AI Review | Organizer: David Chen"
-            },
             frontmostAppHook: { currentApp.withLock { $0 } },
             frontmostWindowTitleHook: { _ in currentTitle.withLock { $0 } },
             openAppHook: { _ in
@@ -1833,7 +1821,6 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         XCTAssertEqual(teamsEntry.seq, 1)
         XCTAssertEqual(teamsEntry.app, "Microsoft Teams")
         XCTAssertEqual(teamsEntry.windowTitle, "Calendar")
-        XCTAssertTrue(teamsEntry.hint.contains("David Chen"))
 
         // Phase 2: User moved to Google Chrome for later browsing
         currentApp.withLock { $0 = ("Google Chrome", "com.google.Chrome", 602) }
@@ -1862,7 +1849,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         let listContinuation = (await transport.userTexts)[2]
         XCTAssertTrue(listContinuation.attachedImages.isEmpty, "recall_screen list must NOT attach images or trigger a fresh screenshot")
         XCTAssertTrue(listContinuation.text.contains("Microsoft Teams"))
-        XCTAssertTrue(listContinuation.text.contains("David Chen"))
+        XCTAssertTrue(listContinuation.text.contains("Calendar"))
         XCTAssertEqual(captureCalls.withLock { $0 }, capturesBeforeRecall, "recall_screen list must NOT capture screen")
         XCTAssertEqual(clickCalls.withLock { $0 }, clicksBeforeRecall)
         XCTAssertEqual(openAppCalls.withLock { $0 }, opensBeforeRecall)

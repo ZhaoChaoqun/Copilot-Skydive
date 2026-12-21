@@ -578,7 +578,7 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
 
         let captureCount = ThreadSafeBox<Int>(0)
         let clickedPoints = ThreadSafeBox<[CGPoint]>([])
-        let toolRecords = ThreadSafeBox<[EvalToolCallRecord]>([])
+        let toolRecords = ThreadSafeBox<[ToolExecutionRecord]>([])
         let prewarmCapturedExp = expectation(description: "Speculative pre-capture runs on intermediateHypothesis")
         let turnDoneExp = expectation(description: "Turn completes after wire click + say + done")
 
@@ -812,7 +812,7 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
         await mockSTT.emit(.completed(itemID: "t2", transcript: "看看右上角是什么"))
         await fulfillment(of: [turn2Done], timeout: 5.0)
 
-        // Turn 3: multi-step planning command -> escalates to "low"
+        // Turn 3: normal command stays at fast "none" (no brittle keyword-based effort escalation)
         await mockSTT.emit(.completed(itemID: "t3", transcript: "先整理桌面然后帮我总结并保存"))
         await fulfillment(of: [turn3Done], timeout: 5.0)
 
@@ -825,8 +825,8 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
         }
         XCTAssertEqual(
             efforts,
-            ["none", "low", "none", "low"],
-            "Expected dynamic dual-speed effort sequence: fast none -> retry low -> fast none -> multi-step low"
+            ["none", "low", "none", "none"],
+            "Expected retry-driven effort sequence: fast none -> retry low -> fast none -> fast none"
         )
 
         // Verify Request 2's outbound continuation image actually carried the red crosshair at (640, 360)
@@ -839,7 +839,7 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
         let records = try readTelemetryRecords(from: eventsURL)
         let usageEvents = records.filter { ($0["name"] as? String) == "responses.usage" }
         XCTAssertEqual(usageEvents.count, 4)
-        XCTAssertEqual(usageEvents.compactMap { $0["reasoning_effort"] as? String }, ["none", "low", "none", "low"])
+        XCTAssertEqual(usageEvents.compactMap { $0["reasoning_effort"] as? String }, ["none", "low", "none", "none"])
         XCTAssertEqual(usageEvents.compactMap { $0["reasoning_tokens"] as? Int }, [0, 18, 0, 15])
     }
 
@@ -1473,10 +1473,10 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
         XCTAssertEqual(state.statusText, "已达步数上限")
     }
 
-    // MARK: - 10. Unified End-of-Batch Fresh Screenshot & `inspect_ui` Fresh Full-Screen Capture
+    // MARK: - 10. Unified End-of-Batch Fresh Screenshot When Batch Has No Post-Action Image
 
     @MainActor
-    func testWireContinuationCapturesFreshFrameWhenBatchHasNoPostActionImageAndInspectUICapturesFresh() async throws {
+    func testWireContinuationCapturesFreshFrameWhenBatchHasNoPostActionImage() async throws {
         let cfg = EnvConfig(values: [
             "SKYDIVE_BACKEND": "responses-direct",
             "AZURE_OPENAI_ENDPOINT": "https://demo-responses.cognitiveservices.azure.com",
@@ -1488,7 +1488,7 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
         let scripts: [[String]] = [
             try makeWireSSEScript(
                 responseID: "resp_fresh_1",
-                deltas: ["inspect_ui\n"],
+                deltas: ["list_windows\n"],
                 inputTokens: 900,
                 cachedTokens: 0,
                 outputTokens: 8,
@@ -1534,10 +1534,9 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
         let frame1 = try makeCapturedFrame(r: 250, g: 250, b: 250, thumbByte: 30)
         let frame2 = try makeCapturedFrame(r: 200, g: 120, b: 60, thumbByte: 90)
         let frame3 = try makeCapturedFrame(r: 50, g: 180, b: 100, thumbByte: 150)
-        let frame4 = try makeCapturedFrame(r: 40, g: 90, b: 230, thumbByte: 210)
-        let frames = [frame1, frame2, frame3, frame4]
+        let frames = [frame1, frame2, frame3]
         let captureCalls = ThreadSafeBox<[(index: Int, fresh: Bool)]>([])
-        let doneExp = expectation(description: "inspect_ui + task_list continuations complete with fresh screenshots")
+        let doneExp = expectation(description: "list_windows + task_list continuations complete with fresh screenshots")
 
         let state = AppState()
         let store = try TaskStore(inMemory: true)
@@ -1559,9 +1558,7 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
             },
             frontmostAppHook: { ("Finder", "com.apple.finder", 100) },
             activeWindowHook: { _ in CGRect(x: 0, y: 0, width: 1280, height: 720) },
-            inspectUIHook: { _, _, _ in
-                [UIElementInfo(id: 1, role: "AXButton", label: "Send", value: "", frame: CGRect(x: 100, y: 100, width: 80, height: 28))]
-            }
+            listWindowsHook: { [] }
         )
         session.onTurnCompleted = { _, _ in
             doneExp.fulfill()
@@ -1570,33 +1567,19 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
         await session.wireRealtimeEventsForTesting()
         try await composite.connect()
 
-        await mockSTT.emit(.completed(itemID: "fresh_batch", transcript: "看看界面和任务列表"))
+        await mockSTT.emit(.completed(itemID: "fresh_batch", transcript: "看看窗口和任务列表"))
         await fulfillment(of: [doneExp], timeout: 5.0)
 
-        // Capture sequence:
-        // [0] Initial voice turn -> frame1
-        // [1] inspect_ui -> MUST pass fresh: true -> frame2
-        // [2] dispatchWireContinuation after inspect_ui (postJPEG == nil) -> MUST pass fresh: true -> frame3
-        // [3] dispatchWireContinuation after task_list (postJPEG == nil) -> MUST pass fresh: true -> frame4
         let calls = captureCalls.get()
-        XCTAssertEqual(calls.count, 4, "Expected 4 captures (initial, inspect_ui, continuation1, continuation2), got \(calls)")
-        XCTAssertTrue(calls[1].fresh, "inspect_ui must capture fresh: true")
-        XCTAssertTrue(calls[2].fresh, "dispatchWireContinuation after inspect_ui must capture fresh: true")
-        XCTAssertTrue(calls[3].fresh, "dispatchWireContinuation after task_list must capture fresh: true")
+        XCTAssertEqual(calls.count, 3, "Expected 3 captures (initial, continuation1, continuation2), got \(calls)")
+        XCTAssertTrue(calls[1].fresh, "dispatchWireContinuation after list_windows must capture fresh: true")
+        XCTAssertTrue(calls[2].fresh, "dispatchWireContinuation after task_list must capture fresh: true")
 
         let bodies = try await recorder.decodedBodies()
         XCTAssertEqual(bodies.count, 3)
         XCTAssertEqual(extractLastInputImageJPEG(from: bodies[0]), frame1.jpegData)
-        XCTAssertEqual(
-            extractLastInputImageJPEG(from: bodies[1]),
-            frame3.jpegData,
-            "inspect_ui continuation must attach newly captured live frame3, never stale frame1"
-        )
-        XCTAssertEqual(
-            extractLastInputImageJPEG(from: bodies[2]),
-            frame4.jpegData,
-            "task_list continuation must attach newly captured live frame4, never stale frame3"
-        )
+        XCTAssertEqual(extractLastInputImageJPEG(from: bodies[1]), frame2.jpegData)
+        XCTAssertEqual(extractLastInputImageJPEG(from: bodies[2]), frame3.jpegData)
     }
 
     // MARK: - 11. Fail-Fast Wire Batch Truncation After Failed Command & Telemetry

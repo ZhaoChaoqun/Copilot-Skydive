@@ -1,23 +1,6 @@
 import AppKit
+import CopilotSkydive
 import Foundation
-
-public enum AppLifecycle {
-    /// Regular activation policy so Copilot Skydive appears in the macOS Dock (matching native ChatGPT Skydive),
-    /// while non-activating floating panels + `ExternalAppTracker` keep focus on the user's active external app.
-    public static let activationPolicy: NSApplication.ActivationPolicy = .regular
-
-    @MainActor
-    public static func handleDockReopen(state: AppState, composerPanel: ComposerPanelController) {
-        if !composerPanel.isPanelVisible {
-            composerPanel.show()
-        } else if !state.isExpanded {
-            state.isExpanded = true
-            composerPanel.show()
-        } else {
-            composerPanel.show()
-        }
-    }
-}
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
@@ -31,41 +14,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var permissionsWindow: PermissionsWindowController!
 
     private var demoVariant: String?
-    private var evalOptions: EvalCLIOptions?
-    private var evalIsolatedStorage: EvalIsolatedStorage?
 
-    init(demoVariant: String?, evalOptions: EvalCLIOptions?) {
+    init(demoVariant: String?) {
         self.demoVariant = demoVariant
-        self.evalOptions = evalOptions
         super.init()
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        // In automated --eval mode, stay .accessory so launching the runner never steals focus
-        // from the target desktop app under test; otherwise use .regular for normal Dock UX.
-        NSApp.setActivationPolicy(evalOptions != nil ? .accessory : AppLifecycle.activationPolicy)
+        NSApp.setActivationPolicy(AppLifecycle.activationPolicy)
         ExternalAppTracker.shared.startObserving()
 
-        if evalOptions != nil {
-            do {
-                let isolated = try EvalRunner.makeIsolatedStorage()
-                evalIsolatedStorage = isolated
-                session = AgentSession(
-                    state: state,
-                    config: .shared,
-                    taskStore: isolated.taskStore,
-                    vfsMemory: isolated.vfsMemory
-                )
-            } catch {
-                let msg = "[CopilotSkydive Eval] Failed to initialize isolated eval storage: \(error.localizedDescription)\n"
-                if let data = msg.data(using: .utf8) {
-                    FileHandle.standardError.write(data)
-                }
-                exit(2)
-            }
-        } else {
-            session = AgentSession(state: state, config: .shared)
-        }
+        session = AgentSession(state: state, config: .shared)
         composerPanel = ComposerPanelController(state: state)
         canvasPanel = DesktopCanvasPanelController(state: state)
         agentCursorPanel = AgentCursorPanelController(state: state)
@@ -130,48 +89,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         )
 
-        if let evalOptions {
-            canvasPanel.show()
-            // Keep AgentCursorPanel hidden until state.agentCursorVisible becomes true via Combine.
-            if !evalOptions.dryRun {
-                state.refreshPermissions()
-                if state.permissions.screenRecording {
-                    ScreenCaptureManager.shared.warmUp()
-                }
-            }
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                let runner = EvalRunner(
-                    state: self.state,
-                    session: self.session,
-                    composerPanel: self.composerPanel,
-                    options: evalOptions
-                )
-                do {
-                    let report = try await runner.run()
-                    self.session.shutdown()
-                    self.evalIsolatedStorage?.cleanup()
-                    exit(report.failedCases == 0 ? 0 : 1)
-                } catch {
-                    let msg = "[CopilotSkydive Eval] Fatal error: \(error.localizedDescription)\n"
-                    if let data = msg.data(using: .utf8) {
-                        FileHandle.standardError.write(data)
-                    }
-                    self.session.shutdown()
-                    self.evalIsolatedStorage?.cleanup()
-                    exit(2)
-                }
-            }
-            return
-        }
-
         composerPanel.show()
         canvasPanel.show()
-        // Keep AgentCursorPanel hidden at launch; Combine reveals it only while state.agentCursorVisible is true.
 
         if let variant = demoVariant {
             state.applyDemoState(variant: variant)
-            // Also animate gentle breathing audio level in demo mode so Metal shader shines
             Timer.scheduledTimer(withTimeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
                 Task { @MainActor in
                     guard let self, self.state.isDemoMode else { return }
@@ -186,11 +108,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             Task { [weak self] in
                 await self?.session.prewarmAuth()
             }
-            // Warm up ScreenCaptureKit hot stream if Screen Recording is already granted
             if state.permissions.screenRecording {
                 ScreenCaptureManager.shared.warmUp()
             }
-            // Surface permissions guide on first run if core permissions are missing
             if !state.permissions.screenRecording || !state.permissions.accessibility {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
                     self?.permissionsWindow.show()
@@ -227,11 +147,10 @@ private func parseDemoVariant(from args: [String]) -> String? {
 
 let args = CommandLine.arguments
 let demoVariant = parseDemoVariant(from: args)
-let evalOptions = EvalCLIOptions.parse(arguments: args)
 
 MainActor.assumeIsolated {
     let app = NSApplication.shared
-    let delegate = AppDelegate(demoVariant: demoVariant, evalOptions: evalOptions)
+    let delegate = AppDelegate(demoVariant: demoVariant)
     app.delegate = delegate
     app.run()
 }

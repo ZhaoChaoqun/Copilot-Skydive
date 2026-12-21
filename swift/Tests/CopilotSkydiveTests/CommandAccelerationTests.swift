@@ -161,50 +161,22 @@ final class CommandAccelerationTests: XCTestCase {
             try? FileManager.default.removeItem(at: dir)
         }
         tempDirs.removeAll()
-        AXInspector.shared.resetDiffHistory()
-        AXInspector.shared.invalidateCache()
         super.tearDown()
     }
 
-    private func makeTempTelemetryAndStore() throws -> (TelemetryLogger, TaskStore, URL) {
-        let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("skydive-accel-test-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        tempDirs.append(dir)
-        let telemetry = TelemetryLogger(
-            directory: dir,
-            enabledOverride: true,
-            keepTextOverride: true,
-            saveScreenshotsOverride: false
-        )
-        let store = try TaskStore(path: dir.appendingPathComponent("tasks.sqlite3"))
-        return (telemetry, store, dir)
-    }
+    // MARK: 1. Legacy & AX-Tree Tools Purged (Pure-Vision Architecture)
 
-    // MARK: 1. Tool Schemas & System Prompt
-
-    func testInspectUIModeSchemaAndLegacyToolsPurged() {
+    func testLegacyAndAXTreeToolsPurged() {
         let supported = SkydiveWire.supportedToolNames
 
-        // Purged legacy black-box tools
         XCTAssertFalse(supported.contains("run_actions"))
         XCTAssertFalse(supported.contains("menu_action"))
         XCTAssertFalse(supported.contains("manage_windows"))
         XCTAssertFalse(supported.contains("read_text"))
-
-        // inspect_ui supports mode=full / diff / auto in Wire parser
-        var parser = SkydiveWireStreamParser()
-        let cmds = parser.feed("inspect_ui mode=full\n") + parser.finish()
-        XCTAssertEqual(cmds.count, 1)
-        if case .tool(_, _, let name, let argsJSON) = cmds[0] {
-            XCTAssertEqual(name, "inspect_ui")
-            XCTAssertEqual(decodeAccelJSON(argsJSON)?["mode"] as? String, "full")
-        } else {
-            XCTFail("Expected inspect_ui tool command")
-        }
+        XCTAssertFalse(supported.contains("inspect_ui"))
 
         let prompt = ToolSchemas.systemPrompt()
-        XCTAssertTrue(prompt.contains("inspect_ui"))
+        XCTAssertFalse(prompt.contains("inspect_ui"))
     }
 
     // MARK: 4. ClickPacing, Pre-Click Cursor Sleep & SyntheticAppFocusEnforcer
@@ -255,139 +227,5 @@ final class CommandAccelerationTests: XCTestCase {
         XCTAssertTrue(didReactivateSelf)
         let countAfterSelf = await counter.count
         XCTAssertEqual(countAfterSelf, 1)
-    }
-
-    // MARK: 5. AXInspector URL Shortener & AXTreeDiffEngine
-
-    func testURLShortenerCompactsLongAndTrackingURLs() {
-        let longURL = "https://www.google.com/search?q=copilot+skydive+swift&oq=copilot+skydive&sourceid=chrome&ie=UTF-8&utm_source=test&utm_medium=cpc#top"
-        let shortened = AXInspector.shortenURL(longURL)
-        XCTAssertTrue(shortened.hasPrefix("www.google.com/search"))
-        XCTAssertFalse(shortened.contains("utm_source"))
-        XCTAssertFalse(shortened.contains("sourceid=chrome"))
-        XCTAssertLessThan(shortened.count, longURL.count / 2)
-
-        let longPathURL = "https://github.com/ZhaoChaoqun/Copilot-Skydive/blob/main/swift/Sources/CopilotSkydive/Agent/AgentSession.swift"
-        let shortenedPath = AXInspector.shortenURL(longPathURL, maxLength: 48)
-        XCTAssertLessThanOrEqual(shortenedPath.count, 48)
-        XCTAssertTrue(shortenedPath.hasPrefix("github.com/"))
-
-        // Short plain text is untouched
-        XCTAssertEqual(AXInspector.shortenURL("Send message"), "Send message")
-
-        // Mixed label containing an embedded tracking URL compacts only the URL
-        let mixed = "Open https://docs.microsoft.com/en-us/azure/ai-services/speech-service/overview?pivots=programming-language-swift&foo=bar&baz=qux now"
-        let shortenedMixed = AXInspector.shortenURL(mixed)
-        XCTAssertTrue(shortenedMixed.hasPrefix("Open docs.microsoft.com/"))
-        XCTAssertTrue(shortenedMixed.hasSuffix(" now"))
-        XCTAssertFalse(shortenedMixed.contains("pivots="))
-    }
-
-    func testAXTreeDiffEngineDetectsAddedChangedRemovedAndResetsOnPIDSwitch() {
-        let engine = AXTreeDiffEngine()
-
-        let baseElements: [UIElementInfo] = [
-            UIElementInfo(id: 1, role: "AXButton", label: "Back", value: "", frame: CGRect(x: 10, y: 40, width: 32, height: 28)),
-            UIElementInfo(id: 2, role: "AXButton", label: "Forward", value: "", frame: CGRect(x: 46, y: 40, width: 32, height: 28)),
-            UIElementInfo(id: 3, role: "AXTextField", label: "Address", value: "github.com", frame: CGRect(x: 90, y: 40, width: 600, height: 28)),
-            UIElementInfo(id: 4, role: "AXButton", label: "Reload", value: "", frame: CGRect(x: 700, y: 40, width: 32, height: 28)),
-            UIElementInfo(id: 5, role: "AXButton", label: "Bookmarks", value: "", frame: CGRect(x: 740, y: 40, width: 80, height: 28)),
-            UIElementInfo(id: 6, role: "AXButton", label: "Settings", value: "", frame: CGRect(x: 830, y: 40, width: 70, height: 28)),
-            UIElementInfo(id: 7, role: "AXButton", label: "Downloads", value: "", frame: CGRect(x: 910, y: 40, width: 80, height: 28)),
-            UIElementInfo(id: 8, role: "AXButton", label: "Extensions", value: "", frame: CGRect(x: 1000, y: 40, width: 80, height: 28)),
-        ]
-
-        // 1) First inspect for PID 500 -> full
-        let first = engine.recordAndRender(pid: 500, elements: baseElements, mode: .auto)
-        XCTAssertEqual(first.format, "full")
-        XCTAssertTrue(first.text.contains("#1 Button \"Back\""))
-
-        // 2) Second inspect for SAME PID 500 with 1 changed, 1 removed, 1 added (3/8 < 60%) -> auto diff
-        let nextElements: [UIElementInfo] = [
-            UIElementInfo(id: 1, role: "AXButton", label: "Back", value: "", frame: CGRect(x: 10, y: 40, width: 32, height: 28)),
-            UIElementInfo(id: 2, role: "AXButton", label: "Forward", value: "", frame: CGRect(x: 46, y: 40, width: 32, height: 28)),
-            UIElementInfo(id: 3, role: "AXTextField", label: "Address", value: "apple.com", frame: CGRect(x: 90, y: 40, width: 600, height: 28)),
-            UIElementInfo(id: 4, role: "AXButton", label: "Reload", value: "", frame: CGRect(x: 700, y: 40, width: 32, height: 28)),
-            UIElementInfo(id: 5, role: "AXButton", label: "Bookmarks", value: "", frame: CGRect(x: 740, y: 40, width: 80, height: 28)),
-            UIElementInfo(id: 6, role: "AXButton", label: "Settings", value: "", frame: CGRect(x: 830, y: 40, width: 70, height: 28)),
-            UIElementInfo(id: 7, role: "AXButton", label: "Downloads", value: "", frame: CGRect(x: 910, y: 40, width: 80, height: 28)),
-            // #8 Extensions (x=1000) removed; #8 Save added at distinct slot (x=1120)
-            UIElementInfo(id: 8, role: "AXButton", label: "Save", value: "", frame: CGRect(x: 1120, y: 40, width: 60, height: 28)),
-        ]
-        let second = engine.recordAndRender(pid: 500, elements: nextElements, mode: .auto)
-        XCTAssertEqual(second.format, "diff")
-        XCTAssertEqual(second.addedCount, 1)
-        XCTAssertEqual(second.changedCount, 1)
-        XCTAssertEqual(second.removedCount, 1)
-        XCTAssertTrue(second.text.contains("+ #8 Button \"Save\""))
-        XCTAssertTrue(second.text.contains("~ #3 TextField \"Address\""))
-        XCTAssertTrue(second.text.contains("- #8 Button \"Extensions\""))
-
-        // 3) Explicit mode=.full forces full listing even on identical PID
-        let forcedFull = engine.recordAndRender(pid: 500, elements: nextElements, mode: .full)
-        XCTAssertEqual(forcedFull.format, "full")
-
-        // 4) Large change (>= 60%) under auto falls back to full
-        let replacedElements: [UIElementInfo] = (1...8).map { i in
-            UIElementInfo(id: i, role: "AXButton", label: "CompletelyNew\(i)", value: "", frame: CGRect(x: CGFloat(i * 50), y: 100, width: 40, height: 28))
-        }
-        let largeDiff = engine.recordAndRender(pid: 500, elements: replacedElements, mode: .auto)
-        XCTAssertEqual(largeDiff.format, "full", "Auto mode must fall back to full when diff >= 60% of elements")
-
-        // 5) PID switch resets to full
-        let switchedPID = engine.recordAndRender(pid: 999, elements: replacedElements, mode: .auto)
-        XCTAssertEqual(switchedPID.format, "full", "PID switch must reset diff baseline and emit full list")
-    }
-
-    @MainActor
-    func testAgentSessionInspectUIIncrementalDiffAndCachePreservation() async throws {
-        let (telemetry, store, _) = try makeTempTelemetryAndStore()
-        let transport = AccelMockTransport()
-        let callIndex = Counter()
-
-        let base: [UIElementInfo] = (1...8).map { i in
-            UIElementInfo(id: i, role: "AXButton", label: "Item \(i)", value: "", frame: CGRect(x: CGFloat(i * 60), y: 80, width: 50, height: 28))
-        }
-        var updatedDraft = base
-        updatedDraft[2] = UIElementInfo(id: 3, role: "AXButton", label: "Item 3", value: "Selected", frame: CGRect(x: 180, y: 80, width: 50, height: 28))
-        let updated = updatedDraft
-
-        let session = AgentSession(
-            state: AppState(),
-            config: EnvConfig(values: [:]),
-            realtime: transport,
-            telemetry: telemetry,
-            taskStore: store,
-            actionGate: ActionGate(),
-            autoSessionRecording: false,
-            captureFrameHook: { _ in makeAccelTestFrame() },
-            frontmostAppHook: { (name: "Safari", bundleID: "com.apple.Safari", pid: 777) },
-            inspectUIHook: { _, _, _ in
-                let idx = await callIndex.increment()
-                return idx == 1 ? base : updated
-            }
-        )
-
-        // First inspect_ui -> format: "full"
-        let out1 = try await runWireInspectUI(on: session, transport: transport, wireLine: "inspect_ui")
-        let r1 = try XCTUnwrap(decodeAccelJSON(out1))
-        XCTAssertEqual(r1["format"] as? String, "full")
-        XCTAssertEqual(r1["count"] as? Int, 8)
-
-        // Second inspect_ui (same PID, 1 changed / 8 total) -> format: "diff"
-        let out2 = try await runWireInspectUI(on: session, transport: transport, wireLine: "inspect_ui")
-        let r2 = try XCTUnwrap(decodeAccelJSON(out2))
-        XCTAssertEqual(r2["format"] as? String, "diff")
-        XCTAssertEqual(r2["changed_count"] as? Int, 1)
-        XCTAssertEqual(r2["added_count"] as? Int, 0)
-        XCTAssertEqual(r2["removed_count"] as? Int, 0)
-        // Full #id cache lookup remains valid even for unchanged elements omitted from diff text
-        XCTAssertEqual(AXInspector.shared.cachedElement(byID: 1)?.label, "Item 1")
-        XCTAssertEqual(AXInspector.shared.cachedElement(byID: 3)?.value, "Selected")
-
-        // Third inspect_ui with explicit mode="full" -> format: "full"
-        let out3 = try await runWireInspectUI(on: session, transport: transport, wireLine: "inspect_ui mode=full")
-        let r3 = try XCTUnwrap(decodeAccelJSON(out3))
-        XCTAssertEqual(r3["format"] as? String, "full")
     }
 }

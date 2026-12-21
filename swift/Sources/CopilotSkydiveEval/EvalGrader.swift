@@ -1,3 +1,4 @@
+import CopilotSkydive
 import Foundation
 
 // MARK: - Deterministic Rule Grader

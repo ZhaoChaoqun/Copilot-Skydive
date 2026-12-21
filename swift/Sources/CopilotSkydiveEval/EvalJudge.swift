@@ -1,3 +1,4 @@
+import CopilotSkydive
 import CoreGraphics
 import Foundation
 import ImageIO
