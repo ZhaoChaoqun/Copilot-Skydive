@@ -6,8 +6,11 @@ import Foundation
 /// Manages the native macOS menu bar status item, dropdown actions, and global/local hotkeys.
 public final class MenuBarController: NSObject {
     private let state: AppState
+    private let config: EnvConfig
     private let onToggleComposer: () -> Void
     private let onFocusText: () -> Void
+
+    public var voiceHotkey: VoiceHotkeySpec { config.voiceHotkey }
 
     private var statusItem: NSStatusItem?
     private var statusHeaderItem: NSMenuItem?
@@ -35,10 +38,12 @@ public final class MenuBarController: NSObject {
     @MainActor
     public init(
         state: AppState,
+        config: EnvConfig = .shared,
         onToggleComposer: @escaping () -> Void,
         onFocusText: @escaping () -> Void
     ) {
         self.state = state
+        self.config = config
         self.onToggleComposer = onToggleComposer
         self.onFocusText = onFocusText
         super.init()
@@ -94,7 +99,7 @@ public final class MenuBarController: NSObject {
         menu.addItem(NSMenuItem.separator())
 
         let voiceItem = NSMenuItem(
-            title: "语音输入：已关闭 (⌥Space)",
+            title: "语音输入：已关闭 (\(config.voiceHotkeyDisplayLabel))",
             action: #selector(handleToggleVoice),
             keyEquivalent: ""
         )
@@ -215,12 +220,13 @@ public final class MenuBarController: NSObject {
         }
 
         statusHeaderItem?.title = "Copilot Skydive · \(statusLabel)"
+        let hotkeyLabel = config.voiceHotkeyDisplayLabel
         if state.isVoiceActive {
             voiceMenuItem?.state = .on
-            voiceMenuItem?.title = state.isMuted ? "语音输入：已开启·静音 (⌥Space)" : "语音输入：已开启 (⌥Space)"
+            voiceMenuItem?.title = state.isMuted ? "语音输入：已开启·静音 (\(hotkeyLabel))" : "语音输入：已开启 (\(hotkeyLabel))"
         } else {
             voiceMenuItem?.state = .off
-            voiceMenuItem?.title = "语音输入：已关闭 (⌥Space)"
+            voiceMenuItem?.title = "语音输入：已关闭 (\(hotkeyLabel))"
         }
         interruptMenuItem?.isEnabled = isActive
     }
@@ -489,20 +495,30 @@ public final class MenuBarController: NSObject {
         )
         guard installStatus == noErr else { return }
 
-        // Option + Space (keyCode 49) -> Toggle Voice
+        // Configurable Voice summon hotkey (default Option + Shift + Space / ⌥⇧Space) -> Toggle Voice
+        let hotkey = config.voiceHotkey
         let voiceID = EventHotKeyID(signature: hotKeySignature, id: voiceHotKeyID)
-        _ = RegisterEventHotKey(
-            UInt32(kVK_Space),
-            UInt32(optionKey),
+        let voiceStatus = RegisterEventHotKey(
+            hotkey.keyCode,
+            hotkey.carbonModifiers,
             voiceID,
             GetApplicationEventTarget(),
             0,
             &voiceHotKeyRef
         )
+        if voiceStatus != noErr {
+            NSLog(
+                "[CopilotSkydive] Warning: RegisterEventHotKey failed for voice hotkey %@ (keyCode=%u, mods=0x%X, OSStatus=%d)",
+                hotkey.displayLabel,
+                hotkey.keyCode,
+                hotkey.carbonModifiers,
+                Int(voiceStatus)
+            )
+        }
 
         // Option + K (keyCode 40) -> Focus Text Composer
         let textID = EventHotKeyID(signature: hotKeySignature, id: textHotKeyID)
-        _ = RegisterEventHotKey(
+        let textStatus = RegisterEventHotKey(
             UInt32(kVK_ANSI_K),
             UInt32(optionKey),
             textID,
@@ -510,6 +526,12 @@ public final class MenuBarController: NSObject {
             0,
             &textHotKeyRef
         )
+        if textStatus != noErr {
+            NSLog(
+                "[CopilotSkydive] Warning: RegisterEventHotKey failed for text hotkey ⌥K (OSStatus=%d)",
+                Int(textStatus)
+            )
+        }
     }
 
     @MainActor

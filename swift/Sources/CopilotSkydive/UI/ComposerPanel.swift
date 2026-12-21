@@ -25,6 +25,91 @@ private final class ComposerFocusCoordinator: ObservableObject {
     }
 }
 
+/// Pure, testable helper for resolving the user's current active display across multi-monitor setups.
+public enum ActiveDisplayResolver {
+    public struct ScreenDescriptor: Equatable, Sendable {
+        public let frame: CGRect
+        public let visibleFrame: CGRect
+
+        public init(frame: CGRect, visibleFrame: CGRect) {
+            self.frame = frame
+            self.visibleFrame = visibleFrame
+        }
+    }
+
+    /// Selects the display containing `mouseLocation` (AppKit bottom-left screen coordinates),
+    /// falling back to `mainScreenIndex` and then `screens.first`.
+    public static func activeScreenIndex(
+        mouseLocation: CGPoint,
+        screens: [ScreenDescriptor],
+        mainScreenIndex: Int? = nil
+    ) -> Int? {
+        guard !screens.isEmpty else { return nil }
+        if let exact = screens.firstIndex(where: { $0.frame.contains(mouseLocation) }) {
+            return exact
+        }
+        if let boundary = screens.firstIndex(where: { desc in
+            let f = desc.frame
+            return mouseLocation.x >= f.minX && mouseLocation.x <= f.maxX &&
+                   mouseLocation.y >= f.minY && mouseLocation.y <= f.maxY
+        }) {
+            return boundary
+        }
+        if let mainIdx = mainScreenIndex, screens.indices.contains(mainIdx) {
+            return mainIdx
+        }
+        return 0
+    }
+
+    /// Returns `true` when the HUD should reposition to `activeScreen`'s top-center anchor:
+    /// when never positioned, currently hidden, or sitting on a different display.
+    /// Returns `false` when already visible on the same display, preserving manual drag position.
+    public static func shouldRepositionToActiveScreen(
+        hasPositionedOnce: Bool,
+        isPanelVisible: Bool,
+        currentPanelCenter: CGPoint,
+        activeScreen: ScreenDescriptor
+    ) -> Bool {
+        if !hasPositionedOnce || !isPanelVisible {
+            return true
+        }
+        return !activeScreen.frame.contains(currentPanelCenter)
+    }
+
+    /// Computes the default top-center anchor on a display's `visibleFrame` for the Composer HUD.
+    public static func topCenterAnchor(
+        for visibleFrame: CGRect,
+        topMenuBarGap: CGFloat = ComposerPanelController.Metrics.topMenuBarGap,
+        padTop: CGFloat = ComposerPanelController.Metrics.padTop
+    ) -> CGPoint {
+        CGPoint(
+            x: visibleFrame.midX,
+            y: visibleFrame.maxY - topMenuBarGap + padTop
+        )
+    }
+
+    /// Resolves the live `NSScreen` containing `NSEvent.mouseLocation`,
+    /// falling back to `NSScreen.main ?? NSScreen.screens.first`.
+    @MainActor
+    public static func currentActiveScreen(
+        mouseLocation: CGPoint = NSEvent.mouseLocation,
+        screens: [NSScreen] = NSScreen.screens,
+        mainScreen: NSScreen? = NSScreen.main
+    ) -> NSScreen? {
+        guard !screens.isEmpty else { return mainScreen }
+        let descriptors = screens.map { ScreenDescriptor(frame: $0.frame, visibleFrame: $0.visibleFrame) }
+        let mainIdx = mainScreen.flatMap { main in screens.firstIndex(where: { $0 === main }) }
+        guard let idx = activeScreenIndex(
+            mouseLocation: mouseLocation,
+            screens: descriptors,
+            mainScreenIndex: mainIdx
+        ) else {
+            return mainScreen ?? screens.first
+        }
+        return screens[idx]
+    }
+}
+
 /// Controls the signature polymorphic Skydive Composer floating panel (Collapsed Orb ↔ Expanded Pill ↔ Text Composing + Bottom Micro-Bar).
 @MainActor
 public final class ComposerPanelController {
@@ -112,11 +197,7 @@ public final class ComposerPanelController {
     }
 
     public func show() {
-        if !hasPositionedOnce {
-            centerAtTop()
-        } else {
-            resizePanelToFit(animated: false)
-        }
+        repositionToActiveScreenIfNeeded(animated: false)
         applyOverlaySharingType(to: panel)
         if state.isTextComposing {
             panel.makeKeyAndOrderFront(nil)
@@ -150,11 +231,7 @@ public final class ComposerPanelController {
         if state.phase == .idle {
             state.phase = .composing
         }
-        if !hasPositionedOnce {
-            centerAtTop()
-        } else {
-            resizePanelToFit(animated: true)
-        }
+        repositionToActiveScreenIfNeeded(animated: true)
         applyOverlaySharingType(to: panel)
         NSApp.activate(ignoringOtherApps: true)
         panel.makeKeyAndOrderFront(nil)
@@ -200,14 +277,38 @@ public final class ComposerPanelController {
         return CGRect(origin: CGPoint(x: originX, y: originY), size: size)
     }
 
-    public func centerAtTop() {
-        let visible = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
+    private func repositionToActiveScreenIfNeeded(animated: Bool) {
+        let activeScreen = ActiveDisplayResolver.currentActiveScreen()
+        let shouldReposition: Bool
+        if let activeScreen {
+            let descriptor = ActiveDisplayResolver.ScreenDescriptor(
+                frame: activeScreen.frame,
+                visibleFrame: activeScreen.visibleFrame
+            )
+            let center = CGPoint(x: panel.frame.midX, y: panel.frame.midY)
+            shouldReposition = ActiveDisplayResolver.shouldRepositionToActiveScreen(
+                hasPositionedOnce: hasPositionedOnce,
+                isPanelVisible: panel.isVisible,
+                currentPanelCenter: center,
+                activeScreen: descriptor
+            )
+        } else {
+            shouldReposition = !hasPositionedOnce
+        }
+
+        if shouldReposition {
+            centerAtTop(on: activeScreen)
+        } else {
+            resizePanelToFit(animated: animated)
+        }
+    }
+
+    public func centerAtTop(on screen: NSScreen? = nil) {
+        let targetScreen = screen ?? ActiveDisplayResolver.currentActiveScreen()
+        let visible = targetScreen?.visibleFrame
             ?? NSRect(x: 0, y: 0, width: 1512, height: 940)
         // Align visual capsule top (inside padTop) ~18pt below the menu bar and anchor top-center.
-        anchorTopCenter = NSPoint(
-            x: visible.midX,
-            y: visible.maxY - Metrics.topMenuBarGap + Metrics.padTop
-        )
+        anchorTopCenter = ActiveDisplayResolver.topCenterAnchor(for: visible)
         let targetSize = Self.panelSize(for: state)
         let targetFrame = Self.computeAnchoredFrame(
             anchorTopCenter: anchorTopCenter,
@@ -548,13 +649,17 @@ public struct VoiceMicButtonPresentation: Equatable, Sendable {
     public let isMutedStyle: Bool
     public let helpText: String
 
-    public static func resolve(isVoiceActive: Bool, isMuted: Bool) -> VoiceMicButtonPresentation {
+    public static func resolve(
+        isVoiceActive: Bool,
+        isMuted: Bool,
+        hotkeyLabel: String = EnvConfig.shared.voiceHotkeyDisplayLabel
+    ) -> VoiceMicButtonPresentation {
         if !isVoiceActive {
             return VoiceMicButtonPresentation(
                 systemName: "mic",
                 isLit: false,
                 isMutedStyle: false,
-                helpText: "开启语音对话 (⌥Space)"
+                helpText: "开启语音对话 (\(hotkeyLabel))"
             )
         }
         if isMuted {
@@ -562,14 +667,14 @@ public struct VoiceMicButtonPresentation: Equatable, Sendable {
                 systemName: "mic.slash.fill",
                 isLit: false,
                 isMutedStyle: true,
-                helpText: "语音已静音 · 点击停止语音 (⌥Space)"
+                helpText: "语音已静音 · 点击停止语音 (\(hotkeyLabel))"
             )
         }
         return VoiceMicButtonPresentation(
             systemName: "mic.fill",
             isLit: true,
             isMutedStyle: false,
-            helpText: "停止语音对话 (⌥Space)"
+            helpText: "停止语音对话 (\(hotkeyLabel))"
         )
     }
 
@@ -766,28 +871,21 @@ private struct ExpandedPillView: View {
             .contentShape(RoundedRectangle(cornerRadius: 10.5, style: .continuous))
         }
         .buttonStyle(.plain)
-        .help(state.isVoiceActive ? "停止语音会话 (⌥Space)" : "开启语音会话 (⌥Space)")
+        .help(state.isVoiceActive ? "停止语音会话 (\(state.voiceHotkeyLabel))" : "开启语音会话 (\(state.voiceHotkeyLabel))")
     }
 
     @ViewBuilder
     private func centerContent(palette: GlassPalette) -> some View {
         if state.phase == .listening && !state.isTextComposing {
             HStack(spacing: 10) {
-                VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    PulsingStatusDot(color: palette.accentCyan)
+
                     Text(state.liveTranscript.isEmpty ? state.statusText : state.liveTranscript)
                         .font(.system(size: 13, weight: .medium, design: .rounded))
                         .foregroundStyle(palette.primaryText)
                         .lineLimit(1)
                         .truncationMode(.head)
-
-                    HStack(spacing: 5) {
-                        Circle()
-                            .fill(palette.accentCyan)
-                            .frame(width: 6, height: 6)
-                        Text(state.backendLabel)
-                            .font(.system(size: 10.5, weight: .medium, design: .rounded))
-                            .foregroundStyle(palette.secondaryText)
-                    }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -813,28 +911,12 @@ private struct ExpandedPillView: View {
                         .truncationMode(.tail)
                 }
 
-                HStack(spacing: 6) {
-                    Text(state.backendLabel)
-                        .font(.system(size: 10.5, weight: .semibold, design: .rounded))
-                        .foregroundStyle(palette.secondaryText)
-                        .padding(.horizontal, 6.5)
-                        .padding(.vertical, 1.5)
-                        .background(
-                            Capsule()
-                                .fill(palette.controlFill)
-                                .overlay(
-                                    Capsule()
-                                        .strokeBorder(palette.controlBorder, lineWidth: 0.6)
-                                )
-                        )
-
-                    if let subtitle = secondaryCenterText {
-                        Text(subtitle)
-                            .font(.system(size: 10.5, weight: .regular))
-                            .foregroundStyle(palette.tertiaryText)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                    }
+                if let subtitle = secondaryCenterText {
+                    Text(subtitle)
+                        .font(.system(size: 10.5, weight: .regular))
+                        .foregroundStyle(palette.tertiaryText)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
                 }
             }
         }
@@ -863,7 +945,8 @@ private struct ExpandedPillView: View {
     private func rightControls(palette: GlassPalette) -> some View {
         let micUI = VoiceMicButtonPresentation.resolve(
             isVoiceActive: state.isVoiceActive,
-            isMuted: state.isMuted
+            isMuted: state.isMuted,
+            hotkeyLabel: state.voiceHotkeyLabel
         )
         let micTint: Color? = micUI.isLit
             ? palette.accentCyan
