@@ -226,6 +226,7 @@ async def _ask(backend: str, im: Image.Image, prompt: str) -> tuple[int, int]:
 
 
 last_source = ""  # where the most recent locate() answer came from (for logs/benchmarks)
+last_box: tuple[float, float, float, float] | None = None  # picture-space bbox when available
 
 
 async def locate(
@@ -236,8 +237,10 @@ async def locate(
     exclude_coords: list[tuple[int, int]] | None = None,
 ) -> tuple[int, int]:
     """Public entry: one `ground` telemetry span per target (covers fast path + fallbacks)."""
+    global last_box
     from . import telemetry
 
+    last_box = None
     with telemetry.span("ground", target=target) as tm:
         xy = await _locate(
             im, target, backend, hint, refine, geo, pid, local,
@@ -259,13 +262,14 @@ async def _locate(
     Order: AX tree / Vision OCR local match (fast path, ~50-300 ms) -> vision model.
     When `escalate=True`, bypasses local/Holo guesses when a stronger vision backend exists and
     forces 2.5x zoomed refinement."""
-    global last_source
+    global last_source, last_box
     if local and not escalate and hint is None and os.environ.get("SKYDIVE_LOCAL_GROUNDING", "1") == "1":
         from . import local_ground
 
         hit = await asyncio.to_thread(local_ground.locate, im, target, geo, pid)
         if hit:
             last_source = hit[1]
+            last_box = getattr(local_ground, "last_box", None)
             return hit[0]
     if escalate:
         refine = True

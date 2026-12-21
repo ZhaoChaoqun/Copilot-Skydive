@@ -235,8 +235,9 @@ def capture() -> tuple[bytes, Geometry]:
     return jpeg, geo
 
 
-def capture_frame() -> tuple[bytes, Geometry, Image.Image]:
+def capture_frame(fresh: bool | None = None) -> tuple[bytes, Geometry, Image.Image]:
     """Like capture() but also returns the decoded picture (used for grounding)."""
+    del fresh  # screencapture always grabs a fresh frame
     import time as _t
 
     from . import telemetry

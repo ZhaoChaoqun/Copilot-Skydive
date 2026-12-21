@@ -15,6 +15,7 @@ import inspect
 import json
 import math
 import re
+import sys
 import time
 from typing import Any
 
@@ -259,6 +260,8 @@ class InterruptGuard:
 
 
 def _import_ui_tree():
+    if "copilot_skydive.ui_tree" in sys.modules:
+        return sys.modules["copilot_skydive.ui_tree"]
     try:
         from . import ui_tree
 
@@ -340,6 +343,12 @@ async def resolve(
                 if xy is not None:
                     a["x"], a["y"] = xy
                     grounding.last_source = f"ui_tree:#{elem_id}"
+                    box = el.get("box") or el.get("bbox")
+                    grounding.last_box = (
+                        tuple(float(v) for v in box)
+                        if box is not None and len(box) == 4
+                        else None
+                    )
                     return a
             if a.get("target") and not target_is_ref:
                 a["x"], a["y"] = await point(str(a["target"]))
@@ -362,6 +371,9 @@ async def resolve(
                 if 0 <= wx < frame.width and 0 <= wy < frame.height:
                     cx, cy = wx, wy
             a["x"], a["y"] = cx, cy
+            grounding.last_box = None
+        else:
+            grounding.last_box = None
     elif name == "drag" and not a.get("path"):
         if not (a.get("from_target") and a.get("to_target")):
             raise ValueError("drag needs from_target and to_target (or path)")
