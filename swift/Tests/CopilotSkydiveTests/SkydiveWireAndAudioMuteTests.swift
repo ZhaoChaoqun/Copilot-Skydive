@@ -230,17 +230,27 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             }
         }
 
-        // First 3 lines terminated by '\n' MUST emit immediately mid-stream before the final line finishes.
-        XCTAssertEqual(emittedAtIndex.count, 3)
-        XCTAssertEqual(emittedAtIndex[0].1, .say("正在切到周四"))
-        XCTAssertLessThan(emittedAtIndex[0].0, chars.count - 1)
+        // Char-by-char `say` streams live `.sayDelta` chunks BEFORE `\n`, then the 3 lines emit immediately on `\n`.
+        let streamedSay = emittedAtIndex.compactMap { entry -> String? in
+            if case .sayDelta(let chunk) = entry.1 { return chunk }
+            return nil
+        }.joined()
+        XCTAssertEqual(streamedSay, "正在切到周四")
 
-        let cmd1 = try XCTUnwrap(emittedAtIndex[1].1.toolCall)
+        let completedLines = emittedAtIndex.filter {
+            if case .sayDelta = $0.1 { return false }
+            return true
+        }
+        XCTAssertEqual(completedLines.count, 3)
+        XCTAssertEqual(completedLines[0].1, .say("正在切到周四"))
+        XCTAssertLessThan(completedLines[0].0, chars.count - 1)
+
+        let cmd1 = try XCTUnwrap(completedLines[1].1.toolCall)
         XCTAssertEqual(cmd1.toolName, "click")
         XCTAssertEqual(cmd1.args["x"] as? Double, 0.25)
         XCTAssertEqual(cmd1.args["y"] as? Double, 0.50)
 
-        let cmd2 = try XCTUnwrap(emittedAtIndex[2].1.toolCall)
+        let cmd2 = try XCTUnwrap(completedLines[2].1.toolCall)
         XCTAssertEqual(cmd2.toolName, "click")
         XCTAssertEqual(cmd2.args["x"] as? Double, 440)
         XCTAssertEqual(cmd2.args["y"] as? Double, 280)
@@ -2711,6 +2721,156 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         )
         let cont = (await transport.userTexts)[1].text
         XCTAssertTrue(cont.contains("\"batch_capture_skipped\":true"))
+    }
+
+    @MainActor
+    func testB7StreamingSayTokenByTokenWithBreathingCursorAndObservationSuppression() async throws {
+        // 1. Parser streams unescaped chunks live mid-line and emits final `.say` on `\n`
+        var parser = SkydiveWireStreamParser()
+        XCTAssertEqual(parser.feed("say \""), [])
+        XCTAssertEqual(parser.feed("周四有"), [.sayDelta("周四有")])
+        XCTAssertEqual(parser.feed("两场会\\"), [.sayDelta("两场会")]) // holds trailing `\` until `n` arrives
+        XCTAssertEqual(parser.feed("n- 10:00"), [.sayDelta("\n- 10:00")])
+        XCTAssertEqual(parser.feed("\" color=cyan\n"), [
+            SkydiveWireStreamParser.parseLine("say \"周四有两场会\\n- 10:00\" color=cyan")!
+        ])
+
+        // 2. End-to-end AgentSession streams live deltas into AppState with `isStreamingAnswer == true`,
+        // applies trailing `color=cyan` cleanly without duplicating text, and clears `isStreamingAnswer` on completion.
+        let state = AppState()
+        let transport = RecordingMockTransport()
+        let session = AgentSession(
+            state: state,
+            config: EnvConfig(values: [:]),
+            realtime: transport,
+            telemetry: TelemetryLogger(enabledOverride: false)
+        )
+
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("say \"你好"))
+        XCTAssertTrue(state.isStreamingAnswer)
+        XCTAssertTrue(state.showAnswerPlatter)
+        XCTAssertEqual(state.streamingAnswer, "你好")
+
+        session.dispatchEventForTesting(.assistantTextDelta("，世界\\n- OK\" color=cyan\ndone\n"))
+        session.dispatchEventForTesting(.responseDone)
+        for _ in 0..<40 {
+            if state.answerTextColor == "cyan" && !state.isStreamingAnswer { break }
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+        XCTAssertFalse(state.isStreamingAnswer)
+        XCTAssertEqual(state.answerTextColor, "cyan")
+        XCTAssertEqual(state.streamingAnswer, "你好，世界\n- OK", "Final styled say must NOT duplicate streamed deltas")
+
+        // 3. Observation-tool suppression still clears & hides any mid-stream `sayDelta` when `open_app` runs in the same response!
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("say \"正在打开"))
+        XCTAssertTrue(state.isStreamingAnswer)
+        session.dispatchEventForTesting(.assistantTextDelta("…\"\nopen_app \"Safari\"\ndone\n"))
+        XCTAssertFalse(state.isStreamingAnswer)
+        XCTAssertFalse(state.showAnswerPlatter)
+        XCTAssertEqual(state.streamingAnswer, "")
+    }
+
+    @MainActor
+    func testB8SpeculativeVoiceAppPreSwitchMatchesReversibleCuesBlocksNegationsAndAttachesSwitchedFrame() async throws {
+        // 1. Pure cue matching (positive reversible CN/EN + negative/destructive rejections)
+        XCTAssertEqual(AgentSession.matchSpeculativeAppSwitchCue("打开 Teams"), "Microsoft Teams")
+        XCTAssertEqual(AgentSession.matchSpeculativeAppSwitchCue("帮我打开 Chrome 看看"), "Google Chrome")
+        XCTAssertEqual(AgentSession.matchSpeculativeAppSwitchCue("切到 Calendar"), "Calendar")
+        XCTAssertEqual(AgentSession.matchSpeculativeAppSwitchCue("open FaceTime"), "FaceTime")
+        XCTAssertNil(AgentSession.matchSpeculativeAppSwitchCue("不要打开 Teams"))
+        XCTAssertNil(AgentSession.matchSpeculativeAppSwitchCue("别切到 Chrome"))
+        XCTAssertNil(AgentSession.matchSpeculativeAppSwitchCue("关掉 Teams"))
+        XCTAssertNil(AgentSession.matchSpeculativeAppSwitchCue("退出 Safari"))
+        XCTAssertNil(AgentSession.matchSpeculativeAppSwitchCue("删掉这个日历"))
+        XCTAssertNil(AgentSession.matchSpeculativeAppSwitchCue("don't open Chrome"))
+
+        // 2. Partial voice transcript activates target app ONCE per utterance, captures fresh switched frame,
+        // and final transcript delivers switched target app + switched screenshot directly to Terra!
+        let activatedApps = ThreadSafeBox<[String]>([])
+        let switchedFrame = try makeCapturedFrame(width: 800, height: 500, r: 40, g: 160, b: 240, thumbByte: 199)
+        let initialFrame = try makeCapturedFrame(width: 800, height: 500, r: 240, g: 240, b: 240, thumbByte: 10)
+        let currentApp = ThreadSafeBox<(String, String, pid_t)>(("Finder", "com.apple.finder", 100))
+        let transport = RecordingMockTransport()
+        let state = AppState()
+
+        let session = AgentSession(
+            state: state,
+            config: EnvConfig(values: [:]),
+            realtime: transport,
+            telemetry: TelemetryLogger(enabledOverride: false),
+            captureFrameHook: { _ in
+                currentApp.withLock { $0.0 } == "Microsoft Teams" ? switchedFrame : initialFrame
+            },
+            frontmostAppHook: { currentApp.withLock { $0 } },
+            postActionSleepHook: { _ in },
+            speculativeAppActivateHook: { appName in
+                activatedApps.withLock { $0.append(appName) }
+                currentApp.withLock { $0 = (appName, "com.microsoft.teams2", 555) }
+                return AppIdentity(name: appName, bundleID: "com.microsoft.teams2", pid: 555)
+            }
+        )
+
+        session.dispatchEventForTesting(.speechStarted)
+        session.dispatchEventForTesting(.userTranscript("打开 Teams", isFinal: false))
+        // Repeated partial updates in same utterance MUST NOT re-trigger activation
+        session.dispatchEventForTesting(.userTranscript("打开 Teams 看周四日程", isFinal: false))
+        XCTAssertEqual(activatedApps.withLock { $0 }, ["Microsoft Teams"])
+
+        session.dispatchEventForTesting(.speechStopped)
+        session.dispatchEventForTesting(.userTranscript("打开 Teams 看周四日程", isFinal: true))
+        for _ in 0..<60 {
+            if !(await transport.userTexts).isEmpty { break }
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+
+        let sentList = await transport.userTexts
+        let sent = try XCTUnwrap(sentList.first)
+        XCTAssertTrue(sent.text.contains("[Frontmost app: Microsoft Teams]"), "Final turn must carry pre-switched target app: \(sent.text)")
+        XCTAssertEqual(sent.attachedJPEG, switchedFrame.jpegData, "Final turn must attach fresh pre-switched target window screenshot")
+    }
+
+    @MainActor
+    func testB9PointByPointLiveStreamingDrawShapePolylineUpsertsInPlaceWithoutDuplication() async throws {
+        let state = AppState()
+        let transport = RecordingMockTransport()
+        let session = AgentSession(
+            state: state,
+            config: EnvConfig(values: [:]),
+            realtime: transport,
+            telemetry: TelemetryLogger(enabledOverride: false)
+        )
+
+        session.dispatchEventForTesting(.responseCreated)
+
+        // Chunk 1: first 2 complete point pairs -> immediately draws live polyline with 2 points
+        session.dispatchEventForTesting(.assistantTextDelta("draw_shape polyline points=\"0.2,0.5;0.4,0.3;0."))
+        XCTAssertEqual(state.drawnShapes.count, 1, "First 2 complete point pairs must appear live immediately")
+        let streamingID = state.drawnShapes[0].id
+        XCTAssertEqual(state.drawnShapes[0].points?.count, 2)
+
+        // Chunk 2: 3rd & 4th point pairs arrive -> updates SAME shape UUID in place (zero duplicate shape!)
+        session.dispatchEventForTesting(.assistantTextDelta("6,0.4;0.8,0.2;"))
+        XCTAssertEqual(state.drawnShapes.count, 1)
+        XCTAssertEqual(state.drawnShapes[0].id, streamingID)
+        XCTAssertEqual(state.drawnShapes[0].points?.count, 4)
+
+        // Chunk 3: closing quote + trailing style flags (`color=pink closed=true fill_opacity=0.25`) + `\n` ->
+        // finalizes SAME shape UUID with trailing attributes applied!
+        session.dispatchEventForTesting(.assistantTextDelta("0.5,0.6\" color=pink closed=true fill_opacity=0.25\ndone\n"))
+        session.dispatchEventForTesting(.responseDone)
+        for _ in 0..<40 {
+            if state.drawnShapes.first?.points?.count == 5 && state.drawnShapes.first?.closed == true { break }
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+
+        XCTAssertEqual(state.drawnShapes.count, 1, "Finalized polyline must replace streaming shape in place without duplicating")
+        XCTAssertEqual(state.drawnShapes[0].id, streamingID)
+        XCTAssertEqual(state.drawnShapes[0].points?.count, 5)
+        XCTAssertTrue(state.drawnShapes[0].closed)
+        XCTAssertEqual(state.drawnShapes[0].color.name, "pink")
+        XCTAssertEqual(state.drawnShapes[0].fillOpacity, 0.25, accuracy: 1e-4)
     }
 }
 

@@ -32,6 +32,7 @@ public struct DesktopEnvironment: Sendable {
     public var interruptCheck: (@Sendable () -> String?)?
     public var ensureExternalFocus: (@Sendable () async -> Bool)?
     public var postActionSleep: (@Sendable (UInt64) async -> Void)?
+    public var speculativeAppActivate: (@Sendable (String) -> AppIdentity?)?
 
     public init(
         captureFrame: (@Sendable (Bool) async -> CapturedFrame?)? = nil,
@@ -58,7 +59,8 @@ public struct DesktopEnvironment: Sendable {
         lumaChanged: (@Sendable () async -> Bool)? = nil,
         interruptCheck: (@Sendable () -> String?)? = nil,
         ensureExternalFocus: (@Sendable () async -> Bool)? = nil,
-        postActionSleep: (@Sendable (UInt64) async -> Void)? = nil
+        postActionSleep: (@Sendable (UInt64) async -> Void)? = nil,
+        speculativeAppActivate: (@Sendable (String) -> AppIdentity?)? = nil
     ) {
         self.captureFrame = captureFrame
         self.captureFrameWithWidth = captureFrameWithWidth
@@ -85,5 +87,6 @@ public struct DesktopEnvironment: Sendable {
         self.interruptCheck = interruptCheck
         self.ensureExternalFocus = ensureExternalFocus
         self.postActionSleep = postActionSleep
+        self.speculativeAppActivate = speculativeAppActivate
     }
 }

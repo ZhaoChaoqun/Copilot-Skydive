@@ -39,6 +39,7 @@ extension AgentSession {
         interruptCheckHook: (@Sendable () -> String?)? = nil,
         ensureExternalFocusHook: (@Sendable () async -> Bool)? = nil,
         postActionSleepHook: (@Sendable (UInt64) async -> Void)? = nil,
+        speculativeAppActivateHook: (@Sendable (String) -> AppIdentity?)? = nil,
         maxToolSteps: Int = AgentSession.defaultMaxToolSteps
     ) {
         self.init(
@@ -75,7 +76,8 @@ extension AgentSession {
                 lumaChanged: lumaChangedHook,
                 interruptCheck: interruptCheckHook,
                 ensureExternalFocus: ensureExternalFocusHook,
-                postActionSleep: postActionSleepHook
+                postActionSleep: postActionSleepHook,
+                speculativeAppActivate: speculativeAppActivateHook
             ),
             maxToolSteps: maxToolSteps
         )

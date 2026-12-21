@@ -297,8 +297,12 @@ public struct DrawnShape: Identifiable, Equatable, Codable, Sendable {
     }
 
     public func withAnimationDelay(_ delay: Double) -> DrawnShape {
+        withID(id, animationDelay: delay)
+    }
+
+    public func withID(_ newID: UUID, animationDelay: Double? = nil) -> DrawnShape {
         DrawnShape(
-            id: id,
+            id: newID,
             kind: kind,
             color: color,
             lineWidth: lineWidth,
@@ -313,7 +317,7 @@ public struct DrawnShape: Identifiable, Equatable, Codable, Sendable {
             smooth: smooth,
             label: label,
             durationSeconds: durationSeconds,
-            animationDelay: delay,
+            animationDelay: animationDelay ?? self.animationDelay,
             createdAt: createdAt
         )
     }
@@ -1045,6 +1049,7 @@ public final class AppState: ObservableObject {
     @Published public var liveTranscript: String = ""
     @Published public var lastUserPrompt: String = ""
     @Published public var streamingAnswer: String = ""
+    @Published public var isStreamingAnswer: Bool = false
     @Published public var showAnswerPlatter: Bool = false
     @Published public var answerFontSize: CGFloat = AnswerStyleResolver.defaultFontSize
     @Published public var answerTextColor: String? = nil
@@ -1153,6 +1158,30 @@ public final class AppState: ObservableObject {
                 try? await Task.sleep(nanoseconds: ns)
                 guard !Task.isCancelled else { return }
                 self?.removeShape(id: shapeID)
+            }
+        }
+    }
+
+    /// B9: Upserts a live-streaming polyline shape by stable `id` so tokens grow the stroke smoothly in place.
+    public func upsertStreamingShape(id: UUID, shape: DrawnShape) {
+        let anchored = shape.withID(id, animationDelay: 0.0)
+        if let idx = drawnShapes.firstIndex(where: { $0.id == id }) {
+            drawnShapes[idx] = anchored
+        } else {
+            if drawnShapes.count >= Self.maxDrawnShapes {
+                let removed = drawnShapes.removeFirst()
+                shapeExpiryTasks[removed.id]?.cancel()
+                shapeExpiryTasks.removeValue(forKey: removed.id)
+            }
+            drawnShapes.append(anchored)
+        }
+        if let duration = anchored.durationSeconds, duration > 0 {
+            shapeExpiryTasks[id]?.cancel()
+            let ns = UInt64(duration * 1_000_000_000)
+            shapeExpiryTasks[id] = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: ns)
+                guard !Task.isCancelled else { return }
+                self?.removeShape(id: id)
             }
         }
     }
@@ -1408,6 +1437,7 @@ public final class AppState: ObservableObject {
 
     public func dismissAnswerPlatter() {
         showAnswerPlatter = false
+        isStreamingAnswer = false
         streamingAnswer = ""
         resetAnswerStyle()
     }

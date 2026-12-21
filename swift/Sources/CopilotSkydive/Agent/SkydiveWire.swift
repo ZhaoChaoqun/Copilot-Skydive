@@ -7,6 +7,18 @@ import Foundation
 public enum SkydiveWireCommand: Equatable, Sendable {
     case tool(rawLine: String, verb: String, toolName: String, argumentsJSON: String)
     case say(String)
+    /// Incremental live text chunk from an un-terminated `say "..."` line (B7).
+    case sayDelta(String)
+    /// Incremental live point-pair prefix from an un-terminated `draw_shape polyline ... points="..."` line (B9).
+    case polylinePointsDelta(
+        streamID: String,
+        points: String,
+        color: String?,
+        lineWidth: Double?,
+        closed: Bool,
+        smooth: Bool,
+        fillOpacity: Double?
+    )
     case done(summary: String?)
 
     /// Decodes an executable wire command into the standard `(toolName, args)` tuple.
@@ -23,15 +35,21 @@ public enum SkydiveWireCommand: Equatable, Sendable {
 }
 
 /// Zero-dependency incremental line-streaming parser for `Skydive-Wire v1`.
-/// Emits commands immediately as each `\n` arrives during token streaming (never waits for `response.done`).
+/// Emits complete commands immediately on `\n` AND streams mid-line `say "..."` deltas (B7)
+/// and `draw_shape polyline` point-by-point updates (B9) while tokens arrive.
 public struct SkydiveWireStreamParser: Sendable {
     private var buffer: String = ""
     private var pendingCR: Bool = false
+    private var activeSayEmittedCount: Int = 0
+    private var activePolylineStreamID: String? = nil
+    private var activePolylineEmittedPoints: Int = 0
+    private var polylineStreamSeq: Int = 0
 
     public init() {}
 
     /// Feeds an arbitrary token delta (1 char, partial UTF-8 line, or multi-line chunk) and
-    /// immediately returns any commands completed by `\n` (or `\r\n` / `\r`).
+    /// immediately returns any commands completed by `\n` (or `\r\n` / `\r`), plus mid-line
+    /// streaming deltas for an un-terminated `say "..."` or `draw_shape polyline`.
     public mutating func feed(_ delta: String) -> [SkydiveWireCommand] {
         guard !delta.isEmpty else { return [] }
         var emitted: [SkydiveWireCommand] = []
@@ -39,40 +57,176 @@ public struct SkydiveWireStreamParser: Sendable {
         for ch in delta {
             if ch == "\r\n" {
                 pendingCR = false
-                if let cmd = Self.parseLine(buffer) {
-                    emitted.append(cmd)
-                }
-                buffer.removeAll(keepingCapacity: true)
+                flushBufferedLine(into: &emitted)
             } else if ch == "\n" {
                 if pendingCR {
                     // Second byte of a split CRLF pair; the line was already flushed on \r.
                     pendingCR = false
                     continue
                 }
-                if let cmd = Self.parseLine(buffer) {
-                    emitted.append(cmd)
-                }
-                buffer.removeAll(keepingCapacity: true)
+                flushBufferedLine(into: &emitted)
             } else if ch == "\r" {
                 pendingCR = true
-                if let cmd = Self.parseLine(buffer) {
-                    emitted.append(cmd)
-                }
-                buffer.removeAll(keepingCapacity: true)
+                flushBufferedLine(into: &emitted)
             } else {
                 pendingCR = false
                 buffer.append(ch)
             }
         }
+
+        if !buffer.isEmpty {
+            if let sayChunk = extractStreamingSayDelta() {
+                emitted.append(.sayDelta(sayChunk))
+            } else if let polyDelta = extractStreamingPolylineDelta() {
+                emitted.append(polyDelta)
+            }
+        }
         return emitted
+    }
+
+    private mutating func flushBufferedLine(into emitted: inout [SkydiveWireCommand]) {
+        if let cmd = Self.parseLine(buffer) {
+            emitted.append(cmd)
+        }
+        buffer.removeAll(keepingCapacity: true)
+        resetActiveLineStreamingState()
+    }
+
+    private mutating func resetActiveLineStreamingState() {
+        activeSayEmittedCount = 0
+        activePolylineStreamID = nil
+        activePolylineEmittedPoints = 0
+    }
+
+    /// B7: Extracts incremental unescaped text from an un-terminated `say "..."` or `say '...'` line.
+    private mutating func extractStreamingSayDelta() -> String? {
+        let trimmed = buffer.trimmingCharacters(in: .whitespaces)
+        let cleaned = Self.stripLeadingListPrefix(trimmed)
+        let lower = cleaned.lowercased()
+        guard lower.hasPrefix("say ") || lower.hasPrefix("say\t") else { return nil }
+        let afterSay = cleaned.dropFirst(3).drop(while: { $0 == " " || $0 == "\t" })
+        guard let quote = afterSay.first, quote == "\"" || quote == "'" else { return nil }
+
+        var decoded = ""
+        var idx = afterSay.index(after: afterSay.startIndex)
+        while idx < afterSay.endIndex {
+            let ch = afterSay[idx]
+            if quote == "\"" && ch == "\\" {
+                let next = afterSay.index(after: idx)
+                if next >= afterSay.endIndex {
+                    // Hold incomplete trailing escape sequence until next delta arrives.
+                    break
+                }
+                let esc = afterSay[next]
+                switch esc {
+                case "n": decoded.append("\n")
+                case "t": decoded.append("\t")
+                case "r": decoded.append("\r")
+                case "\"": decoded.append("\"")
+                case "\\": decoded.append("\\")
+                default:
+                    decoded.append("\\")
+                    decoded.append(esc)
+                }
+                idx = afterSay.index(after: next)
+                continue
+            }
+            if ch == quote {
+                // Closing quote reached; wait for `\n` so trailing `color=`/`size=` flags finalize cleanly.
+                break
+            }
+            decoded.append(ch)
+            idx = afterSay.index(after: idx)
+        }
+
+        guard decoded.count > activeSayEmittedCount else { return nil }
+        let delta = String(decoded.dropFirst(activeSayEmittedCount))
+        activeSayEmittedCount = decoded.count
+        return delta
+    }
+
+    /// B9: Extracts newly completed `x,y` point pairs from an un-terminated `draw_shape polyline ... points="..."` line.
+    private mutating func extractStreamingPolylineDelta() -> SkydiveWireCommand? {
+        let trimmed = buffer.trimmingCharacters(in: .whitespaces)
+        let cleaned = Self.stripLeadingListPrefix(trimmed)
+        let lower = cleaned.lowercased()
+        guard lower.hasPrefix("draw_shape "), lower.contains("polyline"),
+              let ptsRange = lower.range(of: "points=") else {
+            return nil
+        }
+
+        let afterEq = cleaned[ptsRange.upperBound...]
+        guard let firstCh = afterEq.first else { return nil }
+        let isQuoted = (firstCh == "\"" || firstCh == "'")
+        let contentStart = isQuoted ? afterEq.index(after: afterEq.startIndex) : afterEq.startIndex
+        let remainder = afterEq[contentStart...]
+
+        let rawPointsSlice: Substring
+        let closedQuote: Bool
+        if isQuoted, let closeIdx = remainder.firstIndex(of: firstCh) {
+            rawPointsSlice = remainder[..<closeIdx]
+            closedQuote = true
+        } else if !isQuoted, let spaceIdx = remainder.firstIndex(where: { $0 == " " || $0 == "\t" }) {
+            rawPointsSlice = remainder[..<spaceIdx]
+            closedQuote = true
+        } else {
+            rawPointsSlice = remainder
+            closedQuote = false
+        }
+
+        // Only consume point pairs terminated by `;` (or by the closing quote/space) so half-typed numbers wait.
+        let parts = rawPointsSlice.split(separator: ";", omittingEmptySubsequences: false)
+        let completeSegmentCount = closedQuote ? parts.count : max(0, parts.count - 1)
+        guard completeSegmentCount >= 2 else { return nil }
+
+        var validPairs: [String] = []
+        validPairs.reserveCapacity(completeSegmentCount)
+        for i in 0..<completeSegmentCount {
+            let seg = parts[i].trimmingCharacters(in: .whitespaces)
+            guard !seg.isEmpty else { continue }
+            let coords = seg.split(separator: ",", maxSplits: 1)
+            guard coords.count == 2,
+                  let x = Double(coords[0].trimmingCharacters(in: .whitespaces)), x.isFinite,
+                  let y = Double(coords[1].trimmingCharacters(in: .whitespaces)), y.isFinite else {
+                continue
+            }
+            validPairs.append("\(coords[0].trimmingCharacters(in: .whitespaces)),\(coords[1].trimmingCharacters(in: .whitespaces))")
+        }
+
+        guard validPairs.count >= 2, validPairs.count > activePolylineEmittedPoints else { return nil }
+        if activePolylineStreamID == nil {
+            polylineStreamSeq += 1
+            activePolylineStreamID = "poly_\(polylineStreamSeq)"
+        }
+        activePolylineEmittedPoints = validPairs.count
+
+        // Parse any style flags already present on the line (before or after points=).
+        let prefix = String(cleaned[..<ptsRange.lowerBound])
+        let suffix = closedQuote ? String(afterEq[afterEq.index(after: rawPointsSlice.endIndex)...]) : ""
+        let flagTokens = Self.tokenize("\(prefix) \(suffix)")
+        let parsedFlags = Self.splitFlags(flagTokens, recognizedKeys: ["color", "line_width", "closed", "smooth", "fill_opacity"])
+
+        return .polylinePointsDelta(
+            streamID: activePolylineStreamID!,
+            points: validPairs.joined(separator: ";"),
+            color: parsedFlags.flags["color"],
+            lineWidth: parsedFlags.flags["line_width"].flatMap(Double.init),
+            closed: parsedFlags.flags["closed"].flatMap(Self.parseBool) ?? false,
+            smooth: parsedFlags.flags["smooth"].flatMap(Self.parseBool) ?? true,
+            fillOpacity: parsedFlags.flags["fill_opacity"].flatMap(Double.init)
+        )
     }
 
     /// Flushes any trailing non-newline-terminated line on `response.done`.
     public mutating func finish() -> [SkydiveWireCommand] {
         pendingCR = false
-        guard !buffer.isEmpty else { return [] }
+        guard !buffer.isEmpty else {
+            resetActiveLineStreamingState()
+            return []
+        }
         let trailing = buffer
         buffer.removeAll(keepingCapacity: false)
+        resetActiveLineStreamingState()
         if let cmd = Self.parseLine(trailing) {
             return [cmd]
         }
@@ -83,6 +237,7 @@ public struct SkydiveWireStreamParser: Sendable {
     public mutating func reset() {
         buffer.removeAll(keepingCapacity: false)
         pendingCR = false
+        resetActiveLineStreamingState()
     }
 
     // MARK: - Single-line parser
