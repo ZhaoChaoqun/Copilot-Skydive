@@ -265,6 +265,9 @@ public final class AgentSession {
     private var activeTurnTaskID: UInt64 = 0
     private var speechOnsetTask: Task<CapturedFrame?, Never>?
     private var speculativePrewarmTask: Task<CapturedFrame?, Never>?
+    private var speculativeAppSwitchTask: Task<CapturedFrame?, Never>?
+    private var speculativeAppSwitchTarget: AppIdentity?
+    private var speculativeAppSwitchDoneInUtterance: Bool = false
     private var pendingResponsesVoiceOnset: SpeechOnsetSnapshot?
     private var pendingResponsesVoiceOnsetTask: Task<CapturedFrame?, Never>?
     private var pendingResponsesVoiceEndpointTimestamp: CFAbsoluteTime?
@@ -350,6 +353,10 @@ public final class AgentSession {
         var doneReceived = false
         var didEmitSay = false
         var emittedAnswerInResponse = false
+        var streamingSayLineBuffer = ""
+        var activePolylineStreamID: String? = nil
+        var activePolylineShapeUUID: UUID? = nil
+        var pendingStreamingPolylineUUIDs: [UUID] = []
         var doneSummary: String? = nil
         var observed = false
         var observedTools: [String] = []
@@ -368,6 +375,10 @@ public final class AgentSession {
             doneReceived = false
             didEmitSay = false
             emittedAnswerInResponse = false
+            streamingSayLineBuffer = ""
+            activePolylineStreamID = nil
+            activePolylineShapeUUID = nil
+            pendingStreamingPolylineUUIDs.removeAll()
             doneSummary = nil
             observed = false
             observedTools.removeAll()
@@ -650,6 +661,8 @@ public final class AgentSession {
         capturedOnset: SpeechOnsetSnapshot? = nil,
         pendingOnsetTask: Task<CapturedFrame?, Never>? = nil,
         pendingSpeculative: Task<CapturedFrame?, Never>? = nil,
+        speculativeSwitchedApp: AppIdentity? = nil,
+        pendingSpeculativeSwitchTask: Task<CapturedFrame?, Never>? = nil,
         speechMs: Double? = nil
     ) {
         let wasMidExecution = responseInFlight || toolRunnerTask != nil || !pendingToolQueue.isEmpty || !wireState.executedResults.isEmpty
@@ -658,6 +671,7 @@ public final class AgentSession {
         if wasMidExecution {
             pendingOnsetTask?.cancel()
             pendingSpeculative?.cancel()
+            pendingSpeculativeSwitchTask?.cancel()
         }
 
         actionGate.resetEmergencyStop()
@@ -689,6 +703,7 @@ public final class AgentSession {
                 guard !Task.isCancelled, self.turnEpoch == epoch else { return }
             }
 
+            let awaitedSwitchFrame: CapturedFrame? = wasMidExecution ? nil : await pendingSpeculativeSwitchTask?.value
             let awaitedOnsetFrame: CapturedFrame? = wasMidExecution ? nil : await pendingOnsetTask?.value
             let awaitedSpeculativeFrame: CapturedFrame? = wasMidExecution ? nil : await pendingSpeculative?.value
             guard !Task.isCancelled, self.turnEpoch == epoch else { return }
@@ -707,6 +722,8 @@ public final class AgentSession {
                 let frame: CapturedFrame?
                 if wasMidExecution || source == "text" {
                     frame = await self.captureScreen(fresh: wasMidExecution)
+                } else if let switchedFrame = awaitedSwitchFrame {
+                    frame = switchedFrame
                 } else {
                     let now = CFAbsoluteTimeGetCurrent()
                     let candidates: [CapturedFrame?] = [
@@ -725,7 +742,9 @@ public final class AgentSession {
                 guard !Task.isCancelled, self.turnEpoch == epoch else { return }
 
                 let targetApp: AppIdentity
-                if source == "voice", !wasMidExecution, let onset = capturedOnset, onset.onsetAppPID > 0 {
+                if source == "voice", !wasMidExecution, let switched = speculativeSwitchedApp {
+                    targetApp = switched
+                } else if source == "voice", !wasMidExecution, let onset = capturedOnset, onset.onsetAppPID > 0 {
                     targetApp = onset.appIdentity
                 } else {
                     targetApp = self.currentFrontmostApp()
@@ -984,6 +1003,7 @@ public final class AgentSession {
 
     private func resetWireResponseState() {
         wireState.reset()
+        state.isStreamingAnswer = false
     }
 
     private func recordFirstTokenTimingIfNeeded(at timestamp: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()) {
@@ -1027,6 +1047,10 @@ public final class AgentSession {
             speechOnsetTask = nil
             speculativePrewarmTask?.cancel()
             speculativePrewarmTask = nil
+            speculativeAppSwitchTask?.cancel()
+            speculativeAppSwitchTask = nil
+            speculativeAppSwitchTarget = nil
+            speculativeAppSwitchDoneInUtterance = false
             pendingResponsesVoiceOnset = nil
             pendingResponsesVoiceOnsetTask?.cancel()
             pendingResponsesVoiceOnsetTask = nil
@@ -1184,6 +1208,10 @@ public final class AgentSession {
             transcriptBuffer = ""
             streamingBuffer = ""
             lastVoiceSpeechMs = nil
+            speculativeAppSwitchDoneInUtterance = false
+            speculativeAppSwitchTarget = nil
+            speculativeAppSwitchTask?.cancel()
+            speculativeAppSwitchTask = nil
             speechOnsetStartedAt = CFAbsoluteTimeGetCurrent()
             telemetry.logWSEvent(direction: "recv", eventType: "input_audio_buffer.speech_started")
             state.phase = .listening
@@ -1236,12 +1264,11 @@ public final class AgentSession {
             if isFinal {
                 handleResponsesVoiceFinalTranscript(text)
             } else {
-                // Replaceable partial hypothesis / accumulated streaming delta:
-                // update HUD caption & speculatively pre-warm a fresh frame if stale,
-                // NEVER executing side-effectful desktop actions until `isFinal == true`.
                 transcriptBuffer = text
                 state.liveTranscript = text
-                scheduleSpeculativePrewarmIfStale()
+                if !maybeTriggerSpeculativeAppSwitch(partialTranscript: text) {
+                    scheduleSpeculativePrewarmIfStale()
+                }
             }
 
         case .responseCreated:
@@ -1282,6 +1309,8 @@ public final class AgentSession {
             if !flushed.isEmpty {
                 handleWireCommands(flushed)
             }
+            state.isStreamingAnswer = false
+            wireState.streamingSayLineBuffer = ""
             if toolRunnerTask != nil || !pendingToolQueue.isEmpty {
                 return
             }
@@ -1316,7 +1345,55 @@ public final class AgentSession {
     private func handleWireCommands(_ commands: [SkydiveWireCommand]) {
         for command in commands {
             switch command {
+            case .sayDelta(let chunk):
+                guard !chunk.isEmpty, !wireState.observed else { continue }
+                wireState.didEmitSay = true
+                wireState.emittedAnswerInResponse = true
+                let isFirst = streamingBuffer.isEmpty && wireState.streamingSayLineBuffer.isEmpty
+                wireState.streamingSayLineBuffer += chunk
+                if state.phase == .thinking || state.phase == .listening {
+                    state.phase = .responding
+                }
+                if isFirst {
+                    telemetry.logAssistantFirstToken(chunk)
+                }
+                state.isStreamingAnswer = true
+                state.streamingAnswer = streamingBuffer.isEmpty
+                    ? wireState.streamingSayLineBuffer
+                    : "\(streamingBuffer)\n\(wireState.streamingSayLineBuffer)"
+                state.showAnswerPlatter = true
+
+            case .polylinePointsDelta(let streamID, let points, let color, let lineWidth, let closed, let smooth, let fillOpacity):
+                let shapeUUID: UUID
+                if wireState.activePolylineStreamID == streamID, let existing = wireState.activePolylineShapeUUID {
+                    shapeUUID = existing
+                } else {
+                    let created = UUID()
+                    wireState.activePolylineStreamID = streamID
+                    wireState.activePolylineShapeUUID = created
+                    wireState.pendingStreamingPolylineUUIDs.append(created)
+                    shapeUUID = created
+                }
+                var partialArgs: [String: Any] = [
+                    "shape": "polyline",
+                    "points": points,
+                    "closed": closed,
+                    "smooth": smooth
+                ]
+                if let color, !color.isEmpty { partialArgs["color"] = color }
+                if let lineWidth { partialArgs["line_width"] = lineWidth }
+                if let fillOpacity { partialArgs["fill_opacity"] = fillOpacity }
+                if case .success(let partialShape) = ShapeGeometryResolver.resolve(
+                    args: partialArgs,
+                    geometry: currentDisplayGeometry()
+                ) {
+                    state.upsertStreamingShape(id: shapeUUID, shape: partialShape)
+                }
+
             case .say(let text):
+                let wasStreamingLine = !wireState.streamingSayLineBuffer.isEmpty
+                wireState.streamingSayLineBuffer = ""
+                state.isStreamingAnswer = false
                 let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !trimmed.isEmpty else { continue }
                 if wireState.observed {
@@ -1331,8 +1408,8 @@ public final class AgentSession {
                 if state.phase == .thinking || state.phase == .listening {
                     state.phase = .responding
                 }
-                let isFirst = streamingBuffer.isEmpty
-                streamingBuffer = isFirst ? trimmed : "\(streamingBuffer)\n\(trimmed)"
+                let isFirst = streamingBuffer.isEmpty && !wasStreamingLine
+                streamingBuffer = streamingBuffer.isEmpty ? trimmed : "\(streamingBuffer)\n\(trimmed)"
                 if isFirst {
                     telemetry.logAssistantFirstToken(trimmed)
                 }
@@ -1385,6 +1462,14 @@ public final class AgentSession {
                 }
 
             case .tool(let rawLine, let verb, let toolName, let argsJSON):
+                if toolName == "style_answer" && verb == "say" {
+                    wireState.streamingSayLineBuffer = ""
+                    state.isStreamingAnswer = false
+                }
+                if toolName == "draw_shape" {
+                    wireState.activePolylineStreamID = nil
+                    wireState.activePolylineShapeUUID = nil
+                }
                 if wireState.observed && toolName == "style_answer" && verb == "say" {
                     telemetry.logEvent("wire.say_ignored_after_observation", fields: [
                         "observed_tools": wireState.observedTools.joined(separator: ","),
@@ -1452,8 +1537,10 @@ public final class AgentSession {
                         wireState.observedTools.append(toolName)
                     }
                     if wireState.emittedAnswerInResponse {
-                        let cleared = streamingBuffer
+                        let cleared = streamingBuffer.isEmpty ? wireState.streamingSayLineBuffer : streamingBuffer
                         streamingBuffer = ""
+                        wireState.streamingSayLineBuffer = ""
+                        state.isStreamingAnswer = false
                         state.streamingAnswer = ""
                         state.showAnswerPlatter = false
                         wireState.didEmitSay = false
@@ -1691,6 +1778,147 @@ public final class AgentSession {
         }
     }
 
+    // MARK: - B8: Tier-1 Zero-LLM Speculative Voice App Pre-Switch
+
+    /// Pure deterministic matcher extracting an unambiguous, reversible app-open cue from a live
+    /// voice partial transcript (e.g. `"打开 Teams"`, `"切到 Calendar"`, `"open FaceTime"`).
+    /// Immediately rejects negation/destructive phrasing (`不要`/`别`/`关掉`/`退出`/`删`/`close`/`quit`).
+    public nonisolated static func matchSpeculativeAppSwitchCue(_ partialTranscript: String) -> String? {
+        let trimmed = partialTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 3 else { return nil }
+        let lower = trimmed.lowercased()
+
+        let blockedTokens = [
+            "不要", "别", "不用", "关掉", "关闭", "退出", "删", "删除", "卸载",
+            "don't", "do not", "stop", "close ", "quit ", "kill ", "delete ", "remove "
+        ]
+        if blockedTokens.contains(where: { lower.contains($0) }) { return nil }
+
+        let cnPrefixes = ["帮我打开", "请帮我打开", "请打开", "麻烦打开", "帮我切到", "帮我切换到", "切换到", "打开", "切到", "跳到", "回到"]
+        let enPrefixes = ["please open ", "switch to ", "go to ", "open "]
+
+        var tail: String? = nil
+        for prefix in cnPrefixes {
+            if let range = lower.range(of: prefix) {
+                let rest = String(trimmed[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !rest.isEmpty { tail = rest; break }
+            }
+        }
+        if tail == nil {
+            for prefix in enPrefixes {
+                if let range = lower.range(of: prefix) {
+                    let rest = String(trimmed[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !rest.isEmpty { tail = rest; break }
+                }
+            }
+        }
+        guard var candidate = tail else { return nil }
+
+        // Trim trailing clauses / punctuation ("打开 Teams 看看周四" -> "Teams")
+        let stopMarkers = ["，", "。", "、", ",", ".", "!", "?", "？", "！", "然后", "看看", "看下", "查一下", "查下", "帮我", "里", "中", " and ", " to ", " then "]
+        for marker in stopMarkers {
+            if let r = candidate.lowercased().range(of: marker) {
+                let offset = candidate.lowercased().distance(from: candidate.lowercased().startIndex, to: r.lowerBound)
+                candidate = String(candidate.prefix(offset))
+            }
+        }
+        candidate = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !candidate.isEmpty else { return nil }
+
+        let aliases: [(prefixes: [String], canonical: String)] = [
+            (["microsoft teams", "teams"], "Microsoft Teams"),
+            (["google chrome", "chrome", "谷歌浏览器", "谷歌"], "Google Chrome"),
+            (["safari", "浏览器"], "Safari"),
+            (["calendar", "日历"], "Calendar"),
+            (["facetime", "face time"], "FaceTime"),
+            (["photo booth", "photobooth", "大头贴"], "Photo Booth"),
+            (["notes", "备忘录"], "Notes"),
+            (["finder", "访达"], "Finder"),
+            (["messages", "信息"], "Messages"),
+            (["mail", "邮件"], "Mail"),
+            (["slack"], "Slack"),
+            (["wechat", "微信"], "WeChat"),
+            (["terminal", "终端"], "Terminal"),
+            (["system settings", "settings", "系统设置", "设置"], "System Settings"),
+            (["microsoft outlook", "outlook"], "Microsoft Outlook"),
+            (["visual studio code", "vs code", "vscode"], "Visual Studio Code"),
+            (["music", "音乐"], "Music"),
+            (["calculator", "计算器"], "Calculator"),
+            (["preview", "预览"], "Preview"),
+            (["keynote"], "Keynote"),
+            (["pages"], "Pages"),
+            (["numbers"], "Numbers")
+        ]
+
+        let norm = candidate.lowercased()
+        for entry in aliases {
+            if entry.prefixes.contains(where: { norm == $0 || norm.hasPrefix($0 + " ") }) {
+                return entry.canonical
+            }
+        }
+        return nil
+    }
+
+    @discardableResult
+    private func maybeTriggerSpeculativeAppSwitch(partialTranscript: String) -> Bool {
+        guard !speculativeAppSwitchDoneInUtterance,
+              !responseInFlight,
+              toolRunnerTask == nil,
+              let appName = Self.matchSpeculativeAppSwitchCue(partialTranscript) else {
+            return false
+        }
+
+        let currentFront = currentFrontmostApp()
+        if currentFront.name.localizedCaseInsensitiveCompare(appName) == .orderedSame {
+            speculativeAppSwitchDoneInUtterance = true
+            return false
+        }
+
+        let switchedIdentity: AppIdentity?
+        if let hook = env.speculativeAppActivate {
+            switchedIdentity = hook(appName)
+        } else if let running = DesktopActions.findRunningRegularApp(named: appName) {
+            running.activate(options: [])
+            switchedIdentity = AppIdentity(
+                name: running.localizedName ?? appName,
+                bundleID: running.bundleIdentifier ?? "",
+                pid: running.processIdentifier
+            )
+        } else if let appURL = ["/Applications/\(appName).app", "/System/Applications/\(appName).app"]
+            .map(URL.init(fileURLWithPath:))
+            .first(where: { FileManager.default.fileExists(atPath: $0.path) }) {
+            let openCfg = NSWorkspace.OpenConfiguration()
+            openCfg.activates = true
+            NSWorkspace.shared.openApplication(at: appURL, configuration: openCfg, completionHandler: nil)
+            switchedIdentity = AppIdentity(name: appName, bundleID: "", pid: 0)
+        } else {
+            switchedIdentity = nil
+        }
+
+        guard let target = switchedIdentity else { return false }
+
+        speculativeAppSwitchDoneInUtterance = true
+        speculativeAppSwitchTarget = target
+        speechOnsetTask?.cancel()
+        speculativePrewarmTask?.cancel()
+        speculativeAppSwitchTask?.cancel()
+
+        telemetry.logEvent("voice.speculative_app_switch", fields: ["app": target.name])
+        speculativeAppSwitchTask = Task { [weak self] in
+            guard let self else { return nil }
+            await self.sleepForActionSettle(180_000_000)
+            guard !Task.isCancelled else { return nil }
+            let fresh = await self.captureScreen(fresh: true)
+            guard !Task.isCancelled else { return nil }
+            if let fresh {
+                self.prewarmedFrame = fresh
+                self.setLatestFrame(fresh)
+            }
+            return fresh
+        }
+        return true
+    }
+
     private func handleResponsesVoiceFinalTranscript(_ rawText: String) {
         let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         let capturedSpeechMs = lastVoiceSpeechMs
@@ -1699,6 +1927,8 @@ public final class AgentSession {
         let capturedOnset = pendingResponsesVoiceOnset ?? speechOnsetSnapshot
         let pendingOnsetTask = pendingResponsesVoiceOnsetTask ?? speechOnsetTask
         let pendingSpeculative = speculativePrewarmTask
+        let switchedApp = speculativeAppSwitchTarget
+        let switchTask = speculativeAppSwitchTask
 
         pendingResponsesVoiceOnset = nil
         pendingResponsesVoiceOnsetTask = nil
@@ -1707,6 +1937,9 @@ public final class AgentSession {
         speechOnsetSnapshot = nil
         speechOnsetTask = nil
         speculativePrewarmTask = nil
+        speculativeAppSwitchTarget = nil
+        speculativeAppSwitchTask = nil
+        speculativeAppSwitchDoneInUtterance = false
 
         guard !trimmed.isEmpty else {
             state.liveTranscript = ""
@@ -1725,6 +1958,8 @@ public final class AgentSession {
             capturedOnset: capturedOnset,
             pendingOnsetTask: pendingOnsetTask,
             pendingSpeculative: pendingSpeculative,
+            speculativeSwitchedApp: switchedApp,
+            pendingSpeculativeSwitchTask: switchTask,
             speechMs: capturedSpeechMs
         )
     }
@@ -2896,10 +3131,18 @@ public final class AgentSession {
                     let displayGeometry = currentDisplayGeometry()
                     switch ShapeGeometryResolver.resolve(args: args, geometry: displayGeometry) {
                     case .success(let shape):
-                        state.addShape(shape)
+                        let finalShapeID: UUID
+                        if shape.kind == .polyline, !wireState.pendingStreamingPolylineUUIDs.isEmpty {
+                            let streamID = wireState.pendingStreamingPolylineUUIDs.removeFirst()
+                            state.upsertStreamingShape(id: streamID, shape: shape)
+                            finalShapeID = streamID
+                        } else {
+                            state.addShape(shape)
+                            finalShapeID = shape.id
+                        }
                         var payload: [String: Any] = [
                             "ok": true,
-                            "shape_id": shape.id.uuidString,
+                            "shape_id": finalShapeID.uuidString,
                             "shape": shape.kind.rawValue,
                             "color": shape.color.name,
                             "line_width": Double(shape.lineWidth),

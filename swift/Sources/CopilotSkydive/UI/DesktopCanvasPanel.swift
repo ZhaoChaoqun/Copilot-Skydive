@@ -1073,6 +1073,7 @@ private struct AnswerPlatterRootView: View {
     @State private var isHoveringCopy = false
     @State private var isHoveringClose = false
     @State private var intrinsicHeight: CGFloat = 40
+    @State private var streamingDotPulse = false
 
     private var usesLightBacking: Bool {
         AnswerStyleResolver.backingTone(for: state.answerTextColor) == .lightHighContrast
@@ -1120,12 +1121,37 @@ private struct AnswerPlatterRootView: View {
 
     private func styledAnswerText(palette: GlassPalette) -> some View {
         let resolvedColor = AnswerStyleResolver.resolveSwiftUIColor(state.answerTextColor, palette: palette)
-        return markdownText(state.streamingAnswer)
+        let dotColor = state.isStreamingAnswer
+            ? palette.accentCyan.opacity(streamingDotPulse ? 0.95 : 0.32)
+            : Color.clear
+        let displayText: Text = state.isStreamingAnswer
+            ? (markdownText(state.streamingAnswer) + Text(" ●").foregroundColor(dotColor))
+            : markdownText(state.streamingAnswer)
+        return displayText
             .font(.system(size: state.answerFontSize, weight: fontWeight, design: .rounded))
             .foregroundStyle(resolvedColor)
             .lineSpacing(max(3.5, state.answerFontSize * 0.22))
             .multilineTextAlignment(.leading)
             .textSelection(.enabled)
+            .onChange(of: state.isStreamingAnswer) { _, streaming in
+                if streaming {
+                    streamingDotPulse = false
+                    withAnimation(.easeInOut(duration: 0.65).repeatForever(autoreverses: true)) {
+                        streamingDotPulse = true
+                    }
+                } else {
+                    withAnimation(.easeOut(duration: 0.16)) {
+                        streamingDotPulse = false
+                    }
+                }
+            }
+            .onAppear {
+                if state.isStreamingAnswer {
+                    withAnimation(.easeInOut(duration: 0.65).repeatForever(autoreverses: true)) {
+                        streamingDotPulse = true
+                    }
+                }
+            }
     }
 
     var body: some View {
