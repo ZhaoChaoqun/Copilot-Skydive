@@ -701,51 +701,26 @@ public enum AnswerStyleResolver {
     }
 
     public static func resolveSwiftUIColor(_ canonicalColor: String?, palette: GlassPalette) -> Color {
+        _ = palette
         guard let color = canonicalColor?.lowercased() else {
-            return palette.primaryText
+            return Color.white.opacity(0.96)
         }
         if color.hasPrefix("#"), let rgb = parseHexComponents(color) {
             return Color(red: rgb.r, green: rgb.g, blue: rgb.b, opacity: rgb.a)
         }
         switch color {
-        case "red":
-            return palette.isDark
-                ? Color(red: 1.00, green: 0.30, blue: 0.27)
-                : Color(red: 0.85, green: 0.13, blue: 0.13)
-        case "orange":
-            return palette.isDark
-                ? Color(red: 1.00, green: 0.62, blue: 0.16)
-                : Color(red: 0.85, green: 0.38, blue: 0.00)
-        case "yellow":
-            return Color(red: 1.00, green: 0.86, blue: 0.18)
-        case "amber":
-            return palette.isDark
-                ? Color(red: 1.00, green: 0.75, blue: 0.16)
-                : Color(red: 0.76, green: 0.45, blue: 0.00)
-        case "green":
-            return palette.isDark
-                ? Color(red: 0.24, green: 0.90, blue: 0.52)
-                : Color(red: 0.04, green: 0.56, blue: 0.26)
-        case "cyan":
-            return Color(red: 0.22, green: 0.88, blue: 1.00)
-        case "blue":
-            return palette.isDark
-                ? Color(red: 0.34, green: 0.72, blue: 1.00)
-                : Color(red: 0.05, green: 0.40, blue: 0.94)
-        case "purple":
-            return palette.isDark
-                ? Color(red: 0.74, green: 0.52, blue: 1.00)
-                : Color(red: 0.48, green: 0.20, blue: 0.86)
-        case "pink":
-            return palette.isDark
-                ? Color(red: 1.00, green: 0.38, blue: 0.66)
-                : Color(red: 0.82, green: 0.12, blue: 0.44)
-        case "white":
-            return Color.white
-        case "black":
-            return Color(red: 0.06, green: 0.07, blue: 0.10)
-        default:
-            return palette.primaryText
+        case "red":    return Color(red: 1.00, green: 0.34, blue: 0.31)
+        case "orange": return Color(red: 1.00, green: 0.64, blue: 0.18)
+        case "yellow": return Color(red: 1.00, green: 0.87, blue: 0.22)
+        case "amber":  return Color(red: 1.00, green: 0.76, blue: 0.18)
+        case "green":  return Color(red: 0.26, green: 0.92, blue: 0.54)
+        case "cyan":   return Color(red: 0.24, green: 0.90, blue: 1.00)
+        case "blue":   return Color(red: 0.38, green: 0.74, blue: 1.00)
+        case "purple": return Color(red: 0.76, green: 0.54, blue: 1.00)
+        case "pink":   return Color(red: 1.00, green: 0.42, blue: 0.68)
+        case "white":  return Color.white
+        case "black":  return Color(red: 0.06, green: 0.07, blue: 0.10)
+        default:       return Color.white.opacity(0.96)
         }
     }
 
@@ -789,7 +764,8 @@ public enum ShapeCoordinateSpace: String, Sendable {
     case screen
 }
 
-/// Resolves `draw_shape` tool arguments into a CoreGraphics-coordinate `DrawnShape`.
+/// Resolves `draw_shape` tool arguments into a CoreGraphics-coordinate `DrawnShape`
+/// delegating display-space projection to `DisplayCoordinateSpace` (`CoordinateResolver`).
 public enum ShapeGeometryResolver {
     public static func resolve(
         args: [String: Any],
@@ -801,19 +777,14 @@ public enum ShapeGeometryResolver {
         }
 
         let color = DrawnShapeColor.parse(args["color"] as? String)
-        let rawLineWidth = number(args["line_width"]) ?? 4.0
-        let lineWidth = CGFloat(min(24.0, max(1.0, rawLineWidth)))
-        let fillBool = args["fill"] as? Bool
+        let lineWidth = CGFloat(min(24.0, max(1.0, number(args["line_width"]) ?? 4.0)))
         let rawKindLower = rawKind.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let closedFlag = (args["closed"] as? Bool)
-            ?? (rawKindLower == "polygon" || rawKindLower == "多边形")
-        let smoothFlag = (args["smooth"] as? Bool)
-            ?? (rawKindLower != "polygon" && rawKindLower != "多边形")
+        let closedFlag = (args["closed"] as? Bool) ?? (rawKindLower == "polygon" || rawKindLower == "多边形")
+        let smoothFlag = (args["smooth"] as? Bool) ?? (rawKindLower != "polygon" && rawKindLower != "多边形")
         let defaultFill: Double = (kind == .circle || kind == .rect || (kind == .polyline && closedFlag))
-            ? ((fillBool == false) ? 0.0 : 0.10)
+            ? (((args["fill"] as? Bool) == false) ? 0.0 : 0.10)
             : 0.0
-        let rawFillOpacity = number(args["fill_opacity"]) ?? defaultFill
-        let fillOpacity = min(0.85, max(0.0, rawFillOpacity))
+        let fillOpacity = min(0.85, max(0.0, number(args["fill_opacity"]) ?? defaultFill))
         let label = ((args["label"] as? String) ?? (args["caption"] as? String) ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let duration = number(args["duration"]).flatMap { $0 > 0 ? min(600.0, $0) : nil }
@@ -829,8 +800,9 @@ public enum ShapeGeometryResolver {
         let y2 = number(args["y2"]) ?? number(args["to_y"]) ?? number(args["end_y"])
         let rawPoints = parseRawPoints(args["points"])
 
-        let pointNumeric = rawPoints.flatMap { [$0.x, $0.y] }
-        let allNumeric = [x, y, radiusArg, widthArg, heightArg, x1, y1, x2, y2].compactMap { $0 } + pointNumeric
+        let allNumeric = [x, y, radiusArg, widthArg, heightArg, x1, y1, x2, y2].compactMap { $0 }
+            + rawPoints.flatMap { [$0.x, $0.y] }
+        let coordSpace = DisplayCoordinateSpace(geometry: geometry)
         let space = resolveCoordinateSpace(
             explicit: args["coordinate_space"] as? String,
             values: allNumeric,
@@ -840,229 +812,116 @@ public enum ShapeGeometryResolver {
         let screenW = max(1.0, geometry.screenWidth)
         let screenH = max(1.0, geometry.screenHeight)
         let minDim = min(screenW, screenH)
-        let scaleX = screenW / Double(max(1, geometry.imageWidth))
-        let scaleY = screenH / Double(max(1, geometry.imageHeight))
-        let avgScale = (scaleX + scaleY) / 2.0
 
-        func mapPoint(px: Double, py: Double) -> CGPoint {
+        func mapPoint(_ px: Double, _ py: Double) -> CGPoint {
             switch space {
             case .normalized:
-                return CGPoint(
-                    x: geometry.originX + px * screenW,
-                    y: geometry.originY + py * screenH
-                )
+                return CoordinateResolver.resolve(CoordinateSpec(x: .normalized(px), y: .normalized(py)), in: coordSpace)
             case .image:
-                return geometry.toScreen(imgX: px, imgY: py)
+                return CoordinateResolver.resolve(CoordinateSpec(x: .pixel(px), y: .pixel(py)), in: coordSpace)
             case .screen:
                 return CGPoint(x: px, y: py)
             }
         }
 
-        func mapSize(w: Double, h: Double) -> CGSize {
+        func mapSize(_ w: Double, _ h: Double) -> CGSize {
             switch space {
-            case .normalized:
-                return CGSize(width: w * screenW, height: h * screenH)
-            case .image:
-                return CGSize(width: w * scaleX, height: h * scaleY)
-            case .screen:
-                return CGSize(width: w, height: h)
+            case .normalized: return CGSize(width: w * screenW, height: h * screenH)
+            case .image: return CGSize(width: w * coordSpace.scaleX, height: h * coordSpace.scaleY)
+            case .screen: return CGSize(width: w, height: h)
             }
         }
 
         func mapRadius(_ r: Double) -> CGFloat {
-            let raw: Double
-            switch space {
-            case .normalized:
-                raw = r * minDim
-            case .image:
-                raw = r * avgScale
-            case .screen:
-                raw = r
+            let raw: Double = switch space {
+            case .normalized: r * minDim
+            case .image: r * ((coordSpace.scaleX + coordSpace.scaleY) * 0.5)
+            case .screen: r
             }
             return CGFloat(min(minDim * 0.48, max(8.0, raw)))
         }
 
-        let anchorFrac = positionAnchor(args["position"] as? String)
-        let defaultCenter = CGPoint(
-            x: geometry.originX + anchorFrac.x * screenW,
-            y: geometry.originY + anchorFrac.y * screenH
-        )
+        let anchor = positionAnchor(args["position"] as? String)
+        let defaultCenter = CoordinateResolver.resolve(CoordinateSpec(x: .normalized(anchor.x), y: .normalized(anchor.y)), in: coordSpace)
 
         switch kind {
         case .circle:
-            let center: CGPoint
-            if let cx = x, let cy = y {
-                center = mapPoint(px: cx, py: cy)
-            } else {
-                center = defaultCenter
-            }
-            let radius: CGFloat
-            if let r = radiusArg {
-                radius = mapRadius(r)
-            } else if let w = widthArg {
-                radius = mapRadius(w / 2.0)
-            } else {
-                radius = CGFloat(minDim * 0.16)
-            }
-            let bounds = CGRect(
-                x: center.x - radius,
-                y: center.y - radius,
-                width: radius * 2.0,
-                height: radius * 2.0
-            )
+            let center = (x != nil && y != nil) ? mapPoint(x!, y!) : defaultCenter
+            let radius = radiusArg.map(mapRadius) ?? widthArg.map { mapRadius($0 * 0.5) } ?? CGFloat(minDim * 0.16)
+            let bounds = CGRect(x: center.x - radius, y: center.y - radius, width: radius * 2.0, height: radius * 2.0)
             return .success(DrawnShape(
-                kind: .circle,
-                color: color,
-                lineWidth: lineWidth,
-                fillOpacity: fillOpacity,
-                center: center,
-                radius: radius,
-                rect: bounds,
-                label: label,
-                durationSeconds: duration
+                kind: .circle, color: color, lineWidth: lineWidth, fillOpacity: fillOpacity,
+                center: center, radius: radius, rect: bounds, label: label, durationSeconds: duration
             ))
 
         case .rect:
             let rect: CGRect
             if let sx1 = x1, let sy1 = y1, let sx2 = x2, let sy2 = y2 {
-                let p1 = mapPoint(px: sx1, py: sy1)
-                let p2 = mapPoint(px: sx2, py: sy2)
-                rect = CGRect(
-                    x: min(p1.x, p2.x),
-                    y: min(p1.y, p2.y),
-                    width: max(12.0, abs(p2.x - p1.x)),
-                    height: max(12.0, abs(p2.y - p1.y))
-                )
+                let p1 = mapPoint(sx1, sy1)
+                let p2 = mapPoint(sx2, sy2)
+                rect = CGRect(x: min(p1.x, p2.x), y: min(p1.y, p2.y), width: max(12.0, abs(p2.x - p1.x)), height: max(12.0, abs(p2.y - p1.y)))
             } else {
-                let size: CGSize
-                if let w = widthArg, let h = heightArg {
-                    let mapped = mapSize(w: w, h: h)
-                    size = CGSize(width: max(12.0, mapped.width), height: max(12.0, mapped.height))
-                } else {
-                    size = CGSize(width: screenW * 0.30, height: screenH * 0.24)
-                }
-
+                let rawSize = (widthArg != nil && heightArg != nil) ? mapSize(widthArg!, heightArg!) : CGSize(width: screenW * 0.30, height: screenH * 0.24)
+                let size = CGSize(width: max(12.0, rawSize.width), height: max(12.0, rawSize.height))
                 if let cx = number(args["center_x"]), let cy = number(args["center_y"]) {
-                    let c = mapPoint(px: cx, py: cy)
-                    rect = CGRect(x: c.x - size.width / 2.0, y: c.y - size.height / 2.0, width: size.width, height: size.height)
+                    let c = mapPoint(cx, cy)
+                    rect = CGRect(x: c.x - size.width * 0.5, y: c.y - size.height * 0.5, width: size.width, height: size.height)
                 } else if let rx = number(args["x"]), let ry = number(args["y"]) {
-                    let origin = mapPoint(px: rx, py: ry)
-                    rect = CGRect(origin: origin, size: size)
+                    rect = CGRect(origin: mapPoint(rx, ry), size: size)
                 } else {
-                    rect = CGRect(
-                        x: defaultCenter.x - size.width / 2.0,
-                        y: defaultCenter.y - size.height / 2.0,
-                        width: size.width,
-                        height: size.height
-                    )
+                    rect = CGRect(x: defaultCenter.x - size.width * 0.5, y: defaultCenter.y - size.height * 0.5, width: size.width, height: size.height)
                 }
             }
-            let center = CGPoint(x: rect.midX, y: rect.midY)
             return .success(DrawnShape(
-                kind: .rect,
-                color: color,
-                lineWidth: lineWidth,
-                fillOpacity: fillOpacity,
-                center: center,
-                rect: rect,
-                label: label,
-                durationSeconds: duration
+                kind: .rect, color: color, lineWidth: lineWidth, fillOpacity: fillOpacity,
+                center: CGPoint(x: rect.midX, y: rect.midY), rect: rect, label: label, durationSeconds: duration
             ))
 
         case .line, .arrow:
-            let start: CGPoint
-            let end: CGPoint
-            if let sx1 = x1, let sy1 = y1, let sx2 = x2, let sy2 = y2 {
-                start = mapPoint(px: sx1, py: sy1)
-                end = mapPoint(px: sx2, py: sy2)
-            } else {
-                start = CGPoint(x: defaultCenter.x - screenW * 0.14, y: defaultCenter.y)
-                end = CGPoint(x: defaultCenter.x + screenW * 0.14, y: defaultCenter.y)
-            }
-            let bounds = CGRect(
-                x: min(start.x, end.x),
-                y: min(start.y, end.y),
-                width: max(2.0, abs(end.x - start.x)),
-                height: max(2.0, abs(end.y - start.y))
-            )
-            let mid = CGPoint(x: (start.x + end.x) / 2.0, y: (start.y + end.y) / 2.0)
+            let start = (x1 != nil && y1 != nil && x2 != nil && y2 != nil) ? mapPoint(x1!, y1!) : CGPoint(x: defaultCenter.x - screenW * 0.14, y: defaultCenter.y)
+            let end = (x1 != nil && y1 != nil && x2 != nil && y2 != nil) ? mapPoint(x2!, y2!) : CGPoint(x: defaultCenter.x + screenW * 0.14, y: defaultCenter.y)
+            let bounds = CGRect(x: min(start.x, end.x), y: min(start.y, end.y), width: max(2.0, abs(end.x - start.x)), height: max(2.0, abs(end.y - start.y)))
             return .success(DrawnShape(
-                kind: kind,
-                color: color,
-                lineWidth: lineWidth,
-                fillOpacity: 0.0,
-                center: mid,
-                rect: bounds,
-                startPoint: start,
-                endPoint: end,
-                label: label,
-                durationSeconds: duration
+                kind: kind, color: color, lineWidth: lineWidth, fillOpacity: 0.0,
+                center: CGPoint(x: (start.x + end.x) * 0.5, y: (start.y + end.y) * 0.5),
+                rect: bounds, startPoint: start, endPoint: end, label: label, durationSeconds: duration
             ))
 
         case .polyline:
-            guard rawPoints.count >= 2 else {
-                return .failure(.invalidPolylinePoints)
-            }
-            let mapped = rawPoints.map { mapPoint(px: $0.x, py: $0.y) }
-            let xs = mapped.map(\.x)
-            let ys = mapped.map(\.y)
-            let minX = xs.min() ?? 0
-            let maxX = xs.max() ?? 0
-            let minY = ys.min() ?? 0
-            let maxY = ys.max() ?? 0
+            guard rawPoints.count >= 2 else { return .failure(.invalidPolylinePoints) }
+            let mapped = rawPoints.map { mapPoint($0.x, $0.y) }
+            let xs = mapped.map(\.x), ys = mapped.map(\.y)
             let bounds = CGRect(
-                x: minX,
-                y: minY,
-                width: max(2.0, maxX - minX),
-                height: max(2.0, maxY - minY)
+                x: xs.min() ?? 0, y: ys.min() ?? 0,
+                width: max(2.0, (xs.max() ?? 0) - (xs.min() ?? 0)),
+                height: max(2.0, (ys.max() ?? 0) - (ys.min() ?? 0))
             )
-            let center = CGPoint(x: bounds.midX, y: bounds.midY)
             return .success(DrawnShape(
-                kind: .polyline,
-                color: color,
-                lineWidth: lineWidth,
-                fillOpacity: closedFlag ? fillOpacity : 0.0,
-                center: center,
-                rect: bounds,
-                startPoint: mapped.first,
-                endPoint: mapped.last,
-                points: mapped,
-                closed: closedFlag,
-                smooth: smoothFlag,
-                label: label,
-                durationSeconds: duration
+                kind: .polyline, color: color, lineWidth: lineWidth, fillOpacity: closedFlag ? fillOpacity : 0.0,
+                center: CGPoint(x: bounds.midX, y: bounds.midY), rect: bounds,
+                startPoint: mapped.first, endPoint: mapped.last, points: mapped,
+                closed: closedFlag, smooth: smoothFlag, label: label, durationSeconds: duration
             ))
         }
     }
 
-    /// Parses polyline points from either a JSON array (`[[x, y], ...]` / `[{"x": ..., "y": ...}]`)
-    /// or compact Wire string syntax (`"x1,y1;x2,y2;x3,y3"`).
     private static func parseRawPoints(_ raw: Any?) -> [(x: Double, y: Double)] {
         if let str = raw as? String {
-            return str
-                .split(whereSeparator: { $0 == ";" || $0 == "|" })
-                .compactMap { seg -> (x: Double, y: Double)? in
-                    let cleaned = seg.trimmingCharacters(in: CharacterSet(charactersIn: "()[] \t\n\r"))
-                    let parts = cleaned.split(separator: ",")
-                    guard parts.count == 2,
-                          let x = Double(parts[0].trimmingCharacters(in: .whitespaces)),
-                          let y = Double(parts[1].trimmingCharacters(in: .whitespaces)),
-                          x.isFinite, y.isFinite else {
-                        return nil
-                    }
-                    return (x, y)
-                }
+            return str.split(whereSeparator: { $0 == ";" || $0 == "|" }).compactMap { seg in
+                let parts = seg.trimmingCharacters(in: CharacterSet(charactersIn: "()[] \t\n\r")).split(separator: ",")
+                guard parts.count == 2,
+                      let x = Double(parts[0].trimmingCharacters(in: .whitespaces)),
+                      let y = Double(parts[1].trimmingCharacters(in: .whitespaces)),
+                      x.isFinite, y.isFinite else { return nil }
+                return (x, y)
+            }
         }
         if let arr = raw as? [Any] {
-            return arr.compactMap { item -> (x: Double, y: Double)? in
-                if let pair = item as? [Any], pair.count >= 2,
-                   let x = number(pair[0]), let y = number(pair[1]),
-                   x.isFinite, y.isFinite {
+            return arr.compactMap { item in
+                if let pair = item as? [Any], pair.count >= 2, let x = number(pair[0]), let y = number(pair[1]), x.isFinite, y.isFinite {
                     return (x, y)
                 }
-                if let dict = item as? [String: Any],
-                   let x = number(dict["x"]), let y = number(dict["y"]),
-                   x.isFinite, y.isFinite {
+                if let dict = item as? [String: Any], let x = number(dict["x"]), let y = number(dict["y"]), x.isFinite, y.isFinite {
                     return (x, y)
                 }
                 return nil
@@ -1071,52 +930,28 @@ public enum ShapeGeometryResolver {
         return []
     }
 
-    private static func resolveCoordinateSpace(
-        explicit: String?,
-        values: [Double],
-        hasImageGeometry: Bool
-    ) -> ShapeCoordinateSpace {
-        if let raw = explicit?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-            switch raw {
-            case "normalized", "fraction", "relative":
-                return .normalized
-            case "screen", "cg", "points":
-                return .screen
-            case "image", "pixel", "pixels":
-                return .image
-            default:
-                break
-            }
+    private static func resolveCoordinateSpace(explicit: String?, values: [Double], hasImageGeometry: Bool) -> ShapeCoordinateSpace {
+        switch explicit?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "normalized", "fraction", "relative": return .normalized
+        case "screen", "cg", "points": return .screen
+        case "image", "pixel", "pixels": return .image
+        default: break
         }
-        if values.isEmpty {
-            return .normalized
-        }
-        if values.allSatisfy({ $0 >= 0.0 && $0 <= 1.0 }) {
-            return .normalized
-        }
+        if values.isEmpty || values.allSatisfy({ $0 >= 0.0 && $0 <= 1.0 }) { return .normalized }
         return hasImageGeometry ? .image : .screen
     }
 
     private static func positionAnchor(_ raw: String?) -> CGPoint {
         switch raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-        case "top-left", "top_left", "topleft", "左上":
-            return CGPoint(x: 0.25, y: 0.25)
-        case "top-right", "top_right", "topright", "右上":
-            return CGPoint(x: 0.75, y: 0.25)
-        case "bottom-left", "bottom_left", "bottomleft", "左下":
-            return CGPoint(x: 0.25, y: 0.75)
-        case "bottom-right", "bottom_right", "bottomright", "右下":
-            return CGPoint(x: 0.75, y: 0.75)
-        case "top", "top-center", "顶部":
-            return CGPoint(x: 0.5, y: 0.25)
-        case "bottom", "bottom-center", "底部":
-            return CGPoint(x: 0.5, y: 0.75)
-        case "left", "左侧":
-            return CGPoint(x: 0.25, y: 0.5)
-        case "right", "右侧":
-            return CGPoint(x: 0.75, y: 0.5)
-        default:
-            return CGPoint(x: 0.5, y: 0.5)
+        case "top-left", "top_left", "topleft", "左上": return CGPoint(x: 0.25, y: 0.25)
+        case "top-right", "top_right", "topright", "右上": return CGPoint(x: 0.75, y: 0.25)
+        case "bottom-left", "bottom_left", "bottomleft", "左下": return CGPoint(x: 0.25, y: 0.75)
+        case "bottom-right", "bottom_right", "bottomright", "右下": return CGPoint(x: 0.75, y: 0.75)
+        case "top", "top-center", "顶部": return CGPoint(x: 0.5, y: 0.25)
+        case "bottom", "bottom-center", "底部": return CGPoint(x: 0.5, y: 0.75)
+        case "left", "左侧": return CGPoint(x: 0.25, y: 0.5)
+        case "right", "右侧": return CGPoint(x: 0.75, y: 0.5)
+        default: return CGPoint(x: 0.5, y: 0.5)
         }
     }
 
@@ -1484,6 +1319,8 @@ public final class AppState: ObservableObject {
             }
         } else if !streamingAnswer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             showAnswerPlatter = true
+        } else {
+            showAnswerPlatter = false
         }
     }
 

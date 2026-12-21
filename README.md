@@ -31,7 +31,7 @@ cp .env.example .env
 open ~/Applications/"Copilot Skydive.app"
 ```
 
-- Press **`⌥⇧Space`** (configurable via `SKYDIVE_VOICE_HOTKEY`, powered by `CGEventTap` with Carbon fallback) from any app to toggle voice listening, or use the floating composer pill / menu bar icon to send text prompts.
+- Press **`⌃⌥Space`** (configurable via `SKYDIVE_VOICE_HOTKEY`, powered by `CGEventTap` with Carbon fallback) from any app to toggle voice listening, or use the floating composer pill / menu bar icon to send text prompts.
 - Pass a custom path to `./scripts/build_swift_app.sh /path/to/CopilotSkydive.app` (with optional `SKYDIVE_SKIP_LSREGISTER=1`) to build without overwriting `~/Applications/Copilot Skydive.app`.
 - Icon packaging in `scripts/build_swift_app.sh` uses macOS-native `sips`, `iconutil`, and `xcrun actool` directly against `assets/brand_icon.png` and `assets/brand_mark.png`, and automatically bundles `~/.copilot-skydive/models/smart_turn.mlmodelc` when present.
 
@@ -50,7 +50,7 @@ Key runtime environment variables (see `.env.example` for the full list):
 - `SKYDIVE_TERRA_REASONING_EFFORT`: base reasoning effort (`none|low|medium|high`, default `none` with automatic escalation on retries).
 - `SKYDIVE_TRANSCRIPTION_MODEL` / `SKYDIVE_STT_LANG` / `SKYDIVE_TRANSCRIPTION_VAD`: streaming STT model, optional language override (unset = auto-detect), and endpointing mode (`client_energy|server_vad|azure_semantic_vad|manual`).
 - `SKYDIVE_POINTER_MARKER=1`: annotates post-click/drag screenshots with a red crosshair for coordinate calibration.
-- `SKYDIVE_VOICE_HOTKEY=opt+shift+space`: global summon hotkey (`⌥⇧Space`).
+- `SKYDIVE_VOICE_HOTKEY=ctrl+opt+space`: global summon hotkey (`⌃⌥Space`).
 
 `.env` files are loaded in priority order (process environment overrides files): current working directory, parent directory, app bundle `Resources/.env`, `CopilotSkydiveProjectDir/.env`, and `~/Library/Application Support/CopilotSkydive/.env`.
 

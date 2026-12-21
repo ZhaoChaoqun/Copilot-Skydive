@@ -1,14 +1,14 @@
 import Carbon
 import Foundation
 
-/// Parsed macOS Carbon global hotkey specification (default `opt+shift+space` -> `⌥⇧Space`).
+/// Parsed macOS Carbon global hotkey specification (default `ctrl+opt+space` -> `⌃⌥Space`).
 public struct VoiceHotkeySpec: Equatable, Sendable {
-    public static let defaultRaw = "opt+shift+space"
+    public static let defaultRaw = "ctrl+opt+space"
     public static let defaultSpec = VoiceHotkeySpec(
         keyCode: UInt32(kVK_Space),
-        carbonModifiers: UInt32(optionKey | shiftKey),
-        displayLabel: "⌥⇧Space",
-        normalizedRaw: "opt+shift+space"
+        carbonModifiers: UInt32(controlKey | optionKey),
+        displayLabel: "⌃⌥Space",
+        normalizedRaw: "ctrl+opt+space"
     )
 
     public let keyCode: UInt32
@@ -427,7 +427,7 @@ public struct EnvConfig: Sendable {
     public var autoRecord: Bool { bool("SKYDIVE_AUTO_RECORD", default: false) }
     public var recordDir: String? { self["SKYDIVE_RECORD_DIR"] }
     public var recordAudio: Bool { bool("SKYDIVE_RECORD_AUDIO", default: true) }
-    /// Global voice summon hotkey (`SKYDIVE_VOICE_HOTKEY`, default `opt+shift+space` / `⌥⇧Space`).
+    /// Global voice summon hotkey (`SKYDIVE_VOICE_HOTKEY`, default `ctrl+opt+space` / `⌃⌥Space`).
     public var voiceHotkey: VoiceHotkeySpec { VoiceHotkeySpec.parse(self["SKYDIVE_VOICE_HOTKEY"]) }
     public var voiceHotkeyDisplayLabel: String { voiceHotkey.displayLabel }
 

@@ -263,32 +263,7 @@ public final class AgentSession {
 
     private let recorderFactory: (@Sendable (EnvConfig, TelemetryLogger) -> SessionRecorder)?
     private let autoSessionRecording: Bool
-    private let captureFrameHook: (@Sendable (Bool) async -> CapturedFrame?)?
-    private let captureFrameWithWidthHook: (@Sendable (Bool, Int) async -> CapturedFrame?)?
-    private let frontmostAppProvider: (@Sendable () -> AppIdentity)?
-    private let testToolHook: (@Sendable (String, [String: Any]) async -> [String: Any]?)?
-    private let micPermissionHook: (@Sendable () async -> Bool)?
-    private let audioStartHook: (@Sendable () throws -> Void)?
-    private let dockCheckHook: (@Sendable (CGPoint) -> Bool)?
-    private let clickActionHook: (@Sendable (CGPoint, String, Int, [String]) async -> Void)?
-    private let hoverActionHook: (@Sendable (CGPoint) async -> Void)?
-    private let readClipboardHook: (@Sendable () -> String?)?
-    private let writeClipboardHook: (@Sendable (String) -> Void)?
-    private let focusWindowHook: (@Sendable (String, String?, Int?) async -> Result<(app: String, title: String, pid: pid_t), NSError>)?
-    private let frontmostAppHook: (@Sendable () -> (name: String, bundleID: String, pid: pid_t))?
-    private let frontmostWindowTitleHook: (@Sendable (pid_t) -> String?)?
-    private let activeWindowHook: (@Sendable (pid_t) -> CGRect?)?
-    private let openAppHook: (@Sendable (String) async -> Result<String, NSError>)?
-    private let runningBrowsersHook: (@Sendable () -> [String])?
-    private let listWindowsHook: (@Sendable () -> [WindowEntry])?
-    private let typeTextActionHook: (@Sendable (String, Bool) async -> Bool)?
-    private let pressKeysActionHook: (@Sendable (String, Int) async -> Bool)?
-    private let scrollActionHook: (@Sendable (CGPoint?, Int, Int) async -> Void)?
-    private let lumaChangedHook: (@Sendable () async -> Bool)?
-    private let interruptCheckHook: (@Sendable () -> String?)?
-    private let ensureExternalFocusHook: (@Sendable () async -> Bool)?
-    private let postActionSleepHook: (@Sendable (UInt64) async -> Void)?
-    private let textInputGateHook: (@Sendable (pid_t?) -> ActionGateDecision)?
+    private let env: DesktopEnvironment
 
     private var activeTurnTask: Task<Void, Never>?
     private var activeTurnTaskID: UInt64 = 0
@@ -470,32 +445,7 @@ public final class AgentSession {
         screenHistory: ScreenHistoryArchive? = nil,
         recorderFactory: (@Sendable (EnvConfig, TelemetryLogger) -> SessionRecorder)? = nil,
         autoSessionRecording: Bool? = nil,
-        captureFrameHook: (@Sendable (Bool) async -> CapturedFrame?)? = nil,
-        captureFrameWithWidthHook: (@Sendable (Bool, Int) async -> CapturedFrame?)? = nil,
-        frontmostAppProvider: (@Sendable () -> AppIdentity)? = nil,
-        testToolHook: (@Sendable (String, [String: Any]) async -> [String: Any]?)? = nil,
-        micPermissionHook: (@Sendable () async -> Bool)? = nil,
-        audioStartHook: (@Sendable () throws -> Void)? = nil,
-        dockCheckHook: (@Sendable (CGPoint) -> Bool)? = nil,
-        clickActionHook: (@Sendable (CGPoint, String, Int, [String]) async -> Void)? = nil,
-        hoverActionHook: (@Sendable (CGPoint) async -> Void)? = nil,
-        readClipboardHook: (@Sendable () -> String?)? = nil,
-        writeClipboardHook: (@Sendable (String) -> Void)? = nil,
-        focusWindowHook: (@Sendable (String, String?, Int?) async -> Result<(app: String, title: String, pid: pid_t), NSError>)? = nil,
-        frontmostAppHook: (@Sendable () -> (name: String, bundleID: String, pid: pid_t))? = nil,
-        frontmostWindowTitleHook: (@Sendable (pid_t) -> String?)? = nil,
-        activeWindowHook: (@Sendable (pid_t) -> CGRect?)? = nil,
-        openAppHook: (@Sendable (String) async -> Result<String, NSError>)? = nil,
-        runningBrowsersHook: (@Sendable () -> [String])? = nil,
-        listWindowsHook: (@Sendable () -> [WindowEntry])? = nil,
-        typeTextActionHook: (@Sendable (String, Bool) async -> Bool)? = nil,
-        pressKeysActionHook: (@Sendable (String, Int) async -> Bool)? = nil,
-        scrollActionHook: (@Sendable (CGPoint?, Int, Int) async -> Void)? = nil,
-        lumaChangedHook: (@Sendable () async -> Bool)? = nil,
-        interruptCheckHook: (@Sendable () -> String?)? = nil,
-        ensureExternalFocusHook: (@Sendable () async -> Bool)? = nil,
-        postActionSleepHook: (@Sendable (UInt64) async -> Void)? = nil,
-        textInputGateHook: (@Sendable (pid_t?) -> ActionGateDecision)? = nil,
+        environment: DesktopEnvironment = .live,
         maxToolSteps: Int = AgentSession.defaultMaxToolSteps
     ) {
         self.state = state
@@ -532,32 +482,7 @@ public final class AgentSession {
             self.vfsMemory = VFSMemoryStore()
         }
         self.taskStateMachine = TaskStateMachine(store: self.taskStore)
-        self.captureFrameHook = captureFrameHook
-        self.captureFrameWithWidthHook = captureFrameWithWidthHook
-        self.frontmostAppProvider = frontmostAppProvider
-        self.testToolHook = testToolHook
-        self.micPermissionHook = micPermissionHook
-        self.audioStartHook = audioStartHook
-        self.dockCheckHook = dockCheckHook
-        self.clickActionHook = clickActionHook
-        self.hoverActionHook = hoverActionHook
-        self.readClipboardHook = readClipboardHook
-        self.writeClipboardHook = writeClipboardHook
-        self.focusWindowHook = focusWindowHook
-        self.frontmostAppHook = frontmostAppHook
-        self.frontmostWindowTitleHook = frontmostWindowTitleHook
-        self.activeWindowHook = activeWindowHook
-        self.openAppHook = openAppHook
-        self.runningBrowsersHook = runningBrowsersHook
-        self.listWindowsHook = listWindowsHook
-        self.typeTextActionHook = typeTextActionHook
-        self.pressKeysActionHook = pressKeysActionHook
-        self.scrollActionHook = scrollActionHook
-        self.lumaChangedHook = lumaChangedHook
-        self.interruptCheckHook = interruptCheckHook
-        self.ensureExternalFocusHook = ensureExternalFocusHook
-        self.postActionSleepHook = postActionSleepHook
-        self.textInputGateHook = textInputGateHook
+        self.env = environment
         self.audio = audio ?? AudioCaptureEngine()
         self.state.backendLabel = "Terra Direct (\(config.terraModel))"
 
@@ -639,7 +564,7 @@ public final class AgentSession {
         state.lastError = nil
         setVoiceLiveActive(true)
 
-        if audioStartHook == nil {
+        if env.audioStart == nil {
             ScreenCaptureManager.shared.warmUp()
             startGlobalEscapeMonitorIfNeeded()
         }
@@ -647,7 +572,7 @@ public final class AgentSession {
 
         Task {
             let micOK: Bool
-            if let hook = self.micPermissionHook {
+            if let hook = self.env.micPermission {
                 micOK = await hook()
             } else {
                 micOK = await Permissions.requestMicrophoneIfNeeded()
@@ -665,7 +590,7 @@ public final class AgentSession {
                 if !(await realtime.connected()) {
                     try await realtime.connect()
                 }
-                if let hook = self.audioStartHook {
+                if let hook = self.env.audioStart {
                     try hook()
                 } else {
                     try audio.start()
@@ -1326,9 +1251,9 @@ public final class AgentSession {
         let mode: CaptureQualityMode = resolvedMaxW >= ScreenCaptureManager.highDetailMaxWidth ? .highDetail : .standard
         let resolvedQuality = jpegQuality ?? mode.jpegQuality
         let raw: CapturedFrame?
-        if let widthHook = captureFrameWithWidthHook {
+        if let widthHook = env.captureFrameWithWidth {
             raw = await widthHook(fresh, resolvedMaxW)
-        } else if let hook = captureFrameHook {
+        } else if let hook = env.captureFrame {
             raw = await hook(fresh)
         } else {
             raw = try? await ScreenCaptureManager.shared.captureFrame(
@@ -1341,7 +1266,7 @@ public final class AgentSession {
         }
         guard let base = raw else { return nil }
         let finalFrame: CapturedFrame
-        if let roi = roiScreenRect, (captureFrameWithWidthHook != nil || captureFrameHook != nil) {
+        if let roi = roiScreenRect, (env.captureFrameWithWidth != nil || env.captureFrame != nil) {
             finalFrame = (try? ScreenCaptureManager.cropFrame(
                 base,
                 roiScreenRect: roi,
@@ -1355,10 +1280,10 @@ public final class AgentSession {
     }
 
     private func resolveFrontmostApp() -> (name: String, bundleID: String, pid: pid_t) {
-        if let hook = frontmostAppHook {
+        if let hook = env.frontmostApp {
             return hook()
         }
-        if let provider = frontmostAppProvider {
+        if let provider = env.frontmostAppProvider {
             let id = provider()
             return (id.name, id.bundleID, id.pid)
         }
@@ -1366,21 +1291,21 @@ public final class AgentSession {
     }
 
     private func resolveActiveWindowFrame(pid: pid_t) -> CGRect? {
-        if let hook = activeWindowHook {
+        if let hook = env.activeWindow {
             return hook(pid)
         }
         return DesktopActions.activeWindowFrame(pid: pid)
     }
 
     private func resolveWindowsList() -> [WindowEntry] {
-        if let hook = listWindowsHook {
+        if let hook = env.listWindows {
             return hook()
         }
         return DesktopActions.listWindows()
     }
 
     private func isPointInDock(_ screenPoint: CGPoint) -> Bool {
-        if let hook = dockCheckHook {
+        if let hook = env.dockCheck {
             return hook(screenPoint)
         }
         return ActionGate.isPointInLiveSystemDock(screenPoint)
@@ -2255,7 +2180,7 @@ public final class AgentSession {
         settleNs: UInt64 = AgentSession.fastPostActionSettleNs
     ) async -> (changed: Bool, jpeg: Data?) {
         if settleNs > 0 {
-            if let sleepHook = postActionSleepHook {
+            if let sleepHook = env.postActionSleep {
                 await sleepHook(settleNs)
             } else {
                 try? await Task.sleep(nanoseconds: settleNs)
@@ -2269,7 +2194,7 @@ public final class AgentSession {
         setLatestFrame(after)
 
         let changed: Bool
-        if let hook = lumaChangedHook {
+        if let hook = env.lumaChanged {
             changed = await hook()
         } else if let beforeThumb = beforeThumbnail,
                   !beforeThumb.isEmpty,
@@ -2466,7 +2391,7 @@ public final class AgentSession {
             }
         }
 
-        if let hook = testToolHook, let custom = await hook(name, args) {
+        if let hook = env.testTool, let custom = await hook(name, args) {
             if isMutatingAction {
                 telemetry.markClock(.action)
             }
@@ -2621,7 +2546,7 @@ public final class AgentSession {
                     break
                 }
 
-                let liveWindowSnap: WindowSnapshot? = clickActionHook == nil
+                let liveWindowSnap: WindowSnapshot? = env.clickAction == nil
                     ? await DesktopActions.performOffMain { ActionGate.captureActiveWindowSnapshot() }
                     : nil
                 let frameCheck = actionGate.validateFrame(
@@ -2703,7 +2628,7 @@ public final class AgentSession {
                     y: screenPoint.y,
                     label: clickLabel
                 )
-                if let clickHook = clickActionHook {
+                if let clickHook = env.clickAction {
                     telemetry.markClock(.action)
                     await clickHook(screenPoint, button, count, mods)
                     nextGen = actionGate.advanceGeneration(reason: "click")
@@ -2829,7 +2754,7 @@ public final class AgentSession {
                 logY = pt.y
                 logSource = resolvedSource
                 telemetry.markClock(.action)
-                if let hook = hoverActionHook {
+                if let hook = env.hoverAction {
                     await hook(pt)
                 } else {
                     let movedOK = await DesktopActions.moveAsync(to: pt, guard: guardObj)
@@ -2858,7 +2783,7 @@ public final class AgentSession {
                 ]
 
             case "read_clipboard":
-                let text = readClipboardHook?() ?? DesktopActions.readClipboardString()
+                let text = env.readClipboard?() ?? DesktopActions.readClipboardString()
                 let clipped = text.map { String($0.prefix(6000)) } ?? ""
                 resultDict = [
                     "ok": true,
@@ -2870,7 +2795,7 @@ public final class AgentSession {
 
             case "write_clipboard":
                 let text = (args["text"] as? String) ?? ""
-                if let hook = writeClipboardHook {
+                if let hook = env.writeClipboard {
                     hook(text)
                 } else {
                     _ = DesktopActions.setClipboardString(text)
@@ -2896,16 +2821,13 @@ public final class AgentSession {
                 await enforceExternalAppFocusBeforeMutation()
 
                 let front = currentFrontmostApp()
-                // Pre-typing focused control hard check (editable control required; password fields unconditionally blocked)
                 let focusCheck: ActionGateDecision
-                if let gateHook = textInputGateHook {
+                if let gateHook = env.textInputGate {
                     focusCheck = gateHook(front.pid > 0 ? front.pid : nil)
-                } else if typeTextActionHook != nil {
+                } else if env.typeTextAction != nil {
                     focusCheck = .allowed
                 } else {
-                    focusCheck = await DesktopActions.performOffMain { [actionGate = self.actionGate] in
-                        actionGate.verifyTextInputTarget(expectedPID: front.pid > 0 ? front.pid : nil)
-                    }
+                    focusCheck = actionGate.verifyTextInputTarget(expectedPID: front.pid > 0 ? front.pid : nil)
                 }
                 if case .blocked(let reason, let message) = focusCheck {
                     resultDict = [
@@ -2919,7 +2841,7 @@ public final class AgentSession {
                     let beforeThumb = latestFrame?.thumbnail
                     telemetry.markClock(.action)
                     let typedOK: Bool
-                    if let hook = typeTextActionHook {
+                    if let hook = env.typeTextAction {
                         typedOK = await hook(text, submit)
                     } else {
                         typedOK = await DesktopActions.typeTextAsync(text, submit: submit, guard: guardObj)
@@ -2966,7 +2888,7 @@ public final class AgentSession {
                 let beforeThumb = latestFrame?.thumbnail
                 telemetry.markClock(.action)
                 let pressedOK: Bool
-                if let hook = pressKeysActionHook {
+                if let hook = env.pressKeysAction {
                     pressedOK = await hook(keys, rep)
                 } else {
                     pressedOK = await DesktopActions.pressKeysAsync(keys, repeatCount: rep, guard: guardObj)
@@ -3005,7 +2927,7 @@ public final class AgentSession {
                     pt = resolveCoordinatePoint(args: args, frame: frame)
                 }
                 telemetry.markClock(.action)
-                if let hook = scrollActionHook {
+                if let hook = env.scrollAction {
                     await hook(pt, dx, dy)
                 } else {
                     await DesktopActions.scrollAsync(at: pt, dx: dx, dy: dy, guard: guardObj)
@@ -3145,7 +3067,7 @@ public final class AgentSession {
                 let beforeThumb = latestFrame?.thumbnail
                 telemetry.markClock(.action)
                 let openResult: Result<String, NSError>
-                if let hook = openAppHook {
+                if let hook = env.openApp {
                     openResult = await hook(appName)
                 } else {
                     openResult = await DesktopActions.openAppAsync(named: appName)
@@ -3161,7 +3083,7 @@ public final class AgentSession {
                     logScreenChanged = changed
                     let front = resolveFrontmostApp()
                     turnDefaultTargetApp = AppIdentity(name: front.name, bundleID: front.bundleID, pid: front.pid)
-                    let running = openAppHook == nil ? DesktopActions.findRunningRegularApp(named: appName) : nil
+                    let running = env.openApp == nil ? DesktopActions.findRunningRegularApp(named: appName) : nil
                     let windows = resolveWindowsList()
                     var res: [String: Any] = [
                         "ok": true,
@@ -3183,7 +3105,7 @@ public final class AgentSession {
                     }
                     resultDict = res
                 case .failure:
-                    let browsers = runningBrowsersHook?() ?? DesktopActions.runningBrowsers()
+                    let browsers = env.runningBrowsers?() ?? DesktopActions.runningBrowsers()
                     resultDict = DesktopActions.failOpenNotInstalledPayload(
                         appName: appName,
                         runningBrowsers: browsers
@@ -3219,7 +3141,7 @@ public final class AgentSession {
             case "list_windows":
                 let filterApp = (args["app"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 let front = resolveFrontmostApp()
-                let rawWindows = listWindowsHook?() ?? DesktopActions.listWindows()
+                let rawWindows = env.listWindows?() ?? DesktopActions.listWindows()
                 let filtered: [WindowEntry]
                 if filterApp.isEmpty {
                     filtered = rawWindows
@@ -3263,7 +3185,7 @@ public final class AgentSession {
                 let beforeThumb = latestFrame?.thumbnail
                 telemetry.markClock(.action)
                 let focusRes: Result<(app: String, title: String, pid: pid_t), NSError>
-                if let hook = focusWindowHook {
+                if let hook = env.focusWindow {
                     focusRes = await hook(appName, titleFilter, windowIndex)
                 } else {
                     focusRes = await DesktopActions.focusWindowAsync(
@@ -3527,7 +3449,7 @@ public final class AgentSession {
                 var res: [String: Any] = ["ok": true, "waited": secs]
                 if let postFrame = await captureScreen(fresh: true) {
                     let screenChanged: Bool
-                    if let hook = lumaChangedHook {
+                    if let hook = env.lumaChanged {
                         screenChanged = await hook()
                     } else if let preFrame {
                         if preFrame.thumbnail.count == postFrame.thumbnail.count && !preFrame.thumbnail.isEmpty {
@@ -3770,8 +3692,9 @@ public final class AgentSession {
         let postFront = resolveFrontmostApp()
         let frontName = (resultDict["frontmost_app"] as? String) ?? postFront.name
 
-        // Persist at most ONE shared post-step JPEG asynchronously (eliminating multi-copy I/O).
+        // Persist at most ONE shared post-step JPEG asynchronously (reused by ScreenHistoryArchive with zero duplicate write).
         let postScreenshot: String?
+        let sharedPostFrameURL: URL?
         if let jpeg = attachedJPEG, !jpeg.isEmpty {
             if let recorder = activeSessionRecorder {
                 postFrameRelPath = recorder.saveStepFrame(
@@ -3785,11 +3708,19 @@ public final class AgentSession {
                     imageHeight: logImgH
                 )?.relativePath
                 postScreenshot = postFrameRelPath
+                sharedPostFrameURL = postFrameRelPath.map { recorder.sessionDir.appendingPathComponent($0) }
+            } else if let rel = telemetry.saveScreenshot(jpeg, step: stepCount, action: name, stage: "post") {
+                postScreenshot = rel
+                sharedPostFrameURL = telemetry.framesDirURL?
+                    .deletingLastPathComponent()
+                    .appendingPathComponent(rel)
             } else {
-                postScreenshot = telemetry.saveScreenshot(jpeg, step: stepCount, action: name, stage: "post")
+                postScreenshot = nil
+                sharedPostFrameURL = nil
             }
         } else {
             postScreenshot = nil
+            sharedPostFrameURL = nil
         }
 
         if let sc = logScreenChanged {
@@ -3866,16 +3797,15 @@ public final class AgentSession {
             )
         )
         if let jpg = attachedJPEG, !jpg.isEmpty {
-            let hintText = (resultDict["popover_text"] as? String)
-                ?? attachedCaption
-                ?? ""
+            let hintText = attachedCaption ?? ""
             let frontNow = currentFrontmostApp()
             let archived = archiveOutboundFrame(
                 jpegData: jpg,
                 app: frontNow.name,
                 pid: frontNow.pid,
                 action: rawStepLine,
-                hint: hintText
+                hint: hintText,
+                existingFileURL: sharedPostFrameURL
             )
             wireState.batchScreenshots.append(
                 WireBatchScreenshot(
@@ -3958,14 +3888,14 @@ public final class AgentSession {
     }
 
     private func enforceExternalAppFocusBeforeMutation() async {
-        if let hook = ensureExternalFocusHook {
+        if let hook = env.ensureExternalFocus {
             _ = await hook()
             return
         }
-        guard clickActionHook == nil
-                && pressKeysActionHook == nil
-                && typeTextActionHook == nil
-                && scrollActionHook == nil else {
+        guard env.clickAction == nil
+                && env.pressKeysAction == nil
+                && env.typeTextAction == nil
+                && env.scrollAction == nil else {
             return
         }
         _ = await SyntheticAppFocusEnforcer.ensureExternalAppFocusedAsync()
@@ -4005,34 +3935,7 @@ public final class AgentSession {
     }
 
     private func currentFrontmostWindowTitle(pid: pid_t) -> String {
-        if let hook = frontmostWindowTitleHook {
-            return hook(pid) ?? ""
-        }
-        // Avoid querying live WindowServer during headless unit tests using mock hooks.
-        if captureFrameHook != nil || captureFrameWithWidthHook != nil || clickActionHook != nil {
-            return ""
-        }
-        guard pid > 0,
-              let infoList = CGWindowListCopyWindowInfo(
-                  [.optionOnScreenOnly, .excludeDesktopElements],
-                  kCGNullWindowID
-              ) as? [[String: Any]] else {
-            return ""
-        }
-        for info in infoList {
-            guard let ownerPID = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
-                  ownerPID == pid,
-                  let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue,
-                  layer == 0,
-                  let title = info[kCGWindowName as String] as? String else {
-                continue
-            }
-            let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty {
-                return trimmed
-            }
-        }
-        return ""
+        env.frontmostWindowTitle?(pid) ?? ""
     }
 
     @discardableResult
@@ -4041,14 +3944,16 @@ public final class AgentSession {
         app: String,
         pid: pid_t,
         action: String,
-        hint: String
+        hint: String,
+        existingFileURL: URL? = nil
     ) -> ScreenHistoryEntry? {
         screenHistory.record(
             jpegData: jpegData,
             app: app,
             windowTitle: currentFrontmostWindowTitle(pid: pid),
             action: action,
-            hint: hint
+            hint: hint,
+            existingFileURL: existingFileURL
         )
     }
 
