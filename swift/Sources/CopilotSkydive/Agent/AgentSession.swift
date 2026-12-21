@@ -22,9 +22,10 @@ public final class AgentSession {
     public var onTurnCompleted: ((_ reply: String, _ error: String?) -> Void)?
 
     private let config: EnvConfig
+    private let auth: AuthProvider
     private let realtime: RealtimeTransport
     private let cloudGrounder: CloudGrounder
-    private let audio: AudioCaptureEngine
+    public let audio: AudioCaptureEngine
     private let captureFrameHook: (@Sendable (Bool) async -> CapturedFrame?)?
     private let testToolHook: (@Sendable (String, [String: Any]) async -> [String: Any]?)?
     private let micPermissionHook: (@Sendable () async -> Bool)?
@@ -63,11 +64,22 @@ public final class AgentSession {
     public var pendingToolCount: Int { pendingToolQueue.count }
     public var isToolRunnerActive: Bool { toolRunnerTask != nil }
 
+    /// Selects the native `RealtimeTransport` implementation based on `SKYDIVE_BACKEND`:
+    /// - `gptlive` / `gpt-live`: native Azure Foundry GPT Live (`GptLiveClient`)
+    /// - default (`voicelive` / `openai` / etc.): `RealtimeClient` (100% backward compatible)
+    public static func makeDefaultTransport(config: EnvConfig, auth: AuthProvider) -> RealtimeTransport {
+        if config.isGptLiveBackend {
+            return GptLiveClient(config: config, auth: auth)
+        }
+        return RealtimeClient(config: config, auth: auth)
+    }
+
     public init(
         state: AppState,
         config: EnvConfig = .shared,
         realtime: RealtimeTransport? = nil,
         cloudGrounder: CloudGrounder? = nil,
+        audio: AudioCaptureEngine? = nil,
         telemetry: TelemetryLogger = .shared,
         taskStore: TaskStore? = nil,
         captureFrameHook: (@Sendable (Bool) async -> CapturedFrame?)? = nil,
@@ -85,7 +97,8 @@ public final class AgentSession {
         self.state = state
         self.config = config
         let auth = AuthProvider(config: config)
-        self.realtime = realtime ?? RealtimeClient(config: config, auth: auth)
+        self.auth = auth
+        self.realtime = realtime ?? Self.makeDefaultTransport(config: config, auth: auth)
         self.cloudGrounder = cloudGrounder ?? CloudGrounder(config: config, auth: auth)
         self.telemetry = telemetry
         if let provided = taskStore {
@@ -109,7 +122,11 @@ public final class AgentSession {
         self.activeWindowHook = activeWindowHook
         self.openAppHook = openAppHook
         self.listWindowsHook = listWindowsHook
-        self.audio = AudioCaptureEngine()
+        self.audio = audio ?? AudioCaptureEngine()
+
+        if config.isGptLiveBackend {
+            self.state.backendLabel = "GPT Live"
+        }
 
         // Initialize local SQLite session, clean expired history, and restore recent tasks into AppState.notes.
         ensureStoreSessionStarted()
@@ -240,8 +257,13 @@ public final class AgentSession {
         }
     }
 
+    public func prewarmAuth() async {
+        await auth.prewarm()
+    }
+
     public func interrupt() {
         GlassChimes.shared.play(.stop)
+        audio.flushPlayback()
         cancelExecutionTasks()
         completeActiveTask(state: .cancelled, reason: .interrupted)
         state.agentCursorVisible = false
@@ -535,6 +557,7 @@ public final class AgentSession {
 
         case .disconnected(let reason):
             finishTurnIfAwaiting(reply: streamingBuffer, error: "disconnected: \(reason)")
+            audio.flushPlayback()
             cancelExecutionTasks()
             if isVoiceLiveActive {
                 state.statusText = "连接中断：\(reason)"
@@ -545,6 +568,8 @@ public final class AgentSession {
             telemetry.logEvent("realtime.disconnected", fields: ["reason": reason])
 
         case .speechStarted:
+            // Zero-tail instant Barge-In: immediately clear pending PCM queue & stop AVAudioPlayerNode
+            audio.flushPlayback()
             // Speculatively prewarm a hot screenshot as soon as user starts talking
             transcriptBuffer = ""
             streamingBuffer = ""
@@ -653,6 +678,15 @@ public final class AgentSession {
             streamingBuffer += delta
             state.streamingAnswer = streamingBuffer
             state.showAnswerPlatter = true
+
+        case .assistantAudioDelta(let pcmData):
+            if state.phase == .thinking || state.phase == .listening {
+                state.phase = .responding
+            }
+            if !audio.running && audioStartHook == nil && NSClassFromString("XCTestCase") == nil {
+                try? audio.startPlaybackOnly()
+            }
+            audio.enqueueOutputPCM16(pcmData)
 
         case .assistantTextDone(let full):
             if !full.isEmpty {
