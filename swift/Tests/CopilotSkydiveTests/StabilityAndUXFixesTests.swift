@@ -26,6 +26,11 @@ private actor VoiceTestMockTransport: RealtimeTransport {
     var isConnected = false
     var eventHandler: (@Sendable (RealtimeEvent) -> Void)?
     var cancelCount = 0
+    var createCount = 0
+    var actions: [String] = []
+    var activeResponseOpen = false
+    var overlappedCreateDetected = false
+    var emitResponseDoneOnCancel = false
 
     func setEventHandler(_ handler: @escaping @Sendable (RealtimeEvent) -> Void) {
         eventHandler = handler
@@ -36,10 +41,36 @@ private actor VoiceTestMockTransport: RealtimeTransport {
     func connected() async -> Bool { isConnected }
     func appendAudioPCM16(_ pcmData: Data) async {}
     func sendUserText(_ text: String, attachedJPEG: Data?, triggerResponse: Bool) async throws {}
-    func sendScreenAttachment(_ jpeg: Data, caption: String) async throws {}
+    func sendScreenAttachment(_ jpeg: Data, caption: String) async throws {
+        actions.append("attach")
+    }
     func sendToolOutput(callID: String, outputJSON: String, attachedJPEG: Data?, triggerResponse: Bool) async throws {}
-    func createResponse() async throws {}
-    func cancelResponse() async { cancelCount += 1 }
+
+    func createResponse() async throws {
+        if activeResponseOpen {
+            overlappedCreateDetected = true
+        }
+        activeResponseOpen = true
+        createCount += 1
+        actions.append("create")
+    }
+
+    func cancelResponse() async {
+        cancelCount += 1
+        actions.append("cancel")
+        if emitResponseDoneOnCancel, activeResponseOpen {
+            activeResponseOpen = false
+            eventHandler?(.responseDone)
+        }
+    }
+
+    func markResponseClosed() {
+        activeResponseOpen = false
+    }
+
+    func setEmitResponseDoneOnCancel(_ value: Bool) {
+        emitResponseDoneOnCancel = value
+    }
 }
 
 final class StabilityAndUXFixesTests: XCTestCase {
@@ -396,5 +427,159 @@ final class StabilityAndUXFixesTests: XCTestCase {
         let content = try String(contentsOf: scriptURL, encoding: .utf8)
         XCTAssertFalse(content.contains("LSUIElement"), "Info.plist in build_swift_app.sh must not set LSUIElement so app appears in Dock")
         XCTAssertTrue(content.contains("CFBundleIconFile"))
+    }
+
+    // MARK: Overlapping Voice Turns — Guard against "Conversation already has an active response"
+
+    private static func makeMinimalTestFrame() throws -> CapturedFrame {
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil,
+            width: 32,
+            height: 32,
+            bitsPerComponent: 8,
+            bytesPerRow: 32 * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ), let cg = ctx.makeImage() else {
+            throw NSError(domain: "StabilityAndUXFixesTests", code: 1)
+        }
+        let geom = DisplayGeometry(
+            displayID: 1,
+            originX: 0,
+            originY: 0,
+            screenWidth: 1280,
+            screenHeight: 720,
+            imageWidth: 32,
+            imageHeight: 32,
+            backingScaleFactor: 1.0
+        )
+        return CapturedFrame(
+            cgImage: cg,
+            jpegData: Data([0xFF, 0xD8, 0xFF, 0xD9]),
+            geometry: geom,
+            thumbnail: [UInt8](repeating: 128, count: 64),
+            capturedAt: CFAbsoluteTimeGetCurrent(),
+            frameGeneration: 1
+        )
+    }
+
+    @MainActor
+    func testOverlappingSpeechStoppedCancelsActiveResponseAndDefersCreateUntilResponseDone() async throws {
+        let frame = try Self.makeMinimalTestFrame()
+
+        // Case A: `.responseDone` for cancelled Turn 1 arrives AFTER overlapping Turn 2 & Turn 3 `speechStopped`.
+        let mock = VoiceTestMockTransport()
+        let state = AppState()
+        let store = try TaskStore(inMemory: true)
+        let cfg = EnvConfig(values: [
+            "SKYDIVE_BACKEND": "voicelive",
+            "SKYDIVE_VISION_TIERED": "0"
+        ])
+        let session = AgentSession(
+            state: state,
+            config: cfg,
+            realtime: mock,
+            taskStore: store,
+            autoSessionRecording: false,
+            captureFrameHook: { _ in frame },
+            frontmostAppHook: { ("Safari", "com.apple.Safari", 1234) }
+        )
+
+        // Turn 1 starts and enters responseInFlight == true
+        session.dispatchEventForTesting(.speechStopped)
+        for _ in 0..<50 {
+            if await mock.createCount == 1 { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let createAfterTurn1 = await mock.createCount
+        XCTAssertEqual(createAfterTurn1, 1)
+        session.dispatchEventForTesting(.responseCreated)
+
+        // Turn 2 overlaps while Turn 1 response is STILL active (no `.responseDone` yet)
+        session.dispatchEventForTesting(.speechStarted)
+        session.dispatchEventForTesting(.speechStopped)
+        for _ in 0..<50 {
+            if await mock.cancelCount == 1 { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        // Let Turn 2's activeTurnTask finish frame attachment and reach the deferral guard
+        try await Task.sleep(nanoseconds: 40_000_000)
+
+        let cancelAfterTurn2 = await mock.cancelCount
+        let createBeforeDone = await mock.createCount
+        let overlappedBeforeDone = await mock.overlappedCreateDetected
+        XCTAssertEqual(cancelAfterTurn2, 1, "Overlapping speechStopped must cancel the active response")
+        XCTAssertEqual(createBeforeDone, 1, "Must NOT call createResponse() while prior response is still active")
+        XCTAssertFalse(overlappedBeforeDone, "Must never trigger concurrent response.create")
+
+        // Turn 3 also overlaps before Turn 1's `.responseDone` arrives -> must coalesce without issuing createResponse
+        session.dispatchEventForTesting(.speechStopped)
+        for _ in 0..<50 {
+            if await mock.cancelCount == 2 { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        try await Task.sleep(nanoseconds: 40_000_000)
+        let createAfterTurn3Overlap = await mock.createCount
+        XCTAssertEqual(createAfterTurn3Overlap, 1, "Multiple overlapping speechStopped events must stay deferred until .responseDone")
+
+        // Now Turn 1's `.responseDone` arrives -> exactly ONE deferred `createResponse()` fires
+        await mock.markResponseClosed()
+        session.dispatchEventForTesting(.responseDone)
+        for _ in 0..<50 {
+            if await mock.createCount == 2 { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let createAfterDone = await mock.createCount
+        let overlappedAfterDone = await mock.overlappedCreateDetected
+        XCTAssertEqual(createAfterDone, 2, "Exactly one deferred createResponse() must fire once prior response finishes")
+        XCTAssertFalse(overlappedAfterDone, "Server must never see overlapping createResponse calls")
+
+        // Turn 3 completes normally
+        await mock.markResponseClosed()
+        session.dispatchEventForTesting(.responseDone)
+        try await Task.sleep(nanoseconds: 30_000_000)
+        let finalCreateCount = await mock.createCount
+        XCTAssertEqual(finalCreateCount, 2)
+
+        // Case B: `.responseDone` arrives IMMEDIATELY inside `cancelResponse()` before Turn 2 finishes frame prep.
+        let fastCancelMock = VoiceTestMockTransport()
+        await fastCancelMock.setEmitResponseDoneOnCancel(true)
+        let stateB = AppState()
+        let storeB = try TaskStore(inMemory: true)
+        let sessionB = AgentSession(
+            state: stateB,
+            config: cfg,
+            realtime: fastCancelMock,
+            taskStore: storeB,
+            autoSessionRecording: false,
+            captureFrameHook: { _ in
+                try? await Task.sleep(nanoseconds: 25_000_000)
+                return frame
+            },
+            frontmostAppHook: { ("Safari", "com.apple.Safari", 1234) }
+        )
+        await sessionB.wireRealtimeEventsForTesting()
+
+        sessionB.dispatchEventForTesting(.speechStopped)
+        for _ in 0..<50 {
+            if await fastCancelMock.createCount == 1 { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let fastCreate1 = await fastCancelMock.createCount
+        XCTAssertEqual(fastCreate1, 1)
+
+        // Overlapping turn triggers cancelResponse() which immediately emits .responseDone before capture finishes
+        sessionB.dispatchEventForTesting(.speechStopped)
+        for _ in 0..<80 {
+            if await fastCancelMock.createCount == 2 { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let fastCancelCount = await fastCancelMock.cancelCount
+        let fastCreate2 = await fastCancelMock.createCount
+        let fastOverlapped = await fastCancelMock.overlappedCreateDetected
+        XCTAssertEqual(fastCancelCount, 1)
+        XCTAssertEqual(fastCreate2, 2, "When cancelled response closes mid-prep, new turn must proceed cleanly to createResponse()")
+        XCTAssertFalse(fastOverlapped)
     }
 }

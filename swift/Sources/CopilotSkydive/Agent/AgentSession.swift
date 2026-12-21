@@ -137,13 +137,19 @@ public final class AgentSession {
     private let textInputGateHook: (@Sendable (pid_t?) -> ActionGateDecision)?
 
     private var activeTurnTask: Task<Void, Never>?
+    private var activeTurnTaskID: UInt64 = 0
     private var speechOnsetTask: Task<CapturedFrame?, Never>?
+    private var speculativePrewarmTask: Task<CapturedFrame?, Never>?
+    private var pendingTerraVoiceOnset: SpeechOnsetSnapshot?
+    private var pendingTerraVoiceOnsetTask: Task<CapturedFrame?, Never>?
+    private var pendingTerraVoiceEndpointTimestamp: CFAbsoluteTime?
     private var toolRunnerTask: Task<Void, Never>?
     private var escapeMonitor: GlobalEscapeMonitor?
     private var pendingToolQueue: [PendingToolCall] = []
     private var turnEpoch: UInt64 = 0
     private var responseInFlight = false
     private var pendingResponseCreateAfterDone = false
+    private var awaitingCancelledResponseDone = false
     private var activeTurnAwaitingCompletion = false
     private var isSpeechActive = false
     private var compactionInProgress = false
@@ -181,11 +187,17 @@ public final class AgentSession {
     private var turnFirstTokenRecorded = false
     private var turnFirstCommandDispatchRecorded = false
     private var wireDidConsumeDeltaInResponse = false
+    public private(set) var lastOutboundAnnotatedJPEG: Data? = nil
 
     public var pendingToolCount: Int { pendingToolQueue.count }
     public var isToolRunnerActive: Bool { toolRunnerTask != nil }
 
+    private var isTerraDirectMode: Bool {
+        config.isTerraDirectBackend || realtime is TerraVoiceDirectTransport
+    }
+
     /// Selects the native `RealtimeTransport` implementation based on `SKYDIVE_BACKEND`:
+    /// - `terra-direct` / `terra` / `azure-terra` / `responses-direct`: `TerraVoiceDirectTransport`
     /// - `gptlive` / `gpt-live`: native Azure Foundry GPT Live (`GptLiveClient`)
     /// - default (`voicelive` / `openai` / etc.): `RealtimeClient` (100% backward compatible)
     public static func makeDefaultTransport(
@@ -193,6 +205,13 @@ public final class AgentSession {
         auth: AuthProvider,
         telemetry: TelemetryLogger? = nil
     ) -> RealtimeTransport {
+        if config.isTerraDirectBackend {
+            return TerraVoiceDirectTransport(
+                config: config,
+                auth: auth,
+                telemetry: telemetry ?? .shared
+            )
+        }
         if config.isGptLiveBackend {
             return GptLiveClient(config: config, auth: auth, telemetry: telemetry)
         }
@@ -284,7 +303,9 @@ public final class AgentSession {
         self.textInputGateHook = textInputGateHook
         self.audio = audio ?? AudioCaptureEngine()
 
-        if config.isGptLiveBackend {
+        if config.isTerraDirectBackend {
+            self.state.backendLabel = "Terra Direct (\(config.terraModel))"
+        } else if config.isGptLiveBackend {
             self.state.backendLabel = "GPT Live"
         }
 
@@ -567,10 +588,12 @@ public final class AgentSession {
         stepCount = 0
         failedClickCoordsByTarget.removeAll()
 
+        activeTurnTaskID &+= 1
+        let taskID = activeTurnTaskID
         activeTurnTask = Task { [weak self] in
             guard let self else { return }
             defer {
-                if self.turnEpoch == epoch {
+                if self.activeTurnTaskID == taskID {
                     self.activeTurnTask = nil
                 }
             }
@@ -676,6 +699,11 @@ public final class AgentSession {
         syncTaskStateToUI()
         latestFrame = nil
         prewarmedFrame = nil
+        lastOutboundAnnotatedJPEG = nil
+        pendingTerraVoiceOnset = nil
+        pendingTerraVoiceOnsetTask?.cancel()
+        pendingTerraVoiceOnsetTask = nil
+        pendingTerraVoiceEndpointTimestamp = nil
         failedClickCoordsByTarget.removeAll()
         lastBatchTimings.removeAll()
         AXInspector.shared.resetDiffHistory()
@@ -685,6 +713,9 @@ public final class AgentSession {
         transcriptBuffer = ""
         await visionPipeline.stopBackgroundRadar()
         await visionPipeline.resetAfterCompaction()
+        if let terra = realtime as? TerraVoiceDirectTransport {
+            await terra.resetConversation(rotateCacheKey: true)
+        }
         await realtime.disconnect()
         state.resetCanvasAndTransientUI()
     }
@@ -708,6 +739,11 @@ public final class AgentSession {
     /// Exposes event dispatch for deterministic offline unit testing with a mock `RealtimeTransport`.
     public func dispatchEventForTesting(_ event: RealtimeEvent) {
         handleRealtimeEvent(event)
+    }
+
+    /// Wires `RealtimeTransport` callbacks to this session for deterministic offline integration testing.
+    public func wireRealtimeEventsForTesting() async {
+        await wireRealtimeEvents()
     }
 
     private func startGlobalEscapeMonitorIfNeeded() {
@@ -1104,20 +1140,32 @@ public final class AgentSession {
         return result
     }
 
-    private func cancelExecutionTasks(preserveSpeechOnset: Bool = false) {
+    private func cancelExecutionTasks(
+        preserveSpeechOnset: Bool = false,
+        preserveResponseInFlight: Bool = false
+    ) {
         turnEpoch &+= 1
         activeTurnTask?.cancel()
         activeTurnTask = nil
         if !preserveSpeechOnset {
             speechOnsetTask?.cancel()
             speechOnsetTask = nil
+            speculativePrewarmTask?.cancel()
+            speculativePrewarmTask = nil
+            pendingTerraVoiceOnset = nil
+            pendingTerraVoiceOnsetTask?.cancel()
+            pendingTerraVoiceOnsetTask = nil
+            pendingTerraVoiceEndpointTimestamp = nil
             isSpeechActive = false
         }
         toolRunnerTask?.cancel()
         toolRunnerTask = nil
         pendingToolQueue.removeAll()
-        responseInFlight = false
+        if !preserveResponseInFlight {
+            responseInFlight = false
+        }
         pendingResponseCreateAfterDone = false
+        awaitingCancelledResponseDone = false
         activeTurnAwaitingCompletion = false
         resetWireResponseState()
     }
@@ -1197,7 +1245,7 @@ public final class AgentSession {
     }
 
     private func startBackgroundRadarIfEnabled() async {
-        guard config.visionTieredEnabled && audioStartHook == nil else { return }
+        guard !isTerraDirectMode, config.visionTieredEnabled && audioStartHook == nil else { return }
         let isListening: @MainActor @Sendable () -> Bool = { [weak self] in
             self?.isVoiceLiveActive ?? false
         }
@@ -1213,7 +1261,7 @@ public final class AgentSession {
 
     private func syncVisionActivity() {
         let midSpeech = isSpeechActive
-        let respBusy = responseInFlight || pendingResponseCreateAfterDone
+        let respBusy = responseInFlight || pendingResponseCreateAfterDone || awaitingCancelledResponseDone
         let toolBusy = toolRunnerTask != nil || !pendingToolQueue.isEmpty
         let supportsDelete = realtime.supportsItemDelete
         Task { [weak self] in
@@ -1236,6 +1284,7 @@ public final class AgentSession {
               activeTurnTask == nil,
               !responseInFlight,
               !pendingResponseCreateAfterDone,
+              !awaitingCancelledResponseDone,
               toolRunnerTask == nil,
               pendingToolQueue.isEmpty else {
             return
@@ -1321,8 +1370,10 @@ public final class AgentSession {
 
     private func wireRealtimeEvents() async {
         await realtime.setEventHandler { [weak self] event in
-            Task { @MainActor in
-                self?.handleRealtimeEvent(event)
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    self?.handleRealtimeEvent(event)
+                }
             }
         }
     }
@@ -1379,7 +1430,7 @@ public final class AgentSession {
             )
             speechOnsetSnapshot = initialSnapshot
             speechOnsetTask?.cancel()
-            if config.visionTieredEnabled {
+            if !isTerraDirectMode && config.visionTieredEnabled {
                 let onsetCaption = Self.formatVoiceAttachmentCaption(app: onsetFront)
                 speechOnsetTask = Task { [weak self] in
                     guard let self else { return nil }
@@ -1405,7 +1456,10 @@ public final class AgentSession {
                     guard let self else { return nil }
                     let captured = await self.captureScreen(fresh: false)
                     guard !Task.isCancelled else { return nil }
-                    self.prewarmedFrame = captured
+                    if let captured {
+                        self.prewarmedFrame = captured
+                        self.latestFrame = captured
+                    }
                     if self.speechOnsetSnapshot?.capturedAt == onsetTime {
                         self.speechOnsetSnapshot = self.speechOnsetSnapshot?.withPrewarmedFrame(captured)
                     }
@@ -1422,14 +1476,32 @@ public final class AgentSession {
             lastVoiceSpeechMs = capturedSpeechMs
             let endpointTimestamp = CFAbsoluteTimeGetCurrent()
 
+            if isTerraDirectMode {
+                // On terra-direct, transcription (`AzureTranscriptionClient`) is decoupled from reasoning
+                // (`TerraResponsesClient`): preserve onset snapshot + prewarmed frame and wait for the final
+                // `.userTranscript(_, isFinal: true)` before running FastPath or calling Terra.
+                pendingTerraVoiceOnset = speechOnsetSnapshot
+                pendingTerraVoiceOnsetTask = speechOnsetTask
+                pendingTerraVoiceEndpointTimestamp = endpointTimestamp
+                speechOnsetSnapshot = nil
+                speechOnsetTask = nil
+                isSpeechActive = false
+                state.phase = .thinking
+                state.statusText = "转写中…"
+                scheduleSpeculativePrewarmIfStale()
+                return
+            }
+
             let capturedOnset = speechOnsetSnapshot
             let pendingOnset = speechOnsetTask
             speechOnsetSnapshot = nil
             speechOnsetTask = nil
             isSpeechActive = false
 
+            let hadActiveResponse = responseInFlight
             actionGate.resetEmergencyStop()
-            cancelExecutionTasks(preserveSpeechOnset: true)
+            cancelExecutionTasks(preserveSpeechOnset: true, preserveResponseInFlight: hadActiveResponse)
+            awaitingCancelledResponseDone = hadActiveResponse
             let epoch = turnEpoch
             stepCount = 0
             failedClickCoordsByTarget.removeAll()
@@ -1437,12 +1509,20 @@ public final class AgentSession {
             state.phase = .thinking
             state.statusText = "理解中…"
 
+            activeTurnTaskID &+= 1
+            let taskID = activeTurnTaskID
             activeTurnTask = Task { [weak self] in
                 guard let self else { return }
                 defer {
-                    if self.turnEpoch == epoch {
+                    if self.activeTurnTaskID == taskID {
                         self.activeTurnTask = nil
                     }
+                }
+                if hadActiveResponse {
+                    // Cancel the active server response immediately before starting the overlapping voice turn
+                    // so we never issue a concurrent `response.create` while the prior response is open.
+                    await self.realtime.cancelResponse()
+                    guard !Task.isCancelled, self.turnEpoch == epoch else { return }
                 }
                 let awaitedOnsetFrame = await pendingOnset?.value
                 guard !Task.isCancelled, self.turnEpoch == epoch else { return }
@@ -1539,12 +1619,24 @@ public final class AgentSession {
                         }
                     }
                     guard !Task.isCancelled, self.turnEpoch == epoch else { return }
-                    self.responseInFlight = true
-                    self.beginProtocolTurnTiming()
-                    self.syncVisionActivity()
-                    try await self.realtime.createResponse()
+                    if self.responseInFlight {
+                        // The cancelled prior response has not emitted `.responseDone` yet.
+                        // Defer `createResponse()` until `.responseDone` so Voice Live never
+                        // rejects with "Conversation already has an active response".
+                        self.awaitingCancelledResponseDone = false
+                        self.pendingResponseCreateAfterDone = true
+                        self.syncVisionActivity()
+                    } else {
+                        self.awaitingCancelledResponseDone = false
+                        self.responseInFlight = true
+                        self.beginProtocolTurnTiming()
+                        self.syncVisionActivity()
+                        try await self.realtime.createResponse()
+                    }
                 } catch {
                     guard !Task.isCancelled, self.turnEpoch == epoch else { return }
+                    self.awaitingCancelledResponseDone = false
+                    self.pendingResponseCreateAfterDone = false
                     self.responseInFlight = false
                     self.syncVisionActivity()
                     self.completeActiveTask(state: .failed, reason: .error, summary: error.localizedDescription, autoResumeQueued: false)
@@ -1559,6 +1651,19 @@ public final class AgentSession {
             }
 
         case .userTranscript(let text, let isFinal):
+            if isTerraDirectMode {
+                if isFinal {
+                    handleTerraVoiceFinalTranscript(text)
+                } else {
+                    // Replaceable partial hypothesis / accumulated streaming delta:
+                    // update HUD caption & speculatively pre-warm a fresh frame if stale,
+                    // NEVER executing side-effectful desktop actions until `isFinal == true`.
+                    transcriptBuffer = text
+                    state.liveTranscript = text
+                    scheduleSpeculativePrewarmIfStale()
+                }
+                return
+            }
             if isFinal {
                 transcriptBuffer = text
                 state.lastUserPrompt = text
@@ -1716,6 +1821,50 @@ public final class AgentSession {
             responseInFlight = false
             telemetry.logWSEvent(direction: "recv", eventType: "response.done")
 
+            if awaitingCancelledResponseDone {
+                // Prior cancelled response closed while an overlapping `speechStopped` turn is still
+                // preparing its screen attachment before calling `createResponse()`.
+                awaitingCancelledResponseDone = false
+                if config.commandProtocol == .wire {
+                    resetWireResponseState()
+                }
+                syncVisionActivity()
+                return
+            }
+
+            // If a deferred `response.create` is waiting for the prior response to close
+            // (after tool queue drain OR after cancelling an overlapping voice turn), fire it now.
+            if pendingResponseCreateAfterDone && pendingToolQueue.isEmpty && toolRunnerTask == nil {
+                pendingResponseCreateAfterDone = false
+                if config.commandProtocol == .wire {
+                    resetWireResponseState()
+                }
+                let epoch = turnEpoch
+                activeTurnTaskID &+= 1
+                let taskID = activeTurnTaskID
+                activeTurnTask = Task { [weak self] in
+                    guard let self else { return }
+                    defer {
+                        if self.activeTurnTaskID == taskID {
+                            self.activeTurnTask = nil
+                        }
+                    }
+                    guard !Task.isCancelled, self.turnEpoch == epoch else { return }
+                    self.responseInFlight = true
+                    self.beginProtocolTurnTiming()
+                    self.syncVisionActivity()
+                    do {
+                        try await self.realtime.createResponse()
+                    } catch {
+                        self.responseInFlight = false
+                        self.syncVisionActivity()
+                        self.telemetry.logError(error.localizedDescription, context: "deferredCreateResponse")
+                        self.finishTurnIfAwaiting(reply: self.streamingBuffer, error: error.localizedDescription)
+                    }
+                }
+                return
+            }
+
             if config.commandProtocol == .wire {
                 let flushed = wireParser.finish()
                 if !flushed.isEmpty {
@@ -1737,31 +1886,6 @@ public final class AgentSession {
                 return
             }
 
-            // If all tools already drained while the prior response was still open, send the single deferred response.create now.
-            if pendingResponseCreateAfterDone && pendingToolQueue.isEmpty && toolRunnerTask == nil {
-                pendingResponseCreateAfterDone = false
-                let epoch = turnEpoch
-                activeTurnTask = Task { [weak self] in
-                    guard let self else { return }
-                    defer {
-                        if self.turnEpoch == epoch {
-                            self.activeTurnTask = nil
-                        }
-                    }
-                    guard !Task.isCancelled, self.turnEpoch == epoch else { return }
-                    self.responseInFlight = true
-                    self.syncVisionActivity()
-                    do {
-                        try await self.realtime.createResponse()
-                    } catch {
-                        self.responseInFlight = false
-                        self.syncVisionActivity()
-                        self.telemetry.logError(error.localizedDescription, context: "deferredCreateResponse")
-                        self.finishTurnIfAwaiting(reply: self.streamingBuffer, error: error.localizedDescription)
-                    }
-                }
-                return
-            }
             // Keep working UI active while queued tool calls are still draining.
             if toolRunnerTask != nil || !pendingToolQueue.isEmpty {
                 syncVisionActivity()
@@ -1771,6 +1895,8 @@ public final class AgentSession {
 
         case .error(let msg):
             responseInFlight = false
+            pendingResponseCreateAfterDone = false
+            awaitingCancelledResponseDone = false
             resetWireResponseState()
             completeActiveTask(state: .failed, reason: .error, summary: msg, autoResumeQueued: false)
             state.lastError = msg
@@ -1860,10 +1986,12 @@ public final class AgentSession {
         let postJPEG = wireLatestPostActionJPEG
         resetWireResponseState()
 
+        activeTurnTaskID &+= 1
+        let taskID = activeTurnTaskID
         activeTurnTask = Task { [weak self] in
             guard let self else { return }
             defer {
-                if self.turnEpoch == epoch {
+                if self.activeTurnTaskID == taskID {
                     self.activeTurnTask = nil
                 }
             }
@@ -1893,6 +2021,194 @@ public final class AgentSession {
                 self.responseInFlight = false
                 self.syncVisionActivity()
                 self.telemetry.logError(error.localizedDescription, context: "wireContinuation")
+                self.finishTurnIfAwaiting(reply: self.streamingBuffer, error: error.localizedDescription)
+            }
+        }
+    }
+
+    // MARK: - Terra Direct Decoupled Voice Pipeline
+
+    private func scheduleSpeculativePrewarmIfStale() {
+        let now = CFAbsoluteTimeGetCurrent()
+        let freshFrame = prewarmedFrame ?? latestFrame
+        if let freshFrame, (now - freshFrame.capturedAt) < 2.0 {
+            return
+        }
+        guard speculativePrewarmTask == nil, speechOnsetTask == nil else {
+            return
+        }
+        speculativePrewarmTask = Task { [weak self] in
+            guard let self else { return nil }
+            defer { self.speculativePrewarmTask = nil }
+            let captured = await self.captureScreen(fresh: false)
+            guard !Task.isCancelled else { return nil }
+            if let captured {
+                self.prewarmedFrame = captured
+                self.latestFrame = captured
+            }
+            return captured
+        }
+    }
+
+    private func handleTerraVoiceFinalTranscript(_ rawText: String) {
+        let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let capturedSpeechMs = lastVoiceSpeechMs
+        lastVoiceSpeechMs = nil
+
+        let capturedOnset = pendingTerraVoiceOnset ?? speechOnsetSnapshot
+        let pendingOnsetTask = pendingTerraVoiceOnsetTask ?? speechOnsetTask
+        let pendingSpeculative = speculativePrewarmTask
+        let endpointTs = pendingTerraVoiceEndpointTimestamp ?? CFAbsoluteTimeGetCurrent()
+
+        pendingTerraVoiceOnset = nil
+        pendingTerraVoiceOnsetTask = nil
+        pendingTerraVoiceEndpointTimestamp = nil
+        speechOnsetSnapshot = nil
+        speechOnsetTask = nil
+        speculativePrewarmTask = nil
+        isSpeechActive = false
+
+        guard !trimmed.isEmpty else {
+            state.liveTranscript = ""
+            state.phase = isVoiceLiveActive ? (state.isMuted ? .muted : .listening) : .idle
+            state.statusText = isVoiceLiveActive ? (state.isMuted ? "已静音" : "正在聆听…") : "就绪"
+            return
+        }
+
+        transcriptBuffer = trimmed
+        state.liveTranscript = ""
+        state.lastUserPrompt = trimmed
+
+        actionGate.resetEmergencyStop()
+        cancelExecutionTasks(preserveSpeechOnset: true)
+        let epoch = turnEpoch
+        activeTurnAwaitingCompletion = true
+        turnToolExecutionIndex = 0
+        stepCount = 0
+        failedClickCoordsByTarget.removeAll()
+        streamingBuffer = ""
+        state.streamingAnswer = ""
+        state.lastError = nil
+        state.phase = .thinking
+        state.statusText = "思考中…"
+
+        activeTurnTaskID &+= 1
+        let taskID = activeTurnTaskID
+        activeTurnTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if self.activeTurnTaskID == taskID {
+                    self.activeTurnTask = nil
+                }
+            }
+
+            let awaitedOnsetFrame = await pendingOnsetTask?.value
+            let awaitedSpeculativeFrame = await pendingSpeculative?.value
+            guard !Task.isCancelled, self.turnEpoch == epoch else { return }
+
+            let targetApp: AppIdentity
+            if let onset = capturedOnset, onset.onsetAppPID > 0 {
+                targetApp = onset.appIdentity
+            } else {
+                targetApp = self.currentFrontmostApp()
+            }
+
+            // Step 1: Run zero-model FastPathCommandRouter before paying any cloud LLM round-trip.
+            let taskSnap = self.taskStateMachine.snapshot()
+            let hasOpenMultiTurnTask = !taskSnap.waitingInputTasks.isEmpty
+                || taskSnap.activeTask != nil
+                || !taskSnap.queuedTasks.isEmpty
+            if self.config.fastPathEnabled,
+               let fastCmd = FastPathCommandRouter.match(
+                   trimmed,
+                   frontmostBundleID: targetApp.bundleID,
+                   frontmostAppName: targetApp.name,
+                   hasWaitingInputTask: hasOpenMultiTurnTask
+               ) {
+                await self.executeFastPathCommand(
+                    fastCmd,
+                    prompt: trimmed,
+                    front: targetApp,
+                    epoch: epoch,
+                    source: "voice",
+                    speechMs: capturedSpeechMs
+                )
+                return
+            }
+
+            // Step 2: Otherwise attach fresh/pre-warmed screenshot + user text to TerraResponsesClient.
+            await self.wireRealtimeEvents()
+            do {
+                if !(await self.realtime.connected()) {
+                    try await self.realtime.connect()
+                }
+                guard !Task.isCancelled, self.turnEpoch == epoch else { return }
+
+                let now = CFAbsoluteTimeGetCurrent()
+                let candidates: [CapturedFrame?] = [
+                    self.prewarmedFrame,
+                    awaitedSpeculativeFrame,
+                    capturedOnset?.prewarmedFrame,
+                    awaitedOnsetFrame,
+                    self.latestFrame
+                ]
+                let freshCached = candidates.compactMap { $0 }.first { (now - $0.capturedAt) < 3.0 }
+                let frame: CapturedFrame?
+                if let freshCached {
+                    frame = freshCached
+                } else {
+                    frame = await self.captureScreen(fresh: false)
+                }
+                guard !Task.isCancelled, self.turnEpoch == epoch else { return }
+
+                self.latestFrame = frame
+                self.prewarmedFrame = nil
+                self.turnDefaultTargetApp = targetApp
+
+                self.telemetry.newTurn(source: "voice", prompt: trimmed, frontmostApp: targetApp.name)
+                self.hasActiveTurn = true
+                self.telemetry.markClock(
+                    .endpoint,
+                    at: endpointTs,
+                    explicitMs: Double(self.config.vadSilenceMs)
+                )
+                self.telemetry.logUserInput(source: "voice", text: trimmed, isFinal: true, speechMs: capturedSpeechMs)
+                if let jpeg = frame?.jpegData {
+                    _ = self.telemetry.saveScreenshot(jpeg, step: 0, action: "input")
+                }
+
+                let (_, promptContext) = self.startNewTask(
+                    request: trimmed,
+                    source: .voice,
+                    frontmostApp: targetApp.name,
+                    recordUserTextItem: true
+                )
+                let enriched = Self.formatEnrichedUserMessage(
+                    prompt: trimmed,
+                    app: targetApp,
+                    memoryContext: promptContext
+                )
+                self.responseInFlight = true
+                self.beginProtocolTurnTiming()
+                self.syncVisionActivity()
+                if frame?.jpegData != nil {
+                    self.telemetry.recordFrameToModel()
+                }
+                try await self.realtime.sendUserText(enriched, attachedJPEG: frame?.jpegData, triggerResponse: true)
+            } catch {
+                guard !Task.isCancelled, self.turnEpoch == epoch else { return }
+                self.responseInFlight = false
+                self.syncVisionActivity()
+                self.completeActiveTask(state: .failed, reason: .error, summary: error.localizedDescription, autoResumeQueued: false)
+                self.state.phase = self.isVoiceLiveActive ? (self.state.isMuted ? .muted : .listening) : .idle
+                self.state.lastError = error.localizedDescription
+                self.state.statusText = "请求失败"
+                self.state.streamingAnswer = "连接云端引擎失败：\(error.localizedDescription)"
+                self.telemetry.logError(error.localizedDescription, context: "terraVoiceFinalTranscript")
+                if self.hasActiveTurn {
+                    self.telemetry.finishTurn(status: "error", error: error.localizedDescription)
+                    self.hasActiveTurn = false
+                }
                 self.finishTurnIfAwaiting(reply: self.streamingBuffer, error: error.localizedDescription)
             }
         }
@@ -2074,7 +2390,9 @@ public final class AgentSession {
         }
 
         let changed: Bool
-        if let thumb = beforeThumbnail, !hasTestCaptureHook {
+        if let hook = lumaChangedHook {
+            changed = await hook()
+        } else if let thumb = beforeThumbnail, !hasTestCaptureHook {
             changed = await ScreenCaptureManager.shared.waitSettled(beforeThumbnail: thumb, timeoutMs: timeoutMs)
         } else {
             try? await Task.sleep(nanoseconds: 120_000_000)
@@ -2549,6 +2867,9 @@ public final class AgentSession {
                         screenPoint: grounded.screenPoint,
                         enabled: config.pointerMarkerEnabled
                     )
+                    if pointerMarkerHint != nil {
+                        lastOutboundAnnotatedJPEG = outboundPostJPEG
+                    }
                     attachedJPEG = outboundPostJPEG
                     logScreenChanged = changed
                     if let postJPEG {
@@ -2879,6 +3200,9 @@ public final class AgentSession {
                             screenPoint: b,
                             enabled: config.pointerMarkerEnabled
                         )
+                        if pointerMarkerHint != nil {
+                            lastOutboundAnnotatedJPEG = outboundPostJPEG
+                        }
                         attachedJPEG = outboundPostJPEG
                         logScreenChanged = changed
                         if let postJPEG {
@@ -3552,20 +3876,28 @@ public final class AgentSession {
         _ cmd: FastPathCommand,
         prompt: String,
         front: AppIdentity,
-        epoch: UInt64
+        epoch: UInt64,
+        source: String = "text",
+        speechMs: Double? = nil
     ) async {
         let t0 = CFAbsoluteTimeGetCurrent()
         turnDefaultTargetApp = front
-        telemetry.newTurn(source: "text_fast_path", prompt: prompt, frontmostApp: front.name)
+        telemetry.newTurn(source: "\(source)_fast_path", prompt: prompt, frontmostApp: front.name)
         hasActiveTurn = true
         telemetry.markClock(.endpoint, explicitMs: 0.0)
-        telemetry.logUserInput(source: "text", text: prompt, isFinal: true)
+        telemetry.logUserInput(source: source, text: prompt, isFinal: true, speechMs: speechMs)
 
         state.phase = .working
         state.statusText = cmd.statusLabel
 
         let guardObj = InterruptGuard(escapeDetector: actionGate.escapeDetector)
-        if let intReason = interruptCheckHook?() ?? (guardObj.checkInterrupted() ? (guardObj.interruptReason ?? "用户打断操作") : nil) {
+        let fastPathInterruptReason: String?
+        if let hook = interruptCheckHook {
+            fastPathInterruptReason = hook()
+        } else {
+            fastPathInterruptReason = guardObj.checkInterrupted() ? (guardObj.interruptReason ?? "用户打断操作") : nil
+        }
+        if let intReason = fastPathInterruptReason {
             _ = actionGate.inputTracker.releaseAllHeldInputsAtomically()
             state.phase = .idle
             state.statusText = "已中断"
@@ -3616,7 +3948,7 @@ public final class AgentSession {
         let replyText = actionOK ? cmd.statusLabel : (guardObj.interruptReason ?? "用户打断操作")
         state.streamingAnswer = replyText
         state.statusText = actionOK ? "已完成" : "已中断"
-        state.phase = .idle
+        state.phase = (source == "voice" && isVoiceLiveActive) ? (state.isMuted ? .muted : .listening) : .idle
         finishTurnIfAwaiting(reply: replyText, error: nil)
     }
 
@@ -3690,8 +4022,8 @@ public final class AgentSession {
         let dockCheckFn = self.dockCheckHook
 
         func pollInterrupt() -> String? {
-            if let reason = interruptCheckHook?() {
-                return reason
+            if let hook = interruptCheckHook {
+                return hook()
             }
             if guardObj.checkInterrupted() {
                 return guardObj.interruptReason ?? "用户打断操作"
@@ -4144,6 +4476,9 @@ public final class AgentSession {
             )
             outboundPostJPEG = annotated.jpeg
             pointerMarkerHint = annotated.markerHint
+            if annotated.markerHint != nil {
+                lastOutboundAnnotatedJPEG = annotated.jpeg
+            }
         } else {
             outboundPostJPEG = postJPEG
             pointerMarkerHint = nil

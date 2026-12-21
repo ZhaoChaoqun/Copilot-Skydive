@@ -147,34 +147,40 @@ final class UpgradeTests: XCTestCase {
 
     @MainActor
     func testDesktopActionsClipboardSafeFromMainAndBackgroundThreads() async {
+        // Use an isolated named pasteboard so `swift test` never pollutes the user's real macOS clipboard.
+        let pbRawName = "skydive-test-\(UUID().uuidString)"
+        let pb = NSPasteboard(name: .init(pbRawName))
+        defer { pb.releaseGlobally() }
+
         let sentinel = "skydive-prior-clipboard-\(UUID().uuidString)"
-        let originalSnapshot = DesktopActions.snapshotPasteboard()
-        let seedChangeCount = DesktopActions.setClipboardString(sentinel)
+        let originalSnapshot = DesktopActions.snapshotPasteboard(pasteboard: pb)
+        let seedChangeCount = DesktopActions.setClipboardString(sentinel, pasteboard: pb)
         defer {
-            DesktopActions.restorePasteboard(originalSnapshot, ifChangeCountEquals: seedChangeCount)
+            DesktopActions.restorePasteboard(originalSnapshot, ifChangeCountEquals: seedChangeCount, pasteboard: pb)
         }
 
         // 1. Direct call from @MainActor MUST NOT deadlock (was SIGILL via DispatchQueue.main.sync)
         var observedOnMain: String?
-        DesktopActions.withTemporaryClipboardString("temp-from-main") {
-            observedOnMain = NSPasteboard.general.string(forType: .string)
+        DesktopActions.withTemporaryClipboardString("temp-from-main", pasteboard: pb) {
+            observedOnMain = pb.string(forType: .string)
         }
         XCTAssertEqual(observedOnMain, "temp-from-main")
-        XCTAssertEqual(NSPasteboard.general.string(forType: .string), sentinel)
+        XCTAssertEqual(pb.string(forType: .string), sentinel)
 
         // 2. Call from background input queue MUST also safely touch pasteboard and restore
         let observedOffMain: String? = await DesktopActions.performOffMain {
             XCTAssertFalse(Thread.isMainThread)
+            let bgPB = DesktopActions.runOnMainSync { NSPasteboard(name: .init(pbRawName)) }
             var seen: String?
-            DesktopActions.withTemporaryClipboardString("temp-from-bg") {
+            DesktopActions.withTemporaryClipboardString("temp-from-bg", pasteboard: bgPB) {
                 seen = DesktopActions.runOnMainSync {
-                    NSPasteboard.general.string(forType: .string)
+                    bgPB.string(forType: .string)
                 }
             }
             return seen
         }
         XCTAssertEqual(observedOffMain, "temp-from-bg")
-        XCTAssertEqual(NSPasteboard.general.string(forType: .string), sentinel)
+        XCTAssertEqual(pb.string(forType: .string), sentinel)
     }
 
     func testDesktopActionsTokenizeTypeText() {

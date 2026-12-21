@@ -128,17 +128,33 @@ public actor AuthProvider {
         throw AuthError.missingCredentials
     }
 
-    public func prewarm() async {
+    /// Identifies which Entra token resource/scope `prewarm()` will fetch for the given config, or `nil` when not applicable.
+    public static func prewarmTargetIdentifier(for config: EnvConfig) -> String? {
         if config.isGptLiveBackend {
             guard config.foundryAccessToken == nil,
                   (config.foundryProjectEndpoint != nil || config.customRealtimeURL != nil) else {
-                return
+                return nil
             }
-            _ = try? await foundryAccessToken()
-            return
+            return Self.foundryTokenScope
         }
-        guard config.azureEndpoint != nil && config.azureApiKey == nil else { return }
-        _ = try? await entraToken(resource: Self.cognitiveServicesResource)
+        if config.isTerraDirectBackend {
+            guard config.azureApiKey == nil,
+                  (config.azureEndpoint != nil || config["SKYDIVE_TRANSCRIPTION_URL"] != nil) else {
+                return nil
+            }
+            return Self.cognitiveServicesResource
+        }
+        guard config.azureEndpoint != nil && config.azureApiKey == nil else { return nil }
+        return Self.cognitiveServicesResource
+    }
+
+    public func prewarm() async {
+        guard let target = Self.prewarmTargetIdentifier(for: config) else { return }
+        if target == Self.foundryTokenScope {
+            _ = try? await foundryAccessToken()
+        } else {
+            _ = try? await entraToken(resource: target)
+        }
     }
 
     private func entraToken(resource: String) async throws -> String {

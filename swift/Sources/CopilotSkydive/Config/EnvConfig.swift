@@ -287,8 +287,82 @@ public struct EnvConfig: Sendable {
     public var openAIApiKey: String? { self["OPENAI_API_KEY"] }
     public var openAIModel: String { self["SKYDIVE_MODEL"] ?? "gpt-realtime-2.1" }
     public var customRealtimeURL: String? { self["SKYDIVE_REALTIME_URL"] }
-    public var backend: String { (self["SKYDIVE_BACKEND"] ?? "voicelive").lowercased() }
+    public var backend: String {
+        (self["SKYDIVE_BACKEND"] ?? "voicelive")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+    }
     public var isGptLiveBackend: Bool { backend == "gptlive" || backend == "gpt-live" }
+    public var isTerraDirectBackend: Bool {
+        switch backend {
+        case "terra-direct", "terra", "azure-terra", "responses-direct":
+            return true
+        default:
+            return false
+        }
+    }
+    public var terraModel: String {
+        if let raw = self["SKYDIVE_TERRA_MODEL"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !raw.isEmpty {
+            return raw
+        }
+        return "gpt-6.1-terra"
+    }
+    public static func parseTerraReasoningEffort(_ raw: String?) -> TerraReasoningEffort {
+        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !raw.isEmpty else {
+            return .none
+        }
+        switch raw {
+        case "minimal", "none":
+            // Live Azure /openai/v1/responses rejects "minimal" with HTTP 400; sanitize safely to "none".
+            return .none
+        case "low":
+            return .low
+        case "medium":
+            return .medium
+        case "high":
+            return .high
+        default:
+            return .none
+        }
+    }
+    public var terraReasoningEffort: TerraReasoningEffort {
+        Self.parseTerraReasoningEffort(self["SKYDIVE_TERRA_REASONING_EFFORT"])
+    }
+    public var terraMaxScreenshots: Int {
+        min(6, max(1, int("SKYDIVE_TERRA_MAX_SCREENSHOTS", default: 2)))
+    }
+    public var transcriptionModel: String {
+        if let raw = self["SKYDIVE_TRANSCRIPTION_MODEL"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !raw.isEmpty {
+            return raw
+        }
+        return "mai-transcribe-2-streaming"
+    }
+    public var transcriptionVAD: String {
+        let raw = (self["SKYDIVE_TRANSCRIPTION_VAD"] ?? "client_energy")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        switch raw {
+        case "client_energy", "server_vad", "azure_semantic_vad", "manual":
+            return raw
+        default:
+            return "client_energy"
+        }
+    }
+    public var transcriptionTurnDetectionMode: AzureTurnDetectionMode {
+        switch transcriptionVAD {
+        case "server_vad":
+            return .serverVAD(type: "server_vad", silenceDurationMs: vadSilenceMs)
+        case "azure_semantic_vad":
+            return .serverVAD(type: "azure_semantic_vad", silenceDurationMs: vadSilenceMs)
+        case "manual":
+            return .manualCommit
+        default:
+            return .clientEnergyVAD
+        }
+    }
     public var foundryProjectEndpoint: String? { self["SKYDIVE_FOUNDRY_PROJECT_ENDPOINT"] }
     public var gptLiveAgentName: String { self["SKYDIVE_GPT_LIVE_AGENT"] ?? "copilot-skydive-live" }
     public var gptLiveApiVersion: String { self["SKYDIVE_GPT_LIVE_API_VERSION"] ?? "v1" }
@@ -312,7 +386,14 @@ public struct EnvConfig: Sendable {
     public var overlayCapturable: Bool { bool("SKYDIVE_OVERLAY_CAPTURABLE", default: true) }
     public var fastPathEnabled: Bool { bool("SKYDIVE_FAST_PATH", default: true) }
     public var debugMode: Bool { bool("SKYDIVE_DEBUG", default: false) }
-    public var commandProtocol: CommandProtocolMode { CommandProtocolMode.parse(self["SKYDIVE_COMMAND_PROTOCOL"]) }
+    public var commandProtocol: CommandProtocolMode {
+        if let explicit = self["SKYDIVE_COMMAND_PROTOCOL"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !explicit.isEmpty {
+            return CommandProtocolMode.parse(explicit)
+        }
+        return isTerraDirectBackend ? .wire : .functionCall
+    }
+    public var commandProtocolMode: CommandProtocolMode { commandProtocol }
     public var outputAudioEnabled: Bool { bool("SKYDIVE_OUTPUT_AUDIO", default: false) }
     public var pointerMarkerEnabled: Bool { bool("SKYDIVE_POINTER_MARKER", default: true) }
     public var strictSafety: Bool { bool("SKYDIVE_STRICT_SAFETY", default: false) }

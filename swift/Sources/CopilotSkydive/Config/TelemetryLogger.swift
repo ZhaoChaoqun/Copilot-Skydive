@@ -720,6 +720,31 @@ public final class TelemetryLogger: @unchecked Sendable {
         logEvent("session.start", fields: fields)
     }
 
+    /// Records token & prompt-cache usage for each `gpt-6.1-terra` `/openai/v1/responses` completion.
+    public func logTerraUsage(
+        model: String,
+        reasoningEffort: String,
+        inputTokens: Int,
+        cachedTokens: Int,
+        outputTokens: Int,
+        reasoningTokens: Int,
+        at timestamp: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
+    ) {
+        let cacheHitRate = inputTokens > 0
+            ? ((Double(cachedTokens) / Double(inputTokens)) * 1000.0).rounded() / 1000.0
+            : 0.0
+        logEvent("terra.usage", fields: [
+            "model": model,
+            "reasoning_effort": reasoningEffort,
+            "effort": reasoningEffort,
+            "input_tokens": inputTokens,
+            "cached_tokens": cachedTokens,
+            "output_tokens": outputTokens,
+            "reasoning_tokens": reasoningTokens,
+            "cache_hit_rate": cacheHitRate
+        ], timestamp: timestamp)
+    }
+
     /// Records A/B protocol latency milestones (`first_token_ms`, `first_command_dispatch_ms`, `schema_prompt_chars`)
     /// so `wire` vs `function_call` turns can be compared quantitatively in `events.jsonl`.
     public func logProtocolTiming(
