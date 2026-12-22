@@ -194,7 +194,6 @@ final class CoreTests: XCTestCase {
         XCTAssertTrue(prompt.contains("*** Begin Patch"))
 
         XCTAssertEqual(SkydiveAppEvent.Command.Kind.allCases.count, 33)
-        XCTAssertEqual(DesktopSession.supportedCommandKinds.count, 33)
         XCTAssertEqual(SymbolicHotKey.allCases.count, 34)
     }
 

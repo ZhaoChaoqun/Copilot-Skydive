@@ -169,7 +169,11 @@ public enum DesktopCommandSyntax {
             return .command(try parseTask(kind: .taskFinish, rest: rest, rawLine: trimmed, requireID: false))
         default:
             // Any line that looks like a dotted command namespace (e.g. `foo.bar`) is treated as unsupported command.
-            if lowerHead.contains("."), lowerHead.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "." || $0 == "_" }) {
+            // Require letters on both sides of the dot so numbered prose lines like `1. Done` or `1. \`click\`` are never rejected as dotted commands.
+            if lowerHead.contains("."),
+               lowerHead.first?.isLetter == true,
+               lowerHead.last?.isLetter == true,
+               lowerHead.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "." || $0 == "_" }) {
                 throw DesktopControlError.unsupportedCommand(lowerHead)
             }
             return .prose(trimmed)
@@ -235,19 +239,30 @@ public enum DesktopCommandSyntax {
         pictureBounds: PictureBounds?
     ) throws -> SkydiveAppEvent.Command {
         let tokens = rest.split(whereSeparator: { $0.isWhitespace }).map(String.init)
-        guard !tokens.isEmpty, tokens.count <= 2 else {
+        guard !tokens.isEmpty, tokens.count <= 3 else {
             throw DesktopControlError.useMoveSyntax
         }
-        guard let point = parsePoint(tokens[0]) else {
+
+        let point: SkydiveAppEvent.Point
+        let speedToken: String?
+        if let directPoint = parsePoint(tokens[0]) {
+            guard tokens.count <= 2 else { throw DesktopControlError.useMoveSyntax }
+            point = directPoint
+            speedToken = tokens.count == 2 ? tokens[1] : nil
+        } else if tokens.count >= 2, !tokens[0].contains(","), let spacedPoint = parsePoint("\(tokens[0]),\(tokens[1])") {
+            point = spacedPoint
+            speedToken = tokens.count == 3 ? tokens[2] : nil
+        } else {
             throw DesktopControlError.invalidMoveCoordinates
         }
+
         if point.isAbsolute, let bounds = pictureBounds, !bounds.contains(x: point.x, y: point.y) {
             throw DesktopControlError.absoluteCoordinatesOutOfPicture
         }
 
         var speed: SkydiveAppEvent.MoveSpeed? = nil
-        if tokens.count == 2 {
-            speed = try parseMoveSpeed(tokens[1])
+        if let speedToken {
+            speed = try parseMoveSpeed(speedToken)
         }
         return SkydiveAppEvent.Command(kind: .move, rawLine: rawLine, point: point, moveSpeed: speed)
     }
@@ -391,7 +406,7 @@ public enum DesktopCommandSyntax {
 
     private static func parseHold(rest: String, rawLine: String) throws -> SkydiveAppEvent.Command {
         let token = rest.trimmingCharacters(in: .whitespaces)
-        guard !token.isEmpty else {
+        guard !token.isEmpty, !token.contains(where: { $0.isWhitespace }) else {
             throw DesktopControlError.invalidCommandArgument("Use hold KEY or hold left|right|middle.")
         }
         if let button = SkydiveAppEvent.MouseButton.parse(token) {
@@ -532,7 +547,12 @@ public enum DesktopCommandSyntax {
             kind: kind,
             rawLine: rawLine,
             placement: SkydiveAppEvent.Placement(id: opts.id, canvasID: opts.canvasID, x1: x1, y1: y1, x2: x2, y2: y2),
-            style: SkydiveAppEvent.Style(color: opts.color, fillColor: opts.fillColor, strokeColor: opts.strokeColor, width: opts.width)
+            style: SkydiveAppEvent.Style(
+                color: opts.color,
+                fillColor: opts.fillColor ?? (kind == .fill ? opts.color : nil),
+                strokeColor: opts.strokeColor,
+                width: opts.width
+            )
         )
     }
 
@@ -1444,7 +1464,7 @@ public enum DesktopCommandSyntax {
                 placement: SkydiveAppEvent.Placement(id: id, canvasID: obj["canvas"] as? String, x1: x1, y1: y1, x2: x2, y2: y2),
                 style: SkydiveAppEvent.Style(
                     color: obj["color"] as? String,
-                    fillColor: obj["fill"] as? String,
+                    fillColor: (obj["fill"] as? String) ?? (kind == .fill ? (obj["color"] as? String) : nil),
                     strokeColor: obj["stroke"] as? String,
                     tintColor: obj["tint"] as? String,
                     width: doubleVal("width"),
@@ -1665,6 +1685,14 @@ public enum DesktopCommandSyntax {
                 case .command(let cmd):
                     return [.command(cmd)]
                 case .prose(let text):
+                    // Tolerate lightweight markdown wrapping emitted by low-reasoning models
+                    // (e.g. `` `hotkey spotlight` ``, `- move 500,300`, `1. press enter`) ONLY when
+                    // the unwrapped candidate cleanly parses as a valid canonical command.
+                    if let unwrapped = Self.unwrapDecoratedCommandCandidate(trimmed),
+                       let parsed = try? DesktopCommandSyntax.parseReplyLine(unwrapped, pictureBounds: pictureBounds),
+                       case .command(let cmd) = parsed {
+                        return [.command(cmd)]
+                    }
                     return [.proseLine(text)]
                 }
             } catch let err as DesktopControlError {
@@ -1672,6 +1700,46 @@ public enum DesktopCommandSyntax {
             } catch {
                 return [.error(line: trimmed, error: .invalidCommandArgument(error.localizedDescription))]
             }
+        }
+
+        /// Strips optional single-line bullet/numbered list prefix (`- `, `* `, `• `, `1. `, `2) `)
+        /// and/or balanced inline backticks (`` `...` ``) when present. Returns `nil` if the line
+        /// had no such decoration.
+        private static func unwrapDecoratedCommandCandidate(_ trimmed: String) -> String? {
+            var candidate = trimmed
+            var changed = false
+
+            // 1. Optional bullet or short numbered prefix (`- `, `* `, `• `, `1. `, `12) `)
+            if candidate.hasPrefix("- ") || candidate.hasPrefix("* ") || candidate.hasPrefix("• ") {
+                candidate = String(candidate.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+                changed = true
+            } else {
+                var idx = candidate.startIndex
+                var digits = 0
+                while idx < candidate.endIndex && digits < 2 && candidate[idx].isASCII && candidate[idx].isNumber {
+                    idx = candidate.index(after: idx)
+                    digits += 1
+                }
+                if digits > 0 && idx < candidate.endIndex && (candidate[idx] == "." || candidate[idx] == ")") {
+                    let afterPunct = candidate.index(after: idx)
+                    if afterPunct < candidate.endIndex && candidate[afterPunct] == " " {
+                        candidate = String(candidate[candidate.index(after: afterPunct)...]).trimmingCharacters(in: .whitespaces)
+                        changed = true
+                    }
+                }
+            }
+
+            // 2. Optional single-line wrapping backticks (no internal backticks)
+            if candidate.count >= 2 && candidate.hasPrefix("`") && candidate.hasSuffix("`") {
+                let inner = String(candidate.dropFirst().dropLast()).trimmingCharacters(in: .whitespaces)
+                if !inner.isEmpty && !inner.contains("`") {
+                    candidate = inner
+                    changed = true
+                }
+            }
+
+            guard changed, !candidate.isEmpty else { return nil }
+            return candidate
         }
     }
 

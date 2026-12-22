@@ -721,6 +721,7 @@ public final class CommandExecutor: @unchecked Sendable {
         if let blocked = delegates.checkSafetyPolicy?(command, nil) {
             throw DesktopControlError.safetyBlocked(blocked)
         }
+        try checkSecureInputIfLive()
 
         let postEvents = lock.withLock { settings.postEvents }
         if hotkey == .showDesktop {

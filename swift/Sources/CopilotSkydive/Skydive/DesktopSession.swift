@@ -116,7 +116,7 @@ public final class DesktopSession {
     public nonisolated static let overlayAndLocalOnlyCommands: Set<SkydiveAppEvent.Command.Kind> = [
         .angle,
         .box, .rect, .fill, .line, .circle, .arc, .polyline, .platter, .label, .annotationsClear,
-        .canvas, .canvasList, .ink,
+        .canvas, .ink,
         .confirmCancel,
         .stop, .hangup,
         .taskActivate, .taskDismiss, .taskFinish
@@ -277,6 +277,7 @@ public final class DesktopSession {
     public private(set) var lastCapturedGeometry: DisplayGeometry?
     public private(set) var lastFullScreenGeometry: DisplayGeometry?
     public private(set) var lastPointerScreenPoint: CGPoint?
+    public private(set) var lastOutboundAnnotatedJPEG: Data?
     private var latestFrame: CapturedFrame?
     private var prewarmedFrame: CapturedFrame?
     private var cursorSpeedCancellable: AnyCancellable?
@@ -299,6 +300,13 @@ public final class DesktopSession {
     private var turnPromptSentAt: CFAbsoluteTime?
     private var lastRoundTripSeconds: Double?
     private var lastFrameMonotonicSeconds: Double = ProcessInfo.processInfo.systemUptime
+    private var loggedSessionStart = false
+    private var lastSyncedPictureWidth: Int?
+    private var lastSyncedPictureHeight: Int?
+    private var lastSyncedPointsPerPixel: Double?
+    private var lastSyncedSystemPromptChars: Int = SkydiveSystemPrompt.buildSessionPrompt().count
+    private nonisolated let dockPolicyLock = NSLock()
+    private nonisolated(unsafe) var allowSystemChromeClicksForTurn = false
 
     private struct ReplyTurnState {
         var parser = DesktopCommandSyntax.ReplyStreamParser()
@@ -313,6 +321,10 @@ public final class DesktopSession {
         var patchBufferLines: [String] = []
         var insidePatchBlock = false
         var patchSummaries: [String] = []
+        var receivedTextDelta = false
+        var loggedFirstToken = false
+        var loggedFirstCommandDispatch = false
+        var rawAssistantText = ""
 
         mutating func reset() {
             let bounds = parser.pictureBounds
@@ -328,6 +340,10 @@ public final class DesktopSession {
             patchBufferLines.removeAll()
             insidePatchBlock = false
             patchSummaries.removeAll()
+            receivedTextDelta = false
+            loggedFirstToken = false
+            loggedFirstCommandDispatch = false
+            rawAssistantText = ""
         }
     }
 
@@ -575,10 +591,11 @@ public final class DesktopSession {
             if let dockCheck = self.env.dockCheck, command.kind == .click, let pt = screenPoint, dockCheck(pt) {
                 return "Target coordinate falls inside the macOS system Dock."
             }
+            let allowDock: Bool = self.dockPolicyLock.withLock { self.allowSystemChromeClicksForTurn }
             return SkydiveActions.evaluateSafetyPolicy(
                 for: command,
                 screenPoint: screenPoint,
-                blockDockClicks: false
+                blockDockClicks: self.env.dockCheck == nil && !allowDock
             )
         }
 
@@ -676,6 +693,7 @@ public final class DesktopSession {
     }
 
     public func interrupt() {
+        let wasActive = hasActiveTurn
         turnEpoch &+= 1
         activeTurnTask?.cancel()
         activeTurnTask = nil
@@ -696,6 +714,10 @@ public final class DesktopSession {
         state.phase = state.isVoiceActive ? (state.isMuted ? .muted : .listening) : .idle
         state.statusText = "已中断"
 
+        if wasActive {
+            telemetry.finishTurn(status: "interrupted", interrupted: true)
+        }
+
         if activeTurnAwaitingCompletion {
             activeTurnAwaitingCompletion = false
             onTurnCompleted?(latestAssistantReply, "Interrupted")
@@ -703,6 +725,14 @@ public final class DesktopSession {
     }
 
     public func submitTextPrompt(_ rawText: String) {
+        submitPrompt(rawText, source: "text", speechOnset: nil)
+    }
+
+    private func submitPrompt(
+        _ rawText: String,
+        source: String,
+        speechOnset: SpeechOnsetSnapshot?
+    ) {
         let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
 
@@ -713,6 +743,8 @@ public final class DesktopSession {
 
         state.lastError = nil
         state.streamingAnswer = ""
+        state.showAnswerPlatter = false
+        state.isStreamingAnswer = false
         state.liveTranscript = trimmed
         state.phase = .thinking
         state.statusText = "正在观察屏幕…"
@@ -723,15 +755,31 @@ public final class DesktopSession {
         latestAssistantReply = ""
         replyState.reset()
         PhysicalInputMonitor.shared.reset()
+        let allowDock = ActionGate.targetsSystemChrome(trimmed)
+        dockPolicyLock.withLock { allowSystemChromeClicksForTurn = allowDock }
 
-        let frontApp = currentFrontmostIdentity()
-        turnDefaultTargetApp = frontApp
+        let targetApp: AppIdentity
+        if let onset = speechOnset {
+            targetApp = AppIdentity(name: onset.onsetAppName, bundleID: onset.onsetBundleID, pid: onset.onsetAppPID)
+        } else {
+            targetApp = currentFrontmostIdentity()
+        }
+        turnDefaultTargetApp = targetApp
+
+        telemetry.newTurn(source: source, prompt: trimmed, frontmostApp: targetApp.name)
+        telemetry.logUserInput(source: source, text: trimmed, isFinal: true)
 
         activeTurnTaskID &+= 1
         let taskID = activeTurnTaskID
+        let prewarmed = speechOnset?.prewarmedFrame ?? (source == "voice" ? prewarmedFrame : nil)
         activeTurnTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            await self.runUserTurn(promptText: trimmed, epoch: epoch, taskID: taskID)
+            await self.runUserTurn(
+                promptText: trimmed,
+                epoch: epoch,
+                taskID: taskID,
+                prewarmedFrame: prewarmed
+            )
         }
     }
 
@@ -831,7 +879,12 @@ public final class DesktopSession {
         }
     }
 
-    private func runUserTurn(promptText: String, epoch: UInt64, taskID: UInt64) async {
+    private func runUserTurn(
+        promptText: String,
+        epoch: UInt64,
+        taskID: UInt64,
+        prewarmedFrame: CapturedFrame? = nil
+    ) async {
         defer {
             if activeTurnTaskID == taskID {
                 activeTurnTask = nil
@@ -846,11 +899,19 @@ public final class DesktopSession {
             }
             guard !Task.isCancelled, epoch == turnEpoch else { return }
 
-            let frame = await captureLatestFrame(forceFresh: true)
+            let frame: CapturedFrame?
+            if let prewarmedFrame {
+                setLatestFrame(prewarmedFrame)
+                frame = prewarmedFrame
+            } else {
+                frame = await captureLatestFrame(forceFresh: true)
+            }
             guard !Task.isCancelled, epoch == turnEpoch else { return }
 
+            var inputScreenshotName: String? = nil
             if let frame {
                 updateCoordinateSpace(from: frame)
+                await syncTransportPictureGeometryIfNeeded(from: frame)
                 lastFrameMonotonicSeconds = ProcessInfo.processInfo.systemUptime
                 appSession.recordPicture(
                     SkydiveAppSession.Picture(
@@ -860,6 +921,11 @@ public final class DesktopSession {
                         capturedAtMonotonic: lastFrameMonotonicSeconds
                     )
                 )
+                inputScreenshotName = telemetry.saveScreenshot(
+                    frame.jpegData,
+                    step: 0,
+                    action: "input"
+                )?.lastPathComponent
             }
 
             let tier2Header = buildTier2TurnHeader(confirmedCommands: [], errorDiagnostics: [])
@@ -869,6 +935,16 @@ public final class DesktopSession {
             User request:
             \(promptText)
             """
+
+            var wsFields: [String: Any] = ["chars": combinedUserMessage.count]
+            if let g = frame?.geometry {
+                wsFields["picture_w"] = g.imageWidth
+                wsFields["picture_h"] = g.imageHeight
+            }
+            if let shot = inputScreenshotName {
+                wsFields["screenshot"] = shot
+            }
+            telemetry.logWSEvent(direction: "out", eventType: "turn.input", fields: wsFields)
 
             turnPromptSentAt = CFAbsoluteTimeGetCurrent()
             responseInFlight = true
@@ -892,8 +968,18 @@ public final class DesktopSession {
         switch event {
         case .connected(let backend):
             state.backendLabel = backend
+            if !loggedSessionStart {
+                loggedSessionStart = true
+                telemetry.logSessionStart(
+                    backend: backend,
+                    model: config.terraModel,
+                    voiceHotkey: config.voiceHotkeyDisplayLabel
+                )
+            }
+            telemetry.logWSEvent(direction: "in", eventType: "connected", fields: ["backend": backend])
 
         case .disconnected(let reason):
+            telemetry.logWSEvent(direction: "in", eventType: "disconnected", fields: ["reason": reason])
             if state.isVoiceActive || isVoiceLiveActive {
                 audio.stop()
                 isVoiceLiveActive = false
@@ -936,7 +1022,8 @@ public final class DesktopSession {
             if isFinal {
                 let finalPrompt = text.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !finalPrompt.isEmpty {
-                    submitTextPrompt(finalPrompt)
+                    let onset = speechOnsetSnapshot
+                    submitPrompt(finalPrompt, source: "voice", speechOnset: onset)
                 }
             } else {
                 let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -956,21 +1043,46 @@ public final class DesktopSession {
             if let sentAt = turnPromptSentAt {
                 lastRoundTripSeconds = max(0, CFAbsoluteTimeGetCurrent() - sentAt)
             }
+            telemetry.logWSEvent(direction: "in", eventType: "response.created")
             state.phase = .responding
             state.statusText = "响应中…"
 
         case .assistantTextDelta(let delta):
+            guard !delta.isEmpty else { return }
+            if !replyState.loggedFirstToken {
+                replyState.loggedFirstToken = true
+                telemetry.logAssistantFirstToken(delta)
+                if let sentAt = turnPromptSentAt {
+                    let firstTokenMs = max(0, (CFAbsoluteTimeGetCurrent() - sentAt) * 1000.0)
+                    telemetry.logProtocolTiming(
+                        stage: "first_token",
+                        commandProtocol: "skydive_33",
+                        latencyMs: firstTokenMs,
+                        schemaPromptChars: lastSyncedSystemPromptChars
+                    )
+                }
+            }
+            replyState.receivedTextDelta = true
+            replyState.rawAssistantText.append(delta)
             consumeAssistantDelta(delta)
 
         case .assistantTextDone(let fullText):
-            if replyState.proseLines.isEmpty && replyState.executedCommands.isEmpty && !fullText.isEmpty {
+            if !replyState.receivedTextDelta && !fullText.isEmpty {
+                if !replyState.loggedFirstToken {
+                    replyState.loggedFirstToken = true
+                    telemetry.logAssistantFirstToken(fullText)
+                }
+                replyState.receivedTextDelta = true
+                replyState.rawAssistantText = fullText
                 consumeAssistantDelta(fullText)
             }
 
         case .responseDone:
+            telemetry.logWSEvent(direction: "in", eventType: "response.done")
             finalizeCurrentResponse()
 
         case .error(let message):
+            telemetry.logWSEvent(direction: "in", eventType: "error", fields: ["message": message])
             failActiveTurn(message)
         }
     }
@@ -998,6 +1110,7 @@ public final class DesktopSession {
                 let hint = SkydiveSystemPrompt.errorUsageHint(for: err)
                 let diag = "Rejected line '\(rawLine)': \(hint)"
                 replyState.errorDiagnostics.append(diag)
+                telemetry.logWireParseError(rawLine: rawLine, error: hint)
                 telemetry.logEvent("command_parse_error", fields: ["raw": rawLine, "error": hint])
             }
         }
@@ -1027,6 +1140,8 @@ public final class DesktopSession {
             let merged = replyState.proseLines.joined(separator: "\n")
             latestAssistantReply = merged
             state.streamingAnswer = merged
+            state.isStreamingAnswer = true
+            state.showAnswerPlatter = true
         }
     }
 
@@ -1083,6 +1198,19 @@ public final class DesktopSession {
             state.phase = .working
             state.statusText = "执行 \(cmd.kind.rawValue)…"
             replyState.executedCommands.append(cmd.kind)
+            if !replyState.loggedFirstCommandDispatch {
+                replyState.loggedFirstCommandDispatch = true
+                if let sentAt = turnPromptSentAt {
+                    let dispatchMs = max(0, (CFAbsoluteTimeGetCurrent() - sentAt) * 1000.0)
+                    telemetry.logProtocolTiming(
+                        stage: "first_command_dispatch",
+                        commandProtocol: "skydive_33",
+                        latencyMs: dispatchMs,
+                        schemaPromptChars: lastSyncedSystemPromptChars,
+                        tool: cmd.kind.rawValue
+                    )
+                }
+            }
 
             let argsJSON = encodeCommandSummaryJSON(cmd)
             let frontBefore = currentFrontmostIdentity()
@@ -1099,10 +1227,11 @@ public final class DesktopSession {
                 replyState.confirmedSummaries.append("\(cmd.kind.rawValue): \(completed.summary)")
 
                 var screenChanged: Bool? = nil
+                var postScreenshotName: String? = nil
                 let nextPendingCommand = pendingCommands.first?.command
                 let skipIntermediateCapture = Self.shouldSkipIntermediateCapture(current: cmd, next: nextPendingCommand)
                 if Self.observationRequiringCommands.contains(cmd.kind),
-                   cmd.kind != .sleep && cmd.kind != .wait && cmd.kind != .inspect,
+                   cmd.kind != .sleep && cmd.kind != .wait && cmd.kind != .inspect && cmd.kind != .canvasList,
                    !skipIntermediateCapture {
                     let settleNs = Self.fastPostActionSettleNs
                     if let customSleep = env.postActionSleep {
@@ -1132,8 +1261,14 @@ public final class DesktopSession {
                                 imagePoint: imgPt
                             ) {
                                 outboundJPEG = annotated
+                                lastOutboundAnnotatedJPEG = annotated
                             }
                         }
+                        postScreenshotName = telemetry.saveScreenshot(
+                            outboundJPEG,
+                            step: stepCount,
+                            action: cmd.kind.rawValue
+                        )?.lastPathComponent
                         replyState.batchScreenshots.append(
                             BatchScreenshot(
                                 stepIndex: stepCount,
@@ -1160,15 +1295,20 @@ public final class DesktopSession {
                     error: nil
                 )
                 onToolExecuted?(record)
-                telemetry.logEvent(
-                    "command_executed",
-                    fields: [
-                        "kind": cmd.kind.rawValue,
-                        "ok": "true",
-                        "duration_ms": String(format: "%.1f", durationMs),
-                        "front_before": frontBefore.name,
-                        "front_after": frontAfter.name
-                    ]
+                let loggedScreenPoint: CGPoint? = [.move, .click, .drag, .hold, .confirm].contains(cmd.kind)
+                    ? lastPointerScreenPoint
+                    : nil
+                telemetry.logToolCall(
+                    step: stepCount,
+                    tool: cmd.kind.rawValue,
+                    ok: true,
+                    durationMs: durationMs,
+                    frontmostApp: frontAfter.name,
+                    screenChanged: screenChanged,
+                    screenshot: postScreenshotName,
+                    rawLine: rawLine,
+                    argsJSON: argsJSON,
+                    screenPoint: loggedScreenPoint
                 )
 
                 if cmd.kind == .stop || cmd.kind == .hangup {
@@ -1199,13 +1339,23 @@ public final class DesktopSession {
                     error: hint
                 )
                 onToolExecuted?(record)
-                telemetry.logEvent(
-                    "command_failed",
-                    fields: [
-                        "kind": cmd.kind.rawValue,
-                        "error": hint
-                    ]
+                let loggedScreenPoint: CGPoint? = [.move, .click, .drag, .hold, .confirm].contains(cmd.kind)
+                    ? lastPointerScreenPoint
+                    : nil
+                telemetry.logToolCall(
+                    step: stepCount,
+                    tool: cmd.kind.rawValue,
+                    ok: false,
+                    durationMs: durationMs,
+                    frontmostApp: frontAfter.name,
+                    screenChanged: nil,
+                    screenshot: nil,
+                    error: hint,
+                    rawLine: rawLine,
+                    argsJSON: argsJSON,
+                    screenPoint: loggedScreenPoint
                 )
+                _ = frontBefore
             }
         }
     }
@@ -1216,14 +1366,36 @@ public final class DesktopSession {
         }
         // Check injected test overrides on `DesktopEnvironment` first when present
         if let testTool = env.testTool {
-            if let result = await testTool(command.kind.rawValue, ["kind": command.kind.rawValue]) {
+            var hookArgs: [String: Any] = ["kind": command.kind.rawValue]
+            if let raw = command.rawLine { hookArgs["rawLine"] = raw }
+            if let id = command.placement?.id { hookArgs["id"] = id }
+            if let text = command.text { hookArgs["text"] = text }
+            if let key = command.keyToken { hookArgs["key"] = key }
+            if let pt = command.point {
+                hookArgs["x"] = pt.x
+                hookArgs["y"] = pt.y
+            }
+            if let result = await testTool(command.kind.rawValue, hookArgs) {
                 let ok = (result["ok"] as? Bool) ?? true
-                let summary = (result["summary"] as? String) ?? "Executed \(command.kind.rawValue)."
+                let summary: String
+                if let explicit = result["summary"] as? String {
+                    summary = explicit
+                } else if let executed = result["executed"] as? String {
+                    summary = "Executed \(executed)."
+                } else {
+                    summary = "Executed \(command.kind.rawValue)."
+                }
                 if !ok {
                     throw DesktopControlError.invalidCommandArgument(summary)
                 }
                 return DesktopInput.CompletedCommand(command: command, summary: summary)
             }
+        }
+
+        if (command.kind == .move || command.kind == .click || command.kind == .drag),
+           lastCapturedGeometry == nil,
+           let frame = await captureLatestFrame(forceFresh: false) {
+            updateCoordinateSpace(from: frame)
         }
 
         if command.kind == .move, (env.moveActionWithSpeed != nil || env.moveAction != nil) {
@@ -1307,6 +1479,17 @@ public final class DesktopSession {
         let trailing = replyState.parser.finish()
         handleParsedStreamItems(trailing)
 
+        let rawOutput = replyState.rawAssistantText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !rawOutput.isEmpty {
+            telemetry.logAssistantRawWire(rawOutput)
+        }
+        let proseReply = replyState.proseLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !proseReply.isEmpty {
+            telemetry.logAssistantReply(proseReply)
+        } else if !rawOutput.isEmpty {
+            telemetry.logAssistantReply(rawOutput)
+        }
+
         let epoch = turnEpoch
         Task { @MainActor [weak self] in
             guard let self else { return }
@@ -1332,28 +1515,38 @@ public final class DesktopSession {
         if !replyState.errorDiagnostics.isEmpty {
             return true
         }
-        return replyState.executedCommands.contains { Self.observationRequiringCommands.contains($0) }
+        if replyState.executedCommands.contains(where: { Self.observationRequiringCommands.contains($0) }) {
+            return true
+        }
+        if !replyState.executedCommands.isEmpty
+            && replyState.proseLines.isEmpty
+            && !replyState.executedCommands.contains(.taskFinish) {
+            return true
+        }
+        return false
     }
 
     private func sendContinuationTurn(epoch: UInt64) async {
         guard epoch == turnEpoch else { return }
-        let frame = await captureLatestFrame(forceFresh: true)
-        guard epoch == turnEpoch else { return }
 
-        if let frame {
-            updateCoordinateSpace(from: frame)
-            lastFrameMonotonicSeconds = ProcessInfo.processInfo.systemUptime
+        var attachments = Self.selectBatchScreenshots(replyState.batchScreenshots)
+        if attachments.isEmpty {
+            let frame = await captureLatestFrame(forceFresh: true)
+            guard epoch == turnEpoch else { return }
+            if let frame {
+                updateCoordinateSpace(from: frame)
+                await syncTransportPictureGeometryIfNeeded(from: frame)
+                lastFrameMonotonicSeconds = ProcessInfo.processInfo.systemUptime
+                let actionLabel = replyState.executedCommands.last?.rawValue ?? "continuation"
+                _ = telemetry.saveScreenshot(frame.jpegData, step: stepCount, action: actionLabel)
+                attachments = [ScreenImageAttachment(jpegData: frame.jpegData)]
+            }
         }
 
         let header = buildTier2TurnHeader(
             confirmedCommands: replyState.confirmedSummaries,
             errorDiagnostics: replyState.errorDiagnostics
         )
-
-        var attachments = Self.selectBatchScreenshots(replyState.batchScreenshots)
-        if attachments.isEmpty, let frame {
-            attachments = [ScreenImageAttachment(jpegData: frame.jpegData)]
-        }
 
         replyState.reset()
         turnPromptSentAt = CFAbsoluteTimeGetCurrent()
@@ -1376,6 +1569,7 @@ public final class DesktopSession {
     private func completeActiveTurn() {
         hasActiveTurn = false
         responseInFlight = false
+        state.isStreamingAnswer = false
         state.agentCursorVisible = false
         state.phase = state.isVoiceActive ? (state.isMuted ? .muted : .listening) : .idle
         state.statusText = state.isVoiceActive
@@ -1388,6 +1582,8 @@ public final class DesktopSession {
             state.appendNote(user: userPrompt, assistant: reply)
         }
 
+        telemetry.finishTurn(status: "completed", interrupted: false)
+
         if activeTurnAwaitingCompletion {
             activeTurnAwaitingCompletion = false
             onTurnCompleted?(reply, nil)
@@ -1397,11 +1593,15 @@ public final class DesktopSession {
     private func failActiveTurn(_ message: String) {
         hasActiveTurn = false
         responseInFlight = false
+        state.isStreamingAnswer = false
         _ = commandExecutor.releaseAllHeldInputs()
         state.agentCursorVisible = false
         state.lastError = message
         state.phase = state.isVoiceActive ? (state.isMuted ? .muted : .listening) : .idle
         state.statusText = "出现错误"
+
+        telemetry.logError(message, context: "turn")
+        telemetry.finishTurn(status: "error", interrupted: false, error: message)
 
         if activeTurnAwaitingCompletion {
             activeTurnAwaitingCompletion = false
@@ -1424,7 +1624,9 @@ public final class DesktopSession {
         timeFormatter.dateFormat = "HH:mm:ss"
 
         let inputState = commandExecutor.state
-        let front = currentFrontmostIdentity()
+        // On initial user turn (`confirmedCommands.isEmpty`), prefer `turnDefaultTargetApp` so voice turns
+        // preserve the speech-onset app even if the user switched focus while speaking.
+        let front = (confirmedCommands.isEmpty ? turnDefaultTargetApp : nil) ?? currentFrontmostIdentity()
         let focusedSummary: String? = {
             if let snap = appSession.latestInspection()?.snapshot,
                let summary = AccessibilityTreePresentation.focusedSummary(from: snap) {
@@ -1436,6 +1638,11 @@ public final class DesktopSession {
         let reviewSummary: String? = appSession.currentPendingReview.map { rev in
             String(format: "confirm pending at (%d,%d), %.0fms", Int(rev.screenPoint.x), Int(rev.screenPoint.y), rev.durationMs)
         }
+
+        let geometry = lastCapturedGeometry
+        let pictureW = geometry?.imageWidth
+        let pictureH = geometry?.imageHeight
+        let pointsPerPixel: Double? = geometry.map { $0.screenWidth / Double(max(1, $0.imageWidth)) }
 
         let turnState = SkydiveSystemPrompt.TurnState(
             dateString: dateFormatter.string(from: now),
@@ -1451,7 +1658,10 @@ public final class DesktopSession {
             activeTaskSummary: appSession.taskSummaryLine(),
             displayChangeNotice: nil,
             pendingReviewSummary: reviewSummary,
-            dismissedAnnotationNotice: replyState.dismissedAnnotationInTurn
+            dismissedAnnotationNotice: replyState.dismissedAnnotationInTurn,
+            pictureWidth: pictureW,
+            pictureHeight: pictureH,
+            displayPointsPerPixel: pointsPerPixel
         )
 
         var header = SkydiveSystemPrompt.buildTurnHeader(turnState)
@@ -1470,7 +1680,7 @@ public final class DesktopSession {
             return frame
         }
         if let overrideW = env.captureFrameWithWidth {
-            let frame = await overrideW(forceFresh, 1440)
+            let frame = await overrideW(forceFresh, ScreenCaptureManager.defaultMaxWidth)
             setLatestFrame(frame)
             return frame
         }
@@ -1496,6 +1706,43 @@ public final class DesktopSession {
         )
         drawingOverlay.pictureSize = pictureSize
         inkLayer.pictureSize = pictureSize
+    }
+
+    private func syncTransportPictureGeometryIfNeeded(from frame: CapturedFrame) async {
+        let g = frame.geometry
+        let w = max(1, g.imageWidth)
+        let h = max(1, g.imageHeight)
+        let ppp = (g.screenWidth / Double(w) * 100.0).rounded() / 100.0
+        if lastSyncedPictureWidth == w,
+           lastSyncedPictureHeight == h,
+           let prevPPP = lastSyncedPointsPerPixel,
+           abs(prevPPP - ppp) < 0.01 {
+            return
+        }
+        lastSyncedPictureWidth = w
+        lastSyncedPictureHeight = h
+        lastSyncedPointsPerPixel = ppp
+
+        let preset = state.cursorSpeedPreset
+        if let direct = realtime as? TerraVoiceDirectTransport {
+            lastSyncedSystemPromptChars = await direct.syncPictureGeometry(
+                pictureWidth: w,
+                pictureHeight: h,
+                displayPointsPerPixel: ppp,
+                cursorSpeedPreset: preset
+            )
+        } else if let responses = realtime as? TerraResponsesClient {
+            let updated = SkydiveSystemPrompt.buildSessionPrompt(
+                config: SkydiveSystemPrompt.SessionConfiguration(
+                    cursorSpeedPreset: preset,
+                    displayPointsPerPixel: ppp,
+                    pictureWidth: w,
+                    pictureHeight: h
+                )
+            )
+            await responses.setInstructions(updated)
+            lastSyncedSystemPromptChars = updated.count
+        }
     }
 
     private func picturePointToScreen(_ point: CGPoint, in space: DisplayCoordinateSpace) -> CGPoint {
