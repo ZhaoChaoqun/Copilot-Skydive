@@ -457,8 +457,24 @@ public enum DesktopActions {
 
     public static func move(to point: CGPoint, guard: InterruptGuard? = nil) {
         CGWarpMouseCursorPosition(point)
-        if let ev = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left) {
+        let heldButton = HeldInputRegistry.shared.heldMouseButton()
+        let heldModifiers = HeldInputRegistry.shared.activeModifierFlags()
+        let (eventType, cgBtn): (CGEventType, CGMouseButton) = {
+            switch heldButton {
+            case .left: return (.leftMouseDragged, .left)
+            case .right: return (.rightMouseDragged, .right)
+            case .middle: return (.otherMouseDragged, .center)
+            case nil: return (.mouseMoved, .left)
+            }
+        }()
+        if let ev = CGEvent(mouseEventSource: nil, mouseType: eventType, mouseCursorPosition: point, mouseButton: cgBtn) {
+            if !heldModifiers.isEmpty {
+                ev.flags = heldModifiers
+            }
             ev.post(tap: .cghidEventTap)
+        }
+        if heldButton != nil {
+            HeldInputRegistry.shared.updateMousePosition(point)
         }
         `guard`?.settle(at: point)
     }
@@ -1355,6 +1371,718 @@ public enum DesktopActions {
         }
         NSWorkspace.shared.open(url)
         return .success("Opened \(raw)")
+    }
+
+    // MARK: - macOS Symbolic System Shortcuts
+
+    public struct SymbolicHotKeyBinding: Equatable, Sendable {
+        public let enabled: Bool
+        public let keyCode: CGKeyCode
+        public let flags: CGEventFlags
+        public let source: String
+
+        public init(enabled: Bool, keyCode: CGKeyCode, flags: CGEventFlags, source: String = "plist") {
+            self.enabled = enabled
+            self.keyCode = keyCode
+            self.flags = flags
+            self.source = source
+        }
+    }
+
+    /// Semantic macOS system shortcuts backed by `com.apple.symbolichotkeys` (and clean fallbacks such as
+    /// hiding non-Finder regular apps when Show Desktop hotkey 36 is disabled).
+    public enum SymbolicShortcut: String, CaseIterable, Equatable, Sendable {
+        case showDesktop = "show_desktop"
+        case missionControl = "mission_control"
+        case applicationWindows = "application_windows"
+        case spaceLeft = "space_left"
+        case spaceRight = "space_right"
+        case spotlight = "spotlight"
+        case toggleDockAutohide = "toggle_dock_autohide"
+        case screenshotRegionToClipboard = "screenshot_region_to_clipboard"
+
+        public var hotKeyID: Int {
+            switch self {
+            case .showDesktop: return 36
+            case .missionControl: return 32
+            case .applicationWindows: return 33
+            case .spaceLeft: return 79
+            case .spaceRight: return 81
+            case .spotlight: return 64
+            case .toggleDockAutohide: return 52
+            case .screenshotRegionToClipboard: return 31
+            }
+        }
+
+        public var defaultKeyCode: CGKeyCode {
+            switch self {
+            case .showDesktop: return 103                 // F11
+            case .missionControl: return 126              // Up Arrow
+            case .applicationWindows: return 125          // Down Arrow
+            case .spaceLeft: return 123                   // Left Arrow
+            case .spaceRight: return 124                  // Right Arrow
+            case .spotlight: return 49                    // Space
+            case .toggleDockAutohide: return 2            // D
+            case .screenshotRegionToClipboard: return 21  // 4
+            }
+        }
+
+        public var defaultFlags: CGEventFlags {
+            switch self {
+            case .showDesktop: return [.maskSecondaryFn]
+            case .missionControl: return [.maskControl]
+            case .applicationWindows: return [.maskControl]
+            case .spaceLeft: return [.maskControl]
+            case .spaceRight: return [.maskControl]
+            case .spotlight: return [.maskCommand]
+            case .toggleDockAutohide: return [.maskCommand, .maskAlternate]
+            case .screenshotRegionToClipboard: return [.maskCommand, .maskControl, .maskShift]
+            }
+        }
+
+        public static func parse(_ raw: String) -> SymbolicShortcut? {
+            let normalized = raw
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+                .replacingOccurrences(of: "-", with: "_")
+                .replacingOccurrences(of: " ", with: "_")
+            switch normalized {
+            case "show_desktop", "showdesktop", "desktop", "hide_all_windows":
+                return .showDesktop
+            case "mission_control", "missioncontrol", "expose":
+                return .missionControl
+            case "application_windows", "applicationwindows", "app_windows", "app_expose":
+                return .applicationWindows
+            case "space_left", "spaceleft", "prev_space", "previous_space", "desktop_left":
+                return .spaceLeft
+            case "space_right", "spaceright", "next_space", "desktop_right":
+                return .spaceRight
+            case "spotlight", "spotlight_search":
+                return .spotlight
+            case "toggle_dock_autohide", "dock_autohide", "toggle_dock":
+                return .toggleDockAutohide
+            case "screenshot_region_to_clipboard", "screenshot_clipboard", "capture_region_clipboard":
+                return .screenshotRegionToClipboard
+            default:
+                return nil
+            }
+        }
+
+        /// Resolves the active keyCode & modifier flags for `shortcut` from a `com.apple.symbolichotkeys`
+        /// `AppleSymbolicHotKeys` dictionary, falling back cleanly to macOS defaults when unspecified.
+        public static func resolveBinding(
+            for shortcut: SymbolicShortcut,
+            plistHotKeys: [String: Any]?
+        ) -> SymbolicHotKeyBinding {
+            guard let entry = plistHotKeys?[String(shortcut.hotKeyID)] as? [String: Any] else {
+                return SymbolicHotKeyBinding(
+                    enabled: true,
+                    keyCode: shortcut.defaultKeyCode,
+                    flags: shortcut.defaultFlags,
+                    source: "default"
+                )
+            }
+
+            let enabled: Bool = {
+                if let b = entry["enabled"] as? Bool { return b }
+                if let n = entry["enabled"] as? NSNumber { return n.boolValue }
+                return true
+            }()
+
+            if let valueDict = entry["value"] as? [String: Any],
+               let params = valueDict["parameters"] as? [Any],
+               params.count >= 3,
+               let rawKeyCode = (params[1] as? NSNumber)?.intValue,
+               let rawModifiers = (params[2] as? NSNumber)?.uint64Value,
+               rawKeyCode >= 0 && rawKeyCode < 0xFFFF {
+                let modifierMask: UInt64 =
+                    CGEventFlags.maskShift.rawValue
+                    | CGEventFlags.maskControl.rawValue
+                    | CGEventFlags.maskAlternate.rawValue
+                    | CGEventFlags.maskCommand.rawValue
+                    | CGEventFlags.maskSecondaryFn.rawValue
+                let flags = CGEventFlags(rawValue: rawModifiers & modifierMask)
+                return SymbolicHotKeyBinding(
+                    enabled: enabled,
+                    keyCode: CGKeyCode(rawKeyCode),
+                    flags: flags,
+                    source: "plist"
+                )
+            }
+
+            return SymbolicHotKeyBinding(
+                enabled: enabled,
+                keyCode: shortcut.defaultKeyCode,
+                flags: shortcut.defaultFlags,
+                source: "default"
+            )
+        }
+    }
+
+    /// Reads `AppleSymbolicHotKeys` from `com.apple.symbolichotkeys` user defaults.
+    public static func readSymbolicHotKeysDictionary() -> [String: Any]? {
+        if let dict = UserDefaults(suiteName: "com.apple.symbolichotkeys")?.dictionary(forKey: "AppleSymbolicHotKeys") {
+            return dict
+        }
+        return CFPreferencesCopyAppValue(
+            "AppleSymbolicHotKeys" as CFString,
+            "com.apple.symbolichotkeys" as CFString
+        ) as? [String: Any]
+    }
+
+    /// Pure filter selecting regular running applications to hide for `show_desktop` fallback:
+    /// excludes Copilot Skydive itself, Finder (`com.apple.finder`, never spawns a new Finder window),
+    /// terminated processes, and non-regular (`.accessory`/`.prohibited`) background helpers.
+    public static func selectAppsToHideForShowDesktop(
+        from candidates: [RunningAppCandidate],
+        selfTracker: ExternalAppTracker = .shared
+    ) -> [RunningAppCandidate] {
+        candidates.filter { candidate in
+            guard !candidate.isTerminated, candidate.activationPolicy == .regular else { return false }
+            if selfTracker.isSelfApp(
+                pid: candidate.pid,
+                bundleID: candidate.bundleIdentifier,
+                name: candidate.localizedName
+            ) {
+                return false
+            }
+            if candidate.bundleIdentifier.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "com.apple.finder" {
+                return false
+            }
+            return true
+        }
+    }
+
+    private static func postVirtualKeyChord(
+        keyCode: CGKeyCode,
+        flags: CGEventFlags,
+        guard: InterruptGuard? = nil,
+        inputTracker: L2InputTracker = .shared
+    ) -> Bool {
+        if `guard`?.checkInterrupted() == true {
+            inputTracker.releaseAllHeldInputsAtomically()
+            return false
+        }
+        let source = CGEventSource(stateID: .hidSystemState)
+        guard let down = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true),
+              let up = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false) else {
+            return false
+        }
+        down.flags = flags
+        up.flags = flags
+        inputTracker.beginL2Commit()
+        inputTracker.recordModifiersDown(flags)
+        inputTracker.recordKeyDown(keyCode)
+        down.post(tap: .cghidEventTap)
+        usleep(18_000)
+        up.post(tap: .cghidEventTap)
+        inputTracker.recordKeyUp(keyCode)
+        inputTracker.recordModifiersUp(flags)
+        inputTracker.endL2Commit()
+        usleep(28_000)
+        return true
+    }
+
+    /// Executes a semantic macOS system shortcut (`show_desktop`, `mission_control`, `application_windows`,
+    /// `space_left`, `space_right`, `spotlight`, `toggle_dock_autohide`, `screenshot_region_to_clipboard`).
+    /// Reads real keyCode/modifiers from `com.apple.symbolichotkeys`; for `show_desktop`, when SymbolicHotKey 36
+    /// is disabled on the machine, directly hides non-self/non-Finder regular apps via `NSRunningApplication.hide()`
+    /// without opening a Finder window.
+    @discardableResult
+    public static func executeSymbolicShortcut(
+        _ name: String,
+        guard: InterruptGuard? = nil,
+        inputTracker: L2InputTracker = .shared
+    ) -> (ok: Bool, detail: String) {
+        if `guard`?.checkInterrupted() == true {
+            inputTracker.releaseAllHeldInputsAtomically()
+            return (false, "Interrupted before executing symbolic shortcut '\(name)'")
+        }
+        guard let shortcut = SymbolicShortcut.parse(name) else {
+            let supported = SymbolicShortcut.allCases.map(\.rawValue).joined(separator: ", ")
+            return (false, "Unsupported symbolic shortcut '\(name)'. Supported: \(supported)")
+        }
+
+        let binding = SymbolicShortcut.resolveBinding(
+            for: shortcut,
+            plistHotKeys: readSymbolicHotKeysDictionary()
+        )
+
+        if shortcut == .showDesktop && !binding.enabled {
+            let hiddenCount: Int = runOnMainSync {
+                let running = NSWorkspace.shared.runningApplications
+                let candidates = running.map {
+                    RunningAppCandidate(
+                        pid: $0.processIdentifier,
+                        localizedName: $0.localizedName ?? "",
+                        bundleIdentifier: $0.bundleIdentifier ?? "",
+                        bundleURL: $0.bundleURL,
+                        activationPolicy: $0.activationPolicy,
+                        isTerminated: $0.isTerminated
+                    )
+                }
+                let hidePIDs = Set(selectAppsToHideForShowDesktop(from: candidates).map(\.pid))
+                var count = 0
+                for app in running where hidePIDs.contains(app.processIdentifier) && !app.isHidden {
+                    if app.hide() {
+                        count += 1
+                    }
+                }
+                return count
+            }
+            return (true, "Showed desktop by hiding \(hiddenCount) application(s) (SymbolicHotKey 36 disabled)")
+        }
+
+        guard binding.enabled else {
+            return (false, "SymbolicHotKey \(shortcut.hotKeyID) (\(shortcut.rawValue)) is disabled in macOS Keyboard Shortcuts")
+        }
+
+        let posted = postVirtualKeyChord(
+            keyCode: binding.keyCode,
+            flags: binding.flags,
+            guard: `guard`,
+            inputTracker: inputTracker
+        )
+        if posted {
+            return (true, "Executed \(shortcut.rawValue) via SymbolicHotKey \(shortcut.hotKeyID) (source=\(binding.source), keyCode=\(binding.keyCode))")
+        }
+        return (false, "Failed to post CGEvent for \(shortcut.rawValue) (SymbolicHotKey \(shortcut.hotKeyID))")
+    }
+
+    @discardableResult
+    public static func executeSymbolicShortcutAsync(
+        _ name: String,
+        guard: InterruptGuard? = nil
+    ) async -> (ok: Bool, detail: String) {
+        await performOffMain {
+            executeSymbolicShortcut(name, guard: `guard`)
+        }
+    }
+
+    // MARK: - Stateful Input Hold & Atomic Release Primitives
+
+    public enum HeldInputTarget: Equatable, Hashable, Sendable {
+        case mouseButton(TrackedMouseButton)
+        case modifier(keyCode: CGKeyCode, flagRawValue: UInt64, name: String)
+        case key(keyCode: CGKeyCode, name: String)
+
+        public var modifierFlag: CGEventFlags? {
+            if case .modifier(_, let raw, _) = self {
+                return CGEventFlags(rawValue: raw)
+            }
+            return nil
+        }
+
+        public var displayName: String {
+            switch self {
+            case .mouseButton(let btn): return "mouse:\(btn.rawValue)"
+            case .modifier(_, _, let name): return "modifier:\(name)"
+            case .key(_, let name): return "key:\(name)"
+            }
+        }
+    }
+
+    /// Thread-safe registry tracking held mouse buttons, modifiers, and keys for `holdInput` / `releaseAllHeldInputs`.
+    public final class HeldInputRegistry: @unchecked Sendable {
+        public static let shared = HeldInputRegistry()
+
+        private let lock = NSLock()
+        private var heldOrder: [HeldInputTarget] = []
+        private var mousePoints: [TrackedMouseButton: CGPoint] = [:]
+
+        public init() {}
+
+        @discardableResult
+        public func recordHold(_ target: HeldInputTarget, at point: CGPoint? = nil) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            if case .mouseButton(let btn) = target, let point {
+                mousePoints[btn] = point
+            }
+            if heldOrder.contains(target) {
+                return false
+            }
+            heldOrder.append(target)
+            return true
+        }
+
+        public func removeHold(_ target: HeldInputTarget) -> (removed: Bool, point: CGPoint?) {
+            lock.lock()
+            defer { lock.unlock() }
+            guard let idx = heldOrder.firstIndex(of: target) else {
+                return (false, nil)
+            }
+            heldOrder.remove(at: idx)
+            if case .mouseButton(let btn) = target {
+                return (true, mousePoints.removeValue(forKey: btn))
+            }
+            return (true, nil)
+        }
+
+        public func takeAllHeld() -> [(target: HeldInputTarget, point: CGPoint?)] {
+            lock.lock()
+            defer { lock.unlock() }
+            let result: [(target: HeldInputTarget, point: CGPoint?)] = heldOrder.map { target in
+                if case .mouseButton(let btn) = target {
+                    return (target, mousePoints[btn])
+                }
+                return (target, nil)
+            }
+            heldOrder.removeAll()
+            mousePoints.removeAll()
+            return result
+        }
+
+        public func snapshot() -> [HeldInputTarget] {
+            lock.lock()
+            defer { lock.unlock() }
+            return heldOrder
+        }
+
+        public func activeModifierFlags() -> CGEventFlags {
+            lock.lock()
+            defer { lock.unlock() }
+            var flags: CGEventFlags = []
+            for item in heldOrder {
+                if let f = item.modifierFlag {
+                    flags.insert(f)
+                }
+            }
+            return flags
+        }
+
+        public func heldMouseButton() -> TrackedMouseButton? {
+            lock.lock()
+            defer { lock.unlock() }
+            for item in heldOrder.reversed() {
+                if case .mouseButton(let btn) = item {
+                    return btn
+                }
+            }
+            return nil
+        }
+
+        public func updateMousePosition(_ point: CGPoint) {
+            lock.lock()
+            defer { lock.unlock() }
+            for key in mousePoints.keys {
+                mousePoints[key] = point
+            }
+        }
+    }
+
+    /// Parses a `hold`/`release` target name into a mouse button (`left`/`right`/`middle`),
+    /// modifier key (`cmd`/`shift`/`opt`/`ctrl`/`fn`), or standard keyboard key.
+    public static func parseHoldTarget(_ raw: String) -> HeldInputTarget? {
+        let normalized = raw
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .replacingOccurrences(of: "-", with: "_")
+            .replacingOccurrences(of: " ", with: "_")
+        guard !normalized.isEmpty else { return nil }
+
+        // Explicit `key:` prefix bypasses mouse left/right ambiguity (e.g. `key:left` -> left arrow).
+        if normalized.hasPrefix("key:") {
+            let keyToken = String(normalized.dropFirst(4))
+            if let code = virtualKeyCode(for: keyToken) {
+                return .key(keyCode: code, name: keyToken)
+            }
+            return nil
+        }
+
+        switch normalized {
+        case "left", "left_mouse", "mouse_left", "left_button", "left_click", "lmb":
+            return .mouseButton(.left)
+        case "right", "right_mouse", "mouse_right", "right_button", "right_click", "rmb":
+            return .mouseButton(.right)
+        case "middle", "middle_mouse", "mouse_middle", "middle_button", "middle_click", "mmb":
+            return .mouseButton(.middle)
+
+        case "shift", "left_shift", "lshift":
+            return .modifier(keyCode: 56, flagRawValue: CGEventFlags.maskShift.rawValue, name: "shift")
+        case "right_shift", "rshift":
+            return .modifier(keyCode: 60, flagRawValue: CGEventFlags.maskShift.rawValue, name: "right_shift")
+        case "cmd", "command", "meta", "super", "left_cmd", "left_command":
+            return .modifier(keyCode: 55, flagRawValue: CGEventFlags.maskCommand.rawValue, name: "cmd")
+        case "right_cmd", "right_command":
+            return .modifier(keyCode: 54, flagRawValue: CGEventFlags.maskCommand.rawValue, name: "right_cmd")
+        case "opt", "option", "alt", "left_opt", "left_option", "left_alt":
+            return .modifier(keyCode: 58, flagRawValue: CGEventFlags.maskAlternate.rawValue, name: "opt")
+        case "right_opt", "right_option", "right_alt":
+            return .modifier(keyCode: 61, flagRawValue: CGEventFlags.maskAlternate.rawValue, name: "right_opt")
+        case "ctrl", "control", "left_ctrl", "left_control":
+            return .modifier(keyCode: 59, flagRawValue: CGEventFlags.maskControl.rawValue, name: "ctrl")
+        case "right_ctrl", "right_control":
+            return .modifier(keyCode: 62, flagRawValue: CGEventFlags.maskControl.rawValue, name: "right_ctrl")
+        case "fn", "function", "globe":
+            return .modifier(keyCode: 63, flagRawValue: CGEventFlags.maskSecondaryFn.rawValue, name: "fn")
+
+        case "left_arrow", "arrow_left":
+            return .key(keyCode: 123, name: "left")
+        case "right_arrow", "arrow_right":
+            return .key(keyCode: 124, name: "right")
+        case "up_arrow", "arrow_up":
+            return .key(keyCode: 126, name: "up")
+        case "down_arrow", "arrow_down":
+            return .key(keyCode: 125, name: "down")
+
+        default:
+            if let code = virtualKeyCode(for: normalized) {
+                return .key(keyCode: code, name: normalized)
+            }
+            return nil
+        }
+    }
+
+    /// Presses and holds a mouse button (`left`/`right`/`middle`), modifier (`cmd`/`shift`/`opt`/`ctrl`/`fn`),
+    /// or keyboard key until released via `releaseInput(target:)` or `releaseAllHeldInputs()`.
+    @discardableResult
+    public static func holdInput(
+        target: String,
+        at point: CGPoint? = nil,
+        guard: InterruptGuard? = nil,
+        inputTracker: L2InputTracker = .shared,
+        registry: HeldInputRegistry = .shared,
+        postEvents: Bool = true
+    ) -> (ok: Bool, detail: String) {
+        if `guard`?.checkInterrupted() == true {
+            _ = releaseAllHeldInputs(inputTracker: inputTracker, registry: registry, postEvents: postEvents)
+            return (false, "Interrupted before holding '\(target)'")
+        }
+        guard let parsed = parseHoldTarget(target) else {
+            return (false, "Unsupported hold target '\(target)'")
+        }
+
+        switch parsed {
+        case .mouseButton(let btn):
+            let resolvedPoint = point ?? (postEvents ? currentCursor() : .zero)
+            let (downType, cgBtn): (CGEventType, CGMouseButton) = {
+                switch btn {
+                case .right: return (.rightMouseDown, .right)
+                case .middle: return (.otherMouseDown, .center)
+                case .left: return (.leftMouseDown, .left)
+                }
+            }()
+            if postEvents, let explicitPoint = point {
+                move(to: explicitPoint, guard: `guard`)
+            }
+            registry.recordHold(parsed, at: resolvedPoint)
+            let activeFlags = registry.activeModifierFlags()
+            inputTracker.beginL2Commit()
+            inputTracker.recordMouseDown(btn, at: resolvedPoint)
+            if postEvents,
+               let down = CGEvent(mouseEventSource: nil, mouseType: downType, mouseCursorPosition: resolvedPoint, mouseButton: cgBtn) {
+                if !activeFlags.isEmpty {
+                    down.flags = activeFlags
+                }
+                down.post(tap: .cghidEventTap)
+            }
+            inputTracker.endL2Commit()
+            return (true, "Holding \(parsed.displayName)")
+
+        case .modifier(let keyCode, let flagRaw, _):
+            let flag = CGEventFlags(rawValue: flagRaw)
+            registry.recordHold(parsed)
+            let activeFlags = registry.activeModifierFlags()
+            inputTracker.beginL2Commit()
+            inputTracker.recordModifiersDown(flag)
+            inputTracker.recordKeyDown(keyCode)
+            if postEvents {
+                let source = CGEventSource(stateID: .hidSystemState)
+                if let ev = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true) {
+                    ev.type = .flagsChanged
+                    ev.flags = activeFlags
+                    ev.post(tap: .cghidEventTap)
+                }
+            }
+            inputTracker.endL2Commit()
+            return (true, "Holding \(parsed.displayName)")
+
+        case .key(let keyCode, _):
+            registry.recordHold(parsed)
+            let activeFlags = registry.activeModifierFlags()
+            inputTracker.beginL2Commit()
+            inputTracker.recordKeyDown(keyCode)
+            if postEvents {
+                let source = CGEventSource(stateID: .hidSystemState)
+                if let ev = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true) {
+                    ev.flags = activeFlags
+                    ev.post(tap: .cghidEventTap)
+                }
+            }
+            inputTracker.endL2Commit()
+            return (true, "Holding \(parsed.displayName)")
+        }
+    }
+
+    private static func releaseSingleTarget(
+        _ target: HeldInputTarget,
+        at recordedPoint: CGPoint?,
+        remainingModifierFlags: CGEventFlags,
+        inputTracker: L2InputTracker,
+        postEvents: Bool
+    ) {
+        switch target {
+        case .mouseButton(let btn):
+            let releasePoint = postEvents ? currentCursor() : (recordedPoint ?? .zero)
+            let (upType, cgBtn): (CGEventType, CGMouseButton) = {
+                switch btn {
+                case .right: return (.rightMouseUp, .right)
+                case .middle: return (.otherMouseUp, .center)
+                case .left: return (.leftMouseUp, .left)
+                }
+            }()
+            if postEvents,
+               let up = CGEvent(mouseEventSource: nil, mouseType: upType, mouseCursorPosition: releasePoint, mouseButton: cgBtn) {
+                if !remainingModifierFlags.isEmpty {
+                    up.flags = remainingModifierFlags
+                }
+                up.post(tap: .cghidEventTap)
+            }
+            inputTracker.recordMouseUp(btn)
+
+        case .modifier(let keyCode, let flagRaw, _):
+            let flag = CGEventFlags(rawValue: flagRaw)
+            if postEvents {
+                let source = CGEventSource(stateID: .hidSystemState)
+                if let ev = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false) {
+                    ev.type = .flagsChanged
+                    ev.flags = remainingModifierFlags
+                    ev.post(tap: .cghidEventTap)
+                }
+            }
+            inputTracker.recordKeyUp(keyCode)
+            inputTracker.recordModifiersUp(flag)
+
+        case .key(let keyCode, _):
+            if postEvents {
+                let source = CGEventSource(stateID: .hidSystemState)
+                if let ev = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false) {
+                    ev.flags = remainingModifierFlags
+                    ev.post(tap: .cghidEventTap)
+                }
+            }
+            inputTracker.recordKeyUp(keyCode)
+        }
+    }
+
+    /// Releases a specific held target (or all held inputs when `target` is empty or `"all"`).
+    @discardableResult
+    public static func releaseInput(
+        target: String,
+        inputTracker: L2InputTracker = .shared,
+        registry: HeldInputRegistry = .shared,
+        postEvents: Bool = true
+    ) -> (ok: Bool, releasedCount: Int, detail: String) {
+        let trimmed = target.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if trimmed.isEmpty || trimmed == "all" {
+            let count = releaseAllHeldInputs(inputTracker: inputTracker, registry: registry, postEvents: postEvents)
+            return (true, count, "Released \(count) held input(s)")
+        }
+        guard let parsed = parseHoldTarget(trimmed) else {
+            return (false, 0, "Unsupported release target '\(target)'")
+        }
+        let removed = registry.removeHold(parsed)
+        let remainingFlags = registry.activeModifierFlags()
+        if removed.removed {
+            releaseSingleTarget(
+                parsed,
+                at: removed.point,
+                remainingModifierFlags: remainingFlags,
+                inputTracker: inputTracker,
+                postEvents: postEvents
+            )
+            return (true, 1, "Released \(parsed.displayName)")
+        }
+        return (true, 0, "\(parsed.displayName) was not held")
+    }
+
+    /// Atomically releases every held key, mouse button, and modifier (in safe order: keys -> mouse -> modifiers)
+    /// and invokes `L2InputTracker.releaseAllHeldInputsAtomically()`. Returns the number of released inputs.
+    @discardableResult
+    public static func releaseAllHeldInputs(
+        inputTracker: L2InputTracker = .shared,
+        registry: HeldInputRegistry = .shared,
+        postEvents: Bool = true
+    ) -> Int {
+        let held = registry.takeAllHeld()
+
+        var keys: [(target: HeldInputTarget, point: CGPoint?)] = []
+        var buttons: [(target: HeldInputTarget, point: CGPoint?)] = []
+        var modifiers: [(target: HeldInputTarget, point: CGPoint?)] = []
+        for entry in held {
+            switch entry.target {
+            case .key: keys.append(entry)
+            case .mouseButton: buttons.append(entry)
+            case .modifier: modifiers.append(entry)
+            }
+        }
+
+        var remainingModFlags: CGEventFlags = []
+        for entry in modifiers {
+            if let f = entry.target.modifierFlag {
+                remainingModFlags.insert(f)
+            }
+        }
+
+        for entry in keys.reversed() {
+            releaseSingleTarget(
+                entry.target,
+                at: entry.point,
+                remainingModifierFlags: remainingModFlags,
+                inputTracker: inputTracker,
+                postEvents: postEvents
+            )
+        }
+        for entry in buttons.reversed() {
+            releaseSingleTarget(
+                entry.target,
+                at: entry.point,
+                remainingModifierFlags: remainingModFlags,
+                inputTracker: inputTracker,
+                postEvents: postEvents
+            )
+        }
+        for entry in modifiers.reversed() {
+            if let f = entry.target.modifierFlag {
+                remainingModFlags.remove(f)
+            }
+            releaseSingleTarget(
+                entry.target,
+                at: entry.point,
+                remainingModifierFlags: remainingModFlags,
+                inputTracker: inputTracker,
+                postEvents: postEvents
+            )
+        }
+
+        let trackerReleased = inputTracker.releaseAllHeldInputsAtomically()
+        return max(held.count, trackerReleased)
+    }
+
+    @discardableResult
+    public static func holdInputAsync(
+        target: String,
+        at point: CGPoint? = nil,
+        guard: InterruptGuard? = nil
+    ) async -> (ok: Bool, detail: String) {
+        await performOffMain {
+            holdInput(target: target, at: point, guard: `guard`)
+        }
+    }
+
+    @discardableResult
+    public static func releaseInputAsync(target: String) async -> (ok: Bool, releasedCount: Int, detail: String) {
+        await performOffMain {
+            releaseInput(target: target)
+        }
+    }
+
+    @discardableResult
+    public static func releaseAllHeldInputsAsync() async -> Int {
+        await performOffMain {
+            releaseAllHeldInputs()
+        }
     }
 
     // MARK: - Key chord parser
