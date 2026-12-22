@@ -471,6 +471,36 @@ public struct EnvConfig: Sendable {
     }
     public var overlayCapturable: Bool { bool("SKYDIVE_OVERLAY_CAPTURABLE", default: true) }
     public var pointerMarkerEnabled: Bool { bool("SKYDIVE_POINTER_MARKER", default: true) }
+    /// Maximum LLM continuation turns per user request (`SKYDIVE_MAX_CONTINUATION_TURNS`, default `60`; `0` disables the turn cap).
+    public var maxContinuationTurns: Int {
+        guard let raw = self["SKYDIVE_MAX_CONTINUATION_TURNS"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty,
+              let parsed = Int(raw),
+              parsed >= 0 else {
+            return DesktopSession.defaultMaxContinuationTurns
+        }
+        return parsed
+    }
+    /// Safety cap on atomic commands executed within a single LLM response batch (`SKYDIVE_MAX_COMMANDS_PER_BATCH`, default `100`).
+    public var maxCommandsPerBatch: Int {
+        guard let raw = self["SKYDIVE_MAX_COMMANDS_PER_BATCH"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty,
+              let parsed = Int(raw),
+              parsed >= 1 else {
+            return DesktopSession.defaultMaxCommandsPerBatch
+        }
+        return parsed
+    }
+    /// Maximum screenshots attached per continuation turn (`SKYDIVE_MAX_BATCH_SCREENSHOTS`, default `1`; set `2..5` for multi-frame debugging).
+    public var maxBatchScreenshots: Int {
+        guard let raw = self["SKYDIVE_MAX_BATCH_SCREENSHOTS"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty,
+              let parsed = Int(raw),
+              parsed >= 1 else {
+            return DesktopSession.defaultMaxBatchScreenshots
+        }
+        return min(5, parsed)
+    }
     public var telemetryEnabled: Bool { (self["SKYDIVE_TELEMETRY"] ?? "1") != "0" }
     public var telemetryDir: String? { self["SKYDIVE_TELEMETRY_DIR"] }
     public var telemetryKeepText: Bool { (self["SKYDIVE_TELEMETRY_TEXT"] ?? "1") != "0" }
