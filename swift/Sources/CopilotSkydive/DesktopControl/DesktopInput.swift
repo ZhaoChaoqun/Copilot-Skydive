@@ -167,7 +167,7 @@ public enum DesktopInput {
     }
 }
 
-/// Core 33-command desktop execution engine (`CommandExecutor`) aligned 1:1 with original ChatGPT Skydive.
+/// Core 32-command desktop execution engine (`CommandExecutor`) aligned 1:1 with original ChatGPT Skydive.
 /// Strictly enforces `release`-first held-input guards, 600pt logarithmic cursor speed calibration,
 /// 34 macOS Symbolic HotKeys, 4096 UTF-16 Unicode text injection, Secure Input checks, and safety policies.
 public final class CommandExecutor: @unchecked Sendable {
@@ -247,7 +247,7 @@ public final class CommandExecutor: @unchecked Sendable {
         lock.withLock { self.coordinateSpace = space }
     }
 
-    /// Executes any of the 33 canonical `SkydiveAppEvent.Command.Kind` commands.
+    /// Executes any of the 32 canonical `SkydiveAppEvent.Command.Kind` commands.
     public func execute(_ command: SkydiveAppEvent.Command) async throws -> DesktopInput.CompletedCommand {
         if physicalMonitor.isInterrupted() {
             _ = releaseAllHeldInputs()
@@ -257,13 +257,11 @@ public final class CommandExecutor: @unchecked Sendable {
         }
 
         switch command.kind {
-        // MARK: Pointer / Mouse (5)
+        // MARK: Pointer / Mouse (4)
         case .move:
             return try await executeMove(command)
         case .click:
             return try await executeClick(command)
-        case .drag:
-            return try await executeDrag(command)
         case .scroll:
             return try await executeScroll(command)
         case .angle:
@@ -487,24 +485,6 @@ public final class CommandExecutor: @unchecked Sendable {
             ? "Dismissed annotation."
             : String(format: "Clicked %@ (x%d) at (%.0f, %.0f).", button.rawValue, resolvedClickState, screenPoint.x, screenPoint.y)
         return DesktopInput.CompletedCommand(command: command, summary: baseSummary, dismissedAnnotation: dismissed)
-    }
-
-    private func executeDrag(_ command: SkydiveAppEvent.Command) async throws -> DesktopInput.CompletedCommand {
-        guard let from = command.point, let to = command.secondaryPoint else {
-            throw DesktopControlError.invalidCommandArgument("drag requires start and end points.")
-        }
-        let button = command.button ?? .left
-        // Unified drag = move(from) + hold(button) + timed move(to, speed) + release
-        _ = try await executeMove(SkydiveAppEvent.Command(kind: .move, point: from, moveSpeed: .preset(.fast)))
-        _ = try await executeHold(SkydiveAppEvent.Command(kind: .hold, button: button, keyToken: button.rawValue))
-        do {
-            _ = try await executeMove(SkydiveAppEvent.Command(kind: .move, point: to, moveSpeed: command.moveSpeed ?? .preset(settings.cursorSpeedPreset)))
-            _ = releaseAllHeldInputs()
-        } catch {
-            _ = releaseAllHeldInputs()
-            throw error
-        }
-        return DesktopInput.CompletedCommand(command: command, summary: "Dragged \(button.rawValue) from (\(from.x),\(from.y)) to (\(to.x),\(to.y)).")
     }
 
     private func executeScroll(_ command: SkydiveAppEvent.Command) async throws -> DesktopInput.CompletedCommand {

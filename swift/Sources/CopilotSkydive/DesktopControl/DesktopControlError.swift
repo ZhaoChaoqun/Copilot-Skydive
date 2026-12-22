@@ -236,6 +236,9 @@ public enum DesktopControlError: Error, Equatable, LocalizedError, Sendable {
 
         // Generic Protocol, Permissions & Safety
         case .unsupportedCommand(let command):
+            if command.lowercased() == "drag" {
+                return "Unsupported Skydive command drag. Compose drags with move X1,Y1, hold left|right|middle, move X2,Y2 [SPEED], then release."
+            }
             return "Unsupported Skydive command \(command)"
         case .invalidCommandArgument(let detail):
             return detail ?? "Invalid Skydive command argument."

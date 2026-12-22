@@ -2,7 +2,7 @@ import AppKit
 import CoreGraphics
 import Foundation
 
-/// Dual-format parser and validator for original ChatGPT Skydive's 33-command DSL:
+/// Dual-format parser and validator for original ChatGPT Skydive's 32-command DSL:
 /// 1. Line-based `reply` format (streaming and batch)
 /// 2. Structured `appAction` JSON (`skydive_v1`) format
 public enum DesktopCommandSyntax {
@@ -24,9 +24,9 @@ public enum DesktopCommandSyntax {
         "white", "black", "gray", "grey", "clear"
     ]
 
-    /// Legacy Copilot-only verbs explicitly retired in favor of the pure 33-command Skydive DSL.
+    /// Legacy Copilot-only verbs explicitly retired in favor of the pure 32-command Skydive DSL.
     public static let retiredLegacyVerbs: Set<String> = [
-        "say", "done", "open_app", "open_url", "recall_screen", "focus_window",
+        "say", "done", "drag", "open_app", "open_url", "recall_screen", "focus_window",
         "list_windows", "zoom", "clipboard", "copy_file_to_clipboard",
         "vfs_read", "vfs_write", "vfs_append", "vfs_delete", "vfs_list",
         "hover", "type_text", "type", "type_submit", "screenshot", "draw",
@@ -83,14 +83,12 @@ public enum DesktopCommandSyntax {
             throw DesktopControlError.unsupportedCommand(lowerHead)
         }
 
-        // Dispatch exact 33-command line syntax + direct ink tool verbs.
+        // Dispatch exact 32-command line syntax + direct ink tool verbs.
         switch lowerHead {
         case "move":
             return .command(try parseMove(rest: rest, rawLine: trimmed, pictureBounds: pictureBounds))
         case "click":
             return .command(try parseClick(rest: rest, rawLine: trimmed, pictureBounds: pictureBounds))
-        case "drag":
-            return .command(try parseDrag(rest: rest, rawLine: trimmed, pictureBounds: pictureBounds))
         case "scroll":
             return .command(try parseScroll(rest: rest, rawLine: trimmed))
         case "angle":
@@ -311,44 +309,6 @@ public enum DesktopCommandSyntax {
         }
 
         return SkydiveAppEvent.Command(kind: .click, rawLine: rawLine, point: nil, button: button, clickCount: clickCount)
-    }
-
-    private static func parseDrag(
-        rest: String,
-        rawLine: String,
-        pictureBounds: PictureBounds?
-    ) throws -> SkydiveAppEvent.Command {
-        let tokens = rest.split(whereSeparator: { $0.isWhitespace }).map(String.init)
-        guard tokens.count >= 2, tokens.count <= 4,
-              let from = parsePoint(tokens[0]),
-              let to = parsePoint(tokens[1]) else {
-            throw DesktopControlError.invalidCommandArgument("Use drag X1,Y1 X2,Y2 [left|right|middle] [SPEED].")
-        }
-        if let bounds = pictureBounds {
-            if from.isAbsolute && !bounds.contains(x: from.x, y: from.y) {
-                throw DesktopControlError.absoluteCoordinatesOutOfPicture
-            }
-            if to.isAbsolute && !bounds.contains(x: to.x, y: to.y) {
-                throw DesktopControlError.absoluteCoordinatesOutOfPicture
-            }
-        }
-        var button: SkydiveAppEvent.MouseButton = .left
-        var speed: SkydiveAppEvent.MoveSpeed? = nil
-        for extra in tokens.dropFirst(2) {
-            if let b = SkydiveAppEvent.MouseButton.parse(extra) {
-                button = b
-            } else {
-                speed = try parseMoveSpeed(extra)
-            }
-        }
-        return SkydiveAppEvent.Command(
-            kind: .drag,
-            rawLine: rawLine,
-            point: from,
-            secondaryPoint: to,
-            button: button,
-            moveSpeed: speed
-        )
     }
 
     private static func parseScroll(rest: String, rawLine: String) throws -> SkydiveAppEvent.Command {
@@ -1345,23 +1305,6 @@ public enum DesktopCommandSyntax {
             let count = intVal("count", "clickCount", "click_count") ?? 1
             return SkydiveAppEvent.Command(kind: .click, point: nil, button: button, clickCount: max(1, min(3, count)))
 
-        case .drag:
-            guard let from = extractPoint("from"), let to = extractPoint("to") else {
-                throw DesktopControlError.invalidCommandArgument("drag requires 'from' and 'to' points.")
-            }
-            let buttonStr = (obj["button"] as? String) ?? "left"
-            guard let button = SkydiveAppEvent.MouseButton.parse(buttonStr) else {
-                throw DesktopControlError.invalidMouseButton
-            }
-            var speed: SkydiveAppEvent.MoveSpeed? = nil
-            if let presetStr = obj["speed"] as? String {
-                speed = try parseMoveSpeed(presetStr)
-            } else if let spd = doubleVal("speed") {
-                guard spd >= 1.0 else { throw DesktopControlError.invalidMoveSpeed }
-                speed = .pointsPerSecond(spd)
-            }
-            return SkydiveAppEvent.Command(kind: .drag, point: from, secondaryPoint: to, button: button, moveSpeed: speed)
-
         case .scroll:
             guard let dy = intVal("dy", "deltaY", "vertical") else {
                 throw DesktopControlError.invalidScrollArguments
@@ -1597,7 +1540,7 @@ public enum DesktopCommandSyntax {
     }
 
     /// Incremental streaming parser for `reply` format responses supporting:
-    /// - Line-by-line 33-command dispatch as tokens arrive
+    /// - Line-by-line 32-command dispatch as tokens arrive
     /// - Natural language prose lines (replacing legacy `say`)
     /// - Multi-line `*** Begin Patch` ... `*** End Patch` VFS edit blocks
     /// - Code fence stripping (``` blocks)
@@ -1672,9 +1615,16 @@ public enum DesktopCommandSyntax {
             guard !trimmed.isEmpty else { return [] }
 
             // Support JSON single-line `appAction` event inside reply stream if emitted.
-            if trimmed.hasPrefix("{"), trimmed.hasSuffix("}"), let data = trimmed.data(using: .utf8) {
-                if let cmd = try? DesktopCommandSyntax.parseAppActionJSON(data, pictureBounds: pictureBounds) {
+            if trimmed.hasPrefix("{"), trimmed.hasSuffix("}"), let data = trimmed.data(using: .utf8),
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               obj["command"] is String || obj["kind"] is String || obj["type"] is String {
+                do {
+                    let cmd = try DesktopCommandSyntax.parseAppActionObject(obj, pictureBounds: pictureBounds)
                     return [.command(cmd)]
+                } catch let err as DesktopControlError {
+                    return [.error(line: trimmed, error: err)]
+                } catch {
+                    return [.error(line: trimmed, error: .invalidCommandArgument(error.localizedDescription))]
                 }
             }
 

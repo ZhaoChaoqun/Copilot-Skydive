@@ -48,16 +48,15 @@ final class Protocol33AndSystemPromptTests: XCTestCase {
         )
     }
 
-    // MARK: - 1. All 33 Command Kinds in `reply` Line Syntax
+    // MARK: - 1. All 32 Command Kinds in `reply` Line Syntax
 
-    func testAll33CommandsParsedInReplySyntax() throws {
-        XCTAssertEqual(SkydiveAppEvent.Command.Kind.allCases.count, 33)
+    func testAll32CommandsParsedInReplySyntax() throws {
+        XCTAssertEqual(SkydiveAppEvent.Command.Kind.allCases.count, 32)
 
         let replySamples: [(String, SkydiveAppEvent.Command.Kind)] = [
-            // Pointer & Mouse (5)
+            // Pointer & Mouse (4)
             ("move 320,240 600", .move),
             ("click right 2", .click),
-            ("drag 100,100 500,400 left 800", .drag),
             ("scroll -120,40", .scroll),
             ("angle -45.5", .angle),
 
@@ -161,13 +160,12 @@ final class Protocol33AndSystemPromptTests: XCTestCase {
         XCTAssertEqual(directPen.ink?.tool, .pen2)
     }
 
-    // MARK: - 2. All 33 Command Kinds in `appAction` JSON (`skydive_v1`)
+    // MARK: - 2. All 32 Command Kinds in `appAction` JSON (`skydive_v1`)
 
-    func testAll33CommandsParsedInAppActionJSON() throws {
+    func testAll32CommandsParsedInAppActionJSON() throws {
         let jsonObjects: [([String: Any], SkydiveAppEvent.Command.Kind)] = [
             (["command": "move", "point": ["x": 200, "y": 150], "speed": "deliberate"], .move),
             (["command": "click", "button": "middle", "count": 2], .click),
-            (["command": "drag", "from": ["x": 50, "y": 50], "to": ["x": 400, "y": 350], "button": "left", "speed": 700], .drag),
             (["command": "scroll", "dy": -60, "dx": 15], .scroll),
             (["command": "angle", "degrees": 90], .angle),
 
@@ -612,19 +610,28 @@ final class Protocol33AndSystemPromptTests: XCTestCase {
         XCTAssertEqual(tokens, [.text("Line1"), .returnKey, .text("Line2"), .tabKey, .text("End")])
 
         // PeriodSubstitutionGuard disables when enabled and restores on exit
-        var prefValue = true
-        var writeLog: [Bool] = []
-        let guardObj = PeriodSubstitutionGuard(
-            readEnabled: { prefValue },
-            writeEnabled: { newVal in
-                prefValue = newVal
-                writeLog.append(newVal)
+        final class PrefState: @unchecked Sendable {
+            private let lock = NSLock()
+            var prefValue = true
+            var writeLog: [Bool] = []
+            func read() -> Bool { lock.withLock { prefValue } }
+            func write(_ newVal: Bool) {
+                lock.withLock {
+                    prefValue = newVal
+                    writeLog.append(newVal)
+                }
             }
+            func snapshotLog() -> [Bool] { lock.withLock { writeLog } }
+        }
+        let prefState = PrefState()
+        let guardObj = PeriodSubstitutionGuard(
+            readEnabled: { prefState.read() },
+            writeEnabled: { prefState.write($0) }
         )
-        let duringBody = guardObj.withDisabled { prefValue }
+        let duringBody = guardObj.withDisabled { prefState.read() }
         XCTAssertFalse(duringBody)
-        XCTAssertTrue(prefValue)
-        XCTAssertEqual(writeLog, [false, true])
+        XCTAssertTrue(prefState.read())
+        XCTAssertEqual(prefState.snapshotLog(), [false, true])
     }
 
     // MARK: - 7. Strict `release`-First Held Input Guards in `CommandExecutor` (`postEvents: false`)
@@ -946,5 +953,133 @@ final class Protocol33AndSystemPromptTests: XCTestCase {
         XCTAssertTrue((toolRedact["args"] as? String)?.hasPrefix("<redacted:") == true)
         XCTAssertEqual(toolRedact["screen_x"] as? Double ?? -1, 100.0, accuracy: 0.01)
         XCTAssertEqual(toolRedact["screen_y"] as? Double ?? -1, 200.0, accuracy: 0.01)
+    }
+
+    // MARK: - 9. Redundant `drag` Command Removal & Orthogonal `hold` + `move` + `release`
+
+    func testDragCommandRejectedWithActionableGuidanceInLineJSONAndStream() throws {
+        XCTAssertTrue(DesktopCommandSyntax.retiredLegacyVerbs.contains("drag"))
+        XCTAssertFalse(SkydiveAppEvent.Command.Kind.allCases.map(\.rawValue).contains("drag"))
+
+        let assertDragRejection: (Error) -> Void = { error in
+            XCTAssertEqual(error as? DesktopControlError, .unsupportedCommand("drag"))
+            let message = (error as? DesktopControlError).map(SkydiveSystemPrompt.errorUsageHint(for:)) ?? error.localizedDescription
+            XCTAssertTrue(message.contains("move"), "Drag error should guide to move: \(message)")
+            XCTAssertTrue(message.contains("hold"), "Drag error should guide to hold: \(message)")
+            XCTAssertTrue(message.contains("release"), "Drag error should guide to release: \(message)")
+        }
+
+        // Line syntax (both parseReplyLine and parseCommandLine must reject, never silently treat as prose)
+        for line in ["drag 100,100 500,400", "drag 100,100 500,400 left 800", "DRAG 10,20 30,40"] {
+            XCTAssertThrowsError(try DesktopCommandSyntax.parseReplyLine(line, pictureBounds: defaultBounds), "Expected rejection for '\(line)'", assertDragRejection)
+            XCTAssertThrowsError(try DesktopCommandSyntax.parseCommandLine(line, pictureBounds: defaultBounds), "Expected rejection for '\(line)'", assertDragRejection)
+        }
+
+        // `appAction` JSON syntax
+        let dragJSONString = #"{"command":"drag","from":{"x":100,"y":100},"to":{"x":500,"y":400},"button":"left","speed":600}"#
+        XCTAssertThrowsError(
+            try DesktopCommandSyntax.parseAppActionJSON(Data(dragJSONString.utf8), pictureBounds: defaultBounds),
+            "Expected JSON rejection for drag",
+            assertDragRejection
+        )
+        XCTAssertThrowsError(
+            try DesktopCommandSyntax.parseAppActionObject(["command": "drag", "from": ["x": 100, "y": 100], "to": ["x": 500, "y": 400]], pictureBounds: defaultBounds),
+            "Expected object rejection for drag",
+            assertDragRejection
+        )
+
+        // ReplyStreamParser must emit `.error` (never `.proseLine`) for both line and single-line JSON `drag`
+        var parser = DesktopCommandSyntax.ReplyStreamParser(pictureBounds: defaultBounds)
+        let lineItems = parser.feed("drag 100,100 500,400\n")
+        XCTAssertEqual(lineItems, [.error(line: "drag 100,100 500,400", error: .unsupportedCommand("drag"))])
+
+        let jsonItems = parser.feed("\(dragJSONString)\n")
+        XCTAssertEqual(jsonItems, [.error(line: dragJSONString, error: .unsupportedCommand("drag"))])
+    }
+
+    func testSystemPromptOmitsDragCommandAndRetainsOrthogonalDragGuidance() {
+        let localReplyPrompt = SkydiveSystemPrompt.buildSessionPrompt(
+            config: SkydiveSystemPrompt.SessionConfiguration(commandFormat: .reply, isLocalMac: true)
+        )
+        XCTAssertTrue(localReplyPrompt.contains("32-command desktop protocol"))
+        XCTAssertTrue(localReplyPrompt.contains("## 32 Desktop Commands"))
+        XCTAssertTrue(localReplyPrompt.contains("Pointer (4):"))
+        XCTAssertFalse(localReplyPrompt.contains("drag X1,Y1"))
+        XCTAssertTrue(localReplyPrompt.contains("For a straight drag, hold the mouse button, send one timed move to the destination such as `move X,Y 600`, then release."))
+
+        let appActionPrompt = SkydiveSystemPrompt.buildSessionPrompt(
+            config: SkydiveSystemPrompt.SessionConfiguration(commandFormat: .appAction, isLocalMac: false)
+        )
+        XCTAssertTrue(appActionPrompt.contains("32 canonical command kinds"))
+        XCTAssertFalse(appActionPrompt.contains("drag X1,Y1"))
+        XCTAssertTrue(appActionPrompt.contains("For a drag, hold the mouse button, move along the path to the destination, then release."))
+    }
+
+    func testOrthogonalDragMoveHoldTimedMoveReleaseEndToEnd() async throws {
+        final class WaypointRecorder: @unchecked Sendable {
+            private let lock = NSLock()
+            private var points: [CGPoint] = []
+            func append(_ pt: CGPoint) { lock.lock(); points.append(pt); lock.unlock() }
+            func snapshotAndReset() -> [CGPoint] {
+                lock.lock()
+                defer { lock.unlock() }
+                let copy = points
+                points.removeAll()
+                return copy
+            }
+        }
+
+        let recorder = WaypointRecorder()
+        var delegates = CommandExecutor.Delegates()
+        delegates.onCursorMoved = { pt in recorder.append(pt) }
+        let executor = makeHeadlessExecutor(delegates: delegates)
+
+        var parser = DesktopCommandSyntax.ReplyStreamParser(pictureBounds: defaultBounds)
+        let items = parser.feed("""
+        move 100,100
+        hold left
+        move 500,400 600
+        release
+        """) + parser.finish()
+        let commands = items.compactMap { item -> SkydiveAppEvent.Command? in
+            if case .command(let cmd) = item { return cmd }
+            return nil
+        }
+        XCTAssertEqual(commands.map(\.kind), [.move, .hold, .move, .release])
+
+        // 1. Unheld initial move snaps directly to start point
+        _ = try await executor.execute(commands[0])
+        let startWaypoints = recorder.snapshotAndReset()
+        XCTAssertEqual(startWaypoints, [CGPoint(x: 100, y: 100)])
+        XCTAssertEqual(executor.state.cursorPosition, CGPoint(x: 100, y: 100))
+
+        // 2. `hold left` presses and tracks the left mouse button
+        _ = try await executor.execute(commands[1])
+        XCTAssertEqual(executor.state.heldMouseButtonNames, ["left"])
+
+        // 3. Timed `move 500,400 600` while held interpolates smoothly to the destination
+        _ = try await executor.execute(commands[2])
+        let dragWaypoints = recorder.snapshotAndReset()
+        XCTAssertGreaterThan(dragWaypoints.count, 1, "Timed drag move must interpolate across multiple waypoints")
+        XCTAssertEqual(dragWaypoints.last?.x ?? -1, 500, accuracy: 0.01)
+        XCTAssertEqual(dragWaypoints.last?.y ?? -1, 400, accuracy: 0.01)
+        XCTAssertEqual(executor.state.heldMouseButtonNames, ["left"], "Mouse button must stay held until release")
+        XCTAssertEqual(executor.state.cursorPosition.x, 500, accuracy: 0.01)
+        XCTAssertEqual(executor.state.cursorPosition.y, 400, accuracy: 0.01)
+
+        // 4. `release` atomically clears held mouse button
+        let rel = try await executor.execute(commands[3])
+        XCTAssertEqual(rel.summary, "Released 1 held input(s).")
+        XCTAssertFalse(executor.state.hasAnyHeldInput)
+
+        // 5. Omitted-speed drag under `.fast` preset still uses default multi-step drag interpolation
+        _ = try await executor.execute(SkydiveAppEvent.Command(kind: .hold, button: .left, keyToken: "left"))
+        _ = try await executor.execute(SkydiveAppEvent.Command(kind: .move, point: SkydiveAppEvent.Point(x: 200, y: 200)))
+        let fastDragWaypoints = recorder.snapshotAndReset()
+        XCTAssertEqual(fastDragWaypoints.count, CursorMovementPlan.defaultDragStepCount)
+        XCTAssertEqual(fastDragWaypoints.last?.x ?? -1, 200, accuracy: 0.01)
+        XCTAssertEqual(fastDragWaypoints.last?.y ?? -1, 200, accuracy: 0.01)
+        _ = try await executor.execute(SkydiveAppEvent.Command(kind: .release))
+        XCTAssertFalse(executor.state.hasAnyHeldInput)
     }
 }
