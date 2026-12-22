@@ -1603,6 +1603,7 @@ private struct FloatingLabelBadgeView: View {
     let label: FloatingLabel
     let canvasSize: CGSize
     var clampToDesktopInsets: Bool = true
+    var topInset: CGFloat = 0
 
     private var usesLightBacking: Bool {
         AnswerStyleResolver.backingTone(for: label.color) == .lightHighContrast
@@ -1634,13 +1635,13 @@ private struct FloatingLabelBadgeView: View {
         }()
         let clampedY: CGFloat = {
             if label.anchorTopLeft {
-                return clampToDesktopInsets
-                    ? min(max(12, rawY), max(12, canvasSize.height - 28))
-                    : min(max(8, rawY), max(8, canvasSize.height - 24))
+                let minY = max(topInset, clampToDesktopInsets ? 12 : 8)
+                let maxY = max(minY, canvasSize.height - (clampToDesktopInsets ? 28 : 24))
+                return min(max(minY, rawY), maxY)
             }
-            return clampToDesktopInsets
-                ? min(max(42, rawY), max(42, canvasSize.height - 24))
-                : min(max(20, rawY), max(20, canvasSize.height - 20))
+            let minY = max(topInset + 10, clampToDesktopInsets ? 42 : 20)
+            let maxY = max(minY, canvasSize.height - (clampToDesktopInsets ? 24 : 20))
+            return min(max(minY, rawY), maxY)
         }()
 
         let resolvedFont: Font = {
@@ -2331,7 +2332,6 @@ private struct AnswerPlatterRootView: View {
     @State private var isHoveringClose = false
     @State private var intrinsicSize: CGSize = CGSize(width: 96, height: 38)
     @State private var measuredForSignature: String = ""
-    @State private var streamingDotPulse = false
     @State private var dotRevealExpanded = true
 
     private var usesLightBacking: Bool {
@@ -2376,11 +2376,8 @@ private struct AnswerPlatterRootView: View {
 
     private func styledAnswerText(palette: GlassPalette) -> some View {
         let resolvedColor = AnswerStyleResolver.resolveSwiftUIColor(state.answerTextColor, palette: palette)
-        let dotColor = state.isStreamingAnswer
-            ? palette.accentCyan.opacity(streamingDotPulse ? 0.95 : 0.32)
-            : Color.clear
         let displayText: Text = state.isStreamingAnswer
-            ? (markdownText(state.streamingAnswer) + Text(" ●").foregroundColor(dotColor))
+            ? (markdownText(state.streamingAnswer) + Text(" ●").foregroundColor(palette.accentCyan.opacity(0.88)))
             : markdownText(state.streamingAnswer)
         return displayText
             .font(.system(size: state.answerFontSize, weight: fontWeight, design: .rounded))
@@ -2388,25 +2385,7 @@ private struct AnswerPlatterRootView: View {
             .lineSpacing(max(3.5, state.answerFontSize * 0.22))
             .multilineTextAlignment(.leading)
             .textSelection(.enabled)
-            .onChange(of: state.isStreamingAnswer) { _, streaming in
-                if streaming {
-                    streamingDotPulse = false
-                    withAnimation(.easeInOut(duration: 0.65).repeatForever(autoreverses: true)) {
-                        streamingDotPulse = true
-                    }
-                } else {
-                    withAnimation(.easeOut(duration: 0.16)) {
-                        streamingDotPulse = false
-                    }
-                }
-            }
-            .onAppear {
-                if state.isStreamingAnswer {
-                    withAnimation(.easeInOut(duration: 0.65).repeatForever(autoreverses: true)) {
-                        streamingDotPulse = true
-                    }
-                }
-            }
+            .transaction { $0.animation = nil }
     }
 
     var body: some View {
@@ -2997,7 +2976,8 @@ private struct FloatingCanvasWindowView: View {
                     FloatingLabelBadgeView(
                         label: label,
                         canvasSize: size,
-                        clampToDesktopInsets: false
+                        clampToDesktopInsets: false,
+                        topInset: 34
                     )
                 }
             }
