@@ -11,7 +11,8 @@ public enum ToolSchemas {
 
     public static func systemPrompt(
         frontmostBundleID: String? = nil,
-        frontmostAppName: String? = nil
+        frontmostAppName: String? = nil,
+        cursorSpeedPreset: CursorSpeedPreset = CursorSpeedPreset.loadSaved()
     ) -> String {
         _ = frontmostBundleID
         _ = frontmostAppName
@@ -24,7 +25,7 @@ public enum ToolSchemas {
         - Avoid Dock; missing app -> `running_browsers`/`open_url`. Check ASR/screen; Pinyin (given/surname) or surname/partial in dropdown/recent chats.
         - Anti-duplicate-click: wait `[WIRE_RESULTS]`+frame; aim red crosshair. `[Mid-execution user input ...]`: `say`+`done`.
 
-        \(SkydiveWire.wireSystemPromptSection())
+        \(SkydiveWire.wireSystemPromptSection(cursorSpeedPreset: cursorSpeedPreset))
         """
     }
 }

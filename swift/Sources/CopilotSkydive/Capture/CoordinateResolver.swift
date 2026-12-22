@@ -211,9 +211,113 @@ public struct DisplayCoordinateSpace: Equatable, Sendable {
     }
 }
 
+/// Validation errors returned by `CoordinateResolver.resolveStrict(_:in:currentCursor:)`
+/// when absolute coordinates fall outside the captured image frame or a relative offset exits display bounds.
+public enum CoordinateValidationError: LocalizedError, Equatable, Sendable {
+    case outOfFrameBounds(x: Double, y: Double, frameWidth: Double, frameHeight: Double)
+    case outOfDisplayBounds(x: Double, y: Double, bounds: CGRect)
+
+    public var errorDescription: String? {
+        switch self {
+        case .outOfFrameBounds(let x, let y, let fw, let fh):
+            return "Coordinates (\(Int(x.rounded())), \(Int(y.rounded()))) fall outside captured frame bounds (0...\(Int(fw.rounded())) x 0...\(Int(fh.rounded())))."
+        case .outOfDisplayBounds(let x, let y, let b):
+            return "Target pointer position (\(Int(x.rounded())), \(Int(y.rounded()))) exits display bounds (\(Int(b.minX))...\(Int(b.maxX)) x \(Int(b.minY))...\(Int(b.maxY)))."
+        }
+    }
+}
+
 /// Universal coordinate resolver unifying model video-frame pixels, `0.0...1.0` normalized ratios,
-/// and `+/-` relative pointer deltas into clamped CoreGraphics global display points (and reverse mappings).
+/// and `+/-` relative pointer deltas into CoreGraphics global display points (and reverse mappings).
 public enum CoordinateResolver {
+    /// Strictly resolves a `CoordinateSpec` into a global CoreGraphics display point, returning an error
+    /// whenever absolute coordinates exceed the captured frame or a relative offset exits `space.screenBounds`.
+    public static func resolveStrict(
+        _ spec: CoordinateSpec,
+        in space: DisplayCoordinateSpace,
+        currentCursor: CGPoint? = nil
+    ) -> Result<CGPoint, CoordinateValidationError> {
+        let bounds = space.screenBounds.standardized
+        let safeFrameW = max(1.0, space.frameWidth)
+        let safeFrameH = max(1.0, space.frameHeight)
+        let baseCursor = currentCursor ?? CGPoint(x: bounds.midX, y: bounds.midY)
+
+        switch spec.x {
+        case .pixel(let px):
+            guard px.isFinite, px >= 0.0, px <= safeFrameW else {
+                let pyDisplay: Double = {
+                    switch spec.y {
+                    case .pixel(let py): return py
+                    case .normalized(let ny): return ny * safeFrameH
+                    case .relative(let dy): return dy
+                    }
+                }()
+                return .failure(.outOfFrameBounds(x: px, y: pyDisplay, frameWidth: safeFrameW, frameHeight: safeFrameH))
+            }
+        case .normalized(let nx):
+            guard nx.isFinite, nx >= 0.0, nx <= 1.0 else {
+                return .failure(.outOfFrameBounds(x: nx * safeFrameW, y: 0, frameWidth: safeFrameW, frameHeight: safeFrameH))
+            }
+        case .relative(let dx):
+            guard dx.isFinite else {
+                return .failure(.outOfDisplayBounds(x: dx, y: baseCursor.y, bounds: bounds))
+            }
+        }
+
+        switch spec.y {
+        case .pixel(let py):
+            guard py.isFinite, py >= 0.0, py <= safeFrameH else {
+                let pxDisplay: Double = {
+                    switch spec.x {
+                    case .pixel(let px): return px
+                    case .normalized(let nx): return nx * safeFrameW
+                    case .relative(let dx): return dx
+                    }
+                }()
+                return .failure(.outOfFrameBounds(x: pxDisplay, y: py, frameWidth: safeFrameW, frameHeight: safeFrameH))
+            }
+        case .normalized(let ny):
+            guard ny.isFinite, ny >= 0.0, ny <= 1.0 else {
+                return .failure(.outOfFrameBounds(x: 0, y: ny * safeFrameH, frameWidth: safeFrameW, frameHeight: safeFrameH))
+            }
+        case .relative(let dy):
+            guard dy.isFinite else {
+                return .failure(.outOfDisplayBounds(x: baseCursor.x, y: dy, bounds: bounds))
+            }
+        }
+
+        let rawX: Double
+        switch spec.x {
+        case .pixel(let px):
+            rawX = bounds.origin.x + (px / safeFrameW) * bounds.size.width
+        case .normalized(let nx):
+            rawX = bounds.origin.x + nx * bounds.size.width
+        case .relative(let dx):
+            rawX = baseCursor.x + dx * (bounds.size.width / safeFrameW)
+        }
+
+        let rawY: Double
+        switch spec.y {
+        case .pixel(let py):
+            rawY = bounds.origin.y + (py / safeFrameH) * bounds.size.height
+        case .normalized(let ny):
+            rawY = bounds.origin.y + ny * bounds.size.height
+        case .relative(let dy):
+            rawY = baseCursor.y + dy * (bounds.size.height / safeFrameH)
+        }
+
+        let eps = 0.5
+        guard rawX.isFinite, rawY.isFinite,
+              rawX >= bounds.minX - eps, rawX <= bounds.maxX + eps,
+              rawY >= bounds.minY - eps, rawY <= bounds.maxY + eps else {
+            return .failure(.outOfDisplayBounds(x: rawX, y: rawY, bounds: bounds))
+        }
+
+        let clampedX = clamp(rawX, min: bounds.minX, max: bounds.maxX, fallback: bounds.midX)
+        let clampedY = clamp(rawY, min: bounds.minY, max: bounds.maxY, fallback: bounds.midY)
+        return .success(CGPoint(x: clampedX, y: clampedY))
+    }
+
     /// Resolves a `CoordinateSpec` into a global CoreGraphics display point clamped inside `space.screenBounds`.
     /// When a relative delta is specified and `currentCursor` is `nil`, falls back to the center of `space.screenBounds`.
     public static func resolve(

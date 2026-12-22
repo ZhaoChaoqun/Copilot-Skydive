@@ -16,6 +16,7 @@ public struct DesktopEnvironment: Sendable {
     public var dockCheck: (@Sendable (CGPoint) -> Bool)?
     public var clickAction: (@Sendable (CGPoint, String, Int, [String]) async -> Void)?
     public var moveAction: (@Sendable (CGPoint) async -> Void)?
+    public var moveActionWithSpeed: (@Sendable (CGPoint, Double?) async -> Void)?
     public var readClipboard: (@Sendable () -> String?)?
     public var writeClipboard: (@Sendable (String) -> Void)?
     public var focusWindow: (@Sendable (String, String?, Int?) async -> Result<(app: String, title: String, pid: pid_t), NSError>)?
@@ -48,6 +49,7 @@ public struct DesktopEnvironment: Sendable {
         dockCheck: (@Sendable (CGPoint) -> Bool)? = nil,
         clickAction: (@Sendable (CGPoint, String, Int, [String]) async -> Void)? = nil,
         moveAction: (@Sendable (CGPoint) async -> Void)? = nil,
+        moveActionWithSpeed: (@Sendable (CGPoint, Double?) async -> Void)? = nil,
         readClipboard: (@Sendable () -> String?)? = nil,
         writeClipboard: (@Sendable (String) -> Void)? = nil,
         focusWindow: (@Sendable (String, String?, Int?) async -> Result<(app: String, title: String, pid: pid_t), NSError>)? = nil,
@@ -79,6 +81,7 @@ public struct DesktopEnvironment: Sendable {
         self.dockCheck = dockCheck
         self.clickAction = clickAction
         self.moveAction = moveAction
+        self.moveActionWithSpeed = moveActionWithSpeed
         self.readClipboard = readClipboard
         self.writeClipboard = writeClipboard
         self.focusWindow = focusWindow

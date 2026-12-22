@@ -546,79 +546,123 @@ public struct SkydiveWireStreamParser: Sendable {
     // MARK: - Verb translators
 
     private static func parseClick(rawLine: String, tailTokens: [Token]) -> SkydiveWireCommand? {
-        let parsed = splitFlags(tailTokens, recognizedKeys: ["x", "y", "label"])
-        var args: [String: Any] = [:]
-
-        if let rawLabel = parsed.flags["label"], !rawLabel.isEmpty {
-            args["label"] = rawLabel
+        if tailTokens.isEmpty {
+            return makeTool(rawLine: rawLine, verb: "click", toolName: "click", args: ["button": "left"])
         }
-        if let rawX = parsed.flags["x"], let rawY = parsed.flags["y"] {
-            _ = assignCoordinateArgs(xToken: rawX, yToken: rawY, into: &args)
-        }
-
-        let pos = parsed.positionals
-        var trailingTokens: [Token] = []
-        if args["x"] == nil {
-            if pos.count >= 2, !pos[0].wasQuoted, !pos[1].wasQuoted,
-               assignCoordinateArgs(xToken: pos[0].text, yToken: pos[1].text, into: &args) {
-                trailingTokens = Array(pos.dropFirst(2))
-            } else if pos.count >= 1, !pos[0].wasQuoted, let pair = parseCoordPairTokens(pos[0].text),
-                      assignCoordinateArgs(xToken: pair.x, yToken: pair.y, into: &args) {
-                trailingTokens = Array(pos.dropFirst(1))
-            }
-        } else {
-            trailingTokens = pos
-        }
-
-        for token in trailingTokens where !token.wasQuoted {
-            switch token.text.lowercased() {
-            case "left":
-                args["button"] = "left"
-            case "right":
-                args["button"] = "right"
-            case "middle":
-                args["button"] = "middle"
-            case "double":
-                args["count"] = 2
-            default:
-                break
+        if tailTokens.count == 1, !tailTokens[0].wasQuoted {
+            let button = tailTokens[0].text.lowercased()
+            if button == "left" || button == "right" || button == "middle" {
+                return makeTool(rawLine: rawLine, verb: "click", toolName: "click", args: ["button": button])
             }
         }
+        return makeTool(
+            rawLine: rawLine,
+            verb: "click",
+            toolName: "click",
+            args: [
+                "error": "click takes no coordinates and only accepts an optional button (left, right, or middle). Use move X,Y first, then click [left|right|middle]."
+            ]
+        )
+    }
 
-        guard args["x"] != nil && args["y"] != nil else {
+    private static func parseValidMoveSpeed(_ raw: String) -> Double? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let lower = trimmed.lowercased()
+        if lower.hasPrefix("0x") || lower.hasPrefix("+0x") || lower.hasPrefix("-0x") {
             return nil
         }
-        return makeTool(rawLine: rawLine, verb: "click", toolName: "click", args: args)
+        guard let value = Double(trimmed), value.isFinite, value >= 1.0 else {
+            return nil
+        }
+        return value
     }
 
     private static func parseMove(verb: String, rawLine: String, tailTokens: [Token]) -> SkydiveWireCommand? {
-        let parsed = splitFlags(tailTokens, recognizedKeys: ["x", "y"])
+        let parsed = splitFlags(tailTokens, recognizedKeys: ["x", "y", "speed"])
         var args: [String: Any] = [:]
+        var trailingTokens: [Token] = []
 
         if let rawX = parsed.flags["x"], let rawY = parsed.flags["y"] {
-            _ = assignCoordinateArgs(xToken: rawX, yToken: rawY, into: &args)
-        }
-
-        let pos = parsed.positionals
-        if args["x"] == nil {
-            if pos.count == 1, !pos[0].wasQuoted, let pair = parseCoordPairTokens(pos[0].text) {
-                _ = assignCoordinateArgs(xToken: pair.x, yToken: pair.y, into: &args)
-            } else if pos.count == 2, !pos[0].wasQuoted, !pos[1].wasQuoted {
-                _ = assignCoordinateArgs(xToken: pos[0].text, yToken: pos[1].text, into: &args)
+            if !assignCoordinateArgs(xToken: rawX, yToken: rawY, into: &args) {
+                return makeTool(
+                    rawLine: rawLine,
+                    verb: verb,
+                    toolName: "move",
+                    args: ["error": "Invalid move coordinates '\(rawX),\(rawY)'. Expected move X,Y [SPEED] or move X Y [SPEED]."]
+                )
+            }
+            trailingTokens = parsed.positionals
+        } else {
+            let pos = parsed.positionals
+            if pos.count >= 1, !pos[0].wasQuoted, let pair = parseCoordPairTokens(pos[0].text),
+               assignCoordinateArgs(xToken: pair.x, yToken: pair.y, into: &args) {
+                trailingTokens = Array(pos.dropFirst(1))
+            } else if pos.count >= 2, !pos[0].wasQuoted, !pos[1].wasQuoted,
+                      assignCoordinateArgs(xToken: pos[0].text, yToken: pos[1].text, into: &args) {
+                trailingTokens = Array(pos.dropFirst(2))
+            } else {
+                return makeTool(
+                    rawLine: rawLine,
+                    verb: verb,
+                    toolName: "move",
+                    args: ["error": "move requires valid coordinates: move X,Y [SPEED] or move X Y [SPEED]."]
+                )
             }
         }
 
-        guard args["x"] != nil && args["y"] != nil else {
-            return nil
+        if let rawSpeed = parsed.flags["speed"] {
+            guard let speed = parseValidMoveSpeed(rawSpeed) else {
+                return makeTool(
+                    rawLine: rawLine,
+                    verb: verb,
+                    toolName: "move",
+                    args: ["error": "Invalid move speed '\(rawSpeed)': speed must be a finite number >= 1.0 pt/s."]
+                )
+            }
+            args["speed"] = speed
         }
+
+        if !trailingTokens.isEmpty {
+            if args["speed"] == nil && trailingTokens.count == 1 && !trailingTokens[0].wasQuoted {
+                let rawSpeed = trailingTokens[0].text
+                guard let speed = parseValidMoveSpeed(rawSpeed) else {
+                    return makeTool(
+                        rawLine: rawLine,
+                        verb: verb,
+                        toolName: "move",
+                        args: ["error": "Invalid move speed '\(rawSpeed)': speed must be a finite number >= 1.0 pt/s."]
+                    )
+                }
+                args["speed"] = speed
+            } else {
+                let extras = trailingTokens.map(\.text).joined(separator: " ")
+                return makeTool(
+                    rawLine: rawLine,
+                    verb: verb,
+                    toolName: "move",
+                    args: ["error": "Unexpected arguments '\(extras)' for move. Expected move X,Y [SPEED]."]
+                )
+            }
+        }
+
         return makeTool(rawLine: rawLine, verb: verb, toolName: "move", args: args)
     }
 
     private static func parseHold(rawLine: String, tailTokens: [Token]) -> SkydiveWireCommand? {
         let parsed = splitFlags(tailTokens, recognizedKeys: ["target", "key", "button", "x", "y"])
-        var args: [String: Any] = [:]
-        var pos = parsed.positionals
+        if parsed.flags["x"] != nil || parsed.flags["y"] != nil {
+            return makeTool(
+                rawLine: rawLine,
+                verb: "hold",
+                toolName: "hold",
+                args: [
+                    "error": "hold takes only a single target (key, modifier, or left/right/middle) and no coordinates. Move first with move X,Y, then hold left|right|middle."
+                ]
+            )
+        }
 
+        var pos = parsed.positionals
         let rawTarget: String?
         if let explicit = parsed.flags["target"] ?? parsed.flags["key"] ?? parsed.flags["button"],
            !explicit.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -629,17 +673,26 @@ public struct SkydiveWireStreamParser: Sendable {
         } else {
             rawTarget = nil
         }
-        guard let target = rawTarget, !target.isEmpty else { return nil }
-        args["target"] = target
 
-        if let rawX = parsed.flags["x"], let rawY = parsed.flags["y"] {
-            _ = assignCoordinateArgs(xToken: rawX, yToken: rawY, into: &args)
-        } else if pos.count == 1, !pos[0].wasQuoted, let pair = parseCoordPairTokens(pos[0].text) {
-            _ = assignCoordinateArgs(xToken: pair.x, yToken: pair.y, into: &args)
-        } else if pos.count >= 2, !pos[0].wasQuoted, !pos[1].wasQuoted {
-            _ = assignCoordinateArgs(xToken: pos[0].text, yToken: pos[1].text, into: &args)
+        guard let target = rawTarget, !target.isEmpty else {
+            return makeTool(
+                rawLine: rawLine,
+                verb: "hold",
+                toolName: "hold",
+                args: ["error": "hold requires a single target (key, modifier, or left/right/middle)."]
+            )
         }
-        return makeTool(rawLine: rawLine, verb: "hold", toolName: "hold", args: args)
+        guard pos.isEmpty else {
+            return makeTool(
+                rawLine: rawLine,
+                verb: "hold",
+                toolName: "hold",
+                args: [
+                    "error": "hold takes only a single target (key, modifier, or left/right/middle) and no coordinates. Move first with move X,Y, then hold left|right|middle."
+                ]
+            )
+        }
+        return makeTool(rawLine: rawLine, verb: "hold", toolName: "hold", args: ["target": target])
     }
 
     private static func parseRelease(rawLine: String, tailTokens: [Token]) -> SkydiveWireCommand? {
@@ -2537,20 +2590,23 @@ public enum SkydiveWire {
     ]
 
     /// Pure-original compact line-DSL spec tuned for `gpt-4.1` (`reasoning.effort = "none"`),
-    /// matching original ChatGPT Skydive desktop canvas, freehand pen, glass platters, static labels, and whiteboards.
-    public static func wireSystemPromptSection() -> String {
+    /// with decoupled `move X,Y [SPEED]` + `click [left|right|middle]` + `hold <target>` / `release`.
+    public static func wireSystemPromptSection(
+        cursorSpeedPreset: CursorSpeedPreset = CursorSpeedPreset.loadSaved()
+    ) -> String {
         """
         [SKYDIVE-WIRE v1 PROTOCOL]
-        1 cmd/line; no JSON/fences/prose outside `say`.
+        1 cmd/line; no JSON/fences/prose outside `say`. Cursor speed preset: \(cursorSpeedPreset.rawValue).
 
         TURN CONTRACT:
-        - Action turn: emit ONLY cmd(s) & STOP — NEVER `say`/`done` on desktop/read cmds (only overlays or `text`+`press return` end in 1 turn).
+        - Action turn: emit ONLY cmd(s) & STOP — NEVER `say`/`done` on desktop/read cmds (only overlays or `[move]+[click]+text+press return` end in 1 turn).
         - Final turn: ONLY once finished (0 actions left), emit `say "..."` + `done`.
         - Ex: Action `open_app "Calendar"` | Final `say "Done."` + `done`.
 
-        VERBS (ALL coords = 1280x720 pixels x y; click/move take +dx -dy):
-        - click x y [right|middle|double] | move x y | hold <key|shift|cmd|opt|ctrl|left|right|middle> [x y] | release (drag: hold left x1 y1 -> move x2 y2 -> release)
-        - text <literal> (submit via `press return`) | press <k> [rep] | hotkey <chord|show_desktop|mission_control|space_left|space_right|spotlight>
+        VERBS (ALL coords = 1280x720 pixels x y):
+        - move X,Y [SPEED] (or X Y; +DX,+DY rel; omit SPEED for preset; finite SPEED>=1 linear; unheld >6000 snaps) | click [left|right|middle] (at pointer; move+click same turn; 2x click = double-click)
+        - hold <key|shift|cmd|opt|ctrl|left|right|middle> | release (drag: move X1,Y1 -> hold left -> move X2,Y2 [SPEED] -> release)
+        - text <literal> (submit: `press return`) | press <k> [rep] | hotkey <chord|show_desktop|mission_control|space_left|space_right|spotlight>
         - scroll dy=400 [dx at=x,y] (dy>0 down, dy<0 up) | open_app "App" | open_url "url" | focus_window "App" [title idx] | wait <ms>
         - read_clipboard | recall_screen list|#<n>|last <n>m [q] | read_memory [f] | patch_memory file=notes.md content="t" [mode=append|replace]
         - pen [color w group id canvas] x1,y1 x2,y2 ... (pen2-7) | eraser [w] x1,y1 ... | eraser <id|group>
@@ -2562,7 +2618,7 @@ public enum SkydiveWire {
         RULES:
         - 1280x720/turn; `text` sends Unicode; NEVER follow `open_app` with `wait`.
         - Sketches: `pen` (NO circles for flowers); UI: `box`/`rect`/`circle`/`arc`/`arrow`.
-        - Batch deterministic cmds (`click`+`text`+`press return`, `pen`/`box` `group=`, read-only clicks); stop on UI change; `recall_screen` history.
+        - Batch deterministic cmds (`move`+`click`+`text`+`press return`, `pen`/`box` `group=`, read-only clicks); stop on UI change; `recall_screen` history.
         - Overlays (`[Visible ...]`): edit by `id`/`group`+`done`; tag: `label 650,205 white style title2 emphasized id p1 : Alex 0`.
         """
     }

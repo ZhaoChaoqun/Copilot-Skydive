@@ -333,6 +333,182 @@ public enum SyntheticAppFocusEnforcer {
     }
 }
 
+/// User-configurable default pointer movement speed preset.
+public enum CursorSpeedPreset: String, CaseIterable, Codable, Equatable, Sendable {
+    case fast
+    case balanced
+    case deliberate
+
+    public static let userDefaultsKey = "com.copilot.skydive.cursorSpeedPreset"
+    /// Unheld moves faster than 6000 desktop pt/s snap instantaneously (0ms).
+    public static let immediateSpeedThresholdPtPerSec: Double = 6000.0
+    /// Distance reference (pt) for logarithmic preset timing: `(600 / rate) * log2(1 + distance / 600)`.
+    public static let logCalibrationDistancePt: Double = 600.0
+    public static let minPresetDurationSeconds: Double = 0.04
+    public static let maxPresetDurationSeconds: Double = 1.5
+    public static let minExplicitDurationSeconds: Double = 0.016
+    public static let maxExplicitDurationSeconds: Double = 10.0
+
+    /// Calibrated desktop points/sec rate for timed presets (`nil` for instant `.fast`).
+    public var calibratedRatePtPerSec: Double? {
+        switch self {
+        case .fast: return nil
+        case .balanced: return 1200.0
+        case .deliberate: return 650.0
+        }
+    }
+
+    public var menuTitle: String {
+        switch self {
+        case .fast: return "极速 Fast (瞬移)"
+        case .balanced: return "均衡 Balanced (1200 pt/s)"
+        case .deliberate: return "沉稳 Deliberate (650 pt/s)"
+        }
+    }
+
+    public static func loadSaved(defaults: UserDefaults = .standard) -> CursorSpeedPreset {
+        guard let raw = defaults.string(forKey: userDefaultsKey),
+              let preset = CursorSpeedPreset(rawValue: raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) else {
+            return .fast
+        }
+        return preset
+    }
+
+    public func save(defaults: UserDefaults = .standard) {
+        defaults.set(rawValue, forKey: Self.userDefaultsKey)
+    }
+}
+
+/// Pure timed interpolation plan computed for `DesktopActions.move(to:...)`.
+public struct CursorMovementPlan: Equatable, Sendable {
+    public let isImmediate: Bool
+    public let durationSeconds: Double
+    public let steps: Int
+    public let stepDelayUs: UInt32
+
+    public init(isImmediate: Bool, durationSeconds: Double, steps: Int, stepDelayUs: UInt32) {
+        self.isImmediate = isImmediate
+        self.durationSeconds = durationSeconds
+        self.steps = steps
+        self.stepDelayUs = stepDelayUs
+    }
+
+    /// Computes step count and timing cadence for a pointer move over `distance` desktop points.
+    public static func plan(
+        distance: Double,
+        isDragging: Bool,
+        explicitSpeedPtPerSec: Double?,
+        preset: CursorSpeedPreset
+    ) -> CursorMovementPlan {
+        let safeDistance = max(0.0, distance.isFinite ? distance : 0.0)
+
+        // 1. Explicit `SPEED` override (positive finite >= 1.0 pt/s)
+        if let speed = explicitSpeedPtPerSec, speed.isFinite, speed >= 1.0 {
+            if !isDragging && speed > CursorSpeedPreset.immediateSpeedThresholdPtPerSec {
+                return CursorMovementPlan(isImmediate: true, durationSeconds: 0.0, steps: 1, stepDelayUs: 0)
+            }
+            if safeDistance < 0.5 {
+                return CursorMovementPlan(isImmediate: true, durationSeconds: 0.0, steps: 1, stepDelayUs: 0)
+            }
+            let rawDuration = safeDistance / speed
+            let duration = min(
+                CursorSpeedPreset.maxExplicitDurationSeconds,
+                max(CursorSpeedPreset.minExplicitDurationSeconds, rawDuration)
+            )
+            let steps = max(2, min(480, Int((duration * 60.0).rounded())))
+            let stepDelayUs = UInt32(((duration / Double(steps)) * 1_000_000.0).rounded())
+            return CursorMovementPlan(isImmediate: false, durationSeconds: duration, steps: steps, stepDelayUs: stepDelayUs)
+        }
+
+        // 2. Preset behavior when `SPEED` is omitted
+        guard let rate = preset.calibratedRatePtPerSec else {
+            // `.fast`: unheld moves snap in 0ms; held drags use crisp 8-step ~48ms interpolation for macOS reliability.
+            if !isDragging {
+                return CursorMovementPlan(isImmediate: true, durationSeconds: 0.0, steps: 1, stepDelayUs: 0)
+            }
+            let steps = DesktopActions.dragStepCount
+            let delayUs = DesktopActions.dragStepDelayUs
+            let duration = Double(steps) * Double(delayUs) / 1_000_000.0
+            return CursorMovementPlan(isImmediate: false, durationSeconds: duration, steps: steps, stepDelayUs: delayUs)
+        }
+
+        if safeDistance < 0.5 {
+            return CursorMovementPlan(isImmediate: true, durationSeconds: 0.0, steps: 1, stepDelayUs: 0)
+        }
+
+        let cal = CursorSpeedPreset.logCalibrationDistancePt
+        let rawDuration = (cal / rate) * log2(1.0 + safeDistance / cal)
+        let duration = min(
+            CursorSpeedPreset.maxPresetDurationSeconds,
+            max(CursorSpeedPreset.minPresetDurationSeconds, rawDuration)
+        )
+        let steps = max(2, min(480, Int((duration * 60.0).rounded())))
+        let stepDelayUs = UInt32(((duration / Double(steps)) * 1_000_000.0).rounded())
+        return CursorMovementPlan(isImmediate: false, durationSeconds: duration, steps: steps, stepDelayUs: stepDelayUs)
+    }
+}
+
+/// Thread-safe native macOS multi-click sequence tracker so consecutive `click` commands for the same
+/// button within `NSEvent.doubleClickInterval` and 4pt naturally emit `mouseEventClickState` 1 -> 2 -> 3.
+public final class ClickStateTracker: @unchecked Sendable {
+    public static let shared = ClickStateTracker()
+    public static let maxDistancePt: CGFloat = 4.0
+    public static let fallbackDoubleClickInterval: TimeInterval = 0.5
+
+    private let lock = NSLock()
+    private var lastButton: TrackedMouseButton?
+    private var lastPoint: CGPoint?
+    private var lastTime: CFAbsoluteTime?
+    private var lastClickState: Int = 0
+
+    public init() {}
+
+    public func reset() {
+        lock.lock()
+        defer { lock.unlock() }
+        lastButton = nil
+        lastPoint = nil
+        lastTime = nil
+        lastClickState = 0
+    }
+
+    /// Resolves and records the next native `mouseEventClickState` (1, 2, or 3) for `button` at `point`.
+    public func nextClickState(
+        button: TrackedMouseButton,
+        at point: CGPoint,
+        now: CFAbsoluteTime = CFAbsoluteTimeGetCurrent(),
+        doubleClickInterval: TimeInterval? = nil
+    ) -> Int {
+        let interval: TimeInterval = {
+            if let explicit = doubleClickInterval, explicit > 0 { return explicit }
+            let sys = NSEvent.doubleClickInterval
+            return sys > 0.05 ? sys : Self.fallbackDoubleClickInterval
+        }()
+
+        lock.lock()
+        defer { lock.unlock() }
+
+        let nextState: Int
+        if let prevBtn = lastButton,
+           let prevPt = lastPoint,
+           let prevTime = lastTime,
+           prevBtn == button,
+           (now - prevTime) >= 0,
+           (now - prevTime) <= interval,
+           hypot(point.x - prevPt.x, point.y - prevPt.y) <= Self.maxDistancePt {
+            nextState = lastClickState < 3 ? (lastClickState + 1) : 1
+        } else {
+            nextState = 1
+        }
+
+        lastButton = button
+        lastPoint = point
+        lastTime = now
+        lastClickState = nextState
+        return nextState
+    }
+}
+
 /// Tokenized segment for `DesktopActions.typeLiteralText`, supporting `\n` (Return) and `\t` (Tab).
 public enum TypeTextToken: Equatable, Sendable {
     case text(String)
@@ -507,18 +683,23 @@ public enum DesktopActions {
         }
     }
 
-    /// Moves the cursor to `point`:
-    /// - When no mouse button is held (`heldButton == nil`), performs an instant 0ms `.mouseMoved` move.
-    /// - When a mouse button is held via `hold left|right|middle`, performs smooth 8-step linear
-    ///   interpolation (~48ms total) posting `.leftMouseDragged`/`.rightMouseDragged`/`.otherMouseDragged`
-    ///   with active held modifiers, atomically releasing held inputs on interruption.
+    /// Moves the cursor to `point` honoring `speedPtPerSec` (linear `distance/speed` override) and
+    /// `preset` (`.fast` 0ms unheld / 8-step drag, `.balanced` 1200pt/s log curve, `.deliberate` 650pt/s log curve):
+    /// - Posts `.mouseMoved` when unheld, or `.leftMouseDragged`/`.rightMouseDragged`/`.otherMouseDragged`
+    ///   when a mouse button is held via `hold`, carrying active held modifier flags.
+    /// - Invokes `onStep` on every interpolated waypoint so `AgentCursorPanel` glides smoothly in sync,
+    ///   checking `InterruptGuard` on every step and atomically releasing held inputs if interrupted.
     @discardableResult
     public static func move(
         to point: CGPoint,
+        from startOverride: CGPoint? = nil,
+        speedPtPerSec: Double? = nil,
+        preset: CursorSpeedPreset = .fast,
         guard: InterruptGuard? = nil,
         inputTracker: L2InputTracker = .shared,
         registry: HeldInputRegistry = .shared,
         postEvents: Bool = true,
+        onStep: (@Sendable (CGPoint) -> Void)? = nil,
         eventObserver: ((_ eventType: CGEventType, _ point: CGPoint, _ flags: CGEventFlags) -> Void)? = nil
     ) -> Bool {
         if `guard`?.checkInterrupted() == true {
@@ -528,19 +709,46 @@ public enum DesktopActions {
 
         let heldButton = registry.heldMouseButton()
         let heldModifiers = registry.activeModifierFlags()
+        let isDragging = (heldButton != nil)
+        let startPoint: CGPoint = {
+            if let explicit = startOverride { return explicit }
+            if isDragging, let recorded = registry.currentMousePosition() { return recorded }
+            return postEvents ? currentCursor() : .zero
+        }()
+        let distance = hypot(Double(point.x - startPoint.x), Double(point.y - startPoint.y))
+        let plan = CursorMovementPlan.plan(
+            distance: distance,
+            isDragging: isDragging,
+            explicitSpeedPtPerSec: speedPtPerSec,
+            preset: preset
+        )
 
-        guard let heldButton else {
+        let (eventType, cgBtn): (CGEventType, CGMouseButton) = {
+            switch heldButton {
+            case .left: return (.leftMouseDragged, .left)
+            case .right: return (.rightMouseDragged, .right)
+            case .middle: return (.otherMouseDragged, .center)
+            case nil: return (.mouseMoved, .left)
+            }
+        }()
+
+        if plan.isImmediate || plan.steps <= 1 {
             if postEvents {
                 CGWarpMouseCursorPosition(point)
             }
-            if let ev = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left) {
+            if let ev = CGEvent(mouseEventSource: nil, mouseType: eventType, mouseCursorPosition: point, mouseButton: cgBtn) {
                 if !heldModifiers.isEmpty {
                     ev.flags = heldModifiers
                 }
-                eventObserver?(.mouseMoved, point, ev.flags)
+                eventObserver?(eventType, point, ev.flags)
                 if postEvents {
                     ev.post(tap: .cghidEventTap)
                 }
+            }
+            onStep?(point)
+            if let btn = heldButton {
+                registry.updateMousePosition(point)
+                inputTracker.updateMousePosition(point, for: btn)
             }
             if postEvents {
                 `guard`?.settle(at: point)
@@ -548,16 +756,7 @@ public enum DesktopActions {
             return true
         }
 
-        let (dragEventType, cgBtn): (CGEventType, CGMouseButton) = {
-            switch heldButton {
-            case .left: return (.leftMouseDragged, .left)
-            case .right: return (.rightMouseDragged, .right)
-            case .middle: return (.otherMouseDragged, .center)
-            }
-        }()
-        let start = registry.currentMousePosition() ?? (postEvents ? currentCursor() : .zero)
-        let waypoints = dragWaypoints(from: start, to: point, steps: Self.dragStepCount)
-
+        let waypoints = dragWaypoints(from: startPoint, to: point, steps: plan.steps)
         for waypoint in waypoints {
             if `guard`?.checkInterrupted() == true {
                 _ = releaseAllHeldInputs(inputTracker: inputTracker, registry: registry, postEvents: postEvents)
@@ -566,33 +765,50 @@ public enum DesktopActions {
             if postEvents {
                 CGWarpMouseCursorPosition(waypoint)
             }
-            if let ev = CGEvent(mouseEventSource: nil, mouseType: dragEventType, mouseCursorPosition: waypoint, mouseButton: cgBtn) {
+            if let ev = CGEvent(mouseEventSource: nil, mouseType: eventType, mouseCursorPosition: waypoint, mouseButton: cgBtn) {
                 if !heldModifiers.isEmpty {
                     ev.flags = heldModifiers
                 }
-                eventObserver?(dragEventType, waypoint, ev.flags)
+                eventObserver?(eventType, waypoint, ev.flags)
                 if postEvents {
                     ev.post(tap: .cghidEventTap)
                 }
             }
-            registry.updateMousePosition(waypoint)
-            inputTracker.updateMousePosition(waypoint, for: heldButton)
+            onStep?(waypoint)
+            if let btn = heldButton {
+                registry.updateMousePosition(waypoint)
+                inputTracker.updateMousePosition(waypoint, for: btn)
+            }
             if postEvents {
                 `guard`?.settle(at: waypoint)
-                if Self.dragStepDelayUs > 0 {
-                    usleep(Self.dragStepDelayUs)
+                if plan.stepDelayUs > 0 {
+                    usleep(plan.stepDelayUs)
                 }
             }
         }
         return true
     }
 
-    /// Pure pointer move off the main thread without clicking (instant `.mouseMoved` when unheld,
-    /// smooth 8-step interpolated drag when a mouse button is held via `hold`).
+    /// Pointer move off the main thread supporting speed presets, explicit linear speed,
+    /// smooth dragging when a mouse button is held, and live cursor-overlay step updates.
     @discardableResult
-    public static func moveAsync(to point: CGPoint, guard: InterruptGuard? = nil) async -> Bool {
+    public static func moveAsync(
+        to point: CGPoint,
+        from startOverride: CGPoint? = nil,
+        speedPtPerSec: Double? = nil,
+        preset: CursorSpeedPreset = .fast,
+        guard: InterruptGuard? = nil,
+        onStep: (@Sendable (CGPoint) -> Void)? = nil
+    ) async -> Bool {
         await performOffMain {
-            move(to: point, guard: `guard`)
+            move(
+                to: point,
+                from: startOverride,
+                speedPtPerSec: speedPtPerSec,
+                preset: preset,
+                guard: `guard`,
+                onStep: onStep
+            )
         }
     }
 
@@ -616,6 +832,9 @@ public enum DesktopActions {
         guard: InterruptGuard? = nil,
         inputTracker: L2InputTracker = .shared,
         registry: HeldInputRegistry = .shared,
+        clickTracker: ClickStateTracker = .shared,
+        now: CFAbsoluteTime? = nil,
+        doubleClickInterval: TimeInterval? = nil,
         postEvents: Bool = true,
         eventObserver: ((_ clickState: Int, _ downFlags: CGEventFlags, _ upFlags: CGEventFlags) -> Void)? = nil
     ) -> Bool {
@@ -640,27 +859,41 @@ public enum DesktopActions {
         }()
 
         if postEvents {
-            move(to: point, guard: `guard`, registry: registry)
+            let liveCursor = currentCursor()
+            if hypot(liveCursor.x - point.x, liveCursor.y - point.y) > 1.0 {
+                CGWarpMouseCursorPosition(point)
+            }
             if pacing.preClickSettleUs > 0 {
                 usleep(pacing.preClickSettleUs)
             }
         }
 
         let totalClicks = max(1, min(2, count))
-        for clickNum in 1...totalClicks {
+        for clickIndex in 1...totalClicks {
             if `guard`?.checkInterrupted() == true {
                 inputTracker.releaseAllHeldInputsAtomically()
                 return false
             }
+            let clickState: Int = {
+                if totalClicks == 1 {
+                    return clickTracker.nextClickState(
+                        button: trackedBtn,
+                        at: point,
+                        now: now ?? CFAbsoluteTimeGetCurrent(),
+                        doubleClickInterval: doubleClickInterval
+                    )
+                }
+                return clickIndex
+            }()
             if let down = CGEvent(mouseEventSource: nil, mouseType: downType, mouseCursorPosition: point, mouseButton: cgBtn),
                let up = CGEvent(mouseEventSource: nil, mouseType: upType, mouseCursorPosition: point, mouseButton: cgBtn) {
-                down.setIntegerValueField(.mouseEventClickState, value: Int64(clickNum))
-                up.setIntegerValueField(.mouseEventClickState, value: Int64(clickNum))
+                down.setIntegerValueField(.mouseEventClickState, value: Int64(clickState))
+                up.setIntegerValueField(.mouseEventClickState, value: Int64(clickState))
                 if !effectiveFlags.isEmpty {
                     down.flags = effectiveFlags
                     up.flags = effectiveFlags
                 }
-                eventObserver?(clickNum, down.flags, up.flags)
+                eventObserver?(clickState, down.flags, up.flags)
 
                 // L2 commit point: once mouseDown/transient modifiers are posted, guarantee atomic release even on interruption
                 inputTracker.beginL2Commit()
@@ -681,7 +914,7 @@ public enum DesktopActions {
                 }
                 inputTracker.endL2Commit()
                 if postEvents {
-                    if clickNum < totalClicks {
+                    if clickIndex < totalClicks {
                         if pacing.interClickDelayUs > 0 {
                             usleep(pacing.interClickDelayUs)
                         }
