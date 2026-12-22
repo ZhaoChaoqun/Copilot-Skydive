@@ -7,18 +7,18 @@ import XCTest
 
 final class CommandAccelerationTests: XCTestCase {
 
-    // MARK: 1. Legacy & Non-Canonical Tools Purged (Pure 33-Command Skydive Protocol)
+    // MARK: 1. Legacy & Non-Canonical Tools Purged (Pure 32-Command Skydive Protocol)
 
     func testLegacyAndDeprecatedCopilotExtensionVerbsPurged() {
         let supportedNames = Set(SkydiveAppEvent.Command.Kind.allCases.map(\.rawValue))
-        XCTAssertEqual(supportedNames.count, 33)
+        XCTAssertEqual(supportedNames.count, 32)
 
         for purged in [
             "run_actions", "menu_action", "manage_windows", "read_text", "inspect_ui",
-            "open_app", "open_url", "say", "done", "recall_screen", "zoom",
+            "open_app", "open_url", "say", "done", "drag", "recall_screen", "zoom",
             "type_text", "draw_shape", "clear_shapes"
         ] {
-            XCTAssertFalse(supportedNames.contains(purged), "Purged verb '\(purged)' must not be in canonical 33 commands")
+            XCTAssertFalse(supportedNames.contains(purged), "Purged verb '\(purged)' must not be in canonical 32 commands")
         }
 
         let prompt = SkydiveSystemPrompt.buildSessionPrompt()

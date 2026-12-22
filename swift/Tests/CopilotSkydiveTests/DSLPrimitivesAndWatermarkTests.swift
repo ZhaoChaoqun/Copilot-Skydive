@@ -630,7 +630,7 @@ final class DSLPrimitivesAndWatermarkTests: XCTestCase {
         let geo = DisplayGeometry(displayID: 1, originX: 0, originY: 0, screenWidth: 1280, screenHeight: 720, imageWidth: 1280, imageHeight: 720)
         let bounds = DesktopCommandSyntax.PictureBounds(width: 1280, height: 720)
 
-        // 1. Canonical 33-command `ink` (`pen`) + Catmull-Rom smooth cubic Bézier path
+        // 1. Canonical 32-command `ink` (`pen`) + Catmull-Rom smooth cubic Bézier path
         let penCmd = try DesktopCommandSyntax.parseCommandLine("pen pink 5 400,300 450,250 520,280 560,340", pictureBounds: bounds)
         XCTAssertEqual(penCmd.kind, .ink)
         XCTAssertEqual(penCmd.ink?.tool, .pen)
@@ -654,7 +654,7 @@ final class DSLPrimitivesAndWatermarkTests: XCTestCase {
         }
         XCTAssertTrue(hasCubicCurve, "Catmull-Rom freehand ink must emit smooth cubic Bézier segments")
 
-        // 2. Direct canonical 33-command shapes: `pen5`, `arc`, `fill`, `box`
+        // 2. Direct canonical 32-command shapes: `pen5`, `arc`, `fill`, `box`
         let pen5Cmd = try DesktopCommandSyntax.parseCommandLine("pen5 green 100,500 120,420 140,360", pictureBounds: bounds)
         XCTAssertEqual(pen5Cmd.kind, .ink)
         XCTAssertEqual(pen5Cmd.ink?.tool, .pen5)

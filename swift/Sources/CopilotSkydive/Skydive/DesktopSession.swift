@@ -97,7 +97,7 @@ public struct ToolExecutionRecord: Codable, Equatable, Sendable {
 /// Connects:
 /// - `RealtimeTransport` (`ResponsesVoiceDirectTransport` / `ResponsesClient`)
 /// - `AudioCaptureEngine` (24kHz mono PCM16 voice capture + RMS orb feedback)
-/// - `DesktopCommandSyntax.ReplyStreamParser` (33 canonical `SkydiveAppEvent.Command.Kind` primitives + natural prose + `apply_patch`)
+/// - `DesktopCommandSyntax.ReplyStreamParser` (32 canonical `SkydiveAppEvent.Command.Kind` primitives + natural prose + `apply_patch`)
 /// - `SkydiveSystemPrompt` (Tier 1 session prompt, Tier 2 per-turn Monotonic/Frame/RTT/Held/AX header, Tier 3 `"Use ..."` hints)
 /// - `CommandExecutor` (`DesktopInput` + strict `release`-first guards + 34 Symbolic HotKeys + 600pt pointer calibration)
 /// - `DesktopDrawingOverlay`, `DesktopCanvasWindows`, `InkLayer` (synced to `AppState` live HUD)
@@ -1513,7 +1513,7 @@ public final class DesktopSession {
                 let durationMs = (CFAbsoluteTimeGetCurrent() - startTime) * 1000.0
                 replyState.lastExecutedCommand = cmd
                 replyState.lastExecutedCommandAt = CFAbsoluteTimeGetCurrent()
-                if [.move, .click, .drag, .hold].contains(cmd.kind) {
+                if [.move, .click, .hold].contains(cmd.kind) {
                     replyState.hadPointerCommandInBatch = true
                 }
                 if completed.dismissedAnnotation {
@@ -1578,7 +1578,7 @@ public final class DesktopSession {
                             var outboundJPEG = postFrame.jpegData
                             if config.pointerMarkerEnabled,
                                let ptrScreen = lastPointerScreenPoint,
-                               [.move, .click, .drag, .hold].contains(cmd.kind) {
+                               [.move, .click, .hold].contains(cmd.kind) {
                                 let imgPt = postFrame.geometry.toImage(
                                     screenX: Double(ptrScreen.x),
                                     screenY: Double(ptrScreen.y)
@@ -1623,7 +1623,7 @@ public final class DesktopSession {
                     error: nil
                 )
                 onToolExecuted?(record)
-                let loggedScreenPoint: CGPoint? = [.move, .click, .drag, .hold, .confirm].contains(cmd.kind)
+                let loggedScreenPoint: CGPoint? = [.move, .click, .hold, .confirm].contains(cmd.kind)
                     ? lastPointerScreenPoint
                     : nil
                 telemetry.logToolCall(
@@ -1667,7 +1667,7 @@ public final class DesktopSession {
                     error: hint
                 )
                 onToolExecuted?(record)
-                let loggedScreenPoint: CGPoint? = [.move, .click, .drag, .hold, .confirm].contains(cmd.kind)
+                let loggedScreenPoint: CGPoint? = [.move, .click, .hold, .confirm].contains(cmd.kind)
                     ? lastPointerScreenPoint
                     : nil
                 telemetry.logToolCall(
@@ -1731,7 +1731,7 @@ public final class DesktopSession {
             }
         }
 
-        if (command.kind == .move || command.kind == .click || command.kind == .drag),
+        if (command.kind == .move || command.kind == .click),
            lastCapturedGeometry == nil,
            let frame = await captureLatestFrame(forceFresh: false) {
             updateCoordinateSpace(from: frame)

@@ -5,7 +5,6 @@ import Foundation
 public enum DesktopActionKind: String, CaseIterable, Codable, Hashable, Sendable {
     case pointerMove
     case pointerClick
-    case pointerDrag
     case pointerScroll
     case pointerAngle
     case keyPress

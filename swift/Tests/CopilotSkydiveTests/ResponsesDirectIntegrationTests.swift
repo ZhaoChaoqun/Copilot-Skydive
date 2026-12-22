@@ -419,7 +419,7 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
         )
         XCTAssertTrue(transport is ResponsesVoiceDirectTransport)
 
-        // System prompt embeds canonical 33-command Skydive protocol
+        // System prompt embeds canonical 32-command Skydive protocol
         let wirePrompt = ResponsesVoiceDirectTransport.makeSystemInstructions(config: apiKeyCfg)
         XCTAssertTrue(wirePrompt.contains("Picture:"))
         XCTAssertTrue(wirePrompt.contains("hotkey spotlight"))
@@ -649,7 +649,7 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
         let afterStopRequestCount = await recorder.requestCount()
         XCTAssertEqual(afterStopRequestCount, 0, "speechStopped on responses-direct must wait for final transcript")
 
-        // 3. Completed final transcript attaches fresh JPEG and runs full 33-command pipeline
+        // 3. Completed final transcript attaches fresh JPEG and runs full 32-command pipeline
         await mockSTT.emit(.completed(itemID: "item_click", transcript: "帮我点一下屏幕中间"))
         await fulfillment(of: [turnDoneExp], timeout: 5.0)
 

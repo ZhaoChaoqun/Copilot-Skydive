@@ -186,14 +186,14 @@ final class CoreTests: XCTestCase {
         )
     }
 
-    func testSkydiveSystemPromptAnd33CommandAlignment() {
+    func testSkydiveSystemPromptAnd32CommandAlignment() {
         let prompt = SkydiveSystemPrompt.buildSessionPrompt()
         XCTAssertFalse(prompt.isEmpty)
-        XCTAssertTrue(prompt.contains("33-command desktop protocol"))
+        XCTAssertTrue(prompt.contains("32-command desktop protocol"))
         XCTAssertTrue(prompt.contains("Drawing sizes use picture pixels"))
         XCTAssertTrue(prompt.contains("*** Begin Patch"))
 
-        XCTAssertEqual(SkydiveAppEvent.Command.Kind.allCases.count, 33)
+        XCTAssertEqual(SkydiveAppEvent.Command.Kind.allCases.count, 32)
         XCTAssertEqual(SymbolicHotKey.allCases.count, 34)
     }
 

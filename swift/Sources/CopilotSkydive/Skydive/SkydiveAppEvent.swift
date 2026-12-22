@@ -1,17 +1,16 @@
 import CoreGraphics
 import Foundation
 
-/// Canonical event and 33-command model aligned 1:1 with original ChatGPT Skydive (`SkydiveAppEvent`).
+/// Canonical event and 32-command model aligned 1:1 with original ChatGPT Skydive (`SkydiveAppEvent`).
 public enum SkydiveAppEvent {
 
-    // MARK: - Command & 33 Primitive Kinds
+    // MARK: - Command & 32 Primitive Kinds
 
     public struct Command: Equatable, Codable, Sendable {
         public enum Kind: String, CaseIterable, Codable, Hashable, Sendable {
-            // Pointer / Mouse (5)
+            // Pointer / Mouse (4)
             case move = "move"
             case click = "click"
-            case drag = "drag"
             case scroll = "scroll"
             case angle = "angle"
 
@@ -64,7 +63,7 @@ public enum SkydiveAppEvent {
 
             public var isPointerTargeting: Bool {
                 switch self {
-                case .move, .click, .drag, .scroll, .confirm:
+                case .move, .click, .scroll, .confirm:
                     return true
                 default:
                     return false

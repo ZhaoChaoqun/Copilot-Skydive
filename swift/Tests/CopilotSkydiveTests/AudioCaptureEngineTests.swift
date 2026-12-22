@@ -186,7 +186,7 @@ final class AudioCaptureEngineTests: XCTestCase {
         XCTAssertTrue(defaultTransport is ResponsesVoiceDirectTransport)
     }
 
-    // MARK: - Canonical 33-Command Protocol Rejects Deprecated Extension Verbs
+    // MARK: - Canonical 32-Command Protocol Rejects Deprecated Extension Verbs
 
     @MainActor
     func testDesktopSessionRejectsDeprecatedOpenAppVerbWithErrorFeedback() async throws {
