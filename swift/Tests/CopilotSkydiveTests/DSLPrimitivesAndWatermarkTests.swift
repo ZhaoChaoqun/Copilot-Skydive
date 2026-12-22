@@ -668,4 +668,65 @@ final class DSLPrimitivesAndWatermarkTests: XCTestCase {
         // Idempotent second release returns 0
         XCTAssertEqual(DesktopActions.releaseAllHeldInputs(inputTracker: tracker, registry: registry, postEvents: false), 0)
     }
+
+    func testShowDesktopPrioritizesCoreDockSPIAndFallsBackToPublicAppKit() {
+        defer {
+            DesktopActions.ShowDesktopHooks.shared.spiOverride = nil
+            DesktopActions.ShowDesktopHooks.shared.fallbackOverride = nil
+        }
+
+        // 1. SPI primary path succeeds: receives "com.apple.showdesktop.awake" and NEVER triggers fallback
+        var receivedNotifications: [String] = []
+        var fallbackCalls = 0
+        DesktopActions.ShowDesktopHooks.shared.spiOverride = { notif in
+            receivedNotifications.append(notif)
+            return true
+        }
+        DesktopActions.ShowDesktopHooks.shared.fallbackOverride = {
+            fallbackCalls += 1
+            return (activatedFinder: true, hiddenCount: 99)
+        }
+
+        let spiResult = DesktopActions.executeSymbolicShortcut("show_desktop")
+        XCTAssertTrue(spiResult.ok)
+        XCTAssertEqual(receivedNotifications, ["com.apple.showdesktop.awake"])
+        XCTAssertEqual(fallbackCalls, 0, "Public AppKit fallback must not run when CoreDockSendNotification succeeds")
+        XCTAssertTrue(spiResult.detail.contains("CoreDockSendNotification"))
+
+        // 2. SPI symbol unavailable -> gracefully degrades to public AppKit fallback (activate Finder + hide regular apps)
+        DesktopActions.ShowDesktopHooks.shared.spiOverride = { notif in
+            receivedNotifications.append(notif)
+            return false
+        }
+        DesktopActions.ShowDesktopHooks.shared.fallbackOverride = {
+            fallbackCalls += 1
+            return (activatedFinder: true, hiddenCount: 3)
+        }
+
+        let fallbackResult = DesktopActions.executeSymbolicShortcut("show_desktop")
+        XCTAssertTrue(fallbackResult.ok)
+        XCTAssertEqual(receivedNotifications, ["com.apple.showdesktop.awake", "com.apple.showdesktop.awake"])
+        XCTAssertEqual(fallbackCalls, 1)
+        XCTAssertTrue(fallbackResult.detail.contains("AppKit fallback"))
+        XCTAssertTrue(fallbackResult.detail.contains("finder_activated=true"))
+        XCTAssertTrue(fallbackResult.detail.contains("hidden=3"))
+    }
+
+    @MainActor
+    func testSharedBluePointerArrowShapeHotspotAndCloudOrbReuse() {
+        let arrowRect = CGRect(x: 0, y: 0, width: 22, height: 26)
+        let path = AgentPointerArrowShape().path(in: arrowRect)
+        let bounds = path.boundingRect
+        XCTAssertEqual(bounds.minX, 0.0, accuracy: 0.01, "Arrow tip hotspot must sit precisely at x=0")
+        XCTAssertEqual(bounds.minY, 0.0, accuracy: 0.01, "Arrow tip hotspot must sit precisely at y=0")
+
+        let cursorView = SkydiveBluePointerArrowView(width: 22, height: 26, clickGlowOpacity: 0.5)
+        XCTAssertEqual(cursorView.width, 22)
+        XCTAssertEqual(cursorView.height, 26)
+
+        let listeningOrb = SkydiveCloudOrbView(isWorking: false, isMuted: false, audioLevel: 0.3, size: 68)
+        let workingOrb = SkydiveCloudOrbView(isWorking: true, isMuted: false, audioLevel: 0.5, size: 68)
+        XCTAssertEqual(listeningOrb.size, 68)
+        XCTAssertEqual(workingOrb.size, 68)
+    }
 }

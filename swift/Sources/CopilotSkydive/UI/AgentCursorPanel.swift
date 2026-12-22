@@ -11,29 +11,6 @@ private final class AgentCursorPanel: NSPanel {
     override var canBecomeMain: Bool { false }
 }
 
-// MARK: - Custom Luminous macOS-Native Glass Pointer Shape
-
-private struct AgentPointerArrowShape: Shape {
-    func path(in rect: CGRect) -> Path {
-        let w = rect.width
-        let h = rect.height
-        var path = Path()
-        // Tip vertex sits precisely at (0, 0) so hotspot math is subpixel-exact.
-        path.move(to: CGPoint(x: 0.0, y: 0.0))
-        path.addLine(to: CGPoint(x: w * 0.055, y: h * 0.805))
-        path.addLine(to: CGPoint(x: w * 0.305, y: h * 0.625))
-        path.addLine(to: CGPoint(x: w * 0.485, y: h * 0.955))
-        path.addQuadCurve(
-            to: CGPoint(x: w * 0.655, y: h * 0.880),
-            control: CGPoint(x: w * 0.585, y: h * 0.975)
-        )
-        path.addLine(to: CGPoint(x: w * 0.480, y: h * 0.555))
-        path.addLine(to: CGPoint(x: w * 0.895, y: h * 0.505))
-        path.closeSubpath()
-        return path
-    }
-}
-
 // MARK: - Click Press-Scale Bounce State
 
 @MainActor
@@ -94,60 +71,12 @@ private struct AgentCursorContentView: View {
     }
 
     private var pointerArrow: some View {
-        let arrowGradient = LinearGradient(
-            stops: [
-                .init(color: Color(red: 0.06, green: 0.28, blue: 0.80), location: 0.00),
-                .init(color: Color(red: 0.14, green: 0.64, blue: 0.98), location: 0.52),
-                .init(color: Color(red: 0.86, green: 0.97, blue: 1.00), location: 1.00)
-            ],
-            startPoint: .topLeading,
-            endPoint: .bottomTrailing
+        SkydiveBluePointerArrowView(
+            width: 22,
+            height: 26,
+            clickGlowOpacity: motion.clickGlowOpacity
         )
-
-        let glassSheen = LinearGradient(
-            colors: [
-                Color.white.opacity(0.46),
-                Color.white.opacity(0.08),
-                Color.clear
-            ],
-            startPoint: .topLeading,
-            endPoint: .center
-        )
-
-        return ZStack {
-            // Subtle outer dark contrast halo so pointer stays razor-sharp on bright white Light Mode windows
-            AgentPointerArrowShape()
-                .stroke(
-                    Color.black.opacity(0.28),
-                    style: StrokeStyle(lineWidth: 3.0, lineCap: .round, lineJoin: .round)
-                )
-
-            // Luminous deep-azure -> sky-cyan -> ice-white body fill with specular glass sheen
-            AgentPointerArrowShape()
-                .fill(arrowGradient)
-                .overlay(
-                    AgentPointerArrowShape()
-                        .fill(glassSheen)
-                )
-                .overlay(
-                    // Crisp white specular inner stroke
-                    AgentPointerArrowShape()
-                        .stroke(
-                            Color.white.opacity(0.96),
-                            style: StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round)
-                        )
-                )
-        }
-        .frame(width: 22, height: 26)
         .scaleEffect(motion.pressScale, anchor: .topLeading)
-        .shadow(color: Color.black.opacity(0.26), radius: 2.5, x: 0, y: 1.5)
-        .shadow(color: Color.black.opacity(0.20), radius: 7, x: 0, y: 4)
-        .shadow(
-            color: Color(red: 0.14, green: 0.68, blue: 0.98).opacity(0.28 + motion.clickGlowOpacity * 0.44),
-            radius: 6 + CGFloat(motion.clickGlowOpacity) * 4,
-            x: 0,
-            y: 1
-        )
     }
 }
 

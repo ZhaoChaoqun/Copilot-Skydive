@@ -411,22 +411,105 @@ public struct ScallopedCloudShape: Shape {
     }
 }
 
-/// Soft rounded triangular pointer-drop emblem centered inside the 6-lobe cloud orb.
-private struct RoundedPointerDropShape: Shape {
-    func path(in rect: CGRect) -> Path {
+/// Shared luminous macOS-native glass pointer arrow shape.
+/// Tip vertex sits precisely at `(0, 0)` so hotspot math is subpixel-exact.
+public struct AgentPointerArrowShape: Shape {
+    public init() {}
+
+    public func path(in rect: CGRect) -> Path {
         let w = rect.width
         let h = rect.height
-        let p0 = CGPoint(x: w * 0.16, y: h * 0.12)
-        let p1 = CGPoint(x: w * 0.90, y: h * 0.45)
-        let p2 = CGPoint(x: w * 0.40, y: h * 0.92)
-
         var path = Path()
-        path.move(to: CGPoint(x: (p0.x + p2.x) * 0.5, y: (p0.y + p2.y) * 0.5))
-        path.addQuadCurve(to: CGPoint(x: (p0.x + p1.x) * 0.5, y: (p0.y + p1.y) * 0.5), control: p0)
-        path.addQuadCurve(to: CGPoint(x: (p1.x + p2.x) * 0.5, y: (p1.y + p2.y) * 0.5), control: p1)
-        path.addQuadCurve(to: CGPoint(x: (p0.x + p2.x) * 0.5, y: (p0.y + p2.y) * 0.5), control: p2)
+        path.move(to: CGPoint(x: 0.0, y: 0.0))
+        path.addLine(to: CGPoint(x: w * 0.055, y: h * 0.805))
+        path.addLine(to: CGPoint(x: w * 0.305, y: h * 0.625))
+        path.addLine(to: CGPoint(x: w * 0.485, y: h * 0.955))
+        path.addQuadCurve(
+            to: CGPoint(x: w * 0.655, y: h * 0.880),
+            control: CGPoint(x: w * 0.585, y: h * 0.975)
+        )
+        path.addLine(to: CGPoint(x: w * 0.480, y: h * 0.555))
+        path.addLine(to: CGPoint(x: w * 0.895, y: h * 0.505))
         path.closeSubpath()
         return path
+    }
+}
+
+/// Shared luminous blue glass virtual pointer used identically by both `AgentCursorPanel`
+/// and the center emblem inside `SkydiveCloudOrbView`.
+public struct SkydiveBluePointerArrowView: View {
+    public var width: CGFloat
+    public var height: CGFloat
+    public var clickGlowOpacity: Double
+    public var outerContrastOpacity: Double
+
+    public init(
+        width: CGFloat = 22,
+        height: CGFloat = 26,
+        clickGlowOpacity: Double = 0.0,
+        outerContrastOpacity: Double = 0.28
+    ) {
+        self.width = width
+        self.height = height
+        self.clickGlowOpacity = clickGlowOpacity
+        self.outerContrastOpacity = outerContrastOpacity
+    }
+
+    public var body: some View {
+        let scale = max(0.5, height / 26.0)
+        let arrowGradient = LinearGradient(
+            stops: [
+                .init(color: Color(red: 0.06, green: 0.28, blue: 0.80), location: 0.00), // #0F47CC
+                .init(color: Color(red: 0.14, green: 0.64, blue: 0.98), location: 0.52), // #24A3FA
+                .init(color: Color(red: 0.86, green: 0.97, blue: 1.00), location: 1.00)  // #DBF7FF
+            ],
+            startPoint: .topLeading,
+            endPoint: .bottomTrailing
+        )
+
+        let glassSheen = LinearGradient(
+            colors: [
+                Color.white.opacity(0.46),
+                Color.white.opacity(0.08),
+                Color.clear
+            ],
+            startPoint: .topLeading,
+            endPoint: .center
+        )
+
+        ZStack {
+            // Subtle outer dark contrast halo so pointer stays razor-sharp on bright light windows & glowing orbs
+            AgentPointerArrowShape()
+                .stroke(
+                    Color.black.opacity(outerContrastOpacity),
+                    style: StrokeStyle(lineWidth: 3.0 * scale, lineCap: .round, lineJoin: .round)
+                )
+
+            // Luminous deep-azure -> sky-cyan -> ice-white body fill with specular glass sheen
+            AgentPointerArrowShape()
+                .fill(arrowGradient)
+                .overlay(
+                    AgentPointerArrowShape()
+                        .fill(glassSheen)
+                )
+                .overlay(
+                    // Crisp white specular inner stroke
+                    AgentPointerArrowShape()
+                        .stroke(
+                            Color.white.opacity(0.96),
+                            style: StrokeStyle(lineWidth: 1.5 * scale, lineCap: .round, lineJoin: .round)
+                        )
+                )
+        }
+        .frame(width: width, height: height)
+        .shadow(color: Color.black.opacity(0.26), radius: 2.5 * scale, x: 0, y: 1.5 * scale)
+        .shadow(color: Color.black.opacity(0.20), radius: 7 * scale, x: 0, y: 4 * scale)
+        .shadow(
+            color: Color(red: 0.14, green: 0.68, blue: 0.98).opacity(0.28 + clickGlowOpacity * 0.44),
+            radius: (6 + CGFloat(clickGlowOpacity) * 4) * scale,
+            x: 0,
+            y: 1 * scale
+        )
     }
 }
 
@@ -557,20 +640,15 @@ public struct SkydiveCloudOrbView: View {
                             y: 4
                         )
 
-                    RoundedPointerDropShape()
-                        .fill(
-                            LinearGradient(
-                                colors: [
-                                    Color(red: 0.09, green: 0.13, blue: 0.22).opacity(0.92),
-                                    Color(red: 0.13, green: 0.20, blue: 0.34).opacity(0.86)
-                                ],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            )
-                        )
-                        .frame(width: size * 0.33, height: size * 0.33)
-                        .offset(x: size * 0.01, y: size * 0.01)
-                        .shadow(color: Color.white.opacity(0.28), radius: 2, y: 1)
+                    let arrowHeight = size * 0.36
+                    let arrowWidth = arrowHeight * (22.0 / 26.0)
+                    SkydiveBluePointerArrowView(
+                        width: arrowWidth,
+                        height: arrowHeight,
+                        clickGlowOpacity: isWorking ? 0.25 : 0.0,
+                        outerContrastOpacity: isWorking ? 0.38 : 0.28
+                    )
+                    .offset(x: size * 0.025, y: size * 0.02)
                 }
             }
             .frame(width: size, height: size)

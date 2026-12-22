@@ -325,11 +325,55 @@ public final class AgentSession {
         "draw_shape", "move_shapes", "scale_shapes", "undo_shape", "clear_shapes",
         "read_memory", "patch_memory"
     ]
-    public static let wireObservationTools: Set<String> = [
-        "open_app", "open_url", "focus_window", "scroll",
-        "see_screen", "recall_screen", "zoom", "wait",
-        "read_memory", "read_clipboard", "list_windows"
+    /// Pure desktop overlay tools that never mutate underlying macOS apps and may finish
+    /// in the same turn with `say` + `done` without a follow-up screenshot round-trip.
+    public nonisolated static let wireOverlayOnlyTools: Set<String> = [
+        "draw_shape", "move_shapes", "scale_shapes", "undo_shape",
+        "clear", "clear_shapes", "clear_labels", "clear_annotations",
+        "clear_highlights", "clear_cards",
+        "highlight", "label", "style_answer", "show_card"
     ]
+
+    /// Unconditional post-action observation tools (every non-overlay tool except `type_text`,
+    /// which only allows same-turn completion when `submit == true`).
+    /// Prefer calling `wireToolRequiresPostActionObservation(toolName:argumentsJSON:)` for the
+    /// complete unified physical rule.
+    public nonisolated static let wireObservationTools: Set<String> =
+        supportedToolNames.subtracting(wireOverlayOnlyTools).subtracting(["type_text"])
+
+    /// Unified physical anti-premature-stop rule:
+    /// Only pure desktop overlay tools (`wireOverlayOnlyTools`) and explicit terminal submit
+    /// (`type_text` with `submit == true`, i.e. `type_submit`) may finish in the same turn with
+    /// `say` + `done`. Every other desktop/app/read action changes state or reads unseen output,
+    /// so same-turn `say`/`done` MUST be suppressed and a fresh screenshot returned to the model.
+    public nonisolated static func wireToolRequiresPostActionObservation(
+        toolName: String,
+        argumentsJSON: String
+    ) -> Bool {
+        if wireOverlayOnlyTools.contains(toolName) {
+            return false
+        }
+        if toolName == "type_text",
+           let data = argumentsJSON.data(using: .utf8),
+           let args = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           (args["submit"] as? Bool) == true {
+            return false
+        }
+        return true
+    }
+
+    public nonisolated static func wireToolRequiresPostActionObservation(
+        toolName: String,
+        args: [String: Any]
+    ) -> Bool {
+        if wireOverlayOnlyTools.contains(toolName) {
+            return false
+        }
+        if toolName == "type_text", (args["submit"] as? Bool) == true {
+            return false
+        }
+        return true
+    }
     public static let wireInteractiveUIActionTools: Set<String> = [
         "open_app", "open_url", "focus_window",
         "click", "double_click", "right_click", "middle_click",
@@ -357,7 +401,6 @@ public final class AgentSession {
         var doneReceived = false
         var didEmitSay = false
         var emittedAnswerInResponse = false
-        var hasTerminalSubmit = false
         var streamingSayLineBuffer = ""
         var activePolylineStreamID: String? = nil
         var activePolylineShapeUUID: UUID? = nil
@@ -383,7 +426,6 @@ public final class AgentSession {
             doneReceived = false
             didEmitSay = false
             emittedAnswerInResponse = false
-            hasTerminalSubmit = false
             streamingSayLineBuffer = ""
             activePolylineStreamID = nil
             activePolylineShapeUUID = nil
@@ -1553,12 +1595,6 @@ public final class AgentSession {
                     wireState.activePolylineStreamID = nil
                     wireState.activePolylineShapeUUID = nil
                 }
-                if toolName == "type_text",
-                   let data = argsJSON.data(using: .utf8),
-                   let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                   (parsed["submit"] as? Bool) == true {
-                    wireState.hasTerminalSubmit = true
-                }
                 if wireState.observed && toolName == "style_answer" && verb == "say" {
                     telemetry.logEvent("wire.say_ignored_after_observation", fields: [
                         "observed_tools": wireState.observedTools.joined(separator: ","),
@@ -1620,7 +1656,7 @@ public final class AgentSession {
                     ])
                     continue
                 }
-                if Self.wireObservationTools.contains(toolName) {
+                if Self.wireToolRequiresPostActionObservation(toolName: toolName, argumentsJSON: argsJSON) {
                     wireState.observed = true
                     if !wireState.observedTools.contains(toolName) {
                         wireState.observedTools.append(toolName)
@@ -1734,6 +1770,7 @@ public final class AgentSession {
         }
         resetWireResponseState()
         finalizeCompletedTurn()
+        streamingBuffer = ""
         if showStaticMaxStepsNotice {
             state.statusText = "已达步数上限"
         }
@@ -1744,8 +1781,14 @@ public final class AgentSession {
         let batchScreenshots = wireState.batchScreenshots
         let recalledSnapshot = wireState.recalledAttachments
         let skipFallback = wireState.skipFallbackScreenshot
+        let hadEmittedIntermediateAnswer = wireState.emittedAnswerInResponse || !streamingBuffer.isEmpty
         resetWireResponseState()
         streamingBuffer = ""
+        if hadEmittedIntermediateAnswer {
+            state.isStreamingAnswer = false
+            state.streamingAnswer = ""
+            state.showAnswerPlatter = false
+        }
         if requestFinalSummary {
             state.statusText = "整理总结中…"
         }
@@ -2338,19 +2381,12 @@ public final class AgentSession {
         var resultDict: [String: Any] = ["ok": true]
         var logScreenChanged: Bool? = nil
 
-        if Self.wireObservationTools.contains(name) {
+        if Self.wireToolRequiresPostActionObservation(toolName: name, args: args) {
             wireState.observed = true
             if !wireState.observedTools.contains(name) {
                 wireState.observedTools.append(name)
             }
-            if wireState.doneReceived {
-                wireState.doneReceived = false
-                wireIgnoredDoneAfterObservationCount += 1
-                telemetry.logEvent("wire.done_ignored_after_observation", fields: [
-                    "observed_tools": wireState.observedTools.joined(separator: ","),
-                    "order": "execution_guard"
-                ])
-            }
+            suppressIntermediateSayAndDone(order: "execution_guard")
         }
 
         if let hook = env.testTool, let custom = await hook(name, args) {
@@ -2775,11 +2811,6 @@ public final class AgentSession {
                     )
                     attachedJPEG = postJPEG
                     logScreenChanged = changed
-                    wireState.observed = true
-                    if !wireState.observedTools.contains("press_keys") {
-                        wireState.observedTools.append("press_keys")
-                    }
-                    suppressIntermediateSayAndDone(order: "symbolic_shortcut")
                     resultDict = [
                         "ok": symResult.ok,
                         "keys": keys,
@@ -3729,17 +3760,6 @@ public final class AgentSession {
         let errStr = resultDict["error"] as? String
         let postFront = resolveFrontmostApp()
         let frontName = (resultDict["frontmost_app"] as? String) ?? postFront.name
-
-        // P0-6: When `click` visibly changed the screen (and batch has no terminal `type_submit`),
-        // treat this turn as an observation/navigation turn: suppress any same-turn `say`/`done`
-        // and force continuation with the fresh post-click screenshot.
-        if name == "click", ok, logScreenChanged == true, !wireState.hasTerminalSubmit {
-            wireState.observed = true
-            if !wireState.observedTools.contains("click") {
-                wireState.observedTools.append("click")
-            }
-            suppressIntermediateSayAndDone(order: "click_screen_changed")
-        }
 
         // Persist at most ONE shared post-step JPEG asynchronously (reused by ScreenHistoryArchive with zero duplicate write).
         let sharedPostFrameURL: URL?
