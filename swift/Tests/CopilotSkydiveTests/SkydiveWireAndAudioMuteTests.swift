@@ -1288,7 +1288,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             "recall_screen": "recall_screen last 10m Teams",
             "zoom": "zoom 0.25 0.25 0.5 0.5",
             "click": "click 0.5 0.5",
-            "hover": "hover 0.4 0.3",
+            "move": "move 0.4 0.3",
             "type_text": "type \"hello world\" submit=true",
             "press_keys": "hotkey cmd+k",
             "scroll": "scroll dy=400 dx=0",
@@ -1323,6 +1323,15 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
 
         let wirePrompt = SkydiveWire.wireSystemPromptSection()
         XCTAssertTrue(wirePrompt.contains("Batch deterministic cmds"), "Wire prompt must include multi-command batching guidance")
+        // `hover` is completely removed from parser, tool registry, and prompt (unified onto `move`).
+        XCTAssertFalse(SkydiveWire.supportedToolNames.contains("hover"), "`hover` must be completely removed from SkydiveWire.supportedToolNames")
+        XCTAssertFalse(AgentSession.supportedToolNames.contains("hover"), "`hover` must be completely removed from AgentSession.supportedToolNames")
+        XCTAssertFalse(wirePrompt.lowercased().contains("hover"), "Wire prompt must not mention removed `hover` command")
+        XCTAssertFalse(ToolSchemas.systemPrompt().lowercased().contains("hover"), "System prompt must not mention removed `hover` command")
+        XCTAssertFalse(
+            SkydiveWireStreamParser.parseLine("hover 0.4 0.3")?.isExecutableTool ?? false,
+            "`hover` must no longer parse as an executable Wire tool"
+        )
         for (expectedTool, wireLine) in sampleWireLines {
             let parsed = SkydiveWireStreamParser.parseLine(wireLine)
             guard case .tool(_, _, let parsedTool, let argsJSON) = parsed else {
@@ -1334,22 +1343,22 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
 
             // Verify every golden verb is explicitly documented in the lean Wire prompt
             // (legacy/poison verbs stay parser-compatible but hidden from prompt).
-            if ["recall_screen", "hover", "hold", "release", "read_clipboard", "focus_window",
+            if ["recall_screen", "move", "hold", "release", "read_clipboard", "focus_window",
                 "style_answer", "label", "clear", "move_shapes", "scale_shapes", "undo_shape",
                 "draw_shape", "read_memory", "patch_memory"].contains(expectedTool) {
                 XCTAssertTrue(wirePrompt.contains(expectedTool), "Wire system prompt missing documentation for '\(expectedTool)'")
             }
         }
 
-        // Verify `move` alias maps to `hover` tool with coordinates.
+        // Verify `move` parses directly to `"move"` tool with coordinates.
         if case .tool(_, let verb, let name, let argsJSON) = SkydiveWireStreamParser.parseLine("move 0.45 0.55") {
             XCTAssertEqual(verb, "move")
-            XCTAssertEqual(name, "hover")
+            XCTAssertEqual(name, "move")
             let args = try parseJSONObject(argsJSON)
             XCTAssertEqual(args["x"] as? Double, 0.45)
             XCTAssertEqual(args["y"] as? Double, 0.55)
         } else {
-            XCTFail("move 0.45 0.55 alias failed to parse")
+            XCTFail("move 0.45 0.55 failed to parse")
         }
 
         // Verify detailed parsing of the newly added Wire verbs including smooth polyline.
@@ -1423,7 +1432,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
     }
 
     @MainActor
-    func testWireNewGeneralCommandsHoverClipboardUndoShapeListAndFocusWindows() async throws {
+    func testWireNewGeneralCommandsMoveClipboardUndoShapeListAndFocusWindows() async throws {
         // 1. Verify smooth vs straight polyline path geometry
         let pts = [CGPoint(x: 10, y: 100), CGPoint(x: 50, y: 20), CGPoint(x: 90, y: 100)]
         var smoothHasQuad = false
@@ -1438,13 +1447,13 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         }
         XCTAssertFalse(straightHasQuad, "Non-smooth polyline must use straight line segments")
 
-        // 2. End-to-end execution of hover, write/read_clipboard, undo_shape, list_windows, focus_window
+        // 2. End-to-end execution of move, write/read_clipboard, undo_shape, list_windows, focus_window
         let freshFrame = try makeCapturedFrame(width: 1000, height: 600, screenWidth: 1000, screenHeight: 600)
         let transport = RecordingMockTransport()
         let cfg = EnvConfig(values: [:])
         let state = AppState()
 
-        let hoveredPoints = ThreadSafeBox<[CGPoint]>([])
+        let movedPoints = ThreadSafeBox<[CGPoint]>([])
         let clipboardStore = ThreadSafeBox<String>("初始剪贴板")
         let focusedArgs = ThreadSafeBox<[(String, String?, Int?)]>([])
         let clickedAfterFocus = ThreadSafeBox<[CGPoint]>([])
@@ -1467,8 +1476,8 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             clickActionHook: { pt, _, _, _ in
                 clickedAfterFocus.withLock { $0.append(pt) }
             },
-            hoverActionHook: { pt in
-                hoveredPoints.withLock { $0.append(pt) }
+            moveActionHook: { pt in
+                movedPoints.withLock { $0.append(pt) }
             },
             readClipboardHook: {
                 clipboardStore.withLock { $0 }
@@ -1485,13 +1494,13 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             lumaChangedHook: { true }
         )
 
-        // Batch: draw 2 shapes + undo_shape -> 1 shape left; hover 0.5 0.5; write_clipboard + read_clipboard; list_windows
+        // Batch: draw 2 shapes + undo_shape -> 1 shape left; move 0.5 0.5; write_clipboard + read_clipboard; list_windows
         session.dispatchEventForTesting(.responseCreated)
         session.dispatchEventForTesting(.assistantTextDelta("""
         draw_shape circle 0.5 0.5 40 color=cyan label="A"
         draw_shape polyline points="0.2,0.5;0.5,0.2;0.8,0.5" smooth=true color=pink label="B"
         undo_shape
-        hover 0.5 0.5
+        move 0.5 0.5
         write_clipboard "跨应用中文长文本"
         read_clipboard
         list_windows
@@ -1505,10 +1514,10 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
 
         XCTAssertEqual(state.drawnShapes.count, 1, "undo_shape must pop the second drawn shape")
         XCTAssertEqual(state.drawnShapes[0].label, "A")
-        let hovers = hoveredPoints.withLock { $0 }
-        XCTAssertEqual(hovers.count, 1)
-        XCTAssertEqual(hovers[0].x, 500, accuracy: 2.0)
-        XCTAssertEqual(hovers[0].y, 300, accuracy: 2.0)
+        let moves = movedPoints.withLock { $0 }
+        XCTAssertEqual(moves.count, 1)
+        XCTAssertEqual(moves[0].x, 500, accuracy: 2.0)
+        XCTAssertEqual(moves[0].y, 300, accuracy: 2.0)
 
         let cont1 = (await transport.userTexts)[0].text
         XCTAssertTrue(cont1.contains("跨应用中文长文本"), "read_clipboard continuation must return written clipboard text")
@@ -3101,15 +3110,15 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
 
     @MainActor
     func testGoldenPrimitivesClickScreenChangeGuardLabelPixelsGroupTransformsClearSymbolicHotkeyHoldReleaseAndSayQuotes() async throws {
-        // 1. P1-3: Relative +dx/-dy tokens preserved through parseClick & parseHover
-        if case .tool(_, "move", "hover", let moveJSON) = SkydiveWireStreamParser.parseLine("move +20 -15") {
+        // 1. P1-3: Relative +dx/-dy tokens preserved through parseClick & parseMove
+        if case .tool(_, "move", "move", let moveJSON) = SkydiveWireStreamParser.parseLine("move +20 -15") {
             let args = try parseJSONObject(moveJSON)
             XCTAssertEqual(args["x"] as? String, "+20", "Relative +20 must stay a String token")
             XCTAssertEqual(args["y"] as? String, "-15", "Relative -15 must stay a String token")
             let spec = try XCTUnwrap(AgentSession.parseCoordinateSpec(args: args))
             XCTAssertEqual(spec, CoordinateSpec(x: .relative(20), y: .relative(-15)))
         } else {
-            XCTFail("Expected move +20 -15 to parse as hover tool")
+            XCTFail("Expected move +20 -15 to parse as move tool")
         }
         if case .tool(_, "click", "click", let clickRelJSON) = SkydiveWireStreamParser.parseLine("click +10 -5") {
             let args = try parseJSONObject(clickRelJSON)
