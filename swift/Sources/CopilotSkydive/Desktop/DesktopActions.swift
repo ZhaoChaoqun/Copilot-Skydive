@@ -1,6 +1,7 @@
 import AppKit
 import Carbon
 import CoreGraphics
+import Darwin
 import Foundation
 
 public struct WindowEntry: Sendable {
@@ -1583,11 +1584,100 @@ public enum DesktopActions {
         return true
     }
 
+    private typealias CoreDockSendNotificationFn = @convention(c) (CFString, UnsafeMutableRawPointer?) -> Void
+
+    private static let resolvedCoreDockSendNotification: CoreDockSendNotificationFn? = {
+        guard let handle = dlopen(
+            "/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices",
+            RTLD_LAZY
+        ) else {
+            return nil
+        }
+        guard let sym = dlsym(handle, "CoreDockSendNotification") else {
+            return nil
+        }
+        return unsafeBitCast(sym, to: CoreDockSendNotificationFn.self)
+    }()
+
+    /// Thread-safe internal test hooks allowing unit tests to exercise both the `CoreDockSendNotification`
+    /// SPI primary path and the public AppKit fallback path without disturbing the live desktop.
+    internal final class ShowDesktopHooks: @unchecked Sendable {
+        static let shared = ShowDesktopHooks()
+        private let lock = NSLock()
+        private var _spiOverride: ((String) -> Bool)?
+        private var _fallbackOverride: (() -> (activatedFinder: Bool, hiddenCount: Int))?
+
+        var spiOverride: ((String) -> Bool)? {
+            get { lock.lock(); defer { lock.unlock() }; return _spiOverride }
+            set { lock.lock(); defer { lock.unlock() }; _spiOverride = newValue }
+        }
+
+        var fallbackOverride: (() -> (activatedFinder: Bool, hiddenCount: Int))? {
+            get { lock.lock(); defer { lock.unlock() }; return _fallbackOverride }
+            set { lock.lock(); defer { lock.unlock() }; _fallbackOverride = newValue }
+        }
+    }
+
+    private static let showDesktopDockNotification = "com.apple.showdesktop.awake"
+
+    /// Invokes macOS Dock's native `CoreDockSendNotification("com.apple.showdesktop.awake", nil)` on the main thread.
+    /// Returns `true` if the symbol was resolved and invoked, or `false` if unavailable so caller can fall back.
+    private static func invokeCoreDockShowDesktopNotification() -> Bool {
+        if let override = ShowDesktopHooks.shared.spiOverride {
+            return override(showDesktopDockNotification)
+        }
+        guard let fn = resolvedCoreDockSendNotification else {
+            return false
+        }
+        runOnMainSync {
+            fn(showDesktopDockNotification as CFString, nil)
+        }
+        return true
+    }
+
+    /// Pure public AppKit fallback when `CoreDockSendNotification` is unavailable:
+    /// unhides and activates Finder first (so macOS retains a desktop host without opening a new Finder window),
+    /// then hides all remaining regular non-self applications.
+    private static func showDesktopViaAppKitFallback() -> (activatedFinder: Bool, hiddenCount: Int) {
+        if let override = ShowDesktopHooks.shared.fallbackOverride {
+            return override()
+        }
+        return runOnMainSync {
+            let running = NSWorkspace.shared.runningApplications
+            var activatedFinder = false
+            if let finder = running.first(where: {
+                !$0.isTerminated
+                    && $0.bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "com.apple.finder"
+            }) {
+                finder.unhide()
+                activatedFinder = finder.activate(options: [])
+            }
+            let candidates = running.map {
+                RunningAppCandidate(
+                    pid: $0.processIdentifier,
+                    localizedName: $0.localizedName ?? "",
+                    bundleIdentifier: $0.bundleIdentifier ?? "",
+                    bundleURL: $0.bundleURL,
+                    activationPolicy: $0.activationPolicy,
+                    isTerminated: $0.isTerminated
+                )
+            }
+            let hidePIDs = Set(selectAppsToHideForShowDesktop(from: candidates).map(\.pid))
+            var count = 0
+            for app in running where hidePIDs.contains(app.processIdentifier) && !app.isHidden {
+                if app.hide() {
+                    count += 1
+                }
+            }
+            return (activatedFinder, count)
+        }
+    }
+
     /// Executes a semantic macOS system shortcut (`show_desktop`, `mission_control`, `application_windows`,
     /// `space_left`, `space_right`, `spotlight`, `toggle_dock_autohide`, `screenshot_region_to_clipboard`).
-    /// Reads real keyCode/modifiers from `com.apple.symbolichotkeys`; for `show_desktop`, when SymbolicHotKey 36
-    /// is disabled on the machine, directly hides non-self/non-Finder regular apps via `NSRunningApplication.hide()`
-    /// without opening a Finder window.
+    /// For `show_desktop`, prioritizes `CoreDockSendNotification("com.apple.showdesktop.awake", nil)` regardless
+    /// of whether SymbolicHotKey 36 (`Fn+F11`) is enabled, falling back to public AppKit Finder activation +
+    /// hiding non-self regular apps when the symbol is unavailable.
     @discardableResult
     public static func executeSymbolicShortcut(
         _ name: String,
@@ -1603,35 +1693,18 @@ public enum DesktopActions {
             return (false, "Unsupported symbolic shortcut '\(name)'. Supported: \(supported)")
         }
 
+        if shortcut == .showDesktop {
+            if invokeCoreDockShowDesktopNotification() {
+                return (true, "Executed show_desktop via CoreDockSendNotification (\(showDesktopDockNotification))")
+            }
+            let fallback = showDesktopViaAppKitFallback()
+            return (true, "Showed desktop via AppKit fallback (finder_activated=\(fallback.activatedFinder), hidden=\(fallback.hiddenCount))")
+        }
+
         let binding = SymbolicShortcut.resolveBinding(
             for: shortcut,
             plistHotKeys: readSymbolicHotKeysDictionary()
         )
-
-        if shortcut == .showDesktop && !binding.enabled {
-            let hiddenCount: Int = runOnMainSync {
-                let running = NSWorkspace.shared.runningApplications
-                let candidates = running.map {
-                    RunningAppCandidate(
-                        pid: $0.processIdentifier,
-                        localizedName: $0.localizedName ?? "",
-                        bundleIdentifier: $0.bundleIdentifier ?? "",
-                        bundleURL: $0.bundleURL,
-                        activationPolicy: $0.activationPolicy,
-                        isTerminated: $0.isTerminated
-                    )
-                }
-                let hidePIDs = Set(selectAppsToHideForShowDesktop(from: candidates).map(\.pid))
-                var count = 0
-                for app in running where hidePIDs.contains(app.processIdentifier) && !app.isHidden {
-                    if app.hide() {
-                        count += 1
-                    }
-                }
-                return count
-            }
-            return (true, "Showed desktop by hiding \(hiddenCount) application(s) (SymbolicHotKey 36 disabled)")
-        }
 
         guard binding.enabled else {
             return (false, "SymbolicHotKey \(shortcut.hotKeyID) (\(shortcut.rawValue)) is disabled in macOS Keyboard Shortcuts")

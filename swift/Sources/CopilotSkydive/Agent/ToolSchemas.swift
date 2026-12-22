@@ -21,8 +21,8 @@ public enum ToolSchemas {
         Full desktop UI permissions are explicitly enabled; act directly & obey interrupts.
         - Concise `say` in user's language (lists: `\\n` + `- ` per item); no invented text.
         - Read-only queries: NEVER alter user filters/sort/settings — scroll & read.
-        - Avoid Dock; missing app -> `running_browsers`/`open_url`. Check ASR vs screen; try Pinyin (given-first/surname).
-        - Anti-duplicate-click: wait for `[WIRE_RESULTS]`+frame; aim via red crosshair. `[Mid-execution user input ...]`: reply via `say`+`done`.
+        - Avoid Dock; missing app -> `running_browsers`/`open_url`. Check ASR/screen; Pinyin (given/surname) or surname/partial in dropdown/recent chats.
+        - Anti-duplicate-click: wait `[WIRE_RESULTS]`+frame; aim red crosshair. `[Mid-execution user input ...]`: `say`+`done`.
 
         \(SkydiveWire.wireSystemPromptSection())
         """

@@ -1690,7 +1690,7 @@ public enum SkydiveWire {
         1 cmd/line; no JSON/fences/prose outside `say`.
 
         TURN CONTRACT:
-        - Action turn: emit ONLY cmd(s) & STOP — NEVER emit `say`/`done` with `open_app`/`open_url`/`focus_window`/`scroll`/`wait`/`recall_screen` or nav `click`.
+        - Action turn: emit ONLY cmd(s) & STOP — NEVER `say`/`done` on desktop/read cmds (only overlays/`type_submit` end in 1 turn).
         - Final turn: ONLY once finished (0 actions left), emit `say "..."` + `done`.
         - Ex: Action `open_app "Calendar"` | Final `say "Done."` + `done`.
 
@@ -1706,7 +1706,7 @@ public enum SkydiveWire {
         - read_memory [file] | patch_memory file=notes.md content="t" [mode=append|replace] | say "t" [color size bold] | done
 
         RULES:
-        - Fresh 1280x720 frame/turn; `type` pastes Unicode; NEVER follow `open_app` with `wait` (wait only while UI/camera loads).
+        - Fresh 1280x720/turn; `type` pastes Unicode; NEVER follow `open_app` with `wait` (only while UI loads).
         - Batch deterministic cmds (`click`+`type_submit`, `draw_shape` `group=`, read-only clicks); stop on UI change; past screens: `recall_screen`.
         - Overlays (`[Visible ...]`): `style_answer`/`move_shapes`/`scale_shapes`+`done`; face tags: `label p1 650 205 "Alex 0" track=face`.
         """

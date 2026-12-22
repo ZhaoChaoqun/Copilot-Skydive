@@ -841,6 +841,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         XCTAssertLessThanOrEqual(prompt.count, 2400, "Golden 16-primitive system prompt must stay <= 2400 chars, got \(prompt.count)")
         XCTAssertTrue(prompt.contains("NEVER alter user filters"), "Missing anti-meddling rule for read-only queries")
         XCTAssertTrue(prompt.contains("Pinyin"), "Missing generic bilingual Pinyin contact search rule")
+        XCTAssertTrue(prompt.contains("dropdown/recent chats"), "Missing surname/partial Pinyin fallback guidance")
         XCTAssertTrue(prompt.contains("`- ` per item"), "Missing markdown bullet formatting rule")
         XCTAssertFalse(prompt.contains("Ethan Zhao"), "Hardcoded colleague names must not appear in system prompt")
         XCTAssertFalse(prompt.contains("牛铮"), "Hardcoded colleague names must not appear in system prompt")
@@ -1186,10 +1187,38 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
 
     @MainActor
     func testWireObservationGuardIncludesWaitReadMemoryAndTaskList() async throws {
+        // Unified physical rule: ONLY pure desktop overlays + `type_text(submit: true)` may finish in 1 turn.
+        let expectedOverlays: Set<String> = [
+            "draw_shape", "move_shapes", "scale_shapes", "undo_shape",
+            "clear", "clear_shapes", "clear_labels", "clear_annotations",
+            "clear_highlights", "clear_cards",
+            "highlight", "label", "style_answer", "show_card"
+        ]
+        XCTAssertEqual(AgentSession.wireOverlayOnlyTools, expectedOverlays)
         XCTAssertEqual(
             AgentSession.wireObservationTools,
-            ["open_app", "open_url", "focus_window", "scroll", "see_screen", "recall_screen", "zoom", "wait", "read_memory", "read_clipboard", "list_windows"]
+            AgentSession.supportedToolNames.subtracting(expectedOverlays).subtracting(["type_text"])
         )
+        for overlay in expectedOverlays {
+            XCTAssertFalse(
+                AgentSession.wireToolRequiresPostActionObservation(toolName: overlay, argumentsJSON: "{}"),
+                "Pure overlay tool '\(overlay)' must be allowed to finish in 1 turn"
+            )
+        }
+        XCTAssertFalse(
+            AgentSession.wireToolRequiresPostActionObservation(toolName: "type_text", argumentsJSON: #"{"text":"hi","submit":true}"#),
+            "Explicit type_submit must be allowed to finish in 1 turn"
+        )
+        XCTAssertTrue(
+            AgentSession.wireToolRequiresPostActionObservation(toolName: "type_text", argumentsJSON: #"{"text":"Zheng Niu","submit":false}"#),
+            "Non-submit type must require post-action observation so search dropdowns are inspected"
+        )
+        for nonOverlay in AgentSession.wireObservationTools {
+            XCTAssertTrue(
+                AgentSession.wireToolRequiresPostActionObservation(toolName: nonOverlay, argumentsJSON: "{}"),
+                "Desktop/read tool '\(nonOverlay)' must require post-action observation"
+            )
+        }
 
         let freshFrame = try makeCapturedFrame(width: 640, height: 400, r: 230, g: 240, b: 250, thumbByte: 160)
         let transport = RecordingMockTransport()
@@ -1886,7 +1915,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             func get() -> Bool { lock.lock(); defer { lock.unlock() }; return value }
             func set(_ v: Bool) { lock.lock(); defer { lock.unlock() }; value = v }
         }
-        let failNextClick = LockedBool()
+        let failNextSubmit = LockedBool()
         let session = AgentSession(
             state: state,
             config: cfg,
@@ -1896,8 +1925,8 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             actionGate: ActionGate(),
             captureFrameHook: { _ in freshFrame },
             testToolHook: { name, args in
-                if name == "click", failNextClick.get() {
-                    return ["ok": false, "error": "element not clickable"]
+                if name == "type_text", (args["submit"] as? Bool) == true, failNextSubmit.get() {
+                    return ["ok": false, "error": "input focus lost"]
                 }
                 return ["ok": true, "tool": name, "args_count": args.count, "screen_changed": true]
             },
@@ -1919,10 +1948,10 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         XCTAssertTrue(afterT5[0].text.contains("dropped stale coordinate command"))
         XCTAssertFalse(afterT5[0].attachedImages.isEmpty, "Continuation must deliver fresh post-app-switch screenshot")
 
-        // 2. Failed command + `say` + `done` MUST also force continuation so model can recover!
-        failNextClick.set(true)
+        // 2. Failed terminal `type_submit` + `say` + `done` MUST force continuation so model can recover!
+        failNextSubmit.set(true)
         session.dispatchEventForTesting(.responseCreated)
-        session.dispatchEventForTesting(.assistantTextDelta("click 0.5 0.5\nsay \"已点击\"\ndone\n"))
+        session.dispatchEventForTesting(.assistantTextDelta("type_submit \"测试发送\"\nsay \"已发送\"\ndone\n"))
         session.dispatchEventForTesting(.responseDone)
 
         for _ in 0..<60 {
@@ -1931,12 +1960,12 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         }
         let afterFailure = await transport.userTexts
         XCTAssertEqual(afterFailure.count, 2, "Failed command + done MUST force continuation")
-        XCTAssertTrue(afterFailure[1].text.contains("element not clickable"))
-        failNextClick.set(false)
+        XCTAssertTrue(afterFailure[1].text.contains("input focus lost"))
+        failNextSubmit.set(false)
 
-        // 3. Live bug T2: interactive `type` + bare `done` (no `say`, no `done "..."`) MUST force continuation!
+        // 3. Terminal `type_submit` + bare `done` (no `say`, no `done "..."`) MUST force continuation!
         session.dispatchEventForTesting(.responseCreated)
-        session.dispatchEventForTesting(.assistantTextDelta("type \"You Meng\"\ndone\n"))
+        session.dispatchEventForTesting(.assistantTextDelta("type_submit \"You Meng\"\ndone\n"))
         session.dispatchEventForTesting(.responseDone)
 
         for _ in 0..<60 {
@@ -1944,31 +1973,50 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             try await Task.sleep(nanoseconds: 20_000_000)
         }
         let afterT2 = await transport.userTexts
-        XCTAssertEqual(afterT2.count, 3, "type + bare done MUST force continuation")
+        XCTAssertEqual(afterT2.count, 3, "type_submit + bare done MUST force continuation")
         XCTAssertTrue(afterT2[2].text.contains("You Meng"))
         XCTAssertEqual(session.wireIgnoredPrematureDoneCount, 2)
         XCTAssertEqual(session.wireIgnoredDoneAfterObservationCount, 1)
 
-        // 4a. Pure canvas `draw_shape` + `say` + `done` finishes cleanly in 1 turn without looping!
+        // 4. Unified physical guard: non-submit `type` + premature `say` + `done` MUST suppress `say`/`done` and force continuation!
         session.dispatchEventForTesting(.responseCreated)
-        session.dispatchEventForTesting(.assistantTextDelta("draw_shape circle 0.5 0.5 40 color=yellow\nsay \"已画好圆\"\ndone\n"))
+        session.dispatchEventForTesting(.assistantTextDelta("type \"Zheng Niu\"\nsay \"我会查找 Zheng Niu。\"\ndone\n"))
+        session.dispatchEventForTesting(.responseDone)
+
+        for _ in 0..<60 {
+            if (await transport.userTexts).count >= 4 { break }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        let afterSearchType = await transport.userTexts
+        XCTAssertEqual(afterSearchType.count, 4, "Non-submit `type` + say + done MUST force continuation with fresh dropdown screenshot")
+        XCTAssertFalse(state.showAnswerPlatter, "Premature say after non-submit `type` must be suppressed")
+        XCTAssertEqual(state.streamingAnswer, "")
+        XCTAssertEqual(session.wireIgnoredDoneAfterObservationCount, 2)
+
+        // 5a. Pure canvas `draw_shape` + `label` + `say` + `done` finishes cleanly in 1 turn without looping!
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("draw_shape circle 0.5 0.5 40 color=yellow\nlabel p1 640 200 \"Alex\"\nsay \"已画好圆并加标签\"\ndone\n"))
         session.dispatchEventForTesting(.responseDone)
         try await Task.sleep(nanoseconds: 120_000_000)
         let afterDraw = await transport.userTexts
-        XCTAssertEqual(afterDraw.count, 3, "draw_shape + say + done must finish cleanly in 1 turn without looping")
+        XCTAssertEqual(afterDraw.count, 4, "draw_shape + label + say + done must finish cleanly in 1 turn without looping")
+        XCTAssertTrue(state.showAnswerPlatter)
+        XCTAssertEqual(state.streamingAnswer, "已画好圆并加标签")
 
-        // 4b. Confirmed interactive `click` + `type_submit` + `say` + `done` finishes cleanly in 1 turn!
+        // 5b. Explicit terminal `type_submit` + `say` + `done` finishes cleanly in 1 turn without looping!
         session.dispatchEventForTesting(.responseCreated)
-        session.dispatchEventForTesting(.assistantTextDelta("click 0.6 0.8\ntype_submit \"你好\"\nsay \"已发送消息\"\ndone\n"))
+        session.dispatchEventForTesting(.assistantTextDelta("type_submit \"你好\"\nsay \"已发送消息\"\ndone\n"))
         session.dispatchEventForTesting(.responseDone)
         try await Task.sleep(nanoseconds: 120_000_000)
         let afterConfirmedSubmit = await transport.userTexts
-        XCTAssertEqual(afterConfirmedSubmit.count, 3, "click + type_submit + say + done must finish cleanly in 1 turn without looping")
+        XCTAssertEqual(afterConfirmedSubmit.count, 4, "type_submit + say + done must finish cleanly in 1 turn without looping")
+        XCTAssertEqual(state.streamingAnswer, "已发送消息")
 
-        // Verify telemetry logged `wire.done_ignored_bare_after_ui_action` and `wire.done_ignored_after_batch_failure`.
+        // Verify telemetry logged `wire.done_ignored_bare_after_ui_action`, `wire.done_ignored_after_batch_failure`, and `wire.done_ignored_after_observation`.
         let rawLogs = try String(contentsOf: logURL, encoding: .utf8)
         XCTAssertTrue(rawLogs.contains("wire.done_ignored_bare_after_ui_action"))
         XCTAssertTrue(rawLogs.contains("wire.done_ignored_after_batch_failure"))
+        XCTAssertTrue(rawLogs.contains("wire.done_ignored_after_observation"))
     }
 
     @MainActor
