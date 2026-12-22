@@ -397,8 +397,8 @@ public struct SkydiveWireStreamParser: Sendable {
         case "move":
             return parseMove(verb: verb, rawLine: cleaned, tailTokens: tailTokens)
 
-        case "type", "type_submit", "type_text":
-            return parseType(verb: verb, rawLine: cleaned, tailTokens: tailTokens)
+        case "text":
+            return parseText(rawLine: cleaned)
 
         case "read_clipboard":
             return makeTool(rawLine: cleaned, verb: "read_clipboard", toolName: "read_clipboard", args: [:])
@@ -704,29 +704,82 @@ public struct SkydiveWireStreamParser: Sendable {
         return makeTool(rawLine: rawLine, verb: "focus_window", toolName: "focus_window", args: args)
     }
 
-    private static func parseType(verb: String, rawLine: String, tailTokens: [Token]) -> SkydiveWireCommand? {
-        let parsed = splitFlags(tailTokens, recognizedKeys: ["submit", "enter", "text"])
-        var submit = (verb == "type_submit")
-        if let rawSubmit = parsed.flags["submit"] ?? parsed.flags["enter"], let b = parseBool(rawSubmit) {
-            submit = b
+    private static func decodeTextEscapes(_ raw: String, unescapeDoubleQuote: Bool) -> String {
+        var out = ""
+        out.reserveCapacity(raw.count)
+        var i = raw.startIndex
+        while i < raw.endIndex {
+            let ch = raw[i]
+            if ch == "\\" {
+                let next = raw.index(after: i)
+                if next < raw.endIndex {
+                    switch raw[next] {
+                    case "n": out.append("\n")
+                    case "t": out.append("\t")
+                    case "r": out.append("\r")
+                    case "\\": out.append("\\")
+                    case "\"" where unescapeDoubleQuote: out.append("\"")
+                    case "'" where !unescapeDoubleQuote: out.append("'")
+                    default:
+                        out.append("\\")
+                        out.append(raw[next])
+                    }
+                    i = raw.index(after: next)
+                    continue
+                }
+            }
+            out.append(ch)
+            i = raw.index(after: i)
         }
+        return out
+    }
 
-        let text: String
-        if let explicit = parsed.flags["text"] {
-            text = explicit
-        } else if parsed.positionals.count == 1 {
-            text = parsed.positionals[0].text
-        } else if !parsed.positionals.isEmpty {
-            text = parsed.positionals.map(\.text).joined(separator: " ")
+    /// Parses `text <literal>` preserving internal spaces for unquoted literals (`text hello  world`)
+    /// as well as paired quoted strings (`text "你好，\"Copilot\"\n第二行"` / `text '会议纪要'`).
+    private static func parseText(rawLine: String) -> SkydiveWireCommand? {
+        let lower = rawLine.lowercased()
+        guard lower.hasPrefix("text") else { return nil }
+        let afterVerb = rawLine.dropFirst(4)
+        guard let first = afterVerb.first, first == " " || first == "\t" else { return nil }
+        // Drop exactly one leading space/tab separator after `text` so intentional leading spaces remain usable,
+        // while trimming trailing newline/CR only.
+        let payloadRaw = String(afterVerb.dropFirst()).trimmingCharacters(in: CharacterSet.newlines)
+        guard !payloadRaw.isEmpty else { return nil }
+
+        let trimmedEnds = payloadRaw.trimmingCharacters(in: .whitespaces)
+        let decoded: String
+        if trimmedEnds.count >= 2,
+           let q = trimmedEnds.first, (q == "\"" || q == "'"),
+           trimmedEnds.last == q {
+            // Confirm this is a single paired quoted literal (no unescaped closing quote before the end).
+            let inner = String(trimmedEnds.dropFirst().dropLast())
+            var hasEarlyClose = false
+            var escaped = false
+            for ch in inner {
+                if escaped {
+                    escaped = false
+                } else if ch == "\\" && q == "\"" {
+                    escaped = true
+                } else if ch == q {
+                    hasEarlyClose = true
+                    break
+                }
+            }
+            if !hasEarlyClose {
+                decoded = decodeTextEscapes(inner, unescapeDoubleQuote: q == "\"")
+            } else {
+                decoded = decodeTextEscapes(payloadRaw, unescapeDoubleQuote: true)
+            }
         } else {
-            return nil
+            decoded = decodeTextEscapes(payloadRaw, unescapeDoubleQuote: true)
         }
 
+        guard !decoded.isEmpty else { return nil }
         return makeTool(
             rawLine: rawLine,
-            verb: verb,
-            toolName: "type_text",
-            args: ["text": text, "submit": submit]
+            verb: "text",
+            toolName: "text",
+            args: ["text": decoded]
         )
     }
 
@@ -2471,7 +2524,7 @@ public enum SkydiveWire {
     /// Must stay 100% aligned with `AgentSession.supportedToolNames`.
     public static let supportedToolNames: Set<String> = [
         "see_screen", "recall_screen", "zoom",
-        "click", "move", "type_text", "press_keys", "scroll",
+        "click", "move", "text", "press_keys", "scroll",
         "hold", "release",
         "read_clipboard", "write_clipboard",
         "open_app", "open_url", "list_windows", "focus_window", "wait",
@@ -2491,13 +2544,13 @@ public enum SkydiveWire {
         1 cmd/line; no JSON/fences/prose outside `say`.
 
         TURN CONTRACT:
-        - Action turn: emit ONLY cmd(s) & STOP — NEVER `say`/`done` on desktop/read cmds (only overlays/`type_submit` end in 1 turn).
+        - Action turn: emit ONLY cmd(s) & STOP — NEVER `say`/`done` on desktop/read cmds (only overlays or `text`+`press return` end in 1 turn).
         - Final turn: ONLY once finished (0 actions left), emit `say "..."` + `done`.
         - Ex: Action `open_app "Calendar"` | Final `say "Done."` + `done`.
 
         VERBS (ALL coords = 1280x720 pixels x y; click/move take +dx -dy):
         - click x y [right|middle|double] | move x y | hold <key|shift|cmd|opt|ctrl|left|right|middle> [x y] | release (drag: hold left x1 y1 -> move x2 y2 -> release)
-        - type "t" [submit] | type_submit "t" | press <k> [repeat] | hotkey <chord|show_desktop|mission_control|space_left|space_right|spotlight>
+        - text <literal> (submit via `press return`) | press <k> [rep] | hotkey <chord|show_desktop|mission_control|space_left|space_right|spotlight>
         - scroll dy=400 [dx at=x,y] (dy>0 down, dy<0 up) | open_app "App" | open_url "url" | focus_window "App" [title idx] | wait <ms>
         - read_clipboard | recall_screen list|#<n>|last <n>m [q] | read_memory [f] | patch_memory file=notes.md content="t" [mode=append|replace]
         - pen [color w group id canvas] x1,y1 x2,y2 ... (pen2-7) | eraser [w] x1,y1 ... | eraser <id|group>
@@ -2507,9 +2560,9 @@ public enum SkydiveWire {
         - canvas open [id title x y w h] | canvas close [id] | canvas.list | style_answer [color size scale bold reset] | say "t" [at=x,y color size bold bg=dark|glass|off] | done
 
         RULES:
-        - Fresh 1280x720/turn; `type` pastes Unicode; NEVER follow `open_app` with `wait`.
-        - Sketches: `pen` strokes (NO circles for flowers); UI callouts: `box`/`rect`/`circle`/`arc`/`arrow`.
-        - Batch deterministic cmds (`click`+`type_submit`, `pen`/`box` `group=`, read-only clicks); stop on UI change; `recall_screen` for history.
+        - 1280x720/turn; `text` sends Unicode; NEVER follow `open_app` with `wait`.
+        - Sketches: `pen` (NO circles for flowers); UI: `box`/`rect`/`circle`/`arc`/`arrow`.
+        - Batch deterministic cmds (`click`+`text`+`press return`, `pen`/`box` `group=`, read-only clicks); stop on UI change; `recall_screen` history.
         - Overlays (`[Visible ...]`): edit by `id`/`group`+`done`; tag: `label 650,205 white style title2 emphasized id p1 : Alex 0`.
         """
     }

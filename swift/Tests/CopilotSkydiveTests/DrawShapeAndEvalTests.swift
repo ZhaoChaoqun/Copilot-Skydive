@@ -378,7 +378,7 @@ final class DrawShapeAndEvalTests: XCTestCase {
             assertions: EvalAssertions(
                 mustVisitApps: ["TextEdit"],
                 expectedFinalFrontmostApps: ["TextEdit"],
-                mustCallTools: ["open_app", "type_text"],
+                mustCallTools: ["open_app", "text"],
                 expectedScreenContains: ["Copilot Skydive Eval 2026"]
             )
         )
@@ -394,7 +394,7 @@ final class DrawShapeAndEvalTests: XCTestCase {
             visitedApps: ["Finder", "文本编辑"],
             toolCalls: [
                 EvalToolCallRecord(index: 1, name: "open_app", argumentsJSON: "{\"name\":\"TextEdit\"}", ok: true, frontmostApp: "文本编辑"),
-                EvalToolCallRecord(index: 2, name: "type_text", ok: true, frontmostApp: "文本编辑")
+                EvalToolCallRecord(index: 2, name: "text", ok: true, frontmostApp: "文本编辑")
             ],
             finalReply: "已在 TextEdit 中输入文本并确认显示。",
             postAXText: "未命名\nCopilot Skydive Eval 2026"

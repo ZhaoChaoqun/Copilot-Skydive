@@ -25,7 +25,7 @@ public struct DesktopEnvironment: Sendable {
     public var openApp: (@Sendable (String) async -> Result<String, NSError>)?
     public var runningBrowsers: (@Sendable () -> [String])?
     public var listWindows: (@Sendable () -> [WindowEntry])?
-    public var typeTextAction: (@Sendable (String, Bool) async -> Bool)?
+    public var textAction: (@Sendable (String) async -> (ok: Bool, error: String?))?
     public var pressKeysAction: (@Sendable (String, Int) async -> Bool)?
     public var scrollAction: (@Sendable (CGPoint?, Int, Int) async -> Void)?
     public var lumaChanged: (@Sendable () async -> Bool)?
@@ -57,7 +57,7 @@ public struct DesktopEnvironment: Sendable {
         openApp: (@Sendable (String) async -> Result<String, NSError>)? = nil,
         runningBrowsers: (@Sendable () -> [String])? = nil,
         listWindows: (@Sendable () -> [WindowEntry])? = nil,
-        typeTextAction: (@Sendable (String, Bool) async -> Bool)? = nil,
+        textAction: (@Sendable (String) async -> (ok: Bool, error: String?))? = nil,
         pressKeysAction: (@Sendable (String, Int) async -> Bool)? = nil,
         scrollAction: (@Sendable (CGPoint?, Int, Int) async -> Void)? = nil,
         lumaChanged: (@Sendable () async -> Bool)? = nil,
@@ -88,7 +88,7 @@ public struct DesktopEnvironment: Sendable {
         self.openApp = openApp
         self.runningBrowsers = runningBrowsers
         self.listWindows = listWindows
-        self.typeTextAction = typeTextAction
+        self.textAction = textAction
         self.pressKeysAction = pressKeysAction
         self.scrollAction = scrollAction
         self.lumaChanged = lumaChanged

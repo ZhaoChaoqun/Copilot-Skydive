@@ -1581,7 +1581,7 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
                 responseID: "resp_failfast_1",
                 deltas: [
                     "open_app \"NoSuchApp\"\n",
-                    "type \"should never type\"\n",
+                    "text \"should never type\"\n",
                     "hotkey return\n"
                 ],
                 inputTokens: 900,
@@ -1645,9 +1645,9 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
             openAppHook: { _ in
                 .failure(NSError(domain: "Test", code: 404, userInfo: [NSLocalizedDescriptionKey: "Application not found"]))
             },
-            typeTextActionHook: { text, _ in
+            textActionHook: { text in
                 typedTexts.withLock { $0.append(text) }
-                return true
+                return (true, nil)
             },
             pressKeysActionHook: { keys, _ in
                 pressedKeys.withLock { $0.append(keys) }
@@ -1673,7 +1673,7 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
         let req2Text = extractAllInputTexts(from: bodies[1])
         XCTAssertTrue(req2Text.contains("skipped because prior command failed"), "Expected fail-fast skip notice in: \(req2Text)")
         XCTAssertTrue(req2Text.contains("\"skipped\":true"), "Expected skipped:true in: \(req2Text)")
-        XCTAssertTrue(req2Text.contains("type \"should never type\""))
+        XCTAssertTrue(req2Text.contains("text \"should never type\""))
         XCTAssertTrue(req2Text.contains("hotkey return"))
         XCTAssertEqual(
             extractLastInputImageJPEG(from: bodies[1]),
