@@ -278,7 +278,9 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             "press return\n",
             "scroll dy=-400 at=500,300\n",
             "scroll 0 -240\n",
-            "drag 100 200 400 500\n",
+            "hold left 100 200\n",
+            "move 400 500\n",
+            "release\n",
             "open_app \"Microsoft Teams\"\n",
             "open_url \"https://example.com/calendar\"\n",
             "wait 250\n",
@@ -297,7 +299,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         }
         all.append(contentsOf: parser.finish())
 
-        XCTAssertEqual(all.count, 20)
+        XCTAssertEqual(all.count, 22)
 
         // 0: click 0.25 0.50
         let c0 = try XCTUnwrap(all[0].toolCall)
@@ -358,49 +360,56 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         XCTAssertEqual(c9.args["dx"] as? Int, 0)
         XCTAssertEqual(c9.args["dy"] as? Int, -240)
 
-        // 10: drag
+        // 10, 11, 12: orthogonal drag via hold left -> move -> release
         let c10 = try XCTUnwrap(all[10].toolCall)
-        XCTAssertEqual(c10.toolName, "drag")
-        XCTAssertEqual(c10.args["from_x"] as? Double, 100)
-        XCTAssertEqual(c10.args["from_y"] as? Double, 200)
-        XCTAssertEqual(c10.args["to_x"] as? Double, 400)
-        XCTAssertEqual(c10.args["to_y"] as? Double, 500)
+        XCTAssertEqual(c10.toolName, "hold")
+        XCTAssertEqual(c10.args["target"] as? String, "left")
+        XCTAssertEqual(c10.args["x"] as? Double, 100)
+        XCTAssertEqual(c10.args["y"] as? Double, 200)
 
-        // 11 & 12: open_app, open_url
         let c11 = try XCTUnwrap(all[11].toolCall)
-        XCTAssertEqual(c11.toolName, "open_app")
-        XCTAssertEqual(c11.args["name"] as? String, "Microsoft Teams")
+        XCTAssertEqual(c11.toolName, "move")
+        XCTAssertEqual(c11.args["x"] as? Double, 400)
+        XCTAssertEqual(c11.args["y"] as? Double, 500)
 
         let c12 = try XCTUnwrap(all[12].toolCall)
-        XCTAssertEqual(c12.toolName, "open_url")
-        XCTAssertEqual(c12.args["url"] as? String, "https://example.com/calendar")
+        XCTAssertEqual(c12.toolName, "release")
 
-        // 13: wait 250 -> 0.25s
+        // 13 & 14: open_app, open_url
         let c13 = try XCTUnwrap(all[13].toolCall)
-        XCTAssertEqual(c13.toolName, "wait")
-        XCTAssertEqual(c13.args["seconds"] as? Double ?? -1, 0.25, accuracy: 0.001)
+        XCTAssertEqual(c13.toolName, "open_app")
+        XCTAssertEqual(c13.args["name"] as? String, "Microsoft Teams")
 
-        // 14: list_windows "Microsoft Teams"
         let c14 = try XCTUnwrap(all[14].toolCall)
-        XCTAssertEqual(c14.toolName, "list_windows")
-        XCTAssertEqual(c14.args["app"] as? String, "Microsoft Teams")
+        XCTAssertEqual(c14.toolName, "open_url")
+        XCTAssertEqual(c14.args["url"] as? String, "https://example.com/calendar")
 
-        // 15 & 16: highlight & clear_annotations
+        // 15: wait 250 -> 0.25s
         let c15 = try XCTUnwrap(all[15].toolCall)
-        XCTAssertEqual(c15.toolName, "highlight")
-        XCTAssertEqual(c15.args["x"] as? Double, 320)
-        XCTAssertEqual(c15.args["y"] as? Double, 240)
-        XCTAssertEqual(c15.args["caption"] as? String, "看这里")
+        XCTAssertEqual(c15.toolName, "wait")
+        XCTAssertEqual(c15.args["seconds"] as? Double ?? -1, 0.25, accuracy: 0.001)
 
+        // 16: list_windows "Microsoft Teams"
         let c16 = try XCTUnwrap(all[16].toolCall)
-        XCTAssertEqual(c16.toolName, "clear_annotations")
+        XCTAssertEqual(c16.toolName, "list_windows")
+        XCTAssertEqual(c16.args["app"] as? String, "Microsoft Teams")
 
-        // 17 & 18: say & plain-prose fallback
-        XCTAssertEqual(all[17], .say("面向用户的简短中文回复"))
-        XCTAssertEqual(all[18], .say("这是一句不带动词前缀的自然语言回复。"))
+        // 17 & 18: highlight & clear_annotations
+        let c17 = try XCTUnwrap(all[17].toolCall)
+        XCTAssertEqual(c17.toolName, "highlight")
+        XCTAssertEqual(c17.args["x"] as? Double, 320)
+        XCTAssertEqual(c17.args["y"] as? Double, 240)
+        XCTAssertEqual(c17.args["caption"] as? String, "看这里")
 
-        // 19: bare done
-        XCTAssertEqual(all[19], .done(summary: nil))
+        let c18 = try XCTUnwrap(all[18].toolCall)
+        XCTAssertEqual(c18.toolName, "clear_annotations")
+
+        // 19 & 20: say & plain-prose fallback
+        XCTAssertEqual(all[19], .say("面向用户的简短中文回复"))
+        XCTAssertEqual(all[20], .say("这是一句不带动词前缀的自然语言回复。"))
+
+        // 21: bare done
+        XCTAssertEqual(all[21], .done(summary: nil))
     }
 
     func testWireStreamParserResetClearsPartialBuffer() {
@@ -1275,7 +1284,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
     }
 
     func testWireParserCoversAll32ExecutorToolsAndNewVerbs() throws {
-        XCTAssertEqual(AgentSession.supportedToolNames.count, 34)
+        XCTAssertEqual(AgentSession.supportedToolNames.count, 33)
         XCTAssertEqual(
             SkydiveWire.supportedToolNames,
             AgentSession.supportedToolNames,
@@ -1291,7 +1300,6 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             "type_text": "type \"hello world\" submit=true",
             "press_keys": "hotkey cmd+k",
             "scroll": "scroll dy=400 dx=0",
-            "drag": "drag 0.2 0.2 0.8 0.8",
             "hold": "hold shift",
             "release": "release",
             "read_clipboard": "read_clipboard",
@@ -1331,8 +1339,17 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             SkydiveWireStreamParser.parseLine("hover 0.4 0.3")?.isExecutableTool ?? false,
             "`hover` must no longer parse as an executable Wire tool"
         )
-        // Orthogonal `click x y [right|middle|double]` grammar: legacy click aliases, `triple`, and `mod=` are removed.
-        XCTAssertTrue(wirePrompt.contains("click x y [right|middle|double] | move x y | drag x1 y1 x2 y2"))
+        // Orthogonal `click x y [right|middle|double]` & `hold left -> move -> release` grammar:
+        // legacy click aliases, `triple`, `mod=`, and standalone `drag` verb are completely removed.
+        XCTAssertTrue(wirePrompt.contains("click x y [right|middle|double] | move x y"))
+        XCTAssertTrue(wirePrompt.contains("drag: hold left x1 y1 -> move x2 y2 -> release"))
+        XCTAssertFalse(wirePrompt.contains("drag x1"), "Standalone `drag x1 y1 x2 y2` verb must not appear in prompt")
+        XCTAssertFalse(SkydiveWire.supportedToolNames.contains("drag"), "`drag` must be removed from SkydiveWire.supportedToolNames")
+        XCTAssertFalse(AgentSession.supportedToolNames.contains("drag"), "`drag` must be removed from AgentSession.supportedToolNames")
+        XCTAssertFalse(
+            SkydiveWireStreamParser.parseLine("drag 100 200 400 500")?.isExecutableTool ?? false,
+            "`drag` must no longer parse as an executable Wire tool"
+        )
         for forbidden in ["double_click", "right_click", "middle_click", "triple", "button", "count", "mod="] {
             XCTAssertFalse(wirePrompt.lowercased().contains(forbidden), "Wire prompt must not contain '\(forbidden)'")
         }
@@ -3350,6 +3367,88 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         session.dispatchEventForTesting(.responseDone)
         try await Task.sleep(nanoseconds: 80_000_000)
         XCTAssertTrue(heldSet.withLock { $0 }.isEmpty)
+    }
+
+    @MainActor
+    func testOrthogonalDragBatchHoldMoveMoveReleaseSkipsIntermediateCapturesAndCapturesOnceAtEnd() async throws {
+        XCTAssertTrue(AgentSession.shouldSkipIntermediateCapture(for: "hold", nextQueuedToolName: "move"))
+        XCTAssertTrue(AgentSession.shouldSkipIntermediateCapture(for: "move", nextQueuedToolName: "move"))
+        XCTAssertTrue(AgentSession.shouldSkipIntermediateCapture(for: "move", nextQueuedToolName: "release"))
+        XCTAssertFalse(AgentSession.shouldSkipIntermediateCapture(for: "release", nextQueuedToolName: nil))
+
+        let frame1280 = try makeCapturedFrame(width: 1280, height: 720, screenWidth: 1280, screenHeight: 720, r: 90, g: 90, b: 90, thumbByte: 60)
+        let afterDrop = try makeCapturedFrame(width: 1280, height: 720, screenWidth: 1280, screenHeight: 720, r: 220, g: 230, b: 240, thumbByte: 200)
+        let captureCount = ThreadSafeBox<Int>(0)
+        let actionLog = ThreadSafeBox<[String]>([])
+        let sleepCount = ThreadSafeBox<Int>(0)
+        let state = AppState()
+        let transport = RecordingMockTransport()
+
+        let session = AgentSession(
+            state: state,
+            config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"]),
+            realtime: transport,
+            telemetry: TelemetryLogger(enabledOverride: false),
+            captureFrameHook: { _ in
+                let idx = captureCount.withLock { c -> Int in c += 1; return c }
+                return idx == 1 ? frame1280 : afterDrop
+            },
+            dockCheckHook: { _ in false },
+            moveActionHook: { pt in
+                actionLog.withLock { $0.append("move:\(Int(pt.x)),\(Int(pt.y))") }
+            },
+            frontmostAppHook: { ("Finder", "com.apple.finder", 101) },
+            postActionSleepHook: { _ in
+                sleepCount.withLock { $0 += 1 }
+            },
+            holdInputHook: { target, pt in
+                let ptDesc = pt.map { "\(Int($0.x)),\(Int($0.y))" } ?? "nil"
+                actionLog.withLock { $0.append("hold:\(target)@\(ptDesc)") }
+                return (true, "Holding \(target)")
+            },
+            releaseInputHook: { target in
+                actionLog.withLock { $0.append("release:\(target)") }
+                return (true, 1, "Released 1")
+            },
+            heldInputsSnapshotHook: { [] }
+        )
+
+        // Seed initial frame (capture #1)
+        session.submitTextPrompt("把窗口从左侧曲线拖到右侧")
+        for _ in 0..<60 {
+            if (await transport.userTexts).count >= 1 { break }
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+        XCTAssertEqual(captureCount.withLock { $0 }, 1)
+
+        // Multi-segment orthogonal drag batch: hold left -> move -> move -> release
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("""
+        hold left 200 180
+        move 450 260
+        move 760 220
+        release
+        """))
+        session.dispatchEventForTesting(.responseDone)
+
+        for _ in 0..<60 {
+            if (await transport.userTexts).count >= 2 { break }
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+
+        XCTAssertEqual(actionLog.withLock { $0 }, [
+            "hold:left@200,180",
+            "move:450,260",
+            "move:760,220",
+            "release:all"
+        ])
+        // Only 1 post-release capture (total 2 including initial seed) and 1 post-release settle sleep!
+        XCTAssertEqual(captureCount.withLock { $0 }, 2, "Intermediate hold/move steps must skip 100ms captures and capture once after release")
+        XCTAssertEqual(sleepCount.withLock { $0 }, 1, "Only final release step should incur the 100ms post-action settle sleep")
+
+        let cont = (await transport.userTexts)[1]
+        XCTAssertEqual(cont.attachedImages.count, 1)
+        XCTAssertTrue(cont.text.contains("\"batch_capture_skipped\":true"))
     }
 }
 

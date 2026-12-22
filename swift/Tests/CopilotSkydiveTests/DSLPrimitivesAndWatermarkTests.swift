@@ -705,6 +705,66 @@ final class DSLPrimitivesAndWatermarkTests: XCTestCase {
         XCTAssertEqual(registry.activeModifierFlags(), [])
     }
 
+    func testMoveInterpolates8StepsWhenMouseHeldAndMovesDirectlyWhenUnheld() {
+        let registry = DesktopActions.HeldInputRegistry()
+        let tracker = L2InputTracker()
+
+        // 1. Unheld move: single instant .mouseMoved directly to target (0 interpolation steps)
+        var unheldEvents: [(type: CGEventType, point: CGPoint, flags: CGEventFlags)] = []
+        let okUnheld = DesktopActions.move(
+            to: CGPoint(x: 320, y: 240),
+            inputTracker: tracker,
+            registry: registry,
+            postEvents: false,
+            eventObserver: { t, pt, flags in unheldEvents.append((t, pt, flags)) }
+        )
+        XCTAssertTrue(okUnheld)
+        XCTAssertEqual(unheldEvents.count, 1)
+        XCTAssertEqual(unheldEvents[0].type, .mouseMoved)
+        XCTAssertEqual(unheldEvents[0].point.x, 320, accuracy: 0.01)
+        XCTAssertEqual(unheldEvents[0].point.y, 240, accuracy: 0.01)
+
+        // 2. Held mouse + modifier (`hold shift` + `hold left 100 200` -> `move 500 600` -> `move 660 440`):
+        //    8 linearly interpolated .leftMouseDragged waypoints per segment, inheriting .maskShift
+        XCTAssertTrue(DesktopActions.holdInput(target: "shift", inputTracker: tracker, registry: registry, postEvents: false).ok)
+        XCTAssertTrue(DesktopActions.holdInput(target: "left", at: CGPoint(x: 100, y: 200), inputTracker: tracker, registry: registry, postEvents: false).ok)
+        XCTAssertEqual(registry.currentMousePosition(), CGPoint(x: 100, y: 200))
+
+        var seg1Events: [(type: CGEventType, point: CGPoint, flags: CGEventFlags)] = []
+        XCTAssertTrue(DesktopActions.move(
+            to: CGPoint(x: 500, y: 600),
+            inputTracker: tracker,
+            registry: registry,
+            postEvents: false,
+            eventObserver: { t, pt, flags in seg1Events.append((t, pt, flags)) }
+        ))
+        XCTAssertEqual(seg1Events.count, DesktopActions.dragStepCount)
+        XCTAssertEqual(seg1Events.first?.type, .leftMouseDragged)
+        XCTAssertEqual(seg1Events.first?.point.x ?? -1, 150, accuracy: 0.01)
+        XCTAssertEqual(seg1Events.first?.point.y ?? -1, 250, accuracy: 0.01)
+        XCTAssertEqual(seg1Events.last?.point.x ?? -1, 500, accuracy: 0.01)
+        XCTAssertEqual(seg1Events.last?.point.y ?? -1, 600, accuracy: 0.01)
+        XCTAssertTrue(seg1Events.allSatisfy { $0.type == .leftMouseDragged && $0.flags.contains(.maskShift) })
+        XCTAssertEqual(registry.currentMousePosition(), CGPoint(x: 500, y: 600))
+
+        // Multi-segment curve: second `move` starts seamlessly from (500, 600)
+        var seg2Events: [(type: CGEventType, point: CGPoint, flags: CGEventFlags)] = []
+        XCTAssertTrue(DesktopActions.move(
+            to: CGPoint(x: 660, y: 440),
+            inputTracker: tracker,
+            registry: registry,
+            postEvents: false,
+            eventObserver: { t, pt, flags in seg2Events.append((t, pt, flags)) }
+        ))
+        XCTAssertEqual(seg2Events.count, DesktopActions.dragStepCount)
+        XCTAssertEqual(seg2Events.first?.point.x ?? -1, 520, accuracy: 0.01)
+        XCTAssertEqual(seg2Events.first?.point.y ?? -1, 580, accuracy: 0.01)
+        XCTAssertEqual(seg2Events.last?.point.x ?? -1, 660, accuracy: 0.01)
+        XCTAssertEqual(seg2Events.last?.point.y ?? -1, 440, accuracy: 0.01)
+
+        XCTAssertEqual(DesktopActions.releaseAllHeldInputs(inputTracker: tracker, registry: registry, postEvents: false), 2)
+    }
+
     func testShowDesktopPrioritizesCoreDockSPIAndFallsBackToPublicAppKit() {
         defer {
             DesktopActions.ShowDesktopHooks.shared.spiOverride = nil

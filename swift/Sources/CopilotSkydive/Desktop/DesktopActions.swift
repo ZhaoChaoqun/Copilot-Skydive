@@ -456,43 +456,92 @@ public enum DesktopActions {
         }
     }
 
+    /// Moves the cursor to `point`:
+    /// - When no mouse button is held (`heldButton == nil`), performs an instant 0ms `.mouseMoved` move.
+    /// - When a mouse button is held via `hold left|right|middle`, performs smooth 8-step linear
+    ///   interpolation (~48ms total) posting `.leftMouseDragged`/`.rightMouseDragged`/`.otherMouseDragged`
+    ///   with active held modifiers, atomically releasing held inputs on interruption.
+    @discardableResult
     public static func move(
         to point: CGPoint,
         guard: InterruptGuard? = nil,
-        registry: HeldInputRegistry = .shared
-    ) {
-        CGWarpMouseCursorPosition(point)
+        inputTracker: L2InputTracker = .shared,
+        registry: HeldInputRegistry = .shared,
+        postEvents: Bool = true,
+        eventObserver: ((_ eventType: CGEventType, _ point: CGPoint, _ flags: CGEventFlags) -> Void)? = nil
+    ) -> Bool {
+        if `guard`?.checkInterrupted() == true {
+            _ = releaseAllHeldInputs(inputTracker: inputTracker, registry: registry, postEvents: postEvents)
+            return false
+        }
+
         let heldButton = registry.heldMouseButton()
         let heldModifiers = registry.activeModifierFlags()
-        let (eventType, cgBtn): (CGEventType, CGMouseButton) = {
+
+        guard let heldButton else {
+            if postEvents {
+                CGWarpMouseCursorPosition(point)
+            }
+            if let ev = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left) {
+                if !heldModifiers.isEmpty {
+                    ev.flags = heldModifiers
+                }
+                eventObserver?(.mouseMoved, point, ev.flags)
+                if postEvents {
+                    ev.post(tap: .cghidEventTap)
+                }
+            }
+            if postEvents {
+                `guard`?.settle(at: point)
+            }
+            return true
+        }
+
+        let (dragEventType, cgBtn): (CGEventType, CGMouseButton) = {
             switch heldButton {
             case .left: return (.leftMouseDragged, .left)
             case .right: return (.rightMouseDragged, .right)
             case .middle: return (.otherMouseDragged, .center)
-            case nil: return (.mouseMoved, .left)
             }
         }()
-        if let ev = CGEvent(mouseEventSource: nil, mouseType: eventType, mouseCursorPosition: point, mouseButton: cgBtn) {
-            if !heldModifiers.isEmpty {
-                ev.flags = heldModifiers
+        let start = registry.currentMousePosition() ?? (postEvents ? currentCursor() : .zero)
+        let waypoints = dragWaypoints(from: start, to: point, steps: Self.dragStepCount)
+
+        for waypoint in waypoints {
+            if `guard`?.checkInterrupted() == true {
+                _ = releaseAllHeldInputs(inputTracker: inputTracker, registry: registry, postEvents: postEvents)
+                return false
             }
-            ev.post(tap: .cghidEventTap)
+            if postEvents {
+                CGWarpMouseCursorPosition(waypoint)
+            }
+            if let ev = CGEvent(mouseEventSource: nil, mouseType: dragEventType, mouseCursorPosition: waypoint, mouseButton: cgBtn) {
+                if !heldModifiers.isEmpty {
+                    ev.flags = heldModifiers
+                }
+                eventObserver?(dragEventType, waypoint, ev.flags)
+                if postEvents {
+                    ev.post(tap: .cghidEventTap)
+                }
+            }
+            registry.updateMousePosition(waypoint)
+            inputTracker.updateMousePosition(waypoint, for: heldButton)
+            if postEvents {
+                `guard`?.settle(at: waypoint)
+                if Self.dragStepDelayUs > 0 {
+                    usleep(Self.dragStepDelayUs)
+                }
+            }
         }
-        if heldButton != nil {
-            registry.updateMousePosition(point)
-        }
-        `guard`?.settle(at: point)
+        return true
     }
 
-    /// Pure pointer move off the main thread without clicking (triggers hover menus, tooltips, and hover-reveal UI).
+    /// Pure pointer move off the main thread without clicking (instant `.mouseMoved` when unheld,
+    /// smooth 8-step interpolated drag when a mouse button is held via `hold`).
     @discardableResult
     public static func moveAsync(to point: CGPoint, guard: InterruptGuard? = nil) async -> Bool {
         await performOffMain {
-            if `guard`?.checkInterrupted() == true {
-                return false
-            }
             move(to: point, guard: `guard`)
-            return true
         }
     }
 
@@ -611,7 +660,7 @@ public enum DesktopActions {
         }
     }
 
-    /// Interpolated waypoints for `drag(from:to:)` (8 steps by default).
+    /// Interpolated linear waypoints used by `move(to:)` while a mouse button is held (8 steps by default).
     public static func dragWaypoints(
         from start: CGPoint,
         to end: CGPoint,
@@ -624,60 +673,6 @@ public enum DesktopActions {
                 x: start.x + (end.x - start.x) * t,
                 y: start.y + (end.y - start.y) * t
             )
-        }
-    }
-
-    @discardableResult
-    public static func drag(
-        from start: CGPoint,
-        to end: CGPoint,
-        guard: InterruptGuard? = nil,
-        inputTracker: L2InputTracker = .shared
-    ) -> Bool {
-        if `guard`?.checkInterrupted() == true {
-            inputTracker.releaseAllHeldInputsAtomically()
-            return false
-        }
-
-        move(to: start, guard: `guard`)
-
-        if `guard`?.checkInterrupted() == true {
-            inputTracker.releaseAllHeldInputsAtomically()
-            return false
-        }
-
-        inputTracker.beginL2Commit()
-        inputTracker.recordMouseDown(.left, at: start)
-        if let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: start, mouseButton: .left) {
-            down.post(tap: .cghidEventTap)
-        }
-
-        for p in dragWaypoints(from: start, to: end, steps: Self.dragStepCount) {
-            if `guard`?.checkInterrupted() == true {
-                inputTracker.releaseAllHeldInputsAtomically()
-                return false
-            }
-            if let drag = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDragged, mouseCursorPosition: p, mouseButton: .left) {
-                drag.post(tap: .cghidEventTap)
-            }
-            inputTracker.updateMousePosition(p, for: .left)
-            `guard`?.settle(at: p)
-            usleep(Self.dragStepDelayUs)
-        }
-
-        if let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: end, mouseButton: .left) {
-            up.post(tap: .cghidEventTap)
-        }
-        inputTracker.recordMouseUp(.left)
-        inputTracker.endL2Commit()
-        `guard`?.settle(at: end)
-        return true
-    }
-
-    @discardableResult
-    public static func dragAsync(from start: CGPoint, to end: CGPoint, guard: InterruptGuard? = nil) async -> Bool {
-        await performOffMain {
-            drag(from: start, to: end, guard: `guard`)
         }
     }
 
@@ -1865,6 +1860,17 @@ public enum DesktopActions {
             for item in heldOrder.reversed() {
                 if case .mouseButton(let btn) = item {
                     return btn
+                }
+            }
+            return nil
+        }
+
+        public func currentMousePosition() -> CGPoint? {
+            lock.lock()
+            defer { lock.unlock() }
+            for item in heldOrder.reversed() {
+                if case .mouseButton(let btn) = item, let pt = mousePoints[btn] {
+                    return pt
                 }
             }
             return nil

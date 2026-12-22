@@ -316,7 +316,7 @@ public final class AgentSession {
     /// Must stay 100% aligned with `SkydiveWire.supportedToolNames`.
     public nonisolated static let supportedToolNames: Set<String> = [
         "see_screen", "recall_screen", "zoom",
-        "click", "move", "type_text", "press_keys", "scroll", "drag",
+        "click", "move", "type_text", "press_keys", "scroll",
         "hold", "release",
         "read_clipboard", "write_clipboard",
         "open_app", "open_url", "list_windows", "focus_window", "wait",
@@ -376,22 +376,25 @@ public final class AgentSession {
     }
     public static let wireInteractiveUIActionTools: Set<String> = [
         "open_app", "open_url", "focus_window",
-        "click", "type_text", "press_keys", "scroll", "drag", "move"
+        "click", "type_text", "press_keys", "scroll", "move", "hold", "release"
     ]
     public static let wireCoordinateTargetTools: Set<String> = [
-        "click", "move", "drag", "scroll"
+        "click", "move", "hold", "scroll"
     ]
     public static func isCoordinateTargetingWireCommand(toolName: String, argumentsJSON: String) -> Bool {
         guard wireCoordinateTargetTools.contains(toolName) else { return false }
-        if toolName == "drag" || toolName == "scroll" {
+        if toolName == "scroll" {
             return true
         }
         guard let data = argumentsJSON.data(using: .utf8),
               let args = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return true
+            return toolName != "hold"
         }
         if args["x"] != nil || args["y"] != nil {
             return true
+        }
+        if toolName == "hold" {
+            return false
         }
         return args["element_id"] == nil
     }
@@ -2327,12 +2330,21 @@ public final class AgentSession {
 
     // MARK: - Native tool execution
 
-    /// A3 batch-skip: when an input focus/typing step is immediately followed by `type_text` or `press_keys`
-    /// in the same response batch, skip the 100ms intermediate post-action screenshot and use a 25ms focus settle.
+    /// A3 batch-skip:
+    /// - When an input focus/typing step is immediately followed by `type_text` or `press_keys`,
+    ///   skip the 100ms intermediate post-action screenshot and use a 25ms focus settle.
+    /// - When `hold` or `move` is immediately followed by `move` or `release` in the same batch
+    ///   (e.g. `hold left x1 y1 -> move x2 y2 -> release` orthogonal drag), skip intermediate 100ms
+    ///   screenshots and capture once after the final `release`.
     public nonisolated static func shouldSkipIntermediateCapture(for toolName: String, nextQueuedToolName: String?) -> Bool {
         guard let next = nextQueuedToolName else { return false }
-        guard next == "type_text" || next == "press_keys" else { return false }
-        return toolName == "click" || toolName == "type_text" || toolName == "press_keys" || toolName == "focus_window"
+        if next == "type_text" || next == "press_keys" {
+            return toolName == "click" || toolName == "type_text" || toolName == "press_keys" || toolName == "focus_window"
+        }
+        if next == "move" || next == "release" {
+            return toolName == "hold" || toolName == "move"
+        }
+        return false
     }
 
     private func sleepForActionSettle(_ ns: UInt64) async {
@@ -2677,6 +2689,9 @@ public final class AgentSession {
                 if let hook = env.moveAction {
                     await hook(pt)
                 } else {
+                    if state.agentCursorVisible {
+                        state.agentCursorTarget = pt
+                    }
                     let movedOK = await DesktopActions.moveAsync(to: pt, guard: guardObj)
                     if !movedOK {
                         resultDict = [
@@ -2686,6 +2701,16 @@ public final class AgentSession {
                         ]
                         break
                     }
+                }
+                if skipIntermediateCapture {
+                    resultDict = [
+                        "ok": true,
+                        "x": Int(pt.x.rounded()),
+                        "y": Int(pt.y.rounded()),
+                        "source": resolvedSource,
+                        "batch_capture_skipped": true
+                    ]
+                    break
                 }
                 let (changed, postJPEG) = await capturePostActionFrame(
                     beforeThumbnail: beforeThumb,
@@ -2891,30 +2916,51 @@ public final class AgentSession {
                 if let hook = env.holdInput {
                     holdRes = await hook(target, holdPoint)
                 } else {
+                    if let pt = holdPoint {
+                        state.agentCursorTarget = pt
+                        state.agentCursorVisible = true
+                    }
                     holdRes = await DesktopActions.holdInputAsync(target: target, at: holdPoint, guard: guardObj)
                 }
-                resultDict = [
+                var holdResult: [String: Any] = [
                     "ok": holdRes.ok,
                     "target": target,
                     "detail": holdRes.detail,
                     "held_inputs": currentHeldInputsDisplayNames()
                 ]
+                if skipIntermediateCapture {
+                    holdResult["batch_capture_skipped"] = true
+                }
+                resultDict = holdResult
 
             case "release":
                 let target = ((args["target"] as? String) ?? "all").trimmingCharacters(in: .whitespacesAndNewlines)
+                let beforeThumb = latestFrame?.thumbnail
                 let relRes: (ok: Bool, releasedCount: Int, detail: String)
                 if let hook = env.releaseInput {
                     relRes = await hook(target.isEmpty ? "all" : target)
                 } else {
                     relRes = await DesktopActions.releaseInputAsync(target: target.isEmpty ? "all" : target)
                 }
-                resultDict = [
+                var releaseResult: [String: Any] = [
                     "ok": relRes.ok,
                     "target": target.isEmpty ? "all" : target,
                     "released_count": relRes.releasedCount,
                     "detail": relRes.detail,
                     "held_inputs": currentHeldInputsDisplayNames()
                 ]
+                if skipIntermediateCapture {
+                    releaseResult["batch_capture_skipped"] = true
+                } else if relRes.ok {
+                    let (changed, postJPEG) = await capturePostActionFrame(
+                        beforeThumbnail: beforeThumb,
+                        settleNs: Self.fastPostActionSettleNs
+                    )
+                    attachedJPEG = postJPEG
+                    logScreenChanged = changed
+                    releaseResult["screen_changed"] = changed
+                }
+                resultDict = releaseResult
 
             case "scroll":
                 let dy = (args["dy"] as? Int) ?? 320
@@ -2943,65 +2989,6 @@ public final class AgentSession {
                     "screen_changed": changed,
                     "frontmost_app": currentFrontmostApp().name
                 ]
-
-            case "drag":
-                if let frame = await ensureFrame() {
-                    let p1 = resolveCoordinatePoint(args: args, frame: frame, xKey: "from_x", yKey: "from_y")
-                    let p2 = resolveCoordinatePoint(args: args, frame: frame, xKey: "to_x", yKey: "to_y")
-                    if let a = p1, let b = p2 {
-                        if guardObj.checkInterrupted() {
-                            resultDict = [
-                                "ok": false,
-                                "interrupted": true,
-                                "reason": guardObj.interruptReason ?? "用户打断操作"
-                            ]
-                            break
-                        }
-                        if isPointInDock(a) {
-                            resultDict = [
-                                "ok": false,
-                                "blocked_dock_click": true,
-                                "error": "拖拽起点位于 macOS Dock 区域，已拦截。"
-                            ]
-                            break
-                        }
-                        let beforeThumb = frame.thumbnail
-                        state.agentCursorVisible = true
-                        state.agentActionLabel = "拖拽"
-                        state.agentCursorTarget = a
-                        if Task.isCancelled || self.turnEpoch != epoch { return }
-                        state.agentCursorTarget = b
-                        let draggedOK = await DesktopActions.dragAsync(from: a, to: b, guard: guardObj)
-                        if !draggedOK {
-                            resultDict = [
-                                "ok": false,
-                                "interrupted": true,
-                                "reason": guardObj.interruptReason ?? "用户打断操作"
-                            ]
-                            break
-                        }
-                        let (changed, outboundPostJPEG, pointerMarkerHint) = await capturePostActionFrame(
-                            beforeThumbnail: beforeThumb,
-                            settleNs: Self.fastPostActionSettleNs,
-                            pointerMarkerScreenPoint: b
-                        )
-                        attachedJPEG = outboundPostJPEG
-                        logScreenChanged = changed
-                        var dragResult: [String: Any] = [
-                            "ok": true,
-                            "screen_changed": changed,
-                            "frontmost_app": currentFrontmostApp().name
-                        ]
-                        if let pointerMarkerHint {
-                            dragResult["pointer_marker"] = pointerMarkerHint
-                        }
-                        resultDict = dragResult
-                    } else {
-                        resultDict = ["ok": false, "error": "无法解析拖拽起点或终点，请提供 (from_x, from_y) 和 (to_x, to_y)"]
-                    }
-                } else {
-                    resultDict = ["ok": false, "error": "无可用屏幕帧"]
-                }
 
             case "open_app":
                 let appName = (args["name"] as? String) ?? ""
@@ -3918,7 +3905,7 @@ public final class AgentSession {
 
     private static func isDesktopActionTool(_ name: String, args: [String: Any]) -> Bool {
         switch name {
-        case "click", "type_text", "press_keys", "scroll", "drag", "draw_shape", "open_app", "open_url":
+        case "click", "move", "hold", "release", "type_text", "press_keys", "scroll", "draw_shape", "open_app", "open_url":
             return true
         default:
             return false
