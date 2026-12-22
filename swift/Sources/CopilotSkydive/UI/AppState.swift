@@ -238,6 +238,8 @@ public struct DrawnShapeColor: Equatable, Codable, Sendable {
     }
 }
 
+public typealias ScreenShape = DrawnShape
+
 public struct DrawnShape: Identifiable, Equatable, Codable, Sendable {
     public let id: UUID
     public let kind: DrawnShapeKind
@@ -254,6 +256,8 @@ public struct DrawnShape: Identifiable, Equatable, Codable, Sendable {
     public let closed: Bool
     public let smooth: Bool
     public let label: String
+    public var group: String?
+    public var shapeID: String?
     public let durationSeconds: Double?
     public let animationDelay: Double
     public let createdAt: Date
@@ -273,6 +277,8 @@ public struct DrawnShape: Identifiable, Equatable, Codable, Sendable {
         closed: Bool = false,
         smooth: Bool = true,
         label: String = "",
+        group: String? = nil,
+        shapeID: String? = nil,
         durationSeconds: Double? = nil,
         animationDelay: Double = 0.0,
         createdAt: Date = Date()
@@ -291,9 +297,25 @@ public struct DrawnShape: Identifiable, Equatable, Codable, Sendable {
         self.closed = closed
         self.smooth = smooth
         self.label = label
+        let trimmedGroup = group?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.group = (trimmedGroup?.isEmpty == false) ? trimmedGroup : nil
+        let trimmedShapeID = shapeID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.shapeID = (trimmedShapeID?.isEmpty == false) ? trimmedShapeID : nil
         self.durationSeconds = durationSeconds
         self.animationDelay = max(0.0, animationDelay)
         self.createdAt = createdAt
+    }
+
+    public func matchesIdentifier(_ identifier: String) -> Bool {
+        let needle = identifier.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !needle.isEmpty else { return false }
+        if let group = group?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), group == needle {
+            return true
+        }
+        if let shapeID = shapeID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), shapeID == needle {
+            return true
+        }
+        return id.uuidString.lowercased() == needle
     }
 
     public func withAnimationDelay(_ delay: Double) -> DrawnShape {
@@ -316,6 +338,8 @@ public struct DrawnShape: Identifiable, Equatable, Codable, Sendable {
             closed: closed,
             smooth: smooth,
             label: label,
+            group: group,
+            shapeID: shapeID,
             durationSeconds: durationSeconds,
             animationDelay: animationDelay ?? self.animationDelay,
             createdAt: createdAt
@@ -387,12 +411,14 @@ public struct ShapeStaggerScheduler: Sendable {
     }
 }
 
-/// Transient visual marquee state rendered around a shape group during `scale_shapes`.
+/// Transient visual marquee state rendered around a shape group during `scale_shapes` / `move_shapes`.
 public struct ShapeTransformMarquee: Identifiable, Equatable, Sendable {
     public let id: UUID
     public let oldBounds: CGRect
     public let newBounds: CGRect
     public let factor: CGFloat
+    /// When non-nil, only shapes whose `id` is in this set animate with the transform; `nil` applies to all shapes.
+    public let targetShapeIDs: Set<UUID>?
     public let createdAt: Date
 
     public init(
@@ -400,12 +426,14 @@ public struct ShapeTransformMarquee: Identifiable, Equatable, Sendable {
         oldBounds: CGRect,
         newBounds: CGRect,
         factor: CGFloat,
+        targetShapeIDs: Set<UUID>? = nil,
         createdAt: Date = Date()
     ) {
         self.id = id
         self.oldBounds = oldBounds
         self.newBounds = newBounds
         self.factor = factor
+        self.targetShapeIDs = targetShapeIDs
         self.createdAt = createdAt
     }
 }
@@ -465,14 +493,18 @@ public enum ShapeGroupScaler {
         let safeHeight = max(16.0, safeMaxY - safeMinY)
 
         // Cap effective scale so the scaled group still fits inside the safe screen box without squashing proportions.
+        // Preserve exact 1.0 factor for pure translations so existing geometry/lineWidth never distort.
+        let isPureTranslation = abs(clampedFactor - 1.0) < 1e-9
         var effectiveFactor = clampedFactor
-        if oldBounds.width > 1.0 && Double(oldBounds.width) * effectiveFactor > safeWidth {
-            effectiveFactor = min(effectiveFactor, safeWidth / Double(oldBounds.width))
+        if !isPureTranslation {
+            if oldBounds.width > 1.0 && Double(oldBounds.width) * effectiveFactor > safeWidth {
+                effectiveFactor = min(effectiveFactor, safeWidth / Double(oldBounds.width))
+            }
+            if oldBounds.height > 1.0 && Double(oldBounds.height) * effectiveFactor > safeHeight {
+                effectiveFactor = min(effectiveFactor, safeHeight / Double(oldBounds.height))
+            }
+            effectiveFactor = max(minFactor, effectiveFactor)
         }
-        if oldBounds.height > 1.0 && Double(oldBounds.height) * effectiveFactor > safeHeight {
-            effectiveFactor = min(effectiveFactor, safeHeight / Double(oldBounds.height))
-        }
-        effectiveFactor = max(minFactor, effectiveFactor)
 
         let rawShiftX = abs(dx) <= 1.5 ? dx * screenW : dx
         let rawShiftY = abs(dy) <= 1.5 ? dy * screenH : dy
@@ -500,16 +532,16 @@ public enum ShapeGroupScaler {
             )
         }
 
-        let lineWidthScale = CGFloat(min(1.8, max(0.65, sqrt(effectiveFactor))))
+        let lineWidthScale: CGFloat = isPureTranslation ? 1.0 : CGFloat(min(1.8, max(0.65, sqrt(effectiveFactor))))
         let scaledShapes: [DrawnShape] = shapes.map { shape in
-            let newLineWidth = min(24.0, max(1.5, shape.lineWidth * lineWidthScale))
+            let newLineWidth = isPureTranslation ? shape.lineWidth : min(24.0, max(1.5, shape.lineWidth * lineWidthScale))
             switch shape.kind {
             case .circle:
                 let origCenter = shape.center ?? CGPoint(x: shape.screenBounds.midX, y: shape.screenBounds.midY)
                 let origRadius = shape.radius ?? (shape.screenBounds.width * 0.5)
                 let proposedRadius = max(6.0, origRadius * f)
                 let maxSafeRadius = CGFloat(min(safeWidth, safeHeight) * 0.5)
-                let newRadius = min(maxSafeRadius, proposedRadius)
+                let newRadius = isPureTranslation ? origRadius : min(maxSafeRadius, proposedRadius)
                 let rawCenter = CGPoint(
                     x: targetCenter.x + (origCenter.x - oldCenter.x) * f,
                     y: targetCenter.y + (origCenter.y - oldCenter.y) * f
@@ -534,6 +566,8 @@ public enum ShapeGroupScaler {
                     radius: newRadius,
                     rect: bounds,
                     label: shape.label,
+                    group: shape.group,
+                    shapeID: shape.shapeID,
                     durationSeconds: shape.durationSeconds,
                     animationDelay: 0.0,
                     createdAt: shape.createdAt
@@ -558,6 +592,8 @@ public enum ShapeGroupScaler {
                     center: CGPoint(x: newRect.midX, y: newRect.midY),
                     rect: newRect,
                     label: shape.label,
+                    group: shape.group,
+                    shapeID: shape.shapeID,
                     durationSeconds: shape.durationSeconds,
                     animationDelay: 0.0,
                     createdAt: shape.createdAt
@@ -583,6 +619,8 @@ public enum ShapeGroupScaler {
                     startPoint: s,
                     endPoint: e,
                     label: shape.label,
+                    group: shape.group,
+                    shapeID: shape.shapeID,
                     durationSeconds: shape.durationSeconds,
                     animationDelay: 0.0,
                     createdAt: shape.createdAt
@@ -619,6 +657,8 @@ public enum ShapeGroupScaler {
                     closed: shape.closed,
                     smooth: shape.smooth,
                     label: shape.label,
+                    group: shape.group,
+                    shapeID: shape.shapeID,
                     durationSeconds: shape.durationSeconds,
                     animationDelay: 0.0,
                     createdAt: shape.createdAt
@@ -829,6 +869,10 @@ public enum ShapeGeometryResolver {
         let fillOpacity = min(0.85, max(0.0, number(args["fill_opacity"]) ?? defaultFill))
         let label = ((args["label"] as? String) ?? (args["caption"] as? String) ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
+        let groupArg = (args["group"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let group = (groupArg?.isEmpty == false) ? groupArg : nil
+        let shapeIDArg = ((args["shape_id"] as? String) ?? (args["id"] as? String))?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let shapeID = (shapeIDArg?.isEmpty == false) ? shapeIDArg : nil
         let duration = number(args["duration"]).flatMap { $0 > 0 ? min(600.0, $0) : nil }
 
         let x = number(args["x"]) ?? number(args["center_x"])
@@ -893,7 +937,8 @@ public enum ShapeGeometryResolver {
             let bounds = CGRect(x: center.x - radius, y: center.y - radius, width: radius * 2.0, height: radius * 2.0)
             return .success(DrawnShape(
                 kind: .circle, color: color, lineWidth: lineWidth, fillOpacity: fillOpacity,
-                center: center, radius: radius, rect: bounds, label: label, durationSeconds: duration
+                center: center, radius: radius, rect: bounds, label: label,
+                group: group, shapeID: shapeID, durationSeconds: duration
             ))
 
         case .rect:
@@ -916,7 +961,8 @@ public enum ShapeGeometryResolver {
             }
             return .success(DrawnShape(
                 kind: .rect, color: color, lineWidth: lineWidth, fillOpacity: fillOpacity,
-                center: CGPoint(x: rect.midX, y: rect.midY), rect: rect, label: label, durationSeconds: duration
+                center: CGPoint(x: rect.midX, y: rect.midY), rect: rect, label: label,
+                group: group, shapeID: shapeID, durationSeconds: duration
             ))
 
         case .line, .arrow:
@@ -926,7 +972,8 @@ public enum ShapeGeometryResolver {
             return .success(DrawnShape(
                 kind: kind, color: color, lineWidth: lineWidth, fillOpacity: 0.0,
                 center: CGPoint(x: (start.x + end.x) * 0.5, y: (start.y + end.y) * 0.5),
-                rect: bounds, startPoint: start, endPoint: end, label: label, durationSeconds: duration
+                rect: bounds, startPoint: start, endPoint: end, label: label,
+                group: group, shapeID: shapeID, durationSeconds: duration
             ))
 
         case .polyline:
@@ -942,7 +989,8 @@ public enum ShapeGeometryResolver {
                 kind: .polyline, color: color, lineWidth: lineWidth, fillOpacity: closedFlag ? fillOpacity : 0.0,
                 center: CGPoint(x: bounds.midX, y: bounds.midY), rect: bounds,
                 startPoint: mapped.first, endPoint: mapped.last, points: mapped,
-                closed: closedFlag, smooth: smoothFlag, label: label, durationSeconds: duration
+                closed: closedFlag, smooth: smoothFlag, label: label,
+                group: group, shapeID: shapeID, durationSeconds: duration
             ))
         }
     }
@@ -1202,27 +1250,121 @@ public final class AppState: ObservableObject {
         return last
     }
 
+    nonisolated public static let defaultLabelReferenceSize = CGSize(width: 1280, height: 720)
+
+    nonisolated public static func resolveLabelReferenceSize(_ referenceSize: CGSize?) -> CGSize {
+        if let ref = referenceSize, ref.width.isFinite, ref.height.isFinite, ref.width > 0, ref.height > 0 {
+            return ref
+        }
+        let mainBounds = CGDisplayBounds(CGMainDisplayID())
+        if mainBounds.width > 0, mainBounds.height > 0 {
+            return mainBounds.size
+        }
+        return defaultLabelReferenceSize
+    }
+
+    /// Normalizes floating label `(x, y)` coordinates, automatically converting pixel coordinates
+    /// (`x > 1.0` or `y > 1.0`) by dividing by `referenceSize` (defaulting to active/main screen size
+    /// or `1280×720`) before clamping into `[0.02, 0.98]` × `[0.02, 0.96]`.
+    /// Values already in `[0.0, 1.0]` are preserved verbatim (clamped to the safe inset range).
+    nonisolated public static func normalizeLabelCoordinate(
+        x: Double,
+        y: Double,
+        referenceSize: CGSize? = nil
+    ) -> (x: Double, y: Double) {
+        let resolvedX: Double
+        let resolvedY: Double
+        if x > 1.0 || y > 1.0 {
+            let ref = resolveLabelReferenceSize(referenceSize)
+            resolvedX = x / Double(ref.width)
+            resolvedY = y / Double(ref.height)
+        } else {
+            resolvedX = x
+            resolvedY = y
+        }
+        let clampedX = min(0.98, max(0.02, resolvedX.isFinite ? resolvedX : 0.5))
+        let clampedY = min(0.96, max(0.02, resolvedY.isFinite ? resolvedY : 0.25))
+        return (clampedX, clampedY)
+    }
+
+    private static func fallbackDisplayGeometry() -> DisplayGeometry {
+        let cgBounds = CGDisplayBounds(CGMainDisplayID())
+        let bounds = (cgBounds.width > 0 && cgBounds.height > 0)
+            ? cgBounds
+            : CGRect(origin: .zero, size: defaultLabelReferenceSize)
+        return DisplayGeometry(
+            displayID: CGMainDisplayID(),
+            originX: Double(bounds.origin.x),
+            originY: Double(bounds.origin.y),
+            screenWidth: Double(bounds.width),
+            screenHeight: Double(bounds.height),
+            imageWidth: Int(bounds.width),
+            imageHeight: Int(bounds.height)
+        )
+    }
+
+    private func matchingShapeIndices(for groupOrID: String?) -> [Int] {
+        guard let raw = groupOrID?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return Array(drawnShapes.indices)
+        }
+        return drawnShapes.indices.filter { drawnShapes[$0].matchesIdentifier(raw) }
+    }
+
+    /// Translates shapes matching `group` (or `shapeID`), or all shapes when `group == nil`,
+    /// animating only the affected subset and returning the number of moved shapes.
+    @discardableResult
+    public func moveShapes(
+        dx: CGFloat,
+        dy: CGFloat,
+        group: String? = nil,
+        displayGeometry: DisplayGeometry? = nil
+    ) -> Int {
+        guard let result = scaleShapes(
+            factor: 1.0,
+            dx: Double(dx),
+            dy: Double(dy),
+            group: group,
+            displayGeometry: displayGeometry
+        ) else {
+            return 0
+        }
+        return result.shapes.count
+    }
+
     @discardableResult
     public func scaleShapes(
         factor: Double,
         dx: Double = 0.0,
         dy: Double = 0.0,
-        displayGeometry: DisplayGeometry
+        group: String? = nil,
+        displayGeometry: DisplayGeometry? = nil
     ) -> ShapeScaleResult? {
+        let indices = matchingShapeIndices(for: group)
+        guard !indices.isEmpty else { return nil }
+        let targetShapes = indices.map { drawnShapes[$0] }
+        let geometry = displayGeometry ?? Self.fallbackDisplayGeometry()
         guard let result = ShapeGroupScaler.scale(
-            shapes: drawnShapes,
+            shapes: targetShapes,
             factor: factor,
             dx: dx,
             dy: dy,
-            geometry: displayGeometry
+            geometry: geometry
         ) else {
             return nil
         }
-        drawnShapes = result.shapes
+
+        var updated = drawnShapes
+        for (offset, shapeIdx) in indices.enumerated() {
+            updated[shapeIdx] = result.shapes[offset]
+        }
+        drawnShapes = updated
+
+        let affectedIDs = Set(result.shapes.map(\.id))
         let marquee = ShapeTransformMarquee(
             oldBounds: result.oldBounds,
             newBounds: result.newBounds,
-            factor: result.appliedFactor
+            factor: result.appliedFactor,
+            targetShapeIDs: affectedIDs
         )
         activeShapeMarquee = marquee
         marqueeDismissTask?.cancel()
@@ -1247,10 +1389,41 @@ public final class AppState: ObservableObject {
         y: Double? = nil,
         color: String? = nil,
         size: String? = nil,
-        trackFace: Bool? = nil
+        trackFace: Bool? = nil,
+        referenceSize: CGSize? = nil
     ) -> FloatingLabel? {
         let normalizedID = rawID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !normalizedID.isEmpty else { return nil }
+
+        let effectiveRefSize: CGSize = {
+            if let ref = referenceSize, ref.width.isFinite, ref.height.isFinite, ref.width > 0, ref.height > 0 {
+                return ref
+            }
+            if let activeSize = ActiveDisplayResolver.currentActiveScreen()?.frame.size,
+               activeSize.width > 0, activeSize.height > 0 {
+                return activeSize
+            }
+            return Self.resolveLabelReferenceSize(nil)
+        }()
+
+        let normalizedX: Double?
+        let normalizedY: Double?
+        if let rawX = x, let rawY = y {
+            let pair = Self.normalizeLabelCoordinate(x: rawX, y: rawY, referenceSize: effectiveRefSize)
+            normalizedX = pair.x
+            normalizedY = pair.y
+        } else if let rawX = x {
+            let rx = rawX > 1.0 ? (rawX / Double(effectiveRefSize.width)) : rawX
+            normalizedX = min(0.98, max(0.02, rx.isFinite ? rx : 0.5))
+            normalizedY = nil
+        } else if let rawY = y {
+            let ry = rawY > 1.0 ? (rawY / Double(effectiveRefSize.height)) : rawY
+            normalizedX = nil
+            normalizedY = min(0.96, max(0.02, ry.isFinite ? ry : 0.25))
+        } else {
+            normalizedX = nil
+            normalizedY = nil
+        }
 
         let parsedColor: (recognized: Bool, canonical: String?) = color.map {
             AnswerStyleResolver.normalizeColor($0)
@@ -1265,12 +1438,12 @@ public final class AppState: ObservableObject {
                 let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !trimmed.isEmpty { existing.text = trimmed }
             }
-            if let x {
-                existing.x = min(0.98, max(0.02, x))
+            if let normalizedX {
+                existing.x = normalizedX
                 existing.hasLockedFace = false
             }
-            if let y {
-                existing.y = min(0.96, max(0.02, y))
+            if let normalizedY {
+                existing.y = normalizedY
                 existing.hasLockedFace = false
             }
             if parsedColor.recognized {
@@ -1298,8 +1471,8 @@ public final class AppState: ObservableObject {
         let created = FloatingLabel(
             id: normalizedID,
             text: resolvedText,
-            x: x ?? 0.5,
-            y: y ?? 0.25,
+            x: normalizedX ?? 0.5,
+            y: normalizedY ?? 0.25,
             color: parsedColor.recognized ? parsedColor.canonical : nil,
             fontSize: parsedSize ?? FloatingLabel.defaultFontSize,
             trackFace: trackFace ?? false
@@ -1349,6 +1522,39 @@ public final class AppState: ObservableObject {
     private func notifyFaceTrackingStateChanged() {
         let hasFaceTracked = floatingLabels.contains(where: \.trackFace)
         onFaceTrackingStateChanged?(hasFaceTracked)
+    }
+
+    /// Precisely clears shapes matching `identifier` (`group`, `shapeID`, or UUID); clears all when `identifier == nil`.
+    /// Returns the number of shapes removed.
+    @discardableResult
+    public func clearShapes(matching identifier: String?) -> Int {
+        guard let raw = identifier?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            let count = drawnShapes.count
+            clearShapes()
+            return count
+        }
+        var removedCount = 0
+        var remaining: [DrawnShape] = []
+        remaining.reserveCapacity(drawnShapes.count)
+        for shape in drawnShapes {
+            if shape.matchesIdentifier(raw) {
+                shapeExpiryTasks[shape.id]?.cancel()
+                shapeExpiryTasks.removeValue(forKey: shape.id)
+                removedCount += 1
+            } else {
+                remaining.append(shape)
+            }
+        }
+        if removedCount > 0 {
+            drawnShapes = remaining
+            if drawnShapes.isEmpty {
+                shapeStaggerScheduler.reset()
+                marqueeDismissTask?.cancel()
+                marqueeDismissTask = nil
+                activeShapeMarquee = nil
+            }
+        }
+        return removedCount
     }
 
     public func clearShapes() {

@@ -137,11 +137,17 @@ public enum TerraConversationItem: Sendable, Equatable {
 
 /// Manages structured conversation turns for Azure `/openai/v1/responses` with append-only
 /// prefix immutability by default (`maxRetainedScreenshots == nil`) so Azure Prompt Cache
-/// prefix matching is never invalidated mid-task. Optional sliding pruning activates only when
-/// an explicit positive `maxRetainedScreenshots` cap is configured.
+/// prefix matching stays warm across turns, combined with Watermark Batch Pruning
+/// (`imageWatermarkThreshold = 40`, retaining `15`) to stay safely below Azure's 50-image
+/// chain limit. Optional per-turn sliding pruning activates when an explicit positive
+/// `maxRetainedScreenshots` cap is configured.
 public struct TerraConversationWindow: Sendable, Equatable {
     public static let prunedScreenshotMarker = "[previous screenshot pruned]"
+    public static let archivedScreenshotMarker = "[previous screenshot archived]"
     public static let defaultMaxRetainedScreenshots: Int? = nil
+    public static let imageWatermarkThreshold = 40
+    public static let imageWatermarkRetainCount = 15
+    public static let imageLimitRecoveryRetainCount = 12
     public static let minRetainedScreenshots = 1
     public static let maxAllowedRetainedScreenshots = 64
 
@@ -275,10 +281,15 @@ public struct TerraConversationWindow: Sendable, Equatable {
         return uniqueDescending.count
     }
 
-    /// Optional opt-in screenshot pruning: disabled (`maxRetainedScreenshots == nil`) by default
-    /// so earlier messages remain byte-identical (append-only) and Azure Prompt Cache never busts mid-task.
-    private mutating func pruneExcessScreenshotsInPlace() {
-        guard let maxRetained = maxRetainedScreenshots else { return }
+    /// Forces pruning of the oldest screenshots so at most `maxRetained` most recent images remain.
+    /// Each pruned image is replaced in-place with its custom `pruneMarker` if present, otherwise `defaultMarker`.
+    /// Returns the number of screenshots pruned in this call.
+    @discardableResult
+    public mutating func pruneScreenshotsToRetain(
+        _ maxRetained: Int,
+        defaultMarker: String = TerraConversationWindow.archivedScreenshotMarker
+    ) -> Int {
+        let targetRetained = max(0, maxRetained)
         var imageLocations: [(itemIndex: Int, partIndex: Int)] = []
         for (itemIdx, item) in items.enumerated() {
             if case .message(_, let parts) = item {
@@ -287,17 +298,35 @@ public struct TerraConversationWindow: Sendable, Equatable {
                 }
             }
         }
-        let excess = imageLocations.count - maxRetained
-        guard excess > 0 else { return }
+        let excess = imageLocations.count - targetRetained
+        guard excess > 0 else { return 0 }
 
         for loc in imageLocations.prefix(excess) {
             if case .message(let role, var parts) = items[loc.itemIndex] {
-                let marker = parts[loc.partIndex].imagePruneMarker ?? Self.prunedScreenshotMarker
+                let marker = parts[loc.partIndex].imagePruneMarker ?? defaultMarker
                 parts[loc.partIndex] = .inputText(marker)
                 items[loc.itemIndex] = .message(role: role, content: parts)
                 prunedScreenshotCount += 1
             }
         }
+        return excess
+    }
+
+    /// Automatic screenshot pruning policy:
+    /// - When an explicit `maxRetainedScreenshots` cap is configured, slides per-turn to that cap.
+    /// - In default mode (`maxRetainedScreenshots == nil`), stays strictly append-only until the window
+    ///   reaches `imageWatermarkThreshold` (40 images), then batch-prunes the oldest images down to
+    ///   `imageWatermarkRetainCount` (15 images) so KV Prompt Cache only refreshes once every 25 images.
+    @discardableResult
+    private mutating func pruneExcessScreenshotsInPlace() -> Int {
+        if let maxRetained = maxRetainedScreenshots {
+            return pruneScreenshotsToRetain(maxRetained, defaultMarker: Self.prunedScreenshotMarker)
+        }
+        guard retainedScreenshotCount >= Self.imageWatermarkThreshold else { return 0 }
+        return pruneScreenshotsToRetain(
+            Self.imageWatermarkRetainCount,
+            defaultMarker: Self.archivedScreenshotMarker
+        )
     }
 
     /// Serializes conversation items into the Responses API `"input"` JSON array.
@@ -1332,12 +1361,25 @@ public actor TerraResponsesClient: RealtimeTransport {
         await sink(pcmData)
     }
 
+    private func syncChainAfterWindowAppend(prunedBefore: Int) {
+        let newlyPruned = conversationWindow.prunedScreenshotCount - prunedBefore
+        guard newlyPruned > 0 else { return }
+        resetServerChain()
+        telemetry.logEvent("terra.image_watermark_pruned", fields: [
+            "pruned_count": newlyPruned,
+            "retained_count": conversationWindow.retainedScreenshotCount,
+            "total_pruned": conversationWindow.prunedScreenshotCount
+        ])
+    }
+
     public func sendUserText(_ text: String, attachedJPEG: Data? = nil, triggerResponse: Bool = true) async throws {
+        let prunedBefore = conversationWindow.prunedScreenshotCount
         conversationWindow.appendUserMessage(
             text: text,
             jpegData: attachedJPEG,
             imageDetail: defaultImageDetail
         )
+        syncChainAfterWindowAppend(prunedBefore: prunedBefore)
         if triggerResponse {
             try await createResponse()
         }
@@ -1348,38 +1390,46 @@ public actor TerraResponsesClient: RealtimeTransport {
         attachedImages: [ScreenImageAttachment],
         triggerResponse: Bool = true
     ) async throws {
+        let prunedBefore = conversationWindow.prunedScreenshotCount
         conversationWindow.appendUserMessage(
             text: text,
             images: attachedImages,
             imageDetail: defaultImageDetail
         )
+        syncChainAfterWindowAppend(prunedBefore: prunedBefore)
         if triggerResponse {
             try await createResponse()
         }
     }
 
     public func sendScreenAttachment(_ jpeg: Data, caption: String) async throws {
+        let prunedBefore = conversationWindow.prunedScreenshotCount
         conversationWindow.appendScreenAttachment(
             jpegData: jpeg,
             caption: caption,
             detail: defaultImageDetail
         )
+        syncChainAfterWindowAppend(prunedBefore: prunedBefore)
     }
 
     public func sendScreenAttachment(_ jpeg: Data, caption: String, detail: TerraImageDetail) async throws {
+        let prunedBefore = conversationWindow.prunedScreenshotCount
         conversationWindow.appendScreenAttachment(
             jpegData: jpeg,
             caption: caption,
             detail: detail
         )
+        syncChainAfterWindowAppend(prunedBefore: prunedBefore)
     }
 
     public func sendScreenAttachment(_ jpeg: Data, caption: String, triggerResponse: Bool) async throws {
+        let prunedBefore = conversationWindow.prunedScreenshotCount
         conversationWindow.appendScreenAttachment(
             jpegData: jpeg,
             caption: caption,
             detail: defaultImageDetail
         )
+        syncChainAfterWindowAppend(prunedBefore: prunedBefore)
         if triggerResponse {
             try await createResponse()
         }
@@ -1403,6 +1453,7 @@ public actor TerraResponsesClient: RealtimeTransport {
                 request: request,
                 usedPreviousResponseID: previousResponseID,
                 allowPreviousResponseIDFallback: true,
+                allowImageLimitRecovery: true,
                 allowTransientRetry: true,
                 generation: generation,
                 executor: executor
@@ -1454,6 +1505,7 @@ public actor TerraResponsesClient: RealtimeTransport {
         request: URLRequest,
         usedPreviousResponseID: String?,
         allowPreviousResponseIDFallback: Bool,
+        allowImageLimitRecovery: Bool,
         allowTransientRetry: Bool,
         generation: UInt64,
         executor: TerraStreamExecutor
@@ -1488,6 +1540,7 @@ public actor TerraResponsesClient: RealtimeTransport {
                     request: request,
                     usedPreviousResponseID: usedPreviousResponseID,
                     allowPreviousResponseIDFallback: allowPreviousResponseIDFallback,
+                    allowImageLimitRecovery: allowImageLimitRecovery,
                     allowTransientRetry: false,
                     generation: generation,
                     executor: retryExecutor
@@ -1527,6 +1580,35 @@ public actor TerraResponsesClient: RealtimeTransport {
                 // Keep whatever partial error body we collected.
             }
             let detail = Self.formatHTTPErrorDetail(body: errorBody, statusCode: streamResponse.statusCode)
+            if allowImageLimitRecovery,
+               Self.isImageLimitError(statusCode: streamResponse.statusCode, detail: detail) {
+                inFlightResponseAppendedIndices.removeAll()
+                let beforeRetained = conversationWindow.retainedScreenshotCount
+                let prunedNow = conversationWindow.pruneScreenshotsToRetain(
+                    TerraConversationWindow.imageLimitRecoveryRetainCount,
+                    defaultMarker: TerraConversationWindow.archivedScreenshotMarker
+                )
+                resetServerChain()
+                telemetry.logEvent("terra.image_limit_recovery", fields: [
+                    "status_code": streamResponse.statusCode,
+                    "before_retained": beforeRetained,
+                    "pruned_count": prunedNow,
+                    "after_retained": conversationWindow.retainedScreenshotCount,
+                    "detail": String(detail.prefix(200))
+                ])
+                let (recoveryRequest, _) = try await buildURLRequestWithChain(forceFullWindow: true)
+                guard !Task.isCancelled, activeStreamGeneration == generation else { return }
+                try await runStreamingRequest(
+                    request: recoveryRequest,
+                    usedPreviousResponseID: nil,
+                    allowPreviousResponseIDFallback: false,
+                    allowImageLimitRecovery: false,
+                    allowTransientRetry: allowTransientRetry,
+                    generation: generation,
+                    executor: executor
+                )
+                return
+            }
             if allowPreviousResponseIDFallback,
                let prevID = usedPreviousResponseID,
                Self.isPreviousResponseIDError(
@@ -1547,6 +1629,7 @@ public actor TerraResponsesClient: RealtimeTransport {
                     request: fallbackRequest,
                     usedPreviousResponseID: nil,
                     allowPreviousResponseIDFallback: false,
+                    allowImageLimitRecovery: allowImageLimitRecovery,
                     allowTransientRetry: allowTransientRetry,
                     generation: generation,
                     executor: executor
@@ -1654,6 +1737,7 @@ public actor TerraResponsesClient: RealtimeTransport {
                     request: request,
                     usedPreviousResponseID: usedPreviousResponseID,
                     allowPreviousResponseIDFallback: allowPreviousResponseIDFallback,
+                    allowImageLimitRecovery: allowImageLimitRecovery,
                     allowTransientRetry: false,
                     generation: generation,
                     executor: retryExecutor
@@ -1777,6 +1861,11 @@ public actor TerraResponsesClient: RealtimeTransport {
         case .streamDone:
             break
         }
+    }
+
+    public static func isImageLimitError(statusCode: Int, detail: String) -> Bool {
+        guard statusCode == 400 else { return false }
+        return detail.lowercased().contains("maximum number of images")
     }
 
     private static func isPreviousResponseIDError(
