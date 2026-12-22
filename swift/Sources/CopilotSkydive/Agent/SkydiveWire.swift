@@ -310,9 +310,6 @@ public struct SkydiveWireStreamParser: Sendable {
         case "scroll":
             return parseScroll(rawLine: cleaned, tailTokens: tailTokens)
 
-        case "drag":
-            return parseDrag(rawLine: cleaned, tailTokens: tailTokens)
-
         case "hold":
             return parseHold(rawLine: cleaned, tailTokens: tailTokens)
 
@@ -648,52 +645,6 @@ public struct SkydiveWireStreamParser: Sendable {
         }
 
         return makeTool(rawLine: rawLine, verb: "scroll", toolName: "scroll", args: args)
-    }
-
-    private static func parseDrag(rawLine: String, tailTokens: [Token]) -> SkydiveWireCommand? {
-        let parsed = splitFlags(tailTokens, recognizedKeys: [
-            "from_x", "from_y", "to_x", "to_y", "from", "to"
-        ])
-        var args: [String: Any] = [:]
-
-        if let fx = parsed.flags["from_x"].flatMap(Double.init),
-           let fy = parsed.flags["from_y"].flatMap(Double.init),
-           let tx = parsed.flags["to_x"].flatMap(Double.init),
-           let ty = parsed.flags["to_y"].flatMap(Double.init) {
-            args["from_x"] = fx
-            args["from_y"] = fy
-            args["to_x"] = tx
-            args["to_y"] = ty
-        } else if let fromT = parsed.flags["from"],
-                  let toT = parsed.flags["to"],
-                  let p1 = parseCoordPair(fromT),
-                  let p2 = parseCoordPair(toT) {
-            args["from_x"] = p1.x
-            args["from_y"] = p1.y
-            args["to_x"] = p2.x
-            args["to_y"] = p2.y
-        } else {
-            let pos = parsed.positionals
-            if pos.count == 4,
-               let x1 = Double(pos[0].text), let y1 = Double(pos[1].text),
-               let x2 = Double(pos[2].text), let y2 = Double(pos[3].text) {
-                args["from_x"] = x1
-                args["from_y"] = y1
-                args["to_x"] = x2
-                args["to_y"] = y2
-            } else if pos.count == 2,
-                      !pos[0].wasQuoted, !pos[1].wasQuoted,
-                      let p1 = parseCoordPair(pos[0].text), let p2 = parseCoordPair(pos[1].text) {
-                args["from_x"] = p1.x
-                args["from_y"] = p1.y
-                args["to_x"] = p2.x
-                args["to_y"] = p2.y
-            }
-        }
-
-        let hasCoords = args["from_x"] != nil && args["from_y"] != nil && args["to_x"] != nil && args["to_y"] != nil
-        guard hasCoords else { return nil }
-        return makeTool(rawLine: rawLine, verb: "drag", toolName: "drag", args: args)
     }
 
     private static func parseOpenApp(rawLine: String, tailTokens: [Token]) -> SkydiveWireCommand? {
@@ -1663,7 +1614,7 @@ public enum SkydiveWire {
     /// Must stay 100% aligned with `AgentSession.supportedToolNames`.
     public static let supportedToolNames: Set<String> = [
         "see_screen", "recall_screen", "zoom",
-        "click", "move", "type_text", "press_keys", "scroll", "drag",
+        "click", "move", "type_text", "press_keys", "scroll",
         "hold", "release",
         "read_clipboard", "write_clipboard",
         "open_app", "open_url", "list_windows", "focus_window", "wait",
@@ -1674,7 +1625,7 @@ public enum SkydiveWire {
     ]
 
     /// Pure-original compact line-DSL spec tuned for `gpt-4.1` (`reasoning.effort = "none"`).
-    /// Underlying parser/executor remains 100% compatible with all 34 tools while surfacing only golden primitives.
+    /// Underlying parser/executor remains 100% compatible with all 33 tools while surfacing only golden primitives.
     public static func wireSystemPromptSection() -> String {
         """
         [SKYDIVE-WIRE v1 PROTOCOL]
@@ -1686,8 +1637,8 @@ public enum SkydiveWire {
         - Ex: Action `open_app "Calendar"` | Final `say "Done."` + `done`.
 
         VERBS (ALL coords = 1280x720 pixels x y; click/move take +dx -dy):
-        - click x y [right|middle|double] | move x y | drag x1 y1 x2 y2
-        - hold <key|shift|cmd|opt|ctrl|left|right|middle> [x y] | release [target]
+        - click x y [right|middle|double] | move x y
+        - hold <key|shift|cmd|opt|ctrl|left|right|middle> [x y] | release [target] (drag: hold left x1 y1 -> move x2 y2 -> release)
         - type "t" [submit] | type_submit "t" | press <k> [repeat] | hotkey <chord|show_desktop|mission_control|space_left|space_right|spotlight>
         - scroll dy=400 [dx at=x,y] (dy>0 down, dy<0 up) | open_app "App" | open_url "url" | focus_window "App" [title index] | wait <ms>
         - read_clipboard | recall_screen list|#<n>|last <n>m [q]
@@ -1724,11 +1675,11 @@ public enum SkydiveWire {
             if recalledOnly {
                 lines.append("\(screenshotCount) recalled historical screenshot(s) attached (zero desktop interaction performed).")
             } else if screenshotCount > 1 {
-                lines.append("\(screenshotCount) step screenshots are attached in chronological order; red crosshair marks where click/drag landed.")
+                lines.append("\(screenshotCount) step screenshots are attached in chronological order; red crosshair marks where click landed.")
             } else if let caption = screenshotCaption, !caption.isEmpty {
                 lines.append(caption)
             } else {
-                lines.append("Latest desktop screenshot attached; red crosshair marks where click/drag landed.")
+                lines.append("Latest desktop screenshot attached; red crosshair marks where click landed.")
             }
         }
         lines.append("Action turn: output ONLY next command(s) and stop (no `say`/`done`). Final turn: output `say \"...\"` + `done` ONLY when completely done.")

@@ -1134,7 +1134,8 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
                     "click 156 127\n",
                     "click 200 200 double\n",
                     "click 300 300 right\n",
-                    "drag 100 100 200 200\n",
+                    "hold left 100 100\n",
+                    "move 200 200\n",
                     "scroll 0 -200\n"
                 ],
                 inputTokens: 900,
