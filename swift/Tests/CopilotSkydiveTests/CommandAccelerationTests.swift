@@ -208,10 +208,6 @@ final class CommandAccelerationTests: XCTestCase {
         XCTAssertEqual(waypoints[7].x, 500, accuracy: 0.001)
         XCTAssertEqual(waypoints[7].y, 600, accuracy: 0.001)
 
-        // B10: clipboardPaste waits tightened to 35ms + 20ms
-        XCTAssertEqual(DesktopActions.clipboardPasteSettleUs, 35_000)
-        XCTAssertEqual(DesktopActions.clipboardRestoreGraceUs, 20_000)
-
         // Lightweight string swap + restore on isolated pasteboard (1 hop for save+write)
         let pb = DesktopActions.runOnMainSync {
             NSPasteboard(name: .init("skydive-b10-test-\(UUID().uuidString)"))

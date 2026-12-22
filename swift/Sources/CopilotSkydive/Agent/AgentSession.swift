@@ -315,7 +315,7 @@ public final class AgentSession {
     /// Must stay 100% aligned with `SkydiveWire.supportedToolNames`.
     public nonisolated static let supportedToolNames: Set<String> = [
         "see_screen", "recall_screen", "zoom",
-        "click", "move", "type_text", "press_keys", "scroll",
+        "click", "move", "text", "press_keys", "scroll",
         "hold", "release",
         "read_clipboard", "write_clipboard",
         "open_app", "open_url", "list_windows", "focus_window", "wait",
@@ -336,49 +336,46 @@ public final class AgentSession {
         "highlight", "label", "style_answer", "show_card", "canvas"
     ]
 
-    /// Unconditional post-action observation tools (every non-overlay tool except `type_text`,
-    /// which only allows same-turn completion when `submit == true`).
-    /// Prefer calling `wireToolRequiresPostActionObservation(toolName:argumentsJSON:)` for the
-    /// complete unified physical rule.
+    /// Unconditional post-action observation tools (every non-overlay desktop/read tool).
     public nonisolated static let wireObservationTools: Set<String> =
-        supportedToolNames.subtracting(wireOverlayOnlyTools).subtracting(["type_text"])
+        supportedToolNames.subtracting(wireOverlayOnlyTools)
+
+    public nonisolated static func isReturnKey(_ keys: String?) -> Bool {
+        guard let raw = keys?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else { return false }
+        return raw == "return" || raw == "enter"
+    }
+
+    public nonisolated static func isReturnKeyCommand(toolName: String, argumentsJSON: String) -> Bool {
+        guard toolName == "press_keys",
+              let data = argumentsJSON.data(using: .utf8),
+              let args = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return false
+        }
+        return isReturnKey(args["keys"] as? String)
+    }
 
     /// Unified physical anti-premature-stop rule:
-    /// Only pure desktop overlay tools (`wireOverlayOnlyTools`) and explicit terminal submit
-    /// (`type_text` with `submit == true`, i.e. `type_submit`) may finish in the same turn with
-    /// `say` + `done`. Every other desktop/app/read action changes state or reads unseen output,
-    /// so same-turn `say`/`done` MUST be suppressed and a fresh screenshot returned to the model.
+    /// Only pure desktop overlay tools (`wireOverlayOnlyTools`) — or a same-turn `[click] + text + press return`
+    /// explicit submit batch — may finish in 1 turn with `say` + `done`. Standalone `text` (e.g. search box)
+    /// and all other desktop/read actions MUST suppress premature `say`/`done` and return a fresh screenshot.
     public nonisolated static func wireToolRequiresPostActionObservation(
         toolName: String,
         argumentsJSON: String
     ) -> Bool {
-        if wireOverlayOnlyTools.contains(toolName) {
-            return false
-        }
-        if toolName == "type_text",
-           let data = argumentsJSON.data(using: .utf8),
-           let args = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           (args["submit"] as? Bool) == true {
-            return false
-        }
-        return true
+        _ = argumentsJSON
+        return !wireOverlayOnlyTools.contains(toolName)
     }
 
     public nonisolated static func wireToolRequiresPostActionObservation(
         toolName: String,
         args: [String: Any]
     ) -> Bool {
-        if wireOverlayOnlyTools.contains(toolName) {
-            return false
-        }
-        if toolName == "type_text", (args["submit"] as? Bool) == true {
-            return false
-        }
-        return true
+        _ = args
+        return !wireOverlayOnlyTools.contains(toolName)
     }
     public static let wireInteractiveUIActionTools: Set<String> = [
         "open_app", "open_url", "focus_window",
-        "click", "type_text", "press_keys", "scroll", "move", "hold", "release"
+        "click", "text", "press_keys", "scroll", "move", "hold", "release"
     ]
     public static let wireCoordinateTargetTools: Set<String> = [
         "click", "move", "hold", "scroll"
@@ -412,6 +409,9 @@ public final class AgentSession {
         var doneSummary: String? = nil
         var observed = false
         var observedTools: [String] = []
+        var sawTextInBatch = false
+        var hasNonSubmitObservationInBatch = false
+        var endedWithTextReturnSubmit = false
         var appSwitched = false
         var batchFailed = false
         var batchTruncated = false
@@ -437,6 +437,9 @@ public final class AgentSession {
             doneSummary = nil
             observed = false
             observedTools.removeAll()
+            sawTextInBatch = false
+            hasNonSubmitObservationInBatch = false
+            endedWithTextReturnSubmit = false
             appSwitched = false
             batchFailed = false
             batchTruncated = false
@@ -1689,11 +1692,37 @@ public final class AgentSession {
                     continue
                 }
                 if Self.wireToolRequiresPostActionObservation(toolName: toolName, argumentsJSON: argsJSON) {
-                    wireState.observed = true
-                    if !wireState.observedTools.contains(toolName) {
-                        wireState.observedTools.append(toolName)
+                    if toolName == "text" {
+                        wireState.sawTextInBatch = true
+                        wireState.endedWithTextReturnSubmit = false
+                        wireState.observed = true
+                        if !wireState.observedTools.contains(toolName) {
+                            wireState.observedTools.append(toolName)
+                        }
+                        suppressIntermediateSayAndDone(order: "before_observation")
+                    } else if toolName == "click" {
+                        wireState.endedWithTextReturnSubmit = false
+                        wireState.observed = true
+                        if !wireState.observedTools.contains(toolName) {
+                            wireState.observedTools.append(toolName)
+                        }
+                        suppressIntermediateSayAndDone(order: "before_observation")
+                    } else if Self.isReturnKeyCommand(toolName: toolName, argumentsJSON: argsJSON),
+                              wireState.sawTextInBatch,
+                              !wireState.hasNonSubmitObservationInBatch {
+                        // Explicit `[click] + text + press return` submit batch: allow same-turn `say` + `done` completion!
+                        wireState.endedWithTextReturnSubmit = true
+                        wireState.observed = false
+                        wireState.observedTools.removeAll()
+                    } else {
+                        wireState.hasNonSubmitObservationInBatch = true
+                        wireState.endedWithTextReturnSubmit = false
+                        wireState.observed = true
+                        if !wireState.observedTools.contains(toolName) {
+                            wireState.observedTools.append(toolName)
+                        }
+                        suppressIntermediateSayAndDone(order: "before_observation")
                     }
-                    suppressIntermediateSayAndDone(order: "before_observation")
                 }
                 wireCommandSeq += 1
                 let callID = "wire_\(wireCommandSeq)"
@@ -2361,15 +2390,15 @@ public final class AgentSession {
     // MARK: - Native tool execution
 
     /// A3 batch-skip:
-    /// - When an input focus/typing step is immediately followed by `type_text` or `press_keys`,
+    /// - When an input focus/typing step is immediately followed by `text` or `press_keys`,
     ///   skip the 100ms intermediate post-action screenshot and use a 25ms focus settle.
     /// - When `hold` or `move` is immediately followed by `move` or `release` in the same batch
     ///   (e.g. `hold left x1 y1 -> move x2 y2 -> release` orthogonal drag), skip intermediate 100ms
     ///   screenshots and capture once after the final `release`.
     public nonisolated static func shouldSkipIntermediateCapture(for toolName: String, nextQueuedToolName: String?) -> Bool {
         guard let next = nextQueuedToolName else { return false }
-        if next == "type_text" || next == "press_keys" {
-            return toolName == "click" || toolName == "type_text" || toolName == "press_keys" || toolName == "focus_window"
+        if next == "text" || next == "press_keys" {
+            return toolName == "click" || toolName == "text" || toolName == "press_keys" || toolName == "focus_window"
         }
         if next == "move" || next == "release" {
             return toolName == "hold" || toolName == "move"
@@ -2422,7 +2451,9 @@ public final class AgentSession {
         var resultDict: [String: Any] = ["ok": true]
         var logScreenChanged: Bool? = nil
 
-        if Self.wireToolRequiresPostActionObservation(toolName: name, args: args) {
+        let partOfTerminalTextSubmit = wireState.endedWithTextReturnSubmit
+            && (name == "click" || name == "text" || (name == "press_keys" && Self.isReturnKey(args["keys"] as? String)))
+        if !partOfTerminalTextSubmit && Self.wireToolRequiresPostActionObservation(toolName: name, args: args) {
             wireState.observed = true
             if !wireState.observedTools.contains(name) {
                 wireState.observedTools.append(name)
@@ -2779,9 +2810,8 @@ public final class AgentSession {
                     "length": text.count
                 ]
 
-            case "type_text":
+            case "text":
                 let text = (args["text"] as? String) ?? ""
-                let submit = (args["submit"] as? Bool) ?? false
                 if guardObj.checkInterrupted() {
                     resultDict = [
                         "ok": false,
@@ -2795,18 +2825,26 @@ public final class AgentSession {
 
                 let releasedBeforeType = await releaseHeldInputsIfAnyAsync()
                 let beforeThumb = latestFrame?.thumbnail
-                let typedOK: Bool
-                if let hook = env.typeTextAction {
-                    typedOK = await hook(text, submit)
+                let typeResult: (ok: Bool, error: String?)
+                if let hook = env.textAction {
+                    typeResult = await hook(text)
                 } else {
-                    typedOK = await DesktopActions.typeTextAsync(text, submit: submit, guard: guardObj)
+                    typeResult = await DesktopActions.typeLiteralTextAsync(text, guard: guardObj)
                 }
-                if !typedOK {
-                    resultDict = [
-                        "ok": false,
-                        "interrupted": true,
-                        "reason": guardObj.interruptReason ?? "用户打断操作"
-                    ]
+                if !typeResult.ok {
+                    if let err = typeResult.error, err == "Oversized text command." {
+                        resultDict = [
+                            "ok": false,
+                            "error": err
+                        ]
+                    } else {
+                        resultDict = [
+                            "ok": false,
+                            "interrupted": true,
+                            "error": typeResult.error ?? guardObj.interruptReason ?? "用户打断操作",
+                            "reason": typeResult.error ?? guardObj.interruptReason ?? "用户打断操作"
+                        ]
+                    }
                     break
                 }
                 if skipIntermediateCapture {
@@ -2814,7 +2852,6 @@ public final class AgentSession {
                     var res: [String: Any] = [
                         "ok": true,
                         "typed_chars": text.count,
-                        "submitted": submit,
                         "batch_capture_skipped": true,
                         "frontmost_app": currentFrontmostApp().name
                     ]
@@ -2831,7 +2868,6 @@ public final class AgentSession {
                 var res: [String: Any] = [
                     "ok": true,
                     "typed_chars": text.count,
-                    "submitted": submit,
                     "screen_changed": changed,
                     "frontmost_app": currentFrontmostApp().name
                 ]
@@ -4204,7 +4240,7 @@ public final class AgentSession {
         }
         guard env.clickAction == nil
                 && env.pressKeysAction == nil
-                && env.typeTextAction == nil
+                && env.textAction == nil
                 && env.scrollAction == nil else {
             return
         }
@@ -4213,7 +4249,7 @@ public final class AgentSession {
 
     private static func isDesktopActionTool(_ name: String, args: [String: Any]) -> Bool {
         switch name {
-        case "click", "move", "hold", "release", "type_text", "press_keys", "scroll", "draw_shape", "open_app", "open_url":
+        case "click", "move", "hold", "release", "text", "press_keys", "scroll", "draw_shape", "open_app", "open_url":
             return true
         default:
             return false
@@ -4274,7 +4310,7 @@ public final class AgentSession {
         case "zoom": return "放大查看局部…"
         case "click":
             return "执行点击…"
-        case "type_text": return "输入文本…"
+        case "text": return "输入文本…"
         case "press_keys": return "快捷键 \(args["keys"] as? String ?? "")"
         case "move": return "移动鼠标指针"
         case "hold": return "按住 \(args["target"] as? String ?? "")"

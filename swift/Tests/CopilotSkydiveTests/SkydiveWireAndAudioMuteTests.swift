@@ -272,8 +272,8 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             "1. click 610 420 right\n",
             "click 320 240 double\n",
             "click 0.7 0.3 middle\n",
-            "type \"你好，\\\"Copilot\\\"\\n第二行\" submit=true\n",
-            "type_submit '会议纪要'\n",
+            "text \"你好，\\\"Copilot\\\"\\n第二行\"\n",
+            "text 会议纪要\n",
             "hotkey cmd+e\n",
             "press return\n",
             "scroll dy=-400 at=500,300\n",
@@ -329,17 +329,15 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         XCTAssertEqual(c3.args["y"] as? Double, 0.3)
         XCTAssertEqual(c3.args["button"] as? String, "middle")
 
-        // 4: type with Chinese, escaped quotes, \n, submit=true
+        // 4: text with Chinese, escaped quotes, \n
         let c4 = try XCTUnwrap(all[4].toolCall)
-        XCTAssertEqual(c4.toolName, "type_text")
+        XCTAssertEqual(c4.toolName, "text")
         XCTAssertEqual(c4.args["text"] as? String, "你好，\"Copilot\"\n第二行")
-        XCTAssertEqual(c4.args["submit"] as? Bool, true)
 
-        // 5: type_submit '会议纪要'
+        // 5: unquoted literal `text 会议纪要`
         let c5 = try XCTUnwrap(all[5].toolCall)
-        XCTAssertEqual(c5.toolName, "type_text")
+        XCTAssertEqual(c5.toolName, "text")
         XCTAssertEqual(c5.args["text"] as? String, "会议纪要")
-        XCTAssertEqual(c5.args["submit"] as? Bool, true)
 
         // 6 & 7: hotkey / press
         let c6 = try XCTUnwrap(all[6].toolCall)
@@ -1201,7 +1199,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
 
     @MainActor
     func testWireObservationGuardIncludesWaitReadMemoryAndTaskList() async throws {
-        // Unified physical rule: ONLY pure desktop overlays + `type_text(submit: true)` may finish in 1 turn.
+        // Unified physical rule: ONLY pure desktop overlays (and same-turn `text` + `press return` batch) may finish in 1 turn.
         let expectedOverlays: Set<String> = [
             "draw_shape", "eraser", "platter", "move_shapes", "scale_shapes",
             "copy_shapes", "paste_shapes", "undo_shape",
@@ -1212,7 +1210,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         XCTAssertEqual(AgentSession.wireOverlayOnlyTools, expectedOverlays)
         XCTAssertEqual(
             AgentSession.wireObservationTools,
-            AgentSession.supportedToolNames.subtracting(expectedOverlays).subtracting(["type_text"])
+            AgentSession.supportedToolNames.subtracting(expectedOverlays)
         )
         for overlay in expectedOverlays {
             XCTAssertFalse(
@@ -1220,13 +1218,9 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
                 "Pure overlay tool '\(overlay)' must be allowed to finish in 1 turn"
             )
         }
-        XCTAssertFalse(
-            AgentSession.wireToolRequiresPostActionObservation(toolName: "type_text", argumentsJSON: #"{"text":"hi","submit":true}"#),
-            "Explicit type_submit must be allowed to finish in 1 turn"
-        )
         XCTAssertTrue(
-            AgentSession.wireToolRequiresPostActionObservation(toolName: "type_text", argumentsJSON: #"{"text":"Zheng Niu","submit":false}"#),
-            "Non-submit type must require post-action observation so search dropdowns are inspected"
+            AgentSession.wireToolRequiresPostActionObservation(toolName: "text", argumentsJSON: #"{"text":"Zheng Niu"}"#),
+            "Standalone `text` must require post-action observation so search dropdowns are inspected"
         )
         for nonOverlay in AgentSession.wireObservationTools {
             XCTAssertTrue(
@@ -1304,7 +1298,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             "zoom": "zoom 0.25 0.25 0.5 0.5",
             "click": "click 0.5 0.5",
             "move": "move 0.4 0.3",
-            "type_text": "type \"hello world\" submit=true",
+            "text": "text \"hello world\"",
             "press_keys": "hotkey cmd+k",
             "scroll": "scroll dy=400 dx=0",
             "hold": "hold shift",
@@ -1364,6 +1358,23 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             SkydiveWireStreamParser.parseLine("drag 100 200 400 500")?.isExecutableTool ?? false,
             "`drag` must no longer parse as an executable Wire tool"
         )
+        // `type`, `type_submit`, and `type_text` are completely removed; unified onto `text <literal>`.
+        XCTAssertFalse(SkydiveWire.supportedToolNames.contains("type_text"))
+        XCTAssertFalse(AgentSession.supportedToolNames.contains("type_text"))
+        XCTAssertTrue(wirePrompt.contains("text <literal> (submit via `press return`)"))
+        XCTAssertFalse(wirePrompt.contains("type_submit"), "Prompt must not mention removed `type_submit`")
+        XCTAssertFalse(wirePrompt.contains("type \"t\""), "Prompt must not mention removed `type` verb")
+        XCTAssertFalse(wirePrompt.contains("pastes Unicode"), "Prompt must not mention clipboard paste for text entry")
+        for removedTypeLine in ["type \"hello\"", "type_submit \"hello\"", "type_text \"hello\""] {
+            XCTAssertFalse(
+                SkydiveWireStreamParser.parseLine(removedTypeLine)?.isExecutableTool ?? false,
+                "Removed verb '\(removedTypeLine)' must no longer parse as an executable Wire tool"
+            )
+        }
+        // Unquoted literal & consecutive internal spaces & paired quotes all parse cleanly through `text`
+        XCTAssertEqual(SkydiveWireStreamParser.parseLine("text 你好")?.toolCall?.args["text"] as? String, "你好")
+        XCTAssertEqual(SkydiveWireStreamParser.parseLine("text hello  world")?.toolCall?.args["text"] as? String, "hello  world")
+        XCTAssertEqual(SkydiveWireStreamParser.parseLine("text \"hello world\"")?.toolCall?.args["text"] as? String, "hello world")
         for forbidden in ["double_click", "right_click", "middle_click", "triple", "button", "count", "mod="] {
             XCTAssertFalse(wirePrompt.lowercased().contains(forbidden), "Wire prompt must not contain '\(forbidden)'")
         }
@@ -1992,7 +2003,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             actionGate: ActionGate(),
             captureFrameHook: { _ in freshFrame },
             testToolHook: { name, args in
-                if name == "type_text", (args["submit"] as? Bool) == true, failNextSubmit.get() {
+                if name == "text", failNextSubmit.get() {
                     return ["ok": false, "error": "input focus lost"]
                 }
                 return ["ok": true, "tool": name, "args_count": args.count, "screen_changed": true]
@@ -2015,10 +2026,10 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         XCTAssertTrue(afterT5[0].text.contains("dropped stale coordinate command"))
         XCTAssertFalse(afterT5[0].attachedImages.isEmpty, "Continuation must deliver fresh post-app-switch screenshot")
 
-        // 2. Failed terminal `type_submit` + `say` + `done` MUST force continuation so model can recover!
+        // 2. Failed terminal `text` + `press return` + `say` + `done` MUST force continuation so model can recover!
         failNextSubmit.set(true)
         session.dispatchEventForTesting(.responseCreated)
-        session.dispatchEventForTesting(.assistantTextDelta("type_submit \"测试发送\"\nsay \"已发送\"\ndone\n"))
+        session.dispatchEventForTesting(.assistantTextDelta("text 测试发送\npress return\nsay \"已发送\"\ndone\n"))
         session.dispatchEventForTesting(.responseDone)
 
         for _ in 0..<60 {
@@ -2030,9 +2041,9 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         XCTAssertTrue(afterFailure[1].text.contains("input focus lost"))
         failNextSubmit.set(false)
 
-        // 3. Terminal `type_submit` + bare `done` (no `say`, no `done "..."`) MUST force continuation!
+        // 3. Terminal `text` + `press return` + bare `done` (no `say`, no `done "..."`) MUST force continuation!
         session.dispatchEventForTesting(.responseCreated)
-        session.dispatchEventForTesting(.assistantTextDelta("type_submit \"You Meng\"\ndone\n"))
+        session.dispatchEventForTesting(.assistantTextDelta("text You Meng\npress return\ndone\n"))
         session.dispatchEventForTesting(.responseDone)
 
         for _ in 0..<60 {
@@ -2040,14 +2051,14 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             try await Task.sleep(nanoseconds: 20_000_000)
         }
         let afterT2 = await transport.userTexts
-        XCTAssertEqual(afterT2.count, 3, "type_submit + bare done MUST force continuation")
+        XCTAssertEqual(afterT2.count, 3, "text + press return + bare done MUST force continuation")
         XCTAssertTrue(afterT2[2].text.contains("You Meng"))
         XCTAssertEqual(session.wireIgnoredPrematureDoneCount, 2)
         XCTAssertEqual(session.wireIgnoredDoneAfterObservationCount, 1)
 
-        // 4. Unified physical guard: non-submit `type` + premature `say` + `done` MUST suppress `say`/`done` and force continuation!
+        // 4. Unified physical guard: standalone `text` (no `press return`) + premature `say` + `done` MUST suppress `say`/`done` and force continuation!
         session.dispatchEventForTesting(.responseCreated)
-        session.dispatchEventForTesting(.assistantTextDelta("type \"Zheng Niu\"\nsay \"我会查找 Zheng Niu。\"\ndone\n"))
+        session.dispatchEventForTesting(.assistantTextDelta("text Zheng Niu\nsay \"我会查找 Zheng Niu。\"\ndone\n"))
         session.dispatchEventForTesting(.responseDone)
 
         for _ in 0..<60 {
@@ -2055,8 +2066,8 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             try await Task.sleep(nanoseconds: 20_000_000)
         }
         let afterSearchType = await transport.userTexts
-        XCTAssertEqual(afterSearchType.count, 4, "Non-submit `type` + say + done MUST force continuation with fresh dropdown screenshot")
-        XCTAssertFalse(state.showAnswerPlatter, "Premature say after non-submit `type` must be suppressed")
+        XCTAssertEqual(afterSearchType.count, 4, "Standalone `text` + say + done MUST force continuation with fresh dropdown screenshot")
+        XCTAssertFalse(state.showAnswerPlatter, "Premature say after standalone `text` must be suppressed")
         XCTAssertEqual(state.streamingAnswer, "")
         XCTAssertEqual(session.wireIgnoredDoneAfterObservationCount, 2)
 
@@ -2070,13 +2081,13 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         XCTAssertTrue(state.showAnswerPlatter)
         XCTAssertEqual(state.streamingAnswer, "已画好圆并加标签")
 
-        // 5b. Explicit terminal `type_submit` + `say` + `done` finishes cleanly in 1 turn without looping!
+        // 5b. Explicit terminal `click` + `text` + `press return` + `say` + `done` finishes cleanly in 1 turn without looping!
         session.dispatchEventForTesting(.responseCreated)
-        session.dispatchEventForTesting(.assistantTextDelta("type_submit \"你好\"\nsay \"已发送消息\"\ndone\n"))
+        session.dispatchEventForTesting(.assistantTextDelta("click 640 660\ntext 你好\npress return\nsay \"已发送消息\"\ndone\n"))
         session.dispatchEventForTesting(.responseDone)
         try await Task.sleep(nanoseconds: 120_000_000)
         let afterConfirmedSubmit = await transport.userTexts
-        XCTAssertEqual(afterConfirmedSubmit.count, 4, "type_submit + say + done must finish cleanly in 1 turn without looping")
+        XCTAssertEqual(afterConfirmedSubmit.count, 4, "click + text + press return + say + done must finish cleanly in 1 turn without looping")
         XCTAssertEqual(state.streamingAnswer, "已发送消息")
 
         // Verify telemetry logged `wire.done_ignored_bare_after_ui_action`, `wire.done_ignored_after_batch_failure`, and `wire.done_ignored_after_observation`.
@@ -2790,11 +2801,12 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
     }
 
     @MainActor
-    func testBatchSkipAvoidsIntermediateCaptureOnClickThenTypeSubmit() async throws {
+    func testBatchSkipAvoidsIntermediateCaptureOnClickThenTextThenPressReturn() async throws {
         let captureCount = ThreadSafeBox<Int>(0)
         let sleepDurations = ThreadSafeBox<[UInt64]>([])
         let clicked = ThreadSafeBox<Int>(0)
-        let typed = ThreadSafeBox<[(String, Bool)]>([])
+        let typed = ThreadSafeBox<[String]>([])
+        let pressed = ThreadSafeBox<[String]>([])
 
         let frame = try makeCapturedFrame(width: 1000, height: 600, screenWidth: 1000, screenHeight: 600, thumbByte: 120)
         let transport = RecordingMockTransport()
@@ -2815,8 +2827,12 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
                 clicked.withLock { $0 += 1 }
             },
             frontmostAppHook: { ("Safari", "com.apple.Safari", 9001) },
-            typeTextActionHook: { text, submit in
-                typed.withLock { $0.append((text, submit)) }
+            textActionHook: { text in
+                typed.withLock { $0.append(text) }
+                return (true, nil)
+            },
+            pressKeysActionHook: { keys, _ in
+                pressed.withLock { $0.append(keys) }
                 return true
             },
             postActionSleepHook: { ns in
@@ -2832,10 +2848,10 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         }
         let capturesBeforeBatch = captureCount.withLock { $0 }
 
-        // Batched `click` + `type_submit` skips intermediate 100ms capture after click (uses 25ms settle),
-        // capturing fresh post-action screenshot ONCE after `type_submit`!
+        // Batched `click` + `text` + `press return` skips intermediate 100ms captures (uses 25ms settle),
+        // capturing fresh post-action screenshot ONCE after final `press return`!
         session.dispatchEventForTesting(.responseCreated)
-        session.dispatchEventForTesting(.assistantTextDelta("click 0.5 0.1\ntype_submit \"hello\"\n"))
+        session.dispatchEventForTesting(.assistantTextDelta("click 0.5 0.1\ntext hello\npress return\n"))
         session.dispatchEventForTesting(.responseDone)
         for _ in 0..<60 {
             if (await transport.userTexts).count >= 2 { break }
@@ -2843,13 +2859,13 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         }
 
         XCTAssertEqual(clicked.withLock { $0 }, 1)
-        XCTAssertEqual(typed.withLock { $0 }.first?.0, "hello")
-        XCTAssertEqual(typed.withLock { $0 }.first?.1, true)
-        XCTAssertEqual(captureCount.withLock { $0 } - capturesBeforeBatch, 1, "click + type_submit must capture only ONCE at batch end")
+        XCTAssertEqual(typed.withLock { $0 }, ["hello"])
+        XCTAssertEqual(pressed.withLock { $0 }, ["return"])
+        XCTAssertEqual(captureCount.withLock { $0 } - capturesBeforeBatch, 1, "click + text + press return must capture only ONCE at batch end")
         XCTAssertEqual(
             sleepDurations.withLock { $0 },
-            [AgentSession.batchFocusSettleNs, AgentSession.fastPostActionSettleNs],
-            "click before type_submit must use 25ms settle, followed by 100ms post-type settle"
+            [AgentSession.batchFocusSettleNs, AgentSession.batchFocusSettleNs, AgentSession.fastPostActionSettleNs],
+            "click and text before press return must use 25ms settle, followed by 100ms post-action settle"
         )
         let cont = (await transport.userTexts)[1].text
         XCTAssertTrue(cont.contains("\"batch_capture_skipped\":true"))
@@ -3220,9 +3236,9 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             dockCheckHook: { _ in false },
             clickActionHook: { _, _, _, _ in },
             frontmostAppHook: { ("Microsoft Teams", "com.microsoft.teams2", 500) },
-            typeTextActionHook: { text, _ in
+            textActionHook: { text in
                 typedTexts.withLock { $0.append(text) }
-                return true
+                return (true, nil)
             },
             postActionSleepHook: { _ in },
             symbolicShortcutHook: { name in
@@ -3367,16 +3383,16 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         let holdCont = (await transport.userTexts)[countBeforeHold].text
         XCTAssertTrue(holdCont.contains("[Held inputs active: modifier:shift"), "WIRE_RESULTS must warn about active held inputs: \(holdCont)")
 
-        // Typing auto-releases held modifier before typing text
+        // Typing via `text` auto-releases held modifier before typing text
         session.dispatchEventForTesting(.responseCreated)
-        session.dispatchEventForTesting(.assistantTextDelta("type \"safe\"\ndone\n"))
+        session.dispatchEventForTesting(.assistantTextDelta("text safe\ndone\n"))
         session.dispatchEventForTesting(.responseDone)
         for _ in 0..<60 {
             if !typedTexts.withLock({ $0 }).isEmpty { break }
             try await Task.sleep(nanoseconds: 15_000_000)
         }
         XCTAssertEqual(typedTexts.withLock { $0 }, ["safe"])
-        XCTAssertTrue(heldSet.withLock { $0 }.isEmpty, "type_text must auto-release held modifiers before typing")
+        XCTAssertTrue(heldSet.withLock { $0 }.isEmpty, "text must auto-release held modifiers before typing")
 
         // Explicit `hold cmd` + `release` round-trip
         session.dispatchEventForTesting(.responseCreated)
