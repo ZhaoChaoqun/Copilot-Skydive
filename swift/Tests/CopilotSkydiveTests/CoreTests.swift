@@ -293,13 +293,9 @@ final class CoreTests: XCTestCase {
         XCTAssertNil(cache.entry(for: 303))
     }
 
-    func testScreenCaptureDefaultFrameRateIs15FPSAndRestoresAfterFaceTracking() {
+    func testScreenCaptureDefaultFrameRateIs15FPS() {
         XCTAssertEqual(ScreenCaptureManager.defaultStreamFrameRate, 15)
-        XCTAssertEqual(ScreenCaptureManager.faceTrackingStreamFrameRate, 30)
         XCTAssertEqual(ScreenCaptureManager.shared.currentDesiredFrameRate, 15)
-        XCTAssertEqual(ScreenCaptureManager.resolvedStreamFrameRate(liveTrackingEnabled: false), 15)
-        XCTAssertEqual(ScreenCaptureManager.resolvedStreamFrameRate(liveTrackingEnabled: true, requestedFPS: 30), 30)
-        XCTAssertEqual(ScreenCaptureManager.resolvedStreamFrameRate(liveTrackingEnabled: true, requestedFPS: 6), 15)
     }
 
     func testFusedSinglePassCrosshairEncodingAndCleanCGImagePreservation() throws {

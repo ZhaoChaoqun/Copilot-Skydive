@@ -223,7 +223,8 @@ public enum AnswerPlatterLayout {
 
     /// Computes the AppKit `NSPanel` frame for `AnswerPlatterPanel`, anchored by default in the bottom
     /// subtitle zone (`bottomSubtitleInset` above `visibleFrame.minY`, horizontally centered, growing upward),
-    /// or preserving a user-dragged bottom-center anchor clamped cleanly inside `visibleFrame`.
+    /// at a model-specified `customCenterAnchorAppKit` (`say ... at=x,y` / `text1`), or preserving a
+    /// user-dragged bottom-center anchor — always clamped cleanly inside `visibleFrame`.
     public static func computePanelFrame(
         contentSize: CGSize,
         visibleFrame: CGRect,
@@ -231,18 +232,28 @@ public enum AnswerPlatterLayout {
         padTop: CGFloat = 14,
         padBottom: CGFloat = 32,
         bottomInset: CGFloat = AnswerPlatterLayout.bottomSubtitleInset,
-        customBottomCenterAnchor: CGPoint? = nil
+        customBottomCenterAnchor: CGPoint? = nil,
+        customCenterAnchorAppKit: CGPoint? = nil
     ) -> CGRect {
         let clampedW = min(max(contentSize.width, minWidth), maxWidth)
         let clampedH = min(max(contentSize.height, minHeight), maxHeight)
         let panelWidth = ceil(clampedW) + padX * 2
         let panelHeight = ceil(clampedH) + padTop + padBottom
 
-        let anchorX = customBottomCenterAnchor?.x ?? visibleFrame.midX
-        let anchorCapsuleBottomY = customBottomCenterAnchor?.y ?? (visibleFrame.minY + bottomInset)
-
-        let rawX = round(anchorX - panelWidth * 0.5)
-        let rawY = round(anchorCapsuleBottomY - padBottom)
+        let rawX: CGFloat
+        let rawY: CGFloat
+        if let dragAnchor = customBottomCenterAnchor {
+            rawX = round(dragAnchor.x - panelWidth * 0.5)
+            rawY = round(dragAnchor.y - padBottom)
+        } else if let centerAnchor = customCenterAnchorAppKit {
+            rawX = round(centerAnchor.x - panelWidth * 0.5)
+            rawY = round(centerAnchor.y - (clampedH * 0.5 + padBottom))
+        } else {
+            let anchorX = visibleFrame.midX
+            let anchorCapsuleBottomY = visibleFrame.minY + bottomInset
+            rawX = round(anchorX - panelWidth * 0.5)
+            rawY = round(anchorCapsuleBottomY - padBottom)
+        }
 
         let minX = visibleFrame.minX - padX + 8
         let maxX = max(minX, visibleFrame.maxX + padX - 8 - panelWidth)
@@ -258,18 +269,152 @@ public enum AnswerPlatterLayout {
     }
 }
 
-/// Coordinates the 3-subpanel Desktop Canvas architecture:
-/// 1. Full-screen 100% click-through `InkOverlayPanel` (screen highlights + click ripples)
-/// 2. Compact interactive `AnswerPlatterPanel` (bottom-subtitle fit-content streaming Markdown capsule)
-/// 3. Compact interactive `PinnedCardsPanel` (right-side floating triage/summary cards)
+// MARK: - InkTracking Per-Group Hover Close Hit-Tester (Pure & Unit-Testable)
+
+public enum InkCloseTarget: Equatable, Sendable {
+    case shapeGroup(key: String, shapeIDs: [UUID], bounds: CGRect)
+    case label(id: String, bounds: CGRect)
+
+    public var bounds: CGRect {
+        switch self {
+        case .shapeGroup(_, _, let b), .label(_, let b): return b
+        }
+    }
+
+    public var tooltip: String {
+        switch self {
+        case .shapeGroup: return "擦除此图形"
+        case .label: return "关闭此标签"
+        }
+    }
+}
+
+public enum InkCloseHitTester {
+    public static let closeButtonSize: CGFloat = 24
+    public static let hoverSlop: CGFloat = 16
+
+    public static func clusterKey(for shape: DrawnShape) -> String {
+        if let g = shape.group?.trimmingCharacters(in: .whitespacesAndNewlines), !g.isEmpty {
+            return "group:\(g.lowercased())"
+        }
+        if let sid = shape.shapeID?.trimmingCharacters(in: .whitespacesAndNewlines), !sid.isEmpty {
+            return "id:\(sid.lowercased())"
+        }
+        return "uuid:\(shape.id.uuidString.lowercased())"
+    }
+
+    public static func estimatedLabelBounds(
+        for label: FloatingLabel,
+        displayBounds: CGRect
+    ) -> CGRect {
+        let cx = displayBounds.minX + CGFloat(label.x) * displayBounds.width
+        let cy = displayBounds.minY + CGFloat(label.y) * displayBounds.height
+        let charCount = max(2, label.text.count)
+        let estW = min(max(72.0, CGFloat(charCount) * label.fontSize * 0.68 + 28.0), 420.0)
+        let estH = max(28.0, label.fontSize * 1.65 + 12.0)
+        let clampedX = min(max(displayBounds.minX + 52, cx), max(displayBounds.minX + 52, displayBounds.maxX - 52))
+        let clampedY = min(max(displayBounds.minY + 44, cy), max(displayBounds.minY + 44, displayBounds.maxY - 26))
+        return CGRect(x: clampedX - estW * 0.5, y: clampedY - estH * 0.5, width: estW, height: estH)
+    }
+
+    public static func closeButtonCenterCG(for bounds: CGRect, displayBounds: CGRect) -> CGPoint {
+        let half = closeButtonSize * 0.5
+        let rawX = bounds.maxX + 6
+        let rawY = bounds.minY - 6
+        let minX = displayBounds.minX + half + 6
+        let maxX = max(minX, displayBounds.maxX - half - 6)
+        let minY = displayBounds.minY + half + 30
+        let maxY = max(minY, displayBounds.maxY - half - 6)
+        return CGPoint(
+            x: min(max(rawX, minX), maxX),
+            y: min(max(rawY, minY), maxY)
+        )
+    }
+
+    public static func hitTest(
+        cursorCGPoint: CGPoint,
+        shapes: [DrawnShape],
+        labels: [FloatingLabel],
+        displayBounds: CGRect
+    ) -> InkCloseTarget? {
+        // 1. Prefer top-most floating labels
+        for label in labels.reversed() {
+            let bounds = estimatedLabelBounds(for: label, displayBounds: displayBounds)
+            let closeCenter = closeButtonCenterCG(for: bounds, displayBounds: displayBounds)
+            let closeRect = CGRect(
+                x: closeCenter.x - closeButtonSize * 0.75,
+                y: closeCenter.y - closeButtonSize * 0.75,
+                width: closeButtonSize * 1.5,
+                height: closeButtonSize * 1.5
+            )
+            if bounds.insetBy(dx: -hoverSlop, dy: -hoverSlop).contains(cursorCGPoint) || closeRect.contains(cursorCGPoint) {
+                return .label(id: label.id, bounds: bounds)
+            }
+        }
+
+        // 2. Cluster shapes by group / shapeID / single UUID (preserving z-order, most recent group wins)
+        var order: [String] = []
+        var groupedIDs: [String: [UUID]] = [:]
+        var groupedBounds: [String: CGRect] = [:]
+        for shape in shapes {
+            let key = clusterKey(for: shape)
+            if groupedIDs[key] == nil {
+                order.append(key)
+                groupedIDs[key] = [shape.id]
+                groupedBounds[key] = shape.screenBounds
+            } else {
+                groupedIDs[key]?.append(shape.id)
+                if let prev = groupedBounds[key] {
+                    groupedBounds[key] = prev.union(shape.screenBounds)
+                }
+            }
+        }
+
+        for key in order.reversed() {
+            guard let ids = groupedIDs[key], let bounds = groupedBounds[key] else { continue }
+            let closeCenter = closeButtonCenterCG(for: bounds, displayBounds: displayBounds)
+            let closeRect = CGRect(
+                x: closeCenter.x - closeButtonSize * 0.75,
+                y: closeCenter.y - closeButtonSize * 0.75,
+                width: closeButtonSize * 1.5,
+                height: closeButtonSize * 1.5
+            )
+            if bounds.insetBy(dx: -hoverSlop, dy: -hoverSlop).contains(cursorCGPoint) || closeRect.contains(cursorCGPoint) {
+                return .shapeGroup(key: key, shapeIDs: ids, bounds: bounds)
+            }
+        }
+        return nil
+    }
+}
+
+@MainActor
+private final class InkCloseHoverModel: ObservableObject {
+    @Published var target: InkCloseTarget? = nil
+    @Published var isHoveringButton: Bool = false
+}
+
+/// Coordinates the full native Desktop Canvas overlay system:
+/// 1. Full-screen 100% click-through `InkOverlayPanel` (vector annotations, freehand `.pen` ink, labels, ripples)
+/// 2. Lightweight interactive 24×24pt `InkClosePanel` (hover-revealed per-group/per-label `×` eraser)
+/// 3. Interactive draggable `GlassPlatter` Liquid Glass backing containers
+/// 4. Standalone translucent Liquid Glass whiteboard windows (`FloatingCanvasWindow`)
+/// 5. Compact interactive `AnswerPlatterPanel` (`text1`-style dot-reveal streaming caption pill with free `at=x,y`)
+/// 6. Compact interactive `PinnedCardsPanel` (right-side floating summary cards)
 @MainActor
 public final class DesktopCanvasPanelController {
     private let state: AppState
     private let geometry: CanvasGeometryModel
 
     private let inkOverlayPanel: InkOverlayPanel
+    private let inkClosePanel: InteractiveOverlayPanel
+    private let inkCloseModel = InkCloseHoverModel()
     private let answerPlatterPanel: InteractiveOverlayPanel
     private let pinnedCardsPanel: InteractiveOverlayPanel
+
+    private var platterPanels: [String: InteractiveOverlayPanel] = [:]
+    private var platterMoveObservers: [String: NSObjectProtocol] = [:]
+    private var canvasPanels: [String: (panel: InteractiveOverlayPanel, geometry: CanvasGeometryModel)] = [:]
+    private var canvasMoveObservers: [String: NSObjectProtocol] = [:]
 
     private var cancellables = Set<AnyCancellable>()
     private var isShown: Bool = false
@@ -287,6 +432,10 @@ public final class DesktopCanvasPanelController {
     private var lastScheduledAnswerSignature: String = ""
     private var workspaceActivationObserver: NSObjectProtocol? = nil
     private var answerPanelMoveObserver: NSObjectProtocol? = nil
+
+    private var globalMouseMonitor: Any? = nil
+    private var localMouseMonitor: Any? = nil
+    private var inkCloseHideTask: Task<Void, Never>? = nil
 
     internal enum Metrics {
         static let padX: CGFloat = 26
@@ -329,6 +478,17 @@ public final class DesktopCanvasPanelController {
         let inkHost = NSHostingView(rootView: InkOverlayCanvasView(state: state, geometry: geometry))
         Self.attach(hostingView: inkHost, to: inkPanel)
         self.inkOverlayPanel = inkPanel
+
+        // 1b. Lightweight 24×24pt interactive InkClosePanel (hover-revealed per-group/label close button)
+        let closePanel = InteractiveOverlayPanel(
+            contentRect: NSRect(x: 0, y: 0, width: InkCloseHitTester.closeButtonSize, height: InkCloseHitTester.closeButtonSize),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        Self.configureBasePanel(closePanel, ignoresMouseEvents: false, movableByBackground: false)
+        closePanel.level = NSWindow.Level(rawValue: Self.canvasLevel.rawValue + 1)
+        self.inkClosePanel = closePanel
 
         // 2. Interactive AnswerPlatterPanel (starts compact fit-content instead of full-width bar)
         let initialAnswerSize = CGSize(
@@ -397,6 +557,27 @@ public final class DesktopCanvasPanelController {
         )
         Self.attach(hostingView: cardsHost, to: cardsPanel)
 
+        let closeHost = NSHostingView(
+            rootView: InkCloseButtonView(
+                model: inkCloseModel,
+                onHoverButton: { [weak self] hovering in
+                    Task { @MainActor [weak self] in
+                        self?.handleInkCloseButtonHover(hovering)
+                    }
+                },
+                onDismiss: { [weak self] in
+                    Task { @MainActor [weak self] in
+                        self?.performInkCloseDismiss()
+                    }
+                }
+            )
+        )
+        Self.attach(hostingView: closeHost, to: inkClosePanel)
+
+        if state.activeExternalAppPID == nil {
+            state.activeExternalAppPID = resolveCurrentExternalAppPID()
+        }
+
         bindState()
         installObservers()
         updateAllFrames(animated: false)
@@ -404,10 +585,23 @@ public final class DesktopCanvasPanelController {
 
     deinit {
         autoDismissTask?.cancel()
+        inkCloseHideTask?.cancel()
+        if let monitor = globalMouseMonitor {
+            NSEvent.removeMonitor(monitor)
+        }
+        if let monitor = localMouseMonitor {
+            NSEvent.removeMonitor(monitor)
+        }
         if let token = workspaceActivationObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(token)
         }
         if let token = answerPanelMoveObserver {
+            NotificationCenter.default.removeObserver(token)
+        }
+        for token in platterMoveObservers.values {
+            NotificationCenter.default.removeObserver(token)
+        }
+        for token in canvasMoveObservers.values {
             NotificationCenter.default.removeObserver(token)
         }
     }
@@ -415,13 +609,20 @@ public final class DesktopCanvasPanelController {
     public func show() {
         isShown = true
         updateScreenGeometry()
+        if state.activeExternalAppPID == nil {
+            state.activeExternalAppPID = resolveCurrentExternalAppPID()
+        }
         applyOverlaySharingType(to: inkOverlayPanel)
+        applyOverlaySharingType(to: inkClosePanel)
         applyOverlaySharingType(to: answerPlatterPanel)
         applyOverlaySharingType(to: pinnedCardsPanel)
 
         inkOverlayPanel.orderFrontRegardless()
+        syncGlassPlatterPanels()
+        syncFloatingCanvasPanels()
         syncAnswerPanelVisibility(animated: false)
         syncCardsPanelVisibility(animated: false)
+        syncInkCloseMonitor()
     }
 
     public func hide() {
@@ -431,10 +632,18 @@ public final class DesktopCanvasPanelController {
         userDraggedAnswerAnchor = nil
         lastScheduledAnswerSignature = ""
         isHoveringAnswerPlatter = false
+        stopInkCloseMonitor()
+        hideInkClosePanelImmediately()
         inkOverlayPanel.orderOut(nil)
         answerPlatterPanel.orderOut(nil)
         answerPlatterPanel.alphaValue = 1.0
         pinnedCardsPanel.orderOut(nil)
+        for panel in platterPanels.values {
+            panel.orderOut(nil)
+        }
+        for entry in canvasPanels.values {
+            entry.panel.orderOut(nil)
+        }
     }
 
     // MARK: - Panel Setup Helpers
@@ -479,6 +688,8 @@ public final class DesktopCanvasPanelController {
             state.$answerFontSize.map { _ in () }.eraseToAnyPublisher(),
             state.$answerTextColor.map { _ in () }.eraseToAnyPublisher(),
             state.$answerBold.map { _ in () }.eraseToAnyPublisher(),
+            state.$answerCustomAnchor.map { _ in () }.eraseToAnyPublisher(),
+            state.$answerBackingStyle.map { _ in () }.eraseToAnyPublisher(),
             state.$isExpanded.map { _ in () }.eraseToAnyPublisher(),
             state.$isTextComposing.map { _ in () }.eraseToAnyPublisher(),
             state.$phase.map { _ in () }.eraseToAnyPublisher()
@@ -489,6 +700,37 @@ public final class DesktopCanvasPanelController {
             }
         }
         .store(in: &cancellables)
+
+        Publishers.MergeMany(
+            state.$glassPlatters.map { _ in () }.eraseToAnyPublisher(),
+            state.$activeExternalAppPID.map { _ in () }.eraseToAnyPublisher()
+        )
+        .sink { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.syncGlassPlatterPanels()
+                self?.syncInkCloseMonitor()
+            }
+        }
+        .store(in: &cancellables)
+
+        Publishers.Merge(
+            state.$drawnShapes.map { _ in () }.eraseToAnyPublisher(),
+            state.$floatingLabels.map { _ in () }.eraseToAnyPublisher()
+        )
+        .sink { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.syncInkCloseMonitor()
+            }
+        }
+        .store(in: &cancellables)
+
+        state.$floatingCanvases
+            .sink { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.syncFloatingCanvasPanels()
+                }
+            }
+            .store(in: &cancellables)
 
         state.$pinnedCards
             .sink { [weak self] _ in
@@ -681,6 +923,15 @@ public final class DesktopCanvasPanelController {
     }
 
     private func handleExternalAppActivation(pid: pid_t, bundleID: String?, name: String?) {
+        // 1. Update `windowAtAttachment` active external PID for all attached shapes/labels/platters.
+        if pid > 0 && !ExternalAppTracker.shared.isSelfApp(pid: pid, bundleID: bundleID, name: name) {
+            if state.activeExternalAppPID != pid {
+                state.activeExternalAppPID = pid
+            }
+            hideInkClosePanelImmediately()
+        }
+
+        // 2. Gracefully auto-hide finished Answer Platter when switching to another app.
         guard shouldShowAnswerPlatter() else { return }
         if state.isStreamingAnswer {
             if !ExternalAppTracker.shared.isSelfApp(pid: pid, bundleID: bundleID, name: name) {
@@ -832,6 +1083,7 @@ public final class DesktopCanvasPanelController {
 
     private func layoutAnswerPanel(animated: Bool) {
         let visible = activeScreen()?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1512, height: 940)
+        let customCenterAppKit: CGPoint? = state.answerCustomAnchor.map { cgPointToAppKit($0) }
         let targetFrame = AnswerPlatterLayout.computePanelFrame(
             contentSize: measuredAnswerContentSize,
             visibleFrame: visible,
@@ -839,12 +1091,330 @@ public final class DesktopCanvasPanelController {
             padTop: Metrics.padTop,
             padBottom: Metrics.padBottom,
             bottomInset: Metrics.answerBottomInset,
-            customBottomCenterAnchor: userDraggedAnswerAnchor
+            customBottomCenterAnchor: userDraggedAnswerAnchor,
+            customCenterAnchorAppKit: customCenterAppKit
         )
 
         programmaticAnswerMoveDepth += 1
         applyFrame(targetFrame, to: answerPlatterPanel, animated: animated) { [weak self] in
             self?.programmaticAnswerMoveDepth = max(0, (self?.programmaticAnswerMoveDepth ?? 1) - 1)
+        }
+    }
+
+    // MARK: - InkTracking Hover Close Panel (`InkClosePanel`)
+
+    private func syncInkCloseMonitor() {
+        let hasTargets = isShown && (!state.visibleDesktopShapes.isEmpty || !state.visibleDesktopLabels.isEmpty)
+        if hasTargets {
+            startInkCloseMonitorIfNeeded()
+        } else {
+            stopInkCloseMonitor()
+            hideInkClosePanelImmediately()
+        }
+    }
+
+    private func startInkCloseMonitorIfNeeded() {
+        guard globalMouseMonitor == nil, localMouseMonitor == nil else { return }
+        globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved]) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.evaluateInkCloseHoverAtCurrentCursor()
+            }
+        }
+        localMouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved]) { [weak self] event in
+            Task { @MainActor [weak self] in
+                self?.evaluateInkCloseHoverAtCurrentCursor()
+            }
+            return event
+        }
+    }
+
+    private func stopInkCloseMonitor() {
+        if let monitor = globalMouseMonitor {
+            NSEvent.removeMonitor(monitor)
+            globalMouseMonitor = nil
+        }
+        if let monitor = localMouseMonitor {
+            NSEvent.removeMonitor(monitor)
+            localMouseMonitor = nil
+        }
+    }
+
+    private func evaluateInkCloseHoverAtCurrentCursor() {
+        guard isShown else { return }
+        let shapes = state.visibleDesktopShapes
+        let labels = state.visibleDesktopLabels
+        guard !shapes.isEmpty || !labels.isEmpty else {
+            hideInkClosePanelImmediately()
+            return
+        }
+        if inkCloseModel.isHoveringButton {
+            inkCloseHideTask?.cancel()
+            return
+        }
+
+        let appKitMouse = NSEvent.mouseLocation
+        let primaryHeight = NSScreen.screens.first?.frame.height ?? (NSScreen.main?.frame.height ?? 900)
+        let cursorCG = CGPoint(x: appKitMouse.x, y: primaryHeight - appKitMouse.y)
+
+        let screenBoundsCG = CGRect(
+            x: geometry.panelFrame.minX,
+            y: primaryHeight - geometry.panelFrame.maxY,
+            width: geometry.panelFrame.width,
+            height: geometry.panelFrame.height
+        )
+
+        if let hit = InkCloseHitTester.hitTest(
+            cursorCGPoint: cursorCG,
+            shapes: shapes,
+            labels: labels,
+            displayBounds: screenBoundsCG
+        ) {
+            inkCloseHideTask?.cancel()
+            inkCloseHideTask = nil
+            inkCloseModel.target = hit
+            let centerCG = InkCloseHitTester.closeButtonCenterCG(for: hit.bounds, displayBounds: screenBoundsCG)
+            let centerAppKit = CGPoint(x: centerCG.x, y: primaryHeight - centerCG.y)
+            let sz = InkCloseHitTester.closeButtonSize
+            let frame = NSRect(x: round(centerAppKit.x - sz * 0.5), y: round(centerAppKit.y - sz * 0.5), width: sz, height: sz)
+            inkClosePanel.setFrame(frame, display: true)
+            if !inkClosePanel.isVisible {
+                inkClosePanel.alphaValue = 0.0
+                applyOverlaySharingType(to: inkClosePanel)
+                inkClosePanel.orderFrontRegardless()
+                NSAnimationContext.runAnimationGroup { ctx in
+                    ctx.duration = 0.14
+                    inkClosePanel.animator().alphaValue = 1.0
+                }
+            } else if inkClosePanel.alphaValue < 0.99 {
+                inkClosePanel.alphaValue = 1.0
+            }
+        } else if inkClosePanel.isVisible && inkCloseHideTask == nil {
+            scheduleInkCloseHide()
+        }
+    }
+
+    private func handleInkCloseButtonHover(_ hovering: Bool) {
+        inkCloseModel.isHoveringButton = hovering
+        if hovering {
+            inkCloseHideTask?.cancel()
+            inkCloseHideTask = nil
+        } else {
+            scheduleInkCloseHide()
+        }
+    }
+
+    private func scheduleInkCloseHide() {
+        inkCloseHideTask?.cancel()
+        inkCloseHideTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 220_000_000)
+            guard let self, !Task.isCancelled, !self.inkCloseModel.isHoveringButton else { return }
+            NSAnimationContext.runAnimationGroup({ ctx in
+                ctx.duration = 0.14
+                self.inkClosePanel.animator().alphaValue = 0.0
+            }, completionHandler: { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self, !self.inkCloseModel.isHoveringButton else { return }
+                    self.inkClosePanel.orderOut(nil)
+                    self.inkClosePanel.alphaValue = 1.0
+                    self.inkCloseModel.target = nil
+                }
+            })
+        }
+    }
+
+    private func hideInkClosePanelImmediately() {
+        inkCloseHideTask?.cancel()
+        inkCloseHideTask = nil
+        inkCloseModel.isHoveringButton = false
+        inkCloseModel.target = nil
+        if inkClosePanel.isVisible {
+            inkClosePanel.orderOut(nil)
+            inkClosePanel.alphaValue = 1.0
+        }
+    }
+
+    private func performInkCloseDismiss() {
+        guard let target = inkCloseModel.target else { return }
+        switch target {
+        case .shapeGroup(_, let ids, _):
+            state.removeShapes(ids: Set(ids))
+        case .label(let id, _):
+            _ = state.removeFloatingLabel(id: id)
+        }
+        hideInkClosePanelImmediately()
+    }
+
+    // MARK: - Draggable Liquid Glass Backing Platters (`platter`)
+
+    private func cgRectToAppKit(_ cgRect: CGRect) -> NSRect {
+        let primaryHeight = NSScreen.screens.first?.frame.height ?? (NSScreen.main?.frame.height ?? 900)
+        return NSRect(
+            x: cgRect.minX,
+            y: primaryHeight - cgRect.maxY,
+            width: cgRect.width,
+            height: cgRect.height
+        )
+    }
+
+    private func appKitRectToCG(_ appKitRect: NSRect) -> CGRect {
+        let primaryHeight = NSScreen.screens.first?.frame.height ?? (NSScreen.main?.frame.height ?? 900)
+        return CGRect(
+            x: appKitRect.minX,
+            y: primaryHeight - appKitRect.maxY,
+            width: appKitRect.width,
+            height: appKitRect.height
+        )
+    }
+
+    private func syncGlassPlatterPanels() {
+        guard isShown else {
+            for panel in platterPanels.values { panel.orderOut(nil) }
+            return
+        }
+        let visible = state.visibleDesktopPlatters
+        let visibleIDs = Set(visible.map(\.id))
+
+        for (id, panel) in platterPanels where !visibleIDs.contains(id) {
+            panel.orderOut(nil)
+            if let obs = platterMoveObservers.removeValue(forKey: id) {
+                NotificationCenter.default.removeObserver(obs)
+            }
+            platterPanels.removeValue(forKey: id)
+        }
+
+        for platter in visible {
+            let targetFrame = cgRectToAppKit(platter.screenRect)
+            if let existing = platterPanels[platter.id] {
+                if abs(existing.frame.width - targetFrame.width) > 1.0
+                    || abs(existing.frame.height - targetFrame.height) > 1.0
+                    || abs(existing.frame.minX - targetFrame.minX) > 1.0
+                    || abs(existing.frame.minY - targetFrame.minY) > 1.0 {
+                    existing.setFrame(targetFrame, display: true)
+                }
+                if !existing.isVisible {
+                    applyOverlaySharingType(to: existing)
+                    existing.orderFrontRegardless()
+                }
+            } else {
+                let panel = InteractiveOverlayPanel(
+                    contentRect: targetFrame,
+                    styleMask: [.borderless, .nonactivatingPanel],
+                    backing: .buffered,
+                    defer: false
+                )
+                Self.configureBasePanel(panel, ignoresMouseEvents: false, movableByBackground: true)
+                panel.level = NSWindow.Level(rawValue: Self.canvasLevel.rawValue - 1)
+                let platterID = platter.id
+                let host = NSHostingView(
+                    rootView: GlassPlatterPanelView(
+                        state: state,
+                        platterID: platterID,
+                        onClose: { [weak self] in
+                            _ = self?.state.removeGlassPlatter(id: platterID)
+                        }
+                    )
+                )
+                Self.attach(hostingView: host, to: panel)
+                platterPanels[platterID] = panel
+                platterMoveObservers[platterID] = NotificationCenter.default.addObserver(
+                    forName: NSWindow.didMoveNotification,
+                    object: panel,
+                    queue: .main
+                ) { [weak self] _ in
+                    Task { @MainActor [weak self] in
+                        guard let self,
+                              let movedPanel = self.platterPanels[platterID],
+                              (NSEvent.pressedMouseButtons & 1) != 0 else { return }
+                        let newCG = self.appKitRectToCG(movedPanel.frame)
+                        self.state.moveGlassPlatter(id: platterID, toScreenOrigin: newCG.origin)
+                    }
+                }
+                applyOverlaySharingType(to: panel)
+                panel.orderFrontRegardless()
+            }
+        }
+    }
+
+    // MARK: - Standalone Floating Whiteboard Canvases (`canvas` / `canvas.list`)
+
+    private func syncFloatingCanvasPanels() {
+        guard isShown else {
+            for entry in canvasPanels.values { entry.panel.orderOut(nil) }
+            return
+        }
+        let boards = state.floatingCanvases
+        let activeIDs = Set(boards.map(\.id))
+
+        for (id, entry) in canvasPanels where !activeIDs.contains(id) {
+            entry.panel.orderOut(nil)
+            if let obs = canvasMoveObservers.removeValue(forKey: id) {
+                NotificationCenter.default.removeObserver(obs)
+            }
+            canvasPanels.removeValue(forKey: id)
+        }
+
+        let primaryHeight = NSScreen.screens.first?.frame.height ?? (NSScreen.main?.frame.height ?? 900)
+        for board in boards {
+            let targetFrame = cgRectToAppKit(board.screenRect)
+            if let existing = canvasPanels[board.id] {
+                if abs(existing.panel.frame.width - targetFrame.width) > 1.0
+                    || abs(existing.panel.frame.height - targetFrame.height) > 1.0
+                    || abs(existing.panel.frame.minX - targetFrame.minX) > 1.0
+                    || abs(existing.panel.frame.minY - targetFrame.minY) > 1.0 {
+                    existing.panel.setFrame(targetFrame, display: true)
+                    existing.geometry.update(panelFrame: targetFrame, primaryScreenHeight: primaryHeight)
+                }
+                if !existing.panel.isVisible {
+                    applyOverlaySharingType(to: existing.panel)
+                    existing.panel.orderFrontRegardless()
+                }
+            } else {
+                let panel = InteractiveOverlayPanel(
+                    contentRect: targetFrame,
+                    styleMask: [.borderless, .nonactivatingPanel],
+                    backing: .buffered,
+                    defer: false
+                )
+                Self.configureBasePanel(panel, ignoresMouseEvents: false, movableByBackground: true)
+                panel.level = Self.canvasLevel
+                let localGeo = CanvasGeometryModel(panelFrame: targetFrame, primaryScreenHeight: primaryHeight)
+                let boardID = board.id
+                let host = NSHostingView(
+                    rootView: FloatingCanvasWindowView(
+                        state: state,
+                        canvasID: boardID,
+                        geometry: localGeo,
+                        onClear: { [weak self] in
+                            guard let self else { return }
+                            let ids = Set(self.state.shapes(forCanvas: boardID).map(\.id))
+                            self.state.removeShapes(ids: ids)
+                            self.state.clearFloatingLabels(canvasID: boardID)
+                            self.state.clearGlassPlatters(canvasID: boardID)
+                        },
+                        onClose: { [weak self] in
+                            _ = self?.state.closeFloatingCanvas(id: boardID)
+                        }
+                    )
+                )
+                Self.attach(hostingView: host, to: panel)
+                canvasPanels[boardID] = (panel, localGeo)
+                canvasMoveObservers[boardID] = NotificationCenter.default.addObserver(
+                    forName: NSWindow.didMoveNotification,
+                    object: panel,
+                    queue: .main
+                ) { [weak self] _ in
+                    Task { @MainActor [weak self] in
+                        guard let self,
+                              let entry = self.canvasPanels[boardID],
+                              (NSEvent.pressedMouseButtons & 1) != 0 else { return }
+                        let ph = NSScreen.screens.first?.frame.height ?? (NSScreen.main?.frame.height ?? 900)
+                        entry.geometry.update(panelFrame: entry.panel.frame, primaryScreenHeight: ph)
+                        self.state.moveFloatingCanvas(id: boardID, toScreenRect: self.appKitRectToCG(entry.panel.frame))
+                    }
+                }
+                applyOverlaySharingType(to: panel)
+                panel.orderFrontRegardless()
+            }
         }
     }
 
@@ -908,12 +1478,14 @@ private struct InkOverlayCanvasView: View {
 
     var body: some View {
         let canvasSize = geometry.panelFrame.size
+        let desktopShapes = state.visibleDesktopShapes
+        let desktopLabels = state.visibleDesktopLabels
         ZStack(alignment: .topLeading) {
             Color.clear
 
-            // Drawn ink shapes group + transient dashed selection marquee during `scale_shapes` / `move_shapes`
+            // Drawn ink shapes group + transient dashed marching-ants marquee during `scale_shapes` / `move_shapes` / `paste_shapes`
             ZStack(alignment: .topLeading) {
-                ForEach(state.drawnShapes) { shape in
+                ForEach(desktopShapes) { shape in
                     let isTargeted = visibleMarquee.map { $0.targetShapeIDs?.contains(shape.id) ?? true } ?? false
                     DrawnShapeOverlayView(
                         shape: shape,
@@ -933,6 +1505,7 @@ private struct InkOverlayCanvasView: View {
                 }
             }
             .frame(width: canvasSize.width, height: canvasSize.height, alignment: .topLeading)
+            .animation(.easeInOut(duration: 0.16), value: state.activeExternalAppPID)
             .onChange(of: state.activeShapeMarquee) { _, newValue in
                 handleMarqueeChange(newValue, canvasSize: canvasSize)
             }
@@ -952,9 +1525,10 @@ private struct InkOverlayCanvasView: View {
                     .position(x: localPt.x, y: localPt.y)
             }
 
-            ForEach(state.floatingLabels) { label in
+            ForEach(desktopLabels) { label in
                 FloatingLabelBadgeView(label: label, canvasSize: canvasSize)
             }
+            .animation(.easeInOut(duration: 0.16), value: state.activeExternalAppPID)
         }
         .frame(width: canvasSize.width, height: canvasSize.height)
         .ignoresSafeArea()
@@ -1003,57 +1577,107 @@ private struct InkOverlayCanvasView: View {
     }
 }
 
-/// Sleek dark high-contrast rounded pill label anchored at normalized screen coordinates,
-/// safely clamped below the macOS menu bar (~42pt top inset) so FaceTime/video head labels stay visible.
+/// Original ChatGPT Skydive floating label renderer:
+/// - Default `bg=off`: borderless crisp SF Pro typography with subtle dual-layer contrast shadow
+///   (matches original Photo Booth `Ryan 0` / `Luke 0` aesthetic over both bright and dark windows)
+/// - Optional `bg=glass` (translucent Liquid Glass pill) and `bg=dark` (high-contrast dark pill)
+/// - Supports all 11 Apple typography styles (`LabelFontStyle`), `emphasized`, and inline `[[sf:<name>]]` symbols.
 private struct FloatingLabelBadgeView: View {
     @Environment(\.colorScheme) private var colorScheme
     let label: FloatingLabel
     let canvasSize: CGSize
+    var clampToDesktopInsets: Bool = true
 
     private var usesLightBacking: Bool {
         AnswerStyleResolver.backingTone(for: label.color) == .lightHighContrast
     }
 
+    private var resolvedFontWeight: Font.Weight {
+        if let style = label.fontStyle {
+            return style.fontWeight(emphasized: label.emphasized)
+        }
+        return label.emphasized ? .bold : .semibold
+    }
+
     var body: some View {
         let palette = GlassPalette(colorScheme)
         let textColor = AnswerStyleResolver.resolveSwiftUIColor(label.color, palette: palette)
-        let backing = usesLightBacking
-            ? Color.white.opacity(0.94)
-            : Color(red: 0.06, green: 0.07, blue: 0.09).opacity(0.92)
-        let border = usesLightBacking
-            ? Color.black.opacity(0.14)
-            : Color.white.opacity(0.16)
+        let isBlackText = (label.color?.lowercased() == "black")
 
         let rawX = CGFloat(label.x) * canvasSize.width
         let rawY = CGFloat(label.y) * canvasSize.height
-        let clampedX = min(max(52, rawX), max(52, canvasSize.width - 52))
-        let clampedY = min(max(44, rawY), max(44, canvasSize.height - 26))
+        let clampedX = clampToDesktopInsets
+            ? min(max(44, rawX), max(44, canvasSize.width - 44))
+            : min(max(24, rawX), max(24, canvasSize.width - 24))
+        let clampedY = clampToDesktopInsets
+            ? min(max(42, rawY), max(42, canvasSize.height - 24))
+            : min(max(20, rawY), max(20, canvasSize.height - 20))
 
-        Text(label.text)
-            .font(.system(size: label.fontSize, weight: .bold, design: .rounded))
+        let richText = SFSymbolRichText.renderText(label.text)
+            .font(.system(size: label.fontSize, weight: resolvedFontWeight, design: .default))
             .foregroundStyle(textColor)
-            .lineLimit(2)
+            .lineLimit(3)
             .multilineTextAlignment(.center)
-            .padding(.horizontal, label.fontSize >= 28 ? 18 : 13)
-            .padding(.vertical, label.fontSize >= 28 ? 8 : 6)
-            .background(
-                Capsule(style: .continuous)
-                    .fill(backing)
-            )
-            .overlay(
-                Capsule(style: .continuous)
-                    .strokeBorder(border, lineWidth: 0.85)
-            )
-            .shadow(color: Color.black.opacity(0.32), radius: 10, x: 0, y: 4)
-            .fixedSize()
-            .position(x: clampedX, y: clampedY)
-            .animation(.spring(response: 0.28, dampingFraction: 0.82), value: label.fontSize)
-            .animation(.spring(response: 0.28, dampingFraction: 0.82), value: label.color)
-            .animation(.spring(response: 0.24, dampingFraction: 0.84), value: label.text)
+
+        Group {
+            switch label.backing {
+            case .off:
+                richText
+                    .shadow(
+                        color: isBlackText ? Color.white.opacity(0.85) : Color.black.opacity(0.68),
+                        radius: 1.4,
+                        x: 0,
+                        y: 0.8
+                    )
+                    .shadow(
+                        color: isBlackText ? Color.white.opacity(0.45) : Color.black.opacity(0.42),
+                        radius: 5.5,
+                        x: 0,
+                        y: 2.0
+                    )
+
+            case .glass:
+                richText
+                    .padding(.horizontal, label.fontSize >= 28 ? 16 : 12)
+                    .padding(.vertical, label.fontSize >= 28 ? 7 : 5)
+                    .skydiveLiquidGlass(
+                        cornerRadius: label.fontSize >= 28 ? 18 : 14,
+                        tint: nil,
+                        clearStyle: true,
+                        interactive: false
+                    )
+
+            case .dark:
+                let backing = usesLightBacking
+                    ? Color.white.opacity(0.94)
+                    : Color(red: 0.06, green: 0.07, blue: 0.09).opacity(0.92)
+                let border = usesLightBacking
+                    ? Color.black.opacity(0.14)
+                    : Color.white.opacity(0.16)
+                richText
+                    .padding(.horizontal, label.fontSize >= 28 ? 18 : 13)
+                    .padding(.vertical, label.fontSize >= 28 ? 8 : 6)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(backing)
+                    )
+                    .overlay(
+                        Capsule(style: .continuous)
+                            .strokeBorder(border, lineWidth: 0.85)
+                    )
+                    .shadow(color: Color.black.opacity(0.32), radius: 10, x: 0, y: 4)
+            }
+        }
+        .fixedSize()
+        .position(x: clampedX, y: clampedY)
+        .animation(.spring(response: 0.26, dampingFraction: 0.82), value: label.fontSize)
+        .animation(.spring(response: 0.26, dampingFraction: 0.82), value: label.color)
+        .animation(.spring(response: 0.22, dampingFraction: 0.84), value: label.text)
     }
 }
 
-/// Sleek dashed selection marquee with subtle corner handles shown briefly while `scale_shapes` springs into place.
+/// Animated marching-ants dashed selection marquee with corner handles shown briefly (~0.45s)
+/// during `scale_shapes`, `move_shapes`, and `paste_shapes`.
 private struct ShapeSelectionMarqueeView: View {
     let localRect: CGRect
 
@@ -1063,31 +1687,33 @@ private struct ShapeSelectionMarqueeView: View {
         let h = max(28, padded.height)
         let accent = Color(red: 0.22, green: 0.84, blue: 1.0)
 
-        ZStack {
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(accent.opacity(0.06))
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { timeline in
+            let phase = -CGFloat(timeline.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1.0)) * 22.0
+            ZStack {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(accent.opacity(0.05))
 
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .stroke(
-                    accent.opacity(0.88),
-                    style: StrokeStyle(lineWidth: 1.6, lineCap: .round, dash: [6, 5])
-                )
-                .shadow(color: accent.opacity(0.55), radius: 6)
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .stroke(
+                        accent.opacity(0.90),
+                        style: StrokeStyle(lineWidth: 1.6, lineCap: .round, dash: [6, 5], dashPhase: phase)
+                    )
+                    .shadow(color: accent.opacity(0.45), radius: 5)
 
-            // Four subtle selection corner handles
-            ForEach(0..<4, id: \.self) { idx in
-                let isRight = (idx == 1 || idx == 3)
-                let isBottom = (idx == 2 || idx == 3)
-                Circle()
-                    .fill(Color.white)
-                    .overlay(Circle().stroke(accent, lineWidth: 1.6))
-                    .frame(width: 7.5, height: 7.5)
-                    .shadow(color: Color.black.opacity(0.30), radius: 2)
-                    .position(x: isRight ? w : 0, y: isBottom ? h : 0)
+                ForEach(0..<4, id: \.self) { idx in
+                    let isRight = (idx == 1 || idx == 3)
+                    let isBottom = (idx == 2 || idx == 3)
+                    Circle()
+                        .fill(Color.white)
+                        .overlay(Circle().stroke(accent, lineWidth: 1.5))
+                        .frame(width: 7.5, height: 7.5)
+                        .shadow(color: Color.black.opacity(0.28), radius: 2)
+                        .position(x: isRight ? w : 0, y: isBottom ? h : 0)
+                }
             }
+            .frame(width: w, height: h)
+            .position(x: padded.minX + w * 0.5, y: padded.minY + h * 0.5)
         }
-        .frame(width: w, height: h)
-        .position(x: padded.minX + w * 0.5, y: padded.minY + h * 0.5)
     }
 }
 
@@ -1105,6 +1731,10 @@ private struct DrawnShapeOverlayView: View {
 
     private var strokeColor: Color {
         shape.color.swiftUIColor
+    }
+
+    private var effectiveFillColor: Color {
+        (shape.fillColor ?? shape.color).swiftUIColor
     }
 
     private var roundStroke: StrokeStyle {
@@ -1155,10 +1785,11 @@ private struct DrawnShapeOverlayView: View {
         .frame(width: canvasBounds.width, height: canvasBounds.height, alignment: .topLeading)
         .onAppear {
             let delay = shape.animationDelay
-            withAnimation(.easeOut(duration: Self.strokeDuration).delay(delay)) {
+            let dur = shape.kind == .pen ? 0.26 : Self.strokeDuration
+            withAnimation(.easeOut(duration: dur).delay(delay)) {
                 strokeProgress = 1.0
             }
-            withAnimation(.easeOut(duration: Self.fillDuration).delay(delay + Self.strokeDuration * 0.78)) {
+            withAnimation(.easeOut(duration: Self.fillDuration).delay(delay + dur * 0.78)) {
                 fillProgress = 1.0
                 labelOpacity = 1.0
             }
@@ -1175,24 +1806,31 @@ private struct DrawnShapeOverlayView: View {
             ZStack {
                 if shape.fillOpacity > 0.001 {
                     Circle()
-                        .fill(strokeColor.opacity(shape.fillOpacity * fillProgress))
+                        .fill(effectiveFillColor.opacity(shape.fillOpacity * fillProgress))
                 }
-                Circle()
-                    .trim(from: 0, to: strokeProgress)
-                    .stroke(strokeColor, style: roundStroke)
-                    .rotationEffect(.degrees(-90))
-                    .shadow(color: strokeColor.opacity(0.75), radius: 10)
-                Circle()
-                    .trim(from: 0, to: strokeProgress)
-                    .stroke(
-                        Color.white.opacity(0.32),
-                        style: StrokeStyle(lineWidth: max(0.8, shape.lineWidth * 0.22), lineCap: .round, lineJoin: .round)
-                    )
-                    .rotationEffect(.degrees(-90))
-                    .padding(shape.lineWidth * 0.45)
+                if shape.hasStroke {
+                    Circle()
+                        .trim(from: 0, to: strokeProgress)
+                        .stroke(strokeColor, style: roundStroke)
+                        .rotationEffect(.degrees(-90))
+                        .shadow(color: strokeColor.opacity(0.45), radius: 5)
+                }
             }
             .frame(width: diameter, height: diameter)
             .position(x: center.x, y: center.y)
+
+        case .arc:
+            let center = geometry.localPoint(fromCG: shape.center ?? CGPoint(x: shape.rect?.midX ?? 0, y: shape.rect?.midY ?? 0))
+            let radius = max(8, shape.radius ?? ((shape.rect?.width ?? 120) / 2.0))
+            ArcVectorShape(
+                center: center,
+                radius: radius,
+                startAngleDegrees: shape.startAngle ?? 0.0,
+                endAngleDegrees: shape.endAngle ?? 180.0
+            )
+            .trim(from: 0, to: strokeProgress)
+            .stroke(strokeColor, style: roundStroke)
+            .shadow(color: strokeColor.opacity(0.42), radius: 4)
 
         case .rect:
             let localRect = localBounds
@@ -1201,12 +1839,14 @@ private struct DrawnShapeOverlayView: View {
             ZStack {
                 if shape.fillOpacity > 0.001 {
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(strokeColor.opacity(shape.fillOpacity * fillProgress))
+                        .fill(effectiveFillColor.opacity(shape.fillOpacity * fillProgress))
                 }
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .trim(from: 0, to: strokeProgress)
-                    .stroke(strokeColor, style: roundStroke)
-                    .shadow(color: strokeColor.opacity(0.75), radius: 10)
+                if shape.hasStroke {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .trim(from: 0, to: strokeProgress)
+                        .stroke(strokeColor, style: roundStroke)
+                        .shadow(color: strokeColor.opacity(0.45), radius: 5)
+                }
             }
             .frame(width: w, height: h)
             .position(x: localRect.minX + w / 2.0, y: localRect.minY + h / 2.0)
@@ -1217,7 +1857,7 @@ private struct DrawnShapeOverlayView: View {
             LineVectorShape(start: start, end: end)
                 .trim(from: 0, to: strokeProgress)
                 .stroke(strokeColor, style: roundStroke)
-                .shadow(color: strokeColor.opacity(0.75), radius: 8)
+                .shadow(color: strokeColor.opacity(0.42), radius: 4)
 
         case .arrow:
             let start = geometry.localPoint(fromCG: shape.startPoint ?? localBounds.origin)
@@ -1225,7 +1865,7 @@ private struct DrawnShapeOverlayView: View {
             ArrowVectorShape(start: start, end: end, headLength: max(16, shape.lineWidth * 4.0))
                 .trim(from: 0, to: strokeProgress)
                 .stroke(strokeColor, style: roundStroke)
-                .shadow(color: strokeColor.opacity(0.80), radius: 9)
+                .shadow(color: strokeColor.opacity(0.45), radius: 5)
 
         case .polyline:
             let localPoints = (shape.points ?? []).map { geometry.localPoint(fromCG: $0) }
@@ -1238,12 +1878,32 @@ private struct DrawnShapeOverlayView: View {
                 ZStack {
                     if shape.closed && shape.fillOpacity > 0.001 {
                         vectorShape
-                            .fill(strokeColor.opacity(shape.fillOpacity * fillProgress))
+                            .fill(effectiveFillColor.opacity(shape.fillOpacity * fillProgress))
                     }
-                    vectorShape
+                    if shape.hasStroke {
+                        vectorShape
+                            .trim(from: 0, to: strokeProgress)
+                            .stroke(strokeColor, style: roundStroke)
+                            .shadow(color: strokeColor.opacity(0.40), radius: 4)
+                    }
+                }
+            }
+
+        case .pen:
+            // True hand-drawn marker ink: Catmull-Rom spline passing through every point,
+            // round cap/join, rich flat pigment with subtle natural contact shadow (NO neon glow or double outline).
+            let localPoints = (shape.points ?? []).map { geometry.localPoint(fromCG: $0) }
+            if localPoints.count >= 2 {
+                let inkShape = CatmullRomVectorShape(points: localPoints, closed: shape.closed)
+                ZStack {
+                    if shape.fillOpacity > 0.001 && (shape.closed || shape.fillColor != nil) {
+                        inkShape
+                            .fill(effectiveFillColor.opacity(shape.fillOpacity * fillProgress))
+                    }
+                    inkShape
                         .trim(from: 0, to: strokeProgress)
                         .stroke(strokeColor, style: roundStroke)
-                        .shadow(color: strokeColor.opacity(0.75), radius: 8)
+                        .shadow(color: Color.black.opacity(0.18), radius: 1.5, x: 0, y: 0.8)
                 }
             }
         }
@@ -1263,6 +1923,25 @@ private struct LineVectorShape: Shape {
     }
 }
 
+private struct ArcVectorShape: Shape {
+    let center: CGPoint
+    let radius: CGFloat
+    let startAngleDegrees: Double
+    let endAngleDegrees: Double
+
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        path.addArc(
+            center: center,
+            radius: radius,
+            startAngle: .degrees(startAngleDegrees),
+            endAngle: .degrees(endAngleDegrees),
+            clockwise: endAngleDegrees < startAngleDegrees
+        )
+        return path
+    }
+}
+
 private struct PolylineVectorShape: Shape {
     let points: [CGPoint]
     let closed: Bool
@@ -1273,8 +1952,53 @@ private struct PolylineVectorShape: Shape {
     }
 }
 
-/// Builds smooth (quadratic midpoint Bézier) or straight SwiftUI `Path`s for `DrawnShapeKind.polyline`.
+private struct CatmullRomVectorShape: Shape {
+    let points: [CGPoint]
+    let closed: Bool
+
+    func path(in rect: CGRect) -> Path {
+        InkPathBuilder.catmullRomPath(points: points, closed: closed)
+    }
+}
+
+/// Builds smooth (Catmull-Rom cubic / quadratic midpoint Bézier) or straight SwiftUI `Path`s.
 public enum InkPathBuilder {
+    /// Interpolating Catmull-Rom spline converted to cubic Bézier segments so freehand `.pen`
+    /// strokes pass smoothly through every control point with authentic marker feel.
+    public static func catmullRomPath(points: [CGPoint], closed: Bool = false) -> Path {
+        guard points.count >= 2 else { return Path() }
+        if points.count == 2 {
+            return Path { p in
+                p.move(to: points[0])
+                p.addLine(to: points[1])
+            }
+        }
+        return Path { path in
+            let n = points.count
+            path.move(to: points[0])
+            let segCount = closed ? n : (n - 1)
+            for i in 0..<segCount {
+                let p0 = closed ? points[(i - 1 + n) % n] : points[max(0, i - 1)]
+                let p1 = points[i]
+                let p2 = closed ? points[(i + 1) % n] : points[min(n - 1, i + 1)]
+                let p3 = closed ? points[(i + 2) % n] : points[min(n - 1, i + 2)]
+
+                let c1 = CGPoint(
+                    x: p1.x + (p2.x - p0.x) / 6.0,
+                    y: p1.y + (p2.y - p0.y) / 6.0
+                )
+                let c2 = CGPoint(
+                    x: p2.x - (p3.x - p1.x) / 6.0,
+                    y: p2.y - (p3.y - p1.y) / 6.0
+                )
+                path.addCurve(to: p2, control1: c1, control2: c2)
+            }
+            if closed {
+                path.closeSubpath()
+            }
+        }
+    }
+
     public static func polylinePath(points: [CGPoint], closed: Bool, smooth: Bool) -> Path {
         guard points.count >= 2 else { return Path() }
         return Path { path in
@@ -1564,6 +2288,7 @@ private struct AnswerPlatterRootView: View {
     @State private var intrinsicSize: CGSize = CGSize(width: 96, height: 38)
     @State private var measuredForSignature: String = ""
     @State private var streamingDotPulse = false
+    @State private var dotRevealExpanded = true
 
     private var usesLightBacking: Bool {
         AnswerStyleResolver.backingTone(for: state.answerTextColor) == .lightHighContrast
@@ -1696,15 +2421,46 @@ private struct AnswerPlatterRootView: View {
                         .frame(minWidth: minPlatterWidth, maxWidth: maxPlatterWidth)
                 }
             }
-            .background(
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .fill(backingFill)
+            .background {
+                switch state.answerBackingStyle {
+                case .dark:
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                        .fill(backingFill)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                                .strokeBorder(backingBorder, lineWidth: 0.85)
+                        )
+                        .shadow(color: Color.black.opacity(0.28), radius: 14, x: 0, y: 6)
+                case .glass:
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                        .fill(Color.clear)
+                        .skydiveLiquidGlass(
+                            cornerRadius: cornerRadius,
+                            tint: nil,
+                            clearStyle: false,
+                            interactive: true
+                        )
+                case .off:
+                    Color.clear
+                }
+            }
+            .shadow(
+                color: state.answerBackingStyle == .off ? Color.black.opacity(0.60) : Color.clear,
+                radius: state.answerBackingStyle == .off ? 4 : 0,
+                x: 0,
+                y: state.answerBackingStyle == .off ? 1.5 : 0
             )
-            .overlay(
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .strokeBorder(backingBorder, lineWidth: 0.85)
-            )
-            .shadow(color: Color.black.opacity(0.28), radius: 14, x: 0, y: 6)
+            .overlay(alignment: .leading) {
+                if !dotRevealExpanded {
+                    Circle()
+                        .fill(palette.accentCyan)
+                        .frame(width: 11, height: 11)
+                        .padding(.leading, 8)
+                        .transition(.opacity)
+                }
+            }
+            .scaleEffect(x: dotRevealExpanded ? 1.0 : 0.18, y: dotRevealExpanded ? 1.0 : 0.56, anchor: .leading)
+            .opacity(dotRevealExpanded ? 1.0 : 0.72)
             .overlay(alignment: .topTrailing) {
                 HStack(spacing: 4) {
                     Button {
@@ -1765,6 +2521,12 @@ private struct AnswerPlatterRootView: View {
                 isHoveringPlatter = hovering
                 onHoverChanged(hovering)
             }
+            .onAppear {
+                triggerDotToPillReveal()
+            }
+            .onChange(of: state.answerRevealToken) { _, _ in
+                triggerDotToPillReveal()
+            }
         }
         .onPreferenceChange(PlatterSizePreferenceKey.self) { size in
             if size.width > 1 && size.height > 1 {
@@ -1780,6 +2542,19 @@ private struct AnswerPlatterRootView: View {
         .padding(.top, padTop)
         .padding(.bottom, padBottom)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+    }
+
+    private func triggerDotToPillReveal() {
+        var snap = Transaction()
+        snap.disablesAnimations = true
+        withTransaction(snap) {
+            dotRevealExpanded = false
+        }
+        DispatchQueue.main.async {
+            withAnimation(.spring(response: 0.24, dampingFraction: 0.80)) {
+                dotRevealExpanded = true
+            }
+        }
     }
 
     private func copyAnswerToPasteboard() {
@@ -1994,4 +2769,200 @@ private func markdownText(_ raw: String) -> Text {
         return Text(attributed)
     }
     return Text(raw)
+}
+
+// MARK: - 4. InkClosePanel Hover-Reveal Close Button
+
+private struct InkCloseButtonView: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @ObservedObject var model: InkCloseHoverModel
+    let onHoverButton: (Bool) -> Void
+    let onDismiss: () -> Void
+
+    @State private var hovering = false
+
+    var body: some View {
+        let palette = GlassPalette(colorScheme)
+        Button(action: onDismiss) {
+            ZStack {
+                Circle()
+                    .fill(
+                        palette.isDark
+                            ? Color(white: 0.16, opacity: hovering ? 0.96 : 0.84)
+                            : Color(white: 0.96, opacity: hovering ? 0.98 : 0.90)
+                    )
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(hovering ? palette.primaryText : palette.secondaryText)
+            }
+            .frame(width: InkCloseHitTester.closeButtonSize, height: InkCloseHitTester.closeButtonSize)
+            .overlay(
+                Circle()
+                    .strokeBorder(palette.isDark ? Color.white.opacity(0.22) : Color.black.opacity(0.14), lineWidth: 0.8)
+            )
+            .shadow(color: Color.black.opacity(0.24), radius: 5, x: 0, y: 2)
+            .scaleEffect(hovering ? 1.08 : 1.0)
+        }
+        .buttonStyle(.plain)
+        .onHover { h in
+            withAnimation(.easeOut(duration: 0.12)) { hovering = h }
+            onHoverButton(h)
+        }
+        .help(model.target?.tooltip ?? "擦除此图形")
+    }
+}
+
+// MARK: - 5. Draggable Liquid Glass Backing Container (`platter`)
+
+private struct GlassPlatterPanelView: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @ObservedObject var state: AppState
+    let platterID: String
+    let onClose: () -> Void
+
+    @State private var hoveringPlatter = false
+    @State private var hoveringClose = false
+
+    var body: some View {
+        let palette = GlassPalette(colorScheme)
+        let platter = state.glassPlatters.first(where: { $0.id == platterID })
+        let radius = platter?.cornerRadius ?? 22.0
+        let nsTint: NSColor? = platter?.tint.map {
+            NSColor(calibratedRed: $0.red, green: $0.green, blue: $0.blue, alpha: max(0.18, min(0.55, $0.alpha * 0.34)))
+        }
+
+        ZStack(alignment: .topTrailing) {
+            Color.clear
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .skydiveLiquidGlass(
+                    cornerRadius: radius,
+                    tint: nsTint,
+                    clearStyle: false,
+                    interactive: true
+                )
+
+            Button(action: onClose) {
+                ZStack {
+                    Circle()
+                        .fill(
+                            palette.isDark
+                                ? Color(white: 0.18, opacity: hoveringClose ? 0.96 : 0.82)
+                                : Color(white: 0.96, opacity: hoveringClose ? 0.98 : 0.90)
+                        )
+                    Image(systemName: "xmark")
+                        .font(.system(size: 9.5, weight: .bold))
+                        .foregroundStyle(hoveringClose ? palette.primaryText : palette.iconMuted)
+                }
+                .frame(width: 20, height: 20)
+                .overlay(
+                    Circle()
+                        .strokeBorder(palette.isDark ? Color.white.opacity(0.20) : Color.black.opacity(0.12), lineWidth: 0.7)
+                )
+                .scaleEffect(hoveringClose ? 1.08 : 1.0)
+            }
+            .buttonStyle(.plain)
+            .padding(.top, 8)
+            .padding(.trailing, 8)
+            .opacity(hoveringPlatter || hoveringClose ? 1.0 : 0.0)
+            .allowsHitTesting(hoveringPlatter || hoveringClose)
+            .animation(.easeOut(duration: 0.14), value: hoveringPlatter)
+            .onHover { h in
+                withAnimation(.easeOut(duration: 0.12)) { hoveringClose = h }
+            }
+            .help("关闭毛玻璃底板")
+        }
+        .onHover { hoveringPlatter = $0 }
+    }
+}
+
+// MARK: - 6. Standalone Translucent Liquid Glass Floating Whiteboard (`canvas`)
+
+private struct FloatingCanvasWindowView: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @ObservedObject var state: AppState
+    let canvasID: String
+    @ObservedObject var geometry: CanvasGeometryModel
+    let onClear: () -> Void
+    let onClose: () -> Void
+
+    @State private var hoveringClear = false
+    @State private var hoveringClose = false
+
+    var body: some View {
+        let palette = GlassPalette(colorScheme)
+        let board = state.floatingCanvases.first(where: { $0.id == canvasID })
+        let title = board?.title ?? canvasID
+        let shapes = state.shapes(forCanvas: canvasID)
+        let labels = state.labels(forCanvas: canvasID)
+        let size = geometry.panelFrame.size
+
+        ZStack(alignment: .topLeading) {
+            Color.clear
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .skydiveLiquidGlass(
+                    cornerRadius: 20,
+                    tint: nil,
+                    clearStyle: true,
+                    interactive: true
+                )
+
+            // Isolated board drawings & labels
+            ZStack(alignment: .topLeading) {
+                ForEach(shapes) { shape in
+                    DrawnShapeOverlayView(
+                        shape: shape,
+                        geometry: geometry,
+                        canvasBounds: CGRect(origin: .zero, size: size)
+                    )
+                }
+                ForEach(labels) { label in
+                    FloatingLabelBadgeView(
+                        label: label,
+                        canvasSize: size,
+                        clampToDesktopInsets: false
+                    )
+                }
+            }
+            .frame(width: size.width, height: size.height, alignment: .topLeading)
+            .clipped()
+            .allowsHitTesting(false)
+
+            // Top title bar with drag handle, clear button, and close button
+            HStack(spacing: 8) {
+                Image(systemName: "scribble.variable")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(palette.accentBlue)
+                Text(title)
+                    .font(.system(size: 12, weight: .semibold, design: .rounded))
+                    .foregroundStyle(palette.primaryText)
+                    .lineLimit(1)
+                Spacer()
+                if !shapes.isEmpty || !labels.isEmpty {
+                    Button(action: onClear) {
+                        Image(systemName: "trash")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(hoveringClear ? palette.primaryText : palette.iconMuted)
+                            .frame(width: 22, height: 22)
+                            .background(Circle().fill(hoveringClear ? palette.controlHoverFill : palette.controlFill))
+                    }
+                    .buttonStyle(.plain)
+                    .onHover { hoveringClear = $0 }
+                    .help("清空白板内容")
+                }
+                Button(action: onClose) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(hoveringClose ? palette.primaryText : palette.iconMuted)
+                        .frame(width: 22, height: 22)
+                        .background(Circle().fill(hoveringClose ? palette.controlHoverFill : palette.controlFill))
+                }
+                .buttonStyle(.plain)
+                .onHover { hoveringClose = $0 }
+                .help("关闭白板窗口")
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, 9)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
 }

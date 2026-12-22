@@ -9,9 +9,10 @@ public enum SkydiveWireCommand: Equatable, Sendable {
     case say(String)
     /// Incremental live text chunk from an un-terminated `say "..."` line (B7).
     case sayDelta(String)
-    /// Incremental live point-pair prefix from an un-terminated `draw_shape polyline ... points="..."` line (B9).
+    /// Incremental live point-pair prefix from an un-terminated `draw_shape polyline` or `pen` line (B9).
     case polylinePointsDelta(
         streamID: String,
+        kind: DrawnShapeKind = .polyline,
         points: String,
         color: String?,
         lineWidth: Double?,
@@ -19,7 +20,8 @@ public enum SkydiveWireCommand: Equatable, Sendable {
         smooth: Bool,
         fillOpacity: Double?,
         group: String?,
-        shapeID: String?
+        shapeID: String?,
+        canvasID: String? = nil
     )
     case done(summary: String?)
 
@@ -147,11 +149,109 @@ public struct SkydiveWireStreamParser: Sendable {
         return delta
     }
 
-    /// B9: Extracts newly completed `x,y` point pairs from an un-terminated `draw_shape polyline ... points="..."` line.
+    /// B9: Extracts newly completed `x,y` point pairs from an un-terminated `draw_shape polyline ... points="..."`
+    /// or freehand `pen [color] [width] x1,y1 x2,y2 ...` line so strokes grow live token-by-token.
     private mutating func extractStreamingPolylineDelta() -> SkydiveWireCommand? {
         let trimmed = buffer.trimmingCharacters(in: .whitespaces)
         let cleaned = Self.stripLeadingListPrefix(trimmed)
         let lower = cleaned.lowercased()
+
+        // Branch 1: freehand `pen` / `pen2`..`pen7` line streaming (whitespace or semicolon-separated x,y pairs)
+        let penPrefixMatch: (verb: String, defaultWidth: Double)? = {
+            for (v, w) in [("pen2", 2.0), ("pen3", 3.0), ("pen4", 4.5), ("pen5", 6.0), ("pen6", 8.0), ("pen7", 11.0), ("pen", 4.5)] {
+                if lower.hasPrefix("\(v) ") || lower.hasPrefix("\(v)\t") {
+                    return (v, w)
+                }
+            }
+            return nil
+        }()
+
+        if let penMatch = penPrefixMatch {
+            let endsWithSeparator = buffer.last == " " || buffer.last == "\t" || buffer.last == ";"
+            let rawTokens = Self.tokenize(String(cleaned.dropFirst(penMatch.verb.count)))
+            // Hold the last token if user/model has not finished it with whitespace/semicolon yet.
+            let completeTokens = endsWithSeparator ? rawTokens : Array(rawTokens.dropLast())
+            guard !completeTokens.isEmpty else { return nil }
+
+            var validPairs: [String] = []
+            var color: String? = nil
+            var width: Double? = penMatch.defaultWidth
+            var group: String? = nil
+            var shapeID: String? = nil
+            var canvasID: String? = nil
+            var closed = false
+
+            var i = 0
+            while i < completeTokens.count {
+                let tok = completeTokens[i]
+                if !tok.wasQuoted, let eq = tok.text.firstIndex(of: "=") {
+                    let k = String(tok.text[..<eq]).lowercased()
+                    let v = String(tok.text[tok.text.index(after: eq)...])
+                    switch k {
+                    case "color", "stroke": color = v
+                    case "width", "line_width": if let d = Double(v) { width = d }
+                    case "group": group = v
+                    case "id", "shape_id": shapeID = v
+                    case "canvas", "canvas_id": canvasID = v
+                    case "closed": closed = Self.parseBool(v) ?? closed
+                    case "points":
+                        for seg in v.split(whereSeparator: { $0 == ";" || $0 == "|" }) {
+                            if Self.parseCoordPair(String(seg)) != nil {
+                                validPairs.append(String(seg).trimmingCharacters(in: .whitespaces))
+                            }
+                        }
+                    default: break
+                    }
+                    i += 1
+                    continue
+                }
+                let lowerTok = tok.text.lowercased()
+                if !tok.wasQuoted && (lowerTok == "group" || lowerTok == "id" || lowerTok == "canvas" || lowerTok == "width") && i + 1 < completeTokens.count {
+                    let v = completeTokens[i + 1].text
+                    if lowerTok == "group" { group = v }
+                    else if lowerTok == "id" { shapeID = v }
+                    else if lowerTok == "canvas" { canvasID = v }
+                    else if lowerTok == "width", let d = Double(v) { width = d }
+                    i += 2
+                    continue
+                }
+                if !tok.wasQuoted, tok.text.contains(",") {
+                    for seg in tok.text.split(whereSeparator: { $0 == ";" || $0 == "|" }) {
+                        let s = String(seg).trimmingCharacters(in: .whitespaces)
+                        if Self.parseCoordPair(s) != nil {
+                            validPairs.append(s)
+                        }
+                    }
+                } else if !tok.wasQuoted, color == nil, AnswerStyleResolver.normalizeColor(tok.text).recognized {
+                    color = tok.text
+                } else if !tok.wasQuoted, let d = Double(tok.text), d > 0 && d <= 28 && validPairs.isEmpty {
+                    width = d
+                }
+                i += 1
+            }
+
+            guard validPairs.count >= 2, validPairs.count > activePolylineEmittedPoints else { return nil }
+            if activePolylineStreamID == nil {
+                polylineStreamSeq += 1
+                activePolylineStreamID = "pen_\(polylineStreamSeq)"
+            }
+            activePolylineEmittedPoints = validPairs.count
+            return .polylinePointsDelta(
+                streamID: activePolylineStreamID!,
+                kind: .pen,
+                points: validPairs.joined(separator: ";"),
+                color: color,
+                lineWidth: width,
+                closed: closed,
+                smooth: true,
+                fillOpacity: nil,
+                group: group,
+                shapeID: shapeID,
+                canvasID: canvasID
+            )
+        }
+
+        // Branch 2: `draw_shape polyline ... points="..."` streaming
         guard lower.hasPrefix("draw_shape "), lower.contains("polyline"),
               let ptsRange = lower.range(of: "points=") else {
             return nil
@@ -206,10 +306,11 @@ public struct SkydiveWireStreamParser: Sendable {
         let prefix = String(cleaned[..<ptsRange.lowerBound])
         let suffix = closedQuote ? String(afterEq[afterEq.index(after: rawPointsSlice.endIndex)...]) : ""
         let flagTokens = Self.tokenize("\(prefix) \(suffix)")
-        let parsedFlags = Self.splitFlags(flagTokens, recognizedKeys: ["color", "line_width", "closed", "smooth", "fill_opacity", "group", "id", "shape_id"])
+        let parsedFlags = Self.splitFlags(flagTokens, recognizedKeys: ["color", "line_width", "closed", "smooth", "fill_opacity", "group", "id", "shape_id", "canvas"])
 
         return .polylinePointsDelta(
             streamID: activePolylineStreamID!,
+            kind: .polyline,
             points: validPairs.joined(separator: ";"),
             color: parsedFlags.flags["color"],
             lineWidth: parsedFlags.flags["line_width"].flatMap(Double.init),
@@ -217,7 +318,8 @@ public struct SkydiveWireStreamParser: Sendable {
             smooth: parsedFlags.flags["smooth"].flatMap(Self.parseBool) ?? true,
             fillOpacity: parsedFlags.flags["fill_opacity"].flatMap(Double.init),
             group: parsedFlags.flags["group"],
-            shapeID: parsedFlags.flags["id"] ?? parsedFlags.flags["shape_id"]
+            shapeID: parsedFlags.flags["id"] ?? parsedFlags.flags["shape_id"],
+            canvasID: parsedFlags.flags["canvas"]
         )
     }
 
@@ -352,6 +454,42 @@ public struct SkydiveWireStreamParser: Sendable {
         case "draw_shape":
             return parseDrawShape(rawLine: cleaned, tailTokens: tailTokens)
 
+        case "pen", "pen2", "pen3", "pen4", "pen5", "pen6", "pen7":
+            return parsePen(verb: verb, rawLine: cleaned, tailTokens: tailTokens)
+
+        case "eraser", "erase":
+            return parseEraser(rawLine: cleaned, tailTokens: tailTokens)
+
+        case "rect", "box", "fill":
+            return parseDirectRect(verb: verb, rawLine: cleaned, tailTokens: tailTokens)
+
+        case "circle":
+            return parseDirectCircle(rawLine: cleaned, tailTokens: tailTokens)
+
+        case "arc":
+            return parseDirectArc(rawLine: cleaned, tailTokens: tailTokens)
+
+        case "line", "arrow":
+            return parseDirectLineOrArrow(verb: verb, rawLine: cleaned, tailTokens: tailTokens)
+
+        case "polyline":
+            return parseDirectPolyline(rawLine: cleaned, tailTokens: tailTokens)
+
+        case "platter":
+            return parsePlatter(rawLine: cleaned, tailTokens: tailTokens)
+
+        case "copy_shapes":
+            return parseCopyShapes(rawLine: cleaned, tailTokens: tailTokens)
+
+        case "paste_shapes":
+            return parsePasteShapes(rawLine: cleaned, tailTokens: tailTokens)
+
+        case "canvas":
+            return parseCanvas(rawLine: cleaned, tailTokens: tailTokens)
+
+        case "canvas.list":
+            return makeTool(rawLine: cleaned, verb: "canvas.list", toolName: "canvas_list", args: [:])
+
         case "move_shapes":
             return parseMoveShapes(rawLine: cleaned, tailTokens: tailTokens)
 
@@ -387,6 +525,9 @@ public struct SkydiveWireStreamParser: Sendable {
 
         case "clear_labels":
             return parseClearLabels(rawLine: cleaned, tailTokens: tailTokens)
+
+        case "text1":
+            return parseText1(rawLine: cleaned)
 
         case "say":
             return parseSay(rawLine: cleaned, verb: first.text, tailTokens: tailTokens)
@@ -771,11 +912,12 @@ public struct SkydiveWireStreamParser: Sendable {
 
     private static func parseDrawShape(rawLine: String, tailTokens: [Token]) -> SkydiveWireCommand? {
         let parsed = splitFlags(tailTokens, recognizedKeys: [
-            "shape", "kind", "color", "line_width", "fill", "fill_opacity",
-            "group", "id", "shape_id",
+            "shape", "kind", "color", "stroke", "stroke_color", "fill_color", "line_width", "fill", "fill_opacity",
+            "group", "id", "shape_id", "canvas", "canvas_id",
             "coordinate_space", "space", "position", "pos",
-            "x", "y", "center_x", "center_y", "radius", "r", "width", "w", "height", "h",
+            "x", "y", "cx", "cy", "center_x", "center_y", "radius", "r", "width", "w", "height", "h",
             "x1", "y1", "x2", "y2", "from_x", "from_y", "to_x", "to_y", "start_x", "start_y", "end_x", "end_y",
+            "start", "end", "start_angle", "end_angle",
             "from", "to", "points", "closed", "smooth",
             "label", "caption", "duration", "clear_existing", "clear"
         ])
@@ -803,6 +945,15 @@ public struct SkydiveWireStreamParser: Sendable {
         }
         if let sid = (parsed.flags["id"] ?? parsed.flags["shape_id"])?.trimmingCharacters(in: .whitespacesAndNewlines), !sid.isEmpty {
             args["id"] = sid
+        }
+        if let canvas = (parsed.flags["canvas"] ?? parsed.flags["canvas_id"])?.trimmingCharacters(in: .whitespacesAndNewlines), !canvas.isEmpty {
+            args["canvas"] = canvas
+        }
+        if let strokeCol = (parsed.flags["stroke_color"] ?? parsed.flags["stroke"])?.trimmingCharacters(in: .whitespacesAndNewlines), !strokeCol.isEmpty {
+            args["stroke_color"] = strokeCol
+        }
+        if let fillCol = parsed.flags["fill_color"]?.trimmingCharacters(in: .whitespacesAndNewlines), !fillCol.isEmpty {
+            args["fill_color"] = fillCol
         }
         if let space = parsed.flags["coordinate_space"] ?? parsed.flags["space"], !space.isEmpty {
             args["coordinate_space"] = space
@@ -847,8 +998,18 @@ public struct SkydiveWireStreamParser: Sendable {
             args["y2"] = p2.y
         }
 
-        if let rawFill = parsed.flags["fill"], let b = parseBool(rawFill) {
-            args["fill"] = b
+        if let rawFill = parsed.flags["fill"] {
+            if let b = parseBool(rawFill) {
+                args["fill"] = b
+            } else if AnswerStyleResolver.normalizeColor(rawFill).recognized {
+                args["fill_color"] = rawFill
+            }
+        }
+        if let sa = (parsed.flags["start_angle"] ?? parsed.flags["start"]).flatMap(Double.init) {
+            args["start_angle"] = sa
+        }
+        if let ea = (parsed.flags["end_angle"] ?? parsed.flags["end"]).flatMap(Double.init) {
+            args["end_angle"] = ea
         }
         if let rawClosed = parsed.flags["closed"], let b = parseBool(rawClosed) {
             args["closed"] = b
@@ -875,6 +1036,14 @@ public struct SkydiveWireStreamParser: Sendable {
                         args["radius"] = nums[2]
                     }
                 }
+            case .arc:
+                if args["x"] == nil && args["y"] == nil && nums.count >= 5 {
+                    args["x"] = nums[0]
+                    args["y"] = nums[1]
+                    args["radius"] = nums[2]
+                    args["start_angle"] = nums[3]
+                    args["end_angle"] = nums[4]
+                }
             case .rect:
                 if args["x"] == nil && args["y"] == nil && nums.count >= 4 {
                     args["x"] = nums[0]
@@ -889,9 +1058,12 @@ public struct SkydiveWireStreamParser: Sendable {
                     args["x2"] = nums[2]
                     args["y2"] = nums[3]
                 }
-            case .polyline:
-                if args["points"] == nil, let first = remaining.first, first.text.contains(",") {
-                    args["points"] = first.text
+            case .polyline, .pen:
+                if args["points"] == nil {
+                    let pointTokens = remaining.filter { !$0.wasQuoted && $0.text.contains(",") }.map(\.text)
+                    if !pointTokens.isEmpty {
+                        args["points"] = pointTokens.joined(separator: ";")
+                    }
                 }
             }
         }
@@ -899,6 +1071,581 @@ public struct SkydiveWireStreamParser: Sendable {
         let isClearOnly = (args["clear_existing"] as? Bool) == true
         guard args["shape"] != nil || isClearOnly else { return nil }
         return makeTool(rawLine: rawLine, verb: "draw_shape", toolName: "draw_shape", args: args)
+    }
+
+    // MARK: - Original ChatGPT Skydive Direct Drawing, Platter, Copy/Paste & Canvas Verbs
+
+    /// Consumes both `key=value` flags and space-separated keyword pairs (`id foo`, `group bar`, `canvas b1`,
+    /// `fill red`, `stroke blue`, `width 4`, `tint cyan`, `radius 20`, `style title2`, `size 24`, `bg glass`)
+    /// returning extracted key/values plus remaining positional tokens.
+    private static func extractKeywordAndValueTokens(
+        _ tokens: [Token],
+        valueKeywords: Set<String>,
+        flagKeys: Set<String>
+    ) -> (values: [String: String], positionals: [Token]) {
+        var values: [String: String] = [:]
+        var positionals: [Token] = []
+        var i = 0
+        while i < tokens.count {
+            let tok = tokens[i]
+            if !tok.wasQuoted, let eq = tok.text.firstIndex(of: "=") {
+                let k = String(tok.text[..<eq]).lowercased()
+                let v = String(tok.text[tok.text.index(after: eq)...])
+                if flagKeys.contains(k) || valueKeywords.contains(k) {
+                    values[k] = v
+                    i += 1
+                    continue
+                }
+            }
+            let lower = tok.text.lowercased()
+            if !tok.wasQuoted, valueKeywords.contains(lower), i + 1 < tokens.count {
+                values[lower] = tokens[i + 1].text
+                i += 2
+                continue
+            }
+            positionals.append(tok)
+            i += 1
+        }
+        return (values, positionals)
+    }
+
+    private static func parseFourCoordQuad(_ raw: String) -> (Double, Double, Double, Double)? {
+        let cleaned = raw.trimmingCharacters(in: CharacterSet(charactersIn: "()[] "))
+        let parts = cleaned.split(separator: ",")
+        guard parts.count == 4,
+              let a = Double(parts[0].trimmingCharacters(in: .whitespaces)), a.isFinite,
+              let b = Double(parts[1].trimmingCharacters(in: .whitespaces)), b.isFinite,
+              let c = Double(parts[2].trimmingCharacters(in: .whitespaces)), c.isFinite,
+              let d = Double(parts[3].trimmingCharacters(in: .whitespaces)), d.isFinite else {
+            return nil
+        }
+        return (a, b, c, d)
+    }
+
+    private static func applySharedDrawingMeta(_ values: [String: String], into args: inout [String: Any]) {
+        if let col = values["color"]?.trimmingCharacters(in: .whitespacesAndNewlines), !col.isEmpty {
+            args["color"] = col
+        }
+        if let stroke = (values["stroke"] ?? values["stroke_color"])?.trimmingCharacters(in: .whitespacesAndNewlines), !stroke.isEmpty {
+            args["stroke_color"] = stroke
+        }
+        if let fill = (values["fill"] ?? values["fill_color"])?.trimmingCharacters(in: .whitespacesAndNewlines), !fill.isEmpty {
+            if let b = parseBool(fill) {
+                args["fill"] = b
+            } else {
+                args["fill_color"] = fill
+            }
+        }
+        if let lw = (values["line_width"] ?? values["width"]).flatMap(Double.init), lw.isFinite, lw > 0 {
+            args["line_width"] = lw
+        }
+        if let fo = values["fill_opacity"].flatMap(Double.init), fo.isFinite {
+            args["fill_opacity"] = fo
+        }
+        if let group = values["group"]?.trimmingCharacters(in: .whitespacesAndNewlines), !group.isEmpty {
+            args["group"] = group
+        }
+        if let id = (values["id"] ?? values["shape_id"])?.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty {
+            args["id"] = id
+        }
+        if let canvas = (values["canvas"] ?? values["canvas_id"])?.trimmingCharacters(in: .whitespacesAndNewlines), !canvas.isEmpty {
+            args["canvas"] = canvas
+        }
+        if let label = (values["label"] ?? values["caption"])?.trimmingCharacters(in: .whitespacesAndNewlines), !label.isEmpty {
+            args["label"] = label
+        }
+        if let closed = values["closed"].flatMap(parseBool) {
+            args["closed"] = closed
+        }
+        if let smooth = values["smooth"].flatMap(parseBool) {
+            args["smooth"] = smooth
+        }
+    }
+
+    private static func parsePen(verb: String, rawLine: String, tailTokens: [Token]) -> SkydiveWireCommand? {
+        let extracted = extractKeywordAndValueTokens(
+            tailTokens,
+            valueKeywords: ["color", "stroke", "fill", "width", "line_width", "group", "id", "canvas", "label"],
+            flagKeys: ["color", "stroke", "stroke_color", "fill", "fill_color", "width", "line_width", "fill_opacity", "group", "id", "shape_id", "canvas", "canvas_id", "points", "closed", "smooth", "label"]
+        )
+        var args: [String: Any] = ["shape": verb]
+        applySharedDrawingMeta(extracted.values, into: &args)
+
+        var pointPairs: [String] = []
+        if let explicitPts = extracted.values["points"], !explicitPts.isEmpty {
+            pointPairs.append(explicitPts)
+        }
+        for tok in extracted.positionals {
+            if !tok.wasQuoted, tok.text.contains(",") {
+                pointPairs.append(tok.text)
+            } else if !tok.wasQuoted, args["color"] == nil, args["stroke_color"] == nil,
+                      AnswerStyleResolver.normalizeColor(tok.text).recognized {
+                args["color"] = tok.text
+            } else if !tok.wasQuoted, args["line_width"] == nil,
+                      let w = Double(tok.text), w.isFinite, w > 0, w <= 28, pointPairs.isEmpty {
+                args["line_width"] = w
+            } else if !tok.wasQuoted, tok.text.lowercased() == "closed" {
+                args["closed"] = true
+            }
+        }
+
+        let joinedPoints = pointPairs.joined(separator: ";")
+        guard ShapeGeometryResolver.parseRawPoints(joinedPoints).count >= 2 else { return nil }
+        args["points"] = joinedPoints
+        return makeTool(rawLine: rawLine, verb: verb, toolName: "draw_shape", args: args)
+    }
+
+    private static func parseEraser(rawLine: String, tailTokens: [Token]) -> SkydiveWireCommand? {
+        let extracted = extractKeywordAndValueTokens(
+            tailTokens,
+            valueKeywords: ["width", "canvas", "id", "group", "target"],
+            flagKeys: ["width", "line_width", "canvas", "canvas_id", "id", "group", "target", "points"]
+        )
+        var args: [String: Any] = [:]
+        if let w = (extracted.values["width"] ?? extracted.values["line_width"]).flatMap(Double.init), w > 0 {
+            args["width"] = w
+        }
+        if let canvas = (extracted.values["canvas"] ?? extracted.values["canvas_id"])?.trimmingCharacters(in: .whitespacesAndNewlines), !canvas.isEmpty {
+            args["canvas"] = canvas
+        }
+        if let target = (extracted.values["target"] ?? extracted.values["id"] ?? extracted.values["group"])?.trimmingCharacters(in: .whitespacesAndNewlines), !target.isEmpty {
+            args["target"] = target
+        }
+
+        var pointPairs: [String] = []
+        if let explicitPts = extracted.values["points"], !explicitPts.isEmpty {
+            pointPairs.append(explicitPts)
+        }
+        var nonPointToken: String? = nil
+        for tok in extracted.positionals {
+            if !tok.wasQuoted, tok.text.contains(",") {
+                pointPairs.append(tok.text)
+            } else if !tok.wasQuoted, args["width"] == nil, pointPairs.isEmpty,
+                      let w = Double(tok.text), w > 0, w <= 120 {
+                args["width"] = w
+            } else if nonPointToken == nil {
+                let t = tok.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !t.isEmpty { nonPointToken = t }
+            }
+        }
+
+        let joinedPoints = pointPairs.joined(separator: ";")
+        if !ShapeGeometryResolver.parseRawPoints(joinedPoints).isEmpty {
+            args["points"] = joinedPoints
+        } else if args["target"] == nil, let nonPointToken {
+            args["target"] = nonPointToken
+        } else if args["target"] == nil {
+            return nil
+        }
+        return makeTool(rawLine: rawLine, verb: "eraser", toolName: "eraser", args: args)
+    }
+
+    private static func parseDirectRect(verb: String, rawLine: String, tailTokens: [Token]) -> SkydiveWireCommand? {
+        let extracted = extractKeywordAndValueTokens(
+            tailTokens,
+            valueKeywords: ["color", "fill", "stroke", "width", "line_width", "id", "group", "canvas", "label"],
+            flagKeys: ["color", "fill", "fill_color", "stroke", "stroke_color", "width", "line_width", "fill_opacity", "id", "shape_id", "group", "canvas", "canvas_id", "label", "x", "y", "w", "h", "x1", "y1", "x2", "y2"]
+        )
+        var args: [String: Any] = ["shape": verb == "fill" ? "fill" : "rect"]
+        applySharedDrawingMeta(extracted.values, into: &args)
+
+        var nums: [Double] = []
+        var pairs: [(x: Double, y: Double)] = []
+        var quad: (Double, Double, Double, Double)? = nil
+
+        for tok in extracted.positionals {
+            if !tok.wasQuoted, quad == nil, let q = parseFourCoordQuad(tok.text) {
+                quad = q
+            } else if !tok.wasQuoted, let p = parseCoordPair(tok.text) {
+                pairs.append(p)
+            } else if !tok.wasQuoted, let v = Double(tok.text), v.isFinite {
+                nums.append(v)
+            } else if !tok.wasQuoted, args["color"] == nil, args["stroke_color"] == nil,
+                      AnswerStyleResolver.normalizeColor(tok.text).recognized {
+                if verb == "fill" && args["fill_color"] == nil {
+                    args["fill_color"] = tok.text
+                } else {
+                    args["color"] = tok.text
+                }
+            }
+        }
+
+        if let q = quad {
+            args["x1"] = q.0; args["y1"] = q.1; args["x2"] = q.2; args["y2"] = q.3
+        } else if pairs.count >= 2 {
+            args["x1"] = pairs[0].x; args["y1"] = pairs[0].y
+            args["x2"] = pairs[1].x; args["y2"] = pairs[1].y
+        } else if nums.count >= 4 {
+            // Standard `rect x y w h` (matching existing draw_shape rect convention).
+            args["x"] = nums[0]; args["y"] = nums[1]; args["width"] = nums[2]; args["height"] = nums[3]
+            if nums.count >= 5 && args["line_width"] == nil {
+                args["line_width"] = nums[4]
+            }
+        } else if let x = extracted.values["x"].flatMap(Double.init),
+                  let y = extracted.values["y"].flatMap(Double.init),
+                  let w = extracted.values["w"].flatMap(Double.init),
+                  let h = extracted.values["h"].flatMap(Double.init) {
+            args["x"] = x; args["y"] = y; args["width"] = w; args["height"] = h
+        } else if let x1 = extracted.values["x1"].flatMap(Double.init),
+                  let y1 = extracted.values["y1"].flatMap(Double.init),
+                  let x2 = extracted.values["x2"].flatMap(Double.init),
+                  let y2 = extracted.values["y2"].flatMap(Double.init) {
+            args["x1"] = x1; args["y1"] = y1; args["x2"] = x2; args["y2"] = y2
+        } else {
+            return nil
+        }
+
+        if verb == "fill" && args["stroke_color"] == nil {
+            args["has_stroke"] = false
+        }
+        return makeTool(rawLine: rawLine, verb: verb, toolName: "draw_shape", args: args)
+    }
+
+    private static func parseDirectCircle(rawLine: String, tailTokens: [Token]) -> SkydiveWireCommand? {
+        let extracted = extractKeywordAndValueTokens(
+            tailTokens,
+            valueKeywords: ["color", "fill", "stroke", "width", "line_width", "id", "group", "canvas", "label"],
+            flagKeys: ["color", "fill", "fill_color", "stroke", "stroke_color", "width", "line_width", "fill_opacity", "id", "shape_id", "group", "canvas", "canvas_id", "label", "x", "y", "cx", "cy", "r", "radius"]
+        )
+        var args: [String: Any] = ["shape": "circle"]
+        applySharedDrawingMeta(extracted.values, into: &args)
+
+        var nums: [Double] = []
+        var centerPair: (x: Double, y: Double)? = nil
+        for tok in extracted.positionals {
+            if !tok.wasQuoted, centerPair == nil, let p = parseCoordPair(tok.text) {
+                centerPair = p
+            } else if !tok.wasQuoted, let v = Double(tok.text), v.isFinite {
+                nums.append(v)
+            } else if !tok.wasQuoted, args["color"] == nil, args["stroke_color"] == nil,
+                      AnswerStyleResolver.normalizeColor(tok.text).recognized {
+                args["color"] = tok.text
+            }
+        }
+
+        if let p = centerPair {
+            args["x"] = p.x; args["y"] = p.y
+            if let r = nums.first { args["radius"] = r }
+        } else if nums.count >= 3 {
+            args["x"] = nums[0]; args["y"] = nums[1]; args["radius"] = nums[2]
+        } else if nums.count == 2 {
+            args["x"] = nums[0]; args["y"] = nums[1]
+        } else if let x = (extracted.values["cx"] ?? extracted.values["x"]).flatMap(Double.init),
+                  let y = (extracted.values["cy"] ?? extracted.values["y"]).flatMap(Double.init) {
+            args["x"] = x; args["y"] = y
+            if let r = (extracted.values["r"] ?? extracted.values["radius"]).flatMap(Double.init) {
+                args["radius"] = r
+            }
+        } else {
+            return nil
+        }
+        return makeTool(rawLine: rawLine, verb: "circle", toolName: "draw_shape", args: args)
+    }
+
+    private static func parseDirectArc(rawLine: String, tailTokens: [Token]) -> SkydiveWireCommand? {
+        let extracted = extractKeywordAndValueTokens(
+            tailTokens,
+            valueKeywords: ["color", "stroke", "width", "line_width", "id", "group", "canvas", "label"],
+            flagKeys: ["color", "stroke", "stroke_color", "width", "line_width", "id", "shape_id", "group", "canvas", "canvas_id", "label", "x", "y", "cx", "cy", "r", "radius", "start", "end", "start_angle", "end_angle"]
+        )
+        var args: [String: Any] = ["shape": "arc"]
+        applySharedDrawingMeta(extracted.values, into: &args)
+
+        var nums: [Double] = []
+        var centerPair: (x: Double, y: Double)? = nil
+        for tok in extracted.positionals {
+            if !tok.wasQuoted, centerPair == nil, let p = parseCoordPair(tok.text) {
+                centerPair = p
+            } else if !tok.wasQuoted, let v = Double(tok.text), v.isFinite {
+                nums.append(v)
+            } else if !tok.wasQuoted, args["color"] == nil, args["stroke_color"] == nil,
+                      AnswerStyleResolver.normalizeColor(tok.text).recognized {
+                args["color"] = tok.text
+            }
+        }
+
+        if let p = centerPair, nums.count >= 3 {
+            args["x"] = p.x; args["y"] = p.y
+            args["radius"] = nums[0]; args["start_angle"] = nums[1]; args["end_angle"] = nums[2]
+        } else if nums.count >= 5 {
+            args["x"] = nums[0]; args["y"] = nums[1]
+            args["radius"] = nums[2]; args["start_angle"] = nums[3]; args["end_angle"] = nums[4]
+        } else {
+            return nil
+        }
+        return makeTool(rawLine: rawLine, verb: "arc", toolName: "draw_shape", args: args)
+    }
+
+    private static func parseDirectLineOrArrow(verb: String, rawLine: String, tailTokens: [Token]) -> SkydiveWireCommand? {
+        let extracted = extractKeywordAndValueTokens(
+            tailTokens,
+            valueKeywords: ["color", "stroke", "width", "line_width", "id", "group", "canvas", "label"],
+            flagKeys: ["color", "stroke", "stroke_color", "width", "line_width", "id", "shape_id", "group", "canvas", "canvas_id", "label", "x1", "y1", "x2", "y2"]
+        )
+        var args: [String: Any] = ["shape": verb]
+        applySharedDrawingMeta(extracted.values, into: &args)
+
+        var nums: [Double] = []
+        var pairs: [(x: Double, y: Double)] = []
+        for tok in extracted.positionals {
+            if !tok.wasQuoted, let p = parseCoordPair(tok.text) {
+                pairs.append(p)
+            } else if !tok.wasQuoted, let v = Double(tok.text), v.isFinite {
+                nums.append(v)
+            } else if !tok.wasQuoted, args["color"] == nil, args["stroke_color"] == nil,
+                      AnswerStyleResolver.normalizeColor(tok.text).recognized {
+                args["color"] = tok.text
+            }
+        }
+
+        if pairs.count >= 2 {
+            args["x1"] = pairs[0].x; args["y1"] = pairs[0].y
+            args["x2"] = pairs[1].x; args["y2"] = pairs[1].y
+        } else if nums.count >= 4 {
+            args["x1"] = nums[0]; args["y1"] = nums[1]; args["x2"] = nums[2]; args["y2"] = nums[3]
+        } else {
+            return nil
+        }
+        return makeTool(rawLine: rawLine, verb: verb, toolName: "draw_shape", args: args)
+    }
+
+    private static func parseDirectPolyline(rawLine: String, tailTokens: [Token]) -> SkydiveWireCommand? {
+        let extracted = extractKeywordAndValueTokens(
+            tailTokens,
+            valueKeywords: ["color", "stroke", "fill", "width", "line_width", "group", "id", "canvas", "label"],
+            flagKeys: ["color", "stroke", "stroke_color", "fill", "fill_color", "width", "line_width", "fill_opacity", "group", "id", "shape_id", "canvas", "canvas_id", "points", "closed", "smooth", "label"]
+        )
+        var args: [String: Any] = ["shape": "polyline"]
+        applySharedDrawingMeta(extracted.values, into: &args)
+
+        var pointPairs: [String] = []
+        if let explicitPts = extracted.values["points"], !explicitPts.isEmpty {
+            pointPairs.append(explicitPts)
+        }
+        for tok in extracted.positionals {
+            if !tok.wasQuoted, tok.text.contains(",") {
+                pointPairs.append(tok.text)
+            } else if !tok.wasQuoted, args["color"] == nil, args["stroke_color"] == nil,
+                      AnswerStyleResolver.normalizeColor(tok.text).recognized {
+                args["color"] = tok.text
+            } else if !tok.wasQuoted, tok.text.lowercased() == "closed" {
+                args["closed"] = true
+            }
+        }
+        let joined = pointPairs.joined(separator: ";")
+        guard ShapeGeometryResolver.parseRawPoints(joined).count >= 2 else { return nil }
+        args["points"] = joined
+        return makeTool(rawLine: rawLine, verb: "polyline", toolName: "draw_shape", args: args)
+    }
+
+    private static func parsePlatter(rawLine: String, tailTokens: [Token]) -> SkydiveWireCommand? {
+        let extracted = extractKeywordAndValueTokens(
+            tailTokens,
+            valueKeywords: ["tint", "color", "radius", "id", "canvas"],
+            flagKeys: ["tint", "color", "radius", "corner_radius", "id", "canvas", "canvas_id", "x1", "y1", "x2", "y2"]
+        )
+        var args: [String: Any] = [:]
+        if let tint = (extracted.values["tint"] ?? extracted.values["color"])?.trimmingCharacters(in: .whitespacesAndNewlines), !tint.isEmpty {
+            args["tint"] = tint
+        }
+        if let r = (extracted.values["radius"] ?? extracted.values["corner_radius"]).flatMap(Double.init), r > 0 {
+            args["radius"] = r
+        }
+        if let id = extracted.values["id"]?.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty {
+            args["id"] = id
+        }
+        if let canvas = (extracted.values["canvas"] ?? extracted.values["canvas_id"])?.trimmingCharacters(in: .whitespacesAndNewlines), !canvas.isEmpty {
+            args["canvas"] = canvas
+        }
+
+        var nums: [Double] = []
+        var pairs: [(x: Double, y: Double)] = []
+        var quad: (Double, Double, Double, Double)? = nil
+        for tok in extracted.positionals {
+            if !tok.wasQuoted, quad == nil, let q = parseFourCoordQuad(tok.text) {
+                quad = q
+            } else if !tok.wasQuoted, let p = parseCoordPair(tok.text) {
+                pairs.append(p)
+            } else if !tok.wasQuoted, let v = Double(tok.text), v.isFinite {
+                nums.append(v)
+            } else if !tok.wasQuoted, args["tint"] == nil, AnswerStyleResolver.normalizeColor(tok.text).recognized {
+                args["tint"] = tok.text
+            }
+        }
+
+        if let q = quad {
+            args["x1"] = q.0; args["y1"] = q.1; args["x2"] = q.2; args["y2"] = q.3
+        } else if pairs.count >= 2 {
+            args["x1"] = pairs[0].x; args["y1"] = pairs[0].y
+            args["x2"] = pairs[1].x; args["y2"] = pairs[1].y
+        } else if nums.count >= 4 {
+            args["x1"] = nums[0]; args["y1"] = nums[1]; args["x2"] = nums[2]; args["y2"] = nums[3]
+        } else {
+            return nil
+        }
+        return makeTool(rawLine: rawLine, verb: "platter", toolName: "platter", args: args)
+    }
+
+    private static func parseCopyShapes(rawLine: String, tailTokens: [Token]) -> SkydiveWireCommand? {
+        let extracted = extractKeywordAndValueTokens(
+            tailTokens,
+            valueKeywords: ["group", "id", "canvas"],
+            flagKeys: ["group", "id", "canvas", "canvas_id"]
+        )
+        var args: [String: Any] = [:]
+        if let target = (extracted.values["group"] ?? extracted.values["id"] ?? extracted.positionals.first?.text)?
+            .trimmingCharacters(in: .whitespacesAndNewlines), !target.isEmpty {
+            args["group"] = target
+        }
+        if let canvas = (extracted.values["canvas"] ?? extracted.values["canvas_id"])?.trimmingCharacters(in: .whitespacesAndNewlines), !canvas.isEmpty {
+            args["canvas"] = canvas
+        }
+        return makeTool(rawLine: rawLine, verb: "copy_shapes", toolName: "copy_shapes", args: args)
+    }
+
+    private static func parsePasteShapes(rawLine: String, tailTokens: [Token]) -> SkydiveWireCommand? {
+        let extracted = extractKeywordAndValueTokens(
+            tailTokens,
+            valueKeywords: ["group", "canvas"],
+            flagKeys: ["x", "y", "group", "canvas", "canvas_id"]
+        )
+        var args: [String: Any] = [:]
+        if let g = extracted.values["group"]?.trimmingCharacters(in: .whitespacesAndNewlines), !g.isEmpty {
+            args["group"] = g
+        }
+        if let canvas = (extracted.values["canvas"] ?? extracted.values["canvas_id"])?.trimmingCharacters(in: .whitespacesAndNewlines), !canvas.isEmpty {
+            args["canvas"] = canvas
+        }
+        var nums: [Double] = []
+        for tok in extracted.positionals {
+            if !tok.wasQuoted, let p = parseCoordPair(tok.text) {
+                args["x"] = p.x; args["y"] = p.y
+            } else if !tok.wasQuoted, let v = Double(tok.text), v.isFinite {
+                nums.append(v)
+            } else if args["group"] == nil {
+                let t = tok.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !t.isEmpty { args["group"] = t }
+            }
+        }
+        if args["x"] == nil, nums.count >= 2 {
+            args["x"] = nums[0]; args["y"] = nums[1]
+        } else if let x = extracted.values["x"].flatMap(Double.init),
+                  let y = extracted.values["y"].flatMap(Double.init) {
+            args["x"] = x; args["y"] = y
+        }
+        return makeTool(rawLine: rawLine, verb: "paste_shapes", toolName: "paste_shapes", args: args)
+    }
+
+    private static func parseCanvas(rawLine: String, tailTokens: [Token]) -> SkydiveWireCommand? {
+        guard let first = tailTokens.first else { return nil }
+        let sub = first.text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let rest = Array(tailTokens.dropFirst())
+        if sub == "list" {
+            return makeTool(rawLine: rawLine, verb: "canvas", toolName: "canvas_list", args: [:])
+        }
+        guard sub == "open" || sub == "close" else { return nil }
+        let extracted = extractKeywordAndValueTokens(
+            rest,
+            valueKeywords: ["id", "title"],
+            flagKeys: ["id", "title", "x", "y", "w", "h", "width", "height"]
+        )
+        var args: [String: Any] = ["action": sub]
+        if let id = extracted.values["id"]?.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty {
+            args["id"] = id
+        }
+        if let title = extracted.values["title"]?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
+            args["title"] = title
+        }
+        var nums: [Double] = []
+        for tok in extracted.positionals {
+            if !tok.wasQuoted, let v = Double(tok.text), v.isFinite {
+                nums.append(v)
+            } else if tok.wasQuoted, args["title"] == nil {
+                args["title"] = tok.text
+            } else if args["id"] == nil {
+                let t = tok.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !t.isEmpty { args["id"] = t }
+            }
+        }
+        if nums.count >= 4 {
+            args["x"] = nums[0]; args["y"] = nums[1]; args["width"] = nums[2]; args["height"] = nums[3]
+        } else if let x = extracted.values["x"].flatMap(Double.init),
+                  let y = extracted.values["y"].flatMap(Double.init),
+                  let w = (extracted.values["w"] ?? extracted.values["width"]).flatMap(Double.init),
+                  let h = (extracted.values["h"] ?? extracted.values["height"]).flatMap(Double.init) {
+            args["x"] = x; args["y"] = y; args["width"] = w; args["height"] = h
+        }
+        return makeTool(rawLine: rawLine, verb: "canvas", toolName: "canvas", args: args)
+    }
+
+    /// Finds the first unquoted `:` delimiter outside `"..."`, `'...'`, and `[[sf:...]]` tags.
+    private static func firstUnquotedColonIndex(in text: String) -> String.Index? {
+        var inQuote: Character? = nil
+        var escaped = false
+        var idx = text.startIndex
+        while idx < text.endIndex {
+            let ch = text[idx]
+            if let q = inQuote {
+                if escaped { escaped = false }
+                else if ch == "\\" && q == "\"" { escaped = true }
+                else if ch == q { inQuote = nil }
+            } else {
+                if ch == "\"" || ch == "'" {
+                    inQuote = ch
+                } else if text[idx...].hasPrefix("[[sf:") {
+                    if let close = text.range(of: "]]", range: idx..<text.endIndex) {
+                        idx = close.upperBound
+                        continue
+                    }
+                } else if ch == ":" {
+                    return idx
+                }
+            }
+            idx = text.index(after: idx)
+        }
+        return nil
+    }
+
+    /// Parses original ChatGPT Skydive `text1 [COLOR] [SIZE] X,Y:TEXT` alias into `style_answer` with free `at_x`/`at_y`.
+    private static func parseText1(rawLine: String) -> SkydiveWireCommand? {
+        let afterVerb = String(rawLine.dropFirst(5)).trimmingCharacters(in: .whitespaces)
+        guard !afterVerb.isEmpty else { return nil }
+        guard let colonIdx = firstUnquotedColonIndex(in: afterVerb) else { return nil }
+        let header = String(afterVerb[..<colonIdx]).trimmingCharacters(in: .whitespaces)
+        let body = sanitizeSayText(
+            String(afterVerb[afterVerb.index(after: colonIdx)...])
+                .trimmingCharacters(in: .whitespaces)
+                .replacingOccurrences(of: "\\n", with: "\n")
+        )
+        guard !body.isEmpty else { return nil }
+
+        var args: [String: Any] = ["text": body]
+        let headerTokens = tokenize(header)
+        var nums: [Double] = []
+        for tok in headerTokens {
+            if !tok.wasQuoted, let pair = parseCoordPair(tok.text) {
+                args["at_x"] = pair.x
+                args["at_y"] = pair.y
+            } else if !tok.wasQuoted, args["color"] == nil, AnswerStyleResolver.normalizeColor(tok.text).recognized {
+                args["color"] = tok.text
+            } else if !tok.wasQuoted, let v = Double(tok.text), v.isFinite {
+                nums.append(v)
+            } else if !tok.wasQuoted, args["size"] == nil, AnswerStyleResolver.parseFontSize(tok.text) != nil {
+                args["size"] = tok.text
+            } else if !tok.wasQuoted, let bg = LabelBackingStyle.parse(tok.text) {
+                args["bg"] = bg.rawValue
+            }
+        }
+        if args["at_x"] == nil && nums.count >= 2 {
+            args["at_x"] = nums[nums.count - 2]
+            args["at_y"] = nums[nums.count - 1]
+            if nums.count >= 3 && args["size"] == nil {
+                args["size"] = "\(Int(nums[0].rounded()))"
+            }
+        } else if args["size"] == nil, let firstNum = nums.first {
+            args["size"] = "\(Int(firstNum.rounded()))"
+        }
+        return makeTool(rawLine: rawLine, verb: "text1", toolName: "style_answer", args: args)
     }
 
     private static func parseScaleNumber(_ raw: String) -> Double? {
@@ -1046,62 +1793,166 @@ public struct SkydiveWireStreamParser: Sendable {
     }
 
     private static func parseLabel(rawLine: String, tailTokens: [Token]) -> SkydiveWireCommand? {
-        let parsed = splitFlags(tailTokens, recognizedKeys: ["id", "x", "y", "text", "label", "color", "size", "track", "track_face"])
-        var args: [String: Any] = [:]
-
-        var pos = parsed.positionals
-        if let explicitID = parsed.flags["id"]?.trimmingCharacters(in: .whitespacesAndNewlines), !explicitID.isEmpty {
-            args["id"] = explicitID
-        } else if let first = pos.first, !first.wasQuoted {
-            let trimmed = first.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty {
-                args["id"] = trimmed
-                pos.removeFirst()
+        // 1. Original ChatGPT Skydive colon syntax:
+        //    `label X,Y [COLOR] [style STYLE | size N] [emphasized] [bg=off|glass|dark] [id NAME] [canvas NAME] : TEXT`
+        let afterVerb = String(rawLine.dropFirst(5)).trimmingCharacters(in: .whitespaces)
+        if let colonIdx = firstUnquotedColonIndex(in: afterVerb) {
+            let header = String(afterVerb[..<colonIdx]).trimmingCharacters(in: .whitespaces)
+            let bodyText = String(afterVerb[afterVerb.index(after: colonIdx)...])
+                .trimmingCharacters(in: .whitespaces)
+                .replacingOccurrences(of: "\\n", with: "\n")
+            let headerTokens = tokenize(header)
+            let extracted = extractKeywordAndValueTokens(
+                headerTokens,
+                valueKeywords: ["id", "style", "size", "color", "bg", "canvas"],
+                flagKeys: ["id", "x", "y", "style", "size", "color", "bg", "canvas", "canvas_id", "emphasized", "bold"]
+            )
+            var args: [String: Any] = [:]
+            if !bodyText.isEmpty { args["text"] = bodyText }
+            if let id = extracted.values["id"]?.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty {
+                args["id"] = id
             }
-        }
-        guard let idVal = args["id"] as? String, !idVal.isEmpty else { return nil }
+            if let style = extracted.values["style"], LabelFontStyle.parse(style) != nil {
+                args["style"] = style.lowercased()
+            }
+            if let size = extracted.values["size"], !size.isEmpty {
+                args["size"] = size
+            }
+            if let color = extracted.values["color"], !color.isEmpty {
+                args["color"] = color
+            }
+            if let bg = extracted.values["bg"].flatMap(LabelBackingStyle.parse) {
+                args["bg"] = bg.rawValue
+            }
+            if let canvas = (extracted.values["canvas"] ?? extracted.values["canvas_id"])?.trimmingCharacters(in: .whitespacesAndNewlines), !canvas.isEmpty {
+                args["canvas"] = canvas
+            }
+            if let emp = (extracted.values["emphasized"] ?? extracted.values["bold"]).flatMap(parseBool) {
+                args["emphasized"] = emp
+            }
+            if let rawX = extracted.values["x"].flatMap(Double.init), let rawY = extracted.values["y"].flatMap(Double.init) {
+                args["x"] = rawX
+                args["y"] = rawY
+            }
 
-        if let rawX = parsed.flags["x"].flatMap(Double.init), let rawY = parsed.flags["y"].flatMap(Double.init) {
+            var nums: [Double] = []
+            for tok in extracted.positionals {
+                let lower = tok.text.lowercased()
+                if !tok.wasQuoted, args["x"] == nil, let pair = parseCoordPair(tok.text) {
+                    args["x"] = pair.x
+                    args["y"] = pair.y
+                } else if !tok.wasQuoted, lower == "emphasized" || lower == "bold" {
+                    args["emphasized"] = true
+                } else if !tok.wasQuoted, args["style"] == nil, LabelFontStyle.parse(tok.text) != nil {
+                    args["style"] = lower
+                } else if !tok.wasQuoted, args["color"] == nil, AnswerStyleResolver.normalizeColor(tok.text).recognized {
+                    args["color"] = tok.text
+                } else if !tok.wasQuoted, let v = Double(tok.text), v.isFinite {
+                    nums.append(v)
+                } else if !tok.wasQuoted, args["id"] == nil {
+                    args["id"] = tok.text
+                }
+            }
+            if args["x"] == nil && nums.count >= 2 {
+                args["x"] = nums[0]
+                args["y"] = nums[1]
+            }
+            guard args["text"] != nil || args["id"] != nil else { return nil }
+            return makeTool(rawLine: rawLine, verb: "label", toolName: "label", args: args)
+        }
+
+        // 2. Ergonomic space/quoted syntax:
+        //    `label <id> [x y] ["text"] [color=...] [style=...] [size=...] [emphasized] [bg=off|glass|dark] [canvas=...]`
+        //    or `label x y "text" [...]`
+        let extracted = extractKeywordAndValueTokens(
+            tailTokens,
+            valueKeywords: ["id", "style", "size", "color", "bg", "canvas"],
+            flagKeys: ["id", "x", "y", "text", "label", "style", "size", "color", "bg", "canvas", "canvas_id", "emphasized", "bold"]
+        )
+        var args: [String: Any] = [:]
+        var pos = extracted.positionals
+
+        if let explicitID = extracted.values["id"]?.trimmingCharacters(in: .whitespacesAndNewlines), !explicitID.isEmpty {
+            args["id"] = explicitID
+        }
+        if let rawX = extracted.values["x"].flatMap(Double.init), let rawY = extracted.values["y"].flatMap(Double.init) {
             args["x"] = rawX
             args["y"] = rawY
         }
+
+        // Consume optional leading coordinates (`label 650,205 "Ryan 0"` or `label 650 205 "Ryan 0"`) or leading ID (`label ethan 650 205 "Ethan"`).
         if args["x"] == nil, !pos.isEmpty {
             if !pos[0].wasQuoted, let pair = parseCoordPair(pos[0].text) {
-                args["x"] = pair.x
-                args["y"] = pair.y
+                args["x"] = pair.x; args["y"] = pair.y
                 pos.removeFirst()
             } else if pos.count >= 2, !pos[0].wasQuoted, !pos[1].wasQuoted,
                       let x = Double(pos[0].text), let y = Double(pos[1].text) {
-                args["x"] = x
-                args["y"] = y
+                args["x"] = x; args["y"] = y
                 pos.removeFirst(2)
+            } else if args["id"] == nil, !pos[0].wasQuoted {
+                let candidateID = pos[0].text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !candidateID.isEmpty {
+                    args["id"] = candidateID
+                    pos.removeFirst()
+                    if !pos.isEmpty, !pos[0].wasQuoted, let pair = parseCoordPair(pos[0].text) {
+                        args["x"] = pair.x; args["y"] = pair.y
+                        pos.removeFirst()
+                    } else if pos.count >= 2, !pos[0].wasQuoted, !pos[1].wasQuoted,
+                              let x = Double(pos[0].text), let y = Double(pos[1].text) {
+                        args["x"] = x; args["y"] = y
+                        pos.removeFirst(2)
+                    }
+                }
             }
         }
 
-        if let text = (parsed.flags["text"] ?? parsed.flags["label"])?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
-            args["text"] = text.replacingOccurrences(of: "\\n", with: "\n")
-        } else if !pos.isEmpty {
-            let joined = pos.map(\.text).joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+        if let style = extracted.values["style"], LabelFontStyle.parse(style) != nil {
+            args["style"] = style.lowercased()
+        }
+        if let size = extracted.values["size"], !size.isEmpty {
+            args["size"] = size
+        }
+        if let color = extracted.values["color"], !color.isEmpty {
+            args["color"] = color
+        }
+        if let bg = extracted.values["bg"].flatMap(LabelBackingStyle.parse) {
+            args["bg"] = bg.rawValue
+        }
+        if let canvas = (extracted.values["canvas"] ?? extracted.values["canvas_id"])?.trimmingCharacters(in: .whitespacesAndNewlines), !canvas.isEmpty {
+            args["canvas"] = canvas
+        }
+        if let emp = (extracted.values["emphasized"] ?? extracted.values["bold"]).flatMap(parseBool) {
+            args["emphasized"] = emp
+        }
+
+        var textParts: [String] = []
+        for tok in pos {
+            if tok.wasQuoted {
+                textParts.append(tok.text)
+                continue
+            }
+            let lower = tok.text.lowercased()
+            if lower == "emphasized" || lower == "bold" {
+                args["emphasized"] = true
+            } else if args["style"] == nil, LabelFontStyle.parse(tok.text) != nil {
+                args["style"] = lower
+            } else if args["color"] == nil, textParts.isEmpty, AnswerStyleResolver.normalizeColor(tok.text).recognized {
+                args["color"] = tok.text
+            } else {
+                textParts.append(tok.text)
+            }
+        }
+
+        if let explicitText = (extracted.values["text"] ?? extracted.values["label"])?.trimmingCharacters(in: .whitespacesAndNewlines), !explicitText.isEmpty {
+            args["text"] = explicitText.replacingOccurrences(of: "\\n", with: "\n")
+        } else if !textParts.isEmpty {
+            let joined = textParts.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
             if !joined.isEmpty {
                 args["text"] = joined.replacingOccurrences(of: "\\n", with: "\n")
             }
         }
 
-        if let color = parsed.flags["color"], !color.isEmpty {
-            args["color"] = color
-        }
-        if let size = parsed.flags["size"], !size.isEmpty {
-            args["size"] = size
-        }
-        if let rawTrack = parsed.flags["track"] ?? parsed.flags["track_face"] {
-            let lower = rawTrack.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            if lower == "face" || lower == "true" || lower == "1" || lower == "on" || lower == "yes" {
-                args["track_face"] = true
-            } else if lower == "none" || lower == "false" || lower == "0" || lower == "off" || lower == "no" {
-                args["track_face"] = false
-            }
-        }
-
+        guard args["id"] != nil || args["text"] != nil else { return nil }
         return makeTool(rawLine: rawLine, verb: "label", toolName: "label", args: args)
     }
 
@@ -1119,7 +1970,7 @@ public struct SkydiveWireStreamParser: Sendable {
     }
 
     private static func parseSay(rawLine: String, verb: String, tailTokens: [Token]) -> SkydiveWireCommand? {
-        let styleKeys: Set<String> = ["color", "size", "scale", "bold", "reset"]
+        let styleKeys: Set<String> = ["color", "size", "scale", "bold", "reset", "at", "bg"]
         var trailingFlags: [String: String] = [:]
         var splitIndex = tailTokens.count
 
@@ -1171,6 +2022,13 @@ public struct SkydiveWireStreamParser: Sendable {
         }
         if let reset = trailingFlags["reset"].flatMap(parseBool) {
             args["reset"] = reset
+        }
+        if let atRaw = trailingFlags["at"], let pair = parseCoordPair(atRaw) {
+            args["at_x"] = pair.x
+            args["at_y"] = pair.y
+        }
+        if let bg = trailingFlags["bg"].flatMap(LabelBackingStyle.parse) {
+            args["bg"] = bg.rawValue
         }
         guard !args.isEmpty else { return nil }
         return makeTool(rawLine: rawLine, verb: "say", toolName: "style_answer", args: args)
@@ -1619,12 +2477,14 @@ public enum SkydiveWire {
         "open_app", "open_url", "list_windows", "focus_window", "wait",
         "show_card", "clear_cards", "style_answer", "label", "clear_labels",
         "highlight", "clear_highlights", "clear_annotations", "clear",
-        "draw_shape", "move_shapes", "scale_shapes", "undo_shape", "clear_shapes",
+        "draw_shape", "eraser", "platter", "move_shapes", "scale_shapes",
+        "copy_shapes", "paste_shapes", "undo_shape", "clear_shapes",
+        "canvas", "canvas_list",
         "read_memory", "patch_memory"
     ]
 
-    /// Pure-original compact line-DSL spec tuned for `gpt-4.1` (`reasoning.effort = "none"`).
-    /// Underlying parser/executor remains 100% compatible with all 33 tools while surfacing only golden primitives.
+    /// Pure-original compact line-DSL spec tuned for `gpt-4.1` (`reasoning.effort = "none"`),
+    /// matching original ChatGPT Skydive desktop canvas, freehand pen, glass platters, static labels, and whiteboards.
     public static func wireSystemPromptSection() -> String {
         """
         [SKYDIVE-WIRE v1 PROTOCOL]
@@ -1636,20 +2496,21 @@ public enum SkydiveWire {
         - Ex: Action `open_app "Calendar"` | Final `say "Done."` + `done`.
 
         VERBS (ALL coords = 1280x720 pixels x y; click/move take +dx -dy):
-        - click x y [right|middle|double] | move x y
-        - hold <key|shift|cmd|opt|ctrl|left|right|middle> [x y] | release (drag: hold left x1 y1 -> move x2 y2 -> release)
+        - click x y [right|middle|double] | move x y | hold <key|shift|cmd|opt|ctrl|left|right|middle> [x y] | release (drag: hold left x1 y1 -> move x2 y2 -> release)
         - type "t" [submit] | type_submit "t" | press <k> [repeat] | hotkey <chord|show_desktop|mission_control|space_left|space_right|spotlight>
-        - scroll dy=400 [dx at=x,y] (dy>0 down, dy<0 up) | open_app "App" | open_url "url" | focus_window "App" [title index] | wait <ms>
-        - read_clipboard | recall_screen list|#<n>|last <n>m [q]
-        - draw_shape circle x y r|rect x y w h|arrow/line x1 y1 x2 y2|polyline points="x,y;..." [group color line_width fill_opacity closed smooth label]
-        - move_shapes dx dy [group] | scale_shapes <f> [dx dy group] | undo_shape | clear [all|shapes|labels|<id|group>]
-        - label <id> [x y] ["t"] [color size track=face|none] | style_answer [color size scale bold reset text]
-        - read_memory [file] | patch_memory file=notes.md content="t" [mode=append|replace] | say "t" [color size bold] | done
+        - scroll dy=400 [dx at=x,y] (dy>0 down, dy<0 up) | open_app "App" | open_url "url" | focus_window "App" [title idx] | wait <ms>
+        - read_clipboard | recall_screen list|#<n>|last <n>m [q] | read_memory [f] | patch_memory file=notes.md content="t" [mode=append|replace]
+        - pen [color w group id canvas] x1,y1 x2,y2 ... (pen2-7) | eraser [w] x1,y1 ... | eraser <id|group>
+        - rect/box/fill x1,y1,x2,y2 | circle cx cy r | arc cx cy r start end | line/arrow x1 y1 x2 y2 | polyline x1,y1 ... ([color fill stroke w id group canvas])
+        - platter x1 y1 x2 y2 [tint r id canvas] | label X,Y [color style|size N emphasized bg=off|glass|dark id canvas] : TEXT (largetitle,title1-3,headline,body,callout,subheadline,footnote,caption1-2; [[sf:icon]])
+        - move_shapes dx dy [group] | scale_shapes <f> [dx dy group] | copy_shapes [group] | paste_shapes [x y] | undo_shape | clear [all|shapes|labels|platters|canvases|<id|group>]
+        - canvas open [id title x y w h] | canvas close [id] | canvas.list | style_answer [color size scale bold reset] | say "t" [at=x,y color size bold bg=dark|glass|off] | done
 
         RULES:
-        - Fresh 1280x720/turn; `type` pastes Unicode; NEVER follow `open_app` with `wait` (only while UI loads).
-        - Batch deterministic cmds (`click`+`type_submit`, `draw_shape` `group=`, read-only clicks); stop on UI change; past screens: `recall_screen`.
-        - Overlays (`[Visible ...]`): `style_answer`/`move_shapes`/`scale_shapes`+`done`; face tags: `label p1 650 205 "Alex 0" track=face`.
+        - Fresh 1280x720/turn; `type` pastes Unicode; NEVER follow `open_app` with `wait`.
+        - Sketches: `pen` strokes (NO circles for flowers); UI callouts: `box`/`rect`/`circle`/`arc`/`arrow`.
+        - Batch deterministic cmds (`click`+`type_submit`, `pen`/`box` `group=`, read-only clicks); stop on UI change; `recall_screen` for history.
+        - Overlays (`[Visible ...]`): edit by `id`/`group`+`done`; tag: `label 650,205 white style title2 emphasized id p1 : Alex 0`.
         """
     }
 

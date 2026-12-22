@@ -237,7 +237,6 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
     public static let defaultMaxWidth: Int = 1280
     public static let highDetailMaxWidth: Int = 1600
     public static let defaultStreamFrameRate: Int = 15
-    public static let faceTrackingStreamFrameRate: Int = 30
 
     private struct CachedDisplayFilter: @unchecked Sendable {
         let displayID: CGDirectDisplayID
@@ -258,9 +257,6 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
     private var streamDisplayID: CGDirectDisplayID = 0
     private var streamPixelWidth: Int = 0
     private var streamExcludedSelf: Bool = false
-    private var currentStreamConfig: SCStreamConfiguration?
-    private var desiredFrameRate: Int = ScreenCaptureManager.defaultStreamFrameRate
-    private var pixelBufferListener: (@Sendable (CVPixelBuffer) -> Void)?
     private var latestPixelBuffer: CVPixelBuffer?
     private var latestTimestamp: CFAbsoluteTime = 0
     private var latestGeometry: DisplayGeometry?
@@ -269,9 +265,9 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
         super.init()
     }
 
-    /// Current target frame rate for the persistent `SCStream` (15 fps default, 30 fps while face tracking).
+    /// Target frame rate for the persistent `SCStream` (15 fps).
     public var currentDesiredFrameRate: Int {
-        lock.withLock { desiredFrameRate }
+        Self.defaultStreamFrameRate
     }
 
     /// Invalidates the cached `SCContentFilter` (normally triggered automatically on display change).
@@ -339,41 +335,6 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
         }
     }
 
-    /// Pure FPS resolver for the persistent `SCStream`: 15 fps default, boosted to `requestedFPS` (clamped 15...60)
-    /// while live Vision face-tracking is active.
-    public static func resolvedStreamFrameRate(liveTrackingEnabled: Bool, requestedFPS: Int = faceTrackingStreamFrameRate) -> Int {
-        liveTrackingEnabled
-            ? max(defaultStreamFrameRate, min(60, requestedFPS))
-            : defaultStreamFrameRate
-    }
-
-    /// Dynamically boosts the existing persistent `SCStream` to `fps` (default 30fps) and forwards
-    /// live `CVPixelBuffer` frames to `onPixelBuffer` with zero extra stream or JPEG encoding,
-    /// restoring the stream to 15fps as soon as `enabled` returns to `false`.
-    public func setLiveFrameTracking(
-        enabled: Bool,
-        fps: Int = ScreenCaptureManager.faceTrackingStreamFrameRate,
-        onPixelBuffer: (@Sendable (CVPixelBuffer) -> Void)? = nil
-    ) {
-        let targetFPS = Self.resolvedStreamFrameRate(liveTrackingEnabled: enabled, requestedFPS: fps)
-        let (activeStream, existingConfig) = lock.withLock { () -> (SCStream?, SCStreamConfiguration?) in
-            self.desiredFrameRate = targetFPS
-            self.pixelBufferListener = enabled ? onPixelBuffer : nil
-            return (self.stream, self.currentStreamConfig)
-        }
-
-        if let activeStream, let cfg = existingConfig {
-            cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(targetFPS))
-            Task {
-                try? await activeStream.updateConfiguration(cfg)
-            }
-        } else if enabled {
-            Task {
-                _ = try? await self.ensureStream(for: self.activeDisplayBounds().displayID)
-            }
-        }
-    }
-
     public func stopStream() {
         lock.lock()
         let active = stream
@@ -381,7 +342,6 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
         streamDisplayID = 0
         streamPixelWidth = 0
         streamExcludedSelf = false
-        currentStreamConfig = nil
         latestPixelBuffer = nil
         lock.unlock()
         if let active {
@@ -759,10 +719,9 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
             backingScale: backingScale,
             targetMaxWidth: maxSendWidth
         )
-        let targetFPS = lock.withLock { self.desiredFrameRate }
         cfg.width = pixelSize.width
         cfg.height = pixelSize.height
-        cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(Self.defaultStreamFrameRate, targetFPS)))
+        cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(Self.defaultStreamFrameRate))
         cfg.queueDepth = 2
         cfg.showsCursor = false
         cfg.pixelFormat = kCVPixelFormatType_32BGRA
@@ -776,18 +735,15 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
             self.streamDisplayID = displayID
             self.streamPixelWidth = pixelSize.width
             self.streamExcludedSelf = hasSelfExclusion
-            self.currentStreamConfig = cfg
         }
     }
 
     public func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
         guard type == .screen, sampleBuffer.isValid, let pb = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-        let listener: (@Sendable (CVPixelBuffer) -> Void)? = lock.withLock {
+        lock.withLock {
             latestPixelBuffer = pb
             latestTimestamp = CFAbsoluteTimeGetCurrent()
-            return pixelBufferListener
         }
-        listener?(pb)
     }
 
     public func stream(_ stream: SCStream, didStopWithError error: Error) {
@@ -797,7 +753,6 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
             self.streamDisplayID = 0
             self.streamPixelWidth = 0
             self.streamExcludedSelf = false
-            self.currentStreamConfig = nil
         }
         lock.unlock()
     }

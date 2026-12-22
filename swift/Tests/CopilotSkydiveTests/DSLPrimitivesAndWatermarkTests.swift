@@ -922,4 +922,237 @@ final class DSLPrimitivesAndWatermarkTests: XCTestCase {
         XCTAssertEqual(listeningOrb.size, 68)
         XCTAssertEqual(workingOrb.size, 68)
     }
+
+    // MARK: - 5. Original ChatGPT Skydive Canvas: pen/eraser/arc/fill/platter/copy+paste/canvas/InkTracking/text1
+
+    @MainActor
+    func testFreehandPenStreamingCatmullRomEraserVectorArcFillAndCopyPaste() throws {
+        let geo = DisplayGeometry(displayID: 1, originX: 0, originY: 0, screenWidth: 1280, screenHeight: 720, imageWidth: 1280, imageHeight: 720)
+
+        // 1. Live streaming `pen` points delta before newline
+        var parser = SkydiveWireStreamParser()
+        let d1 = parser.feed("pen pink 5 group flower 400,300 450,250 ")
+        XCTAssertEqual(d1.count, 1)
+        if case .polylinePointsDelta(_, let kind, let pts, let col, let lw, _, _, _, let grp, _, _) = d1[0] {
+            XCTAssertEqual(kind, .pen)
+            XCTAssertEqual(pts, "400,300;450,250")
+            XCTAssertEqual(col, "pink")
+            XCTAssertEqual(lw ?? -1, 5.0, accuracy: 0.01)
+            XCTAssertEqual(grp, "flower")
+        } else {
+            XCTFail("Expected live .polylinePointsDelta for streaming pen stroke")
+        }
+        let d2 = parser.feed("520,280 560,340\n")
+        XCTAssertEqual(d2.count, 1)
+        let penTool = try XCTUnwrap(d2[0].toolCall)
+        XCTAssertEqual(penTool.toolName, "draw_shape")
+        let penShape = try ShapeGeometryResolver.resolve(args: penTool.args, geometry: geo).get()
+        XCTAssertEqual(penShape.kind, .pen)
+        XCTAssertEqual(penShape.points?.count, 4)
+
+        // Catmull-Rom path uses cubic Bézier curves for 3+ points
+        var hasCubicCurve = false
+        InkPathBuilder.catmullRomPath(points: penShape.points ?? [], closed: false).forEach { elem in
+            if case .curve = elem { hasCubicCurve = true }
+        }
+        XCTAssertTrue(hasCubicCurve, "Catmull-Rom freehand ink must emit smooth cubic Bézier segments")
+
+        // 2. Direct short verbs: `pen5`, `arc`, `box`, `fill`, `circle`, `line`, `arrow`
+        let pen5Call = try XCTUnwrap(SkydiveWireStreamParser.parseLine("pen5 green 100,500 120,420 140,360")?.toolCall)
+        let pen5Shape = try ShapeGeometryResolver.resolve(args: pen5Call.args, geometry: geo).get()
+        XCTAssertEqual(pen5Shape.kind, .pen)
+        XCTAssertEqual(pen5Shape.lineWidth, 6.0, accuracy: 0.01)
+
+        let arcCall = try XCTUnwrap(SkydiveWireStreamParser.parseLine("arc 640 360 90 0 180 orange width 4 id smile")?.toolCall)
+        let arcShape = try ShapeGeometryResolver.resolve(args: arcCall.args, geometry: geo).get()
+        XCTAssertEqual(arcShape.kind, .arc)
+        XCTAssertEqual(arcShape.startAngle ?? -1, 0, accuracy: 0.01)
+        XCTAssertEqual(arcShape.endAngle ?? -1, 180, accuracy: 0.01)
+        XCTAssertEqual(arcShape.shapeID, "smile")
+
+        let fillCall = try XCTUnwrap(SkydiveWireStreamParser.parseLine("fill 100,100,300,220 yellow id shade")?.toolCall)
+        let fillShape = try ShapeGeometryResolver.resolve(args: fillCall.args, geometry: geo).get()
+        XCTAssertEqual(fillShape.kind, .rect)
+        XCTAssertFalse(fillShape.hasStroke, "Pure `fill` rect with no explicit stroke should omit hard border")
+        XCTAssertEqual(fillShape.fillColor?.name, "yellow")
+
+        let boxCall = try XCTUnwrap(SkydiveWireStreamParser.parseLine("box 200,120,460,260 fill blue stroke white width 3 id cardbox")?.toolCall)
+        let boxShape = try ShapeGeometryResolver.resolve(args: boxCall.args, geometry: geo).get()
+        XCTAssertEqual(boxShape.kind, .rect)
+        XCTAssertTrue(boxShape.hasStroke)
+        XCTAssertEqual(boxShape.color.name, "white")
+        XCTAssertEqual(boxShape.fillColor?.name, "blue")
+
+        // 3. Path-based `eraser` erases intersecting `.pen` stroke while leaving non-intersecting strokes intact
+        let state = AppState()
+        state.addShape(penShape)
+        state.addShape(pen5Shape)
+        XCTAssertEqual(state.drawnShapes.count, 2)
+
+        let erased = state.erasePenStrokes(alongPath: [CGPoint(x: 420, y: 270), CGPoint(x: 490, y: 270)], width: 30)
+        XCTAssertEqual(erased, 1, "Eraser path intersecting flower stroke must erase only that stroke")
+        XCTAssertEqual(state.drawnShapes.count, 1)
+        XCTAssertEqual(state.drawnShapes[0].color.name, "green")
+
+        // 4. `copy_shapes` & `paste_shapes` duplicates selection to new center & group
+        state.addShape(penShape)
+        XCTAssertEqual(state.copyShapes(matching: "flower"), 1)
+        let pasted = state.pasteShapes(at: CGPoint(x: 920, y: 300), targetGroup: "flower2", displayGeometry: geo)
+        XCTAssertEqual(pasted.count, 1)
+        XCTAssertEqual(pasted[0].group, "flower2")
+        XCTAssertEqual(pasted[0].screenBounds.midX, 920, accuracy: 2.0)
+        XCTAssertNotNil(state.activeShapeMarquee)
+    }
+
+    @MainActor
+    func testWindowAtAttachmentVisibilityInkCloseHitTesterPlatterCanvasAndFreeSayAnchor() async throws {
+        // 1. `windowAtAttachment` visibility filtering across app switches
+        let state = AppState()
+        state.activeExternalAppPID = 1001
+
+        let teamsShape = DrawnShape(
+            kind: .circle,
+            color: DrawnShapeColor.parse("cyan"),
+            center: CGPoint(x: 320, y: 240),
+            radius: 40,
+            rect: CGRect(x: 280, y: 200, width: 80, height: 80),
+            group: "teams_ring",
+            attachedAppPID: 1001
+        )
+        let safariShape = DrawnShape(
+            kind: .rect,
+            color: DrawnShapeColor.parse("red"),
+            rect: CGRect(x: 600, y: 200, width: 120, height: 80),
+            group: "safari_box",
+            attachedAppPID: 2002
+        )
+        state.addShape(teamsShape)
+        state.addShape(safariShape)
+        _ = state.upsertFloatingLabel(id: "t1", text: "Teams Note", x: 0.3, y: 0.2, attachedAppPID: 1001)
+        _ = state.upsertGlassPlatter(id: "p1", screenRect: CGRect(x: 100, y: 100, width: 280, height: 140), attachedAppPID: 1001)
+
+        XCTAssertEqual(state.visibleDesktopShapes.map(\.group), ["teams_ring"])
+        XCTAssertEqual(state.visibleDesktopLabels.map(\.id), ["t1"])
+        XCTAssertEqual(state.visibleDesktopPlatters.map(\.id), ["p1"])
+
+        // Switching active external app to Safari (2002) hides Teams items & reveals Safari items
+        state.activeExternalAppPID = 2002
+        XCTAssertEqual(state.visibleDesktopShapes.map(\.group), ["safari_box"])
+        XCTAssertTrue(state.visibleDesktopLabels.isEmpty)
+        XCTAssertTrue(state.visibleDesktopPlatters.isEmpty)
+
+        // Switching back to Teams (1001) restores all Teams items intact
+        state.activeExternalAppPID = 1001
+        XCTAssertEqual(state.visibleDesktopShapes.map(\.group), ["teams_ring"])
+        XCTAssertEqual(state.visibleDesktopLabels.count, 1)
+        XCTAssertEqual(state.visibleDesktopPlatters.count, 1)
+
+        // 2. `InkCloseHitTester` hits hovered shape group or label and places close button inside display bounds
+        let display = CGRect(x: 0, y: 0, width: 1280, height: 720)
+        let hitShape = InkCloseHitTester.hitTest(
+            cursorCGPoint: CGPoint(x: 320, y: 240),
+            shapes: state.visibleDesktopShapes,
+            labels: [],
+            displayBounds: display
+        )
+        if case .shapeGroup(let key, let ids, _) = hitShape {
+            XCTAssertEqual(key, "group:teams_ring")
+            XCTAssertEqual(ids, [teamsShape.id])
+        } else {
+            XCTFail("Expected InkCloseHitTester to hit teams_ring shape group")
+        }
+        let miss = InkCloseHitTester.hitTest(
+            cursorCGPoint: CGPoint(x: 1180, y: 680),
+            shapes: state.visibleDesktopShapes,
+            labels: state.visibleDesktopLabels,
+            displayBounds: display
+        )
+        XCTAssertNil(miss)
+
+        // 3. `say at=x,y bg=glass` & `text1` parsing + custom center anchor placement
+        let sayAtCall = try XCTUnwrap(SkydiveWireStreamParser.parseLine("say \"看右上角\" at=980,140 color=yellow bg=glass")?.toolCall)
+        XCTAssertEqual(sayAtCall.toolName, "style_answer")
+        XCTAssertEqual((sayAtCall.args["at_x"] as? NSNumber)?.doubleValue ?? -1, 980, accuracy: 0.01)
+        XCTAssertEqual((sayAtCall.args["at_y"] as? NSNumber)?.doubleValue ?? -1, 140, accuracy: 0.01)
+        XCTAssertEqual(sayAtCall.args["bg"] as? String, "glass")
+
+        let text1Call = try XCTUnwrap(SkydiveWireStreamParser.parseLine("text1 cyan 24 640,180:Score +1")?.toolCall)
+        XCTAssertEqual(text1Call.toolName, "style_answer")
+        XCTAssertEqual(text1Call.args["text"] as? String, "Score +1")
+        XCTAssertEqual(text1Call.args["color"] as? String, "cyan")
+        XCTAssertEqual(text1Call.args["size"] as? String, "24")
+        XCTAssertEqual((text1Call.args["at_x"] as? NSNumber)?.doubleValue ?? -1, 640, accuracy: 0.01)
+        XCTAssertEqual((text1Call.args["at_y"] as? NSNumber)?.doubleValue ?? -1, 180, accuracy: 0.01)
+
+        let visible = CGRect(x: 0, y: 40, width: 1512, height: 904)
+        let customFrame = AnswerPlatterLayout.computePanelFrame(
+            contentSize: CGSize(width: 220, height: 48),
+            visibleFrame: visible,
+            customCenterAnchorAppKit: CGPoint(x: 1100, y: 760)
+        )
+        XCTAssertEqual(customFrame.midX, 1100, accuracy: 2.0, "Custom at=x,y must anchor horizontally to requested point")
+
+        // 4. End-to-end `platter`, `canvas open`, `canvas.list`, `canvas close` in AgentSession
+        actor CanvasMockTransport: RealtimeTransport {
+            var userTexts: [String] = []
+            func setEventHandler(_ handler: @escaping @Sendable (RealtimeEvent) -> Void) async {}
+            func connected() async -> Bool { true }
+            func connect() async throws {}
+            func disconnect() async {}
+            func appendAudioPCM16(_ pcmData: Data) async {}
+            func sendScreenAttachment(_ jpegData: Data, caption: String) async throws {}
+            func sendUserText(_ text: String, attachedJPEG: Data?, triggerResponse: Bool) async throws {
+                userTexts.append(text)
+            }
+            func sendUserText(_ text: String, attachedImages: [ScreenImageAttachment], triggerResponse: Bool) async throws {
+                userTexts.append(text)
+            }
+            func sendToolResult(callID: String, outputJSON: String, triggerResponse: Bool) async throws {}
+            func createResponse() async throws {}
+            func cancelResponse() async {}
+        }
+        let transport = CanvasMockTransport()
+        let session = AgentSession(
+            state: state,
+            config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"]),
+            realtime: transport,
+            telemetry: TelemetryLogger(enabledOverride: false),
+            frontmostAppHook: { ("Safari", "com.apple.Safari", 2002) }
+        )
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("""
+        platter 120 120 460 300 tint cyan radius 24 id notes_bg
+        canvas open id board1 title "草稿板" 200 140 500 360
+        pen red 4 canvas board1 40,40 120,80 200,50
+        label 120,30 white style headline canvas board1 id b_title : Draft
+        say "白板已建好" at=900,180 bg=glass
+        done
+        """))
+        session.dispatchEventForTesting(.responseDone)
+        for _ in 0..<60 {
+            if state.floatingCanvases.count == 1 && !state.shapes(forCanvas: "board1").isEmpty && state.showAnswerPlatter { break }
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+        XCTAssertTrue(state.glassPlatters.contains(where: { $0.id == "notes_bg" }))
+        XCTAssertEqual(state.floatingCanvases.map(\.id), ["board1"])
+        XCTAssertEqual(state.shapes(forCanvas: "board1").count, 1)
+        XCTAssertEqual(state.labels(forCanvas: "board1").count, 1)
+        XCTAssertEqual(state.answerBackingStyle, .glass)
+        XCTAssertNotNil(state.answerCustomAnchor)
+        // Overlay-only turn must complete in 1 turn without continuation!
+        try await Task.sleep(nanoseconds: 60_000_000)
+        let contCountBeforeList = (await transport.userTexts).count
+        XCTAssertEqual(contCountBeforeList, 0, "Overlay platter+canvas+pen+label+say+done must finish in 1 turn")
+
+        // `canvas.list` is a read-only observation query and returns open board metadata in continuation
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("canvas.list\n"))
+        session.dispatchEventForTesting(.responseDone)
+        for _ in 0..<60 {
+            if (await transport.userTexts).count >= 1 { break }
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+        let listReply = (await transport.userTexts)[0]
+        XCTAssertTrue(listReply.contains("board1"), "canvas.list must report open canvas ID: \(listReply)")
+    }
 }
