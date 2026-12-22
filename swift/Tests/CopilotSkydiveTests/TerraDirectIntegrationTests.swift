@@ -548,7 +548,7 @@ final class TerraDirectIntegrationTests: XCTestCase {
 
         let sseScript1 = try makeWireSSEScript(
             responseID: "resp_wire_1",
-            deltas: ["click 640 ", "360\n", "say 正在点击\n", "done\n"],
+            deltas: ["move 640,", "360\n", "click\n", "say 正在点击\n", "done\n"],
             inputTokens: 1200,
             cachedTokens: 900,
             outputTokens: 42,
@@ -612,6 +612,7 @@ final class TerraDirectIntegrationTests: XCTestCase {
             clickActionHook: { pt, _, _, _ in
                 clickedPoints.withLock { $0.append(pt) }
             },
+            moveActionHook: { _ in },
             frontmostAppHook: { ("Safari", "com.apple.Safari", 4242) },
             activeWindowHook: { _ in CGRect(x: 0, y: 0, width: 1280, height: 720) },
             lumaChangedHook: { true },
@@ -721,7 +722,7 @@ final class TerraDirectIntegrationTests: XCTestCase {
         let scripts: [[String]] = [
             try makeWireSSEScript(
                 responseID: "resp_1",
-                deltas: ["click 640 360\n"],
+                deltas: ["move 640,360\n", "click\n"],
                 inputTokens: 1000,
                 cachedTokens: 0,
                 outputTokens: 12,
@@ -789,6 +790,7 @@ final class TerraDirectIntegrationTests: XCTestCase {
             captureFrameHook: { _ in uniformFrame },
             dockCheckHook: { _ in false },
             clickActionHook: { _, _, _, _ in },
+            moveActionHook: { _ in },
             frontmostAppHook: { ("Safari", "com.apple.Safari", 5001) },
             activeWindowHook: { _ in CGRect(x: 0, y: 0, width: 1280, height: 720) },
             lumaChangedHook: { false }, // Forces `"no_effect": true` on Turn 1 click -> triggers retry escalation!
@@ -864,7 +866,7 @@ final class TerraDirectIntegrationTests: XCTestCase {
         let scripts: [[String]] = [
             try makeWireSSEScript(
                 responseID: "resp_exec_1",
-                deltas: ["click 200 200\n", "click 300 300\n", "click 400 400\n"],
+                deltas: ["move 200,200\n", "click\n", "move 300,300\n", "click\n", "move 400,400\n", "click\n"],
                 inputTokens: 900,
                 cachedTokens: 0,
                 outputTokens: 18,
@@ -929,6 +931,7 @@ final class TerraDirectIntegrationTests: XCTestCase {
                     try? await Task.sleep(nanoseconds: 500_000_000)
                 }
             },
+            moveActionHook: { _ in },
             frontmostAppHook: { ("Microsoft Teams", "com.microsoft.teams2", 4242) },
             activeWindowHook: { _ in CGRect(x: 0, y: 0, width: 1280, height: 720) },
             lumaChangedHook: { true },
@@ -976,8 +979,8 @@ final class TerraDirectIntegrationTests: XCTestCase {
             encoding: .utf8
         ) ?? ""
         XCTAssertTrue(req2JSON.contains("[Mid-execution user input"), "Steered request must carry factual interruption boundary prefix")
-        XCTAssertTrue(req2JSON.contains("[Executed before interruption: click 200 200 (ok)]"), "Steered request must list already-executed commands")
-        XCTAssertTrue(req2JSON.contains("[Skipped pending commands: click 400 400]"), "Steered request must list skipped pending commands")
+        XCTAssertTrue(req2JSON.contains("[Executed before interruption: move 200,200 (ok); click (ok)"), "Steered request must list already-executed commands: \(req2JSON)")
+        XCTAssertTrue(req2JSON.contains("move 400,400"), "Steered request must list skipped pending commands: \(req2JSON)")
         XCTAssertTrue(req2JSON.contains("不对，点右下角"))
         XCTAssertEqual(
             extractLastInputImageJPEG(from: bodies[1]),
@@ -1131,10 +1134,14 @@ final class TerraDirectIntegrationTests: XCTestCase {
                 responseID: "resp_open_1",
                 deltas: [
                     "open_app \"Microsoft Teams\"\n",
-                    "click 156 127\n",
-                    "click 200 200 double\n",
-                    "click 300 300 right\n",
-                    "hold left 100 100\n",
+                    "move 156,127\n",
+                    "click\n",
+                    "move 200,200\n",
+                    "click\n",
+                    "click\n",
+                    "move 300,300\n",
+                    "click right\n",
+                    "hold left\n",
                     "move 200 200\n",
                     "scroll 0 -200\n"
                 ],
@@ -1229,7 +1236,7 @@ final class TerraDirectIntegrationTests: XCTestCase {
         XCTAssertEqual(bodies.count, 2)
         let req2Text = extractAllInputTexts(from: bodies[1])
         XCTAssertTrue(req2Text.contains("\"skipped\":true"), "Dropped coordinate commands must be reported to the model, got: \(req2Text)")
-        XCTAssertTrue(req2Text.contains("click 156 127"), "Expected dropped click command in: \(req2Text)")
+        XCTAssertTrue(req2Text.contains("move 156,127"), "Expected dropped move command in: \(req2Text)")
 
         let records = try readTelemetryRecords(from: eventsURL)
         let truncated = records.first(where: { ($0["name"] as? String) == "wire.batch_truncated_after_app_switch" })
@@ -1281,7 +1288,8 @@ final class TerraDirectIntegrationTests: XCTestCase {
             try makeWireSSEScript(
                 responseID: "resp_wrapup_3",
                 deltas: [
-                    "click 500 500\n",
+                    "move 500,500\n",
+                    "click\n",
                     #"say "本周三（12月23日）会议：\n- **11:00–11:25** bi-day voice agent dev sync\n- **14:05–15:00** AI Productivity Series - MAI""# + "\n",
                     "done\n"
                 ],

@@ -1668,6 +1668,7 @@ public final class AppState: ObservableObject {
     @Published public var agentCursorTarget: CGPoint = CGPoint(x: 640, y: 400)
     @Published public var agentCursorClickPulse: UInt64 = 0
     @Published public var agentActionLabel: String? = nil
+    @Published public var cursorSpeedPreset: CursorSpeedPreset = CursorSpeedPreset.loadSaved()
 
     // Notes & Permissions
     @Published public var notes: [ConversationNote] = []
@@ -1685,7 +1686,18 @@ public final class AppState: ObservableObject {
     public var onOpenPermissions: (() -> Void)?
     public var onQuit: (() -> Void)?
 
-    public init() {}
+    public init(cursorSpeedPreset: CursorSpeedPreset? = nil) {
+        if let cursorSpeedPreset {
+            self.cursorSpeedPreset = cursorSpeedPreset
+        }
+    }
+
+    public func setCursorSpeedPreset(_ preset: CursorSpeedPreset, persist: Bool = true) {
+        cursorSpeedPreset = preset
+        if persist {
+            preset.save()
+        }
+    }
 
     public func refreshPermissions() {
         permissions = Permissions.current()

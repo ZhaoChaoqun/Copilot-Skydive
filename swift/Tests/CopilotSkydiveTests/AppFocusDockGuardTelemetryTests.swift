@@ -397,14 +397,15 @@ final class AppFocusDockGuardTelemetryTests: XCTestCase {
             clickActionHook: { pt, button, count, _ in
                 await clickRecorder.record(point: pt, button: button, count: count)
             },
+            moveActionHook: { _ in },
             frontmostAppHook: { ("Microsoft Teams", "com.microsoft.teams2", 1361) },
             activeWindowHook: { _ in nil }
         )
 
-        // 1. Non-Dock target landing inside Dock MUST be hard-blocked before posting any mouse event
+        // 1. Moving into Dock and issuing `click` MUST be hard-blocked before posting any mouse event
         // On 2048x1152 screen with 1280x720 image, image (393, 694) -> screen (629, 1110)
         session.dispatchEventForTesting(.responseCreated)
-        session.dispatchEventForTesting(.assistantTextDelta("click 393 694 label=\"Calendar / 日历\"\n"))
+        session.dispatchEventForTesting(.assistantTextDelta("move 393,694\nclick\n"))
         session.dispatchEventForTesting(.responseDone)
 
         let deadline1 = Date().addingTimeInterval(3.0)
@@ -420,17 +421,14 @@ final class AppFocusDockGuardTelemetryTests: XCTestCase {
         let outputs1 = await transport.userTexts
         XCTAssertEqual(outputs1.count, 1)
         XCTAssertTrue(outputs1[0].hasJPEG, "Blocked dock click must still attach current screenshot frame")
-        let blockedJSON = try XCTUnwrap(extractWireJSON(from: outputs1[0].text))
-        let blockedPayload = decodeJSONDict(blockedJSON)
-        XCTAssertEqual(blockedPayload?["ok"] as? Bool, false)
-        XCTAssertEqual(blockedPayload?["blocked_dock_click"] as? Bool, true)
-        XCTAssertEqual(blockedPayload?["frontmost_app"] as? String, "Microsoft Teams")
-        XCTAssertEqual(blockedPayload?["active_window_visible"] as? Bool, false)
-        XCTAssertTrue((blockedPayload?["error"] as? String ?? "").contains("Dock"))
+        XCTAssertTrue(outputs1[0].text.contains("\"blocked_dock_click\":true"), "Expected blocked_dock_click in: \(outputs1[0].text)")
+        XCTAssertTrue(outputs1[0].text.contains("\"frontmost_app\":\"Microsoft Teams\""))
+        XCTAssertTrue(outputs1[0].text.contains("\"active_window_visible\":false"))
+        XCTAssertTrue(outputs1[0].text.contains("Dock"))
 
-        // 2. Explicit Dock target MUST be allowed through
+        // 2. Moving outside Dock strip and clicking MUST succeed cleanly
         session.dispatchEventForTesting(.responseCreated)
-        session.dispatchEventForTesting(.assistantTextDelta("click 393 694 label=\"macOS Dock Calendar 图标\"\n"))
+        session.dispatchEventForTesting(.assistantTextDelta("move 393,300\nclick\n"))
         session.dispatchEventForTesting(.responseDone)
 
         let deadline2 = Date().addingTimeInterval(3.0)
@@ -441,13 +439,11 @@ final class AppFocusDockGuardTelemetryTests: XCTestCase {
         }
 
         let clicksAfterAllowed = await clickRecorder.total()
-        XCTAssertEqual(clicksAfterAllowed, 1, "Explicit system-chrome Dock target must be allowed to click")
+        XCTAssertEqual(clicksAfterAllowed, 1, "Non-Dock pointer click must be allowed")
         let outputs2 = await transport.userTexts
         XCTAssertEqual(outputs2.count, 2)
-        let allowedJSON = try XCTUnwrap(extractWireJSON(from: outputs2[1].text))
-        let allowedPayload = decodeJSONDict(allowedJSON)
-        XCTAssertEqual(allowedPayload?["ok"] as? Bool, true)
-        XCTAssertNil(allowedPayload?["blocked_dock_click"])
+        XCTAssertFalse(outputs2[1].text.contains("\"blocked_dock_click\":true"))
+        XCTAssertTrue(outputs2[1].text.contains("\"ok\":true"))
     }
 
     // MARK: Fix 3 — Compact async telemetry, screenshot persistence, & XCTest default off

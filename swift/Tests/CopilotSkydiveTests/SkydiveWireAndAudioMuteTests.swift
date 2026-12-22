@@ -216,8 +216,9 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         var parser = SkydiveWireStreamParser()
         let stream = """
         say "正在切到周四"
-        click 0.25 0.50
-        click 440 280
+        move 0.25,0.50
+        move 440 280 600
+        click right
         done "已切好"
         """
 
@@ -230,7 +231,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             }
         }
 
-        // Char-by-char `say` streams live `.sayDelta` chunks BEFORE `\n`, then the 3 lines emit immediately on `\n`.
+        // Char-by-char `say` streams live `.sayDelta` chunks BEFORE `\n`, then the 4 lines emit immediately on `\n`.
         let streamedSay = emittedAtIndex.compactMap { entry -> String? in
             if case .sayDelta(let chunk) = entry.1 { return chunk }
             return nil
@@ -241,19 +242,24 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             if case .sayDelta = $0.1 { return false }
             return true
         }
-        XCTAssertEqual(completedLines.count, 3)
+        XCTAssertEqual(completedLines.count, 4)
         XCTAssertEqual(completedLines[0].1, .say("正在切到周四"))
         XCTAssertLessThan(completedLines[0].0, chars.count - 1)
 
         let cmd1 = try XCTUnwrap(completedLines[1].1.toolCall)
-        XCTAssertEqual(cmd1.toolName, "click")
+        XCTAssertEqual(cmd1.toolName, "move")
         XCTAssertEqual(cmd1.args["x"] as? Double, 0.25)
         XCTAssertEqual(cmd1.args["y"] as? Double, 0.50)
 
         let cmd2 = try XCTUnwrap(completedLines[2].1.toolCall)
-        XCTAssertEqual(cmd2.toolName, "click")
+        XCTAssertEqual(cmd2.toolName, "move")
         XCTAssertEqual(cmd2.args["x"] as? Double, 440)
         XCTAssertEqual(cmd2.args["y"] as? Double, 280)
+        XCTAssertEqual(cmd2.args["speed"] as? Double, 600)
+
+        let cmd3 = try XCTUnwrap(completedLines[3].1.toolCall)
+        XCTAssertEqual(cmd3.toolName, "click")
+        XCTAssertEqual(cmd3.args["button"] as? String, "right")
 
         // Final line had no trailing '\n' -> emitted cleanly by finish().
         let tail = parser.finish()
@@ -268,18 +274,19 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             "# this is a comment line\n",
             "// another comment\n",
             "   \n",
-            "- click 0.25 0.50\n",
-            "1. click 610 420 right\n",
-            "click 320 240 double\n",
-            "click 0.7 0.3 middle\n",
+            "- move 0.25,0.50\n",
+            "1. click\n",
+            "click right\n",
+            "click middle\n",
             "text \"你好，\\\"Copilot\\\"\\n第二行\"\n",
             "text 会议纪要\n",
             "hotkey cmd+e\n",
             "press return\n",
             "scroll dy=-400 at=500,300\n",
             "scroll 0 -240\n",
-            "hold left 100 200\n",
-            "move 400 500\n",
+            "move 100,200\n",
+            "hold left\n",
+            "move 400,500 500\n",
             "release\n",
             "open_app \"Microsoft Teams\"\n",
             "open_url \"https://example.com/calendar\"\n",
@@ -299,34 +306,27 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         }
         all.append(contentsOf: parser.finish())
 
-        XCTAssertEqual(all.count, 22)
+        XCTAssertEqual(all.count, 23)
 
-        // 0: click 0.25 0.50
+        // 0: move 0.25,0.50
         let c0 = try XCTUnwrap(all[0].toolCall)
-        XCTAssertEqual(c0.toolName, "click")
+        XCTAssertEqual(c0.toolName, "move")
         XCTAssertEqual(c0.args["x"] as? Double, 0.25)
         XCTAssertEqual(c0.args["y"] as? Double, 0.50)
 
-        // 1: click 610 420 right
+        // 1: click (defaults to left)
         let c1 = try XCTUnwrap(all[1].toolCall)
         XCTAssertEqual(c1.toolName, "click")
-        XCTAssertEqual(c1.args["x"] as? Double, 610)
-        XCTAssertEqual(c1.args["y"] as? Double, 420)
-        XCTAssertEqual(c1.args["button"] as? String, "right")
-        XCTAssertNil(c1.args["modifiers"])
+        XCTAssertEqual(c1.args["button"] as? String, "left")
 
-        // 2: click 320 240 double
+        // 2: click right
         let c2 = try XCTUnwrap(all[2].toolCall)
         XCTAssertEqual(c2.toolName, "click")
-        XCTAssertEqual(c2.args["x"] as? Double, 320)
-        XCTAssertEqual(c2.args["y"] as? Double, 240)
-        XCTAssertEqual(c2.args["count"] as? Int, 2)
+        XCTAssertEqual(c2.args["button"] as? String, "right")
 
-        // 3: click 0.7 0.3 middle
+        // 3: click middle
         let c3 = try XCTUnwrap(all[3].toolCall)
         XCTAssertEqual(c3.toolName, "click")
-        XCTAssertEqual(c3.args["x"] as? Double, 0.7)
-        XCTAssertEqual(c3.args["y"] as? Double, 0.3)
         XCTAssertEqual(c3.args["button"] as? String, "middle")
 
         // 4: text with Chinese, escaped quotes, \n
@@ -358,56 +358,60 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         XCTAssertEqual(c9.args["dx"] as? Int, 0)
         XCTAssertEqual(c9.args["dy"] as? Int, -240)
 
-        // 10, 11, 12: orthogonal drag via hold left -> move -> release
+        // 10, 11, 12, 13: decoupled drag via move -> hold left -> move with speed -> release
         let c10 = try XCTUnwrap(all[10].toolCall)
-        XCTAssertEqual(c10.toolName, "hold")
-        XCTAssertEqual(c10.args["target"] as? String, "left")
+        XCTAssertEqual(c10.toolName, "move")
         XCTAssertEqual(c10.args["x"] as? Double, 100)
         XCTAssertEqual(c10.args["y"] as? Double, 200)
 
         let c11 = try XCTUnwrap(all[11].toolCall)
-        XCTAssertEqual(c11.toolName, "move")
-        XCTAssertEqual(c11.args["x"] as? Double, 400)
-        XCTAssertEqual(c11.args["y"] as? Double, 500)
+        XCTAssertEqual(c11.toolName, "hold")
+        XCTAssertEqual(c11.args["target"] as? String, "left")
 
         let c12 = try XCTUnwrap(all[12].toolCall)
-        XCTAssertEqual(c12.toolName, "release")
+        XCTAssertEqual(c12.toolName, "move")
+        XCTAssertEqual(c12.args["x"] as? Double, 400)
+        XCTAssertEqual(c12.args["y"] as? Double, 500)
+        XCTAssertEqual(c12.args["speed"] as? Double, 500)
 
-        // 13 & 14: open_app, open_url
         let c13 = try XCTUnwrap(all[13].toolCall)
-        XCTAssertEqual(c13.toolName, "open_app")
-        XCTAssertEqual(c13.args["name"] as? String, "Microsoft Teams")
+        XCTAssertEqual(c13.toolName, "release")
 
+        // 14 & 15: open_app, open_url
         let c14 = try XCTUnwrap(all[14].toolCall)
-        XCTAssertEqual(c14.toolName, "open_url")
-        XCTAssertEqual(c14.args["url"] as? String, "https://example.com/calendar")
+        XCTAssertEqual(c14.toolName, "open_app")
+        XCTAssertEqual(c14.args["name"] as? String, "Microsoft Teams")
 
-        // 15: wait 250 -> 0.25s
         let c15 = try XCTUnwrap(all[15].toolCall)
-        XCTAssertEqual(c15.toolName, "wait")
-        XCTAssertEqual(c15.args["seconds"] as? Double ?? -1, 0.25, accuracy: 0.001)
+        XCTAssertEqual(c15.toolName, "open_url")
+        XCTAssertEqual(c15.args["url"] as? String, "https://example.com/calendar")
 
-        // 16: list_windows "Microsoft Teams"
+        // 16: wait 250 -> 0.25s
         let c16 = try XCTUnwrap(all[16].toolCall)
-        XCTAssertEqual(c16.toolName, "list_windows")
-        XCTAssertEqual(c16.args["app"] as? String, "Microsoft Teams")
+        XCTAssertEqual(c16.toolName, "wait")
+        XCTAssertEqual(c16.args["seconds"] as? Double ?? -1, 0.25, accuracy: 0.001)
 
-        // 17 & 18: highlight & clear_annotations
+        // 17: list_windows "Microsoft Teams"
         let c17 = try XCTUnwrap(all[17].toolCall)
-        XCTAssertEqual(c17.toolName, "highlight")
-        XCTAssertEqual(c17.args["x"] as? Double, 320)
-        XCTAssertEqual(c17.args["y"] as? Double, 240)
-        XCTAssertEqual(c17.args["caption"] as? String, "看这里")
+        XCTAssertEqual(c17.toolName, "list_windows")
+        XCTAssertEqual(c17.args["app"] as? String, "Microsoft Teams")
 
+        // 18 & 19: highlight & clear_annotations
         let c18 = try XCTUnwrap(all[18].toolCall)
-        XCTAssertEqual(c18.toolName, "clear_annotations")
+        XCTAssertEqual(c18.toolName, "highlight")
+        XCTAssertEqual(c18.args["x"] as? Double, 320)
+        XCTAssertEqual(c18.args["y"] as? Double, 240)
+        XCTAssertEqual(c18.args["caption"] as? String, "看这里")
 
-        // 19 & 20: say & plain-prose fallback
-        XCTAssertEqual(all[19], .say("面向用户的简短中文回复"))
-        XCTAssertEqual(all[20], .say("这是一句不带动词前缀的自然语言回复。"))
+        let c19 = try XCTUnwrap(all[19].toolCall)
+        XCTAssertEqual(c19.toolName, "clear_annotations")
 
-        // 21: bare done
-        XCTAssertEqual(all[21], .done(summary: nil))
+        // 20 & 21: say & plain-prose fallback
+        XCTAssertEqual(all[20], .say("面向用户的简短中文回复"))
+        XCTAssertEqual(all[21], .say("这是一句不带动词前缀的自然语言回复。"))
+
+        // 22: bare done
+        XCTAssertEqual(all[22], .done(summary: nil))
     }
 
     func testWireStreamParserResetClearsPartialBuffer() {
@@ -691,12 +695,13 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             clickActionHook: { _, _, _, _ in
                 clickFired.fulfill()
             },
+            moveActionHook: { _ in },
             frontmostAppHook: { (name: "Microsoft Teams", bundleID: "com.microsoft.teams2", pid: 4242) },
             activeWindowHook: { _ in CGRect(x: 0, y: 0, width: 1280, height: 800) }
         )
 
         session.dispatchEventForTesting(.responseCreated)
-        session.dispatchEventForTesting(.assistantTextDelta("click 220 140\n"))
+        session.dispatchEventForTesting(.assistantTextDelta("move 220,140\nclick\n"))
 
         await fulfillment(of: [clickFired], timeout: 3.0)
         session.dispatchEventForTesting(.responseDone)
@@ -834,11 +839,14 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         XCTAssertFalse(wireSpec.contains("clear_highlights"))
         XCTAssertFalse(wireSpec.contains("write_clipboard"))
 
-        // Two-state turn contract, unified pixel coords, anti-meddling, zero track=face, and compact <= 2850 prompt ceiling
+        // Two-state turn contract, unified pixel coords, cursor speed preset, decoupled click, zero track=face
         XCTAssertTrue(wireSpec.contains("TURN CONTRACT:"))
         XCTAssertTrue(wireSpec.contains("Action turn: emit ONLY cmd(s) & STOP"))
         XCTAssertTrue(wireSpec.contains("Final turn: ONLY once finished (0 actions left)"))
         XCTAssertTrue(wireSpec.contains("ALL coords = 1280x720 pixels x y"))
+        XCTAssertTrue(wireSpec.contains("Cursor speed preset:"))
+        XCTAssertTrue(wireSpec.contains("move X,Y [SPEED]"))
+        XCTAssertTrue(wireSpec.contains("click [left|right|middle]"))
         XCTAssertFalse(wireSpec.contains("track=face"), "track=face must be completely removed from Wire prompt")
         XCTAssertTrue(wireSpec.contains("label 650,205 white style title2 emphasized id p1 : Alex 0"))
         XCTAssertTrue(wireSpec.contains("pen [color w group id canvas]"))
@@ -849,7 +857,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         XCTAssertTrue(wireSpec.contains("dy>0 down, dy<0 up"))
 
         let prompt = ToolSchemas.systemPrompt()
-        XCTAssertLessThanOrEqual(prompt.count, 2850, "Original-Skydive-aligned system prompt must stay <= 2850 chars, got \(prompt.count)")
+        XCTAssertLessThanOrEqual(prompt.count, 3050, "Original-Skydive-aligned system prompt must stay compact (<= 3050 chars), got \(prompt.count)")
         XCTAssertFalse(prompt.contains("track=face"), "track=face must never appear anywhere in System Prompt")
         XCTAssertTrue(prompt.contains("NEVER alter user filters"), "Missing anti-meddling rule for read-only queries")
         XCTAssertTrue(prompt.contains("Pinyin"), "Missing generic bilingual Pinyin contact search rule")
@@ -914,6 +922,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             audioStartHook: {},
             dockCheckHook: { _ in false },
             clickActionHook: { _, _, _, _ in },
+            moveActionHook: { _ in },
             frontmostAppHook: { ("Safari", "com.apple.Safari", 1010) },
             activeWindowHook: { _ in CGRect(x: 0, y: 0, width: 1600, height: 900) },
             lumaChangedHook: { shouldScreenChange.withLock { $0 } }
@@ -928,10 +937,10 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         let widthsAfterTurn1 = requestedWidths.withLock { $0 }
         XCTAssertEqual(widthsAfterTurn1, [1280], "Initial user turn must use default 1280px capture")
 
-        // 2. Normal click with screen_changed=true uses default 1280px post-action capture.
+        // 2. Normal move + click with screen_changed=true uses default 1280px post-action capture.
         shouldScreenChange.withLock { $0 = true }
         session.dispatchEventForTesting(.responseCreated)
-        session.dispatchEventForTesting(.assistantTextDelta("click 512 288\n"))
+        session.dispatchEventForTesting(.assistantTextDelta("move 512,288\nclick\n"))
         session.dispatchEventForTesting(.responseDone)
         for _ in 0..<80 {
             if (await transport.userTexts).count >= 2 { break }
@@ -952,7 +961,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         // 4. Click with no_effect (screen_changed=false) keeps fast 1280px single post-action capture (no redundant 1600px re-capture).
         shouldScreenChange.withLock { $0 = false }
         session.dispatchEventForTesting(.responseCreated)
-        session.dispatchEventForTesting(.assistantTextDelta("click 512 288\n"))
+        session.dispatchEventForTesting(.assistantTextDelta("move 512,288\nclick\n"))
         session.dispatchEventForTesting(.responseDone)
         for _ in 0..<80 {
             if (await transport.userTexts).count >= 4 { break }
@@ -1028,6 +1037,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             clickActionHook: { pt, _, _, _ in
                 clickedPoints.withLock { $0.append(pt) }
             },
+            moveActionHook: { _ in },
             frontmostAppHook: { ("Safari", "com.apple.Safari", 1011) },
             activeWindowHook: { _ in CGRect(x: 0, y: 0, width: 1600, height: 900) },
             lumaChangedHook: { true }
@@ -1073,11 +1083,10 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         XCTAssertEqual(zoomedGeo.screenWidth, 800, accuracy: 2.0)
         XCTAssertEqual(zoomedGeo.screenHeight, 450, accuracy: 2.0)
 
-        // Click at center (0.5, 0.5) of the zoomed ROI image -> MUST land at exact screen (800, 450),
-        // or click at (0.25, 0.25) of zoomed ROI -> exact screen (400 + 200, 225 + 112.5) = (600, 337.5)
+        // Move + click at (0.25, 0.25) of zoomed ROI -> exact screen (400 + 200, 225 + 112.5) = (600, 337.5)
         // (distinct from full-screen 0.25,0.25 = (400, 225)!).
         session.dispatchEventForTesting(.responseCreated)
-        session.dispatchEventForTesting(.assistantTextDelta("click 0.25 0.25\n"))
+        session.dispatchEventForTesting(.assistantTextDelta("move 0.25,0.25\nclick\n"))
         session.dispatchEventForTesting(.responseDone)
 
         for _ in 0..<60 {
@@ -1133,6 +1142,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             clickActionHook: { pt, _, _, _ in
                 clickedPoints.withLock { $0.append(pt) }
             },
+            moveActionHook: { _ in },
             frontmostAppHook: { ("Safari", "com.apple.Safari", 1011) },
             activeWindowHook: { _ in CGRect(x: 0, y: 0, width: 1600, height: 900) },
             lumaChangedHook: { true }
@@ -1183,9 +1193,9 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         XCTAssertEqual(zoom2Geo.screenWidth, 800, accuracy: 2.0)
         XCTAssertEqual(zoom2Geo.screenHeight, 450, accuracy: 2.0)
 
-        // Click at center (0.5, 0.5) of second zoomed ROI -> screen (400, 225)
+        // Move + click at center (0.5, 0.5) of second zoomed ROI -> screen (400, 225)
         session.dispatchEventForTesting(.responseCreated)
-        session.dispatchEventForTesting(.assistantTextDelta("click 0.5 0.5\n"))
+        session.dispatchEventForTesting(.assistantTextDelta("move 0.5,0.5\nclick\n"))
         session.dispatchEventForTesting(.responseDone)
         for _ in 0..<60 {
             if !(clickedPoints.withLock { $0 }).isEmpty { break }
@@ -1296,8 +1306,8 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             "see_screen": "see_screen",
             "recall_screen": "recall_screen last 10m Teams",
             "zoom": "zoom 0.25 0.25 0.5 0.5",
-            "click": "click 0.5 0.5",
-            "move": "move 0.4 0.3",
+            "click": "click right",
+            "move": "move 0.4,0.3 600",
             "text": "text \"hello world\"",
             "press_keys": "hotkey cmd+k",
             "scroll": "scroll dy=400 dx=0",
@@ -1346,10 +1356,10 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             SkydiveWireStreamParser.parseLine("hover 0.4 0.3")?.isExecutableTool ?? false,
             "`hover` must no longer parse as an executable Wire tool"
         )
-        // Orthogonal `click x y [right|middle|double]` & `hold left -> move -> release` grammar:
-        // legacy click aliases, `triple`, `mod=`, and standalone `drag` verb are completely removed.
-        XCTAssertTrue(wirePrompt.contains("click x y [right|middle|double] | move x y"))
-        XCTAssertTrue(wirePrompt.contains("| release (drag: hold left x1 y1 -> move x2 y2 -> release)"))
+        // Decoupled `move X,Y [SPEED]` & `click [left|right|middle]` & `hold <target>` grammar:
+        XCTAssertTrue(wirePrompt.contains("move X,Y [SPEED]"))
+        XCTAssertTrue(wirePrompt.contains("click [left|right|middle]"))
+        XCTAssertTrue(wirePrompt.contains("| release (drag: move X1,Y1 -> hold left -> move X2,Y2 [SPEED] -> release)"))
         XCTAssertFalse(wirePrompt.contains("release [target]"), "Prompt must document `release` strictly with no arguments")
         XCTAssertFalse(wirePrompt.contains("drag x1"), "Standalone `drag x1 y1 x2 y2` verb must not appear in prompt")
         XCTAssertFalse(SkydiveWire.supportedToolNames.contains("drag"), "`drag` must be removed from SkydiveWire.supportedToolNames")
@@ -1361,7 +1371,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         // `type`, `type_submit`, and `type_text` are completely removed; unified onto `text <literal>`.
         XCTAssertFalse(SkydiveWire.supportedToolNames.contains("type_text"))
         XCTAssertFalse(AgentSession.supportedToolNames.contains("type_text"))
-        XCTAssertTrue(wirePrompt.contains("text <literal> (submit via `press return`)"))
+        XCTAssertTrue(wirePrompt.contains("text <literal> (submit: `press return`)"))
         XCTAssertFalse(wirePrompt.contains("type_submit"), "Prompt must not mention removed `type_submit`")
         XCTAssertFalse(wirePrompt.contains("type \"t\""), "Prompt must not mention removed `type` verb")
         XCTAssertFalse(wirePrompt.contains("pastes Unicode"), "Prompt must not mention clipboard paste for text entry")
@@ -1388,18 +1398,15 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
                 "Legacy verb '\(legacyClick)' must no longer parse as an executable Wire tool"
             )
         }
-        if case .tool(_, "click", "click", let leftJSON) = SkydiveWireStreamParser.parseLine("click 100 200 left") {
-            let args = try parseJSONObject(leftJSON)
-            XCTAssertEqual(args["button"] as? String, "left")
-        } else {
-            XCTFail("click 100 200 left should parse")
-        }
-        if case .tool(_, "click", "click", let tripleJSON) = SkydiveWireStreamParser.parseLine("click 100 200 triple mod=cmd") {
-            let args = try parseJSONObject(tripleJSON)
-            XCTAssertNil(args["count"], "`triple` must not be parsed")
-            XCTAssertNil(args["modifiers"], "`mod=` must not be parsed on click")
-        } else {
-            XCTFail("click 100 200 with ignored extras should still parse base coordinates")
+        // Decoupled `click` accepts only optional left|right|middle; coordinates or unsupported tokens produce clear error
+        XCTAssertEqual(SkydiveWireStreamParser.parseLine("click")?.toolCall?.args["button"] as? String, "left")
+        XCTAssertEqual(SkydiveWireStreamParser.parseLine("click left")?.toolCall?.args["button"] as? String, "left")
+        XCTAssertEqual(SkydiveWireStreamParser.parseLine("click right")?.toolCall?.args["button"] as? String, "right")
+        XCTAssertEqual(SkydiveWireStreamParser.parseLine("click middle")?.toolCall?.args["button"] as? String, "middle")
+        for invalidClick in ["click 100 200", "click 100,200", "click 100 200 right", "click double", "click +10 -5"] {
+            let err = SkydiveWireStreamParser.parseLine(invalidClick)?.toolCall?.args["error"] as? String
+            XCTAssertNotNil(err, "Invalid click '\(invalidClick)' must carry explicit error for [WIRE_RESULTS]")
+            XCTAssertTrue(err?.contains("no coordinates") == true, "Error for '\(invalidClick)' must guide model to use move first: \(err ?? "")")
         }
         for (expectedTool, wireLine) in sampleWireLines {
             let parsed = SkydiveWireStreamParser.parseLine(wireLine)
@@ -1593,11 +1600,12 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         XCTAssertTrue(cont1.contains("Docs - GitHub"), "list_windows continuation must list visible windows")
         XCTAssertTrue(cont1.contains("Microsoft Teams"))
 
-        // Verify focus_window raises window AND drops stale coordinate click batched right after it.
+        // Verify focus_window raises window AND drops stale coordinate move/click batched right after it.
         session.dispatchEventForTesting(.responseCreated)
         session.dispatchEventForTesting(.assistantTextDelta("""
         focus_window "Microsoft Teams" title="Calendar" index=0
-        click 0.5 0.5
+        move 0.5,0.5
+        click
         """))
         session.dispatchEventForTesting(.responseDone)
 
@@ -1694,6 +1702,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             audioStartHook: {},
             dockCheckHook: { _ in false },
             clickActionHook: { _, _, _, _ in },
+            moveActionHook: { _ in },
             frontmostAppHook: { ("Microsoft Teams", "com.microsoft.teams2", 404) },
             lumaChangedHook: {
                 let idx = lumaIdx.withLock { v -> Int in
@@ -1707,9 +1716,12 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
 
         session.dispatchEventForTesting(.responseCreated)
         session.dispatchEventForTesting(.assistantTextDelta("""
-        click 0.25 0.40
-        click 0.50 0.40
-        click 0.75 0.40
+        move 0.25,0.40
+        click
+        move 0.50,0.40
+        click
+        move 0.75,0.40
+        click
         """))
         session.dispatchEventForTesting(.responseDone)
 
@@ -1720,9 +1732,9 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
 
         let recorded = await transport.userTexts
         let cont = try XCTUnwrap(recorded.first)
-        XCTAssertEqual(cont.attachedImages.count, 2, "Must attach step 1 and step 3 changed screenshots while dropping unchanged step 2")
-        XCTAssertTrue(cont.attachedImages[0].caption?.contains("[Step 1 screenshot after: click 0.25 0.40]") == true)
-        XCTAssertTrue(cont.attachedImages[1].caption?.contains("[Step 3 screenshot after: click 0.75 0.40]") == true)
+        XCTAssertEqual(cont.attachedImages.count, 2, "Must attach step 2 and step 6 changed screenshots while dropping unchanged step 4")
+        XCTAssertTrue(cont.attachedImages[0].caption?.contains("[Step 2 screenshot after: click]") == true)
+        XCTAssertTrue(cont.attachedImages[1].caption?.contains("[Step 6 screenshot after: click]") == true)
         XCTAssertTrue(cont.text.contains("2 step screenshots are attached in chronological order"))
     }
 
@@ -1886,6 +1898,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             clickActionHook: { _, _, _, _ in
                 clickCalls.withLock { $0 += 1 }
             },
+            moveActionHook: { _ in },
             frontmostAppHook: { currentApp.withLock { $0 } },
             frontmostWindowTitleHook: { _ in currentTitle.withLock { $0 } },
             openAppHook: { _ in
@@ -1895,9 +1908,9 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             lumaChangedHook: { true }
         )
 
-        // Phase 1: User inspected Teams Calendar (click opens meeting card -> archived as #1)
+        // Phase 1: User inspected Teams Calendar (move + click opens meeting card -> archived as #1)
         session.dispatchEventForTesting(.responseCreated)
-        session.dispatchEventForTesting(.assistantTextDelta("click 0.62 0.58\n"))
+        session.dispatchEventForTesting(.assistantTextDelta("move 0.62,0.58\nclick\n"))
         session.dispatchEventForTesting(.responseDone)
         for _ in 0..<60 {
             if (await transport.userTexts).count >= 1 { break }
@@ -2012,9 +2025,9 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             frontmostAppHook: { ("Microsoft Teams", "com.microsoft.teams2", 404) }
         )
 
-        // 1. Live bug T5: `open_app` + truncated `click 17 93` + `done` MUST force continuation!
+        // 1. Live bug T5: `open_app` + truncated `move 17,93` + `click` + `done` MUST force continuation!
         session.dispatchEventForTesting(.responseCreated)
-        session.dispatchEventForTesting(.assistantTextDelta("open_app \"Microsoft Teams\"\nclick 17 93\ndone\n"))
+        session.dispatchEventForTesting(.assistantTextDelta("open_app \"Microsoft Teams\"\nmove 17,93\nclick\ndone\n"))
         session.dispatchEventForTesting(.responseDone)
 
         for _ in 0..<60 {
@@ -2081,13 +2094,13 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         XCTAssertTrue(state.showAnswerPlatter)
         XCTAssertEqual(state.streamingAnswer, "已画好圆并加标签")
 
-        // 5b. Explicit terminal `click` + `text` + `press return` + `say` + `done` finishes cleanly in 1 turn without looping!
+        // 5b. Explicit terminal `move` + `click` + `text` + `press return` + `say` + `done` finishes cleanly in 1 turn without looping!
         session.dispatchEventForTesting(.responseCreated)
-        session.dispatchEventForTesting(.assistantTextDelta("click 640 660\ntext 你好\npress return\nsay \"已发送消息\"\ndone\n"))
+        session.dispatchEventForTesting(.assistantTextDelta("move 640,660\nclick\ntext 你好\npress return\nsay \"已发送消息\"\ndone\n"))
         session.dispatchEventForTesting(.responseDone)
         try await Task.sleep(nanoseconds: 120_000_000)
         let afterConfirmedSubmit = await transport.userTexts
-        XCTAssertEqual(afterConfirmedSubmit.count, 4, "click + text + press return + say + done must finish cleanly in 1 turn without looping")
+        XCTAssertEqual(afterConfirmedSubmit.count, 4, "move + click + text + press return + say + done must finish cleanly in 1 turn without looping")
         XCTAssertEqual(state.streamingAnswer, "已发送消息")
 
         // Verify telemetry logged `wire.done_ignored_bare_after_ui_action`, `wire.done_ignored_after_batch_failure`, and `wire.done_ignored_after_observation`.
@@ -2383,6 +2396,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             clickActionHook: { pt, _, _, _ in
                 clickedPoints.withLock { $0.append(pt) }
             },
+            moveActionHook: { _ in },
             frontmostAppHook: { ("Safari", "com.apple.Safari", 3001) },
             activeWindowHook: { _ in CGRect(x: 0, y: 0, width: 1000, height: 540) },
             openAppHook: { app in .success("Opened \(app)") },
@@ -2398,9 +2412,9 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             try await Task.sleep(nanoseconds: 15_000_000)
         }
 
-        // 1. Click with identical post-frame thumbnail -> 100ms single settle & cheap thumbnail diff returns screen_changed=false
+        // 1. Move + click with identical post-frame thumbnail -> 100ms single settle & cheap thumbnail diff returns screen_changed=false
         session.dispatchEventForTesting(.responseCreated)
-        session.dispatchEventForTesting(.assistantTextDelta("click 0.5 0.5\n"))
+        session.dispatchEventForTesting(.assistantTextDelta("move 0.5,0.5\nclick\n"))
         session.dispatchEventForTesting(.responseDone)
         for _ in 0..<60 {
             if (await transport.userTexts).count >= 2 { break }
@@ -2410,9 +2424,9 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         XCTAssertTrue(turn1.contains("\"screen_changed\":false"), "Unchanged post thumbnail must report screen_changed=false: \(turn1)")
         XCTAssertEqual(sleepDurations.withLock { $0 }, [100_000_000], "Click must wait exactly 100ms once before single post-action capture")
 
-        // 2. Click with visually changed post-frame thumbnail -> 100ms single settle & screen_changed=true
+        // 2. Move + click with visually changed post-frame thumbnail -> 100ms single settle & screen_changed=true
         session.dispatchEventForTesting(.responseCreated)
-        session.dispatchEventForTesting(.assistantTextDelta("click 0.4 0.4\n"))
+        session.dispatchEventForTesting(.assistantTextDelta("move 0.4,0.4\nclick\n"))
         session.dispatchEventForTesting(.responseDone)
         for _ in 0..<60 {
             if (await transport.userTexts).count >= 3 { break }
@@ -2425,7 +2439,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         // 3. Pure-geometry Dock guard blocks Dock strip click immediately with zero sleep and zero click posted
         let clicksBeforeDock = clickedPoints.withLock { $0.count }
         session.dispatchEventForTesting(.responseCreated)
-        session.dispatchEventForTesting(.assistantTextDelta("click 0.5 0.95\n"))
+        session.dispatchEventForTesting(.assistantTextDelta("move 0.5,0.95\nclick\n"))
         session.dispatchEventForTesting(.responseDone)
         for _ in 0..<60 {
             if (await transport.userTexts).count >= 4 { break }
@@ -2480,6 +2494,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             clickActionHook: { pt, _, _, _ in
                 clickedPoints.withLock { $0.append(pt) }
             },
+            moveActionHook: { _ in },
             frontmostAppHook: { ("Microsoft Teams", "com.microsoft.teams2", 4242) },
             openAppHook: { app in
                 openAppCalls.withLock { $0.append(app) }
@@ -2503,15 +2518,16 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
 
         // Batch contains:
         // - consecutive duplicate `open_app "Microsoft Teams"` (2nd dropped silently; 1st short-circuits in 0ms!)
-        // - consecutive duplicate `click 0.5 0.5` (2nd dropped silently!)
+        // - `move 0.5,0.5` + consecutive `click` x2 (BOTH clicks MUST execute for native double-click! Only 1 post-click sleep!)
         // - consecutive intentional `scroll dy=400` x2 (BOTH execute!)
         session.dispatchEventForTesting(.responseCreated)
         session.dispatchEventForTesting(.assistantTextDelta(
             """
             open_app "Microsoft Teams"
             open_app "Microsoft Teams"
-            click 0.5 0.5
-            click 0.5 0.5
+            move 0.5,0.5
+            click
+            click
             scroll dy=400
             scroll dy=400
 
@@ -2525,18 +2541,20 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         }
 
         XCTAssertEqual(openAppCalls.withLock { $0 }.count, 0, "open_app must short-circuit in 0ms when target app is already frontmost with a visible window")
-        XCTAssertEqual(clickedPoints.withLock { $0 }.count, 1, "Consecutive identical click must be deduplicated")
+        XCTAssertEqual(clickedPoints.withLock { $0 }.count, 2, "Consecutive decoupled `click` lines MUST both execute to trigger native double-click")
         XCTAssertEqual(scrollCalls.withLock { $0 }, 2, "Consecutive scroll commands must remain allowed")
-        // Sleep durations: 0ms for short-circuited open_app + 100ms for 1 click + 100ms*2 for 2 scrolls = 3 sleeps
+        // Sleep durations: 0ms for short-circuited open_app + 0ms for move->click + 0ms for click->click + 100ms for 2nd click + 100ms*2 for 2 scrolls = 3 sleeps
         XCTAssertEqual(sleepDurations.withLock { $0 }, [100_000_000, 100_000_000, 100_000_000])
 
         let wireResults = (await transport.userTexts)[1].text
         XCTAssertTrue(wireResults.contains("\"already_frontmost\":true"))
         XCTAssertTrue(wireResults.contains("1. [OK] open_app"))
-        XCTAssertTrue(wireResults.contains("2. [OK] click 0.5 0.5"))
-        XCTAssertTrue(wireResults.contains("3. [OK] scroll dy=400"))
-        XCTAssertTrue(wireResults.contains("4. [OK] scroll dy=400"))
-        XCTAssertFalse(wireResults.contains("5. ["), "Dropped duplicates must NOT appear in [WIRE_RESULTS]")
+        XCTAssertTrue(wireResults.contains("2. [OK] move 0.5,0.5"))
+        XCTAssertTrue(wireResults.contains("3. [OK] click"))
+        XCTAssertTrue(wireResults.contains("4. [OK] click"))
+        XCTAssertTrue(wireResults.contains("5. [OK] scroll dy=400"))
+        XCTAssertTrue(wireResults.contains("6. [OK] scroll dy=400"))
+        XCTAssertFalse(wireResults.contains("7. ["), "Dropped duplicate open_app must NOT appear in [WIRE_RESULTS]")
     }
 
     @MainActor
@@ -2725,6 +2743,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             captureFrameHook: { _ in freshFrame },
             dockCheckHook: { _ in false },
             clickActionHook: { _, _, _, _ in },
+            moveActionHook: { _ in },
             frontmostAppHook: { ("Microsoft Teams", "com.microsoft.teams2", 777) },
             openAppHook: { app in .success("Opened \(app)") },
             scrollActionHook: { _, _, _ in },
@@ -2755,9 +2774,9 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         XCTAssertFalse(state.showAnswerPlatter, "Earlier say before open_app in same response must be cleared & hidden")
         XCTAssertEqual(state.streamingAnswer, "")
 
-        // 3. `click` + `scroll` + `say "正在查看周四..."` + `done` suppresses intermediate `say`, keeps platter hidden, forces continuation
+        // 3. `move` + `click` + `scroll` + `say "正在查看周四..."` + `done` suppresses intermediate `say`, keeps platter hidden, forces continuation
         session.dispatchEventForTesting(.responseCreated)
-        session.dispatchEventForTesting(.assistantTextDelta("click 0.5 0.4\nscroll dy=400\nsay \"正在查看周四日程…\"\ndone\n"))
+        session.dispatchEventForTesting(.assistantTextDelta("move 0.5,0.4\nclick\nscroll dy=400\nsay \"正在查看周四日程…\"\ndone\n"))
         session.dispatchEventForTesting(.responseDone)
         for _ in 0..<60 {
             if (await transport.userTexts).count >= 3 { break }
@@ -2768,9 +2787,9 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         XCTAssertEqual(state.streamingAnswer, "")
         XCTAssertFalse(cont3.attachedImages.isEmpty, "scroll continuation must send fresh post-scroll screenshot")
 
-        // 4. Intermediate `click` + `say "点了一下"` (no done -> continues) clears streamingBuffer on continuation so final answer NEVER stacks!
+        // 4. Intermediate `move` + `click` + `say "点了一下"` (no done -> continues) clears streamingBuffer on continuation so final answer NEVER stacks!
         session.dispatchEventForTesting(.responseCreated)
-        session.dispatchEventForTesting(.assistantTextDelta("click 0.4 0.3\nsay \"先点一下周四\"\n"))
+        session.dispatchEventForTesting(.assistantTextDelta("move 0.4,0.3\nclick\nsay \"先点一下周四\"\n"))
         session.dispatchEventForTesting(.responseDone)
         for _ in 0..<60 {
             if (await transport.userTexts).count >= 4 { break }
@@ -2826,6 +2845,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             clickActionHook: { _, _, _, _ in
                 clicked.withLock { $0 += 1 }
             },
+            moveActionHook: { _ in },
             frontmostAppHook: { ("Safari", "com.apple.Safari", 9001) },
             textActionHook: { text in
                 typed.withLock { $0.append(text) }
@@ -2848,10 +2868,10 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         }
         let capturesBeforeBatch = captureCount.withLock { $0 }
 
-        // Batched `click` + `text` + `press return` skips intermediate 100ms captures (uses 25ms settle),
+        // Batched `move` + `click` + `text` + `press return` skips intermediate 100ms captures,
         // capturing fresh post-action screenshot ONCE after final `press return`!
         session.dispatchEventForTesting(.responseCreated)
-        session.dispatchEventForTesting(.assistantTextDelta("click 0.5 0.1\ntext hello\npress return\n"))
+        session.dispatchEventForTesting(.assistantTextDelta("move 0.5,0.1\nclick\ntext hello\npress return\n"))
         session.dispatchEventForTesting(.responseDone)
         for _ in 0..<60 {
             if (await transport.userTexts).count >= 2 { break }
@@ -2861,11 +2881,11 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         XCTAssertEqual(clicked.withLock { $0 }, 1)
         XCTAssertEqual(typed.withLock { $0 }, ["hello"])
         XCTAssertEqual(pressed.withLock { $0 }, ["return"])
-        XCTAssertEqual(captureCount.withLock { $0 } - capturesBeforeBatch, 1, "click + text + press return must capture only ONCE at batch end")
+        XCTAssertEqual(captureCount.withLock { $0 } - capturesBeforeBatch, 1, "move + click + text + press return must capture only ONCE at batch end")
         XCTAssertEqual(
             sleepDurations.withLock { $0 },
             [AgentSession.batchFocusSettleNs, AgentSession.batchFocusSettleNs, AgentSession.fastPostActionSettleNs],
-            "click and text before press return must use 25ms settle, followed by 100ms post-action settle"
+            "move skips sleep before click, click and text before press return use 25ms settle, followed by 100ms post-action settle"
         )
         let cont = (await transport.userTexts)[1].text
         XCTAssertTrue(cont.contains("\"batch_capture_skipped\":true"))
@@ -3185,7 +3205,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
 
     @MainActor
     func testGoldenPrimitivesClickScreenChangeGuardLabelPixelsGroupTransformsClearSymbolicHotkeyHoldReleaseAndSayQuotes() async throws {
-        // 1. P1-3: Relative +dx/-dy tokens preserved through parseClick & parseMove
+        // 1. P1-3: Relative +dx/-dy tokens preserved through parseMove (both space and comma separated), while click rejects coordinates
         if case .tool(_, "move", "move", let moveJSON) = SkydiveWireStreamParser.parseLine("move +20 -15") {
             let args = try parseJSONObject(moveJSON)
             XCTAssertEqual(args["x"] as? String, "+20", "Relative +20 must stay a String token")
@@ -3195,13 +3215,19 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         } else {
             XCTFail("Expected move +20 -15 to parse as move tool")
         }
-        if case .tool(_, "click", "click", let clickRelJSON) = SkydiveWireStreamParser.parseLine("click +10 -5 double") {
-            let args = try parseJSONObject(clickRelJSON)
+        if case .tool(_, "move", "move", let moveCommaRelJSON) = SkydiveWireStreamParser.parseLine("move +10,-5 600") {
+            let args = try parseJSONObject(moveCommaRelJSON)
             let spec = try XCTUnwrap(AgentSession.parseCoordinateSpec(args: args))
             XCTAssertEqual(spec, CoordinateSpec(x: .relative(10), y: .relative(-5)))
-            XCTAssertEqual(args["count"] as? Int, 2)
+            XCTAssertEqual(args["speed"] as? Double, 600)
         } else {
-            XCTFail("Expected click +10 -5 double to parse as click tool")
+            XCTFail("Expected move +10,-5 600 to parse as move tool")
+        }
+        if case .tool(_, "click", "click", let clickErrJSON) = SkydiveWireStreamParser.parseLine("click +10 -5") {
+            let args = try parseJSONObject(clickErrJSON)
+            XCTAssertNotNil(args["error"], "click with coordinates must carry structured error")
+        } else {
+            XCTFail("Expected click +10 -5 to emit structured error tool call")
         }
 
         // 2. P1-4a: Stray trailing double quote cleanup in parseSay & prose fallback
@@ -3235,6 +3261,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             },
             dockCheckHook: { _ in false },
             clickActionHook: { _, _, _, _ in },
+            moveActionHook: { _ in },
             frontmostAppHook: { ("Microsoft Teams", "com.microsoft.teams2", 500) },
             textActionHook: { text in
                 typedTexts.withLock { $0.append(text) }
@@ -3272,9 +3299,9 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             try await Task.sleep(nanoseconds: 15_000_000)
         }
 
-        // P0-6: `click` with `screen_changed == true` + premature `say` + `done` MUST suppress `say`/`done` and force continuation!
+        // P0-6: `move` + `click` with `screen_changed == true` + premature `say` + `done` MUST suppress `say`/`done` and force continuation!
         session.dispatchEventForTesting(.responseCreated)
-        session.dispatchEventForTesting(.assistantTextDelta("click 420 180\nsay \"看不到周四会议\"\ndone\n"))
+        session.dispatchEventForTesting(.assistantTextDelta("move 420,180\nclick\nsay \"看不到周四会议\"\ndone\n"))
         session.dispatchEventForTesting(.responseDone)
         for _ in 0..<60 {
             if (await transport.userTexts).count >= 2 { break }
@@ -3404,6 +3431,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
 
     @MainActor
     func testOrthogonalDragBatchHoldMoveMoveReleaseSkipsIntermediateCapturesAndCapturesOnceAtEnd() async throws {
+        XCTAssertTrue(AgentSession.shouldSkipIntermediateCapture(for: "move", nextQueuedToolName: "hold"))
         XCTAssertTrue(AgentSession.shouldSkipIntermediateCapture(for: "hold", nextQueuedToolName: "move"))
         XCTAssertTrue(AgentSession.shouldSkipIntermediateCapture(for: "move", nextQueuedToolName: "move"))
         XCTAssertTrue(AgentSession.shouldSkipIntermediateCapture(for: "move", nextQueuedToolName: "release"))
@@ -3427,8 +3455,9 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
                 return idx == 1 ? frame1280 : afterDrop
             },
             dockCheckHook: { _ in false },
-            moveActionHook: { pt in
-                actionLog.withLock { $0.append("move:\(Int(pt.x)),\(Int(pt.y))") }
+            moveActionWithSpeedHook: { pt, speed in
+                let speedSuffix = speed.map { "@\(Int($0))" } ?? ""
+                actionLog.withLock { $0.append("move:\(Int(pt.x)),\(Int(pt.y))\(speedSuffix)") }
             },
             frontmostAppHook: { ("Finder", "com.apple.finder", 101) },
             postActionSleepHook: { _ in
@@ -3454,12 +3483,13 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         }
         XCTAssertEqual(captureCount.withLock { $0 }, 1)
 
-        // Multi-segment orthogonal drag batch: hold left -> move -> move -> release
+        // Decoupled multi-segment orthogonal drag batch: move -> hold left -> move (with explicit speed) -> move -> release
         session.dispatchEventForTesting(.responseCreated)
         session.dispatchEventForTesting(.assistantTextDelta("""
-        hold left 200 180
-        move 450 260
-        move 760 220
+        move 200,180
+        hold left
+        move 450,260 500
+        move 760,220
         release
         """))
         session.dispatchEventForTesting(.responseDone)
@@ -3470,13 +3500,14 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         }
 
         XCTAssertEqual(actionLog.withLock { $0 }, [
+            "move:200,180",
             "hold:left@200,180",
-            "move:450,260",
+            "move:450,260@500",
             "move:760,220",
             "release:all"
         ])
         // Only 1 post-release capture (total 2 including initial seed) and 1 post-release settle sleep!
-        XCTAssertEqual(captureCount.withLock { $0 }, 2, "Intermediate hold/move steps must skip 100ms captures and capture once after release")
+        XCTAssertEqual(captureCount.withLock { $0 }, 2, "Intermediate move/hold/move steps must skip 100ms captures and capture once after release")
         XCTAssertEqual(sleepCount.withLock { $0 }, 1, "Only final release step should incur the 100ms post-action settle sleep")
 
         let cont = (await transport.userTexts)[1]

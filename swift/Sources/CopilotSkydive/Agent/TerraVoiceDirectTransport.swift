@@ -82,12 +82,14 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
     public static func makeSystemInstructions(
         config: EnvConfig = .shared,
         frontmostBundleID: String? = nil,
-        frontmostAppName: String? = nil
+        frontmostAppName: String? = nil,
+        cursorSpeedPreset: CursorSpeedPreset = CursorSpeedPreset.loadSaved()
     ) -> String {
         _ = config
         return ToolSchemas.systemPrompt(
             frontmostBundleID: frontmostBundleID,
-            frontmostAppName: frontmostAppName
+            frontmostAppName: frontmostAppName,
+            cursorSpeedPreset: cursorSpeedPreset
         )
     }
 

@@ -285,6 +285,9 @@ public final class AgentSession {
     private var latestFrame: CapturedFrame?
     public private(set) var lastCapturedGeometry: DisplayGeometry?
     public private(set) var lastFullScreenGeometry: DisplayGeometry?
+    /// Last pointer screen coordinate set by `move` so subsequent decoupled `click`, `hold`, and relative `move`
+    /// operate at the exact moved target even when the OS cursor isn't warped (e.g. headless tests).
+    public private(set) var lastPointerScreenPoint: CGPoint? = nil
 
     private func setLatestFrame(_ frame: CapturedFrame?, isROI: Bool = false) {
         latestFrame = frame
@@ -382,20 +385,22 @@ public final class AgentSession {
     ]
     public static func isCoordinateTargetingWireCommand(toolName: String, argumentsJSON: String) -> Bool {
         guard wireCoordinateTargetTools.contains(toolName) else { return false }
-        if toolName == "scroll" {
+        if toolName == "scroll" || toolName == "move" || toolName == "click" {
             return true
         }
         guard let data = argumentsJSON.data(using: .utf8),
               let args = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return toolName != "hold"
+            return false
         }
         if args["x"] != nil || args["y"] != nil {
             return true
         }
-        if toolName == "hold" {
-            return false
+        if toolName == "hold",
+           let rawTarget = args["target"] as? String,
+           case .mouseButton = DesktopActions.parseHoldTarget(rawTarget) {
+            return true
         }
-        return args["element_id"] == nil
+        return false
     }
     private struct WireTurnState {
         var parser = SkydiveWireStreamParser()
@@ -454,12 +459,12 @@ public final class AgentSession {
             lastExecutedScreenChanged = false
         }
 
-        /// Silently drops consecutive identical navigation/idempotent or same-coordinate click
-        /// commands within a single Wire response batch without adding them to `[WIRE_RESULTS]`.
+        /// Silently drops consecutive identical idempotent navigation commands within a single Wire batch.
+        /// Never deduplicates `click` so consecutive `click` lines fire native double/triple-clicks!
         mutating func shouldDropConsecutiveDuplicate(toolName: String, argumentsJSON: String) -> Bool {
             let dedupKey: String?
             switch toolName {
-            case "open_app", "focus_window", "open_url", "click":
+            case "open_app", "focus_window", "open_url":
                 dedupKey = "\(toolName):\(argumentsJSON)"
             default:
                 dedupKey = nil
@@ -1700,7 +1705,7 @@ public final class AgentSession {
                             wireState.observedTools.append(toolName)
                         }
                         suppressIntermediateSayAndDone(order: "before_observation")
-                    } else if toolName == "click" {
+                    } else if toolName == "click" || toolName == "move" {
                         wireState.endedWithTextReturnSubmit = false
                         wireState.observed = true
                         if !wireState.observedTools.contains(toolName) {
@@ -1710,7 +1715,7 @@ public final class AgentSession {
                     } else if Self.isReturnKeyCommand(toolName: toolName, argumentsJSON: argsJSON),
                               wireState.sawTextInBatch,
                               !wireState.hasNonSubmitObservationInBatch {
-                        // Explicit `[click] + text + press return` submit batch: allow same-turn `say` + `done` completion!
+                        // Explicit `[move] + [click] + text + press return` submit batch: allow same-turn `say` + `done` completion!
                         wireState.endedWithTextReturnSubmit = true
                         wireState.observed = false
                         wireState.observedTools.removeAll()
@@ -2374,6 +2379,10 @@ public final class AgentSession {
         return clipped
     }
 
+    private func currentPointerScreenPoint() -> CGPoint {
+        lastPointerScreenPoint ?? DesktopActions.currentCursor()
+    }
+
     private func resolveCoordinatePoint(
         args: [String: Any],
         frame: CapturedFrame,
@@ -2384,24 +2393,46 @@ public final class AgentSession {
             return nil
         }
         let space = DisplayCoordinateSpace(geometry: frame.geometry)
-        return CoordinateResolver.resolve(spec, in: space, currentCursor: DesktopActions.currentCursor())
+        return CoordinateResolver.resolve(spec, in: space, currentCursor: currentPointerScreenPoint())
+    }
+
+    private func resolveStrictCoordinatePoint(
+        args: [String: Any],
+        frame: CapturedFrame,
+        xKey: String = "x",
+        yKey: String = "y"
+    ) -> (point: CGPoint?, error: String?) {
+        guard let spec = Self.parseCoordinateSpec(args: args, xKey: xKey, yKey: yKey) else {
+            return (nil, "move requires valid coordinates: move X,Y [SPEED] or move X Y [SPEED].")
+        }
+        let space = DisplayCoordinateSpace(geometry: frame.geometry)
+        switch CoordinateResolver.resolveStrict(spec, in: space, currentCursor: currentPointerScreenPoint()) {
+        case .success(let pt):
+            return (pt, nil)
+        case .failure(let err):
+            return (nil, err.localizedDescription)
+        }
     }
 
     // MARK: - Native tool execution
 
-    /// A3 batch-skip:
-    /// - When an input focus/typing step is immediately followed by `text` or `press_keys`,
-    ///   skip the 100ms intermediate post-action screenshot and use a 25ms focus settle.
-    /// - When `hold` or `move` is immediately followed by `move` or `release` in the same batch
-    ///   (e.g. `hold left x1 y1 -> move x2 y2 -> release` orthogonal drag), skip intermediate 100ms
-    ///   screenshots and capture once after the final `release`.
+    /// A3 batch-skip: skips intermediate 100ms post-action screenshots between tightly coupled commands
+    /// (`move -> click`, `click -> click`, `move -> hold`, `hold -> move`, `move -> move`, `move -> release`,
+    /// `hold -> click`, `click -> release`, `[click/text/press_keys/focus_window] -> [text/press_keys]`),
+    /// capturing a single fresh post-action screenshot once the coupled sequence settles.
     public nonisolated static func shouldSkipIntermediateCapture(for toolName: String, nextQueuedToolName: String?) -> Bool {
         guard let next = nextQueuedToolName else { return false }
-        if next == "text" || next == "press_keys" {
-            return toolName == "click" || toolName == "text" || toolName == "press_keys" || toolName == "focus_window"
+        if next == "click" {
+            return toolName == "move" || toolName == "click" || toolName == "hold"
+        }
+        if next == "hold" {
+            return toolName == "move"
         }
         if next == "move" || next == "release" {
-            return toolName == "hold" || toolName == "move"
+            return toolName == "hold" || toolName == "move" || (next == "release" && toolName == "click")
+        }
+        if next == "text" || next == "press_keys" {
+            return toolName == "click" || toolName == "text" || toolName == "press_keys" || toolName == "focus_window"
         }
         return false
     }
@@ -2452,7 +2483,7 @@ public final class AgentSession {
         var logScreenChanged: Bool? = nil
 
         let partOfTerminalTextSubmit = wireState.endedWithTextReturnSubmit
-            && (name == "click" || name == "text" || (name == "press_keys" && Self.isReturnKey(args["keys"] as? String)))
+            && (name == "move" || name == "click" || name == "text" || (name == "press_keys" && Self.isReturnKey(args["keys"] as? String)))
         if !partOfTerminalTextSubmit && Self.wireToolRequiresPostActionObservation(toolName: name, args: args) {
             wireState.observed = true
             if !wireState.observedTools.contains(name) {
@@ -2596,10 +2627,12 @@ public final class AgentSession {
                 ]
 
             case "click":
+                if let parseErr = args["error"] as? String, !parseErr.isEmpty {
+                    resultDict = ["ok": false, "error": parseErr]
+                    break
+                }
                 let rawButton = ((args["button"] as? String) ?? "left").lowercased()
                 let button = ["left", "right", "middle"].contains(rawButton) ? rawButton : "left"
-                let count = max(1, min(2, (args["count"] as? Int) ?? 1))
-                let mods: [String] = []
 
                 guard let frame = await ensureFrame() else {
                     resultDict = ["ok": false, "error": "无可用屏幕帧"]
@@ -2608,20 +2641,14 @@ public final class AgentSession {
 
                 let front = currentFrontmostApp()
                 let beforeApp = front.name
-
-                let resolvedSource = "coords"
-                guard let screenPoint = resolveCoordinatePoint(args: args, frame: frame) else {
-                    resultDict = ["ok": false, "error": "请提供有效的坐标 (x, y)"]
-                    break
-                }
+                let screenPoint = currentPointerScreenPoint()
+                let resolvedSource = "pointer"
 
                 if Task.isCancelled || self.turnEpoch != epoch { return }
                 let imgPt = frame.geometry.toImage(screenX: screenPoint.x, screenY: screenPoint.y)
 
-                // Hard guard BEFORE posting any mouse event: block accidental macOS Dock clicks
-                // unless the caller explicitly targeted macOS Dock / system chrome.
-                let clickContextLabel = (args["label"] as? String) ?? (args["target"] as? String) ?? ""
-                if isPointInDock(screenPoint) && !ActionGate.targetsSystemChrome(clickContextLabel) {
+                // Hard guard BEFORE posting any mouse event: block accidental macOS Dock clicks.
+                if isPointInDock(screenPoint) {
                     let activeWinFrame = resolveActiveWindowFrame(pid: front.pid)
                     attachedJPEG = frame.jpegData
                     logScreenChanged = false
@@ -2649,9 +2676,8 @@ public final class AgentSession {
                 let beforeThumb = frame.thumbnail
                 let clickLabel = "点击"
                 if let clickHook = env.clickAction {
-                    await clickHook(screenPoint, button, count, mods)
+                    await clickHook(screenPoint, button, 1, [])
                 } else {
-                    let savedCursor = DesktopActions.currentCursor()
                     if Task.isCancelled || self.turnEpoch != epoch { return }
                     if guardObj.checkInterrupted() {
                         resultDict = [
@@ -2673,8 +2699,8 @@ public final class AgentSession {
                     let clickedOK = await DesktopActions.clickAsync(
                         at: screenPoint,
                         button: button,
-                        count: count,
-                        modifiers: mods,
+                        count: 1,
+                        modifiers: [],
                         pacing: .fast,
                         guard: guardObj
                     )
@@ -2686,13 +2712,19 @@ public final class AgentSession {
                         ]
                         break
                     }
-                    await DesktopActions.restoreCursorAsync(savedCursor)
+                    // Decoupled pointer model: keep cursor where `move` placed it so consecutive `click`
+                    // triggers native double-click and relative `move +DX,+DY` continues from here.
                 }
 
                 if skipIntermediateCapture {
-                    await sleepForActionSettle(Self.batchFocusSettleNs)
+                    // Consecutive `click` -> `click` skips settle sleep so macOS double-click fires immediately;
+                    // `click` -> `text`/`press_keys` keeps a crisp 25ms focus settle.
+                    if nextQueuedToolName != "click" {
+                        await sleepForActionSettle(Self.batchFocusSettleNs)
+                    }
                     resultDict = [
                         "ok": true,
+                        "button": button,
                         "source": resolvedSource,
                         "screen_x": Int(round(screenPoint.x)),
                         "screen_y": Int(round(screenPoint.y)),
@@ -2723,12 +2755,17 @@ public final class AgentSession {
                     afterApp: afterApp,
                     target: nil
                 )
+                outcome["button"] = button
                 if let pointerMarkerHint {
                     outcome["pointer_marker"] = pointerMarkerHint
                 }
                 resultDict = outcome
 
             case "move":
+                if let parseErr = args["error"] as? String, !parseErr.isEmpty {
+                    resultDict = ["ok": false, "error": parseErr]
+                    break
+                }
                 if guardObj.checkInterrupted() {
                     resultDict = [
                         "ok": false,
@@ -2741,19 +2778,54 @@ public final class AgentSession {
                     resultDict = ["ok": false, "error": "无法获取屏幕图像"]
                     break
                 }
+
+                var explicitSpeed: Double? = nil
+                if let rawSpeed = args["speed"] {
+                    let parsedSpeed: Double?
+                    if let n = rawSpeed as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() {
+                        parsedSpeed = n.doubleValue
+                    } else if let s = rawSpeed as? String {
+                        parsedSpeed = Double(s.trimmingCharacters(in: .whitespacesAndNewlines))
+                    } else {
+                        parsedSpeed = nil
+                    }
+                    guard let s = parsedSpeed, s.isFinite, s >= 1.0 else {
+                        resultDict = ["ok": false, "error": "Invalid move speed: speed must be a finite number >= 1.0 pt/s."]
+                        break
+                    }
+                    explicitSpeed = s
+                }
+
                 let beforeThumb = frame.thumbnail
                 let resolvedSource = "coords"
-                guard let pt = resolveCoordinatePoint(args: args, frame: frame) else {
-                    resultDict = ["ok": false, "error": "move 需要有效坐标 (x, y)"]
+                let strictCoord = resolveStrictCoordinatePoint(args: args, frame: frame)
+                guard let pt = strictCoord.point else {
+                    resultDict = ["ok": false, "error": strictCoord.error ?? "Invalid move coordinates."]
                     break
                 }
-                if let hook = env.moveAction {
+
+                let startPt = currentPointerScreenPoint()
+                state.agentCursorVisible = true
+                if let speedHook = env.moveActionWithSpeed {
+                    state.agentCursorTarget = pt
+                    await speedHook(pt, explicitSpeed)
+                } else if let hook = env.moveAction {
+                    state.agentCursorTarget = pt
                     await hook(pt)
                 } else {
-                    if state.agentCursorVisible {
-                        state.agentCursorTarget = pt
-                    }
-                    let movedOK = await DesktopActions.moveAsync(to: pt, guard: guardObj)
+                    let activePreset = state.cursorSpeedPreset
+                    let movedOK = await DesktopActions.moveAsync(
+                        to: pt,
+                        from: startPt,
+                        speedPtPerSec: explicitSpeed,
+                        preset: activePreset,
+                        guard: guardObj,
+                        onStep: { [weak self] stepPt in
+                            Task { @MainActor [weak self] in
+                                self?.state.agentCursorTarget = stepPt
+                            }
+                        }
+                    )
                     if !movedOK {
                         resultDict = [
                             "ok": false,
@@ -2762,30 +2834,39 @@ public final class AgentSession {
                         ]
                         break
                     }
+                    state.agentCursorTarget = pt
                 }
+                lastPointerScreenPoint = pt
+
                 if skipIntermediateCapture {
-                    resultDict = [
+                    var res: [String: Any] = [
                         "ok": true,
                         "x": Int(pt.x.rounded()),
                         "y": Int(pt.y.rounded()),
                         "source": resolvedSource,
                         "batch_capture_skipped": true
                     ]
+                    if let explicitSpeed { res["speed"] = explicitSpeed }
+                    resultDict = res
                     break
                 }
-                let (changed, postJPEG) = await capturePostActionFrame(
+                let (changed, postJPEG, pointerMarkerHint) = await capturePostActionFrame(
                     beforeThumbnail: beforeThumb,
-                    settleNs: Self.fastPostActionSettleNs
+                    settleNs: Self.fastPostActionSettleNs,
+                    pointerMarkerScreenPoint: pt
                 )
                 attachedJPEG = postJPEG
                 logScreenChanged = changed
-                resultDict = [
+                var moveRes: [String: Any] = [
                     "ok": true,
                     "x": Int(pt.x.rounded()),
                     "y": Int(pt.y.rounded()),
                     "source": resolvedSource,
                     "screen_changed": changed
                 ]
+                if let explicitSpeed { moveRes["speed"] = explicitSpeed }
+                if let pointerMarkerHint { moveRes["pointer_marker"] = pointerMarkerHint }
+                resultDict = moveRes
 
             case "read_clipboard":
                 let text = env.readClipboard?() ?? DesktopActions.readClipboardString()
@@ -2973,9 +3054,13 @@ public final class AgentSession {
                 ]
 
             case "hold":
+                if let parseErr = args["error"] as? String, !parseErr.isEmpty {
+                    resultDict = ["ok": false, "error": parseErr]
+                    break
+                }
                 let target = (args["target"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 guard !target.isEmpty else {
-                    resultDict = ["ok": false, "error": "hold 需要指定目标（如 shift / cmd / left / right）"]
+                    resultDict = ["ok": false, "error": "hold requires a single target (key, modifier, or left/right/middle)."]
                     break
                 }
                 if guardObj.checkInterrupted() {
@@ -2987,12 +3072,13 @@ public final class AgentSession {
                     break
                 }
                 var holdPoint: CGPoint? = nil
-                if args["x"] != nil, args["y"] != nil, let frame = await ensureFrame() {
-                    holdPoint = resolveCoordinatePoint(args: args, frame: frame)
-                }
-                if let pt = holdPoint, isPointInDock(pt) {
-                    resultDict = ["ok": false, "blocked_dock_click": true, "error": "落点位于 macOS Dock 区域，已拦截。"]
-                    break
+                if case .mouseButton = DesktopActions.parseHoldTarget(target) {
+                    let pt = currentPointerScreenPoint()
+                    if isPointInDock(pt) {
+                        resultDict = ["ok": false, "blocked_dock_click": true, "error": "落点位于 macOS Dock 区域，已拦截。"]
+                        break
+                    }
+                    holdPoint = pt
                 }
                 await enforceExternalAppFocusBeforeMutation()
                 let holdRes: (ok: Bool, detail: String)
@@ -3011,6 +3097,9 @@ public final class AgentSession {
                     "detail": holdRes.detail,
                     "held_inputs": currentHeldInputsDisplayNames()
                 ]
+                if !holdRes.ok {
+                    holdResult["error"] = holdRes.detail
+                }
                 if skipIntermediateCapture {
                     holdResult["batch_capture_skipped"] = true
                 }
@@ -4239,6 +4328,8 @@ public final class AgentSession {
             return
         }
         guard env.clickAction == nil
+                && env.moveAction == nil
+                && env.moveActionWithSpeed == nil
                 && env.pressKeysAction == nil
                 && env.textAction == nil
                 && env.scrollAction == nil else {

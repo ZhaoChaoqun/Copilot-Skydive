@@ -400,10 +400,10 @@ final class UpgradeTests: XCTestCase {
         XCTAssertFalse(prompt.contains("without explicit user confirmation"))
         XCTAssertTrue(prompt.contains("Full desktop UI permissions are explicitly enabled"))
 
-        // Pure-vision Wire click supports pixel and normalized coordinates
+        // Pure-vision Wire move + decoupled click supports pixel and normalized coordinates
         var parser = SkydiveWireStreamParser()
-        let cmds = parser.feed("click 100 200\nclick 0.5 0.25\n") + parser.finish()
-        XCTAssertEqual(cmds.count, 2)
+        let cmds = parser.feed("move 100,200\nclick\nmove 0.5 0.25\nclick right\n") + parser.finish()
+        XCTAssertEqual(cmds.count, 4)
     }
 
     // MARK: P1-1 TelemetryLogger JSONL persistence

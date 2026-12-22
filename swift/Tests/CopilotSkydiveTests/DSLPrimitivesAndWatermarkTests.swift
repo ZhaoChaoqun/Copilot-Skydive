@@ -1155,4 +1155,447 @@ final class DSLPrimitivesAndWatermarkTests: XCTestCase {
         let listReply = (await transport.userTexts)[0]
         XCTAssertTrue(listReply.contains("board1"), "canvas.list must report open canvas ID: \(listReply)")
     }
+
+    // MARK: - 6. `move X,Y [SPEED]`, CursorSpeedPreset & Decoupled `click` / `hold`
+
+    private final class LockedBox<Value>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value: Value
+        init(_ value: Value) { self.value = value }
+        func withLock<R>(_ body: (inout Value) -> R) -> R {
+            lock.lock()
+            defer { lock.unlock() }
+            return body(&value)
+        }
+    }
+
+    func testCursorSpeedPresetLogarithmicTimingExplicitLinearSpeedAndPersistence() {
+        // 1. `.fast` preset: unheld snaps immediately (0ms), held drag uses 8-step ~48ms interpolation
+        let fastUnheld = CursorMovementPlan.plan(distance: 800, isDragging: false, explicitSpeedPtPerSec: nil, preset: .fast)
+        XCTAssertTrue(fastUnheld.isImmediate)
+        XCTAssertEqual(fastUnheld.durationSeconds, 0.0, accuracy: 1e-9)
+        XCTAssertEqual(fastUnheld.steps, 1)
+
+        let fastDrag = CursorMovementPlan.plan(distance: 800, isDragging: true, explicitSpeedPtPerSec: nil, preset: .fast)
+        XCTAssertFalse(fastDrag.isImmediate)
+        XCTAssertEqual(fastDrag.steps, DesktopActions.dragStepCount)
+        XCTAssertEqual(fastDrag.stepDelayUs, DesktopActions.dragStepDelayUs)
+
+        // 2. `.balanced` (1200 pt/s) & `.deliberate` (650 pt/s) logarithmic curve:
+        //    duration = (600 / rate) * log2(1 + distance / 600), clamped to [0.04, 1.5]
+        let bal600 = CursorMovementPlan.plan(distance: 600, isDragging: false, explicitSpeedPtPerSec: nil, preset: .balanced)
+        XCTAssertFalse(bal600.isImmediate)
+        // At distance == 600, log2(1 + 1) == 1.0 -> duration = 600 / 1200 = 0.5s -> ~30 steps at 60Hz
+        XCTAssertEqual(bal600.durationSeconds, 0.5, accuracy: 1e-4)
+        XCTAssertEqual(bal600.steps, 30)
+
+        let delib600 = CursorMovementPlan.plan(distance: 600, isDragging: false, explicitSpeedPtPerSec: nil, preset: .deliberate)
+        XCTAssertFalse(delib600.isImmediate)
+        // At distance == 600, duration = 600 / 650 = 0.9231s -> ~55 steps at 60Hz
+        XCTAssertEqual(delib600.durationSeconds, 600.0 / 650.0, accuracy: 1e-4)
+        XCTAssertEqual(delib600.steps, Int(((600.0 / 650.0) * 60.0).rounded()))
+        XCTAssertGreaterThan(delib600.durationSeconds, bal600.durationSeconds)
+
+        // Tiny distance clamps at 0.04s floor; huge distance clamps at 1.5s ceiling
+        let balTiny = CursorMovementPlan.plan(distance: 2, isDragging: false, explicitSpeedPtPerSec: nil, preset: .balanced)
+        XCTAssertEqual(balTiny.durationSeconds, CursorSpeedPreset.minPresetDurationSeconds, accuracy: 1e-6)
+        let delibHuge = CursorMovementPlan.plan(distance: 50_000, isDragging: false, explicitSpeedPtPerSec: nil, preset: .deliberate)
+        XCTAssertEqual(delibHuge.durationSeconds, CursorSpeedPreset.maxPresetDurationSeconds, accuracy: 1e-6)
+
+        // 3. Explicit `SPEED` override:
+        //    - unheld > 6000 pt/s snaps immediately (0ms)
+        //    - held drag > 6000 pt/s still runs linear timed drag (minimum clamp 0.016s, >= 2 steps)
+        //    - explicit linear `distance / speed` (e.g. 600pt at 600pt/s == 1.0s == 60 steps)
+        let snapUnheld = CursorMovementPlan.plan(distance: 600, isDragging: false, explicitSpeedPtPerSec: 6500, preset: .deliberate)
+        XCTAssertTrue(snapUnheld.isImmediate)
+        XCTAssertEqual(snapUnheld.durationSeconds, 0.0)
+
+        let fastExplicitDrag = CursorMovementPlan.plan(distance: 600, isDragging: true, explicitSpeedPtPerSec: 6500, preset: .fast)
+        XCTAssertFalse(fastExplicitDrag.isImmediate, "Drags with explicit speed must remain interpolated, never snap instantaneously")
+        XCTAssertGreaterThanOrEqual(fastExplicitDrag.steps, 2)
+
+        let linear600 = CursorMovementPlan.plan(distance: 600, isDragging: false, explicitSpeedPtPerSec: 600, preset: .fast)
+        XCTAssertFalse(linear600.isImmediate)
+        XCTAssertEqual(linear600.durationSeconds, 1.0, accuracy: 1e-6)
+        XCTAssertEqual(linear600.steps, 60)
+
+        let slowClamped = CursorMovementPlan.plan(distance: 600, isDragging: false, explicitSpeedPtPerSec: 1.0, preset: .fast)
+        XCTAssertEqual(slowClamped.durationSeconds, CursorSpeedPreset.maxExplicitDurationSeconds, accuracy: 1e-6)
+        XCTAssertEqual(slowClamped.steps, 480)
+
+        // 4. UserDefaults persistence (isolated suite) + prompt preset reflection
+        let suiteName = "com.copilot.skydive.test.cursorPreset.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        XCTAssertEqual(CursorSpeedPreset.loadSaved(defaults: defaults), .fast)
+        CursorSpeedPreset.balanced.save(defaults: defaults)
+        XCTAssertEqual(CursorSpeedPreset.loadSaved(defaults: defaults), .balanced)
+        CursorSpeedPreset.deliberate.save(defaults: defaults)
+        XCTAssertEqual(CursorSpeedPreset.loadSaved(defaults: defaults), .deliberate)
+
+        for preset in CursorSpeedPreset.allCases {
+            let prompt = ToolSchemas.systemPrompt(cursorSpeedPreset: preset)
+            XCTAssertTrue(prompt.contains("Cursor speed preset: \(preset.rawValue)."))
+        }
+    }
+
+    func testMoveTimedInterpolationOnStepCallbacksInterruptReleaseAndClickStateTracker() {
+        // 1. Timed `move` interpolation invokes `onStep` on every waypoint and checks InterruptGuard on every step
+        let registry = DesktopActions.HeldInputRegistry()
+        let tracker = L2InputTracker()
+        let stepPoints = LockedBox<[CGPoint]>([])
+        var observedTypes: [CGEventType] = []
+
+        let ok = DesktopActions.move(
+            to: CGPoint(x: 700, y: 100),
+            from: CGPoint(x: 100, y: 100),
+            speedPtPerSec: 600,
+            preset: .fast,
+            inputTracker: tracker,
+            registry: registry,
+            postEvents: false,
+            onStep: { pt in stepPoints.withLock { $0.append(pt) } },
+            eventObserver: { t, _, _ in observedTypes.append(t) }
+        )
+        XCTAssertTrue(ok)
+        let steps = stepPoints.withLock { $0 }
+        XCTAssertEqual(steps.count, 60, "600pt at 600pt/s = 1.0s at 60Hz -> 60 steps")
+        XCTAssertEqual(observedTypes.count, 60)
+        XCTAssertTrue(observedTypes.allSatisfy { $0 == .mouseMoved })
+        XCTAssertEqual(steps.first?.x ?? -1, 110.0, accuracy: 0.5)
+        XCTAssertEqual(steps.last?.x ?? -1, 700.0, accuracy: 0.01)
+
+        // Interrupt mid-drag releases held mouse button atomically
+        XCTAssertTrue(DesktopActions.holdInput(target: "left", at: CGPoint(x: 100, y: 100), inputTracker: tracker, registry: registry, postEvents: false).ok)
+        let esc = DoubleEscapeDetector()
+        esc.recordKeyDown(keyCode: DoubleEscapeDetector.escapeKeyCode, timestamp: 10.0)
+        esc.recordKeyDown(keyCode: DoubleEscapeDetector.escapeKeyCode, timestamp: 10.1)
+        XCTAssertTrue(esc.isTriggered)
+        let guardObj = InterruptGuard(escapeDetector: esc)
+        let interruptedOK = DesktopActions.move(
+            to: CGPoint(x: 500, y: 100),
+            from: CGPoint(x: 100, y: 100),
+            speedPtPerSec: 400,
+            preset: .fast,
+            guard: guardObj,
+            inputTracker: tracker,
+            registry: registry,
+            postEvents: false
+        )
+        XCTAssertFalse(interruptedOK)
+        XCTAssertNil(registry.heldMouseButton(), "Interrupted move must atomically release held mouse button")
+
+        // 2. Native macOS double/triple-click state machine (`ClickStateTracker` + `DesktopActions.click`)
+        let clickTracker = ClickStateTracker()
+        let pt = CGPoint(x: 420, y: 260)
+        var clickStates: [Int] = []
+
+        XCTAssertTrue(DesktopActions.click(
+            at: pt, button: "left", count: 1, inputTracker: tracker, registry: registry,
+            clickTracker: clickTracker, now: 100.0, doubleClickInterval: 0.5, postEvents: false,
+            eventObserver: { s, _, _ in clickStates.append(s) }
+        ))
+        // 2nd click within 0.2s & 2pt -> native clickState == 2 (double-click!)
+        XCTAssertTrue(DesktopActions.click(
+            at: CGPoint(x: 421.5, y: 261.0), button: "left", count: 1, inputTracker: tracker, registry: registry,
+            clickTracker: clickTracker, now: 100.2, doubleClickInterval: 0.5, postEvents: false,
+            eventObserver: { s, _, _ in clickStates.append(s) }
+        ))
+        // 3rd click within 0.15s -> native clickState == 3 (triple-click!)
+        XCTAssertTrue(DesktopActions.click(
+            at: pt, button: "left", count: 1, inputTracker: tracker, registry: registry,
+            clickTracker: clickTracker, now: 100.35, doubleClickInterval: 0.5, postEvents: false,
+            eventObserver: { s, _, _ in clickStates.append(s) }
+        ))
+        // 4th click wraps cleanly back to 1
+        XCTAssertTrue(DesktopActions.click(
+            at: pt, button: "left", count: 1, inputTracker: tracker, registry: registry,
+            clickTracker: clickTracker, now: 100.45, doubleClickInterval: 0.5, postEvents: false,
+            eventObserver: { s, _, _ in clickStates.append(s) }
+        ))
+        // Different button resets to 1; moved > 4pt resets to 1; expired interval resets to 1
+        XCTAssertTrue(DesktopActions.click(
+            at: pt, button: "right", count: 1, inputTracker: tracker, registry: registry,
+            clickTracker: clickTracker, now: 100.50, doubleClickInterval: 0.5, postEvents: false,
+            eventObserver: { s, _, _ in clickStates.append(s) }
+        ))
+        XCTAssertTrue(DesktopActions.click(
+            at: CGPoint(x: 430, y: 260), button: "right", count: 1, inputTracker: tracker, registry: registry,
+            clickTracker: clickTracker, now: 100.60, doubleClickInterval: 0.5, postEvents: false,
+            eventObserver: { s, _, _ in clickStates.append(s) }
+        ))
+        XCTAssertTrue(DesktopActions.click(
+            at: CGPoint(x: 430, y: 260), button: "right", count: 1, inputTracker: tracker, registry: registry,
+            clickTracker: clickTracker, now: 102.0, doubleClickInterval: 0.5, postEvents: false,
+            eventObserver: { s, _, _ in clickStates.append(s) }
+        ))
+        XCTAssertEqual(clickStates, [1, 2, 3, 1, 1, 1, 1])
+    }
+
+    func testStrictCoordinateValidationAndMoveClickHoldWireParsingErrors() throws {
+        // 1. `CoordinateResolver.resolveStrict` accepts valid coords and rejects out-of-frame / out-of-display bounds
+        let space = DisplayCoordinateSpace(
+            frameWidth: 1280,
+            frameHeight: 720,
+            screenBounds: CGRect(x: 0, y: 0, width: 1280, height: 720)
+        )
+        let okAbs = CoordinateResolver.resolveStrict(
+            CoordinateSpec(x: .pixel(640), y: .pixel(360)),
+            in: space
+        )
+        XCTAssertEqual(try okAbs.get(), CGPoint(x: 640, y: 360))
+
+        let outX = CoordinateResolver.resolveStrict(
+            CoordinateSpec(x: .pixel(1400), y: .pixel(300)),
+            in: space
+        )
+        if case .failure(.outOfFrameBounds) = outX {} else {
+            XCTFail("Expected outOfFrameBounds for x=1400 on 1280px frame, got \(outX)")
+        }
+
+        let outY = CoordinateResolver.resolveStrict(
+            CoordinateSpec(x: .pixel(400), y: .pixel(900)),
+            in: space
+        )
+        if case .failure(.outOfFrameBounds) = outY {} else {
+            XCTFail("Expected outOfFrameBounds for y=900 on 720px frame, got \(outY)")
+        }
+
+        let relOut = CoordinateResolver.resolveStrict(
+            CoordinateSpec(x: .relative(-200), y: .relative(0)),
+            in: space,
+            currentCursor: CGPoint(x: 50, y: 300)
+        )
+        if case .failure(.outOfDisplayBounds) = relOut {} else {
+            XCTFail("Expected outOfDisplayBounds when relative move exits left screen edge, got \(relOut)")
+        }
+
+        // 2. `move` valid forms (`X,Y`, `X Y`, `+DX,-DY`, `+DX +DY`, optional trailing `SPEED`)
+        let m1 = try XCTUnwrap(SkydiveWireStreamParser.parseLine("move 640,360")?.toolCall)
+        XCTAssertEqual(m1.toolName, "move")
+        XCTAssertEqual(m1.args["x"] as? Double, 640)
+        XCTAssertEqual(m1.args["y"] as? Double, 360)
+        XCTAssertNil(m1.args["speed"])
+
+        let m2 = try XCTUnwrap(SkydiveWireStreamParser.parseLine("move 640 360 850")?.toolCall)
+        XCTAssertEqual(m2.args["x"] as? Double, 640)
+        XCTAssertEqual(m2.args["y"] as? Double, 360)
+        XCTAssertEqual(m2.args["speed"] as? Double, 850)
+
+        let m3 = try XCTUnwrap(SkydiveWireStreamParser.parseLine("move +40,-20 500")?.toolCall)
+        XCTAssertEqual(m3.args["x"] as? String, "+40")
+        XCTAssertEqual(m3.args["y"] as? String, "-20")
+        XCTAssertEqual(m3.args["speed"] as? Double, 500)
+
+        let m4 = try XCTUnwrap(SkydiveWireStreamParser.parseLine("move -10 +30")?.toolCall)
+        XCTAssertEqual(m4.args["x"] as? String, "-10")
+        XCTAssertEqual(m4.args["y"] as? String, "+30")
+
+        // 3. `move` invalid speeds (`0`, `-5`, `0.5`, `NaN`, `inf`, `fast`) return structured error args
+        for badMove in [
+            "move 300,200 0",
+            "move 300,200 -5",
+            "move 300,200 0.5",
+            "move 300,200 NaN",
+            "move 300,200 inf",
+            "move 300,200 turbo",
+        ] {
+            let call = try XCTUnwrap(SkydiveWireStreamParser.parseLine(badMove)?.toolCall)
+            XCTAssertEqual(call.toolName, "move")
+            let err = call.args["error"] as? String
+            XCTAssertNotNil(err, "'\(badMove)' must report an explicit error")
+            XCTAssertTrue(err?.contains("speed") == true, "Error for '\(badMove)' should mention speed: \(err ?? "")")
+        }
+
+        // 4. `hold` with coordinates returns structured error args
+        for badHold in ["hold left 100 200", "hold left x=100 y=200"] {
+            let call = try XCTUnwrap(SkydiveWireStreamParser.parseLine(badHold)?.toolCall)
+            XCTAssertEqual(call.toolName, "hold")
+            XCTAssertNotNil(call.args["error"] as? String, "'\(badHold)' must reject coordinates cleanly")
+        }
+    }
+
+    @MainActor
+    func testDecoupledMoveClickEndToEndErrorsPointerPersistenceBatchSkipAndAntiEarlyStop() async throws {
+        actor DecoupledMockTransport: RealtimeTransport {
+            var userTexts: [String] = []
+            var imageCounts: [Int] = []
+            func setEventHandler(_ handler: @escaping @Sendable (RealtimeEvent) -> Void) async {}
+            func connected() async -> Bool { true }
+            func connect() async throws {}
+            func disconnect() async {}
+            func appendAudioPCM16(_ pcmData: Data) async {}
+            func sendScreenAttachment(_ jpegData: Data, caption: String) async throws {}
+            func sendUserText(_ text: String, attachedJPEG: Data?, triggerResponse: Bool) async throws {
+                userTexts.append(text)
+                imageCounts.append(attachedJPEG == nil ? 0 : 1)
+            }
+            func sendUserText(_ text: String, attachedImages: [ScreenImageAttachment], triggerResponse: Bool) async throws {
+                userTexts.append(text)
+                imageCounts.append(attachedImages.count)
+            }
+            func sendToolResult(callID: String, outputJSON: String, triggerResponse: Bool) async throws {}
+            func createResponse() async throws {}
+            func cancelResponse() async {}
+        }
+
+        let ctx = CGContext(
+            data: nil,
+            width: 4,
+            height: 4,
+            bitsPerComponent: 8,
+            bytesPerRow: 16,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        )!
+        let cgImage = ctx.makeImage()!
+        let frame = CapturedFrame(
+            cgImage: cgImage,
+            jpegData: Data([0xFF, 0xD8, 0xFF, 0xD9]),
+            geometry: DisplayGeometry(displayID: 1, originX: 0, originY: 0, screenWidth: 1280, screenHeight: 720, imageWidth: 1280, imageHeight: 720),
+            thumbnail: [UInt8](repeating: 100, count: 64 * 36),
+            capturedAt: CFAbsoluteTimeGetCurrent()
+        )
+        let transport = DecoupledMockTransport()
+        let state = AppState(cursorSpeedPreset: .balanced)
+        let recordedMoves = LockedBox<[(CGPoint, Double?)]>([])
+        let recordedClicks = LockedBox<[(CGPoint, String)]>([])
+        let typedTexts = LockedBox<[String]>([])
+        let pressedKeys = LockedBox<[String]>([])
+        let captureCount = LockedBox<Int>(0)
+
+        let session = AgentSession(
+            state: state,
+            config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"]),
+            realtime: transport,
+            telemetry: TelemetryLogger(enabledOverride: false),
+            captureFrameHook: { _ in
+                captureCount.withLock { $0 += 1 }
+                return frame
+            },
+            dockCheckHook: { _ in false },
+            clickActionHook: { pt, button, _, _ in
+                recordedClicks.withLock { $0.append((pt, button)) }
+            },
+            moveActionWithSpeedHook: { pt, speed in
+                recordedMoves.withLock { $0.append((pt, speed)) }
+            },
+            frontmostAppHook: { ("Notes", "com.apple.Notes", 888) },
+            textActionHook: { text in
+                typedTexts.withLock { $0.append(text) }
+                return (true, nil)
+            },
+            pressKeysActionHook: { keys, _ in
+                pressedKeys.withLock { $0.append(keys) }
+                return true
+            },
+            postActionSleepHook: { _ in }
+        )
+
+        // Seed initial frame (capture #1)
+        session.submitTextPrompt("测试移动和点击")
+        for _ in 0..<60 {
+            if (await transport.userTexts).count >= 1 { break }
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+
+        // 1. Each invalid command (`click 100 200`, `move 1500,300`, `move 500,300 0`, `hold left 100 200`)
+        //    surfaces its explicit [ERR] message cleanly in [WIRE_RESULTS] without dropping or crashing!
+        let errorCases: [(cmd: String, expectedSubstring: String)] = [
+            ("click 100 200", "no coordinates"),
+            ("move 1500,300", "outside captured frame bounds"),
+            ("move 500,300 0", "speed"),
+            ("hold left 100 200", "no coordinates"),
+        ]
+        for (idx, item) in errorCases.enumerated() {
+            let targetCount = 2 + idx
+            session.dispatchEventForTesting(.responseCreated)
+            session.dispatchEventForTesting(.assistantTextDelta("\(item.cmd)\n"))
+            session.dispatchEventForTesting(.responseDone)
+            for _ in 0..<60 {
+                if (await transport.userTexts).count >= targetCount { break }
+                try await Task.sleep(nanoseconds: 15_000_000)
+            }
+            let reply = (await transport.userTexts)[targetCount - 1]
+            XCTAssertTrue(
+                reply.contains("[ERR] \(item.cmd)") && reply.contains(item.expectedSubstring),
+                "Expected [ERR] for '\(item.cmd)' containing '\(item.expectedSubstring)': \(reply)"
+            )
+        }
+        XCTAssertTrue(recordedClicks.withLock { $0 }.isEmpty)
+        XCTAssertTrue(recordedMoves.withLock { $0 }.isEmpty)
+
+        // 2. `move 400,300 600` + `click` + `click` (double-click!) + relative `move +50,-40` + `click right`:
+        //    - pointer stays at (400,300) for both clicks (no cursor restore!)
+        //    - relative move starts from (400,300) -> (450,260), then `click right` lands at (450,260)
+        //    - AgentCursorPanel stays visible at (450,260)
+        //    - intermediate captures skipped between `move -> click`, `click -> click`, and `move -> click`
+        let capturesBeforeDoubleClick = captureCount.withLock { $0 }
+        let turnsBeforeDoubleClick = (await transport.userTexts).count
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("""
+        move 400,300 600
+        click
+        click
+        move +50,-40
+        click right
+        say "提前说"
+        done
+        """))
+        session.dispatchEventForTesting(.responseDone)
+        for _ in 0..<60 {
+            if (await transport.userTexts).count >= turnsBeforeDoubleClick + 1 { break }
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+
+        let moves = recordedMoves.withLock { $0 }
+        XCTAssertEqual(moves.count, 2)
+        XCTAssertEqual(moves[0].0, CGPoint(x: 400, y: 300))
+        XCTAssertEqual(moves[0].1, 600)
+        XCTAssertEqual(moves[1].0, CGPoint(x: 450, y: 260))
+        XCTAssertNil(moves[1].1)
+
+        let clicks = recordedClicks.withLock { $0 }
+        XCTAssertEqual(clicks.count, 3)
+        XCTAssertEqual(clicks[0].0, CGPoint(x: 400, y: 300))
+        XCTAssertEqual(clicks[0].1, "left")
+        XCTAssertEqual(clicks[1].0, CGPoint(x: 400, y: 300))
+        XCTAssertEqual(clicks[1].1, "left")
+        XCTAssertEqual(clicks[2].0, CGPoint(x: 450, y: 260))
+        XCTAssertEqual(clicks[2].1, "right")
+
+        XCTAssertTrue(state.agentCursorVisible)
+        XCTAssertEqual(state.agentCursorTarget, CGPoint(x: 450, y: 260))
+        // Captures: only 2nd `click` (before `move`) and final `click right` captured = 2 captures for 5 commands!
+        XCTAssertEqual(captureCount.withLock { $0 } - capturesBeforeDoubleClick, 2)
+        // Premature `say`/`done` after `move` + `click` (without `text` + `press return`) MUST be suppressed!
+        XCTAssertFalse(state.showAnswerPlatter)
+        XCTAssertEqual(state.streamingAnswer, "")
+
+        // 3. Explicit terminal submit batch `move 600,500` + `click` + `text 你好` + `press return` + `say` + `done`
+        //    completes cleanly in 1 turn with ZERO extra continuation!
+        let countBeforeSubmit = (await transport.userTexts).count
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("""
+        move 600,500
+        click
+        text 你好
+        press return
+        say "已发出"
+        done
+        """))
+        session.dispatchEventForTesting(.responseDone)
+        for _ in 0..<60 {
+            if state.showAnswerPlatter && !pressedKeys.withLock({ $0 }).isEmpty { break }
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+        try await Task.sleep(nanoseconds: 80_000_000)
+        XCTAssertEqual(typedTexts.withLock { $0 }, ["你好"])
+        XCTAssertEqual(pressedKeys.withLock { $0 }, ["return"])
+        XCTAssertTrue(state.showAnswerPlatter)
+        XCTAssertEqual(state.streamingAnswer, "已发出")
+        let countAfterSubmit = (await transport.userTexts).count
+        XCTAssertEqual(countAfterSubmit, countBeforeSubmit, "move + click + text + press return + say + done must finish in 1 turn")
+    }
 }

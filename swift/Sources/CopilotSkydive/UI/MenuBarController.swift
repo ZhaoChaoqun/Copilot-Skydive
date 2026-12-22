@@ -16,6 +16,7 @@ public final class MenuBarController: NSObject {
     private var statusHeaderItem: NSMenuItem?
     private var voiceMenuItem: NSMenuItem?
     private var interruptMenuItem: NSMenuItem?
+    private var cursorSpeedItems: [CursorSpeedPreset: NSMenuItem] = [:]
     private var cancellables: Set<AnyCancellable> = []
     private var activePulseTimer: Timer?
     private var activePulsePhase: CGFloat = 0.0
@@ -134,6 +135,24 @@ public final class MenuBarController: NSObject {
 
         menu.addItem(NSMenuItem.separator())
 
+        let speedRootItem = NSMenuItem(title: "指针移动速度", action: nil, keyEquivalent: "")
+        let speedSubmenu = NSMenu()
+        speedSubmenu.autoenablesItems = false
+        for preset in CursorSpeedPreset.allCases {
+            let presetItem = NSMenuItem(
+                title: preset.menuTitle,
+                action: #selector(handleSelectCursorSpeed(_:)),
+                keyEquivalent: ""
+            )
+            presetItem.target = self
+            presetItem.representedObject = preset.rawValue
+            presetItem.state = (state.cursorSpeedPreset == preset) ? .on : .off
+            cursorSpeedItems[preset] = presetItem
+            speedSubmenu.addItem(presetItem)
+        }
+        speedRootItem.submenu = speedSubmenu
+        menu.addItem(speedRootItem)
+
         let notesItem = NSMenuItem(
             title: "历史笔记与摘要",
             action: #selector(handleOpenNotes),
@@ -179,6 +198,19 @@ public final class MenuBarController: NSObject {
             }
         }
         .store(in: &cancellables)
+
+        state.$cursorSpeedPreset
+            .removeDuplicates()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] preset in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    for (key, item) in self.cursorSpeedItems {
+                        item.state = (key == preset) ? .on : .off
+                    }
+                }
+            }
+            .store(in: &cancellables)
 
         state.$permissions
             .map(\.accessibility)
@@ -438,6 +470,13 @@ public final class MenuBarController: NSObject {
     @MainActor
     @objc private func handleInterrupt() {
         state.onInterrupt?()
+    }
+
+    @MainActor
+    @objc private func handleSelectCursorSpeed(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let preset = CursorSpeedPreset(rawValue: raw) else { return }
+        state.setCursorSpeedPreset(preset, persist: true)
     }
 
     @MainActor
