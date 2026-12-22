@@ -390,6 +390,42 @@ final class UILayoutAndAppearanceTests: XCTestCase {
         XCTAssertFalse(controller.isPanelVisible)
     }
 
+    @MainActor
+    func testAgentCursorInstantZeroLatencySnapAndClickPressScaleBounce() async throws {
+        _ = NSApplication.shared
+        let state = AppState()
+        let controller = AgentCursorPanelController(state: state)
+
+        // 1. Updating agentCursorTarget snaps panel origin synchronously (0ms) to exact hotspot alignment
+        let p1 = CGPoint(x: 240, y: 180)
+        state.agentCursorTarget = p1
+        state.agentCursorVisible = true
+        let expectedOrigin1 = AgentCursorPanelController.panelOrigin(forAppKitTip: cgPointToAppKit(p1))
+        XCTAssertEqual(controller.panelFrameOrigin.x, expectedOrigin1.x, accuracy: 0.5)
+        XCTAssertEqual(controller.panelFrameOrigin.y, expectedOrigin1.y, accuracy: 0.5)
+        XCTAssertEqual(controller.panelAlphaValue, 1.0, accuracy: 0.001)
+
+        // 2. Jumping to a distant coordinate while visible snaps immediately on the same frame (no spring lag)
+        let p2 = CGPoint(x: 1180, y: 620)
+        state.agentCursorTarget = p2
+        let expectedOrigin2 = AgentCursorPanelController.panelOrigin(forAppKitTip: cgPointToAppKit(p2))
+        XCTAssertEqual(controller.panelFrameOrigin.x, expectedOrigin2.x, accuracy: 0.5)
+        XCTAssertEqual(controller.panelFrameOrigin.y, expectedOrigin2.y, accuracy: 0.5)
+
+        // 3. triggerClickRipple(at:) pulses agentCursorClickPulse & compresses pressScale to 0.82 synchronously,
+        // then rebounds cleanly back to 1.0
+        let pulseBefore = state.agentCursorClickPulse
+        XCTAssertEqual(controller.currentPressScale, 1.0, accuracy: 0.001)
+        state.triggerClickRipple(at: p2)
+        XCTAssertEqual(state.agentCursorClickPulse, pulseBefore + 1)
+        XCTAssertEqual(controller.currentPressScale, 0.82, accuracy: 0.001)
+        XCTAssertGreaterThan(controller.currentClickGlowOpacity, 0.5)
+
+        try await Task.sleep(nanoseconds: 120_000_000)
+        XCTAssertEqual(controller.currentPressScale, 1.0, accuracy: 0.001)
+        XCTAssertEqual(controller.currentClickGlowOpacity, 0.0, accuracy: 0.001)
+    }
+
     func testNativeHUDStatusPillPresentationAcrossPhasesAndLiveTranscript() {
         // Idle without errors: no status pill at all (pure floating orb only)
         XCTAssertNil(
