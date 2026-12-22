@@ -1,6 +1,24 @@
 import Carbon
 import Foundation
 
+/// `.env`-only A/B selector for the voice transcription & endpointing pipeline (`SKYDIVE_VOICE_PIPELINE`).
+/// - `localVAD` (default, Route A): `mai-transcribe-2-streaming` + Silero VAD CoreML + Smart-Turn v3.2 EOU + 60s `.dormant`.
+/// - `azureSemanticVAD` (Route B): `azure-speech-streaming` + `azure_semantic_vad` cloud EOU + Silero VAD CoreML `.dormant` (60s idle & zero-clipping wake-up).
+public enum VoicePipelinePreset: String, CaseIterable, Sendable {
+    case localVAD = "local_vad"
+    case azureSemanticVAD = "azure_semantic_vad"
+
+    public static func parse(_ raw: String?) -> VoicePipelinePreset {
+        guard let raw else { return .localVAD }
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "azure_semantic_vad", "semantic_vad", "azure", "route_b", "b":
+            return .azureSemanticVAD
+        default:
+            return .localVAD
+        }
+    }
+}
+
 /// Parsed macOS Carbon global hotkey specification (default `ctrl+opt+space` -> `⌃⌥Space`).
 public struct VoiceHotkeySpec: Equatable, Sendable {
     public static let defaultRaw = "ctrl+opt+space"
@@ -377,22 +395,37 @@ public struct EnvConfig: Sendable {
             return nil
         }
     }
+    /// `.env`-only A/B pipeline preset (`SKYDIVE_VOICE_PIPELINE`: `local_vad` | `azure_semantic_vad`).
+    public var voicePipeline: VoicePipelinePreset {
+        VoicePipelinePreset.parse(self["SKYDIVE_VOICE_PIPELINE"])
+    }
     public var transcriptionModel: String {
         if let raw = self["SKYDIVE_TRANSCRIPTION_MODEL"]?.trimmingCharacters(in: .whitespacesAndNewlines),
            !raw.isEmpty {
             return raw
         }
-        return "mai-transcribe-2-streaming"
+        switch voicePipeline {
+        case .localVAD:
+            return "mai-transcribe-2-streaming"
+        case .azureSemanticVAD:
+            return "azure-speech-streaming"
+        }
     }
     public var transcriptionVAD: String {
-        let raw = (self["SKYDIVE_TRANSCRIPTION_VAD"] ?? "client_energy")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-        switch raw {
-        case "client_energy", "server_vad", "azure_semantic_vad", "manual":
-            return raw
-        default:
+        if let explicit = self["SKYDIVE_TRANSCRIPTION_VAD"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           !explicit.isEmpty {
+            switch explicit {
+            case "client_energy", "server_vad", "azure_semantic_vad", "manual":
+                return explicit
+            default:
+                break
+            }
+        }
+        switch voicePipeline {
+        case .localVAD:
             return "client_energy"
+        case .azureSemanticVAD:
+            return "azure_semantic_vad"
         }
     }
     public var transcriptionTurnDetectionMode: AzureTurnDetectionMode {
@@ -409,6 +442,26 @@ public struct EnvConfig: Sendable {
     }
     public var vadSilenceMs: Int {
         int("SKYDIVE_VAD_SILENCE_MS", default: 200)
+    }
+    /// Enables local Silero VAD CoreML frame-level speech detection (`SKYDIVE_SILERO_VAD`, default `true`).
+    public var sileroVADEnabled: Bool {
+        bool("SKYDIVE_SILERO_VAD", default: true)
+    }
+    /// Optional explicit path to a compiled `silero_vad.mlmodelc` directory (`SKYDIVE_SILERO_VAD_MODEL_PATH`).
+    public var sileroVADModelPath: String? {
+        let raw = self["SKYDIVE_SILERO_VAD_MODEL_PATH"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (raw?.isEmpty == false) ? raw : nil
+    }
+    /// Local idle silence duration (seconds) before proactively closing the idle transcription WebSocket
+    /// into `.dormant` (`SKYDIVE_TRANSCRIPTION_IDLE_DORMANCY_SECONDS`, default `60.0`; `<= 0` disables).
+    public var transcriptionIdleDormancySeconds: Double {
+        guard let raw = self["SKYDIVE_TRANSCRIPTION_IDLE_DORMANCY_SECONDS"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty,
+              let parsed = Double(raw),
+              parsed.isFinite else {
+            return 60.0
+        }
+        return parsed > 0 ? parsed : 0.0
     }
     /// Optional explicit language override (`SKYDIVE_STT_LANG`) for standalone `mai-transcribe-2-streaming`.
     /// Returns `nil` when unset or blank so Azure Voice Live v1 uses auto-language detection.

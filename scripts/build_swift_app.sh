@@ -128,6 +128,15 @@ else
     echo "Note: Smart-Turn CoreML model not cached at $SMART_TURN_SRC (run scripts/fetch_smart_turn_model.sh to enable local acoustic turn-taking)."
 fi
 
+# 2c. Bundle cached Silero VAD CoreML model when present (kept outside git)
+SILERO_VAD_SRC="${SKYDIVE_SILERO_VAD_MODEL_PATH:-$HOME/.copilot-skydive/models/silero_vad.mlmodelc}"
+if [[ -d "$SILERO_VAD_SRC" && -f "$SILERO_VAD_SRC/coremldata.bin" && -f "$SILERO_VAD_SRC/weights/weight.bin" ]]; then
+    echo "Bundling Silero VAD CoreML model -> $RES_DIR/silero_vad.mlmodelc"
+    cp -R "$SILERO_VAD_SRC" "$RES_DIR/silero_vad.mlmodelc"
+else
+    echo "Note: Silero VAD CoreML model not cached at $SILERO_VAD_SRC (run scripts/fetch_silero_vad_model.sh to enable neural local VAD)."
+fi
+
 # 3. Info.plist with TCC usage descriptions, Dock icon support & project .env hint
 cat > "$CONTENTS/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>

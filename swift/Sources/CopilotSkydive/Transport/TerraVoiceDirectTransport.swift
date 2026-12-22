@@ -135,7 +135,8 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
             language: config.transcriptionLanguage,
             sampleRate: 24_000,
             turnDetectionMode: config.transcriptionTurnDetectionMode,
-            vadConfiguration: .default
+            vadConfiguration: .default,
+            idleDormancySeconds: config.transcriptionIdleDormancySeconds
         )
     }
 

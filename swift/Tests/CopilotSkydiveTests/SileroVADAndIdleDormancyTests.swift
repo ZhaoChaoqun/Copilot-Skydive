@@ -1,0 +1,422 @@
+import Foundation
+import XCTest
+@testable import CopilotSkydive
+
+private final class StubSpeechActivityDetector: SpeechActivityDetector, @unchecked Sendable {
+    let name = "stub_silero_vad"
+    private let lock = NSLock()
+    private var queuedProbabilities: [Float?]
+    private(set) var callCount = 0
+    private(set) var resetCount = 0
+
+    init(probabilities: [Float?]) {
+        self.queuedProbabilities = probabilities
+    }
+
+    func enqueue(_ probabilities: [Float?]) {
+        lock.lock()
+        defer { lock.unlock() }
+        queuedProbabilities.append(contentsOf: probabilities)
+    }
+
+    func evaluate(
+        pcm24kMono: Data,
+        startThreshold: Float,
+        stopThreshold: Float,
+        isCurrentlySpeaking: Bool
+    ) -> SpeechActivityEvaluation? {
+        lock.lock()
+        defer { lock.unlock() }
+        callCount += 1
+        guard !queuedProbabilities.isEmpty else {
+            return SpeechActivityEvaluation(probability: 0.0, isSpeech: false, inferenceMs: 0.2, detectorName: name)
+        }
+        guard let prob = queuedProbabilities.removeFirst() else {
+            return nil
+        }
+        let threshold = isCurrentlySpeaking ? stopThreshold : startThreshold
+        return SpeechActivityEvaluation(
+            probability: prob,
+            isSpeech: prob >= threshold,
+            inferenceMs: 0.2,
+            detectorName: name
+        )
+    }
+
+    func reset() {
+        lock.lock()
+        defer { lock.unlock() }
+        resetCount += 1
+    }
+}
+
+private final class SyncEventBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var events: [AzureTranscriptionEvent] = []
+    private var outbound: [String] = []
+
+    func recordEvent(_ event: AzureTranscriptionEvent) {
+        lock.lock()
+        defer { lock.unlock() }
+        events.append(event)
+    }
+
+    func recordOutbound(_ payload: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        outbound.append(payload)
+    }
+
+    func snapshotEvents() -> [AzureTranscriptionEvent] {
+        lock.lock()
+        defer { lock.unlock() }
+        return events
+    }
+
+    func snapshotOutbound() -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return outbound
+    }
+}
+
+final class SileroVADAndIdleDormancyTests: XCTestCase {
+    private func makePCMChunk(samples: Int = 960, amplitude: Int16 = 0, tagByte: UInt8? = nil) -> Data {
+        var data = Data(count: samples * 2)
+        data.withUnsafeMutableBytes { raw in
+            guard let ptr = raw.baseAddress?.assumingMemoryBound(to: Int16.self) else { return }
+            for i in 0..<samples {
+                if amplitude == 0 {
+                    ptr[i] = 0
+                } else {
+                    let phase = 2.0 * Double.pi * 440.0 * Double(i) / 24_000.0
+                    ptr[i] = Int16(Double(amplitude) * sin(phase))
+                }
+            }
+            if let tagByte, samples > 0 {
+                ptr[0] = Int16(tagByte)
+            }
+        }
+        return data
+    }
+
+    private func makeImpulseChunk(samples: Int = 960) -> Data {
+        var data = Data(count: samples * 2)
+        data.withUnsafeMutableBytes { raw in
+            guard let ptr = raw.baseAddress?.assumingMemoryBound(to: Int16.self) else { return }
+            for i in 0..<samples { ptr[i] = 0 }
+            // Single sharp mechanical keyboard click spike
+            ptr[120] = 28_000
+            ptr[121] = -24_000
+            ptr[122] = 12_000
+        }
+        return data
+    }
+
+    // MARK: - 1. Issue 1: Single-Syllable Short Utterance & Neural Noise Rejection
+
+    func testNeuralVADCommitsShortSingleSyllableCommandWithoutDiscard() {
+        // 3 active 40ms frames = 120ms ("上" / "左"), followed by 15 silent frames = 600ms
+        var probs: [Float?] = [0.02, 0.03] // 2 pre-roll silence frames
+        probs.append(contentsOf: [0.85, 0.90, 0.78]) // 120ms single-syllable command
+        probs.append(contentsOf: Array(repeating: 0.05, count: 16)) // trailing silence
+
+        let detector = StubSpeechActivityDetector(probabilities: probs)
+        var vad = ClientEnergyVAD(configuration: .default, speechDetector: detector)
+
+        let silent = makePCMChunk(amplitude: 0)
+        let speech = makePCMChunk(amplitude: 4_000)
+
+        // Pre-roll idle frames
+        XCTAssertFalse(vad.process(silent).didStartSpeech)
+        XCTAssertFalse(vad.process(silent).didStartSpeech)
+        XCTAssertEqual(vad.preRollCount, 2)
+
+        // First neural-positive frame triggers immediately (neuralMinOnsetFrames == 1) with pre-roll attached
+        let onset = vad.process(speech)
+        XCTAssertTrue(onset.didStartSpeech)
+        XCTAssertTrue(onset.isSpeaking)
+        XCTAssertEqual(onset.chunksToSend.count, 3) // 2 pre-roll + 1 onset
+        XCTAssertEqual(onset.speechProbability ?? -1, 0.85, accuracy: 0.001)
+
+        // 2 more speech frames -> total 120ms (>= neuralMinSpeechMs 80ms, < legacy energy minSpeechMs 250ms)
+        XCTAssertTrue(vad.process(speech).isSpeaking)
+        XCTAssertTrue(vad.process(speech).isSpeaking)
+
+        // Trailing silence commits cleanly instead of issuing `shouldClearBuffer`
+        var committed = false
+        var cleared = false
+        for _ in 0..<16 {
+            let d = vad.process(silent)
+            if d.shouldCommit { committed = true }
+            if d.shouldClearBuffer { cleared = true }
+        }
+        XCTAssertTrue(committed, "120ms single-syllable command must commit under neural VAD")
+        XCTAssertFalse(cleared, "120ms single-syllable command must NOT be cleared as short noise")
+    }
+
+    func testNeuralVADRejectsLoudKeyboardNoiseAndFallsBackSafelyOnNil() {
+        // Frame 1: loud audio but neural says 0.05 (keyboard slam) -> rejected!
+        // Frame 2-3: neural returns nil -> gracefully falls back to energy VAD rules.
+        let detector = StubSpeechActivityDetector(probabilities: [0.05, nil, nil])
+        var vad = ClientEnergyVAD(configuration: .default, speechDetector: detector)
+
+        let loudTone = makePCMChunk(amplitude: 16_000)
+
+        let d1 = vad.process(loudTone)
+        XCTAssertFalse(d1.isSpeechFrame)
+        XCTAssertFalse(d1.didStartSpeech)
+        XCTAssertFalse(d1.isSpeaking)
+
+        // Fallback to energy VAD (minOnsetFrames = 2)
+        let d2 = vad.process(loudTone)
+        XCTAssertTrue(d2.isSpeechFrame)
+        XCTAssertFalse(d2.didStartSpeech) // waiting for 2nd onset frame in energy fallback
+
+        let d3 = vad.process(loudTone)
+        XCTAssertTrue(d3.didStartSpeech)
+        XCTAssertTrue(d3.isSpeaking)
+    }
+
+    // MARK: - 2. Real Silero VAD CoreML Model Inference
+
+    func testRealSileroVADCoreMLModelLoadsAndClassifiesSilenceAndClickLow() throws {
+        guard let url = SileroVADCoreMLDetector.resolveDefaultModelURL() else {
+            throw XCTSkip("silero_vad.mlmodelc not installed on this machine")
+        }
+
+        let detector = try SileroVADCoreMLDetector(modelURL: url)
+        let silent = makePCMChunk(samples: 960, amplitude: 0) // 40ms @ 24kHz -> 640 samples @ 16kHz (> 512)
+        let click = makeImpulseChunk(samples: 960)
+
+        // Feed 5 silence frames and verify probability remains very low
+        for _ in 0..<5 {
+            let eval = try XCTUnwrap(
+                detector.evaluate(pcm24kMono: silent, startThreshold: 0.50, stopThreshold: 0.35, isCurrentlySpeaking: false)
+            )
+            XCTAssertLessThan(eval.probability, 0.15, "Pure silence should produce low Silero VAD probability")
+            XCTAssertFalse(eval.isSpeech)
+        }
+
+        // Feed an isolated mechanical keyboard click transient
+        let clickEval = try XCTUnwrap(
+            detector.evaluate(pcm24kMono: click, startThreshold: 0.50, stopThreshold: 0.35, isCurrentlySpeaking: false)
+        )
+        XCTAssertLessThan(clickEval.probability, 0.50, "Isolated click impulse should not trigger Silero speech onset")
+
+        // Verify odd chunk sizes stream cleanly without dropping samples or crashing, and reset() works
+        let oddChunk = makePCMChunk(samples: 101, amplitude: 0)
+        for _ in 0..<10 {
+            XCTAssertNotNil(
+                detector.evaluate(pcm24kMono: oddChunk, startThreshold: 0.50, stopThreshold: 0.35, isCurrentlySpeaking: false)
+            )
+        }
+        detector.reset()
+        let postReset = try XCTUnwrap(
+            detector.evaluate(pcm24kMono: silent, startThreshold: 0.50, stopThreshold: 0.35, isCurrentlySpeaking: false)
+        )
+        XCTAssertLessThan(postReset.probability, 0.15)
+    }
+
+    // MARK: - 3. EnvConfig SKYDIVE_VOICE_PIPELINE & Dormancy Configuration
+
+    func testVoicePipelineEnvConfigPresetsAndOverrides() {
+        let defaultEnv = EnvConfig(values: [:])
+        XCTAssertEqual(defaultEnv.voicePipeline, .localVAD)
+        XCTAssertEqual(defaultEnv.transcriptionModel, "mai-transcribe-2-streaming")
+        XCTAssertEqual(defaultEnv.transcriptionVAD, "client_energy")
+        XCTAssertEqual(defaultEnv.transcriptionTurnDetectionMode, .clientEnergyVAD)
+        XCTAssertEqual(defaultEnv.transcriptionIdleDormancySeconds, 60.0)
+        XCTAssertTrue(defaultEnv.sileroVADEnabled)
+
+        let routeBEnv = EnvConfig(values: [
+            "SKYDIVE_VOICE_PIPELINE": "azure_semantic_vad",
+            "SKYDIVE_VAD_SILENCE_MS": "280",
+            "SKYDIVE_TRANSCRIPTION_IDLE_DORMANCY_SECONDS": "90"
+        ])
+        XCTAssertEqual(routeBEnv.voicePipeline, .azureSemanticVAD)
+        XCTAssertEqual(routeBEnv.transcriptionModel, "azure-speech-streaming")
+        XCTAssertEqual(routeBEnv.transcriptionVAD, "azure_semantic_vad")
+        XCTAssertEqual(routeBEnv.transcriptionTurnDetectionMode, .serverVAD(type: "azure_semantic_vad", silenceDurationMs: 280))
+        XCTAssertEqual(routeBEnv.transcriptionIdleDormancySeconds, 90.0)
+
+        let txConfigB = TerraVoiceDirectTransport.makeTranscriptionConfiguration(config: routeBEnv)
+        XCTAssertEqual(txConfigB.model, "azure-speech-streaming")
+        XCTAssertEqual(txConfigB.turnDetectionMode, .serverVAD(type: "azure_semantic_vad", silenceDurationMs: 280))
+        XCTAssertEqual(txConfigB.idleDormancySeconds, 90.0)
+
+        // Explicit overrides still take precedence over preset
+        let overrideEnv = EnvConfig(values: [
+            "SKYDIVE_VOICE_PIPELINE": "azure_semantic_vad",
+            "SKYDIVE_TRANSCRIPTION_MODEL": "custom-asr-model",
+            "SKYDIVE_TRANSCRIPTION_VAD": "manual",
+            "SKYDIVE_TRANSCRIPTION_IDLE_DORMANCY_SECONDS": "0",
+            "SKYDIVE_SILERO_VAD": "0"
+        ])
+        XCTAssertEqual(overrideEnv.transcriptionModel, "custom-asr-model")
+        XCTAssertEqual(overrideEnv.transcriptionVAD, "manual")
+        XCTAssertEqual(overrideEnv.transcriptionTurnDetectionMode, .manualCommit)
+        XCTAssertEqual(overrideEnv.transcriptionIdleDormancySeconds, 0.0)
+        XCTAssertFalse(overrideEnv.sileroVADEnabled)
+    }
+
+    // MARK: - 4. Local Idle Auto-Dormancy (Route A & Route B)
+
+    func testRouteALocalIdleTimeoutEntersDormantSilentlyAndWakesWithPreRoll() async {
+        let box = SyncEventBox()
+        let detector = StubSpeechActivityDetector(probabilities: [
+            0.02, 0.02, // pre-roll during dormancy
+            0.92        // waking speech onset
+        ])
+        let config = AzureTranscriptionConfiguration(
+            rawModel: "mai-transcribe-2-streaming",
+            turnDetectionMode: .clientEnergyVAD,
+            idleDormancySeconds: 0.12
+        )
+        let client = AzureTranscriptionClient(
+            config: EnvConfig(values: [:]),
+            configuration: config,
+            outboundSenderOverride: { payload in box.recordOutbound(payload) },
+            speechDetector: detector
+        )
+        await client.setEventHandler { event in box.recordEvent(event) }
+
+        // Complete initial handshake -> `.ready`
+        await client.handleServerEventJSON(#"{"type":"session.created","session":{"id":"s1"}}"#)
+        await client.handleServerEventJSON(#"{"type":"session.updated","session":{"id":"s1"}}"#)
+        let stateReady = await client.currentHandshakeState()
+        XCTAssertEqual(stateReady, .ready)
+
+        // Wait for local idle timeout (0.12s) -> proactively enters `.dormant` without `.error` or `.disconnected`
+        try? await Task.sleep(nanoseconds: 250_000_000)
+        let stateDormant = await client.currentHandshakeState()
+        XCTAssertEqual(stateDormant, .dormant)
+        let eventsBeforeWake = box.snapshotEvents()
+        XCTAssertFalse(eventsBeforeWake.contains(where: {
+            if case .error = $0 { return true }
+            if case .disconnected = $0 { return true }
+            return false
+        }), "Local idle dormancy must not emit .error or .disconnected")
+
+        // While dormant: 2 silent frames roll into preRollBuffer (stay dormant)
+        let pre1 = makePCMChunk(amplitude: 0, tagByte: 11)
+        let pre2 = makePCMChunk(amplitude: 0, tagByte: 22)
+        let wake = makePCMChunk(amplitude: 5_000, tagByte: 33)
+        await client.appendAudioPCM16(pre1)
+        await client.appendAudioPCM16(pre2)
+        let stillDormant = await client.currentHandshakeState()
+        XCTAssertEqual(stillDormant, .dormant)
+
+        // Speech onset wakes and buffers preRoll + wake frame
+        await client.appendAudioPCM16(wake)
+        let wakingState = await client.currentHandshakeState()
+        XCTAssertEqual(wakingState, .awaitingSessionCreated)
+
+        // Complete reconnect handshake -> all 3 chunks (pre1, pre2, wake) flush in exact FIFO order
+        await client.handleServerEventJSON(#"{"type":"session.created","session":{"id":"s2"}}"#)
+        await client.handleServerEventJSON(#"{"type":"session.updated","session":{"id":"s2"}}"#)
+
+        let audioPayloads = extractAppendedAudioChunks(from: box.snapshotOutbound())
+        XCTAssertEqual(audioPayloads, [pre1, pre2, wake])
+    }
+
+    func testRouteBServerVADRetainsSileroPreRollDormantWakeAndIdleDormancy() async {
+        let box = SyncEventBox()
+        let detector = StubSpeechActivityDetector(probabilities: [
+            0.01,       // ready standby silence
+            0.02, 0.03, // dormant silence + keyboard click rejected by Silero (rolled into preRollBuffer)
+            0.88        // dormant speech onset -> wakes with preRoll + wake chunk!
+        ])
+        let config = AzureTranscriptionConfiguration(
+            rawModel: "azure-speech-streaming",
+            turnDetectionMode: .serverVAD(type: "azure_semantic_vad", silenceDurationMs: 200),
+            idleDormancySeconds: 0.12
+        )
+        let client = AzureTranscriptionClient(
+            config: EnvConfig(values: [:]),
+            configuration: config,
+            outboundSenderOverride: { payload in box.recordOutbound(payload) },
+            speechDetector: detector
+        )
+        await client.setEventHandler { event in box.recordEvent(event) }
+
+        // Complete initial handshake -> `.ready`
+        await client.handleServerEventJSON(#"{"type":"session.created","session":{"id":"b1"}}"#)
+        await client.handleServerEventJSON(#"{"type":"session.updated","session":{"id":"b1"}}"#)
+
+        // During `.ready`, Route B streams audio straight to Azure without blocking
+        let readyFrame = makePCMChunk(amplitude: 0, tagByte: 1)
+        await client.appendAudioPCM16(readyFrame)
+        XCTAssertEqual(extractAppendedAudioChunks(from: box.snapshotOutbound()), [readyFrame])
+
+        // Wait for local idle timeout -> Route B enters `.dormant` silently!
+        try? await Task.sleep(nanoseconds: 250_000_000)
+        let dormantState = await client.currentHandshakeState()
+        XCTAssertEqual(dormantState, .dormant)
+
+        // While `.dormant`: silence & loud keyboard click (Silero prob 0.03) stay dormant and roll into preRollBuffer
+        let dormPre1 = makePCMChunk(amplitude: 0, tagByte: 2)
+        let dormClick = makePCMChunk(amplitude: 16_000, tagByte: 3)
+        await client.appendAudioPCM16(dormPre1)
+        await client.appendAudioPCM16(dormClick)
+        let stillDormant = await client.currentHandshakeState()
+        XCTAssertEqual(stillDormant, .dormant)
+
+        // Speech onset (Silero prob 0.88) triggers reconnect and flushes readyFrame + dormPre1 + dormClick + wakeFrame!
+        let wakeFrame = makePCMChunk(amplitude: 6_000, tagByte: 4)
+        let inFlightFrame = makePCMChunk(amplitude: 6_000, tagByte: 5)
+        await client.appendAudioPCM16(wakeFrame)
+        let wakingState = await client.currentHandshakeState()
+        XCTAssertEqual(wakingState, .awaitingSessionCreated)
+
+        // Additional frame arriving while reconnect handshake is in flight is buffered in FIFO order
+        await client.appendAudioPCM16(inFlightFrame)
+
+        // Finish reconnect handshake
+        await client.handleServerEventJSON(#"{"type":"session.created","session":{"id":"b2"}}"#)
+        await client.handleServerEventJSON(#"{"type":"session.updated","session":{"id":"b2"}}"#)
+
+        // Expected chunks sent across both sessions:
+        // Session 1: [readyFrame]
+        // Session 2: [readyFrame (from preRoll), dormPre1, dormClick, wakeFrame, inFlightFrame]
+        let allSent = extractAppendedAudioChunks(from: box.snapshotOutbound())
+        XCTAssertEqual(allSent.first, readyFrame)
+        XCTAssertEqual(Array(allSent.suffix(4)), [dormPre1, dormClick, wakeFrame, inFlightFrame])
+    }
+
+    func testDisabledIdleDormancyStaysReady() async {
+        let config = AzureTranscriptionConfiguration(
+            rawModel: "mai-transcribe-2-streaming",
+            turnDetectionMode: .clientEnergyVAD,
+            idleDormancySeconds: 0.0
+        )
+        let client = AzureTranscriptionClient(
+            config: EnvConfig(values: [:]),
+            configuration: config,
+            outboundSenderOverride: { _ in }
+        )
+        await client.handleServerEventJSON(#"{"type":"session.created","session":{"id":"s1"}}"#)
+        await client.handleServerEventJSON(#"{"type":"session.updated","session":{"id":"s1"}}"#)
+
+        try? await Task.sleep(nanoseconds: 180_000_000)
+        let state = await client.currentHandshakeState()
+        XCTAssertEqual(state, .ready)
+    }
+
+    // MARK: - Helper
+
+    private func extractAppendedAudioChunks(from outboundJSONs: [String]) -> [Data] {
+        var result: [Data] = []
+        for raw in outboundJSONs {
+            guard let data = raw.data(using: .utf8),
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  json["type"] as? String == "input_audio_buffer.append",
+                  let b64 = json["audio"] as? String,
+                  let pcm = Data(base64Encoded: b64) else {
+                continue
+            }
+            result.append(pcm)
+        }
+        return result
+    }
+}
