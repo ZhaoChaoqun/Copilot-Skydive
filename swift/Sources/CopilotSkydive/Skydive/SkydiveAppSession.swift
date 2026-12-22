@@ -1,0 +1,254 @@
+import CoreGraphics
+import Foundation
+
+/// Task queue, inspection, picture metadata, and `confirm` / `confirm.cancel` countdown review state machine
+/// aligned 1:1 with original ChatGPT Skydive (`SkydiveAppSession`).
+public final class SkydiveAppSession: @unchecked Sendable {
+
+    public enum InputKind: String, Codable, Equatable, Sendable {
+        case text
+        case voice
+        case frame
+        case task
+    }
+
+    public struct Inspection: Equatable, Sendable {
+        public let timestampMonotonic: Double
+        public let summary: String
+        public let snapshot: UIElementTreeTransaction.Snapshot?
+
+        public init(timestampMonotonic: Double, summary: String, snapshot: UIElementTreeTransaction.Snapshot? = nil) {
+            self.timestampMonotonic = timestampMonotonic
+            self.summary = summary
+            self.snapshot = snapshot
+        }
+    }
+
+    public struct Picture: Equatable, Sendable {
+        public let width: Int
+        public let height: Int
+        public let displayPointsPerPixel: Double
+        public let capturedAtMonotonic: Double
+
+        public init(width: Int, height: Int, displayPointsPerPixel: Double = 1.0, capturedAtMonotonic: Double = 0.0) {
+            self.width = max(1, width)
+            self.height = max(1, height)
+            self.displayPointsPerPixel = max(0.1, displayPointsPerPixel)
+            self.capturedAtMonotonic = capturedAtMonotonic
+        }
+    }
+
+    public struct TaskItem: Equatable, Identifiable, Sendable {
+        public enum Status: String, Codable, Equatable, Sendable {
+            case queued
+            case active
+            case finished
+            case dismissed
+        }
+
+        public let id: String
+        public var title: String
+        public var status: Status
+
+        public init(id: String, title: String, status: Status = .queued) {
+            self.id = id
+            self.title = title
+            self.status = status
+        }
+    }
+
+    public struct PendingConfirmReview: Equatable, Sendable {
+        public let id: UUID
+        public let durationMs: Double
+        public let screenPoint: CGPoint
+        public let startedAtMonotonic: Double
+        public var deadlineMonotonic: Double { startedAtMonotonic + durationMs / 1000.0 }
+
+        public init(id: UUID = UUID(), durationMs: Double, screenPoint: CGPoint, startedAtMonotonic: Double) {
+            self.id = id
+            self.durationMs = durationMs
+            self.screenPoint = screenPoint
+            self.startedAtMonotonic = startedAtMonotonic
+        }
+    }
+
+    private let lock = NSLock()
+    private var tasks: [TaskItem] = []
+    private var pendingReview: PendingConfirmReview?
+    private var lastInspection: Inspection?
+    private var lastPicture: Picture?
+
+    public init() {}
+
+    // MARK: - Task Queue (`task.activate`, `task.dismiss`, `task.finish`)
+
+    public func enqueueTask(id: String, title: String, activateImmediately: Bool = false) {
+        lock.withLock {
+            if activateImmediately {
+                for i in tasks.indices where tasks[i].status == .active {
+                    tasks[i].status = .queued
+                }
+            }
+            let status: TaskItem.Status = activateImmediately ? .active : .queued
+            if let idx = tasks.firstIndex(where: { $0.id == id }) {
+                tasks[idx].title = title
+                tasks[idx].status = status
+            } else {
+                tasks.append(TaskItem(id: id, title: title, status: status))
+            }
+        }
+    }
+
+    public func allTasks() -> [TaskItem] {
+        lock.withLock { tasks }
+    }
+
+    public func activeTask() -> TaskItem? {
+        lock.withLock { tasks.first(where: { $0.status == .active }) }
+    }
+
+    public func handleTaskCommand(_ command: SkydiveAppEvent.Command) throws -> String {
+        switch command.kind {
+        case .taskActivate:
+            guard let id = command.taskID, !id.isEmpty else {
+                throw DesktopControlError.invalidTaskID
+            }
+            return try lock.withLock {
+                guard let idx = tasks.firstIndex(where: { $0.id == id }) else {
+                    throw DesktopControlError.invalidTaskID
+                }
+                for i in tasks.indices where tasks[i].status == .active {
+                    tasks[i].status = .queued
+                }
+                tasks[idx].status = .active
+                return "Activated task '\(id)'."
+            }
+
+        case .taskDismiss:
+            guard let id = command.taskID, !id.isEmpty else {
+                throw DesktopControlError.invalidTaskID
+            }
+            return try lock.withLock {
+                guard let idx = tasks.firstIndex(where: { $0.id == id }) else {
+                    throw DesktopControlError.invalidTaskID
+                }
+                tasks[idx].status = .dismissed
+                return "Dismissed task '\(id)'."
+            }
+
+        case .taskFinish:
+            return try lock.withLock {
+                let targetIdx: Int?
+                if let id = command.taskID, !id.isEmpty {
+                    targetIdx = tasks.firstIndex(where: { $0.id == id })
+                } else {
+                    targetIdx = tasks.firstIndex(where: { $0.status == .active })
+                }
+                guard let idx = targetIdx else {
+                    throw DesktopControlError.invalidTaskID
+                }
+                let finishedID = tasks[idx].id
+                tasks[idx].status = .finished
+                if let nextIdx = tasks.firstIndex(where: { $0.status == .queued }) {
+                    tasks[nextIdx].status = .active
+                    return "Finished task '\(finishedID)'; activated next task '\(tasks[nextIdx].id)'."
+                }
+                return "Finished task '\(finishedID)'."
+            }
+
+        default:
+            throw DesktopControlError.invalidCommandArgument("Not a task command: \(command.kind.rawValue)")
+        }
+    }
+
+    public func taskSummaryLine() -> String? {
+        lock.withLock {
+            let open = tasks.filter { $0.status == .active || $0.status == .queued }
+            guard !open.isEmpty else { return nil }
+            let active = open.first(where: { $0.status == .active })
+            let queuedCount = open.filter { $0.status == .queued }.count
+            if let active {
+                return "active=\(active.id) (\"\(active.title)\"), queued=\(queuedCount)"
+            }
+            return "queued=\(queuedCount)"
+        }
+    }
+
+    // MARK: - Confirm Review State Machine (`confirm` / `confirm.cancel`)
+
+    public var currentPendingReview: PendingConfirmReview? {
+        lock.withLock { pendingReview }
+    }
+
+    public func startConfirmReview(
+        durationMs: Double,
+        screenPoint: CGPoint,
+        nowMonotonic: Double = ProcessInfo.processInfo.systemUptime
+    ) throws -> PendingConfirmReview {
+        guard durationMs.isFinite, durationMs > 0 else {
+            throw DesktopControlError.confirmRequiresPositiveDuration
+        }
+        return try lock.withLock {
+            if pendingReview != nil {
+                throw DesktopControlError.reviewPending
+            }
+            let review = PendingConfirmReview(
+                durationMs: durationMs,
+                screenPoint: screenPoint,
+                startedAtMonotonic: nowMonotonic
+            )
+            pendingReview = review
+            return review
+        }
+    }
+
+    /// Guard called before executing interactive desktop commands while a review overlay is still active.
+    public func ensureNoPendingReview(nowMonotonic: Double = ProcessInfo.processInfo.systemUptime) throws {
+        try lock.withLock {
+            guard let review = pendingReview else { return }
+            if nowMonotonic >= review.deadlineMonotonic {
+                pendingReview = nil
+                return
+            }
+            throw DesktopControlError.reviewPending
+        }
+    }
+
+    /// Completes or approves the pending review (e.g. user pressed Tab / clicked, or countdown elapsed).
+    @discardableResult
+    public func approvePendingReview() -> Bool {
+        lock.withLock {
+            guard pendingReview != nil else { return false }
+            pendingReview = nil
+            return true
+        }
+    }
+
+    /// Cancels the pending review via `confirm cancel`.
+    @discardableResult
+    public func cancelPendingReview() -> String {
+        lock.withLock {
+            let had = pendingReview != nil
+            pendingReview = nil
+            return had ? "Cancelled pending review." : "No pending review to cancel."
+        }
+    }
+
+    // MARK: - Inspection & Picture State
+
+    public func recordInspection(_ inspection: Inspection) {
+        lock.withLock { lastInspection = inspection }
+    }
+
+    public func latestInspection() -> Inspection? {
+        lock.withLock { lastInspection }
+    }
+
+    public func recordPicture(_ picture: Picture) {
+        lock.withLock { lastPicture = picture }
+    }
+
+    public func latestPicture() -> Picture? {
+        lock.withLock { lastPicture }
+    }
+}

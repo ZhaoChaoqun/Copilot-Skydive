@@ -1666,6 +1666,7 @@ public final class AppState: ObservableObject {
     // Independent Agent Cursor overlay
     @Published public var agentCursorVisible: Bool = false
     @Published public var agentCursorTarget: CGPoint = CGPoint(x: 640, y: 400)
+    @Published public var agentCursorAngleDegrees: Double = 0.0
     @Published public var agentCursorClickPulse: UInt64 = 0
     @Published public var agentActionLabel: String? = nil
     @Published public var cursorSpeedPreset: CursorSpeedPreset = CursorSpeedPreset.loadSaved()

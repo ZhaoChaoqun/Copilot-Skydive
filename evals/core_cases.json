@@ -40,7 +40,7 @@
       "assertions": {
         "must_visit_apps": ["Microsoft Teams"],
         "forbid_apps": ["Calendar", "Messages", "Mail"],
-        "must_call_tools": ["type_text"],
+        "must_call_tools": ["text"],
         "min_tool_calls": 2,
         "max_steps": 16,
         "max_no_effect_clicks": 2,
@@ -66,8 +66,8 @@
         "wait_sec": 0.6
       },
       "assertions": {
-        "must_call_tools": ["draw_shape"],
-        "forbid_tools": ["clear_shapes"],
+        "must_call_tools": ["circle"],
+        "forbid_tools": ["annotations.clear"],
         "min_tool_calls": 1,
         "max_steps": 6,
         "max_no_effect_clicks": 0,
@@ -95,7 +95,7 @@
       "assertions": {
         "must_visit_apps": ["TextEdit"],
         "expected_final_frontmost_apps": ["TextEdit"],
-        "must_call_tools": ["open_app", "type_text"],
+        "must_call_tools": ["text"],
         "min_tool_calls": 2,
         "max_steps": 12,
         "max_no_effect_clicks": 2,

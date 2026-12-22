@@ -1,0 +1,856 @@
+import AppKit
+import CoreGraphics
+import Foundation
+
+/// Desktop input namespace aligned 1:1 with original ChatGPT Skydive (`DesktopInput`)
+/// plus `CommandExecutor` enforcing strict `release`-first held-input guards.
+public enum DesktopInput {
+
+    public enum CommandFormat: String, Codable, Sendable {
+        case reply
+        case appAction = "skydive_v1"
+    }
+
+    public enum Target: Equatable, Sendable {
+        case localMac
+        case remoteDisplay(String)
+
+        public var isLocalMac: Bool {
+            if case .localMac = self { return true }
+            return false
+        }
+    }
+
+    public struct Settings: Equatable, Sendable {
+        public var cursorSpeedPreset: SkydiveAppEvent.CursorSpeedPreset
+        public var clickPacing: ClickPacing
+        public var symbolicHotkeysEnabled: Bool
+        public var localModelCursorEnabled: Bool
+        public var postEvents: Bool
+
+        public init(
+            cursorSpeedPreset: SkydiveAppEvent.CursorSpeedPreset = .fast,
+            clickPacing: ClickPacing = .fast,
+            symbolicHotkeysEnabled: Bool = true,
+            localModelCursorEnabled: Bool = true,
+            postEvents: Bool = true
+        ) {
+            self.cursorSpeedPreset = cursorSpeedPreset
+            self.clickPacing = clickPacing
+            self.symbolicHotkeysEnabled = symbolicHotkeysEnabled
+            self.localModelCursorEnabled = localModelCursorEnabled
+            self.postEvents = postEvents
+        }
+    }
+
+    public struct HeldKey: Equatable, Hashable, Sendable {
+        public let name: String
+        public let keyCode: CGKeyCode
+        public let modifierFlagRawValue: UInt64?
+
+        public var isModifier: Bool { modifierFlagRawValue != nil }
+        public var modifierFlag: CGEventFlags? { modifierFlagRawValue.map { CGEventFlags(rawValue: $0) } }
+
+        public init(name: String, keyCode: CGKeyCode, modifierFlag: CGEventFlags? = nil) {
+            self.name = name
+            self.keyCode = keyCode
+            self.modifierFlagRawValue = modifierFlag?.rawValue
+        }
+    }
+
+    public struct HeldButton: Equatable, Hashable, Sendable {
+        public let button: SkydiveAppEvent.MouseButton
+        public var lastPoint: CGPoint
+
+        public init(button: SkydiveAppEvent.MouseButton, lastPoint: CGPoint) {
+            self.button = button
+            self.lastPoint = lastPoint
+        }
+    }
+
+    public struct State: Equatable, Sendable {
+        public var heldKeys: [HeldKey] = []
+        public var heldButtons: [HeldButton] = []
+        public var cursorPosition: CGPoint = .zero
+        public var cursorAngleDegrees: Double = 0.0
+
+        public var hasHeldKeysOrModifiers: Bool { !heldKeys.isEmpty }
+        public var hasHeldButtons: Bool { !heldButtons.isEmpty }
+        public var hasAnyHeldInput: Bool { !heldKeys.isEmpty || !heldButtons.isEmpty }
+
+        public var activeModifierFlags: CGEventFlags {
+            var flags: CGEventFlags = []
+            for key in heldKeys {
+                if let f = key.modifierFlag { flags.insert(f) }
+            }
+            return flags
+        }
+
+        public var heldModifierNames: [String] {
+            heldKeys.filter(\.isModifier).map(\.name)
+        }
+
+        public var heldRegularKeyNames: [String] {
+            heldKeys.filter { !$0.isModifier }.map(\.name)
+        }
+
+        public var heldMouseButtonNames: [String] {
+            heldButtons.map(\.button.rawValue)
+        }
+
+        public init() {}
+    }
+
+    public struct HeldInputRelease: Equatable, Sendable {
+        public let releasedKeyCount: Int
+        public let releasedButtonCount: Int
+        public let releasedModifierCount: Int
+
+        public var totalReleased: Int { releasedKeyCount + releasedButtonCount + releasedModifierCount }
+    }
+
+    public struct CompletedCommand: Equatable, Sendable {
+        public let command: SkydiveAppEvent.Command
+        public let summary: String
+        public let dismissedAnnotation: Bool
+        public let telemetryNote: String?
+
+        public init(
+            command: SkydiveAppEvent.Command,
+            summary: String,
+            dismissedAnnotation: Bool = false,
+            telemetryNote: String? = nil
+        ) {
+            self.command = command
+            self.summary = summary
+            self.dismissedAnnotation = dismissedAnnotation
+            self.telemetryNote = telemetryNote
+        }
+    }
+
+    public struct UserInputConflict: Error, Equatable, LocalizedError, Sendable {
+        public let reason: String
+        public var errorDescription: String? { reason }
+    }
+
+    /// Guard checking held-input invariants strictly following original Skydive's `release`-first policy.
+    public enum InputGuard {
+        public static func ensureKeyNotHeld(keyCode: CGKeyCode, displayName: String, state: State) throws {
+            if state.heldKeys.contains(where: { $0.keyCode == keyCode }) {
+                throw DesktopControlError.keyAlreadyHeld(displayName)
+            }
+        }
+
+        public static func ensureNoHeldKeysOrModifiersForText(state: State) throws {
+            if state.hasHeldKeysOrModifiers {
+                throw DesktopControlError.useReleaseBeforeText
+            }
+        }
+
+        public static func ensureNoHeldInputsForHotkey(state: State) throws {
+            if state.hasAnyHeldInput {
+                throw DesktopControlError.useReleaseBeforeHotkey
+            }
+        }
+
+        public static func ensureNoHeldInputsForConfirm(state: State) throws {
+            if state.hasAnyHeldInput {
+                throw DesktopControlError.useReleaseBeforeConfirm
+            }
+        }
+
+        public static func ensureNoMouseButtonAlreadyHeld(state: State) throws {
+            if state.hasHeldButtons {
+                throw DesktopControlError.mouseButtonAlreadyHeld
+            }
+        }
+    }
+}
+
+/// Core 33-command desktop execution engine (`CommandExecutor`) aligned 1:1 with original ChatGPT Skydive.
+/// Strictly enforces `release`-first held-input guards, 600pt logarithmic cursor speed calibration,
+/// 34 macOS Symbolic HotKeys, 4096 UTF-16 Unicode text injection, Secure Input checks, and safety policies.
+public final class CommandExecutor: @unchecked Sendable {
+    public struct Delegates: Sendable {
+        public var onCursorMoved: (@Sendable (CGPoint) -> Void)?
+        public var onCursorClicked: (@Sendable (CGPoint) -> Void)?
+        public var onCursorAngleChanged: (@Sendable (Double) -> Void)?
+        public var onLeftClickDismissAnnotation: (@Sendable (CGPoint) -> Bool)?
+        public var onDrawingCommand: (@Sendable (SkydiveAppEvent.Command) throws -> String)?
+        public var onCanvasCommand: (@Sendable (SkydiveAppEvent.Command) throws -> String)?
+        public var onInkCommand: (@Sendable (SkydiveAppEvent.Ink) throws -> String)?
+        public var onInspect: (@Sendable () async throws -> String)?
+        public var onConfirm: (@Sendable (Double, CGPoint) async throws -> String)?
+        public var onConfirmCancel: (@Sendable () async throws -> String)?
+        public var onTaskCommand: (@Sendable (SkydiveAppEvent.Command) async throws -> String)?
+        public var onSessionControl: (@Sendable (SkydiveAppEvent.Command) async throws -> String)?
+        public var checkSafetyPolicy: (@Sendable (SkydiveAppEvent.Command, CGPoint?) -> String?)?
+        public var checkSecureInput: (@Sendable () -> Bool)?
+        public var nowMonotonicSeconds: (@Sendable () -> Double)?
+        public var sleepAsync: (@Sendable (UInt64) async -> Void)?
+
+        public init() {}
+    }
+
+    private let lock = NSLock()
+    public var target: DesktopInput.Target
+    public var settings: DesktopInput.Settings
+    public var coordinateSpace: DisplayCoordinateSpace
+    public let pointerController: PointerController
+    public let physicalMonitor: PhysicalInputMonitor
+    public let periodGuard: PeriodSubstitutionGuard
+    public let clickStateTracker: ClickStateTracker
+    public var delegates: Delegates
+
+    private var _state: DesktopInput.State
+
+    public init(
+        target: DesktopInput.Target = .localMac,
+        settings: DesktopInput.Settings = DesktopInput.Settings(),
+        coordinateSpace: DisplayCoordinateSpace = DisplayCoordinateSpace(
+            frameWidth: 1512,
+            frameHeight: 982,
+            screenBounds: CGRect(x: 0, y: 0, width: 1512, height: 982)
+        ),
+        physicalMonitor: PhysicalInputMonitor = .shared,
+        periodGuard: PeriodSubstitutionGuard = .live,
+        clickStateTracker: ClickStateTracker = ClickStateTracker(),
+        delegates: Delegates = Delegates()
+    ) {
+        self.target = target
+        self.settings = settings
+        self.coordinateSpace = coordinateSpace
+        self.pointerController = PointerController(
+            profile: PointerAccelerationProfile(defaultPreset: settings.cursorSpeedPreset)
+        )
+        self.physicalMonitor = physicalMonitor
+        self.periodGuard = periodGuard
+        self.clickStateTracker = clickStateTracker
+        self.delegates = delegates
+        var initial = DesktopInput.State()
+        initial.cursorPosition = settings.postEvents ? VirtualInput.currentCursor() : .zero
+        self._state = initial
+    }
+
+    public var state: DesktopInput.State {
+        lock.withLock { _state }
+    }
+
+    public func updateSettings(_ newSettings: DesktopInput.Settings) {
+        lock.withLock {
+            self.settings = newSettings
+            self.pointerController.profile = PointerAccelerationProfile(defaultPreset: newSettings.cursorSpeedPreset)
+        }
+    }
+
+    public func updateCoordinateSpace(_ space: DisplayCoordinateSpace) {
+        lock.withLock { self.coordinateSpace = space }
+    }
+
+    /// Executes any of the 33 canonical `SkydiveAppEvent.Command.Kind` commands.
+    public func execute(_ command: SkydiveAppEvent.Command) async throws -> DesktopInput.CompletedCommand {
+        if physicalMonitor.isInterrupted() {
+            _ = releaseAllHeldInputs()
+            throw DesktopControlError.userInputConflict(
+                physicalMonitor.currentConflictReason ?? "用户触发紧急中断，已安全释放按住输入"
+            )
+        }
+
+        switch command.kind {
+        // MARK: Pointer / Mouse (5)
+        case .move:
+            return try await executeMove(command)
+        case .click:
+            return try await executeClick(command)
+        case .drag:
+            return try await executeDrag(command)
+        case .scroll:
+            return try await executeScroll(command)
+        case .angle:
+            return try executeAngle(command)
+
+        // MARK: Keyboard / Text / Hotkey (5)
+        case .press:
+            return try await executePress(command)
+        case .hold:
+            return try await executeHold(command)
+        case .release:
+            let rel = releaseAllHeldInputs()
+            return DesktopInput.CompletedCommand(
+                command: command,
+                summary: "Released \(rel.totalReleased) held input(s)."
+            )
+        case .text:
+            return try await executeText(command)
+        case .hotkey:
+            return try await executeHotkey(command)
+
+        // MARK: Timing / Review / Inspect / Control (7)
+        case .sleep:
+            return try await executeSleep(command)
+        case .wait:
+            return try await executeWait(command)
+        case .confirm:
+            return try await executeConfirm(command)
+        case .confirmCancel:
+            let msg = try await delegates.onConfirmCancel?() ?? "Dismissed review."
+            return DesktopInput.CompletedCommand(command: command, summary: msg)
+        case .inspect:
+            let summary = try await delegates.onInspect?() ?? "Accessibility inspection unavailable."
+            return DesktopInput.CompletedCommand(command: command, summary: summary)
+        case .stop, .hangup:
+            _ = releaseAllHeldInputs()
+            let msg = try await delegates.onSessionControl?(command) ?? (command.kind == .stop ? "Stopped." : "Hung up.")
+            return DesktopInput.CompletedCommand(command: command, summary: msg)
+
+        // MARK: Vector & Glass Annotations (10)
+        case .box, .rect, .fill, .line, .circle, .arc, .polyline, .platter, .label, .annotationsClear:
+            let msg = try delegates.onDrawingCommand?(command) ?? "Applied \(command.kind.rawValue)."
+            return DesktopInput.CompletedCommand(command: command, summary: msg)
+
+        // MARK: Canvas & Ink (3)
+        case .canvas, .canvasList:
+            let msg = try delegates.onCanvasCommand?(command) ?? "Applied \(command.kind.rawValue)."
+            return DesktopInput.CompletedCommand(command: command, summary: msg)
+        case .ink:
+            guard let ink = command.ink else { throw DesktopControlError.unknownInkTool }
+            let msg = try delegates.onInkCommand?(ink) ?? "Applied ink \(ink.tool.rawValue)."
+            return DesktopInput.CompletedCommand(command: command, summary: msg)
+
+        // MARK: Tasks (3)
+        case .taskActivate, .taskDismiss, .taskFinish:
+            guard let handler = delegates.onTaskCommand else {
+                throw DesktopControlError.noTaskSessionAvailable
+            }
+            let msg = try await handler(command)
+            return DesktopInput.CompletedCommand(command: command, summary: msg)
+        }
+    }
+
+    // MARK: - Pointer Execution
+
+    private func resolveScreenPoint(from point: SkydiveAppEvent.Point) throws -> CGPoint {
+        let (space, currentPos) = lock.withLock { (coordinateSpace, _state.cursorPosition) }
+        switch CoordinateResolver.resolveStrict(
+            point.toCoordinateSpec(),
+            in: space,
+            currentCursor: currentPos
+        ) {
+        case .success(let resolved):
+            return resolved
+        case .failure(.outOfFrameBounds):
+            throw DesktopControlError.absoluteCoordinatesOutOfPicture
+        case .failure(.outOfDisplayBounds):
+            throw DesktopControlError.invalidMoveCoordinates
+        }
+    }
+
+    private func executeMove(_ command: SkydiveAppEvent.Command) async throws -> DesktopInput.CompletedCommand {
+        guard let pt = command.point else { throw DesktopControlError.useMoveSyntax }
+        let targetScreenPt = try resolveScreenPoint(from: pt)
+        if let blocked = delegates.checkSafetyPolicy?(command, targetScreenPt) {
+            throw DesktopControlError.safetyBlocked(blocked)
+        }
+
+        let (startPt, heldButton, heldFlags, postEvents) = lock.withLock {
+            let cur = settings.postEvents ? VirtualInput.currentCursor() : _state.cursorPosition
+            return (cur, _state.heldButtons.last?.button, _state.activeModifierFlags, settings.postEvents)
+        }
+
+        let execResult = await VirtualInput.performOffMain { [self] () -> Result<(Int, Double, Bool), DesktopControlError> in
+            do {
+                let res = try self.pointerController.executeMove(
+                    from: startPt,
+                    to: targetScreenPt,
+                    requestedSpeed: command.moveSpeed,
+                    isDragging: heldButton != nil,
+                    sleepEnabled: postEvents,
+                    shouldCancel: { self.physicalMonitor.isInterrupted() },
+                    emitStep: { waypoint in
+                        if let btn = heldButton {
+                            VirtualInput.postMouseDrag(to: waypoint, button: btn, flags: heldFlags, postEvents: postEvents)
+                        } else {
+                            VirtualInput.warpAndMoveCursor(to: waypoint, flags: heldFlags, postEvents: postEvents)
+                        }
+                        self.lock.withLock {
+                            self._state.cursorPosition = waypoint
+                            if !self._state.heldButtons.isEmpty {
+                                for i in self._state.heldButtons.indices {
+                                    self._state.heldButtons[i].lastPoint = waypoint
+                                }
+                            }
+                        }
+                        self.delegates.onCursorMoved?(waypoint)
+                    }
+                )
+                return .success(res)
+            } catch let err as DesktopControlError {
+                return .failure(err)
+            } catch {
+                return .failure(.executionFailed(error.localizedDescription))
+            }
+        }
+
+        let (steps, duration, cancelled) = try execResult.get()
+        if cancelled {
+            _ = releaseAllHeldInputs()
+            throw DesktopControlError.userInputConflict("Pointer move interrupted.")
+        }
+
+        return DesktopInput.CompletedCommand(
+            command: command,
+            summary: String(format: "Moved to (%.0f, %.0f) in %d step(s) (%.0fms).", targetScreenPt.x, targetScreenPt.y, steps, duration * 1000.0)
+        )
+    }
+
+    private func executeClick(_ command: SkydiveAppEvent.Command) async throws -> DesktopInput.CompletedCommand {
+        let button = command.button ?? .left
+        let requestedCount = max(1, min(3, command.clickCount ?? 1))
+
+        let screenPoint: CGPoint
+        if let pt = command.point {
+            screenPoint = try resolveScreenPoint(from: pt)
+        } else {
+            screenPoint = lock.withLock {
+                settings.postEvents ? VirtualInput.currentCursor() : _state.cursorPosition
+            }
+        }
+
+        if let blocked = delegates.checkSafetyPolicy?(command, screenPoint) {
+            throw DesktopControlError.safetyBlocked(blocked)
+        }
+
+        // Track native double/triple-click state for consecutive zero-coord clicks within doubleClickInterval & 4pt.
+        let resolvedClickState: Int
+        if requestedCount == 1 {
+            resolvedClickState = clickStateTracker.nextClickState(button: button, at: screenPoint)
+        } else {
+            clickStateTracker.reset()
+            resolvedClickState = requestedCount
+        }
+
+        // Plain left click dismisses active annotation overlay per original Skydive semantics.
+        var dismissed = false
+        if button == .left && requestedCount == 1 && resolvedClickState == 1 {
+            dismissed = delegates.onLeftClickDismissAnnotation?(screenPoint) ?? false
+        }
+
+        let (pacing, flags, postEvents) = lock.withLock {
+            (settings.clickPacing, _state.activeModifierFlags, settings.postEvents)
+        }
+
+        let clickResult = await VirtualInput.performOffMain { [self] () -> Result<Void, DesktopControlError> in
+            do {
+                if postEvents {
+                    VirtualInput.warpAndMoveCursor(to: screenPoint, flags: flags, postEvents: true)
+                    if pacing.preClickSettleUs > 0 { usleep(pacing.preClickSettleUs) }
+                }
+                self.lock.withLock { self._state.cursorPosition = screenPoint }
+                self.delegates.onCursorMoved?(screenPoint)
+                self.delegates.onCursorClicked?(screenPoint)
+
+                if requestedCount == 1 {
+                    if self.physicalMonitor.isInterrupted() {
+                        throw DesktopControlError.userInputConflict("Click interrupted.")
+                    }
+                    try VirtualInput.postMouseButton(button, down: true, at: screenPoint, clickState: resolvedClickState, flags: flags, postEvents: postEvents)
+                    if postEvents && pacing.mouseDownHoldUs > 0 { usleep(pacing.mouseDownHoldUs) }
+                    try VirtualInput.postMouseButton(button, down: false, at: screenPoint, clickState: resolvedClickState, flags: flags, postEvents: postEvents)
+                    if postEvents && pacing.postClickSettleUs > 0 { usleep(pacing.postClickSettleUs) }
+                } else {
+                    for c in 1...requestedCount {
+                        if self.physicalMonitor.isInterrupted() {
+                            throw DesktopControlError.userInputConflict("Click interrupted.")
+                        }
+                        try VirtualInput.postMouseButton(button, down: true, at: screenPoint, clickState: c, flags: flags, postEvents: postEvents)
+                        if postEvents && pacing.mouseDownHoldUs > 0 { usleep(pacing.mouseDownHoldUs) }
+                        try VirtualInput.postMouseButton(button, down: false, at: screenPoint, clickState: c, flags: flags, postEvents: postEvents)
+                        if postEvents {
+                            if c < requestedCount && pacing.interClickDelayUs > 0 {
+                                usleep(pacing.interClickDelayUs)
+                            } else if c == requestedCount && pacing.postClickSettleUs > 0 {
+                                usleep(pacing.postClickSettleUs)
+                            }
+                        }
+                    }
+                }
+                return .success(())
+            } catch let err as DesktopControlError {
+                return .failure(err)
+            } catch {
+                return .failure(.executionFailed(error.localizedDescription))
+            }
+        }
+        try clickResult.get()
+
+        let baseSummary = dismissed
+            ? "Dismissed annotation."
+            : String(format: "Clicked %@ (x%d) at (%.0f, %.0f).", button.rawValue, resolvedClickState, screenPoint.x, screenPoint.y)
+        return DesktopInput.CompletedCommand(command: command, summary: baseSummary, dismissedAnnotation: dismissed)
+    }
+
+    private func executeDrag(_ command: SkydiveAppEvent.Command) async throws -> DesktopInput.CompletedCommand {
+        guard let from = command.point, let to = command.secondaryPoint else {
+            throw DesktopControlError.invalidCommandArgument("drag requires start and end points.")
+        }
+        let button = command.button ?? .left
+        // Unified drag = move(from) + hold(button) + timed move(to, speed) + release
+        _ = try await executeMove(SkydiveAppEvent.Command(kind: .move, point: from, moveSpeed: .preset(.fast)))
+        _ = try await executeHold(SkydiveAppEvent.Command(kind: .hold, button: button, keyToken: button.rawValue))
+        do {
+            _ = try await executeMove(SkydiveAppEvent.Command(kind: .move, point: to, moveSpeed: command.moveSpeed ?? .preset(settings.cursorSpeedPreset)))
+            _ = releaseAllHeldInputs()
+        } catch {
+            _ = releaseAllHeldInputs()
+            throw error
+        }
+        return DesktopInput.CompletedCommand(command: command, summary: "Dragged \(button.rawValue) from (\(from.x),\(from.y)) to (\(to.x),\(to.y)).")
+    }
+
+    private func executeScroll(_ command: SkydiveAppEvent.Command) async throws -> DesktopInput.CompletedCommand {
+        guard let dy = command.scrollDY else { throw DesktopControlError.invalidScrollArguments }
+        let dx = command.scrollDX ?? 0
+        let postEvents = lock.withLock { settings.postEvents }
+        await VirtualInput.performOffMain {
+            VirtualInput.postScroll(dy: dy, dx: dx, postEvents: postEvents)
+        }
+        return DesktopInput.CompletedCommand(command: command, summary: "Scrolled dy=\(dy), dx=\(dx).")
+    }
+
+    private func executeAngle(_ command: SkydiveAppEvent.Command) throws -> DesktopInput.CompletedCommand {
+        guard let deg = command.angleDegrees, deg.isFinite, deg >= -360.0, deg <= 360.0 else {
+            throw DesktopControlError.invalidMouseAngle
+        }
+        let localCursor = lock.withLock { target.isLocalMac && settings.localModelCursorEnabled }
+        guard localCursor else {
+            throw DesktopControlError.mouseAngleRequiresLocalCursor
+        }
+        lock.withLock { _state.cursorAngleDegrees = deg }
+        delegates.onCursorAngleChanged?(deg)
+        return DesktopInput.CompletedCommand(command: command, summary: String(format: "Set cursor angle to %.1f°.", deg))
+    }
+
+    // MARK: - Keyboard, Text & Hotkey Execution (Strict `release`-first!)
+
+    private func executePress(_ command: SkydiveAppEvent.Command) async throws -> DesktopInput.CompletedCommand {
+        guard let rawToken = command.keyToken, !rawToken.isEmpty else {
+            throw DesktopControlError.invalidCommandArgument("Use press KEY.")
+        }
+        if let blocked = delegates.checkSafetyPolicy?(command, nil) {
+            throw DesktopControlError.safetyBlocked(blocked)
+        }
+        try checkSecureInputIfLive()
+
+        let chord = try DesktopText.Layout.parseChord(rawToken)
+        let currentState = state
+
+        // Strict `release`-first check: cannot tap any key/modifier that is currently held.
+        if let standalone = chord.standaloneModifier {
+            try DesktopInput.InputGuard.ensureKeyNotHeld(
+                keyCode: standalone.keyCode,
+                displayName: rawToken,
+                state: currentState
+            )
+        }
+        if let key = chord.key {
+            try DesktopInput.InputGuard.ensureKeyNotHeld(
+                keyCode: key.keyCode,
+                displayName: rawToken,
+                state: currentState
+            )
+        }
+
+        let effectiveFlags = chord.modifierFlags.union(currentState.activeModifierFlags)
+        let postEvents = lock.withLock { settings.postEvents }
+
+        let result = await VirtualInput.performOffMain { () -> Result<Void, DesktopControlError> in
+            do {
+                if let standalone = chord.standaloneModifier {
+                    try VirtualInput.postKey(keyCode: standalone.keyCode, down: true, flags: effectiveFlags, isModifierFlagsChanged: true, postEvents: postEvents)
+                    if postEvents { usleep(18_000) }
+                    try VirtualInput.postKey(keyCode: standalone.keyCode, down: false, flags: currentState.activeModifierFlags, isModifierFlagsChanged: true, postEvents: postEvents)
+                } else if let key = chord.key {
+                    try VirtualInput.postKey(keyCode: key.keyCode, down: true, flags: effectiveFlags, postEvents: postEvents)
+                    if postEvents { usleep(18_000) }
+                    try VirtualInput.postKey(keyCode: key.keyCode, down: false, flags: effectiveFlags, postEvents: postEvents)
+                }
+                if postEvents { usleep(24_000) }
+                return .success(())
+            } catch let err as DesktopControlError {
+                return .failure(err)
+            } catch {
+                return .failure(.executionFailed(error.localizedDescription))
+            }
+        }
+        try result.get()
+        return DesktopInput.CompletedCommand(command: command, summary: "Pressed \(rawToken).")
+    }
+
+    private func executeHold(_ command: SkydiveAppEvent.Command) async throws -> DesktopInput.CompletedCommand {
+        let token = command.keyToken ?? command.button?.rawValue ?? ""
+        guard !token.isEmpty else {
+            throw DesktopControlError.invalidCommandArgument("Use hold KEY or hold left|right|middle.")
+        }
+
+        if let button = command.button ?? SkydiveAppEvent.MouseButton.parse(token) {
+            let current = state
+            try DesktopInput.InputGuard.ensureNoMouseButtonAlreadyHeld(state: current)
+            let pt = settings.postEvents ? VirtualInput.currentCursor() : current.cursorPosition
+            let postEvents = settings.postEvents
+            let flags = current.activeModifierFlags
+
+            let res = await VirtualInput.performOffMain { () -> Result<Void, DesktopControlError> in
+                do {
+                    try VirtualInput.postMouseButton(button, down: true, at: pt, clickState: 1, flags: flags, postEvents: postEvents)
+                    return .success(())
+                } catch let err as DesktopControlError {
+                    return .failure(err)
+                } catch {
+                    return .failure(.executionFailed(error.localizedDescription))
+                }
+            }
+            try res.get()
+            lock.withLock {
+                _state.heldButtons.append(DesktopInput.HeldButton(button: button, lastPoint: pt))
+            }
+            return DesktopInput.CompletedCommand(command: command, summary: "Holding mouse \(button.rawValue).")
+        }
+
+        try checkSecureInputIfLive()
+        guard let key = DesktopText.Layout.resolveKey(token) else {
+            throw DesktopControlError.keyUnavailableInLayout(token)
+        }
+        let current = state
+        try DesktopInput.InputGuard.ensureKeyNotHeld(keyCode: key.keyCode, displayName: token, state: current)
+
+        let heldEntry = DesktopInput.HeldKey(name: key.canonicalName, keyCode: key.keyCode, modifierFlag: key.modifierFlag)
+        let newFlags: CGEventFlags = {
+            var f = current.activeModifierFlags
+            if let mf = key.modifierFlag { f.insert(mf) }
+            return f
+        }()
+        let postEvents = settings.postEvents
+
+        let res = await VirtualInput.performOffMain { () -> Result<Void, DesktopControlError> in
+            do {
+                try VirtualInput.postKey(
+                    keyCode: key.keyCode,
+                    down: true,
+                    flags: newFlags,
+                    isModifierFlagsChanged: key.isModifier,
+                    postEvents: postEvents
+                )
+                return .success(())
+            } catch let err as DesktopControlError {
+                return .failure(err)
+            } catch {
+                return .failure(.executionFailed(error.localizedDescription))
+            }
+        }
+        try res.get()
+        lock.withLock { _state.heldKeys.append(heldEntry) }
+        return DesktopInput.CompletedCommand(command: command, summary: "Holding \(key.canonicalName).")
+    }
+
+    private func executeText(_ command: SkydiveAppEvent.Command) async throws -> DesktopInput.CompletedCommand {
+        guard let payload = command.text, !payload.isEmpty else {
+            throw DesktopControlError.invalidCommandArgument("Use text LITERAL.")
+        }
+        guard payload.utf16.count <= DesktopText.maxLiteralTextUTF16Units else {
+            throw DesktopControlError.oversizedTextCommand
+        }
+        // Strict `release`-first: reject if ANY keys or modifiers are held!
+        try DesktopInput.InputGuard.ensureNoHeldKeysOrModifiersForText(state: state)
+        if let blocked = delegates.checkSafetyPolicy?(command, nil) {
+            throw DesktopControlError.safetyBlocked(blocked)
+        }
+        try checkSecureInputIfLive()
+
+        let postEvents = lock.withLock { settings.postEvents }
+        let totalUTF16 = payload.utf16.count
+        let isShort = totalUTF16 <= DesktopText.shortTextNaturalTypingThreshold
+        let chunkLimit = isShort ? 2 : DesktopText.unicodeChunkSize
+        let chunkDelayUs: UInt32 = isShort ? 8_000 : 6_000
+        let tokens = DesktopText.tokenizeTypeText(payload)
+
+        let res = await VirtualInput.performOffMain { [self] () -> Result<Void, DesktopControlError> in
+            self.periodGuard.withDisabled {
+                do {
+                    for token in tokens {
+                        if self.physicalMonitor.isInterrupted() {
+                            throw DesktopControlError.userInputConflict("Text input interrupted.")
+                        }
+                        switch token {
+                        case .text(let seg):
+                            for chunk in DesktopText.chunkUTF16(seg, maxUnitsPerChunk: chunkLimit) {
+                                try VirtualInput.postUnicodeChunk(chunk, interChunkDelayUs: chunkDelayUs, postEvents: postEvents)
+                            }
+                        case .returnKey:
+                            try VirtualInput.postKey(keyCode: 36, down: true, flags: [], postEvents: postEvents)
+                            if postEvents { usleep(12_000) }
+                            try VirtualInput.postKey(keyCode: 36, down: false, flags: [], postEvents: postEvents)
+                            if postEvents { usleep(16_000) }
+                        case .tabKey:
+                            try VirtualInput.postKey(keyCode: 48, down: true, flags: [], postEvents: postEvents)
+                            if postEvents { usleep(12_000) }
+                            try VirtualInput.postKey(keyCode: 48, down: false, flags: [], postEvents: postEvents)
+                            if postEvents { usleep(16_000) }
+                        }
+                    }
+                    return .success(())
+                } catch let err as DesktopControlError {
+                    return .failure(err)
+                } catch {
+                    return .failure(.executionFailed(error.localizedDescription))
+                }
+            }
+        }
+        try res.get()
+        return DesktopInput.CompletedCommand(command: command, summary: "Typed \(payload.count) character(s).")
+    }
+
+    private func executeHotkey(_ command: SkydiveAppEvent.Command) async throws -> DesktopInput.CompletedCommand {
+        guard let name = command.hotkeyName, let hotkey = SymbolicHotKey.parse(name) else {
+            throw DesktopControlError.unsupportedHotkey
+        }
+        guard lock.withLock({ settings.symbolicHotkeysEnabled }) else {
+            throw DesktopControlError.symbolicHotkeysDisabled
+        }
+        // Strict `release`-first: reject if ANY keys or mouse buttons are held!
+        try DesktopInput.InputGuard.ensureNoHeldInputsForHotkey(state: state)
+        if let blocked = delegates.checkSafetyPolicy?(command, nil) {
+            throw DesktopControlError.safetyBlocked(blocked)
+        }
+
+        let postEvents = lock.withLock { settings.postEvents }
+        if hotkey == .showDesktop {
+            if !postEvents {
+                return DesktopInput.CompletedCommand(command: command, summary: "Simulated hotkey show_desktop.")
+            }
+            let detail = await VirtualInput.performOffMain {
+                VirtualInput.triggerShowDesktop()
+            }
+            return DesktopInput.CompletedCommand(command: command, summary: detail)
+        }
+
+        let binding = SymbolicHotKeyDispatcher.resolveBinding(for: hotkey)
+        guard binding.enabled else {
+            throw DesktopControlError.executionFailed("SymbolicHotKey \(hotkey.rawValue) is disabled in macOS settings.")
+        }
+
+        let res = await VirtualInput.performOffMain { () -> Result<Void, DesktopControlError> in
+            do {
+                try VirtualInput.postKey(keyCode: binding.keyCode, down: true, flags: binding.flags, postEvents: postEvents)
+                if postEvents { usleep(18_000) }
+                try VirtualInput.postKey(keyCode: binding.keyCode, down: false, flags: binding.flags, postEvents: postEvents)
+                if postEvents { usleep(24_000) }
+                return .success(())
+            } catch let err as DesktopControlError {
+                return .failure(err)
+            } catch {
+                return .failure(.executionFailed(error.localizedDescription))
+            }
+        }
+        try res.get()
+        return DesktopInput.CompletedCommand(command: command, summary: "Executed hotkey \(hotkey.rawValue).")
+    }
+
+    // MARK: - Timing & Review
+
+    private func executeSleep(_ command: SkydiveAppEvent.Command) async throws -> DesktopInput.CompletedCommand {
+        let ms = command.durationMs ?? 0.0
+        guard ms.isFinite, ms >= 0.0 else { throw DesktopControlError.invalidDuration }
+        let clampedMs = min(ms, 60_000.0)
+        if clampedMs > 0 {
+            let ns = UInt64(clampedMs * 1_000_000.0)
+            if let customSleep = delegates.sleepAsync {
+                await customSleep(ns)
+            } else {
+                try? await Task.sleep(nanoseconds: ns)
+            }
+        }
+        return DesktopInput.CompletedCommand(command: command, summary: String(format: "Slept %.0fms.", clampedMs))
+    }
+
+    private func executeWait(_ command: SkydiveAppEvent.Command) async throws -> DesktopInput.CompletedCommand {
+        guard let targetTs = command.waitTimestamp, targetTs.isFinite, targetTs >= 0.0 else {
+            throw DesktopControlError.invalidWaitTimestamp
+        }
+        if targetTs > DesktopCommandSyntax.maxWaitTimestampSeconds {
+            throw DesktopControlError.waitTimestampTooLarge
+        }
+        let now = delegates.nowMonotonicSeconds?() ?? ProcessInfo.processInfo.systemUptime
+        let deltaSec = max(0.0, min(60.0, targetTs - now))
+        if deltaSec > 0.001 {
+            let ns = UInt64(deltaSec * 1_000_000_000.0)
+            if let customSleep = delegates.sleepAsync {
+                await customSleep(ns)
+            } else {
+                try? await Task.sleep(nanoseconds: ns)
+            }
+        }
+        return DesktopInput.CompletedCommand(command: command, summary: String(format: "Waited until %.3fs.", targetTs))
+    }
+
+    private func executeConfirm(_ command: SkydiveAppEvent.Command) async throws -> DesktopInput.CompletedCommand {
+        guard target.isLocalMac else {
+            throw DesktopControlError.confirmRequiresLocalMac
+        }
+        try DesktopInput.InputGuard.ensureNoHeldInputsForConfirm(state: state)
+        guard let ms = command.durationMs, ms.isFinite, ms > 0.0 else {
+            throw DesktopControlError.confirmRequiresPositiveDuration
+        }
+        guard let pt = command.point, pt.isAbsolute else {
+            throw DesktopControlError.confirmRequiresAbsoluteCoordinates
+        }
+        let screenPt = try resolveScreenPoint(from: pt)
+        let msg = try await delegates.onConfirm?(ms, screenPt) ?? "Confirmed review at (\(Int(pt.x)),\(Int(pt.y)))."
+        return DesktopInput.CompletedCommand(command: command, summary: msg)
+    }
+
+    // MARK: - Safe Atomic Release (Keys -> Mouse -> Modifiers)
+
+    @discardableResult
+    public func releaseAllHeldInputs() -> DesktopInput.HeldInputRelease {
+        let (keys, buttons, modifiers, postEvents): ([DesktopInput.HeldKey], [DesktopInput.HeldButton], [DesktopInput.HeldKey], Bool) = lock.withLock {
+            let regular = _state.heldKeys.filter { !$0.isModifier }
+            let mods = _state.heldKeys.filter(\.isModifier)
+            let btns = _state.heldButtons
+            _state.heldKeys.removeAll()
+            _state.heldButtons.removeAll()
+            return (regular, btns, mods, settings.postEvents)
+        }
+
+        var remainingModFlags: CGEventFlags = []
+        for m in modifiers {
+            if let f = m.modifierFlag { remainingModFlags.insert(f) }
+        }
+
+        for k in keys.reversed() {
+            try? VirtualInput.postKey(keyCode: k.keyCode, down: false, flags: remainingModFlags, postEvents: postEvents)
+        }
+        for b in buttons.reversed() {
+            let releasePt = postEvents ? VirtualInput.currentCursor() : b.lastPoint
+            try? VirtualInput.postMouseButton(b.button, down: false, at: releasePt, clickState: 1, flags: remainingModFlags, postEvents: postEvents)
+        }
+        for m in modifiers.reversed() {
+            if let f = m.modifierFlag { remainingModFlags.remove(f) }
+            try? VirtualInput.postKey(keyCode: m.keyCode, down: false, flags: remainingModFlags, isModifierFlagsChanged: true, postEvents: postEvents)
+        }
+
+        return DesktopInput.HeldInputRelease(
+            releasedKeyCount: keys.count,
+            releasedButtonCount: buttons.count,
+            releasedModifierCount: modifiers.count
+        )
+    }
+
+    private func checkSecureInputIfLive() throws {
+        let checker = delegates.checkSecureInput ?? {
+            self.settings.postEvents && SecureInputFocus.isSecureInputActive()
+        }
+        if checker() {
+            throw DesktopControlError.secureInputActive
+        }
+    }
+}

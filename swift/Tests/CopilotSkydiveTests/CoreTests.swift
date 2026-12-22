@@ -49,31 +49,38 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(cfg.int("SKYDIVE_TEST_LOW_ONLY", default: 0), 42)
     }
 
-    func testDesktopActionsKeyChordParser() {
-        let cmdShiftK = DesktopActions.parseChord("cmd+shift+k")
-        XCTAssertEqual(cmdShiftK.keyCode, 40)
-        XCTAssertEqual(cmdShiftK.keyCode, DesktopActions.virtualKeyCode(for: "k"))
-        XCTAssertEqual(cmdShiftK.flags, [.maskCommand, .maskShift])
+    func testDesktopTextKeyChordParser() throws {
+        let cmdShiftK = try DesktopText.Layout.parseChord("cmd+shift+k")
+        XCTAssertEqual(cmdShiftK.key?.keyCode, 40)
+        XCTAssertEqual(cmdShiftK.key?.keyCode, DesktopText.Layout.resolveKey("k")?.keyCode)
+        XCTAssertEqual(cmdShiftK.modifierFlags, [.maskCommand, .maskShift])
 
-        let ret = DesktopActions.parseChord("return")
-        XCTAssertEqual(ret.keyCode, 36)
-        XCTAssertTrue(ret.flags.isEmpty)
+        let ret = try DesktopText.Layout.parseChord("return")
+        XCTAssertEqual(ret.key?.keyCode, 36)
+        XCTAssertTrue(ret.modifierFlags.isEmpty)
 
-        let esc = DesktopActions.parseChord("escape")
-        XCTAssertEqual(esc.keyCode, 53)
-        XCTAssertTrue(esc.flags.isEmpty)
+        let esc = try DesktopText.Layout.parseChord("escape")
+        XCTAssertEqual(esc.key?.keyCode, 53)
+        XCTAssertTrue(esc.modifierFlags.isEmpty)
 
-        let optSpace = DesktopActions.parseChord("opt + space")
-        XCTAssertEqual(optSpace.keyCode, 49)
-        XCTAssertEqual(optSpace.flags, [.maskAlternate])
+        let optSpace = try DesktopText.Layout.parseChord("opt + space")
+        XCTAssertEqual(optSpace.key?.keyCode, 49)
+        XCTAssertEqual(optSpace.modifierFlags, [.maskAlternate])
 
-        let fnF11 = DesktopActions.parseChord("fn+f11")
-        XCTAssertEqual(fnF11.keyCode, 103)
-        XCTAssertTrue(fnF11.flags.contains(.maskSecondaryFn))
+        let fnF11 = try DesktopText.Layout.parseChord("fn+f11")
+        XCTAssertEqual(fnF11.key?.keyCode, 103)
+        XCTAssertTrue(fnF11.modifierFlags.contains(.maskSecondaryFn))
 
-        let globeF11 = DesktopActions.parseChord("globe+f11")
-        XCTAssertEqual(globeF11.keyCode, 103)
-        XCTAssertTrue(globeF11.flags.contains(.maskSecondaryFn))
+        let globeF11 = try DesktopText.Layout.parseChord("globe+f11")
+        XCTAssertEqual(globeF11.key?.keyCode, 103)
+        XCTAssertTrue(globeF11.modifierFlags.contains(.maskSecondaryFn))
+
+        // Named punctuation & standalone modifiers aligned with original ChatGPT Skydive
+        XCTAssertEqual(DesktopText.Layout.resolveKey("left_bracket")?.keyCode, 33)
+        XCTAssertEqual(DesktopText.Layout.resolveKey("right_bracket")?.keyCode, 30)
+        XCTAssertEqual(DesktopText.Layout.resolveKey("semicolon")?.keyCode, 41)
+        XCTAssertEqual(DesktopText.Layout.resolveKey("grave")?.keyCode, 50)
+        XCTAssertEqual(DesktopText.Layout.resolveKey("right_cmd")?.isModifier, true)
     }
 
     func testDisplayGeometryCoordinateMapping() {
@@ -179,25 +186,16 @@ final class CoreTests: XCTestCase {
         )
     }
 
-    func testWireSystemPromptAndToolAlignment() {
-        let prompt = ToolSchemas.systemPrompt()
+    func testSkydiveSystemPromptAnd33CommandAlignment() {
+        let prompt = SkydiveSystemPrompt.buildSessionPrompt()
         XCTAssertFalse(prompt.isEmpty)
-        XCTAssertTrue(prompt.contains("[SKYDIVE-WIRE v1 PROTOCOL]"))
+        XCTAssertTrue(prompt.contains("33-command desktop protocol"))
+        XCTAssertTrue(prompt.contains("Drawing sizes use picture pixels"))
+        XCTAssertTrue(prompt.contains("*** Begin Patch"))
 
-        let expectedCoreTools: Set<String> = [
-            "click",
-            "open_app",
-            "show_card",
-            "highlight",
-            "draw_shape",
-            "read_memory",
-            "patch_memory"
-        ]
-        XCTAssertTrue(
-            expectedCoreTools.isSubset(of: SkydiveWire.supportedToolNames),
-            "Missing expected core tools: \(expectedCoreTools.subtracting(SkydiveWire.supportedToolNames))"
-        )
-        XCTAssertEqual(SkydiveWire.supportedToolNames, AgentSession.supportedToolNames)
+        XCTAssertEqual(SkydiveAppEvent.Command.Kind.allCases.count, 33)
+        XCTAssertEqual(DesktopSession.supportedCommandKinds.count, 33)
+        XCTAssertEqual(SymbolicHotKey.allCases.count, 34)
     }
 
     func testParseDotEnvStripsInlineCommentsAndParsesRepoEnvExampleCleanly() throws {

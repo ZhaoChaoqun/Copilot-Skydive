@@ -2,7 +2,7 @@ import CoreGraphics
 import Foundation
 @testable import CopilotSkydive
 
-extension AgentSession {
+extension DesktopSession {
     /// Test-only convenience initializer forwarding individual override closures into `DesktopEnvironment`.
     @MainActor
     convenience init(
@@ -45,7 +45,7 @@ extension AgentSession {
         holdInputHook: (@Sendable (String, CGPoint?) async -> (ok: Bool, detail: String))? = nil,
         releaseInputHook: (@Sendable (String) async -> (ok: Bool, releasedCount: Int, detail: String))? = nil,
         heldInputsSnapshotHook: (@Sendable () -> [String])? = nil,
-        maxToolSteps: Int = AgentSession.defaultMaxToolSteps
+        maxToolSteps: Int = DesktopSession.defaultMaxToolSteps
     ) {
         self.init(
             state: state,

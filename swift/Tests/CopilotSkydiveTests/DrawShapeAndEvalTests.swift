@@ -137,24 +137,24 @@ final class DrawShapeAndEvalTests: XCTestCase {
         XCTAssertEqual(localRect.height, 200, accuracy: 0.5)
     }
 
-    func testWireToolsIncludeDrawShapeAndClearShapes() {
-        XCTAssertTrue(SkydiveWire.supportedToolNames.contains("draw_shape"))
-        XCTAssertTrue(SkydiveWire.supportedToolNames.contains("eraser"))
-        XCTAssertTrue(SkydiveWire.supportedToolNames.contains("platter"))
-        XCTAssertTrue(SkydiveWire.supportedToolNames.contains("clear_shapes"))
-        XCTAssertTrue(SkydiveWire.supportedToolNames.contains("clear"))
-        let prompt = ToolSchemas.systemPrompt()
-        XCTAssertTrue(prompt.contains("pen "))
-        XCTAssertTrue(prompt.contains("circle cx cy r"))
-        XCTAssertTrue(prompt.contains("clear [all|shapes|labels|platters|canvases|<id|group>]"))
+    func testCanonical33CommandsIncludeVectorAnnotationsAndClear() {
+        XCTAssertTrue(DesktopSession.supportedCommandKinds.contains(.circle))
+        XCTAssertTrue(DesktopSession.supportedCommandKinds.contains(.arc))
+        XCTAssertTrue(DesktopSession.supportedCommandKinds.contains(.platter))
+        XCTAssertTrue(DesktopSession.supportedCommandKinds.contains(.ink))
+        XCTAssertTrue(DesktopSession.supportedCommandKinds.contains(.annotationsClear))
+        let prompt = SkydiveSystemPrompt.buildSessionPrompt()
+        XCTAssertTrue(prompt.contains("circle CX,CY,R"))
+        XCTAssertTrue(prompt.contains("arc CX,CY,R,START,END"))
+        XCTAssertTrue(prompt.contains("annotations.clear"))
     }
 
     @MainActor
-    func testAgentSessionExecutesDrawShapeClearShapesAndFiresEvalHooks() async throws {
+    func testDesktopSessionExecutesCircleClearAndFiresEvalHooks() async throws {
         let state = AppState()
         let transport = EvalMockTransport()
         let telemetry = TelemetryLogger(config: EnvConfig(values: [:]), enabledOverride: false)
-        let session = AgentSession(
+        let session = DesktopSession(
             state: state,
             config: EnvConfig(values: [:]),
             realtime: transport,
@@ -178,18 +178,17 @@ final class DrawShapeAndEvalTests: XCTestCase {
         try await Task.sleep(nanoseconds: 150_000_000)
 
         session.dispatchEventForTesting(.responseCreated)
-        session.dispatchEventForTesting(.assistantTextDelta("draw_shape circle color=red position=center label=\"Eval Circle\"\n"))
-        session.dispatchEventForTesting(.assistantTextDelta("say \"已在屏幕中央绘制红色圆。\"\n"))
-        session.dispatchEventForTesting(.assistantTextDelta("done\n"))
+        session.dispatchEventForTesting(.assistantTextDelta("circle 720,450,120 red id eval_circle\n"))
+        session.dispatchEventForTesting(.assistantTextDelta("已在屏幕中央绘制红色圆。\n"))
+        session.dispatchEventForTesting(.assistantTextDelta("stop\n"))
         session.dispatchEventForTesting(.responseDone)
         try await Task.sleep(nanoseconds: 150_000_000)
 
         XCTAssertEqual(state.drawnShapes.count, 1)
         XCTAssertEqual(state.drawnShapes.first?.kind, .circle)
         XCTAssertEqual(state.drawnShapes.first?.color.name, "red")
-        XCTAssertEqual(state.drawnShapes.first?.label, "Eval Circle")
-        XCTAssertEqual(recordedTools.count, 1)
-        XCTAssertEqual(recordedTools.first?.name, "draw_shape")
+        XCTAssertEqual(state.drawnShapes.first?.shapeID, "eval_circle")
+        XCTAssertEqual(recordedTools.first?.name, "circle")
         XCTAssertEqual(recordedTools.first?.ok, true)
 
         XCTAssertEqual(completedReply, "已在屏幕中央绘制红色圆。")
@@ -287,9 +286,10 @@ final class DrawShapeAndEvalTests: XCTestCase {
         XCTAssertEqual(c2.postVerify?.readbackAXOCR, true)
         XCTAssertEqual(c2.assertions.expectedScreenContains, ["auto-test-{{timestamp}}"])
 
-        // Verify Case 3 asserts draw_shape + circle + red
+        // Verify Case 3 asserts canonical 33-command circle + red
         let c3 = suite.cases[2]
-        XCTAssertEqual(c3.assertions.mustCallTools, ["draw_shape"])
+        XCTAssertEqual(c3.assertions.mustCallTools, ["circle"])
+        XCTAssertEqual(c3.assertions.forbidTools, ["annotations.clear"])
         XCTAssertEqual(c3.assertions.expectedShapeKinds, ["circle"])
         XCTAssertEqual(c3.assertions.expectedShapeColors, ["red"])
 
@@ -342,7 +342,7 @@ final class DrawShapeAndEvalTests: XCTestCase {
             name: "Draw Red Circle",
             prompt: "画红圆",
             assertions: EvalAssertions(
-                mustCallTools: ["draw_shape"],
+                mustCallTools: ["circle"],
                 expectedShapeKinds: ["circle"],
                 expectedShapeColors: ["red"],
                 minShapeCount: 1
@@ -359,7 +359,7 @@ final class DrawShapeAndEvalTests: XCTestCase {
             finalFrontmostApp: "Finder",
             visitedApps: ["Finder"],
             toolCalls: [
-                EvalToolCallRecord(index: 1, name: "draw_shape", ok: true, frontmostApp: "Finder")
+                EvalToolCallRecord(index: 1, name: "circle", ok: true, frontmostApp: "Finder")
             ],
             finalReply: "已在屏幕中央画出红色的圆。",
             drawnShapes: [
@@ -378,7 +378,7 @@ final class DrawShapeAndEvalTests: XCTestCase {
             assertions: EvalAssertions(
                 mustVisitApps: ["TextEdit"],
                 expectedFinalFrontmostApps: ["TextEdit"],
-                mustCallTools: ["open_app", "text"],
+                mustCallTools: ["hotkey", "text"],
                 expectedScreenContains: ["Copilot Skydive Eval 2026"]
             )
         )
@@ -393,7 +393,7 @@ final class DrawShapeAndEvalTests: XCTestCase {
             finalFrontmostApp: "文本编辑",
             visitedApps: ["Finder", "文本编辑"],
             toolCalls: [
-                EvalToolCallRecord(index: 1, name: "open_app", argumentsJSON: "{\"name\":\"TextEdit\"}", ok: true, frontmostApp: "文本编辑"),
+                EvalToolCallRecord(index: 1, name: "hotkey", argumentsJSON: "{\"name\":\"spotlight\"}", ok: true, frontmostApp: "文本编辑"),
                 EvalToolCallRecord(index: 2, name: "text", ok: true, frontmostApp: "文本编辑")
             ],
             finalReply: "已在 TextEdit 中输入文本并确认显示。",
@@ -494,7 +494,7 @@ final class DrawShapeAndEvalTests: XCTestCase {
     // MARK: - Polyline Shape & Eval Storage Isolation
 
     @MainActor
-    func testDrawShapePolylineResolutionAndShapeCap64() {
+    func testDrawShapePolylineResolutionAndShapeCap128() {
         let geo = DisplayGeometry(
             displayID: 1,
             originX: 0,

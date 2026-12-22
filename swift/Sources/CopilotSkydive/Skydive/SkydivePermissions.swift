@@ -14,7 +14,9 @@ public struct PermissionStatus: Equatable, Sendable {
     }
 }
 
-public enum Permissions {
+public typealias Permissions = SkydivePermissions
+
+public enum SkydivePermissions {
     public static func current() -> PermissionStatus {
         let ax = AXIsProcessTrusted()
         let scr = CGPreflightScreenCaptureAccess()

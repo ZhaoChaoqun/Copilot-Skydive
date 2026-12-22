@@ -6,7 +6,7 @@ import Foundation
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private let state = AppState()
     private var transport: TerraVoiceDirectTransport!
-    private var session: AgentSession!
+    private var session: DesktopSession!
     private var composerPanel: ComposerPanelController!
     private var canvasPanel: DesktopCanvasPanelController!
     private var agentCursorPanel: AgentCursorPanelController!
@@ -26,7 +26,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ExternalAppTracker.shared.startObserving()
 
         transport = TerraVoiceDirectTransport(config: .shared, telemetry: .shared)
-        session = AgentSession(state: state, config: .shared, realtime: transport)
+        session = DesktopSession(state: state, config: .shared, realtime: transport)
         composerPanel = ComposerPanelController(state: state)
         canvasPanel = DesktopCanvasPanelController(state: state)
         agentCursorPanel = AgentCursorPanelController(state: state)

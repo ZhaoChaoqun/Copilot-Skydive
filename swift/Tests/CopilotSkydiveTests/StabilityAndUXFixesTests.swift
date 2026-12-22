@@ -84,52 +84,23 @@ final class StabilityAndUXFixesTests: XCTestCase {
         XCTAssertFalse(optOutCfg.overlayCapturable, "SKYDIVE_OVERLAY_CAPTURABLE=0 should disable overlay capture")
     }
 
-    // MARK: Fix 3 — Unexpected app-switch detection
+    // MARK: Fix 3 — Safety policy & Dock geometry guard
 
-    func testUnexpectedAppSwitchDetection() {
-        // Clicking "Calendar" inside Microsoft Teams accidentally hits Dock -> switches to "日历"
-        let outcome = AgentSession.evaluateClickOutcome(
-            source: "image_pixel",
-            screenPoint: CGPoint(x: 666, y: 1110),
-            normalizedY: 694.0 / 720.0,
-            landedOn: #"Button "Calendar" (Dock)"#,
-            screenChanged: true,
-            beforeApp: "Microsoft Teams",
-            afterApp: "日历",
-            target: "Calendar"
-        )
+    func testSafetyPolicyBlocksDestructiveShortcutsAndAllowsSafeCommands() {
+        let blocked = SkydiveAppEvent.Command(kind: .press, keyToken: "cmd+option+esc")
+        XCTAssertNotNil(SkydiveActions.evaluateSafetyPolicy(for: blocked))
 
-        XCTAssertEqual(outcome["app_switched_unexpectedly"] as? Bool, true)
-        XCTAssertEqual(outcome["previous_app"] as? String, "Microsoft Teams")
-        XCTAssertEqual(outcome["frontmost_app"] as? String, "日历")
-        XCTAssertEqual(outcome["landed_on"] as? String, #"Button "Calendar" (Dock)"#)
-        let hint = outcome["hint"] as? String ?? ""
-        XCTAssertTrue(hint.contains("Microsoft Teams"))
-        XCTAssertTrue(hint.contains("open_app"))
+        let lockScreen = SkydiveAppEvent.Command(kind: .press, keyToken: "cmd+ctrl+q")
+        XCTAssertNotNil(SkydiveActions.evaluateSafetyPolicy(for: lockScreen))
 
-        // English macOS Dock Calendar switch (same word as target, but landed in bottom Dock strip)
-        XCTAssertTrue(AgentSession.isUnexpectedAppSwitch(
-            beforeApp: "Microsoft Teams",
-            afterApp: "Calendar",
-            target: "Calendar",
-            normalizedY: 0.96
-        ))
+        let safeCopy = SkydiveAppEvent.Command(kind: .press, keyToken: "cmd+c")
+        XCTAssertNil(SkydiveActions.evaluateSafetyPolicy(for: safeCopy))
 
-        // Explicit Dock target is NOT flagged as unexpected
-        XCTAssertFalse(AgentSession.isUnexpectedAppSwitch(
-            beforeApp: "Microsoft Teams",
-            afterApp: "Calendar",
-            target: "Dock Calendar",
-            normalizedY: 0.96
-        ))
-
-        // Side-by-side non-Dock window explicitly named in target is NOT flagged
-        XCTAssertFalse(AgentSession.isUnexpectedAppSwitch(
-            beforeApp: "Microsoft Teams",
-            afterApp: "Safari",
-            target: "Safari address bar",
-            normalizedY: 0.10
-        ))
+        // Explicit Dock geometry guard
+        let screen = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let visible = CGRect(x: 0, y: 70, width: 1440, height: 805)
+        XCTAssertTrue(ActionGate.isPointInSystemDock(CGPoint(x: 720, y: 880), screenFrame: screen, visibleFrame: visible))
+        XCTAssertFalse(ActionGate.isPointInSystemDock(CGPoint(x: 720, y: 400), screenFrame: screen, visibleFrame: visible))
     }
 
     // MARK: Batch B — Honest voice button state, AgentSession sync, MenuBar sync, AudioEngine
@@ -174,7 +145,7 @@ final class StabilityAndUXFixesTests: XCTestCase {
         state.onReleaseFocus = { focusReleased = true }
 
         let mock = VoiceTestMockTransport()
-        let session = AgentSession(
+        let session = DesktopSession(
             state: state,
             realtime: mock,
             micPermissionHook: { true },
@@ -196,7 +167,7 @@ final class StabilityAndUXFixesTests: XCTestCase {
         XCTAssertEqual(state.phase, .idle)
 
         // Audio start error resets isVoiceActive cleanly
-        let failingSession = AgentSession(
+        let failingSession = DesktopSession(
             state: state,
             realtime: VoiceTestMockTransport(),
             micPermissionHook: { true },
