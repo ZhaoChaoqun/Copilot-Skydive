@@ -817,20 +817,31 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         XCTAssertFalse(afterPrefix.contains(":"), "dateContext must omit HH:mm to stay byte-identical all day: \(dateLine)")
 
         let wireSpec = SkydiveWire.wireSystemPromptSection()
-        XCTAssertTrue(wireSpec.contains("see_screen"))
-        XCTAssertTrue(wireSpec.contains("zoom x y w h"))
         XCTAssertFalse(wireSpec.contains("inspect_ui"))
-        XCTAssertTrue(wireSpec.contains("NEVER emit `say` or `done` in the same response as `open_app`, `open_url`, `focus_window`, `scroll`, `wait`, `zoom`, `recall_screen`, `see_screen`, `read_memory`, `read_clipboard`, `list_windows`"))
-        XCTAssertTrue(wireSpec.contains("Never narrate intermediate status"))
-        XCTAssertTrue(wireSpec.contains("HISTORICAL RECALL (ZERO SWITCHING)"))
-        XCTAssertTrue(wireSpec.contains("NEVER emit `see_screen` immediately after `open_app`, `wait`, or another action"))
-        XCTAssertTrue(wireSpec.contains("For overview queries (calendars, lists, tables)"))
-        XCTAssertTrue(wireSpec.contains("one `- ` bullet per item"))
-        XCTAssertTrue(wireSpec.contains("dy > 0 scrolls down, dy < 0 scrolls up"))
+        // Poison / redundant bait tools are intentionally hidden from prompt verbs (parser still supports them)
+        XCTAssertFalse(wireSpec.contains("see_screen"))
+        XCTAssertFalse(wireSpec.contains("zoom"))
+        XCTAssertFalse(wireSpec.contains("list_windows"))
+        XCTAssertFalse(wireSpec.contains("show_card"))
+        XCTAssertFalse(wireSpec.contains("clear_cards"))
+        XCTAssertFalse(wireSpec.contains("highlight"))
+        XCTAssertFalse(wireSpec.contains("clear_highlights"))
+        XCTAssertFalse(wireSpec.contains("write_clipboard"))
+
+        // Two-state turn contract, coordinate-unit distinction, anti-meddling, and compact prompt ceiling
+        XCTAssertTrue(wireSpec.contains("TURN CONTRACT:"))
+        XCTAssertTrue(wireSpec.contains("Action turn: output ONLY cmd(s) & STOP"))
+        XCTAssertTrue(wireSpec.contains("Final turn: ONLY once finished with zero actions left"))
+        XCTAssertTrue(wireSpec.contains("ONLY `label` uses 0.0-1.0 ratio"))
+        XCTAssertTrue(wireSpec.contains("label p1 0.52 0.25 \"Alex 0\" track=face"))
+        XCTAssertTrue(wireSpec.contains("NEVER follow `open_app` with `wait`"))
+        XCTAssertTrue(wireSpec.contains("dy>0 down, dy<0 up"))
 
         let prompt = ToolSchemas.systemPrompt()
-        XCTAssertLessThanOrEqual(prompt.count, 4600, "Slimmed system prompt must stay compact (<= 4600 chars), got \(prompt.count)")
+        XCTAssertLessThanOrEqual(prompt.count, 2600, "Rewritten ultra-lean system prompt must stay <= 2600 chars, got \(prompt.count)")
+        XCTAssertTrue(prompt.contains("NEVER alter user filters"), "Missing anti-meddling rule for read-only queries")
         XCTAssertTrue(prompt.contains("Pinyin"), "Missing generic bilingual Pinyin contact search rule")
+        XCTAssertTrue(prompt.contains("`- ` per item"), "Missing markdown bullet formatting rule")
         XCTAssertFalse(prompt.contains("Ethan Zhao"), "Hardcoded colleague names must not appear in system prompt")
         XCTAssertFalse(prompt.contains("牛铮"), "Hardcoded colleague names must not appear in system prompt")
         XCTAssertFalse(prompt.contains("12月23日"), "Hardcoded meeting examples must not appear in system prompt")
@@ -1278,7 +1289,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         XCTAssertEqual(Set(sampleWireLines.keys), AgentSession.supportedToolNames)
 
         let wirePrompt = SkydiveWire.wireSystemPromptSection()
-        XCTAssertTrue(wirePrompt.contains("MULTI-COMMAND BATCHING"), "Wire prompt must include multi-command batching guidance")
+        XCTAssertTrue(wirePrompt.contains("Batch deterministic cmds"), "Wire prompt must include multi-command batching guidance")
         for (expectedTool, wireLine) in sampleWireLines {
             let parsed = SkydiveWireStreamParser.parseLine(wireLine)
             guard case .tool(_, _, let parsedTool, let argsJSON) = parsed else {
@@ -1288,11 +1299,11 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             XCTAssertEqual(parsedTool, expectedTool, "Wire line '\(wireLine)' mapped to wrong tool")
             XCTAssertNotNil(try? parseJSONObject(argsJSON), "Invalid JSON args for '\(wireLine)'")
 
-            // Verify every aligned verb is explicitly documented in the Wire prompt.
-            if ["recall_screen", "hover", "read_clipboard", "write_clipboard", "list_windows", "focus_window",
-                "style_answer", "label", "clear_labels", "scale_shapes", "undo_shape",
-                "draw_shape", "clear_shapes", "show_card", "clear_cards", "clear_highlights",
-                "read_memory", "patch_memory"].contains(expectedTool) {
+            // Verify every high-value verb is explicitly documented in the lean Wire prompt
+            // (poison/redundant verbs like see_screen/zoom/list_windows/show_card/highlight/write_clipboard stay parser-compatible but hidden).
+            if ["recall_screen", "hover", "read_clipboard", "focus_window",
+                "style_answer", "label", "clear_labels", "clear_annotations", "scale_shapes", "undo_shape",
+                "draw_shape", "clear_shapes", "read_memory", "patch_memory"].contains(expectedTool) {
                 XCTAssertTrue(wirePrompt.contains(expectedTool), "Wire system prompt missing documentation for '\(expectedTool)'")
             }
         }
@@ -1496,10 +1507,10 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
 
     @MainActor
     func testWireBatchScreenshotSelectionCapPopoverExcerptAndMultiImageContinuation() async throws {
-        // 1. Prompt contains BATCH INSPECTION guidance
+        // 1. Prompt contains batch read-only inspection guidance
         let wirePrompt = SkydiveWire.wireSystemPromptSection()
-        XCTAssertTrue(wirePrompt.contains("BATCH INSPECTION"))
-        XCTAssertTrue(wirePrompt.contains("ALL changed step screenshots"))
+        XCTAssertTrue(wirePrompt.contains("Batch deterministic cmds"))
+        XCTAssertTrue(wirePrompt.contains("read-only clicks"))
 
         // 2. Unit-test selectBatchScreenshots: filtering unchanged intermediates, always keeping final, and capping at 5
         let captured8: [AgentSession.WireBatchScreenshot] = (1...8).map { i in
@@ -1843,11 +1854,11 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
 
     @MainActor
     func testWirePrematureDoneGuardsForTruncatedBatchFailureBareDoneAfterUIAndCleanCompletion() async throws {
-        // Verify updated `done` semantics prompt wording (no longer telling model `done` ends every turn).
+        // Verify updated `done` semantics prompt wording (two-state turn contract).
         let wireSpec = SkydiveWire.wireSystemPromptSection()
         XCTAssertFalse(wireSpec.contains("MUST end turn when no more actions are needed"))
-        XCTAssertTrue(wireSpec.contains("HOW TO CONTINUE VS FINISH (`done` SEMANTICS)"))
-        XCTAssertTrue(wireSpec.contains("simply STOP outputting lines — do NOT emit `done`"))
+        XCTAssertTrue(wireSpec.contains("TURN CONTRACT:"))
+        XCTAssertTrue(wireSpec.contains("Action turn: output ONLY cmd(s) & STOP"))
 
         let logURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("skydive-done-guard-\(UUID().uuidString).jsonl")
@@ -2203,9 +2214,9 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         let afterIdle = scheduler.nextDelay(now: 106.0)
         XCTAssertEqual(afterIdle, 0.0, accuracy: 1e-6)
 
-        // Prompt documents both style_answer and scale_shapes + floating HUD guidance
+        // Prompt documents both style_answer and scale_shapes + floating overlays guidance
         let wirePrompt = SkydiveWire.wireSystemPromptSection()
-        XCTAssertTrue(wirePrompt.contains("FLOATING HUD & CANVAS OVERLAYS"))
+        XCTAssertTrue(wirePrompt.contains("Overlays (`[Visible ...]`)"))
         XCTAssertTrue(wirePrompt.contains("style_answer"))
         XCTAssertTrue(wirePrompt.contains("scale_shapes"))
     }
@@ -2876,9 +2887,9 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
 
     @MainActor
     func testSmartWaitEarlyExitTimeoutAndRedundantWaitAfterOpenApp() async throws {
-        // Verify prompt explicitly instructs not to follow open_app with wait 1000
+        // Verify prompt explicitly instructs not to follow open_app with wait
         let wirePrompt = SkydiveWire.wireSystemPromptSection()
-        XCTAssertTrue(wirePrompt.contains("do NOT follow them with `wait 1000`"))
+        XCTAssertTrue(wirePrompt.contains("NEVER follow `open_app` with `wait`"))
 
         let baseFrame = try makeCapturedFrame(width: 800, height: 500, r: 80, g: 80, b: 80, thumbByte: 60)
         let changedFrame = try makeCapturedFrame(width: 800, height: 500, r: 230, g: 240, b: 250, thumbByte: 210)
