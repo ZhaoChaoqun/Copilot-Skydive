@@ -6,7 +6,17 @@ import Foundation
 public final class DesktopDrawingOverlay: @unchecked Sendable {
     public enum Target: Equatable, Hashable, Sendable {
         case desktop
+        case display(CGDirectDisplayID)
         case canvas(String)
+
+        public var isDesktopTarget: Bool {
+            switch self {
+            case .desktop, .display:
+                return true
+            case .canvas:
+                return false
+            }
+        }
     }
 
     public struct Panel: Equatable, Sendable {
@@ -24,17 +34,85 @@ public final class DesktopDrawingOverlay: @unchecked Sendable {
     public typealias Drawing = DesktopDrawing
 
     private let lock = NSLock()
+    private var _activeDisplayID: CGDirectDisplayID = 0
     private var nodesByTarget: [Target: [DesktopDrawingNode]] = [:]
     private var nextAutoID: Int = 1
     private var zCounter: Int = 1
     public var pictureSize: CGSize
 
+    /// Active display ID (`0` keeps legacy `.desktop` target behavior for 100% backward compatibility;
+    /// non-zero resolves `.desktop` to `.display(activeDisplayID)` so drawings persist per display).
+    public var activeDisplayID: CGDirectDisplayID {
+        get { lock.withLock { _activeDisplayID } }
+        set { lock.withLock { _activeDisplayID = newValue } }
+    }
+
     public init(pictureSize: CGSize = CGSize(width: 1512, height: 982)) {
         self.pictureSize = pictureSize
     }
 
+    public func setActiveDisplay(_ displayID: CGDirectDisplayID) {
+        lock.withLock {
+            _activeDisplayID = displayID
+        }
+    }
+
+    public func currentActiveDisplayID() -> CGDirectDisplayID {
+        lock.withLock { _activeDisplayID }
+    }
+
+    private func resolveTargetLocked(_ target: Target) -> Target {
+        switch target {
+        case .desktop:
+            return _activeDisplayID != 0 ? .display(_activeDisplayID) : .desktop
+        case .display(let id):
+            return id != 0 ? .display(id) : .desktop
+        case .canvas(let name):
+            return .canvas(name)
+        }
+    }
+
     public func allDrawings(for target: Target = .desktop) -> [DesktopDrawing] {
-        lock.withLock { (nodesByTarget[target] ?? []).map(\.drawing) }
+        lock.withLock {
+            let resolved = resolveTargetLocked(target)
+            return (nodesByTarget[resolved] ?? []).map(\.drawing)
+        }
+    }
+
+    public func drawings(forDisplay displayID: CGDirectDisplayID) -> [DesktopDrawing] {
+        lock.withLock {
+            let key: Target = displayID != 0 ? .display(displayID) : .desktop
+            return (nodesByTarget[key] ?? []).map(\.drawing)
+        }
+    }
+
+    public func clearDisplay(_ displayID: CGDirectDisplayID) {
+        lock.withLock {
+            let key: Target = displayID != 0 ? .display(displayID) : .desktop
+            nodesByTarget.removeValue(forKey: key)
+        }
+    }
+
+    public func clearDesktop(for displayID: CGDirectDisplayID? = nil) {
+        lock.withLock {
+            let key: Target
+            if let displayID {
+                key = displayID != 0 ? .display(displayID) : .desktop
+            } else {
+                key = resolveTargetLocked(.desktop)
+            }
+            nodesByTarget.removeValue(forKey: key)
+        }
+    }
+
+    public func allDisplayIDsWithDrawings() -> [CGDirectDisplayID] {
+        lock.withLock {
+            nodesByTarget.compactMap { target, nodes -> CGDirectDisplayID? in
+                guard !nodes.isEmpty, case .display(let id) = target else { return nil }
+                return id
+            }
+            .sorted()
+        }
     }
 
     public func allTargetsAndDrawings() -> [Target: [DesktopDrawing]] {
@@ -51,7 +129,8 @@ public final class DesktopDrawingOverlay: @unchecked Sendable {
         lock.withLock { nodesByTarget.values.reduce(0) { $0 + $1.count } }
     }
 
-    /// Validates ID charset `[a-z0-9_-]` and global uniqueness across desktop & all canvases.
+    /// Validates ID charset `[a-z0-9_-]` and uniqueness across desktop & canvases.
+    /// Drawings on distinct displays persist independently without conflicting with each other.
     public func validateID(_ rawID: String?, target: Target) throws -> String {
         guard let rawID, !rawID.isEmpty else {
             return lock.withLock {
@@ -66,16 +145,20 @@ public final class DesktopDrawingOverlay: @unchecked Sendable {
             throw DesktopControlError.invalidCommandArgument("Drawing ID must match [a-z0-9_-].")
         }
         let conflict: DesktopControlError? = lock.withLock {
+            let resolvedTarget = resolveTargetLocked(target)
             for (existingTarget, list) in nodesByTarget {
                 if list.contains(where: { $0.drawing.id == lower }) {
-                    if existingTarget != target {
-                        if existingTarget == .desktop || target == .desktop {
+                    if existingTarget != resolvedTarget {
+                        if existingTarget.isDesktopTarget && resolvedTarget.isDesktopTarget {
+                            // Independent desktop overlays on different displays persist separately.
+                            continue
+                        }
+                        if existingTarget.isDesktopTarget || resolvedTarget.isDesktopTarget {
                             return .ambiguousDrawingIDDesktopAndCanvas(lower)
                         }
                         return .ambiguousDrawingIDAcrossCanvases(lower)
                     }
-                    // Same target: allow in-place update or unique conflict?
-                    // Original Skydive replaces/rejects duplicates; reject duplicate across targets, replace on same target.
+                    // Same target: replace in-place.
                 }
             }
             return nil
@@ -94,16 +177,24 @@ public final class DesktopDrawingOverlay: @unchecked Sendable {
         validateInstalledFont: (String) -> Bool = DrawingLabelLayer.isInstalledFont
     ) throws -> String {
         if command.kind == .annotationsClear {
-            clearAll()
+            if let cid = command.placement?.canvasID, !cid.isEmpty {
+                clearAll(target: .canvas(cid.lowercased()))
+            } else if target != .desktop {
+                clearAll(target: target)
+            } else if currentActiveDisplayID() != 0 {
+                clearDisplay(currentActiveDisplayID())
+            } else {
+                clearAll()
+            }
             return "Cleared all annotations."
         }
 
-        let resolvedTarget: Target = {
+        let resolvedTarget: Target = lock.withLock {
             if let cid = command.placement?.canvasID, !cid.isEmpty {
                 return .canvas(cid.lowercased())
             }
-            return target
-        }()
+            return resolveTargetLocked(target)
+        }
         let drawingID = try validateID(command.placement?.id, target: resolvedTarget)
         let style = command.style ?? SkydiveAppEvent.Style()
         let canvasName: String? = {
@@ -324,12 +415,17 @@ public final class DesktopDrawingOverlay: @unchecked Sendable {
     @discardableResult
     public func dismissAnnotationAt(point: CGPoint, target: Target = .desktop) -> Bool {
         lock.withLock {
-            guard var list = nodesByTarget[target], !list.isEmpty else { return false }
+            let resolved = resolveTargetLocked(target)
+            guard var list = nodesByTarget[resolved], !list.isEmpty else { return false }
             for idx in stride(from: list.count - 1, through: 0, by: -1) {
                 let bounds = list[idx].drawing.boundingRect.insetBy(dx: -8, dy: -8)
                 if bounds.contains(point) {
                     list.remove(at: idx)
-                    nodesByTarget[target] = list
+                    if list.isEmpty {
+                        nodesByTarget.removeValue(forKey: resolved)
+                    } else {
+                        nodesByTarget[resolved] = list
+                    }
                     return true
                 }
             }
@@ -337,10 +433,16 @@ public final class DesktopDrawingOverlay: @unchecked Sendable {
         }
     }
 
+    @discardableResult
+    public func hitTestDismiss(at point: CGPoint, target: Target = .desktop) -> Bool {
+        dismissAnnotationAt(point: point, target: target)
+    }
+
     public func clearAll(target: Target? = nil) {
         lock.withLock {
             if let target {
-                nodesByTarget[target] = []
+                let resolved = resolveTargetLocked(target)
+                nodesByTarget.removeValue(forKey: resolved)
             } else {
                 nodesByTarget.removeAll()
             }

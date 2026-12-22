@@ -375,9 +375,15 @@ public final class DesktopSession {
     public let accessibilityPresentation: AccessibilityTreePresentation
     public let commandExecutor: CommandExecutor
     public let pointerHover: LocalPointerPassthrough
+    public let multiDisplayCoordinator: MultiDisplayCoordinator
+    public let thumbnailSource: DisplayThumbnailSource
 
     public var onToolExecuted: ((ToolExecutionRecord) -> Void)?
     public var onTurnCompleted: ((_ reply: String, _ error: String?) -> Void)?
+    /// Optional hook allowing tests to inject deterministic multi-display topologies.
+    /// When `nil`, live captures query `DisplayDescriptor.currentOnlineDisplays()`, while synthetic
+    /// `env.captureFrame` overrides preserve their exact injected bytes unless this hook is set.
+    public var onlineDisplaysProvider: (() -> [DisplayDescriptor])?
 
     private let config: EnvConfig
     private let auth: AuthProvider
@@ -389,10 +395,12 @@ public final class DesktopSession {
     public private(set) var turnDefaultTargetApp: AppIdentity?
     public private(set) var lastCapturedGeometry: DisplayGeometry?
     public private(set) var lastFullScreenGeometry: DisplayGeometry?
+    public private(set) var lastMultiDisplayLayout: MultiDisplayLayout?
     public private(set) var lastPointerScreenPoint: CGPoint?
     public private(set) var lastOutboundAnnotatedJPEG: Data?
     private var latestFrame: CapturedFrame?
     private var prewarmedFrame: CapturedFrame?
+    private var pendingDisplayNotices: [String] = []
     private var cursorSpeedCancellable: AnyCancellable?
 
     private var activeTurnTask: Task<Void, Never>?
@@ -424,6 +432,7 @@ public final class DesktopSession {
     private struct ReplyTurnState {
         var parser = DesktopCommandSyntax.ReplyStreamParser()
         var proseLines: [String] = []
+        var visualReplyTexts: [String] = []
         var confirmedSummaries: [String] = []
         var errorDiagnostics: [String] = []
         var executedCommands: [SkydiveAppEvent.Command.Kind] = []
@@ -443,6 +452,7 @@ public final class DesktopSession {
             let bounds = parser.pictureBounds
             parser = DesktopCommandSyntax.ReplyStreamParser(pictureBounds: bounds)
             proseLines.removeAll()
+            visualReplyTexts.removeAll()
             confirmedSummaries.removeAll()
             errorDiagnostics.removeAll()
             executedCommands.removeAll()
@@ -517,6 +527,13 @@ public final class DesktopSession {
         self.inkLayer = InkLayer()
         self.accessibilityPresentation = AccessibilityTreePresentation()
         self.pointerHover = LocalPointerPassthrough()
+        self.multiDisplayCoordinator = MultiDisplayCoordinator(
+            initialDisplayID: CGMainDisplayID(),
+            singleDisplayLocked: state.singleDisplayMode,
+            lockedDisplayID: state.selectedDisplayID,
+            followsDisplays: state.followsDisplays
+        )
+        self.thumbnailSource = DisplayThumbnailSource()
 
         var settings = executorSettings
         settings.cursorSpeedPreset = state.cursorSpeedPreset
@@ -909,7 +926,6 @@ public final class DesktopSession {
 
         state.lastError = nil
         state.streamingAnswer = ""
-        state.showAnswerPlatter = false
         state.isStreamingAnswer = false
         state.liveTranscript = trimmed
         state.phase = .thinking
@@ -1305,14 +1321,14 @@ public final class DesktopSession {
             return
         }
 
-        // Plain natural-language assistant reply (no `say` verb required in original Skydive)
+        // Non-visual record of any plain prose lines (original Skydive has no bottom fixed subtitle bar;
+        // on-screen text is rendered strictly via model-positioned `platter`+`label` or `ink text1`).
         if !trimmed.isEmpty {
             replyState.proseLines.append(line)
             let merged = replyState.proseLines.joined(separator: "\n")
             latestAssistantReply = merged
             state.streamingAnswer = merged
             state.isStreamingAnswer = true
-            state.showAnswerPlatter = true
         }
     }
 
@@ -1396,6 +1412,26 @@ public final class DesktopSession {
                     replyState.dismissedAnnotationInTurn = true
                 }
                 replyState.confirmedSummaries.append("\(cmd.kind.rawValue): \(completed.summary)")
+
+                // Track visual on-screen text replies (`label` and `ink text1`) for turn completion,
+                // conversation notes, EvalRunner, and telemetry without any bottom fixed subtitle bar.
+                let visualText: String? = {
+                    if cmd.kind == .label {
+                        return cmd.text?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    }
+                    if cmd.kind == .ink, cmd.ink?.tool == .text1 {
+                        return cmd.ink?.text?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    }
+                    return nil
+                }()
+                if let visualText, !visualText.isEmpty {
+                    replyState.visualReplyTexts.append(visualText)
+                    if replyState.proseLines.isEmpty {
+                        let merged = replyState.visualReplyTexts.joined(separator: "\n")
+                        latestAssistantReply = merged
+                        state.streamingAnswer = merged
+                    }
+                }
 
                 var screenChanged: Bool? = nil
                 var postScreenshotName: String? = nil
@@ -1577,10 +1613,119 @@ public final class DesktopSession {
             updateCoordinateSpace(from: frame)
         }
 
-        if command.kind == .move, (env.moveActionWithSpeed != nil || env.moveAction != nil) {
+        // Multi-display Peek / Commit pointer routing (thumbnail strip vs focused main view).
+        var effectiveCommand = command
+        if let layout = lastMultiDisplayLayout, layout.isMultiDisplay {
+            let hasHeld = hasAnyHeldInputs()
+            if effectiveCommand.kind == .move,
+               let pt = effectiveCommand.point,
+               let compositePoint = resolveCompositePicturePoint(pt, layout: layout) {
+                let hit = layout.hitTest(compositePoint: compositePoint)
+                let decision = multiDisplayCoordinator.routeMove(
+                    compositePoint: compositePoint,
+                    hitRegion: hit,
+                    hasHeldInputs: hasHeld
+                )
+                switch decision {
+                case .moveThumbnailPointer(let displayID, _):
+                    state.isPeekingDisplay = multiDisplayCoordinator.snapshot().isPeekingDisplay
+                    return DesktopInput.CompletedCommand(
+                        command: effectiveCommand,
+                        summary: "Hovered display \(displayID) thumbnail without moving real cursor."
+                    )
+                case .moveRealCursor(_, let localPoint, let committedSwitch, let releaseHeld, let notice):
+                    if releaseHeld {
+                        _ = try? await commandExecutor.execute(SkydiveAppEvent.Command(kind: .release))
+                    }
+                    if let notice, !notice.isEmpty {
+                        pendingDisplayNotices.append(notice)
+                    }
+                    if committedSwitch {
+                        state.isPeekingDisplay = false
+                    }
+                    effectiveCommand = effectiveCommand.withPoint(
+                        SkydiveAppEvent.Point(
+                            x: Double(localPoint.x),
+                            y: Double(localPoint.y),
+                            relativeX: false,
+                            relativeY: false
+                        )
+                    )
+                case .reject(let err):
+                    throw DesktopControlError.invalidCommandArgument(
+                        err.errorDescription ?? "Mouse move must end within a display."
+                    )
+                }
+            } else if effectiveCommand.kind == .click {
+                // Direct `click X,Y` targeting a bottom thumbnail hovers & peeks in one step.
+                if let pt = effectiveCommand.point,
+                   let compositePoint = resolveCompositePicturePoint(pt, layout: layout) {
+                    let hit = layout.hitTest(compositePoint: compositePoint)
+                    if case .thumbnail = hit {
+                        _ = multiDisplayCoordinator.routeMove(
+                            compositePoint: compositePoint,
+                            hitRegion: hit,
+                            hasHeldInputs: hasHeld
+                        )
+                    } else if case .mainView(_, let localPoint) = hit {
+                        let moveDecision = multiDisplayCoordinator.routeMove(
+                            compositePoint: compositePoint,
+                            hitRegion: hit,
+                            hasHeldInputs: hasHeld
+                        )
+                        if case .moveRealCursor(_, _, let committedSwitch, let releaseHeld, let notice) = moveDecision {
+                            if releaseHeld {
+                                _ = try? await commandExecutor.execute(SkydiveAppEvent.Command(kind: .release))
+                            }
+                            if let notice, !notice.isEmpty {
+                                pendingDisplayNotices.append(notice)
+                            }
+                            if committedSwitch {
+                                state.isPeekingDisplay = false
+                            }
+                        }
+                        effectiveCommand = effectiveCommand.withPoint(
+                            SkydiveAppEvent.Point(
+                                x: Double(localPoint.x),
+                                y: Double(localPoint.y),
+                                relativeX: false,
+                                relativeY: false
+                            )
+                        )
+                    } else if case .gap = hit {
+                        throw DesktopControlError.invalidCommandArgument(
+                            StaleDisplayInputError.moveOutsideAnyDisplay.errorDescription ?? "Mouse move must end within a display."
+                        )
+                    }
+                }
+                let clickDecision = multiDisplayCoordinator.routeClick(hasHeldInputs: hasHeld)
+                switch clickDecision {
+                case .peekDisplay(let targetDisplayID, _, let releaseHeld, let notice):
+                    if releaseHeld {
+                        _ = try? await commandExecutor.execute(SkydiveAppEvent.Command(kind: .release))
+                    }
+                    if let notice, !notice.isEmpty {
+                        pendingDisplayNotices.append(notice)
+                    }
+                    state.isPeekingDisplay = true
+                    return DesktopInput.CompletedCommand(
+                        command: effectiveCommand,
+                        summary: notice ?? "Peeking display \(targetDisplayID) without moving the real cursor."
+                    )
+                case .clickRealCursor:
+                    break
+                case .reject(let err):
+                    throw DesktopControlError.invalidCommandArgument(
+                        err.errorDescription ?? "The pointer changed displays. Wait for a fresh picture."
+                    )
+                }
+            }
+        }
+
+        if effectiveCommand.kind == .move, (env.moveActionWithSpeed != nil || env.moveAction != nil) {
             let space = lastCapturedGeometry.map(DisplayCoordinateSpace.init(geometry:)) ?? commandExecutor.coordinateSpace
             let screenPt: CGPoint
-            if let pt = command.point {
+            if let pt = effectiveCommand.point {
                 screenPt = CoordinateResolver.resolve(
                     pt.toCoordinateSpec(),
                     in: space,
@@ -1593,7 +1738,7 @@ public final class DesktopSession {
             state.agentCursorVisible = true
             state.agentCursorTarget = screenPt
             let explicitSpeed: Double? = {
-                if case .pointsPerSecond(let v) = command.moveSpeed { return v }
+                if case .pointsPerSecond(let v) = effectiveCommand.moveSpeed { return v }
                 return nil
             }()
             if let hook = env.moveActionWithSpeed {
@@ -1601,13 +1746,13 @@ public final class DesktopSession {
             } else if let hook = env.moveAction {
                 await hook(screenPt)
             }
-            return DesktopInput.CompletedCommand(command: command, summary: "Moved pointer to (\(Int(screenPt.x)),\(Int(screenPt.y))).")
+            return DesktopInput.CompletedCommand(command: effectiveCommand, summary: "Moved pointer to (\(Int(screenPt.x)),\(Int(screenPt.y))).")
         }
 
-        if command.kind == .click, let clickHook = env.clickAction {
+        if effectiveCommand.kind == .click, let clickHook = env.clickAction {
             let space = lastCapturedGeometry.map(DisplayCoordinateSpace.init(geometry:)) ?? commandExecutor.coordinateSpace
             let screenPt: CGPoint
-            if let pt = command.point {
+            if let pt = effectiveCommand.point {
                 screenPt = CoordinateResolver.resolve(
                     pt.toCoordinateSpec(),
                     in: space,
@@ -1616,42 +1761,42 @@ public final class DesktopSession {
             } else {
                 screenPt = lastPointerScreenPoint ?? .zero
             }
-            if let block = commandExecutor.delegates.checkSafetyPolicy?(command, screenPt) {
+            if let block = commandExecutor.delegates.checkSafetyPolicy?(effectiveCommand, screenPt) {
                 throw DesktopControlError.invalidCommandArgument(block)
             }
             lastPointerScreenPoint = screenPt
             state.agentCursorVisible = true
             state.agentCursorTarget = screenPt
-            let btn = (command.button ?? .left).rawValue
-            let count = command.clickCount ?? 1
+            let btn = (effectiveCommand.button ?? .left).rawValue
+            let count = effectiveCommand.clickCount ?? 1
             await clickHook(screenPt, btn, count, [])
-            return DesktopInput.CompletedCommand(command: command, summary: "Clicked \(btn) at (\(Int(screenPt.x)),\(Int(screenPt.y))).")
+            return DesktopInput.CompletedCommand(command: effectiveCommand, summary: "Clicked \(btn) at (\(Int(screenPt.x)),\(Int(screenPt.y))).")
         }
 
-        if command.kind == .text, let textHook = env.textAction, let txt = command.text {
+        if effectiveCommand.kind == .text, let textHook = env.textAction, let txt = effectiveCommand.text {
             let res = await textHook(txt)
             if !res.ok {
                 throw DesktopControlError.invalidCommandArgument(res.error ?? "Text entry failed.")
             }
-            return DesktopInput.CompletedCommand(command: command, summary: "Typed \(txt.count) characters.")
+            return DesktopInput.CompletedCommand(command: effectiveCommand, summary: "Typed \(txt.count) characters.")
         }
 
-        if command.kind == .press, let pressHook = env.pressKeysAction, let token = command.keyToken {
+        if effectiveCommand.kind == .press, let pressHook = env.pressKeysAction, let token = effectiveCommand.keyToken {
             let ok = await pressHook(token, 1)
             if !ok {
                 throw DesktopControlError.invalidCommandArgument("Key press failed for '\(token)'.")
             }
-            return DesktopInput.CompletedCommand(command: command, summary: "Pressed \(token).")
+            return DesktopInput.CompletedCommand(command: effectiveCommand, summary: "Pressed \(token).")
         }
 
-        if command.kind == .scroll, let scrollHook = env.scrollAction {
-            let dy = command.scrollDY ?? 0
-            let dx = command.scrollDX ?? 0
+        if effectiveCommand.kind == .scroll, let scrollHook = env.scrollAction {
+            let dy = effectiveCommand.scrollDY ?? 0
+            let dx = effectiveCommand.scrollDX ?? 0
             await scrollHook(lastPointerScreenPoint, dx, dy)
-            return DesktopInput.CompletedCommand(command: command, summary: "Scrolled dy=\(dy), dx=\(dx).")
+            return DesktopInput.CompletedCommand(command: effectiveCommand, summary: "Scrolled dy=\(dy), dx=\(dx).")
         }
 
-        return try await commandExecutor.execute(command)
+        return try await commandExecutor.execute(effectiveCommand)
     }
 
     private func finalizeCurrentResponse() {
@@ -1696,6 +1841,9 @@ public final class DesktopSession {
         }
         if replyState.executedCommands.contains(where: { Self.observationRequiringCommands.contains($0) }) {
             return true
+        }
+        if !replyState.visualReplyTexts.isEmpty {
+            return false
         }
         if !replyState.executedCommands.isEmpty
             && replyState.proseLines.isEmpty
@@ -1822,9 +1970,18 @@ public final class DesktopSession {
         }
 
         let geometry = lastCapturedGeometry
-        let pictureW = geometry?.imageWidth
-        let pictureH = geometry?.imageHeight
+        let pictureW = lastMultiDisplayLayout?.compositeWidth ?? geometry?.imageWidth
+        let pictureH = lastMultiDisplayLayout?.compositeHeight ?? geometry?.imageHeight
         let pointsPerPixel: Double? = geometry.map { $0.screenWidth / Double(max(1, $0.imageWidth)) }
+        let composerPictureRect: CGRect? = geometry.flatMap { geom in
+            state.composerScreenRectCG.flatMap { geom.projectToImageRect($0) }
+        }
+        let multiDisplaySummary: String? = {
+            guard let layout = lastMultiDisplayLayout, layout.isMultiDisplay else { return nil }
+            let summary = layout.thumbnailBoundsSummaryLine()
+            return summary.isEmpty ? nil : summary
+        }()
+        let displayChangeNotice = consumeDisplayChangeNotice()
 
         let turnState = SkydiveSystemPrompt.TurnState(
             dateString: dateFormatter.string(from: now),
@@ -1838,12 +1995,14 @@ public final class DesktopSession {
             confirmedCommands: confirmedCommands,
             focusedContextSummary: focusedSummary,
             activeTaskSummary: appSession.taskSummaryLine(),
-            displayChangeNotice: nil,
+            displayChangeNotice: displayChangeNotice,
             pendingReviewSummary: reviewSummary,
             dismissedAnnotationNotice: replyState.dismissedAnnotationInTurn,
             pictureWidth: pictureW,
             pictureHeight: pictureH,
-            displayPointsPerPixel: pointsPerPixel
+            displayPointsPerPixel: pointsPerPixel,
+            composerPictureRect: composerPictureRect,
+            multiDisplaySummary: multiDisplaySummary
         )
 
         var header = SkydiveSystemPrompt.buildTurnHeader(turnState)
@@ -1856,19 +2015,187 @@ public final class DesktopSession {
     // MARK: - Frame Capture & Coordinate Space
 
     private func captureLatestFrame(forceFresh: Bool) async -> CapturedFrame? {
+        multiDisplayCoordinator.singleDisplayLocked = state.singleDisplayMode
+        multiDisplayCoordinator.lockedDisplayID = state.selectedDisplayID
+        multiDisplayCoordinator.followsDisplays = state.followsDisplays
+
+        let hasTestCaptureOverride = (env.captureFrame != nil || env.captureFrameWithWidth != nil)
+        let onlineDisplays: [DisplayDescriptor]
+        if let customProvider = onlineDisplaysProvider {
+            onlineDisplays = customProvider()
+        } else if hasTestCaptureOverride {
+            // Preserve synthetic test frames' exact JPEG bytes regardless of the host Mac's physical displays.
+            onlineDisplays = []
+        } else {
+            onlineDisplays = DisplayDescriptor.currentOnlineDisplays()
+        }
+
+        if !onlineDisplays.isEmpty {
+            let outcome = multiDisplayCoordinator.reconcileOnlineDisplays(
+                onlineDisplays,
+                hasHeldInputs: hasAnyHeldInputs()
+            )
+            if outcome.shouldReleaseHeldInputs {
+                _ = try? await commandExecutor.execute(SkydiveAppEvent.Command(kind: .release))
+            }
+            if let notice = outcome.notice, !notice.isEmpty {
+                pendingDisplayNotices.append(notice)
+            }
+        }
+
+        let fenceBefore = multiDisplayCoordinator.snapshot()
+        let targetDisplayID: CGDirectDisplayID? = {
+            if state.singleDisplayMode {
+                return state.selectedDisplayID ?? fenceBefore.activeDisplayID
+            }
+            if fenceBefore.holdingDisplaySwitchFrames {
+                return fenceBefore.pendingDisplayID ?? fenceBefore.activeDisplayID
+            }
+            if fenceBefore.isPeekingDisplay {
+                return fenceBefore.activeDisplayID
+            }
+            return nil
+        }()
+
+        let rawFrame: CapturedFrame?
+        let usedTestOverride: Bool
         if let override = env.captureFrame {
-            let frame = await override(forceFresh)
-            setLatestFrame(frame)
-            return frame
+            rawFrame = await override(forceFresh)
+            usedTestOverride = true
+        } else if let overrideW = env.captureFrameWithWidth {
+            rawFrame = await overrideW(forceFresh, ScreenCaptureManager.defaultMaxWidth)
+            usedTestOverride = true
+        } else {
+            rawFrame = try? await ScreenCaptureManager.shared.captureFrame(
+                fresh: forceFresh,
+                targetDisplayID: targetDisplayID
+            )
+            usedTestOverride = false
         }
-        if let overrideW = env.captureFrameWithWidth {
-            let frame = await overrideW(forceFresh, ScreenCaptureManager.defaultMaxWidth)
-            setLatestFrame(frame)
-            return frame
+
+        guard let frame = rawFrame else {
+            setLatestFrame(nil)
+            return nil
         }
-        let frame = try? await ScreenCaptureManager.shared.captureFrame(fresh: forceFresh)
+
+        if !usedTestOverride {
+            let physicalCursorDisplayID = ScreenCaptureManager.shared.activeDisplayBounds().displayID
+            if let crossing = multiDisplayCoordinator.handlePhysicalCursorCrossedDisplay(
+                to: physicalCursorDisplayID,
+                hasHeldInputs: hasAnyHeldInputs()
+            ) {
+                if crossing.shouldReleaseHeldInputs {
+                    _ = try? await commandExecutor.execute(SkydiveAppEvent.Command(kind: .release))
+                }
+                if let notice = crossing.notice, !notice.isEmpty {
+                    pendingDisplayNotices.append(notice)
+                }
+            }
+        }
+
+        let capturedDisplayID = frame.geometry.displayID
+        if capturedDisplayID != 0 {
+            _ = multiDisplayCoordinator.acceptFrame(displayID: capturedDisplayID)
+            let fenceAfter = multiDisplayCoordinator.snapshot()
+            state.activeCapturedDisplayID = capturedDisplayID
+            state.isPeekingDisplay = fenceAfter.isPeekingDisplay
+
+            let displayChanged = (drawingOverlay.activeDisplayID != capturedDisplayID)
+                || (inkLayer.activeDisplayID != capturedDisplayID)
+            drawingOverlay.setActiveDisplay(capturedDisplayID)
+            inkLayer.setActiveDisplay(capturedDisplayID)
+            if displayChanged {
+                syncDrawingOverlayToAppState()
+            }
+        }
+
+        // Compose multi-display thumbnail strip only when >= 2 online displays and not locked to a single display.
+        if onlineDisplays.count > 1 && !state.singleDisplayMode {
+            let fenceAfter = multiDisplayCoordinator.snapshot()
+            let layout = MultiDisplayLayout.compute(
+                displays: onlineDisplays,
+                focusedDisplayID: capturedDisplayID != 0 ? capturedDisplayID : fenceAfter.activeDisplayID,
+                cursorDisplayID: fenceAfter.cursorDisplayID,
+                mainImageWidth: frame.geometry.imageWidth,
+                mainImageHeight: frame.geometry.imageHeight,
+                singleDisplayLocked: state.singleDisplayMode
+            )
+            lastMultiDisplayLayout = layout
+
+            var thumbs = thumbnailSource.cachedThumbnails(for: onlineDisplays.map(\.displayID))
+            if capturedDisplayID != 0 {
+                thumbs[capturedDisplayID] = frame.cgImage
+            }
+
+            let source = thumbnailSource
+            let displaysToRefresh = onlineDisplays
+            let excludeID = capturedDisplayID != 0 ? capturedDisplayID : fenceAfter.activeDisplayID
+            Task.detached(priority: .utility) {
+                await source.refreshIfNeeded(displays: displaysToRefresh, excluding: excludeID)
+            }
+
+            if let composed = MultiDisplayComposition.compose(
+                mainImage: frame.cgImage,
+                layout: layout,
+                thumbnails: thumbs
+            ) {
+                let compositeFrame = CapturedFrame(
+                    cgImage: composed.cgImage,
+                    jpegData: composed.jpegData,
+                    geometry: frame.geometry,
+                    thumbnail: frame.thumbnail,
+                    capturedAt: frame.capturedAt,
+                    frameGeneration: fenceAfter.displayGeneration,
+                    activeWindowID: frame.activeWindowID,
+                    activeAppPID: frame.activeAppPID,
+                    windowFrame: frame.windowFrame
+                )
+                setLatestFrame(compositeFrame)
+                return compositeFrame
+            }
+        } else {
+            lastMultiDisplayLayout = nil
+        }
+
         setLatestFrame(frame)
         return frame
+    }
+
+    private func hasAnyHeldInputs() -> Bool {
+        let s = commandExecutor.state
+        return !s.heldModifierNames.isEmpty
+            || !s.heldRegularKeyNames.isEmpty
+            || !s.heldMouseButtonNames.isEmpty
+    }
+
+    private func resolveCompositePicturePoint(
+        _ point: SkydiveAppEvent.Point,
+        layout: MultiDisplayLayout
+    ) -> CGPoint? {
+        guard !point.relativeX && !point.relativeY else { return nil }
+        let x: Double
+        if point.x >= 0.0 && point.x <= 1.0 && layout.compositeWidth > 1 && point.x != floor(point.x) {
+            x = point.x * Double(layout.compositeWidth)
+        } else {
+            x = point.x
+        }
+        let y: Double
+        if point.y >= 0.0 && point.y <= 1.0 && layout.compositeHeight > 1 && point.y != floor(point.y) {
+            y = point.y * Double(layout.compositeHeight)
+        } else {
+            y = point.y
+        }
+        return CGPoint(x: x, y: y)
+    }
+
+    private func consumeDisplayChangeNotice() -> String? {
+        var notices = pendingDisplayNotices
+        pendingDisplayNotices.removeAll()
+        if let recovery = multiDisplayCoordinator.consumePendingRecoveryNotice(), !recovery.isEmpty {
+            notices.append(recovery)
+        }
+        guard !notices.isEmpty else { return nil }
+        return notices.joined(separator: " ")
     }
 
     private func setLatestFrame(_ frame: CapturedFrame?) {
@@ -1882,9 +2209,11 @@ public final class DesktopSession {
         let space = DisplayCoordinateSpace(geometry: g)
         let pictureSize = CGSize(width: space.frameWidth, height: space.frameHeight)
         commandExecutor.updateCoordinateSpace(space)
+        let parserW = Double(lastMultiDisplayLayout?.compositeWidth ?? Int(space.frameWidth))
+        let parserH = Double(lastMultiDisplayLayout?.compositeHeight ?? Int(space.frameHeight))
         replyState.parser.pictureBounds = DesktopCommandSyntax.PictureBounds(
-            width: Double(space.frameWidth),
-            height: Double(space.frameHeight)
+            width: parserW,
+            height: parserH
         )
         drawingOverlay.pictureSize = pictureSize
         inkLayer.pictureSize = pictureSize
@@ -1961,11 +2290,25 @@ public final class DesktopSession {
         state.clearFloatingLabels()
         state.clearGlassPlatters()
 
+        let activeDisplayID = drawingOverlay.activeDisplayID
+
         for (target, drawings) in allByTarget {
-            let canvasID: String? = {
-                if case .canvas(let id) = target { return id }
-                return nil
-            }()
+            let canvasID: String?
+            let targetDisplayID: CGDirectDisplayID?
+            switch target {
+            case .desktop:
+                canvasID = nil
+                targetDisplayID = activeDisplayID
+            case .display(let id):
+                // Only project drawings belonging to the currently active display onto the live HUD;
+                // drawings on other displays remain preserved inside `drawingOverlay` until switched back.
+                guard id == activeDisplayID else { continue }
+                canvasID = nil
+                targetDisplayID = id
+            case .canvas(let id):
+                canvasID = id
+                targetDisplayID = nil
+            }
 
             for d in drawings {
                 switch d.kind {
@@ -1990,7 +2333,8 @@ public final class DesktopSession {
                             fillOpacity: effectiveFillOpacity,
                             rect: screenRect,
                             shapeID: d.id,
-                            canvasID: canvasID
+                            canvasID: canvasID,
+                            displayID: targetDisplayID
                         ))
                     }
 
@@ -2005,7 +2349,8 @@ public final class DesktopSession {
                             startPoint: picturePointToScreen(start, in: space),
                             endPoint: picturePointToScreen(end, in: space),
                             shapeID: d.id,
-                            canvasID: canvasID
+                            canvasID: canvasID,
+                            displayID: targetDisplayID
                         ))
                     }
 
@@ -2022,7 +2367,8 @@ public final class DesktopSession {
                             center: picturePointToScreen(c, in: space),
                             radius: r * scaleX,
                             shapeID: d.id,
-                            canvasID: canvasID
+                            canvasID: canvasID,
+                            displayID: targetDisplayID
                         ))
                     }
 
@@ -2037,7 +2383,8 @@ public final class DesktopSession {
                             startAngle: d.startAngle,
                             endAngle: d.endAngle,
                             shapeID: d.id,
-                            canvasID: canvasID
+                            canvasID: canvasID,
+                            displayID: targetDisplayID
                         ))
                     }
 
@@ -2049,7 +2396,8 @@ public final class DesktopSession {
                             lineWidth: d.lineWidth,
                             points: d.points.map { picturePointToScreen($0, in: space) },
                             shapeID: d.id,
-                            canvasID: canvasID
+                            canvasID: canvasID,
+                            displayID: targetDisplayID
                         ))
                     }
 
@@ -2068,7 +2416,8 @@ public final class DesktopSession {
                             screenRect: screenRect,
                             tint: tintSource.map { DrawnShapeColor.parse($0) },
                             cornerRadius: d.cornerRadius,
-                            canvasID: canvasID
+                            canvasID: canvasID,
+                            displayID: targetDisplayID
                         )
                     }
 
@@ -2097,7 +2446,8 @@ public final class DesktopSession {
                             emphasized: d.textStyle?.emphasized,
                             backing: .off,
                             anchorTopLeft: true,
-                            canvasID: canvasID
+                            canvasID: canvasID,
+                            displayID: targetDisplayID
                         )
                     }
                 }
