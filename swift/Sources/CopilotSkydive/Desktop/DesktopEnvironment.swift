@@ -33,6 +33,10 @@ public struct DesktopEnvironment: Sendable {
     public var ensureExternalFocus: (@Sendable () async -> Bool)?
     public var postActionSleep: (@Sendable (UInt64) async -> Void)?
     public var speculativeAppActivate: (@Sendable (String) -> AppIdentity?)?
+    public var symbolicShortcut: (@Sendable (String) async -> (ok: Bool, detail: String))?
+    public var holdInput: (@Sendable (String, CGPoint?) async -> (ok: Bool, detail: String))?
+    public var releaseInput: (@Sendable (String) async -> (ok: Bool, releasedCount: Int, detail: String))?
+    public var heldInputsSnapshot: (@Sendable () -> [String])?
 
     public init(
         captureFrame: (@Sendable (Bool) async -> CapturedFrame?)? = nil,
@@ -60,7 +64,11 @@ public struct DesktopEnvironment: Sendable {
         interruptCheck: (@Sendable () -> String?)? = nil,
         ensureExternalFocus: (@Sendable () async -> Bool)? = nil,
         postActionSleep: (@Sendable (UInt64) async -> Void)? = nil,
-        speculativeAppActivate: (@Sendable (String) -> AppIdentity?)? = nil
+        speculativeAppActivate: (@Sendable (String) -> AppIdentity?)? = nil,
+        symbolicShortcut: (@Sendable (String) async -> (ok: Bool, detail: String))? = nil,
+        holdInput: (@Sendable (String, CGPoint?) async -> (ok: Bool, detail: String))? = nil,
+        releaseInput: (@Sendable (String) async -> (ok: Bool, releasedCount: Int, detail: String))? = nil,
+        heldInputsSnapshot: (@Sendable () -> [String])? = nil
     ) {
         self.captureFrame = captureFrame
         self.captureFrameWithWidth = captureFrameWithWidth
@@ -88,5 +96,9 @@ public struct DesktopEnvironment: Sendable {
         self.ensureExternalFocus = ensureExternalFocus
         self.postActionSleep = postActionSleep
         self.speculativeAppActivate = speculativeAppActivate
+        self.symbolicShortcut = symbolicShortcut
+        self.holdInput = holdInput
+        self.releaseInput = releaseInput
+        self.heldInputsSnapshot = heldInputsSnapshot
     }
 }

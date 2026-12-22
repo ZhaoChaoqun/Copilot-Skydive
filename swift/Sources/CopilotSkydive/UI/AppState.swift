@@ -1557,7 +1557,8 @@ public final class AppState: ObservableObject {
         return removedCount
     }
 
-    public func clearShapes() {
+    /// Clears only drawn canvas shapes without touching floating labels.
+    public func clearShapesOnly() {
         for task in shapeExpiryTasks.values {
             task.cancel()
         }
@@ -1567,6 +1568,10 @@ public final class AppState: ObservableObject {
         marqueeDismissTask = nil
         activeShapeMarquee = nil
         drawnShapes.removeAll()
+    }
+
+    public func clearShapes() {
+        clearShapesOnly()
         clearFloatingLabels()
     }
 

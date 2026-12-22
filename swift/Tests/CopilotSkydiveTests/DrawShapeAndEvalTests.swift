@@ -140,9 +140,10 @@ final class DrawShapeAndEvalTests: XCTestCase {
     func testWireToolsIncludeDrawShapeAndClearShapes() {
         XCTAssertTrue(SkydiveWire.supportedToolNames.contains("draw_shape"))
         XCTAssertTrue(SkydiveWire.supportedToolNames.contains("clear_shapes"))
+        XCTAssertTrue(SkydiveWire.supportedToolNames.contains("clear"))
         let prompt = ToolSchemas.systemPrompt()
         XCTAssertTrue(prompt.contains("draw_shape"))
-        XCTAssertTrue(prompt.contains("clear_shapes"))
+        XCTAssertTrue(prompt.contains("clear [all|shapes|labels|<id|group>]"))
     }
 
     @MainActor

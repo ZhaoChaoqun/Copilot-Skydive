@@ -40,6 +40,10 @@ extension AgentSession {
         ensureExternalFocusHook: (@Sendable () async -> Bool)? = nil,
         postActionSleepHook: (@Sendable (UInt64) async -> Void)? = nil,
         speculativeAppActivateHook: (@Sendable (String) -> AppIdentity?)? = nil,
+        symbolicShortcutHook: (@Sendable (String) async -> (ok: Bool, detail: String))? = nil,
+        holdInputHook: (@Sendable (String, CGPoint?) async -> (ok: Bool, detail: String))? = nil,
+        releaseInputHook: (@Sendable (String) async -> (ok: Bool, releasedCount: Int, detail: String))? = nil,
+        heldInputsSnapshotHook: (@Sendable () -> [String])? = nil,
         maxToolSteps: Int = AgentSession.defaultMaxToolSteps
     ) {
         self.init(
@@ -77,7 +81,11 @@ extension AgentSession {
                 interruptCheck: interruptCheckHook,
                 ensureExternalFocus: ensureExternalFocusHook,
                 postActionSleep: postActionSleepHook,
-                speculativeAppActivate: speculativeAppActivateHook
+                speculativeAppActivate: speculativeAppActivateHook,
+                symbolicShortcut: symbolicShortcutHook,
+                holdInput: holdInputHook,
+                releaseInput: releaseInputHook,
+                heldInputsSnapshot: heldInputsSnapshotHook
             ),
             maxToolSteps: maxToolSteps
         )
