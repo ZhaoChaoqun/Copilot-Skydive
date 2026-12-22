@@ -496,6 +496,25 @@ final class LiveAuditFixesTests: XCTestCase {
         XCTAssertTrue(prompt.contains("freehand sketches and drawings"))
     }
 
+    func testSystemPromptDisambiguatesStopContractAndKeystrokePacing() {
+        let prompt = SkydiveSystemPrompt.buildSessionPrompt(
+            config: SkydiveSystemPrompt.SessionConfiguration(
+                commandFormat: .reply,
+                pictureWidth: 1280,
+                pictureHeight: 800
+            )
+        )
+        XCTAssertFalse(
+            prompt.lowercased().contains("stop for a fresh screenshot"),
+            "Prompt must not use ambiguous 'stop for a fresh screenshot' phrasing that collides with literal `stop`"
+        )
+        XCTAssertTrue(prompt.contains("NEVER emit `stop`"))
+        XCTAssertTrue(prompt.contains("MUST end with `stop`"))
+        XCTAssertTrue(prompt.contains("~30ms"))
+        XCTAssertTrue(prompt.contains("Do NOT insert mechanical `sleep`"))
+        XCTAssertLessThan(prompt.count, 5500, "Tier-1 prompt should remain compact")
+    }
+
     @MainActor
     func testBargeInSubmitPromptEmitsInterruptedTurnEnd() async throws {
         let tmpDir = FileManager.default.temporaryDirectory
