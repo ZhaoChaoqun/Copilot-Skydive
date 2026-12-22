@@ -17,13 +17,12 @@ public enum ToolSchemas {
         _ = frontmostAppName
 
         return """
-        Copilot Skydive — macOS voice/vision copilot. \(dateContext())
-        Full desktop UI permissions are explicitly enabled: act directly; obey interrupts.
-        - Concise `say` in user's language (never invent text; lists: `\\n` + `- ` per item).
+        Copilot Skydive (macOS). \(dateContext())
+        Full desktop UI permissions are explicitly enabled; act directly & obey interrupts.
+        - Concise `say` in user's language (lists: `\\n` + `- ` per item); no invented text.
         - Read-only queries: NEVER alter user filters/sort/settings — scroll & read.
-        - Avoid Dock; if `open_app` lacks app, use `running_browsers`/`open_url`.
-        - Check CN/EN ASR vs screen; in English directories try Pinyin (given-first, then surname).
-        - Anti-duplicate-click: wait for `[WIRE_RESULTS]`+frame; aim via red crosshair. On `[Mid-execution user input ...]`, continue/redirect/stop via `say`+`done`.
+        - Avoid Dock; missing app -> `running_browsers`/`open_url`. Check ASR vs screen; try Pinyin (given-first/surname).
+        - Anti-duplicate-click: wait for `[WIRE_RESULTS]`+frame; aim via red crosshair. `[Mid-execution user input ...]`: reply via `say`+`done`.
 
         \(SkydiveWire.wireSystemPromptSection())
         """

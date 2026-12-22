@@ -828,17 +828,17 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         XCTAssertFalse(wireSpec.contains("clear_highlights"))
         XCTAssertFalse(wireSpec.contains("write_clipboard"))
 
-        // Two-state turn contract, coordinate-unit distinction, anti-meddling, and compact prompt ceiling
+        // Two-state turn contract, unified pixel coords, anti-meddling, and compact <= 2400 prompt ceiling
         XCTAssertTrue(wireSpec.contains("TURN CONTRACT:"))
-        XCTAssertTrue(wireSpec.contains("Action turn: output ONLY cmd(s) & STOP"))
-        XCTAssertTrue(wireSpec.contains("Final turn: ONLY once finished with zero actions left"))
-        XCTAssertTrue(wireSpec.contains("ONLY `label` uses 0.0-1.0 ratio"))
-        XCTAssertTrue(wireSpec.contains("label p1 0.52 0.25 \"Alex 0\" track=face"))
+        XCTAssertTrue(wireSpec.contains("Action turn: emit ONLY cmd(s) & STOP"))
+        XCTAssertTrue(wireSpec.contains("Final turn: ONLY once finished (0 actions left)"))
+        XCTAssertTrue(wireSpec.contains("ALL coords = 1280x720 pixels x y"))
+        XCTAssertTrue(wireSpec.contains("label p1 650 205 \"Alex 0\" track=face"))
         XCTAssertTrue(wireSpec.contains("NEVER follow `open_app` with `wait`"))
         XCTAssertTrue(wireSpec.contains("dy>0 down, dy<0 up"))
 
         let prompt = ToolSchemas.systemPrompt()
-        XCTAssertLessThanOrEqual(prompt.count, 2600, "Rewritten ultra-lean system prompt must stay <= 2600 chars, got \(prompt.count)")
+        XCTAssertLessThanOrEqual(prompt.count, 2400, "Golden 16-primitive system prompt must stay <= 2400 chars, got \(prompt.count)")
         XCTAssertTrue(prompt.contains("NEVER alter user filters"), "Missing anti-meddling rule for read-only queries")
         XCTAssertTrue(prompt.contains("Pinyin"), "Missing generic bilingual Pinyin contact search rule")
         XCTAssertTrue(prompt.contains("`- ` per item"), "Missing markdown bullet formatting rule")
@@ -1247,7 +1247,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
     }
 
     func testWireParserCoversAll32ExecutorToolsAndNewVerbs() throws {
-        XCTAssertEqual(AgentSession.supportedToolNames.count, 30)
+        XCTAssertEqual(AgentSession.supportedToolNames.count, 34)
         XCTAssertEqual(
             SkydiveWire.supportedToolNames,
             AgentSession.supportedToolNames,
@@ -1264,6 +1264,8 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             "press_keys": "hotkey cmd+k",
             "scroll": "scroll dy=400 dx=0",
             "drag": "drag 0.2 0.2 0.8 0.8",
+            "hold": "hold shift",
+            "release": "release",
             "read_clipboard": "read_clipboard",
             "write_clipboard": "write_clipboard \"复制到剪贴板的中文内容\"",
             "open_app": "open_app \"Safari\"",
@@ -1274,13 +1276,15 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             "show_card": "show_card title=\"标题\" body=\"内容\"",
             "clear_cards": "clear_cards",
             "style_answer": "style_answer color=red size=36 bold=true",
-            "label": "label ethan 0.5 0.25 \"Ethan Zhao\" track=face",
+            "label": "label ethan 650 205 \"Ethan Zhao\" track=face",
             "clear_labels": "clear_labels ethan",
             "highlight": "highlight 0.5 0.5 0.2 0.1 caption=\"关注\"",
             "clear_highlights": "clear_highlights",
             "clear_annotations": "clear_annotations",
-            "draw_shape": "draw_shape circle 0.5 0.5 120 color=red label=\"红圈\"",
-            "scale_shapes": "scale_shapes 1.6 dx=0.1 dy=-0.05",
+            "clear": "clear all",
+            "draw_shape": "draw_shape circle 640 360 120 group=flower color=red label=\"红圈\"",
+            "move_shapes": "move_shapes 200 -80 group=flower",
+            "scale_shapes": "scale_shapes 1.6 dx=0.1 dy=-0.05 group=flower",
             "undo_shape": "undo_shape",
             "clear_shapes": "clear_shapes",
             "read_memory": "read_memory notes.md",
@@ -1299,11 +1303,11 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             XCTAssertEqual(parsedTool, expectedTool, "Wire line '\(wireLine)' mapped to wrong tool")
             XCTAssertNotNil(try? parseJSONObject(argsJSON), "Invalid JSON args for '\(wireLine)'")
 
-            // Verify every high-value verb is explicitly documented in the lean Wire prompt
-            // (poison/redundant verbs like see_screen/zoom/list_windows/show_card/highlight/write_clipboard stay parser-compatible but hidden).
-            if ["recall_screen", "hover", "read_clipboard", "focus_window",
-                "style_answer", "label", "clear_labels", "clear_annotations", "scale_shapes", "undo_shape",
-                "draw_shape", "clear_shapes", "read_memory", "patch_memory"].contains(expectedTool) {
+            // Verify every golden verb is explicitly documented in the lean Wire prompt
+            // (legacy/poison verbs stay parser-compatible but hidden from prompt).
+            if ["recall_screen", "hover", "hold", "release", "read_clipboard", "focus_window",
+                "style_answer", "label", "clear", "move_shapes", "scale_shapes", "undo_shape",
+                "draw_shape", "read_memory", "patch_memory"].contains(expectedTool) {
                 XCTAssertTrue(wirePrompt.contains(expectedTool), "Wire system prompt missing documentation for '\(expectedTool)'")
             }
         }
@@ -1858,7 +1862,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         let wireSpec = SkydiveWire.wireSystemPromptSection()
         XCTAssertFalse(wireSpec.contains("MUST end turn when no more actions are needed"))
         XCTAssertTrue(wireSpec.contains("TURN CONTRACT:"))
-        XCTAssertTrue(wireSpec.contains("Action turn: output ONLY cmd(s) & STOP"))
+        XCTAssertTrue(wireSpec.contains("Action turn: emit ONLY cmd(s) & STOP"))
 
         let logURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("skydive-done-guard-\(UUID().uuidString).jsonl")
@@ -1930,9 +1934,9 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         XCTAssertTrue(afterFailure[1].text.contains("element not clickable"))
         failNextClick.set(false)
 
-        // 3. Live bug T2: interactive `click` + `type` + bare `done` (no `say`, no `done "..."`) MUST force continuation!
+        // 3. Live bug T2: interactive `type` + bare `done` (no `say`, no `done "..."`) MUST force continuation!
         session.dispatchEventForTesting(.responseCreated)
-        session.dispatchEventForTesting(.assistantTextDelta("click 0.5 0.1\ntype \"You Meng\"\ndone\n"))
+        session.dispatchEventForTesting(.assistantTextDelta("type \"You Meng\"\ndone\n"))
         session.dispatchEventForTesting(.responseDone)
 
         for _ in 0..<60 {
@@ -1940,7 +1944,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             try await Task.sleep(nanoseconds: 20_000_000)
         }
         let afterT2 = await transport.userTexts
-        XCTAssertEqual(afterT2.count, 3, "click + type + bare done MUST force continuation")
+        XCTAssertEqual(afterT2.count, 3, "type + bare done MUST force continuation")
         XCTAssertTrue(afterT2[2].text.contains("You Meng"))
         XCTAssertEqual(session.wireIgnoredPrematureDoneCount, 2)
         XCTAssertEqual(session.wireIgnoredDoneAfterObservationCount, 1)
@@ -1953,13 +1957,13 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         let afterDraw = await transport.userTexts
         XCTAssertEqual(afterDraw.count, 3, "draw_shape + say + done must finish cleanly in 1 turn without looping")
 
-        // 4b. Confirmed interactive `click` + `say` + `done` (all ok: true, zero truncation) finishes cleanly in 1 turn!
+        // 4b. Confirmed interactive `click` + `type_submit` + `say` + `done` finishes cleanly in 1 turn!
         session.dispatchEventForTesting(.responseCreated)
-        session.dispatchEventForTesting(.assistantTextDelta("click 0.6 0.8\nsay \"已点击发送按钮\"\ndone\n"))
+        session.dispatchEventForTesting(.assistantTextDelta("click 0.6 0.8\ntype_submit \"你好\"\nsay \"已发送消息\"\ndone\n"))
         session.dispatchEventForTesting(.responseDone)
         try await Task.sleep(nanoseconds: 120_000_000)
-        let afterConfirmedClick = await transport.userTexts
-        XCTAssertEqual(afterConfirmedClick.count, 3, "Successful click + say + done must finish cleanly in 1 turn without looping")
+        let afterConfirmedSubmit = await transport.userTexts
+        XCTAssertEqual(afterConfirmedSubmit.count, 3, "click + type_submit + say + done must finish cleanly in 1 turn without looping")
 
         // Verify telemetry logged `wire.done_ignored_bare_after_ui_action` and `wire.done_ignored_after_batch_failure`.
         let rawLogs = try String(contentsOf: logURL, encoding: .utf8)
@@ -3045,6 +3049,222 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         XCTAssertTrue(cappedText.contains("\"capped_after_open_app\":true"), "wait after unchanged open_app must be capped: \(cappedText)")
         XCTAssertTrue(cappedText.contains("\"waited\":0.25"), "Capped wait must stop at 0.25s instead of 1.0s: \(cappedText)")
         XCTAssertEqual(cappedSleeps.withLock { $0 }, [280_000_000, 100_000_000, 100_000_000, 50_000_000])
+    }
+
+    @MainActor
+    func testGoldenPrimitivesClickScreenChangeGuardLabelPixelsGroupTransformsClearSymbolicHotkeyHoldReleaseAndSayQuotes() async throws {
+        // 1. P1-3: Relative +dx/-dy tokens preserved through parseClick & parseHover
+        if case .tool(_, "move", "hover", let moveJSON) = SkydiveWireStreamParser.parseLine("move +20 -15") {
+            let args = try parseJSONObject(moveJSON)
+            XCTAssertEqual(args["x"] as? String, "+20", "Relative +20 must stay a String token")
+            XCTAssertEqual(args["y"] as? String, "-15", "Relative -15 must stay a String token")
+            let spec = try XCTUnwrap(AgentSession.parseCoordinateSpec(args: args))
+            XCTAssertEqual(spec, CoordinateSpec(x: .relative(20), y: .relative(-15)))
+        } else {
+            XCTFail("Expected move +20 -15 to parse as hover tool")
+        }
+        if case .tool(_, "click", "click", let clickRelJSON) = SkydiveWireStreamParser.parseLine("click +10 -5") {
+            let args = try parseJSONObject(clickRelJSON)
+            let spec = try XCTUnwrap(AgentSession.parseCoordinateSpec(args: args))
+            XCTAssertEqual(spec, CoordinateSpec(x: .relative(10), y: .relative(-5)))
+        } else {
+            XCTFail("Expected click +10 -5 to parse as click tool")
+        }
+
+        // 2. P1-4a: Stray trailing double quote cleanup in parseSay & prose fallback
+        XCTAssertEqual(SkydiveWireStreamParser.parseLine("say 已标记取消。\""), .say("已标记取消。"))
+        XCTAssertEqual(SkydiveWireStreamParser.parseLine("- 第二场已标记取消。\""), .say("第二场已标记取消。"))
+        XCTAssertEqual(
+            SkydiveWireStreamParser.parseLine("say \"会议：\\n- 10:00 \"Standup\"\\n- 14:00 评审\""),
+            .say("会议：\n- 10:00 \"Standup\"\n- 14:00 评审")
+        )
+        // P1-4b: Default Smart-Turn probe silence raised to 340ms
+        XCTAssertEqual(ClientEnergyVAD.Configuration.default.smartTurnProbeSilenceMs, 340)
+
+        // 3. End-to-end AgentSession test for P0-6, P0-3, P0-7, P1-1, P1-2
+        let frame1280 = try makeCapturedFrame(width: 1280, height: 720, screenWidth: 1280, screenHeight: 720, r: 80, g: 80, b: 80, thumbByte: 60)
+        let changed1280 = try makeCapturedFrame(width: 1280, height: 720, screenWidth: 1280, screenHeight: 720, r: 230, g: 240, b: 250, thumbByte: 210)
+        let captureIdx = ThreadSafeBox<Int>(0)
+        let symbolicCalls = ThreadSafeBox<[String]>([])
+        let heldSet = ThreadSafeBox<[String]>([])
+        let typedTexts = ThreadSafeBox<[String]>([])
+        let state = AppState()
+        let transport = RecordingMockTransport()
+
+        let session = AgentSession(
+            state: state,
+            config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"]),
+            realtime: transport,
+            telemetry: TelemetryLogger(enabledOverride: false),
+            captureFrameHook: { _ in
+                let i = captureIdx.withLock { n -> Int in n += 1; return n }
+                return i == 1 ? frame1280 : changed1280
+            },
+            dockCheckHook: { _ in false },
+            clickActionHook: { _, _, _, _ in },
+            frontmostAppHook: { ("Microsoft Teams", "com.microsoft.teams2", 500) },
+            typeTextActionHook: { text, _ in
+                typedTexts.withLock { $0.append(text) }
+                return true
+            },
+            postActionSleepHook: { _ in },
+            symbolicShortcutHook: { name in
+                symbolicCalls.withLock { $0.append(name) }
+                return (true, "executed \(name)")
+            },
+            holdInputHook: { target, _ in
+                heldSet.withLock { $0.append("modifier:\(target)") }
+                return (true, "Holding \(target)")
+            },
+            releaseInputHook: { target in
+                let count = heldSet.withLock { arr -> Int in
+                    if target == "all" {
+                        let c = arr.count
+                        arr.removeAll()
+                        return c
+                    }
+                    let before = arr.count
+                    arr.removeAll { $0.hasSuffix(target) }
+                    return before - arr.count
+                }
+                return (true, count, "Released \(count)")
+            },
+            heldInputsSnapshotHook: { heldSet.withLock { $0 } }
+        )
+
+        // Seed 1280x720 frame
+        session.submitTextPrompt("点周四标签看日程")
+        for _ in 0..<60 {
+            if (await transport.userTexts).count >= 1 { break }
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+
+        // P0-6: `click` with `screen_changed == true` + premature `say` + `done` MUST suppress `say`/`done` and force continuation!
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("click 420 180\nsay \"看不到周四会议\"\ndone\n"))
+        session.dispatchEventForTesting(.responseDone)
+        for _ in 0..<60 {
+            if (await transport.userTexts).count >= 2 { break }
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+        XCTAssertFalse(state.showAnswerPlatter, "click with screen_changed=true must suppress premature say")
+        XCTAssertEqual(state.streamingAnswer, "")
+        let contAfterClick = (await transport.userTexts)[1]
+        XCTAssertFalse(contAfterClick.attachedImages.isEmpty, "P0-6 forced continuation must send post-click screenshot")
+
+        // P0-3: `label` with pixel coordinates `(650, 205)` on 1280x720 frame normalizes accurately via referenceSize!
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("label ethan 650 205 \"Ethan 0\" track=face\ndone\n"))
+        session.dispatchEventForTesting(.responseDone)
+        for _ in 0..<40 {
+            if state.floatingLabels.count == 1 { break }
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+        let lbl = try XCTUnwrap(state.floatingLabels.first)
+        XCTAssertEqual(lbl.x, 650.0 / 1280.0, accuracy: 0.002)
+        XCTAssertEqual(lbl.y, 205.0 / 720.0, accuracy: 0.002)
+        XCTAssertTrue(lbl.trackFace)
+
+        // P0-7: `draw_shape` group=flower & group=circle -> `move_shapes` moves ONLY flower -> overlay context lists groups -> unified `clear`
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta(
+            """
+            draw_shape circle 300 300 40 group=flower color=pink
+            draw_shape circle 800 300 40 group=circle color=cyan
+            move_shapes 150 -50 group=flower
+            done
+
+            """
+        ))
+        session.dispatchEventForTesting(.responseDone)
+        for _ in 0..<50 {
+            if state.drawnShapes.count == 2 && (state.drawnShapes[0].center?.x ?? 0) > 400 { break }
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+        XCTAssertEqual(state.drawnShapes.count, 2)
+        XCTAssertEqual(state.drawnShapes[0].group, "flower")
+        XCTAssertEqual(state.drawnShapes[1].group, "circle")
+        XCTAssertEqual(state.drawnShapes[0].center?.x ?? 0, 450, accuracy: 2.0, "flower group must translate +150px")
+        XCTAssertEqual(state.drawnShapes[0].center?.y ?? 0, 250, accuracy: 2.0, "flower group must translate -50px")
+        XCTAssertEqual(state.drawnShapes[1].center?.x ?? 0, 800, accuracy: 2.0, "circle group must NOT move when moving flower")
+        let overlayHint = session.buildVisibleOverlayContext()
+        XCTAssertTrue(overlayHint.contains("(groups: flower, circle)"), "Visible overlay context must expose shape groups: \(overlayHint)")
+
+        // Unified `clear flower` removes ONLY flower shapes, keeping circle and ethan label intact!
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("clear flower\ndone\n"))
+        session.dispatchEventForTesting(.responseDone)
+        for _ in 0..<40 {
+            if state.drawnShapes.count == 1 { break }
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+        XCTAssertEqual(state.drawnShapes.count, 1)
+        XCTAssertEqual(state.drawnShapes[0].group, "circle")
+        XCTAssertEqual(state.floatingLabels.count, 1)
+
+        // Unified `clear shapes` clears remaining shapes while keeping floating labels!
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("clear shapes\ndone\n"))
+        session.dispatchEventForTesting(.responseDone)
+        for _ in 0..<40 {
+            if state.drawnShapes.isEmpty { break }
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+        XCTAssertTrue(state.drawnShapes.isEmpty)
+        XCTAssertEqual(state.floatingLabels.count, 1, "clear shapes must keep floating labels")
+
+        // Unified `clear labels` clears labels!
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("clear labels\ndone\n"))
+        session.dispatchEventForTesting(.responseDone)
+        for _ in 0..<40 {
+            if state.floatingLabels.isEmpty { break }
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+        XCTAssertTrue(state.floatingLabels.isEmpty)
+
+        // P1-1: `hotkey show_desktop` routes through SymbolicShortcut and forces continuation
+        let countBeforeSym = (await transport.userTexts).count
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("hotkey show_desktop\nsay \"已切桌面\"\ndone\n"))
+        session.dispatchEventForTesting(.responseDone)
+        for _ in 0..<60 {
+            if (await transport.userTexts).count > countBeforeSym { break }
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+        XCTAssertEqual(symbolicCalls.withLock { $0 }, ["show_desktop"])
+        let symCont = (await transport.userTexts)[countBeforeSym].text
+        XCTAssertTrue(symCont.contains("\"symbolic_shortcut\":\"show_desktop\""))
+
+        // P1-2: `hold shift` surfaces active held inputs in [WIRE_RESULTS], then `type` safely auto-releases before typing, and `release` clears all
+        let countBeforeHold = (await transport.userTexts).count
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("hold shift\n"))
+        session.dispatchEventForTesting(.responseDone)
+        for _ in 0..<60 {
+            if (await transport.userTexts).count > countBeforeHold { break }
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+        let holdCont = (await transport.userTexts)[countBeforeHold].text
+        XCTAssertTrue(holdCont.contains("[Held inputs active: modifier:shift"), "WIRE_RESULTS must warn about active held inputs: \(holdCont)")
+
+        // Typing auto-releases held modifier before typing text
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("type \"safe\"\ndone\n"))
+        session.dispatchEventForTesting(.responseDone)
+        for _ in 0..<60 {
+            if !typedTexts.withLock({ $0 }).isEmpty { break }
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+        XCTAssertEqual(typedTexts.withLock { $0 }, ["safe"])
+        XCTAssertTrue(heldSet.withLock { $0 }.isEmpty, "type_text must auto-release held modifiers before typing")
+
+        // Explicit `hold cmd` + `release` round-trip
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("hold cmd\nrelease\ndone\n"))
+        session.dispatchEventForTesting(.responseDone)
+        try await Task.sleep(nanoseconds: 80_000_000)
+        XCTAssertTrue(heldSet.withLock { $0 }.isEmpty)
     }
 }
 

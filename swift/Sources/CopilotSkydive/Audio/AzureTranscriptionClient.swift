@@ -125,7 +125,7 @@ public struct ClientEnergyVAD: Sendable {
             minOnsetFrames: Int = 2,
             maxOnsetCrestFactor: Double = 4.5,
             noiseFloorMultiplier: Double = 2.5,
-            smartTurnProbeSilenceMs: Int = 200,
+            smartTurnProbeSilenceMs: Int = 340,
             smartTurnRecheckIntervalMs: Int = 150,
             smartTurnThreshold: Double = 0.50,
             smartTurnMaxSilenceMs: Int = 1200

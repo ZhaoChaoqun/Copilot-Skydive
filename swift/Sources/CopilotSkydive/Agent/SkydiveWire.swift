@@ -17,7 +17,9 @@ public enum SkydiveWireCommand: Equatable, Sendable {
         lineWidth: Double?,
         closed: Bool,
         smooth: Bool,
-        fillOpacity: Double?
+        fillOpacity: Double?,
+        group: String?,
+        shapeID: String?
     )
     case done(summary: String?)
 
@@ -204,7 +206,7 @@ public struct SkydiveWireStreamParser: Sendable {
         let prefix = String(cleaned[..<ptsRange.lowerBound])
         let suffix = closedQuote ? String(afterEq[afterEq.index(after: rawPointsSlice.endIndex)...]) : ""
         let flagTokens = Self.tokenize("\(prefix) \(suffix)")
-        let parsedFlags = Self.splitFlags(flagTokens, recognizedKeys: ["color", "line_width", "closed", "smooth", "fill_opacity"])
+        let parsedFlags = Self.splitFlags(flagTokens, recognizedKeys: ["color", "line_width", "closed", "smooth", "fill_opacity", "group", "id", "shape_id"])
 
         return .polylinePointsDelta(
             streamID: activePolylineStreamID!,
@@ -213,7 +215,9 @@ public struct SkydiveWireStreamParser: Sendable {
             lineWidth: parsedFlags.flags["line_width"].flatMap(Double.init),
             closed: parsedFlags.flags["closed"].flatMap(Self.parseBool) ?? false,
             smooth: parsedFlags.flags["smooth"].flatMap(Self.parseBool) ?? true,
-            fillOpacity: parsedFlags.flags["fill_opacity"].flatMap(Double.init)
+            fillOpacity: parsedFlags.flags["fill_opacity"].flatMap(Double.init),
+            group: parsedFlags.flags["group"],
+            shapeID: parsedFlags.flags["id"] ?? parsedFlags.flags["shape_id"]
         )
     }
 
@@ -309,6 +313,12 @@ public struct SkydiveWireStreamParser: Sendable {
         case "drag":
             return parseDrag(rawLine: cleaned, tailTokens: tailTokens)
 
+        case "hold":
+            return parseHold(rawLine: cleaned, tailTokens: tailTokens)
+
+        case "release":
+            return parseRelease(rawLine: cleaned, tailTokens: tailTokens)
+
         case "open_app":
             return parseOpenApp(rawLine: cleaned, tailTokens: tailTokens)
 
@@ -345,8 +355,14 @@ public struct SkydiveWireStreamParser: Sendable {
         case "draw_shape":
             return parseDrawShape(rawLine: cleaned, tailTokens: tailTokens)
 
+        case "move_shapes":
+            return parseMoveShapes(rawLine: cleaned, tailTokens: tailTokens)
+
         case "scale_shapes", "resize_shapes", "transform_shapes":
             return parseScaleShapes(verb: verb, rawLine: cleaned, tailTokens: tailTokens)
+
+        case "clear":
+            return parseClear(rawLine: cleaned, tailTokens: tailTokens)
 
         case "clear_annotations":
             return makeTool(rawLine: cleaned, verb: "clear_annotations", toolName: "clear_annotations", args: [:])
@@ -384,7 +400,8 @@ public struct SkydiveWireStreamParser: Sendable {
 
         default:
             // Tolerant fallback: plain-language assistant prose becomes a user-visible `.say(text)`.
-            return .say(cleaned)
+            let sanitized = sanitizeSayText(cleaned)
+            return sanitized.isEmpty ? nil : .say(sanitized)
         }
     }
 
@@ -421,28 +438,15 @@ public struct SkydiveWireStreamParser: Sendable {
             }
         }
         if let rawX = parsed.flags["x"], let rawY = parsed.flags["y"] {
-            if let x = Double(rawX), let y = Double(rawY) {
-                args["x"] = x
-                args["y"] = y
-            } else if CoordinateSpec.parse(xToken: rawX, yToken: rawY) != nil {
-                args["x"] = rawX
-                args["y"] = rawY
-            }
+            _ = assignCoordinateArgs(xToken: rawX, yToken: rawY, into: &args)
         }
 
         let pos = parsed.positionals
         if args["x"] == nil {
-            if pos.count == 1, !pos[0].wasQuoted, let pair = parseCoordPair(pos[0].text) {
-                args["x"] = pair.x
-                args["y"] = pair.y
+            if pos.count == 1, !pos[0].wasQuoted, let pair = parseCoordPairTokens(pos[0].text) {
+                _ = assignCoordinateArgs(xToken: pair.x, yToken: pair.y, into: &args)
             } else if pos.count == 2, !pos[0].wasQuoted, !pos[1].wasQuoted {
-                if let x = Double(pos[0].text), let y = Double(pos[1].text) {
-                    args["x"] = x
-                    args["y"] = y
-                } else if CoordinateSpec.parse(xToken: pos[0].text, yToken: pos[1].text) != nil {
-                    args["x"] = pos[0].text
-                    args["y"] = pos[1].text
-                }
+                _ = assignCoordinateArgs(xToken: pos[0].text, yToken: pos[1].text, into: &args)
             }
         }
 
@@ -457,28 +461,15 @@ public struct SkydiveWireStreamParser: Sendable {
         var args: [String: Any] = [:]
 
         if let rawX = parsed.flags["x"], let rawY = parsed.flags["y"] {
-            if let x = Double(rawX), let y = Double(rawY) {
-                args["x"] = x
-                args["y"] = y
-            } else if CoordinateSpec.parse(xToken: rawX, yToken: rawY) != nil {
-                args["x"] = rawX
-                args["y"] = rawY
-            }
+            _ = assignCoordinateArgs(xToken: rawX, yToken: rawY, into: &args)
         }
 
         let pos = parsed.positionals
         if args["x"] == nil {
-            if pos.count == 1, !pos[0].wasQuoted, let pair = parseCoordPair(pos[0].text) {
-                args["x"] = pair.x
-                args["y"] = pair.y
+            if pos.count == 1, !pos[0].wasQuoted, let pair = parseCoordPairTokens(pos[0].text) {
+                _ = assignCoordinateArgs(xToken: pair.x, yToken: pair.y, into: &args)
             } else if pos.count == 2, !pos[0].wasQuoted, !pos[1].wasQuoted {
-                if let x = Double(pos[0].text), let y = Double(pos[1].text) {
-                    args["x"] = x
-                    args["y"] = y
-                } else if CoordinateSpec.parse(xToken: pos[0].text, yToken: pos[1].text) != nil {
-                    args["x"] = pos[0].text
-                    args["y"] = pos[1].text
-                }
+                _ = assignCoordinateArgs(xToken: pos[0].text, yToken: pos[1].text, into: &args)
             }
         }
 
@@ -486,6 +477,47 @@ public struct SkydiveWireStreamParser: Sendable {
             return nil
         }
         return makeTool(rawLine: rawLine, verb: verb, toolName: "hover", args: args)
+    }
+
+    private static func parseHold(rawLine: String, tailTokens: [Token]) -> SkydiveWireCommand? {
+        let parsed = splitFlags(tailTokens, recognizedKeys: ["target", "key", "button", "x", "y"])
+        var args: [String: Any] = [:]
+        var pos = parsed.positionals
+
+        let rawTarget: String?
+        if let explicit = parsed.flags["target"] ?? parsed.flags["key"] ?? parsed.flags["button"],
+           !explicit.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            rawTarget = explicit.trimmingCharacters(in: .whitespacesAndNewlines)
+        } else if let first = pos.first, !first.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            rawTarget = first.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            pos.removeFirst()
+        } else {
+            rawTarget = nil
+        }
+        guard let target = rawTarget, !target.isEmpty else { return nil }
+        args["target"] = target
+
+        if let rawX = parsed.flags["x"], let rawY = parsed.flags["y"] {
+            _ = assignCoordinateArgs(xToken: rawX, yToken: rawY, into: &args)
+        } else if pos.count == 1, !pos[0].wasQuoted, let pair = parseCoordPairTokens(pos[0].text) {
+            _ = assignCoordinateArgs(xToken: pair.x, yToken: pair.y, into: &args)
+        } else if pos.count >= 2, !pos[0].wasQuoted, !pos[1].wasQuoted {
+            _ = assignCoordinateArgs(xToken: pos[0].text, yToken: pos[1].text, into: &args)
+        }
+        return makeTool(rawLine: rawLine, verb: "hold", toolName: "hold", args: args)
+    }
+
+    private static func parseRelease(rawLine: String, tailTokens: [Token]) -> SkydiveWireCommand? {
+        let parsed = splitFlags(tailTokens, recognizedKeys: ["target", "key", "button"])
+        var args: [String: Any] = [:]
+        let rawTarget = parsed.flags["target"] ?? parsed.flags["key"] ?? parsed.flags["button"] ?? parsed.positionals.first?.text
+        if let rawTarget {
+            let trimmed = rawTarget.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                args["target"] = trimmed
+            }
+        }
+        return makeTool(rawLine: rawLine, verb: "release", toolName: "release", args: args)
     }
 
     private static func parseWriteClipboard(rawLine: String, tailTokens: [Token]) -> SkydiveWireCommand? {
@@ -793,6 +825,7 @@ public struct SkydiveWireStreamParser: Sendable {
     private static func parseDrawShape(rawLine: String, tailTokens: [Token]) -> SkydiveWireCommand? {
         let parsed = splitFlags(tailTokens, recognizedKeys: [
             "shape", "kind", "color", "line_width", "fill", "fill_opacity",
+            "group", "id", "shape_id",
             "coordinate_space", "space", "position", "pos",
             "x", "y", "center_x", "center_y", "radius", "r", "width", "w", "height", "h",
             "x1", "y1", "x2", "y2", "from_x", "from_y", "to_x", "to_y", "start_x", "start_y", "end_x", "end_y",
@@ -817,6 +850,12 @@ public struct SkydiveWireStreamParser: Sendable {
 
         if let color = parsed.flags["color"], !color.isEmpty {
             args["color"] = color
+        }
+        if let group = parsed.flags["group"]?.trimmingCharacters(in: .whitespacesAndNewlines), !group.isEmpty {
+            args["group"] = group
+        }
+        if let sid = (parsed.flags["id"] ?? parsed.flags["shape_id"])?.trimmingCharacters(in: .whitespacesAndNewlines), !sid.isEmpty {
+            args["id"] = sid
         }
         if let space = parsed.flags["coordinate_space"] ?? parsed.flags["space"], !space.isEmpty {
             args["coordinate_space"] = space
@@ -924,14 +963,49 @@ public struct SkydiveWireStreamParser: Sendable {
         return v
     }
 
+    private static func parseMoveShapes(rawLine: String, tailTokens: [Token]) -> SkydiveWireCommand? {
+        let parsed = splitFlags(tailTokens, recognizedKeys: ["dx", "dy", "x", "y", "group", "id"])
+        var args: [String: Any] = [:]
+        var nums: [Double] = []
+        var trailingGroup: String? = nil
+
+        for tok in parsed.positionals {
+            if !tok.wasQuoted, let num = Double(tok.text), num.isFinite {
+                nums.append(num)
+            } else if trailingGroup == nil {
+                let cleaned = tok.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !cleaned.isEmpty { trailingGroup = cleaned }
+            }
+        }
+
+        var dxVal = (parsed.flags["dx"] ?? parsed.flags["x"]).flatMap(Double.init)
+        var dyVal = (parsed.flags["dy"] ?? parsed.flags["y"]).flatMap(Double.init)
+        var idx = 0
+        if dxVal == nil, idx < nums.count { dxVal = nums[idx]; idx += 1 }
+        if dyVal == nil, idx < nums.count { dyVal = nums[idx] }
+
+        guard dxVal != nil || dyVal != nil else { return nil }
+        args["dx"] = dxVal ?? 0.0
+        args["dy"] = dyVal ?? 0.0
+        if let group = (parsed.flags["group"] ?? parsed.flags["id"] ?? trailingGroup)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !group.isEmpty {
+            args["group"] = group
+        }
+        return makeTool(rawLine: rawLine, verb: "move_shapes", toolName: "move_shapes", args: args)
+    }
+
     private static func parseScaleShapes(verb: String, rawLine: String, tailTokens: [Token]) -> SkydiveWireCommand? {
-        let parsed = splitFlags(tailTokens, recognizedKeys: ["factor", "scale", "dx", "dy", "x", "y"])
+        let parsed = splitFlags(tailTokens, recognizedKeys: ["factor", "scale", "dx", "dy", "x", "y", "group", "id"])
         var args: [String: Any] = [:]
 
         var remainingNumbers: [Double] = []
+        var trailingGroup: String? = nil
         for tok in parsed.positionals {
-            if let num = parseScaleNumber(tok.text) {
+            if !tok.wasQuoted, let num = parseScaleNumber(tok.text) {
                 remainingNumbers.append(num)
+            } else if trailingGroup == nil {
+                let cleaned = tok.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !cleaned.isEmpty { trailingGroup = cleaned }
             }
         }
 
@@ -961,7 +1035,20 @@ public struct SkydiveWireStreamParser: Sendable {
         if let dyVal, dyVal.isFinite {
             args["dy"] = dyVal
         }
+        if let group = (parsed.flags["group"] ?? parsed.flags["id"] ?? trailingGroup)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !group.isEmpty {
+            args["group"] = group
+        }
         return makeTool(rawLine: rawLine, verb: verb, toolName: "scale_shapes", args: args)
+    }
+
+    private static func parseClear(rawLine: String, tailTokens: [Token]) -> SkydiveWireCommand? {
+        let parsed = splitFlags(tailTokens, recognizedKeys: ["target", "id", "group"])
+        var args: [String: Any] = [:]
+        let rawTarget = parsed.flags["target"] ?? parsed.flags["id"] ?? parsed.flags["group"] ?? parsed.positionals.first?.text
+        let trimmed = rawTarget?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        args["target"] = trimmed.isEmpty ? "all" : trimmed
+        return makeTool(rawLine: rawLine, verb: "clear", toolName: "clear", args: args)
     }
 
     private static func parseStyleAnswer(rawLine: String, tailTokens: [Token]) -> SkydiveWireCommand? {
@@ -1109,13 +1196,14 @@ public struct SkydiveWireStreamParser: Sendable {
         let textTokens = Array(tailTokens[..<splitIndex])
         let text: String
         if textTokens.count == 1 && textTokens[0].wasQuoted {
-            text = textTokens[0].text.trimmingCharacters(in: .whitespacesAndNewlines)
+            text = sanitizeSayText(textTokens[0].text)
         } else {
-            text = textTokens
-                .map(\.text)
-                .joined(separator: " ")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-                .replacingOccurrences(of: "\\n", with: "\n")
+            text = sanitizeSayText(
+                textTokens
+                    .map(\.text)
+                    .joined(separator: " ")
+                    .replacingOccurrences(of: "\\n", with: "\n")
+            )
         }
 
         var args: [String: Any] = [:]
@@ -1469,13 +1557,76 @@ public struct SkydiveWireStreamParser: Sendable {
     private static func extractTextPayload(rawLine: String, verb: String, tailTokens: [Token]) -> String {
         if tailTokens.isEmpty { return "" }
         if tailTokens.count == 1 && tailTokens[0].wasQuoted {
-            return tailTokens[0].text.trimmingCharacters(in: .whitespacesAndNewlines)
+            return sanitizeSayText(tailTokens[0].text)
         }
         if tailTokens.allSatisfy(\.wasQuoted) {
-            return tailTokens.map(\.text).joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+            return sanitizeSayText(tailTokens.map(\.text).joined(separator: " "))
         }
         let remainder = rawLine.dropFirst(verb.count).trimmingCharacters(in: .whitespaces)
-        return remainder.replacingOccurrences(of: "\\n", with: "\n")
+        return sanitizeSayText(remainder)
+    }
+
+    /// Cleans up outer wrapper quotes, `\\n` escapes, and stray unbalanced trailing/leading double quotes
+    /// (e.g. `...已标记取消。"` emitted when a multi-line `say` wraps across lines).
+    private static func sanitizeSayText(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty else { return "" }
+
+        if s.count >= 2 {
+            let first = s.first!
+            let last = s.last!
+            if (first == "\"" && last == "\"")
+                || (first == "'" && last == "'")
+                || (first == "\u{201C}" && last == "\u{201D}") {
+                s = String(s.dropFirst().dropLast())
+            }
+        }
+
+        // Unescape standard escape sequences inside fallback unquoted/mixed payloads.
+        s = s
+            .replacingOccurrences(of: "\\n", with: "\n")
+            .replacingOccurrences(of: "\\t", with: "\t")
+            .replacingOccurrences(of: "\\\"", with: "\"")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // Strip a stray unmatched trailing or leading straight double-quote (`"`) when quote parity is odd.
+        let quoteCount = s.filter { $0 == "\"" }.count
+        if quoteCount % 2 == 1 {
+            if s.hasSuffix("\"") && !s.hasPrefix("\"") {
+                s = String(s.dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+            } else if s.hasPrefix("\"") && !s.hasSuffix("\"") {
+                s = String(s.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        return s
+    }
+
+    /// Stores `(x, y)` coordinate tokens into `args`, preserving signed relative (`+dx`/`-dy`)
+    /// and percentage (`50%`) tokens as raw `String`s so `CoordinateResolver` handles them accurately.
+    private static func assignCoordinateArgs(xToken: String, yToken: String, into args: inout [String: Any]) -> Bool {
+        let tx = xToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        let ty = yToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard CoordinateSpec.parse(xToken: tx, yToken: ty) != nil else { return false }
+        let needsStringPreservation = tx.hasPrefix("+") || tx.hasPrefix("-") || tx.hasSuffix("%")
+            || ty.hasPrefix("+") || ty.hasPrefix("-") || ty.hasSuffix("%")
+        if !needsStringPreservation, let x = Double(tx), let y = Double(ty) {
+            args["x"] = x
+            args["y"] = y
+        } else {
+            args["x"] = tx
+            args["y"] = ty
+        }
+        return true
+    }
+
+    private static func parseCoordPairTokens(_ raw: String) -> (x: String, y: String)? {
+        let cleaned = raw.trimmingCharacters(in: CharacterSet(charactersIn: "()[] "))
+        let parts = cleaned.split(separator: ",", omittingEmptySubsequences: false)
+        guard parts.count == 2 else { return nil }
+        let tx = parts[0].trimmingCharacters(in: .whitespaces)
+        let ty = parts[1].trimmingCharacters(in: .whitespaces)
+        guard CoordinateSpec.parse(xToken: tx, yToken: ty) != nil else { return nil }
+        return (tx, ty)
     }
 
     private static func parseCoordPair(_ raw: String) -> (x: Double, y: Double)? {
@@ -1522,42 +1673,42 @@ public enum SkydiveWire {
     public static let supportedToolNames: Set<String> = [
         "see_screen", "recall_screen", "zoom",
         "click", "hover", "type_text", "press_keys", "scroll", "drag",
+        "hold", "release",
         "read_clipboard", "write_clipboard",
         "open_app", "open_url", "list_windows", "focus_window", "wait",
         "show_card", "clear_cards", "style_answer", "label", "clear_labels",
-        "highlight", "clear_highlights", "clear_annotations",
-        "draw_shape", "scale_shapes", "undo_shape", "clear_shapes",
+        "highlight", "clear_highlights", "clear_annotations", "clear",
+        "draw_shape", "move_shapes", "scale_shapes", "undo_shape", "clear_shapes",
         "read_memory", "patch_memory"
     ]
 
     /// Pure-original compact line-DSL spec tuned for `gpt-6.1-terra` (`reasoning.effort = "none"`).
-    /// Underlying parser/executor remains 100% compatible with all 30 tools while surfacing only high-value verbs.
+    /// Underlying parser/executor remains 100% compatible with all 34 tools while surfacing only golden primitives.
     public static func wireSystemPromptSection() -> String {
         """
         [SKYDIVE-WIRE v1 PROTOCOL]
-        1 cmd/line; no JSON, fences, or prose outside `say`.
+        1 cmd/line; no JSON/fences/prose outside `say`.
 
         TURN CONTRACT:
-        - Action turn: output ONLY cmd(s) & STOP — NEVER emit `say`/`done` with `open_app`/`open_url`/`focus_window`/`scroll`/`wait`/`recall_screen` or nav `click`.
-        - Final turn: ONLY once finished with zero actions left, emit `say "..."` + `done`.
-        - Ex: Action `open_app "Calendar"` (stop) | Final `say "Done."` + `done`.
+        - Action turn: emit ONLY cmd(s) & STOP — NEVER emit `say`/`done` with `open_app`/`open_url`/`focus_window`/`scroll`/`wait`/`recall_screen` or nav `click`.
+        - Final turn: ONLY once finished (0 actions left), emit `say "..."` + `done`.
+        - Ex: Action `open_app "Calendar"` | Final `say "Done."` + `done`.
 
-        VERBS (1280x720 pixel x y; ONLY `label` uses 0.0-1.0 ratio):
-        - click/double_click/right_click/hover x y [button count mod]
-        - type "t" [submit] | type_submit "t" | hotkey cmd+e | press return [repeat]
-        - scroll dy=400 [dx at=x,y] (dy>0 down, dy<0 up) | drag x1 y1 x2 y2
-        - open_app "App" | open_url "url" | focus_window "App" [title index] | wait <ms>
+        VERBS (ALL coords = 1280x720 pixels x y; click/move/hover take +dx -dy):
+        - click/double_click/right_click/move/hover x y [button count mod] | drag x1 y1 x2 y2
+        - hold <key|mod|left|right|middle> [x y] | release [target]
+        - type "t" [submit] | type_submit "t" | press <k> [repeat] | hotkey <chord|show_desktop|mission_control|space_left|space_right|spotlight>
+        - scroll dy=400 [dx at=x,y] (dy>0 down, dy<0 up) | open_app "App" | open_url "url" | focus_window "App" [title index] | wait <ms>
         - read_clipboard | recall_screen list|#<n>|last <n>m [q]
-        - draw_shape circle x y r|rect x y w h|arrow/line x1 y1 x2 y2|polyline points="x,y;..." [closed smooth color line_width fill_opacity label]
-        - scale_shapes <f> [dx dy] | undo_shape | clear_shapes | style_answer [color size scale bold reset text]
-        - label <id> [x y] ["t"] [color size track=face|none] | clear_labels [id] | clear_annotations
-        - read_memory [file] | patch_memory file=notes.md content="t" [mode=append|replace]
-        - say "t" [color size bold] | done
+        - draw_shape circle x y r|rect x y w h|arrow/line x1 y1 x2 y2|polyline points="x,y;..." [group color line_width fill_opacity closed smooth label]
+        - move_shapes dx dy [group] | scale_shapes <f> [dx dy group] | undo_shape | clear [all|shapes|labels|<id|group>]
+        - label <id> [x y] ["t"] [color size track=face|none] | style_answer [color size scale bold reset text]
+        - read_memory [file] | patch_memory file=notes.md content="t" [mode=append|replace] | say "t" [color size bold] | done
 
         RULES:
-        - Read each fresh 1280x720 frame directly; `type`/`type_submit` pastes long/Unicode; window switches already capture — NEVER follow `open_app` with `wait` (use `wait <ms>` only while dropdowns/pages/camera load).
-        - Batch deterministic cmds (`click`+`type_submit`, `draw_shape`, read-only clicks); stop on UI change. Past screens: never switch apps — use context/`recall_screen`.
-        - Overlays (`[Visible ...]`): `style_answer`+`done` (text), `scale_shapes`+`done` (drawings), 0.0-1.0 `label` on faces (`label p1 0.52 0.25 "Alex 0" track=face`, reuse `<id>`).
+        - Fresh 1280x720 frame/turn; `type` pastes Unicode; NEVER follow `open_app` with `wait` (wait only while UI/camera loads).
+        - Batch deterministic cmds (`click`+`type_submit`, `draw_shape` `group=`, read-only clicks); stop on UI change; past screens: `recall_screen`.
+        - Overlays (`[Visible ...]`): `style_answer`/`move_shapes`/`scale_shapes`+`done`; face tags: `label p1 650 205 "Alex 0" track=face`.
         """
     }
 
@@ -1567,12 +1718,16 @@ public enum SkydiveWire {
         hasScreenshot: Bool,
         screenshotCaption: String? = nil,
         screenshotCount: Int = 1,
-        recalledOnly: Bool = false
+        recalledOnly: Bool = false,
+        heldInputs: [String] = []
     ) -> String {
         var lines: [String] = ["[WIRE_RESULTS]"]
         for (idx, item) in results.enumerated() {
             let status = item.ok ? "OK" : "ERR"
             lines.append("\(idx + 1). [\(status)] \(item.rawLine) (\(item.toolName)) -> \(item.summaryJSON)")
+        }
+        if !heldInputs.isEmpty {
+            lines.append("[Held inputs active: \(heldInputs.joined(separator: ", ")) — call `release` when done]")
         }
         if hasScreenshot {
             if recalledOnly {

@@ -546,15 +546,23 @@ final class TerraDirectIntegrationTests: XCTestCase {
             "SKYDIVE_POINTER_MARKER": "1"
         ])
 
-        let sseScript = try makeWireSSEScript(
+        let sseScript1 = try makeWireSSEScript(
             responseID: "resp_wire_1",
-            deltas: ["click 640 ", "360\n", "say 好了\n", "done\n"],
+            deltas: ["click 640 ", "360\n", "say 正在点击\n", "done\n"],
             inputTokens: 1200,
             cachedTokens: 900,
             outputTokens: 42,
             reasoningTokens: 0
         )
-        let recorder = ScriptedTerraRequestRecorder(sseScripts: [sseScript])
+        let sseScript2 = try makeWireSSEScript(
+            responseID: "resp_wire_2",
+            deltas: ["say 好了\n", "done\n"],
+            inputTokens: 1350,
+            cachedTokens: 1100,
+            outputTokens: 12,
+            reasoningTokens: 0
+        )
+        let recorder = ScriptedTerraRequestRecorder(sseScripts: [sseScript1, sseScript2])
         let mockSTT = MockAzureTranscriptionTransport()
         let responses = TerraResponsesClient(
             config: cfg,
@@ -641,14 +649,15 @@ final class TerraDirectIntegrationTests: XCTestCase {
         await mockSTT.emit(.completed(itemID: "item_click", transcript: "帮我点一下屏幕中间"))
         await fulfillment(of: [turnDoneExp], timeout: 5.0)
 
-        // Verify Terra HTTP request payload
+        // Verify Terra HTTP request payloads (Turn 1: initial screenshot + click; Turn 2: P0-6 post-click annotated JPEG -> final say + done)
         let bodies = try await recorder.decodedBodies()
-        XCTAssertEqual(bodies.count, 1, "Single turn with `done` should send exactly 1 Terra request")
+        XCTAssertEqual(bodies.count, 2, "P0-6 click with screen_changed=true must suppress premature done and send post-click screenshot in turn 2")
         XCTAssertEqual(bodies[0]["model"] as? String, "gpt-6.1-terra")
         XCTAssertNil(bodies[0]["tools"], ".wire mode must omit function_call tools")
         let reasoning0 = try XCTUnwrap(bodies[0]["reasoning"] as? [String: Any])
         XCTAssertEqual(reasoning0["effort"] as? String, "none")
-        XCTAssertNotNil(extractLastInputImageJPEG(from: bodies[0]), "Fresh screenshot must be attached to Terra request")
+        XCTAssertNotNil(extractLastInputImageJPEG(from: bodies[0]), "Fresh screenshot must be attached to Terra request 1")
+        XCTAssertNotNil(extractLastInputImageJPEG(from: bodies[1]), "Annotated post-click screenshot must be attached to Terra request 2")
 
         // Verify immediate SkydiveWire dispatch: click 640 360 + say 好了
         let clicks = clickedPoints.get()

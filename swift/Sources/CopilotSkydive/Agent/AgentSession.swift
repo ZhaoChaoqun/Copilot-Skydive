@@ -317,11 +317,12 @@ public final class AgentSession {
     public nonisolated static let supportedToolNames: Set<String> = [
         "see_screen", "recall_screen", "zoom",
         "click", "hover", "type_text", "press_keys", "scroll", "drag",
+        "hold", "release",
         "read_clipboard", "write_clipboard",
         "open_app", "open_url", "list_windows", "focus_window", "wait",
         "show_card", "clear_cards", "style_answer", "label", "clear_labels",
-        "highlight", "clear_highlights", "clear_annotations",
-        "draw_shape", "scale_shapes", "undo_shape", "clear_shapes",
+        "highlight", "clear_highlights", "clear_annotations", "clear",
+        "draw_shape", "move_shapes", "scale_shapes", "undo_shape", "clear_shapes",
         "read_memory", "patch_memory"
     ]
     public static let wireObservationTools: Set<String> = [
@@ -356,6 +357,7 @@ public final class AgentSession {
         var doneReceived = false
         var didEmitSay = false
         var emittedAnswerInResponse = false
+        var hasTerminalSubmit = false
         var streamingSayLineBuffer = ""
         var activePolylineStreamID: String? = nil
         var activePolylineShapeUUID: UUID? = nil
@@ -381,6 +383,7 @@ public final class AgentSession {
             doneReceived = false
             didEmitSay = false
             emittedAnswerInResponse = false
+            hasTerminalSubmit = false
             streamingSayLineBuffer = ""
             activePolylineStreamID = nil
             activePolylineShapeUUID = nil
@@ -608,6 +611,7 @@ public final class AgentSession {
         GlassChimes.shared.play(.stop)
         setVoiceLiveActive(false)
         audio.stop()
+        releaseHeldInputsSafelySync()
         cancelExecutionTasks()
         if hasActiveTurn {
             telemetry.finishTurn(status: "completed")
@@ -631,6 +635,7 @@ public final class AgentSession {
     public func interrupt() {
         GlassChimes.shared.play(.stop)
         actionGate.resetEmergencyStop()
+        releaseHeldInputsSafelySync()
         cancelExecutionTasks()
         state.agentCursorVisible = false
         state.agentActionLabel = nil
@@ -844,6 +849,7 @@ public final class AgentSession {
     }
 
     public func shutdown() {
+        releaseHeldInputsSafelySync()
         cancelExecutionTasks()
         if hasActiveTurn {
             telemetry.finishTurn(status: "shutdown")
@@ -917,7 +923,21 @@ public final class AgentSession {
         }
         if !state.drawnShapes.isEmpty {
             let n = state.drawnShapes.count
-            lines.append("[Visible canvas drawings: \(n) \(n == 1 ? "shape" : "shapes")]")
+            var seenGroups = Set<String>()
+            var orderedGroups: [String] = []
+            for shape in state.drawnShapes {
+                if let g = shape.group?.trimmingCharacters(in: .whitespacesAndNewlines), !g.isEmpty {
+                    let key = g.lowercased()
+                    if seenGroups.insert(key).inserted {
+                        orderedGroups.append(g)
+                    }
+                }
+            }
+            if orderedGroups.isEmpty {
+                lines.append("[Visible canvas drawings: \(n) \(n == 1 ? "shape" : "shapes")]")
+            } else {
+                lines.append("[Visible canvas drawings: \(n) \(n == 1 ? "shape" : "shapes") (groups: \(orderedGroups.joined(separator: ", ")))]")
+            }
         }
         if !state.floatingLabels.isEmpty {
             let summary = state.floatingLabels.map { item -> String in
@@ -1349,6 +1369,58 @@ public final class AgentSession {
         }
     }
 
+    private func currentHeldInputsDisplayNames() -> [String] {
+        if let hook = env.heldInputsSnapshot {
+            return hook()
+        }
+        return DesktopActions.HeldInputRegistry.shared.snapshot().map(\.displayName)
+    }
+
+    private func releaseHeldInputsSafelySync() {
+        if env.releaseInput != nil {
+            let hook = env.releaseInput
+            Task { _ = await hook?("all") }
+        } else if !DesktopActions.HeldInputRegistry.shared.snapshot().isEmpty {
+            _ = DesktopActions.releaseAllHeldInputs()
+        }
+    }
+
+    @discardableResult
+    private func releaseHeldInputsIfAnyAsync() async -> Int {
+        guard !currentHeldInputsDisplayNames().isEmpty else { return 0 }
+        if let hook = env.releaseInput {
+            return await hook("all").releasedCount
+        }
+        return await DesktopActions.releaseAllHeldInputsAsync()
+    }
+
+    private func suppressIntermediateSayAndDone(order: String) {
+        if wireState.emittedAnswerInResponse || !streamingBuffer.isEmpty || !wireState.streamingSayLineBuffer.isEmpty {
+            let cleared = streamingBuffer.isEmpty ? wireState.streamingSayLineBuffer : streamingBuffer
+            streamingBuffer = ""
+            wireState.streamingSayLineBuffer = ""
+            state.isStreamingAnswer = false
+            state.streamingAnswer = ""
+            state.showAnswerPlatter = false
+            wireState.didEmitSay = false
+            wireState.doneSummary = nil
+            wireState.emittedAnswerInResponse = false
+            telemetry.logEvent("wire.say_ignored_after_observation", fields: [
+                "observed_tools": wireState.observedTools.joined(separator: ","),
+                "order": order,
+                "ignored_say": String(cleared.prefix(200))
+            ])
+        }
+        if wireState.doneReceived {
+            wireState.doneReceived = false
+            wireIgnoredDoneAfterObservationCount += 1
+            telemetry.logEvent("wire.done_ignored_after_observation", fields: [
+                "observed_tools": wireState.observedTools.joined(separator: ","),
+                "order": order
+            ])
+        }
+    }
+
     // MARK: - Skydive-Wire v1 streaming command dispatch & continuation
 
     private func handleWireCommands(_ commands: [SkydiveWireCommand]) {
@@ -1372,7 +1444,7 @@ public final class AgentSession {
                     : "\(streamingBuffer)\n\(wireState.streamingSayLineBuffer)"
                 state.showAnswerPlatter = true
 
-            case .polylinePointsDelta(let streamID, let points, let color, let lineWidth, let closed, let smooth, let fillOpacity):
+            case .polylinePointsDelta(let streamID, let points, let color, let lineWidth, let closed, let smooth, let fillOpacity, let group, let shapeID):
                 let shapeUUID: UUID
                 if wireState.activePolylineStreamID == streamID, let existing = wireState.activePolylineShapeUUID {
                     shapeUUID = existing
@@ -1392,6 +1464,8 @@ public final class AgentSession {
                 if let color, !color.isEmpty { partialArgs["color"] = color }
                 if let lineWidth { partialArgs["line_width"] = lineWidth }
                 if let fillOpacity { partialArgs["fill_opacity"] = fillOpacity }
+                if let group, !group.isEmpty { partialArgs["group"] = group }
+                if let shapeID, !shapeID.isEmpty { partialArgs["id"] = shapeID }
                 if case .success(let partialShape) = ShapeGeometryResolver.resolve(
                     args: partialArgs,
                     geometry: currentDisplayGeometry()
@@ -1479,6 +1553,12 @@ public final class AgentSession {
                     wireState.activePolylineStreamID = nil
                     wireState.activePolylineShapeUUID = nil
                 }
+                if toolName == "type_text",
+                   let data = argsJSON.data(using: .utf8),
+                   let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   (parsed["submit"] as? Bool) == true {
+                    wireState.hasTerminalSubmit = true
+                }
                 if wireState.observed && toolName == "style_answer" && verb == "say" {
                     telemetry.logEvent("wire.say_ignored_after_observation", fields: [
                         "observed_tools": wireState.observedTools.joined(separator: ","),
@@ -1545,30 +1625,7 @@ public final class AgentSession {
                     if !wireState.observedTools.contains(toolName) {
                         wireState.observedTools.append(toolName)
                     }
-                    if wireState.emittedAnswerInResponse {
-                        let cleared = streamingBuffer.isEmpty ? wireState.streamingSayLineBuffer : streamingBuffer
-                        streamingBuffer = ""
-                        wireState.streamingSayLineBuffer = ""
-                        state.isStreamingAnswer = false
-                        state.streamingAnswer = ""
-                        state.showAnswerPlatter = false
-                        wireState.didEmitSay = false
-                        wireState.doneSummary = nil
-                        wireState.emittedAnswerInResponse = false
-                        telemetry.logEvent("wire.say_ignored_after_observation", fields: [
-                            "observed_tools": wireState.observedTools.joined(separator: ","),
-                            "order": "say_before_observation",
-                            "ignored_say": String(cleared.prefix(200))
-                        ])
-                    }
-                    if wireState.doneReceived {
-                        wireState.doneReceived = false
-                        wireIgnoredDoneAfterObservationCount += 1
-                        telemetry.logEvent("wire.done_ignored_after_observation", fields: [
-                            "observed_tools": wireState.observedTools.joined(separator: ","),
-                            "order": "done_before_observation"
-                        ])
-                    }
+                    suppressIntermediateSayAndDone(order: "before_observation")
                 }
                 wireCommandSeq += 1
                 let callID = "wire_\(wireCommandSeq)"
@@ -1730,7 +1787,8 @@ public final class AgentSession {
                 hasScreenshot: !attachments.isEmpty,
                 screenshotCaption: attachments.count == 1 ? attachments[0].caption : nil,
                 screenshotCount: attachments.count,
-                recalledOnly: recalledOnly
+                recalledOnly: recalledOnly,
+                heldInputs: self.currentHeldInputsDisplayNames()
             )
             let payload: String
             if requestFinalSummary {
@@ -2644,6 +2702,7 @@ public final class AgentSession {
 
                 await enforceExternalAppFocusBeforeMutation()
 
+                let releasedBeforeType = await releaseHeldInputsIfAnyAsync()
                 let beforeThumb = latestFrame?.thumbnail
                 let typedOK: Bool
                 if let hook = env.typeTextAction {
@@ -2661,13 +2720,15 @@ public final class AgentSession {
                 }
                 if skipIntermediateCapture {
                     await sleepForActionSettle(Self.batchFocusSettleNs)
-                    resultDict = [
+                    var res: [String: Any] = [
                         "ok": true,
                         "typed_chars": text.count,
                         "submitted": submit,
                         "batch_capture_skipped": true,
                         "frontmost_app": currentFrontmostApp().name
                     ]
+                    if releasedBeforeType > 0 { res["released_held_inputs"] = releasedBeforeType }
+                    resultDict = res
                     break
                 }
                 let (changed, postJPEG) = await capturePostActionFrame(
@@ -2676,13 +2737,15 @@ public final class AgentSession {
                 )
                 attachedJPEG = postJPEG
                 logScreenChanged = changed
-                resultDict = [
+                var res: [String: Any] = [
                     "ok": true,
                     "typed_chars": text.count,
                     "submitted": submit,
                     "screen_changed": changed,
                     "frontmost_app": currentFrontmostApp().name
                 ]
+                if releasedBeforeType > 0 { res["released_held_inputs"] = releasedBeforeType }
+                resultDict = res
 
             case "press_keys":
                 let keys = (args["keys"] as? String) ?? ""
@@ -2695,7 +2758,43 @@ public final class AgentSession {
                     ]
                     break
                 }
+
+                // P1-1: Semantic macOS system shortcuts (show_desktop, mission_control, space_left/right, spotlight, etc.)
+                if let symbolic = DesktopActions.SymbolicShortcut.parse(keys) {
+                    _ = await releaseHeldInputsIfAnyAsync()
+                    let beforeThumb = latestFrame?.thumbnail
+                    let symResult: (ok: Bool, detail: String)
+                    if let hook = env.symbolicShortcut {
+                        symResult = await hook(symbolic.rawValue)
+                    } else {
+                        symResult = await DesktopActions.executeSymbolicShortcutAsync(symbolic.rawValue, guard: guardObj)
+                    }
+                    let (changed, postJPEG) = await capturePostActionFrame(
+                        beforeThumbnail: beforeThumb,
+                        settleNs: Self.windowTransitionSettleNs
+                    )
+                    attachedJPEG = postJPEG
+                    logScreenChanged = changed
+                    wireState.observed = true
+                    if !wireState.observedTools.contains("press_keys") {
+                        wireState.observedTools.append("press_keys")
+                    }
+                    suppressIntermediateSayAndDone(order: "symbolic_shortcut")
+                    resultDict = [
+                        "ok": symResult.ok,
+                        "keys": keys,
+                        "symbolic_shortcut": symbolic.rawValue,
+                        "detail": symResult.detail,
+                        "screen_changed": changed,
+                        "frontmost_app": currentFrontmostApp().name
+                    ]
+                    break
+                }
+
                 await enforceExternalAppFocusBeforeMutation()
+                if keys.contains("+") {
+                    _ = await releaseHeldInputsIfAnyAsync()
+                }
                 let beforeThumb = latestFrame?.thumbnail
                 let pressedOK: Bool
                 if let hook = env.pressKeysAction {
@@ -2732,6 +2831,58 @@ public final class AgentSession {
                     "keys": keys,
                     "screen_changed": changed,
                     "frontmost_app": currentFrontmostApp().name
+                ]
+
+            case "hold":
+                let target = (args["target"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                guard !target.isEmpty else {
+                    resultDict = ["ok": false, "error": "hold 需要指定目标（如 shift / cmd / left / right）"]
+                    break
+                }
+                if guardObj.checkInterrupted() {
+                    resultDict = [
+                        "ok": false,
+                        "interrupted": true,
+                        "reason": guardObj.interruptReason ?? "用户打断操作"
+                    ]
+                    break
+                }
+                var holdPoint: CGPoint? = nil
+                if args["x"] != nil, args["y"] != nil, let frame = await ensureFrame() {
+                    holdPoint = resolveCoordinatePoint(args: args, frame: frame)
+                }
+                if let pt = holdPoint, isPointInDock(pt) {
+                    resultDict = ["ok": false, "blocked_dock_click": true, "error": "落点位于 macOS Dock 区域，已拦截。"]
+                    break
+                }
+                await enforceExternalAppFocusBeforeMutation()
+                let holdRes: (ok: Bool, detail: String)
+                if let hook = env.holdInput {
+                    holdRes = await hook(target, holdPoint)
+                } else {
+                    holdRes = await DesktopActions.holdInputAsync(target: target, at: holdPoint, guard: guardObj)
+                }
+                resultDict = [
+                    "ok": holdRes.ok,
+                    "target": target,
+                    "detail": holdRes.detail,
+                    "held_inputs": currentHeldInputsDisplayNames()
+                ]
+
+            case "release":
+                let target = ((args["target"] as? String) ?? "all").trimmingCharacters(in: .whitespacesAndNewlines)
+                let relRes: (ok: Bool, releasedCount: Int, detail: String)
+                if let hook = env.releaseInput {
+                    relRes = await hook(target.isEmpty ? "all" : target)
+                } else {
+                    relRes = await DesktopActions.releaseInputAsync(target: target.isEmpty ? "all" : target)
+                }
+                resultDict = [
+                    "ok": relRes.ok,
+                    "target": target.isEmpty ? "all" : target,
+                    "released_count": relRes.releasedCount,
+                    "detail": relRes.detail,
+                    "held_inputs": currentHeldInputsDisplayNames()
                 ]
 
             case "scroll":
@@ -3044,6 +3195,58 @@ public final class AgentSession {
                 state.clearHighlights()
                 resultDict = ["ok": true]
 
+            case "clear":
+                let rawTarget = ((args["target"] as? String) ?? (args["id"] as? String) ?? (args["group"] as? String) ?? "all")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let lower = rawTarget.lowercased()
+                if rawTarget.isEmpty || lower == "all" {
+                    let clearedShapes = state.drawnShapes.count
+                    let clearedLabels = state.floatingLabels.count
+                    state.clearShapes()
+                    state.clearFloatingLabels()
+                    state.clearHighlights()
+                    state.clearCards()
+                    resultDict = [
+                        "ok": true,
+                        "target": "all",
+                        "cleared_shapes": clearedShapes,
+                        "cleared_labels": clearedLabels,
+                        "remaining_shapes": 0,
+                        "remaining_labels": 0
+                    ]
+                } else if lower == "shapes" {
+                    let clearedShapes = state.drawnShapes.count
+                    state.clearShapesOnly()
+                    resultDict = [
+                        "ok": true,
+                        "target": "shapes",
+                        "cleared_shapes": clearedShapes,
+                        "remaining_shapes": 0,
+                        "remaining_labels": state.floatingLabels.count
+                    ]
+                } else if lower == "labels" {
+                    let clearedLabels = state.floatingLabels.count
+                    state.clearFloatingLabels()
+                    resultDict = [
+                        "ok": true,
+                        "target": "labels",
+                        "cleared_labels": clearedLabels,
+                        "remaining_shapes": state.drawnShapes.count,
+                        "remaining_labels": 0
+                    ]
+                } else {
+                    let removedLabel = state.removeFloatingLabel(id: rawTarget)
+                    let removedShapes = state.clearShapes(matching: rawTarget)
+                    resultDict = [
+                        "ok": true,
+                        "target": rawTarget,
+                        "removed_label": removedLabel,
+                        "removed_shapes": removedShapes,
+                        "remaining_shapes": state.drawnShapes.count,
+                        "remaining_labels": state.floatingLabels.count
+                    ]
+                }
+
             case "clear_annotations":
                 state.clearHighlights()
                 state.clearShapes()
@@ -3070,6 +3273,11 @@ public final class AgentSession {
                     return nil
                 }()
                 let trackArg = args["track_face"] as? Bool
+                let refSize: CGSize? = latestFrame.flatMap { frame in
+                    let w = frame.geometry.imageWidth
+                    let h = frame.geometry.imageHeight
+                    return (w > 0 && h > 0) ? CGSize(width: w, height: h) : nil
+                }
                 if let saved = state.upsertFloatingLabel(
                     id: rawID,
                     text: textArg,
@@ -3077,7 +3285,8 @@ public final class AgentSession {
                     y: yArg,
                     color: colorArg,
                     size: sizeArg,
-                    trackFace: trackArg
+                    trackFace: trackArg,
+                    referenceSize: refSize
                 ) {
                     resultDict = [
                         "ok": true,
@@ -3091,7 +3300,7 @@ public final class AgentSession {
                         "label_count": state.floatingLabels.count
                     ]
                 } else {
-                    resultDict = ["ok": false, "error": "label 需要有效的 id（例如 label ethan 0.5 0.25 \"Ethan\" track=face）"]
+                    resultDict = ["ok": false, "error": "label 需要有效的 id（例如 label ethan 650 205 \"Ethan\" track=face）"]
                 }
 
             case "clear_labels":
@@ -3182,6 +3391,12 @@ public final class AgentSession {
                         if !shape.label.isEmpty {
                             payload["label"] = shape.label
                         }
+                        if let g = shape.group, !g.isEmpty {
+                            payload["group"] = g
+                        }
+                        if let sid = shape.shapeID, !sid.isEmpty {
+                            payload["id"] = sid
+                        }
                         if let c = shape.center {
                             payload["center_x"] = Int(c.x.rounded())
                             payload["center_y"] = Int(c.y.rounded())
@@ -3212,6 +3427,44 @@ public final class AgentSession {
                     }
                 }
 
+            case "move_shapes":
+                let dx: Double = {
+                    if let n = args["dx"] as? NSNumber { return n.doubleValue }
+                    if let s = args["dx"] as? String, let v = Double(s) { return v }
+                    return 0.0
+                }()
+                let dy: Double = {
+                    if let n = args["dy"] as? NSNumber { return n.doubleValue }
+                    if let s = args["dy"] as? String, let v = Double(s) { return v }
+                    return 0.0
+                }()
+                let groupArg = ((args["group"] as? String) ?? (args["id"] as? String))?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let group = (groupArg?.isEmpty == false) ? groupArg : nil
+                let displayGeometry = currentDisplayGeometry()
+                let movedCount = state.moveShapes(
+                    dx: CGFloat(dx),
+                    dy: CGFloat(dy),
+                    group: group,
+                    displayGeometry: displayGeometry
+                )
+                if movedCount > 0 {
+                    var res: [String: Any] = [
+                        "ok": true,
+                        "moved_count": movedCount,
+                        "dx": dx,
+                        "dy": dy,
+                        "shape_count": state.drawnShapes.count
+                    ]
+                    if let group { res["group"] = group }
+                    resultDict = res
+                } else {
+                    resultDict = [
+                        "ok": false,
+                        "error": group.map { "no drawn shapes matching group/id '\($0)'" } ?? "no drawn shapes on canvas to move",
+                        "moved_count": 0
+                    ]
+                }
+
             case "scale_shapes":
                 let factor: Double = {
                     if let n = args["factor"] as? NSNumber { return n.doubleValue }
@@ -3230,9 +3483,11 @@ public final class AgentSession {
                     if let s = args["dy"] as? String, let v = Double(s) { return v }
                     return 0.0
                 }()
+                let groupArg = ((args["group"] as? String) ?? (args["id"] as? String))?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let group = (groupArg?.isEmpty == false) ? groupArg : nil
                 let displayGeometry = currentDisplayGeometry()
-                if let scaled = state.scaleShapes(factor: factor, dx: dx, dy: dy, displayGeometry: displayGeometry) {
-                    resultDict = [
+                if let scaled = state.scaleShapes(factor: factor, dx: dx, dy: dy, group: group, displayGeometry: displayGeometry) {
+                    var res: [String: Any] = [
                         "ok": true,
                         "shape_count": scaled.shapes.count,
                         "applied_factor": Double(scaled.appliedFactor),
@@ -3243,10 +3498,12 @@ public final class AgentSession {
                             "height": Int(scaled.newBounds.height.rounded())
                         ]
                     ]
+                    if let group { res["group"] = group }
+                    resultDict = res
                 } else {
                     resultDict = [
                         "ok": false,
-                        "error": "no drawn shapes on canvas to scale",
+                        "error": group.map { "no drawn shapes matching group/id '\($0)'" } ?? "no drawn shapes on canvas to scale",
                         "shape_count": 0
                     ]
                 }
@@ -3473,6 +3730,17 @@ public final class AgentSession {
         let postFront = resolveFrontmostApp()
         let frontName = (resultDict["frontmost_app"] as? String) ?? postFront.name
 
+        // P0-6: When `click` visibly changed the screen (and batch has no terminal `type_submit`),
+        // treat this turn as an observation/navigation turn: suppress any same-turn `say`/`done`
+        // and force continuation with the fresh post-click screenshot.
+        if name == "click", ok, logScreenChanged == true, !wireState.hasTerminalSubmit {
+            wireState.observed = true
+            if !wireState.observedTools.contains("click") {
+                wireState.observedTools.append("click")
+            }
+            suppressIntermediateSayAndDone(order: "click_screen_changed")
+        }
+
         // Persist at most ONE shared post-step JPEG asynchronously (reused by ScreenHistoryArchive with zero duplicate write).
         let sharedPostFrameURL: URL?
         if let jpeg = attachedJPEG, !jpeg.isEmpty {
@@ -3694,6 +3962,8 @@ public final class AgentSession {
         case "type_text": return "输入文本…"
         case "press_keys": return "快捷键 \(args["keys"] as? String ?? "")"
         case "hover": return "悬停鼠标指针"
+        case "hold": return "按住 \(args["target"] as? String ?? "")"
+        case "release": return "释放按键"
         case "read_clipboard": return "读取剪贴板…"
         case "write_clipboard": return "写入剪贴板…"
         case "list_windows": return "列举当前窗口…"
@@ -3703,10 +3973,12 @@ public final class AgentSession {
         case "style_answer": return "调整输出样式"
         case "label": return "标注浮动标签"
         case "clear_labels": return "清除浮动标签"
+        case "clear": return "清除屏幕内容"
         case "highlight": return "标注屏幕区域"
         case "draw_shape":
             let shapeName = (args["shape"] as? String) ?? "图形"
             return "绘制 \(shapeName)"
+        case "move_shapes": return "移动屏幕图形"
         case "scale_shapes": return "缩放屏幕图形"
         case "undo_shape": return "撤销上一笔画"
         case "clear_shapes": return "清除屏幕图形"
