@@ -43,12 +43,20 @@ public struct InkText: Equatable, Identifiable, Sendable {
     public var anchor: CGPoint
     public var text: String
     public var color: String?
+    public var fontSize: CGFloat?
 
-    public init(id: UUID = UUID(), anchor: CGPoint, text: String, color: String? = nil) {
+    public init(
+        id: UUID = UUID(),
+        anchor: CGPoint,
+        text: String,
+        color: String? = nil,
+        fontSize: CGFloat? = nil
+    ) {
         self.id = id
         self.anchor = anchor
         self.text = text
         self.color = color
+        self.fontSize = fontSize
     }
 }
 
@@ -216,7 +224,12 @@ public final class InkLayer: @unchecked Sendable {
         } else {
             anchor = CGPoint(x: pictureSize.width * 0.5, y: pictureSize.height * 0.85)
         }
-        let entry = InkText(anchor: anchor, text: txt, color: cmd.color)
+        let entry = InkText(
+            anchor: anchor,
+            text: txt,
+            color: cmd.color,
+            fontSize: cmd.size.map { CGFloat($0) }
+        )
         texts.append(entry)
         return "Rendered text1: \(txt)"
     }

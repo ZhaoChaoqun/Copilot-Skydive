@@ -445,7 +445,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         let cases: [(kind: SkydiveAppEvent.Command.Kind, line: String, json: String)] = [
             // Pointer / Mouse (5)
             (.move, "move 420,280 balanced", #"{"command":"move","point":{"x":420,"y":280},"speed":"balanced"}"#),
-            (.click, "click right 420,280 2", #"{"command":"click","button":"right","point":{"x":420,"y":280},"count":2}"#),
+            (.click, "click right 2", #"{"command":"click","button":"right","count":2}"#),
             (.drag, "drag 100,120 300,260 left 900", #"{"command":"drag","from":{"x":100,"y":120},"to":{"x":300,"y":260},"button":"left","speed":900}"#),
             (.scroll, "scroll -120,40", #"{"command":"scroll","dy":-120,"dx":40}"#),
             (.angle, "angle 45", #"{"command":"angle","angle":45}"#),

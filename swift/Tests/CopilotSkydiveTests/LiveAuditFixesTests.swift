@@ -1,0 +1,494 @@
+import CoreGraphics
+import Foundation
+import XCTest
+@testable import CopilotSkydive
+
+/// Regression tests covering all fixes from the 9-turn live voice audit:
+/// 1. 5 overlay / canvas / ink sync gaps + color / fill opacity
+/// 2. Batch-end `sleep`/`wait` fresh capture + generic app-agnostic `EarlyExitWaitDetector`
+/// 3. Multi-line CJK answer pill measurement buffer
+/// 4. Strict `move`/`click` decoupling, System Prompt hygiene, and barge-in `turn.end`
+final class LiveAuditFixesTests: XCTestCase {
+
+    // MARK: - Helpers
+
+    private final class LockedBox<Value>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var _value: Value
+
+        init(_ value: Value) {
+            self._value = value
+        }
+
+        var value: Value {
+            get { lock.withLock { _value } }
+            set { lock.withLock { _value = newValue } }
+        }
+
+        @discardableResult
+        func mutate<R>(_ body: (inout Value) -> R) -> R {
+            lock.withLock { body(&_value) }
+        }
+    }
+
+    private func makeFrame(
+        imageWidth: Int = 1280,
+        imageHeight: Int = 800,
+        screenWidth: Double = 1920,
+        screenHeight: Double = 1200,
+        markerByte: UInt8 = 0xAA
+    ) throws -> CapturedFrame {
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil,
+            width: 8,
+            height: 8,
+            bitsPerComponent: 8,
+            bytesPerRow: 32,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ), let img = ctx.makeImage() else {
+            throw NSError(domain: "LiveAuditFixesTests", code: 1)
+        }
+        let geometry = DisplayGeometry(
+            displayID: 1,
+            originX: 0,
+            originY: 0,
+            screenWidth: screenWidth,
+            screenHeight: screenHeight,
+            imageWidth: imageWidth,
+            imageHeight: imageHeight,
+            backingScaleFactor: 2.0
+        )
+        let jpeg = Data([0xFF, 0xD8, markerByte, 0xFF, 0xD9])
+        return CapturedFrame(
+            cgImage: img,
+            jpegData: jpeg,
+            geometry: geometry,
+            thumbnail: [UInt8](repeating: markerByte, count: 640),
+            capturedAt: CFAbsoluteTimeGetCurrent()
+        )
+    }
+
+    private func waitUntil(
+        timeout: TimeInterval = 2.0,
+        condition: @escaping @Sendable () async -> Bool
+    ) async -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if await condition() { return true }
+            try? await Task.sleep(nanoseconds: 15_000_000)
+        }
+        return await condition()
+    }
+
+    private actor StubTransport: RealtimeTransport {
+        private var handler: (@Sendable (RealtimeEvent) -> Void)?
+        private var isConnected = true
+        private(set) var sentBatches: [(text: String, images: [ScreenImageAttachment])] = []
+
+        func setEventHandler(_ handler: @escaping @Sendable (RealtimeEvent) -> Void) async {
+            self.handler = handler
+        }
+        func connect() async throws { isConnected = true }
+        func disconnect() async { isConnected = false }
+        func connected() async -> Bool { isConnected }
+        func appendAudioPCM16(_ pcmData: Data) async {}
+        func sendUserText(_ text: String, attachedJPEG: Data?, triggerResponse: Bool) async throws {
+            let images = attachedJPEG.map { [ScreenImageAttachment(jpegData: $0)] } ?? []
+            sentBatches.append((text, images))
+        }
+        func sendUserText(
+            _ text: String,
+            attachedImages: [ScreenImageAttachment],
+            triggerResponse: Bool
+        ) async throws {
+            sentBatches.append((text, attachedImages))
+        }
+        func sendScreenAttachment(_ jpeg: Data, caption: String) async throws {}
+        func createResponse() async throws {}
+        func cancelResponse() async {}
+    }
+
+    // MARK: - 1. Overlay / Canvas / Ink Sync & Color Distinctness
+
+    @MainActor
+    func testOverlayCanvasInkSyncFixesAllFiveGapsAndColors() async throws {
+        let state = AppState()
+        let frame = try makeFrame(
+            imageWidth: 1280,
+            imageHeight: 800,
+            screenWidth: 1920,
+            screenHeight: 1200
+        )
+        let cfg = EnvConfig(values: [:])
+        let session = DesktopSession(
+            state: state,
+            config: cfg,
+            realtime: StubTransport(),
+            audio: AudioCaptureEngine(),
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+            actionGate: ActionGate(),
+            captureFrameHook: { _ in frame },
+            audioStartHook: {},
+            postActionSleepHook: { _ in }
+        )
+        // Seed coordinate space (`1280x800` picture -> `1920x1200` screen => scale 1.5x).
+        session.commandExecutor.updateCoordinateSpace(DisplayCoordinateSpace(geometry: frame.geometry))
+        let bounds = DesktopCommandSyntax.PictureBounds(width: 1280, height: 800)
+
+        // 1a. `label` (previously dropped because `d.points.first` was empty while anchor lived in `d.rect.origin`)
+        let labelCmd = try DesktopCommandSyntax.parseCommandLine(
+            #"label 160,120 white style title2 font "Helvetica" emphasized id banner : 你好 Skydive"#,
+            pictureBounds: bounds
+        )
+        _ = try await session.executeCommandForTesting(labelCmd)
+
+        // 1b. `line` (previously dropped because `d.startPoint`/`d.endPoint` were ignored in favor of `d.points`)
+        let lineCmd = try DesktopCommandSyntax.parseCommandLine(
+            "line 100,100,300,200 green width 4 id stem",
+            pictureBounds: bounds
+        )
+        _ = try await session.executeCommandForTesting(lineCmd)
+
+        // 1c. `platter` tint (previously dropped because sync read `d.fillColor` instead of `d.tintColor`)
+        let platterCmd = try DesktopCommandSyntax.parseCommandLine(
+            "platter 100,100,500,300 tint black radius 16 id card",
+            pictureBounds: bounds
+        )
+        _ = try await session.executeCommandForTesting(platterCmd)
+
+        // 1d. `circle` fill opacity & `fill` opacity + distinct `pink` vs `magenta`
+        let pinkCircleCmd = try DesktopCommandSyntax.parseCommandLine(
+            "circle 400,300,40 fill pink stroke magenta id petal",
+            pictureBounds: bounds
+        )
+        _ = try await session.executeCommandForTesting(pinkCircleCmd)
+
+        let fillRectCmd = try DesktopCommandSyntax.parseCommandLine(
+            "fill 50,50,150,150 yellow id swatch",
+            pictureBounds: bounds
+        )
+        _ = try await session.executeCommandForTesting(fillRectCmd)
+
+        // 1e. `canvas` coordinate scaling (picture 200,100..600,400 -> screen 300,150 size 600x450)
+        let canvasCmd = try DesktopCommandSyntax.parseCommandLine(
+            #"canvas open id sketch title "Sketch" 200,100,600,400"#,
+            pictureBounds: bounds
+        )
+        _ = try await session.executeCommandForTesting(canvasCmd)
+
+        // 1f. `ink bg`, `ink pen`, and `ink text1` with fontSize
+        let bgCmd = try DesktopCommandSyntax.parseCommandLine("bg on white", pictureBounds: bounds)
+        let penCmd = try DesktopCommandSyntax.parseCommandLine("pen red 5 240,160 320,220 420,200", pictureBounds: bounds)
+        let text1Cmd = try DesktopCommandSyntax.parseCommandLine("text1 black 26 260,340:画布笔记", pictureBounds: bounds)
+        _ = try await session.executeCommandForTesting(bgCmd)
+        _ = try await session.executeCommandForTesting(penCmd)
+        _ = try await session.executeCommandForTesting(text1Cmd)
+
+        // Allow MainActor sync tasks to settle.
+        let synced = await waitUntil {
+            await MainActor.run {
+                state.floatingLabels.contains(where: { $0.id == "banner" })
+                    && state.drawnShapes.contains(where: { $0.shapeID == "stem" })
+                    && state.glassPlatters.contains(where: { $0.id == "card" })
+                    && state.floatingCanvases.contains(where: { $0.id == "sketch" })
+                    && state.inkBackgroundOn
+                    && state.floatingLabels.contains(where: { $0.id.hasPrefix("ink_text_") })
+            }
+        }
+        XCTAssertTrue(synced, "All overlay, canvas, and ink elements must sync to AppState")
+
+        // Verify label fields
+        let banner = try XCTUnwrap(state.floatingLabels.first(where: { $0.id == "banner" }))
+        XCTAssertEqual(banner.text, "你好 Skydive")
+        XCTAssertEqual(banner.x, 160.0 / 1280.0, accuracy: 0.001)
+        XCTAssertEqual(banner.y, 120.0 / 800.0, accuracy: 0.001)
+        XCTAssertEqual(banner.color, "white")
+        XCTAssertEqual(banner.fontName, "Helvetica")
+        XCTAssertTrue(banner.anchorTopLeft)
+
+        // Verify line endpoints scaled by 1.5x
+        let stem = try XCTUnwrap(state.drawnShapes.first(where: { $0.shapeID == "stem" }))
+        XCTAssertEqual(stem.kind, .line)
+        XCTAssertEqual(stem.startPoint?.x ?? -1, 150.0, accuracy: 0.5)
+        XCTAssertEqual(stem.startPoint?.y ?? -1, 150.0, accuracy: 0.5)
+        XCTAssertEqual(stem.endPoint?.x ?? -1, 450.0, accuracy: 0.5)
+        XCTAssertEqual(stem.endPoint?.y ?? -1, 300.0, accuracy: 0.5)
+
+        // Verify platter tint
+        let card = try XCTUnwrap(state.glassPlatters.first(where: { $0.id == "card" }))
+        XCTAssertEqual(card.tint, DrawnShapeColor.parse("black"))
+
+        // Verify circle fillOpacity & pink != magenta
+        let petal = try XCTUnwrap(state.drawnShapes.first(where: { $0.shapeID == "petal" }))
+        XCTAssertEqual(petal.fillOpacity, 0.55, accuracy: 0.01)
+        XCTAssertNotEqual(DrawnShapeColor.parse("pink"), DrawnShapeColor.parse("magenta"))
+        XCTAssertEqual(petal.fillColor, DrawnShapeColor.parse("pink"))
+        XCTAssertEqual(petal.color, DrawnShapeColor.parse("magenta"))
+
+        // Verify fill rect opacity
+        let swatch = try XCTUnwrap(state.drawnShapes.first(where: { $0.shapeID == "swatch" }))
+        XCTAssertEqual(swatch.fillOpacity, 0.85, accuracy: 0.01)
+
+        // Verify canvas screen rect scaled 1.5x from picture pixels
+        let sketch = try XCTUnwrap(state.floatingCanvases.first(where: { $0.id == "sketch" }))
+        XCTAssertEqual(sketch.screenRect.origin.x, 300.0, accuracy: 0.5)
+        XCTAssertEqual(sketch.screenRect.origin.y, 150.0, accuracy: 0.5)
+        XCTAssertEqual(sketch.screenRect.width, 600.0, accuracy: 0.5)
+        XCTAssertEqual(sketch.screenRect.height, 450.0, accuracy: 0.5)
+
+        // Verify ink bg targets active `sketch` canvas, ink stroke & text1 synced with fontSize
+        XCTAssertTrue(state.inkBackgroundOn)
+        XCTAssertEqual(state.inkBackgroundColor, DrawnShapeColor.parse("white"))
+        XCTAssertEqual(state.inkBackgroundCanvasID, "sketch")
+
+        let inkStroke = try XCTUnwrap(state.drawnShapes.first(where: { ($0.shapeID ?? "").hasPrefix("ink_") }))
+        XCTAssertEqual(inkStroke.canvasID, "sketch")
+        XCTAssertEqual(inkStroke.points?.count, 3)
+
+        let inkText = try XCTUnwrap(state.floatingLabels.first(where: { $0.id.hasPrefix("ink_text_") }))
+        XCTAssertEqual(inkText.text, "画布笔记")
+        XCTAssertEqual(inkText.fontSize, 26.0, accuracy: 0.5)
+        XCTAssertEqual(inkText.canvasID, "sketch")
+
+        // Verify a subsequent drawing command does NOT wipe active ink strokes/texts/bg
+        let boxCmd = try DesktopCommandSyntax.parseCommandLine("box 10,10,90,90 blue id after_ink", pictureBounds: bounds)
+        _ = try await session.executeCommandForTesting(boxCmd)
+        let preserved = await waitUntil {
+            await MainActor.run {
+                state.drawnShapes.contains(where: { $0.shapeID == "after_ink" })
+                    && state.drawnShapes.contains(where: { ($0.shapeID ?? "").hasPrefix("ink_") })
+                    && state.floatingLabels.contains(where: { $0.id.hasPrefix("ink_text_") })
+                    && state.inkBackgroundOn
+            }
+        }
+        XCTAssertTrue(preserved, "Drawing sync must preserve active ink strokes, texts, and background")
+
+        // Verify `annotations.clear` resets both overlay drawings and ink layer
+        let clearCmd = try DesktopCommandSyntax.parseCommandLine("clear", pictureBounds: bounds)
+        _ = try await session.executeCommandForTesting(clearCmd)
+        let cleared = await waitUntil {
+            await MainActor.run {
+                state.drawnShapes.isEmpty && state.floatingLabels.isEmpty && !state.inkBackgroundOn
+            }
+        }
+        XCTAssertTrue(cleared, "annotations.clear must clear drawings and reset ink state")
+    }
+
+    func testFloatingCanvasWindowAllowsCompact200x100Size() {
+        let win = FloatingCanvasWindow(
+            id: "mini",
+            title: "Mini",
+            screenRect: CGRect(x: 100, y: 100, width: 220, height: 120)
+        )
+        XCTAssertEqual(win.screenRect.width, 220, accuracy: 0.1)
+        XCTAssertEqual(win.screenRect.height, 120, accuracy: 0.1)
+    }
+
+    // MARK: - 2. Batch-End `sleep`/`wait` Fresh Capture & Generic Early-Exit Detector
+
+    func testShouldSkipIntermediateCaptureSkipsPreSleepFrame() throws {
+        let pressCmd = try DesktopCommandSyntax.parseCommandLine("press enter")
+        let sleepCmd = try DesktopCommandSyntax.parseCommandLine("sleep 1200")
+        let waitCmd = try DesktopCommandSyntax.parseCommandLine("wait 100.0")
+        XCTAssertTrue(DesktopSession.shouldSkipIntermediateCapture(current: pressCmd, next: sleepCmd))
+        XCTAssertTrue(DesktopSession.shouldSkipIntermediateCapture(current: pressCmd, next: waitCmd))
+        XCTAssertFalse(DesktopSession.shouldSkipIntermediateCapture(current: sleepCmd, next: nil))
+    }
+
+    @MainActor
+    func testBatchEndingInSleepCapturesFreshPostSleepFrameForContinuation() async throws {
+        let initialFrame = try makeFrame(markerByte: 0x11)
+        let postSleepFrame = try makeFrame(markerByte: 0x99)
+        let captureIndex = LockedBox<Int>(0)
+        let sleepObserved = LockedBox<Bool>(false)
+
+        let cfg = EnvConfig(values: [:])
+        let transport = StubTransport()
+        var env = DesktopEnvironment.live
+        env.captureFrame = { _ in
+            let idx = captureIndex.mutate { v -> Int in
+                v += 1
+                return v
+            }
+            return idx == 1 ? initialFrame : postSleepFrame
+        }
+        env.postActionSleep = { _ in
+            sleepObserved.value = true
+        }
+        env.pressKeysAction = { _, _ in true }
+
+        let session = DesktopSession(
+            state: AppState(),
+            config: cfg,
+            realtime: transport,
+            audio: AudioCaptureEngine(),
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+            actionGate: ActionGate(),
+            environment: env
+        )
+
+        session.submitTextPrompt("打开 Notes")
+        let firstSent = await waitUntil { await transport.sentBatches.count == 1 }
+        XCTAssertTrue(firstSent)
+
+        // Emit `press enter` followed immediately by `sleep 1000` at the end of the batch.
+        session.dispatchEventForTesting(.assistantTextDelta("press enter\nsleep 1000\n"))
+        session.dispatchEventForTesting(.responseDone)
+
+        let continuationSent = await waitUntil { await transport.sentBatches.count == 2 }
+        XCTAssertTrue(continuationSent, "Continuation turn should fire after press+sleep batch")
+        XCTAssertTrue(sleepObserved.value)
+
+        // Only 2 captures total: initial turn frame + fresh post-sleep frame (stale pre-sleep frame skipped!).
+        XCTAssertEqual(captureIndex.value, 2, "Pre-sleep capture should be skipped; post-sleep frame must be captured fresh")
+        let batches = await transport.sentBatches
+        let attached = batches[1].images
+        XCTAssertEqual(attached.count, 1)
+        XCTAssertEqual(attached[0].jpegData, postSleepFrame.jpegData, "Continuation must receive the post-sleep fresh frame")
+    }
+
+    func testEarlyExitWaitDetectorIsGenericForStaticAndContinuousMotionUIs() {
+        let baseThumb = [UInt8](repeating: 40, count: 640)
+        let newStaticThumb = [UInt8](repeating: 140, count: 640)
+
+        // Case A: No PID switch and no visual change -> never exits early.
+        var idle = DesktopSession.EarlyExitWaitDetector(baselinePID: 100, baselineThumb: baseThumb)
+        for step in 1...10 {
+            let shouldExit = idle.observe(elapsedMs: Double(step * 100), currentPID: 100, currentThumb: baseThumb)
+            XCTAssertFalse(shouldExit, "Must not exit early when neither PID nor screen changed")
+        }
+
+        // Case B: Static UI app launch (PID switches + screen jumps, then 2 quiet frames -> exits around 400ms).
+        var staticApp = DesktopSession.EarlyExitWaitDetector(baselinePID: 100, baselineThumb: baseThumb)
+        XCTAssertFalse(staticApp.observe(elapsedMs: 100, currentPID: 100, currentThumb: baseThumb))
+        XCTAssertFalse(staticApp.observe(elapsedMs: 200, currentPID: 200, currentThumb: newStaticThumb))
+        XCTAssertFalse(staticApp.observe(elapsedMs: 300, currentPID: 200, currentThumb: newStaticThumb))
+        XCTAssertTrue(staticApp.observe(elapsedMs: 400, currentPID: 200, currentThumb: newStaticThumb))
+
+        // Case C: Continuous-motion UI (e.g., live camera or video — generic, no app-name logic).
+        // Every frame moves by MAD=8 (never <= 2.2), yet stays within steady motion band (<= 18.0).
+        var liveMotion = DesktopSession.EarlyExitWaitDetector(baselinePID: 100, baselineThumb: baseThumb)
+        XCTAssertFalse(liveMotion.observe(elapsedMs: 100, currentPID: 200, currentThumb: [UInt8](repeating: 120, count: 640)))
+        XCTAssertFalse(liveMotion.observe(elapsedMs: 200, currentPID: 200, currentThumb: [UInt8](repeating: 128, count: 640)))
+        XCTAssertFalse(liveMotion.observe(elapsedMs: 300, currentPID: 200, currentThumb: [UInt8](repeating: 120, count: 640)))
+        XCTAssertFalse(liveMotion.observe(elapsedMs: 400, currentPID: 200, currentThumb: [UInt8](repeating: 128, count: 640)))
+        XCTAssertTrue(
+            liveMotion.observe(elapsedMs: 500, currentPID: 200, currentThumb: [UInt8](repeating: 120, count: 640)),
+            "Continuous-motion foreground app must exit early after 400ms grace + steady motion band"
+        )
+    }
+
+    // MARK: - 3. Multi-Line CJK Answer Pill Layout
+
+    func testAnswerPlatterLayoutAddsSafeBuffersForMultiLineCJK() {
+        let shortText = "完成。"
+        let longCJK = "这里是你今天的 5 个待办事项：1. 复盘季度路线图；2. 确认下午三点设计评审；3. 回复邮件并同步进度。"
+
+        let shortSize = AnswerPlatterLayout.measureSize(text: shortText, maxWidth: 460)
+        let longSize = AnswerPlatterLayout.measureSize(text: longCJK, maxWidth: 460)
+
+        XCTAssertLessThanOrEqual(longSize.width, 460)
+        XCTAssertGreaterThan(longSize.height, shortSize.height * 1.5, "Multi-line CJK text must expand vertically with safe buffer")
+    }
+
+    // MARK: - 4. Strict `move`/`click` Decoupling, Prompt Hygiene & Barge-In `turn.end`
+
+    func testClickStrictlyRejectsCoordinatesInReplyAndAppActionJSON() throws {
+        let bounds = DesktopCommandSyntax.PictureBounds(width: 1280, height: 800)
+
+        // Valid coordinate-free click variants
+        let c1 = try DesktopCommandSyntax.parseCommandLine("click", pictureBounds: bounds)
+        XCTAssertEqual(c1.kind, .click)
+        XCTAssertNil(c1.point)
+        XCTAssertEqual(c1.button, .left)
+        XCTAssertEqual(c1.clickCount, 1)
+
+        let c2 = try DesktopCommandSyntax.parseCommandLine("click right 2", pictureBounds: bounds)
+        XCTAssertEqual(c2.kind, .click)
+        XCTAssertNil(c2.point)
+        XCTAssertEqual(c2.button, .right)
+        XCTAssertEqual(c2.clickCount, 2)
+
+        // Invalid coordinate-bearing click variants must fail with clear `move X,Y then click` hint
+        for badLine in ["click 400,300", "click left 400,300", "click right 400,300 2"] {
+            XCTAssertThrowsError(try DesktopCommandSyntax.parseCommandLine(badLine, pictureBounds: bounds)) { err in
+                XCTAssertTrue(err.localizedDescription.contains("move X,Y then click"), "Unexpected error for '\(badLine)': \(err)")
+            }
+        }
+
+        // JSON `appAction` click with coordinates must also be rejected
+        let badJSON = Data(#"{"command":"click","button":"left","point":{"x":400,"y":300}}"#.utf8)
+        XCTAssertThrowsError(try DesktopCommandSyntax.parseAppActionJSON(badJSON, pictureBounds: bounds)) { err in
+            XCTAssertTrue(err.localizedDescription.contains("move X,Y then click"), "Unexpected JSON error: \(err)")
+        }
+    }
+
+    func testSystemPromptEnforcesDecoupledClickPureActionTurnsAndInkToolGuidance() {
+        let prompt = SkydiveSystemPrompt.buildSessionPrompt(
+            config: SkydiveSystemPrompt.SessionConfiguration(
+                pictureWidth: 1280,
+                pictureHeight: 800
+            )
+        )
+        XCTAssertFalse(prompt.contains("click [left|right|middle] [X,Y]"), "Prompt must not advertise coordinates on click")
+        XCTAssertTrue(prompt.contains("always move X,Y then click"))
+        XCTAssertTrue(prompt.contains("NEVER mix progress narration"))
+        XCTAssertTrue(prompt.contains("freehand sketches and drawings"))
+    }
+
+    @MainActor
+    func testBargeInSubmitPromptEmitsInterruptedTurnEnd() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("skydive-bargein-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let eventsFile = tmpDir.appendingPathComponent("events.jsonl")
+        let cfg = EnvConfig(values: [:])
+        let telemetry = TelemetryLogger(
+            config: cfg,
+            enabledOverride: true,
+            keepTextOverride: true,
+            saveScreenshotsOverride: false,
+            eventsFileURL: eventsFile
+        )
+        let frame = try makeFrame()
+        let transport = StubTransport()
+        let session = DesktopSession(
+            state: AppState(),
+            config: cfg,
+            realtime: transport,
+            audio: AudioCaptureEngine(),
+            telemetry: telemetry,
+            actionGate: ActionGate(),
+            captureFrameHook: { _ in frame },
+            audioStartHook: {}
+        )
+
+        // Start turn 1 (leaves turn active waiting for model response).
+        session.submitTextPrompt("第一轮问题")
+        let turn1Sent = await waitUntil { await transport.sentBatches.count == 1 }
+        XCTAssertTrue(turn1Sent)
+
+        // Barge-in with turn 2 before turn 1 completes.
+        session.submitTextPrompt("第二轮打断")
+        let turn2Sent = await waitUntil { await transport.sentBatches.count == 2 }
+        XCTAssertTrue(turn2Sent)
+
+        telemetry.flush()
+        let content = try String(contentsOf: eventsFile, encoding: .utf8)
+        let records: [[String: Any]] = content
+            .split(separator: "\n")
+            .compactMap { line in
+                guard let data = line.data(using: .utf8) else { return nil }
+                return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+            }
+        let turnEnd = records.first { ($0["name"] as? String) == "turn.end" }
+        XCTAssertNotNil(turnEnd, "Barge-in must emit turn.end for the interrupted turn")
+        XCTAssertEqual(turnEnd?["turn"] as? Int, 1)
+        XCTAssertEqual(turnEnd?["status"] as? String, "interrupted")
+        XCTAssertEqual(turnEnd?["interrupted"] as? Bool, true)
+    }
+}

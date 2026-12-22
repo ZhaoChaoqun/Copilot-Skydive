@@ -685,6 +685,16 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
         return Double(sum) / Double(a.count)
     }
 
+    /// Samples a lightweight 32x20 luma thumbnail directly from the live persistent `SCStream`
+    /// hot frame buffer without triggering JPEG encoding or a new screenshot capture.
+    /// Returns `nil` when no recent stream frame (< 2s old) is available.
+    public func latestStreamThumbnail() -> [UInt8]? {
+        let (pb, ts) = lock.withLock { (latestPixelBuffer, latestTimestamp) }
+        guard let pb, CFAbsoluteTimeGetCurrent() - ts < 2.0 else { return nil }
+        guard let cg = makeCGImage(from: pb) else { return nil }
+        return makeLumaThumbnail(cg, w: 32, h: 20)
+    }
+
     // MARK: - Persistent SCStream
 
     private func ensureStream(for displayID: CGDirectDisplayID) async throws {

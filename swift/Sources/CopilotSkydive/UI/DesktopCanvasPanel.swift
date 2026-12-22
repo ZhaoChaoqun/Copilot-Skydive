@@ -185,7 +185,10 @@ public enum AnswerPlatterLayout {
         )
 
         let fitsSingleLine = !plainText.contains("\n") && ceil(unbounded.width) <= maxTextWidth
-        let widthBuffer: CGFloat = 10
+        // Generous CJK-safe buffer: SwiftUI renders Chinese with PingFang SC whose advance widths and
+        // line heights slightly exceed NSFont.systemFont(design: .rounded) boundingRect estimates.
+        let widthBuffer: CGFloat = 24
+        let heightBuffer: CGFloat = 6
 
         let contentWidth: CGFloat
         let naturalHeight: CGFloat
@@ -195,18 +198,18 @@ public enum AnswerPlatterLayout {
             let rawWidth = ceil(unbounded.width) + padH * 2 + widthBuffer
             contentWidth = min(maxWidth, max(minWidth, rawWidth))
             let lineHeight = max(ceil(unbounded.height), ceil(font.ascender - font.descender + font.leading))
-            naturalHeight = lineHeight + padV * 2
+            naturalHeight = lineHeight + padV * 2 + heightBuffer
             isSingleLine = true
         } else {
             let constrained = nsText.boundingRect(
-                with: CGSize(width: maxTextWidth, height: CGFloat.greatestFiniteMagnitude),
+                with: CGSize(width: max(40, maxTextWidth - 8), height: CGFloat.greatestFiniteMagnitude),
                 options: [.usesLineFragmentOrigin, .usesFontLeading],
                 attributes: attrs
             )
             let rawWidth = ceil(constrained.width) + padH * 2 + widthBuffer
             contentWidth = min(maxWidth, max(minWidth, rawWidth))
-            naturalHeight = ceil(constrained.height) + padV * 2
-            isSingleLine = !plainText.contains("\n") && naturalHeight <= (fontSize * 1.95 + padV * 2)
+            naturalHeight = ceil(constrained.height) + padV * 2 + heightBuffer
+            isSingleLine = !plainText.contains("\n") && naturalHeight <= (fontSize * 1.95 + padV * 2 + heightBuffer)
         }
 
         let needsScroll = naturalHeight > maxHeight
@@ -852,10 +855,16 @@ public final class DesktopCanvasPanelController {
                 bold: state.answerBold,
                 isStreaming: state.isStreamingAnswer
             )
-            measuredAnswerContentSize = CGSize(width: preMeasured.width, height: preMeasured.height)
+            let previousSize = measuredAnswerContentSize
+            let nextSize = CGSize(width: preMeasured.width, height: preMeasured.height)
+            measuredAnswerContentSize = nextSize
 
             let wasVisible = answerPlatterPanel.isVisible
-            layoutAnswerPanel(animated: animated && wasVisible)
+            // Avoid animated NSPanel frame lag while streaming or growing so the dark pill never clips
+            // newly wrapped multi-line CJK text.
+            let isGrowing = nextSize.width > previousSize.width + 1 || nextSize.height > previousSize.height + 1
+            let shouldAnimateFrame = animated && wasVisible && !state.isStreamingAnswer && !isGrowing
+            layoutAnswerPanel(animated: shouldAnimateFrame)
             if !wasVisible {
                 autoDismissToken &+= 1
                 answerPlatterPanel.alphaValue = 1.0
@@ -897,9 +906,10 @@ public final class DesktopCanvasPanelController {
                 || abs(clampedH - measuredAnswerContentSize.height) > 1.5 else {
             return
         }
+        let isGrowing = clampedW > measuredAnswerContentSize.width + 1 || clampedH > measuredAnswerContentSize.height + 1
         measuredAnswerContentSize = CGSize(width: clampedW, height: clampedH)
         if shouldShowAnswerPlatter() {
-            layoutAnswerPanel(animated: answerPlatterPanel.isVisible)
+            layoutAnswerPanel(animated: answerPlatterPanel.isVisible && !state.isStreamingAnswer && !isGrowing)
         }
     }
 
@@ -1481,7 +1491,13 @@ private struct InkOverlayCanvasView: View {
         let desktopShapes = state.visibleDesktopShapes
         let desktopLabels = state.visibleDesktopLabels
         ZStack(alignment: .topLeading) {
-            Color.clear
+            if state.inkBackgroundOn && state.inkBackgroundCanvasID == nil {
+                (state.inkBackgroundColor?.swiftUIColor ?? Color(red: 0.06, green: 0.07, blue: 0.09))
+                    .opacity(0.88)
+                    .ignoresSafeArea()
+            } else {
+                Color.clear
+            }
 
             // Drawn ink shapes group + transient dashed marching-ants marquee during `scale_shapes` / `move_shapes` / `paste_shapes`
             ZStack(alignment: .topLeading) {
@@ -1606,20 +1622,41 @@ private struct FloatingLabelBadgeView: View {
 
         let rawX = CGFloat(label.x) * canvasSize.width
         let rawY = CGFloat(label.y) * canvasSize.height
-        let clampedX = clampToDesktopInsets
-            ? min(max(44, rawX), max(44, canvasSize.width - 44))
-            : min(max(24, rawX), max(24, canvasSize.width - 24))
-        let clampedY = clampToDesktopInsets
-            ? min(max(42, rawY), max(42, canvasSize.height - 24))
-            : min(max(20, rawY), max(20, canvasSize.height - 20))
+        let clampedX: CGFloat = {
+            if label.anchorTopLeft {
+                return clampToDesktopInsets
+                    ? min(max(12, rawX), max(12, canvasSize.width - 48))
+                    : min(max(8, rawX), max(8, canvasSize.width - 36))
+            }
+            return clampToDesktopInsets
+                ? min(max(44, rawX), max(44, canvasSize.width - 44))
+                : min(max(24, rawX), max(24, canvasSize.width - 24))
+        }()
+        let clampedY: CGFloat = {
+            if label.anchorTopLeft {
+                return clampToDesktopInsets
+                    ? min(max(12, rawY), max(12, canvasSize.height - 28))
+                    : min(max(8, rawY), max(8, canvasSize.height - 24))
+            }
+            return clampToDesktopInsets
+                ? min(max(42, rawY), max(42, canvasSize.height - 24))
+                : min(max(20, rawY), max(20, canvasSize.height - 20))
+        }()
+
+        let resolvedFont: Font = {
+            if let customName = label.fontName, !customName.isEmpty {
+                return .custom(customName, size: label.fontSize).weight(resolvedFontWeight)
+            }
+            return .system(size: label.fontSize, weight: resolvedFontWeight, design: .default)
+        }()
 
         let richText = SFSymbolRichText.renderText(label.text)
-            .font(.system(size: label.fontSize, weight: resolvedFontWeight, design: .default))
+            .font(resolvedFont)
             .foregroundStyle(textColor)
             .lineLimit(3)
-            .multilineTextAlignment(.center)
+            .multilineTextAlignment(label.anchorTopLeft ? .leading : .center)
 
-        Group {
+        let badge = Group {
             switch label.backing {
             case .off:
                 richText
@@ -1669,7 +1706,14 @@ private struct FloatingLabelBadgeView: View {
             }
         }
         .fixedSize()
-        .position(x: clampedX, y: clampedY)
+
+        Group {
+            if label.anchorTopLeft {
+                badge.offset(x: clampedX, y: clampedY)
+            } else {
+                badge.position(x: clampedX, y: clampedY)
+            }
+        }
         .animation(.spring(response: 0.26, dampingFraction: 0.82), value: label.fontSize)
         .animation(.spring(response: 0.26, dampingFraction: 0.82), value: label.color)
         .animation(.spring(response: 0.22, dampingFraction: 0.84), value: label.text)
@@ -2516,7 +2560,6 @@ private struct AnswerPlatterRootView: View {
             .animation(springAnim, value: state.answerFontSize)
             .animation(springAnim, value: state.answerTextColor)
             .animation(springAnim, value: state.answerBold)
-            .animation(springAnim, value: state.streamingAnswer)
             .onHover { hovering in
                 isHoveringPlatter = hovering
                 onHoverChanged(hovering)
@@ -2827,19 +2870,39 @@ private struct GlassPlatterPanelView: View {
         let palette = GlassPalette(colorScheme)
         let platter = state.glassPlatters.first(where: { $0.id == platterID })
         let radius = platter?.cornerRadius ?? 22.0
-        let nsTint: NSColor? = platter?.tint.map {
-            NSColor(calibratedRed: $0.red, green: $0.green, blue: $0.blue, alpha: max(0.18, min(0.55, $0.alpha * 0.34)))
+        let nsTint: NSColor? = platter?.tint.map { t in
+            let luma = 0.2126 * t.red + 0.7152 * t.green + 0.0722 * t.blue
+            let alpha = luma < 0.25
+                ? max(0.55, min(0.84, t.alpha * 0.76))
+                : max(0.18, min(0.55, t.alpha * 0.34))
+            return NSColor(calibratedRed: t.red, green: t.green, blue: t.blue, alpha: alpha)
+        }
+        let darkVeilColor: Color? = platter?.tint.flatMap { t in
+            let luma = 0.2126 * t.red + 0.7152 * t.green + 0.0722 * t.blue
+            guard luma < 0.25 else { return nil }
+            return Color(red: t.red, green: t.green, blue: t.blue).opacity(0.76)
         }
 
         ZStack(alignment: .topTrailing) {
-            Color.clear
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .skydiveLiquidGlass(
-                    cornerRadius: radius,
-                    tint: nsTint,
-                    clearStyle: false,
-                    interactive: true
-                )
+            ZStack {
+                Color.clear
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .skydiveLiquidGlass(
+                        cornerRadius: radius,
+                        tint: nsTint,
+                        clearStyle: false,
+                        interactive: true
+                    )
+                if let darkVeilColor {
+                    RoundedRectangle(cornerRadius: radius, style: .continuous)
+                        .fill(darkVeilColor)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: radius, style: .continuous)
+                                .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.85)
+                        )
+                        .allowsHitTesting(false)
+                }
+            }
 
             Button(action: onClose) {
                 ZStack {
@@ -2895,16 +2958,31 @@ private struct FloatingCanvasWindowView: View {
         let shapes = state.shapes(forCanvas: canvasID)
         let labels = state.labels(forCanvas: canvasID)
         let size = geometry.panelFrame.size
+        let hasInkBG = state.inkBackgroundOn
+            && state.inkBackgroundCanvasID?.lowercased() == canvasID.lowercased()
+        let inkBGColor = state.inkBackgroundColor ?? DrawnShapeColor(name: "black", red: 0.06, green: 0.07, blue: 0.09)
+        let inkBGIsDark = hasInkBG && (0.2126 * inkBGColor.red + 0.7152 * inkBGColor.green + 0.0722 * inkBGColor.blue) < 0.40
 
         ZStack(alignment: .topLeading) {
-            Color.clear
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .skydiveLiquidGlass(
-                    cornerRadius: 20,
-                    tint: nil,
-                    clearStyle: true,
-                    interactive: true
-                )
+            ZStack {
+                Color.clear
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .skydiveLiquidGlass(
+                        cornerRadius: 20,
+                        tint: nil,
+                        clearStyle: true,
+                        interactive: true
+                    )
+                if hasInkBG {
+                    RoundedRectangle(cornerRadius: 20, style: .continuous)
+                        .fill(inkBGColor.swiftUIColor.opacity(0.92))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                                .strokeBorder(Color.white.opacity(inkBGIsDark ? 0.14 : 0.20), lineWidth: 0.85)
+                        )
+                        .allowsHitTesting(false)
+                }
+            }
 
             // Isolated board drawings & labels
             ZStack(alignment: .topLeading) {
@@ -2934,7 +3012,7 @@ private struct FloatingCanvasWindowView: View {
                     .foregroundStyle(palette.accentBlue)
                 Text(title)
                     .font(.system(size: 12, weight: .semibold, design: .rounded))
-                    .foregroundStyle(palette.primaryText)
+                    .foregroundStyle(inkBGIsDark ? Color.white.opacity(0.92) : palette.primaryText)
                     .lineLimit(1)
                 Spacer()
                 if !shapes.isEmpty || !labels.isEmpty {
