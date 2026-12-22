@@ -2850,6 +2850,23 @@ public final class AgentSession {
                 await enforceExternalAppFocusBeforeMutation()
                 if keys.contains("+") {
                     _ = await releaseHeldInputsIfAnyAsync()
+                } else {
+                    if let heldErr = DesktopActions.validatePressKeysAgainstHeldInputs(keys) {
+                        resultDict = [
+                            "ok": false,
+                            "error": heldErr
+                        ]
+                        break
+                    }
+                    if env.heldInputsSnapshot != nil,
+                       let parsedTarget = DesktopActions.parseHoldTarget(keys),
+                       currentHeldInputsDisplayNames().contains(parsedTarget.displayName) {
+                        resultDict = [
+                            "ok": false,
+                            "error": "\(keys.trimmingCharacters(in: .whitespacesAndNewlines)) is already held. Use release before tapping it."
+                        ]
+                        break
+                    }
                 }
                 let beforeThumb = latestFrame?.thumbnail
                 let pressedOK: Bool
@@ -2934,17 +2951,25 @@ public final class AgentSession {
                 resultDict = holdResult
 
             case "release":
-                let target = ((args["target"] as? String) ?? "all").trimmingCharacters(in: .whitespacesAndNewlines)
+                let unexpectedArgs = ((args["unexpected_args"] as? String) ?? (args["target"] as? String) ?? "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                guard unexpectedArgs.isEmpty else {
+                    resultDict = [
+                        "ok": false,
+                        "error": "release takes no arguments and clears all holds."
+                    ]
+                    break
+                }
                 let beforeThumb = latestFrame?.thumbnail
                 let relRes: (ok: Bool, releasedCount: Int, detail: String)
                 if let hook = env.releaseInput {
-                    relRes = await hook(target.isEmpty ? "all" : target)
+                    relRes = await hook("all")
                 } else {
-                    relRes = await DesktopActions.releaseInputAsync(target: target.isEmpty ? "all" : target)
+                    let count = await DesktopActions.releaseAllHeldInputsAsync()
+                    relRes = (true, count, "Released \(count) held input(s)")
                 }
                 var releaseResult: [String: Any] = [
                     "ok": relRes.ok,
-                    "target": target.isEmpty ? "all" : target,
                     "released_count": relRes.releasedCount,
                     "detail": relRes.detail,
                     "held_inputs": currentHeldInputsDisplayNames()

@@ -999,15 +999,48 @@ public enum DesktopActions {
         }
     }
 
+    /// Checks whether `chord` attempts to tap a key/modifier that is currently held in `registry`.
+    /// Returns a clear user/model-facing error message when re-entry must be blocked, or `nil` if safe.
+    public static func validatePressKeysAgainstHeldInputs(
+        _ chord: String,
+        registry: HeldInputRegistry = .shared
+    ) -> String? {
+        let trimmed = chord.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if !trimmed.contains("+"), let target = parseHoldTarget(trimmed) {
+            switch target {
+            case .key(let keyCode, _), .modifier(let keyCode, _, _):
+                if registry.contains(target) || registry.isKeyCodeHeld(keyCode) {
+                    return "\(trimmed) is already held. Use release before tapping it."
+                }
+            case .mouseButton:
+                break
+            }
+        }
+        let parsed = parseChord(trimmed)
+        if let keyCode = parsed.keyCode, registry.isKeyCodeHeld(keyCode) {
+            return "\(trimmed) is already held. Use release before tapping it."
+        }
+        return nil
+    }
+
     @discardableResult
     public static func pressKeys(
         _ chord: String,
         repeatCount: Int = 1,
         guard: InterruptGuard? = nil,
-        inputTracker: L2InputTracker = .shared
+        inputTracker: L2InputTracker = .shared,
+        registry: HeldInputRegistry = .shared,
+        postEvents: Bool = true
     ) -> Bool {
+        if validatePressKeysAgainstHeldInputs(chord, registry: registry) != nil {
+            return false
+        }
         let parsed = parseChord(chord)
         guard let keyCode = parsed.keyCode else { return true }
+        let heldFlags = registry.activeModifierFlags()
+        let effectiveFlags = parsed.flags.union(heldFlags)
+        let transientFlags = parsed.flags.subtracting(heldFlags)
         let reps = max(1, min(20, repeatCount))
         let source = CGEventSource(stateID: .hidSystemState)
         for _ in 0..<reps {
@@ -1017,18 +1050,26 @@ public enum DesktopActions {
             }
             if let down = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true),
                let up = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false) {
-                down.flags = parsed.flags
-                up.flags = parsed.flags
+                down.flags = effectiveFlags
+                up.flags = effectiveFlags
                 inputTracker.beginL2Commit()
-                inputTracker.recordModifiersDown(parsed.flags)
+                if !transientFlags.isEmpty {
+                    inputTracker.recordModifiersDown(transientFlags)
+                }
                 inputTracker.recordKeyDown(keyCode)
-                down.post(tap: .cghidEventTap)
-                usleep(18_000)
-                up.post(tap: .cghidEventTap)
+                if postEvents {
+                    down.post(tap: .cghidEventTap)
+                    usleep(18_000)
+                    up.post(tap: .cghidEventTap)
+                }
                 inputTracker.recordKeyUp(keyCode)
-                inputTracker.recordModifiersUp(parsed.flags)
+                if !transientFlags.isEmpty {
+                    inputTracker.recordModifiersUp(transientFlags)
+                }
                 inputTracker.endL2Commit()
-                usleep(28_000)
+                if postEvents {
+                    usleep(28_000)
+                }
             }
         }
         return true
@@ -1842,6 +1883,25 @@ public enum DesktopActions {
             return heldOrder
         }
 
+        public func contains(_ target: HeldInputTarget) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return heldOrder.contains(target)
+        }
+
+        public func isKeyCodeHeld(_ keyCode: CGKeyCode) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return heldOrder.contains { item in
+                switch item {
+                case .key(let code, _), .modifier(let code, _, _):
+                    return code == keyCode
+                case .mouseButton:
+                    return false
+                }
+            }
+        }
+
         public func activeModifierFlags() -> CGEventFlags {
             lock.lock()
             defer { lock.unlock() }
@@ -1949,7 +2009,8 @@ public enum DesktopActions {
     }
 
     /// Presses and holds a mouse button (`left`/`right`/`middle`), modifier (`cmd`/`shift`/`opt`/`ctrl`/`fn`),
-    /// or keyboard key until released via `releaseInput(target:)` or `releaseAllHeldInputs()`.
+    /// or keyboard key until released via `releaseAllHeldInputs()`.
+    /// Rejects re-entrant holds when a mouse button or the same key/modifier is already held.
     @discardableResult
     public static func holdInput(
         target: String,
@@ -1957,7 +2018,8 @@ public enum DesktopActions {
         guard: InterruptGuard? = nil,
         inputTracker: L2InputTracker = .shared,
         registry: HeldInputRegistry = .shared,
-        postEvents: Bool = true
+        postEvents: Bool = true,
+        eventObserver: ((_ target: HeldInputTarget) -> Void)? = nil
     ) -> (ok: Bool, detail: String) {
         if `guard`?.checkInterrupted() == true {
             _ = releaseAllHeldInputs(inputTracker: inputTracker, registry: registry, postEvents: postEvents)
@@ -1969,6 +2031,9 @@ public enum DesktopActions {
 
         switch parsed {
         case .mouseButton(let btn):
+            if registry.heldMouseButton() != nil {
+                return (false, "Mouse button is already held.")
+            }
             let resolvedPoint = point ?? (postEvents ? currentCursor() : .zero)
             let (downType, cgBtn): (CGEventType, CGMouseButton) = {
                 switch btn {
@@ -1978,12 +2043,13 @@ public enum DesktopActions {
                 }
             }()
             if postEvents, let explicitPoint = point {
-                move(to: explicitPoint, guard: `guard`)
+                move(to: explicitPoint, guard: `guard`, inputTracker: inputTracker, registry: registry, postEvents: postEvents)
             }
             registry.recordHold(parsed, at: resolvedPoint)
             let activeFlags = registry.activeModifierFlags()
             inputTracker.beginL2Commit()
             inputTracker.recordMouseDown(btn, at: resolvedPoint)
+            eventObserver?(parsed)
             if postEvents,
                let down = CGEvent(mouseEventSource: nil, mouseType: downType, mouseCursorPosition: resolvedPoint, mouseButton: cgBtn) {
                 if !activeFlags.isEmpty {
@@ -1995,12 +2061,16 @@ public enum DesktopActions {
             return (true, "Holding \(parsed.displayName)")
 
         case .modifier(let keyCode, let flagRaw, _):
+            if registry.contains(parsed) || registry.isKeyCodeHeld(keyCode) {
+                return (false, "\(parsed.displayName) is already held. Use release before holding it again.")
+            }
             let flag = CGEventFlags(rawValue: flagRaw)
             registry.recordHold(parsed)
             let activeFlags = registry.activeModifierFlags()
             inputTracker.beginL2Commit()
             inputTracker.recordModifiersDown(flag)
             inputTracker.recordKeyDown(keyCode)
+            eventObserver?(parsed)
             if postEvents {
                 let source = CGEventSource(stateID: .hidSystemState)
                 if let ev = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true) {
@@ -2013,10 +2083,14 @@ public enum DesktopActions {
             return (true, "Holding \(parsed.displayName)")
 
         case .key(let keyCode, _):
+            if registry.contains(parsed) || registry.isKeyCodeHeld(keyCode) {
+                return (false, "\(parsed.displayName) is already held. Use release before holding it again.")
+            }
             registry.recordHold(parsed)
             let activeFlags = registry.activeModifierFlags()
             inputTracker.beginL2Commit()
             inputTracker.recordKeyDown(keyCode)
+            eventObserver?(parsed)
             if postEvents {
                 let source = CGEventSource(stateID: .hidSystemState)
                 if let ev = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true) {

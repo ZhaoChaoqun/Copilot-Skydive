@@ -502,14 +502,13 @@ public struct SkydiveWireStreamParser: Sendable {
     }
 
     private static func parseRelease(rawLine: String, tailTokens: [Token]) -> SkydiveWireCommand? {
-        let parsed = splitFlags(tailTokens, recognizedKeys: ["target", "key", "button"])
         var args: [String: Any] = [:]
-        let rawTarget = parsed.flags["target"] ?? parsed.flags["key"] ?? parsed.flags["button"] ?? parsed.positionals.first?.text
-        if let rawTarget {
-            let trimmed = rawTarget.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty {
-                args["target"] = trimmed
-            }
+        let unexpected = tailTokens
+            .map(\.text)
+            .joined(separator: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if !unexpected.isEmpty {
+            args["unexpected_args"] = unexpected
         }
         return makeTool(rawLine: rawLine, verb: "release", toolName: "release", args: args)
     }
@@ -1638,7 +1637,7 @@ public enum SkydiveWire {
 
         VERBS (ALL coords = 1280x720 pixels x y; click/move take +dx -dy):
         - click x y [right|middle|double] | move x y
-        - hold <key|shift|cmd|opt|ctrl|left|right|middle> [x y] | release [target] (drag: hold left x1 y1 -> move x2 y2 -> release)
+        - hold <key|shift|cmd|opt|ctrl|left|right|middle> [x y] | release (drag: hold left x1 y1 -> move x2 y2 -> release)
         - type "t" [submit] | type_submit "t" | press <k> [repeat] | hotkey <chord|show_desktop|mission_control|space_left|space_right|spotlight>
         - scroll dy=400 [dx at=x,y] (dy>0 down, dy<0 up) | open_app "App" | open_url "url" | focus_window "App" [title index] | wait <ms>
         - read_clipboard | recall_screen list|#<n>|last <n>m [q]
