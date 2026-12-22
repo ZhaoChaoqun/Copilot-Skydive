@@ -107,7 +107,17 @@ public struct ToolExecutionRecord: Codable, Equatable, Sendable {
 @MainActor
 public final class DesktopSession {
     public nonisolated static let fastPostActionSettleNs: UInt64 = 100_000_000
+    public nonisolated static let uiTriggerTransitionSettleNs: UInt64 = 80_000_000
+    public nonisolated static let keyboardPacingSettleNs: UInt64 = 30_000_000
     public nonisolated static let windowTransitionSettleNs: UInt64 = 280_000_000
+    /// Default maximum number of LLM turns per user request (`SKYDIVE_MAX_CONTINUATION_TURNS`; `0` disables the cap).
+    public nonisolated static let defaultMaxContinuationTurns: Int = 60
+    /// Default safety cap on atomic commands executed within a single LLM response batch (`SKYDIVE_MAX_COMMANDS_PER_BATCH`).
+    public nonisolated static let defaultMaxCommandsPerBatch: Int = 100
+    /// Default maximum screenshots sent per continuation turn (`SKYDIVE_MAX_BATCH_SCREENSHOTS`).
+    /// Single final-frame capture keeps vision tokens low and prevents premature KV Prompt Cache churn.
+    public nonisolated static let defaultMaxBatchScreenshots: Int = 1
+    /// Legacy alias retained for existing tests referencing `defaultMaxToolSteps`.
     public nonisolated static let defaultMaxToolSteps: Int = 40
     public nonisolated static let maxBatchScreenshots: Int = 5
 
@@ -173,6 +183,35 @@ public final class DesktopSession {
             return true
         }
         return false
+    }
+
+    /// Lightweight pure-sleep transition pacing between consecutive commands within the same open-loop batch,
+    /// completely decoupled from screen capture:
+    /// - Explicit `sleep`/`wait` or pointer chaining (`move -> click/hold`, `hold -> move`, `move -> release`): `0 ms`.
+    /// - UI triggers (`click` / `hotkey`) followed by another action: `80 ms` so Spotlight, menus, and text inputs
+    ///   finish acquiring focus before keystrokes arrive.
+    /// - Consecutive keyboard commands (`press` / `text`): `30 ms` to prevent web/game key coalescing or drops.
+    public nonisolated static func interCommandSettleNs(
+        previous: SkydiveAppEvent.Command,
+        next: SkydiveAppEvent.Command
+    ) -> UInt64 {
+        if next.kind == .sleep || next.kind == .wait {
+            return 0
+        }
+        if previous.kind == .move && (next.kind == .click || next.kind == .hold || next.kind == .release) {
+            return 0
+        }
+        if previous.kind == .hold && next.kind == .move {
+            return 0
+        }
+        if previous.kind == .click || previous.kind == .hotkey {
+            return uiTriggerTransitionSettleNs
+        }
+        if (previous.kind == .press || previous.kind == .text)
+            && (next.kind == .press || next.kind == .text) {
+            return keyboardPacingSettleNs
+        }
+        return 0
     }
 
     /// 100% generic, app-agnostic early-exit detector for long `sleep` waits (`>= 500ms`).
@@ -389,7 +428,12 @@ public final class DesktopSession {
     private let auth: AuthProvider
     private let realtime: RealtimeTransport
     private let env: DesktopEnvironment
-    private let maxToolSteps: Int
+    /// Maximum LLM turns per user request (`0` = unlimited).
+    private let maxContinuationTurns: Int
+    /// Safety cap on atomic commands executed within a single LLM response batch.
+    private let maxCommandsPerBatch: Int
+    /// Maximum screenshots attached per continuation turn (`1` = single final frame at batch end).
+    private let batchScreenshotLimit: Int
 
     public private(set) var speechOnsetSnapshot: SpeechOnsetSnapshot?
     public private(set) var turnDefaultTargetApp: AppIdentity?
@@ -415,6 +459,7 @@ public final class DesktopSession {
     private var hasActiveTurn = false
     private var isVoiceLiveActive = false
     private var stepCount = 0
+    private var completedModelTurns = 0
     private var turnCommandIndex = 0
     private var transcriptBuffer = ""
     private var latestAssistantReply = ""
@@ -436,7 +481,12 @@ public final class DesktopSession {
         var confirmedSummaries: [String] = []
         var errorDiagnostics: [String] = []
         var executedCommands: [SkydiveAppEvent.Command.Kind] = []
+        var batchExecutedCount: Int = 0
         var batchScreenshots: [BatchScreenshot] = []
+        var lastExecutedCommand: SkydiveAppEvent.Command? = nil
+        var lastExecutedCommandAt: CFAbsoluteTime? = nil
+        var hadPointerCommandInBatch = false
+        var abortedBatchOnError = false
         var dismissedAnnotationInTurn = false
         var stoppedByControlCommand = false
         var hungUpByControlCommand = false
@@ -456,7 +506,12 @@ public final class DesktopSession {
             confirmedSummaries.removeAll()
             errorDiagnostics.removeAll()
             executedCommands.removeAll()
+            batchExecutedCount = 0
             batchScreenshots.removeAll()
+            lastExecutedCommand = nil
+            lastExecutedCommandAt = nil
+            hadPointerCommandInBatch = false
+            abortedBatchOnError = false
             dismissedAnnotationInTurn = false
             stoppedByControlCommand = false
             hungUpByControlCommand = false
@@ -497,12 +552,18 @@ public final class DesktopSession {
         actionGate: ActionGate = .shared,
         screenHistory: ScreenHistoryArchive? = nil,
         environment: DesktopEnvironment = .live,
-        maxToolSteps: Int = DesktopSession.defaultMaxToolSteps,
+        maxToolSteps: Int? = nil,
+        maxContinuationTurns: Int? = nil,
+        maxCommandsPerBatch: Int? = nil,
+        maxBatchScreenshots: Int? = nil,
         executorSettings: DesktopInput.Settings = DesktopInput.Settings()
     ) {
         self.state = state
         self.config = config
-        self.maxToolSteps = max(1, maxToolSteps)
+        let resolvedMaxTurns = maxContinuationTurns ?? maxToolSteps ?? config.maxContinuationTurns
+        self.maxContinuationTurns = max(0, resolvedMaxTurns)
+        self.maxCommandsPerBatch = max(1, maxCommandsPerBatch ?? config.maxCommandsPerBatch)
+        self.batchScreenshotLimit = min(5, max(1, maxBatchScreenshots ?? config.maxBatchScreenshots))
         let auth = AuthProvider(config: config)
         self.auth = auth
         self.realtime = realtime ?? Self.makeDefaultTransport(config: config, auth: auth, telemetry: telemetry)
@@ -933,6 +994,7 @@ public final class DesktopSession {
         hasActiveTurn = true
         activeTurnAwaitingCompletion = true
         stepCount = 0
+        completedModelTurns = 0
         turnCommandIndex = 0
         latestAssistantReply = ""
         replyState.reset()
@@ -1353,6 +1415,10 @@ public final class DesktopSession {
     }
 
     private func enqueueParsedCommand(_ command: SkydiveAppEvent.Command, rawLine: String) {
+        // Fail-fast: ignore trailing streamed commands from the same response once an earlier command errored.
+        if replyState.abortedBatchOnError {
+            return
+        }
         pendingCommands.append((rawLine: rawLine, command: command))
         if commandRunnerTask == nil {
             let epoch = turnEpoch
@@ -1369,18 +1435,46 @@ public final class DesktopSession {
             guard !Task.isCancelled, epoch == turnEpoch else { return }
             let next = pendingCommands.removeFirst()
 
-            if stepCount >= maxToolSteps {
-                replyState.errorDiagnostics.append("Reached max command steps (\(maxToolSteps)).")
+            if replyState.batchExecutedCount >= maxCommandsPerBatch {
+                let skippedCount = pendingCommands.count + 1
+                replyState.errorDiagnostics.append(
+                    "Reached per-batch command limit (\(maxCommandsPerBatch)); skipped \(skippedCount) remaining command(s)."
+                )
                 pendingCommands.removeAll()
                 return
             }
 
+            let cmd = next.command
+            let rawLine = next.rawLine
+
+            // Decoupled lightweight inter-command transition pacing (zero screenshot overhead).
+            if let prevCmd = replyState.lastExecutedCommand {
+                let requiredNs = Self.interCommandSettleNs(previous: prevCmd, next: cmd)
+                if requiredNs > 0 {
+                    let elapsedNs: UInt64
+                    if let prevAt = replyState.lastExecutedCommandAt {
+                        let deltaSec = max(0, CFAbsoluteTimeGetCurrent() - prevAt)
+                        elapsedNs = UInt64(min(Double(UInt64.max), deltaSec * 1_000_000_000.0))
+                    } else {
+                        elapsedNs = 0
+                    }
+                    if elapsedNs < requiredNs {
+                        let remainingNs = requiredNs - elapsedNs
+                        if let customSleep = env.postActionSleep {
+                            await customSleep(remainingNs)
+                        } else {
+                            try? await Task.sleep(nanoseconds: remainingNs)
+                        }
+                        guard !Task.isCancelled, epoch == turnEpoch else { return }
+                    }
+                }
+            }
+
             stepCount += 1
+            replyState.batchExecutedCount += 1
             turnCommandIndex += 1
             let currentIndex = turnCommandIndex
             let startTime = CFAbsoluteTimeGetCurrent()
-            let cmd = next.command
-            let rawLine = next.rawLine
 
             state.phase = .working
             state.statusText = "执行 \(cmd.kind.rawValue)…"
@@ -1408,6 +1502,11 @@ public final class DesktopSession {
                 }
                 let completed = try await executeSingleCommand(cmd)
                 let durationMs = (CFAbsoluteTimeGetCurrent() - startTime) * 1000.0
+                replyState.lastExecutedCommand = cmd
+                replyState.lastExecutedCommandAt = CFAbsoluteTimeGetCurrent()
+                if [.move, .click, .drag, .hold].contains(cmd.kind) {
+                    replyState.hadPointerCommandInBatch = true
+                }
                 if completed.dismissedAnnotation {
                     replyState.dismissedAnnotationInTurn = true
                 }
@@ -1435,64 +1534,69 @@ public final class DesktopSession {
 
                 var screenChanged: Bool? = nil
                 var postScreenshotName: String? = nil
-                let nextPendingCommand = pendingCommands.first?.command
-                let skipIntermediateCapture = Self.shouldSkipIntermediateCapture(current: cmd, next: nextPendingCommand)
-                let isBatchEndWait = (cmd.kind == .sleep || cmd.kind == .wait) && nextPendingCommand == nil
-                let shouldCapturePostFrame =
-                    isBatchEndWait ||
-                    (Self.observationRequiringCommands.contains(cmd.kind)
-                        && cmd.kind != .sleep && cmd.kind != .wait && cmd.kind != .inspect && cmd.kind != .canvasList
-                        && !skipIntermediateCapture)
-                if shouldCapturePostFrame {
-                    if !isBatchEndWait {
-                        let settleNs = Self.fastPostActionSettleNs
-                        if let customSleep = env.postActionSleep {
-                            await customSleep(settleNs)
-                        } else {
-                            try? await Task.sleep(nanoseconds: settleNs)
-                        }
-                    }
-                    let postFrame = await captureLatestFrame(forceFresh: true)
-                    if let postFrame {
-                        updateCoordinateSpace(from: postFrame)
-                        lastFrameMonotonicSeconds = ProcessInfo.processInfo.systemUptime
-                        let changed: Bool
-                        if let lumaOverride = env.lumaChanged {
-                            changed = await lumaOverride()
-                        } else {
-                            changed = true
-                        }
-                        screenChanged = changed
-                        var outboundJPEG = postFrame.jpegData
-                        if config.pointerMarkerEnabled,
-                           let ptrScreen = lastPointerScreenPoint,
-                           [.move, .click, .drag, .hold].contains(cmd.kind) {
-                            let imgPt = postFrame.geometry.toImage(
-                                screenX: Double(ptrScreen.x),
-                                screenY: Double(ptrScreen.y)
-                            )
-                            if let annotated = PointerMarkerAnnotator.annotate(
-                                cgImage: postFrame.cgImage,
-                                imagePoint: imgPt
-                            ) {
-                                outboundJPEG = annotated
-                                lastOutboundAnnotatedJPEG = annotated
+                // Default (`batchScreenshotLimit == 1`) defers capture strictly to `sendContinuationTurn`
+                // after `responseDone`, eliminating SSE streaming races and redundant mid-batch frames.
+                // Multi-frame debug mode (`SKYDIVE_MAX_BATCH_SCREENSHOTS > 1`) retains per-step captures.
+                if batchScreenshotLimit > 1 {
+                    let nextPendingCommand = pendingCommands.first?.command
+                    let skipIntermediateCapture = Self.shouldSkipIntermediateCapture(current: cmd, next: nextPendingCommand)
+                    let isBatchEndWait = (cmd.kind == .sleep || cmd.kind == .wait) && nextPendingCommand == nil
+                    let shouldCapturePostFrame =
+                        isBatchEndWait ||
+                        (Self.observationRequiringCommands.contains(cmd.kind)
+                            && cmd.kind != .sleep && cmd.kind != .wait && cmd.kind != .inspect && cmd.kind != .canvasList
+                            && !skipIntermediateCapture)
+                    if shouldCapturePostFrame {
+                        if !isBatchEndWait {
+                            let settleNs = Self.fastPostActionSettleNs
+                            if let customSleep = env.postActionSleep {
+                                await customSleep(settleNs)
+                            } else {
+                                try? await Task.sleep(nanoseconds: settleNs)
                             }
                         }
-                        postScreenshotName = telemetry.saveScreenshot(
-                            outboundJPEG,
-                            step: stepCount,
-                            action: cmd.kind.rawValue
-                        )?.lastPathComponent
-                        replyState.batchScreenshots.append(
-                            BatchScreenshot(
-                                stepIndex: stepCount,
-                                rawLine: rawLine,
-                                commandKind: cmd.kind,
-                                jpegData: outboundJPEG,
-                                screenChanged: changed
+                        let postFrame = await captureLatestFrame(forceFresh: true)
+                        if let postFrame {
+                            updateCoordinateSpace(from: postFrame)
+                            lastFrameMonotonicSeconds = ProcessInfo.processInfo.systemUptime
+                            let changed: Bool
+                            if let lumaOverride = env.lumaChanged {
+                                changed = await lumaOverride()
+                            } else {
+                                changed = true
+                            }
+                            screenChanged = changed
+                            var outboundJPEG = postFrame.jpegData
+                            if config.pointerMarkerEnabled,
+                               let ptrScreen = lastPointerScreenPoint,
+                               [.move, .click, .drag, .hold].contains(cmd.kind) {
+                                let imgPt = postFrame.geometry.toImage(
+                                    screenX: Double(ptrScreen.x),
+                                    screenY: Double(ptrScreen.y)
+                                )
+                                if let annotated = PointerMarkerAnnotator.annotate(
+                                    cgImage: postFrame.cgImage,
+                                    imagePoint: imgPt
+                                ) {
+                                    outboundJPEG = annotated
+                                    lastOutboundAnnotatedJPEG = annotated
+                                }
+                            }
+                            postScreenshotName = telemetry.saveScreenshot(
+                                outboundJPEG,
+                                step: stepCount,
+                                action: cmd.kind.rawValue
+                            )?.lastPathComponent
+                            replyState.batchScreenshots.append(
+                                BatchScreenshot(
+                                    stepIndex: stepCount,
+                                    rawLine: rawLine,
+                                    commandKind: cmd.kind,
+                                    jpegData: outboundJPEG,
+                                    screenChanged: changed
+                                )
                             )
-                        )
+                        }
                     }
                 }
 
@@ -1571,6 +1675,17 @@ public final class DesktopSession {
                     screenPoint: loggedScreenPoint
                 )
                 _ = frontBefore
+                // Fail-fast: abort remaining queued commands in this open-loop batch so subsequent
+                // keystrokes/clicks don't run blindly against an unexpected/failed UI state.
+                replyState.abortedBatchOnError = true
+                if !pendingCommands.isEmpty {
+                    let skippedCount = pendingCommands.count
+                    replyState.errorDiagnostics.append(
+                        "Aborted \(skippedCount) remaining queued command(s) after \(cmd.kind.rawValue) error."
+                    )
+                    pendingCommands.removeAll()
+                }
+                return
             }
         }
     }
@@ -1823,9 +1938,26 @@ public final class DesktopSession {
             guard epoch == self.turnEpoch else { return }
 
             self.responseInFlight = false
+            self.completedModelTurns += 1
             let needsContinuation = self.shouldContinueAfterResponse()
-            if needsContinuation && self.stepCount < self.maxToolSteps {
+            let withinTurnLimit = (self.maxContinuationTurns == 0) || (self.completedModelTurns < self.maxContinuationTurns)
+            if needsContinuation && withinTurnLimit {
                 await self.sendContinuationTurn(epoch: epoch)
+            } else if needsContinuation {
+                let notice = "已连续执行 \(self.completedModelTurns) 轮并暂停，如需继续请说“继续”。"
+                self.telemetry.logEvent(
+                    "turn.continuation_limit_reached",
+                    fields: [
+                        "completed_turns": self.completedModelTurns,
+                        "max_turns": self.maxContinuationTurns,
+                        "atomic_steps": self.stepCount,
+                    ]
+                )
+                let existing = self.latestAssistantReply.trimmingCharacters(in: .whitespacesAndNewlines)
+                let combined = existing.isEmpty ? notice : "\(existing)\n\n\(notice)"
+                self.latestAssistantReply = combined
+                self.state.streamingAnswer = combined
+                self.completeActiveTurn(statusOverride: "已连续执行 \(self.completedModelTurns) 轮并暂停")
             } else {
                 self.completeActiveTurn()
             }
@@ -1856,20 +1988,56 @@ public final class DesktopSession {
     private func sendContinuationTurn(epoch: UInt64) async {
         guard epoch == turnEpoch else { return }
 
-        var attachments = Self.selectBatchScreenshots(replyState.batchScreenshots)
+        var attachments = Self.selectBatchScreenshots(
+            replyState.batchScreenshots,
+            maxCount: batchScreenshotLimit
+        )
         let lastExecuted = replyState.executedCommands.last
         let needsPostWaitFreshFrame = (lastExecuted == .sleep || lastExecuted == .wait)
             && replyState.batchScreenshots.last?.commandKind != lastExecuted
         if attachments.isEmpty || needsPostWaitFreshFrame {
+            let needsPostActionSettle =
+                !replyState.abortedBatchOnError
+                && replyState.executedCommands.contains(where: { Self.observationRequiringCommands.contains($0) })
+                && lastExecuted != .sleep
+                && lastExecuted != .wait
+                && lastExecuted != .inspect
+                && lastExecuted != .canvasList
+            if needsPostActionSettle {
+                let settleNs = Self.fastPostActionSettleNs
+                if let customSleep = env.postActionSleep {
+                    await customSleep(settleNs)
+                } else {
+                    try? await Task.sleep(nanoseconds: settleNs)
+                }
+                guard epoch == turnEpoch else { return }
+            }
+
             let frame = await captureLatestFrame(forceFresh: true)
             guard epoch == turnEpoch else { return }
             if let frame {
                 updateCoordinateSpace(from: frame)
                 await syncTransportPictureGeometryIfNeeded(from: frame)
                 lastFrameMonotonicSeconds = ProcessInfo.processInfo.systemUptime
+                var outboundJPEG = frame.jpegData
+                if config.pointerMarkerEnabled,
+                   replyState.hadPointerCommandInBatch,
+                   let ptrScreen = lastPointerScreenPoint {
+                    let imgPt = frame.geometry.toImage(
+                        screenX: Double(ptrScreen.x),
+                        screenY: Double(ptrScreen.y)
+                    )
+                    if let annotated = PointerMarkerAnnotator.annotate(
+                        cgImage: frame.cgImage,
+                        imagePoint: imgPt
+                    ) {
+                        outboundJPEG = annotated
+                        lastOutboundAnnotatedJPEG = annotated
+                    }
+                }
                 let actionLabel = lastExecuted?.rawValue ?? "continuation"
-                _ = telemetry.saveScreenshot(frame.jpegData, step: stepCount, action: actionLabel)
-                attachments = [ScreenImageAttachment(jpegData: frame.jpegData)]
+                _ = telemetry.saveScreenshot(outboundJPEG, step: stepCount, action: actionLabel)
+                attachments = [ScreenImageAttachment(jpegData: outboundJPEG)]
             }
         }
 
@@ -1896,15 +2064,19 @@ public final class DesktopSession {
         }
     }
 
-    private func completeActiveTurn() {
+    private func completeActiveTurn(statusOverride: String? = nil) {
         hasActiveTurn = false
         responseInFlight = false
         state.isStreamingAnswer = false
         state.agentCursorVisible = false
         state.phase = state.isVoiceActive ? (state.isMuted ? .muted : .listening) : .idle
-        state.statusText = state.isVoiceActive
-            ? (state.isMuted ? "已静音" : "正在聆听…")
-            : "就绪 · \(config.voiceHotkeyDisplayLabel) 唤醒"
+        if let statusOverride {
+            state.statusText = statusOverride
+        } else {
+            state.statusText = state.isVoiceActive
+                ? (state.isMuted ? "已静音" : "正在聆听…")
+                : "就绪 · \(config.voiceHotkeyDisplayLabel) 唤醒"
+        }
 
         let userPrompt = state.liveTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
         let reply = latestAssistantReply.trimmingCharacters(in: .whitespacesAndNewlines)

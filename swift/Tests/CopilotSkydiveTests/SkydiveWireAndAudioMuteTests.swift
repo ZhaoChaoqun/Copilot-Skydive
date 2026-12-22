@@ -667,11 +667,13 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         XCTAssertTrue(bothLogged)
         XCTAssertEqual(records.value.map(\.name), ["move", "click"])
         XCTAssertNil(records.value[0].screenChanged, "Intermediate capture after move before click must be skipped")
-        XCTAssertNotNil(records.value[1].screenChanged, "Post-click capture must run")
+        XCTAssertNil(records.value[1].screenChanged, "Default single-frame mode defers final capture to responseDone to prevent SSE races")
+        XCTAssertEqual(captureCount.value, 1, "No mid-stream screenshot capture should fire before responseDone")
 
         session.dispatchEventForTesting(.responseDone)
         let continuationSent = await waitUntil { await transport.userTexts.count == 2 }
         XCTAssertTrue(continuationSent)
+        XCTAssertEqual(captureCount.value, 2, "Exactly one final-frame capture should run after responseDone")
 
         let continuation = await transport.userTexts[1]
         let outboundJPEG = try XCTUnwrap(continuation.attachedJPEG)
@@ -834,20 +836,35 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         }
         _ = try await session.executeCommandForTesting(try DesktopCommandSyntax.parseCommandLine("release"))
 
-        // 3. Streamed session dispatch enforces held-key conflict rejection and recovers after `release`.
+        // 3. Streamed session dispatch enforces held-key conflict rejection (fail-fast aborting trailing
+        // queued commands in the same batch) and recovers cleanly after `release` on the next turn.
         let streamedRecords = SharedLockedBox<[ToolExecutionRecord]>([])
         session.onToolExecuted = { rec in streamedRecords.mutate { $0.append(rec) } }
 
         session.dispatchEventForTesting(.responseCreated)
         session.dispatchEventForTesting(.assistantTextDelta("hold shift\npress shift\nrelease\npress shift\n"))
+        let firstTwo = await waitUntil { streamedRecords.value.count == 2 }
+        XCTAssertTrue(firstTwo)
+        session.dispatchEventForTesting(.responseDone)
+        let continuationAfterError = await waitUntil { await transport.userTexts.count == 2 }
+        XCTAssertTrue(continuationAfterError)
+
+        let batch1Recs = streamedRecords.value
+        XCTAssertEqual(batch1Recs.map(\.name), ["hold", "press"], "Fail-fast must abort trailing queued commands after press error")
+        XCTAssertTrue(batch1Recs[0].ok)
+        XCTAssertFalse(batch1Recs[1].ok, "press shift while shift is held must fail in DesktopSession")
+        XCTAssertTrue((batch1Recs[1].error ?? "").lowercased().contains("release"))
+        let continuationText = await transport.userTexts[1].text
+        XCTAssertTrue(continuationText.contains("Aborted 2 remaining queued command(s)"), "Tier-2 error diagnostics should report fail-fast abort count")
+
+        // Next model turn releases and taps shift cleanly.
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("release\npress shift\n"))
         let allFour = await waitUntil { streamedRecords.value.count == 4 }
         XCTAssertTrue(allFour)
 
         let recs = streamedRecords.value
         XCTAssertEqual(recs.map(\.name), ["hold", "press", "release", "press"])
-        XCTAssertTrue(recs[0].ok)
-        XCTAssertFalse(recs[1].ok, "press shift while shift is held must fail in DesktopSession")
-        XCTAssertTrue((recs[1].error ?? "").lowercased().contains("release"))
         XCTAssertTrue(recs[2].ok)
         XCTAssertTrue(recs[3].ok, "press shift must succeed after release")
     }

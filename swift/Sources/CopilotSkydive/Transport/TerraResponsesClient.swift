@@ -150,12 +150,18 @@ public struct TerraConversationWindow: Sendable, Equatable {
     public static let imageLimitRecoveryRetainCount = 12
     public static let minRetainedScreenshots = 1
     public static let maxAllowedRetainedScreenshots = 64
+    /// High-watermark batch pruning for conversation text items so unbounded long-running sessions
+    /// (e.g. `SKYDIVE_MAX_CONTINUATION_TURNS=0`) cannot exceed model context limits while keeping
+    /// the prefix immutable between watermarks to preserve Azure Prompt Cache.
+    public static let itemWatermarkThreshold = 160
+    public static let itemWatermarkRetainTailCount = 80
 
     public private(set) var instructions: String
     public private(set) var promptCacheKey: String
     public let maxRetainedScreenshots: Int?
     public private(set) var items: [TerraConversationItem]
     public private(set) var prunedScreenshotCount: Int
+    public private(set) var prunedItemCount: Int
 
     public init(
         instructions: String = SkydiveSystemPrompt.buildSessionPrompt(),
@@ -167,6 +173,7 @@ public struct TerraConversationWindow: Sendable, Equatable {
         self.maxRetainedScreenshots = maxRetainedScreenshots.map(Self.clampScreenshotLimit)
         self.items = []
         self.prunedScreenshotCount = 0
+        self.prunedItemCount = 0
     }
 
     public static func clampScreenshotLimit(_ value: Int) -> Int {
@@ -201,6 +208,7 @@ public struct TerraConversationWindow: Sendable, Equatable {
     public mutating func resetConversation(rotateCacheKey: Bool = false) {
         items.removeAll()
         prunedScreenshotCount = 0
+        prunedItemCount = 0
         if rotateCacheKey {
             promptCacheKey = Self.makePromptCacheKey()
         }
@@ -245,6 +253,7 @@ public struct TerraConversationWindow: Sendable, Equatable {
         }
         guard !parts.isEmpty else { return }
         items.append(.message(role: .user, content: parts))
+        pruneExcessItemsInPlace()
         if addedAnyImage {
             pruneExcessScreenshotsInPlace()
         }
@@ -262,6 +271,7 @@ public struct TerraConversationWindow: Sendable, Equatable {
         }
         parts.append(.inputImage(jpegBase64: jpegData.base64EncodedString(), detail: detail))
         items.append(.message(role: .user, content: parts))
+        pruneExcessItemsInPlace()
         pruneExcessScreenshotsInPlace()
     }
 
@@ -327,6 +337,31 @@ public struct TerraConversationWindow: Sendable, Equatable {
             Self.imageWatermarkRetainCount,
             defaultMarker: Self.archivedScreenshotMarker
         )
+    }
+
+    /// High-watermark batch pruning of older conversation items to keep unbounded sessions within context limits
+    /// while preserving the initial user goal item and the latest `itemWatermarkRetainTailCount` items.
+    @discardableResult
+    public mutating func pruneExcessItemsInPlace(
+        threshold: Int = TerraConversationWindow.itemWatermarkThreshold,
+        retainTailCount: Int = TerraConversationWindow.itemWatermarkRetainTailCount
+    ) -> Int {
+        let effectiveThreshold = max(4, threshold)
+        let effectiveTail = max(1, min(retainTailCount, effectiveThreshold - 2))
+        guard items.count >= effectiveThreshold,
+              let head = items.first else {
+            return 0
+        }
+        let droppedCount = items.count - 1 - effectiveTail
+        guard droppedCount > 0 else { return 0 }
+        let tail = Array(items.suffix(effectiveTail))
+        let summaryMarker = TerraConversationItem.message(
+            role: .user,
+            content: [.inputText("[earlier \(droppedCount) conversation items archived to stay within context window]")]
+        )
+        items = [head, summaryMarker] + tail
+        prunedItemCount += droppedCount
+        return droppedCount
     }
 
     /// Serializes conversation items into the Responses API `"input"` JSON array.
@@ -951,6 +986,7 @@ public actor TerraResponsesClient: RealtimeTransport {
     private var lastServerResponseID: String?
     private var syncedItemCount: Int = 0
     private var syncedPrunedScreenshotCount: Int = 0
+    private var syncedPrunedItemCount: Int = 0
     private var inFlightResponseAppendedIndices: [Int] = []
 
     public init(
@@ -1135,6 +1171,7 @@ public actor TerraResponsesClient: RealtimeTransport {
         lastServerResponseID = nil
         syncedItemCount = 0
         syncedPrunedScreenshotCount = 0
+        syncedPrunedItemCount = 0
     }
 
     private func rollbackInFlightResponseItems() {
@@ -1161,6 +1198,7 @@ public actor TerraResponsesClient: RealtimeTransport {
     ) throws -> (payload: [String: Any], previousResponseID: String?) {
         let appendOnlyIntact = syncedItemCount <= conversationWindow.items.count
             && syncedPrunedScreenshotCount == conversationWindow.prunedScreenshotCount
+            && syncedPrunedItemCount == conversationWindow.prunedItemCount
         var usedPreviousResponseID: String?
         let serializedInput: [[String: Any]]
 
@@ -1362,25 +1400,36 @@ public actor TerraResponsesClient: RealtimeTransport {
         await sink(pcmData)
     }
 
-    private func syncChainAfterWindowAppend(prunedBefore: Int) {
-        let newlyPruned = conversationWindow.prunedScreenshotCount - prunedBefore
-        guard newlyPruned > 0 else { return }
+    private func syncChainAfterWindowAppend(prunedScreenshotsBefore: Int, prunedItemsBefore: Int) {
+        let newlyPrunedScreenshots = conversationWindow.prunedScreenshotCount - prunedScreenshotsBefore
+        let newlyPrunedItems = conversationWindow.prunedItemCount - prunedItemsBefore
+        guard newlyPrunedScreenshots > 0 || newlyPrunedItems > 0 else { return }
         resetServerChain()
-        telemetry.logEvent("terra.image_watermark_pruned", fields: [
-            "pruned_count": newlyPruned,
-            "retained_count": conversationWindow.retainedScreenshotCount,
-            "total_pruned": conversationWindow.prunedScreenshotCount
-        ])
+        if newlyPrunedScreenshots > 0 {
+            telemetry.logEvent("terra.image_watermark_pruned", fields: [
+                "pruned_count": newlyPrunedScreenshots,
+                "retained_count": conversationWindow.retainedScreenshotCount,
+                "total_pruned": conversationWindow.prunedScreenshotCount
+            ])
+        }
+        if newlyPrunedItems > 0 {
+            telemetry.logEvent("terra.item_watermark_pruned", fields: [
+                "pruned_count": newlyPrunedItems,
+                "retained_items": conversationWindow.items.count,
+                "total_pruned_items": conversationWindow.prunedItemCount
+            ])
+        }
     }
 
     public func sendUserText(_ text: String, attachedJPEG: Data? = nil, triggerResponse: Bool = true) async throws {
         let prunedBefore = conversationWindow.prunedScreenshotCount
+        let prunedItemsBefore = conversationWindow.prunedItemCount
         conversationWindow.appendUserMessage(
             text: text,
             jpegData: attachedJPEG,
             imageDetail: defaultImageDetail
         )
-        syncChainAfterWindowAppend(prunedBefore: prunedBefore)
+        syncChainAfterWindowAppend(prunedScreenshotsBefore: prunedBefore, prunedItemsBefore: prunedItemsBefore)
         if triggerResponse {
             try await createResponse()
         }
@@ -1392,12 +1441,13 @@ public actor TerraResponsesClient: RealtimeTransport {
         triggerResponse: Bool = true
     ) async throws {
         let prunedBefore = conversationWindow.prunedScreenshotCount
+        let prunedItemsBefore = conversationWindow.prunedItemCount
         conversationWindow.appendUserMessage(
             text: text,
             images: attachedImages,
             imageDetail: defaultImageDetail
         )
-        syncChainAfterWindowAppend(prunedBefore: prunedBefore)
+        syncChainAfterWindowAppend(prunedScreenshotsBefore: prunedBefore, prunedItemsBefore: prunedItemsBefore)
         if triggerResponse {
             try await createResponse()
         }
@@ -1405,32 +1455,35 @@ public actor TerraResponsesClient: RealtimeTransport {
 
     public func sendScreenAttachment(_ jpeg: Data, caption: String) async throws {
         let prunedBefore = conversationWindow.prunedScreenshotCount
+        let prunedItemsBefore = conversationWindow.prunedItemCount
         conversationWindow.appendScreenAttachment(
             jpegData: jpeg,
             caption: caption,
             detail: defaultImageDetail
         )
-        syncChainAfterWindowAppend(prunedBefore: prunedBefore)
+        syncChainAfterWindowAppend(prunedScreenshotsBefore: prunedBefore, prunedItemsBefore: prunedItemsBefore)
     }
 
     public func sendScreenAttachment(_ jpeg: Data, caption: String, detail: TerraImageDetail) async throws {
         let prunedBefore = conversationWindow.prunedScreenshotCount
+        let prunedItemsBefore = conversationWindow.prunedItemCount
         conversationWindow.appendScreenAttachment(
             jpegData: jpeg,
             caption: caption,
             detail: detail
         )
-        syncChainAfterWindowAppend(prunedBefore: prunedBefore)
+        syncChainAfterWindowAppend(prunedScreenshotsBefore: prunedBefore, prunedItemsBefore: prunedItemsBefore)
     }
 
     public func sendScreenAttachment(_ jpeg: Data, caption: String, triggerResponse: Bool) async throws {
         let prunedBefore = conversationWindow.prunedScreenshotCount
+        let prunedItemsBefore = conversationWindow.prunedItemCount
         conversationWindow.appendScreenAttachment(
             jpegData: jpeg,
             caption: caption,
             detail: defaultImageDetail
         )
-        syncChainAfterWindowAppend(prunedBefore: prunedBefore)
+        syncChainAfterWindowAppend(prunedScreenshotsBefore: prunedBefore, prunedItemsBefore: prunedItemsBefore)
         if triggerResponse {
             try await createResponse()
         }
@@ -1846,6 +1899,7 @@ public actor TerraResponsesClient: RealtimeTransport {
                 lastServerResponseID = rid
                 syncedItemCount = conversationWindow.items.count
                 syncedPrunedScreenshotCount = conversationWindow.prunedScreenshotCount
+                syncedPrunedItemCount = conversationWindow.prunedItemCount
                 turnCompletedCleanly = true
             } else {
                 resetServerChain()
