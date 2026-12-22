@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 /// 3-tier System Prompt & feedback builder aligned 1:1 with original ChatGPT Skydive:
@@ -86,6 +87,8 @@ public enum SkydiveSystemPrompt {
         public let pictureWidth: Int?
         public let pictureHeight: Int?
         public let displayPointsPerPixel: Double?
+        public let composerPictureRect: CGRect?
+        public let multiDisplaySummary: String?
 
         public init(
             dateString: String,
@@ -104,7 +107,9 @@ public enum SkydiveSystemPrompt {
             dismissedAnnotationNotice: Bool = false,
             pictureWidth: Int? = nil,
             pictureHeight: Int? = nil,
-            displayPointsPerPixel: Double? = nil
+            displayPointsPerPixel: Double? = nil,
+            composerPictureRect: CGRect? = nil,
+            multiDisplaySummary: String? = nil
         ) {
             self.dateString = dateString
             self.timeString = timeString
@@ -123,6 +128,8 @@ public enum SkydiveSystemPrompt {
             self.pictureWidth = pictureWidth
             self.pictureHeight = pictureHeight
             self.displayPointsPerPixel = displayPointsPerPixel
+            self.composerPictureRect = composerPictureRect
+            self.multiDisplaySummary = multiDisplaySummary
         }
     }
 
@@ -171,10 +178,10 @@ public enum SkydiveSystemPrompt {
             case .reply:
                 return """
                 Output contract (`reply`):
-                - Action turn: output ONLY raw command lines, one per line. NEVER wrap commands in backticks (`...`), markdown code fences (```), or bullets (- / 1.), and NEVER mix progress narration (e.g. "Opening...", "Loading...", "正在打开/正在加载") before or after commands.
-                - Reply turn: ONLY when the task is complete or you are answering a question with no further commands, reply concisely in the user's language using plain text (never invent wrapper verbs like `say` or `done`).
-                - Batch immediate micro-steps in one turn (e.g. `move X,Y` then `click`), then stop so you receive a fresh screenshot before clicking newly appeared UI.
-                - Launch or switch apps via Spotlight (`hotkey spotlight`, `sleep 250`, `text AppName`, `press enter`). Do NOT click the macOS Dock unless explicitly asked.
+                - Output ONLY raw command lines, one per line. NEVER wrap commands in backticks (`...`), fences (```), or bullets, never invent verbs (`say`, `done`), and NEVER mix progress narration or bare prose.
+                - Visual communication only (no TTS / no bottom subtitle bar): answer/report on screen with `platter X1,Y1,X2,Y2` + `label X,Y ... : TEXT` (inset by platter padding, below top Composer + composer gap) or `ink text1 [COLOR] [SIZE] X,Y:TEXT`, then `stop`.
+                - Batch immediate micro-steps (e.g. `move X,Y` then `click`), then stop for a fresh screenshot before clicking new UI.
+                - Launch/switch apps via Spotlight (`hotkey spotlight`, `sleep 250`, `text AppName`, `press enter`). Never click the Dock unless asked.
                 """
             case .appAction:
                 return """
@@ -183,6 +190,8 @@ public enum SkydiveSystemPrompt {
                 """
             }
         }()
+
+        let defaultText1SizePx = Int((16.0 * pxPerPt).rounded())
 
         var sections: [String] = [
             """
@@ -202,17 +211,21 @@ public enum SkydiveSystemPrompt {
             text Notes
             press enter
 
-            Click search box at (640,90) and search:
+            Click search (640,90):
             move 640,90
             click
             text quarterly report
             press enter
 
-            Highlight a button (action turn — pure commands, no narration):
+            Highlight & reply visually:
             box 400,200,560,248 red id target
+            platter 400,120,760,188 tint black radius 16 id reply_bg
+            label 418,140 white style body id reply_text : Highlighted target button.
+            stop
 
-            Final reply turn (only after observing completion — concise plain text):
-            I highlighted the target button for you.
+            Short callout:
+            ink text1 cyan \(defaultText1SizePx) 640,360:Done!
+            stop
             """,
 
             """
@@ -249,7 +262,7 @@ public enum SkydiveSystemPrompt {
             """
             ## Drawing metrics & Notes (`apply_patch`)
             Enabled drawing tools: \(enabledToolsLine)
-            Drawing sizes use picture pixels, the same units as click coordinates. Stroke=\(strokePx)px, platter padding=\(platterPadPx)px, composer gap=\(composerGapPx)px, IDs=`[a-z0-9_-]` unique across desktop & canvases.
+            Drawing sizes use picture pixels, the same units as click coordinates. Stroke=\(strokePx)px, platter padding=\(platterPadPx)px, composer gap=\(composerGapPx)px, Default text1 SIZE=\(defaultText1SizePx)px, IDs=`[a-z0-9_-]` unique across desktop & canvases.
             Styles (font/line-height): \(styleRows)
             Workspace notes (`notes.md`, `memory.md`, `preferences.md`, `taskN/notes.md`) use `*** Begin Patch` / `*** Add File:` / `*** Update File:` / `*** Delete File:` / `*** End Patch`.
             """
@@ -280,6 +293,15 @@ public enum SkydiveSystemPrompt {
             }
         }
 
+        if let rect = state.composerPictureRect,
+           !rect.isNull, rect.width > 0.5, rect.height > 0.5 {
+            let x1 = Int(rect.minX.rounded())
+            let y1 = Int(rect.minY.rounded())
+            let x2 = Int(rect.maxX.rounded())
+            let y2 = Int(rect.maxY.rounded())
+            lines.append("Composer rect: \(x1),\(y1),\(x2),\(y2) (hidden from screenshot; keep platters/labels clear + composer gap)")
+        }
+
         if let rtt = state.roundTripSeconds, rtt.isFinite, rtt >= 0 {
             lines.append(String(format: "Round-trip time: %.3fs", rtt))
         }
@@ -301,6 +323,11 @@ public enum SkydiveSystemPrompt {
 
         if let displayNotice = state.displayChangeNotice, !displayNotice.isEmpty {
             lines.append("Display: \(displayNotice)")
+        }
+
+        if let multiDisplay = state.multiDisplaySummary, !multiDisplay.isEmpty {
+            lines.append(multiDisplay)
+            lines.append("Multi-display: hover or click a bottom thumbnail to peek that display without moving the real cursor; move inside the large main view to commit the pointer to it. The red thumbnail border marks the current cursor display.")
         }
 
         if let review = state.pendingReviewSummary, !review.isEmpty {

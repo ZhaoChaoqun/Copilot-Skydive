@@ -410,6 +410,7 @@ public final class ComposerPanelController {
         } else {
             panel.orderFrontRegardless()
         }
+        syncComposerScreenRect(for: panel.frame, visible: true)
     }
 
     public var isPanelVisible: Bool { panel.isVisible }
@@ -420,6 +421,7 @@ public final class ComposerPanelController {
             releaseFocusAndRestoreExternalApp()
         }
         panel.orderOut(nil)
+        syncComposerScreenRect(for: panel.frame, visible: false)
     }
 
     public func toggleVisibility() {
@@ -444,6 +446,7 @@ public final class ComposerPanelController {
         NSApp.activate(ignoringOtherApps: true)
         panel.makeKeyAndOrderFront(nil)
         focusCoordinator.requestFocus()
+        syncComposerScreenRect(for: panel.frame, visible: true)
     }
 
     /// Drops Composer key focus cleanly while keeping the floating HUD visible, and reactivates
@@ -494,6 +497,10 @@ public final class ComposerPanelController {
     }
 
     private func repositionToActiveScreenIfNeeded(animated: Bool) {
+        if hasPositionedOnce && !state.followsDisplays {
+            resizePanelToFit(animated: animated)
+            return
+        }
         let activeScreen = ActiveDisplayResolver.currentActiveScreen()
         let shouldReposition: Bool
         if let activeScreen {
@@ -601,6 +608,7 @@ public final class ComposerPanelController {
         panel.setFrameOrigin(origin)
         isProgrammaticFrameChange = false
         anchorTopCenter = NSPoint(x: panel.frame.midX, y: panel.frame.maxY)
+        syncComposerScreenRect(for: panel.frame, visible: panel.isVisible)
     }
 
     private func finalizeUserDrag() {
@@ -615,6 +623,8 @@ public final class ComposerPanelController {
             abs(clamped.origin.y - panel.frame.origin.y) > 0.5 {
             applyPanelFrame(clamped, animated: true)
             anchorTopCenter = NSPoint(x: clamped.midX, y: clamped.maxY)
+        } else {
+            syncComposerScreenRect(for: panel.frame, visible: panel.isVisible)
         }
     }
 
@@ -623,6 +633,38 @@ public final class ComposerPanelController {
         guard !isProgrammaticFrameChange && programmaticAnimationCount == 0 else { return }
         guard (NSEvent.pressedMouseButtons & 1) != 0 else { return }
         anchorTopCenter = NSPoint(x: panel.frame.midX, y: panel.frame.maxY)
+        syncComposerScreenRect(for: panel.frame, visible: panel.isVisible)
+    }
+
+    /// Converts an AppKit bottom-left panel frame (which includes transparent shadow margins)
+    /// into the visible HUD content rect in CoreGraphics top-left global display coordinates.
+    nonisolated public static func visibleContentRectCG(
+        panelFrame: CGRect,
+        primaryScreenHeight: CGFloat,
+        padX: CGFloat = Metrics.padX,
+        padTop: CGFloat = Metrics.padTop,
+        padBottom: CGFloat = Metrics.padBottom
+    ) -> CGRect? {
+        let contentW = panelFrame.width - padX * 2
+        let contentH = panelFrame.height - padTop - padBottom
+        guard contentW > 1, contentH > 1 else { return nil }
+        let appKitMinX = panelFrame.minX + padX
+        let appKitMaxY = panelFrame.maxY - padTop
+        let cgY = primaryScreenHeight - appKitMaxY
+        return CGRect(x: appKitMinX, y: cgY, width: contentW, height: contentH)
+    }
+
+    private func syncComposerScreenRect(for frame: NSRect, visible: Bool) {
+        guard visible else {
+            state.composerScreenRectCG = nil
+            return
+        }
+        let primaryHeight = NSScreen.screens.first?.frame.height
+            ?? CGDisplayBounds(CGMainDisplayID()).height
+        state.composerScreenRectCG = Self.visibleContentRectCG(
+            panelFrame: frame,
+            primaryScreenHeight: primaryHeight
+        )
     }
 
     private func handleEscape() {
@@ -723,6 +765,7 @@ public final class ComposerPanelController {
             panel.setFrame(targetFrame, display: true)
             isProgrammaticFrameChange = false
         }
+        syncComposerScreenRect(for: targetFrame, visible: panel.isVisible)
     }
 }
 

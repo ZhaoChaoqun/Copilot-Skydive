@@ -380,17 +380,75 @@ final class LiveAuditFixesTests: XCTestCase {
         )
     }
 
-    // MARK: - 3. Multi-Line CJK Answer Pill Layout
+    // MARK: - 3. Pure Visual Reply (`platter` + `label` / `ink text1`) 1-Turn Completion
 
-    func testAnswerPlatterLayoutAddsSafeBuffersForMultiLineCJK() {
-        let shortText = "完成。"
-        let longCJK = "这里是你今天的 5 个待办事项：1. 复盘季度路线图；2. 确认下午三点设计评审；3. 回复邮件并同步进度。"
+    @MainActor
+    func testVisualOnlyPlatterLabelAndInkText1FinishInOneTurnWithoutBottomSubtitleBar() async throws {
+        actor VisualMockTransport: RealtimeTransport {
+            var userTexts: [String] = []
+            func setEventHandler(_ handler: @escaping @Sendable (RealtimeEvent) -> Void) async {}
+            func connected() async -> Bool { true }
+            func connect() async throws {}
+            func disconnect() async {}
+            func appendAudioPCM16(_ pcmData: Data) async {}
+            func sendScreenAttachment(_ jpegData: Data, caption: String) async throws {}
+            func sendUserText(_ text: String, attachedJPEG: Data?, triggerResponse: Bool) async throws {
+                userTexts.append(text)
+            }
+            func sendUserText(_ text: String, attachedImages: [ScreenImageAttachment], triggerResponse: Bool) async throws {
+                userTexts.append(text)
+            }
+            func sendToolResult(callID: String, outputJSON: String, triggerResponse: Bool) async throws {}
+            func createResponse() async throws {}
+            func cancelResponse() async {}
+        }
 
-        let shortSize = AnswerPlatterLayout.measureSize(text: shortText, maxWidth: 460)
-        let longSize = AnswerPlatterLayout.measureSize(text: longCJK, maxWidth: 460)
+        let state = AppState()
+        let transport = VisualMockTransport()
+        let session = DesktopSession(
+            state: state,
+            config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"]),
+            realtime: transport,
+            telemetry: TelemetryLogger(enabledOverride: false),
+            environment: DesktopEnvironment(
+                frontmostApp: { ("Finder", "com.apple.finder", 1010) }
+            )
+        )
 
-        XCTAssertLessThanOrEqual(longSize.width, 460)
-        XCTAssertGreaterThan(longSize.height, shortSize.height * 1.5, "Multi-line CJK text must expand vertically with safe buffer")
+        // 1. `platter` + `label` without `stop` or bare prose finishes in 1 turn and records visual reply text.
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("""
+        platter 400,120,760,200 tint black radius 16 id reply_bg
+        label 416,138 white style body id reply_text : 已定位目标按钮并完成说明。
+        """))
+        session.dispatchEventForTesting(.responseDone)
+        for _ in 0..<60 {
+            if state.glassPlatters.contains(where: { $0.id == "reply_bg" }) &&
+                state.floatingLabels.contains(where: { $0.id == "reply_text" }) {
+                break
+            }
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+        try await Task.sleep(nanoseconds: 60_000_000)
+        XCTAssertTrue(state.glassPlatters.contains(where: { $0.id == "reply_bg" }))
+        XCTAssertEqual(state.floatingLabels.first(where: { $0.id == "reply_text" })?.text, "已定位目标按钮并完成说明。")
+        XCTAssertEqual(state.streamingAnswer, "已定位目标按钮并完成说明。")
+        let continuationsAfterPlatter = (await transport.userTexts).count
+        XCTAssertEqual(continuationsAfterPlatter, 0, "platter+label visual reply must finish cleanly in 1 turn without continuation")
+
+        // 2. `ink text1` without `stop` also finishes in 1 turn and updates streamingAnswer record.
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("ink text1 cyan 24 640,360:Done!\n"))
+        session.dispatchEventForTesting(.responseDone)
+        for _ in 0..<60 {
+            if state.floatingLabels.contains(where: { $0.text == "Done!" }) { break }
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+        try await Task.sleep(nanoseconds: 60_000_000)
+        XCTAssertTrue(state.floatingLabels.contains(where: { $0.text == "Done!" }))
+        XCTAssertEqual(state.streamingAnswer, "Done!")
+        let continuationsAfterInkText = (await transport.userTexts).count
+        XCTAssertEqual(continuationsAfterInkText, 0, "ink text1 visual reply must finish cleanly in 1 turn without continuation")
     }
 
     // MARK: - 4. Strict `move`/`click` Decoupling, Prompt Hygiene & Barge-In `turn.end`

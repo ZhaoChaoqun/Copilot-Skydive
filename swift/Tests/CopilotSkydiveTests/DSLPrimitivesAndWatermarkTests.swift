@@ -291,120 +291,56 @@ final class DSLPrimitivesAndWatermarkTests: XCTestCase {
         ))
     }
 
-    // MARK: - 2. AnswerPlatter Fit-Content Width, Bottom Anchor & Auto-Dismiss Policy
+    // MARK: - 2. GlassPlatter Synchronized Label Drag & Close Policy
 
-    func testAnswerPlatterFitContentShortTextShrinksLongTextWrapsAndBottomAnchorGrowsUpward() {
-        let shortDone = AnswerPlatterLayout.measureSize(text: "Done.", fontSize: 15.0, bold: false, isStreaming: false)
-        XCTAssertGreaterThanOrEqual(shortDone.width, 76)
-        XCTAssertLessThanOrEqual(shortDone.width, 115, "Short text 'Done.' must render as a compact ~85-110pt pill, got \(shortDone.width)")
-        XCTAssertTrue(shortDone.isSingleLine)
-        XCTAssertFalse(shortDone.needsScroll)
-        XCTAssertEqual(shortDone.cornerRadius, min(shortDone.height * 0.5, 22), accuracy: 0.5)
+    @MainActor
+    func testGlassPlatterMoveAndCloseSynchronizeContainedLabels() {
+        let state = AppState()
+        let desktop = CGRect(x: 0, y: 0, width: 1000, height: 1000)
 
-        let medium = AnswerPlatterLayout.measureSize(
-            text: "已为你找到今天下午 3 点产品同步会，准备材料已置顶。",
-            fontSize: 15.0
-        )
-        XCTAssertGreaterThan(medium.width, shortDone.width)
-        XCTAssertLessThanOrEqual(medium.width, AnswerPlatterLayout.maxWidth)
-
-        let longText = (1...35).map { "\($0). 14:00 跨团队架构评审会议 — 确认客户端与服务端接口契约细节及性能指标" }.joined(separator: "\n")
-        let longMeasured = AnswerPlatterLayout.measureSize(text: longText, fontSize: 15.0)
-        XCTAssertLessThanOrEqual(longMeasured.width, AnswerPlatterLayout.maxWidth)
-        XCTAssertEqual(longMeasured.height, AnswerPlatterLayout.maxHeight, accuracy: 0.5)
-        XCTAssertTrue(longMeasured.needsScroll)
-        XCTAssertFalse(longMeasured.isSingleLine)
-
-        // Bottom subtitle zone: horizontally centered, ~96pt above visibleFrame.minY, bottom fixed growing upward
-        let visible = CGRect(x: 0, y: 40, width: 1512, height: 904)
-        let shortFrame = AnswerPlatterLayout.computePanelFrame(
-            contentSize: CGSize(width: shortDone.width, height: shortDone.height),
-            visibleFrame: visible
-        )
-        let tallFrame = AnswerPlatterLayout.computePanelFrame(
-            contentSize: CGSize(width: 460, height: 180),
-            visibleFrame: visible
-        )
-        XCTAssertEqual(shortFrame.midX, visible.midX, accuracy: 1.0)
-        XCTAssertEqual(tallFrame.midX, visible.midX, accuracy: 1.0)
-        XCTAssertEqual(shortFrame.minY, tallFrame.minY, accuracy: 0.5, "Bottom edge must stay anchored while growing upward")
-        XCTAssertGreaterThan(tallFrame.maxY, shortFrame.maxY)
-        let capsuleBottomAboveDock = (shortFrame.minY + 32) - visible.minY
-        XCTAssertGreaterThanOrEqual(capsuleBottomAboveDock, 88)
-        XCTAssertLessThanOrEqual(capsuleBottomAboveDock, 104)
-    }
-
-    func testAnswerPlatterAutoDismissDurationFormulaAndWindowSwitchPolicy() {
-        // Formula: min(14.0, max(4.0, 0.065 * Double(text.count)))
-        XCTAssertEqual(AnswerPlatterLayout.autoDismissHoldDuration(for: "Done."), 4.0, accuracy: 1e-6)
-        XCTAssertEqual(AnswerPlatterLayout.autoDismissHoldDuration(for: String(repeating: "a", count: 100)), 6.5, accuracy: 1e-6)
-        XCTAssertEqual(AnswerPlatterLayout.autoDismissHoldDuration(for: String(repeating: "字", count: 180)), 11.7, accuracy: 1e-6)
-        XCTAssertEqual(AnswerPlatterLayout.autoDismissHoldDuration(for: String(repeating: "x", count: 300)), 14.0, accuracy: 1e-6)
-
-        let tracker = ExternalAppTracker(ownPID: 999, ownBundleID: "com.copilot.skydive")
-
-        // Different external app while visible & finished streaming & not hovering -> auto-hide
-        XCTAssertTrue(AnswerPlatterLayout.shouldAutoHideOnAppActivation(
-            activatedPID: 200,
-            activatedBundleID: "com.apple.Safari",
-            activatedName: "Safari",
-            anchorExternalPID: 100,
-            isPlatterVisible: true,
-            isStreamingAnswer: false,
-            isHoveringPlatter: false,
-            isDemoMode: false,
-            selfTracker: tracker
+        state.glassPlatters.append(GlassPlatter(
+            id: "reply_bg",
+            screenRect: CGRect(x: 200, y: 200, width: 300, height: 120),
+            tint: DrawnShapeColor.parse("black"),
+            cornerRadius: 16
+        ))
+        // Inside platter: (220, 220) -> normalized (0.22, 0.22)
+        state.floatingLabels.append(FloatingLabel(
+            id: "inside_lbl",
+            text: "Inside reply text",
+            x: 0.22,
+            y: 0.22,
+            color: "white",
+            fontSize: 16,
+            backing: .off,
+            anchorTopLeft: true
+        ))
+        // Outside platter: (800, 800) -> normalized (0.80, 0.80)
+        state.floatingLabels.append(FloatingLabel(
+            id: "outside_lbl",
+            text: "Independent label",
+            x: 0.80,
+            y: 0.80,
+            color: "cyan",
+            fontSize: 16,
+            backing: .off,
+            anchorTopLeft: true
         ))
 
-        // Same external app -> stay visible
-        XCTAssertFalse(AnswerPlatterLayout.shouldAutoHideOnAppActivation(
-            activatedPID: 100,
-            activatedBundleID: "com.microsoft.teams2",
-            activatedName: "Microsoft Teams",
-            anchorExternalPID: 100,
-            isPlatterVisible: true,
-            isStreamingAnswer: false,
-            isHoveringPlatter: false,
-            isDemoMode: false,
-            selfTracker: tracker
-        ))
+        // Drag platter by (+100, +50) -> contained label shifts by (+0.10, +0.05); outside label stays put
+        state.moveGlassPlatter(id: "reply_bg", toScreenOrigin: CGPoint(x: 300, y: 250), desktopBounds: desktop)
+        let movedInside = state.floatingLabels.first(where: { $0.id == "inside_lbl" })
+        let untouchedOutside = state.floatingLabels.first(where: { $0.id == "outside_lbl" })
+        XCTAssertEqual(movedInside?.x ?? -1, 0.32, accuracy: 0.001)
+        XCTAssertEqual(movedInside?.y ?? -1, 0.27, accuracy: 0.001)
+        XCTAssertEqual(untouchedOutside?.x ?? -1, 0.80, accuracy: 0.001)
+        XCTAssertEqual(untouchedOutside?.y ?? -1, 0.80, accuracy: 0.001)
 
-        // Streaming in progress or hovering -> stay visible
-        XCTAssertFalse(AnswerPlatterLayout.shouldAutoHideOnAppActivation(
-            activatedPID: 200,
-            activatedBundleID: "com.apple.Safari",
-            activatedName: "Safari",
-            anchorExternalPID: 100,
-            isPlatterVisible: true,
-            isStreamingAnswer: true,
-            isHoveringPlatter: false,
-            isDemoMode: false,
-            selfTracker: tracker
-        ))
-        XCTAssertFalse(AnswerPlatterLayout.shouldAutoHideOnAppActivation(
-            activatedPID: 200,
-            activatedBundleID: "com.apple.Safari",
-            activatedName: "Safari",
-            anchorExternalPID: 100,
-            isPlatterVisible: true,
-            isStreamingAnswer: false,
-            isHoveringPlatter: true,
-            isDemoMode: false,
-            selfTracker: tracker
-        ))
-
-        // Self app activation -> stay visible
-        XCTAssertFalse(AnswerPlatterLayout.shouldAutoHideOnAppActivation(
-            activatedPID: 999,
-            activatedBundleID: "com.copilot.skydive",
-            activatedName: "Copilot Skydive",
-            anchorExternalPID: 100,
-            isPlatterVisible: true,
-            isStreamingAnswer: false,
-            isHoveringPlatter: false,
-            isDemoMode: false,
-            selfTracker: tracker
-        ))
+        // Closing the platter removes contained label while keeping independent outside label
+        XCTAssertTrue(state.removeGlassPlatter(id: "reply_bg", desktopBounds: desktop))
+        XCTAssertFalse(state.glassPlatters.contains(where: { $0.id == "reply_bg" }))
+        XCTAssertFalse(state.floatingLabels.contains(where: { $0.id == "inside_lbl" }))
+        XCTAssertTrue(state.floatingLabels.contains(where: { $0.id == "outside_lbl" }))
     }
 
     // MARK: - 3. ScreenShape Group Move/Scale/Clear & Label Pixel/Normalized Compatibility
@@ -832,7 +768,7 @@ final class DSLPrimitivesAndWatermarkTests: XCTestCase {
         )
         XCTAssertNil(miss)
 
-        // 3. Canonical `text1` ink parsing + custom center anchor placement
+        // 3. Canonical `text1` ink parsing
         let bounds = DesktopCommandSyntax.PictureBounds(width: 1280, height: 720)
         let text1Cmd = try DesktopCommandSyntax.parseCommandLine("text1 cyan 24 640,180:Score +1", pictureBounds: bounds)
         XCTAssertEqual(text1Cmd.kind, .ink)
@@ -840,14 +776,6 @@ final class DSLPrimitivesAndWatermarkTests: XCTestCase {
         XCTAssertEqual(text1Cmd.ink?.text, "Score +1")
         XCTAssertEqual(text1Cmd.ink?.color, "cyan")
         XCTAssertEqual(text1Cmd.ink?.size ?? -1, 24, accuracy: 0.01)
-
-        let visible = CGRect(x: 0, y: 40, width: 1512, height: 904)
-        let customFrame = AnswerPlatterLayout.computePanelFrame(
-            contentSize: CGSize(width: 220, height: 48),
-            visibleFrame: visible,
-            customCenterAnchorAppKit: CGPoint(x: 1100, y: 760)
-        )
-        XCTAssertEqual(customFrame.midX, 1100, accuracy: 2.0, "Custom at=x,y must anchor horizontally to requested point")
 
         // 4. End-to-end `platter`, `canvas open`, `canvas.list` in DesktopSession
         actor CanvasMockTransport: RealtimeTransport {
@@ -886,11 +814,10 @@ final class DSLPrimitivesAndWatermarkTests: XCTestCase {
         """))
         session.dispatchEventForTesting(.responseDone)
         for _ in 0..<60 {
-            if state.glassPlatters.contains(where: { $0.id == "notes_bg" }) && state.showAnswerPlatter { break }
+            if state.glassPlatters.contains(where: { $0.id == "notes_bg" }) && !state.streamingAnswer.isEmpty { break }
             try await Task.sleep(nanoseconds: 15_000_000)
         }
         XCTAssertTrue(state.glassPlatters.contains(where: { $0.id == "notes_bg" }))
-        XCTAssertTrue(state.showAnswerPlatter)
         XCTAssertEqual(state.streamingAnswer, "白板已建好")
         // Overlay-only turn must complete in 1 turn without continuation!
         try await Task.sleep(nanoseconds: 60_000_000)
@@ -1293,13 +1220,12 @@ final class DSLPrimitivesAndWatermarkTests: XCTestCase {
         """))
         session.dispatchEventForTesting(.responseDone)
         for _ in 0..<60 {
-            if state.showAnswerPlatter && !pressedKeys.withLock({ $0 }).isEmpty { break }
+            if !state.streamingAnswer.isEmpty && !pressedKeys.withLock({ $0 }).isEmpty { break }
             try await Task.sleep(nanoseconds: 15_000_000)
         }
         try await Task.sleep(nanoseconds: 80_000_000)
         XCTAssertEqual(typedTexts.withLock { $0 }, ["你好"])
         XCTAssertEqual(pressedKeys.withLock { $0 }, ["return"])
-        XCTAssertTrue(state.showAnswerPlatter)
         XCTAssertEqual(state.streamingAnswer, "已发出")
         let countAfterSubmit = (await transport.userTexts).count
         XCTAssertEqual(countAfterSubmit, countBeforeSubmit, "move + click + text + press return + stop must finish in 1 turn")

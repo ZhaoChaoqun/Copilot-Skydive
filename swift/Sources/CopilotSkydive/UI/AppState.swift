@@ -260,6 +260,8 @@ public struct FloatingLabel: Identifiable, Equatable, Codable, Sendable {
     public var canvasID: String?
     /// PID of the frontmost external app at creation time (`nil` = always visible).
     public var attachedAppPID: pid_t?
+    /// Optional CoreGraphics display ID (`nil` = untagged / primary display).
+    public var displayID: CGDirectDisplayID?
 
     public init(
         id: String,
@@ -274,7 +276,8 @@ public struct FloatingLabel: Identifiable, Equatable, Codable, Sendable {
         backing: LabelBackingStyle = .off,
         anchorTopLeft: Bool = false,
         canvasID: String? = nil,
-        attachedAppPID: pid_t? = nil
+        attachedAppPID: pid_t? = nil,
+        displayID: CGDirectDisplayID? = nil
     ) {
         self.id = id
         self.text = text
@@ -292,6 +295,7 @@ public struct FloatingLabel: Identifiable, Equatable, Codable, Sendable {
         let trimmedCanvas = canvasID?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.canvasID = (trimmedCanvas?.isEmpty == false) ? trimmedCanvas : nil
         self.attachedAppPID = (attachedAppPID ?? 0) > 0 ? attachedAppPID : nil
+        self.displayID = (displayID ?? 0) != 0 ? displayID : nil
     }
 }
 
@@ -304,6 +308,8 @@ public struct GlassPlatter: Identifiable, Equatable, Codable, Sendable {
     public var cornerRadius: CGFloat
     public var canvasID: String?
     public var attachedAppPID: pid_t?
+    /// Optional CoreGraphics display ID (`nil` = untagged / primary display).
+    public var displayID: CGDirectDisplayID?
 
     public init(
         id: String,
@@ -311,7 +317,8 @@ public struct GlassPlatter: Identifiable, Equatable, Codable, Sendable {
         tint: DrawnShapeColor? = nil,
         cornerRadius: CGFloat = 22.0,
         canvasID: String? = nil,
-        attachedAppPID: pid_t? = nil
+        attachedAppPID: pid_t? = nil,
+        displayID: CGDirectDisplayID? = nil
     ) {
         self.id = id
         self.screenRect = CGRect(
@@ -325,6 +332,7 @@ public struct GlassPlatter: Identifiable, Equatable, Codable, Sendable {
         let trimmedCanvas = canvasID?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.canvasID = (trimmedCanvas?.isEmpty == false) ? trimmedCanvas : nil
         self.attachedAppPID = (attachedAppPID ?? 0) > 0 ? attachedAppPID : nil
+        self.displayID = (displayID ?? 0) != 0 ? displayID : nil
     }
 }
 
@@ -517,6 +525,8 @@ public struct DrawnShape: Identifiable, Equatable, Codable, Sendable {
     public var canvasID: String?
     /// PID of the frontmost external app at creation time (`nil` = always visible).
     public var attachedAppPID: pid_t?
+    /// Optional CoreGraphics display ID (`nil` = untagged / primary display).
+    public var displayID: CGDirectDisplayID?
     public let durationSeconds: Double?
     public let animationDelay: Double
     public let createdAt: Date
@@ -546,7 +556,8 @@ public struct DrawnShape: Identifiable, Equatable, Codable, Sendable {
         attachedAppPID: pid_t? = nil,
         durationSeconds: Double? = nil,
         animationDelay: Double = 0.0,
-        createdAt: Date = Date()
+        createdAt: Date = Date(),
+        displayID: CGDirectDisplayID? = nil
     ) {
         self.id = id
         self.kind = kind
@@ -573,6 +584,7 @@ public struct DrawnShape: Identifiable, Equatable, Codable, Sendable {
         let trimmedCanvas = canvasID?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.canvasID = (trimmedCanvas?.isEmpty == false) ? trimmedCanvas : nil
         self.attachedAppPID = (attachedAppPID ?? 0) > 0 ? attachedAppPID : nil
+        self.displayID = (displayID ?? 0) != 0 ? displayID : nil
         self.durationSeconds = durationSeconds
         self.animationDelay = max(0.0, animationDelay)
         self.createdAt = createdAt
@@ -620,7 +632,39 @@ public struct DrawnShape: Identifiable, Equatable, Codable, Sendable {
             attachedAppPID: pid,
             durationSeconds: durationSeconds,
             animationDelay: animationDelay,
-            createdAt: createdAt
+            createdAt: createdAt,
+            displayID: displayID
+        )
+    }
+
+    public func withDisplayID(_ displayID: CGDirectDisplayID?) -> DrawnShape {
+        DrawnShape(
+            id: id,
+            kind: kind,
+            color: color,
+            fillColor: fillColor,
+            hasStroke: hasStroke,
+            lineWidth: lineWidth,
+            fillOpacity: fillOpacity,
+            center: center,
+            radius: radius,
+            rect: rect,
+            startPoint: startPoint,
+            endPoint: endPoint,
+            points: points,
+            startAngle: startAngle,
+            endAngle: endAngle,
+            closed: closed,
+            smooth: smooth,
+            label: label,
+            group: group,
+            shapeID: shapeID,
+            canvasID: canvasID,
+            attachedAppPID: attachedAppPID,
+            durationSeconds: durationSeconds,
+            animationDelay: animationDelay,
+            createdAt: createdAt,
+            displayID: displayID
         )
     }
 
@@ -650,7 +694,8 @@ public struct DrawnShape: Identifiable, Equatable, Codable, Sendable {
             attachedAppPID: attachedAppPID,
             durationSeconds: durationSeconds,
             animationDelay: animationDelay ?? self.animationDelay,
-            createdAt: createdAt
+            createdAt: createdAt,
+            displayID: displayID
         )
     }
 
@@ -913,7 +958,8 @@ public enum ShapeGroupScaler {
                     attachedAppPID: shape.attachedAppPID,
                     durationSeconds: shape.durationSeconds,
                     animationDelay: 0.0,
-                    createdAt: shape.createdAt
+                    createdAt: shape.createdAt,
+                    displayID: shape.displayID
                 )
 
             case .arc:
@@ -949,7 +995,8 @@ public enum ShapeGroupScaler {
                     attachedAppPID: shape.attachedAppPID,
                     durationSeconds: shape.durationSeconds,
                     animationDelay: 0.0,
-                    createdAt: shape.createdAt
+                    createdAt: shape.createdAt,
+                    displayID: shape.displayID
                 )
 
             case .rect:
@@ -979,7 +1026,8 @@ public enum ShapeGroupScaler {
                     attachedAppPID: shape.attachedAppPID,
                     durationSeconds: shape.durationSeconds,
                     animationDelay: 0.0,
-                    createdAt: shape.createdAt
+                    createdAt: shape.createdAt,
+                    displayID: shape.displayID
                 )
 
             case .line, .arrow:
@@ -1010,7 +1058,8 @@ public enum ShapeGroupScaler {
                     attachedAppPID: shape.attachedAppPID,
                     durationSeconds: shape.durationSeconds,
                     animationDelay: 0.0,
-                    createdAt: shape.createdAt
+                    createdAt: shape.createdAt,
+                    displayID: shape.displayID
                 )
 
             case .polyline, .pen:
@@ -1054,7 +1103,8 @@ public enum ShapeGroupScaler {
                     attachedAppPID: shape.attachedAppPID,
                     durationSeconds: shape.durationSeconds,
                     animationDelay: 0.0,
-                    createdAt: shape.createdAt
+                    createdAt: shape.createdAt,
+                    displayID: shape.displayID
                 )
             }
         }
@@ -1640,17 +1690,12 @@ public final class AppState: ObservableObject {
     @Published public var lastUserPrompt: String = ""
     @Published public var streamingAnswer: String = ""
     @Published public var isStreamingAnswer: Bool = false
-    @Published public var showAnswerPlatter: Bool = false
-    @Published public var answerFontSize: CGFloat = AnswerStyleResolver.defaultFontSize
-    @Published public var answerTextColor: String? = nil
-    @Published public var answerBold: Bool = false
-    /// Optional CoreGraphics top-left custom screen anchor for `say ... at=x,y` / `text1`.
-    @Published public var answerCustomAnchor: CGPoint? = nil
-    /// Backing surface for `say` caption pill (`.dark` default, optional `.glass` or `.off`).
-    @Published public var answerBackingStyle: LabelBackingStyle = .dark
-    /// Incremented whenever a new answer platter opens to drive the `●` dot-to-pill reveal animation.
-    @Published public var answerRevealToken: UInt64 = 0
     @Published public var lastError: String? = nil
+
+    /// Live visible screen rect of the floating Composer HUD in CoreGraphics top-left display
+    /// coordinates (transparent shadow padding stripped; `nil` when hidden). Kept non-`@Published`
+    /// so dragging/animating the HUD never triggers redundant SwiftUI invalidations.
+    public var composerScreenRectCG: CGRect? = nil
 
     // 60Hz Metal shader uniforms driven by AVAudioEngine/vDSP
     @Published public var audioRMS: Float = 0.0
@@ -1681,6 +1726,35 @@ public final class AppState: ObservableObject {
     private var autoPlatterSeq: Int = 0
     private var autoCanvasSeq: Int = 0
 
+    // Multi-display preferences & active capture display state
+    public static let followsDisplaysDefaultsKey = "skydive.followsDisplays"
+    public static let singleDisplayDefaultsKey = "skydive.singleDisplay"
+    public static let selectedDisplayIDDefaultsKey = "skydive.selectedDisplayID"
+
+    private let userDefaults: UserDefaults
+
+    @Published public var followsDisplays: Bool {
+        didSet {
+            userDefaults.set(followsDisplays, forKey: Self.followsDisplaysDefaultsKey)
+        }
+    }
+    @Published public var singleDisplayMode: Bool {
+        didSet {
+            userDefaults.set(singleDisplayMode, forKey: Self.singleDisplayDefaultsKey)
+        }
+    }
+    @Published public var selectedDisplayID: CGDirectDisplayID? {
+        didSet {
+            if let id = selectedDisplayID, id != 0 {
+                userDefaults.set(NSNumber(value: id), forKey: Self.selectedDisplayIDDefaultsKey)
+            } else {
+                userDefaults.removeObject(forKey: Self.selectedDisplayIDDefaultsKey)
+            }
+        }
+    }
+    @Published public var isPeekingDisplay: Bool = false
+    @Published public var activeCapturedDisplayID: CGDirectDisplayID = 0
+
     // Independent Agent Cursor overlay
     @Published public var agentCursorVisible: Bool = false
     @Published public var agentCursorTarget: CGPoint = CGPoint(x: 640, y: 400)
@@ -1705,7 +1779,23 @@ public final class AppState: ObservableObject {
     public var onOpenPermissions: (() -> Void)?
     public var onQuit: (() -> Void)?
 
-    public init(cursorSpeedPreset: CursorSpeedPreset? = nil) {
+    public init(
+        cursorSpeedPreset: CursorSpeedPreset? = nil,
+        userDefaults: UserDefaults = .standard
+    ) {
+        self.userDefaults = userDefaults
+        let savedFollows = userDefaults.object(forKey: Self.followsDisplaysDefaultsKey) as? Bool ?? true
+        let savedSingle = userDefaults.object(forKey: Self.singleDisplayDefaultsKey) as? Bool ?? false
+        let savedSelectedID: CGDirectDisplayID? = {
+            guard let num = userDefaults.object(forKey: Self.selectedDisplayIDDefaultsKey) as? NSNumber else {
+                return nil
+            }
+            let raw = num.uint32Value
+            return raw != 0 ? CGDirectDisplayID(raw) : nil
+        }()
+        self._followsDisplays = Published(initialValue: savedFollows)
+        self._singleDisplayMode = Published(initialValue: savedSingle)
+        self._selectedDisplayID = Published(initialValue: savedSelectedID)
         if let cursorSpeedPreset {
             self.cursorSpeedPreset = cursorSpeedPreset
         }
@@ -1803,6 +1893,18 @@ public final class AppState: ObservableObject {
     public func platters(forCanvas canvasID: String) -> [GlassPlatter] {
         let key = canvasID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return glassPlatters.filter { $0.canvasID?.lowercased() == key }
+    }
+
+    public func shapes(forDisplay displayID: CGDirectDisplayID) -> [DrawnShape] {
+        drawnShapes.filter { $0.canvasID == nil && $0.displayID == displayID }
+    }
+
+    public func labels(forDisplay displayID: CGDirectDisplayID) -> [FloatingLabel] {
+        floatingLabels.filter { $0.canvasID == nil && $0.displayID == displayID }
+    }
+
+    public func platters(forDisplay displayID: CGDirectDisplayID) -> [GlassPlatter] {
+        glassPlatters.filter { $0.canvasID == nil && $0.displayID == displayID }
     }
 
     public func addShape(_ shape: DrawnShape) {
@@ -1968,7 +2070,8 @@ public final class AppState: ObservableObject {
                 attachedAppPID: attachedAppPID ?? item.attachedAppPID,
                 durationSeconds: item.durationSeconds,
                 animationDelay: 0.0,
-                createdAt: Date()
+                createdAt: Date(),
+                displayID: item.displayID
             )
             addShape(newCopy)
             pasted.append(newCopy)
@@ -2182,7 +2285,8 @@ public final class AppState: ObservableObject {
         anchorTopLeft: Bool? = nil,
         canvasID: String? = nil,
         attachedAppPID: pid_t? = nil,
-        referenceSize: CGSize? = nil
+        referenceSize: CGSize? = nil,
+        displayID: CGDirectDisplayID? = nil
     ) -> FloatingLabel? {
         let trimmedRawID = rawID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
         let normalizedID: String
@@ -2262,6 +2366,7 @@ public final class AppState: ObservableObject {
             if let anchorTopLeft { existing.anchorTopLeft = anchorTopLeft }
             if let resolvedCanvas { existing.canvasID = resolvedCanvas }
             if let attachedAppPID, attachedAppPID > 0 { existing.attachedAppPID = attachedAppPID }
+            if let displayID, displayID != 0 { existing.displayID = displayID }
             floatingLabels[idx] = existing
             return existing
         }
@@ -2286,7 +2391,8 @@ public final class AppState: ObservableObject {
             backing: backing ?? .off,
             anchorTopLeft: anchorTopLeft ?? false,
             canvasID: resolvedCanvas,
-            attachedAppPID: attachedAppPID
+            attachedAppPID: attachedAppPID,
+            displayID: displayID
         )
         floatingLabels.append(created)
         return created
@@ -2320,7 +2426,8 @@ public final class AppState: ObservableObject {
         tint: DrawnShapeColor? = nil,
         cornerRadius: CGFloat = 22.0,
         canvasID: String? = nil,
-        attachedAppPID: pid_t? = nil
+        attachedAppPID: pid_t? = nil,
+        displayID: CGDirectDisplayID? = nil
     ) -> GlassPlatter {
         let trimmedRawID = rawID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
         let normalizedID: String
@@ -2336,7 +2443,8 @@ public final class AppState: ObservableObject {
             tint: tint,
             cornerRadius: cornerRadius,
             canvasID: canvasID,
-            attachedAppPID: attachedAppPID
+            attachedAppPID: attachedAppPID,
+            displayID: displayID
         )
         if let idx = glassPlatters.firstIndex(where: { $0.id == normalizedID }) {
             glassPlatters[idx] = platter
@@ -2349,20 +2457,56 @@ public final class AppState: ObservableObject {
         return platter
     }
 
-    public func moveGlassPlatter(id rawID: String, toScreenOrigin origin: CGPoint) {
+    public func moveGlassPlatter(
+        id rawID: String,
+        toScreenOrigin origin: CGPoint,
+        desktopBounds: CGRect? = nil
+    ) {
         let normalizedID = rawID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard let idx = glassPlatters.firstIndex(where: { $0.id == normalizedID }) else { return }
+        let oldRect = glassPlatters[idx].screenRect
         var updated = glassPlatters[idx]
         updated.screenRect.origin = origin
         glassPlatters[idx] = updated
+
+        if updated.canvasID == nil,
+           let bounds = desktopBounds,
+           bounds.width > 1, bounds.height > 1 {
+            let dxNorm = Double((origin.x - oldRect.origin.x) / bounds.width)
+            let dyNorm = Double((origin.y - oldRect.origin.y) / bounds.height)
+            let hitRect = oldRect.insetBy(dx: -4, dy: -4)
+            for i in floatingLabels.indices where floatingLabels[i].canvasID == nil {
+                let lx = bounds.minX + CGFloat(floatingLabels[i].x) * bounds.width
+                let ly = bounds.minY + CGFloat(floatingLabels[i].y) * bounds.height
+                if hitRect.contains(CGPoint(x: lx, y: ly)) {
+                    floatingLabels[i].x = min(1.0, max(0.0, floatingLabels[i].x + dxNorm))
+                    floatingLabels[i].y = min(1.0, max(0.0, floatingLabels[i].y + dyNorm))
+                }
+            }
+        }
     }
 
     @discardableResult
-    public func removeGlassPlatter(id rawID: String) -> Bool {
+    public func removeGlassPlatter(id rawID: String, desktopBounds: CGRect? = nil) -> Bool {
         let normalizedID = rawID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !normalizedID.isEmpty else { return false }
+        let removedRects = glassPlatters
+            .filter { $0.id == normalizedID && $0.canvasID == nil }
+            .map(\.screenRect)
         let before = glassPlatters.count
         glassPlatters.removeAll { $0.id == normalizedID }
+        if !removedRects.isEmpty,
+           let bounds = desktopBounds,
+           bounds.width > 1, bounds.height > 1 {
+            floatingLabels.removeAll { label in
+                guard label.canvasID == nil else { return false }
+                let pt = CGPoint(
+                    x: bounds.minX + CGFloat(label.x) * bounds.width,
+                    y: bounds.minY + CGFloat(label.y) * bounds.height
+                )
+                return removedRects.contains { $0.insetBy(dx: -4, dy: -4).contains(pt) }
+            }
+        }
         return glassPlatters.count != before
     }
 
@@ -2527,11 +2671,11 @@ public final class AppState: ObservableObject {
         clearHighlights()
         clearCards()
         clickRipples.removeAll()
+        isPeekingDisplay = false
         agentCursorVisible = false
         agentActionLabel = nil
-        showAnswerPlatter = false
         streamingAnswer = ""
-        resetAnswerStyle()
+        isStreamingAnswer = false
         lastUserPrompt = ""
         liveTranscript = ""
         composerText = ""
@@ -2549,75 +2693,6 @@ public final class AppState: ObservableObject {
         }
     }
 
-    public func resetAnswerStyle() {
-        answerFontSize = AnswerStyleResolver.defaultFontSize
-        answerTextColor = nil
-        answerBold = false
-        answerCustomAnchor = nil
-        answerBackingStyle = .dark
-    }
-
-    public func applyAnswerStyle(
-        text: String? = nil,
-        color: String? = nil,
-        size: String? = nil,
-        scale: Double? = nil,
-        bold: Bool? = nil,
-        backing: LabelBackingStyle? = nil,
-        customAnchor: CGPoint? = nil,
-        clearCustomAnchor: Bool = false,
-        reset: Bool = false
-    ) {
-        if reset {
-            resetAnswerStyle()
-        }
-        if clearCustomAnchor {
-            answerCustomAnchor = nil
-        }
-        if let customAnchor {
-            answerCustomAnchor = customAnchor
-        }
-        if let backing {
-            answerBackingStyle = backing
-        }
-        if let color {
-            let parsed = AnswerStyleResolver.normalizeColor(color)
-            if parsed.recognized {
-                answerTextColor = parsed.canonical
-            }
-        }
-        if let size, let parsedSize = AnswerStyleResolver.parseFontSize(size) {
-            answerFontSize = parsedSize
-        } else if let scale {
-            answerFontSize = AnswerStyleResolver.scaledFontSize(current: answerFontSize, factor: scale)
-        }
-        if let bold {
-            answerBold = bold
-        }
-        let wasVisible = showAnswerPlatter
-        if let text {
-            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty {
-                streamingAnswer = trimmed
-                showAnswerPlatter = true
-                if !wasVisible {
-                    answerRevealToken &+= 1
-                }
-            }
-        } else if !streamingAnswer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            showAnswerPlatter = true
-        } else {
-            showAnswerPlatter = false
-        }
-    }
-
-    public func dismissAnswerPlatter() {
-        showAnswerPlatter = false
-        isStreamingAnswer = false
-        streamingAnswer = ""
-        resetAnswerStyle()
-    }
-
     /// Populates realistic showcase state for `--demo-ui` visual verification.
     public func applyDemoState(variant: String = "full") {
         isDemoMode = true
@@ -2632,7 +2707,6 @@ public final class AppState: ObservableObject {
             audioPeak = 0.78
             statusText = "正在聆听…"
             liveTranscript = "帮我总结今天下午的日程安排并标注重要会议"
-            showAnswerPlatter = false
         case "composing":
             phase = .composing
             isExpanded = true
@@ -2655,8 +2729,30 @@ public final class AppState: ObservableObject {
             audioPeak = 0.65
             statusText = "点击 日历 · 下午日程"
             lastUserPrompt = "帮我整理今天下午的会议并重点标出需要准备材料的那场"
-            streamingAnswer = "已为你扫描今日日历与待办事项：\n1. **14:00 架构评审会**（需提前 10 分钟打开设计文档）\n2. **16:30 Copilot Skydive 原生版验收**（重点演示 Liquid Glass + 120fps Metal 着色器）\n已将核心日程固定到右侧卡片，并在屏幕上标注了关键入口。"
-            showAnswerPlatter = true
+            let demoReply = "已为你扫描今日日历与待办事项：\n1. 14:00 架构评审会（需提前 10 分钟打开设计文档）\n2. 16:30 Copilot Skydive 原生版验收"
+            streamingAnswer = demoReply
+            let platterRect = CGRect(
+                x: screen.midX - 240,
+                y: screen.height * 0.66,
+                width: 480,
+                height: 112
+            )
+            upsertGlassPlatter(
+                id: "demo_reply_bg",
+                screenRect: platterRect,
+                tint: DrawnShapeColor.parse("black"),
+                cornerRadius: 18
+            )
+            upsertFloatingLabel(
+                id: "demo_reply_text",
+                text: demoReply,
+                x: Double((platterRect.minX + 16) / max(1, screen.width)),
+                y: Double((platterRect.minY + 14) / max(1, screen.height)),
+                color: "white",
+                style: "body",
+                backing: .off,
+                anchorTopLeft: true
+            )
             pinnedCards = [
                 PinnedCard(
                     title: "今日关键日程",

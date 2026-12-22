@@ -49,229 +49,6 @@ public final class CanvasGeometryModel: ObservableObject {
     }
 }
 
-/// Pure layout, sizing, and auto-hide policy helpers for `AnswerPlatterPanel`.
-public enum AnswerPlatterLayout {
-    public static let minWidth: CGFloat = 76
-    public static let maxWidth: CGFloat = 520
-    public static let minHeight: CGFloat = 36
-    public static let maxHeight: CGFloat = 420
-    /// Vertical distance above `visibleFrame.minY` (Dock top edge) for the bottom subtitle anchor.
-    public static let bottomSubtitleInset: CGFloat = 96
-
-    public static let minAutoDismissSeconds: TimeInterval = 4.0
-    public static let maxAutoDismissSeconds: TimeInterval = 14.0
-    public static let autoDismissSecondsPerChar: TimeInterval = 0.065
-
-    public struct MeasuredSize: Equatable, Sendable {
-        public let width: CGFloat
-        public let height: CGFloat
-        public let isSingleLine: Bool
-        public let needsScroll: Bool
-        public let cornerRadius: CGFloat
-
-        public init(
-            width: CGFloat,
-            height: CGFloat,
-            isSingleLine: Bool,
-            needsScroll: Bool,
-            cornerRadius: CGFloat
-        ) {
-            self.width = width
-            self.height = height
-            self.isSingleLine = isSingleLine
-            self.needsScroll = needsScroll
-            self.cornerRadius = cornerRadius
-        }
-    }
-
-    public static func horizontalPadding(fontSize: CGFloat) -> CGFloat {
-        fontSize >= 28 ? 22 : 16
-    }
-
-    public static func verticalPadding(fontSize: CGFloat) -> CGFloat {
-        fontSize >= 28 ? 13 : 9
-    }
-
-    public static func cornerRadius(forHeight height: CGFloat, fontSize: CGFloat, isSingleLine: Bool) -> CGFloat {
-        if isSingleLine {
-            return min(height * 0.5, fontSize >= 28 ? 26 : 22)
-        }
-        return fontSize >= 28 ? 20 : 16
-    }
-
-    /// Graceful auto-dismiss hold time in seconds once answer streaming finishes:
-    /// `min(14.0, max(4.0, 0.065 * Double(text.count)))`.
-    public static func autoDismissHoldDuration(for text: String) -> TimeInterval {
-        let count = text.trimmingCharacters(in: .whitespacesAndNewlines).count
-        return min(maxAutoDismissSeconds, max(minAutoDismissSeconds, autoDismissSecondsPerChar * Double(count)))
-    }
-
-    /// Determines whether activating another macOS application should gracefully auto-hide the answer platter.
-    public static func shouldAutoHideOnAppActivation(
-        activatedPID: pid_t,
-        activatedBundleID: String?,
-        activatedName: String?,
-        anchorExternalPID: pid_t?,
-        isPlatterVisible: Bool,
-        isStreamingAnswer: Bool,
-        isHoveringPlatter: Bool,
-        isDemoMode: Bool,
-        selfTracker: ExternalAppTracker = .shared
-    ) -> Bool {
-        guard isPlatterVisible, !isDemoMode, !isStreamingAnswer, !isHoveringPlatter else {
-            return false
-        }
-        guard activatedPID > 0,
-              !selfTracker.isSelfApp(pid: activatedPID, bundleID: activatedBundleID, name: activatedName) else {
-            return false
-        }
-        guard let anchorPID = anchorExternalPID, anchorPID > 0 else {
-            return false
-        }
-        return activatedPID != anchorPID
-    }
-
-    /// Measures tight `fit-content` capsule dimensions for `text`, keeping short replies compact
-    /// (e.g. `"Done."` ~85–110pt) while wrapping long text up to `maxWidth` (`520pt`) and enabling
-    /// scrolling only past `maxHeight` (`420pt`).
-    public static func measureSize(
-        text: String,
-        fontSize: CGFloat = AnswerStyleResolver.defaultFontSize,
-        bold: Bool = false,
-        isStreaming: Bool = false,
-        maxWidth: CGFloat = AnswerPlatterLayout.maxWidth,
-        maxHeight: CGFloat = AnswerPlatterLayout.maxHeight
-    ) -> MeasuredSize {
-        let weight: NSFont.Weight = (bold || fontSize >= 24) ? .semibold : .medium
-        let baseFont = NSFont.systemFont(ofSize: fontSize, weight: weight)
-        let font: NSFont = {
-            if let roundedDesc = baseFont.fontDescriptor.withDesign(.rounded),
-               let rounded = NSFont(descriptor: roundedDesc, size: fontSize) {
-                return rounded
-            }
-            return baseFont
-        }()
-
-        let padH = horizontalPadding(fontSize: fontSize)
-        let padV = verticalPadding(fontSize: fontSize)
-        let maxTextWidth = max(40, maxWidth - padH * 2)
-
-        let plainText: String = {
-            let options = AttributedString.MarkdownParsingOptions(
-                interpretedSyntax: .inlineOnlyPreservingWhitespace
-            )
-            let stripped: String
-            if let attr = try? AttributedString(markdown: text, options: options) {
-                stripped = String(attr.characters)
-            } else {
-                stripped = text
-            }
-            return isStreaming ? "\(stripped) ●" : stripped
-        }()
-
-        let paragraph = NSMutableParagraphStyle()
-        paragraph.lineSpacing = max(3.5, fontSize * 0.22)
-        paragraph.lineBreakMode = .byWordWrapping
-
-        let attrs: [NSAttributedString.Key: Any] = [
-            .font: font,
-            .paragraphStyle: paragraph
-        ]
-        let nsText = plainText as NSString
-        let unbounded = nsText.boundingRect(
-            with: CGSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude),
-            options: [.usesLineFragmentOrigin, .usesFontLeading],
-            attributes: attrs
-        )
-
-        let fitsSingleLine = !plainText.contains("\n") && ceil(unbounded.width) <= maxTextWidth
-        // Generous CJK-safe buffer: SwiftUI renders Chinese with PingFang SC whose advance widths and
-        // line heights slightly exceed NSFont.systemFont(design: .rounded) boundingRect estimates.
-        let widthBuffer: CGFloat = 24
-        let heightBuffer: CGFloat = 6
-
-        let contentWidth: CGFloat
-        let naturalHeight: CGFloat
-        let isSingleLine: Bool
-
-        if fitsSingleLine {
-            let rawWidth = ceil(unbounded.width) + padH * 2 + widthBuffer
-            contentWidth = min(maxWidth, max(minWidth, rawWidth))
-            let lineHeight = max(ceil(unbounded.height), ceil(font.ascender - font.descender + font.leading))
-            naturalHeight = lineHeight + padV * 2 + heightBuffer
-            isSingleLine = true
-        } else {
-            let constrained = nsText.boundingRect(
-                with: CGSize(width: max(40, maxTextWidth - 8), height: CGFloat.greatestFiniteMagnitude),
-                options: [.usesLineFragmentOrigin, .usesFontLeading],
-                attributes: attrs
-            )
-            let rawWidth = ceil(constrained.width) + padH * 2 + widthBuffer
-            contentWidth = min(maxWidth, max(minWidth, rawWidth))
-            naturalHeight = ceil(constrained.height) + padV * 2 + heightBuffer
-            isSingleLine = !plainText.contains("\n") && naturalHeight <= (fontSize * 1.95 + padV * 2 + heightBuffer)
-        }
-
-        let needsScroll = naturalHeight > maxHeight
-        let clampedHeight = min(maxHeight, max(minHeight, naturalHeight))
-        let radius = cornerRadius(forHeight: clampedHeight, fontSize: fontSize, isSingleLine: isSingleLine)
-        return MeasuredSize(
-            width: contentWidth,
-            height: clampedHeight,
-            isSingleLine: isSingleLine,
-            needsScroll: needsScroll,
-            cornerRadius: radius
-        )
-    }
-
-    /// Computes the AppKit `NSPanel` frame for `AnswerPlatterPanel`, anchored by default in the bottom
-    /// subtitle zone (`bottomSubtitleInset` above `visibleFrame.minY`, horizontally centered, growing upward),
-    /// at a model-specified `customCenterAnchorAppKit` (`say ... at=x,y` / `text1`), or preserving a
-    /// user-dragged bottom-center anchor — always clamped cleanly inside `visibleFrame`.
-    public static func computePanelFrame(
-        contentSize: CGSize,
-        visibleFrame: CGRect,
-        padX: CGFloat = 26,
-        padTop: CGFloat = 14,
-        padBottom: CGFloat = 32,
-        bottomInset: CGFloat = AnswerPlatterLayout.bottomSubtitleInset,
-        customBottomCenterAnchor: CGPoint? = nil,
-        customCenterAnchorAppKit: CGPoint? = nil
-    ) -> CGRect {
-        let clampedW = min(max(contentSize.width, minWidth), maxWidth)
-        let clampedH = min(max(contentSize.height, minHeight), maxHeight)
-        let panelWidth = ceil(clampedW) + padX * 2
-        let panelHeight = ceil(clampedH) + padTop + padBottom
-
-        let rawX: CGFloat
-        let rawY: CGFloat
-        if let dragAnchor = customBottomCenterAnchor {
-            rawX = round(dragAnchor.x - panelWidth * 0.5)
-            rawY = round(dragAnchor.y - padBottom)
-        } else if let centerAnchor = customCenterAnchorAppKit {
-            rawX = round(centerAnchor.x - panelWidth * 0.5)
-            rawY = round(centerAnchor.y - (clampedH * 0.5 + padBottom))
-        } else {
-            let anchorX = visibleFrame.midX
-            let anchorCapsuleBottomY = visibleFrame.minY + bottomInset
-            rawX = round(anchorX - panelWidth * 0.5)
-            rawY = round(anchorCapsuleBottomY - padBottom)
-        }
-
-        let minX = visibleFrame.minX - padX + 8
-        let maxX = max(minX, visibleFrame.maxX + padX - 8 - panelWidth)
-        let minY = visibleFrame.minY - padBottom + 8
-        let maxY = max(minY, visibleFrame.maxY + padTop - 12 - panelHeight)
-
-        return CGRect(
-            x: min(max(rawX, minX), maxX),
-            y: min(max(rawY, minY), maxY),
-            width: panelWidth,
-            height: panelHeight
-        )
-    }
-}
-
 // MARK: - InkTracking Per-Group Hover Close Hit-Tester (Pure & Unit-Testable)
 
 public enum InkCloseTarget: Equatable, Sendable {
@@ -399,10 +176,9 @@ private final class InkCloseHoverModel: ObservableObject {
 /// Coordinates the full native Desktop Canvas overlay system:
 /// 1. Full-screen 100% click-through `InkOverlayPanel` (vector annotations, freehand `.pen` ink, labels, ripples)
 /// 2. Lightweight interactive 24×24pt `InkClosePanel` (hover-revealed per-group/per-label `×` eraser)
-/// 3. Interactive draggable `GlassPlatter` Liquid Glass backing containers
+/// 3. Interactive draggable `GlassPlatter` Liquid Glass backing containers (model-positioned `platter` + `label` replies)
 /// 4. Standalone translucent Liquid Glass whiteboard windows (`FloatingCanvasWindow`)
-/// 5. Compact interactive `AnswerPlatterPanel` (`text1`-style dot-reveal streaming caption pill with free `at=x,y`)
-/// 6. Compact interactive `PinnedCardsPanel` (right-side floating summary cards)
+/// 5. Compact interactive `PinnedCardsPanel` (right-side floating summary cards)
 @MainActor
 public final class DesktopCanvasPanelController {
     private let state: AppState
@@ -411,7 +187,6 @@ public final class DesktopCanvasPanelController {
     private let inkOverlayPanel: InkOverlayPanel
     private let inkClosePanel: InteractiveOverlayPanel
     private let inkCloseModel = InkCloseHoverModel()
-    private let answerPlatterPanel: InteractiveOverlayPanel
     private let pinnedCardsPanel: InteractiveOverlayPanel
 
     private var platterPanels: [String: InteractiveOverlayPanel] = [:]
@@ -421,20 +196,9 @@ public final class DesktopCanvasPanelController {
 
     private var cancellables = Set<AnyCancellable>()
     private var isShown: Bool = false
-    private var measuredAnswerContentSize: CGSize = CGSize(width: 96, height: 38)
     private var measuredCardsContentHeight: CGFloat = 280
 
-    private var isHoveringAnswerPlatter: Bool = false
-    private var userDraggedAnswerAnchor: CGPoint? = nil
-    private var programmaticAnswerMoveDepth: Int = 0
-    private var anchorExternalAppPID: pid_t? = nil
-    private var autoDismissTask: Task<Void, Never>? = nil
-    private var autoDismissRemainingSeconds: TimeInterval? = nil
-    private var autoDismissDeadline: CFAbsoluteTime? = nil
-    private var autoDismissToken: UInt64 = 0
-    private var lastScheduledAnswerSignature: String = ""
     private var workspaceActivationObserver: NSObjectProtocol? = nil
-    private var answerPanelMoveObserver: NSObjectProtocol? = nil
 
     private var globalMouseMonitor: Any? = nil
     private var localMouseMonitor: Any? = nil
@@ -444,12 +208,6 @@ public final class DesktopCanvasPanelController {
         static let padX: CGFloat = 26
         static let padTop: CGFloat = 14
         static let padBottom: CGFloat = 32
-
-        static let answerMinWidth: CGFloat = AnswerPlatterLayout.minWidth
-        static let answerWidth: CGFloat = AnswerPlatterLayout.maxWidth
-        static let answerMinHeight: CGFloat = AnswerPlatterLayout.minHeight
-        static let answerMaxHeight: CGFloat = AnswerPlatterLayout.maxHeight
-        static let answerBottomInset: CGFloat = AnswerPlatterLayout.bottomSubtitleInset
 
         static let cardsWidth: CGFloat = 304
         static let cardsRightMargin: CGFloat = 20
@@ -493,21 +251,7 @@ public final class DesktopCanvasPanelController {
         closePanel.level = NSWindow.Level(rawValue: Self.canvasLevel.rawValue + 1)
         self.inkClosePanel = closePanel
 
-        // 2. Interactive AnswerPlatterPanel (starts compact fit-content instead of full-width bar)
-        let initialAnswerSize = CGSize(
-            width: 96 + Metrics.padX * 2,
-            height: 38 + Metrics.padTop + Metrics.padBottom
-        )
-        let answerPanel = InteractiveOverlayPanel(
-            contentRect: NSRect(origin: .zero, size: initialAnswerSize),
-            styleMask: [.borderless, .nonactivatingPanel],
-            backing: .buffered,
-            defer: false
-        )
-        Self.configureBasePanel(answerPanel, ignoresMouseEvents: false, movableByBackground: true)
-        self.answerPlatterPanel = answerPanel
-
-        // 3. Interactive PinnedCardsPanel
+        // 2. Interactive PinnedCardsPanel
         let initialCardsSize = CGSize(
             width: Metrics.cardsWidth + Metrics.padX * 2,
             height: 280 + Metrics.padTop + Metrics.padBottom
@@ -522,29 +266,6 @@ public final class DesktopCanvasPanelController {
         self.pinnedCardsPanel = cardsPanel
 
         // Attach interactive SwiftUI hosting views after `self` is initialized so callbacks can reference `self` weakly.
-        let answerHost = NSHostingView(
-            rootView: AnswerPlatterRootView(
-                state: state,
-                minPlatterWidth: Metrics.answerMinWidth,
-                maxPlatterWidth: Metrics.answerWidth,
-                maxBodyHeight: Metrics.answerMaxHeight,
-                padX: Metrics.padX,
-                padTop: Metrics.padTop,
-                padBottom: Metrics.padBottom,
-                onSizeMeasured: { [weak self] measuredSize in
-                    Task { @MainActor [weak self] in
-                        self?.handleAnswerSizeChange(measuredSize)
-                    }
-                },
-                onHoverChanged: { [weak self] hovering in
-                    Task { @MainActor [weak self] in
-                        self?.handleAnswerHoverChange(hovering)
-                    }
-                }
-            )
-        )
-        Self.attach(hostingView: answerHost, to: answerPanel)
-
         let cardsHost = NSHostingView(
             rootView: PinnedCardsRootView(
                 state: state,
@@ -587,7 +308,6 @@ public final class DesktopCanvasPanelController {
     }
 
     deinit {
-        autoDismissTask?.cancel()
         inkCloseHideTask?.cancel()
         if let monitor = globalMouseMonitor {
             NSEvent.removeMonitor(monitor)
@@ -597,9 +317,6 @@ public final class DesktopCanvasPanelController {
         }
         if let token = workspaceActivationObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(token)
-        }
-        if let token = answerPanelMoveObserver {
-            NotificationCenter.default.removeObserver(token)
         }
         for token in platterMoveObservers.values {
             NotificationCenter.default.removeObserver(token)
@@ -617,29 +334,20 @@ public final class DesktopCanvasPanelController {
         }
         applyOverlaySharingType(to: inkOverlayPanel)
         applyOverlaySharingType(to: inkClosePanel)
-        applyOverlaySharingType(to: answerPlatterPanel)
         applyOverlaySharingType(to: pinnedCardsPanel)
 
         inkOverlayPanel.orderFrontRegardless()
         syncGlassPlatterPanels()
         syncFloatingCanvasPanels()
-        syncAnswerPanelVisibility(animated: false)
         syncCardsPanelVisibility(animated: false)
         syncInkCloseMonitor()
     }
 
     public func hide() {
         isShown = false
-        cancelAutoDismissTimer(resetRemaining: true)
-        anchorExternalAppPID = nil
-        userDraggedAnswerAnchor = nil
-        lastScheduledAnswerSignature = ""
-        isHoveringAnswerPlatter = false
         stopInkCloseMonitor()
         hideInkClosePanelImmediately()
         inkOverlayPanel.orderOut(nil)
-        answerPlatterPanel.orderOut(nil)
-        answerPlatterPanel.alphaValue = 1.0
         pinnedCardsPanel.orderOut(nil)
         for panel in platterPanels.values {
             panel.orderOut(nil)
@@ -684,26 +392,6 @@ public final class DesktopCanvasPanelController {
     // MARK: - Reactive State Binding & Observers
 
     private func bindState() {
-        Publishers.MergeMany(
-            state.$showAnswerPlatter.map { _ in () }.eraseToAnyPublisher(),
-            state.$streamingAnswer.map { _ in () }.eraseToAnyPublisher(),
-            state.$isStreamingAnswer.map { _ in () }.eraseToAnyPublisher(),
-            state.$answerFontSize.map { _ in () }.eraseToAnyPublisher(),
-            state.$answerTextColor.map { _ in () }.eraseToAnyPublisher(),
-            state.$answerBold.map { _ in () }.eraseToAnyPublisher(),
-            state.$answerCustomAnchor.map { _ in () }.eraseToAnyPublisher(),
-            state.$answerBackingStyle.map { _ in () }.eraseToAnyPublisher(),
-            state.$isExpanded.map { _ in () }.eraseToAnyPublisher(),
-            state.$isTextComposing.map { _ in () }.eraseToAnyPublisher(),
-            state.$phase.map { _ in () }.eraseToAnyPublisher()
-        )
-        .sink { [weak self] in
-            Task { @MainActor [weak self] in
-                self?.syncAnswerPanelVisibility(animated: true)
-            }
-        }
-        .store(in: &cancellables)
-
         Publishers.MergeMany(
             state.$glassPlatters.map { _ in () }.eraseToAnyPublisher(),
             state.$activeExternalAppPID.map { _ in () }.eraseToAnyPublisher()
@@ -758,7 +446,6 @@ public final class DesktopCanvasPanelController {
         NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)
             .sink { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    self?.userDraggedAnswerAnchor = nil
                     self?.updateAllFrames(animated: false)
                 }
             }
@@ -777,23 +464,6 @@ public final class DesktopCanvasPanelController {
             let name = app.localizedName
             Task { @MainActor [weak self] in
                 self?.handleExternalAppActivation(pid: pid, bundleID: bundleID, name: name)
-            }
-        }
-
-        answerPanelMoveObserver = NotificationCenter.default.addObserver(
-            forName: NSWindow.didMoveNotification,
-            object: answerPlatterPanel,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self,
-                      self.programmaticAnswerMoveDepth == 0,
-                      self.answerPlatterPanel.isVisible,
-                      (NSEvent.pressedMouseButtons & 1) != 0 else {
-                    return
-                }
-                let frame = self.answerPlatterPanel.frame
-                self.userDraggedAnswerAnchor = CGPoint(x: frame.midX, y: frame.minY + Metrics.padBottom)
             }
         }
     }
@@ -819,12 +489,7 @@ public final class DesktopCanvasPanelController {
 
     private func updateAllFrames(animated: Bool) {
         updateScreenGeometry()
-        layoutAnswerPanel(animated: animated)
         layoutCardsPanel(animated: animated)
-    }
-
-    private func shouldShowAnswerPlatter() -> Bool {
-        isShown && state.showAnswerPlatter && !state.streamingAnswer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     private func shouldShowPinnedCards() -> Bool {
@@ -846,46 +511,6 @@ public final class DesktopCanvasPanelController {
         return nil
     }
 
-    private func syncAnswerPanelVisibility(animated: Bool) {
-        if shouldShowAnswerPlatter() {
-            updateScreenGeometry()
-            let preMeasured = AnswerPlatterLayout.measureSize(
-                text: state.streamingAnswer,
-                fontSize: state.answerFontSize,
-                bold: state.answerBold,
-                isStreaming: state.isStreamingAnswer
-            )
-            let previousSize = measuredAnswerContentSize
-            let nextSize = CGSize(width: preMeasured.width, height: preMeasured.height)
-            measuredAnswerContentSize = nextSize
-
-            let wasVisible = answerPlatterPanel.isVisible
-            // Avoid animated NSPanel frame lag while streaming or growing so the dark pill never clips
-            // newly wrapped multi-line CJK text.
-            let isGrowing = nextSize.width > previousSize.width + 1 || nextSize.height > previousSize.height + 1
-            let shouldAnimateFrame = animated && wasVisible && !state.isStreamingAnswer && !isGrowing
-            layoutAnswerPanel(animated: shouldAnimateFrame)
-            if !wasVisible {
-                autoDismissToken &+= 1
-                answerPlatterPanel.alphaValue = 1.0
-                anchorExternalAppPID = resolveCurrentExternalAppPID()
-                applyOverlaySharingType(to: answerPlatterPanel)
-                answerPlatterPanel.orderFrontRegardless()
-            }
-            reconcileAnswerAutoHide()
-        } else {
-            cancelAutoDismissTimer(resetRemaining: true)
-            anchorExternalAppPID = nil
-            userDraggedAnswerAnchor = nil
-            lastScheduledAnswerSignature = ""
-            isHoveringAnswerPlatter = false
-            if answerPlatterPanel.isVisible {
-                answerPlatterPanel.orderOut(nil)
-                answerPlatterPanel.alphaValue = 1.0
-            }
-        }
-    }
-
     private func syncCardsPanelVisibility(animated: Bool) {
         if shouldShowPinnedCards() {
             updateScreenGeometry()
@@ -899,185 +524,14 @@ public final class DesktopCanvasPanelController {
         }
     }
 
-    private func handleAnswerSizeChange(_ size: CGSize) {
-        let clampedW = min(max(size.width, Metrics.answerMinWidth), Metrics.answerWidth)
-        let clampedH = min(max(size.height, Metrics.answerMinHeight), Metrics.answerMaxHeight)
-        guard abs(clampedW - measuredAnswerContentSize.width) > 1.5
-                || abs(clampedH - measuredAnswerContentSize.height) > 1.5 else {
-            return
-        }
-        let isGrowing = clampedW > measuredAnswerContentSize.width + 1 || clampedH > measuredAnswerContentSize.height + 1
-        measuredAnswerContentSize = CGSize(width: clampedW, height: clampedH)
-        if shouldShowAnswerPlatter() {
-            layoutAnswerPanel(animated: answerPlatterPanel.isVisible && !state.isStreamingAnswer && !isGrowing)
-        }
-    }
-
-    private func handleAnswerHoverChange(_ hovering: Bool) {
-        guard hovering != isHoveringAnswerPlatter else { return }
-        isHoveringAnswerPlatter = hovering
-        if hovering {
-            if let deadline = autoDismissDeadline {
-                autoDismissRemainingSeconds = max(0.5, deadline - CFAbsoluteTimeGetCurrent())
-            }
-            cancelAutoDismissTimer(resetRemaining: false)
-            if answerPlatterPanel.isVisible && answerPlatterPanel.alphaValue < 0.99 {
-                NSAnimationContext.runAnimationGroup { ctx in
-                    ctx.duration = 0.14
-                    answerPlatterPanel.animator().alphaValue = 1.0
-                }
-            }
-        } else {
-            reconcileAnswerAutoHide()
-        }
-    }
-
     private func handleExternalAppActivation(pid: pid_t, bundleID: String?, name: String?) {
-        // 1. Update `windowAtAttachment` active external PID for all attached shapes/labels/platters.
+        // Update `windowAtAttachment` active external PID for all attached shapes/labels/platters.
         if pid > 0 && !ExternalAppTracker.shared.isSelfApp(pid: pid, bundleID: bundleID, name: name) {
             if state.activeExternalAppPID != pid {
                 state.activeExternalAppPID = pid
             }
             hideInkClosePanelImmediately()
         }
-
-        // 2. Gracefully auto-hide finished Answer Platter when switching to another app.
-        guard shouldShowAnswerPlatter() else { return }
-        if state.isStreamingAnswer {
-            if !ExternalAppTracker.shared.isSelfApp(pid: pid, bundleID: bundleID, name: name) {
-                anchorExternalAppPID = pid
-            }
-            return
-        }
-        if anchorExternalAppPID == nil,
-           !ExternalAppTracker.shared.isSelfApp(pid: pid, bundleID: bundleID, name: name) {
-            anchorExternalAppPID = pid
-            return
-        }
-        if AnswerPlatterLayout.shouldAutoHideOnAppActivation(
-            activatedPID: pid,
-            activatedBundleID: bundleID,
-            activatedName: name,
-            anchorExternalPID: anchorExternalAppPID,
-            isPlatterVisible: answerPlatterPanel.isVisible,
-            isStreamingAnswer: state.isStreamingAnswer,
-            isHoveringPlatter: isHoveringAnswerPlatter,
-            isDemoMode: state.isDemoMode
-        ) {
-            performGracefulFadeOutAndDismiss()
-        }
-    }
-
-    private func reconcileAnswerAutoHide() {
-        guard shouldShowAnswerPlatter(), !state.isDemoMode else {
-            cancelAutoDismissTimer(resetRemaining: true)
-            return
-        }
-        let signature = state.streamingAnswer
-        if state.isStreamingAnswer {
-            cancelAutoDismissTimer(resetRemaining: true)
-            lastScheduledAnswerSignature = signature
-            if let externalPID = resolveCurrentExternalAppPID() {
-                anchorExternalAppPID = externalPID
-            }
-            if answerPlatterPanel.alphaValue < 0.99 {
-                answerPlatterPanel.alphaValue = 1.0
-            }
-            return
-        }
-
-        if signature != lastScheduledAnswerSignature {
-            cancelAutoDismissTimer(resetRemaining: true)
-            lastScheduledAnswerSignature = signature
-            if anchorExternalAppPID == nil {
-                anchorExternalAppPID = resolveCurrentExternalAppPID()
-            }
-            if answerPlatterPanel.alphaValue < 0.99 {
-                answerPlatterPanel.alphaValue = 1.0
-            }
-            autoDismissRemainingSeconds = AnswerPlatterLayout.autoDismissHoldDuration(for: signature)
-        }
-
-        guard !isHoveringAnswerPlatter else {
-            cancelAutoDismissTimer(resetRemaining: false)
-            return
-        }
-
-        if autoDismissTask == nil {
-            let delay = max(0.5, autoDismissRemainingSeconds ?? AnswerPlatterLayout.autoDismissHoldDuration(for: signature))
-            scheduleAutoDismissTimer(after: delay)
-        }
-    }
-
-    private func scheduleAutoDismissTimer(after seconds: TimeInterval) {
-        autoDismissTask?.cancel()
-        autoDismissToken &+= 1
-        let token = autoDismissToken
-        autoDismissRemainingSeconds = seconds
-        autoDismissDeadline = CFAbsoluteTimeGetCurrent() + seconds
-        let nanoseconds = UInt64(max(0.1, seconds) * 1_000_000_000)
-
-        autoDismissTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: nanoseconds)
-            guard let self, !Task.isCancelled, self.autoDismissToken == token else { return }
-            self.autoDismissTask = nil
-            self.autoDismissDeadline = nil
-            self.autoDismissRemainingSeconds = nil
-            guard self.shouldShowAnswerPlatter(),
-                  !self.state.isDemoMode,
-                  !self.state.isStreamingAnswer,
-                  !self.isHoveringAnswerPlatter else {
-                return
-            }
-            self.performGracefulFadeOutAndDismiss()
-        }
-    }
-
-    private func cancelAutoDismissTimer(resetRemaining: Bool) {
-        autoDismissToken &+= 1
-        autoDismissTask?.cancel()
-        autoDismissTask = nil
-        autoDismissDeadline = nil
-        if resetRemaining {
-            autoDismissRemainingSeconds = nil
-        }
-    }
-
-    private func performGracefulFadeOutAndDismiss() {
-        autoDismissTask?.cancel()
-        autoDismissTask = nil
-        autoDismissDeadline = nil
-        autoDismissRemainingSeconds = nil
-        autoDismissToken &+= 1
-        let token = autoDismissToken
-
-        guard answerPlatterPanel.isVisible else {
-            state.dismissAnswerPlatter()
-            return
-        }
-
-        NSAnimationContext.runAnimationGroup({ ctx in
-            ctx.duration = 0.28
-            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            answerPlatterPanel.animator().alphaValue = 0.0
-        }, completionHandler: { [weak self] in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                guard self.autoDismissToken == token,
-                      !self.isHoveringAnswerPlatter,
-                      !self.state.isStreamingAnswer,
-                      !self.state.isDemoMode else {
-                    self.answerPlatterPanel.alphaValue = 1.0
-                    return
-                }
-                self.answerPlatterPanel.orderOut(nil)
-                self.answerPlatterPanel.alphaValue = 1.0
-                self.anchorExternalAppPID = nil
-                self.userDraggedAnswerAnchor = nil
-                self.lastScheduledAnswerSignature = ""
-                self.state.dismissAnswerPlatter()
-            }
-        })
     }
 
     private func handleCardsHeightChange(_ height: CGFloat) {
@@ -1088,26 +542,6 @@ public final class DesktopCanvasPanelController {
         measuredCardsContentHeight = clamped
         if shouldShowPinnedCards() {
             layoutCardsPanel(animated: pinnedCardsPanel.isVisible)
-        }
-    }
-
-    private func layoutAnswerPanel(animated: Bool) {
-        let visible = activeScreen()?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1512, height: 940)
-        let customCenterAppKit: CGPoint? = state.answerCustomAnchor.map { cgPointToAppKit($0) }
-        let targetFrame = AnswerPlatterLayout.computePanelFrame(
-            contentSize: measuredAnswerContentSize,
-            visibleFrame: visible,
-            padX: Metrics.padX,
-            padTop: Metrics.padTop,
-            padBottom: Metrics.padBottom,
-            bottomInset: Metrics.answerBottomInset,
-            customBottomCenterAnchor: userDraggedAnswerAnchor,
-            customCenterAnchorAppKit: customCenterAppKit
-        )
-
-        programmaticAnswerMoveDepth += 1
-        applyFrame(targetFrame, to: answerPlatterPanel, animated: animated) { [weak self] in
-            self?.programmaticAnswerMoveDepth = max(0, (self?.programmaticAnswerMoveDepth ?? 1) - 1)
         }
     }
 
@@ -1320,7 +754,9 @@ public final class DesktopCanvasPanelController {
                         state: state,
                         platterID: platterID,
                         onClose: { [weak self] in
-                            _ = self?.state.removeGlassPlatter(id: platterID)
+                            guard let self else { return }
+                            let desktopCG = self.appKitRectToCG(self.geometry.panelFrame)
+                            _ = self.state.removeGlassPlatter(id: platterID, desktopBounds: desktopCG)
                         }
                     )
                 )
@@ -1336,7 +772,8 @@ public final class DesktopCanvasPanelController {
                               let movedPanel = self.platterPanels[platterID],
                               (NSEvent.pressedMouseButtons & 1) != 0 else { return }
                         let newCG = self.appKitRectToCG(movedPanel.frame)
-                        self.state.moveGlassPlatter(id: platterID, toScreenOrigin: newCG.origin)
+                        let desktopCG = self.appKitRectToCG(self.geometry.panelFrame)
+                        self.state.moveGlassPlatter(id: platterID, toScreenOrigin: newCG.origin, desktopBounds: desktopCG)
                     }
                 }
                 applyOverlaySharingType(to: panel)
@@ -1541,8 +978,13 @@ private struct InkOverlayCanvasView: View {
                     .position(x: localPt.x, y: localPt.y)
             }
 
+            let platterLocalRects = state.visibleDesktopPlatters.map { geometry.localRect(fromCG: $0.screenRect) }
             ForEach(desktopLabels) { label in
-                FloatingLabelBadgeView(label: label, canvasSize: canvasSize)
+                FloatingLabelBadgeView(
+                    label: label,
+                    canvasSize: canvasSize,
+                    platterLocalRects: platterLocalRects
+                )
             }
             .animation(.easeInOut(duration: 0.16), value: state.activeExternalAppPID)
         }
@@ -1604,6 +1046,7 @@ private struct FloatingLabelBadgeView: View {
     let canvasSize: CGSize
     var clampToDesktopInsets: Bool = true
     var topInset: CGFloat = 0
+    var platterLocalRects: [CGRect] = []
 
     private var usesLightBacking: Bool {
         AnswerStyleResolver.backingTone(for: label.color) == .lightHighContrast
@@ -1644,6 +1087,24 @@ private struct FloatingLabelBadgeView: View {
             return min(max(minY, rawY), maxY)
         }()
 
+        let anchorPoint = CGPoint(x: clampedX, y: clampedY)
+        let enclosingPlatter = platterLocalRects.last { $0.insetBy(dx: -4, dy: -4).contains(anchorPoint) }
+        let maxTextWidth: CGFloat = {
+            if label.anchorTopLeft {
+                if let platter = enclosingPlatter {
+                    // Respect platter right padding (14pt) so multi-line replies stay neatly inside the glass platter.
+                    return max(80, platter.maxX - clampedX - 14)
+                }
+                return max(120, canvasSize.width - clampedX - (clampToDesktopInsets ? 18 : 12))
+            }
+            if let platter = enclosingPlatter {
+                let halfSpan = min(clampedX - platter.minX, platter.maxX - clampedX)
+                return max(80, halfSpan * 2 - 20)
+            }
+            let halfSpan = min(clampedX - 16, canvasSize.width - clampedX - 16)
+            return max(120, min(canvasSize.width - 32, halfSpan * 2))
+        }()
+
         let resolvedFont: Font = {
             if let customName = label.fontName, !customName.isEmpty {
                 return .custom(customName, size: label.fontSize).weight(resolvedFontWeight)
@@ -1654,8 +1115,10 @@ private struct FloatingLabelBadgeView: View {
         let richText = SFSymbolRichText.renderText(label.text)
             .font(resolvedFont)
             .foregroundStyle(textColor)
-            .lineLimit(3)
+            .lineLimit(nil)
             .multilineTextAlignment(label.anchorTopLeft ? .leading : .center)
+            .frame(maxWidth: maxTextWidth, alignment: label.anchorTopLeft ? .leading : .center)
+            .fixedSize(horizontal: false, vertical: true)
 
         let badge = Group {
             switch label.backing {
@@ -1696,17 +1159,16 @@ private struct FloatingLabelBadgeView: View {
                     .padding(.horizontal, label.fontSize >= 28 ? 18 : 13)
                     .padding(.vertical, label.fontSize >= 28 ? 8 : 6)
                     .background(
-                        Capsule(style: .continuous)
+                        RoundedRectangle(cornerRadius: label.fontSize >= 28 ? 18 : 14, style: .continuous)
                             .fill(backing)
                     )
                     .overlay(
-                        Capsule(style: .continuous)
+                        RoundedRectangle(cornerRadius: label.fontSize >= 28 ? 18 : 14, style: .continuous)
                             .strokeBorder(border, lineWidth: 0.85)
                     )
                     .shadow(color: Color.black.opacity(0.32), radius: 10, x: 0, y: 4)
             }
         }
-        .fixedSize()
 
         Group {
             if label.anchorTopLeft {
@@ -2312,289 +1774,7 @@ private struct ClickRippleView: View {
     }
 }
 
-// MARK: - 2. Restylable Tight Fit-Content High-Contrast Answer Pill View
-
-private struct AnswerPlatterRootView: View {
-    @Environment(\.colorScheme) private var colorScheme
-    @ObservedObject var state: AppState
-    let minPlatterWidth: CGFloat
-    let maxPlatterWidth: CGFloat
-    let maxBodyHeight: CGFloat
-    let padX: CGFloat
-    let padTop: CGFloat
-    let padBottom: CGFloat
-    let onSizeMeasured: (CGSize) -> Void
-    let onHoverChanged: (Bool) -> Void
-
-    @State private var isHoveringPlatter = false
-    @State private var copiedRecently = false
-    @State private var isHoveringCopy = false
-    @State private var isHoveringClose = false
-    @State private var intrinsicSize: CGSize = CGSize(width: 96, height: 38)
-    @State private var measuredForSignature: String = ""
-    @State private var dotRevealExpanded = true
-
-    private var usesLightBacking: Bool {
-        AnswerStyleResolver.backingTone(for: state.answerTextColor) == .lightHighContrast
-    }
-
-    private var backingFill: Color {
-        usesLightBacking
-            ? Color.white.opacity(0.94)
-            : Color(red: 0.06, green: 0.07, blue: 0.09).opacity(0.92)
-    }
-
-    private var backingBorder: Color {
-        usesLightBacking
-            ? Color.black.opacity(0.12)
-            : Color.white.opacity(0.14)
-    }
-
-    private var hoverButtonForeground: Color {
-        usesLightBacking ? Color.black.opacity(0.80) : Color.white.opacity(0.88)
-    }
-
-    private var hoverButtonFill: Color {
-        usesLightBacking ? Color.black.opacity(0.08) : Color.white.opacity(0.14)
-    }
-
-    private var hoverButtonHoverFill: Color {
-        usesLightBacking ? Color.black.opacity(0.16) : Color.white.opacity(0.24)
-    }
-
-    private var fontWeight: Font.Weight {
-        (state.answerBold || state.answerFontSize >= 24) ? .semibold : .medium
-    }
-
-    private var horizontalPadding: CGFloat {
-        AnswerPlatterLayout.horizontalPadding(fontSize: state.answerFontSize)
-    }
-
-    private var verticalPadding: CGFloat {
-        AnswerPlatterLayout.verticalPadding(fontSize: state.answerFontSize)
-    }
-
-    private func styledAnswerText(palette: GlassPalette) -> some View {
-        let resolvedColor = AnswerStyleResolver.resolveSwiftUIColor(state.answerTextColor, palette: palette)
-        let displayText: Text = state.isStreamingAnswer
-            ? (markdownText(state.streamingAnswer) + Text(" ●").foregroundColor(palette.accentCyan.opacity(0.88)))
-            : markdownText(state.streamingAnswer)
-        return displayText
-            .font(.system(size: state.answerFontSize, weight: fontWeight, design: .rounded))
-            .foregroundStyle(resolvedColor)
-            .lineSpacing(max(3.5, state.answerFontSize * 0.22))
-            .multilineTextAlignment(.leading)
-            .textSelection(.enabled)
-            .transaction { $0.animation = nil }
-    }
-
-    var body: some View {
-        let palette = GlassPalette(colorScheme)
-        let springAnim = Animation.spring(response: 0.32, dampingFraction: 0.82)
-        let currentSignature = "\(state.streamingAnswer)|\(state.answerFontSize)|\(state.answerBold)|\(state.isStreamingAnswer)"
-        let layoutSpec = AnswerPlatterLayout.measureSize(
-            text: state.streamingAnswer,
-            fontSize: state.answerFontSize,
-            bold: state.answerBold,
-            isStreaming: state.isStreamingAnswer,
-            maxWidth: maxPlatterWidth,
-            maxHeight: maxBodyHeight
-        )
-        let effectiveIntrinsicHeight = (measuredForSignature == currentSignature && intrinsicSize.height > 1)
-            ? intrinsicSize.height
-            : layoutSpec.height
-        let needsScroll = layoutSpec.needsScroll || effectiveIntrinsicHeight > maxBodyHeight
-        let effectiveSingleLine = layoutSpec.isSingleLine && !needsScroll && effectiveIntrinsicHeight <= (state.answerFontSize * 1.95 + verticalPadding * 2)
-        let cornerRadius = AnswerPlatterLayout.cornerRadius(
-            forHeight: min(effectiveIntrinsicHeight, maxBodyHeight),
-            fontSize: state.answerFontSize,
-            isSingleLine: effectiveSingleLine
-        )
-
-        ZStack(alignment: .bottom) {
-            // Intrinsic unbounded fit-content measurement (both width and height, independent of current NSPanel frame)
-            styledAnswerText(palette: palette)
-                .padding(.horizontal, horizontalPadding)
-                .padding(.vertical, verticalPadding)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(minWidth: minPlatterWidth, maxWidth: maxPlatterWidth)
-                .hidden()
-                .allowsHitTesting(false)
-                .background(
-                    GeometryReader { geo in
-                        Color.clear
-                            .preference(key: PlatterSizePreferenceKey.self, value: geo.size)
-                    }
-                )
-
-            Group {
-                if needsScroll {
-                    ScrollView(.vertical, showsIndicators: true) {
-                        styledAnswerText(palette: palette)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.horizontal, horizontalPadding)
-                            .padding(.vertical, verticalPadding)
-                    }
-                    .frame(width: maxPlatterWidth, height: maxBodyHeight)
-                } else {
-                    styledAnswerText(palette: palette)
-                        .padding(.horizontal, horizontalPadding)
-                        .padding(.vertical, verticalPadding)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(minWidth: minPlatterWidth, maxWidth: maxPlatterWidth)
-                }
-            }
-            .background {
-                switch state.answerBackingStyle {
-                case .dark:
-                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                        .fill(backingFill)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                                .strokeBorder(backingBorder, lineWidth: 0.85)
-                        )
-                        .shadow(color: Color.black.opacity(0.28), radius: 14, x: 0, y: 6)
-                case .glass:
-                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                        .fill(Color.clear)
-                        .skydiveLiquidGlass(
-                            cornerRadius: cornerRadius,
-                            tint: nil,
-                            clearStyle: false,
-                            interactive: true
-                        )
-                case .off:
-                    Color.clear
-                }
-            }
-            .shadow(
-                color: state.answerBackingStyle == .off ? Color.black.opacity(0.60) : Color.clear,
-                radius: state.answerBackingStyle == .off ? 4 : 0,
-                x: 0,
-                y: state.answerBackingStyle == .off ? 1.5 : 0
-            )
-            .overlay(alignment: .leading) {
-                if !dotRevealExpanded {
-                    Circle()
-                        .fill(palette.accentCyan)
-                        .frame(width: 11, height: 11)
-                        .padding(.leading, 8)
-                        .transition(.opacity)
-                }
-            }
-            .scaleEffect(x: dotRevealExpanded ? 1.0 : 0.18, y: dotRevealExpanded ? 1.0 : 0.56, anchor: .leading)
-            .opacity(dotRevealExpanded ? 1.0 : 0.72)
-            .overlay(alignment: .topTrailing) {
-                HStack(spacing: 4) {
-                    Button {
-                        copyAnswerToPasteboard()
-                    } label: {
-                        Image(systemName: copiedRecently ? "checkmark" : "doc.on.doc")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(copiedRecently ? palette.accentGreen : hoverButtonForeground)
-                            .frame(width: 22, height: 22)
-                            .background(
-                                Circle()
-                                    .fill(isHoveringCopy ? hoverButtonHoverFill : hoverButtonFill)
-                            )
-                            .overlay(Circle().strokeBorder(backingBorder, lineWidth: 0.7))
-                    }
-                    .buttonStyle(.plain)
-                    .onHover { hovering in
-                        withAnimation(.easeOut(duration: 0.14)) {
-                            isHoveringCopy = hovering
-                        }
-                    }
-                    .help("复制回答内容")
-
-                    Button {
-                        withAnimation(.easeOut(duration: 0.18)) {
-                            state.dismissAnswerPlatter()
-                        }
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 10, weight: .bold))
-                            .foregroundStyle(hoverButtonForeground)
-                            .frame(width: 22, height: 22)
-                            .background(
-                                Circle()
-                                    .fill(isHoveringClose ? hoverButtonHoverFill : hoverButtonFill)
-                            )
-                            .overlay(Circle().strokeBorder(backingBorder, lineWidth: 0.7))
-                    }
-                    .buttonStyle(.plain)
-                    .onHover { hovering in
-                        withAnimation(.easeOut(duration: 0.14)) {
-                            isHoveringClose = hovering
-                        }
-                    }
-                    .help("关闭回答卡片")
-                }
-                .padding(.top, 6)
-                .padding(.trailing, 6)
-                .opacity(isHoveringPlatter || copiedRecently ? 1 : 0)
-                .allowsHitTesting(isHoveringPlatter || copiedRecently)
-                .animation(.easeOut(duration: 0.16), value: isHoveringPlatter)
-            }
-            .animation(springAnim, value: state.answerFontSize)
-            .animation(springAnim, value: state.answerTextColor)
-            .animation(springAnim, value: state.answerBold)
-            .onHover { hovering in
-                isHoveringPlatter = hovering
-                onHoverChanged(hovering)
-            }
-            .onAppear {
-                triggerDotToPillReveal()
-            }
-            .onChange(of: state.answerRevealToken) { _, _ in
-                triggerDotToPillReveal()
-            }
-        }
-        .onPreferenceChange(PlatterSizePreferenceKey.self) { size in
-            if size.width > 1 && size.height > 1 {
-                intrinsicSize = size
-                measuredForSignature = currentSignature
-                let reportedWidth = min(max(size.width, minPlatterWidth), maxPlatterWidth)
-                let reportedHeight = min(size.height, maxBodyHeight)
-                onSizeMeasured(CGSize(width: reportedWidth, height: reportedHeight))
-            }
-        }
-        .padding(.leading, padX)
-        .padding(.trailing, padX)
-        .padding(.top, padTop)
-        .padding(.bottom, padBottom)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-    }
-
-    private func triggerDotToPillReveal() {
-        var snap = Transaction()
-        snap.disablesAnimations = true
-        withTransaction(snap) {
-            dotRevealExpanded = false
-        }
-        DispatchQueue.main.async {
-            withAnimation(.spring(response: 0.24, dampingFraction: 0.80)) {
-                dotRevealExpanded = true
-            }
-        }
-    }
-
-    private func copyAnswerToPasteboard() {
-        let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
-        pasteboard.setString(state.streamingAnswer, forType: .string)
-        withAnimation(.easeOut(duration: 0.16)) {
-            copiedRecently = true
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-            withAnimation(.easeOut(duration: 0.2)) {
-                copiedRecently = false
-            }
-        }
-    }
-}
-
-// MARK: - 3. Interactive Pinned Cards Column View
+// MARK: - 2. Interactive Pinned Cards Column View
 
 private struct PinnedCardsRootView: View {
     @ObservedObject var state: AppState
@@ -2767,14 +1947,6 @@ private struct ClearAllCardsChip: View {
 }
 
 // MARK: - Shared Helpers
-
-private struct PlatterSizePreferenceKey: PreferenceKey {
-    static let defaultValue: CGSize = .zero
-    static func reduce(value: inout CGSize, nextValue: () -> CGSize) {
-        let next = nextValue()
-        if next.width > 0 && next.height > 0 { value = next }
-    }
-}
 
 private struct CardsHeightPreferenceKey: PreferenceKey {
     static let defaultValue: CGFloat = 0

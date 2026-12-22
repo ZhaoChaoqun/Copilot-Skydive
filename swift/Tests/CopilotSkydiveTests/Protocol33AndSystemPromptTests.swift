@@ -368,7 +368,8 @@ final class Protocol33AndSystemPromptTests: XCTestCase {
 
         // Dynamic scaling at 0.5 pt/px -> pxPerPt = 2.0
         XCTAssertTrue(retinaPrompt.contains("Picture: 2880x1800 picture pixels (`display_points_per_pixel`: 0.5)"))
-        XCTAssertTrue(retinaPrompt.contains("Stroke=4px, platter padding=28px, composer gap=32px"))
+        XCTAssertTrue(retinaPrompt.contains("Stroke=4px, platter padding=28px, composer gap=32px, Default text1 SIZE=32px"))
+        XCTAssertTrue(retinaPrompt.contains("Visual communication only (no TTS / no bottom subtitle bar)"))
         XCTAssertTrue(retinaPrompt.contains("largetitle=52/64px"))
         XCTAssertTrue(retinaPrompt.contains("title1=44/52px"))
         XCTAssertTrue(retinaPrompt.contains("body=26/32px"))
@@ -464,6 +465,69 @@ final class Protocol33AndSystemPromptTests: XCTestCase {
         XCTAssertTrue(richHeader.contains("Review: Confirm at (500, 400) for 3000ms"))
         XCTAssertTrue(richHeader.contains("Active task: task_1 (in_progress): Book flight"))
         XCTAssertTrue(richHeader.contains("Focused UI:\nApp: Safari | AXTextField \"Search\""))
+        XCTAssertFalse(richHeader.contains("Composer rect:"))
+    }
+
+    func testComposerRectProjectionAndTier2HeaderInjection() {
+        // 1. Strip transparent shadow margins (padX=24, padTop=16, padBottom=24) and convert AppKit -> CG top-left
+        let primaryHeight: CGFloat = 982
+        // AppKit panel frame at top-center of 1512x982 screen:
+        // Visible content should be x=600, w=312, cgTop=38, h=48 => AppKit maxY = 982 - 38 = 944 => panel maxY = 944 + 16 = 960
+        let panelFrame = CGRect(x: 600 - 24, y: 960 - (48 + 16 + 24), width: 312 + 48, height: 48 + 16 + 24)
+        let cgRect = ComposerPanelController.visibleContentRectCG(
+            panelFrame: panelFrame,
+            primaryScreenHeight: primaryHeight
+        )
+        XCTAssertNotNil(cgRect)
+        XCTAssertEqual(cgRect!.minX, 600, accuracy: 0.01)
+        XCTAssertEqual(cgRect!.minY, 38, accuracy: 0.01)
+        XCTAssertEqual(cgRect!.width, 312, accuracy: 0.01)
+        XCTAssertEqual(cgRect!.height, 48, accuracy: 0.01)
+
+        // 2. Project CG screen rect onto Retina/scaled picture pixels (1512x982 -> 1280x831)
+        let mainGeom = DisplayGeometry(
+            displayID: 1,
+            originX: 0,
+            originY: 0,
+            screenWidth: 1512,
+            screenHeight: 982,
+            imageWidth: 1280,
+            imageHeight: 831,
+            backingScaleFactor: 2.0
+        )
+        let projected = mainGeom.projectToImageRect(cgRect!)
+        XCTAssertNotNil(projected)
+        XCTAssertEqual(projected!.minX, (600.0 / 1512.0) * 1280.0, accuracy: 0.1)
+        XCTAssertEqual(projected!.minY, (38.0 / 982.0) * 831.0, accuracy: 0.1)
+        XCTAssertEqual(projected!.maxX, (912.0 / 1512.0) * 1280.0, accuracy: 0.1)
+        XCTAssertEqual(projected!.maxY, (86.0 / 982.0) * 831.0, accuracy: 0.1)
+
+        // 3. Multi-monitor guard: HUD on main display must NOT be emitted for a secondary display frame
+        let secondaryGeom = DisplayGeometry(
+            displayID: 2,
+            originX: 1512,
+            originY: 0,
+            screenWidth: 1920,
+            screenHeight: 1080,
+            imageWidth: 1280,
+            imageHeight: 720,
+            backingScaleFactor: 1.0
+        )
+        XCTAssertNil(secondaryGeom.projectToImageRect(cgRect!))
+
+        // 4. Tier 2 turn header emits exact integer picture-pixel Composer rect
+        let turn = SkydiveSystemPrompt.TurnState(
+            dateString: "2026-12-22",
+            timeString: "10:20:00",
+            monotonicSeconds: 10.0,
+            frameTimestampSeconds: 9.95,
+            pictureWidth: 1280,
+            pictureHeight: 831,
+            displayPointsPerPixel: 1512.0 / 1280.0,
+            composerPictureRect: projected
+        )
+        let header = SkydiveSystemPrompt.buildTurnHeader(turn)
+        XCTAssertTrue(header.contains("Composer rect: 508,32,772,73 (hidden from screenshot; keep platters/labels clear + composer gap)"))
     }
 
     // MARK: - 6. All 34 SymbolicHotKey Cases & DesktopText Key/Unicode Coverage

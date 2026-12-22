@@ -148,6 +148,32 @@ public enum SkydiveAppEvent {
             self.canvasOperation = canvasOperation
             self.taskID = taskID
         }
+
+        public func withPoint(_ newPoint: Point?) -> Command {
+            Command(
+                kind: kind,
+                rawLine: rawLine,
+                point: newPoint,
+                secondaryPoint: secondaryPoint,
+                points: points,
+                placement: placement,
+                style: style,
+                button: button,
+                clickCount: clickCount,
+                moveSpeed: moveSpeed,
+                scrollDY: scrollDY,
+                scrollDX: scrollDX,
+                angleDegrees: angleDegrees,
+                keyToken: keyToken,
+                text: text,
+                hotkeyName: hotkeyName,
+                durationMs: durationMs,
+                waitTimestamp: waitTimestamp,
+                ink: ink,
+                canvasOperation: canvasOperation,
+                taskID: taskID
+            )
+        }
     }
 
     // MARK: - Pointer & Motion Primitives

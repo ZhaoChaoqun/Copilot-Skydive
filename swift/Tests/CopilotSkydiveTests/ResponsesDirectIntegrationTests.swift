@@ -1192,7 +1192,6 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
         let bodies = try await recorder.decodedBodies()
         XCTAssertEqual(bodies.count, 2, "Must stop cleanly after hitting maxToolSteps == 2")
         XCTAssertTrue(state.streamingAnswer.contains("本周三有 2 场会议"))
-        XCTAssertTrue(state.showAnswerPlatter)
     }
 
     // MARK: - 9. Unified End-of-Batch Fresh Screenshot When Batch Has No Post-Action Image

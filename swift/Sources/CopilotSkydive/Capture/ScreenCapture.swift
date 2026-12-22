@@ -49,6 +49,26 @@ public struct DisplayGeometry: Sendable {
         return CGPoint(x: ix, y: iy)
     }
 
+    /// Projects a global CoreGraphics top-left screen rect onto this display's picture-pixel space.
+    /// Returns `nil` when the rect does not intersect this display (e.g., on another monitor).
+    public func projectToImageRect(_ cgRect: CGRect) -> CGRect? {
+        guard !cgRect.isNull, !cgRect.isEmpty, imageWidth > 0, imageHeight > 0 else { return nil }
+        let displayRect = CGRect(x: originX, y: originY, width: screenWidth, height: screenHeight)
+        let clipped = cgRect.intersection(displayRect)
+        guard !clipped.isNull, clipped.width > 0.5, clipped.height > 0.5 else { return nil }
+
+        let topLeft = toImage(screenX: Double(clipped.minX), screenY: Double(clipped.minY))
+        let bottomRight = toImage(screenX: Double(clipped.maxX), screenY: Double(clipped.maxY))
+        let maxW = CGFloat(imageWidth)
+        let maxH = CGFloat(imageHeight)
+        let x1 = min(maxW, max(0, topLeft.x))
+        let y1 = min(maxH, max(0, topLeft.y))
+        let x2 = min(maxW, max(x1, bottomRight.x))
+        let y2 = min(maxH, max(y1, bottomRight.y))
+        guard x2 - x1 > 0.5, y2 - y1 > 0.5 else { return nil }
+        return CGRect(x: x1, y: y1, width: x2 - x1, height: y2 - y1)
+    }
+
     public var backingWidth: Double {
         screenWidth * backingScaleFactor
     }
@@ -356,9 +376,22 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
         maxWidth: Int? = nil,
         mode: CaptureQualityMode = .standard,
         jpegQuality: CGFloat? = nil,
-        roiScreenRect: CGRect? = nil
+        roiScreenRect: CGRect? = nil,
+        targetDisplayID: CGDirectDisplayID? = nil
     ) async throws -> CapturedFrame {
-        let (displayID, bounds) = activeDisplayBounds()
+        let displayID: CGDirectDisplayID
+        let bounds: CGRect
+        if let explicitID = targetDisplayID, explicitID != 0 {
+            let explicitBounds = CGDisplayBounds(explicitID)
+            if explicitBounds.width > 0 && explicitBounds.height > 0 {
+                displayID = explicitID
+                bounds = explicitBounds
+            } else {
+                (displayID, bounds) = activeDisplayBounds()
+            }
+        } else {
+            (displayID, bounds) = activeDisplayBounds()
+        }
         let targetW = max(320, maxWidth ?? mode.maxWidth)
         let effectiveQuality: CGFloat = jpegQuality ?? (
             (targetW >= Self.highDetailMaxWidth)
