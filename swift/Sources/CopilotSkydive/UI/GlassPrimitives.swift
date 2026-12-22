@@ -29,6 +29,12 @@ public struct GlassPalette: Sendable {
             : Color(red: 0.16, green: 0.20, blue: 0.30).opacity(0.50)
     }
 
+    public var placeholderText: Color {
+        isDark
+            ? Color.white.opacity(0.52)
+            : Color(red: 0.35, green: 0.37, blue: 0.42).opacity(0.84)
+    }
+
     public var iconPrimary: Color {
         isDark
             ? Color.white.opacity(0.92)
@@ -109,6 +115,18 @@ public struct GlassPalette: Sendable {
         isDark
             ? Color(red: 1.00, green: 0.76, blue: 0.26)
             : Color(red: 0.78, green: 0.48, blue: 0.00)
+    }
+
+    public var focusRing: Color {
+        Color(red: 0.25, green: 0.56, blue: 0.98).opacity(isDark ? 0.92 : 0.86)
+    }
+
+    public var stopCircleFill: Color {
+        isDark ? Color.white.opacity(0.95) : Color(red: 0.07, green: 0.08, blue: 0.10)
+    }
+
+    public var stopSquareFill: Color {
+        isDark ? Color(red: 0.07, green: 0.08, blue: 0.10) : Color.white
     }
 
     // MARK: - Glass Specular Rim & Ambient Shadow
@@ -278,6 +296,409 @@ public extension View {
             interactive: interactive,
             shadowScale: shadowScale
         ))
+    }
+
+    func skydiveLiquidGlass(
+        cornerRadius: CGFloat = 22,
+        tint: NSColor? = nil,
+        clearStyle: Bool = false,
+        interactive: Bool = true,
+        focusRing: Bool = false
+    ) -> some View {
+        modifier(SkydiveLiquidGlassModifier(
+            cornerRadius: cornerRadius,
+            tint: tint,
+            clearStyle: clearStyle,
+            interactive: interactive,
+            focusRing: focusRing
+        ))
+    }
+}
+
+/// Frosted Liquid Glass surface faithful to original ChatGPT Skydive / MiniSkydive capsules & micro-pills,
+/// with optional crisp 2.1pt blue focus ring when typing.
+public struct SkydiveLiquidGlassModifier: ViewModifier {
+    @Environment(\.colorScheme) private var colorScheme
+    public var cornerRadius: CGFloat
+    public var tint: NSColor?
+    public var clearStyle: Bool
+    public var interactive: Bool
+    public var focusRing: Bool
+
+    public func body(content: Content) -> some View {
+        let palette = GlassPalette(colorScheme)
+        let veilColors: [Color] = palette.isDark
+            ? [
+                Color(red: 0.10, green: 0.12, blue: 0.16).opacity(0.28),
+                Color(red: 0.07, green: 0.09, blue: 0.13).opacity(0.34)
+            ]
+            : [
+                Color.white.opacity(0.58),
+                Color(red: 0.96, green: 0.97, blue: 0.99).opacity(0.46)
+            ]
+
+        content
+            .background(
+                ZStack {
+                    LiquidGlassBackground(
+                        cornerRadius: cornerRadius,
+                        tintColor: tint,
+                        clearStyle: clearStyle,
+                        interactive: interactive
+                    )
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                        .fill(
+                            LinearGradient(
+                                colors: veilColors,
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
+                }
+            )
+            .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .strokeBorder(
+                        LinearGradient(
+                            colors: focusRing
+                                ? [palette.focusRing, palette.focusRing]
+                                : [palette.rimTopLeading, palette.rimMid, Color.clear, palette.rimBottomTrailing],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ),
+                        lineWidth: focusRing ? 2.1 : 0.95
+                    )
+            )
+            .shadow(color: palette.contactShadowColor, radius: 3.5, x: 0, y: 1.5)
+            .shadow(color: palette.ambientShadowColor, radius: 16, x: 0, y: 7)
+    }
+}
+
+// MARK: - Original ChatGPT Skydive 6-Lobe Translucent Cloud Orb & Micro-Controls
+
+/// Smooth 6-petal scalloped cloud contour matching original ChatGPT Skydive's floating orb.
+public struct ScallopedCloudShape: Shape {
+    public var lobes: Int
+    public var amplitude: CGFloat
+    public var phaseAngle: CGFloat
+
+    public init(lobes: Int = 6, amplitude: CGFloat = 0.09, phaseAngle: CGFloat = -.pi / 2) {
+        self.lobes = lobes
+        self.amplitude = amplitude
+        self.phaseAngle = phaseAngle
+    }
+
+    public func path(in rect: CGRect) -> Path {
+        let cx = rect.midX
+        let cy = rect.midY
+        let baseR = min(rect.width, rect.height) * 0.44
+        let steps = 144
+        var path = Path()
+        for i in 0...steps {
+            let theta = (CGFloat(i) / CGFloat(steps)) * (.pi * 2.0)
+            let wave = cos(CGFloat(lobes) * (theta - phaseAngle))
+            let r = baseR * (1.0 + amplitude * (0.55 * wave + 0.45 * abs(wave) * (wave >= 0 ? 1 : -0.65)))
+            let pt = CGPoint(x: cx + r * cos(theta), y: cy + r * sin(theta))
+            if i == 0 {
+                path.move(to: pt)
+            } else {
+                path.addLine(to: pt)
+            }
+        }
+        path.closeSubpath()
+        return path
+    }
+}
+
+/// Soft rounded triangular pointer-drop emblem centered inside the 6-lobe cloud orb.
+private struct RoundedPointerDropShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        let w = rect.width
+        let h = rect.height
+        let p0 = CGPoint(x: w * 0.16, y: h * 0.12)
+        let p1 = CGPoint(x: w * 0.90, y: h * 0.45)
+        let p2 = CGPoint(x: w * 0.40, y: h * 0.92)
+
+        var path = Path()
+        path.move(to: CGPoint(x: (p0.x + p2.x) * 0.5, y: (p0.y + p2.y) * 0.5))
+        path.addQuadCurve(to: CGPoint(x: (p0.x + p1.x) * 0.5, y: (p0.y + p1.y) * 0.5), control: p0)
+        path.addQuadCurve(to: CGPoint(x: (p1.x + p2.x) * 0.5, y: (p1.y + p2.y) * 0.5), control: p1)
+        path.addQuadCurve(to: CGPoint(x: (p0.x + p2.x) * 0.5, y: (p0.y + p2.y) * 0.5), control: p2)
+        path.closeSubpath()
+        return path
+    }
+}
+
+/// Authentic ChatGPT Skydive 6-lobe liquid glass cloud orb:
+/// - Listening: dreamy frosted soft ice-blue / periwinkle translucent cloud breathing with audioLevel
+/// - Working: luminous vibrant electric sky-blue / azure glowing cloud with fluid sway
+/// - MiniMode: compact 30pt translucent cloud badge hanging below the focused `Talk or type` capsule
+public struct SkydiveCloudOrbView: View {
+    public var isWorking: Bool
+    public var isMuted: Bool
+    public var isSpeaking: Bool
+    public var audioLevel: Float
+    public var size: CGFloat
+    public var miniMode: Bool
+
+    public init(
+        isWorking: Bool,
+        isMuted: Bool = false,
+        isSpeaking: Bool = false,
+        audioLevel: Float = 0,
+        size: CGFloat = 68,
+        miniMode: Bool = false
+    ) {
+        self.isWorking = isWorking
+        self.isMuted = isMuted
+        self.isSpeaking = isSpeaking
+        self.audioLevel = audioLevel
+        self.size = size
+        self.miniMode = miniMode
+    }
+
+    public var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { timeline in
+            let t = timeline.date.timeIntervalSinceReferenceDate
+            let rms = isMuted ? 0.0 : Double(min(max(audioLevel, 0), 1.0))
+            let breath = isWorking
+                ? (1.0 + 0.032 * sin(t * 3.8))
+                : (1.0 + 0.018 * sin(t * 2.1) + rms * 0.085)
+            let rotDeg = isWorking ? sin(t * 1.4) * 6.0 : sin(t * 0.7) * 2.5
+
+            ZStack {
+                if miniMode {
+                    ScallopedCloudShape(lobes: 6, amplitude: 0.09)
+                        .fill(
+                            LinearGradient(
+                                colors: [
+                                    Color(red: 0.90, green: 0.92, blue: 0.96).opacity(0.92),
+                                    Color(red: 0.80, green: 0.84, blue: 0.90).opacity(0.88)
+                                ],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                        )
+                        .overlay(
+                            ScallopedCloudShape(lobes: 6, amplitude: 0.09)
+                                .stroke(Color.white.opacity(0.82), lineWidth: 1.0)
+                        )
+                        .shadow(color: Color.black.opacity(0.16), radius: 5, y: 2)
+                } else {
+                    ScallopedCloudShape(lobes: 6, amplitude: 0.095)
+                        .fill(
+                            isWorking
+                                ? Color(red: 0.16, green: 0.62, blue: 1.00).opacity(0.42)
+                                : (isMuted
+                                    ? Color(red: 0.86, green: 0.60, blue: 0.24).opacity(0.18)
+                                    : Color(red: 0.45, green: 0.66, blue: 0.95).opacity(isSpeaking ? 0.34 : 0.20))
+                        )
+                        .blur(radius: isWorking ? 10 : 7)
+                        .scaleEffect(isWorking ? 1.06 : (1.0 + rms * 0.08))
+
+                    ScallopedCloudShape(lobes: 6, amplitude: 0.09)
+                        .fill(
+                            RadialGradient(
+                                colors: isWorking
+                                    ? [
+                                        Color(red: 0.56, green: 0.88, blue: 1.00).opacity(0.96),
+                                        Color(red: 0.26, green: 0.67, blue: 1.00).opacity(0.92),
+                                        Color(red: 0.16, green: 0.50, blue: 0.98).opacity(0.88)
+                                    ]
+                                    : [
+                                        Color(red: 0.86, green: 0.93, blue: 1.00).opacity(isMuted ? 0.78 : 0.90),
+                                        Color(red: 0.66, green: 0.80, blue: 0.96).opacity(isMuted ? 0.72 : 0.84),
+                                        Color(red: 0.56, green: 0.72, blue: 0.92).opacity(isMuted ? 0.66 : 0.76)
+                                    ],
+                                center: UnitPoint(x: 0.38, y: 0.30),
+                                startRadius: size * 0.04,
+                                endRadius: size * 0.54
+                            )
+                        )
+                        .overlay(
+                            Circle()
+                                .fill(
+                                    RadialGradient(
+                                        colors: isWorking
+                                            ? [Color(red: 0.36, green: 0.82, blue: 1.00).opacity(0.75), Color.clear]
+                                            : [Color.white.opacity(0.55), Color.clear],
+                                        center: UnitPoint(x: 0.35, y: 0.28),
+                                        startRadius: 2,
+                                        endRadius: size * 0.36
+                                    )
+                                )
+                                .clipShape(ScallopedCloudShape(lobes: 6, amplitude: 0.09))
+                        )
+                        .overlay(
+                            ScallopedCloudShape(lobes: 6, amplitude: 0.09)
+                                .stroke(
+                                    LinearGradient(
+                                        colors: [
+                                            Color.white.opacity(isWorking ? 0.88 : 0.92),
+                                            Color.white.opacity(0.30),
+                                            (isWorking
+                                                ? Color(red: 0.10, green: 0.42, blue: 0.92)
+                                                : Color(red: 0.38, green: 0.52, blue: 0.74)
+                                            ).opacity(0.36)
+                                        ],
+                                        startPoint: .topLeading,
+                                        endPoint: .bottomTrailing
+                                    ),
+                                    lineWidth: 1.3
+                                )
+                        )
+                        .rotationEffect(.degrees(rotDeg))
+                        .shadow(
+                            color: isWorking
+                                ? Color(red: 0.14, green: 0.54, blue: 1.00).opacity(0.38)
+                                : Color.black.opacity(0.16),
+                            radius: isWorking ? 12 : 8,
+                            y: 4
+                        )
+
+                    RoundedPointerDropShape()
+                        .fill(
+                            LinearGradient(
+                                colors: [
+                                    Color(red: 0.09, green: 0.13, blue: 0.22).opacity(0.92),
+                                    Color(red: 0.13, green: 0.20, blue: 0.34).opacity(0.86)
+                                ],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                        )
+                        .frame(width: size * 0.33, height: size * 0.33)
+                        .offset(x: size * 0.01, y: size * 0.01)
+                        .shadow(color: Color.white.opacity(0.28), radius: 2, y: 1)
+                }
+            }
+            .frame(width: size, height: size)
+            .scaleEffect(breath)
+        }
+    }
+}
+
+/// 4-dot vertical reactive audio level meter shown inside the focused `Talk or type` capsule.
+public struct SkydiveAudioDotsView: View {
+    @Environment(\.colorScheme) private var colorScheme
+    public var audioLevel: Float
+    public var active: Bool
+
+    public init(audioLevel: Float, active: Bool = true) {
+        self.audioLevel = audioLevel
+        self.active = active
+    }
+
+    private let phases: [Double] = [0.0, 1.1, 2.2, 3.3]
+
+    public var body: some View {
+        let palette = GlassPalette(colorScheme)
+        TimelineView(.animation(minimumInterval: 1.0 / 24.0)) { timeline in
+            let t = timeline.date.timeIntervalSinceReferenceDate
+            let rms = Double(min(max(audioLevel, 0), 1.0))
+            HStack(spacing: 3) {
+                ForEach(0..<4, id: \.self) { idx in
+                    let wave = active ? (0.45 + 0.55 * sin(t * 7.2 + phases[idx])) : 0.2
+                    let h = 3.2 + (active ? (rms * 10.0 * wave + (rms > 0.03 ? 1.5 * wave : 0)) : 0)
+                    Capsule()
+                        .fill(palette.iconPrimary.opacity(active ? 0.82 : 0.35))
+                        .frame(width: 3.0, height: min(14.0, max(3.0, h)))
+                }
+            }
+            .frame(height: 16)
+        }
+    }
+}
+
+/// Solid high-contrast circular Stop button with rounded inner square (black/white in Light, white/black in Dark).
+public struct SkydiveStopCircleButton: View {
+    @Environment(\.colorScheme) private var colorScheme
+    public var diameter: CGFloat
+    public var helpText: String
+    public var action: () -> Void
+
+    @State private var hovering = false
+
+    public init(diameter: CGFloat = 20, helpText: String = "停止 (Esc)", action: @escaping () -> Void) {
+        self.diameter = diameter
+        self.helpText = helpText
+        self.action = action
+    }
+
+    public var body: some View {
+        let palette = GlassPalette(colorScheme)
+        let sq = max(6.5, diameter * 0.34)
+        Button(action: action) {
+            ZStack {
+                Circle()
+                    .fill(palette.stopCircleFill)
+                    .frame(width: diameter, height: diameter)
+                RoundedRectangle(cornerRadius: max(1.6, sq * 0.24), style: .continuous)
+                    .fill(palette.stopSquareFill)
+                    .frame(width: sq, height: sq)
+            }
+            .scaleEffect(hovering ? 1.07 : 1.0)
+            .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .onHover { h in
+            withAnimation(.easeOut(duration: 0.12)) { hovering = h }
+        }
+        .help(helpText)
+    }
+}
+
+/// Compact circular top-left '×' corner dismiss button.
+public struct SkydiveCornerCloseButton: View {
+    @Environment(\.colorScheme) private var colorScheme
+    public var diameter: CGFloat
+    public var helpText: String
+    public var onHoverChanged: ((Bool) -> Void)?
+    public var action: () -> Void
+
+    @State private var hovering = false
+
+    public init(
+        diameter: CGFloat = 20,
+        helpText: String = "隐藏",
+        onHoverChanged: ((Bool) -> Void)? = nil,
+        action: @escaping () -> Void
+    ) {
+        self.diameter = diameter
+        self.helpText = helpText
+        self.onHoverChanged = onHoverChanged
+        self.action = action
+    }
+
+    public var body: some View {
+        let palette = GlassPalette(colorScheme)
+        let fill = palette.isDark
+            ? Color(white: 0.18, opacity: hovering ? 0.94 : 0.80)
+            : Color(white: 0.95, opacity: hovering ? 0.98 : 0.90)
+        Button(action: action) {
+            Image(systemName: "xmark")
+                .font(.system(size: max(8, diameter * 0.42), weight: .bold))
+                .foregroundStyle(hovering ? palette.primaryText : palette.iconMuted)
+                .frame(width: diameter, height: diameter)
+                .background(
+                    Circle()
+                        .fill(fill)
+                        .overlay(
+                            Circle()
+                                .strokeBorder(palette.controlBorder, lineWidth: 0.75)
+                        )
+                        .shadow(color: Color.black.opacity(0.14), radius: 3, y: 1)
+                )
+                .scaleEffect(hovering ? 1.08 : 1.0)
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .onHover { h in
+            withAnimation(.easeOut(duration: 0.12)) { hovering = h }
+            onHoverChanged?(h)
+        }
+        .help(helpText)
     }
 }
 
