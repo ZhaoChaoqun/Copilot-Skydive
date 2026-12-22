@@ -1560,7 +1560,7 @@ public enum SkydiveWire {
         - BATCH INSPECTION: Batch read-only inspection clicks in ONE response to get ALL changed step screenshots; keep edits single-step.
         - FLOATING HUD & CANVAS OVERLAYS: `say`, `label` & `draw_shape` float over screen (see `[Visible ...]`). Restyle text via `style_answer` + `done`; resize drawings via `scale_shapes` + `done`. For names/tags/scores above people on FaceTime/Photo Booth/video, ALWAYS use `label <id> <x> <y> "文本" track=face` (never `highlight`/`draw_shape rect`), reusing `<id>` to update in place.
         - HISTORICAL RECALL (ZERO SWITCHING): For previously viewed content, never switch apps first — answer from context or call `recall_screen`.
-        - NEVER emit `see_screen` immediately after `open_app`, `wait`, or another action. For overview queries (calendars, lists, tables), read from full-screen or `zoom` screenshots.
+        - NEVER emit `see_screen` immediately after `open_app`, `wait`, or another action; `open_app`/`open_url`/`focus_window` already capture a fresh screenshot so do NOT follow them with `wait 1000`. For overview queries (calendars, lists, tables), read from full-screen or `zoom` screenshots.
         """
     }
 

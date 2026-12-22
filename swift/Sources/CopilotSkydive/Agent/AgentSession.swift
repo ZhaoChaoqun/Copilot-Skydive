@@ -300,6 +300,9 @@ public final class AgentSession {
     private let maxToolSteps: Int
     public nonisolated static let defaultMaxToolSteps = 40
     public nonisolated static let batchFocusSettleNs: UInt64 = 25_000_000 // 25ms focus settle when batching click -> type/hotkey
+    public nonisolated static let waitPollIntervalSeconds: Double = 0.10
+    public nonisolated static let waitEarlyExitSettleSeconds: Double = 0.05
+    public nonisolated static let waitCapAfterWindowSwitchSeconds: Double = 0.25
     private var streamingBuffer = ""
     private var transcriptBuffer = ""
     private var lastVoiceSpeechMs: Double?
@@ -369,6 +372,9 @@ public final class AgentSession {
         var skipFallbackScreenshot = false
         var didConsumeDelta = false
         var lastDedupKey: String? = nil
+        var lastExecutedToolName: String? = nil
+        var lastExecutedSucceeded: Bool = false
+        var lastExecutedScreenChanged: Bool = false
 
         mutating func reset() {
             parser.reset()
@@ -391,6 +397,9 @@ public final class AgentSession {
             skipFallbackScreenshot = false
             didConsumeDelta = false
             lastDedupKey = nil
+            lastExecutedToolName = nil
+            lastExecutedSucceeded = false
+            lastExecutedScreenChanged = false
         }
 
         /// Silently drops consecutive identical navigation/idempotent or same-coordinate click
@@ -3262,26 +3271,125 @@ public final class AgentSession {
                 resultDict = ["ok": true, "shape_count": 0]
 
             case "wait":
-                let secs = min(3.0, max(0.05, (args["seconds"] as? NSNumber)?.doubleValue ?? 0.6))
-                let preFrame = latestFrame
-                try? await Task.sleep(nanoseconds: UInt64(secs * 1_000_000_000))
-                guard !Task.isCancelled, self.turnEpoch == epoch else { return }
+                let requestedSecs = min(3.0, max(0.05, (args["seconds"] as? NSNumber)?.doubleValue ?? 0.6))
+                let prevTool = wireState.lastExecutedToolName
+                let isAfterWindowSwitch = wireState.lastExecutedSucceeded
+                    && (prevTool == "open_app" || prevTool == "open_url" || prevTool == "focus_window")
 
-                var res: [String: Any] = ["ok": true, "waited": secs]
-                if let postFrame = await captureScreen(fresh: true) {
-                    let screenChanged: Bool
+                // Skip redundant wait when a preceding open_app/open_url/focus_window in the same batch
+                // already brought the target window forward and captured a fresh changed screenshot.
+                if isAfterWindowSwitch, wireState.lastExecutedScreenChanged, latestFrame != nil {
+                    telemetry.logEvent("wire.wait_skipped_redundant", fields: [
+                        "preceding_tool": prevTool ?? "",
+                        "requested_wait": requestedSecs
+                    ])
+                    logScreenChanged = false
+                    resultDict = [
+                        "ok": true,
+                        "waited": 0.0,
+                        "requested_wait": requestedSecs,
+                        "early_exit": true,
+                        "skipped_redundant_wait": true,
+                        "screen_changed": false
+                    ]
+                    break
+                }
+
+                // Cap wait immediately after an unchanged window switch (e.g. cold app still painting)
+                // to <= 250ms with early-exit polling instead of burning a full 1–3s sleep.
+                let cappedAfterSwitch = isAfterWindowSwitch && requestedSecs > Self.waitCapAfterWindowSwitchSeconds
+                let maxWaitSecs = cappedAfterSwitch ? Self.waitCapAfterWindowSwitchSeconds : requestedSecs
+                if cappedAfterSwitch {
+                    telemetry.logEvent("wire.wait_capped_after_window_switch", fields: [
+                        "preceding_tool": prevTool ?? "",
+                        "requested_wait": requestedSecs,
+                        "capped_wait": maxWaitSecs
+                    ])
+                }
+
+                let preFrame = latestFrame
+                let waitStart = CFAbsoluteTimeGetCurrent()
+                let pollInterval = Self.waitPollIntervalSeconds
+                var elapsed = 0.0
+                var earlyExit = false
+                var observedChangeDuringWait = false
+                var interruptedDuringWait = false
+
+                func hasFrameChanged(_ candidate: CapturedFrame) async -> Bool {
                     if let hook = env.lumaChanged {
-                        screenChanged = await hook()
-                    } else if let preFrame {
-                        if preFrame.thumbnail.count == postFrame.thumbnail.count && !preFrame.thumbnail.isEmpty {
-                            screenChanged = ScreenCaptureManager.thumbnailMAD(preFrame.thumbnail, postFrame.thumbnail) >= 1.6
-                        } else {
-                            screenChanged = (preFrame.jpegData != postFrame.jpegData)
-                        }
-                    } else {
-                        screenChanged = true
+                        return await hook()
+                    }
+                    guard let preFrame else { return true }
+                    if preFrame.thumbnail.count == candidate.thumbnail.count && !preFrame.thumbnail.isEmpty {
+                        return ScreenCaptureManager.thumbnailMAD(preFrame.thumbnail, candidate.thumbnail) >= 1.6
+                    }
+                    return preFrame.jpegData != candidate.jpegData
+                }
+
+                while elapsed < maxWaitSecs - 0.001 {
+                    if Task.isCancelled || self.turnEpoch != epoch { return }
+                    if guardObj.checkInterrupted() {
+                        interruptedDuringWait = true
+                        resultDict = [
+                            "ok": false,
+                            "interrupted": true,
+                            "reason": guardObj.interruptReason ?? "用户打断操作"
+                        ]
+                        break
                     }
 
+                    let stepSecs = min(pollInterval, maxWaitSecs - elapsed)
+                    await sleepForActionSettle(UInt64((max(0.0, stepSecs) * 1_000_000_000).rounded()))
+                    if Task.isCancelled || self.turnEpoch != epoch { return }
+                    elapsed += stepSecs
+
+                    // Poll low-overhead 15fps SCStream hot frame on intermediate 100ms ticks;
+                    // wake immediately once the screen changes instead of sleeping to maxWaitSecs.
+                    if elapsed < maxWaitSecs - 0.005 {
+                        let probeFrame: CapturedFrame?
+                        if let cached = await captureScreen(fresh: false) {
+                            probeFrame = cached
+                        } else {
+                            probeFrame = await captureScreen(fresh: true)
+                        }
+                        if Task.isCancelled || self.turnEpoch != epoch { return }
+                        if let probeFrame, await hasFrameChanged(probeFrame) {
+                            observedChangeDuringWait = true
+                            earlyExit = true
+                            let settleSecs = min(Self.waitEarlyExitSettleSeconds, max(0.0, maxWaitSecs - elapsed))
+                            if settleSecs > 0.001 {
+                                await sleepForActionSettle(UInt64((settleSecs * 1_000_000_000).rounded()))
+                                if Task.isCancelled || self.turnEpoch != epoch { return }
+                                elapsed += settleSecs
+                            }
+                            break
+                        }
+                    }
+                }
+
+                guard !interruptedDuringWait else { break }
+                guard !Task.isCancelled, self.turnEpoch == epoch else { return }
+
+                let measuredWaited = env.postActionSleep != nil
+                    ? elapsed
+                    : max(0.0, CFAbsoluteTimeGetCurrent() - waitStart)
+                let roundedWaited = (measuredWaited * 1000.0).rounded() / 1000.0
+                var res: [String: Any] = [
+                    "ok": true,
+                    "waited": roundedWaited,
+                    "requested_wait": requestedSecs,
+                    "early_exit": earlyExit
+                ]
+                if cappedAfterSwitch {
+                    res["capped_after_open_app"] = true
+                }
+                if let postFrame = await captureScreen(fresh: true) {
+                    let screenChanged: Bool
+                    if observedChangeDuringWait {
+                        screenChanged = true
+                    } else {
+                        screenChanged = await hasFrameChanged(postFrame)
+                    }
                     let updatedFrame = postFrame.withContext(frameGeneration: actionGate.currentGeneration)
                     setLatestFrame(updatedFrame)
                     attachedJPEG = updatedFrame.jpegData
@@ -3412,6 +3520,9 @@ public final class AgentSession {
                 summaryJSON: String(outJSON.prefix(8192))
             )
         )
+        wireState.lastExecutedToolName = name
+        wireState.lastExecutedSucceeded = ok
+        wireState.lastExecutedScreenChanged = logScreenChanged ?? false
         if let jpg = attachedJPEG, !jpg.isEmpty {
             let hintText = attachedCaption ?? ""
             let frontNow = currentFrontmostApp()

@@ -2873,5 +2873,167 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         XCTAssertEqual(state.drawnShapes[0].color.name, "pink")
         XCTAssertEqual(state.drawnShapes[0].fillOpacity, 0.25, accuracy: 1e-4)
     }
+
+    @MainActor
+    func testSmartWaitEarlyExitTimeoutAndRedundantWaitAfterOpenApp() async throws {
+        // Verify prompt explicitly instructs not to follow open_app with wait 1000
+        let wirePrompt = SkydiveWire.wireSystemPromptSection()
+        XCTAssertTrue(wirePrompt.contains("do NOT follow them with `wait 1000`"))
+
+        let baseFrame = try makeCapturedFrame(width: 800, height: 500, r: 80, g: 80, b: 80, thumbByte: 60)
+        let changedFrame = try makeCapturedFrame(width: 800, height: 500, r: 230, g: 240, b: 250, thumbByte: 210)
+
+        // 1. Early-exit: screen changes on the 2nd 100ms tick during `wait 1000` -> wakes early (`early_exit == true`, `waited < 0.5`)
+        let earlyExitProbeIndex = ThreadSafeBox<Int>(0)
+        let earlyExitFreshFlags = ThreadSafeBox<[Bool]>([])
+        let earlyExitSleeps = ThreadSafeBox<[UInt64]>([])
+        let transport1 = RecordingMockTransport()
+        let session1 = AgentSession(
+            state: AppState(),
+            config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"]),
+            realtime: transport1,
+            telemetry: TelemetryLogger(enabledOverride: false),
+            captureFrameHook: { fresh in
+                let idx = earlyExitProbeIndex.withLock { i -> Int in
+                    i += 1
+                    return i
+                }
+                earlyExitFreshFlags.withLock { $0.append(fresh) }
+                // Call 1 = initial turn frame (base); Call 2 = tick 1 probe (base); Call 3 = tick 2 probe (changed!); Call 4 = final fresh frame (changed)
+                return idx >= 3 ? changedFrame : baseFrame
+            },
+            frontmostAppHook: { ("Microsoft Teams", "com.microsoft.teams2", 101) },
+            postActionSleepHook: { ns in earlyExitSleeps.withLock { $0.append(ns) } }
+        )
+
+        session1.submitTextPrompt("等下拉框出现")
+        for _ in 0..<60 {
+            if (await transport1.userTexts).count >= 1 { break }
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+
+        session1.dispatchEventForTesting(.responseCreated)
+        session1.dispatchEventForTesting(.assistantTextDelta("wait 1000\n"))
+        session1.dispatchEventForTesting(.responseDone)
+        for _ in 0..<60 {
+            if (await transport1.userTexts).count >= 2 { break }
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+
+        let earlyText = (await transport1.userTexts)[1].text
+        XCTAssertTrue(earlyText.contains("\"early_exit\":true"), "wait 1000 must early-exit when tick 2 changes: \(earlyText)")
+        XCTAssertTrue(earlyText.contains("\"screen_changed\":true"), "Expected screen_changed=true: \(earlyText)")
+        XCTAssertTrue(earlyText.contains("\"requested_wait\":1"), "Expected requested_wait=1: \(earlyText)")
+        XCTAssertTrue(earlyText.contains("\"waited\":0.25"), "2x100ms ticks + 50ms settle = 0.25s (< 0.5s): \(earlyText)")
+        // Tick 1 & tick 2 used low-overhead `fresh: false`, followed by crisp `fresh: true` final capture
+        XCTAssertEqual(earlyExitFreshFlags.withLock { Array($0.dropFirst()) }, [false, false, true])
+        XCTAssertEqual(earlyExitSleeps.withLock { $0 }, [100_000_000, 100_000_000, 50_000_000])
+
+        // 2. Full timeout: screen never changes during `wait 1000` -> waits full 1.0s and returns `early_exit == false`
+        let timeoutSleeps = ThreadSafeBox<[UInt64]>([])
+        let transport2 = RecordingMockTransport()
+        let session2 = AgentSession(
+            state: AppState(),
+            config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"]),
+            realtime: transport2,
+            telemetry: TelemetryLogger(enabledOverride: false),
+            captureFrameHook: { _ in baseFrame },
+            frontmostAppHook: { ("Microsoft Teams", "com.microsoft.teams2", 101) },
+            postActionSleepHook: { ns in timeoutSleeps.withLock { $0.append(ns) } }
+        )
+
+        session2.submitTextPrompt("等一秒看看")
+        for _ in 0..<60 {
+            if (await transport2.userTexts).count >= 1 { break }
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+
+        session2.dispatchEventForTesting(.responseCreated)
+        session2.dispatchEventForTesting(.assistantTextDelta("wait 1000\n"))
+        session2.dispatchEventForTesting(.responseDone)
+        for _ in 0..<60 {
+            if (await transport2.userTexts).count >= 2 { break }
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+
+        let timeoutText = (await transport2.userTexts)[1].text
+        XCTAssertTrue(timeoutText.contains("\"early_exit\":false"), "Unchanged wait must exit with early_exit=false: \(timeoutText)")
+        XCTAssertTrue(timeoutText.contains("\"screen_changed\":false"), "Unchanged wait must report screen_changed=false: \(timeoutText)")
+        XCTAssertTrue(timeoutText.contains("\"waited\":1"), "Unchanged wait must reach full 1.0s cap: \(timeoutText)")
+        XCTAssertEqual(timeoutSleeps.withLock { $0.count }, 10)
+
+        // 3a. Redundant `wait 1000` right after `open_app` that switched foreground & changed screen -> skipped in 0ms!
+        let openSwitchCaptureCount = ThreadSafeBox<Int>(0)
+        let openSwitchSleeps = ThreadSafeBox<[UInt64]>([])
+        let transport3 = RecordingMockTransport()
+        let session3 = AgentSession(
+            state: AppState(),
+            config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"]),
+            realtime: transport3,
+            telemetry: TelemetryLogger(enabledOverride: false),
+            captureFrameHook: { _ in
+                let n = openSwitchCaptureCount.withLock { c -> Int in c += 1; return c }
+                return n == 1 ? baseFrame : changedFrame
+            },
+            frontmostAppHook: { ("Finder", "com.apple.finder", 100) },
+            openAppHook: { app in .success("Opened \(app)") },
+            listWindowsHook: { [] },
+            postActionSleepHook: { ns in openSwitchSleeps.withLock { $0.append(ns) } }
+        )
+
+        session3.submitTextPrompt("打开 Teams")
+        for _ in 0..<60 {
+            if (await transport3.userTexts).count >= 1 { break }
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+
+        session3.dispatchEventForTesting(.responseCreated)
+        session3.dispatchEventForTesting(.assistantTextDelta("open_app \"Microsoft Teams\"\nwait 1000\n"))
+        session3.dispatchEventForTesting(.responseDone)
+        for _ in 0..<60 {
+            if (await transport3.userTexts).count >= 2 { break }
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+
+        let skippedText = (await transport3.userTexts)[1].text
+        XCTAssertTrue(skippedText.contains("\"skipped_redundant_wait\":true"), "wait after changed open_app must be skipped: \(skippedText)")
+        XCTAssertTrue(skippedText.contains("\"waited\":0"), "Skipped wait must record 0s waited: \(skippedText)")
+        // Only the single 280ms open_app window-transition settle occurred; 0 sleeps for the redundant wait!
+        XCTAssertEqual(openSwitchSleeps.withLock { $0 }, [280_000_000])
+
+        // 3b. `wait 1000` right after an unchanged `open_app` (screen_changed == false) is capped to <= 250ms (`capped_after_open_app: true`)
+        let cappedSleeps = ThreadSafeBox<[UInt64]>([])
+        let transport4 = RecordingMockTransport()
+        let session4 = AgentSession(
+            state: AppState(),
+            config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"]),
+            realtime: transport4,
+            telemetry: TelemetryLogger(enabledOverride: false),
+            captureFrameHook: { _ in baseFrame },
+            frontmostAppHook: { ("Finder", "com.apple.finder", 100) },
+            openAppHook: { app in .success("Opened \(app)") },
+            listWindowsHook: { [] },
+            postActionSleepHook: { ns in cappedSleeps.withLock { $0.append(ns) } }
+        )
+
+        session4.submitTextPrompt("打开 Photo Booth")
+        for _ in 0..<60 {
+            if (await transport4.userTexts).count >= 1 { break }
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+
+        session4.dispatchEventForTesting(.responseCreated)
+        session4.dispatchEventForTesting(.assistantTextDelta("open_app \"Photo Booth\"\nwait 1000\n"))
+        session4.dispatchEventForTesting(.responseDone)
+        for _ in 0..<60 {
+            if (await transport4.userTexts).count >= 2 { break }
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+
+        let cappedText = (await transport4.userTexts)[1].text
+        XCTAssertTrue(cappedText.contains("\"capped_after_open_app\":true"), "wait after unchanged open_app must be capped: \(cappedText)")
+        XCTAssertTrue(cappedText.contains("\"waited\":0.25"), "Capped wait must stop at 0.25s instead of 1.0s: \(cappedText)")
+        XCTAssertEqual(cappedSleeps.withLock { $0 }, [280_000_000, 100_000_000, 100_000_000, 50_000_000])
+    }
 }
 
