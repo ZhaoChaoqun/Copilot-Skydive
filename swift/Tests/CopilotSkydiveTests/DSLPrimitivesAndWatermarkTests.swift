@@ -765,6 +765,103 @@ final class DSLPrimitivesAndWatermarkTests: XCTestCase {
         XCTAssertEqual(DesktopActions.releaseAllHeldInputs(inputTracker: tracker, registry: registry, postEvents: false), 2)
     }
 
+    func testHoldReentryGuardsAndPressConflictRejection() {
+        let registry = DesktopActions.HeldInputRegistry()
+        let tracker = L2InputTracker()
+        var emittedTargets: [DesktopActions.HeldInputTarget] = []
+
+        // 1. Hold left mouse button once -> ok; duplicate `hold left` or switching to `hold right` while held -> rejected, 0 extra events
+        let holdLeft1 = DesktopActions.holdInput(
+            target: "left",
+            at: CGPoint(x: 100, y: 120),
+            inputTracker: tracker,
+            registry: registry,
+            postEvents: false,
+            eventObserver: { emittedTargets.append($0) }
+        )
+        XCTAssertTrue(holdLeft1.ok)
+        XCTAssertEqual(emittedTargets.count, 1)
+
+        let holdLeft2 = DesktopActions.holdInput(
+            target: "left",
+            at: CGPoint(x: 100, y: 120),
+            inputTracker: tracker,
+            registry: registry,
+            postEvents: false,
+            eventObserver: { emittedTargets.append($0) }
+        )
+        XCTAssertFalse(holdLeft2.ok)
+        XCTAssertEqual(holdLeft2.detail, "Mouse button is already held.")
+        XCTAssertEqual(emittedTargets.count, 1, "Re-entrant mouse hold must not emit duplicate mouseDown")
+
+        let holdRightWhileLeftHeld = DesktopActions.holdInput(
+            target: "right",
+            inputTracker: tracker,
+            registry: registry,
+            postEvents: false,
+            eventObserver: { emittedTargets.append($0) }
+        )
+        XCTAssertFalse(holdRightWhileLeftHeld.ok)
+        XCTAssertEqual(holdRightWhileLeftHeld.detail, "Mouse button is already held.")
+        XCTAssertEqual(emittedTargets.count, 1)
+
+        // 2. Duplicate modifier (`hold shift`) & duplicate key (`hold space`) -> rejected with exact guidance, 0 extra events
+        let holdShift1 = DesktopActions.holdInput(
+            target: "shift",
+            inputTracker: tracker,
+            registry: registry,
+            postEvents: false,
+            eventObserver: { emittedTargets.append($0) }
+        )
+        XCTAssertTrue(holdShift1.ok)
+        let holdShift2 = DesktopActions.holdInput(
+            target: "shift",
+            inputTracker: tracker,
+            registry: registry,
+            postEvents: false,
+            eventObserver: { emittedTargets.append($0) }
+        )
+        XCTAssertFalse(holdShift2.ok)
+        XCTAssertEqual(holdShift2.detail, "modifier:shift is already held. Use release before holding it again.")
+        XCTAssertEqual(emittedTargets.count, 2)
+
+        let holdSpace1 = DesktopActions.holdInput(
+            target: "space",
+            inputTracker: tracker,
+            registry: registry,
+            postEvents: false,
+            eventObserver: { emittedTargets.append($0) }
+        )
+        XCTAssertTrue(holdSpace1.ok)
+        let holdSpace2 = DesktopActions.holdInput(
+            target: "space",
+            inputTracker: tracker,
+            registry: registry,
+            postEvents: false,
+            eventObserver: { emittedTargets.append($0) }
+        )
+        XCTAssertFalse(holdSpace2.ok)
+        XCTAssertEqual(holdSpace2.detail, "key:space is already held. Use release before holding it again.")
+        XCTAssertEqual(emittedTargets.count, 3)
+
+        // 3. Tapping a held key (`press space` / `press shift`) is rejected; tapping an unheld key (`press tab`) succeeds
+        XCTAssertEqual(
+            DesktopActions.validatePressKeysAgainstHeldInputs("space", registry: registry),
+            "space is already held. Use release before tapping it."
+        )
+        XCTAssertEqual(
+            DesktopActions.validatePressKeysAgainstHeldInputs("shift", registry: registry),
+            "shift is already held. Use release before tapping it."
+        )
+        XCTAssertFalse(DesktopActions.pressKeys("space", inputTracker: tracker, registry: registry, postEvents: false))
+        XCTAssertNil(DesktopActions.validatePressKeysAgainstHeldInputs("tab", registry: registry))
+        XCTAssertTrue(DesktopActions.pressKeys("tab", inputTracker: tracker, registry: registry, postEvents: false))
+
+        // 4. `releaseAllHeldInputs` clears all 3 holds cleanly, allowing fresh holds afterwards
+        XCTAssertEqual(DesktopActions.releaseAllHeldInputs(inputTracker: tracker, registry: registry, postEvents: false), 3)
+        XCTAssertTrue(DesktopActions.pressKeys("space", inputTracker: tracker, registry: registry, postEvents: false))
+    }
+
     func testShowDesktopPrioritizesCoreDockSPIAndFallsBackToPublicAppKit() {
         defer {
             DesktopActions.ShowDesktopHooks.shared.spiOverride = nil

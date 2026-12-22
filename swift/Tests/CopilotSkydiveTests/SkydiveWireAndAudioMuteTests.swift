@@ -1342,7 +1342,8 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         // Orthogonal `click x y [right|middle|double]` & `hold left -> move -> release` grammar:
         // legacy click aliases, `triple`, `mod=`, and standalone `drag` verb are completely removed.
         XCTAssertTrue(wirePrompt.contains("click x y [right|middle|double] | move x y"))
-        XCTAssertTrue(wirePrompt.contains("drag: hold left x1 y1 -> move x2 y2 -> release"))
+        XCTAssertTrue(wirePrompt.contains("| release (drag: hold left x1 y1 -> move x2 y2 -> release)"))
+        XCTAssertFalse(wirePrompt.contains("release [target]"), "Prompt must document `release` strictly with no arguments")
         XCTAssertFalse(wirePrompt.contains("drag x1"), "Standalone `drag x1 y1 x2 y2` verb must not appear in prompt")
         XCTAssertFalse(SkydiveWire.supportedToolNames.contains("drag"), "`drag` must be removed from SkydiveWire.supportedToolNames")
         XCTAssertFalse(AgentSession.supportedToolNames.contains("drag"), "`drag` must be removed from AgentSession.supportedToolNames")
@@ -3449,6 +3450,105 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         let cont = (await transport.userTexts)[1]
         XCTAssertEqual(cont.attachedImages.count, 1)
         XCTAssertTrue(cont.text.contains("\"batch_capture_skipped\":true"))
+    }
+
+    @MainActor
+    func testReleaseRejectsArgumentsAndPressRejectsHeldKeyInAgentSession() async throws {
+        // Parse check: bare `release` has empty args; `release shift` carries unexpected_args for structured error reporting
+        let bareRelease = try XCTUnwrap(SkydiveWireStreamParser.parseLine("release")?.toolCall)
+        XCTAssertEqual(bareRelease.toolName, "release")
+        XCTAssertTrue(bareRelease.args.isEmpty)
+
+        let badRelease = try XCTUnwrap(SkydiveWireStreamParser.parseLine("release shift")?.toolCall)
+        XCTAssertEqual(badRelease.toolName, "release")
+        XCTAssertEqual(badRelease.args["unexpected_args"] as? String, "shift")
+
+        let frame1280 = try makeCapturedFrame(width: 1280, height: 720, screenWidth: 1280, screenHeight: 720, r: 100, g: 100, b: 100, thumbByte: 80)
+        let held = ThreadSafeBox<[String]>([])
+        let pressCalls = ThreadSafeBox<[String]>([])
+        let state = AppState()
+        let transport = RecordingMockTransport()
+
+        let session = AgentSession(
+            state: state,
+            config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"]),
+            realtime: transport,
+            telemetry: TelemetryLogger(enabledOverride: false),
+            captureFrameHook: { _ in frame1280 },
+            frontmostAppHook: { ("Safari", "com.apple.Safari", 200) },
+            pressKeysActionHook: { keys, _ in
+                pressCalls.withLock { $0.append(keys) }
+                return true
+            },
+            postActionSleepHook: { _ in },
+            holdInputHook: { target, _ in
+                guard let parsed = DesktopActions.parseHoldTarget(target) else {
+                    return (false, "Unsupported hold target '\(target)'")
+                }
+                let already = held.withLock { arr -> Bool in
+                    if arr.contains(parsed.displayName) { return true }
+                    arr.append(parsed.displayName)
+                    return false
+                }
+                if already {
+                    return (false, "\(parsed.displayName) is already held. Use release before holding it again.")
+                }
+                return (true, "Holding \(parsed.displayName)")
+            },
+            releaseInputHook: { _ in
+                let count = held.withLock { arr -> Int in
+                    let c = arr.count
+                    arr.removeAll()
+                    return c
+                }
+                return (true, count, "Released \(count) held input(s)")
+            },
+            heldInputsSnapshotHook: { held.withLock { $0 } }
+        )
+
+        // 1. Hold `space`
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("hold space\n"))
+        session.dispatchEventForTesting(.responseDone)
+        for _ in 0..<60 {
+            if (await transport.userTexts).count >= 1 { break }
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+        XCTAssertEqual(held.withLock { $0 }, ["key:space"])
+
+        // 2. `press space` while held -> rejected without invoking pressKeysActionHook
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("press space\n"))
+        session.dispatchEventForTesting(.responseDone)
+        for _ in 0..<60 {
+            if (await transport.userTexts).count >= 2 { break }
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+        let pressErrText = (await transport.userTexts)[1].text
+        XCTAssertTrue(pressErrText.contains("space is already held. Use release before tapping it."), "Expected held-key rejection, got: \(pressErrText)")
+        XCTAssertTrue(pressCalls.withLock { $0 }.isEmpty, "pressKeysActionHook must not fire for a held key")
+
+        // 3. `release space` (with argument) -> rejected with exact Skydive error and preserves held state
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("release space\n"))
+        session.dispatchEventForTesting(.responseDone)
+        for _ in 0..<60 {
+            if (await transport.userTexts).count >= 3 { break }
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+        let badReleaseText = (await transport.userTexts)[2].text
+        XCTAssertTrue(badReleaseText.contains("release takes no arguments and clears all holds."), "Expected argumentless release error, got: \(badReleaseText)")
+        XCTAssertEqual(held.withLock { $0 }, ["key:space"], "Rejected release with arguments must leave holds untouched")
+
+        // 4. Bare `release` -> clears all holds cleanly
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("release\n"))
+        session.dispatchEventForTesting(.responseDone)
+        for _ in 0..<60 {
+            if (await transport.userTexts).count >= 4 { break }
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+        XCTAssertTrue(held.withLock { $0 }.isEmpty, "Bare `release` must clear all holds")
     }
 }
 
