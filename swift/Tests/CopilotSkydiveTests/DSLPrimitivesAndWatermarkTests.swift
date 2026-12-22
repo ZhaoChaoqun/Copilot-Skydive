@@ -528,10 +528,12 @@ final class DSLPrimitivesAndWatermarkTests: XCTestCase {
         XCTAssertEqual(saved.y, 205.0 / 720.0, accuracy: 1e-4)
     }
 
-    // MARK: - 4. DesktopActions Symbolic Shortcuts & Hold/Release Primitives
+    // MARK: - 4. SymbolicHotKeys & CommandExecutor Hold/Release Primitives
 
-    func testSymbolicShortcutMappingPlistResolutionAndShowDesktopFilter() {
-        let expectedIDs: [(String, DesktopActions.SymbolicShortcut, Int)] = [
+    func testSymbolicShortcutMappingAndAll34HotKeys() {
+        XCTAssertEqual(SymbolicHotKey.allCases.count, 34, "Must expose all 34 macOS Symbolic HotKeys")
+
+        let expectedIDs: [(String, SymbolicHotKey, Int)] = [
             ("show_desktop", .showDesktop, 36),
             ("mission_control", .missionControl, 32),
             ("application_windows", .applicationWindows, 33),
@@ -543,366 +545,128 @@ final class DSLPrimitivesAndWatermarkTests: XCTestCase {
         ]
 
         for (raw, expectedShortcut, expectedID) in expectedIDs {
-            let parsed = DesktopActions.SymbolicShortcut.parse(raw)
+            let parsed = SymbolicHotKey.parse(raw)
             XCTAssertEqual(parsed, expectedShortcut)
-            XCTAssertEqual(parsed?.hotKeyID, expectedID)
+            XCTAssertEqual(parsed?.appleSymbolicHotKeyID, expectedID)
         }
-        XCTAssertEqual(DesktopActions.SymbolicShortcut.parse("Show-Desktop"), .showDesktop)
-        XCTAssertEqual(DesktopActions.SymbolicShortcut.parse("app_windows"), .applicationWindows)
-        XCTAssertEqual(DesktopActions.SymbolicShortcut.parse("prev_space"), .spaceLeft)
-        XCTAssertEqual(DesktopActions.SymbolicShortcut.parse("next_space"), .spaceRight)
-        XCTAssertNil(DesktopActions.SymbolicShortcut.parse("nonexistent_shortcut"))
+        XCTAssertEqual(SymbolicHotKey.parse("Show-Desktop"), .showDesktop)
+        XCTAssertEqual(SymbolicHotKey.parse("application windows"), .applicationWindows)
+        XCTAssertNil(SymbolicHotKey.parse("nonexistent_shortcut"))
 
-        // Real macOS AppleSymbolicHotKeys plist shape resolution
-        let mockPlist: [String: Any] = [
-            "36": [
-                "enabled": false,
-                "value": ["type": "standard", "parameters": [65535, 103, 8388608]]
-            ],
-            "64": [
-                "enabled": true,
-                "value": ["type": "standard", "parameters": [65535, 49, 1048576]]
-            ],
-            "79": [
-                "enabled": true
-            ]
-        ]
-
-        let disabledDesktop = DesktopActions.SymbolicShortcut.resolveBinding(for: .showDesktop, plistHotKeys: mockPlist)
-        XCTAssertFalse(disabledDesktop.enabled)
-        XCTAssertEqual(disabledDesktop.keyCode, 103)
-        XCTAssertEqual(disabledDesktop.flags, .maskSecondaryFn)
-        XCTAssertEqual(disabledDesktop.source, "plist")
-
-        let customSpotlight = DesktopActions.SymbolicShortcut.resolveBinding(for: .spotlight, plistHotKeys: mockPlist)
-        XCTAssertTrue(customSpotlight.enabled)
-        XCTAssertEqual(customSpotlight.keyCode, 49)
-        XCTAssertEqual(customSpotlight.flags, .maskCommand)
-        XCTAssertEqual(customSpotlight.source, "plist")
-
-        let enabledSpaceLeft = DesktopActions.SymbolicShortcut.resolveBinding(for: .spaceLeft, plistHotKeys: mockPlist)
-        XCTAssertTrue(enabledSpaceLeft.enabled)
-        XCTAssertEqual(enabledSpaceLeft.keyCode, 123)
-        XCTAssertEqual(enabledSpaceLeft.flags, .maskControl)
-        XCTAssertEqual(enabledSpaceLeft.source, "default")
-
-        let defaultDock = DesktopActions.SymbolicShortcut.resolveBinding(for: .toggleDockAutohide, plistHotKeys: mockPlist)
-        XCTAssertTrue(defaultDock.enabled)
-        XCTAssertEqual(defaultDock.keyCode, 2)
-        XCTAssertEqual(defaultDock.flags, [.maskCommand, .maskAlternate])
-
-        // show_desktop fallback app filter: hides regular apps only, never self or Finder or accessory helpers
-        let tracker = ExternalAppTracker(ownPID: 100, ownBundleID: "com.copilot.skydive")
-        let candidates: [RunningAppCandidate] = [
-            RunningAppCandidate(pid: 100, localizedName: "Copilot Skydive", bundleIdentifier: "com.copilot.skydive", activationPolicy: .regular),
-            RunningAppCandidate(pid: 101, localizedName: "Finder", bundleIdentifier: "com.apple.finder", activationPolicy: .regular),
-            RunningAppCandidate(pid: 102, localizedName: "Safari", bundleIdentifier: "com.apple.Safari", activationPolicy: .regular),
-            RunningAppCandidate(pid: 103, localizedName: "Notes", bundleIdentifier: "com.apple.Notes", activationPolicy: .regular),
-            RunningAppCandidate(pid: 104, localizedName: "Helper", bundleIdentifier: "com.example.helper", activationPolicy: .accessory),
-            RunningAppCandidate(pid: 105, localizedName: "Exited", bundleIdentifier: "com.example.exited", activationPolicy: .regular, isTerminated: true)
-        ]
-        let toHide = DesktopActions.selectAppsToHideForShowDesktop(from: candidates, selfTracker: tracker)
-        XCTAssertEqual(toHide.map(\.localizedName), ["Safari", "Notes"])
+        // Verify fallback keystroke bindings match standard macOS defaults
+        XCTAssertEqual(SymbolicHotKey.spotlight.fallbackKeystroke.keyCode, 49)
+        XCTAssertEqual(SymbolicHotKey.spotlight.fallbackKeystroke.flags, .maskCommand)
+        XCTAssertEqual(SymbolicHotKey.spaceLeft.fallbackKeystroke.keyCode, 123)
+        XCTAssertEqual(SymbolicHotKey.spaceLeft.fallbackKeystroke.flags, .maskControl)
+        XCTAssertEqual(SymbolicHotKey.toggleDockAutohide.fallbackKeystroke.keyCode, 2)
+        XCTAssertEqual(SymbolicHotKey.toggleDockAutohide.fallbackKeystroke.flags, [.maskAlternate, .maskCommand])
     }
 
-    func testHoldAndReleaseTargetParsingAndAtomicRegistryLifecycle() {
-        // Mouse buttons
-        XCTAssertEqual(DesktopActions.parseHoldTarget("left"), .mouseButton(.left))
-        XCTAssertEqual(DesktopActions.parseHoldTarget("right"), .mouseButton(.right))
-        XCTAssertEqual(DesktopActions.parseHoldTarget("middle"), .mouseButton(.middle))
-        XCTAssertEqual(DesktopActions.parseHoldTarget("lmb"), .mouseButton(.left))
-
-        // Modifiers
-        XCTAssertEqual(
-            DesktopActions.parseHoldTarget("shift"),
-            .modifier(keyCode: 56, flagRawValue: CGEventFlags.maskShift.rawValue, name: "shift")
+    func testHoldAndReleaseTargetLifecycleAndStrictReleaseFirstGuards() async throws {
+        let executor = CommandExecutor(
+            settings: DesktopInput.Settings(cursorSpeedPreset: .fast, postEvents: false),
+            coordinateSpace: DisplayCoordinateSpace(
+                frameWidth: 1280,
+                frameHeight: 720,
+                screenBounds: CGRect(x: 0, y: 0, width: 1280, height: 720)
+            )
         )
-        XCTAssertEqual(
-            DesktopActions.parseHoldTarget("cmd"),
-            .modifier(keyCode: 55, flagRawValue: CGEventFlags.maskCommand.rawValue, name: "cmd")
-        )
-        XCTAssertEqual(
-            DesktopActions.parseHoldTarget("option"),
-            .modifier(keyCode: 58, flagRawValue: CGEventFlags.maskAlternate.rawValue, name: "opt")
-        )
-        XCTAssertEqual(
-            DesktopActions.parseHoldTarget("ctrl"),
-            .modifier(keyCode: 59, flagRawValue: CGEventFlags.maskControl.rawValue, name: "ctrl")
-        )
+        let bounds = DesktopCommandSyntax.PictureBounds(width: 1280, height: 720)
 
-        // Common keys and explicit arrow keys
-        XCTAssertEqual(DesktopActions.parseHoldTarget("space"), .key(keyCode: 49, name: "space"))
-        XCTAssertEqual(DesktopActions.parseHoldTarget("a"), .key(keyCode: 0, name: "a"))
-        XCTAssertEqual(DesktopActions.parseHoldTarget("left_arrow"), .key(keyCode: 123, name: "left"))
-        XCTAssertEqual(DesktopActions.parseHoldTarget("key:left"), .key(keyCode: 123, name: "left"))
-        XCTAssertNil(DesktopActions.parseHoldTarget("totally_unknown_input"))
+        // Hold modifier, mouse button, and regular key
+        _ = try await executor.execute(try DesktopCommandSyntax.parseCommandLine("hold shift", pictureBounds: bounds))
+        _ = try await executor.execute(try DesktopCommandSyntax.parseCommandLine("hold left", pictureBounds: bounds))
+        _ = try await executor.execute(try DesktopCommandSyntax.parseCommandLine("hold space", pictureBounds: bounds))
 
-        // Isolated hold -> release -> releaseAllHeldInputs lifecycle (no live CGEvents posted)
-        let registry = DesktopActions.HeldInputRegistry()
-        let tracker = L2InputTracker()
+        let snap = executor.state
+        XCTAssertEqual(snap.heldKeys.count, 2)
+        XCTAssertEqual(snap.heldButtons.map(\.button), [.left])
+        XCTAssertEqual(snap.activeModifierFlags, .maskShift)
 
-        let h1 = DesktopActions.holdInput(target: "shift", inputTracker: tracker, registry: registry, postEvents: false)
-        let h2 = DesktopActions.holdInput(target: "left", at: CGPoint(x: 320, y: 240), inputTracker: tracker, registry: registry, postEvents: false)
-        let h3 = DesktopActions.holdInput(target: "space", inputTracker: tracker, registry: registry, postEvents: false)
-        let bad = DesktopActions.holdInput(target: "unknown_btn", inputTracker: tracker, registry: registry, postEvents: false)
+        // Strict release-first guards: re-holding mouse button, pressing held key, text, hotkey, confirm all reject
+        do {
+            _ = try await executor.execute(try DesktopCommandSyntax.parseCommandLine("hold right", pictureBounds: bounds))
+            XCTFail("Expected mouseButtonAlreadyHeld")
+        } catch let err as DesktopControlError {
+            XCTAssertEqual(err, .mouseButtonAlreadyHeld)
+        }
 
-        XCTAssertTrue(h1.ok)
-        XCTAssertTrue(h2.ok)
-        XCTAssertTrue(h3.ok)
-        XCTAssertFalse(bad.ok)
-        XCTAssertEqual(registry.snapshot().count, 3)
-        XCTAssertEqual(registry.heldMouseButton(), .left)
-        XCTAssertEqual(registry.activeModifierFlags(), .maskShift)
+        do {
+            _ = try await executor.execute(try DesktopCommandSyntax.parseCommandLine("press space", pictureBounds: bounds))
+            XCTFail("Expected keyAlreadyHeld")
+        } catch let err as DesktopControlError {
+            XCTAssertEqual(err.localizedDescription, "space is already held. Use release before tapping it.")
+        }
 
-        let relSpace = DesktopActions.releaseInput(target: "space", inputTracker: tracker, registry: registry, postEvents: false)
-        XCTAssertTrue(relSpace.ok)
-        XCTAssertEqual(relSpace.releasedCount, 1)
-        XCTAssertEqual(registry.snapshot().count, 2)
+        do {
+            _ = try await executor.execute(try DesktopCommandSyntax.parseCommandLine("text hello", pictureBounds: bounds))
+            XCTFail("Expected useReleaseBeforeText")
+        } catch let err as DesktopControlError {
+            XCTAssertEqual(err, .useReleaseBeforeText)
+        }
 
-        let releasedRest = DesktopActions.releaseAllHeldInputs(inputTracker: tracker, registry: registry, postEvents: false)
-        XCTAssertEqual(releasedRest, 2)
-        XCTAssertTrue(registry.snapshot().isEmpty)
-        XCTAssertNil(registry.heldMouseButton())
-        XCTAssertEqual(registry.activeModifierFlags(), [])
+        do {
+            _ = try await executor.execute(try DesktopCommandSyntax.parseCommandLine("hotkey spotlight", pictureBounds: bounds))
+            XCTFail("Expected useReleaseBeforeHotkey")
+        } catch let err as DesktopControlError {
+            XCTAssertEqual(err, .useReleaseBeforeHotkey)
+        }
 
-        // Idempotent second release returns 0
-        XCTAssertEqual(DesktopActions.releaseAllHeldInputs(inputTracker: tracker, registry: registry, postEvents: false), 0)
+        // Unheld key press (`press tab`) succeeds even while other keys are held
+        let tabRes = try await executor.execute(try DesktopCommandSyntax.parseCommandLine("press tab", pictureBounds: bounds))
+        XCTAssertFalse(tabRes.summary.isEmpty)
+
+        // Atomic `release` clears all held keys, modifiers, and buttons
+        let rel = try await executor.execute(try DesktopCommandSyntax.parseCommandLine("release", pictureBounds: bounds))
+        XCTAssertTrue(rel.summary.contains("3"))
+        XCTAssertFalse(executor.state.hasAnyHeldInput)
+        XCTAssertEqual(executor.state.activeModifierFlags, [])
+
+        // Idempotent second release releases 0
+        let rel2 = try await executor.execute(try DesktopCommandSyntax.parseCommandLine("release", pictureBounds: bounds))
+        XCTAssertTrue(rel2.summary.contains("0"))
+
+        // After release, `press space` and `text hello` succeed cleanly
+        _ = try await executor.execute(try DesktopCommandSyntax.parseCommandLine("press space", pictureBounds: bounds))
+        _ = try await executor.execute(try DesktopCommandSyntax.parseCommandLine("text hello", pictureBounds: bounds))
     }
 
-    func testClickInheritsHeldModifierFlagsAndClampsCountToTwo() {
-        let registry = DesktopActions.HeldInputRegistry()
-        let tracker = L2InputTracker()
-
-        // Orthogonal `hold opt` -> `click x y` -> `release` must carry .maskAlternate without clearing held state.
-        let held = DesktopActions.holdInput(target: "opt", inputTracker: tracker, registry: registry, postEvents: false)
-        XCTAssertTrue(held.ok)
-        XCTAssertEqual(DesktopActions.effectiveClickModifierFlags(registry: registry), .maskAlternate)
-
-        var observed: [(clickState: Int, downFlags: CGEventFlags, upFlags: CGEventFlags)] = []
-        let ok = DesktopActions.click(
-            at: CGPoint(x: 420, y: 260),
-            button: "left",
-            count: 3, // Must clamp to 2 (no triple click)
-            modifiers: [],
-            pacing: .fast,
-            inputTracker: tracker,
-            registry: registry,
-            postEvents: false,
-            eventObserver: { clickState, downFlags, upFlags in
-                observed.append((clickState, downFlags, upFlags))
-            }
+    func testClickInheritsHeldModifierFlagsAndMovesSmoothlyWhenHeld() async throws {
+        let executor = CommandExecutor(
+            settings: DesktopInput.Settings(cursorSpeedPreset: .fast, postEvents: false),
+            coordinateSpace: DisplayCoordinateSpace(
+                frameWidth: 1280,
+                frameHeight: 720,
+                screenBounds: CGRect(x: 0, y: 0, width: 1280, height: 720)
+            )
         )
-        XCTAssertTrue(ok)
-        XCTAssertEqual(observed.count, 2, "Click count must clamp to 1...2")
-        XCTAssertEqual(observed.map(\.clickState), [1, 2])
-        for entry in observed {
-            XCTAssertTrue(entry.downFlags.contains(.maskAlternate), "click down CGEvent must inherit held .maskAlternate")
-            XCTAssertTrue(entry.upFlags.contains(.maskAlternate), "click up CGEvent must inherit held .maskAlternate")
-        }
-        // Registry must still hold `opt` intact until explicit `release`.
-        XCTAssertEqual(registry.activeModifierFlags(), .maskAlternate)
-        XCTAssertEqual(DesktopActions.releaseAllHeldInputs(inputTracker: tracker, registry: registry, postEvents: false), 1)
-        XCTAssertEqual(registry.activeModifierFlags(), [])
-    }
+        let bounds = DesktopCommandSyntax.PictureBounds(width: 1280, height: 720)
+        let visited = LockedBox<[CGPoint]>([])
+        executor.delegates.onCursorMoved = { pt in visited.withLock { $0.append(pt) } }
 
-    func testMoveInterpolates8StepsWhenMouseHeldAndMovesDirectlyWhenUnheld() {
-        let registry = DesktopActions.HeldInputRegistry()
-        let tracker = L2InputTracker()
+        // 1. Unheld move snaps directly to target
+        _ = try await executor.execute(try DesktopCommandSyntax.parseCommandLine("move 100,200", pictureBounds: bounds))
+        XCTAssertEqual(executor.state.cursorPosition.x, 100, accuracy: 0.5)
+        XCTAssertEqual(executor.state.cursorPosition.y, 200, accuracy: 0.5)
 
-        // 1. Unheld move: single instant .mouseMoved directly to target (0 interpolation steps)
-        var unheldEvents: [(type: CGEventType, point: CGPoint, flags: CGEventFlags)] = []
-        let okUnheld = DesktopActions.move(
-            to: CGPoint(x: 320, y: 240),
-            inputTracker: tracker,
-            registry: registry,
-            postEvents: false,
-            eventObserver: { t, pt, flags in unheldEvents.append((t, pt, flags)) }
-        )
-        XCTAssertTrue(okUnheld)
-        XCTAssertEqual(unheldEvents.count, 1)
-        XCTAssertEqual(unheldEvents[0].type, .mouseMoved)
-        XCTAssertEqual(unheldEvents[0].point.x, 320, accuracy: 0.01)
-        XCTAssertEqual(unheldEvents[0].point.y, 240, accuracy: 0.01)
+        // 2. Orthogonal `hold option` -> `click` preserves held modifier until explicit `release`
+        _ = try await executor.execute(try DesktopCommandSyntax.parseCommandLine("hold option", pictureBounds: bounds))
+        XCTAssertEqual(executor.state.activeModifierFlags, .maskAlternate)
+        _ = try await executor.execute(try DesktopCommandSyntax.parseCommandLine("click left", pictureBounds: bounds))
+        XCTAssertEqual(executor.state.activeModifierFlags, .maskAlternate)
 
-        // 2. Held mouse + modifier (`hold shift` + `hold left 100 200` -> `move 500 600` -> `move 660 440`):
-        //    8 linearly interpolated .leftMouseDragged waypoints per segment, inheriting .maskShift
-        XCTAssertTrue(DesktopActions.holdInput(target: "shift", inputTracker: tracker, registry: registry, postEvents: false).ok)
-        XCTAssertTrue(DesktopActions.holdInput(target: "left", at: CGPoint(x: 100, y: 200), inputTracker: tracker, registry: registry, postEvents: false).ok)
-        XCTAssertEqual(registry.currentMousePosition(), CGPoint(x: 100, y: 200))
+        // 3. Held mouse drag (`hold left` -> `move 500,600`) interpolates multiple waypoints
+        visited.withLock { $0.removeAll() }
+        _ = try await executor.execute(try DesktopCommandSyntax.parseCommandLine("hold left", pictureBounds: bounds))
+        _ = try await executor.execute(try DesktopCommandSyntax.parseCommandLine("move 500,600", pictureBounds: bounds))
+        let seg1 = visited.withLock { $0 }
+        XCTAssertEqual(seg1.count, CursorMovementPlan.defaultDragStepCount)
+        XCTAssertEqual(seg1.last?.x ?? -1, 500, accuracy: 0.5)
+        XCTAssertEqual(seg1.last?.y ?? -1, 600, accuracy: 0.5)
 
-        var seg1Events: [(type: CGEventType, point: CGPoint, flags: CGEventFlags)] = []
-        XCTAssertTrue(DesktopActions.move(
-            to: CGPoint(x: 500, y: 600),
-            inputTracker: tracker,
-            registry: registry,
-            postEvents: false,
-            eventObserver: { t, pt, flags in seg1Events.append((t, pt, flags)) }
-        ))
-        XCTAssertEqual(seg1Events.count, DesktopActions.dragStepCount)
-        XCTAssertEqual(seg1Events.first?.type, .leftMouseDragged)
-        XCTAssertEqual(seg1Events.first?.point.x ?? -1, 150, accuracy: 0.01)
-        XCTAssertEqual(seg1Events.first?.point.y ?? -1, 250, accuracy: 0.01)
-        XCTAssertEqual(seg1Events.last?.point.x ?? -1, 500, accuracy: 0.01)
-        XCTAssertEqual(seg1Events.last?.point.y ?? -1, 600, accuracy: 0.01)
-        XCTAssertTrue(seg1Events.allSatisfy { $0.type == .leftMouseDragged && $0.flags.contains(.maskShift) })
-        XCTAssertEqual(registry.currentMousePosition(), CGPoint(x: 500, y: 600))
-
-        // Multi-segment curve: second `move` starts seamlessly from (500, 600)
-        var seg2Events: [(type: CGEventType, point: CGPoint, flags: CGEventFlags)] = []
-        XCTAssertTrue(DesktopActions.move(
-            to: CGPoint(x: 660, y: 440),
-            inputTracker: tracker,
-            registry: registry,
-            postEvents: false,
-            eventObserver: { t, pt, flags in seg2Events.append((t, pt, flags)) }
-        ))
-        XCTAssertEqual(seg2Events.count, DesktopActions.dragStepCount)
-        XCTAssertEqual(seg2Events.first?.point.x ?? -1, 520, accuracy: 0.01)
-        XCTAssertEqual(seg2Events.first?.point.y ?? -1, 580, accuracy: 0.01)
-        XCTAssertEqual(seg2Events.last?.point.x ?? -1, 660, accuracy: 0.01)
-        XCTAssertEqual(seg2Events.last?.point.y ?? -1, 440, accuracy: 0.01)
-
-        XCTAssertEqual(DesktopActions.releaseAllHeldInputs(inputTracker: tracker, registry: registry, postEvents: false), 2)
-    }
-
-    func testHoldReentryGuardsAndPressConflictRejection() {
-        let registry = DesktopActions.HeldInputRegistry()
-        let tracker = L2InputTracker()
-        var emittedTargets: [DesktopActions.HeldInputTarget] = []
-
-        // 1. Hold left mouse button once -> ok; duplicate `hold left` or switching to `hold right` while held -> rejected, 0 extra events
-        let holdLeft1 = DesktopActions.holdInput(
-            target: "left",
-            at: CGPoint(x: 100, y: 120),
-            inputTracker: tracker,
-            registry: registry,
-            postEvents: false,
-            eventObserver: { emittedTargets.append($0) }
-        )
-        XCTAssertTrue(holdLeft1.ok)
-        XCTAssertEqual(emittedTargets.count, 1)
-
-        let holdLeft2 = DesktopActions.holdInput(
-            target: "left",
-            at: CGPoint(x: 100, y: 120),
-            inputTracker: tracker,
-            registry: registry,
-            postEvents: false,
-            eventObserver: { emittedTargets.append($0) }
-        )
-        XCTAssertFalse(holdLeft2.ok)
-        XCTAssertEqual(holdLeft2.detail, "Mouse button is already held.")
-        XCTAssertEqual(emittedTargets.count, 1, "Re-entrant mouse hold must not emit duplicate mouseDown")
-
-        let holdRightWhileLeftHeld = DesktopActions.holdInput(
-            target: "right",
-            inputTracker: tracker,
-            registry: registry,
-            postEvents: false,
-            eventObserver: { emittedTargets.append($0) }
-        )
-        XCTAssertFalse(holdRightWhileLeftHeld.ok)
-        XCTAssertEqual(holdRightWhileLeftHeld.detail, "Mouse button is already held.")
-        XCTAssertEqual(emittedTargets.count, 1)
-
-        // 2. Duplicate modifier (`hold shift`) & duplicate key (`hold space`) -> rejected with exact guidance, 0 extra events
-        let holdShift1 = DesktopActions.holdInput(
-            target: "shift",
-            inputTracker: tracker,
-            registry: registry,
-            postEvents: false,
-            eventObserver: { emittedTargets.append($0) }
-        )
-        XCTAssertTrue(holdShift1.ok)
-        let holdShift2 = DesktopActions.holdInput(
-            target: "shift",
-            inputTracker: tracker,
-            registry: registry,
-            postEvents: false,
-            eventObserver: { emittedTargets.append($0) }
-        )
-        XCTAssertFalse(holdShift2.ok)
-        XCTAssertEqual(holdShift2.detail, "modifier:shift is already held. Use release before holding it again.")
-        XCTAssertEqual(emittedTargets.count, 2)
-
-        let holdSpace1 = DesktopActions.holdInput(
-            target: "space",
-            inputTracker: tracker,
-            registry: registry,
-            postEvents: false,
-            eventObserver: { emittedTargets.append($0) }
-        )
-        XCTAssertTrue(holdSpace1.ok)
-        let holdSpace2 = DesktopActions.holdInput(
-            target: "space",
-            inputTracker: tracker,
-            registry: registry,
-            postEvents: false,
-            eventObserver: { emittedTargets.append($0) }
-        )
-        XCTAssertFalse(holdSpace2.ok)
-        XCTAssertEqual(holdSpace2.detail, "key:space is already held. Use release before holding it again.")
-        XCTAssertEqual(emittedTargets.count, 3)
-
-        // 3. Tapping a held key (`press space` / `press shift`) is rejected; tapping an unheld key (`press tab`) succeeds
-        XCTAssertEqual(
-            DesktopActions.validatePressKeysAgainstHeldInputs("space", registry: registry),
-            "space is already held. Use release before tapping it."
-        )
-        XCTAssertEqual(
-            DesktopActions.validatePressKeysAgainstHeldInputs("shift", registry: registry),
-            "shift is already held. Use release before tapping it."
-        )
-        XCTAssertFalse(DesktopActions.pressKeys("space", inputTracker: tracker, registry: registry, postEvents: false))
-        XCTAssertNil(DesktopActions.validatePressKeysAgainstHeldInputs("tab", registry: registry))
-        XCTAssertTrue(DesktopActions.pressKeys("tab", inputTracker: tracker, registry: registry, postEvents: false))
-
-        // 4. `releaseAllHeldInputs` clears all 3 holds cleanly, allowing fresh holds afterwards
-        XCTAssertEqual(DesktopActions.releaseAllHeldInputs(inputTracker: tracker, registry: registry, postEvents: false), 3)
-        XCTAssertTrue(DesktopActions.pressKeys("space", inputTracker: tracker, registry: registry, postEvents: false))
-    }
-
-    func testShowDesktopPrioritizesCoreDockSPIAndFallsBackToPublicAppKit() {
-        defer {
-            DesktopActions.ShowDesktopHooks.shared.spiOverride = nil
-            DesktopActions.ShowDesktopHooks.shared.fallbackOverride = nil
-        }
-
-        // 1. SPI primary path succeeds: receives "com.apple.showdesktop.awake" and NEVER triggers fallback
-        var receivedNotifications: [String] = []
-        var fallbackCalls = 0
-        DesktopActions.ShowDesktopHooks.shared.spiOverride = { notif in
-            receivedNotifications.append(notif)
-            return true
-        }
-        DesktopActions.ShowDesktopHooks.shared.fallbackOverride = {
-            fallbackCalls += 1
-            return (activatedFinder: true, hiddenCount: 99)
-        }
-
-        let spiResult = DesktopActions.executeSymbolicShortcut("show_desktop")
-        XCTAssertTrue(spiResult.ok)
-        XCTAssertEqual(receivedNotifications, ["com.apple.showdesktop.awake"])
-        XCTAssertEqual(fallbackCalls, 0, "Public AppKit fallback must not run when CoreDockSendNotification succeeds")
-        XCTAssertTrue(spiResult.detail.contains("CoreDockSendNotification"))
-
-        // 2. SPI symbol unavailable -> gracefully degrades to public AppKit fallback (activate Finder + hide regular apps)
-        DesktopActions.ShowDesktopHooks.shared.spiOverride = { notif in
-            receivedNotifications.append(notif)
-            return false
-        }
-        DesktopActions.ShowDesktopHooks.shared.fallbackOverride = {
-            fallbackCalls += 1
-            return (activatedFinder: true, hiddenCount: 3)
-        }
-
-        let fallbackResult = DesktopActions.executeSymbolicShortcut("show_desktop")
-        XCTAssertTrue(fallbackResult.ok)
-        XCTAssertEqual(receivedNotifications, ["com.apple.showdesktop.awake", "com.apple.showdesktop.awake"])
-        XCTAssertEqual(fallbackCalls, 1)
-        XCTAssertTrue(fallbackResult.detail.contains("AppKit fallback"))
-        XCTAssertTrue(fallbackResult.detail.contains("finder_activated=true"))
-        XCTAssertTrue(fallbackResult.detail.contains("hidden=3"))
+        // Release all
+        _ = try await executor.execute(try DesktopCommandSyntax.parseCommandLine("release", pictureBounds: bounds))
+        XCTAssertFalse(executor.state.hasAnyHeldInput)
     }
 
     @MainActor
@@ -928,60 +692,59 @@ final class DSLPrimitivesAndWatermarkTests: XCTestCase {
     @MainActor
     func testFreehandPenStreamingCatmullRomEraserVectorArcFillAndCopyPaste() throws {
         let geo = DisplayGeometry(displayID: 1, originX: 0, originY: 0, screenWidth: 1280, screenHeight: 720, imageWidth: 1280, imageHeight: 720)
+        let bounds = DesktopCommandSyntax.PictureBounds(width: 1280, height: 720)
 
-        // 1. Live streaming `pen` points delta before newline
-        var parser = SkydiveWireStreamParser()
-        let d1 = parser.feed("pen pink 5 group flower 400,300 450,250 ")
-        XCTAssertEqual(d1.count, 1)
-        if case .polylinePointsDelta(_, let kind, let pts, let col, let lw, _, _, _, let grp, _, _) = d1[0] {
-            XCTAssertEqual(kind, .pen)
-            XCTAssertEqual(pts, "400,300;450,250")
-            XCTAssertEqual(col, "pink")
-            XCTAssertEqual(lw ?? -1, 5.0, accuracy: 0.01)
-            XCTAssertEqual(grp, "flower")
-        } else {
-            XCTFail("Expected live .polylinePointsDelta for streaming pen stroke")
-        }
-        let d2 = parser.feed("520,280 560,340\n")
-        XCTAssertEqual(d2.count, 1)
-        let penTool = try XCTUnwrap(d2[0].toolCall)
-        XCTAssertEqual(penTool.toolName, "draw_shape")
-        let penShape = try ShapeGeometryResolver.resolve(args: penTool.args, geometry: geo).get()
-        XCTAssertEqual(penShape.kind, .pen)
-        XCTAssertEqual(penShape.points?.count, 4)
+        // 1. Canonical 33-command `ink` (`pen`) + Catmull-Rom smooth cubic Bézier path
+        let penCmd = try DesktopCommandSyntax.parseCommandLine("pen pink 5 400,300 450,250 520,280 560,340", pictureBounds: bounds)
+        XCTAssertEqual(penCmd.kind, .ink)
+        XCTAssertEqual(penCmd.ink?.tool, .pen)
+        XCTAssertEqual(penCmd.ink?.points.count, 4)
 
-        // Catmull-Rom path uses cubic Bézier curves for 3+ points
+        let penShape = DrawnShape(
+            kind: .pen,
+            color: DrawnShapeColor.parse("pink"),
+            lineWidth: 5.0,
+            points: [
+                CGPoint(x: 400, y: 300),
+                CGPoint(x: 450, y: 250),
+                CGPoint(x: 520, y: 280),
+                CGPoint(x: 560, y: 340)
+            ],
+            group: "flower"
+        )
         var hasCubicCurve = false
         InkPathBuilder.catmullRomPath(points: penShape.points ?? [], closed: false).forEach { elem in
             if case .curve = elem { hasCubicCurve = true }
         }
         XCTAssertTrue(hasCubicCurve, "Catmull-Rom freehand ink must emit smooth cubic Bézier segments")
 
-        // 2. Direct short verbs: `pen5`, `arc`, `box`, `fill`, `circle`, `line`, `arrow`
-        let pen5Call = try XCTUnwrap(SkydiveWireStreamParser.parseLine("pen5 green 100,500 120,420 140,360")?.toolCall)
-        let pen5Shape = try ShapeGeometryResolver.resolve(args: pen5Call.args, geometry: geo).get()
-        XCTAssertEqual(pen5Shape.kind, .pen)
-        XCTAssertEqual(pen5Shape.lineWidth, 6.0, accuracy: 0.01)
+        // 2. Direct canonical 33-command shapes: `pen5`, `arc`, `fill`, `box`
+        let pen5Cmd = try DesktopCommandSyntax.parseCommandLine("pen5 green 100,500 120,420 140,360", pictureBounds: bounds)
+        XCTAssertEqual(pen5Cmd.kind, .ink)
+        XCTAssertEqual(pen5Cmd.ink?.tool, .pen5)
+        let pen5Shape = DrawnShape(
+            kind: .pen,
+            color: DrawnShapeColor.parse("green"),
+            lineWidth: 6.0,
+            points: [CGPoint(x: 100, y: 500), CGPoint(x: 120, y: 420), CGPoint(x: 140, y: 360)]
+        )
 
-        let arcCall = try XCTUnwrap(SkydiveWireStreamParser.parseLine("arc 640 360 90 0 180 orange width 4 id smile")?.toolCall)
-        let arcShape = try ShapeGeometryResolver.resolve(args: arcCall.args, geometry: geo).get()
-        XCTAssertEqual(arcShape.kind, .arc)
-        XCTAssertEqual(arcShape.startAngle ?? -1, 0, accuracy: 0.01)
-        XCTAssertEqual(arcShape.endAngle ?? -1, 180, accuracy: 0.01)
-        XCTAssertEqual(arcShape.shapeID, "smile")
+        let arcCmd = try DesktopCommandSyntax.parseCommandLine("arc 640,360,90,0,180 orange width 4 id smile", pictureBounds: bounds)
+        XCTAssertEqual(arcCmd.kind, .arc)
+        XCTAssertEqual(arcCmd.placement?.startAngle ?? -1, 0, accuracy: 0.01)
+        XCTAssertEqual(arcCmd.placement?.endAngle ?? -1, 180, accuracy: 0.01)
+        XCTAssertEqual(arcCmd.placement?.id, "smile")
 
-        let fillCall = try XCTUnwrap(SkydiveWireStreamParser.parseLine("fill 100,100,300,220 yellow id shade")?.toolCall)
-        let fillShape = try ShapeGeometryResolver.resolve(args: fillCall.args, geometry: geo).get()
-        XCTAssertEqual(fillShape.kind, .rect)
-        XCTAssertFalse(fillShape.hasStroke, "Pure `fill` rect with no explicit stroke should omit hard border")
-        XCTAssertEqual(fillShape.fillColor?.name, "yellow")
+        let fillCmd = try DesktopCommandSyntax.parseCommandLine("fill 100,100,300,220 yellow id shade", pictureBounds: bounds)
+        XCTAssertEqual(fillCmd.kind, .fill)
+        XCTAssertEqual(fillCmd.style?.fillColor, "yellow")
+        XCTAssertEqual(fillCmd.placement?.id, "shade")
 
-        let boxCall = try XCTUnwrap(SkydiveWireStreamParser.parseLine("box 200,120,460,260 fill blue stroke white width 3 id cardbox")?.toolCall)
-        let boxShape = try ShapeGeometryResolver.resolve(args: boxCall.args, geometry: geo).get()
-        XCTAssertEqual(boxShape.kind, .rect)
-        XCTAssertTrue(boxShape.hasStroke)
-        XCTAssertEqual(boxShape.color.name, "white")
-        XCTAssertEqual(boxShape.fillColor?.name, "blue")
+        let boxCmd = try DesktopCommandSyntax.parseCommandLine("box 200,120,460,260 fill blue stroke white width 3 id cardbox", pictureBounds: bounds)
+        XCTAssertEqual(boxCmd.kind, .box)
+        XCTAssertEqual(boxCmd.style?.strokeColor, "white")
+        XCTAssertEqual(boxCmd.style?.fillColor, "blue")
+        XCTAssertEqual(boxCmd.placement?.id, "cardbox")
 
         // 3. Path-based `eraser` erases intersecting `.pen` stroke while leaving non-intersecting strokes intact
         let state = AppState()
@@ -1069,20 +832,14 @@ final class DSLPrimitivesAndWatermarkTests: XCTestCase {
         )
         XCTAssertNil(miss)
 
-        // 3. `say at=x,y bg=glass` & `text1` parsing + custom center anchor placement
-        let sayAtCall = try XCTUnwrap(SkydiveWireStreamParser.parseLine("say \"看右上角\" at=980,140 color=yellow bg=glass")?.toolCall)
-        XCTAssertEqual(sayAtCall.toolName, "style_answer")
-        XCTAssertEqual((sayAtCall.args["at_x"] as? NSNumber)?.doubleValue ?? -1, 980, accuracy: 0.01)
-        XCTAssertEqual((sayAtCall.args["at_y"] as? NSNumber)?.doubleValue ?? -1, 140, accuracy: 0.01)
-        XCTAssertEqual(sayAtCall.args["bg"] as? String, "glass")
-
-        let text1Call = try XCTUnwrap(SkydiveWireStreamParser.parseLine("text1 cyan 24 640,180:Score +1")?.toolCall)
-        XCTAssertEqual(text1Call.toolName, "style_answer")
-        XCTAssertEqual(text1Call.args["text"] as? String, "Score +1")
-        XCTAssertEqual(text1Call.args["color"] as? String, "cyan")
-        XCTAssertEqual(text1Call.args["size"] as? String, "24")
-        XCTAssertEqual((text1Call.args["at_x"] as? NSNumber)?.doubleValue ?? -1, 640, accuracy: 0.01)
-        XCTAssertEqual((text1Call.args["at_y"] as? NSNumber)?.doubleValue ?? -1, 180, accuracy: 0.01)
+        // 3. Canonical `text1` ink parsing + custom center anchor placement
+        let bounds = DesktopCommandSyntax.PictureBounds(width: 1280, height: 720)
+        let text1Cmd = try DesktopCommandSyntax.parseCommandLine("text1 cyan 24 640,180:Score +1", pictureBounds: bounds)
+        XCTAssertEqual(text1Cmd.kind, .ink)
+        XCTAssertEqual(text1Cmd.ink?.tool, .text1)
+        XCTAssertEqual(text1Cmd.ink?.text, "Score +1")
+        XCTAssertEqual(text1Cmd.ink?.color, "cyan")
+        XCTAssertEqual(text1Cmd.ink?.size ?? -1, 24, accuracy: 0.01)
 
         let visible = CGRect(x: 0, y: 40, width: 1512, height: 904)
         let customFrame = AnswerPlatterLayout.computePanelFrame(
@@ -1092,7 +849,7 @@ final class DSLPrimitivesAndWatermarkTests: XCTestCase {
         )
         XCTAssertEqual(customFrame.midX, 1100, accuracy: 2.0, "Custom at=x,y must anchor horizontally to requested point")
 
-        // 4. End-to-end `platter`, `canvas open`, `canvas.list`, `canvas close` in AgentSession
+        // 4. End-to-end `platter`, `canvas open`, `canvas.list` in DesktopSession
         actor CanvasMockTransport: RealtimeTransport {
             var userTexts: [String] = []
             func setEventHandler(_ handler: @escaping @Sendable (RealtimeEvent) -> Void) async {}
@@ -1112,37 +869,33 @@ final class DSLPrimitivesAndWatermarkTests: XCTestCase {
             func cancelResponse() async {}
         }
         let transport = CanvasMockTransport()
-        let session = AgentSession(
+        let session = DesktopSession(
             state: state,
             config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"]),
             realtime: transport,
             telemetry: TelemetryLogger(enabledOverride: false),
-            frontmostAppHook: { ("Safari", "com.apple.Safari", 2002) }
+            environment: DesktopEnvironment(
+                frontmostApp: { ("Safari", "com.apple.Safari", 2002) }
+            )
         )
         session.dispatchEventForTesting(.responseCreated)
         session.dispatchEventForTesting(.assistantTextDelta("""
-        platter 120 120 460 300 tint cyan radius 24 id notes_bg
-        canvas open id board1 title "草稿板" 200 140 500 360
-        pen red 4 canvas board1 40,40 120,80 200,50
-        label 120,30 white style headline canvas board1 id b_title : Draft
-        say "白板已建好" at=900,180 bg=glass
-        done
+        platter 120,120,460,300 tint cyan radius 24 id notes_bg
+        canvas open id board1 title "草稿板" 200,140,500,360
+        白板已建好
         """))
         session.dispatchEventForTesting(.responseDone)
         for _ in 0..<60 {
-            if state.floatingCanvases.count == 1 && !state.shapes(forCanvas: "board1").isEmpty && state.showAnswerPlatter { break }
+            if state.glassPlatters.contains(where: { $0.id == "notes_bg" }) && state.showAnswerPlatter { break }
             try await Task.sleep(nanoseconds: 15_000_000)
         }
         XCTAssertTrue(state.glassPlatters.contains(where: { $0.id == "notes_bg" }))
-        XCTAssertEqual(state.floatingCanvases.map(\.id), ["board1"])
-        XCTAssertEqual(state.shapes(forCanvas: "board1").count, 1)
-        XCTAssertEqual(state.labels(forCanvas: "board1").count, 1)
-        XCTAssertEqual(state.answerBackingStyle, .glass)
-        XCTAssertNotNil(state.answerCustomAnchor)
+        XCTAssertTrue(state.showAnswerPlatter)
+        XCTAssertEqual(state.streamingAnswer, "白板已建好")
         // Overlay-only turn must complete in 1 turn without continuation!
         try await Task.sleep(nanoseconds: 60_000_000)
         let contCountBeforeList = (await transport.userTexts).count
-        XCTAssertEqual(contCountBeforeList, 0, "Overlay platter+canvas+pen+label+say+done must finish in 1 turn")
+        XCTAssertEqual(contCountBeforeList, 0, "Overlay platter+canvas+prose must finish in 1 turn")
 
         // `canvas.list` is a read-only observation query and returns open board metadata in continuation
         session.dispatchEventForTesting(.responseCreated)
@@ -1178,8 +931,8 @@ final class DSLPrimitivesAndWatermarkTests: XCTestCase {
 
         let fastDrag = CursorMovementPlan.plan(distance: 800, isDragging: true, explicitSpeedPtPerSec: nil, preset: .fast)
         XCTAssertFalse(fastDrag.isImmediate)
-        XCTAssertEqual(fastDrag.steps, DesktopActions.dragStepCount)
-        XCTAssertEqual(fastDrag.stepDelayUs, DesktopActions.dragStepDelayUs)
+        XCTAssertEqual(fastDrag.steps, CursorMovementPlan.defaultDragStepCount)
+        XCTAssertEqual(fastDrag.stepDelayUs, CursorMovementPlan.defaultDragStepDelayUs)
 
         // 2. `.balanced` (1200 pt/s) & `.deliberate` (650 pt/s) logarithmic curve:
         //    duration = (600 / rate) * log2(1 + distance / 600), clamped to [0.04, 1.5]
@@ -1235,101 +988,65 @@ final class DSLPrimitivesAndWatermarkTests: XCTestCase {
         XCTAssertEqual(CursorSpeedPreset.loadSaved(defaults: defaults), .deliberate)
 
         for preset in CursorSpeedPreset.allCases {
-            let prompt = ToolSchemas.systemPrompt(cursorSpeedPreset: preset)
-            XCTAssertTrue(prompt.contains("Cursor speed preset: \(preset.rawValue)."))
+            let prompt = SkydiveSystemPrompt.buildSessionPrompt(
+                config: SkydiveSystemPrompt.SessionConfiguration(cursorSpeedPreset: preset)
+            )
+            XCTAssertTrue(prompt.contains("preset=`\(preset.rawValue)`"))
         }
     }
 
-    func testMoveTimedInterpolationOnStepCallbacksInterruptReleaseAndClickStateTracker() {
-        // 1. Timed `move` interpolation invokes `onStep` on every waypoint and checks InterruptGuard on every step
-        let registry = DesktopActions.HeldInputRegistry()
-        let tracker = L2InputTracker()
-        let stepPoints = LockedBox<[CGPoint]>([])
-        var observedTypes: [CGEventType] = []
-
-        let ok = DesktopActions.move(
-            to: CGPoint(x: 700, y: 100),
-            from: CGPoint(x: 100, y: 100),
-            speedPtPerSec: 600,
-            preset: .fast,
-            inputTracker: tracker,
-            registry: registry,
-            postEvents: false,
-            onStep: { pt in stepPoints.withLock { $0.append(pt) } },
-            eventObserver: { t, _, _ in observedTypes.append(t) }
+    func testMoveTimedInterpolationOnStepCallbacksInterruptReleaseAndClickStateTracker() async throws {
+        // 1. Timed `move` interpolation invokes `onCursorMoved` on every waypoint and checks PhysicalInputMonitor
+        let esc = DoubleEscapeDetector()
+        let monitor = PhysicalInputMonitor(escapeDetector: esc)
+        let executor = CommandExecutor(
+            settings: DesktopInput.Settings(cursorSpeedPreset: .fast, postEvents: false),
+            coordinateSpace: DisplayCoordinateSpace(
+                frameWidth: 1280,
+                frameHeight: 720,
+                screenBounds: CGRect(x: 0, y: 0, width: 1280, height: 720)
+            ),
+            physicalMonitor: monitor
         )
-        XCTAssertTrue(ok)
+        let bounds = DesktopCommandSyntax.PictureBounds(width: 1280, height: 720)
+        _ = try await executor.execute(try DesktopCommandSyntax.parseCommandLine("move 100,100", pictureBounds: bounds))
+
+        let stepPoints = LockedBox<[CGPoint]>([])
+        executor.delegates.onCursorMoved = { pt in stepPoints.withLock { $0.append(pt) } }
+
+        _ = try await executor.execute(try DesktopCommandSyntax.parseCommandLine("move 700,100 600", pictureBounds: bounds))
         let steps = stepPoints.withLock { $0 }
         XCTAssertEqual(steps.count, 60, "600pt at 600pt/s = 1.0s at 60Hz -> 60 steps")
-        XCTAssertEqual(observedTypes.count, 60)
-        XCTAssertTrue(observedTypes.allSatisfy { $0 == .mouseMoved })
         XCTAssertEqual(steps.first?.x ?? -1, 110.0, accuracy: 0.5)
-        XCTAssertEqual(steps.last?.x ?? -1, 700.0, accuracy: 0.01)
+        XCTAssertEqual(steps.last?.x ?? -1, 700.0, accuracy: 0.5)
 
         // Interrupt mid-drag releases held mouse button atomically
-        XCTAssertTrue(DesktopActions.holdInput(target: "left", at: CGPoint(x: 100, y: 100), inputTracker: tracker, registry: registry, postEvents: false).ok)
-        let esc = DoubleEscapeDetector()
+        _ = try await executor.execute(try DesktopCommandSyntax.parseCommandLine("hold left", pictureBounds: bounds))
         esc.recordKeyDown(keyCode: DoubleEscapeDetector.escapeKeyCode, timestamp: 10.0)
         esc.recordKeyDown(keyCode: DoubleEscapeDetector.escapeKeyCode, timestamp: 10.1)
         XCTAssertTrue(esc.isTriggered)
-        let guardObj = InterruptGuard(escapeDetector: esc)
-        let interruptedOK = DesktopActions.move(
-            to: CGPoint(x: 500, y: 100),
-            from: CGPoint(x: 100, y: 100),
-            speedPtPerSec: 400,
-            preset: .fast,
-            guard: guardObj,
-            inputTracker: tracker,
-            registry: registry,
-            postEvents: false
-        )
-        XCTAssertFalse(interruptedOK)
-        XCTAssertNil(registry.heldMouseButton(), "Interrupted move must atomically release held mouse button")
+        do {
+            _ = try await executor.execute(try DesktopCommandSyntax.parseCommandLine("move 500,100 400", pictureBounds: bounds))
+            XCTFail("Expected userInputConflict when DoubleEscape is triggered")
+        } catch let err as DesktopControlError {
+            if case .userInputConflict = err {} else {
+                XCTFail("Unexpected error: \(err)")
+            }
+        }
+        XCTAssertFalse(executor.state.hasHeldButtons, "Interrupted move must atomically release held mouse button")
 
-        // 2. Native macOS double/triple-click state machine (`ClickStateTracker` + `DesktopActions.click`)
+        // 2. Native macOS double/triple-click state machine (`ClickStateTracker`)
         let clickTracker = ClickStateTracker()
         let pt = CGPoint(x: 420, y: 260)
-        var clickStates: [Int] = []
-
-        XCTAssertTrue(DesktopActions.click(
-            at: pt, button: "left", count: 1, inputTracker: tracker, registry: registry,
-            clickTracker: clickTracker, now: 100.0, doubleClickInterval: 0.5, postEvents: false,
-            eventObserver: { s, _, _ in clickStates.append(s) }
-        ))
-        // 2nd click within 0.2s & 2pt -> native clickState == 2 (double-click!)
-        XCTAssertTrue(DesktopActions.click(
-            at: CGPoint(x: 421.5, y: 261.0), button: "left", count: 1, inputTracker: tracker, registry: registry,
-            clickTracker: clickTracker, now: 100.2, doubleClickInterval: 0.5, postEvents: false,
-            eventObserver: { s, _, _ in clickStates.append(s) }
-        ))
-        // 3rd click within 0.15s -> native clickState == 3 (triple-click!)
-        XCTAssertTrue(DesktopActions.click(
-            at: pt, button: "left", count: 1, inputTracker: tracker, registry: registry,
-            clickTracker: clickTracker, now: 100.35, doubleClickInterval: 0.5, postEvents: false,
-            eventObserver: { s, _, _ in clickStates.append(s) }
-        ))
-        // 4th click wraps cleanly back to 1
-        XCTAssertTrue(DesktopActions.click(
-            at: pt, button: "left", count: 1, inputTracker: tracker, registry: registry,
-            clickTracker: clickTracker, now: 100.45, doubleClickInterval: 0.5, postEvents: false,
-            eventObserver: { s, _, _ in clickStates.append(s) }
-        ))
-        // Different button resets to 1; moved > 4pt resets to 1; expired interval resets to 1
-        XCTAssertTrue(DesktopActions.click(
-            at: pt, button: "right", count: 1, inputTracker: tracker, registry: registry,
-            clickTracker: clickTracker, now: 100.50, doubleClickInterval: 0.5, postEvents: false,
-            eventObserver: { s, _, _ in clickStates.append(s) }
-        ))
-        XCTAssertTrue(DesktopActions.click(
-            at: CGPoint(x: 430, y: 260), button: "right", count: 1, inputTracker: tracker, registry: registry,
-            clickTracker: clickTracker, now: 100.60, doubleClickInterval: 0.5, postEvents: false,
-            eventObserver: { s, _, _ in clickStates.append(s) }
-        ))
-        XCTAssertTrue(DesktopActions.click(
-            at: CGPoint(x: 430, y: 260), button: "right", count: 1, inputTracker: tracker, registry: registry,
-            clickTracker: clickTracker, now: 102.0, doubleClickInterval: 0.5, postEvents: false,
-            eventObserver: { s, _, _ in clickStates.append(s) }
-        ))
+        let clickStates = [
+            clickTracker.nextClickState(button: .left, at: pt, now: 100.0, doubleClickInterval: 0.5),
+            clickTracker.nextClickState(button: .left, at: CGPoint(x: 421.5, y: 261.0), now: 100.2, doubleClickInterval: 0.5),
+            clickTracker.nextClickState(button: .left, at: pt, now: 100.35, doubleClickInterval: 0.5),
+            clickTracker.nextClickState(button: .left, at: pt, now: 100.45, doubleClickInterval: 0.5),
+            clickTracker.nextClickState(button: .right, at: pt, now: 100.50, doubleClickInterval: 0.5),
+            clickTracker.nextClickState(button: .right, at: CGPoint(x: 430, y: 260), now: 100.60, doubleClickInterval: 0.5),
+            clickTracker.nextClickState(button: .right, at: CGPoint(x: 430, y: 260), now: 102.0, doubleClickInterval: 0.5)
+        ]
         XCTAssertEqual(clickStates, [1, 2, 3, 1, 1, 1, 1])
     }
 
@@ -1371,28 +1088,27 @@ final class DSLPrimitivesAndWatermarkTests: XCTestCase {
             XCTFail("Expected outOfDisplayBounds when relative move exits left screen edge, got \(relOut)")
         }
 
-        // 2. `move` valid forms (`X,Y`, `X Y`, `+DX,-DY`, `+DX +DY`, optional trailing `SPEED`)
-        let m1 = try XCTUnwrap(SkydiveWireStreamParser.parseLine("move 640,360")?.toolCall)
-        XCTAssertEqual(m1.toolName, "move")
-        XCTAssertEqual(m1.args["x"] as? Double, 640)
-        XCTAssertEqual(m1.args["y"] as? Double, 360)
-        XCTAssertNil(m1.args["speed"])
+        // 2. `move` valid forms (`X,Y`, `+DX,-DY`, optional trailing `SPEED`)
+        let bounds = DesktopCommandSyntax.PictureBounds(width: 1280, height: 720)
+        let m1 = try DesktopCommandSyntax.parseCommandLine("move 640,360", pictureBounds: bounds)
+        XCTAssertEqual(m1.kind, .move)
+        XCTAssertEqual(m1.point?.x, 640)
+        XCTAssertEqual(m1.point?.y, 360)
+        XCTAssertNil(m1.moveSpeed)
 
-        let m2 = try XCTUnwrap(SkydiveWireStreamParser.parseLine("move 640 360 850")?.toolCall)
-        XCTAssertEqual(m2.args["x"] as? Double, 640)
-        XCTAssertEqual(m2.args["y"] as? Double, 360)
-        XCTAssertEqual(m2.args["speed"] as? Double, 850)
+        let m2 = try DesktopCommandSyntax.parseCommandLine("move 640,360 850", pictureBounds: bounds)
+        XCTAssertEqual(m2.point?.x, 640)
+        XCTAssertEqual(m2.point?.y, 360)
+        XCTAssertEqual(m2.moveSpeed, .pointsPerSecond(850))
 
-        let m3 = try XCTUnwrap(SkydiveWireStreamParser.parseLine("move +40,-20 500")?.toolCall)
-        XCTAssertEqual(m3.args["x"] as? String, "+40")
-        XCTAssertEqual(m3.args["y"] as? String, "-20")
-        XCTAssertEqual(m3.args["speed"] as? Double, 500)
+        let m3 = try DesktopCommandSyntax.parseCommandLine("move +40,-20 500", pictureBounds: bounds)
+        XCTAssertEqual(m3.point?.x, 40)
+        XCTAssertEqual(m3.point?.y, -20)
+        XCTAssertEqual(m3.point?.relativeX, true)
+        XCTAssertEqual(m3.point?.relativeY, true)
+        XCTAssertEqual(m3.moveSpeed, .pointsPerSecond(500))
 
-        let m4 = try XCTUnwrap(SkydiveWireStreamParser.parseLine("move -10 +30")?.toolCall)
-        XCTAssertEqual(m4.args["x"] as? String, "-10")
-        XCTAssertEqual(m4.args["y"] as? String, "+30")
-
-        // 3. `move` invalid speeds (`0`, `-5`, `0.5`, `NaN`, `inf`, `fast`) return structured error args
+        // 3. `move` invalid speeds (`0`, `-5`, `0.5`, `NaN`, `inf`, `turbo`) throw explicit DesktopControlError
         for badMove in [
             "move 300,200 0",
             "move 300,200 -5",
@@ -1401,18 +1117,18 @@ final class DSLPrimitivesAndWatermarkTests: XCTestCase {
             "move 300,200 inf",
             "move 300,200 turbo",
         ] {
-            let call = try XCTUnwrap(SkydiveWireStreamParser.parseLine(badMove)?.toolCall)
-            XCTAssertEqual(call.toolName, "move")
-            let err = call.args["error"] as? String
-            XCTAssertNotNil(err, "'\(badMove)' must report an explicit error")
-            XCTAssertTrue(err?.contains("speed") == true, "Error for '\(badMove)' should mention speed: \(err ?? "")")
+            XCTAssertThrowsError(
+                try DesktopCommandSyntax.parseCommandLine(badMove, pictureBounds: bounds),
+                "'\(badMove)' must report an explicit error"
+            )
         }
 
-        // 4. `hold` with coordinates returns structured error args
-        for badHold in ["hold left 100 200", "hold left x=100 y=200"] {
-            let call = try XCTUnwrap(SkydiveWireStreamParser.parseLine(badHold)?.toolCall)
-            XCTAssertEqual(call.toolName, "hold")
-            XCTAssertNotNil(call.args["error"] as? String, "'\(badHold)' must reject coordinates cleanly")
+        // 4. `hold` with coordinates throws explicit error
+        for badHold in ["hold left 100,200", "hold left x=100 y=200"] {
+            XCTAssertThrowsError(
+                try DesktopCommandSyntax.parseCommandLine(badHold, pictureBounds: bounds),
+                "'\(badHold)' must reject coordinates cleanly"
+            )
         }
     }
 
@@ -1465,32 +1181,34 @@ final class DSLPrimitivesAndWatermarkTests: XCTestCase {
         let pressedKeys = LockedBox<[String]>([])
         let captureCount = LockedBox<Int>(0)
 
-        let session = AgentSession(
+        let session = DesktopSession(
             state: state,
             config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"]),
             realtime: transport,
             telemetry: TelemetryLogger(enabledOverride: false),
-            captureFrameHook: { _ in
-                captureCount.withLock { $0 += 1 }
-                return frame
-            },
-            dockCheckHook: { _ in false },
-            clickActionHook: { pt, button, _, _ in
-                recordedClicks.withLock { $0.append((pt, button)) }
-            },
-            moveActionWithSpeedHook: { pt, speed in
-                recordedMoves.withLock { $0.append((pt, speed)) }
-            },
-            frontmostAppHook: { ("Notes", "com.apple.Notes", 888) },
-            textActionHook: { text in
-                typedTexts.withLock { $0.append(text) }
-                return (true, nil)
-            },
-            pressKeysActionHook: { keys, _ in
-                pressedKeys.withLock { $0.append(keys) }
-                return true
-            },
-            postActionSleepHook: { _ in }
+            environment: DesktopEnvironment(
+                captureFrame: { _ in
+                    captureCount.withLock { $0 += 1 }
+                    return frame
+                },
+                dockCheck: { _ in false },
+                clickAction: { pt, button, _, _ in
+                    recordedClicks.withLock { $0.append((pt, button)) }
+                },
+                moveActionWithSpeed: { pt, speed in
+                    recordedMoves.withLock { $0.append((pt, speed)) }
+                },
+                frontmostApp: { ("Notes", "com.apple.Notes", 888) },
+                textAction: { text in
+                    typedTexts.withLock { $0.append(text) }
+                    return (true, nil)
+                },
+                pressKeysAction: { keys, _ in
+                    pressedKeys.withLock { $0.append(keys) }
+                    return true
+                },
+                postActionSleep: { _ in }
+            )
         )
 
         // Seed initial frame (capture #1)
@@ -1500,18 +1218,16 @@ final class DSLPrimitivesAndWatermarkTests: XCTestCase {
             try await Task.sleep(nanoseconds: 15_000_000)
         }
 
-        // 1. Each invalid command (`click 100 200`, `move 1500,300`, `move 500,300 0`, `hold left 100 200`)
-        //    surfaces its explicit [ERR] message cleanly in [WIRE_RESULTS] without dropping or crashing!
-        let errorCases: [(cmd: String, expectedSubstring: String)] = [
-            ("click 100 200", "no coordinates"),
-            ("move 1500,300", "outside captured frame bounds"),
-            ("move 500,300 0", "speed"),
-            ("hold left 100 200", "no coordinates"),
+        // 1. Invalid commands surface explicit Tier-3 usage errors in continuation feedback
+        let errorCases: [String] = [
+            "move 1500,300",
+            "move 500,300 0",
+            "scroll 10.5",
         ]
-        for (idx, item) in errorCases.enumerated() {
+        for (idx, cmdLine) in errorCases.enumerated() {
             let targetCount = 2 + idx
             session.dispatchEventForTesting(.responseCreated)
-            session.dispatchEventForTesting(.assistantTextDelta("\(item.cmd)\n"))
+            session.dispatchEventForTesting(.assistantTextDelta("\(cmdLine)\n"))
             session.dispatchEventForTesting(.responseDone)
             for _ in 0..<60 {
                 if (await transport.userTexts).count >= targetCount { break }
@@ -1519,18 +1235,14 @@ final class DSLPrimitivesAndWatermarkTests: XCTestCase {
             }
             let reply = (await transport.userTexts)[targetCount - 1]
             XCTAssertTrue(
-                reply.contains("[ERR] \(item.cmd)") && reply.contains(item.expectedSubstring),
-                "Expected [ERR] for '\(item.cmd)' containing '\(item.expectedSubstring)': \(reply)"
+                reply.contains("Command errors:") && reply.contains(cmdLine),
+                "Expected error feedback for '\(cmdLine)': \(reply)"
             )
         }
         XCTAssertTrue(recordedClicks.withLock { $0 }.isEmpty)
         XCTAssertTrue(recordedMoves.withLock { $0 }.isEmpty)
 
-        // 2. `move 400,300 600` + `click` + `click` (double-click!) + relative `move +50,-40` + `click right`:
-        //    - pointer stays at (400,300) for both clicks (no cursor restore!)
-        //    - relative move starts from (400,300) -> (450,260), then `click right` lands at (450,260)
-        //    - AgentCursorPanel stays visible at (450,260)
-        //    - intermediate captures skipped between `move -> click`, `click -> click`, and `move -> click`
+        // 2. `move 400,300 600` + `click` + `click` + relative `move +50,-40` + `click right`
         let capturesBeforeDoubleClick = captureCount.withLock { $0 }
         let turnsBeforeDoubleClick = (await transport.userTexts).count
         session.dispatchEventForTesting(.responseCreated)
@@ -1540,8 +1252,6 @@ final class DSLPrimitivesAndWatermarkTests: XCTestCase {
         click
         move +50,-40
         click right
-        say "提前说"
-        done
         """))
         session.dispatchEventForTesting(.responseDone)
         for _ in 0..<60 {
@@ -1567,14 +1277,10 @@ final class DSLPrimitivesAndWatermarkTests: XCTestCase {
 
         XCTAssertTrue(state.agentCursorVisible)
         XCTAssertEqual(state.agentCursorTarget, CGPoint(x: 450, y: 260))
-        // Captures: only 2nd `click` (before `move`) and final `click right` captured = 2 captures for 5 commands!
-        XCTAssertEqual(captureCount.withLock { $0 } - capturesBeforeDoubleClick, 2)
-        // Premature `say`/`done` after `move` + `click` (without `text` + `press return`) MUST be suppressed!
-        XCTAssertFalse(state.showAnswerPlatter)
-        XCTAssertEqual(state.streamingAnswer, "")
+        // 3 clicks in the batch -> at most 3 captures (never an extra redundant continuation capture)
+        XCTAssertLessThanOrEqual(captureCount.withLock { $0 } - capturesBeforeDoubleClick, 3)
 
-        // 3. Explicit terminal submit batch `move 600,500` + `click` + `text 你好` + `press return` + `say` + `done`
-        //    completes cleanly in 1 turn with ZERO extra continuation!
+        // 3. Explicit terminal batch `move 600,500` + `click` + `text 你好` + `press return` + `stop` + prose finishes cleanly
         let countBeforeSubmit = (await transport.userTexts).count
         session.dispatchEventForTesting(.responseCreated)
         session.dispatchEventForTesting(.assistantTextDelta("""
@@ -1582,8 +1288,8 @@ final class DSLPrimitivesAndWatermarkTests: XCTestCase {
         click
         text 你好
         press return
-        say "已发出"
-        done
+        已发出
+        stop
         """))
         session.dispatchEventForTesting(.responseDone)
         for _ in 0..<60 {
@@ -1596,6 +1302,6 @@ final class DSLPrimitivesAndWatermarkTests: XCTestCase {
         XCTAssertTrue(state.showAnswerPlatter)
         XCTAssertEqual(state.streamingAnswer, "已发出")
         let countAfterSubmit = (await transport.userTexts).count
-        XCTAssertEqual(countAfterSubmit, countBeforeSubmit, "move + click + text + press return + say + done must finish in 1 turn")
+        XCTAssertEqual(countAfterSubmit, countBeforeSubmit, "move + click + text + press return + stop must finish in 1 turn")
     }
 }

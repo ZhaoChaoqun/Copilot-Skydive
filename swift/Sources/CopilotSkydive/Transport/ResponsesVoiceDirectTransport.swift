@@ -83,7 +83,10 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
         config: EnvConfig = .shared,
         frontmostBundleID: String? = nil,
         frontmostAppName: String? = nil,
-        cursorSpeedPreset: CursorSpeedPreset = CursorSpeedPreset.loadSaved()
+        cursorSpeedPreset: CursorSpeedPreset = CursorSpeedPreset.loadSaved(),
+        pictureWidth: Int = ScreenCaptureManager.defaultMaxWidth,
+        pictureHeight: Int = 720,
+        displayPointsPerPixel: Double = 1.0
     ) -> String {
         _ = config
         var customParts: [String] = []
@@ -97,9 +100,32 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
         return SkydiveSystemPrompt.buildSessionPrompt(
             config: SkydiveSystemPrompt.SessionConfiguration(
                 cursorSpeedPreset: cursorSpeedPreset,
+                displayPointsPerPixel: displayPointsPerPixel,
+                pictureWidth: pictureWidth,
+                pictureHeight: pictureHeight,
                 userCustomInstructions: customParts.isEmpty ? nil : customParts.joined(separator: " ")
             )
         )
+    }
+
+    /// Synchronizes Tier-1 system instructions with actual captured frame geometry.
+    /// No-ops cleanly if the rebuilt instructions are identical (preserving Azure Prompt Cache).
+    @discardableResult
+    public func syncPictureGeometry(
+        pictureWidth: Int,
+        pictureHeight: Int,
+        displayPointsPerPixel: Double,
+        cursorSpeedPreset: CursorSpeedPreset = CursorSpeedPreset.loadSaved()
+    ) async -> Int {
+        let updated = Self.makeSystemInstructions(
+            config: config,
+            cursorSpeedPreset: cursorSpeedPreset,
+            pictureWidth: pictureWidth,
+            pictureHeight: pictureHeight,
+            displayPointsPerPixel: displayPointsPerPixel
+        )
+        await responsesClient.setInstructions(updated)
+        return updated.count
     }
 
     /// Constructs `AzureTranscriptionConfiguration` from `EnvConfig`.

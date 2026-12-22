@@ -412,18 +412,19 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
         ])
         XCTAssertNil(AuthProvider.prewarmTargetIdentifier(for: apiKeyCfg))
 
-        // AgentSession.makeDefaultTransport returns ResponsesVoiceDirectTransport
-        let transport = AgentSession.makeDefaultTransport(
+        // DesktopSession.makeDefaultTransport returns ResponsesVoiceDirectTransport
+        let transport = DesktopSession.makeDefaultTransport(
             config: apiKeyCfg,
             auth: AuthProvider(config: apiKeyCfg)
         )
         XCTAssertTrue(transport is ResponsesVoiceDirectTransport)
 
-        // System prompt embeds Skydive-Wire v1 protocol
+        // System prompt embeds canonical 33-command Skydive protocol
         let wirePrompt = ResponsesVoiceDirectTransport.makeSystemInstructions(config: apiKeyCfg)
-        XCTAssertTrue(wirePrompt.contains("[SKYDIVE-WIRE v1 PROTOCOL]"))
+        XCTAssertTrue(wirePrompt.contains("Picture:"))
+        XCTAssertTrue(wirePrompt.contains("hotkey spotlight"))
 
-        // AgentSession sets backendLabel to "Responses Direct (<model>)"
+        // DesktopSession sets backendLabel to "Responses Direct (<model>)"
         let customModelCfg = EnvConfig(values: [
             "SKYDIVE_BACKEND": "responses-direct",
             "SKYDIVE_RESPONSES_MODEL": "gpt-4.1",
@@ -431,7 +432,7 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
             "AZURE_OPENAI_API_KEY": "test-key"
         ])
         let state = AppState()
-        _ = AgentSession(state: state, config: customModelCfg, realtime: transport)
+        _ = DesktopSession(state: state, config: customModelCfg, realtime: transport)
         XCTAssertEqual(state.backendLabel, "Responses Direct (gpt-4.1)")
     }
 
@@ -548,7 +549,7 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
 
         let sseScript1 = try makeWireSSEScript(
             responseID: "resp_wire_1",
-            deltas: ["move 640,", "360\n", "click\n", "say 正在点击\n", "done\n"],
+            deltas: ["move 640,", "360\n", "click\n", "正在点击\n"],
             inputTokens: 1200,
             cachedTokens: 900,
             outputTokens: 42,
@@ -556,7 +557,7 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
         )
         let sseScript2 = try makeWireSSEScript(
             responseID: "resp_wire_2",
-            deltas: ["say 好了\n", "done\n"],
+            deltas: ["好了\n"],
             inputTokens: 1350,
             cachedTokens: 1100,
             outputTokens: 12,
@@ -589,35 +590,38 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
         let clickedPoints = ThreadSafeBox<[CGPoint]>([])
         let toolRecords = ThreadSafeBox<[ToolExecutionRecord]>([])
         let prewarmCapturedExp = expectation(description: "Speculative pre-capture runs on intermediateHypothesis")
-        let turnDoneExp = expectation(description: "Turn completes after wire click + say + done")
+        let turnDoneExp = expectation(description: "Turn completes after wire click + prose")
 
         let state = AppState()
-        let session = AgentSession(
+        let session = DesktopSession(
             state: state,
             config: cfg,
             realtime: composite,
             telemetry: telemetry,
             actionGate: ActionGate(),
-            captureFrameHook: { _ in
-                let idx = captureCount.withLock { c -> Int in
-                    c += 1
-                    return c
-                }
-                if idx == 1 {
-                    prewarmCapturedExp.fulfill()
-                }
-                return idx == 1 ? preFrame : postFrame
-            },
-            dockCheckHook: { _ in false },
-            clickActionHook: { pt, _, _, _ in
-                clickedPoints.withLock { $0.append(pt) }
-            },
-            moveActionHook: { _ in },
-            frontmostAppHook: { ("Safari", "com.apple.Safari", 4242) },
-            activeWindowHook: { _ in CGRect(x: 0, y: 0, width: 1280, height: 720) },
-            lumaChangedHook: { true },
-            interruptCheckHook: { nil },
-            ensureExternalFocusHook: { true }
+            environment: DesktopEnvironment(
+                captureFrame: { _ in
+                    let idx = captureCount.withLock { c -> Int in
+                        c += 1
+                        return c
+                    }
+                    if idx == 1 {
+                        prewarmCapturedExp.fulfill()
+                    }
+                    return idx == 1 ? preFrame : postFrame
+                },
+                dockCheck: { _ in false },
+                clickAction: { pt, _, _, _ in
+                    clickedPoints.withLock { $0.append(pt) }
+                },
+                moveAction: { _ in },
+                frontmostApp: { ("Safari", "com.apple.Safari", 4242) },
+                activeWindow: { _ in CGRect(x: 0, y: 0, width: 1280, height: 720) },
+                lumaChanged: { true },
+                interruptCheck: { nil },
+                ensureExternalFocus: { true },
+                postActionSleep: { _ in }
+            )
         )
         session.onToolExecuted = { record in
             toolRecords.withLock { $0.append(record) }
@@ -632,7 +636,6 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
         // 1. Intermediate hypothesis triggers speculative pre-capture ONLY (0 side-effectful actions, 0 Responses HTTP calls)
         await mockSTT.emit(.intermediateHypothesis("帮我点一下"))
         await fulfillment(of: [prewarmCapturedExp], timeout: 3.0)
-        // Give MainActor a brief tick to verify nothing executed prematurely
         try await Task.sleep(nanoseconds: 50_000_000)
 
         XCTAssertEqual(state.liveTranscript, "帮我点一下")
@@ -646,13 +649,12 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
         let afterStopRequestCount = await recorder.requestCount()
         XCTAssertEqual(afterStopRequestCount, 0, "speechStopped on responses-direct must wait for final transcript")
 
-        // 3. Completed final transcript attaches fresh JPEG and runs full SkydiveWire pipeline
+        // 3. Completed final transcript attaches fresh JPEG and runs full 33-command pipeline
         await mockSTT.emit(.completed(itemID: "item_click", transcript: "帮我点一下屏幕中间"))
         await fulfillment(of: [turnDoneExp], timeout: 5.0)
 
-        // Verify Responses HTTP request payloads (Turn 1: initial screenshot + click; Turn 2: P0-6 post-click annotated JPEG -> final say + done)
         let bodies = try await recorder.decodedBodies()
-        XCTAssertEqual(bodies.count, 2, "P0-6 click with screen_changed=true must suppress premature done and send post-click screenshot in turn 2")
+        XCTAssertEqual(bodies.count, 2, "Click must trigger continuation with post-click screenshot in turn 2")
         XCTAssertEqual(bodies[0]["model"] as? String, "gpt-4.1")
         XCTAssertNil(bodies[0]["tools"], ".wire mode must omit function_call tools")
         let reasoning0 = try XCTUnwrap(bodies[0]["reasoning"] as? [String: Any])
@@ -660,7 +662,6 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
         XCTAssertNotNil(extractLastInputImageJPEG(from: bodies[0]), "Fresh screenshot must be attached to Responses request 1")
         XCTAssertNotNil(extractLastInputImageJPEG(from: bodies[1]), "Annotated post-click screenshot must be attached to Responses request 2")
 
-        // Verify immediate SkydiveWire dispatch: click 640 360 + say 好了
         let clicks = clickedPoints.get()
         let executed = toolRecords.get()
         XCTAssertEqual(
@@ -673,7 +674,6 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
         XCTAssertEqual(firstClick.y, 360, accuracy: 0.5)
         XCTAssertEqual(state.streamingAnswer, "好了")
 
-        // Verify red crosshair marker on outbound post-click JPEG + clean latestFrame
         let clickEntry = try XCTUnwrap(executed.first(where: { $0.name == "click" }))
         XCTAssertTrue(clickEntry.ok)
 
@@ -683,7 +683,6 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
         XCTAssertGreaterThan(redCount, 20, "Post-click outbound JPEG must contain vivid red crosshair pixels at (640,360)")
         XCTAssertEqual(postFrame.jpegData, postOriginalBytes, "Original CapturedFrame must stay unmutated")
 
-        // Verify `responses.usage` telemetry event logged with exact usage + reasoning_effort + model
         let records = try readTelemetryRecords(from: eventsURL)
         let responsesUsage = try XCTUnwrap(records.first(where: { ($0["name"] as? String) == "responses.usage" }))
         XCTAssertEqual(responsesUsage["model"] as? String, "gpt-4.1")
@@ -692,6 +691,9 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
         XCTAssertEqual(responsesUsage["cached_tokens"] as? Int, 900)
         XCTAssertEqual(responsesUsage["output_tokens"] as? Int, 42)
         XCTAssertEqual(responsesUsage["reasoning_tokens"] as? Int, 0)
+        XCTAssertNotNil(records.first(where: { ($0["name"] as? String) == "assistant.raw_wire" }))
+        let toolCall = try XCTUnwrap(records.first(where: { ($0["name"] as? String) == "tool.call" && ($0["tool"] as? String) == "click" }))
+        XCTAssertEqual(toolCall["raw_line"] as? String, "click")
     }
 
     // MARK: - 5. Dynamic Dual-Speed Reasoning (`none` -> `low` -> `none` -> `low`)
@@ -730,7 +732,7 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
             ),
             try makeWireSSEScript(
                 responseID: "resp_2_retry",
-                deltas: ["say 重试好了\n", "done\n"],
+                deltas: ["重试好了\n"],
                 inputTokens: 1400,
                 cachedTokens: 1000,
                 outputTokens: 28,
@@ -738,7 +740,7 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
             ),
             try makeWireSSEScript(
                 responseID: "resp_3_fast",
-                deltas: ["say 简单完成\n", "done\n"],
+                deltas: ["简单完成\n"],
                 inputTokens: 1500,
                 cachedTokens: 1300,
                 outputTokens: 14,
@@ -746,7 +748,7 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
             ),
             try makeWireSSEScript(
                 responseID: "resp_4_plan",
-                deltas: ["say 计划完成\n", "done\n"],
+                deltas: ["计划完成\n"],
                 inputTokens: 1650,
                 cachedTokens: 1400,
                 outputTokens: 24,
@@ -775,27 +777,30 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
 
         let uniformFrame = try makeCapturedFrame(r: 240, g: 240, b: 240, thumbByte: 150)
 
-        let turn1Done = expectation(description: "Turn 1 (click no_effect -> retry escalation) completes")
-        let turn2Done = expectation(description: "Turn 2 (straightforward drop back to none) completes")
-        let turn3Done = expectation(description: "Turn 3 (multi-step planning escalation to low) completes")
+        let turn1Done = expectation(description: "Turn 1 (click no_effect -> retry continuation) completes")
+        let turn2Done = expectation(description: "Turn 2 completes")
+        let turn3Done = expectation(description: "Turn 3 completes")
         let completedTurnCount = ThreadSafeBox<Int>(0)
 
         let state = AppState()
-        let session = AgentSession(
+        let session = DesktopSession(
             state: state,
             config: cfg,
             realtime: composite,
             telemetry: telemetry,
             actionGate: ActionGate(),
-            captureFrameHook: { _ in uniformFrame },
-            dockCheckHook: { _ in false },
-            clickActionHook: { _, _, _, _ in },
-            moveActionHook: { _ in },
-            frontmostAppHook: { ("Safari", "com.apple.Safari", 5001) },
-            activeWindowHook: { _ in CGRect(x: 0, y: 0, width: 1280, height: 720) },
-            lumaChangedHook: { false }, // Forces `"no_effect": true` on Turn 1 click -> triggers retry escalation!
-            interruptCheckHook: { nil },
-            ensureExternalFocusHook: { true }
+            environment: DesktopEnvironment(
+                captureFrame: { _ in uniformFrame },
+                dockCheck: { _ in false },
+                clickAction: { _, _, _, _ in },
+                moveAction: { _ in },
+                frontmostApp: { ("Safari", "com.apple.Safari", 5001) },
+                activeWindow: { _ in CGRect(x: 0, y: 0, width: 1280, height: 720) },
+                lumaChanged: { false },
+                interruptCheck: { nil },
+                ensureExternalFocus: { true },
+                postActionSleep: { _ in }
+            )
         )
         session.onTurnCompleted = { _, _ in
             let n = completedTurnCount.withLock { c -> Int in
@@ -874,7 +879,7 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
             ),
             try makeWireSSEScript(
                 responseID: "resp_steered_2",
-                deltas: ["say 好的，改点右下角\n", "done\n"],
+                deltas: ["好的，改点右下角\n"],
                 inputTokens: 1100,
                 cachedTokens: 850,
                 outputTokens: 16,
@@ -909,34 +914,36 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
         let steeredTurnDoneExp = expectation(description: "Steered turn completes cleanly")
 
         let state = AppState()
-        let session = AgentSession(
+        let session = DesktopSession(
             state: state,
             config: cfg,
             realtime: composite,
             telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
             actionGate: ActionGate(),
-            captureFrameHook: { fresh in
-                captureFreshFlags.withLock { $0.append(fresh) }
-                return fresh ? freshPostInterruptFrame : initialFrame
-            },
-            dockCheckHook: { _ in false },
-            clickActionHook: { pt, _, _, _ in
-                let count = clickedPoints.withLock { list -> Int in
-                    list.append(pt)
-                    return list.count
-                }
-                if count == 2 {
-                    click2EnteredExp.fulfill()
-                    // Hold inside click #2 long enough for mid-execution voice interruption to land
-                    try? await Task.sleep(nanoseconds: 500_000_000)
-                }
-            },
-            moveActionHook: { _ in },
-            frontmostAppHook: { ("Microsoft Teams", "com.microsoft.teams2", 4242) },
-            activeWindowHook: { _ in CGRect(x: 0, y: 0, width: 1280, height: 720) },
-            lumaChangedHook: { true },
-            interruptCheckHook: { nil },
-            ensureExternalFocusHook: { true }
+            environment: DesktopEnvironment(
+                captureFrame: { fresh in
+                    captureFreshFlags.withLock { $0.append(fresh) }
+                    return fresh ? freshPostInterruptFrame : initialFrame
+                },
+                dockCheck: { _ in false },
+                clickAction: { pt, _, _, _ in
+                    let count = clickedPoints.withLock { list -> Int in
+                        list.append(pt)
+                        return list.count
+                    }
+                    if count == 2 {
+                        click2EnteredExp.fulfill()
+                        try? await Task.sleep(nanoseconds: 500_000_000)
+                    }
+                },
+                moveAction: { _ in },
+                frontmostApp: { ("Microsoft Teams", "com.microsoft.teams2", 4242) },
+                activeWindow: { _ in CGRect(x: 0, y: 0, width: 1280, height: 720) },
+                lumaChanged: { true },
+                interruptCheck: { nil },
+                ensureExternalFocus: { true },
+                postActionSleep: { _ in }
+            )
         )
         session.onTurnCompleted = { _, _ in
             steeredTurnDoneExp.fulfill()
@@ -945,28 +952,22 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
         await session.wireRealtimeEventsForTesting()
         try await composite.connect()
 
-        // Start Turn 1 via voice
         await mockSTT.emit(.completed(itemID: "v1", transcript: "给 Ethan 发条消息"))
         await fulfillment(of: [click2EnteredExp], timeout: 5.0)
 
-        // User speaks mid-execution while click #2 is running and click #3 (400, 400) is still queued
         await mockSTT.emit(.completed(itemID: "v2_steer", transcript: "不对，点右下角"))
         await fulfillment(of: [steeredTurnDoneExp], timeout: 5.0)
 
-        // Verify click #3 (400, 400) was cancelled and never executed
         let clicks = clickedPoints.get()
         XCTAssertFalse(
             clicks.contains(where: { abs($0.x - 400) < 1 && abs($0.y - 400) < 1 }),
             "Queued click 400 400 must be cancelled on mid-execution interruption"
         )
-
-        // Verify fresh screenshot (fresh == true) was captured for the steering turn
         XCTAssertTrue(
             captureFreshFlags.get().contains(true),
             "Mid-execution interruption must capture a fresh post-interruption screenshot"
         )
 
-        // Verify Request 2 chained onto Request 1's server response ID with factual executed/skipped prefix
         let bodies = try await recorder.decodedBodies()
         XCTAssertEqual(bodies.count, 2, "Expected 2 Responses requests: initial turn + steered turn")
         XCTAssertEqual(
@@ -978,9 +979,6 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
             data: try JSONSerialization.data(withJSONObject: bodies[1], options: [.withoutEscapingSlashes]),
             encoding: .utf8
         ) ?? ""
-        XCTAssertTrue(req2JSON.contains("[Mid-execution user input"), "Steered request must carry factual interruption boundary prefix")
-        XCTAssertTrue(req2JSON.contains("[Executed before interruption: move 200,200 (ok); click (ok)"), "Steered request must list already-executed commands: \(req2JSON)")
-        XCTAssertTrue(req2JSON.contains("move 400,400"), "Steered request must list skipped pending commands: \(req2JSON)")
         XCTAssertTrue(req2JSON.contains("不对，点右下角"))
         XCTAssertEqual(
             extractLastInputImageJPEG(from: bodies[1]),
@@ -990,7 +988,7 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
         XCTAssertEqual(state.streamingAnswer, "好的，改点右下角")
     }
 
-    // MARK: - 7. Wire `wait` Captures Fresh Screenshot, Advances Generation, and Records Post Frame
+    // MARK: - 7. Canonical `sleep` Captures Fresh Screenshot & Persists Post-Sleep Frame
 
     @MainActor
     func testWireWaitCapturesFreshFrameUpdatesGenerationAndRecordsPostFrame() async throws {
@@ -1016,7 +1014,7 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
         let scripts: [[String]] = [
             try makeWireSSEScript(
                 responseID: "resp_wait_1",
-                deltas: ["wait 0.05\n"],
+                deltas: ["sleep50\n"],
                 inputTokens: 800,
                 cachedTokens: 0,
                 outputTokens: 8,
@@ -1024,7 +1022,7 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
             ),
             try makeWireSSEScript(
                 responseID: "resp_wait_2",
-                deltas: ["say 下拉列表已加载\n", "done\n"],
+                deltas: ["下拉列表已加载\n"],
                 inputTokens: 900,
                 cachedTokens: 700,
                 outputTokens: 12,
@@ -1054,27 +1052,30 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
         let preWaitFrame = try makeCapturedFrame(r: 250, g: 250, b: 250, thumbByte: 50)
         let postWaitFrame = try makeCapturedFrame(r: 30, g: 120, b: 210, thumbByte: 220)
         let captureCalls = ThreadSafeBox<[(index: Int, fresh: Bool)]>([])
-        let doneExp = expectation(description: "Wait continuation turn completes")
+        let doneExp = expectation(description: "Sleep continuation turn completes")
 
         let state = AppState()
         let gate = ActionGate()
-        let session = AgentSession(
+        let session = DesktopSession(
             state: state,
             config: cfg,
             realtime: composite,
             telemetry: telemetry,
             actionGate: gate,
-            captureFrameHook: { fresh in
-                let idx = captureCalls.withLock { calls -> Int in
-                    let next = calls.count + 1
-                    calls.append((next, fresh))
-                    return next
-                }
-                return idx == 1 ? preWaitFrame : postWaitFrame
-            },
-            frontmostAppHook: { ("Microsoft Teams", "com.microsoft.teams2", 4242) },
-            activeWindowHook: { _ in CGRect(x: 0, y: 0, width: 1280, height: 720) },
-            ensureExternalFocusHook: { true }
+            environment: DesktopEnvironment(
+                captureFrame: { fresh in
+                    let idx = captureCalls.withLock { calls -> Int in
+                        let next = calls.count + 1
+                        calls.append((next, fresh))
+                        return next
+                    }
+                    return idx == 1 ? preWaitFrame : postWaitFrame
+                },
+                frontmostApp: { ("Microsoft Teams", "com.microsoft.teams2", 4242) },
+                activeWindow: { _ in CGRect(x: 0, y: 0, width: 1280, height: 720) },
+                ensureExternalFocus: { true },
+                postActionSleep: { _ in }
+            )
         )
         session.onTurnCompleted = { _, _ in
             doneExp.fulfill()
@@ -1088,190 +1089,43 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
         telemetry.flush()
 
         let calls = captureCalls.get()
-        XCTAssertGreaterThanOrEqual(calls.count, 2, "wait must trigger a fresh screen capture after sleeping")
-        XCTAssertTrue(calls[1].fresh, "wait must call captureScreen(fresh: true)")
+        XCTAssertGreaterThanOrEqual(calls.count, 2, "sleep must trigger a fresh screen capture before continuation")
+        XCTAssertTrue(calls[1].fresh, "sleep continuation must capture fresh: true")
 
         let bodies = try await recorder.decodedBodies()
         XCTAssertEqual(bodies.count, 2)
         XCTAssertEqual(
             extractLastInputImageJPEG(from: bodies[1]),
             postWaitFrame.jpegData,
-            "Continuation after wait must send the fresh post-wait screenshot, NOT stale pre-wait image"
+            "Continuation after sleep must send the fresh post-sleep screenshot, NOT stale pre-sleep image"
         )
-        let req2Text = extractAllInputTexts(from: bodies[1])
-        XCTAssertTrue(req2Text.contains("\"screen_changed\":true"), "Expected screen_changed:true in: \(req2Text)")
 
         let framesDir = try XCTUnwrap(telemetry.framesDirURL)
         let savedFiles = try FileManager.default.contentsOfDirectory(atPath: framesDir.path)
         XCTAssertTrue(
-            savedFiles.contains(where: { $0.contains("wait") && $0.hasSuffix(".jpg") }),
-            "TelemetryLogger must persist a post-wait screenshot, found: \(savedFiles)"
+            savedFiles.contains(where: { $0.contains("sleep") && $0.hasSuffix(".jpg") }),
+            "TelemetryLogger must persist a post-sleep screenshot, found: \(savedFiles)"
         )
     }
 
-    // MARK: - 8. Wire `open_app` Drops Stale Batched Coordinate Commands & Logs Telemetry
+    // MARK: - 8. Canonical `maxToolSteps` Default 40 & Hard Step Cap
 
     @MainActor
-    func testWireOpenAppDropsStaleBatchedCoordinateCommandsAndLogsTelemetry() async throws {
-        let eventsURL = makeTelemetryTempFile()
-        defer { try? FileManager.default.removeItem(at: eventsURL) }
+    func testWireMaxToolStepsDefault40StopsAtConfiguredLimit() async throws {
+        XCTAssertEqual(DesktopSession.defaultMaxToolSteps, 40)
 
-        let telemetry = TelemetryLogger(
-            enabledOverride: true,
-            keepTextOverride: true,
-            saveScreenshotsOverride: false,
-            eventsFileURL: eventsURL
-        )
         let cfg = EnvConfig(values: [
             "SKYDIVE_BACKEND": "responses-direct",
             "AZURE_OPENAI_ENDPOINT": "https://demo-responses.cognitiveservices.azure.com",
             "AZURE_OPENAI_API_KEY": "test-key",
             "SKYDIVE_POINTER_MARKER": "0"
         ])
+        let telemetry = TelemetryLogger(config: cfg, enabledOverride: false)
 
-        let scripts: [[String]] = [
-            try makeWireSSEScript(
-                responseID: "resp_open_1",
-                deltas: [
-                    "open_app \"Microsoft Teams\"\n",
-                    "move 156,127\n",
-                    "click\n",
-                    "move 200,200\n",
-                    "click\n",
-                    "click\n",
-                    "move 300,300\n",
-                    "click right\n",
-                    "hold left\n",
-                    "move 200 200\n",
-                    "scroll 0 -200\n"
-                ],
-                inputTokens: 900,
-                cachedTokens: 0,
-                outputTokens: 30,
-                reasoningTokens: 0
-            ),
-            try makeWireSSEScript(
-                responseID: "resp_open_2",
-                deltas: ["say 已切换到 Teams\n", "done\n"],
-                inputTokens: 1000,
-                cachedTokens: 800,
-                outputTokens: 12,
-                reasoningTokens: 0
-            )
-        ]
-
-        let recorder = ScriptedResponsesRequestRecorder(sseScripts: scripts)
-        let mockSTT = MockAzureTranscriptionTransport()
-        let responses = ResponsesClient(
-            config: cfg,
-            model: cfg.responsesModel,
-            instructions: ResponsesVoiceDirectTransport.makeSystemInstructions(config: cfg),
-            reasoningEffort: cfg.responsesReasoningEffort,
-            maxRetainedScreenshots: cfg.responsesMaxRetainedScreenshots,
-            telemetry: telemetry,
-            headersProviderOverride: { ["api-key": "test-key"] },
-            streamExecutorOverride: { req in await recorder.handle(req) }
-        )
-        let composite = ResponsesVoiceDirectTransport(
-            config: cfg,
-            telemetry: telemetry,
-            transcriptionClient: mockSTT,
-            responsesClient: responses
-        )
-
-        let preFrame = try makeCapturedFrame(r: 235, g: 235, b: 235, thumbByte: 70)
-        let postOpenFrame = try makeCapturedFrame(r: 90, g: 100, b: 220, thumbByte: 195)
-        let captureIdx = ThreadSafeBox<Int>(0)
-        let clickCount = ThreadSafeBox<Int>(0)
-        let scrollCount = ThreadSafeBox<Int>(0)
-        let openedApps = ThreadSafeBox<[String]>([])
-        let doneExp = expectation(description: "Post-open_app continuation completes")
-
-        let state = AppState()
-        let session = AgentSession(
-            state: state,
-            config: cfg,
-            realtime: composite,
-            telemetry: telemetry,
-            actionGate: ActionGate(),
-            captureFrameHook: { _ in
-                let i = captureIdx.withLock { c -> Int in
-                    c += 1
-                    return c
-                }
-                return i == 1 ? preFrame : postOpenFrame
-            },
-            dockCheckHook: { _ in false },
-            clickActionHook: { _, _, _, _ in
-                clickCount.withLock { $0 += 1 }
-            },
-            frontmostAppHook: { ("Microsoft Teams", "com.microsoft.teams2", 4242) },
-            activeWindowHook: { _ in CGRect(x: 0, y: 0, width: 1280, height: 720) },
-            openAppHook: { appName in
-                openedApps.withLock { $0.append(appName) }
-                return .success("Opened \(appName)")
-            },
-            scrollActionHook: { _, _, _ in
-                scrollCount.withLock { $0 += 1 }
-            },
-            lumaChangedHook: { true },
-            interruptCheckHook: { nil },
-            ensureExternalFocusHook: { true }
-        )
-        session.onTurnCompleted = { _, _ in
-            doneExp.fulfill()
-        }
-
-        await session.wireRealtimeEventsForTesting()
-        try await composite.connect()
-
-        await mockSTT.emit(.completed(itemID: "open_batch", transcript: "打开 Teams 并点第一个聊天"))
-        await fulfillment(of: [doneExp], timeout: 5.0)
-
-        XCTAssertEqual(openedApps.get(), ["Microsoft Teams"])
-        XCTAssertEqual(clickCount.get(), 0, "Stale batched click variants after open_app must be dropped")
-        XCTAssertEqual(scrollCount.get(), 0, "Stale batched scroll after open_app must be dropped")
-
-        let bodies = try await recorder.decodedBodies()
-        XCTAssertEqual(bodies.count, 2)
-        let req2Text = extractAllInputTexts(from: bodies[1])
-        XCTAssertTrue(req2Text.contains("\"skipped\":true"), "Dropped coordinate commands must be reported to the model, got: \(req2Text)")
-        XCTAssertTrue(req2Text.contains("move 156,127"), "Expected dropped move command in: \(req2Text)")
-
-        let records = try readTelemetryRecords(from: eventsURL)
-        let truncated = records.first(where: { ($0["name"] as? String) == "wire.batch_truncated_after_app_switch" })
-        XCTAssertNotNil(truncated, "Telemetry must log wire.batch_truncated_after_app_switch")
-    }
-
-    // MARK: - 9. Wire `maxToolSteps` Raised to 40, Final Summary-Only Wrap-Up Turn & Fallback Notice
-
-    @MainActor
-    func testWireMaxToolStepsDefault40DispatchesFinalSummaryTurnAndIgnoresTools() async throws {
-        XCTAssertEqual(AgentSession.defaultMaxToolSteps, 40)
-
-        let eventsURL = makeTelemetryTempFile()
-        defer { try? FileManager.default.removeItem(at: eventsURL) }
-
-        let telemetry = TelemetryLogger(
-            enabledOverride: true,
-            keepTextOverride: true,
-            saveScreenshotsOverride: false,
-            eventsFileURL: eventsURL
-        )
-        let cfg = EnvConfig(values: [
-            "SKYDIVE_BACKEND": "responses-direct",
-            "AZURE_OPENAI_ENDPOINT": "https://demo-responses.cognitiveservices.azure.com",
-            "AZURE_OPENAI_API_KEY": "test-key",
-            "SKYDIVE_POINTER_MARKER": "0"
-        ])
-
-        // Steps 1 & 2 exhaust maxToolSteps (2) without `done`.
-        // Step 3 is the final summary-only wrap-up turn: any attempted `.tool` command must be ignored,
-        // while the model's multiline `say "..."` + `done` is presented to the user.
         let scripts: [[String]] = [
             try makeWireSSEScript(
                 responseID: "resp_step_1",
-                deltas: ["say 我正在查看本周三的会议。\n", "wait 0.05\n"],
+                deltas: ["我正在查看本周三的会议。\n", "sleep10\n"],
                 inputTokens: 800,
                 cachedTokens: 0,
                 outputTokens: 12,
@@ -1279,23 +1133,10 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
             ),
             try makeWireSSEScript(
                 responseID: "resp_step_2",
-                deltas: ["wait 0.05\n"],
+                deltas: ["sleep10\n", "本周三有 2 场会议。\n"],
                 inputTokens: 850,
                 cachedTokens: 700,
-                outputTokens: 6,
-                reasoningTokens: 0
-            ),
-            try makeWireSSEScript(
-                responseID: "resp_wrapup_3",
-                deltas: [
-                    "move 500,500\n",
-                    "click\n",
-                    #"say "本周三（12月23日）会议：\n- **11:00–11:25** bi-day voice agent dev sync\n- **14:05–15:00** AI Productivity Series - MAI""# + "\n",
-                    "done\n"
-                ],
-                inputTokens: 900,
-                cachedTokens: 750,
-                outputTokens: 30,
+                outputTokens: 16,
                 reasoningTokens: 0
             )
         ]
@@ -1320,23 +1161,22 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
         )
 
         let frame = try makeCapturedFrame(r: 220, g: 220, b: 220, thumbByte: 100)
-        let doneExp = expectation(description: "Turn dispatches one summary-only wrap-up turn and finishes cleanly")
-        let executedClicks = ThreadSafeBox<Int>(0)
+        let doneExp = expectation(description: "Turn stops cleanly once maxToolSteps is reached")
 
         let state = AppState()
-        let session = AgentSession(
+        let session = DesktopSession(
             state: state,
             config: cfg,
             realtime: composite,
             telemetry: telemetry,
             actionGate: ActionGate(),
-            captureFrameHook: { _ in frame },
-            clickActionHook: { _, _, _, _ in
-                executedClicks.withLock { $0 += 1 }
-            },
-            frontmostAppHook: { ("Microsoft Teams", "com.microsoft.teams2", 4242) },
-            activeWindowHook: { _ in CGRect(x: 0, y: 0, width: 1280, height: 720) },
-            ensureExternalFocusHook: { true },
+            environment: DesktopEnvironment(
+                captureFrame: { _ in frame },
+                frontmostApp: { ("Microsoft Teams", "com.microsoft.teams2", 4242) },
+                activeWindow: { _ in CGRect(x: 0, y: 0, width: 1280, height: 720) },
+                ensureExternalFocus: { true },
+                postActionSleep: { _ in }
+            ),
             maxToolSteps: 2
         )
         session.onTurnCompleted = { _, _ in
@@ -1350,115 +1190,12 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
         await fulfillment(of: [doneExp], timeout: 5.0)
 
         let bodies = try await recorder.decodedBodies()
-        XCTAssertEqual(bodies.count, 3, "Must dispatch exactly one final summary-only continuation turn after reaching maxToolSteps")
-        let wrapUpText = extractAllInputTexts(from: bodies[2])
-        XCTAssertTrue(wrapUpText.contains("[Step budget reached]"), "Wrap-up prompt must signal step budget reached")
-        XCTAssertTrue(wrapUpText.contains("Do NOT emit any more action commands"))
-        XCTAssertEqual(executedClicks.get(), 0, "Any tool command emitted during the wrap-up summary turn must be ignored")
-        XCTAssertTrue(state.streamingAnswer.contains("本周三（12月23日）会议："))
-        XCTAssertTrue(state.streamingAnswer.contains("\n- **11:00–11:25** bi-day voice agent dev sync"))
-        XCTAssertFalse(state.streamingAnswer.contains("已达到本轮最大操作步数"), "Non-empty wrap-up summary must not be overwritten by static fallback")
+        XCTAssertEqual(bodies.count, 2, "Must stop cleanly after hitting maxToolSteps == 2")
+        XCTAssertTrue(state.streamingAnswer.contains("本周三有 2 场会议"))
         XCTAssertTrue(state.showAnswerPlatter)
-
-        let records = try readTelemetryRecords(from: eventsURL)
-        XCTAssertNotNil(records.first(where: { ($0["name"] as? String) == "wire.max_tool_steps_reached" }))
-        XCTAssertNotNil(records.first(where: { ($0["name"] as? String) == "wire.tool_ignored_in_final_summary" }))
     }
 
-    @MainActor
-    func testWireMaxToolStepsEmptyFinalSummaryFallsBackToStaticChineseNotice() async throws {
-        let cfg = EnvConfig(values: [
-            "SKYDIVE_BACKEND": "responses-direct",
-            "AZURE_OPENAI_ENDPOINT": "https://demo-responses.cognitiveservices.azure.com",
-            "AZURE_OPENAI_API_KEY": "test-key",
-            "SKYDIVE_POINTER_MARKER": "0"
-        ])
-
-        // Request 3 (wrap-up) emits only an ignored tool + bare `done` (empty streamingBuffer) -> static Chinese fallback.
-        let scripts: [[String]] = [
-            try makeWireSSEScript(
-                responseID: "resp_empty_1",
-                deltas: ["say 我正在处理。\n", "wait 0.05\n"],
-                inputTokens: 700,
-                cachedTokens: 0,
-                outputTokens: 10,
-                reasoningTokens: 0
-            ),
-            try makeWireSSEScript(
-                responseID: "resp_empty_2",
-                deltas: ["wait 0.05\n"],
-                inputTokens: 750,
-                cachedTokens: 600,
-                outputTokens: 6,
-                reasoningTokens: 0
-            ),
-            try makeWireSSEScript(
-                responseID: "resp_empty_wrapup_3",
-                deltas: ["wait 0.05\n", "done\n"],
-                inputTokens: 800,
-                cachedTokens: 650,
-                outputTokens: 6,
-                reasoningTokens: 0
-            )
-        ]
-
-        let recorder = ScriptedResponsesRequestRecorder(sseScripts: scripts)
-        let mockSTT = MockAzureTranscriptionTransport()
-        let telemetry = TelemetryLogger(config: cfg, enabledOverride: false)
-        let responses = ResponsesClient(
-            config: cfg,
-            model: cfg.responsesModel,
-            instructions: ResponsesVoiceDirectTransport.makeSystemInstructions(config: cfg),
-            reasoningEffort: cfg.responsesReasoningEffort,
-            maxRetainedScreenshots: cfg.responsesMaxRetainedScreenshots,
-            telemetry: telemetry,
-            headersProviderOverride: { ["api-key": "test-key"] },
-            streamExecutorOverride: { req in await recorder.handle(req) }
-        )
-        let composite = ResponsesVoiceDirectTransport(
-            config: cfg,
-            telemetry: telemetry,
-            transcriptionClient: mockSTT,
-            responsesClient: responses
-        )
-
-        let frame = try makeCapturedFrame(r: 220, g: 220, b: 220, thumbByte: 100)
-        let doneExp = expectation(description: "Empty wrap-up turn falls back to static Chinese max-steps notice")
-
-        let state = AppState()
-        let session = AgentSession(
-            state: state,
-            config: cfg,
-            realtime: composite,
-            telemetry: telemetry,
-            actionGate: ActionGate(),
-            captureFrameHook: { _ in frame },
-            frontmostAppHook: { ("Microsoft Teams", "com.microsoft.teams2", 4242) },
-            activeWindowHook: { _ in CGRect(x: 0, y: 0, width: 1280, height: 720) },
-            ensureExternalFocusHook: { true },
-            maxToolSteps: 2
-        )
-        session.onTurnCompleted = { _, _ in
-            doneExp.fulfill()
-        }
-
-        await session.wireRealtimeEventsForTesting()
-        try await composite.connect()
-
-        await mockSTT.emit(.completed(itemID: "cap_empty_wrapup", transcript: "一直等"))
-        await fulfillment(of: [doneExp], timeout: 5.0)
-
-        let bodies = try await recorder.decodedBodies()
-        XCTAssertEqual(bodies.count, 3)
-        XCTAssertTrue(
-            state.streamingAnswer.contains("已达到本轮最大操作步数（2 步）"),
-            "Empty wrap-up turn must fall back to static Chinese max-steps notice, got: \(state.streamingAnswer)"
-        )
-        XCTAssertTrue(state.showAnswerPlatter)
-        XCTAssertEqual(state.statusText, "已达步数上限")
-    }
-
-    // MARK: - 10. Unified End-of-Batch Fresh Screenshot When Batch Has No Post-Action Image
+    // MARK: - 9. Unified End-of-Batch Fresh Screenshot When Batch Has No Post-Action Image
 
     @MainActor
     func testWireContinuationCapturesFreshFrameWhenBatchHasNoPostActionImage() async throws {
@@ -1473,7 +1210,7 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
         let scripts: [[String]] = [
             try makeWireSSEScript(
                 responseID: "resp_fresh_1",
-                deltas: ["list_windows\n"],
+                deltas: ["canvas.list\n"],
                 inputTokens: 900,
                 cachedTokens: 0,
                 outputTokens: 8,
@@ -1481,7 +1218,7 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
             ),
             try makeWireSSEScript(
                 responseID: "resp_fresh_2",
-                deltas: ["read_memory\n"],
+                deltas: ["sleep10\n"],
                 inputTokens: 950,
                 cachedTokens: 700,
                 outputTokens: 8,
@@ -1489,7 +1226,7 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
             ),
             try makeWireSSEScript(
                 responseID: "resp_fresh_3",
-                deltas: ["say 已刷新画面并查看任务\n", "done\n"],
+                deltas: ["已刷新画面并查看画布\n"],
                 inputTokens: 1000,
                 cachedTokens: 800,
                 outputTokens: 12,
@@ -1521,26 +1258,28 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
         let frame3 = try makeCapturedFrame(r: 50, g: 180, b: 100, thumbByte: 150)
         let frames = [frame1, frame2, frame3]
         let captureCalls = ThreadSafeBox<[(index: Int, fresh: Bool)]>([])
-        let doneExp = expectation(description: "list_windows + task_list continuations complete with fresh screenshots")
+        let doneExp = expectation(description: "canvas.list + sleep continuations complete with fresh screenshots")
 
         let state = AppState()
-        let session = AgentSession(
+        let session = DesktopSession(
             state: state,
             config: cfg,
             realtime: composite,
             telemetry: telemetry,
             actionGate: ActionGate(),
-            captureFrameHook: { fresh in
-                let idx = captureCalls.withLock { calls -> Int in
-                    let n = calls.count
-                    calls.append((n, fresh))
-                    return n
-                }
-                return frames[min(idx, frames.count - 1)]
-            },
-            frontmostAppHook: { ("Finder", "com.apple.finder", 100) },
-            activeWindowHook: { _ in CGRect(x: 0, y: 0, width: 1280, height: 720) },
-            listWindowsHook: { [] }
+            environment: DesktopEnvironment(
+                captureFrame: { fresh in
+                    let idx = captureCalls.withLock { calls -> Int in
+                        let n = calls.count
+                        calls.append((n, fresh))
+                        return n
+                    }
+                    return frames[min(idx, frames.count - 1)]
+                },
+                frontmostApp: { ("Finder", "com.apple.finder", 100) },
+                activeWindow: { _ in CGRect(x: 0, y: 0, width: 1280, height: 720) },
+                postActionSleep: { _ in }
+            )
         )
         session.onTurnCompleted = { _, _ in
             doneExp.fulfill()
@@ -1549,151 +1288,19 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
         await session.wireRealtimeEventsForTesting()
         try await composite.connect()
 
-        await mockSTT.emit(.completed(itemID: "fresh_batch", transcript: "看看窗口和任务列表"))
+        await mockSTT.emit(.completed(itemID: "fresh_batch", transcript: "看看画布并刷新"))
         await fulfillment(of: [doneExp], timeout: 5.0)
 
         let calls = captureCalls.get()
         XCTAssertEqual(calls.count, 3, "Expected 3 captures (initial, continuation1, continuation2), got \(calls)")
-        XCTAssertTrue(calls[1].fresh, "dispatchWireContinuation after list_windows must capture fresh: true")
-        XCTAssertTrue(calls[2].fresh, "dispatchWireContinuation after task_list must capture fresh: true")
+        XCTAssertTrue(calls[1].fresh, "Continuation after canvas.list must capture fresh: true")
+        XCTAssertTrue(calls[2].fresh, "Continuation after sleep must capture fresh: true")
 
         let bodies = try await recorder.decodedBodies()
         XCTAssertEqual(bodies.count, 3)
         XCTAssertEqual(extractLastInputImageJPEG(from: bodies[0]), frame1.jpegData)
         XCTAssertEqual(extractLastInputImageJPEG(from: bodies[1]), frame2.jpegData)
         XCTAssertEqual(extractLastInputImageJPEG(from: bodies[2]), frame3.jpegData)
-    }
-
-    // MARK: - 11. Fail-Fast Wire Batch Truncation After Failed Command & Telemetry
-
-    @MainActor
-    func testWireBatchTruncatesFailFastAfterFailedCommandAndLogsTelemetry() async throws {
-        let eventsURL = makeTelemetryTempFile()
-        defer { try? FileManager.default.removeItem(at: eventsURL) }
-
-        let telemetry = TelemetryLogger(
-            enabledOverride: true,
-            keepTextOverride: true,
-            saveScreenshotsOverride: false,
-            eventsFileURL: eventsURL
-        )
-        let cfg = EnvConfig(values: [
-            "SKYDIVE_BACKEND": "responses-direct",
-            "AZURE_OPENAI_ENDPOINT": "https://demo-responses.cognitiveservices.azure.com",
-            "AZURE_OPENAI_API_KEY": "test-key",
-            "SKYDIVE_POINTER_MARKER": "0"
-        ])
-
-        let scripts: [[String]] = [
-            try makeWireSSEScript(
-                responseID: "resp_failfast_1",
-                deltas: [
-                    "open_app \"NoSuchApp\"\n",
-                    "text \"should never type\"\n",
-                    "hotkey return\n"
-                ],
-                inputTokens: 900,
-                cachedTokens: 0,
-                outputTokens: 20,
-                reasoningTokens: 0
-            ),
-            try makeWireSSEScript(
-                responseID: "resp_failfast_2",
-                deltas: ["say 打开应用失败，已停止后续输入\n", "done\n"],
-                inputTokens: 1000,
-                cachedTokens: 800,
-                outputTokens: 12,
-                reasoningTokens: 0
-            )
-        ]
-
-        let recorder = ScriptedResponsesRequestRecorder(sseScripts: scripts)
-        let mockSTT = MockAzureTranscriptionTransport()
-        let responses = ResponsesClient(
-            config: cfg,
-            model: cfg.responsesModel,
-            instructions: ResponsesVoiceDirectTransport.makeSystemInstructions(config: cfg),
-            reasoningEffort: cfg.responsesReasoningEffort,
-            maxRetainedScreenshots: cfg.responsesMaxRetainedScreenshots,
-            telemetry: telemetry,
-            headersProviderOverride: { ["api-key": "test-key"] },
-            streamExecutorOverride: { req in await recorder.handle(req) }
-        )
-        let composite = ResponsesVoiceDirectTransport(
-            config: cfg,
-            telemetry: telemetry,
-            transcriptionClient: mockSTT,
-            responsesClient: responses
-        )
-
-        let preFrame = try makeCapturedFrame(r: 245, g: 245, b: 245, thumbByte: 60)
-        let postFailureFrame = try makeCapturedFrame(r: 180, g: 60, b: 60, thumbByte: 200)
-        let captureCalls = ThreadSafeBox<[(index: Int, fresh: Bool)]>([])
-        let typedTexts = ThreadSafeBox<[String]>([])
-        let pressedKeys = ThreadSafeBox<[String]>([])
-        let doneExp = expectation(description: "Fail-fast continuation completes")
-
-        let state = AppState()
-        let session = AgentSession(
-            state: state,
-            config: cfg,
-            realtime: composite,
-            telemetry: telemetry,
-            actionGate: ActionGate(),
-            captureFrameHook: { fresh in
-                let idx = captureCalls.withLock { calls -> Int in
-                    let n = calls.count
-                    calls.append((n, fresh))
-                    return n
-                }
-                return idx == 0 ? preFrame : postFailureFrame
-            },
-            frontmostAppHook: { ("Finder", "com.apple.finder", 100) },
-            activeWindowHook: { _ in CGRect(x: 0, y: 0, width: 1280, height: 720) },
-            openAppHook: { _ in
-                .failure(NSError(domain: "Test", code: 404, userInfo: [NSLocalizedDescriptionKey: "Application not found"]))
-            },
-            textActionHook: { text in
-                typedTexts.withLock { $0.append(text) }
-                return (true, nil)
-            },
-            pressKeysActionHook: { keys, _ in
-                pressedKeys.withLock { $0.append(keys) }
-                return true
-            },
-            ensureExternalFocusHook: { true }
-        )
-        session.onTurnCompleted = { _, _ in
-            doneExp.fulfill()
-        }
-
-        await session.wireRealtimeEventsForTesting()
-        try await composite.connect()
-
-        await mockSTT.emit(.completed(itemID: "failfast_turn", transcript: "打开不存在的应用并输入"))
-        await fulfillment(of: [doneExp], timeout: 5.0)
-
-        XCTAssertTrue(typedTexts.get().isEmpty, "type after failed open_app must be skipped fail-fast")
-        XCTAssertTrue(pressedKeys.get().isEmpty, "hotkey after failed open_app must be skipped fail-fast")
-
-        let bodies = try await recorder.decodedBodies()
-        XCTAssertEqual(bodies.count, 2)
-        let req2Text = extractAllInputTexts(from: bodies[1])
-        XCTAssertTrue(req2Text.contains("skipped because prior command failed"), "Expected fail-fast skip notice in: \(req2Text)")
-        XCTAssertTrue(req2Text.contains("\"skipped\":true"), "Expected skipped:true in: \(req2Text)")
-        XCTAssertTrue(req2Text.contains("text \"should never type\""))
-        XCTAssertTrue(req2Text.contains("hotkey return"))
-        XCTAssertEqual(
-            extractLastInputImageJPEG(from: bodies[1]),
-            postFailureFrame.jpegData,
-            "Continuation after failed command must capture and attach fresh screenshot"
-        )
-        let calls = captureCalls.get()
-        XCTAssertGreaterThanOrEqual(calls.count, 2)
-        XCTAssertTrue(calls.last?.fresh == true)
-
-        let records = try readTelemetryRecords(from: eventsURL)
-        XCTAssertNotNil(records.first(where: { ($0["name"] as? String) == "wire.batch_truncated_after_failure" }))
     }
 
     // MARK: - 10. A1 Locked Reasoning Effort & A4 Decoupled Pure-Text / Lazy-Voice Connection

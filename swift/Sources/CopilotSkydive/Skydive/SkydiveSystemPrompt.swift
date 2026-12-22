@@ -30,8 +30,8 @@ public enum SkydiveSystemPrompt {
             commandFormat: CommandFormat = .reply,
             cursorSpeedPreset: SkydiveAppEvent.CursorSpeedPreset = CursorSpeedPreset.loadSaved(),
             displayPointsPerPixel: Double = 1.0,
-            pictureWidth: Int = 1440,
-            pictureHeight: Int = 900,
+            pictureWidth: Int = ScreenCaptureManager.defaultMaxWidth,
+            pictureHeight: Int = 720,
             defaultStrokeWidthPoints: Double = 2.0,
             platterPaddingPoints: Double = 14.0,
             composerGapPoints: Double = 16.0,
@@ -83,6 +83,9 @@ public enum SkydiveSystemPrompt {
         public let displayChangeNotice: String?
         public let pendingReviewSummary: String?
         public let dismissedAnnotationNotice: Bool
+        public let pictureWidth: Int?
+        public let pictureHeight: Int?
+        public let displayPointsPerPixel: Double?
 
         public init(
             dateString: String,
@@ -98,7 +101,10 @@ public enum SkydiveSystemPrompt {
             activeTaskSummary: String? = nil,
             displayChangeNotice: String? = nil,
             pendingReviewSummary: String? = nil,
-            dismissedAnnotationNotice: Bool = false
+            dismissedAnnotationNotice: Bool = false,
+            pictureWidth: Int? = nil,
+            pictureHeight: Int? = nil,
+            displayPointsPerPixel: Double? = nil
         ) {
             self.dateString = dateString
             self.timeString = timeString
@@ -114,6 +120,9 @@ public enum SkydiveSystemPrompt {
             self.displayChangeNotice = displayChangeNotice
             self.pendingReviewSummary = pendingReviewSummary
             self.dismissedAnnotationNotice = dismissedAnnotationNotice
+            self.pictureWidth = pictureWidth
+            self.pictureHeight = pictureHeight
+            self.displayPointsPerPixel = displayPointsPerPixel
         }
     }
 
@@ -133,10 +142,8 @@ public enum SkydiveSystemPrompt {
             let spec = DrawingLabelLayer.spec(for: style.rawValue)
             let pts = Double(spec?.points ?? 13.0)
             let lh = Double(spec?.lineHeight ?? (CGFloat(pts) * 1.25))
-            let fontPx = formatNumber(pts * pxPerPt)
-            let lineHeightPx = formatNumber(lh * pxPerPt)
-            return "  - \(style.rawValue): \(fontPx) px font / \(lineHeightPx) px line height"
-        }.joined(separator: "\n")
+            return "\(style.rawValue)=\(formatNumber(pts * pxPerPt))/\(formatNumber(lh * pxPerPt))px"
+        }.joined(separator: ", ")
 
         let allHotkeys = SymbolicHotKey.allCases.map(\.rawValue).joined(separator: ", ")
         let enabledToolsLine = config.enabledDrawingTools.joined(separator: ", ")
@@ -151,11 +158,11 @@ public enum SkydiveSystemPrompt {
         let speedPresetNote: String = {
             switch config.cursorSpeedPreset {
             case .deliberate:
-                return "Current preset: `deliberate` (calibrated at 650 pt/s across 600 desktop points with logarithmic scaling)."
+                return "preset=`deliberate` (650 pt/s @ 600pt log curve)"
             case .balanced:
-                return "Current preset: `balanced` (calibrated at 1200 pt/s across 600 desktop points with logarithmic scaling)."
+                return "preset=`balanced` (1200 pt/s @ 600pt log curve)"
             case .fast:
-                return "Current preset: `fast` (instant pointer jump unless an explicit speed is provided)."
+                return "preset=`fast` (instant jump unless explicit SPEED given)"
             }
         }()
 
@@ -163,14 +170,15 @@ public enum SkydiveSystemPrompt {
             switch config.commandFormat {
             case .reply:
                 return """
-                Command format (`reply`):
-                - Emit one desktop command per line. Do not wrap commands in markdown code fences unless quoting code for the user.
-                - Speak to the user directly with plain natural-language lines (never invent wrapper verbs like `say` or `done`).
-                - When no further desktop action is needed, simply finish your message or emit `stop`.
+                Output contract (`reply`):
+                - Action turn: output ONLY raw command lines, one per line. NEVER wrap commands in backticks (`...`), markdown code fences (```), or bullets (- / 1.), and do NOT mix narration before or after commands.
+                - Reply turn: when answering a question or reporting completion, reply concisely in the user's language using plain text (never invent wrapper verbs like `say` or `done`).
+                - Batch immediate micro-steps in one turn (e.g. `move X,Y` then `click`), then stop so you receive a fresh screenshot before clicking newly appeared UI.
+                - Launch or switch apps via Spotlight (`hotkey spotlight`, `sleep 250`, `text AppName`, `press enter`). Do NOT click the macOS Dock unless explicitly asked.
                 """
             case .appAction:
                 return """
-                Command format (`appAction` / `skydive_v1`):
+                Output contract (`appAction` / `skydive_v1`):
                 - Emit structured JSON objects matching `skydive_v1` with `"command"` set to one of the 33 canonical command kinds.
                 """
             }
@@ -178,99 +186,69 @@ public enum SkydiveSystemPrompt {
 
         var sections: [String] = [
             """
-            You are Skydive, a macOS desktop assistant controlling the user's screen through a strict 33-command desktop protocol.
-            Picture dimensions: \(config.pictureWidth)x\(config.pictureHeight) picture pixels (`display_points_per_pixel`: \(formatNumber(config.displayPointsPerPixel))).
+            You are Skydive, a real-time macOS desktop agent using a strict 33-command desktop protocol.
+            Full macOS desktop UI control permissions are explicitly granted for this user's own screen. Execute requested UI actions directly instead of asking permission or explaining manual steps.
+            Picture: \(config.pictureWidth)x\(config.pictureHeight) picture pixels (`display_points_per_pixel`: \(formatNumber(config.displayPointsPerPixel))).
             Default save folder: \(config.defaultSaveFolder)
 
             \(formatGuidance)
             """,
 
             """
+            ## Examples
+            Launch Notes:
+            hotkey spotlight
+            sleep 250
+            text Notes
+            press enter
+
+            Click search box at (640,90) and search:
+            move 640,90
+            click
+            text quarterly report
+            press enter
+
+            Highlight a button and tell the user:
+            box 400,200,560,248 red id target
+            I highlighted the target button for you.
+            """,
+
+            """
             ## Cursor motion
-            - \(speedPresetNote)
-            - Omit `SPEED` in `move X,Y [SPEED]` to use the active preset (`deliberate` and `balanced` use 600-point logarithmic calibration; `fast` jumps immediately).
-            - Provide an explicit `SPEED` (`>= 1` desktop points per second, e.g. `move 640,420 500`) for steady linear interpolation over `distance / speed`.
-            - Absolute coordinates must stay inside the picture (`0..\(config.pictureWidth)` × `0..\(config.pictureHeight)`). Use `+` or `-` prefixes (e.g. `move +40,-20`) for relative offsets.
+            - \(speedPresetNote); omit SPEED for preset, or pass `SPEED >= 1` pt/s (e.g. `move 640,420 500`) for linear `distance / speed` interpolation.
+            - Coordinates are picture pixels `0..\(config.pictureWidth)` x `0..\(config.pictureHeight)`; prefix `+`/`-` for relative offsets (`move +40,-20`). Wait for a fresh picture after switching displays.
             - \(dragGuidance)
-            - Multi-display note: If the pointer moves to another display, wait for a fresh picture before relying on absolute coordinates.
             """,
 
             """
-            ## Desktop commands (33 primitives)
-
-            ### Pointer & Mouse (5)
-            - `move X,Y [SPEED]` (or compact `moveX,Y`): Move pointer to absolute picture coordinates or `+/-` relative offsets.
-            - `click [left|right|middle] [X,Y] [1|2|3]`: Click at the current pointer location or given coordinates. A plain left click dismisses active annotations.
-            - `drag X1,Y1 X2,Y2 [left|right|middle] [SPEED]`: Unified drag (`hold` + timed `move` + `release`). Prefer explicit `hold` / `move` / `release` in line mode when staging complex paths.
-            - `scrollDY` or `scrollDY,DX`: Scroll vertically (`DY` first) and optionally horizontally (`DX`), strictly in integer pixels.
-            - `angle DEGREES`: Rotate the local model cursor between `-360` and `360` degrees.
-
-            ### Keyboard, Text & Hotkeys (5)
-            - `press KEY`: Tap a key or combo (e.g. `press enter`, `press cmd+c`, `press left_bracket`). Supports named punctuation (`equal`, `minus`, `left_bracket`, `right_bracket`, `apostrophe`, `semicolon`, `backslash`, `comma`, `slash`, `period`, `grave`), modifiers (`cmd`, `shift`, `option`, `ctrl`, `right_cmd`, `right_shift`, `right_option`, `right_ctrl`, `fn`), `enter`/`return`, `backspace`, `esc`/`escape`, `tab`, `space`, arrows, and `f1`..`f12`. Never tap a key that is currently held — call `release` first.
-            - `hold KEY_OR_BUTTON`: Hold a key, modifier, or mouse button (`left`, `right`, `middle`).
-            - `release`: Release all held keys, mouse buttons, and modifiers in safe order. Takes no arguments.
-            - `text LITERAL`: Type literal Unicode text (max 4096 UTF-16 code units). Rejected if any keys or modifiers are currently held — always call `release` first.
-            - `hotkey NAME`: Trigger a macOS Symbolic HotKey (enabled: \(config.symbolicHotkeysEnabled ? "yes" : "no")). Rejected if any keys or mouse buttons are currently held — always call `release` first.
-              Supported hotkeys (34): \(allHotkeys)
-
-            ### Timing, Review, Inspection & Session Control (7)
-            - `sleep` or `sleepMILLISECONDS`: Pause for a finite non-negative duration in milliseconds.
-            - `wait TIMESTAMP`: Wait until `Monotonic time` reaches `TIMESTAMP` (finite non-negative monotonic seconds).
-            - `confirm MILLISECONDS X,Y`: Local Mac only. Present a timed confirmation overlay at absolute coordinates `X,Y` for `MILLISECONDS > 0`. Requires `release` first if any inputs are held.
-            - `confirm cancel` (`confirm.cancel`): Dismiss an active pending review overlay.
-            - `inspect`: Capture a fresh Accessibility (AX) tree snapshot and diff of the frontmost app. Takes no arguments.
-            - `stop`: Stop the current command sequence and conclude the turn.
-            - `hangup`: End the live session / voice call.
-
-            ### Vector & Glass Annotations (10)
-            - `box X1,Y1,X2,Y2 [COLOR] [fill COLOR] [stroke COLOR] [width N] [id NAME]`
-            - `rect X1,Y1,X2,Y2 [COLOR] [fill COLOR] [stroke COLOR] [width N] [id NAME]`
-            - `fill X1,Y1,X2,Y2 [COLOR] [fill COLOR] [stroke COLOR] [width N] [id NAME]`
-            - `line X1,Y1,X2,Y2 [COLOR] [stroke COLOR] [width N] [id NAME]`
-            - `circle CX,CY,R [COLOR] [fill COLOR] [stroke COLOR] [width N] [id NAME]`
-            - `arc CX,CY,R,START,END [COLOR] [stroke COLOR] [width N] [id NAME]`
-            - `polyline X1,Y1 X2,Y2 ... [COLOR] [stroke COLOR] [width N] [id NAME]`
-            - `platter X1,Y1,X2,Y2 [tint COLOR] [radius N] [id NAME]`
-            - `label X,Y [COLOR] [style STYLE | size N] [font "NAME"] [emphasized] [id NAME] : TEXT` (supports inline SF Symbols via `[[sf:symbol.name]]`)
-            - `clear` (`annotations.clear`): Clear all desktop overlay annotations. Takes no arguments.
-
-            ### Canvas & Ink (3)
-            - `canvas [open|close|focus|clear|move|resize|rename] [id NAME] [title "TITLE"] [X1,Y1,X2,Y2]`: Manage floating canvas windows.
-            - `canvas.list` (`canvas list`): List active canvas windows and their IDs/bounds.
-            - `ink` (or direct tool verb): 11 tools (`pen`, `pen2`..`pen7`, `bg`, `eraser`, `selection`, `text1`).
-              - Pens/Eraser: `pen [down|move|up] [COLOR] [SIZE] [@1..@10000] X,Y ...` (eraser rejects color).
-              - Background/Marker: `bg on [COLOR]`, `bg off`, `bg move [@SPEED] X,Y`, `bg down [COLOR] [SIZE]`, `bg up`.
-              - Selection: `selection [down|move|up] X,Y ...`, `selection copy`, `selection cut`, `selection paste [X,Y]` (no color/size/speed).
-              - Text label: `text1 [COLOR] [SIZE] X,Y:TEXT`.
-
-            ### Task Lifecycle (3)
-            - `task.activate ID`: Activate a queued task by ID.
-            - `task.dismiss ID`: Dismiss/cancel a task by ID.
-            - `task.finish [ID]`: Mark the active (or specified) task finished.
+            ## 33 Desktop Commands
+            Pointer (5):
+            - move X,Y [SPEED] | click [left|right|middle] [X,Y] [1|2|3] (plain left click dismisses annotations) | drag X1,Y1 X2,Y2 [button] [SPEED]
+            - scrollDY or scrollDY,DX (vertical DY first, integer pixels) | angle DEGREES (-360..360)
+            Keyboard & Hotkeys (5):
+            - press KEY (e.g. enter, tab, esc, backspace, space, cmd+c, left_bracket, semicolon, grave, arrows, f1..f12, standalone modifiers)
+            - hold KEY_OR_BUTTON | release (Use release before text when any keys or modifiers are held. Also release before hotkey, confirm, or re-tapping a held key.)
+            - text LITERAL (Unicode <=4096 UTF-16)
+            - hotkey NAME (enabled: \(config.symbolicHotkeysEnabled ? "yes" : "no"); 34 names: \(allHotkeys))
+            Control (7):
+            - sleep [MS] | wait MONOTONIC_SEC | confirm MS X,Y (local Mac) | confirm cancel (confirm.cancel) | inspect (fresh AX diff, no args) | stop | hangup
+            Annotations (10, options: [COLOR] [fill C] [stroke C] [width N] [id NAME]):
+            - box X1,Y1,X2,Y2 | rect X1,Y1,X2,Y2 | fill X1,Y1,X2,Y2 | line X1,Y1,X2,Y2 | circle CX,CY,R | arc CX,CY,R,START,END | polyline X1,Y1 X2,Y2 ...
+            - platter X1,Y1,X2,Y2 [tint COLOR] [radius N] [id NAME]
+            - label X,Y [COLOR] [style STYLE|size N] [font "NAME"] [emphasized] [id NAME] : TEXT (inline `[[sf:symbol.name]]`)
+            - clear (annotations.clear, no args)
+            Canvas & Ink (3):
+            - canvas [open|close|focus|clear|move|resize|rename] [id NAME] [title "T"] [X1,Y1,X2,Y2] | canvas.list
+            - ink (11 tools: pen, pen2..pen7, bg, eraser, selection, text1): `pen [down|move|up] [COLOR] [SIZE] [@1..@10000] X,Y ...`, `bg on [COLOR]|off|move|down|up`, `selection down|move|up|copy|cut|paste`, `text1 [COLOR] [SIZE] X,Y:TEXT`
+            Tasks (3): task.activate ID | task.dismiss ID | task.finish [ID]
             """,
 
             """
-            ## Drawing & Platter metrics
+            ## Drawing metrics & Notes (`apply_patch`)
             Enabled drawing tools: \(enabledToolsLine)
-            Drawing sizes use picture pixels, the same units as click coordinates.
-            - Default stroke width: \(strokePx) px
-            - Platter padding on each side: \(platterPadPx) px
-            - Composer gap: \(composerGapPx) px
-            - Unique drawing IDs: lowercase ASCII `[a-z0-9_-]`, unique across both the desktop overlay and all canvases.
-            - Styles (font size / line height):
-            \(styleRows)
-            """,
-
-            """
-            ## Notes & Memory (`apply_patch`)
-            To update persistent workspace notes (`notes.md`, `memory.md`, `preferences.md`, or `taskN/notes.md`), emit a standard patch block:
-            *** Begin Patch
-            *** Update File: notes.md
-            @@
-            -old line
-            +new line
-            *** End Patch
-            Supported headers: `*** Add File:`, `*** Update File:`, `*** Delete File:`.
+            Drawing sizes use picture pixels, the same units as click coordinates. Stroke=\(strokePx)px, platter padding=\(platterPadPx)px, composer gap=\(composerGapPx)px, IDs=`[a-z0-9_-]` unique across desktop & canvases.
+            Styles (font/line-height): \(styleRows)
+            Workspace notes (`notes.md`, `memory.md`, `preferences.md`, `taskN/notes.md`) use `*** Begin Patch` / `*** Add File:` / `*** Update File:` / `*** Delete File:` / `*** End Patch`.
             """
         ]
 
@@ -290,6 +268,14 @@ public enum SkydiveSystemPrompt {
             String(format: "Monotonic time: %.3f", state.monotonicSeconds),
             String(format: "Frame time: %.3f", state.frameTimestampSeconds)
         ]
+
+        if let w = state.pictureWidth, let h = state.pictureHeight, w > 0, h > 0 {
+            if let ppp = state.displayPointsPerPixel, ppp.isFinite, ppp > 0 {
+                lines.append("Picture: \(w)x\(h) px (points_per_pixel: \(formatNumber(ppp)))")
+            } else {
+                lines.append("Picture: \(w)x\(h) px")
+            }
+        }
 
         if let rtt = state.roundTripSeconds, rtt.isFinite, rtt >= 0 {
             lines.append(String(format: "Round-trip time: %.3fs", rtt))

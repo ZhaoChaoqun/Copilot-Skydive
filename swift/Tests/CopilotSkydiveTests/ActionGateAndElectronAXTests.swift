@@ -296,24 +296,26 @@ final class ActionGateAndElectronAXTests: XCTestCase {
     // MARK: - Top 3.1: No hardcoded app shortcut table, canonical 3-tier prompt & efficiency rules
 
     func testPromptOmitsHardcodedAppShortcutTableAndIncludesCanonicalRules() {
-        let prompt = SkydiveSystemPrompt.buildSessionPrompt(
-            frontmostBundleID: "com.microsoft.teams2",
-            frontmostAppName: "Microsoft Teams"
-        )
+        let prompt = SkydiveSystemPrompt.buildSessionPrompt()
         XCTAssertFalse(prompt.contains("Cmd+4"), "Must not hardcode Teams Cmd+4 in system prompt")
         XCTAssertFalse(prompt.contains("[Active App Shortcuts"), "Must not inject hardcoded shortcut table in system prompt")
         XCTAssertTrue(prompt.contains("33-command desktop protocol"))
         XCTAssertTrue(prompt.contains("Drawing sizes use picture pixels"))
         XCTAssertTrue(prompt.contains("Default save folder"))
 
-        // Enriched user message omits hardcoded app shortcut blocks
-        let enriched = DesktopSession.formatEnrichedUserMessage(
-            prompt: "看下本周三的会议",
-            app: AppIdentity(name: "Microsoft Teams", bundleID: "com.microsoft.teams2", pid: 4201)
+        // Tier 2 dynamic turn header omits hardcoded app shortcut blocks
+        let header = SkydiveSystemPrompt.buildTurnHeader(
+            SkydiveSystemPrompt.TurnState(
+                dateString: "2026-12-22",
+                timeString: "17:30:00",
+                monotonicSeconds: 123.45,
+                frameTimestampSeconds: 123.40,
+                focusedContextSummary: "Frontmost app: Microsoft Teams"
+            )
         )
-        XCTAssertTrue(enriched.contains("Frontmost app: Microsoft Teams"))
-        XCTAssertFalse(enriched.contains("[Active App Shortcuts"))
-        XCTAssertFalse(enriched.contains("Cmd+4"))
+        XCTAssertTrue(header.contains("Frontmost app: Microsoft Teams"))
+        XCTAssertFalse(header.contains("[Active App Shortcuts"))
+        XCTAssertFalse(header.contains("Cmd+4"))
 
         // ResponsesVoiceDirectTransport system instructions use canonical SkydiveSystemPrompt without hardcoded Slack Cmd+K table
         let instructions = ResponsesVoiceDirectTransport.makeSystemInstructions(

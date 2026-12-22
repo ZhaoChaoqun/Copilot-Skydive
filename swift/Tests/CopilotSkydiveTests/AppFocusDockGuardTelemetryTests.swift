@@ -61,7 +61,7 @@ final class AppFocusDockGuardTelemetryTests: XCTestCase {
         var delegates = CommandExecutor.Delegates()
         delegates.checkSecureInput = { true }
         let executor = CommandExecutor(
-            settings: DesktopInput.Settings(postEvents: false, allowSymbolicHotkeys: true),
+            settings: DesktopInput.Settings(symbolicHotkeysEnabled: true, postEvents: false),
             delegates: delegates
         )
 
@@ -188,7 +188,7 @@ final class AppFocusDockGuardTelemetryTests: XCTestCase {
         )
         let transport = MockSessionTransport()
         let clickRecorder = ClickRecorder()
-        let frame = makeSyntheticFrame()
+        let frame = makeSharedSyntheticFrame()
 
         let session = DesktopSession(
             state: AppState(),

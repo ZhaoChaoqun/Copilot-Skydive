@@ -196,7 +196,10 @@ public final class TelemetryLogger: @unchecked Sendable {
         frontmostApp: String? = nil,
         screenChanged: Bool? = nil,
         screenshot: String? = nil,
-        error: String? = nil
+        error: String? = nil,
+        rawLine: String? = nil,
+        argsJSON: String? = nil,
+        screenPoint: CGPoint? = nil
     ) {
         var fields: [String: Any] = [
             "step": step,
@@ -208,6 +211,16 @@ public final class TelemetryLogger: @unchecked Sendable {
         if let screenChanged { fields["screen_changed"] = screenChanged }
         if let screenshot, !screenshot.isEmpty { fields["screenshot"] = screenshot }
         if let error, !error.isEmpty { fields["error"] = String(error.prefix(300)) }
+        if let rawLine, !rawLine.isEmpty {
+            fields["raw_line"] = keepText ? String(rawLine.prefix(400)) : "<redacted:\(rawLine.count)>"
+        }
+        if let argsJSON, !argsJSON.isEmpty {
+            fields["args"] = keepText ? String(argsJSON.prefix(800)) : "<redacted:\(argsJSON.count)>"
+        }
+        if let pt = screenPoint, pt.x.isFinite, pt.y.isFinite {
+            fields["screen_x"] = round(Double(pt.x) * 10.0) / 10.0
+            fields["screen_y"] = round(Double(pt.y) * 10.0) / 10.0
+        }
         logEvent("tool.call", fields: fields)
     }
 
@@ -221,7 +234,27 @@ public final class TelemetryLogger: @unchecked Sendable {
 
     public func logAssistantReply(_ text: String) {
         logEvent("assistant.reply", fields: [
-            "text": keepText ? String(text.prefix(600)) : "<redacted:\(text.count)>"
+            "text": keepText ? String(text.prefix(1200)) : "<redacted:\(text.count)>"
+        ])
+    }
+
+    /// Logs the complete verbatim Wire output emitted by the model for a response
+    /// (all command lines, prose lines, and patch blocks) so coordinate / syntax debugging
+    /// never has to guess what the model actually emitted.
+    public func logAssistantRawWire(_ rawWire: String) {
+        guard !rawWire.isEmpty else { return }
+        logEvent("assistant.raw_wire", fields: [
+            "chars": rawWire.count,
+            "raw": keepText ? String(rawWire.prefix(4000)) : "<redacted:\(rawWire.count)>"
+        ])
+    }
+
+    /// Logs a command line rejected by `DesktopCommandSyntax` so diagnostics can immediately
+    /// distinguish model syntax mistakes from parser misses or runtime execution failures.
+    public func logWireParseError(rawLine: String, error: String) {
+        logEvent("wire.parse_error", fields: [
+            "raw_line": keepText ? String(rawLine.prefix(400)) : "<redacted:\(rawLine.count)>",
+            "error": String(error.prefix(400))
         ])
     }
 

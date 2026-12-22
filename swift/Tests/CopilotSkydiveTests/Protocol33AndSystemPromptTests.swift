@@ -1,0 +1,887 @@
+import CoreGraphics
+import Foundation
+import XCTest
+@testable import CopilotSkydive
+
+final class Protocol33AndSystemPromptTests: XCTestCase {
+
+    // MARK: - Helpers
+
+    private let defaultBounds = DesktopCommandSyntax.PictureBounds(width: 1440, height: 900)
+
+    private func makeHeadlessExecutor(
+        target: DesktopInput.Target = .localMac,
+        settings: DesktopInput.Settings = DesktopInput.Settings(
+            cursorSpeedPreset: .fast,
+            clickPacing: .fast,
+            symbolicHotkeysEnabled: true,
+            localModelCursorEnabled: true,
+            postEvents: false
+        ),
+        delegates: CommandExecutor.Delegates = CommandExecutor.Delegates()
+    ) -> CommandExecutor {
+        PhysicalInputMonitor.shared.reset()
+        var safeDelegates = delegates
+        if safeDelegates.checkSecureInput == nil {
+            safeDelegates.checkSecureInput = { false }
+        }
+        if safeDelegates.sleepAsync == nil {
+            safeDelegates.sleepAsync = { _ in }
+        }
+        if safeDelegates.nowMonotonicSeconds == nil {
+            safeDelegates.nowMonotonicSeconds = { 100.0 }
+        }
+        let noopPeriodGuard = PeriodSubstitutionGuard(
+            readEnabled: { false },
+            writeEnabled: { _ in }
+        )
+        return CommandExecutor(
+            target: target,
+            settings: settings,
+            coordinateSpace: DisplayCoordinateSpace(
+                frameWidth: 1440,
+                frameHeight: 900,
+                screenBounds: CGRect(x: 0, y: 0, width: 1440, height: 900)
+            ),
+            periodGuard: noopPeriodGuard,
+            delegates: safeDelegates
+        )
+    }
+
+    // MARK: - 1. All 33 Command Kinds in `reply` Line Syntax
+
+    func testAll33CommandsParsedInReplySyntax() throws {
+        XCTAssertEqual(SkydiveAppEvent.Command.Kind.allCases.count, 33)
+
+        let replySamples: [(String, SkydiveAppEvent.Command.Kind)] = [
+            // Pointer & Mouse (5)
+            ("move 320,240 600", .move),
+            ("click right 400,300 2", .click),
+            ("drag 100,100 500,400 left 800", .drag),
+            ("scroll -120,40", .scroll),
+            ("angle -45.5", .angle),
+
+            // Keyboard, Text & Hotkeys (5)
+            ("press cmd+shift+left_bracket", .press),
+            ("hold shift", .hold),
+            ("release", .release),
+            ("text Hello Skydive 👋", .text),
+            ("hotkey mission_control", .hotkey),
+
+            // Timing, Review, Inspection & Session Control (7)
+            ("sleep 250", .sleep),
+            ("wait 1234.5", .wait),
+            ("confirm 3000 720,450", .confirm),
+            ("confirm.cancel", .confirmCancel),
+            ("inspect", .inspect),
+            ("stop", .stop),
+            ("hangup", .hangup),
+
+            // Vector & Glass Annotations (10)
+            ("box 10,20,300,200 red width 3 id hero_box", .box),
+            ("rect 40,50,240,180 stroke #00aaff width 2 id r1", .rect),
+            ("fill 50,60,200,160 fill #ffcc0088 id f1", .fill),
+            ("line 10,10,400,300 green width 4 id l1", .line),
+            ("circle 500,400,60 blue fill #0000ff33 width 2 id c1", .circle),
+            ("arc 500,400,80,0,180 orange width 3 id a1", .arc),
+            ("polyline 10,10 100,80 200,40 purple width 2 id poly_1", .polyline),
+            ("platter 100,100,500,300 tint #ffffffaa radius 16 id card_1", .platter),
+            ("label 120,140 white style title2 font \"Helvetica\" emphasized id lbl_1 : Click [[sf:hand.tap]] here", .label),
+            ("annotations.clear", .annotationsClear),
+
+            // Canvas & Ink (3)
+            ("canvas open id board_1 title \"Whiteboard\" 100,100,800,600", .canvas),
+            ("canvas.list", .canvasList),
+            ("ink pen red 4 @500 100,100 200,180", .ink),
+
+            // Task Lifecycle (3)
+            ("task.activate task_1", .taskActivate),
+            ("task.dismiss task_2", .taskDismiss),
+            ("task.finish task_1", .taskFinish),
+        ]
+
+        var seenKinds = Set<SkydiveAppEvent.Command.Kind>()
+        var parsedByKind: [SkydiveAppEvent.Command.Kind: SkydiveAppEvent.Command] = [:]
+
+        for (line, expectedKind) in replySamples {
+            let cmd = try DesktopCommandSyntax.parseCommandLine(line, pictureBounds: defaultBounds)
+            XCTAssertEqual(cmd.kind, expectedKind, "Mismatch for line: \(line)")
+            seenKinds.insert(cmd.kind)
+            parsedByKind[cmd.kind] = cmd
+        }
+
+        XCTAssertEqual(seenKinds, Set(SkydiveAppEvent.Command.Kind.allCases))
+
+        // Spot-check parsed payloads
+        XCTAssertEqual(parsedByKind[.move]?.point, SkydiveAppEvent.Point(x: 320, y: 240))
+        XCTAssertEqual(parsedByKind[.move]?.moveSpeed, .pointsPerSecond(600))
+        XCTAssertEqual(parsedByKind[.click]?.button, .right)
+        XCTAssertEqual(parsedByKind[.click]?.clickCount, 2)
+        XCTAssertEqual(parsedByKind[.scroll]?.scrollDY, -120)
+        XCTAssertEqual(parsedByKind[.scroll]?.scrollDX, 40)
+        XCTAssertEqual(parsedByKind[.angle]?.angleDegrees, -45.5)
+        XCTAssertEqual(parsedByKind[.text]?.text, "Hello Skydive 👋")
+        XCTAssertEqual(parsedByKind[.hotkey]?.hotkeyName, "mission_control")
+        XCTAssertEqual(parsedByKind[.confirm]?.durationMs, 3000)
+        XCTAssertEqual(parsedByKind[.arc]?.placement?.startAngle, 0)
+        XCTAssertEqual(parsedByKind[.arc]?.placement?.endAngle, 180)
+        XCTAssertEqual(parsedByKind[.label]?.style?.textStyle, .title2)
+        XCTAssertEqual(parsedByKind[.label]?.style?.emphasized, true)
+        XCTAssertEqual(parsedByKind[.label]?.style?.fontName, "Helvetica")
+        XCTAssertEqual(parsedByKind[.label]?.text, "Click [[sf:hand.tap]] here")
+        XCTAssertEqual(parsedByKind[.ink]?.ink?.tool, .pen)
+        XCTAssertEqual(parsedByKind[.ink]?.ink?.speed, 500)
+        XCTAssertEqual(parsedByKind[.taskActivate]?.taskID, "task_1")
+
+        // Verify compact forms & alias forms
+        let compactMove = try DesktopCommandSyntax.parseCommandLine("move+20,-15 balanced", pictureBounds: defaultBounds)
+        XCTAssertEqual(compactMove.kind, .move)
+        XCTAssertEqual(compactMove.point, SkydiveAppEvent.Point(x: 20, y: -15, relativeX: true, relativeY: true))
+        XCTAssertEqual(compactMove.moveSpeed, .preset(.balanced))
+
+        let compactScroll = try DesktopCommandSyntax.parseCommandLine("scroll-80,12")
+        XCTAssertEqual(compactScroll.scrollDY, -80)
+        XCTAssertEqual(compactScroll.scrollDX, 12)
+
+        let compactSleep = try DesktopCommandSyntax.parseCommandLine("sleep450")
+        XCTAssertEqual(compactSleep.durationMs, 450)
+
+        let clearAlias = try DesktopCommandSyntax.parseCommandLine("clear")
+        XCTAssertEqual(clearAlias.kind, .annotationsClear)
+
+        let confirmCancelAlias = try DesktopCommandSyntax.parseCommandLine("confirm cancel")
+        XCTAssertEqual(confirmCancelAlias.kind, .confirmCancel)
+
+        let canvasListAlias = try DesktopCommandSyntax.parseCommandLine("canvas list")
+        XCTAssertEqual(canvasListAlias.kind, .canvasList)
+
+        // Direct ink tool verbs without `ink ` prefix
+        let directPen = try DesktopCommandSyntax.parseCommandLine("pen2 blue 3 50,50 120,90", pictureBounds: defaultBounds)
+        XCTAssertEqual(directPen.kind, .ink)
+        XCTAssertEqual(directPen.ink?.tool, .pen2)
+    }
+
+    // MARK: - 2. All 33 Command Kinds in `appAction` JSON (`skydive_v1`)
+
+    func testAll33CommandsParsedInAppActionJSON() throws {
+        let jsonObjects: [([String: Any], SkydiveAppEvent.Command.Kind)] = [
+            (["command": "move", "point": ["x": 200, "y": 150], "speed": "deliberate"], .move),
+            (["command": "click", "button": "middle", "x": 300, "y": 250, "count": 2], .click),
+            (["command": "drag", "from": ["x": 50, "y": 50], "to": ["x": 400, "y": 350], "button": "left", "speed": 700], .drag),
+            (["command": "scroll", "dy": -60, "dx": 15], .scroll),
+            (["command": "angle", "degrees": 90], .angle),
+
+            (["command": "press", "key": "cmd+c"], .press),
+            (["command": "hold", "button": "left"], .hold),
+            (["command": "release"], .release),
+            (["command": "text", "text": "Literal JSON text"], .text),
+            (["command": "hotkey", "name": "spotlight"], .hotkey),
+
+            (["command": "sleep", "milliseconds": 150], .sleep),
+            (["command": "wait", "timestamp": 55.25], .wait),
+            (["command": "confirm", "milliseconds": 2000, "point": ["x": 500, "y": 400]], .confirm),
+            (["command": "confirm.cancel"], .confirmCancel),
+            (["command": "inspect"], .inspect),
+            (["command": "stop"], .stop),
+            (["command": "hangup"], .hangup),
+
+            (["command": "box", "x1": 10, "y1": 10, "x2": 100, "y2": 80, "color": "red", "id": "b1"], .box),
+            (["command": "rect", "x1": 20, "y1": 20, "x2": 120, "y2": 90, "stroke": "blue", "width": 2], .rect),
+            (["command": "fill", "x1": 30, "y1": 30, "x2": 130, "y2": 100, "fill": "#00ff0088"], .fill),
+            (["command": "line", "x1": 0, "y1": 0, "x2": 200, "y2": 150, "stroke": "green"], .line),
+            (["command": "circle", "cx": 400, "cy": 300, "r": 50, "color": "yellow"], .circle),
+            (["command": "arc", "cx": 400, "cy": 300, "r": 60, "start": 0, "end": 270, "stroke": "cyan"], .arc),
+            (["command": "polyline", "points": [["x": 10, "y": 10], ["x": 90, "y": 40], ["x": 150, "y": 90]], "stroke": "white"], .polyline),
+            (["command": "platter", "x1": 80, "y1": 80, "x2": 480, "y2": 260, "tint": "#111111cc", "radius": 18], .platter),
+            (["command": "label", "origin": ["x": 100, "y": 120], "text": "Hello", "text_style": "headline", "emphasized": true], .label),
+            (["command": "annotations.clear"], .annotationsClear),
+
+            (["command": "canvas", "operation": "open", "id": "notes_board", "title": "Scratch", "x1": 100, "y1": 100, "x2": 700, "y2": 500], .canvas),
+            (["command": "canvas.list"], .canvasList),
+            (["command": "ink", "tool": "pen3", "gesture": "stroke", "color": "red", "size": 3, "speed": 600, "points": [["x": 10, "y": 10], ["x": 50, "y": 50]]], .ink),
+
+            (["command": "task.activate", "task_id": "task_alpha"], .taskActivate),
+            (["command": "task.dismiss", "task_id": "task_beta"], .taskDismiss),
+            (["command": "task.finish", "task_id": "task_alpha"], .taskFinish),
+        ]
+
+        var seenKinds = Set<SkydiveAppEvent.Command.Kind>()
+        for (obj, expectedKind) in jsonObjects {
+            let data = try JSONSerialization.data(withJSONObject: obj, options: [])
+            let cmd = try DesktopCommandSyntax.parseAppActionJSON(data, pictureBounds: defaultBounds)
+            XCTAssertEqual(cmd.kind, expectedKind, "JSON mismatch for \(expectedKind.rawValue)")
+            seenKinds.insert(cmd.kind)
+        }
+
+        XCTAssertEqual(seenKinds, Set(SkydiveAppEvent.Command.Kind.allCases))
+    }
+
+    func testRetiredLegacyVerbsRejectedAndProsePreserved() throws {
+        for legacy in ["say", "done", "open_app", "vfs_read", "type_text", "hover", "highlight"] {
+            XCTAssertThrowsError(try DesktopCommandSyntax.parseReplyLine("\(legacy) something")) { error in
+                XCTAssertEqual(error as? DesktopControlError, .unsupportedCommand(legacy))
+            }
+        }
+
+        let prose = try DesktopCommandSyntax.parseReplyLine("I will now click the Save button.")
+        XCTAssertEqual(prose, .prose("I will now click the Save button."))
+
+        let empty = try DesktopCommandSyntax.parseReplyLine("   ")
+        XCTAssertEqual(empty, .empty)
+
+        XCTAssertThrowsError(try DesktopCommandSyntax.parseCommandLine("Just natural language")) { error in
+            XCTAssertEqual(error as? DesktopControlError, .expectedSkydiveAppCommand)
+        }
+    }
+
+    func testReplyStreamParserHandlesCommandsProseAndPatchBlocks() {
+        var parser = DesktopCommandSyntax.ReplyStreamParser(pictureBounds: defaultBounds)
+        let chunk1 = "I am checking the UI.\nmove 100,"
+        let chunk2 = "200\n*** Begin Patch\n*** Update File: notes.md\n@@\n-a\n+b\n*** End Patch\nstop\n"
+
+        var items = parser.feed(chunk1)
+        items.append(contentsOf: parser.feed(chunk2))
+
+        XCTAssertEqual(items.count, 4)
+        XCTAssertEqual(items[0], .proseLine("I am checking the UI."))
+        if case .command(let cmd) = items[1] {
+            XCTAssertEqual(cmd.kind, .move)
+            XCTAssertEqual(cmd.point, SkydiveAppEvent.Point(x: 100, y: 200))
+        } else {
+            XCTFail("Expected move command at index 1")
+        }
+        if case .patchBlock(let patch) = items[2] {
+            XCTAssertTrue(patch.hasPrefix("*** Begin Patch"))
+            XCTAssertTrue(patch.hasSuffix("*** End Patch"))
+        } else {
+            XCTFail("Expected patchBlock at index 2")
+        }
+        if case .command(let stopCmd) = items[3] {
+            XCTAssertEqual(stopCmd.kind, .stop)
+        } else {
+            XCTFail("Expected stop command at index 3")
+        }
+    }
+
+    // MARK: - 3. Tier 3 Exact Verbatim `DesktopControlError` Usage Hints
+
+    func testTier3ExactVerbatimErrorStrings() {
+        let cases: [(DesktopControlError, String)] = [
+            (.useMoveSyntax, "Use move X,Y [SPEED]."),
+            (.invalidMoveCoordinates, "Use moveX,Y with two finite coordinates. Absolute coordinates must be within the picture."),
+            (.absoluteCoordinatesOutOfPicture, "Absolute mouse coordinates must be within the picture. Use + or - in move for relative offsets."),
+            (.invalidMoveSpeed, "Move speed must be finite and at least 1 desktop point per second."),
+            (.invalidMouseButton, "Choose left, right, or middle for a mouse button."),
+            (.invalidScrollArguments, "Use scrollDY or scrollDY,DX with integer pixels."),
+            (.invalidMouseAngle, "Mouse angle must be between -360 and 360 degrees."),
+            (.mouseAngleRequiresLocalCursor, "Mouse angle requires a local model cursor."),
+            (.keyAlreadyHeld("shift"), "shift is already held. Use release before tapping it."),
+            (.useReleaseBeforeText, "Use release before text when any keys or modifiers are held."),
+            (.useReleaseBeforeHotkey, "Use release before a symbolic hotkey when keys or mouse buttons are held."),
+            (.useReleaseBeforeConfirm, "Use release before confirm."),
+            (.oversizedTextCommand, "Oversized text command."),
+            (.invalidSleepSyntax, "Use sleep or sleepMILLISECONDS."),
+            (.invalidDuration, "Duration must be a finite, non-negative number of milliseconds."),
+            (.invalidWaitTimestamp, "Use wait TIMESTAMP with one finite, nonnegative monotonic reference timestamp in seconds."),
+            (.waitTimestampTooLarge, "The wait timestamp is too large."),
+            (.confirmRequiresPositiveDuration, "Use confirm MILLISECONDS X,Y with a positive duration."),
+            (.confirmRequiresAbsoluteCoordinates, "Use confirm MILLISECONDS X,Y with absolute picture coordinates."),
+            (.reviewPending, "A review is pending. Click or press a key when ready, or use confirm cancel to dismiss it."),
+            (.clearTakesNoArguments, "clear takes no arguments."),
+            (.inspectTakesNoArguments, "inspect takes no arguments."),
+            (.invalidTaskID, "Invalid task ID."),
+            (.invalidFontName, "Use an installed font family or PostScript name without quotes, colons, or control characters."),
+            (.ambiguousDrawingIDAcrossCanvases("tag1"), "tag1 is ambiguous across canvases. Use unique drawing IDs."),
+            (.ambiguousDrawingIDDesktopAndCanvas("tag1"), "tag1 exists on both the desktop and a canvas. Use unique drawing IDs."),
+        ]
+
+        for (err, expected) in cases {
+            XCTAssertEqual(err.errorDescription, expected, "Mismatch for \(err)")
+            XCTAssertEqual(SkydiveSystemPrompt.errorUsageHint(for: err), expected)
+        }
+    }
+
+    func testParserTriggersExactTier3Errors() {
+        XCTAssertThrowsError(try DesktopCommandSyntax.parseCommandLine("scroll 12.5")) {
+            XCTAssertEqual($0 as? DesktopControlError, .invalidScrollArguments)
+        }
+        XCTAssertThrowsError(try DesktopCommandSyntax.parseCommandLine("sleep 100 200")) {
+            XCTAssertEqual($0 as? DesktopControlError, .invalidSleepSyntax)
+        }
+        XCTAssertThrowsError(try DesktopCommandSyntax.parseCommandLine("sleep -5")) {
+            XCTAssertEqual($0 as? DesktopControlError, .invalidDuration)
+        }
+        XCTAssertThrowsError(try DesktopCommandSyntax.parseCommandLine("wait -1")) {
+            XCTAssertEqual($0 as? DesktopControlError, .invalidWaitTimestamp)
+        }
+        XCTAssertThrowsError(try DesktopCommandSyntax.parseCommandLine("wait 2000000000")) {
+            XCTAssertEqual($0 as? DesktopControlError, .waitTimestampTooLarge)
+        }
+        XCTAssertThrowsError(try DesktopCommandSyntax.parseCommandLine("angle 361")) {
+            XCTAssertEqual($0 as? DesktopControlError, .invalidMouseAngle)
+        }
+        XCTAssertThrowsError(try DesktopCommandSyntax.parseCommandLine("angle -361")) {
+            XCTAssertEqual($0 as? DesktopControlError, .invalidMouseAngle)
+        }
+        XCTAssertThrowsError(try DesktopCommandSyntax.parseCommandLine("inspect now")) {
+            XCTAssertEqual($0 as? DesktopControlError, .inspectTakesNoArguments)
+        }
+        XCTAssertThrowsError(try DesktopCommandSyntax.parseCommandLine("clear all")) {
+            XCTAssertEqual($0 as? DesktopControlError, .clearTakesNoArguments)
+        }
+        XCTAssertThrowsError(try DesktopCommandSyntax.parseCommandLine("move 2000,100", pictureBounds: defaultBounds)) {
+            XCTAssertEqual($0 as? DesktopControlError, .absoluteCoordinatesOutOfPicture)
+        }
+        XCTAssertThrowsError(try DesktopCommandSyntax.parseCommandLine("move 100,100 0.5", pictureBounds: defaultBounds)) {
+            XCTAssertEqual($0 as? DesktopControlError, .invalidMoveSpeed)
+        }
+        let oversized = "text " + String(repeating: "a", count: DesktopCommandSyntax.maxTextUTF16Length + 1)
+        XCTAssertThrowsError(try DesktopCommandSyntax.parseCommandLine(oversized)) {
+            XCTAssertEqual($0 as? DesktopControlError, .oversizedTextCommand)
+        }
+        XCTAssertThrowsError(try DesktopCommandSyntax.parseCommandLine("confirm 0 100,100", pictureBounds: defaultBounds)) {
+            XCTAssertEqual($0 as? DesktopControlError, .confirmRequiresPositiveDuration)
+        }
+        XCTAssertThrowsError(try DesktopCommandSyntax.parseCommandLine("confirm 1000 +10,+10", pictureBounds: defaultBounds)) {
+            XCTAssertEqual($0 as? DesktopControlError, .confirmRequiresAbsoluteCoordinates)
+        }
+    }
+
+    // MARK: - 4. Tier 1 `SkydiveSystemPrompt.buildSessionPrompt` Dynamic Scaling
+
+    func testTier1SessionPromptDynamicPixelPointScalingAndContent() {
+        let retinaConfig = SkydiveSystemPrompt.SessionConfiguration(
+            commandFormat: .reply,
+            cursorSpeedPreset: .balanced,
+            displayPointsPerPixel: 0.5,
+            pictureWidth: 2880,
+            pictureHeight: 1800,
+            defaultStrokeWidthPoints: 2.0,
+            platterPaddingPoints: 14.0,
+            composerGapPoints: 16.0,
+            isLocalMac: true,
+            symbolicHotkeysEnabled: true,
+            defaultSaveFolder: "~/Documents/SkydiveExports",
+            userCustomInstructions: "Always confirm destructive clicks."
+        )
+        let retinaPrompt = SkydiveSystemPrompt.buildSessionPrompt(config: retinaConfig)
+
+        // Dynamic scaling at 0.5 pt/px -> pxPerPt = 2.0
+        XCTAssertTrue(retinaPrompt.contains("Picture: 2880x1800 picture pixels (`display_points_per_pixel`: 0.5)"))
+        XCTAssertTrue(retinaPrompt.contains("Stroke=4px, platter padding=28px, composer gap=32px"))
+        XCTAssertTrue(retinaPrompt.contains("largetitle=52/64px"))
+        XCTAssertTrue(retinaPrompt.contains("title1=44/52px"))
+        XCTAssertTrue(retinaPrompt.contains("body=26/32px"))
+        XCTAssertTrue(retinaPrompt.contains("caption2=20/26px"))
+        // Prompt compactness + Spotlight launch contract
+        XCTAssertLessThan(retinaPrompt.count, 5500, "Tier-1 prompt should remain compact to preserve KV cache & instruction following")
+        XCTAssertTrue(retinaPrompt.contains("hotkey spotlight"))
+        XCTAssertTrue(retinaPrompt.contains("NEVER wrap commands in backticks"))
+
+        // All 11 label styles present
+        for style in LabelFontStyle.allCases {
+            XCTAssertTrue(retinaPrompt.contains("\(style.rawValue)="), "Missing label style \(style.rawValue)")
+        }
+
+        // All 34 Symbolic HotKeys present
+        for hk in SymbolicHotKey.allCases {
+            XCTAssertTrue(retinaPrompt.contains(hk.rawValue), "Missing hotkey \(hk.rawValue)")
+        }
+
+        // Preset, default save folder, local Mac drag guidance, custom instructions
+        XCTAssertTrue(retinaPrompt.contains("preset=`balanced` (1200 pt/s @ 600pt log curve)"))
+        XCTAssertTrue(retinaPrompt.contains("Default save folder: ~/Documents/SkydiveExports"))
+        XCTAssertTrue(retinaPrompt.contains("Skydive interpolates the path."))
+        XCTAssertTrue(retinaPrompt.contains("## User instructions\nAlways confirm destructive clicks."))
+
+        // 1.0 pt/px non-Retina scaling + deliberate preset + appAction format + non-local Mac
+        let standardConfig = SkydiveSystemPrompt.SessionConfiguration(
+            commandFormat: .appAction,
+            cursorSpeedPreset: .deliberate,
+            displayPointsPerPixel: 1.0,
+            pictureWidth: 1440,
+            pictureHeight: 900,
+            isLocalMac: false,
+            symbolicHotkeysEnabled: false
+        )
+        let standardPrompt = SkydiveSystemPrompt.buildSessionPrompt(config: standardConfig)
+        XCTAssertTrue(standardPrompt.contains("Stroke=2px, platter padding=14px, composer gap=16px"))
+        XCTAssertTrue(standardPrompt.contains("largetitle=26/32px"))
+        XCTAssertTrue(standardPrompt.contains("preset=`deliberate` (650 pt/s @ 600pt log curve)"))
+        XCTAssertTrue(standardPrompt.contains("Output contract (`appAction` / `skydive_v1`):"))
+        XCTAssertTrue(standardPrompt.contains("enabled: no"))
+        XCTAssertFalse(standardPrompt.contains("Skydive interpolates the path."))
+
+        // Fast preset check
+        let fastPrompt = SkydiveSystemPrompt.buildSessionPrompt(
+            config: SkydiveSystemPrompt.SessionConfiguration(cursorSpeedPreset: .fast)
+        )
+        XCTAssertTrue(fastPrompt.contains("preset=`fast` (instant jump"))
+    }
+
+    // MARK: - 5. Tier 2 `SkydiveSystemPrompt.buildTurnHeader`
+
+    func testTier2TurnHeaderFormattingAllFieldsAndEmptyHeldState() {
+        let minimal = SkydiveSystemPrompt.TurnState(
+            dateString: "2026-12-22",
+            timeString: "10:15:30",
+            monotonicSeconds: 42.125,
+            frameTimestampSeconds: 42.080
+        )
+        let minimalHeader = SkydiveSystemPrompt.buildTurnHeader(minimal)
+        XCTAssertTrue(minimalHeader.contains("Date: 2026-12-22"))
+        XCTAssertTrue(minimalHeader.contains("Time: 10:15:30"))
+        XCTAssertTrue(minimalHeader.contains("Monotonic time: 42.125"))
+        XCTAssertTrue(minimalHeader.contains("Frame time: 42.080"))
+        XCTAssertTrue(minimalHeader.contains("Held inputs: none"))
+        XCTAssertFalse(minimalHeader.contains("Round-trip time:"))
+        XCTAssertFalse(minimalHeader.contains("Dismissed annotation."))
+
+        let rich = SkydiveSystemPrompt.TurnState(
+            dateString: "2026-12-22",
+            timeString: "10:16:00",
+            monotonicSeconds: 100.5,
+            frameTimestampSeconds: 100.42,
+            roundTripSeconds: 0.345,
+            heldModifiers: ["cmd", "shift"],
+            heldKeys: ["a"],
+            heldMouseButtons: ["left"],
+            confirmedCommands: ["move 200,300", "click left"],
+            focusedContextSummary: "App: Safari | AXTextField \"Search\"",
+            activeTaskSummary: "task_1 (in_progress): Book flight",
+            displayChangeNotice: "Switched to external 4K display",
+            pendingReviewSummary: "Confirm at (500, 400) for 3000ms",
+            dismissedAnnotationNotice: true
+        )
+        let richHeader = SkydiveSystemPrompt.buildTurnHeader(rich)
+        XCTAssertTrue(richHeader.contains("Monotonic time: 100.500"))
+        XCTAssertTrue(richHeader.contains("Frame time: 100.420"))
+        XCTAssertTrue(richHeader.contains("Round-trip time: 0.345s"))
+        XCTAssertTrue(richHeader.contains("Held inputs: modifiers=[cmd,shift] keys=[a] mouse=[left]"))
+        XCTAssertTrue(richHeader.contains("Confirmed commands: move 200,300; click left"))
+        XCTAssertTrue(richHeader.contains("Dismissed annotation."))
+        XCTAssertTrue(richHeader.contains("Display: Switched to external 4K display"))
+        XCTAssertTrue(richHeader.contains("Review: Confirm at (500, 400) for 3000ms"))
+        XCTAssertTrue(richHeader.contains("Active task: task_1 (in_progress): Book flight"))
+        XCTAssertTrue(richHeader.contains("Focused UI:\nApp: Safari | AXTextField \"Search\""))
+    }
+
+    // MARK: - 6. All 34 SymbolicHotKey Cases & DesktopText Key/Unicode Coverage
+
+    func testAll34SymbolicHotKeys() {
+        XCTAssertEqual(SymbolicHotKey.allCases.count, 34)
+
+        var appleIDs = Set<Int>()
+        for hk in SymbolicHotKey.allCases {
+            appleIDs.insert(hk.appleSymbolicHotKeyID)
+            // Parse round-trip with spaces, hyphens, and uppercase
+            let hyphenated = hk.rawValue.replacingOccurrences(of: "_", with: "-").uppercased()
+            XCTAssertEqual(SymbolicHotKey.parse(hyphenated), hk)
+            let spaced = "  " + hk.rawValue.replacingOccurrences(of: "_", with: " ") + "  "
+            XCTAssertEqual(SymbolicHotKey.parse(spaced), hk)
+            // Verify fallback keystroke is well-formed
+            let fb = hk.fallbackKeystroke
+            XCTAssertLessThanOrEqual(fb.keyCode, 126)
+        }
+        XCTAssertEqual(appleIDs.count, 34, "All 34 SymbolicHotKeys must have distinct Apple IDs")
+        XCTAssertNil(SymbolicHotKey.parse("nonexistent_hotkey"))
+    }
+
+    func testDesktopTextNamedPunctuationStandaloneModifiersAndUnicodeHelpers() throws {
+        let expectedPunctuation: [(String, CGKeyCode)] = [
+            ("equal", 24),
+            ("minus", 27),
+            ("left_bracket", 33),
+            ("right_bracket", 30),
+            ("apostrophe", 39),
+            ("semicolon", 41),
+            ("backslash", 42),
+            ("comma", 43),
+            ("slash", 44),
+            ("period", 47),
+            ("grave", 50),
+        ]
+        for (name, expectedCode) in expectedPunctuation {
+            let resolved = try XCTUnwrap(DesktopText.Layout.resolveKey(name), "Failed to resolve \(name)")
+            XCTAssertEqual(resolved.keyCode, expectedCode, "Wrong keyCode for \(name)")
+            XCTAssertFalse(resolved.isModifier)
+            let chord = try DesktopText.Layout.parseChord("cmd+\(name)")
+            XCTAssertEqual(chord.key?.keyCode, expectedCode)
+            XCTAssertEqual(chord.modifierFlags, [.maskCommand])
+        }
+
+        let expectedModifiers: [(String, CGKeyCode, CGEventFlags)] = [
+            ("cmd", 55, .maskCommand),
+            ("right_cmd", 54, .maskCommand),
+            ("shift", 56, .maskShift),
+            ("right_shift", 60, .maskShift),
+            ("option", 58, .maskAlternate),
+            ("right_option", 61, .maskAlternate),
+            ("ctrl", 59, .maskControl),
+            ("right_ctrl", 62, .maskControl),
+            ("fn", 63, .maskSecondaryFn),
+        ]
+        for (name, expectedCode, expectedFlag) in expectedModifiers {
+            let resolved = try XCTUnwrap(DesktopText.Layout.resolveModifier(name), "Failed to resolve modifier \(name)")
+            XCTAssertEqual(resolved.keyCode, expectedCode)
+            XCTAssertEqual(resolved.modifierFlag, expectedFlag)
+            XCTAssertTrue(resolved.isModifier)
+
+            let standaloneChord = try DesktopText.Layout.parseChord(name)
+            XCTAssertNil(standaloneChord.key)
+            XCTAssertEqual(standaloneChord.standaloneModifier?.keyCode, expectedCode)
+            XCTAssertEqual(standaloneChord.modifierFlags, expectedFlag)
+        }
+
+        // Surrogate-pair safe UTF-16 chunking (emoji uses 2 UTF-16 units)
+        let emojiText = "A🚀B🚀C"
+        let chunks = DesktopText.chunkUTF16(emojiText, maxUnitsPerChunk: 2)
+        let reconstructed = chunks.map { String(utf16CodeUnits: $0, count: $0.count) }.joined()
+        XCTAssertEqual(reconstructed, emojiText)
+        for chunk in chunks {
+            if let last = chunk.last {
+                XCTAssertFalse((0xD800...0xDBFF).contains(last), "Chunk must never end on a lone high surrogate")
+            }
+        }
+
+        // TypeText tokenization
+        let tokens = DesktopText.tokenizeTypeText("Line1\r\nLine2\tEnd")
+        XCTAssertEqual(tokens, [.text("Line1"), .returnKey, .text("Line2"), .tabKey, .text("End")])
+
+        // PeriodSubstitutionGuard disables when enabled and restores on exit
+        var prefValue = true
+        var writeLog: [Bool] = []
+        let guardObj = PeriodSubstitutionGuard(
+            readEnabled: { prefValue },
+            writeEnabled: { newVal in
+                prefValue = newVal
+                writeLog.append(newVal)
+            }
+        )
+        let duringBody = guardObj.withDisabled { prefValue }
+        XCTAssertFalse(duringBody)
+        XCTAssertTrue(prefValue)
+        XCTAssertEqual(writeLog, [false, true])
+    }
+
+    // MARK: - 7. Strict `release`-First Held Input Guards in `CommandExecutor` (`postEvents: false`)
+
+    func testCommandExecutorStrictReleaseFirstGuards() async throws {
+        let executor = makeHeadlessExecutor()
+
+        // Hold `shift` modifier
+        _ = try await executor.execute(SkydiveAppEvent.Command(kind: .hold, keyToken: "shift"))
+        XCTAssertEqual(executor.state.heldModifierNames, ["shift"])
+        XCTAssertTrue(executor.state.hasHeldKeysOrModifiers)
+
+        // Tapping a held key (`press shift`) must fail with `.keyAlreadyHeld`
+        do {
+            _ = try await executor.execute(SkydiveAppEvent.Command(kind: .press, keyToken: "shift"))
+            XCTFail("Expected keyAlreadyHeld")
+        } catch let err as DesktopControlError {
+            XCTAssertEqual(err, .keyAlreadyHeld("shift"))
+        }
+
+        // Holding an already-held key must also fail with `.keyAlreadyHeld`
+        do {
+            _ = try await executor.execute(SkydiveAppEvent.Command(kind: .hold, keyToken: "shift"))
+            XCTFail("Expected keyAlreadyHeld")
+        } catch let err as DesktopControlError {
+            XCTAssertEqual(err, .keyAlreadyHeld("shift"))
+        }
+
+        // `text` while any key/modifier is held -> `.useReleaseBeforeText`
+        do {
+            _ = try await executor.execute(SkydiveAppEvent.Command(kind: .text, text: "hello"))
+            XCTFail("Expected useReleaseBeforeText")
+        } catch let err as DesktopControlError {
+            XCTAssertEqual(err, .useReleaseBeforeText)
+        }
+
+        // `hotkey` while any input is held -> `.useReleaseBeforeHotkey`
+        do {
+            _ = try await executor.execute(SkydiveAppEvent.Command(kind: .hotkey, hotkeyName: "show_desktop"))
+            XCTFail("Expected useReleaseBeforeHotkey")
+        } catch let err as DesktopControlError {
+            XCTAssertEqual(err, .useReleaseBeforeHotkey)
+        }
+
+        // `confirm` while any input is held -> `.useReleaseBeforeConfirm`
+        do {
+            _ = try await executor.execute(
+                SkydiveAppEvent.Command(
+                    kind: .confirm,
+                    point: SkydiveAppEvent.Point(x: 300, y: 200),
+                    durationMs: 1500
+                )
+            )
+            XCTFail("Expected useReleaseBeforeConfirm")
+        } catch let err as DesktopControlError {
+            XCTAssertEqual(err, .useReleaseBeforeConfirm)
+        }
+
+        // Hold mouse button left, then attempt holding right -> `.mouseButtonAlreadyHeld`
+        _ = try await executor.execute(SkydiveAppEvent.Command(kind: .hold, button: .left, keyToken: "left"))
+        XCTAssertEqual(executor.state.heldMouseButtonNames, ["left"])
+        do {
+            _ = try await executor.execute(SkydiveAppEvent.Command(kind: .hold, button: .right, keyToken: "right"))
+            XCTFail("Expected mouseButtonAlreadyHeld")
+        } catch let err as DesktopControlError {
+            XCTAssertEqual(err, .mouseButtonAlreadyHeld)
+        }
+
+        // `release` clears all held inputs
+        let releaseResult = try await executor.execute(SkydiveAppEvent.Command(kind: .release))
+        XCTAssertEqual(releaseResult.summary, "Released 2 held input(s).")
+        XCTAssertFalse(executor.state.hasAnyHeldInput)
+
+        // After release, `press`, `text`, `hotkey`, and `confirm` all succeed cleanly (headless)
+        _ = try await executor.execute(SkydiveAppEvent.Command(kind: .press, keyToken: "shift"))
+        let textRes = try await executor.execute(SkydiveAppEvent.Command(kind: .text, text: "Skydive!"))
+        XCTAssertEqual(textRes.summary, "Typed 8 character(s).")
+        let hkRes = try await executor.execute(SkydiveAppEvent.Command(kind: .hotkey, hotkeyName: "show_desktop"))
+        XCTAssertEqual(hkRes.summary, "Simulated hotkey show_desktop.")
+        let confirmRes = try await executor.execute(
+            SkydiveAppEvent.Command(
+                kind: .confirm,
+                point: SkydiveAppEvent.Point(x: 300, y: 200),
+                durationMs: 1500
+            )
+        )
+        XCTAssertTrue(confirmRes.summary.contains("300"))
+    }
+
+    func testCommandExecutorMouseHeldBlocksHotkeyAndConfirmEvenWithoutKeys() async throws {
+        let executor = makeHeadlessExecutor()
+        _ = try await executor.execute(SkydiveAppEvent.Command(kind: .hold, button: .left, keyToken: "left"))
+
+        do {
+            _ = try await executor.execute(SkydiveAppEvent.Command(kind: .hotkey, hotkeyName: "show_desktop"))
+            XCTFail("Expected useReleaseBeforeHotkey")
+        } catch let err as DesktopControlError {
+            XCTAssertEqual(err, .useReleaseBeforeHotkey)
+        }
+
+        do {
+            _ = try await executor.execute(
+                SkydiveAppEvent.Command(
+                    kind: .confirm,
+                    point: SkydiveAppEvent.Point(x: 100, y: 100),
+                    durationMs: 1000
+                )
+            )
+            XCTFail("Expected useReleaseBeforeConfirm")
+        } catch let err as DesktopControlError {
+            XCTAssertEqual(err, .useReleaseBeforeConfirm)
+        }
+
+        _ = try await executor.execute(SkydiveAppEvent.Command(kind: .release))
+        XCTAssertFalse(executor.state.hasAnyHeldInput)
+    }
+
+    func testPointerAccelerationProfileAndCursorMovementPlanCalibration() throws {
+        // Fast preset: unheld snaps instantly; dragging uses 8-step interpolation
+        let fastUnheld = CursorMovementPlan.plan(distance: 600, isDragging: false, explicitSpeedPtPerSec: nil, preset: .fast)
+        XCTAssertTrue(fastUnheld.isImmediate)
+        XCTAssertEqual(fastUnheld.durationSeconds, 0.0, accuracy: 1e-9)
+
+        let fastDrag = CursorMovementPlan.plan(distance: 600, isDragging: true, explicitSpeedPtPerSec: nil, preset: .fast)
+        XCTAssertFalse(fastDrag.isImmediate)
+        XCTAssertEqual(fastDrag.steps, CursorMovementPlan.defaultDragStepCount)
+
+        // Balanced preset at calibration distance 600pt: (600 / 1200) * log2(2) = 0.5s
+        let balanced = PointerAccelerationProfile(defaultPreset: .balanced)
+        let balancedDur = try balanced.durationSeconds(distancePoints: 600, requestedSpeed: nil)
+        XCTAssertEqual(balancedDur, 0.5, accuracy: 1e-6)
+
+        // Deliberate preset at calibration distance 600pt: (600 / 650) * log2(2) ~= 0.923077s
+        let deliberate = PointerAccelerationProfile(defaultPreset: .deliberate)
+        let deliberateDur = try deliberate.durationSeconds(distancePoints: 600, requestedSpeed: nil)
+        XCTAssertEqual(deliberateDur, 600.0 / 650.0, accuracy: 1e-6)
+
+        // Explicit linear speed: 400pt at 800 pt/s = 0.5s; >6000 pt/s unheld snaps immediately
+        let explicitDur = try balanced.durationSeconds(distancePoints: 400, requestedSpeed: .pointsPerSecond(800))
+        XCTAssertEqual(explicitDur, 0.5, accuracy: 1e-6)
+        let hyperDur = try balanced.durationSeconds(distancePoints: 400, requestedSpeed: .pointsPerSecond(7000))
+        XCTAssertEqual(hyperDur, 0.0, accuracy: 1e-9)
+
+        // Reject invalid speed < 1 and excessive distance > 20,000pt
+        XCTAssertThrowsError(try balanced.durationSeconds(distancePoints: 200, requestedSpeed: .pointsPerSecond(0.5))) {
+            XCTAssertEqual($0 as? DesktopControlError, .invalidMoveSpeed)
+        }
+        XCTAssertThrowsError(try balanced.durationSeconds(distancePoints: 25_000, requestedSpeed: nil)) {
+            XCTAssertEqual($0 as? DesktopControlError, .mouseMoveTooLarge)
+        }
+    }
+
+    // MARK: - 8. P0 Regression Fixes & Telemetry Blind-Spot Coverage
+
+    func testLightweightMarkdownUnwrappingAndProseSafetyInReplyStreamParser() {
+        var parser = DesktopCommandSyntax.ReplyStreamParser(pictureBounds: defaultBounds)
+        let items = parser.feed("""
+        ```
+        - `move 640,360`
+        1. `click`
+        • hotkey spotlight
+        ```
+        I clicked the button at `move 640,360` for you.
+        """) + parser.finish()
+
+        let commands = items.compactMap { item -> SkydiveAppEvent.Command? in
+            if case .command(let cmd) = item { return cmd }
+            return nil
+        }
+        let prose = items.compactMap { item -> String? in
+            if case .proseLine(let line) = item { return line }
+            return nil
+        }
+        XCTAssertEqual(commands.map(\.kind), [.move, .click, .hotkey])
+        XCTAssertEqual(commands[0].point?.x, 640)
+        XCTAssertEqual(commands[0].point?.y, 360)
+        XCTAssertEqual(commands[2].hotkeyName, "spotlight")
+        XCTAssertEqual(prose, ["I clicked the button at `move 640,360` for you."])
+    }
+
+    @MainActor
+    func testDesktopSessionDoesNotDoubleExecuteOnAssistantTextDoneAfterDelta() async throws {
+        actor NoopTransport: RealtimeTransport {
+            func setEventHandler(_ handler: @escaping @Sendable (RealtimeEvent) -> Void) async {}
+            func connected() async -> Bool { true }
+            func connect() async throws {}
+            func disconnect() async {}
+            func appendAudioPCM16(_ pcmData: Data) async {}
+            func sendScreenAttachment(_ jpegData: Data, caption: String) async throws {}
+            func sendUserText(_ text: String, attachedJPEG: Data?, triggerResponse: Bool) async throws {}
+            func sendUserText(_ text: String, attachedImages: [ScreenImageAttachment], triggerResponse: Bool) async throws {}
+            func sendToolResult(callID: String, outputJSON: String, triggerResponse: Bool) async throws {}
+            func createResponse() async throws {}
+            func cancelResponse() async {}
+        }
+
+        final class Counter: @unchecked Sendable {
+            private let lock = NSLock()
+            var moves: [CGPoint] = []
+            var clicks: [CGPoint] = []
+            func addMove(_ pt: CGPoint) { lock.lock(); moves.append(pt); lock.unlock() }
+            func addClick(_ pt: CGPoint) { lock.lock(); clicks.append(pt); lock.unlock() }
+        }
+
+        let counter = Counter()
+        let state = AppState()
+        let session = DesktopSession(
+            state: state,
+            config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"]),
+            realtime: NoopTransport(),
+            telemetry: TelemetryLogger(enabledOverride: false),
+            clickActionHook: { pt, _, _, _ in counter.addClick(pt) },
+            moveActionHook: { pt in counter.addMove(pt) },
+            frontmostAppHook: { ("Notes", "com.apple.Notes", 101) },
+            postActionSleepHook: { _ in }
+        )
+
+        let rawWire = "move 320,240\nclick\nstop\n"
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta(rawWire))
+        // Immediately follow with `.assistantTextDone(rawWire)` (exact ResponsesClient SSE sequence)
+        session.dispatchEventForTesting(.assistantTextDone(rawWire))
+        session.dispatchEventForTesting(.responseDone)
+
+        for _ in 0..<40 {
+            if !counter.clicks.isEmpty { break }
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+        try await Task.sleep(nanoseconds: 60_000_000)
+
+        XCTAssertEqual(counter.moves.count, 1, "assistantTextDone must NEVER re-parse when assistantTextDelta already ran")
+        XCTAssertEqual(counter.clicks.count, 1, "click must execute exactly once")
+    }
+
+    @MainActor
+    func testTelemetryLogsRawWireParseErrorAndToolCallArgsWithKeepTextRedaction() async throws {
+        func readEvents(at url: URL) throws -> [[String: Any]] {
+            let text = try String(contentsOf: url, encoding: .utf8)
+            return text.split(separator: "\n").compactMap { line in
+                guard let data = line.data(using: .utf8) else { return nil }
+                return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+            }
+        }
+
+        // 1. keepText == true -> records verbatim raw wire, parse errors, and tool.call raw_line + args + screen_x/y
+        let urlKeep = FileManager.default.temporaryDirectory
+            .appendingPathComponent("skydive-telemetry-keep-\(UUID().uuidString).jsonl")
+        defer { try? FileManager.default.removeItem(at: urlKeep) }
+        let loggerKeep = TelemetryLogger(
+            enabledOverride: true,
+            keepTextOverride: true,
+            saveScreenshotsOverride: false,
+            eventsFileURL: urlKeep
+        )
+        loggerKeep.newTurn(source: "text", prompt: "open notes", frontmostApp: "Finder")
+        loggerKeep.logAssistantRawWire("move 640,360\nclick\n")
+        loggerKeep.logWireParseError(rawLine: "scroll 10.5", error: "Use scrollDY or scrollDY,DX with integer pixels.")
+        loggerKeep.logToolCall(
+            step: 1,
+            tool: "move",
+            ok: true,
+            durationMs: 12.3,
+            frontmostApp: "Finder",
+            screenChanged: false,
+            rawLine: "move 640,360",
+            argsJSON: #"{"kind":"move","x":640,"y":360}"#,
+            screenPoint: CGPoint(x: 640.0, y: 360.0)
+        )
+        loggerKeep.flush()
+
+        let eventsKeep = try readEvents(at: urlKeep)
+        let rawWireEvt = try XCTUnwrap(eventsKeep.first(where: { ($0["name"] as? String) == "assistant.raw_wire" }))
+        XCTAssertEqual(rawWireEvt["raw"] as? String, "move 640,360\nclick\n")
+        XCTAssertEqual(rawWireEvt["chars"] as? Int, 19)
+
+        let parseErrEvt = try XCTUnwrap(eventsKeep.first(where: { ($0["name"] as? String) == "wire.parse_error" }))
+        XCTAssertEqual(parseErrEvt["raw_line"] as? String, "scroll 10.5")
+        XCTAssertEqual(parseErrEvt["error"] as? String, "Use scrollDY or scrollDY,DX with integer pixels.")
+
+        let toolEvt = try XCTUnwrap(eventsKeep.first(where: { ($0["name"] as? String) == "tool.call" }))
+        XCTAssertEqual(toolEvt["raw_line"] as? String, "move 640,360")
+        XCTAssertEqual(toolEvt["args"] as? String, #"{"kind":"move","x":640,"y":360}"#)
+        XCTAssertEqual(toolEvt["screen_x"] as? Double ?? -1, 640.0, accuracy: 0.01)
+        XCTAssertEqual(toolEvt["screen_y"] as? Double ?? -1, 360.0, accuracy: 0.01)
+
+        // 2. keepText == false -> redacts text payloads while preserving numeric metadata & screen coords
+        let urlRedact = FileManager.default.temporaryDirectory
+            .appendingPathComponent("skydive-telemetry-redact-\(UUID().uuidString).jsonl")
+        defer { try? FileManager.default.removeItem(at: urlRedact) }
+        let loggerRedact = TelemetryLogger(
+            enabledOverride: true,
+            keepTextOverride: false,
+            saveScreenshotsOverride: false,
+            eventsFileURL: urlRedact
+        )
+        loggerRedact.logAssistantRawWire("text secret-password\n")
+        loggerRedact.logWireParseError(rawLine: "move bad", error: "Invalid move")
+        loggerRedact.logToolCall(
+            step: 2,
+            tool: "text",
+            ok: true,
+            durationMs: 5.0,
+            rawLine: "text secret-password",
+            argsJSON: #"{"kind":"text","text":"secret-password"}"#,
+            screenPoint: CGPoint(x: 100, y: 200)
+        )
+        loggerRedact.flush()
+
+        let eventsRedact = try readEvents(at: urlRedact)
+        let rawRedact = try XCTUnwrap(eventsRedact.first(where: { ($0["name"] as? String) == "assistant.raw_wire" }))
+        XCTAssertTrue((rawRedact["raw"] as? String)?.hasPrefix("<redacted:") == true)
+        XCTAssertFalse((rawRedact["raw"] as? String)?.contains("secret-password") == true)
+
+        let parseRedact = try XCTUnwrap(eventsRedact.first(where: { ($0["name"] as? String) == "wire.parse_error" }))
+        XCTAssertTrue((parseRedact["raw_line"] as? String)?.hasPrefix("<redacted:") == true)
+
+        let toolRedact = try XCTUnwrap(eventsRedact.first(where: { ($0["name"] as? String) == "tool.call" }))
+        XCTAssertTrue((toolRedact["raw_line"] as? String)?.hasPrefix("<redacted:") == true)
+        XCTAssertTrue((toolRedact["args"] as? String)?.hasPrefix("<redacted:") == true)
+        XCTAssertEqual(toolRedact["screen_x"] as? Double ?? -1, 100.0, accuracy: 0.01)
+        XCTAssertEqual(toolRedact["screen_y"] as? Double ?? -1, 200.0, accuracy: 0.01)
+    }
+}

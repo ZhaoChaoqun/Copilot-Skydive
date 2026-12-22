@@ -138,11 +138,13 @@ final class DrawShapeAndEvalTests: XCTestCase {
     }
 
     func testCanonical33CommandsIncludeVectorAnnotationsAndClear() {
-        XCTAssertTrue(DesktopSession.supportedCommandKinds.contains(.circle))
-        XCTAssertTrue(DesktopSession.supportedCommandKinds.contains(.arc))
-        XCTAssertTrue(DesktopSession.supportedCommandKinds.contains(.platter))
-        XCTAssertTrue(DesktopSession.supportedCommandKinds.contains(.ink))
-        XCTAssertTrue(DesktopSession.supportedCommandKinds.contains(.annotationsClear))
+        let kinds = Set(SkydiveAppEvent.Command.Kind.allCases)
+        XCTAssertEqual(kinds.count, 33)
+        XCTAssertTrue(kinds.contains(.circle))
+        XCTAssertTrue(kinds.contains(.arc))
+        XCTAssertTrue(kinds.contains(.platter))
+        XCTAssertTrue(kinds.contains(.ink))
+        XCTAssertTrue(kinds.contains(.annotationsClear))
         let prompt = SkydiveSystemPrompt.buildSessionPrompt()
         XCTAssertTrue(prompt.contains("circle CX,CY,R"))
         XCTAssertTrue(prompt.contains("arc CX,CY,R,START,END"))

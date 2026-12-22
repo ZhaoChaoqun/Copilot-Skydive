@@ -23,14 +23,27 @@ public enum SkydiveActions {
         blockDockClicks: Bool = false
     ) -> String? {
         if command.kind == .press, let key = command.keyToken {
-            let normalized = key
+            let tokens = key
                 .lowercased()
-                .replacingOccurrences(of: " ", with: "")
-                .replacingOccurrences(of: "command", with: "cmd")
-                .replacingOccurrences(of: "opt", with: "option")
-                .replacingOccurrences(of: "alt", with: "option")
-                .replacingOccurrences(of: "control", with: "ctrl")
-            if blockedShortcutPatterns.contains(normalized) {
+                .split(separator: "+")
+                .map { raw -> String in
+                    let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                    switch t {
+                    case "command", "cmd", "meta", "super": return "cmd"
+                    case "option", "opt", "alt": return "option"
+                    case "control", "ctrl": return "ctrl"
+                    case "escape", "esc": return "esc"
+                    default: return t
+                    }
+                }
+            let normalized = tokens.joined(separator: "+")
+            let normalizedSet = Set(tokens)
+            let isBlocked = blockedShortcutPatterns.contains(normalized) ||
+                blockedShortcutPatterns.contains(where: { pattern in
+                    let patternTokens = Set(pattern.split(separator: "+").map(String.init))
+                    return patternTokens.count == tokens.count && patternTokens == normalizedSet
+                })
+            if isBlocked {
                 return "Shortcut '\(key)' is blocked by safety policy."
             }
         }

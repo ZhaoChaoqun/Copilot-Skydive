@@ -1112,6 +1112,7 @@ public actor ResponsesClient: RealtimeTransport {
     }
 
     public func setInstructions(_ newInstructions: String) {
+        guard newInstructions != conversationWindow.instructions else { return }
         conversationWindow.setInstructions(newInstructions)
         resetServerChain()
     }
