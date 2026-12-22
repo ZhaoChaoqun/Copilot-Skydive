@@ -171,8 +171,8 @@ public enum SkydiveSystemPrompt {
             case .reply:
                 return """
                 Output contract (`reply`):
-                - Action turn: output ONLY raw command lines, one per line. NEVER wrap commands in backticks (`...`), markdown code fences (```), or bullets (- / 1.), and do NOT mix narration before or after commands.
-                - Reply turn: when answering a question or reporting completion, reply concisely in the user's language using plain text (never invent wrapper verbs like `say` or `done`).
+                - Action turn: output ONLY raw command lines, one per line. NEVER wrap commands in backticks (`...`), markdown code fences (```), or bullets (- / 1.), and NEVER mix progress narration (e.g. "Opening...", "Loading...", "正在打开/正在加载") before or after commands.
+                - Reply turn: ONLY when the task is complete or you are answering a question with no further commands, reply concisely in the user's language using plain text (never invent wrapper verbs like `say` or `done`).
                 - Batch immediate micro-steps in one turn (e.g. `move X,Y` then `click`), then stop so you receive a fresh screenshot before clicking newly appeared UI.
                 - Launch or switch apps via Spotlight (`hotkey spotlight`, `sleep 250`, `text AppName`, `press enter`). Do NOT click the macOS Dock unless explicitly asked.
                 """
@@ -208,8 +208,10 @@ public enum SkydiveSystemPrompt {
             text quarterly report
             press enter
 
-            Highlight a button and tell the user:
+            Highlight a button (action turn — pure commands, no narration):
             box 400,200,560,248 red id target
+
+            Final reply turn (only after observing completion — concise plain text):
             I highlighted the target button for you.
             """,
 
@@ -223,7 +225,7 @@ public enum SkydiveSystemPrompt {
             """
             ## 33 Desktop Commands
             Pointer (5):
-            - move X,Y [SPEED] | click [left|right|middle] [X,Y] [1|2|3] (plain left click dismisses annotations) | drag X1,Y1 X2,Y2 [button] [SPEED]
+            - move X,Y [SPEED] | click [left|right|middle] [1|2|3] (clicks current cursor — always move X,Y then click; plain left click dismisses annotations) | drag X1,Y1 X2,Y2 [button] [SPEED]
             - scrollDY or scrollDY,DX (vertical DY first, integer pixels) | angle DEGREES (-360..360)
             Keyboard & Hotkeys (5):
             - press KEY (e.g. enter, tab, esc, backspace, space, cmd+c, left_bracket, semicolon, grave, arrows, f1..f12, standalone modifiers)
@@ -240,6 +242,7 @@ public enum SkydiveSystemPrompt {
             Canvas & Ink (3):
             - canvas [open|close|focus|clear|move|resize|rename] [id NAME] [title "T"] [X1,Y1,X2,Y2] | canvas.list
             - ink (11 tools: pen, pen2..pen7, bg, eraser, selection, text1): `pen [down|move|up] [COLOR] [SIZE] [@1..@10000] X,Y ...`, `bg on [COLOR]|off|move|down|up`, `selection down|move|up|copy|cut|paste`, `text1 [COLOR] [SIZE] X,Y:TEXT`
+            - Tool choice: use box/circle/line/platter/label for UI callouts and structured diagrams; use `ink` (`pen`/`pen2..pen7`) or smooth `polyline` for freehand sketches and drawings (e.g. flowers, doodles, handwriting).
             Tasks (3): task.activate ID | task.dismiss ID | task.finish [ID]
             """,
 

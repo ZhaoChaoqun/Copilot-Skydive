@@ -250,8 +250,12 @@ public struct FloatingLabel: Identifiable, Equatable, Codable, Sendable {
     public var color: String?
     public var fontSize: CGFloat
     public var fontStyle: LabelFontStyle?
+    public var fontName: String?
     public var emphasized: Bool
     public var backing: LabelBackingStyle
+    /// When `true`, `(x, y)` is treated as the label's top-left corner (`label X,Y ... : TEXT` / `ink text1`),
+    /// otherwise centered around `(x, y)`.
+    public var anchorTopLeft: Bool
     /// Optional standalone floating canvas window ID (`nil` = main desktop overlay).
     public var canvasID: String?
     /// PID of the frontmost external app at creation time (`nil` = always visible).
@@ -265,8 +269,10 @@ public struct FloatingLabel: Identifiable, Equatable, Codable, Sendable {
         color: String? = nil,
         fontSize: CGFloat = FloatingLabel.defaultFontSize,
         fontStyle: LabelFontStyle? = nil,
+        fontName: String? = nil,
         emphasized: Bool = false,
         backing: LabelBackingStyle = .off,
+        anchorTopLeft: Bool = false,
         canvasID: String? = nil,
         attachedAppPID: pid_t? = nil
     ) {
@@ -276,10 +282,13 @@ public struct FloatingLabel: Identifiable, Equatable, Codable, Sendable {
         self.y = min(0.96, max(0.02, y))
         self.color = color
         self.fontStyle = fontStyle
+        let trimmedFont = fontName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.fontName = (trimmedFont?.isEmpty == false) ? trimmedFont : nil
         let effectiveSize = fontSize > 0 ? fontSize : (fontStyle?.defaultPointSize ?? Self.defaultFontSize)
         self.fontSize = CGFloat(min(Double(Self.maxFontSize), max(Double(Self.minFontSize), Double(effectiveSize))))
         self.emphasized = emphasized
         self.backing = backing
+        self.anchorTopLeft = anchorTopLeft
         let trimmedCanvas = canvasID?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.canvasID = (trimmedCanvas?.isEmpty == false) ? trimmedCanvas : nil
         self.attachedAppPID = (attachedAppPID ?? 0) > 0 ? attachedAppPID : nil
@@ -336,8 +345,8 @@ public struct FloatingCanvasWindow: Identifiable, Equatable, Codable, Sendable {
         self.screenRect = CGRect(
             x: screenRect.origin.x,
             y: screenRect.origin.y,
-            width: max(260.0, screenRect.width),
-            height: max(200.0, screenRect.height)
+            width: max(200.0, screenRect.width),
+            height: max(100.0, screenRect.height)
         )
     }
 }
@@ -420,8 +429,10 @@ public struct DrawnShapeColor: Equatable, Codable, Sendable {
             return DrawnShapeColor(name: "orange", red: 1.0, green: 0.58, blue: 0.08)
         case "purple", "violet", "indigo", "紫", "紫色":
             return DrawnShapeColor(name: "purple", red: 0.69, green: 0.38, blue: 1.0)
-        case "pink", "magenta", "rose", "粉", "粉色", "粉红":
-            return DrawnShapeColor(name: "pink", red: 1.0, green: 0.28, blue: 0.58)
+        case "pink", "rose", "粉", "粉色", "粉红":
+            return DrawnShapeColor(name: "pink", red: 1.0, green: 0.52, blue: 0.72)
+        case "magenta", "fuchsia", "洋红", "品红":
+            return DrawnShapeColor(name: "magenta", red: 0.90, green: 0.14, blue: 0.56)
         case "white", "白", "白色":
             return DrawnShapeColor(name: "white", red: 1.0, green: 1.0, blue: 1.0)
         case "black", "黑", "黑色":
@@ -1133,8 +1144,10 @@ public enum AnswerStyleResolver {
             return (true, "blue")
         case "purple", "violet", "indigo", "紫", "紫色":
             return (true, "purple")
-        case "pink", "magenta", "rose", "粉", "粉色", "粉红":
+        case "pink", "rose", "粉", "粉色", "粉红":
             return (true, "pink")
+        case "magenta", "fuchsia", "洋红", "品红":
+            return (true, "magenta")
         case "white", "白", "白色":
             return (true, "white")
         case "black", "黑", "黑色":
@@ -1181,7 +1194,8 @@ public enum AnswerStyleResolver {
         case "cyan":   return Color(red: 0.24, green: 0.90, blue: 1.00)
         case "blue":   return Color(red: 0.38, green: 0.74, blue: 1.00)
         case "purple": return Color(red: 0.76, green: 0.54, blue: 1.00)
-        case "pink":   return Color(red: 1.00, green: 0.42, blue: 0.68)
+        case "pink":   return Color(red: 1.00, green: 0.52, blue: 0.72)
+        case "magenta": return Color(red: 0.90, green: 0.14, blue: 0.56)
         case "white":  return Color.white
         case "black":  return Color(red: 0.06, green: 0.07, blue: 0.10)
         default:       return Color.white.opacity(0.96)
@@ -1650,6 +1664,10 @@ public final class AppState: ObservableObject {
     @Published public var floatingLabels: [FloatingLabel] = []
     @Published public var glassPlatters: [GlassPlatter] = []
     @Published public var floatingCanvases: [FloatingCanvasWindow] = []
+    @Published public var inkBackgroundOn: Bool = false
+    @Published public var inkBackgroundColor: DrawnShapeColor? = nil
+    /// Target floating canvas ID when `ink bg on [COLOR]` was invoked while a canvas is active (`nil` = desktop overlay).
+    @Published public var inkBackgroundCanvasID: String? = nil
     @Published public var activeShapeMarquee: ShapeTransformMarquee? = nil
     /// PID of the currently active external macOS application (drives `windowAtAttachment` auto-hide/restore).
     @Published public var activeExternalAppPID: pid_t? = nil
@@ -2158,8 +2176,10 @@ public final class AppState: ObservableObject {
         color: String? = nil,
         size: String? = nil,
         style: String? = nil,
+        fontName: String? = nil,
         emphasized: Bool? = nil,
         backing: LabelBackingStyle? = nil,
+        anchorTopLeft: Bool? = nil,
         canvasID: String? = nil,
         attachedAppPID: pid_t? = nil,
         referenceSize: CGSize? = nil
@@ -2233,8 +2253,13 @@ public final class AppState: ObservableObject {
             if parsedColor.recognized { existing.color = parsedColor.canonical }
             if let parsedStyle { existing.fontStyle = parsedStyle }
             if let parsedSize { existing.fontSize = parsedSize }
+            if let fontName {
+                let trimmedFont = fontName.trimmingCharacters(in: .whitespacesAndNewlines)
+                existing.fontName = trimmedFont.isEmpty ? nil : trimmedFont
+            }
             if let emphasized { existing.emphasized = emphasized }
             if let backing { existing.backing = backing }
+            if let anchorTopLeft { existing.anchorTopLeft = anchorTopLeft }
             if let resolvedCanvas { existing.canvasID = resolvedCanvas }
             if let attachedAppPID, attachedAppPID > 0 { existing.attachedAppPID = attachedAppPID }
             floatingLabels[idx] = existing
@@ -2256,8 +2281,10 @@ public final class AppState: ObservableObject {
             color: parsedColor.recognized ? parsedColor.canonical : nil,
             fontSize: parsedSize ?? parsedStyle?.defaultPointSize ?? FloatingLabel.defaultFontSize,
             fontStyle: parsedStyle,
+            fontName: fontName,
             emphasized: emphasized ?? false,
             backing: backing ?? .off,
+            anchorTopLeft: anchorTopLeft ?? false,
             canvasID: resolvedCanvas,
             attachedAppPID: attachedAppPID
         )
@@ -2486,6 +2513,9 @@ public final class AppState: ObservableObject {
         clearShapesOnly()
         clearFloatingLabels()
         clearGlassPlatters()
+        inkBackgroundOn = false
+        inkBackgroundColor = nil
+        inkBackgroundCanvasID = nil
     }
 
     /// Resets transient canvas overlays, cards, drawn shapes, labels, platters, canvases, and answer state between automated eval cases.

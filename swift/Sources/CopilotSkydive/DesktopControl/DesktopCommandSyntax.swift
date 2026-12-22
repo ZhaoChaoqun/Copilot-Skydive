@@ -289,9 +289,9 @@ public enum DesktopCommandSyntax {
         }
 
         var button: SkydiveAppEvent.MouseButton = .left
-        var point: SkydiveAppEvent.Point? = nil
         var clickCount = 1
         var sawButton = false
+        var sawCount = false
 
         for token in tokens {
             let lower = token.lowercased()
@@ -299,20 +299,18 @@ public enum DesktopCommandSyntax {
                 guard !sawButton else { throw DesktopControlError.invalidMouseButton }
                 button = b
                 sawButton = true
-            } else if let p = parsePoint(token) {
-                guard point == nil else { throw DesktopControlError.invalidCommandArgument("Unexpected coordinate in click.") }
-                if p.isAbsolute, let bounds = pictureBounds, !bounds.contains(x: p.x, y: p.y) {
-                    throw DesktopControlError.absoluteCoordinatesOutOfPicture
-                }
-                point = p
+            } else if parsePoint(token) != nil {
+                throw DesktopControlError.invalidCommandArgument("click does not take coordinates. Use move X,Y then click [left|right|middle].")
             } else if let count = Int(token), (1...3).contains(count) {
+                guard !sawCount else { throw DesktopControlError.invalidMouseButton }
                 clickCount = count
+                sawCount = true
             } else {
                 throw DesktopControlError.invalidMouseButton
             }
         }
 
-        return SkydiveAppEvent.Command(kind: .click, rawLine: rawLine, point: point, button: button, clickCount: clickCount)
+        return SkydiveAppEvent.Command(kind: .click, rawLine: rawLine, point: nil, button: button, clickCount: clickCount)
     }
 
     private static func parseDrag(
@@ -1341,9 +1339,11 @@ public enum DesktopCommandSyntax {
             guard let button = SkydiveAppEvent.MouseButton.parse(buttonStr) else {
                 throw DesktopControlError.invalidMouseButton
             }
-            let pt = extractPoint("point") ?? pointFromDict(obj)
+            if extractPoint("point") != nil || pointFromDict(obj) != nil {
+                throw DesktopControlError.invalidCommandArgument("click does not take coordinates. Use move X,Y then click [left|right|middle].")
+            }
             let count = intVal("count", "clickCount", "click_count") ?? 1
-            return SkydiveAppEvent.Command(kind: .click, point: pt, button: button, clickCount: max(1, min(3, count)))
+            return SkydiveAppEvent.Command(kind: .click, point: nil, button: button, clickCount: max(1, min(3, count)))
 
         case .drag:
             guard let from = extractPoint("from"), let to = extractPoint("to") else {

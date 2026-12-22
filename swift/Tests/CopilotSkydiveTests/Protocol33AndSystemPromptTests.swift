@@ -56,7 +56,7 @@ final class Protocol33AndSystemPromptTests: XCTestCase {
         let replySamples: [(String, SkydiveAppEvent.Command.Kind)] = [
             // Pointer & Mouse (5)
             ("move 320,240 600", .move),
-            ("click right 400,300 2", .click),
+            ("click right 2", .click),
             ("drag 100,100 500,400 left 800", .drag),
             ("scroll -120,40", .scroll),
             ("angle -45.5", .angle),
@@ -166,7 +166,7 @@ final class Protocol33AndSystemPromptTests: XCTestCase {
     func testAll33CommandsParsedInAppActionJSON() throws {
         let jsonObjects: [([String: Any], SkydiveAppEvent.Command.Kind)] = [
             (["command": "move", "point": ["x": 200, "y": 150], "speed": "deliberate"], .move),
-            (["command": "click", "button": "middle", "x": 300, "y": 250, "count": 2], .click),
+            (["command": "click", "button": "middle", "count": 2], .click),
             (["command": "drag", "from": ["x": 50, "y": 50], "to": ["x": 400, "y": 350], "button": "left", "speed": 700], .drag),
             (["command": "scroll", "dy": -60, "dx": 15], .scroll),
             (["command": "angle", "degrees": 90], .angle),

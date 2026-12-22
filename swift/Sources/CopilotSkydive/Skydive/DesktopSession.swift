@@ -154,14 +154,127 @@ public final class DesktopSession {
         }
     }
 
-    /// Returns `true` when `current` is an intermediate pointer `move` immediately followed by
-    /// a `click` or `hold` in the same command batch, allowing us to skip a redundant intermediate screenshot.
+    /// Returns `true` when `current` is an intermediate step whose post-action screenshot would be
+    /// redundant or stale:
+    /// 1. `move` immediately followed by `click` or `hold` in the same batch;
+    /// 2. any observation-requiring UI action immediately followed by `sleep` or `wait` (since a fresh
+    ///    post-sleep/post-wait frame will be captured after the wait settles).
     public nonisolated static func shouldSkipIntermediateCapture(
         current: SkydiveAppEvent.Command,
         next: SkydiveAppEvent.Command?
     ) -> Bool {
-        guard current.kind == .move, let next else { return false }
-        return next.kind == .click || next.kind == .hold
+        guard let next else { return false }
+        if current.kind == .move && (next.kind == .click || next.kind == .hold) {
+            return true
+        }
+        if (next.kind == .sleep || next.kind == .wait),
+           observationRequiringCommands.contains(current.kind),
+           current.kind != .sleep && current.kind != .wait && current.kind != .inspect && current.kind != .canvasList {
+            return true
+        }
+        return false
+    }
+
+    /// 100% generic, app-agnostic early-exit detector for long `sleep` waits (`>= 500ms`).
+    /// Uses only two universal OS/visual signals — frontmost application PID transitions and
+    /// 32x20 grayscale luma thumbnail MAD from the live 15 fps `SCStream` buffer — with zero
+    /// per-app special cases:
+    /// - Static / standard apps: exits as soon as a foreground PID switch or macro visual jump
+    ///   (`baselineMAD >= 8.0`) is followed by 2 consecutive quiet frames (`interFrameMAD <= 2.2`).
+    /// - Continuous-motion apps (live camera preview, video players, animations): once an OS
+    ///   foreground app switch or macro visual jump has occurred and inter-frame deltas remain in
+    ///   a bounded steady-motion band (not a full-window layout flash) for 3–4 consecutive polls
+    ///   after a brief grace period, exits early instead of blocking for the full sleep duration.
+    public struct EarlyExitWaitDetector: Sendable {
+        public static let activationThresholdMs: Double = 500.0
+        public static let pollIntervalMs: Double = 100.0
+        public static let minFloorMs: Double = 200.0
+        public static let macroJumpThreshold: Double = 8.0
+        public static let settleThreshold: Double = 2.2
+        public static let steadyMotionCeiling: Double = 18.0
+        public static let noSwitchSteadyMotionCeiling: Double = 14.0
+
+        private let baselinePID: pid_t?
+        private let baselineThumb: [UInt8]?
+        private var previousThumb: [UInt8]?
+        private var appSwitchElapsedMs: Double?
+        private var macroJumpElapsedMs: Double?
+        private var consecutiveQuietFrames: Int = 0
+        private var consecutiveSteadyFrames: Int = 0
+
+        public init(baselinePID: pid_t?, baselineThumb: [UInt8]?) {
+            self.baselinePID = baselinePID
+            self.baselineThumb = baselineThumb
+            self.previousThumb = baselineThumb
+        }
+
+        public mutating func observe(
+            elapsedMs: Double,
+            currentPID: pid_t?,
+            currentThumb: [UInt8]?
+        ) -> Bool {
+            if let basePID = baselinePID, let curPID = currentPID, curPID != basePID, appSwitchElapsedMs == nil {
+                appSwitchElapsedMs = elapsedMs
+            }
+
+            var interFrameMAD: Double? = nil
+            if let cur = currentThumb {
+                if let base = baselineThumb, macroJumpElapsedMs == nil {
+                    let baseMAD = ScreenCaptureManager.thumbnailMAD(cur, base)
+                    if baseMAD >= Self.macroJumpThreshold {
+                        macroJumpElapsedMs = elapsedMs
+                    }
+                }
+                if let prev = previousThumb {
+                    let delta = ScreenCaptureManager.thumbnailMAD(cur, prev)
+                    interFrameMAD = delta
+                    if delta <= Self.settleThreshold {
+                        consecutiveQuietFrames += 1
+                    } else {
+                        consecutiveQuietFrames = 0
+                    }
+                    if delta <= Self.steadyMotionCeiling {
+                        consecutiveSteadyFrames += 1
+                    } else {
+                        consecutiveSteadyFrames = 0
+                    }
+                }
+                previousThumb = cur
+            }
+
+            guard elapsedMs >= Self.minFloorMs else { return false }
+
+            let hasMacroEvent = (appSwitchElapsedMs != nil || macroJumpElapsedMs != nil)
+            guard hasMacroEvent else { return false }
+
+            // Path 1: Static / standard UI settled after transition (2 consecutive quiet frames).
+            if consecutiveQuietFrames >= 2 {
+                return true
+            }
+
+            // Path 2: Foreground app switched + live/continuous-motion surface (e.g. camera, video, animation)
+            // where pixels keep changing smoothly after the new window is up.
+            if let switchAt = appSwitchElapsedMs {
+                let sinceSwitch = elapsedMs - switchAt
+                if sinceSwitch >= 400.0 && (macroJumpElapsedMs != nil || sinceSwitch >= 600.0) {
+                    if currentThumb == nil || consecutiveSteadyFrames >= 3 {
+                        return true
+                    }
+                }
+            }
+
+            // Path 3: Same-app macro visual jump (e.g. in-app video/modal/tab transition) followed by
+            // sustained bounded motion for >= 400ms.
+            if let jumpAt = macroJumpElapsedMs,
+               elapsedMs - jumpAt >= 400.0,
+               let delta = interFrameMAD,
+               delta <= Self.noSwitchSteadyMotionCeiling,
+               consecutiveSteadyFrames >= 4 {
+                return true
+            }
+
+            return false
+        }
     }
 
     public nonisolated static func selectBatchScreenshots(
@@ -508,6 +621,9 @@ public final class DesktopSession {
                 return .desktop
             }()
             let summary = try self.drawingOverlay.apply(command: command, target: target)
+            if command.kind == .annotationsClear && target == .desktop {
+                self.inkLayer.reset()
+            }
             Task { @MainActor [weak self] in
                 self?.syncDrawingOverlayToAppState()
             }
@@ -605,9 +721,59 @@ public final class DesktopSession {
 
         if let sleepOverride = env.postActionSleep {
             delegates.sleepAsync = sleepOverride
+        } else {
+            delegates.sleepAsync = { nanoseconds in
+                await Self.performAdaptiveSleep(nanoseconds: nanoseconds)
+            }
         }
 
         commandExecutor.delegates = delegates
+    }
+
+    /// Adaptive app-agnostic sleep used by `CommandExecutor` for `sleep` commands:
+    /// - Sleeps verbatim for micro-waits (`< 500ms`) so quick animations/focus settle completely.
+    /// - For longer waits (`>= 500ms`), polls `EarlyExitWaitDetector` every 100ms using only
+    ///   frontmost PID + live `SCStream` 32x20 luma thumbnails so finished transitions return early
+    ///   while never exceeding the requested sleep budget.
+    private nonisolated static func performAdaptiveSleep(nanoseconds: UInt64) async {
+        let requestedMs = Double(nanoseconds) / 1_000_000.0
+        guard requestedMs >= EarlyExitWaitDetector.activationThresholdMs else {
+            if nanoseconds > 0 {
+                try? await Task.sleep(nanoseconds: nanoseconds)
+            }
+            return
+        }
+
+        let start = CFAbsoluteTimeGetCurrent()
+        let basePID = await MainActor.run {
+            NSWorkspace.shared.frontmostApplication?.processIdentifier
+        }
+        let baseThumb = ScreenCaptureManager.shared.latestStreamThumbnail()
+        var detector = EarlyExitWaitDetector(baselinePID: basePID, baselineThumb: baseThumb)
+        let pollNs = UInt64(EarlyExitWaitDetector.pollIntervalMs * 1_000_000.0)
+
+        while !Task.isCancelled {
+            let elapsedMs = (CFAbsoluteTimeGetCurrent() - start) * 1000.0
+            let remainingMs = requestedMs - elapsedMs
+            if remainingMs <= 1.0 {
+                break
+            }
+            let stepNs = min(pollNs, UInt64(remainingMs * 1_000_000.0))
+            try? await Task.sleep(nanoseconds: stepNs)
+            guard !Task.isCancelled else { break }
+
+            let nowElapsedMs = (CFAbsoluteTimeGetCurrent() - start) * 1000.0
+            if nowElapsedMs >= requestedMs {
+                break
+            }
+            let curPID = await MainActor.run {
+                NSWorkspace.shared.frontmostApplication?.processIdentifier
+            }
+            let curThumb = ScreenCaptureManager.shared.latestStreamThumbnail()
+            if detector.observe(elapsedMs: nowElapsedMs, currentPID: curPID, currentThumb: curThumb) {
+                break
+            }
+        }
     }
 
     // MARK: - Public Lifecycle & Interaction API
@@ -862,6 +1028,7 @@ public final class DesktopSession {
     // MARK: - Turn Execution Pipeline
 
     private func interruptActiveTurnSilently() {
+        let wasActive = hasActiveTurn
         activeTurnTask?.cancel()
         activeTurnTask = nil
         commandRunnerTask?.cancel()
@@ -869,6 +1036,10 @@ public final class DesktopSession {
         pendingCommands.removeAll()
         _ = commandExecutor.releaseAllHeldInputs()
         responseInFlight = false
+        hasActiveTurn = false
+        if wasActive {
+            telemetry.finishTurn(status: "interrupted", interrupted: true)
+        }
     }
 
     private func wireRealtimeEvents() async {
@@ -1230,17 +1401,25 @@ public final class DesktopSession {
                 var postScreenshotName: String? = nil
                 let nextPendingCommand = pendingCommands.first?.command
                 let skipIntermediateCapture = Self.shouldSkipIntermediateCapture(current: cmd, next: nextPendingCommand)
-                if Self.observationRequiringCommands.contains(cmd.kind),
-                   cmd.kind != .sleep && cmd.kind != .wait && cmd.kind != .inspect && cmd.kind != .canvasList,
-                   !skipIntermediateCapture {
-                    let settleNs = Self.fastPostActionSettleNs
-                    if let customSleep = env.postActionSleep {
-                        await customSleep(settleNs)
-                    } else {
-                        try? await Task.sleep(nanoseconds: settleNs)
+                let isBatchEndWait = (cmd.kind == .sleep || cmd.kind == .wait) && nextPendingCommand == nil
+                let shouldCapturePostFrame =
+                    isBatchEndWait ||
+                    (Self.observationRequiringCommands.contains(cmd.kind)
+                        && cmd.kind != .sleep && cmd.kind != .wait && cmd.kind != .inspect && cmd.kind != .canvasList
+                        && !skipIntermediateCapture)
+                if shouldCapturePostFrame {
+                    if !isBatchEndWait {
+                        let settleNs = Self.fastPostActionSettleNs
+                        if let customSleep = env.postActionSleep {
+                            await customSleep(settleNs)
+                        } else {
+                            try? await Task.sleep(nanoseconds: settleNs)
+                        }
                     }
                     let postFrame = await captureLatestFrame(forceFresh: true)
                     if let postFrame {
+                        updateCoordinateSpace(from: postFrame)
+                        lastFrameMonotonicSeconds = ProcessInfo.processInfo.systemUptime
                         let changed: Bool
                         if let lumaOverride = env.lumaChanged {
                             changed = await lumaOverride()
@@ -1530,14 +1709,17 @@ public final class DesktopSession {
         guard epoch == turnEpoch else { return }
 
         var attachments = Self.selectBatchScreenshots(replyState.batchScreenshots)
-        if attachments.isEmpty {
+        let lastExecuted = replyState.executedCommands.last
+        let needsPostWaitFreshFrame = (lastExecuted == .sleep || lastExecuted == .wait)
+            && replyState.batchScreenshots.last?.commandKind != lastExecuted
+        if attachments.isEmpty || needsPostWaitFreshFrame {
             let frame = await captureLatestFrame(forceFresh: true)
             guard epoch == turnEpoch else { return }
             if let frame {
                 updateCoordinateSpace(from: frame)
                 await syncTransportPictureGeometryIfNeeded(from: frame)
                 lastFrameMonotonicSeconds = ProcessInfo.processInfo.systemUptime
-                let actionLabel = replyState.executedCommands.last?.rawValue ?? "continuation"
+                let actionLabel = lastExecuted?.rawValue ?? "continuation"
                 _ = telemetry.saveScreenshot(frame.jpegData, step: stepCount, action: actionLabel)
                 attachments = [ScreenImageAttachment(jpegData: frame.jpegData)]
             }
@@ -1771,6 +1953,9 @@ public final class DesktopSession {
         let scaleX = CGFloat(space.scaleX)
         let scaleY = CGFloat(space.scaleY)
         let allByTarget = drawingOverlay.allTargetsAndDrawings()
+        let canvasesByID = Dictionary(
+            uniqueKeysWithValues: canvasWindows.listCanvases().map { ($0.id.lowercased(), $0) }
+        )
 
         state.clearShapesOnly()
         state.clearFloatingLabels()
@@ -1793,13 +1978,16 @@ public final class DesktopSession {
                                 height: r.height * scaleY
                             )
                         )
+                        let effectiveFillOpacity: CGFloat = d.kind == .fill
+                            ? 0.85
+                            : (d.fillColor != nil ? 0.45 : 0.0)
                         state.addShape(DrawnShape(
                             kind: .rect,
                             color: DrawnShapeColor.parse(d.strokeColor ?? d.fillColor),
                             fillColor: d.fillColor.map { DrawnShapeColor.parse($0) },
                             hasStroke: d.kind != .fill || d.strokeColor != nil,
                             lineWidth: d.lineWidth,
-                            fillOpacity: d.kind == .fill ? 0.35 : (d.fillColor != nil ? 0.16 : 0.0),
+                            fillOpacity: effectiveFillOpacity,
                             rect: screenRect,
                             shapeID: d.id,
                             canvasID: canvasID
@@ -1807,13 +1995,15 @@ public final class DesktopSession {
                     }
 
                 case .line:
-                    if d.points.count >= 2 {
+                    let start = d.startPoint ?? d.points.first
+                    let end = d.endPoint ?? (d.points.count >= 2 ? d.points[1] : nil)
+                    if let start, let end {
                         state.addShape(DrawnShape(
                             kind: .line,
                             color: DrawnShapeColor.parse(d.strokeColor),
                             lineWidth: d.lineWidth,
-                            startPoint: picturePointToScreen(d.points[0], in: space),
-                            endPoint: picturePointToScreen(d.points[1], in: space),
+                            startPoint: picturePointToScreen(start, in: space),
+                            endPoint: picturePointToScreen(end, in: space),
                             shapeID: d.id,
                             canvasID: canvasID
                         ))
@@ -1821,11 +2011,14 @@ public final class DesktopSession {
 
                 case .circle:
                     if let c = d.center, let r = d.radius {
+                        let hasFill = d.fillColor != nil
                         state.addShape(DrawnShape(
                             kind: .circle,
                             color: DrawnShapeColor.parse(d.strokeColor ?? d.fillColor),
                             fillColor: d.fillColor.map { DrawnShapeColor.parse($0) },
+                            hasStroke: d.strokeColor != nil || !hasFill,
                             lineWidth: d.lineWidth,
+                            fillOpacity: hasFill ? 0.55 : 0.0,
                             center: picturePointToScreen(c, in: space),
                             radius: r * scaleX,
                             shapeID: d.id,
@@ -1869,59 +2062,157 @@ public final class DesktopSession {
                                 height: r.height * scaleY
                             )
                         )
+                        let tintSource = d.tintColor ?? d.fillColor
                         state.upsertGlassPlatter(
                             id: d.id,
                             screenRect: screenRect,
-                            tint: d.fillColor.map { DrawnShapeColor.parse($0) },
+                            tint: tintSource.map { DrawnShapeColor.parse($0) },
                             cornerRadius: d.cornerRadius,
                             canvasID: canvasID
                         )
                     }
 
                 case .label:
-                    if let p = d.points.first, let txt = d.text {
+                    if let p = d.rect?.origin ?? d.points.first, let txt = d.text {
+                        let normX: Double
+                        let normY: Double
+                        if let cid = canvasID?.lowercased(),
+                           let cf = canvasesByID[cid]?.frame,
+                           cf.width > 0, cf.height > 0 {
+                            normX = min(1.0, max(0.0, Double((p.x - cf.minX) / cf.width)))
+                            normY = min(1.0, max(0.0, Double((p.y - cf.minY) / cf.height)))
+                        } else {
+                            normX = min(1.0, max(0.0, Double(p.x / picW)))
+                            normY = min(1.0, max(0.0, Double(p.y / picH)))
+                        }
                         state.upsertFloatingLabel(
                             id: d.id,
                             text: txt,
-                            x: Double(p.x / picW),
-                            y: Double(p.y / picH),
-                            color: d.strokeColor,
-                            size: d.textStyle.map { String(Int($0.fontSize)) },
+                            x: normX,
+                            y: normY,
+                            color: d.textStyle?.colorName ?? d.strokeColor,
+                            size: d.textStyle.map { String(Int($0.fontSize.rounded())) },
                             style: d.textStyle?.styleName,
+                            fontName: d.textStyle?.fontName,
                             emphasized: d.textStyle?.emphasized,
                             backing: .off,
+                            anchorTopLeft: true,
                             canvasID: canvasID
                         )
                     }
                 }
             }
         }
+
+        // Re-sync active ink strokes/texts/background so drawing refreshes never wipe ink content.
+        syncInkLayerToAppState()
     }
 
     private func syncCanvasWindowsToAppState() {
+        let space = commandExecutor.coordinateSpace
+        let scaleX = CGFloat(space.scaleX)
+        let scaleY = CGFloat(space.scaleY)
         let active = canvasWindows.listCanvases()
         let activeIDs = Set(active.map(\.id))
         for existing in state.floatingCanvases where !activeIDs.contains(existing.id) {
             _ = state.closeFloatingCanvas(id: existing.id)
         }
         for c in active {
-            state.openFloatingCanvas(id: c.id, title: c.title, screenRect: c.frame)
+            let screenRect = CGRect(
+                origin: picturePointToScreen(c.frame.origin, in: space),
+                size: CGSize(
+                    width: c.frame.width * scaleX,
+                    height: c.frame.height * scaleY
+                )
+            )
+            state.openFloatingCanvas(id: c.id, title: c.title, screenRect: screenRect)
         }
     }
 
     private func syncInkLayerToAppState() {
         let space = commandExecutor.coordinateSpace
+        let picW = CGFloat(max(1, space.frameWidth))
+        let picH = CGFloat(max(1, space.frameHeight))
+        let activeCanvases = canvasWindows.listCanvases()
+        let focusedCanvas = canvasWindows.activeCanvas() ?? activeCanvases.last
+
+        // 1. Sync `ink bg` state (targets active canvas when one is open, else desktop overlay).
+        state.inkBackgroundOn = inkLayer.background.isOn
+        state.inkBackgroundColor = inkLayer.background.color.map { DrawnShapeColor.parse($0) }
+        state.inkBackgroundCanvasID = inkLayer.background.isOn ? focusedCanvas?.id : nil
+
+        // Helper: resolve which open canvas (if any) contains a picture-space point or bounds.
+        func canvasContaining(rect: CGRect) -> DesktopCanvasWindows.Canvas? {
+            if let focused = focusedCanvas, focused.frame.intersects(rect) {
+                return focused
+            }
+            return activeCanvases.last { $0.frame.intersects(rect) }
+        }
+        func canvasContaining(point: CGPoint) -> DesktopCanvasWindows.Canvas? {
+            if let focused = focusedCanvas, focused.frame.contains(point) {
+                return focused
+            }
+            return activeCanvases.last { $0.frame.contains(point) }
+        }
+
+        // 2. Sync ink strokes (remove erased/cut/reset strokes, upsert active ones).
+        let liveStrokeIDs = Set(
+            inkLayer.strokes
+                .filter { $0.points.count >= 2 }
+                .map { "ink_\($0.id.uuidString.prefix(8).lowercased())" }
+        )
+        state.drawnShapes.removeAll { shape in
+            guard let sid = shape.shapeID, sid.hasPrefix("ink_") else { return false }
+            return !liveStrokeIDs.contains(sid)
+        }
         for stroke in inkLayer.strokes where stroke.points.count >= 2 {
             let idKey = "ink_\(stroke.id.uuidString.prefix(8).lowercased())"
+            let targetCanvas = canvasContaining(rect: stroke.boundingRect)
             if !state.drawnShapes.contains(where: { $0.shapeID == idKey }) {
                 state.addShape(DrawnShape(
                     kind: .pen,
                     color: DrawnShapeColor.parse(stroke.color),
                     lineWidth: stroke.lineWidth,
                     points: stroke.points.map { picturePointToScreen($0, in: space) },
-                    shapeID: idKey
+                    shapeID: idKey,
+                    canvasID: targetCanvas?.id
                 ))
             }
+        }
+
+        // 3. Sync `ink text1` entries as FloatingLabels.
+        let liveTextIDs = Set(
+            inkLayer.texts.map { "ink_text_\($0.id.uuidString.prefix(8).lowercased())" }
+        )
+        state.floatingLabels.removeAll { label in
+            label.id.hasPrefix("ink_text_") && !liveTextIDs.contains(label.id)
+        }
+        for entry in inkLayer.texts {
+            let idKey = "ink_text_\(entry.id.uuidString.prefix(8).lowercased())"
+            let targetCanvas = canvasContaining(point: entry.anchor)
+            let normX: Double
+            let normY: Double
+            if let cf = targetCanvas?.frame, cf.width > 0, cf.height > 0 {
+                normX = min(1.0, max(0.0, Double((entry.anchor.x - cf.minX) / cf.width)))
+                normY = min(1.0, max(0.0, Double((entry.anchor.y - cf.minY) / cf.height)))
+            } else {
+                normX = min(1.0, max(0.0, Double(entry.anchor.x / picW)))
+                normY = min(1.0, max(0.0, Double(entry.anchor.y / picH)))
+            }
+            state.upsertFloatingLabel(
+                id: idKey,
+                text: entry.text,
+                x: normX,
+                y: normY,
+                color: entry.color,
+                size: entry.fontSize.map { String(Int($0.rounded())) },
+                style: nil,
+                fontName: nil,
+                emphasized: nil,
+                backing: .off,
+                anchorTopLeft: true,
+                canvasID: targetCanvas?.id
+            )
         }
     }
 
