@@ -34,21 +34,43 @@ private struct AgentPointerArrowShape: Shape {
     }
 }
 
-// MARK: - Velocity-Driven Pointer Tilt State
+// MARK: - Click Press-Scale Bounce State
 
 @MainActor
 private final class AgentCursorMotionModel: ObservableObject {
-    @Published var tiltDegrees: Double = 0.0
+    static let pressedScale: CGFloat = 0.82
+    static let restScale: CGFloat = 1.0
+    static let releaseDelayNs: UInt64 = 35_000_000
 
-    func updateTilt(_ degrees: Double) {
-        if abs(degrees - tiltDegrees) > 0.12 {
-            tiltDegrees = degrees
+    @Published private(set) var pressScale: CGFloat = AgentCursorMotionModel.restScale
+    @Published private(set) var clickGlowOpacity: Double = 0.0
+
+    private var bounceTask: Task<Void, Never>?
+
+    func triggerClickBounce() {
+        bounceTask?.cancel()
+        // Instant down-press on the exact click frame; rebounds elastically in ~130ms
+        pressScale = Self.pressedScale
+        clickGlowOpacity = 0.90
+
+        bounceTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: Self.releaseDelayNs)
+            guard !Task.isCancelled, let self else { return }
+            withAnimation(.spring(response: 0.13, dampingFraction: 0.58)) {
+                self.pressScale = Self.restScale
+                self.clickGlowOpacity = 0.0
+            }
         }
     }
 
     func reset() {
-        if tiltDegrees != 0.0 {
-            tiltDegrees = 0.0
+        bounceTask?.cancel()
+        bounceTask = nil
+        if pressScale != Self.restScale {
+            pressScale = Self.restScale
+        }
+        if clickGlowOpacity != 0.0 {
+            clickGlowOpacity = 0.0
         }
     }
 }
@@ -117,41 +139,42 @@ private struct AgentCursorContentView: View {
                 )
         }
         .frame(width: 22, height: 26)
-        .rotationEffect(.degrees(motion.tiltDegrees), anchor: .topLeading)
+        .scaleEffect(motion.pressScale, anchor: .topLeading)
         .shadow(color: Color.black.opacity(0.26), radius: 2.5, x: 0, y: 1.5)
         .shadow(color: Color.black.opacity(0.20), radius: 7, x: 0, y: 4)
-        .shadow(color: Color(red: 0.14, green: 0.68, blue: 0.98).opacity(0.28), radius: 6, x: 0, y: 1)
+        .shadow(
+            color: Color(red: 0.14, green: 0.68, blue: 0.98).opacity(0.28 + motion.clickGlowOpacity * 0.44),
+            radius: 6 + CGFloat(motion.clickGlowOpacity) * 4,
+            x: 0,
+            y: 1
+        )
     }
 }
 
 // MARK: - Public AgentCursorPanelController
 
-/// Manages the floating, click-through agent cursor overlay with 60Hz spring-damped motion.
+/// Manages the floating, click-through agent cursor overlay with 0ms instant hotspot snap
+/// and same-frame click press-scale bounce feedback.
 @MainActor
 public final class AgentCursorPanelController {
     internal static let panelSize = CGSize(width: 56, height: 64)
     private static let tipOffset = CGPoint(x: 14, y: 14)
-
-    // Spring-damper physics constants (critically damped glide with crisp settle)
-    private static let springStiffness: CGFloat = 260.0
-    private static let springDamping: CGFloat = 29.0
-    private static let frameInterval: TimeInterval = 1.0 / 60.0
 
     private let state: AppState
     private let motion: AgentCursorMotionModel
     private let panel: NSPanel
     private var cancellables: Set<AnyCancellable> = []
 
-    private nonisolated(unsafe) var motionTimer: Timer?
     private var isVisible: Bool = false
     private var currentTipPoint: CGPoint
-    private var targetTipPoint: CGPoint
-    private var velocity: CGPoint = .zero
 
     /// Reflects whether the floating agent cursor is currently visible (driven by `state.agentCursorVisible`).
-    public var isPanelVisible: Bool { isVisible || (panel.isVisible && panel.alphaValue > 0.01) }
+    public var isPanelVisible: Bool { isVisible }
     internal var panelAlphaValue: CGFloat { panel.alphaValue }
     internal var panelFrameSize: CGSize { panel.frame.size }
+    internal var panelFrameOrigin: NSPoint { panel.frame.origin }
+    internal var currentPressScale: CGFloat { motion.pressScale }
+    internal var currentClickGlowOpacity: Double { motion.clickGlowOpacity }
 
     @MainActor
     public init(state: AppState) {
@@ -161,7 +184,6 @@ public final class AgentCursorPanelController {
 
         let initialTip = cgPointToAppKit(state.agentCursorTarget)
         self.currentTipPoint = initialTip
-        self.targetTipPoint = initialTip
 
         let initialOrigin = Self.panelOrigin(forAppKitTip: initialTip)
         let panel = AgentCursorPanel(
@@ -198,40 +220,24 @@ public final class AgentCursorPanelController {
         bindState()
     }
 
-    deinit {
-        motionTimer?.invalidate()
-    }
-
     @MainActor
     public func show() {
-        let wasVisible = isVisible
         isVisible = true
-
-        if !wasVisible {
-            // Sync to the latest target position before revealing
-            let latestTarget = cgPointToAppKit(state.agentCursorTarget)
-            targetTipPoint = latestTarget
-            currentTipPoint = latestTarget
-            velocity = .zero
-            motion.reset()
-            panel.setFrameOrigin(Self.panelOrigin(forAppKitTip: currentTipPoint))
-        }
-
+        let latestTarget = cgPointToAppKit(state.agentCursorTarget)
+        currentTipPoint = latestTarget
+        panel.setFrameOrigin(Self.panelOrigin(forAppKitTip: currentTipPoint))
         panel.orderFrontRegardless()
         NSAnimationContext.runAnimationGroup { context in
-            context.duration = 0.18
-            context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            context.duration = 0.0
             panel.animator().alphaValue = 1.0
         }
-
-        startMotionTimerIfNeeded()
+        panel.alphaValue = 1.0
     }
 
     @MainActor
     public func hide() {
         let wasVisible = isVisible
         isVisible = false
-        stopMotionTimer()
         motion.reset()
 
         guard wasVisible || panel.isVisible else {
@@ -240,7 +246,7 @@ public final class AgentCursorPanelController {
         }
 
         NSAnimationContext.runAnimationGroup({ context in
-            context.duration = 0.16
+            context.duration = 0.14
             context.timingFunction = CAMediaTimingFunction(name: .easeIn)
             panel.animator().alphaValue = 0.0
         }, completionHandler: { [weak self] in
@@ -259,11 +265,15 @@ public final class AgentCursorPanelController {
             .sink { [weak self] cgTarget in
                 guard let self else { return }
                 let appKitTarget = cgPointToAppKit(cgTarget)
-                self.targetTipPoint = appKitTarget
-                if !self.isVisible {
-                    self.currentTipPoint = appKitTarget
-                    self.velocity = .zero
-                }
+                self.currentTipPoint = appKitTarget
+                self.panel.setFrameOrigin(Self.panelOrigin(forAppKitTip: appKitTarget))
+            }
+            .store(in: &cancellables)
+
+        state.$agentCursorClickPulse
+            .dropFirst()
+            .sink { [weak self] _ in
+                self?.motion.triggerClickBounce()
             }
             .store(in: &cancellables)
 
@@ -280,69 +290,9 @@ public final class AgentCursorPanelController {
             .store(in: &cancellables)
     }
 
-    // MARK: - 60Hz Spring-Damped Motion
-
-    @MainActor
-    private func startMotionTimerIfNeeded() {
-        guard motionTimer == nil else { return }
-        let timer = Timer(timeInterval: Self.frameInterval, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated {
-                self?.stepSpringMotion()
-            }
-        }
-        RunLoop.main.add(timer, forMode: .common)
-        motionTimer = timer
-    }
-
-    @MainActor
-    private func stopMotionTimer() {
-        motionTimer?.invalidate()
-        motionTimer = nil
-    }
-
-    @MainActor
-    private func stepSpringMotion() {
-        guard isVisible else {
-            stopMotionTimer()
-            return
-        }
-
-        let dx = targetTipPoint.x - currentTipPoint.x
-        let dy = targetTipPoint.y - currentTipPoint.y
-        let distance = hypot(dx, dy)
-        let speed = hypot(velocity.x, velocity.y)
-
-        if distance < 0.25 && speed < 0.5 {
-            if currentTipPoint != targetTipPoint {
-                currentTipPoint = targetTipPoint
-                velocity = .zero
-                panel.setFrameOrigin(Self.panelOrigin(forAppKitTip: currentTipPoint))
-            }
-            motion.reset()
-            return
-        }
-
-        let dt = CGFloat(Self.frameInterval)
-        let ax = Self.springStiffness * dx - Self.springDamping * velocity.x
-        let ay = Self.springStiffness * dy - Self.springDamping * velocity.y
-
-        velocity.x += ax * dt
-        velocity.y += ay * dt
-
-        currentTipPoint.x += velocity.x * dt
-        currentTipPoint.y += velocity.y * dt
-
-        // Subtle aerodynamic tilt anchored at exact (0, 0) tip hotspot during glides
-        let rawTilt = Double(velocity.x) * 0.0075
-        let clampedTilt = max(-7.0, min(7.0, rawTilt))
-        motion.updateTilt(clampedTilt)
-
-        panel.setFrameOrigin(Self.panelOrigin(forAppKitTip: currentTipPoint))
-    }
-
     /// Computes AppKit bottom-left panel origin so the arrow tip at `tipOffset` from top-left
     /// lands precisely on `appKitTip`.
-    private static func panelOrigin(forAppKitTip appKitTip: CGPoint) -> NSPoint {
+    internal static func panelOrigin(forAppKitTip appKitTip: CGPoint) -> NSPoint {
         NSPoint(
             x: appKitTip.x - tipOffset.x,
             y: appKitTip.y - (panelSize.height - tipOffset.y)

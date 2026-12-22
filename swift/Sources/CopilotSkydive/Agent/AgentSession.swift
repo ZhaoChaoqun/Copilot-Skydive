@@ -2476,10 +2476,6 @@ public final class AgentSession {
                     await clickHook(screenPoint, button, count, mods)
                 } else {
                     let savedCursor = DesktopActions.currentCursor()
-                    state.agentCursorVisible = true
-                    state.agentActionLabel = clickLabel
-                    state.agentCursorTarget = screenPoint
-
                     if Task.isCancelled || self.turnEpoch != epoch { return }
                     if guardObj.checkInterrupted() {
                         resultDict = [
@@ -2491,7 +2487,11 @@ public final class AgentSession {
                     }
 
                     await enforceExternalAppFocusBeforeMutation()
+                    if Task.isCancelled || self.turnEpoch != epoch { return }
 
+                    state.agentActionLabel = clickLabel
+                    state.agentCursorTarget = screenPoint
+                    state.agentCursorVisible = true
                     state.triggerClickRipple(at: screenPoint)
                     GlassChimes.shared.play(.click)
                     let clickedOK = await DesktopActions.clickAsync(

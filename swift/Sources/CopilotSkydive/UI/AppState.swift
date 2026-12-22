@@ -1077,6 +1077,7 @@ public final class AppState: ObservableObject {
     // Independent Agent Cursor overlay
     @Published public var agentCursorVisible: Bool = false
     @Published public var agentCursorTarget: CGPoint = CGPoint(x: 640, y: 400)
+    @Published public var agentCursorClickPulse: UInt64 = 0
     @Published public var agentActionLabel: String? = nil
 
     // Notes & Permissions
@@ -1130,6 +1131,7 @@ public final class AppState: ObservableObject {
     }
 
     public func triggerClickRipple(at point: CGPoint) {
+        agentCursorClickPulse &+= 1
         let ripple = ClickRipple(screenPoint: point)
         clickRipples.append(ripple)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) { [weak self] in
