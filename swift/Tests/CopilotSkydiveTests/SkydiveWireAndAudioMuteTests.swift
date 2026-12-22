@@ -836,17 +836,23 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         XCTAssertFalse(wireSpec.contains("clear_highlights"))
         XCTAssertFalse(wireSpec.contains("write_clipboard"))
 
-        // Two-state turn contract, unified pixel coords, anti-meddling, and compact <= 2400 prompt ceiling
+        // Two-state turn contract, unified pixel coords, anti-meddling, zero track=face, and compact <= 2850 prompt ceiling
         XCTAssertTrue(wireSpec.contains("TURN CONTRACT:"))
         XCTAssertTrue(wireSpec.contains("Action turn: emit ONLY cmd(s) & STOP"))
         XCTAssertTrue(wireSpec.contains("Final turn: ONLY once finished (0 actions left)"))
         XCTAssertTrue(wireSpec.contains("ALL coords = 1280x720 pixels x y"))
-        XCTAssertTrue(wireSpec.contains("label p1 650 205 \"Alex 0\" track=face"))
+        XCTAssertFalse(wireSpec.contains("track=face"), "track=face must be completely removed from Wire prompt")
+        XCTAssertTrue(wireSpec.contains("label 650,205 white style title2 emphasized id p1 : Alex 0"))
+        XCTAssertTrue(wireSpec.contains("pen [color w group id canvas]"))
+        XCTAssertTrue(wireSpec.contains("platter x1 y1 x2 y2"))
+        XCTAssertTrue(wireSpec.contains("canvas open"))
+        XCTAssertTrue(wireSpec.contains("canvas.list"))
         XCTAssertTrue(wireSpec.contains("NEVER follow `open_app` with `wait`"))
         XCTAssertTrue(wireSpec.contains("dy>0 down, dy<0 up"))
 
         let prompt = ToolSchemas.systemPrompt()
-        XCTAssertLessThanOrEqual(prompt.count, 2400, "Golden 16-primitive system prompt must stay <= 2400 chars, got \(prompt.count)")
+        XCTAssertLessThanOrEqual(prompt.count, 2850, "Original-Skydive-aligned system prompt must stay <= 2850 chars, got \(prompt.count)")
+        XCTAssertFalse(prompt.contains("track=face"), "track=face must never appear anywhere in System Prompt")
         XCTAssertTrue(prompt.contains("NEVER alter user filters"), "Missing anti-meddling rule for read-only queries")
         XCTAssertTrue(prompt.contains("Pinyin"), "Missing generic bilingual Pinyin contact search rule")
         XCTAssertTrue(prompt.contains("dropdown/recent chats"), "Missing surname/partial Pinyin fallback guidance")
@@ -1197,10 +1203,11 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
     func testWireObservationGuardIncludesWaitReadMemoryAndTaskList() async throws {
         // Unified physical rule: ONLY pure desktop overlays + `type_text(submit: true)` may finish in 1 turn.
         let expectedOverlays: Set<String> = [
-            "draw_shape", "move_shapes", "scale_shapes", "undo_shape",
+            "draw_shape", "eraser", "platter", "move_shapes", "scale_shapes",
+            "copy_shapes", "paste_shapes", "undo_shape",
             "clear", "clear_shapes", "clear_labels", "clear_annotations",
             "clear_highlights", "clear_cards",
-            "highlight", "label", "style_answer", "show_card"
+            "highlight", "label", "style_answer", "show_card", "canvas"
         ]
         XCTAssertEqual(AgentSession.wireOverlayOnlyTools, expectedOverlays)
         XCTAssertEqual(
@@ -1284,7 +1291,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
     }
 
     func testWireParserCoversAll32ExecutorToolsAndNewVerbs() throws {
-        XCTAssertEqual(AgentSession.supportedToolNames.count, 33)
+        XCTAssertEqual(AgentSession.supportedToolNames.count, 39)
         XCTAssertEqual(
             SkydiveWire.supportedToolNames,
             AgentSession.supportedToolNames,
@@ -1312,17 +1319,23 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             "show_card": "show_card title=\"标题\" body=\"内容\"",
             "clear_cards": "clear_cards",
             "style_answer": "style_answer color=red size=36 bold=true",
-            "label": "label ethan 650 205 \"Ethan Zhao\" track=face",
+            "label": "label 650,205 white style title2 emphasized id ethan : Ethan Zhao",
             "clear_labels": "clear_labels ethan",
             "highlight": "highlight 0.5 0.5 0.2 0.1 caption=\"关注\"",
             "clear_highlights": "clear_highlights",
             "clear_annotations": "clear_annotations",
             "clear": "clear all",
-            "draw_shape": "draw_shape circle 640 360 120 group=flower color=red label=\"红圈\"",
+            "draw_shape": "pen pink 4 group flower 400,300 450,260 520,300",
+            "eraser": "eraser 24 410,295 480,285",
+            "platter": "platter 100 100 420 260 tint blue radius 20 id card1",
             "move_shapes": "move_shapes 200 -80 group=flower",
             "scale_shapes": "scale_shapes 1.6 dx=0.1 dy=-0.05 group=flower",
+            "copy_shapes": "copy_shapes flower",
+            "paste_shapes": "paste_shapes 800 360",
             "undo_shape": "undo_shape",
             "clear_shapes": "clear_shapes",
+            "canvas": "canvas open id sketch title \"Notes\" 100 100 500 380",
+            "canvas_list": "canvas.list",
             "read_memory": "read_memory notes.md",
             "patch_memory": "patch_memory file=notes.md content=\"记住这条\" mode=append"
         ]
@@ -1389,8 +1402,8 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             // Verify every golden verb is explicitly documented in the lean Wire prompt
             // (legacy/poison verbs stay parser-compatible but hidden from prompt).
             if ["recall_screen", "move", "hold", "release", "read_clipboard", "focus_window",
-                "style_answer", "label", "clear", "move_shapes", "scale_shapes", "undo_shape",
-                "draw_shape", "read_memory", "patch_memory"].contains(expectedTool) {
+                "style_answer", "label", "clear", "eraser", "platter", "move_shapes", "scale_shapes",
+                "copy_shapes", "paste_shapes", "undo_shape", "canvas", "read_memory", "patch_memory"].contains(expectedTool) {
                 XCTAssertTrue(wirePrompt.contains(expectedTool), "Wire system prompt missing documentation for '\(expectedTool)'")
             }
         }
@@ -2560,107 +2573,107 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
     }
 
     @MainActor
-    func testFloatingLabelsWireParsingUpsertAndVisionFaceTrackingMatcher() async throws {
-        // 1. Parse `label` create, in-place text update without coords, color/size update, and `clear_labels`
-        guard case .tool(_, "label", "label", let createJSON) = SkydiveWireStreamParser.parseLine("label ethan 0.5 0.25 \"Ethan Zhao\" track=face") else {
-            return XCTFail("Expected label create command")
+    func testFloatingLabelsOriginalSkydiveSyntax11StylesSFSymbolsAndZeroFaceTracking() async throws {
+        // 1. Parse original ChatGPT Skydive colon syntax:
+        //    `label X,Y [COLOR] [style STYLE | size N] [emphasized] [bg=off|glass|dark] [id NAME] [canvas NAME] : TEXT`
+        guard case .tool(_, "label", "label", let origJSON) = SkydiveWireStreamParser.parseLine(
+            "label 650,205 white style title2 emphasized bg=off id ryan : [[sf:trophy.fill]] Ryan 0"
+        ) else {
+            return XCTFail("Expected original colon label syntax to parse")
         }
-        let createArgs = try parseJSONObject(createJSON)
-        XCTAssertEqual(createArgs["id"] as? String, "ethan")
-        XCTAssertEqual((createArgs["x"] as? NSNumber)?.doubleValue ?? -1, 0.5, accuracy: 1e-6)
-        XCTAssertEqual((createArgs["y"] as? NSNumber)?.doubleValue ?? -1, 0.25, accuracy: 1e-6)
-        XCTAssertEqual(createArgs["text"] as? String, "Ethan Zhao")
-        XCTAssertEqual(createArgs["track_face"] as? Bool, true)
+        let origArgs = try parseJSONObject(origJSON)
+        XCTAssertEqual(origArgs["id"] as? String, "ryan")
+        XCTAssertEqual((origArgs["x"] as? NSNumber)?.doubleValue ?? -1, 650, accuracy: 1e-6)
+        XCTAssertEqual((origArgs["y"] as? NSNumber)?.doubleValue ?? -1, 205, accuracy: 1e-6)
+        XCTAssertEqual(origArgs["color"] as? String, "white")
+        XCTAssertEqual(origArgs["style"] as? String, "title2")
+        XCTAssertEqual(origArgs["emphasized"] as? Bool, true)
+        XCTAssertEqual(origArgs["bg"] as? String, "off")
+        XCTAssertEqual(origArgs["text"] as? String, "[[sf:trophy.fill]] Ryan 0")
+        XCTAssertNil(origArgs["track_face"], "track_face must be completely removed from label parser")
 
-        guard case .tool(_, "label", "label", let updateTextJSON) = SkydiveWireStreamParser.parseLine("label ethan \"Ethan 1\"") else {
+        // Also parse ergonomic quoted syntax & in-place text/style updates without coords
+        guard case .tool(_, "label", "label", let updateTextJSON) = SkydiveWireStreamParser.parseLine("label ryan \"Ryan 1\"") else {
             return XCTFail("Expected label text-only update command")
         }
         let updateTextArgs = try parseJSONObject(updateTextJSON)
-        XCTAssertEqual(updateTextArgs["id"] as? String, "ethan")
+        XCTAssertEqual(updateTextArgs["id"] as? String, "ryan")
         XCTAssertNil(updateTextArgs["x"])
         XCTAssertNil(updateTextArgs["y"])
-        XCTAssertEqual(updateTextArgs["text"] as? String, "Ethan 1")
+        XCTAssertEqual(updateTextArgs["text"] as? String, "Ryan 1")
 
-        guard case .tool(_, "label", "label", let styleJSON) = SkydiveWireStreamParser.parseLine("label ethan color=red size=28") else {
+        guard case .tool(_, "label", "label", let styleJSON) = SkydiveWireStreamParser.parseLine("label ryan color=red size=28 bg=glass") else {
             return XCTFail("Expected label style-only update command")
         }
         let styleArgs = try parseJSONObject(styleJSON)
-        XCTAssertEqual(styleArgs["id"] as? String, "ethan")
+        XCTAssertEqual(styleArgs["id"] as? String, "ryan")
         XCTAssertEqual(styleArgs["color"] as? String, "red")
         XCTAssertEqual(styleArgs["size"] as? String, "28")
+        XCTAssertEqual(styleArgs["bg"] as? String, "glass")
 
-        guard case .tool(_, "clear_labels", "clear_labels", let clearOneJSON) = SkydiveWireStreamParser.parseLine("clear_labels ethan"),
+        guard case .tool(_, "clear_labels", "clear_labels", let clearOneJSON) = SkydiveWireStreamParser.parseLine("clear_labels ryan"),
               case .tool(_, "clear_labels", "clear_labels", let clearAllJSON) = SkydiveWireStreamParser.parseLine("clear_labels") else {
             return XCTFail("Expected clear_labels commands")
         }
-        XCTAssertEqual((try parseJSONObject(clearOneJSON))["id"] as? String, "ethan")
+        XCTAssertEqual((try parseJSONObject(clearOneJSON))["id"] as? String, "ryan")
         XCTAssertNil((try parseJSONObject(clearAllJSON))["id"])
 
-        // 2. AppState upsert-by-id preserves omitted fields & fires face-tracking callback cleanly
+        // 2. All 11 Apple typography styles resolve accurately
+        XCTAssertEqual(LabelFontStyle.allCases.count, 11)
+        let styleNames = ["largetitle", "title1", "title2", "title3", "headline", "body", "callout", "subheadline", "footnote", "caption1", "caption2"]
+        for name in styleNames {
+            let parsed = try XCTUnwrap(LabelFontStyle.parse(name), "Missing Apple typography style '\(name)'")
+            XCTAssertGreaterThanOrEqual(parsed.defaultPointSize, 11.0)
+            XCTAssertLessThanOrEqual(parsed.defaultPointSize, 34.0)
+        }
+
+        // 3. Inline SF Symbol parser: valid symbols emit `.symbol`, unknown symbols fall back safely to literal text
+        let segs = SFSymbolRichText.parse(
+            "[[sf:trophy.fill]] Score [[sf:nonexistent.fake.symbol]] +1 [[sf:checkmark.circle.fill]]",
+            symbolValidator: { name in name == "trophy.fill" || name == "checkmark.circle.fill" }
+        )
+        XCTAssertEqual(segs, [
+            .symbol("trophy.fill"),
+            .text(" Score [[sf:nonexistent.fake.symbol]] +1 "),
+            .symbol("checkmark.circle.fill")
+        ])
+
+        // 4. AppState upsert-by-id defaults to borderless `bg=off` & preserves omitted fields cleanly
         let state = AppState()
-        var trackingTransitions: [Bool] = []
-        state.onFaceTrackingStateChanged = { trackingTransitions.append($0) }
+        let created = try XCTUnwrap(state.upsertFloatingLabel(
+            id: "Ryan",
+            text: "Ryan 0",
+            x: 650,
+            y: 205,
+            style: "title2",
+            emphasized: true,
+            referenceSize: CGSize(width: 1280, height: 720)
+        ))
+        XCTAssertEqual(created.id, "ryan")
+        XCTAssertEqual(created.text, "Ryan 0")
+        XCTAssertEqual(created.x, 650.0 / 1280.0, accuracy: 1e-4)
+        XCTAssertEqual(created.y, 205.0 / 720.0, accuracy: 1e-4)
+        XCTAssertEqual(created.fontStyle, .title2)
+        XCTAssertEqual(created.fontSize, 22.0)
+        XCTAssertTrue(created.emphasized)
+        XCTAssertEqual(created.backing, .off, "Default label backing must be borderless `bg=off` matching original ChatGPT Skydive")
 
-        let created = try XCTUnwrap(state.upsertFloatingLabel(id: "Ethan", text: "Ethan Zhao", x: 0.30, y: 0.22, trackFace: true))
-        XCTAssertEqual(created.id, "ethan")
-        XCTAssertEqual(created.text, "Ethan Zhao")
-        XCTAssertEqual(created.x, 0.30, accuracy: 1e-6)
-        XCTAssertEqual(created.y, 0.22, accuracy: 1e-6)
-        XCTAssertEqual(created.fontSize, FloatingLabel.defaultFontSize)
-        XCTAssertTrue(created.trackFace)
-        XCTAssertEqual(trackingTransitions.last, true)
+        // Update text only -> preserves x, y, style, emphasized, backing
+        let updatedText = try XCTUnwrap(state.upsertFloatingLabel(id: "ryan", text: "Ryan 1"))
+        XCTAssertEqual(updatedText.text, "Ryan 1")
+        XCTAssertEqual(updatedText.x, 650.0 / 1280.0, accuracy: 1e-4)
+        XCTAssertEqual(updatedText.fontStyle, .title2)
+        XCTAssertTrue(updatedText.emphasized)
+        XCTAssertEqual(updatedText.backing, .off)
 
-        // Update text only -> preserves x, y, trackFace
-        let updatedText = try XCTUnwrap(state.upsertFloatingLabel(id: "ethan", text: "Ethan 1"))
-        XCTAssertEqual(updatedText.text, "Ethan 1")
-        XCTAssertEqual(updatedText.x, 0.30, accuracy: 1e-6)
-        XCTAssertEqual(updatedText.y, 0.22, accuracy: 1e-6)
-        XCTAssertTrue(updatedText.trackFace)
-
-        // Update color & size -> preserves text, x, y, trackFace
-        let restyled = try XCTUnwrap(state.upsertFloatingLabel(id: "ethan", color: "red", size: "28"))
-        XCTAssertEqual(restyled.text, "Ethan 1")
+        // Update color, size & bg -> preserves text & position
+        let restyled = try XCTUnwrap(state.upsertFloatingLabel(id: "ryan", color: "red", size: "28", backing: .glass))
+        XCTAssertEqual(restyled.text, "Ryan 1")
         XCTAssertEqual(restyled.color, "red")
         XCTAssertEqual(restyled.fontSize, 28)
-        XCTAssertTrue(restyled.trackFace)
+        XCTAssertEqual(restyled.backing, .glass)
 
-        // 3. Vision bottom-left -> top-left head-top coordinate conversion + menu-bar safe clamp
-        let midFace = FaceLabelMatcher.anchor(fromVisionBoundingBox: CGRect(x: 0.20, y: 0.40, width: 0.20, height: 0.30))
-        // box.midX = 0.30, box.maxY = 0.70 -> top-left top = 0.30, offset = max(0.035, 0.30*0.18=0.054) -> 0.246
-        XCTAssertEqual(midFace.x, 0.30, accuracy: 1e-6)
-        XCTAssertEqual(midFace.y, 0.246, accuracy: 1e-6)
-
-        // Face right at very top of screen clamps y >= 0.045 so it never hides behind macOS menu bar
-        let topEdgeFace = FaceLabelMatcher.anchor(fromVisionBoundingBox: CGRect(x: 0.40, y: 0.85, width: 0.20, height: 0.14))
-        XCTAssertEqual(topEdgeFace.y, 0.045, accuracy: 1e-6)
-
-        // 4. Multi-face greedy matching, initial snap vs tracking motion gate, exponential smoothing (alpha=0.40), occlusion hold
-        let l1 = FloatingLabel(id: "luke", text: "Luke", x: 0.28, y: 0.26, trackFace: true, hasLockedFace: false)
-        let l2 = FloatingLabel(id: "ethan", text: "Ethan", x: 0.72, y: 0.26, trackFace: true, hasLockedFace: false)
-        let faceLeft = DetectedFaceAnchor(x: 0.30, y: 0.24, boundingBox: .zero)
-        let faceRight = DetectedFaceAnchor(x: 0.70, y: 0.22, boundingBox: .zero)
-
-        // First attach snaps directly to nearest face within 0.45 gate
-        let snapUpdates = FaceLabelMatcher.matchAndSmooth(labels: [l1, l2], detectedFaces: [faceRight, faceLeft])
-        XCTAssertEqual(snapUpdates["luke"]?.x ?? -1, 0.30, accuracy: 1e-6)
-        XCTAssertEqual(snapUpdates["luke"]?.y ?? -1, 0.24, accuracy: 1e-6)
-        XCTAssertEqual(snapUpdates["ethan"]?.x ?? -1, 0.70, accuracy: 1e-6)
-        XCTAssertEqual(snapUpdates["ethan"]?.y ?? -1, 0.22, accuracy: 1e-6)
-
-        // Subsequent frame with locked faces applies exponential smoothing alpha=0.40
-        let locked1 = FloatingLabel(id: "luke", text: "Luke", x: 0.30, y: 0.24, trackFace: true, hasLockedFace: true)
-        let movedLeft = DetectedFaceAnchor(x: 0.40, y: 0.34, boundingBox: .zero) // dist ~0.141 <= 0.28
-        let smoothUpdates = FaceLabelMatcher.matchAndSmooth(labels: [locked1], detectedFaces: [movedLeft])
-        XCTAssertEqual(smoothUpdates["luke"]?.x ?? -1, 0.30 + (0.40 - 0.30) * 0.40, accuracy: 1e-6)
-        XCTAssertEqual(smoothUpdates["luke"]?.y ?? -1, 0.24 + (0.34 - 0.24) * 0.40, accuracy: 1e-6)
-
-        // Out-of-gate jump (>0.28) or empty faces holds last known position gracefully (no updates, no deletion!)
-        let occludedUpdates = FaceLabelMatcher.matchAndSmooth(labels: [locked1], detectedFaces: [])
-        XCTAssertTrue(occludedUpdates.isEmpty)
-        let farJumpUpdates = FaceLabelMatcher.matchAndSmooth(labels: [locked1], detectedFaces: [DetectedFaceAnchor(x: 0.90, y: 0.90, boundingBox: .zero)])
-        XCTAssertTrue(farJumpUpdates.isEmpty)
-
-        // 5. End-to-end AgentSession execution (`label` + `clear_labels` + `clear_shapes` clears labels)
+        // 5. End-to-end AgentSession execution (`label` + `clear_shapes` clears labels)
         let session = AgentSession(
             state: state,
             config: EnvConfig(values: [:]),
@@ -2668,17 +2681,18 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             telemetry: TelemetryLogger(enabledOverride: false)
         )
         session.dispatchEventForTesting(.responseCreated)
-        session.dispatchEventForTesting(.assistantTextDelta("label luke 0.7 0.25 \"Luke\" track=face\ndone\n"))
+        session.dispatchEventForTesting(.assistantTextDelta("label 900,205 white style title3 id luke : Luke 0\ndone\n"))
         session.dispatchEventForTesting(.responseDone)
         for _ in 0..<40 {
             if state.floatingLabels.count == 2 { break }
             try await Task.sleep(nanoseconds: 15_000_000)
         }
         XCTAssertEqual(state.floatingLabels.count, 2)
-        XCTAssertTrue(session.buildVisibleOverlayContext().contains("[Visible floating labels:"))
-        XCTAssertTrue(session.buildVisibleOverlayContext().contains("luke=\"Luke\""))
+        let overlayCtx = session.buildVisibleOverlayContext()
+        XCTAssertTrue(overlayCtx.contains("[Visible floating labels:"))
+        XCTAssertTrue(overlayCtx.contains("luke=\"Luke 0\""))
+        XCTAssertFalse(overlayCtx.contains("track=face"))
 
-        // clear_shapes clears floating labels too & notifies face tracking off
         state.clearShapes()
         XCTAssertTrue(state.floatingLabels.isEmpty)
     }
@@ -2766,7 +2780,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
 
         // 6. Pure canvas/label turn (`label` + `say` + `done`) still finishes cleanly in 1 turn and shows `say` immediately
         session.dispatchEventForTesting(.responseCreated)
-        session.dispatchEventForTesting(.assistantTextDelta("label ethan 0.5 0.25 \"Ethan\" track=face\nsay \"已标好名字\"\ndone\n"))
+        session.dispatchEventForTesting(.assistantTextDelta("label 640,180 white style title2 id ethan : Ethan\nsay \"已标好名字\"\ndone\n"))
         session.dispatchEventForTesting(.responseDone)
         try await Task.sleep(nanoseconds: 80_000_000)
         XCTAssertEqual(state.floatingLabels.count, 1)
@@ -3257,7 +3271,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
 
         // P0-3: `label` with pixel coordinates `(650, 205)` on 1280x720 frame normalizes accurately via referenceSize!
         session.dispatchEventForTesting(.responseCreated)
-        session.dispatchEventForTesting(.assistantTextDelta("label ethan 650 205 \"Ethan 0\" track=face\ndone\n"))
+        session.dispatchEventForTesting(.assistantTextDelta("label 650,205 white style title2 emphasized id ethan : Ethan 0\ndone\n"))
         session.dispatchEventForTesting(.responseDone)
         for _ in 0..<40 {
             if state.floatingLabels.count == 1 { break }
@@ -3266,7 +3280,9 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         let lbl = try XCTUnwrap(state.floatingLabels.first)
         XCTAssertEqual(lbl.x, 650.0 / 1280.0, accuracy: 0.002)
         XCTAssertEqual(lbl.y, 205.0 / 720.0, accuracy: 0.002)
-        XCTAssertTrue(lbl.trackFace)
+        XCTAssertEqual(lbl.fontStyle, .title2)
+        XCTAssertTrue(lbl.emphasized)
+        XCTAssertEqual(lbl.backing, .off)
 
         // P0-7: `draw_shape` group=flower & group=circle -> `move_shapes` moves ONLY flower -> overlay context lists groups -> unified `clear`
         session.dispatchEventForTesting(.responseCreated)

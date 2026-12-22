@@ -131,7 +131,6 @@ public final class AgentSession {
     public let screenHistory: ScreenHistoryArchive
     public let vfsMemory: VFSMemoryStore
     public let actionGate: ActionGate
-    private let faceLabelTracker = FaceLabelTracker()
     private let cachedSchemaPromptChars: Int
 
     /// Optional evaluation/observability hooks fired on tool completion and end of a text turn.
@@ -322,16 +321,19 @@ public final class AgentSession {
         "open_app", "open_url", "list_windows", "focus_window", "wait",
         "show_card", "clear_cards", "style_answer", "label", "clear_labels",
         "highlight", "clear_highlights", "clear_annotations", "clear",
-        "draw_shape", "move_shapes", "scale_shapes", "undo_shape", "clear_shapes",
+        "draw_shape", "eraser", "platter", "move_shapes", "scale_shapes",
+        "copy_shapes", "paste_shapes", "undo_shape", "clear_shapes",
+        "canvas", "canvas_list",
         "read_memory", "patch_memory"
     ]
     /// Pure desktop overlay tools that never mutate underlying macOS apps and may finish
     /// in the same turn with `say` + `done` without a follow-up screenshot round-trip.
     public nonisolated static let wireOverlayOnlyTools: Set<String> = [
-        "draw_shape", "move_shapes", "scale_shapes", "undo_shape",
+        "draw_shape", "eraser", "platter", "move_shapes", "scale_shapes",
+        "copy_shapes", "paste_shapes", "undo_shape",
         "clear", "clear_shapes", "clear_labels", "clear_annotations",
         "clear_highlights", "clear_cards",
-        "highlight", "label", "style_answer", "show_card"
+        "highlight", "label", "style_answer", "show_card", "canvas"
     ]
 
     /// Unconditional post-action observation tools (every non-overlay tool except `type_text`,
@@ -539,12 +541,6 @@ public final class AgentSession {
         self.state.voiceHotkeyLabel = config.voiceHotkeyDisplayLabel
         if self.state.phase == .idle {
             self.state.statusText = "就绪 · \(config.voiceHotkeyDisplayLabel) 唤醒"
-        }
-
-        // Start/stop 30fps Vision face-tracking ONLY while at least one FloatingLabel has trackFace == true
-        self.state.onFaceTrackingStateChanged = { [weak self] active in
-            guard let self else { return }
-            self.faceLabelTracker.setActive(active, state: self.state)
         }
 
         // Wire 24kHz mono PCM16 capture chunks directly to the active transport (zero playback/queue middleman)
@@ -901,7 +897,6 @@ public final class AgentSession {
         }
         setVoiceLiveActive(false)
         audio.stop()
-        faceLabelTracker.stop()
         ScreenCaptureManager.shared.stopStream()
         Task {
             await realtime.disconnect()
@@ -921,6 +916,20 @@ public final class AgentSession {
     private func currentFrontmostApp() -> AppIdentity {
         let front = resolveFrontmostApp()
         return AppIdentity(name: front.name, bundleID: front.bundleID, pid: front.pid)
+    }
+
+    /// Resolves the external frontmost app PID for `windowAtAttachment` binding on newly created
+    /// shapes, labels, and platters, synchronizing `state.activeExternalAppPID` when unset.
+    private func currentAttachmentAppPID() -> pid_t? {
+        let front = currentFrontmostApp()
+        guard front.pid > 0,
+              !ExternalAppTracker.shared.isSelfApp(pid: front.pid, bundleID: front.bundleID, name: front.name) else {
+            return state.activeExternalAppPID
+        }
+        if state.activeExternalAppPID == nil {
+            state.activeExternalAppPID = front.pid
+        }
+        return front.pid
     }
 
     /// Formats the user prompt with frontmost app metadata, optional visible overlay hint, and optional local memory context.
@@ -985,11 +994,20 @@ public final class AgentSession {
         }
         if !state.floatingLabels.isEmpty {
             let summary = state.floatingLabels.map { item -> String in
-                let trackTag = item.trackFace ? ", track=face" : ""
                 let colorTag = item.color.map { ", color=\($0)" } ?? ""
-                return "\(item.id)=\"\(item.text)\"@(\(String(format: "%.2f", item.x)),\(String(format: "%.2f", item.y)))\(colorTag)\(trackTag)"
+                let styleTag = item.fontStyle.map { ", style=\($0.rawValue)" } ?? ""
+                let canvasTag = item.canvasID.map { ", canvas=\($0)" } ?? ""
+                return "\(item.id)=\"\(item.text)\"@(\(String(format: "%.2f", item.x)),\(String(format: "%.2f", item.y)))\(colorTag)\(styleTag)\(canvasTag)"
             }.joined(separator: "; ")
             lines.append("[Visible floating labels: \(summary)]")
+        }
+        if !state.glassPlatters.isEmpty {
+            let ids = state.glassPlatters.map(\.id).joined(separator: ", ")
+            lines.append("[Visible glass platters: \(ids)]")
+        }
+        if !state.floatingCanvases.isEmpty {
+            let boards = state.floatingCanvases.map { "\($0.id) (\"\($0.title)\")" }.joined(separator: ", ")
+            lines.append("[Open floating canvases: \(boards)]")
         }
         return lines.joined(separator: "\n")
     }
@@ -1474,12 +1492,14 @@ public final class AgentSession {
                 guard !chunk.isEmpty, !wireState.observed else { continue }
                 wireState.didEmitSay = true
                 wireState.emittedAnswerInResponse = true
+                let wasHidden = !state.showAnswerPlatter
                 let isFirst = streamingBuffer.isEmpty && wireState.streamingSayLineBuffer.isEmpty
                 wireState.streamingSayLineBuffer += chunk
                 if state.phase == .thinking || state.phase == .listening {
                     state.phase = .responding
                 }
                 if isFirst {
+                    state.answerCustomAnchor = nil
                     telemetry.logAssistantFirstToken(chunk)
                 }
                 state.isStreamingAnswer = true
@@ -1487,8 +1507,11 @@ public final class AgentSession {
                     ? wireState.streamingSayLineBuffer
                     : "\(streamingBuffer)\n\(wireState.streamingSayLineBuffer)"
                 state.showAnswerPlatter = true
+                if wasHidden {
+                    state.answerRevealToken &+= 1
+                }
 
-            case .polylinePointsDelta(let streamID, let points, let color, let lineWidth, let closed, let smooth, let fillOpacity, let group, let shapeID):
+            case .polylinePointsDelta(let streamID, let kind, let points, let color, let lineWidth, let closed, let smooth, let fillOpacity, let group, let shapeID, let canvasID):
                 let shapeUUID: UUID
                 if wireState.activePolylineStreamID == streamID, let existing = wireState.activePolylineShapeUUID {
                     shapeUUID = existing
@@ -1500,7 +1523,7 @@ public final class AgentSession {
                     shapeUUID = created
                 }
                 var partialArgs: [String: Any] = [
-                    "shape": "polyline",
+                    "shape": kind.rawValue,
                     "points": points,
                     "closed": closed,
                     "smooth": smooth
@@ -1510,11 +1533,13 @@ public final class AgentSession {
                 if let fillOpacity { partialArgs["fill_opacity"] = fillOpacity }
                 if let group, !group.isEmpty { partialArgs["group"] = group }
                 if let shapeID, !shapeID.isEmpty { partialArgs["id"] = shapeID }
+                if let canvasID, !canvasID.isEmpty { partialArgs["canvas"] = canvasID }
                 if case .success(let partialShape) = ShapeGeometryResolver.resolve(
                     args: partialArgs,
                     geometry: currentDisplayGeometry()
                 ) {
-                    state.upsertStreamingShape(id: shapeUUID, shape: partialShape)
+                    let attached = canvasID == nil ? currentAttachmentAppPID() : nil
+                    state.upsertStreamingShape(id: shapeUUID, shape: partialShape.withAttachedAppPID(attached))
                 }
 
             case .say(let text):
@@ -1532,16 +1557,21 @@ public final class AgentSession {
                 }
                 wireState.didEmitSay = true
                 wireState.emittedAnswerInResponse = true
+                let wasHidden = !state.showAnswerPlatter
                 if state.phase == .thinking || state.phase == .listening {
                     state.phase = .responding
                 }
                 let isFirst = streamingBuffer.isEmpty && !wasStreamingLine
                 streamingBuffer = streamingBuffer.isEmpty ? trimmed : "\(streamingBuffer)\n\(trimmed)"
                 if isFirst {
+                    state.answerCustomAnchor = nil
                     telemetry.logAssistantFirstToken(trimmed)
                 }
                 state.streamingAnswer = streamingBuffer
                 state.showAnswerPlatter = true
+                if wasHidden {
+                    state.answerRevealToken &+= 1
+                }
 
             case .done(let summary):
                 if wireState.observed {
@@ -3245,8 +3275,11 @@ public final class AgentSession {
                 if rawTarget.isEmpty || lower == "all" {
                     let clearedShapes = state.drawnShapes.count
                     let clearedLabels = state.floatingLabels.count
+                    let clearedPlatters = state.glassPlatters.count
+                    let clearedCanvases = state.closeFloatingCanvas(id: "all")
                     state.clearShapes()
                     state.clearFloatingLabels()
+                    state.clearGlassPlatters()
                     state.clearHighlights()
                     state.clearCards()
                     resultDict = [
@@ -3254,6 +3287,8 @@ public final class AgentSession {
                         "target": "all",
                         "cleared_shapes": clearedShapes,
                         "cleared_labels": clearedLabels,
+                        "cleared_platters": clearedPlatters,
+                        "cleared_canvases": clearedCanvases,
                         "remaining_shapes": 0,
                         "remaining_labels": 0
                     ]
@@ -3277,13 +3312,34 @@ public final class AgentSession {
                         "remaining_shapes": state.drawnShapes.count,
                         "remaining_labels": 0
                     ]
+                } else if lower == "platters" {
+                    let clearedPlatters = state.glassPlatters.count
+                    state.clearGlassPlatters()
+                    resultDict = [
+                        "ok": true,
+                        "target": "platters",
+                        "cleared_platters": clearedPlatters,
+                        "remaining_platters": 0
+                    ]
+                } else if lower == "canvases" {
+                    let clearedCanvases = state.closeFloatingCanvas(id: "all")
+                    resultDict = [
+                        "ok": true,
+                        "target": "canvases",
+                        "cleared_canvases": clearedCanvases,
+                        "remaining_canvases": 0
+                    ]
                 } else {
                     let removedLabel = state.removeFloatingLabel(id: rawTarget)
+                    let removedPlatter = state.removeGlassPlatter(id: rawTarget)
+                    let removedCanvas = state.closeFloatingCanvas(id: rawTarget)
                     let removedShapes = state.clearShapes(matching: rawTarget)
                     resultDict = [
                         "ok": true,
                         "target": rawTarget,
                         "removed_label": removedLabel,
+                        "removed_platter": removedPlatter,
+                        "removed_canvas": removedCanvas > 0,
                         "removed_shapes": removedShapes,
                         "remaining_shapes": state.drawnShapes.count,
                         "remaining_labels": state.floatingLabels.count
@@ -3294,10 +3350,11 @@ public final class AgentSession {
                 state.clearHighlights()
                 state.clearShapes()
                 state.clearFloatingLabels()
+                state.clearGlassPlatters()
                 resultDict = ["ok": true, "cleared": true]
 
             case "label":
-                let rawID = (args["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let rawID = (args["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
                 let textArg = args["text"] as? String
                 let xArg: Double? = {
                     if let n = args["x"] as? NSNumber { return n.doubleValue }
@@ -3310,17 +3367,27 @@ public final class AgentSession {
                     return nil
                 }()
                 let colorArg = args["color"] as? String
+                let styleArg = args["style"] as? String
                 let sizeArg: String? = {
                     if let s = args["size"] as? String { return s }
                     if let n = args["size"] as? NSNumber { return "\(n.doubleValue)" }
                     return nil
                 }()
-                let trackArg = args["track_face"] as? Bool
-                let refSize: CGSize? = latestFrame.flatMap { frame in
-                    let w = frame.geometry.imageWidth
-                    let h = frame.geometry.imageHeight
-                    return (w > 0 && h > 0) ? CGSize(width: w, height: h) : nil
-                }
+                let emphasizedArg = args["emphasized"] as? Bool
+                let backingArg = (args["bg"] as? String).flatMap(LabelBackingStyle.parse)
+                let canvasArg = ((args["canvas"] as? String) ?? (args["canvas_id"] as? String))?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let canvasID = (canvasArg?.isEmpty == false) ? canvasArg : nil
+                let refSize: CGSize? = {
+                    if let cid = canvasID, let board = state.floatingCanvases.first(where: { $0.id == cid.lowercased() }) {
+                        return board.screenRect.size
+                    }
+                    return latestFrame.flatMap { frame in
+                        let w = frame.geometry.imageWidth
+                        let h = frame.geometry.imageHeight
+                        return (w > 0 && h > 0) ? CGSize(width: w, height: h) : nil
+                    }
+                }()
+                let attachedPID = canvasID == nil ? currentAttachmentAppPID() : nil
                 if let saved = state.upsertFloatingLabel(
                     id: rawID,
                     text: textArg,
@@ -3328,10 +3395,14 @@ public final class AgentSession {
                     y: yArg,
                     color: colorArg,
                     size: sizeArg,
-                    trackFace: trackArg,
+                    style: styleArg,
+                    emphasized: emphasizedArg,
+                    backing: backingArg,
+                    canvasID: canvasID,
+                    attachedAppPID: attachedPID,
                     referenceSize: refSize
                 ) {
-                    resultDict = [
+                    var res: [String: Any] = [
                         "ok": true,
                         "id": saved.id,
                         "text": saved.text,
@@ -3339,11 +3410,15 @@ public final class AgentSession {
                         "y": saved.y,
                         "color": saved.color ?? "default",
                         "font_size": Double(saved.fontSize),
-                        "track_face": saved.trackFace,
+                        "bg": saved.backing.rawValue,
+                        "emphasized": saved.emphasized,
                         "label_count": state.floatingLabels.count
                     ]
+                    if let st = saved.fontStyle { res["style"] = st.rawValue }
+                    if let cid = saved.canvasID { res["canvas"] = cid }
+                    resultDict = res
                 } else {
-                    resultDict = ["ok": false, "error": "label 需要有效的 id（例如 label ethan 650 205 \"Ethan\" track=face）"]
+                    resultDict = ["ok": false, "error": "label 需要文本或 id（例如 label 650,205 white style title2 id p1 : Ryan 0）"]
                 }
 
             case "clear_labels":
@@ -3370,7 +3445,16 @@ public final class AgentSession {
                     return nil
                 }()
                 let boldArg = args["bold"] as? Bool
+                let backingArg = (args["bg"] as? String).flatMap(LabelBackingStyle.parse)
                 let textArg = (args["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+                var customAnchor: CGPoint? = nil
+                if let ax = (args["at_x"] as? NSNumber)?.doubleValue ?? (args["at_x"] as? String).flatMap(Double.init),
+                   let ay = (args["at_y"] as? NSNumber)?.doubleValue ?? (args["at_y"] as? String).flatMap(Double.init),
+                   let spec = CoordinateSpec.fromNumbers(x: ax, y: ay) {
+                    let space = DisplayCoordinateSpace(geometry: currentDisplayGeometry())
+                    customAnchor = CoordinateResolver.resolve(spec, in: space)
+                }
 
                 state.applyAnswerStyle(
                     text: textArg,
@@ -3378,6 +3462,8 @@ public final class AgentSession {
                     size: sizeArg,
                     scale: scaleArg,
                     bold: boldArg,
+                    backing: backingArg,
+                    customAnchor: customAnchor,
                     reset: reset
                 )
                 if let textArg, !textArg.isEmpty, !wireState.observed {
@@ -3394,14 +3480,20 @@ public final class AgentSession {
                     state.streamingAnswer = streamingBuffer
                     state.showAnswerPlatter = true
                 }
-                resultDict = [
+                var res: [String: Any] = [
                     "ok": true,
                     "visible": state.showAnswerPlatter,
                     "font_size": Double(state.answerFontSize),
                     "color": state.answerTextColor ?? "default",
                     "bold": state.answerBold,
+                    "bg": state.answerBackingStyle.rawValue,
                     "text_length": state.streamingAnswer.count
                 ]
+                if let pt = state.answerCustomAnchor {
+                    res["at_x"] = Int(pt.x.rounded())
+                    res["at_y"] = Int(pt.y.rounded())
+                }
+                resultDict = res
 
             case "draw_shape":
                 let clearExisting = (args["clear_existing"] as? Bool) ?? (args["clear"] as? Bool) ?? false
@@ -3411,11 +3503,28 @@ public final class AgentSession {
                 if clearExisting && (args["shape"] as? String) == nil && (args["kind"] as? String) == nil {
                     resultDict = ["ok": true, "cleared": true, "shape_count": state.drawnShapes.count]
                 } else {
-                    let displayGeometry = currentDisplayGeometry()
-                    switch ShapeGeometryResolver.resolve(args: args, geometry: displayGeometry) {
-                    case .success(let shape):
+                    let canvasArg = ((args["canvas"] as? String) ?? (args["canvas_id"] as? String))?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let targetGeometry: DisplayGeometry = {
+                        if let cid = canvasArg, !cid.isEmpty,
+                           let board = state.floatingCanvases.first(where: { $0.id == cid.lowercased() }) {
+                            return DisplayGeometry(
+                                displayID: CGMainDisplayID(),
+                                originX: Double(board.screenRect.origin.x),
+                                originY: Double(board.screenRect.origin.y),
+                                screenWidth: Double(board.screenRect.width),
+                                screenHeight: Double(board.screenRect.height),
+                                imageWidth: Int(board.screenRect.width.rounded()),
+                                imageHeight: Int(board.screenRect.height.rounded())
+                            )
+                        }
+                        return currentDisplayGeometry()
+                    }()
+                    switch ShapeGeometryResolver.resolve(args: args, geometry: targetGeometry) {
+                    case .success(let resolvedShape):
+                        let attachedPID = resolvedShape.canvasID == nil ? currentAttachmentAppPID() : nil
+                        let shape = resolvedShape.withAttachedAppPID(attachedPID)
                         let finalShapeID: UUID
-                        if shape.kind == .polyline, !wireState.pendingStreamingPolylineUUIDs.isEmpty {
+                        if (shape.kind == .polyline || shape.kind == .pen), !wireState.pendingStreamingPolylineUUIDs.isEmpty {
                             let streamID = wireState.pendingStreamingPolylineUUIDs.removeFirst()
                             state.upsertStreamingShape(id: streamID, shape: shape)
                             finalShapeID = streamID
@@ -3440,12 +3549,19 @@ public final class AgentSession {
                         if let sid = shape.shapeID, !sid.isEmpty {
                             payload["id"] = sid
                         }
+                        if let cid = shape.canvasID, !cid.isEmpty {
+                            payload["canvas"] = cid
+                        }
                         if let c = shape.center {
                             payload["center_x"] = Int(c.x.rounded())
                             payload["center_y"] = Int(c.y.rounded())
                         }
                         if let r = shape.radius {
                             payload["radius"] = Int(r.rounded())
+                        }
+                        if let sa = shape.startAngle, let ea = shape.endAngle {
+                            payload["start_angle"] = sa
+                            payload["end_angle"] = ea
                         }
                         if let rect = shape.rect {
                             payload["rect"] = [
@@ -3469,6 +3585,173 @@ public final class AgentSession {
                         resultDict = ["ok": false, "error": err.localizedDescription]
                     }
                 }
+
+            case "eraser":
+                let canvasArg = ((args["canvas"] as? String) ?? (args["canvas_id"] as? String))?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let canvasID = (canvasArg?.isEmpty == false) ? canvasArg : nil
+                if let target = (args["target"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !target.isEmpty {
+                    let removed = state.clearShapes(matching: target)
+                    resultDict = [
+                        "ok": true,
+                        "mode": "target",
+                        "target": target,
+                        "erased_count": removed,
+                        "remaining_shapes": state.drawnShapes.count
+                    ]
+                } else {
+                    let rawPoints = ShapeGeometryResolver.parseRawPoints(args["points"])
+                    if rawPoints.isEmpty {
+                        resultDict = ["ok": false, "error": "eraser 需要擦除路径坐标或目标 id/group"]
+                    } else {
+                        let width = (args["width"] as? NSNumber)?.doubleValue ?? (args["width"] as? String).flatMap(Double.init) ?? 24.0
+                        let screenPts = ShapeGeometryResolver.mapScreenPoints(rawPoints: rawPoints, geometry: currentDisplayGeometry())
+                        let erased = state.erasePenStrokes(alongPath: screenPts, width: CGFloat(width), canvasID: canvasID)
+                        resultDict = [
+                            "ok": true,
+                            "mode": "path",
+                            "erased_count": erased,
+                            "remaining_shapes": state.drawnShapes.count
+                        ]
+                    }
+                }
+
+            case "platter":
+                let x1 = (args["x1"] as? NSNumber)?.doubleValue ?? (args["x1"] as? String).flatMap(Double.init)
+                let y1 = (args["y1"] as? NSNumber)?.doubleValue ?? (args["y1"] as? String).flatMap(Double.init)
+                let x2 = (args["x2"] as? NSNumber)?.doubleValue ?? (args["x2"] as? String).flatMap(Double.init)
+                let y2 = (args["y2"] as? NSNumber)?.doubleValue ?? (args["y2"] as? String).flatMap(Double.init)
+                guard let sx1 = x1, let sy1 = y1, let sx2 = x2, let sy2 = y2 else {
+                    resultDict = ["ok": false, "error": "platter 需要 x1 y1 x2 y2 坐标"]
+                    break
+                }
+                let geo = currentDisplayGeometry()
+                let pts = ShapeGeometryResolver.mapScreenPoints(rawPoints: [(sx1, sy1), (sx2, sy2)], geometry: geo)
+                let rect = CGRect(
+                    x: min(pts[0].x, pts[1].x),
+                    y: min(pts[0].y, pts[1].y),
+                    width: max(48.0, abs(pts[1].x - pts[0].x)),
+                    height: max(36.0, abs(pts[1].y - pts[0].y))
+                )
+                let tint = (args["tint"] as? String).map { DrawnShapeColor.parse($0) }
+                let radius = (args["radius"] as? NSNumber)?.doubleValue ?? (args["radius"] as? String).flatMap(Double.init) ?? 22.0
+                let idArg = (args["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let canvasArg = ((args["canvas"] as? String) ?? (args["canvas_id"] as? String))?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let canvasID = (canvasArg?.isEmpty == false) ? canvasArg : nil
+                let attachedPID = canvasID == nil ? currentAttachmentAppPID() : nil
+                let saved = state.upsertGlassPlatter(
+                    id: idArg,
+                    screenRect: rect,
+                    tint: tint,
+                    cornerRadius: CGFloat(radius),
+                    canvasID: canvasID,
+                    attachedAppPID: attachedPID
+                )
+                resultDict = [
+                    "ok": true,
+                    "id": saved.id,
+                    "x": Int(saved.screenRect.minX.rounded()),
+                    "y": Int(saved.screenRect.minY.rounded()),
+                    "width": Int(saved.screenRect.width.rounded()),
+                    "height": Int(saved.screenRect.height.rounded()),
+                    "radius": Double(saved.cornerRadius),
+                    "platter_count": state.glassPlatters.count
+                ]
+
+            case "copy_shapes":
+                let group = ((args["group"] as? String) ?? (args["id"] as? String))?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let canvas = (args["canvas"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let count = state.copyShapes(matching: group, canvasID: canvas)
+                if count > 0 {
+                    resultDict = ["ok": true, "copied_count": count, "group": group ?? "all"]
+                } else {
+                    resultDict = ["ok": false, "error": "没有可复制的图形", "copied_count": 0]
+                }
+
+            case "paste_shapes":
+                let targetGroup = (args["group"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let canvas = (args["canvas"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let geo = currentDisplayGeometry()
+                var targetPt: CGPoint? = nil
+                if let px = (args["x"] as? NSNumber)?.doubleValue ?? (args["x"] as? String).flatMap(Double.init),
+                   let py = (args["y"] as? NSNumber)?.doubleValue ?? (args["y"] as? String).flatMap(Double.init) {
+                    let mapped = ShapeGeometryResolver.mapScreenPoints(rawPoints: [(px, py)], geometry: geo)
+                    targetPt = mapped.first
+                }
+                let attachedPID = (canvas?.isEmpty != false) ? currentAttachmentAppPID() : nil
+                let pasted = state.pasteShapes(
+                    at: targetPt,
+                    targetGroup: targetGroup,
+                    canvasID: canvas,
+                    displayGeometry: geo,
+                    attachedAppPID: attachedPID
+                )
+                if !pasted.isEmpty {
+                    resultDict = [
+                        "ok": true,
+                        "pasted_count": pasted.count,
+                        "group": pasted.first?.group ?? "",
+                        "shape_count": state.drawnShapes.count
+                    ]
+                } else {
+                    resultDict = ["ok": false, "error": "剪贴板中没有已复制的图形，请先调用 copy_shapes", "pasted_count": 0]
+                }
+
+            case "canvas":
+                let action = ((args["action"] as? String) ?? "open").lowercased()
+                let idArg = (args["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                if action == "close" {
+                    let closed = state.closeFloatingCanvas(id: idArg)
+                    resultDict = [
+                        "ok": true,
+                        "action": "close",
+                        "closed_count": closed,
+                        "open_canvases": state.floatingCanvases.map(\.id)
+                    ]
+                } else {
+                    let titleArg = (args["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    var rect: CGRect? = nil
+                    if let x = (args["x"] as? NSNumber)?.doubleValue,
+                       let y = (args["y"] as? NSNumber)?.doubleValue,
+                       let w = (args["width"] as? NSNumber)?.doubleValue,
+                       let h = (args["height"] as? NSNumber)?.doubleValue,
+                       let originSpec = CoordinateSpec.fromNumbers(x: x, y: y) {
+                        let geo = currentDisplayGeometry()
+                        let space = DisplayCoordinateSpace(geometry: geo)
+                        let origin = CoordinateResolver.resolve(originSpec, in: space)
+                        let rw = w <= 1.0 ? w * geo.screenWidth : w * space.scaleX
+                        let rh = h <= 1.0 ? h * geo.screenHeight : h * space.scaleY
+                        rect = CGRect(x: origin.x, y: origin.y, width: max(260, rw), height: max(200, rh))
+                    }
+                    let board = state.openFloatingCanvas(id: idArg, title: titleArg, screenRect: rect)
+                    resultDict = [
+                        "ok": true,
+                        "action": "open",
+                        "id": board.id,
+                        "title": board.title,
+                        "width": Int(board.screenRect.width.rounded()),
+                        "height": Int(board.screenRect.height.rounded()),
+                        "open_canvases": state.floatingCanvases.map(\.id)
+                    ]
+                }
+
+            case "canvas_list":
+                let list: [[String: Any]] = state.floatingCanvases.map { board in
+                    [
+                        "id": board.id,
+                        "title": board.title,
+                        "shape_count": state.shapes(forCanvas: board.id).count,
+                        "label_count": state.labels(forCanvas: board.id).count,
+                        "x": Int(board.screenRect.minX.rounded()),
+                        "y": Int(board.screenRect.minY.rounded()),
+                        "width": Int(board.screenRect.width.rounded()),
+                        "height": Int(board.screenRect.height.rounded())
+                    ]
+                }
+                resultDict = [
+                    "ok": true,
+                    "count": list.count,
+                    "canvases": list
+                ]
 
             case "move_shapes":
                 let dx: Double = {
@@ -4009,7 +4292,13 @@ public final class AgentSession {
         case "highlight": return "标注屏幕区域"
         case "draw_shape":
             let shapeName = (args["shape"] as? String) ?? "图形"
-            return "绘制 \(shapeName)"
+            return shapeName.lowercased().hasPrefix("pen") ? "手绘墨迹" : "绘制 \(shapeName)"
+        case "eraser": return "擦除手绘墨迹"
+        case "platter": return "放置毛玻璃底板"
+        case "copy_shapes": return "复制屏幕图形"
+        case "paste_shapes": return "粘贴屏幕图形"
+        case "canvas": return ((args["action"] as? String) == "close") ? "关闭悬浮白板" : "打开悬浮白板"
+        case "canvas_list": return "查看已打开白板"
         case "move_shapes": return "移动屏幕图形"
         case "scale_shapes": return "缩放屏幕图形"
         case "undo_shape": return "撤销上一笔画"

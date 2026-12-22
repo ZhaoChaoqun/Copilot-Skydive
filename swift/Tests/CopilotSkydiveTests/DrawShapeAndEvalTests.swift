@@ -139,11 +139,14 @@ final class DrawShapeAndEvalTests: XCTestCase {
 
     func testWireToolsIncludeDrawShapeAndClearShapes() {
         XCTAssertTrue(SkydiveWire.supportedToolNames.contains("draw_shape"))
+        XCTAssertTrue(SkydiveWire.supportedToolNames.contains("eraser"))
+        XCTAssertTrue(SkydiveWire.supportedToolNames.contains("platter"))
         XCTAssertTrue(SkydiveWire.supportedToolNames.contains("clear_shapes"))
         XCTAssertTrue(SkydiveWire.supportedToolNames.contains("clear"))
         let prompt = ToolSchemas.systemPrompt()
-        XCTAssertTrue(prompt.contains("draw_shape"))
-        XCTAssertTrue(prompt.contains("clear [all|shapes|labels|<id|group>]"))
+        XCTAssertTrue(prompt.contains("pen "))
+        XCTAssertTrue(prompt.contains("circle cx cy r"))
+        XCTAssertTrue(prompt.contains("clear [all|shapes|labels|platters|canvases|<id|group>]"))
     }
 
     @MainActor
@@ -504,7 +507,7 @@ final class DrawShapeAndEvalTests: XCTestCase {
         XCTAssertEqual(DrawnShapeKind.parse("polyline"), .polyline)
         XCTAssertEqual(DrawnShapeKind.parse("polygon"), .polyline)
         let maxShapes = AppState.maxDrawnShapes
-        XCTAssertEqual(maxShapes, 64)
+        XCTAssertEqual(maxShapes, 128)
 
         let res = ShapeGeometryResolver.resolve(
             args: [
