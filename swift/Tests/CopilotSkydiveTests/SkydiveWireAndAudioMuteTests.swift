@@ -269,9 +269,9 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             "// another comment\n",
             "   \n",
             "- click 0.25 0.50\n",
-            "1. click 610 420 button=right count=2 mod=cmd+shift\n",
-            "double_click 320 240\n",
-            "right_click 0.7 0.3\n",
+            "1. click 610 420 right\n",
+            "click 320 240 double\n",
+            "click 0.7 0.3 middle\n",
             "type \"你好，\\\"Copilot\\\"\\n第二行\" submit=true\n",
             "type_submit '会议纪要'\n",
             "hotkey cmd+e\n",
@@ -305,28 +305,27 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         XCTAssertEqual(c0.args["x"] as? Double, 0.25)
         XCTAssertEqual(c0.args["y"] as? Double, 0.50)
 
-        // 1: click 610 420 button=right count=2 mod=cmd+shift
+        // 1: click 610 420 right
         let c1 = try XCTUnwrap(all[1].toolCall)
         XCTAssertEqual(c1.toolName, "click")
         XCTAssertEqual(c1.args["x"] as? Double, 610)
         XCTAssertEqual(c1.args["y"] as? Double, 420)
         XCTAssertEqual(c1.args["button"] as? String, "right")
-        XCTAssertEqual(c1.args["count"] as? Int, 2)
-        XCTAssertEqual(c1.args["modifiers"] as? [String], ["cmd", "shift"])
+        XCTAssertNil(c1.args["modifiers"])
 
-        // 2: double_click 320 240
+        // 2: click 320 240 double
         let c2 = try XCTUnwrap(all[2].toolCall)
         XCTAssertEqual(c2.toolName, "click")
         XCTAssertEqual(c2.args["x"] as? Double, 320)
         XCTAssertEqual(c2.args["y"] as? Double, 240)
         XCTAssertEqual(c2.args["count"] as? Int, 2)
 
-        // 3: right_click 0.7 0.3
+        // 3: click 0.7 0.3 middle
         let c3 = try XCTUnwrap(all[3].toolCall)
         XCTAssertEqual(c3.toolName, "click")
         XCTAssertEqual(c3.args["x"] as? Double, 0.7)
         XCTAssertEqual(c3.args["y"] as? Double, 0.3)
-        XCTAssertEqual(c3.args["button"] as? String, "right")
+        XCTAssertEqual(c3.args["button"] as? String, "middle")
 
         // 4: type with Chinese, escaped quotes, \n, submit=true
         let c4 = try XCTUnwrap(all[4].toolCall)
@@ -1332,6 +1331,34 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             SkydiveWireStreamParser.parseLine("hover 0.4 0.3")?.isExecutableTool ?? false,
             "`hover` must no longer parse as an executable Wire tool"
         )
+        // Orthogonal `click x y [right|middle|double]` grammar: legacy click aliases, `triple`, and `mod=` are removed.
+        XCTAssertTrue(wirePrompt.contains("click x y [right|middle|double] | move x y | drag x1 y1 x2 y2"))
+        for forbidden in ["double_click", "right_click", "middle_click", "triple", "button", "count", "mod="] {
+            XCTAssertFalse(wirePrompt.lowercased().contains(forbidden), "Wire prompt must not contain '\(forbidden)'")
+        }
+        XCTAssertNil(
+            wirePrompt.range(of: #"\bmod\b"#, options: [.regularExpression, .caseInsensitive]),
+            "Wire prompt must not contain standalone `mod` token"
+        )
+        for legacyClick in ["double_click 320 240", "right_click 0.7 0.3", "middle_click 100 200"] {
+            XCTAssertFalse(
+                SkydiveWireStreamParser.parseLine(legacyClick)?.isExecutableTool ?? false,
+                "Legacy verb '\(legacyClick)' must no longer parse as an executable Wire tool"
+            )
+        }
+        if case .tool(_, "click", "click", let leftJSON) = SkydiveWireStreamParser.parseLine("click 100 200 left") {
+            let args = try parseJSONObject(leftJSON)
+            XCTAssertEqual(args["button"] as? String, "left")
+        } else {
+            XCTFail("click 100 200 left should parse")
+        }
+        if case .tool(_, "click", "click", let tripleJSON) = SkydiveWireStreamParser.parseLine("click 100 200 triple mod=cmd") {
+            let args = try parseJSONObject(tripleJSON)
+            XCTAssertNil(args["count"], "`triple` must not be parsed")
+            XCTAssertNil(args["modifiers"], "`mod=` must not be parsed on click")
+        } else {
+            XCTFail("click 100 200 with ignored extras should still parse base coordinates")
+        }
         for (expectedTool, wireLine) in sampleWireLines {
             let parsed = SkydiveWireStreamParser.parseLine(wireLine)
             guard case .tool(_, _, let parsedTool, let argsJSON) = parsed else {
@@ -3120,12 +3147,13 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         } else {
             XCTFail("Expected move +20 -15 to parse as move tool")
         }
-        if case .tool(_, "click", "click", let clickRelJSON) = SkydiveWireStreamParser.parseLine("click +10 -5") {
+        if case .tool(_, "click", "click", let clickRelJSON) = SkydiveWireStreamParser.parseLine("click +10 -5 double") {
             let args = try parseJSONObject(clickRelJSON)
             let spec = try XCTUnwrap(AgentSession.parseCoordinateSpec(args: args))
             XCTAssertEqual(spec, CoordinateSpec(x: .relative(10), y: .relative(-5)))
+            XCTAssertEqual(args["count"] as? Int, 2)
         } else {
-            XCTFail("Expected click +10 -5 to parse as click tool")
+            XCTFail("Expected click +10 -5 double to parse as click tool")
         }
 
         // 2. P1-4a: Stray trailing double quote cleanup in parseSay & prose fallback

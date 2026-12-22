@@ -456,10 +456,14 @@ public enum DesktopActions {
         }
     }
 
-    public static func move(to point: CGPoint, guard: InterruptGuard? = nil) {
+    public static func move(
+        to point: CGPoint,
+        guard: InterruptGuard? = nil,
+        registry: HeldInputRegistry = .shared
+    ) {
         CGWarpMouseCursorPosition(point)
-        let heldButton = HeldInputRegistry.shared.heldMouseButton()
-        let heldModifiers = HeldInputRegistry.shared.activeModifierFlags()
+        let heldButton = registry.heldMouseButton()
+        let heldModifiers = registry.activeModifierFlags()
         let (eventType, cgBtn): (CGEventType, CGMouseButton) = {
             switch heldButton {
             case .left: return (.leftMouseDragged, .left)
@@ -475,7 +479,7 @@ public enum DesktopActions {
             ev.post(tap: .cghidEventTap)
         }
         if heldButton != nil {
-            HeldInputRegistry.shared.updateMousePosition(point)
+            registry.updateMousePosition(point)
         }
         `guard`?.settle(at: point)
     }
@@ -492,6 +496,16 @@ public enum DesktopActions {
         }
     }
 
+    /// Computes effective `CGEventFlags` for a mouse click by unioning any explicit modifiers with
+    /// modifiers currently held via `hold` (`HeldInputRegistry`), so orthogonal `hold opt` + `click`
+    /// always carries `.maskAlternate` without clearing held inputs.
+    public static func effectiveClickModifierFlags(
+        explicitModifiers: [String] = [],
+        registry: HeldInputRegistry = .shared
+    ) -> CGEventFlags {
+        modifierFlags(explicitModifiers).union(registry.activeModifierFlags())
+    }
+
     @discardableResult
     public static func click(
         at point: CGPoint,
@@ -500,14 +514,22 @@ public enum DesktopActions {
         modifiers: [String] = [],
         pacing: ClickPacing = .fast,
         guard: InterruptGuard? = nil,
-        inputTracker: L2InputTracker = .shared
+        inputTracker: L2InputTracker = .shared,
+        registry: HeldInputRegistry = .shared,
+        postEvents: Bool = true,
+        eventObserver: ((_ clickState: Int, _ downFlags: CGEventFlags, _ upFlags: CGEventFlags) -> Void)? = nil
     ) -> Bool {
         if `guard`?.checkInterrupted() == true {
             inputTracker.releaseAllHeldInputsAtomically()
             return false
         }
 
-        let flags = modifierFlags(modifiers)
+        let heldFlags = registry.activeModifierFlags()
+        let explicitFlags = modifierFlags(modifiers)
+        let effectiveFlags = heldFlags.union(explicitFlags)
+        // Only record/release transient modifiers; never clear modifiers actively held via `hold`.
+        let transientFlags = explicitFlags.subtracting(heldFlags)
+
         let trackedBtn = TrackedMouseButton.from(name: button)
         let (downType, upType, cgBtn): (CGEventType, CGEventType, CGMouseButton) = {
             switch button.lowercased() {
@@ -517,12 +539,14 @@ public enum DesktopActions {
             }
         }()
 
-        move(to: point, guard: `guard`)
-        if pacing.preClickSettleUs > 0 {
-            usleep(pacing.preClickSettleUs)
+        if postEvents {
+            move(to: point, guard: `guard`, registry: registry)
+            if pacing.preClickSettleUs > 0 {
+                usleep(pacing.preClickSettleUs)
+            }
         }
 
-        let totalClicks = max(1, min(3, count))
+        let totalClicks = max(1, min(2, count))
         for clickNum in 1...totalClicks {
             if `guard`?.checkInterrupted() == true {
                 inputTracker.releaseAllHeldInputsAtomically()
@@ -532,33 +556,44 @@ public enum DesktopActions {
                let up = CGEvent(mouseEventSource: nil, mouseType: upType, mouseCursorPosition: point, mouseButton: cgBtn) {
                 down.setIntegerValueField(.mouseEventClickState, value: Int64(clickNum))
                 up.setIntegerValueField(.mouseEventClickState, value: Int64(clickNum))
-                if !flags.isEmpty {
-                    down.flags = flags
-                    up.flags = flags
+                if !effectiveFlags.isEmpty {
+                    down.flags = effectiveFlags
+                    up.flags = effectiveFlags
                 }
+                eventObserver?(clickNum, down.flags, up.flags)
 
-                // L2 commit point: once mouseDown/modifiers are posted, guarantee atomic release even on interruption
+                // L2 commit point: once mouseDown/transient modifiers are posted, guarantee atomic release even on interruption
                 inputTracker.beginL2Commit()
-                inputTracker.recordModifiersDown(flags)
-                inputTracker.recordMouseDown(trackedBtn, at: point)
-                down.post(tap: .cghidEventTap)
-                if pacing.mouseDownHoldUs > 0 {
-                    usleep(pacing.mouseDownHoldUs)
+                if !transientFlags.isEmpty {
+                    inputTracker.recordModifiersDown(transientFlags)
                 }
-                up.post(tap: .cghidEventTap)
-                inputTracker.recordMouseUp(trackedBtn)
-                inputTracker.recordModifiersUp(flags)
-                inputTracker.endL2Commit()
-                if clickNum < totalClicks {
-                    if pacing.interClickDelayUs > 0 {
-                        usleep(pacing.interClickDelayUs)
+                inputTracker.recordMouseDown(trackedBtn, at: point)
+                if postEvents {
+                    down.post(tap: .cghidEventTap)
+                    if pacing.mouseDownHoldUs > 0 {
+                        usleep(pacing.mouseDownHoldUs)
                     }
-                } else if pacing.postClickSettleUs > 0 {
-                    usleep(pacing.postClickSettleUs)
+                    up.post(tap: .cghidEventTap)
+                }
+                inputTracker.recordMouseUp(trackedBtn)
+                if !transientFlags.isEmpty {
+                    inputTracker.recordModifiersUp(transientFlags)
+                }
+                inputTracker.endL2Commit()
+                if postEvents {
+                    if clickNum < totalClicks {
+                        if pacing.interClickDelayUs > 0 {
+                            usleep(pacing.interClickDelayUs)
+                        }
+                    } else if pacing.postClickSettleUs > 0 {
+                        usleep(pacing.postClickSettleUs)
+                    }
                 }
             }
         }
-        `guard`?.settle(at: point)
+        if postEvents {
+            `guard`?.settle(at: point)
+        }
         return true
     }
 
