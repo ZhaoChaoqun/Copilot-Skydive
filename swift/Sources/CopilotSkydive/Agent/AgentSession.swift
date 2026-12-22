@@ -316,7 +316,7 @@ public final class AgentSession {
     /// Must stay 100% aligned with `SkydiveWire.supportedToolNames`.
     public nonisolated static let supportedToolNames: Set<String> = [
         "see_screen", "recall_screen", "zoom",
-        "click", "hover", "type_text", "press_keys", "scroll", "drag",
+        "click", "move", "type_text", "press_keys", "scroll", "drag",
         "hold", "release",
         "read_clipboard", "write_clipboard",
         "open_app", "open_url", "list_windows", "focus_window", "wait",
@@ -377,10 +377,10 @@ public final class AgentSession {
     public static let wireInteractiveUIActionTools: Set<String> = [
         "open_app", "open_url", "focus_window",
         "click", "double_click", "right_click", "middle_click",
-        "type_text", "press_keys", "scroll", "drag", "hover"
+        "type_text", "press_keys", "scroll", "drag", "move"
     ]
     public static let wireCoordinateTargetTools: Set<String> = [
-        "click", "hover", "double_click", "right_click", "middle_click", "drag", "scroll"
+        "click", "move", "double_click", "right_click", "middle_click", "drag", "scroll"
     ]
     public static func isCoordinateTargetingWireCommand(toolName: String, argumentsJSON: String) -> Bool {
         guard wireCoordinateTargetTools.contains(toolName) else { return false }
@@ -2655,7 +2655,7 @@ public final class AgentSession {
                 }
                 resultDict = outcome
 
-            case "hover":
+            case "move":
                 if guardObj.checkInterrupted() {
                     resultDict = [
                         "ok": false,
@@ -2671,10 +2671,10 @@ public final class AgentSession {
                 let beforeThumb = frame.thumbnail
                 let resolvedSource = "coords"
                 guard let pt = resolveCoordinatePoint(args: args, frame: frame) else {
-                    resultDict = ["ok": false, "error": "hover 需要有效坐标 (x, y)"]
+                    resultDict = ["ok": false, "error": "move 需要有效坐标 (x, y)"]
                     break
                 }
-                if let hook = env.hoverAction {
+                if let hook = env.moveAction {
                     await hook(pt)
                 } else {
                     let movedOK = await DesktopActions.moveAsync(to: pt, guard: guardObj)
@@ -3981,7 +3981,7 @@ public final class AgentSession {
             return "执行点击…"
         case "type_text": return "输入文本…"
         case "press_keys": return "快捷键 \(args["keys"] as? String ?? "")"
-        case "hover": return "悬停鼠标指针"
+        case "move": return "移动鼠标指针"
         case "hold": return "按住 \(args["target"] as? String ?? "")"
         case "release": return "释放按键"
         case "read_clipboard": return "读取剪贴板…"

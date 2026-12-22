@@ -292,8 +292,8 @@ public struct SkydiveWireStreamParser: Sendable {
         case "click", "double_click", "right_click", "middle_click":
             return parseClick(verb: verb, rawLine: cleaned, tailTokens: tailTokens)
 
-        case "hover", "move":
-            return parseHover(verb: verb, rawLine: cleaned, tailTokens: tailTokens)
+        case "move":
+            return parseMove(verb: verb, rawLine: cleaned, tailTokens: tailTokens)
 
         case "type", "type_submit", "type_text":
             return parseType(verb: verb, rawLine: cleaned, tailTokens: tailTokens)
@@ -456,7 +456,7 @@ public struct SkydiveWireStreamParser: Sendable {
         return makeTool(rawLine: rawLine, verb: verb, toolName: "click", args: args)
     }
 
-    private static func parseHover(verb: String, rawLine: String, tailTokens: [Token]) -> SkydiveWireCommand? {
+    private static func parseMove(verb: String, rawLine: String, tailTokens: [Token]) -> SkydiveWireCommand? {
         let parsed = splitFlags(tailTokens, recognizedKeys: ["x", "y"])
         var args: [String: Any] = [:]
 
@@ -476,7 +476,7 @@ public struct SkydiveWireStreamParser: Sendable {
         guard args["x"] != nil && args["y"] != nil else {
             return nil
         }
-        return makeTool(rawLine: rawLine, verb: verb, toolName: "hover", args: args)
+        return makeTool(rawLine: rawLine, verb: verb, toolName: "move", args: args)
     }
 
     private static func parseHold(rawLine: String, tailTokens: [Token]) -> SkydiveWireCommand? {
@@ -1672,7 +1672,7 @@ public enum SkydiveWire {
     /// Must stay 100% aligned with `AgentSession.supportedToolNames`.
     public static let supportedToolNames: Set<String> = [
         "see_screen", "recall_screen", "zoom",
-        "click", "hover", "type_text", "press_keys", "scroll", "drag",
+        "click", "move", "type_text", "press_keys", "scroll", "drag",
         "hold", "release",
         "read_clipboard", "write_clipboard",
         "open_app", "open_url", "list_windows", "focus_window", "wait",
@@ -1694,8 +1694,8 @@ public enum SkydiveWire {
         - Final turn: ONLY once finished (0 actions left), emit `say "..."` + `done`.
         - Ex: Action `open_app "Calendar"` | Final `say "Done."` + `done`.
 
-        VERBS (ALL coords = 1280x720 pixels x y; click/move/hover take +dx -dy):
-        - click/double_click/right_click/move/hover x y [button count mod] | drag x1 y1 x2 y2
+        VERBS (ALL coords = 1280x720 pixels x y; click/move take +dx -dy):
+        - click/double_click/right_click/move x y [button count mod] | drag x1 y1 x2 y2
         - hold <key|mod|left|right|middle> [x y] | release [target]
         - type "t" [submit] | type_submit "t" | press <k> [repeat] | hotkey <chord|show_desktop|mission_control|space_left|space_right|spotlight>
         - scroll dy=400 [dx at=x,y] (dy>0 down, dy<0 up) | open_app "App" | open_url "url" | focus_window "App" [title index] | wait <ms>

@@ -15,7 +15,7 @@ public struct DesktopEnvironment: Sendable {
     public var audioStart: (@Sendable () throws -> Void)?
     public var dockCheck: (@Sendable (CGPoint) -> Bool)?
     public var clickAction: (@Sendable (CGPoint, String, Int, [String]) async -> Void)?
-    public var hoverAction: (@Sendable (CGPoint) async -> Void)?
+    public var moveAction: (@Sendable (CGPoint) async -> Void)?
     public var readClipboard: (@Sendable () -> String?)?
     public var writeClipboard: (@Sendable (String) -> Void)?
     public var focusWindow: (@Sendable (String, String?, Int?) async -> Result<(app: String, title: String, pid: pid_t), NSError>)?
@@ -47,7 +47,7 @@ public struct DesktopEnvironment: Sendable {
         audioStart: (@Sendable () throws -> Void)? = nil,
         dockCheck: (@Sendable (CGPoint) -> Bool)? = nil,
         clickAction: (@Sendable (CGPoint, String, Int, [String]) async -> Void)? = nil,
-        hoverAction: (@Sendable (CGPoint) async -> Void)? = nil,
+        moveAction: (@Sendable (CGPoint) async -> Void)? = nil,
         readClipboard: (@Sendable () -> String?)? = nil,
         writeClipboard: (@Sendable (String) -> Void)? = nil,
         focusWindow: (@Sendable (String, String?, Int?) async -> Result<(app: String, title: String, pid: pid_t), NSError>)? = nil,
@@ -78,7 +78,7 @@ public struct DesktopEnvironment: Sendable {
         self.audioStart = audioStart
         self.dockCheck = dockCheck
         self.clickAction = clickAction
-        self.hoverAction = hoverAction
+        self.moveAction = moveAction
         self.readClipboard = readClipboard
         self.writeClipboard = writeClipboard
         self.focusWindow = focusWindow
