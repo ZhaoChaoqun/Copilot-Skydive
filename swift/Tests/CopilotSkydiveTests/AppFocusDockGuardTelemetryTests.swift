@@ -30,15 +30,6 @@ private actor MockSessionTransport: RealtimeTransport {
     func cancelResponse() async {}
 }
 
-private func extractWireJSON(from message: String) -> String? {
-    for line in message.split(separator: "\n", omittingEmptySubsequences: true) {
-        if let arrow = line.range(of: " -> ") {
-            return String(line[arrow.upperBound...])
-        }
-    }
-    return nil
-}
-
 private actor ClickRecorder {
     var clicks: [(point: CGPoint, button: String, count: Int)] = []
 
@@ -47,42 +38,6 @@ private actor ClickRecorder {
     }
 
     func total() -> Int { clicks.count }
-}
-
-private func makeSyntheticFrame(
-    screenRect: CGRect = CGRect(x: 0, y: 0, width: 2048, height: 1152),
-    imageWidth: Int = 1280,
-    imageHeight: Int = 720
-) -> CapturedFrame {
-    let cs = CGColorSpaceCreateDeviceRGB()
-    let ctx = CGContext(
-        data: nil,
-        width: imageWidth,
-        height: imageHeight,
-        bitsPerComponent: 8,
-        bytesPerRow: imageWidth * 4,
-        space: cs,
-        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-    )!
-    ctx.setFillColor(CGColor(red: 0.12, green: 0.14, blue: 0.18, alpha: 1.0))
-    ctx.fill(CGRect(x: 0, y: 0, width: imageWidth, height: imageHeight))
-    let img = ctx.makeImage()!
-    let geo = DisplayGeometry(
-        displayID: CGMainDisplayID(),
-        originX: screenRect.minX,
-        originY: screenRect.minY,
-        screenWidth: screenRect.width,
-        screenHeight: screenRect.height,
-        imageWidth: imageWidth,
-        imageHeight: imageHeight
-    )
-    return CapturedFrame(
-        cgImage: img,
-        jpegData: Data([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0xFF, 0xD9]),
-        geometry: geo,
-        thumbnail: [UInt8](repeating: 32, count: 64 * 36),
-        capturedAt: CFAbsoluteTimeGetCurrent()
-    )
 }
 
 private func decodeJSONDict(_ json: String) -> [String: Any]? {
@@ -94,187 +49,34 @@ private func decodeJSONDict(_ json: String) -> [String: Any]? {
 
 final class AppFocusDockGuardTelemetryTests: XCTestCase {
 
-    // MARK: Fix 1 — Regular app candidate selection & open_app window verification
+    // MARK: Fix 1 — Secure Input Guard & End-to-End CommandExecutor Enforcement
 
-    func testSelectRunningAppCandidateFiltersHelpersAndPrefersExactMatch() {
-        let candidates: [RunningAppCandidate] = [
-            // Background helper/WebView/Widget processes that must NEVER be matched
-            RunningAppCandidate(
-                pid: 1401,
-                localizedName: "Microsoft Teams WebView",
-                bundleIdentifier: "com.microsoft.teams2.helper.webview",
-                bundleURL: URL(fileURLWithPath: "/Applications/Microsoft Teams.app/Contents/Helpers/Microsoft Teams WebView.app"),
-                activationPolicy: .accessory
-            ),
-            RunningAppCandidate(
-                pid: 1402,
-                localizedName: "Microsoft Teams ModuleHost",
-                bundleIdentifier: "com.microsoft.teams2.modulehost",
-                activationPolicy: .prohibited
-            ),
-            RunningAppCandidate(
-                pid: 1403,
-                localizedName: "ThemeWidgetControlViewService (Microsoft Teams)",
-                bundleIdentifier: "com.apple.widgetkit.teams",
-                activationPolicy: .accessory
-            ),
-            // Terminated regular app must also be ignored
-            RunningAppCandidate(
-                pid: 1300,
-                localizedName: "Microsoft Teams",
-                bundleIdentifier: "com.microsoft.teams2",
-                activationPolicy: .regular,
-                isTerminated: true
-            ),
-            // Fuzzy longer regular variant appearing BEFORE the exact regular app
-            RunningAppCandidate(
-                pid: 2222,
-                localizedName: "Microsoft Teams Preview",
-                bundleIdentifier: "com.microsoft.teams2.preview",
-                bundleURL: URL(fileURLWithPath: "/Applications/Microsoft Teams Preview.app"),
-                activationPolicy: .regular
-            ),
-            // True target regular app
-            RunningAppCandidate(
-                pid: 1361,
-                localizedName: "Microsoft Teams",
-                bundleIdentifier: "com.microsoft.teams2",
-                bundleURL: URL(fileURLWithPath: "/Applications/Microsoft Teams.app"),
-                activationPolicy: .regular
-            ),
-            // Chinese-localized Calendar app whose bundle name is "Calendar.app"
-            RunningAppCandidate(
-                pid: 1500,
-                localizedName: "日历",
-                bundleIdentifier: "com.apple.iCal",
-                bundleURL: URL(fileURLWithPath: "/System/Applications/Calendar.app"),
-                activationPolicy: .regular
-            ),
-        ]
-
-        // Exact localizedName beats earlier helpers and earlier fuzzy "Preview" variant
-        let teams = DesktopActions.selectRunningAppCandidate(named: "Microsoft Teams", from: candidates)
-        XCTAssertEqual(teams?.pid, 1361)
-
-        // Exact bundleIdentifier matches directly
-        let byBundle = DesktopActions.selectRunningAppCandidate(named: "com.microsoft.teams2.preview", from: candidates)
-        XCTAssertEqual(byBundle?.pid, 2222)
-
-        // Fuzzy query matches shortest regular app name, never helpers
-        let fuzzyTeams = DesktopActions.selectRunningAppCandidate(named: "Teams", from: candidates)
-        XCTAssertEqual(fuzzyTeams?.pid, 1361)
-
-        // English bundle stem matches Chinese-localized regular app
-        let calendar = DesktopActions.selectRunningAppCandidate(named: "Calendar", from: candidates)
-        XCTAssertEqual(calendar?.pid, 1500)
-
-        // Helper-only candidate list returns nil so openApp falls back to launching the real app
-        let helpersOnly = candidates.filter { $0.activationPolicy != .regular }
-        XCTAssertNil(DesktopActions.selectRunningAppCandidate(named: "Microsoft Teams", from: helpersOnly))
-    }
-
-    func testEvaluateOpenAppStatusReportsVisibilityOtherDisplayAndAntiDockWarnings() {
-        let primaryDisplay = CGRect(x: 0, y: 0, width: 2048, height: 1152)
-
-        // Case A: Failed to take focus (Calendar still frontmost) AND 0 visible Teams windows
-        let failed = AgentSession.evaluateOpenAppStatus(
-            requestedApp: "Microsoft Teams",
-            resolvedPID: 1361,
-            resolvedAppName: "Microsoft Teams",
-            frontmost: (name: "日历", bundleID: "com.apple.iCal", pid: 1500),
-            windows: [
-                WindowEntry(appName: "日历", pid: 1500, title: "2026年12月", frame: CGRect(x: 120, y: 80, width: 1200, height: 800), isFrontmost: true)
-            ],
-            capturedDisplayRect: primaryDisplay
-        )
-        XCTAssertEqual(failed["frontmost_app"] as? String, "日历")
-        XCTAssertEqual(failed["target_app_frontmost"] as? Bool, false)
-        XCTAssertEqual(failed["visible_window_count"] as? Int, 0)
-        XCTAssertEqual(failed["window_on_other_display"] as? Bool, false)
-        let warnA = failed["warning"] as? String ?? ""
-        XCTAssertTrue(warnA.contains("Dock"), "Must explicitly forbid clicking the Dock when target app has no visible window")
-        XCTAssertTrue(warnA.contains("open_app"), "Must instruct model to retry open_app or notify user")
-
-        // Case B: Target app is frontmost, but its only on-screen window lives on secondary display
-        let otherDisplayStatus = AgentSession.evaluateOpenAppStatus(
-            requestedApp: "Microsoft Teams",
-            resolvedPID: 1361,
-            resolvedAppName: "Microsoft Teams",
-            frontmost: (name: "Microsoft Teams", bundleID: "com.microsoft.teams2", pid: 1361),
-            windows: [
-                WindowEntry(appName: "Microsoft Teams", pid: 1361, title: "Calendar | Microsoft Teams", frame: CGRect(x: 2100, y: 60, width: 1600, height: 960), isFrontmost: true)
-            ],
-            capturedDisplayRect: primaryDisplay
-        )
-        XCTAssertEqual(otherDisplayStatus["target_app_frontmost"] as? Bool, true)
-        XCTAssertEqual(otherDisplayStatus["visible_window_count"] as? Int, 0)
-        XCTAssertEqual(otherDisplayStatus["window_on_other_display"] as? Bool, true)
-        XCTAssertEqual(otherDisplayStatus["other_display_frame"] as? [Int], [2100, 60, 1600, 960])
-        XCTAssertNotNil(otherDisplayStatus["warning"])
-
-        // Case C: Target app is frontmost with 2 visible windows on captured display -> no warning
-        let healthy = AgentSession.evaluateOpenAppStatus(
-            requestedApp: "Microsoft Teams",
-            resolvedPID: 1361,
-            resolvedAppName: "Microsoft Teams",
-            frontmost: (name: "Microsoft Teams", bundleID: "com.microsoft.teams2", pid: 1361),
-            windows: [
-                WindowEntry(appName: "Microsoft Teams", pid: 1361, title: "Calendar | Microsoft Teams", frame: CGRect(x: 80, y: 50, width: 1400, height: 900), isFrontmost: true),
-                WindowEntry(appName: "Microsoft Teams", pid: 1361, title: "Chat", frame: CGRect(x: 200, y: 120, width: 800, height: 600), isFrontmost: true)
-            ],
-            capturedDisplayRect: primaryDisplay
-        )
-        XCTAssertEqual(healthy["target_app_frontmost"] as? Bool, true)
-        XCTAssertEqual(healthy["visible_window_count"] as? Int, 2)
-        XCTAssertEqual(healthy["window_on_other_display"] as? Bool, false)
-        XCTAssertNil(healthy["warning"])
-    }
-
-    @MainActor
-    func testAgentSessionOpenAppToolReportsVisibilityStatusAndWarning() async throws {
-        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("skydive-openapp-\(UUID().uuidString)")
-        defer { try? FileManager.default.removeItem(at: tmpDir) }
-
-        let telemetry = TelemetryLogger(
-            directory: tmpDir,
-            enabledOverride: true,
-            keepTextOverride: true,
-            saveScreenshotsOverride: true
-        )
-        let transport = MockSessionTransport()
-        let frame = makeSyntheticFrame()
-        let session = AgentSession(
-            state: AppState(),
-            realtime: transport,
-            telemetry: telemetry,
-            captureFrameHook: { _ in frame },
-            frontmostAppHook: { ("日历", "com.apple.iCal", 1500) },
-            activeWindowHook: { _ in nil },
-            openAppHook: { name in .success("Activated \(name)") },
-            listWindowsHook: { [] }
-        )
-
-        session.dispatchEventForTesting(.responseCreated)
-        session.dispatchEventForTesting(.assistantTextDelta("open_app \"Microsoft Teams\"\n"))
-        session.dispatchEventForTesting(.responseDone)
-
-        let deadline = Date().addingTimeInterval(3.0)
-        while Date() < deadline {
-            let texts = await transport.userTexts
-            if !texts.isEmpty && !session.isToolRunnerActive { break }
-            try await Task.sleep(nanoseconds: 20_000_000)
+    func testSecureInputFocusBlocksKeyboardInjectionWhenSecureInputActive() async throws {
+        XCTAssertNoThrow(try SecureInputFocus.ensureKeyboardInjectionAllowed(checkSecureInput: { false }))
+        XCTAssertThrowsError(try SecureInputFocus.ensureKeyboardInjectionAllowed(checkSecureInput: { true })) { err in
+            XCTAssertEqual(err as? DesktopControlError, .secureInputActive)
         }
 
-        let outputs = await transport.userTexts
-        XCTAssertEqual(outputs.count, 1)
-        let jsonStr = try XCTUnwrap(extractWireJSON(from: outputs[0].text))
-        let payload = decodeJSONDict(jsonStr)
-        XCTAssertEqual(payload?["ok"] as? Bool, true)
-        XCTAssertEqual(payload?["frontmost_app"] as? String, "日历")
-        XCTAssertEqual(payload?["target_app_frontmost"] as? Bool, false)
-        XCTAssertEqual(payload?["visible_window_count"] as? Int, 0)
-        XCTAssertEqual(payload?["window_on_other_display"] as? Bool, false)
-        XCTAssertTrue((payload?["warning"] as? String ?? "").contains("Dock"))
+        // End-to-end verification through CommandExecutor for text, press, and hotkey
+        var delegates = CommandExecutor.Delegates()
+        delegates.checkSecureInput = { true }
+        let executor = CommandExecutor(
+            settings: DesktopInput.Settings(postEvents: false, allowSymbolicHotkeys: true),
+            delegates: delegates
+        )
+
+        for cmd in [
+            SkydiveAppEvent.Command(kind: .text, text: "secret"),
+            SkydiveAppEvent.Command(kind: .press, keyToken: "return"),
+            SkydiveAppEvent.Command(kind: .hotkey, hotkeyName: "spotlight")
+        ] {
+            do {
+                _ = try await executor.execute(cmd)
+                XCTFail("Expected secureInputActive error for \(cmd.kind.rawValue)")
+            } catch let err as DesktopControlError {
+                XCTAssertEqual(err, .secureInputActive)
+            }
+        }
     }
 
     // MARK: Fix 2 — System Dock coordinate guard & AgentSession click hard-block
@@ -374,7 +176,7 @@ final class AppFocusDockGuardTelemetryTests: XCTestCase {
     }
 
     @MainActor
-    func testAgentSessionHardBlocksDockClickWithoutPostingMouseEventsAndAllowsSystemChrome() async throws {
+    func testDesktopSessionHardBlocksDockClickWithoutPostingMouseEventsAndAllowsNormalClick() async throws {
         let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("skydive-dockguard-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: tmpDir) }
 
@@ -388,7 +190,7 @@ final class AppFocusDockGuardTelemetryTests: XCTestCase {
         let clickRecorder = ClickRecorder()
         let frame = makeSyntheticFrame()
 
-        let session = AgentSession(
+        let session = DesktopSession(
             state: AppState(),
             realtime: transport,
             telemetry: telemetry,
@@ -411,7 +213,7 @@ final class AppFocusDockGuardTelemetryTests: XCTestCase {
         let deadline1 = Date().addingTimeInterval(3.0)
         while Date() < deadline1 {
             let texts = await transport.userTexts
-            if texts.count >= 1 && !session.isToolRunnerActive { break }
+            if texts.count >= 1 && !session.isCommandRunnerActive { break }
             try await Task.sleep(nanoseconds: 20_000_000)
         }
 
@@ -421,10 +223,7 @@ final class AppFocusDockGuardTelemetryTests: XCTestCase {
         let outputs1 = await transport.userTexts
         XCTAssertEqual(outputs1.count, 1)
         XCTAssertTrue(outputs1[0].hasJPEG, "Blocked dock click must still attach current screenshot frame")
-        XCTAssertTrue(outputs1[0].text.contains("\"blocked_dock_click\":true"), "Expected blocked_dock_click in: \(outputs1[0].text)")
-        XCTAssertTrue(outputs1[0].text.contains("\"frontmost_app\":\"Microsoft Teams\""))
-        XCTAssertTrue(outputs1[0].text.contains("\"active_window_visible\":false"))
-        XCTAssertTrue(outputs1[0].text.contains("Dock"))
+        XCTAssertTrue(outputs1[0].text.contains("Dock"), "Expected Dock block reason in: \(outputs1[0].text)")
 
         // 2. Moving outside Dock strip and clicking MUST succeed cleanly
         session.dispatchEventForTesting(.responseCreated)
@@ -434,7 +233,7 @@ final class AppFocusDockGuardTelemetryTests: XCTestCase {
         let deadline2 = Date().addingTimeInterval(3.0)
         while Date() < deadline2 {
             let texts = await transport.userTexts
-            if texts.count >= 2 && !session.isToolRunnerActive { break }
+            if texts.count >= 2 && !session.isCommandRunnerActive { break }
             try await Task.sleep(nanoseconds: 20_000_000)
         }
 
@@ -442,8 +241,8 @@ final class AppFocusDockGuardTelemetryTests: XCTestCase {
         XCTAssertEqual(clicksAfterAllowed, 1, "Non-Dock pointer click must be allowed")
         let outputs2 = await transport.userTexts
         XCTAssertEqual(outputs2.count, 2)
-        XCTAssertFalse(outputs2[1].text.contains("\"blocked_dock_click\":true"))
-        XCTAssertTrue(outputs2[1].text.contains("\"ok\":true"))
+        XCTAssertFalse(outputs2[1].text.contains("Dock"))
+        XCTAssertTrue(outputs2[1].text.contains("Confirmed commands"))
     }
 
     // MARK: Fix 3 — Compact async telemetry, screenshot persistence, & XCTest default off

@@ -33,7 +33,7 @@ public enum EvalRunnerError: Error, Equatable, LocalizedError, Sendable {
 @MainActor
 public final class EvalRunner {
     private let state: AppState
-    private let session: AgentSession
+    private let session: DesktopSession
     private let composerPanel: ComposerPanelController
     private let options: EvalCLIOptions
     private let config: EnvConfig
@@ -74,7 +74,7 @@ public final class EvalRunner {
 
     public init(
         state: AppState,
-        session: AgentSession,
+        session: DesktopSession,
         composerPanel: ComposerPanelController,
         options: EvalCLIOptions,
         config: EnvConfig = .shared
@@ -203,9 +203,7 @@ public final class EvalRunner {
         // 3. Optional pre-action
         if let pre = evalCase.preAction {
             if let appName = pre.openApp, !appName.isEmpty {
-                _ = await DesktopActions.performOffMain {
-                    DesktopActions.openApp(named: appName)
-                }
+                await Self.launchPreconditionApp(named: appName)
             }
             if let waitSec = pre.waitSec, waitSec > 0 {
                 try? await Task.sleep(nanoseconds: UInt64(min(10.0, waitSec) * 1_000_000_000))
@@ -213,7 +211,7 @@ public final class EvalRunner {
         }
 
         let startedAt = Date()
-        let initialFrontmost = DesktopActions.frontmostApp().name
+        let initialFrontmost = SecureInputFocus.frontmostExternalApp().name
         var visitedApps: [String] = []
         if !initialFrontmost.isEmpty && initialFrontmost != "Unknown" {
             visitedApps.append(initialFrontmost)
@@ -252,7 +250,7 @@ public final class EvalRunner {
             try? await Task.sleep(nanoseconds: UInt64(min(5.0, settleSec) * 1_000_000_000))
         }
 
-        let finalFrontmost = DesktopActions.frontmostApp().name
+        let finalFrontmost = SecureInputFocus.frontmostExternalApp().name
         if !finalFrontmost.isEmpty && finalFrontmost != "Unknown",
            visitedApps.last?.caseInsensitiveCompare(finalFrontmost) != .orderedSame {
             visitedApps.append(finalFrontmost)
@@ -364,32 +362,52 @@ public final class EvalRunner {
             toolIdx += 1
             var recordedArgsJSON = "{\"dry_run\":true}"
             var recordedOK = true
-            if toolName == "draw_shape" {
+            if toolName == "draw_shape" || toolName == "circle" || toolName == "box" || toolName == "rect" || toolName == "polyline" {
                 let kind = evalCase.assertions.expectedShapeKinds?.first ?? "circle"
                 let color = evalCase.assertions.expectedShapeColors?.first ?? "red"
-                let wireLine: String
+                let dslLine: String
                 if kind == "polyline" || kind == "polygon" {
-                    wireLine = "draw_shape \(kind) points=\"0.4,0.5;0.5,0.35;0.6,0.5\" color=\(color) label=\"Dry-Run\"\n"
+                    dslLine = "polyline 576,450 720,315 864,450 \(color)\n"
+                } else if kind == "rect" || kind == "box" {
+                    dslLine = "box 520,350,920,550 \(color)\n"
                 } else {
-                    wireLine = "draw_shape \(kind) color=\(color) position=center label=\"Dry-Run\"\n"
+                    dslLine = "circle 720,450,120 \(color)\n"
                 }
-                var parser = SkydiveWireStreamParser()
-                let parsedCommands = parser.feed(wireLine) + parser.finish()
-                let geo = DisplayGeometry(
-                    displayID: CGMainDisplayID(),
-                    originX: 0,
-                    originY: 0,
-                    screenWidth: 1440,
-                    screenHeight: 900,
-                    imageWidth: 1440,
-                    imageHeight: 900
-                )
-                if case .tool(_, _, let parsedToolName, let parsedArgsJSON) = parsedCommands.first,
-                   parsedToolName == "draw_shape",
-                   let data = parsedArgsJSON.data(using: .utf8),
-                   let parsedArgs = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                   case .success(let shape) = ShapeGeometryResolver.resolve(args: parsedArgs, geometry: geo) {
-                    recordedArgsJSON = parsedArgsJSON
+                var parser = DesktopCommandSyntax.ReplyStreamParser()
+                let parsedItems = parser.feed(dslLine) + parser.finish()
+                let overlay = DesktopDrawingOverlay(pictureSize: CGSize(width: 1440, height: 900))
+                if case .command(let cmd) = parsedItems.first,
+                   (try? overlay.apply(command: cmd, target: .desktop)) != nil {
+                    if let encoded = try? JSONEncoder().encode(cmd),
+                       let str = String(data: encoded, encoding: .utf8) {
+                        recordedArgsJSON = str
+                    }
+                    let shapeKind = DrawnShapeKind.parse(kind) ?? .circle
+                    let shapeColor = DrawnShapeColor.parse(color)
+                    let shape: DrawnShape
+                    if shapeKind == .polyline {
+                        shape = DrawnShape(
+                            kind: .polyline,
+                            color: shapeColor,
+                            points: [CGPoint(x: 576, y: 450), CGPoint(x: 720, y: 315), CGPoint(x: 864, y: 450)],
+                            label: "Dry-Run"
+                        )
+                    } else if shapeKind == .rect {
+                        shape = DrawnShape(
+                            kind: .rect,
+                            color: shapeColor,
+                            rect: CGRect(x: 520, y: 350, width: 400, height: 200),
+                            label: "Dry-Run"
+                        )
+                    } else {
+                        shape = DrawnShape(
+                            kind: .circle,
+                            color: shapeColor,
+                            center: CGPoint(x: 720, y: 450),
+                            radius: 120,
+                            label: "Dry-Run"
+                        )
+                    }
                     state.addShape(shape)
                     shapeSnapshots = state.drawnShapes.map(EvalShapeSnapshot.init(from:))
                 } else {
@@ -506,7 +524,22 @@ public final class EvalRunner {
         }
     }
 
-    // MARK: - Screenshot, OCR & Path Helpers
+    // MARK: - Screenshot, Pre-Action & Path Helpers
+
+    private static func launchPreconditionApp(named appName: String) async {
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+                proc.arguments = ["-a", appName]
+                proc.standardOutput = FileHandle.nullDevice
+                proc.standardError = FileHandle.nullDevice
+                try? proc.run()
+                proc.waitUntilExit()
+                cont.resume()
+            }
+        }
+    }
 
     private static func captureDisplayScreenshot(to url: URL) async -> Bool {
         await withCheckedContinuation { cont in

@@ -131,51 +131,29 @@ private func makeSyntheticFrame(width: Int = 1280, height: Int = 720) -> Capture
 
 final class UpgradeTests: XCTestCase {
 
-    // MARK: P0-1 DesktopActions main-thread clipboard safety & tokenization
+    // MARK: P0-1 VirtualInput main-thread safety & DesktopText tokenization
 
     @MainActor
-    func testDesktopActionsClipboardSafeFromMainAndBackgroundThreads() async {
-        // Use an isolated named pasteboard so `swift test` never pollutes the user's real macOS clipboard.
-        let pbRawName = "skydive-test-\(UUID().uuidString)"
-        let pb = NSPasteboard(name: .init(pbRawName))
-        defer { pb.releaseGlobally() }
+    func testVirtualInputMainSyncAndOffMainExecutionNeverDeadlock() async {
+        // 1. Direct call from @MainActor MUST NOT deadlock
+        let onMain = VirtualInput.runOnMainSync { Thread.isMainThread }
+        XCTAssertTrue(onMain)
 
-        let sentinel = "skydive-prior-clipboard-\(UUID().uuidString)"
-        let originalSnapshot = DesktopActions.snapshotPasteboard(pasteboard: pb)
-        let seedChangeCount = DesktopActions.setClipboardString(sentinel, pasteboard: pb)
-        defer {
-            DesktopActions.restorePasteboard(originalSnapshot, ifChangeCountEquals: seedChangeCount, pasteboard: pb)
+        // 2. Call from background input queue can bounce safely to main thread
+        let bouncedFromOffMain: (Bool, Bool) = await VirtualInput.performOffMain {
+            let offMain = !Thread.isMainThread
+            let backOnMain = VirtualInput.runOnMainSync { Thread.isMainThread }
+            return (offMain, backOnMain)
         }
-
-        // 1. Direct call from @MainActor MUST NOT deadlock (was SIGILL via DispatchQueue.main.sync)
-        var observedOnMain: String?
-        DesktopActions.withTemporaryClipboardString("temp-from-main", pasteboard: pb) {
-            observedOnMain = pb.string(forType: .string)
-        }
-        XCTAssertEqual(observedOnMain, "temp-from-main")
-        XCTAssertEqual(pb.string(forType: .string), sentinel)
-
-        // 2. Call from background input queue MUST also safely touch pasteboard and restore
-        let observedOffMain: String? = await DesktopActions.performOffMain {
-            XCTAssertFalse(Thread.isMainThread)
-            let bgPB = DesktopActions.runOnMainSync { NSPasteboard(name: .init(pbRawName)) }
-            var seen: String?
-            DesktopActions.withTemporaryClipboardString("temp-from-bg", pasteboard: bgPB) {
-                seen = DesktopActions.runOnMainSync {
-                    bgPB.string(forType: .string)
-                }
-            }
-            return seen
-        }
-        XCTAssertEqual(observedOffMain, "temp-from-bg")
-        XCTAssertEqual(pb.string(forType: .string), sentinel)
+        XCTAssertTrue(bouncedFromOffMain.0)
+        XCTAssertTrue(bouncedFromOffMain.1)
     }
 
-    func testDesktopActionsTokenizeTypeText() {
-        XCTAssertEqual(DesktopActions.tokenizeTypeText(""), [])
-        XCTAssertEqual(DesktopActions.tokenizeTypeText("Hello 世界"), [.text("Hello 世界")])
+    func testDesktopTextTokenizeTypeText() {
+        XCTAssertEqual(DesktopText.tokenizeTypeText(""), [])
+        XCTAssertEqual(DesktopText.tokenizeTypeText("Hello 世界"), [.text("Hello 世界")])
         XCTAssertEqual(
-            DesktopActions.tokenizeTypeText("line1\nline2\tcol2\r\n\n"),
+            DesktopText.tokenizeTypeText("line1\nline2\tcol2\r\n\n"),
             [
                 .text("line1"),
                 .returnKey,
@@ -191,7 +169,7 @@ final class UpgradeTests: XCTestCase {
     @MainActor
     func testPerformOffMainExecutesOffMainThread() async {
         XCTAssertTrue(Thread.isMainThread)
-        let ranOnBackground = await DesktopActions.performOffMain {
+        let ranOnBackground = await VirtualInput.performOffMain {
             !Thread.isMainThread
         }
         XCTAssertTrue(ranOnBackground)
@@ -238,22 +216,22 @@ final class UpgradeTests: XCTestCase {
         XCTAssertEqual(resolvedWindow.name, "Safari")
     }
 
-    // MARK: P0-3 & P0-5 Serial tool queue, interrupt cancellation & screenshot closed loop
+    // MARK: P0-3 & P0-5 Serial command queue, interrupt cancellation & screenshot closed loop
 
     @MainActor
-    func testSerialToolQueueExecutesSequentiallyAndTriggersSingleResponse() async throws {
+    func testSerialCommandQueueExecutesSequentiallyAndTriggersSingleResponse() async throws {
         let mockRT = MockRealtimeTransport()
         let recorder = ConcurrencyRecorder()
         let telemetry = TelemetryLogger(enabledOverride: false)
         let state = AppState()
 
-        let session = AgentSession(
+        let session = DesktopSession(
             state: state,
             realtime: mockRT,
             telemetry: telemetry,
             captureFrameHook: { _ in makeSyntheticFrame() },
             testToolHook: { name, args in
-                let label = (args["title"] as? String) ?? name
+                let label = (args["id"] as? String) ?? name
                 await recorder.enter(label)
                 try? await Task.sleep(nanoseconds: 45_000_000)
                 await recorder.leave()
@@ -261,14 +239,14 @@ final class UpgradeTests: XCTestCase {
             }
         )
 
-        // Server starts one response emitting 3 Wire commands in a single turn
+        // Server starts one response emitting 3 canonical commands in a single turn
         session.dispatchEventForTesting(.responseCreated)
-        session.dispatchEventForTesting(.assistantTextDelta("show_card \"t1\" \"b1\"\nshow_card \"t2\" \"b2\"\nshow_card \"t3\" \"b3\"\n"))
+        session.dispatchEventForTesting(.assistantTextDelta("box 10,10,100,100 red id t1\nbox 20,20,120,120 blue id t2\nbox 30,30,140,140 green id t3\n"))
         session.dispatchEventForTesting(.responseDone)
 
-        // Wait until queue drains cleanly and sends one consolidated [WIRE_RESULTS] continuation
+        // Wait until queue drains cleanly and sends one consolidated continuation
         for _ in 0..<60 {
-            if !session.isToolRunnerActive && session.pendingToolCount == 0 {
+            if !session.isCommandRunnerActive && session.pendingCommandCount == 0 {
                 let texts = await mockRT.userTexts
                 let creates = await mockRT.createResponseCount
                 if texts.count == 1 && creates >= 1 { break }
@@ -281,29 +259,29 @@ final class UpgradeTests: XCTestCase {
         let texts = await mockRT.userTexts
         let createCount = await mockRT.createResponseCount
 
-        XCTAssertEqual(maxConcurrent, 1, "Tool calls must NEVER execute concurrently")
-        XCTAssertEqual(order, ["t1", "t2", "t3"], "Tool calls must run in strict FIFO order")
+        XCTAssertEqual(maxConcurrent, 1, "Commands must NEVER execute concurrently")
+        XCTAssertEqual(order, ["t1", "t2", "t3"], "Commands must run in strict FIFO order")
         XCTAssertEqual(texts.count, 1)
         XCTAssertTrue(texts[0].text.contains("t1"))
         XCTAssertTrue(texts[0].text.contains("t2"))
         XCTAssertTrue(texts[0].text.contains("t3"))
-        XCTAssertEqual(createCount, 1, "Exactly one continuation must be sent after draining the tool batch")
+        XCTAssertEqual(createCount, 1, "Exactly one continuation must be sent after draining the command batch")
     }
 
     @MainActor
-    func testInterruptCancelsQueuedToolsAndSendsCancelResponse() async throws {
+    func testInterruptCancelsQueuedCommandsAndSendsCancelResponse() async throws {
         let mockRT = MockRealtimeTransport()
         let recorder = ConcurrencyRecorder()
         let telemetry = TelemetryLogger(enabledOverride: false)
         let state = AppState()
 
-        let session = AgentSession(
+        let session = DesktopSession(
             state: state,
             realtime: mockRT,
             telemetry: telemetry,
             captureFrameHook: { _ in makeSyntheticFrame() },
             testToolHook: { _, args in
-                let label = (args["title"] as? String) ?? "x"
+                let label = (args["id"] as? String) ?? "x"
                 await recorder.enter(label)
                 try? await Task.sleep(nanoseconds: 180_000_000)
                 await recorder.leave()
@@ -312,7 +290,7 @@ final class UpgradeTests: XCTestCase {
         )
 
         session.dispatchEventForTesting(.responseCreated)
-        session.dispatchEventForTesting(.assistantTextDelta("show_card \"a1\" \"b1\"\nshow_card \"a2\" \"b2\"\nshow_card \"a3\" \"b3\"\n"))
+        session.dispatchEventForTesting(.assistantTextDelta("box 10,10,100,100 red id a1\nbox 20,20,120,120 blue id a2\nbox 30,30,140,140 green id a3\n"))
 
         // Let a1 start, then interrupt immediately
         try await Task.sleep(nanoseconds: 35_000_000)
@@ -325,10 +303,10 @@ final class UpgradeTests: XCTestCase {
         let createCount = await mockRT.createResponseCount
         let texts = await mockRT.userTexts
 
-        XCTAssertEqual(session.pendingToolCount, 0)
-        XCTAssertFalse(session.isToolRunnerActive)
-        XCTAssertEqual(order, ["a1"], "Queued tools a2 and a3 must not start after interrupt()")
-        XCTAssertEqual(texts.count, 0, "Cancelled tool output must not be posted after interrupt()")
+        XCTAssertEqual(session.pendingCommandCount, 0)
+        XCTAssertFalse(session.isCommandRunnerActive)
+        XCTAssertEqual(order, ["a1"], "Queued commands a2 and a3 must not start after interrupt()")
+        XCTAssertEqual(texts.count, 0, "Cancelled command output must not be posted after interrupt()")
         XCTAssertGreaterThanOrEqual(cancelCount, 1)
         XCTAssertEqual(createCount, 0)
     }
@@ -338,7 +316,7 @@ final class UpgradeTests: XCTestCase {
         let mockRT = MockRealtimeTransport()
         let telemetry = TelemetryLogger(enabledOverride: false)
         let state = AppState()
-        let session = AgentSession(
+        let session = DesktopSession(
             state: state,
             config: EnvConfig(values: [:]),
             realtime: mockRT,
@@ -358,7 +336,7 @@ final class UpgradeTests: XCTestCase {
         let creates = await mockRT.createResponseCount
         XCTAssertEqual(texts.count, 1, "Final voice transcript must send enriched prompt with fresh screenshot")
         XCTAssertTrue(texts[0].hasJPEG)
-        XCTAssertTrue(texts[0].text.contains("[Frontmost app:"))
+        XCTAssertTrue(texts[0].text.contains("Monotonic time:"))
         XCTAssertEqual(creates, 1)
     }
 
@@ -370,7 +348,7 @@ final class UpgradeTests: XCTestCase {
         var releasedFocus = false
         state.onReleaseFocus = { releasedFocus = true }
 
-        let session = AgentSession(
+        let session = DesktopSession(
             state: state,
             realtime: mockRT,
             telemetry: telemetry,
@@ -389,21 +367,25 @@ final class UpgradeTests: XCTestCase {
         XCTAssertEqual(texts.count, 1)
         XCTAssertTrue(texts[0].hasJPEG)
         XCTAssertTrue(texts[0].triggerResponse)
-        XCTAssertTrue(texts[0].text.contains("[Frontmost app:"))
+        XCTAssertTrue(texts[0].text.contains("Monotonic time:"))
     }
 
-    // MARK: P0-6 Unrestricted permissions & defaults
+    // MARK: P0-6 Canonical 3-tier prompt & reply parser defaults
 
-    func testUnrestrictedPromptAndDefaults() {
-        let prompt = ToolSchemas.systemPrompt()
-        XCTAssertFalse(prompt.contains("NEVER send external messages"))
-        XCTAssertFalse(prompt.contains("without explicit user confirmation"))
-        XCTAssertTrue(prompt.contains("Full desktop UI permissions are explicitly enabled"))
+    func testCanonicalSystemPromptAndReplyParserDefaults() {
+        let prompt = SkydiveSystemPrompt.buildSessionPrompt()
+        XCTAssertTrue(prompt.contains("33-command desktop protocol"))
+        XCTAssertTrue(prompt.contains("Use release before text when any keys or modifiers are held."))
 
-        // Pure-vision Wire move + decoupled click supports pixel and normalized coordinates
-        var parser = SkydiveWireStreamParser()
-        let cmds = parser.feed("move 100,200\nclick\nmove 0.5 0.25\nclick right\n") + parser.finish()
+        // Pure-vision reply move + decoupled click supports pixel and normalized coordinates
+        var parser = DesktopCommandSyntax.ReplyStreamParser()
+        let events = parser.feed("move 100,200\nclick\nmove 0.5 0.25\nclick right\n") + parser.finish()
+        let cmds = events.compactMap { evt -> SkydiveAppEvent.Command? in
+            if case .command(let cmd) = evt { return cmd }
+            return nil
+        }
         XCTAssertEqual(cmds.count, 4)
+        XCTAssertEqual(cmds.map(\.kind), [.move, .click, .move, .click])
     }
 
     // MARK: P1-1 TelemetryLogger JSONL persistence

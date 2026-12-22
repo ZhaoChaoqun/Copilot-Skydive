@@ -2,112 +2,57 @@ import AppKit
 import CoreGraphics
 import Foundation
 
-/// Minimal window geometry snapshot retained for untouched capture boundary compatibility.
-public struct WindowSnapshot: Equatable, Sendable {
-    public let windowID: CGWindowID?
-    public let pid: pid_t?
-    public let frame: CGRect?
+/// Pure-geometry macOS Dock guard (~0.01ms) + emergency-stop bridge + security policy checks
+/// aligned with original Skydive (`SkydiveActions`), retaining `ActionGate` compatibility.
+public enum SkydiveActions {
 
-    public init(windowID: CGWindowID? = nil, pid: pid_t? = nil, frame: CGRect? = nil) {
-        self.windowID = windowID
-        self.pid = pid
-        self.frame = frame
-    }
-}
+    /// Destructive keyboard shortcuts blocked by default safety policy.
+    public static let blockedShortcutPatterns: Set<String> = [
+        "cmd+option+esc",
+        "cmd+ctrl+q",
+        "ctrl+eject",
+        "cmd+option+eject",
+        "cmd+option+ctrl+eject"
+    ]
 
-/// Deterministic state machine detecting two `Escape` (keyCode 53) presses within 400ms.
-public final class DoubleEscapeDetector: @unchecked Sendable {
-    public static let escapeKeyCode: CGKeyCode = 53
-    public static let defaultWindowSeconds: CFAbsoluteTime = 0.40
-
-    private let lock = NSLock()
-    private let windowSeconds: CFAbsoluteTime
-    private var lastEscapeTimestamp: CFAbsoluteTime?
-    private var triggered: Bool = false
-    private var onTriggerCallback: (@Sendable () -> Void)?
-
-    public init(
-        windowSeconds: CFAbsoluteTime = DoubleEscapeDetector.defaultWindowSeconds,
-        onTrigger: (@Sendable () -> Void)? = nil
-    ) {
-        self.windowSeconds = max(0.05, windowSeconds)
-        self.onTriggerCallback = onTrigger
-    }
-
-    public func setOnTrigger(_ callback: (@Sendable () -> Void)?) {
-        lock.withLock { onTriggerCallback = callback }
-    }
-
-    public var isTriggered: Bool { lock.withLock { triggered } }
-
-    public func reset() {
-        lock.withLock {
-            lastEscapeTimestamp = nil
-            triggered = false
+    /// Evaluates local safety policy for a `SkydiveAppEvent.Command` before execution.
+    /// Returns a human-readable block reason or `nil` when allowed.
+    public static func evaluateSafetyPolicy(
+        for command: SkydiveAppEvent.Command,
+        screenPoint: CGPoint? = nil,
+        blockDockClicks: Bool = false
+    ) -> String? {
+        if command.kind == .press, let key = command.keyToken {
+            let normalized = key
+                .lowercased()
+                .replacingOccurrences(of: " ", with: "")
+                .replacingOccurrences(of: "command", with: "cmd")
+                .replacingOccurrences(of: "opt", with: "option")
+                .replacingOccurrences(of: "alt", with: "option")
+                .replacingOccurrences(of: "control", with: "ctrl")
+            if blockedShortcutPatterns.contains(normalized) {
+                return "Shortcut '\(key)' is blocked by safety policy."
+            }
         }
-    }
-
-    @discardableResult
-    public func recordKeyDown(keyCode: CGKeyCode, timestamp: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()) -> Bool {
-        var callback: (@Sendable () -> Void)?
-        lock.lock()
-        if keyCode != Self.escapeKeyCode {
-            lastEscapeTimestamp = nil
-            lock.unlock()
-            return false
+        if blockDockClicks, command.kind == .click, let pt = screenPoint {
+            if ActionGate.isPointInLiveSystemDock(pt) {
+                return "Target coordinate falls inside the macOS system Dock."
+            }
         }
-        if let prev = lastEscapeTimestamp, timestamp >= prev, (timestamp - prev) <= windowSeconds {
-            triggered = true
-            lastEscapeTimestamp = nil
-            callback = onTriggerCallback
-            lock.unlock()
-            callback?()
-            return true
-        }
-        lastEscapeTimestamp = timestamp
-        lock.unlock()
-        return false
+        return nil
     }
-}
-
-/// Compatibility shim for untouched `DesktopActions` calls (zero overhead).
-public enum TrackedMouseButton: String, Sendable {
-    case left, right, middle
-    public static func from(name: String) -> TrackedMouseButton {
-        switch name.lowercased() {
-        case "right": return .right
-        case "middle": return .middle
-        default: return .left
-        }
-    }
-}
-
-public final class L2InputTracker: @unchecked Sendable {
-    public static let shared = L2InputTracker()
-    public init() {}
-    public func beginL2Commit() {}
-    public func endL2Commit() {}
-    public func recordModifiersDown(_ flags: CGEventFlags) {}
-    public func recordModifiersUp(_ flags: CGEventFlags) {}
-    public func recordMouseDown(_ button: TrackedMouseButton, at point: CGPoint) {}
-    public func recordMouseUp(_ button: TrackedMouseButton) {}
-    public func updateMousePosition(_ point: CGPoint, for button: TrackedMouseButton) {}
-    public func recordKeyDown(_ keyCode: CGKeyCode) {}
-    public func recordKeyUp(_ keyCode: CGKeyCode) {}
-    @discardableResult public func releaseAllHeldInputsAtomically() -> Int { 0 }
 }
 
 /// Pure-geometry macOS Dock guard (~0.01ms, zero AX/CGWindowList ceremony) + double-Esc detector.
 public final class ActionGate: @unchecked Sendable {
     public static let shared = ActionGate()
 
-    public let escapeDetector = DoubleEscapeDetector()
-    public let inputTracker = L2InputTracker.shared
+    public var escapeDetector: DoubleEscapeDetector { PhysicalInputMonitor.shared.escapeDetector }
     public var currentGeneration: UInt64 { 0 }
 
     public init() {}
 
-    public func resetEmergencyStop() { escapeDetector.reset() }
+    public func resetEmergencyStop() { PhysicalInputMonitor.shared.reset() }
 
     public static func captureActiveWindowSnapshot(pid: pid_t? = nil) -> WindowSnapshot? {
         _ = pid
@@ -175,7 +120,7 @@ public final class ActionGate: @unchecked Sendable {
     }
 
     public static func isPointInLiveSystemDock(_ screenPoint: CGPoint) -> Bool {
-        let metrics: [ScreenMetrics] = DesktopActions.runOnMainSync {
+        let metrics: [ScreenMetrics] = VirtualInput.runOnMainSync {
             NSScreen.screens.map { ScreenMetrics(frame: $0.frame, visibleFrame: $0.visibleFrame) }
         }
         return isPointInSystemDock(screenPoint, screens: metrics)

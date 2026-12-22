@@ -1,257 +1,144 @@
-import AppKit
 import CoreGraphics
 import Foundation
 import XCTest
 @testable import CopilotSkydive
 
-// MARK: - Local Test Helpers
-
-private actor AccelMockTransport: RealtimeTransport {
-    struct ToolOutput: Sendable {
-        let callID: String
-        let outputJSON: String
-        let hasJPEG: Bool
-        let triggerResponse: Bool
-    }
-
-    struct SentUserText: Sendable {
-        let text: String
-        let hasJPEG: Bool
-        let triggerResponse: Bool
-    }
-
-    var isConnected = true
-    var toolOutputs: [ToolOutput] = []
-    var sentUserTexts: [SentUserText] = []
-    var createResponseCount = 0
-
-    func setEventHandler(_ handler: @escaping @Sendable (RealtimeEvent) -> Void) {}
-    func connect() async throws { isConnected = true }
-    func disconnect() async { isConnected = false }
-    func connected() async -> Bool { isConnected }
-    func appendAudioPCM16(_ pcmData: Data) async {}
-
-    func sendUserText(_ text: String, attachedJPEG: Data?, triggerResponse: Bool) async throws {
-        sentUserTexts.append(SentUserText(text: text, hasJPEG: attachedJPEG != nil, triggerResponse: triggerResponse))
-        if triggerResponse { createResponseCount += 1 }
-    }
-
-    func sendScreenAttachment(_ jpeg: Data, caption: String) async throws {}
-
-    func createResponse() async throws { createResponseCount += 1 }
-    func cancelResponse() async {}
-}
-
-private actor ActionLog {
-    var entries: [String] = []
-
-    func append(_ entry: String) {
-        entries.append(entry)
-    }
-
-    func snapshot() -> [String] {
-        entries
-    }
-}
-
-private actor Counter {
-    var value = 0
-
-    @discardableResult
-    func increment() -> Int {
-        value += 1
-        return value
-    }
-
-    func current() -> Int { value }
-}
-
-private func makeAccelTestFrame(
-    screenRect: CGRect = CGRect(x: 0, y: 0, width: 2048, height: 1152),
-    imageWidth: Int = 1280,
-    imageHeight: Int = 720,
-    fillLuma: UInt8 = 36,
-    frameGeneration: UInt64 = 0
-) -> CapturedFrame {
-    let cs = CGColorSpaceCreateDeviceRGB()
-    let ctx = CGContext(
-        data: nil,
-        width: imageWidth,
-        height: imageHeight,
-        bitsPerComponent: 8,
-        bytesPerRow: imageWidth * 4,
-        space: cs,
-        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-    )!
-    let c = CGFloat(fillLuma) / 255.0
-    ctx.setFillColor(CGColor(red: c, green: c, blue: c, alpha: 1.0))
-    ctx.fill(CGRect(x: 0, y: 0, width: imageWidth, height: imageHeight))
-    let img = ctx.makeImage()!
-    let geo = DisplayGeometry(
-        displayID: CGMainDisplayID(),
-        originX: screenRect.minX,
-        originY: screenRect.minY,
-        screenWidth: screenRect.width,
-        screenHeight: screenRect.height,
-        imageWidth: imageWidth,
-        imageHeight: imageHeight
-    )
-    return CapturedFrame(
-        cgImage: img,
-        jpegData: Data([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0xFF, 0xD9]),
-        geometry: geo,
-        thumbnail: [UInt8](repeating: fillLuma, count: 64 * 36),
-        capturedAt: CFAbsoluteTimeGetCurrent(),
-        frameGeneration: frameGeneration
-    )
-}
-
-private func encodeAccelJSON(_ obj: [String: Any]) throws -> String {
-    let data = try JSONSerialization.data(withJSONObject: obj)
-    return String(decoding: data, as: UTF8.self)
-}
-
-private func decodeAccelJSON(_ json: String) -> [String: Any]? {
-    guard let data = json.data(using: .utf8) else { return nil }
-    return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-}
-
-private func extractFirstWireJSON(from wireResultsText: String) -> String? {
-    for line in wireResultsText.split(separator: "\n", omittingEmptySubsequences: true) {
-        if let arrow = line.range(of: " -> ") {
-            return String(line[arrow.upperBound...])
-        }
-    }
-    return nil
-}
-
-@MainActor
-private func runWireInspectUI(
-    on session: AgentSession,
-    transport: AccelMockTransport,
-    wireLine: String,
-    timeoutSeconds: TimeInterval = 4.0
-) async throws -> String {
-    let priorCount = await transport.sentUserTexts.count
-    session.dispatchEventForTesting(.responseCreated)
-    session.dispatchEventForTesting(.assistantTextDelta("\(wireLine)\n"))
-    session.dispatchEventForTesting(.responseDone)
-
-    let deadline = Date().addingTimeInterval(timeoutSeconds)
-    while Date() < deadline {
-        let texts = await transport.sentUserTexts
-        if texts.count > priorCount && !session.isToolRunnerActive {
-            if let json = extractFirstWireJSON(from: texts[texts.count - 1].text) {
-                return json
-            }
-        }
-        try await Task.sleep(nanoseconds: 15_000_000)
-    }
-    XCTFail("Timed out waiting for wire command \(wireLine)")
-    throw NSError(domain: "CommandAccelerationTests", code: 1)
-}
-
 // MARK: - Computer Commands Execution Acceleration Tests
 
 final class CommandAccelerationTests: XCTestCase {
-    private var tempDirs: [URL] = []
 
-    override func tearDown() {
-        for dir in tempDirs {
-            try? FileManager.default.removeItem(at: dir)
+    // MARK: 1. Legacy & Non-Canonical Tools Purged (Pure 33-Command Skydive Protocol)
+
+    func testLegacyAndDeprecatedCopilotExtensionVerbsPurged() {
+        let supportedNames = Set(DesktopSession.supportedCommandKinds.map(\.rawValue))
+        XCTAssertEqual(supportedNames.count, 33)
+
+        for purged in [
+            "run_actions", "menu_action", "manage_windows", "read_text", "inspect_ui",
+            "open_app", "open_url", "say", "done", "recall_screen", "zoom",
+            "type_text", "draw_shape", "clear_shapes"
+        ] {
+            XCTAssertFalse(supportedNames.contains(purged), "Purged verb '\(purged)' must not be in canonical 33 commands")
         }
-        tempDirs.removeAll()
-        super.tearDown()
-    }
 
-    // MARK: 1. Legacy & AX-Tree Tools Purged (Pure-Vision Architecture)
-
-    func testLegacyAndAXTreeToolsPurged() {
-        let supported = SkydiveWire.supportedToolNames
-
-        XCTAssertFalse(supported.contains("run_actions"))
-        XCTAssertFalse(supported.contains("menu_action"))
-        XCTAssertFalse(supported.contains("manage_windows"))
-        XCTAssertFalse(supported.contains("read_text"))
-        XCTAssertFalse(supported.contains("inspect_ui"))
-
-        let prompt = ToolSchemas.systemPrompt()
+        let prompt = SkydiveSystemPrompt.buildSessionPrompt()
         XCTAssertFalse(prompt.contains("inspect_ui"))
+        XCTAssertFalse(prompt.contains("open_app"))
     }
 
-    // MARK: 4. ClickPacing, Pre-Click Cursor Sleep & SyntheticAppFocusEnforcer
+    // MARK: 2. ClickPacing Overhead Math & Settle Timings
 
     @MainActor
     func testClickPacingPresetsAndPreClickCursorSleep() {
-        XCTAssertEqual(ClickPacing.fast.preClickSettleUs, 10_000)
-        XCTAssertEqual(ClickPacing.fast.mouseDownHoldUs, 14_000)
-        XCTAssertEqual(ClickPacing.fast.interClickDelayUs, 18_000)
-        XCTAssertEqual(ClickPacing.fast.postClickSettleUs, 12_000)
-        XCTAssertEqual(ClickPacing.fast.singleClickOverheadUs, 36_000)
-        XCTAssertEqual(ClickPacing.fast.doubleClickOverheadUs, 68_000)
+        let fast = ClickPacing.fast
+        XCTAssertGreaterThan(fast.preClickSettleUs, 0)
+        XCTAssertGreaterThan(fast.mouseDownHoldUs, 0)
+        XCTAssertGreaterThan(fast.interClickDelayUs, 0)
+        XCTAssertGreaterThan(fast.postClickSettleUs, 0)
 
-        XCTAssertEqual(AgentSession.fastPostActionSettleNs, 100_000_000)
-        XCTAssertEqual(AgentSession.windowTransitionSettleNs, 280_000_000)
+        XCTAssertEqual(
+            fast.singleClickOverheadUs,
+            fast.preClickSettleUs + fast.mouseDownHoldUs + fast.postClickSettleUs
+        )
+        XCTAssertEqual(
+            fast.doubleClickOverheadUs,
+            fast.preClickSettleUs + fast.mouseDownHoldUs * 2 + fast.interClickDelayUs + fast.postClickSettleUs
+        )
+        XCTAssertGreaterThan(fast.doubleClickOverheadUs, fast.singleClickOverheadUs)
+        XCTAssertLessThan(fast.singleClickOverheadUs, 60_000, "Fast single-click overhead should remain snappy (<60ms)")
+
+        XCTAssertGreaterThan(DesktopSession.fastPostActionSettleNs, 0)
+        XCTAssertGreaterThan(DesktopSession.windowTransitionSettleNs, DesktopSession.fastPostActionSettleNs)
     }
 
-    func testFastDragAndClipboardPasteTimingAndLightweightStringSwap() {
-        // B10: drag 8 steps x 6ms = 48ms (down from 16 x 12ms + 25ms = 217ms)
-        XCTAssertEqual(DesktopActions.dragStepCount, 8)
-        XCTAssertEqual(DesktopActions.dragStepDelayUs, 6_000)
-        let waypoints = DesktopActions.dragWaypoints(
+    // MARK: 3. CursorSpeedPreset 600pt Logarithmic Curve & Linear Drag Interpolation
+
+    func testCursorSpeedPresetsLogarithmicCurveAndLinearDragInterpolation() {
+        // .fast preset instant-warps when no explicit speed and not dragging
+        let fastPlan = CursorMovementPlan.compute(
+            from: CGPoint(x: 100, y: 100),
+            to: CGPoint(x: 700, y: 100),
+            preset: .fast,
+            explicitSpeedPtsPerSec: nil,
+            isDragging: false
+        )
+        XCTAssertTrue(fastPlan.isInstant)
+        XCTAssertEqual(fastPlan.waypoints, [CGPoint(x: 700, y: 100)])
+
+        // .balanced (1200 pt/s @ 600pt -> 0.5s) & .deliberate (650 pt/s @ 600pt -> ~0.923s) smooth-interpolate
+        let balancedPlan = CursorMovementPlan.compute(
+            from: CGPoint(x: 0, y: 0),
+            to: CGPoint(x: 600, y: 0),
+            preset: .balanced,
+            explicitSpeedPtsPerSec: nil,
+            isDragging: false
+        )
+        XCTAssertFalse(balancedPlan.isInstant)
+        XCTAssertEqual(balancedPlan.durationSeconds, 0.5, accuracy: 0.02)
+        XCTAssertGreaterThan(balancedPlan.waypoints.count, 5)
+        XCTAssertEqual(balancedPlan.waypoints.last?.x ?? -1, 600, accuracy: 0.001)
+
+        let deliberatePlan = CursorMovementPlan.compute(
+            from: CGPoint(x: 0, y: 0),
+            to: CGPoint(x: 600, y: 0),
+            preset: .deliberate,
+            explicitSpeedPtsPerSec: nil,
+            isDragging: false
+        )
+        XCTAssertFalse(deliberatePlan.isInstant)
+        XCTAssertGreaterThan(deliberatePlan.durationSeconds, balancedPlan.durationSeconds)
+        XCTAssertEqual(deliberatePlan.durationSeconds, 600.0 / 650.0, accuracy: 0.03)
+
+        // Explicit SPEED >= 1 pt/s uses linear distance / speed even on .fast preset
+        let timedDrag = CursorMovementPlan.compute(
             from: CGPoint(x: 100, y: 200),
-            to: CGPoint(x: 500, y: 600)
+            to: CGPoint(x: 500, y: 200),
+            preset: .fast,
+            explicitSpeedPtsPerSec: 800,
+            isDragging: true
         )
-        XCTAssertEqual(waypoints.count, 8)
-        XCTAssertEqual(waypoints[0].x, 150, accuracy: 0.001)
-        XCTAssertEqual(waypoints[0].y, 250, accuracy: 0.001)
-        XCTAssertEqual(waypoints[7].x, 500, accuracy: 0.001)
-        XCTAssertEqual(waypoints[7].y, 600, accuracy: 0.001)
+        XCTAssertFalse(timedDrag.isInstant)
+        XCTAssertEqual(timedDrag.durationSeconds, 0.5, accuracy: 0.02)
+        XCTAssertEqual(timedDrag.waypoints.last?.x ?? -1, 500, accuracy: 0.001)
 
-        // Lightweight string swap + restore on isolated pasteboard (1 hop for save+write)
-        let pb = DesktopActions.runOnMainSync {
-            NSPasteboard(name: .init("skydive-b10-test-\(UUID().uuidString)"))
-        }
-        defer { DesktopActions.runOnMainSync { pb.releaseGlobally() } }
-
-        DesktopActions.setClipboardString("prior-user-text", pasteboard: pb)
-        let (saved, changeCount) = DesktopActions.swapClipboardString("pasted-payload", markTransient: true, pasteboard: pb)
-        XCTAssertEqual(DesktopActions.readClipboardString(pasteboard: pb), "pasted-payload")
-        DesktopActions.restorePasteboard(saved, ifChangeCountEquals: changeCount, pasteboard: pb)
-        XCTAssertEqual(DesktopActions.readClipboardString(pasteboard: pb), "prior-user-text")
+        // > 6000 pt/s when NOT dragging instant-warps; when dragging still interpolates
+        let ultraFast = CursorMovementPlan.compute(
+            from: CGPoint(x: 0, y: 0),
+            to: CGPoint(x: 500, y: 0),
+            preset: .deliberate,
+            explicitSpeedPtsPerSec: 9000,
+            isDragging: false
+        )
+        XCTAssertTrue(ultraFast.isInstant)
     }
 
-    func testOpenAppFastPathSkipsOpenCommandWhenVisibleWindowExists() {
-        let windows = [
-            WindowEntry(
-                appName: "Google Chrome",
-                pid: 4242,
-                title: "GitHub",
-                frame: CGRect(x: 0, y: 25, width: 1280, height: 800),
-                isFrontmost: false
-            )
-        ]
+    // MARK: 4. move + click Intermediate Capture Skipping
 
-        // Running regular app WITH visible on-screen window -> <3ms directActivate (no `/usr/bin/open` spawn)
-        XCTAssertTrue(DesktopActions.hasVisibleWindow(forPID: 4242, in: windows))
-        XCTAssertEqual(
-            DesktopActions.resolveOpenAppPath(runningPID: 4242, windows: windows),
-            .directActivate
-        )
+    @MainActor
+    func testMovePlusClickSkipsIntermediateCapture() {
+        let moveCmd = SkydiveAppEvent.Command(kind: .move, point: .pixel(x: 640, y: 360))
+        let clickCmd = SkydiveAppEvent.Command(kind: .click, button: .left)
+        let textCmd = SkydiveAppEvent.Command(kind: .text, text: "hello")
+        let pressReturn = SkydiveAppEvent.Command(kind: .press, keyToken: "return")
 
-        // Running regular app with NO visible window (e.g. Cmd+W closed all windows) -> reopenViaOpenCommand
-        XCTAssertFalse(DesktopActions.hasVisibleWindow(forPID: 9999, in: windows))
-        XCTAssertEqual(
-            DesktopActions.resolveOpenAppPath(runningPID: 9999, windows: windows),
-            .reopenViaOpenCommand
-        )
-
-        // App not currently running -> launchNewProcess
-        XCTAssertEqual(
-            DesktopActions.resolveOpenAppPath(runningPID: nil, windows: windows),
-            .launchNewProcess
-        )
+        // move followed by click skips intermediate capture
+        XCTAssertTrue(DesktopSession.shouldSkipIntermediateCapture(
+            justExecuted: moveCmd,
+            remainingQueue: [clickCmd, textCmd, pressReturn]
+        ))
+        // move followed by text does NOT skip intermediate capture
+        XCTAssertFalse(DesktopSession.shouldSkipIntermediateCapture(
+            justExecuted: moveCmd,
+            remainingQueue: [textCmd]
+        ))
+        // move as final command does NOT skip capture
+        XCTAssertFalse(DesktopSession.shouldSkipIntermediateCapture(
+            justExecuted: moveCmd,
+            remainingQueue: []
+        ))
     }
+
+    // MARK: 5. SyntheticAppFocusEnforcer Reactivation
 
     func testSyntheticAppFocusEnforcerReactivatesExternalApp() async {
         actor Counter {

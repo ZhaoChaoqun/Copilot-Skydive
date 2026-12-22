@@ -11,7 +11,27 @@ private final class AgentCursorPanel: NSPanel {
     override var canBecomeMain: Bool { false }
 }
 
-// MARK: - Click Press-Scale Bounce State
+// MARK: - Cursor Frame & Motion (Original Skydive Alignment)
+
+public struct SkydiveCursorFrame: Equatable, Sendable {
+    public var position: CGPoint
+    public var angleDegrees: Double
+    public var isVisible: Bool
+
+    public init(position: CGPoint = .zero, angleDegrees: Double = 0.0, isVisible: Bool = false) {
+        self.position = position
+        self.angleDegrees = min(360.0, max(-360.0, angleDegrees))
+        self.isVisible = isVisible
+    }
+}
+
+public enum SkydiveCursorMotion {
+    public static func clampedAngle(_ degrees: Double) -> Double {
+        min(360.0, max(-360.0, degrees))
+    }
+}
+
+// MARK: - Click Press-Scale Bounce & Angle State
 
 @MainActor
 private final class AgentCursorMotionModel: ObservableObject {
@@ -21,6 +41,7 @@ private final class AgentCursorMotionModel: ObservableObject {
 
     @Published private(set) var pressScale: CGFloat = AgentCursorMotionModel.restScale
     @Published private(set) var clickGlowOpacity: Double = 0.0
+    @Published var angleDegrees: Double = 0.0
 
     private var bounceTask: Task<Void, Never>?
 
@@ -40,6 +61,13 @@ private final class AgentCursorMotionModel: ObservableObject {
         }
     }
 
+    func setAngle(_ degrees: Double) {
+        let clamped = SkydiveCursorMotion.clampedAngle(degrees)
+        withAnimation(.easeOut(duration: 0.14)) {
+            angleDegrees = clamped
+        }
+    }
+
     func reset() {
         bounceTask?.cancel()
         bounceTask = nil
@@ -49,10 +77,35 @@ private final class AgentCursorMotionModel: ObservableObject {
         if clickGlowOpacity != 0.0 {
             clickGlowOpacity = 0.0
         }
+        if angleDegrees != 0.0 {
+            angleDegrees = 0.0
+        }
     }
 }
 
 // MARK: - SwiftUI Cursor Overlay View
+
+public struct SkydiveCursorView: View {
+    public let angleDegrees: Double
+    public let pressScale: CGFloat
+    public let clickGlowOpacity: Double
+
+    public init(angleDegrees: Double = 0.0, pressScale: CGFloat = 1.0, clickGlowOpacity: Double = 0.0) {
+        self.angleDegrees = SkydiveCursorMotion.clampedAngle(angleDegrees)
+        self.pressScale = pressScale
+        self.clickGlowOpacity = clickGlowOpacity
+    }
+
+    public var body: some View {
+        SkydiveBluePointerArrowView(
+            width: 22,
+            height: 26,
+            clickGlowOpacity: clickGlowOpacity
+        )
+        .scaleEffect(pressScale, anchor: .topLeading)
+        .rotationEffect(.degrees(angleDegrees), anchor: .topLeading)
+    }
+}
 
 private struct AgentCursorContentView: View {
     @ObservedObject var motion: AgentCursorMotionModel
@@ -62,21 +115,16 @@ private struct AgentCursorContentView: View {
     var body: some View {
         ZStack(alignment: .topLeading) {
             // Angled luminous macOS-native glass pointer arrow with exact (0, 0) hotspot at tipOffset
-            pointerArrow
-                .padding(.leading, tipOffset.x)
-                .padding(.top, tipOffset.y)
+            SkydiveCursorView(
+                angleDegrees: motion.angleDegrees,
+                pressScale: motion.pressScale,
+                clickGlowOpacity: motion.clickGlowOpacity
+            )
+            .padding(.leading, tipOffset.x)
+            .padding(.top, tipOffset.y)
         }
         .frame(width: panelSize.width, height: panelSize.height, alignment: .topLeading)
         .background(Color.clear)
-    }
-
-    private var pointerArrow: some View {
-        SkydiveBluePointerArrowView(
-            width: 22,
-            height: 26,
-            clickGlowOpacity: motion.clickGlowOpacity
-        )
-        .scaleEffect(motion.pressScale, anchor: .topLeading)
     }
 }
 
@@ -196,6 +244,13 @@ public final class AgentCursorPanelController {
                 let appKitTarget = cgPointToAppKit(cgTarget)
                 self.currentTipPoint = appKitTarget
                 self.panel.setFrameOrigin(Self.panelOrigin(forAppKitTip: appKitTarget))
+            }
+            .store(in: &cancellables)
+
+        state.$agentCursorAngleDegrees
+            .removeDuplicates()
+            .sink { [weak self] angle in
+                self?.motion.setAngle(angle)
             }
             .store(in: &cancellables)
 

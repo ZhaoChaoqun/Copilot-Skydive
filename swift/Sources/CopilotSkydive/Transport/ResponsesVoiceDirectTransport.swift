@@ -78,7 +78,7 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
 
     // MARK: - Pure Configuration Builders
 
-    /// Builds Skydive-Wire system instructions for `ResponsesClient`.
+    /// Builds Skydive Tier-1 session system instructions for `ResponsesClient`.
     public static func makeSystemInstructions(
         config: EnvConfig = .shared,
         frontmostBundleID: String? = nil,
@@ -86,10 +86,19 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
         cursorSpeedPreset: CursorSpeedPreset = CursorSpeedPreset.loadSaved()
     ) -> String {
         _ = config
-        return ToolSchemas.systemPrompt(
-            frontmostBundleID: frontmostBundleID,
-            frontmostAppName: frontmostAppName,
-            cursorSpeedPreset: cursorSpeedPreset
+        var customParts: [String] = []
+        if let appName = frontmostAppName, !appName.isEmpty {
+            if let bundleID = frontmostBundleID, !bundleID.isEmpty {
+                customParts.append("Current frontmost app: \(appName) (\(bundleID)).")
+            } else {
+                customParts.append("Current frontmost app: \(appName).")
+            }
+        }
+        return SkydiveSystemPrompt.buildSessionPrompt(
+            config: SkydiveSystemPrompt.SessionConfiguration(
+                cursorSpeedPreset: cursorSpeedPreset,
+                userCustomInstructions: customParts.isEmpty ? nil : customParts.joined(separator: " ")
+            )
         )
     }
 

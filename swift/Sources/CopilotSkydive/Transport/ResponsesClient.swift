@@ -158,7 +158,7 @@ public struct ResponsesConversationWindow: Sendable, Equatable {
     public private(set) var prunedScreenshotCount: Int
 
     public init(
-        instructions: String = ToolSchemas.systemPrompt(),
+        instructions: String = SkydiveSystemPrompt.buildSessionPrompt(),
         sessionID: String? = nil,
         maxRetainedScreenshots: Int? = ResponsesConversationWindow.defaultMaxRetainedScreenshots
     ) {
@@ -994,7 +994,7 @@ public actor ResponsesClient: RealtimeTransport {
 
         let retainedLimit = maxRetainedScreenshots ?? config.responsesMaxRetainedScreenshots
         self.conversationWindow = ResponsesConversationWindow(
-            instructions: instructions ?? ToolSchemas.systemPrompt(),
+            instructions: instructions ?? SkydiveSystemPrompt.buildSessionPrompt(),
             sessionID: sessionID,
             maxRetainedScreenshots: retainedLimit
         )

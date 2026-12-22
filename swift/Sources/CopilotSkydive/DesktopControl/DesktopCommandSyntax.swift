@@ -1,0 +1,1863 @@
+import AppKit
+import CoreGraphics
+import Foundation
+
+/// Dual-format parser and validator for original ChatGPT Skydive's 33-command DSL:
+/// 1. Line-based `reply` format (streaming and batch)
+/// 2. Structured `appAction` JSON (`skydive_v1`) format
+public enum DesktopCommandSyntax {
+
+    public static let maxTextUTF16Length = 4096
+    public static let maxWaitTimestampSeconds: Double = 1_000_000_000.0
+    public static let allowedDrawingIDCharacters = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyz0123456789_-")
+    public static let allowedTaskIDCharacters = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
+
+    public static let knownColorNames: Set<String> = [
+        "red", "crimson", "scarlet",
+        "blue", "cobalt",
+        "cyan", "aqua", "teal",
+        "green", "emerald", "lime",
+        "yellow", "gold", "amber",
+        "orange",
+        "purple", "violet", "indigo",
+        "pink", "magenta", "rose",
+        "white", "black", "gray", "grey", "clear"
+    ]
+
+    /// Legacy Copilot-only verbs explicitly retired in favor of the pure 33-command Skydive DSL.
+    public static let retiredLegacyVerbs: Set<String> = [
+        "say", "done", "open_app", "open_url", "recall_screen", "focus_window",
+        "list_windows", "zoom", "clipboard", "copy_file_to_clipboard",
+        "vfs_read", "vfs_write", "vfs_append", "vfs_delete", "vfs_list",
+        "hover", "type_text", "type", "type_submit", "screenshot", "draw",
+        "highlight", "pin_card", "erase", "bg_fill", "answer"
+    ]
+
+    /// Optional picture bounds (width, height in picture pixels) for strict in-picture validation.
+    public struct PictureBounds: Equatable, Sendable {
+        public let width: Double
+        public let height: Double
+
+        public init(width: Double, height: Double) {
+            self.width = max(1.0, width)
+            self.height = max(1.0, height)
+        }
+
+        public func contains(x: Double, y: Double) -> Bool {
+            x.isFinite && y.isFinite && x >= 0.0 && x <= width && y >= 0.0 && y <= height
+        }
+    }
+
+    // MARK: - Line Classification & Single-Line Command Parser
+
+    public enum ParsedLine: Equatable, Sendable {
+        case empty
+        case prose(String)
+        case command(SkydiveAppEvent.Command)
+    }
+
+    /// Parses a single line in `reply` format.
+    /// - Returns `.prose(line)` for natural language text that does not begin with a command verb.
+    /// - Returns `.command(...)` for valid Skydive commands.
+    /// - Throws `DesktopControlError` when a line invokes a known command (or retired legacy verb) with invalid arguments.
+    public static func parseReplyLine(
+        _ rawLine: String,
+        pictureBounds: PictureBounds? = nil
+    ) throws -> ParsedLine {
+        if rawLine.contains("\n") || rawLine.contains("\r") {
+            throw DesktopControlError.invalidLineBreak
+        }
+        let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty else { return .empty }
+
+        // Check compact prefix forms without space: moveX,Y / scrollDY[,DX] / sleepMS
+        if let compact = try tryParseCompactPrefix(trimmed, pictureBounds: pictureBounds) {
+            return .command(compact)
+        }
+
+        let (head, rest) = splitFirstToken(trimmed)
+        let lowerHead = head.lowercased()
+
+        // Explicit rejection of retired legacy verbs when used as bare commands.
+        if retiredLegacyVerbs.contains(lowerHead) {
+            throw DesktopControlError.unsupportedCommand(lowerHead)
+        }
+
+        // Dispatch exact 33-command line syntax + direct ink tool verbs.
+        switch lowerHead {
+        case "move":
+            return .command(try parseMove(rest: rest, rawLine: trimmed, pictureBounds: pictureBounds))
+        case "click":
+            return .command(try parseClick(rest: rest, rawLine: trimmed, pictureBounds: pictureBounds))
+        case "drag":
+            return .command(try parseDrag(rest: rest, rawLine: trimmed, pictureBounds: pictureBounds))
+        case "scroll":
+            return .command(try parseScroll(rest: rest, rawLine: trimmed))
+        case "angle":
+            return .command(try parseAngle(rest: rest, rawLine: trimmed))
+        case "press":
+            return .command(try parsePress(rest: rest, rawLine: trimmed))
+        case "hold":
+            return .command(try parseHold(rest: rest, rawLine: trimmed))
+        case "release":
+            return .command(try parseRelease(rest: rest, rawLine: trimmed))
+        case "text":
+            return .command(try parseText(rawLine: trimmed))
+        case "hotkey":
+            return .command(try parseHotkey(rest: rest, rawLine: trimmed))
+        case "sleep":
+            return .command(try parseSleep(rest: rest, rawLine: trimmed))
+        case "wait":
+            return .command(try parseWait(rest: rest, rawLine: trimmed))
+        case "confirm":
+            return .command(try parseConfirm(rest: rest, rawLine: trimmed, pictureBounds: pictureBounds))
+        case "confirm.cancel":
+            guard rest.trimmingCharacters(in: .whitespaces).isEmpty else {
+                throw DesktopControlError.invalidCommandArgument("confirm.cancel takes no arguments.")
+            }
+            return .command(SkydiveAppEvent.Command(kind: .confirmCancel, rawLine: trimmed))
+        case "inspect":
+            guard rest.trimmingCharacters(in: .whitespaces).isEmpty else {
+                throw DesktopControlError.inspectTakesNoArguments
+            }
+            return .command(SkydiveAppEvent.Command(kind: .inspect, rawLine: trimmed))
+        case "stop":
+            guard rest.trimmingCharacters(in: .whitespaces).isEmpty else {
+                throw DesktopControlError.invalidCommandArgument("stop takes no arguments.")
+            }
+            return .command(SkydiveAppEvent.Command(kind: .stop, rawLine: trimmed))
+        case "hangup":
+            guard rest.trimmingCharacters(in: .whitespaces).isEmpty else {
+                throw DesktopControlError.invalidCommandArgument("hangup takes no arguments.")
+            }
+            return .command(SkydiveAppEvent.Command(kind: .hangup, rawLine: trimmed))
+        case "box", "rect", "fill":
+            return .command(try parseBoxLike(kindName: lowerHead, rest: rest, rawLine: trimmed, pictureBounds: pictureBounds))
+        case "line":
+            return .command(try parseLine(rest: rest, rawLine: trimmed, pictureBounds: pictureBounds))
+        case "circle":
+            return .command(try parseCircle(rest: rest, rawLine: trimmed, pictureBounds: pictureBounds))
+        case "arc":
+            return .command(try parseArc(rest: rest, rawLine: trimmed, pictureBounds: pictureBounds))
+        case "polyline":
+            return .command(try parsePolyline(rest: rest, rawLine: trimmed, pictureBounds: pictureBounds))
+        case "platter":
+            return .command(try parsePlatter(rest: rest, rawLine: trimmed, pictureBounds: pictureBounds))
+        case "label":
+            return .command(try parseLabel(rest: rest, rawLine: trimmed, pictureBounds: pictureBounds))
+        case "clear", "annotations.clear":
+            guard rest.trimmingCharacters(in: .whitespaces).isEmpty else {
+                throw DesktopControlError.clearTakesNoArguments
+            }
+            return .command(SkydiveAppEvent.Command(kind: .annotationsClear, rawLine: trimmed))
+        case "canvas":
+            return .command(try parseCanvas(rest: rest, rawLine: trimmed, pictureBounds: pictureBounds))
+        case "canvas.list":
+            guard rest.trimmingCharacters(in: .whitespaces).isEmpty else {
+                throw DesktopControlError.invalidCommandArgument("canvas.list takes no arguments.")
+            }
+            return .command(SkydiveAppEvent.Command(kind: .canvasList, rawLine: trimmed))
+        case "ink":
+            return .command(try parseInkPrefixed(rest: rest, rawLine: trimmed, pictureBounds: pictureBounds))
+        case "pen", "pen2", "pen3", "pen4", "pen5", "pen6", "pen7", "bg", "eraser", "selection", "text1":
+            return .command(try parseInkDirect(toolName: lowerHead, rest: rest, rawLine: trimmed, pictureBounds: pictureBounds))
+        case "task.activate":
+            return .command(try parseTask(kind: .taskActivate, rest: rest, rawLine: trimmed, requireID: true))
+        case "task.dismiss":
+            return .command(try parseTask(kind: .taskDismiss, rest: rest, rawLine: trimmed, requireID: true))
+        case "task.finish":
+            return .command(try parseTask(kind: .taskFinish, rest: rest, rawLine: trimmed, requireID: false))
+        default:
+            // Any line that looks like a dotted command namespace (e.g. `foo.bar`) is treated as unsupported command.
+            if lowerHead.contains("."), lowerHead.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "." || $0 == "_" }) {
+                throw DesktopControlError.unsupportedCommand(lowerHead)
+            }
+            return .prose(trimmed)
+        }
+    }
+
+    /// Strictly parses a command line, rejecting plain prose with `.expectedSkydiveAppCommand`.
+    public static func parseCommandLine(
+        _ rawLine: String,
+        pictureBounds: PictureBounds? = nil
+    ) throws -> SkydiveAppEvent.Command {
+        switch try parseReplyLine(rawLine, pictureBounds: pictureBounds) {
+        case .command(let cmd):
+            return cmd
+        case .empty, .prose:
+            throw DesktopControlError.expectedSkydiveAppCommand
+        }
+    }
+
+    // MARK: - Compact Prefix Forms (`moveX,Y`, `scrollDY[,DX]`, `sleepMS`)
+
+    private static func tryParseCompactPrefix(
+        _ trimmed: String,
+        pictureBounds: PictureBounds?
+    ) throws -> SkydiveAppEvent.Command? {
+        let lower = trimmed.lowercased()
+
+        // `moveX,Y [SPEED]` (no space after `move`, followed by digit, '+', or '-')
+        if lower.hasPrefix("move"), trimmed.count > 4 {
+            let after = trimmed.index(trimmed.startIndex, offsetBy: 4)
+            let nextChar = trimmed[after]
+            if nextChar.isNumber || nextChar == "+" || nextChar == "-" {
+                return try parseMove(rest: String(trimmed[after...]), rawLine: trimmed, pictureBounds: pictureBounds)
+            }
+        }
+
+        // `scrollDY` or `scrollDY,DX`
+        if lower.hasPrefix("scroll"), trimmed.count > 6 {
+            let after = trimmed.index(trimmed.startIndex, offsetBy: 6)
+            let nextChar = trimmed[after]
+            if nextChar.isNumber || nextChar == "+" || nextChar == "-" {
+                return try parseScroll(rest: String(trimmed[after...]), rawLine: trimmed)
+            }
+        }
+
+        // `sleepMILLISECONDS`
+        if lower.hasPrefix("sleep"), trimmed.count > 5 {
+            let after = trimmed.index(trimmed.startIndex, offsetBy: 5)
+            let nextChar = trimmed[after]
+            if nextChar.isNumber || nextChar == "+" || nextChar == "-" || nextChar == "." {
+                return try parseSleep(rest: String(trimmed[after...]), rawLine: trimmed)
+            }
+        }
+
+        return nil
+    }
+
+    // MARK: - Pointer & Mouse Parsers
+
+    private static func parseMove(
+        rest: String,
+        rawLine: String,
+        pictureBounds: PictureBounds?
+    ) throws -> SkydiveAppEvent.Command {
+        let tokens = rest.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        guard !tokens.isEmpty, tokens.count <= 2 else {
+            throw DesktopControlError.useMoveSyntax
+        }
+        guard let point = parsePoint(tokens[0]) else {
+            throw DesktopControlError.invalidMoveCoordinates
+        }
+        if point.isAbsolute, let bounds = pictureBounds, !bounds.contains(x: point.x, y: point.y) {
+            throw DesktopControlError.absoluteCoordinatesOutOfPicture
+        }
+
+        var speed: SkydiveAppEvent.MoveSpeed? = nil
+        if tokens.count == 2 {
+            speed = try parseMoveSpeed(tokens[1])
+        }
+        return SkydiveAppEvent.Command(kind: .move, rawLine: rawLine, point: point, moveSpeed: speed)
+    }
+
+    private static func parseMoveSpeed(_ token: String) throws -> SkydiveAppEvent.MoveSpeed {
+        let lower = token.lowercased()
+        if let preset = SkydiveAppEvent.CursorSpeedPreset(rawValue: lower) {
+            return .preset(preset)
+        }
+        guard let val = parseFiniteDouble(token), val >= 1.0 else {
+            throw DesktopControlError.invalidMoveSpeed
+        }
+        return .pointsPerSecond(val)
+    }
+
+    private static func parseClick(
+        rest: String,
+        rawLine: String,
+        pictureBounds: PictureBounds?
+    ) throws -> SkydiveAppEvent.Command {
+        let tokens = rest.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        if tokens.isEmpty {
+            return SkydiveAppEvent.Command(kind: .click, rawLine: rawLine, button: .left, clickCount: 1)
+        }
+
+        var button: SkydiveAppEvent.MouseButton = .left
+        var point: SkydiveAppEvent.Point? = nil
+        var clickCount = 1
+        var sawButton = false
+
+        for token in tokens {
+            let lower = token.lowercased()
+            if let b = SkydiveAppEvent.MouseButton.parse(lower) {
+                guard !sawButton else { throw DesktopControlError.invalidMouseButton }
+                button = b
+                sawButton = true
+            } else if let p = parsePoint(token) {
+                guard point == nil else { throw DesktopControlError.invalidCommandArgument("Unexpected coordinate in click.") }
+                if p.isAbsolute, let bounds = pictureBounds, !bounds.contains(x: p.x, y: p.y) {
+                    throw DesktopControlError.absoluteCoordinatesOutOfPicture
+                }
+                point = p
+            } else if let count = Int(token), (1...3).contains(count) {
+                clickCount = count
+            } else {
+                throw DesktopControlError.invalidMouseButton
+            }
+        }
+
+        return SkydiveAppEvent.Command(kind: .click, rawLine: rawLine, point: point, button: button, clickCount: clickCount)
+    }
+
+    private static func parseDrag(
+        rest: String,
+        rawLine: String,
+        pictureBounds: PictureBounds?
+    ) throws -> SkydiveAppEvent.Command {
+        let tokens = rest.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        guard tokens.count >= 2, tokens.count <= 4,
+              let from = parsePoint(tokens[0]),
+              let to = parsePoint(tokens[1]) else {
+            throw DesktopControlError.invalidCommandArgument("Use drag X1,Y1 X2,Y2 [left|right|middle] [SPEED].")
+        }
+        if let bounds = pictureBounds {
+            if from.isAbsolute && !bounds.contains(x: from.x, y: from.y) {
+                throw DesktopControlError.absoluteCoordinatesOutOfPicture
+            }
+            if to.isAbsolute && !bounds.contains(x: to.x, y: to.y) {
+                throw DesktopControlError.absoluteCoordinatesOutOfPicture
+            }
+        }
+        var button: SkydiveAppEvent.MouseButton = .left
+        var speed: SkydiveAppEvent.MoveSpeed? = nil
+        for extra in tokens.dropFirst(2) {
+            if let b = SkydiveAppEvent.MouseButton.parse(extra) {
+                button = b
+            } else {
+                speed = try parseMoveSpeed(extra)
+            }
+        }
+        return SkydiveAppEvent.Command(
+            kind: .drag,
+            rawLine: rawLine,
+            point: from,
+            secondaryPoint: to,
+            button: button,
+            moveSpeed: speed
+        )
+    }
+
+    private static func parseScroll(rest: String, rawLine: String) throws -> SkydiveAppEvent.Command {
+        let trimmed = rest.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty else {
+            throw DesktopControlError.invalidScrollArguments
+        }
+        // Strictly `scrollDY` or `scrollDY,DX` (vertical first, integer pixels).
+        // Also tolerate `scroll DY` or `scroll DY,DX` without ambiguity.
+        let parts: [String]
+        if trimmed.contains(",") {
+            parts = trimmed.split(separator: ",", omittingEmptySubsequences: false).map {
+                $0.trimmingCharacters(in: .whitespaces)
+            }
+        } else {
+            parts = trimmed.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        }
+        guard parts.count == 1 || parts.count == 2 else {
+            throw DesktopControlError.invalidScrollArguments
+        }
+        guard let dy = parseStrictInteger(parts[0]) else {
+            throw DesktopControlError.invalidScrollArguments
+        }
+        let dx: Int
+        if parts.count == 2 {
+            guard let parsedDX = parseStrictInteger(parts[1]) else {
+                throw DesktopControlError.invalidScrollArguments
+            }
+            dx = parsedDX
+        } else {
+            dx = 0
+        }
+        return SkydiveAppEvent.Command(kind: .scroll, rawLine: rawLine, scrollDY: dy, scrollDX: dx)
+    }
+
+    private static func parseAngle(rest: String, rawLine: String) throws -> SkydiveAppEvent.Command {
+        let trimmed = rest.trimmingCharacters(in: .whitespaces)
+        guard let deg = parseFiniteDouble(trimmed), deg >= -360.0, deg <= 360.0 else {
+            throw DesktopControlError.invalidMouseAngle
+        }
+        return SkydiveAppEvent.Command(kind: .angle, rawLine: rawLine, angleDegrees: deg)
+    }
+
+    // MARK: - Keyboard, Text & Hotkey Parsers
+
+    private static func parsePress(rest: String, rawLine: String) throws -> SkydiveAppEvent.Command {
+        let token = rest.trimmingCharacters(in: .whitespaces)
+        guard !token.isEmpty else {
+            throw DesktopControlError.invalidCommandArgument("Use press KEY or press MOD+KEY.")
+        }
+        return SkydiveAppEvent.Command(kind: .press, rawLine: rawLine, keyToken: token)
+    }
+
+    private static func parseHold(rest: String, rawLine: String) throws -> SkydiveAppEvent.Command {
+        let token = rest.trimmingCharacters(in: .whitespaces)
+        guard !token.isEmpty else {
+            throw DesktopControlError.invalidCommandArgument("Use hold KEY or hold left|right|middle.")
+        }
+        if let button = SkydiveAppEvent.MouseButton.parse(token) {
+            return SkydiveAppEvent.Command(kind: .hold, rawLine: rawLine, button: button, keyToken: button.rawValue)
+        }
+        return SkydiveAppEvent.Command(kind: .hold, rawLine: rawLine, keyToken: token)
+    }
+
+    private static func parseRelease(rest: String, rawLine: String) throws -> SkydiveAppEvent.Command {
+        guard rest.trimmingCharacters(in: .whitespaces).isEmpty else {
+            throw DesktopControlError.invalidCommandArgument("release takes no arguments.")
+        }
+        return SkydiveAppEvent.Command(kind: .release, rawLine: rawLine)
+    }
+
+    private static func parseText(rawLine: String) throws -> SkydiveAppEvent.Command {
+        guard rawLine.count > 5 else {
+            throw DesktopControlError.invalidCommandArgument("Use text LITERAL.")
+        }
+        let idx = rawLine.index(rawLine.startIndex, offsetBy: 4)
+        guard rawLine[idx] == " " || rawLine[idx] == "\t" else {
+            throw DesktopControlError.invalidCommandArgument("Use text LITERAL.")
+        }
+        let payload = String(rawLine[rawLine.index(after: idx)...])
+        guard !payload.isEmpty else {
+            throw DesktopControlError.invalidCommandArgument("Use text LITERAL.")
+        }
+        if payload.utf16.count > maxTextUTF16Length {
+            throw DesktopControlError.oversizedTextCommand
+        }
+        return SkydiveAppEvent.Command(kind: .text, rawLine: rawLine, text: payload)
+    }
+
+    private static func parseHotkey(rest: String, rawLine: String) throws -> SkydiveAppEvent.Command {
+        let token = rest.trimmingCharacters(in: .whitespaces)
+        guard let hk = SymbolicHotKey.parse(token) else {
+            throw DesktopControlError.unsupportedHotkey
+        }
+        return SkydiveAppEvent.Command(kind: .hotkey, rawLine: rawLine, hotkeyName: hk.rawValue)
+    }
+
+    // MARK: - Timing, Confirm & Task Parsers
+
+    private static func parseSleep(rest: String, rawLine: String) throws -> SkydiveAppEvent.Command {
+        let trimmed = rest.trimmingCharacters(in: .whitespaces)
+        if trimmed.isEmpty {
+            return SkydiveAppEvent.Command(kind: .sleep, rawLine: rawLine, durationMs: 0.0)
+        }
+        guard !trimmed.contains(where: { $0.isWhitespace }) else {
+            throw DesktopControlError.invalidSleepSyntax
+        }
+        guard let ms = parseFiniteDouble(trimmed), ms >= 0.0 else {
+            throw DesktopControlError.invalidDuration
+        }
+        return SkydiveAppEvent.Command(kind: .sleep, rawLine: rawLine, durationMs: ms)
+    }
+
+    private static func parseWait(rest: String, rawLine: String) throws -> SkydiveAppEvent.Command {
+        let trimmed = rest.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty, !trimmed.contains(where: { $0.isWhitespace }),
+              let ts = parseFiniteDouble(trimmed), ts >= 0.0 else {
+            throw DesktopControlError.invalidWaitTimestamp
+        }
+        if ts > maxWaitTimestampSeconds {
+            throw DesktopControlError.waitTimestampTooLarge
+        }
+        return SkydiveAppEvent.Command(kind: .wait, rawLine: rawLine, waitTimestamp: ts)
+    }
+
+    private static func parseConfirm(
+        rest: String,
+        rawLine: String,
+        pictureBounds: PictureBounds?
+    ) throws -> SkydiveAppEvent.Command {
+        let tokens = rest.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        if tokens.count == 1 && tokens[0].lowercased() == "cancel" {
+            return SkydiveAppEvent.Command(kind: .confirmCancel, rawLine: rawLine)
+        }
+        guard tokens.count == 2 else {
+            throw DesktopControlError.confirmRequiresPositiveDuration
+        }
+        guard let ms = parseFiniteDouble(tokens[0]), ms > 0.0 else {
+            throw DesktopControlError.confirmRequiresPositiveDuration
+        }
+        guard let point = parsePoint(tokens[1]), point.isAbsolute else {
+            throw DesktopControlError.confirmRequiresAbsoluteCoordinates
+        }
+        if let bounds = pictureBounds, !bounds.contains(x: point.x, y: point.y) {
+            throw DesktopControlError.confirmRequiresAbsoluteCoordinates
+        }
+        return SkydiveAppEvent.Command(kind: .confirm, rawLine: rawLine, point: point, durationMs: ms)
+    }
+
+    private static func parseTask(
+        kind: SkydiveAppEvent.Command.Kind,
+        rest: String,
+        rawLine: String,
+        requireID: Bool
+    ) throws -> SkydiveAppEvent.Command {
+        let trimmed = rest.trimmingCharacters(in: .whitespaces)
+        if trimmed.isEmpty {
+            if requireID {
+                throw DesktopControlError.invalidTaskID
+            }
+            return SkydiveAppEvent.Command(kind: kind, rawLine: rawLine, taskID: nil)
+        }
+        guard isValidTaskID(trimmed) else {
+            throw DesktopControlError.invalidTaskID
+        }
+        return SkydiveAppEvent.Command(kind: kind, rawLine: rawLine, taskID: trimmed)
+    }
+
+    // MARK: - Drawing, Platter, Label & Canvas Parsers
+
+    private static func parseBoxLike(
+        kindName: String,
+        rest: String,
+        rawLine: String,
+        pictureBounds: PictureBounds?
+    ) throws -> SkydiveAppEvent.Command {
+        let tokens = rest.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        guard !tokens.isEmpty,
+              let coords = parseCSVNumbers(tokens[0], expectedCount: 4) else {
+            throw DesktopControlError.drawingSyntax(kind: kindName)
+        }
+        let (x1, y1, x2, y2) = (coords[0], coords[1], coords[2], coords[3])
+        guard x2 > x1 && y2 > y1 else {
+            throw DesktopControlError.drawingSyntax(kind: kindName)
+        }
+        if let bounds = pictureBounds {
+            guard bounds.contains(x: x1, y: y1) && bounds.contains(x: x2, y: y2) else {
+                throw DesktopControlError.drawingSyntax(kind: kindName)
+            }
+        }
+        let opts = try parseShapeOptions(Array(tokens.dropFirst()), kindName: kindName, allowFill: true)
+        let kind: SkydiveAppEvent.Command.Kind = (kindName == "box") ? .box : (kindName == "rect" ? .rect : .fill)
+        return SkydiveAppEvent.Command(
+            kind: kind,
+            rawLine: rawLine,
+            placement: SkydiveAppEvent.Placement(id: opts.id, canvasID: opts.canvasID, x1: x1, y1: y1, x2: x2, y2: y2),
+            style: SkydiveAppEvent.Style(color: opts.color, fillColor: opts.fillColor, strokeColor: opts.strokeColor, width: opts.width)
+        )
+    }
+
+    private static func parseLine(
+        rest: String,
+        rawLine: String,
+        pictureBounds: PictureBounds?
+    ) throws -> SkydiveAppEvent.Command {
+        let tokens = rest.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        guard !tokens.isEmpty,
+              let coords = parseCSVNumbers(tokens[0], expectedCount: 4) else {
+            throw DesktopControlError.drawingSyntax(kind: "line")
+        }
+        let (x1, y1, x2, y2) = (coords[0], coords[1], coords[2], coords[3])
+        guard x1 != x2 || y1 != y2 else {
+            throw DesktopControlError.drawingSyntax(kind: "line")
+        }
+        if let bounds = pictureBounds {
+            guard bounds.contains(x: x1, y: y1) && bounds.contains(x: x2, y: y2) else {
+                throw DesktopControlError.drawingSyntax(kind: "line")
+            }
+        }
+        let opts = try parseShapeOptions(Array(tokens.dropFirst()), kindName: "line", allowFill: false)
+        return SkydiveAppEvent.Command(
+            kind: .line,
+            rawLine: rawLine,
+            placement: SkydiveAppEvent.Placement(id: opts.id, canvasID: opts.canvasID, x1: x1, y1: y1, x2: x2, y2: y2),
+            style: SkydiveAppEvent.Style(color: opts.color, strokeColor: opts.strokeColor, width: opts.width)
+        )
+    }
+
+    private static func parseCircle(
+        rest: String,
+        rawLine: String,
+        pictureBounds: PictureBounds?
+    ) throws -> SkydiveAppEvent.Command {
+        let tokens = rest.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        guard !tokens.isEmpty,
+              let coords = parseCSVNumbers(tokens[0], expectedCount: 3) else {
+            throw DesktopControlError.drawingSyntax(kind: "circle")
+        }
+        let (cx, cy, r) = (coords[0], coords[1], coords[2])
+        guard r > 0.0 else {
+            throw DesktopControlError.drawingSyntax(kind: "circle")
+        }
+        if let bounds = pictureBounds {
+            guard bounds.contains(x: cx, y: cy) && r <= max(bounds.width, bounds.height) else {
+                throw DesktopControlError.drawingSyntax(kind: "circle")
+            }
+        }
+        let opts = try parseShapeOptions(Array(tokens.dropFirst()), kindName: "circle", allowFill: true)
+        return SkydiveAppEvent.Command(
+            kind: .circle,
+            rawLine: rawLine,
+            placement: SkydiveAppEvent.Placement(id: opts.id, canvasID: opts.canvasID, centerX: cx, centerY: cy, radius: r),
+            style: SkydiveAppEvent.Style(color: opts.color, fillColor: opts.fillColor, strokeColor: opts.strokeColor, width: opts.width)
+        )
+    }
+
+    private static func parseArc(
+        rest: String,
+        rawLine: String,
+        pictureBounds: PictureBounds?
+    ) throws -> SkydiveAppEvent.Command {
+        let tokens = rest.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        guard !tokens.isEmpty,
+              let coords = parseCSVNumbers(tokens[0], expectedCount: 5) else {
+            throw DesktopControlError.drawingSyntax(kind: "arc")
+        }
+        let (cx, cy, r, startDeg, endDeg) = (coords[0], coords[1], coords[2], coords[3], coords[4])
+        guard r > 0.0 else {
+            throw DesktopControlError.drawingSyntax(kind: "arc")
+        }
+        if let bounds = pictureBounds {
+            guard bounds.contains(x: cx, y: cy) else {
+                throw DesktopControlError.drawingSyntax(kind: "arc")
+            }
+        }
+        let opts = try parseShapeOptions(Array(tokens.dropFirst()), kindName: "arc", allowFill: false)
+        return SkydiveAppEvent.Command(
+            kind: .arc,
+            rawLine: rawLine,
+            placement: SkydiveAppEvent.Placement(
+                id: opts.id,
+                canvasID: opts.canvasID,
+                centerX: cx,
+                centerY: cy,
+                radius: r,
+                startAngle: startDeg,
+                endAngle: endDeg
+            ),
+            style: SkydiveAppEvent.Style(color: opts.color, strokeColor: opts.strokeColor, width: opts.width)
+        )
+    }
+
+    private static func parsePolyline(
+        rest: String,
+        rawLine: String,
+        pictureBounds: PictureBounds?
+    ) throws -> SkydiveAppEvent.Command {
+        let tokens = rest.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        var pts: [SkydiveAppEvent.Point] = []
+        var idx = 0
+        while idx < tokens.count, let pt = parsePoint(tokens[idx]), pt.isAbsolute {
+            if let bounds = pictureBounds, !bounds.contains(x: pt.x, y: pt.y) {
+                throw DesktopControlError.drawingSyntax(kind: "polyline")
+            }
+            pts.append(pt)
+            idx += 1
+        }
+        guard pts.count >= 2, pts.contains(where: { $0.x != pts[0].x || $0.y != pts[0].y }) else {
+            throw DesktopControlError.drawingSyntax(kind: "polyline")
+        }
+        let opts = try parseShapeOptions(Array(tokens[idx...]), kindName: "polyline", allowFill: false)
+        return SkydiveAppEvent.Command(
+            kind: .polyline,
+            rawLine: rawLine,
+            points: pts,
+            placement: SkydiveAppEvent.Placement(id: opts.id, canvasID: opts.canvasID),
+            style: SkydiveAppEvent.Style(color: opts.color, strokeColor: opts.strokeColor, width: opts.width)
+        )
+    }
+
+    private static func parsePlatter(
+        rest: String,
+        rawLine: String,
+        pictureBounds: PictureBounds?
+    ) throws -> SkydiveAppEvent.Command {
+        let tokens = rest.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        guard !tokens.isEmpty,
+              let coords = parseCSVNumbers(tokens[0], expectedCount: 4) else {
+            throw DesktopControlError.drawingSyntax(kind: "platter")
+        }
+        let (x1, y1, x2, y2) = (coords[0], coords[1], coords[2], coords[3])
+        guard x2 > x1 && y2 > y1 else {
+            throw DesktopControlError.drawingSyntax(kind: "platter")
+        }
+        if let bounds = pictureBounds {
+            guard bounds.contains(x: x1, y: y1) && bounds.contains(x: x2, y: y2) else {
+                throw DesktopControlError.drawingSyntax(kind: "platter")
+            }
+        }
+        var tint: String? = nil
+        var radius: Double? = nil
+        var id: String? = nil
+        var canvasID: String? = nil
+        var i = 1
+        while i < tokens.count {
+            let key = tokens[i].lowercased()
+            switch key {
+            case "tint":
+                guard i + 1 < tokens.count, isValidColor(tokens[i + 1]) else {
+                    throw DesktopControlError.drawingSyntax(kind: "platter")
+                }
+                tint = tokens[i + 1]
+                i += 2
+            case "radius":
+                guard i + 1 < tokens.count, let r = parseFiniteDouble(tokens[i + 1]), r >= 0.0 else {
+                    throw DesktopControlError.drawingSyntax(kind: "platter")
+                }
+                radius = r
+                i += 2
+            case "id":
+                guard i + 1 < tokens.count, isValidDrawingID(tokens[i + 1]) else {
+                    throw DesktopControlError.drawingSyntax(kind: "platter")
+                }
+                id = tokens[i + 1]
+                i += 2
+            case "canvas":
+                guard i + 1 < tokens.count, isValidDrawingID(tokens[i + 1]) else {
+                    throw DesktopControlError.drawingSyntax(kind: "platter")
+                }
+                canvasID = tokens[i + 1]
+                i += 2
+            default:
+                throw DesktopControlError.drawingSyntax(kind: "platter")
+            }
+        }
+        return SkydiveAppEvent.Command(
+            kind: .platter,
+            rawLine: rawLine,
+            placement: SkydiveAppEvent.Placement(id: id, canvasID: canvasID, x1: x1, y1: y1, x2: x2, y2: y2),
+            style: SkydiveAppEvent.Style(tintColor: tint, cornerRadius: radius)
+        )
+    }
+
+    private static func parseLabel(
+        rest: String,
+        rawLine: String,
+        pictureBounds: PictureBounds?
+    ) throws -> SkydiveAppEvent.Command {
+        // Split header and `: TEXT` respecting quoted font names (`font "SF Pro"`).
+        guard let colonIdx = findUnquotedColon(in: rest) else {
+            throw DesktopControlError.drawingSyntax(kind: "label")
+        }
+        let header = String(rest[..<colonIdx]).trimmingCharacters(in: .whitespaces)
+        let textPayload = String(rest[rest.index(after: colonIdx)...]).trimmingCharacters(in: .whitespaces)
+        guard !textPayload.isEmpty else {
+            throw DesktopControlError.drawingSyntax(kind: "label")
+        }
+
+        let tokens = try tokenizeRespectingQuotes(header)
+        guard !tokens.isEmpty, let pt = parsePoint(tokens[0]), pt.isAbsolute else {
+            throw DesktopControlError.drawingSyntax(kind: "label")
+        }
+        if let bounds = pictureBounds, !bounds.contains(x: pt.x, y: pt.y) {
+            throw DesktopControlError.drawingSyntax(kind: "label")
+        }
+
+        var color: String? = nil
+        var textStyle: LabelFontStyle? = nil
+        var fontSize: Double? = nil
+        var fontName: String? = nil
+        var emphasized = false
+        var id: String? = nil
+        var canvasID: String? = nil
+
+        var i = 1
+        while i < tokens.count {
+            let tok = tokens[i]
+            let lower = tok.lowercased()
+            switch lower {
+            case "style":
+                guard i + 1 < tokens.count, let parsed = LabelFontStyle.parse(tokens[i + 1]) else {
+                    throw DesktopControlError.drawingSyntax(kind: "label")
+                }
+                textStyle = parsed
+                i += 2
+            case "size":
+                guard i + 1 < tokens.count, let sz = parseFiniteDouble(tokens[i + 1]), sz > 0.0 else {
+                    throw DesktopControlError.drawingSyntax(kind: "label")
+                }
+                fontSize = sz
+                i += 2
+            case "font":
+                guard i + 1 < tokens.count else {
+                    throw DesktopControlError.invalidFontName
+                }
+                let candidate = tokens[i + 1]
+                guard isValidFontName(candidate) else {
+                    throw DesktopControlError.invalidFontName
+                }
+                fontName = candidate
+                i += 2
+            case "emphasized":
+                emphasized = true
+                i += 1
+            case "id":
+                guard i + 1 < tokens.count, isValidDrawingID(tokens[i + 1]) else {
+                    throw DesktopControlError.drawingSyntax(kind: "label")
+                }
+                id = tokens[i + 1]
+                i += 2
+            case "canvas":
+                guard i + 1 < tokens.count, isValidDrawingID(tokens[i + 1]) else {
+                    throw DesktopControlError.drawingSyntax(kind: "label")
+                }
+                canvasID = tokens[i + 1]
+                i += 2
+            default:
+                if color == nil && isValidColor(tok) {
+                    color = tok
+                    i += 1
+                } else {
+                    throw DesktopControlError.drawingSyntax(kind: "label")
+                }
+            }
+        }
+
+        return SkydiveAppEvent.Command(
+            kind: .label,
+            rawLine: rawLine,
+            point: pt,
+            placement: SkydiveAppEvent.Placement(id: id, canvasID: canvasID),
+            style: SkydiveAppEvent.Style(
+                color: color,
+                textStyle: textStyle,
+                fontSize: fontSize,
+                fontName: fontName,
+                emphasized: emphasized
+            ),
+            text: textPayload
+        )
+    }
+
+    private static func parseCanvas(
+        rest: String,
+        rawLine: String,
+        pictureBounds: PictureBounds?
+    ) throws -> SkydiveAppEvent.Command {
+        let tokens = try tokenizeRespectingQuotes(rest)
+        guard !tokens.isEmpty else {
+            throw DesktopControlError.invalidCommandArgument("Use canvas open|close|focus|clear|move|resize|rename|list ...")
+        }
+        let first = tokens[0].lowercased()
+        if first == "list" {
+            guard tokens.count == 1 else {
+                throw DesktopControlError.invalidCommandArgument("canvas list takes no arguments.")
+            }
+            return SkydiveAppEvent.Command(kind: .canvasList, rawLine: rawLine)
+        }
+
+        let op: SkydiveAppEvent.CanvasOperation
+        var idx = 1
+        if let parsedOp = SkydiveAppEvent.CanvasOperation(rawValue: first) {
+            op = parsedOp
+        } else {
+            op = .open
+            idx = 0
+        }
+
+        var canvasID: String? = nil
+        var title: String? = nil
+        var x1: Double? = nil
+        var y1: Double? = nil
+        var x2: Double? = nil
+        var y2: Double? = nil
+
+        while idx < tokens.count {
+            let tok = tokens[idx]
+            let lower = tok.lowercased()
+            if lower == "id", idx + 1 < tokens.count {
+                guard isValidDrawingID(tokens[idx + 1]) else {
+                    throw DesktopControlError.invalidCommandArgument("Invalid canvas ID.")
+                }
+                canvasID = tokens[idx + 1]
+                idx += 2
+            } else if lower == "title", idx + 1 < tokens.count {
+                title = tokens[idx + 1]
+                idx += 2
+            } else if let rect = parseCSVNumbers(tok, expectedCount: 4) {
+                if let bounds = pictureBounds {
+                    guard bounds.contains(x: rect[0], y: rect[1]) else {
+                        throw DesktopControlError.invalidCommandArgument("Canvas bounds must start inside the picture.")
+                    }
+                }
+                x1 = rect[0]; y1 = rect[1]; x2 = rect[2]; y2 = rect[3]
+                idx += 1
+            } else if canvasID == nil && isValidDrawingID(tok) {
+                canvasID = tok
+                idx += 1
+            } else if title == nil {
+                title = tok
+                idx += 1
+            } else {
+                throw DesktopControlError.invalidCommandArgument("Unexpected canvas argument '\(tok)'.")
+            }
+        }
+
+        return SkydiveAppEvent.Command(
+            kind: .canvas,
+            rawLine: rawLine,
+            placement: SkydiveAppEvent.Placement(canvasID: canvasID, title: title, x1: x1, y1: y1, x2: x2, y2: y2),
+            canvasOperation: op
+        )
+    }
+
+    // MARK: - Ink Parser (11 Tools + All 18 Original Error Diagnostics)
+
+    private static func parseInkPrefixed(
+        rest: String,
+        rawLine: String,
+        pictureBounds: PictureBounds?
+    ) throws -> SkydiveAppEvent.Command {
+        let (toolTok, afterTool) = splitFirstToken(rest.trimmingCharacters(in: .whitespaces))
+        guard !toolTok.isEmpty else {
+            throw DesktopControlError.unknownInkTool
+        }
+        return try parseInkDirect(toolName: toolTok.lowercased(), rest: afterTool, rawLine: rawLine, pictureBounds: pictureBounds)
+    }
+
+    private static func parseInkDirect(
+        toolName: String,
+        rest: String,
+        rawLine: String,
+        pictureBounds: PictureBounds?
+    ) throws -> SkydiveAppEvent.Command {
+        guard let tool = SkydiveAppEvent.Ink.Tool(rawValue: toolName) else {
+            throw DesktopControlError.unknownInkTool
+        }
+        let trimmedRest = rest.trimmingCharacters(in: .whitespaces)
+
+        switch tool {
+        case .text1:
+            return try parseInkText1(rest: trimmedRest, rawLine: rawLine, pictureBounds: pictureBounds)
+        case .bg:
+            return try parseInkBg(rest: trimmedRest, rawLine: rawLine, pictureBounds: pictureBounds)
+        case .selection:
+            return try parseInkSelection(rest: trimmedRest, rawLine: rawLine, pictureBounds: pictureBounds)
+        case .pen, .pen2, .pen3, .pen4, .pen5, .pen6, .pen7, .eraser:
+            return try parseInkPenOrEraser(tool: tool, rest: trimmedRest, rawLine: rawLine, pictureBounds: pictureBounds)
+        }
+    }
+
+    private static func parseInkText1(
+        rest: String,
+        rawLine: String,
+        pictureBounds: PictureBounds?
+    ) throws -> SkydiveAppEvent.Command {
+        guard let colonIdx = rest.firstIndex(of: ":") else {
+            throw DesktopControlError.invalidText1Syntax
+        }
+        let header = String(rest[..<colonIdx]).trimmingCharacters(in: .whitespaces)
+        let textPayload = String(rest[rest.index(after: colonIdx)...])
+        guard !textPayload.isEmpty else {
+            throw DesktopControlError.invalidText1Syntax
+        }
+
+        let tokens = header.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        var color: String? = nil
+        var size: Double? = nil
+        var points: [SkydiveAppEvent.Point] = []
+
+        for tok in tokens {
+            if let pt = parsePoint(tok) {
+                guard pt.isAbsolute else { throw DesktopControlError.startWithAbsolutePoint }
+                points.append(pt)
+            } else if let sz = parseFiniteDouble(tok), sz > 0.0 {
+                size = sz
+            } else if isValidColor(tok) {
+                color = tok
+            } else {
+                throw DesktopControlError.invalidText1Syntax
+            }
+        }
+        guard points.count == 1 else {
+            if points.isEmpty { throw DesktopControlError.supplyAtLeastOneDrawingPoint }
+            throw DesktopControlError.oneStartingPointPerLabel
+        }
+        if let bounds = pictureBounds, !bounds.contains(x: points[0].x, y: points[0].y) {
+            throw DesktopControlError.absoluteCoordinatesOutOfPicture
+        }
+
+        let ink = SkydiveAppEvent.Ink(
+            tool: .text1,
+            gesture: .text,
+            color: color,
+            size: size,
+            points: points,
+            text: textPayload
+        )
+        return SkydiveAppEvent.Command(kind: .ink, rawLine: rawLine, ink: ink)
+    }
+
+    private static func parseInkBg(
+        rest: String,
+        rawLine: String,
+        pictureBounds: PictureBounds?
+    ) throws -> SkydiveAppEvent.Command {
+        let tokens = rest.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        guard !tokens.isEmpty else {
+            throw DesktopControlError.invalidBgAction
+        }
+        let action = tokens[0].lowercased()
+        let args = Array(tokens.dropFirst())
+
+        switch action {
+        case "on":
+            guard args.count <= 1 else { throw DesktopControlError.invalidBgOn }
+            var color: String? = nil
+            if args.count == 1 {
+                guard isValidColor(args[0]) else { throw DesktopControlError.unexpectedInkColor }
+                color = args[0]
+            }
+            return SkydiveAppEvent.Command(
+                kind: .ink,
+                rawLine: rawLine,
+                ink: SkydiveAppEvent.Ink(tool: .bg, gesture: .on, color: color)
+            )
+        case "off":
+            guard args.isEmpty else { throw DesktopControlError.bgOffTakesNoArguments }
+            return SkydiveAppEvent.Command(
+                kind: .ink,
+                rawLine: rawLine,
+                ink: SkydiveAppEvent.Ink(tool: .bg, gesture: .off)
+            )
+        case "up":
+            guard args.isEmpty else { throw DesktopControlError.bgUpTakesNoArguments }
+            return SkydiveAppEvent.Command(
+                kind: .ink,
+                rawLine: rawLine,
+                ink: SkydiveAppEvent.Ink(tool: .bg, gesture: .up)
+            )
+        case "move":
+            var speed: Double? = nil
+            var points: [SkydiveAppEvent.Point] = []
+            for tok in args {
+                if tok.hasPrefix("@") {
+                    speed = try parseInkSpeed(tok)
+                } else if let pt = parsePoint(tok) {
+                    points.append(pt)
+                } else {
+                    throw DesktopControlError.invalidBgMove
+                }
+            }
+            guard !points.isEmpty else { throw DesktopControlError.invalidBgMove }
+            if let bounds = pictureBounds {
+                for pt in points where pt.isAbsolute && !bounds.contains(x: pt.x, y: pt.y) {
+                    throw DesktopControlError.absoluteCoordinatesOutOfPicture
+                }
+            }
+            return SkydiveAppEvent.Command(
+                kind: .ink,
+                rawLine: rawLine,
+                ink: SkydiveAppEvent.Ink(tool: .bg, gesture: .move, speed: speed, points: points)
+            )
+        case "down":
+            var color: String? = nil
+            var size: Double? = nil
+            var speed: Double? = nil
+            var points: [SkydiveAppEvent.Point] = []
+            for tok in args {
+                if tok.hasPrefix("@") {
+                    speed = try parseInkSpeed(tok)
+                } else if let pt = parsePoint(tok) {
+                    points.append(pt)
+                } else if let sz = parseFiniteDouble(tok), sz > 0.0 {
+                    size = sz
+                } else if isValidColor(tok) {
+                    color = tok
+                } else {
+                    throw DesktopControlError.invalidBgAction
+                }
+            }
+            return SkydiveAppEvent.Command(
+                kind: .ink,
+                rawLine: rawLine,
+                ink: SkydiveAppEvent.Ink(tool: .bg, gesture: .down, color: color, size: size, speed: speed, points: points)
+            )
+        default:
+            throw DesktopControlError.invalidBgAction
+        }
+    }
+
+    private static func parseInkSelection(
+        rest: String,
+        rawLine: String,
+        pictureBounds: PictureBounds?
+    ) throws -> SkydiveAppEvent.Command {
+        let tokens = rest.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        guard !tokens.isEmpty else {
+            throw DesktopControlError.supplyAtLeastOneDrawingPoint
+        }
+        let first = tokens[0].lowercased()
+        switch first {
+        case "copy", "cut":
+            guard tokens.count == 1 else { throw DesktopControlError.invalidSelectionClipboard }
+            let gesture: SkydiveAppEvent.Ink.Gesture = (first == "copy") ? .copy : .cut
+            return SkydiveAppEvent.Command(
+                kind: .ink,
+                rawLine: rawLine,
+                ink: SkydiveAppEvent.Ink(tool: .selection, gesture: gesture)
+            )
+        case "paste":
+            guard tokens.count <= 2 else { throw DesktopControlError.invalidSelectionClipboard }
+            var pts: [SkydiveAppEvent.Point] = []
+            if tokens.count == 2 {
+                guard let pt = parsePoint(tokens[1]) else { throw DesktopControlError.invalidSelectionClipboard }
+                pts.append(pt)
+            }
+            return SkydiveAppEvent.Command(
+                kind: .ink,
+                rawLine: rawLine,
+                ink: SkydiveAppEvent.Ink(tool: .selection, gesture: .paste, points: pts)
+            )
+        case "up":
+            guard tokens.count <= 2 else { throw DesktopControlError.invalidUpSyntax }
+            var pts: [SkydiveAppEvent.Point] = []
+            if tokens.count == 2 {
+                guard let pt = parsePoint(tokens[1]) else { throw DesktopControlError.invalidUpSyntax }
+                pts.append(pt)
+            }
+            return SkydiveAppEvent.Command(
+                kind: .ink,
+                rawLine: rawLine,
+                ink: SkydiveAppEvent.Ink(tool: .selection, gesture: .up, points: pts)
+            )
+        default:
+            var gesture: SkydiveAppEvent.Ink.Gesture = .stroke
+            var startIndex = 0
+            if first == "down" {
+                gesture = .down
+                startIndex = 1
+            } else if first == "move" {
+                gesture = .move
+                startIndex = 1
+            }
+            var pts: [SkydiveAppEvent.Point] = []
+            for tok in tokens[startIndex...] {
+                if tok.hasPrefix("@") || isValidColor(tok) || parseFiniteDouble(tok) != nil {
+                    throw DesktopControlError.selectionRejectsAttributes
+                }
+                guard let pt = parsePoint(tok) else {
+                    throw DesktopControlError.invalidSelectionClipboard
+                }
+                if let bounds = pictureBounds, pt.isAbsolute && !bounds.contains(x: pt.x, y: pt.y) {
+                    throw DesktopControlError.absoluteCoordinatesOutOfPicture
+                }
+                pts.append(pt)
+            }
+            guard !pts.isEmpty else { throw DesktopControlError.supplyAtLeastOneDrawingPoint }
+            if gesture != .move && !pts[0].isAbsolute {
+                throw DesktopControlError.startWithAbsolutePoint
+            }
+            return SkydiveAppEvent.Command(
+                kind: .ink,
+                rawLine: rawLine,
+                ink: SkydiveAppEvent.Ink(tool: .selection, gesture: gesture, points: pts)
+            )
+        }
+    }
+
+    private static func parseInkPenOrEraser(
+        tool: SkydiveAppEvent.Ink.Tool,
+        rest: String,
+        rawLine: String,
+        pictureBounds: PictureBounds?
+    ) throws -> SkydiveAppEvent.Command {
+        if rest.contains(":") {
+            throw DesktopControlError.invalidText1Syntax
+        }
+        let tokens = rest.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        guard !tokens.isEmpty else {
+            throw DesktopControlError.supplyAtLeastOneDrawingPoint
+        }
+
+        var gesture: SkydiveAppEvent.Ink.Gesture = .stroke
+        var startIndex = 0
+        let firstLower = tokens[0].lowercased()
+        switch firstLower {
+        case "down":
+            gesture = .down; startIndex = 1
+        case "move":
+            gesture = .move; startIndex = 1
+        case "up":
+            guard tokens.count <= 2 else { throw DesktopControlError.invalidUpSyntax }
+            var pts: [SkydiveAppEvent.Point] = []
+            if tokens.count == 2 {
+                guard let pt = parsePoint(tokens[1]) else { throw DesktopControlError.invalidUpSyntax }
+                pts.append(pt)
+            }
+            return SkydiveAppEvent.Command(
+                kind: .ink,
+                rawLine: rawLine,
+                ink: SkydiveAppEvent.Ink(tool: tool, gesture: .up, points: pts)
+            )
+        default:
+            break
+        }
+
+        var color: String? = nil
+        var size: Double? = nil
+        var speed: Double? = nil
+        var points: [SkydiveAppEvent.Point] = []
+
+        for tok in tokens[startIndex...] {
+            if tok.hasPrefix("@") {
+                speed = try parseInkSpeed(tok)
+            } else if let pt = parsePoint(tok) {
+                points.append(pt)
+            } else if let sz = parseFiniteDouble(tok), sz > 0.0 {
+                size = sz
+            } else if isValidColor(tok) {
+                if tool == .eraser {
+                    throw DesktopControlError.unexpectedInkColor
+                }
+                color = tok
+            } else {
+                throw DesktopControlError.unexpectedInkColor
+            }
+        }
+
+        guard !points.isEmpty else {
+            throw DesktopControlError.supplyAtLeastOneDrawingPoint
+        }
+        if gesture != .move && !points[0].isAbsolute {
+            throw DesktopControlError.startWithAbsolutePoint
+        }
+        if let bounds = pictureBounds {
+            for pt in points where pt.isAbsolute && !bounds.contains(x: pt.x, y: pt.y) {
+                throw DesktopControlError.absoluteCoordinatesOutOfPicture
+            }
+        }
+
+        return SkydiveAppEvent.Command(
+            kind: .ink,
+            rawLine: rawLine,
+            ink: SkydiveAppEvent.Ink(
+                tool: tool,
+                gesture: gesture,
+                color: color,
+                size: size,
+                speed: speed,
+                points: points
+            )
+        )
+    }
+
+    private static func parseInkSpeed(_ token: String) throws -> Double {
+        let num = String(token.dropFirst())
+        guard let v = parseFiniteDouble(num), v >= 1.0, v <= 10_000.0 else {
+            throw DesktopControlError.invalidInkSpeed
+        }
+        return v
+    }
+
+    // MARK: - `appAction` JSON (`skydive_v1`) Parser
+
+    /// Parses a structured `appAction` JSON dictionary or JSON data payload into a `SkydiveAppEvent.Command`.
+    public static func parseAppActionJSON(
+        _ data: Data,
+        pictureBounds: PictureBounds? = nil
+    ) throws -> SkydiveAppEvent.Command {
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw DesktopControlError.expectedSkydiveAppCommand
+        }
+        return try parseAppActionObject(obj, pictureBounds: pictureBounds)
+    }
+
+    public static func parseAppActionObject(
+        _ obj: [String: Any],
+        pictureBounds: PictureBounds? = nil
+    ) throws -> SkydiveAppEvent.Command {
+        guard let rawKind = (obj["command"] as? String) ?? (obj["kind"] as? String) ?? (obj["type"] as? String) else {
+            throw DesktopControlError.expectedSkydiveAppCommand
+        }
+        let lowerKind = rawKind.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if retiredLegacyVerbs.contains(lowerKind) {
+            throw DesktopControlError.unsupportedCommand(lowerKind)
+        }
+        guard let kind = SkydiveAppEvent.Command.Kind(rawValue: lowerKind) else {
+            throw DesktopControlError.unsupportedCommand(lowerKind)
+        }
+
+        func doubleVal(_ keys: String...) -> Double? {
+            for k in keys {
+                if let d = obj[k] as? Double, d.isFinite { return d }
+                if let i = obj[k] as? Int { return Double(i) }
+                if let n = obj[k] as? NSNumber { let d = n.doubleValue; if d.isFinite { return d } }
+            }
+            return nil
+        }
+
+        func intVal(_ keys: String...) -> Int? {
+            for k in keys {
+                if let i = obj[k] as? Int { return i }
+                if let d = obj[k] as? Double, d.isFinite, d.rounded() == d { return Int(d) }
+            }
+            return nil
+        }
+
+        func pointFromDict(_ dict: [String: Any]) -> SkydiveAppEvent.Point? {
+            guard let x = (dict["x"] as? Double) ?? (dict["x"] as? Int).map(Double.init),
+                  let y = (dict["y"] as? Double) ?? (dict["y"] as? Int).map(Double.init),
+                  x.isFinite, y.isFinite else { return nil }
+            let rel = (dict["relative"] as? Bool) ?? false
+            let relX = (dict["relativeX"] as? Bool) ?? (dict["relative_x"] as? Bool) ?? rel
+            let relY = (dict["relativeY"] as? Bool) ?? (dict["relative_y"] as? Bool) ?? rel
+            return SkydiveAppEvent.Point(x: x, y: y, relativeX: relX, relativeY: relY)
+        }
+
+        func extractPoint(_ key: String) -> SkydiveAppEvent.Point? {
+            if let dict = obj[key] as? [String: Any] { return pointFromDict(dict) }
+            if let str = obj[key] as? String { return parsePoint(str) }
+            return nil
+        }
+
+        switch kind {
+        case .move:
+            let pt = extractPoint("point") ?? extractPoint("to") ?? pointFromDict(obj)
+            guard let pt else { throw DesktopControlError.invalidMoveCoordinates }
+            if pt.isAbsolute, let bounds = pictureBounds, !bounds.contains(x: pt.x, y: pt.y) {
+                throw DesktopControlError.absoluteCoordinatesOutOfPicture
+            }
+            var speed: SkydiveAppEvent.MoveSpeed? = nil
+            if let presetStr = obj["speed"] as? String {
+                speed = try parseMoveSpeed(presetStr)
+            } else if let spd = doubleVal("speed") {
+                guard spd >= 1.0 else { throw DesktopControlError.invalidMoveSpeed }
+                speed = .pointsPerSecond(spd)
+            }
+            return SkydiveAppEvent.Command(kind: .move, point: pt, moveSpeed: speed)
+
+        case .click:
+            let buttonStr = (obj["button"] as? String) ?? "left"
+            guard let button = SkydiveAppEvent.MouseButton.parse(buttonStr) else {
+                throw DesktopControlError.invalidMouseButton
+            }
+            let pt = extractPoint("point") ?? pointFromDict(obj)
+            let count = intVal("count", "clickCount", "click_count") ?? 1
+            return SkydiveAppEvent.Command(kind: .click, point: pt, button: button, clickCount: max(1, min(3, count)))
+
+        case .drag:
+            guard let from = extractPoint("from"), let to = extractPoint("to") else {
+                throw DesktopControlError.invalidCommandArgument("drag requires 'from' and 'to' points.")
+            }
+            let buttonStr = (obj["button"] as? String) ?? "left"
+            guard let button = SkydiveAppEvent.MouseButton.parse(buttonStr) else {
+                throw DesktopControlError.invalidMouseButton
+            }
+            var speed: SkydiveAppEvent.MoveSpeed? = nil
+            if let presetStr = obj["speed"] as? String {
+                speed = try parseMoveSpeed(presetStr)
+            } else if let spd = doubleVal("speed") {
+                guard spd >= 1.0 else { throw DesktopControlError.invalidMoveSpeed }
+                speed = .pointsPerSecond(spd)
+            }
+            return SkydiveAppEvent.Command(kind: .drag, point: from, secondaryPoint: to, button: button, moveSpeed: speed)
+
+        case .scroll:
+            guard let dy = intVal("dy", "deltaY", "vertical") else {
+                throw DesktopControlError.invalidScrollArguments
+            }
+            let dx = intVal("dx", "deltaX", "horizontal") ?? 0
+            return SkydiveAppEvent.Command(kind: .scroll, scrollDY: dy, scrollDX: dx)
+
+        case .angle:
+            guard let deg = doubleVal("angle", "degrees"), deg >= -360.0, deg <= 360.0 else {
+                throw DesktopControlError.invalidMouseAngle
+            }
+            return SkydiveAppEvent.Command(kind: .angle, angleDegrees: deg)
+
+        case .press:
+            guard let key = (obj["key"] as? String) ?? (obj["character"] as? String), !key.isEmpty else {
+                throw DesktopControlError.invalidCommandArgument("press requires 'key'.")
+            }
+            return SkydiveAppEvent.Command(kind: .press, keyToken: key)
+
+        case .hold:
+            let token = (obj["button"] as? String) ?? (obj["key"] as? String) ?? ""
+            guard !token.isEmpty else {
+                throw DesktopControlError.invalidCommandArgument("hold requires 'key' or 'button'.")
+            }
+            return SkydiveAppEvent.Command(
+                kind: .hold,
+                button: SkydiveAppEvent.MouseButton.parse(token),
+                keyToken: token
+            )
+
+        case .release:
+            return SkydiveAppEvent.Command(kind: .release)
+
+        case .text:
+            guard let text = obj["text"] as? String, !text.isEmpty else {
+                throw DesktopControlError.invalidCommandArgument("text requires non-empty 'text'.")
+            }
+            if text.utf16.count > maxTextUTF16Length {
+                throw DesktopControlError.oversizedTextCommand
+            }
+            return SkydiveAppEvent.Command(kind: .text, text: text)
+
+        case .hotkey:
+            let name = (obj["name"] as? String) ?? (obj["hotkey"] as? String) ?? ""
+            guard let hk = SymbolicHotKey.parse(name) else {
+                throw DesktopControlError.unsupportedHotkey
+            }
+            return SkydiveAppEvent.Command(kind: .hotkey, hotkeyName: hk.rawValue)
+
+        case .sleep:
+            let ms = doubleVal("milliseconds", "ms", "duration") ?? 0.0
+            guard ms >= 0.0 else { throw DesktopControlError.invalidDuration }
+            return SkydiveAppEvent.Command(kind: .sleep, durationMs: ms)
+
+        case .wait:
+            guard let ts = doubleVal("timestamp", "monotonic_s", "seconds"), ts >= 0.0 else {
+                throw DesktopControlError.invalidWaitTimestamp
+            }
+            if ts > maxWaitTimestampSeconds { throw DesktopControlError.waitTimestampTooLarge }
+            return SkydiveAppEvent.Command(kind: .wait, waitTimestamp: ts)
+
+        case .confirm:
+            guard let ms = doubleVal("milliseconds", "ms", "duration"), ms > 0.0 else {
+                throw DesktopControlError.confirmRequiresPositiveDuration
+            }
+            guard let pt = extractPoint("point") ?? pointFromDict(obj), pt.isAbsolute else {
+                throw DesktopControlError.confirmRequiresAbsoluteCoordinates
+            }
+            if let bounds = pictureBounds, !bounds.contains(x: pt.x, y: pt.y) {
+                throw DesktopControlError.confirmRequiresAbsoluteCoordinates
+            }
+            return SkydiveAppEvent.Command(kind: .confirm, point: pt, durationMs: ms)
+
+        case .confirmCancel:
+            return SkydiveAppEvent.Command(kind: .confirmCancel)
+
+        case .inspect:
+            return SkydiveAppEvent.Command(kind: .inspect)
+
+        case .stop:
+            return SkydiveAppEvent.Command(kind: .stop)
+
+        case .hangup:
+            return SkydiveAppEvent.Command(kind: .hangup)
+
+        case .box, .rect, .fill, .line, .platter:
+            guard let x1 = doubleVal("x1"), let y1 = doubleVal("y1"),
+                  let x2 = doubleVal("x2"), let y2 = doubleVal("y2") else {
+                throw DesktopControlError.drawingSyntax(kind: kind.rawValue)
+            }
+            if kind == .line {
+                guard x1 != x2 || y1 != y2 else { throw DesktopControlError.drawingSyntax(kind: "line") }
+            } else {
+                guard x2 > x1 && y2 > y1 else { throw DesktopControlError.drawingSyntax(kind: kind.rawValue) }
+            }
+            let id = obj["id"] as? String
+            if let id, !isValidDrawingID(id) { throw DesktopControlError.drawingSyntax(kind: kind.rawValue) }
+            return SkydiveAppEvent.Command(
+                kind: kind,
+                placement: SkydiveAppEvent.Placement(id: id, canvasID: obj["canvas"] as? String, x1: x1, y1: y1, x2: x2, y2: y2),
+                style: SkydiveAppEvent.Style(
+                    color: obj["color"] as? String,
+                    fillColor: obj["fill"] as? String,
+                    strokeColor: obj["stroke"] as? String,
+                    tintColor: obj["tint"] as? String,
+                    width: doubleVal("width"),
+                    cornerRadius: doubleVal("radius")
+                )
+            )
+
+        case .circle:
+            let center = extractPoint("center")
+            guard let cx = center?.x ?? doubleVal("cx", "x"),
+                  let cy = center?.y ?? doubleVal("cy", "y"),
+                  let r = doubleVal("radius", "r"), r > 0.0 else {
+                throw DesktopControlError.drawingSyntax(kind: "circle")
+            }
+            return SkydiveAppEvent.Command(
+                kind: .circle,
+                placement: SkydiveAppEvent.Placement(id: obj["id"] as? String, canvasID: obj["canvas"] as? String, centerX: cx, centerY: cy, radius: r),
+                style: SkydiveAppEvent.Style(color: obj["color"] as? String, fillColor: obj["fill"] as? String, strokeColor: obj["stroke"] as? String, width: doubleVal("width"))
+            )
+
+        case .arc:
+            let center = extractPoint("center")
+            guard let cx = center?.x ?? doubleVal("cx", "x"),
+                  let cy = center?.y ?? doubleVal("cy", "y"),
+                  let r = doubleVal("radius", "r"), r > 0.0,
+                  let s = doubleVal("start", "startAngle", "start_angle"),
+                  let e = doubleVal("end", "endAngle", "end_angle") else {
+                throw DesktopControlError.drawingSyntax(kind: "arc")
+            }
+            return SkydiveAppEvent.Command(
+                kind: .arc,
+                placement: SkydiveAppEvent.Placement(id: obj["id"] as? String, canvasID: obj["canvas"] as? String, centerX: cx, centerY: cy, radius: r, startAngle: s, endAngle: e),
+                style: SkydiveAppEvent.Style(color: obj["color"] as? String, strokeColor: obj["stroke"] as? String, width: doubleVal("width"))
+            )
+
+        case .polyline:
+            guard let rawPts = obj["points"] as? [[String: Any]] else {
+                throw DesktopControlError.drawingSyntax(kind: "polyline")
+            }
+            let pts = rawPts.compactMap(pointFromDict)
+            guard pts.count >= 2 else { throw DesktopControlError.drawingSyntax(kind: "polyline") }
+            return SkydiveAppEvent.Command(
+                kind: .polyline,
+                points: pts,
+                placement: SkydiveAppEvent.Placement(id: obj["id"] as? String, canvasID: obj["canvas"] as? String),
+                style: SkydiveAppEvent.Style(color: obj["color"] as? String, strokeColor: obj["stroke"] as? String, width: doubleVal("width"))
+            )
+
+        case .label:
+            guard let pt = extractPoint("origin") ?? extractPoint("point") ?? pointFromDict(obj),
+                  let text = obj["text"] as? String, !text.isEmpty else {
+                throw DesktopControlError.drawingSyntax(kind: "label")
+            }
+            let fontName = obj["font"] as? String
+            if let fontName, !isValidFontName(fontName) { throw DesktopControlError.invalidFontName }
+            return SkydiveAppEvent.Command(
+                kind: .label,
+                point: pt,
+                placement: SkydiveAppEvent.Placement(id: obj["id"] as? String, canvasID: obj["canvas"] as? String),
+                style: SkydiveAppEvent.Style(
+                    color: obj["color"] as? String,
+                    textStyle: LabelFontStyle.parse((obj["text_style"] as? String) ?? (obj["style"] as? String)),
+                    fontSize: doubleVal("size"),
+                    fontName: fontName,
+                    emphasized: (obj["emphasized"] as? Bool) ?? false
+                ),
+                text: text
+            )
+
+        case .annotationsClear:
+            return SkydiveAppEvent.Command(kind: .annotationsClear)
+
+        case .canvas:
+            let opStr = (obj["operation"] as? String) ?? (obj["action"] as? String) ?? "open"
+            let op = SkydiveAppEvent.CanvasOperation(rawValue: opStr.lowercased()) ?? .open
+            return SkydiveAppEvent.Command(
+                kind: .canvas,
+                placement: SkydiveAppEvent.Placement(
+                    canvasID: obj["id"] as? String,
+                    title: obj["title"] as? String,
+                    x1: doubleVal("x1", "x"),
+                    y1: doubleVal("y1", "y"),
+                    x2: doubleVal("x2"),
+                    y2: doubleVal("y2")
+                ),
+                canvasOperation: op
+            )
+
+        case .canvasList:
+            return SkydiveAppEvent.Command(kind: .canvasList)
+
+        case .ink:
+            guard let toolStr = obj["tool"] as? String,
+                  let tool = SkydiveAppEvent.Ink.Tool(rawValue: toolStr.lowercased()) else {
+                throw DesktopControlError.unknownInkTool
+            }
+            let gestureStr = (obj["gesture"] as? String) ?? (obj["phase"] as? String) ?? "stroke"
+            let gesture = SkydiveAppEvent.Ink.Gesture(rawValue: gestureStr.lowercased()) ?? .stroke
+            let pts = ((obj["points"] as? [[String: Any]]) ?? []).compactMap(pointFromDict)
+            let ink = SkydiveAppEvent.Ink(
+                tool: tool,
+                gesture: gesture,
+                color: obj["color"] as? String,
+                size: doubleVal("size"),
+                speed: doubleVal("speed"),
+                points: pts,
+                text: obj["text"] as? String,
+                instant: (obj["instant"] as? Bool) ?? false
+            )
+            return SkydiveAppEvent.Command(kind: .ink, ink: ink)
+
+        case .taskActivate, .taskDismiss, .taskFinish:
+            let tid = (obj["task_id"] as? String) ?? (obj["id"] as? String)
+            if kind != .taskFinish {
+                guard let tid, isValidTaskID(tid) else { throw DesktopControlError.invalidTaskID }
+            } else if let tid, !isValidTaskID(tid) {
+                throw DesktopControlError.invalidTaskID
+            }
+            return SkydiveAppEvent.Command(kind: kind, taskID: tid)
+        }
+    }
+
+    // MARK: - Streaming Reply Parser (`ReplyStreamParser`)
+
+    public enum StreamItem: Equatable, Sendable {
+        case command(SkydiveAppEvent.Command)
+        case proseLine(String)
+        case patchBlock(String)
+        case error(line: String, error: DesktopControlError)
+    }
+
+    /// Incremental streaming parser for `reply` format responses supporting:
+    /// - Line-by-line 33-command dispatch as tokens arrive
+    /// - Natural language prose lines (replacing legacy `say`)
+    /// - Multi-line `*** Begin Patch` ... `*** End Patch` VFS edit blocks
+    /// - Code fence stripping (``` blocks)
+    public struct ReplyStreamParser: Sendable {
+        public var pictureBounds: PictureBounds?
+        private var lineBuffer: String = ""
+        private var insidePatch: Bool = false
+        private var patchLines: [String] = []
+        private var insideCodeFence: Bool = false
+
+        public init(pictureBounds: PictureBounds? = nil) {
+            self.pictureBounds = pictureBounds
+        }
+
+        public mutating func feed(_ delta: String) -> [StreamItem] {
+            guard !delta.isEmpty else { return [] }
+            lineBuffer.append(delta)
+            var emitted: [StreamItem] = []
+
+            while let newlineIdx = lineBuffer.firstIndex(of: "\n") {
+                var line = String(lineBuffer[..<newlineIdx])
+                if line.hasSuffix("\r") { line.removeLast() }
+                lineBuffer.removeSubrange(lineBuffer.startIndex...newlineIdx)
+                emitted.append(contentsOf: processCompletedLine(line))
+            }
+            return emitted
+        }
+
+        public mutating func finish() -> [StreamItem] {
+            var emitted: [StreamItem] = []
+            if !lineBuffer.isEmpty {
+                var tail = lineBuffer
+                if tail.hasSuffix("\r") { tail.removeLast() }
+                lineBuffer = ""
+                emitted.append(contentsOf: processCompletedLine(tail))
+            }
+            if insidePatch {
+                // Unterminated patch block
+                let raw = patchLines.joined(separator: "\n")
+                patchLines = []
+                insidePatch = false
+                emitted.append(.patchBlock(raw))
+            }
+            return emitted
+        }
+
+        private mutating func processCompletedLine(_ rawLine: String) -> [StreamItem] {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+
+            if trimmed.hasPrefix("```") {
+                insideCodeFence.toggle()
+                return []
+            }
+
+            if insidePatch {
+                patchLines.append(rawLine)
+                if trimmed == "*** End Patch" {
+                    let block = patchLines.joined(separator: "\n")
+                    patchLines = []
+                    insidePatch = false
+                    return [.patchBlock(block)]
+                }
+                return []
+            }
+
+            if trimmed == "*** Begin Patch" {
+                insidePatch = true
+                patchLines = [rawLine]
+                return []
+            }
+
+            guard !trimmed.isEmpty else { return [] }
+
+            // Support JSON single-line `appAction` event inside reply stream if emitted.
+            if trimmed.hasPrefix("{"), trimmed.hasSuffix("}"), let data = trimmed.data(using: .utf8) {
+                if let cmd = try? DesktopCommandSyntax.parseAppActionJSON(data, pictureBounds: pictureBounds) {
+                    return [.command(cmd)]
+                }
+            }
+
+            do {
+                switch try DesktopCommandSyntax.parseReplyLine(rawLine, pictureBounds: pictureBounds) {
+                case .empty:
+                    return []
+                case .command(let cmd):
+                    return [.command(cmd)]
+                case .prose(let text):
+                    return [.proseLine(text)]
+                }
+            } catch let err as DesktopControlError {
+                return [.error(line: trimmed, error: err)]
+            } catch {
+                return [.error(line: trimmed, error: .invalidCommandArgument(error.localizedDescription))]
+            }
+        }
+    }
+
+    // MARK: - Shared Helpers & Validators
+
+    private struct ShapeOptions {
+        var color: String?
+        var fillColor: String?
+        var strokeColor: String?
+        var width: Double?
+        var id: String?
+        var canvasID: String?
+    }
+
+    private static func parseShapeOptions(
+        _ tokens: [String],
+        kindName: String,
+        allowFill: Bool
+    ) throws -> ShapeOptions {
+        var opts = ShapeOptions()
+        var i = 0
+        while i < tokens.count {
+            let tok = tokens[i]
+            let lower = tok.lowercased()
+            switch lower {
+            case "fill":
+                guard allowFill, i + 1 < tokens.count, isValidColor(tokens[i + 1]) else {
+                    throw DesktopControlError.drawingSyntax(kind: kindName)
+                }
+                opts.fillColor = tokens[i + 1]
+                i += 2
+            case "stroke":
+                guard i + 1 < tokens.count, isValidColor(tokens[i + 1]) else {
+                    throw DesktopControlError.drawingSyntax(kind: kindName)
+                }
+                opts.strokeColor = tokens[i + 1]
+                i += 2
+            case "width":
+                guard i + 1 < tokens.count, let w = parseFiniteDouble(tokens[i + 1]), w > 0.0 else {
+                    throw DesktopControlError.drawingSyntax(kind: kindName)
+                }
+                opts.width = w
+                i += 2
+            case "id":
+                guard i + 1 < tokens.count, isValidDrawingID(tokens[i + 1]) else {
+                    throw DesktopControlError.drawingSyntax(kind: kindName)
+                }
+                opts.id = tokens[i + 1]
+                i += 2
+            case "canvas":
+                guard i + 1 < tokens.count, isValidDrawingID(tokens[i + 1]) else {
+                    throw DesktopControlError.drawingSyntax(kind: kindName)
+                }
+                opts.canvasID = tokens[i + 1]
+                i += 2
+            default:
+                if opts.color == nil && isValidColor(tok) {
+                    opts.color = tok
+                    i += 1
+                } else {
+                    throw DesktopControlError.drawingSyntax(kind: kindName)
+                }
+            }
+        }
+        return opts
+    }
+
+    public static func isValidDrawingID(_ id: String) -> Bool {
+        guard !id.isEmpty, id.count <= 64 else { return false }
+        return id.unicodeScalars.allSatisfy { allowedDrawingIDCharacters.contains($0) }
+    }
+
+    public static func isValidTaskID(_ id: String) -> Bool {
+        guard !id.isEmpty, id.count <= 64 else { return false }
+        return id.unicodeScalars.allSatisfy { allowedTaskIDCharacters.contains($0) }
+    }
+
+    public static func isValidColor(_ raw: String) -> Bool {
+        let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if knownColorNames.contains(lower) { return true }
+        if lower.hasPrefix("#") {
+            let hex = lower.dropFirst()
+            return (hex.count == 6 || hex.count == 8) && hex.allSatisfy(\.isHexDigit)
+        }
+        return false
+    }
+
+    public static func isValidFontName(_ raw: String) -> Bool {
+        guard !raw.isEmpty, raw.count <= 128 else { return false }
+        for scalar in raw.unicodeScalars {
+            if scalar == "\"" || scalar == ":" || CharacterSet.controlCharacters.contains(scalar) {
+                return false
+            }
+        }
+        return true
+    }
+
+    public static func parsePoint(_ raw: String) -> SkydiveAppEvent.Point? {
+        let parts = raw.split(separator: ",", omittingEmptySubsequences: false)
+        guard parts.count == 2 else { return nil }
+        let sx = String(parts[0]).trimmingCharacters(in: .whitespaces)
+        let sy = String(parts[1]).trimmingCharacters(in: .whitespaces)
+        guard let x = parseFiniteDouble(sx), let y = parseFiniteDouble(sy) else { return nil }
+        let relX = sx.hasPrefix("+") || sx.hasPrefix("-")
+        let relY = sy.hasPrefix("+") || sy.hasPrefix("-")
+        return SkydiveAppEvent.Point(x: x, y: y, relativeX: relX, relativeY: relY)
+    }
+
+    private static func parseCSVNumbers(_ raw: String, expectedCount: Int) -> [Double]? {
+        let parts = raw.split(separator: ",", omittingEmptySubsequences: false)
+        guard parts.count == expectedCount else { return nil }
+        var out: [Double] = []
+        out.reserveCapacity(expectedCount)
+        for p in parts {
+            guard let v = parseFiniteDouble(String(p).trimmingCharacters(in: .whitespaces)) else { return nil }
+            out.append(v)
+        }
+        return out
+    }
+
+    private static func parseFiniteDouble(_ token: String) -> Double? {
+        guard !token.isEmpty else { return nil }
+        let lower = token.lowercased()
+        if lower.contains("nan") || lower.contains("inf") || lower.hasPrefix("0x") || lower.hasPrefix("-0x") || lower.hasPrefix("+0x") {
+            return nil
+        }
+        guard let val = Double(token), val.isFinite else { return nil }
+        return val
+    }
+
+    private static func parseStrictInteger(_ token: String) -> Int? {
+        guard !token.isEmpty else { return nil }
+        let trimmed = token.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.contains("."), !trimmed.contains("e"), !trimmed.contains("E") else { return nil }
+        return Int(trimmed)
+    }
+
+    private static func splitFirstToken(_ str: String) -> (String, String) {
+        if let idx = str.firstIndex(where: { $0.isWhitespace }) {
+            let head = String(str[..<idx])
+            let rest = String(str[idx...]).trimmingCharacters(in: .whitespaces)
+            return (head, rest)
+        }
+        return (str, "")
+    }
+
+    private static func findUnquotedColon(in str: String) -> String.Index? {
+        var inQuotes = false
+        var idx = str.startIndex
+        while idx < str.endIndex {
+            let ch = str[idx]
+            if ch == "\"" {
+                inQuotes.toggle()
+            } else if ch == ":" && !inQuotes {
+                return idx
+            }
+            idx = str.index(after: idx)
+        }
+        return nil
+    }
+
+    private static func tokenizeRespectingQuotes(_ str: String) throws -> [String] {
+        var tokens: [String] = []
+        var current = ""
+        var inQuotes = false
+        var idx = str.startIndex
+        while idx < str.endIndex {
+            let ch = str[idx]
+            if ch == "\"" {
+                inQuotes.toggle()
+            } else if ch.isWhitespace && !inQuotes {
+                if !current.isEmpty {
+                    tokens.append(current)
+                    current = ""
+                }
+            } else {
+                current.append(ch)
+            }
+            idx = str.index(after: idx)
+        }
+        if inQuotes {
+            throw DesktopControlError.invalidFontName
+        }
+        if !current.isEmpty {
+            tokens.append(current)
+        }
+        return tokens
+    }
+}

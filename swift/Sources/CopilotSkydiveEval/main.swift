@@ -6,7 +6,7 @@ import Foundation
 final class EvalAppDelegate: NSObject, NSApplicationDelegate {
     private let options: EvalCLIOptions
     private let state = AppState()
-    private var session: AgentSession?
+    private var session: DesktopSession?
     private var composerPanel: ComposerPanelController?
     private var canvasPanel: DesktopCanvasPanelController?
     private var isolatedStorage: EvalIsolatedStorage?
@@ -23,7 +23,7 @@ final class EvalAppDelegate: NSObject, NSApplicationDelegate {
         do {
             let isolated = try EvalRunner.makeIsolatedStorage()
             isolatedStorage = isolated
-            let session = AgentSession(
+            let session = DesktopSession(
                 state: state,
                 config: .shared,
                 vfsMemory: isolated.vfsMemory

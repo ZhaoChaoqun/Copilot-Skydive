@@ -164,13 +164,13 @@ final class AudioCaptureEngineTests: XCTestCase {
     }
 
     @MainActor
-    func testAgentSessionAlwaysSelectsResponsesVoiceDirectTransport() {
+    func testDesktopSessionAlwaysSelectsResponsesVoiceDirectTransport() {
         let responsesCfg = EnvConfig(values: [
             "SKYDIVE_BACKEND": "responses-direct",
             "AZURE_OPENAI_ENDPOINT": "https://demo.cognitiveservices.azure.com",
             "AZURE_OPENAI_API_KEY": "test-key"
         ])
-        let responsesTransport = AgentSession.makeDefaultTransport(
+        let responsesTransport = DesktopSession.makeDefaultTransport(
             config: responsesCfg,
             auth: AuthProvider(config: responsesCfg),
             telemetry: TelemetryLogger(config: responsesCfg, enabledOverride: false)
@@ -178,7 +178,7 @@ final class AudioCaptureEngineTests: XCTestCase {
         XCTAssertTrue(responsesTransport is ResponsesVoiceDirectTransport)
 
         let defaultCfg = EnvConfig(values: [:])
-        let defaultTransport = AgentSession.makeDefaultTransport(
+        let defaultTransport = DesktopSession.makeDefaultTransport(
             config: defaultCfg,
             auth: AuthProvider(config: defaultCfg),
             telemetry: TelemetryLogger(config: defaultCfg, enabledOverride: false)
@@ -186,24 +186,10 @@ final class AudioCaptureEngineTests: XCTestCase {
         XCTAssertTrue(defaultTransport is ResponsesVoiceDirectTransport)
     }
 
-    // MARK: - Fail-Open open_app & O(1) AXInspector.elementAtScreenPoint
-
-    func testFailOpenNotInstalledPayloadIncludesRunningBrowsersAndWebAppHint() {
-        let payload = DesktopActions.failOpenNotInstalledPayload(
-            appName: "Microsoft Outlook",
-            runningBrowsers: ["Google Chrome", "Safari"]
-        )
-        XCTAssertEqual(payload["ok"] as? Bool, false)
-        XCTAssertEqual(payload["installed"] as? Bool, false)
-        XCTAssertEqual(payload["requested_app"] as? String, "Microsoft Outlook")
-        XCTAssertEqual(payload["running_browsers"] as? [String], ["Google Chrome", "Safari"])
-        let hint = payload["hint"] as? String ?? ""
-        XCTAssertTrue(hint.contains("Google Chrome"))
-        XCTAssertTrue(hint.lowercased().contains("web"))
-    }
+    // MARK: - Canonical 33-Command Protocol Rejects Deprecated Extension Verbs
 
     @MainActor
-    func testAgentSessionOpenAppReturnsStructuredFailOpenWhenAppNotInstalled() async throws {
+    func testDesktopSessionRejectsDeprecatedOpenAppVerbWithErrorFeedback() async throws {
         let transport = CaptureAudioMockTransport()
         let colorSpace = CGColorSpaceCreateDeviceRGB()
         let ctx = try XCTUnwrap(CGContext(
@@ -219,14 +205,12 @@ final class AudioCaptureEngineTests: XCTestCase {
             capturedAt: CFAbsoluteTimeGetCurrent()
         )
 
-        let session = AgentSession(
+        let session = DesktopSession(
             state: AppState(),
             realtime: transport,
             telemetry: TelemetryLogger(enabledOverride: false),
             captureFrameHook: { _ in frame },
-            frontmostAppHook: { ("Google Chrome", "com.google.Chrome", 2001) },
-            openAppHook: { _ in .failure(NSError(domain: "Test", code: 404, userInfo: [NSLocalizedDescriptionKey: "Application not found"])) },
-            runningBrowsersHook: { ["Google Chrome", "Arc"] }
+            frontmostAppHook: { ("Google Chrome", "com.google.Chrome", 2001) }
         )
 
         session.dispatchEventForTesting(.responseCreated)
@@ -235,19 +219,12 @@ final class AudioCaptureEngineTests: XCTestCase {
 
         let deadline = Date().addingTimeInterval(3.0)
         while Date() < deadline {
-            if !(await transport.userTexts).isEmpty && !session.isToolRunnerActive { break }
+            if !(await transport.userTexts).isEmpty && !session.isCommandRunnerActive { break }
             try await Task.sleep(nanoseconds: 20_000_000)
         }
 
         let outputs = await transport.userTexts
         XCTAssertEqual(outputs.count, 1)
-        let jsonStr = try XCTUnwrap(extractWireResultJSON(from: outputs[0].text))
-        let dict = try XCTUnwrap(
-            JSONSerialization.jsonObject(with: Data(jsonStr.utf8)) as? [String: Any]
-        )
-        XCTAssertEqual(dict["ok"] as? Bool, false)
-        XCTAssertEqual(dict["installed"] as? Bool, false)
-        XCTAssertEqual(dict["running_browsers"] as? [String], ["Google Chrome", "Arc"])
-        XCTAssertNotNil(dict["hint"] as? String)
+        XCTAssertTrue(outputs[0].text.contains("open_app"), "Deprecated extension verb must trigger structured error feedback")
     }
 }

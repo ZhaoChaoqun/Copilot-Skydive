@@ -1,0 +1,1688 @@
+import AppKit
+import Combine
+import CoreGraphics
+import Foundation
+import ImageIO
+
+/// Captures the exact application identity & prewarmed frame at the moment speech starts
+/// (`speechStarted`), preventing target context drift if the user moves their mouse while speaking.
+public struct SpeechOnsetSnapshot: Sendable {
+    public let onsetAppPID: pid_t
+    public let onsetAppName: String
+    public let onsetBundleID: String
+    public let capturedAt: CFAbsoluteTime
+    public let prewarmedFrame: CapturedFrame?
+
+    public init(
+        onsetAppPID: pid_t,
+        onsetAppName: String,
+        onsetBundleID: String,
+        capturedAt: CFAbsoluteTime = CFAbsoluteTimeGetCurrent(),
+        prewarmedFrame: CapturedFrame? = nil
+    ) {
+        self.onsetAppPID = onsetAppPID
+        self.onsetAppName = onsetAppName
+        self.onsetBundleID = onsetBundleID
+        self.capturedAt = capturedAt
+        self.prewarmedFrame = prewarmedFrame
+    }
+
+    public var appIdentity: AppIdentity {
+        AppIdentity(name: onsetAppName, bundleID: onsetBundleID, pid: onsetAppPID)
+    }
+
+    public func withPrewarmedFrame(_ frame: CapturedFrame?) -> SpeechOnsetSnapshot {
+        SpeechOnsetSnapshot(
+            onsetAppPID: onsetAppPID,
+            onsetAppName: onsetAppName,
+            onsetBundleID: onsetBundleID,
+            capturedAt: capturedAt,
+            prewarmedFrame: frame
+        )
+    }
+}
+
+/// Structured record of a single executed Skydive command for Telemetry & Eval tracing.
+public struct ToolExecutionRecord: Codable, Equatable, Sendable {
+    public let index: Int
+    public let name: String
+    public let argumentsJSON: String
+    public let ok: Bool
+    public let durationMs: Double
+    public let screenChanged: Bool?
+    public let noEffect: Bool
+    public let appSwitchedUnexpectedly: Bool
+    public let frontmostApp: String?
+    public let error: String?
+
+    enum CodingKeys: String, CodingKey {
+        case index
+        case name
+        case argumentsJSON = "arguments_json"
+        case ok
+        case durationMs = "duration_ms"
+        case screenChanged = "screen_changed"
+        case noEffect = "no_effect"
+        case appSwitchedUnexpectedly = "app_switched_unexpectedly"
+        case frontmostApp = "frontmost_app"
+        case error
+    }
+
+    public init(
+        index: Int,
+        name: String,
+        argumentsJSON: String = "{}",
+        ok: Bool = true,
+        durationMs: Double = 0,
+        screenChanged: Bool? = nil,
+        noEffect: Bool = false,
+        appSwitchedUnexpectedly: Bool = false,
+        frontmostApp: String? = nil,
+        error: String? = nil
+    ) {
+        self.index = index
+        self.name = name
+        self.argumentsJSON = argumentsJSON
+        self.ok = ok
+        self.durationMs = durationMs
+        self.screenChanged = screenChanged
+        self.noEffect = noEffect
+        self.appSwitchedUnexpectedly = appSwitchedUnexpectedly
+        self.frontmostApp = frontmostApp
+        self.error = error
+    }
+}
+
+/// Top-level Skydive desktop session orchestrator (`DesktopSession`), aligned 1:1 with original ChatGPT Skydive.
+/// Connects:
+/// - `RealtimeTransport` (`ResponsesVoiceDirectTransport` / `ResponsesClient`)
+/// - `AudioCaptureEngine` (24kHz mono PCM16 voice capture + RMS orb feedback)
+/// - `DesktopCommandSyntax.ReplyStreamParser` (33 canonical `SkydiveAppEvent.Command.Kind` primitives + natural prose + `apply_patch`)
+/// - `SkydiveSystemPrompt` (Tier 1 session prompt, Tier 2 per-turn Monotonic/Frame/RTT/Held/AX header, Tier 3 `"Use ..."` hints)
+/// - `CommandExecutor` (`DesktopInput` + strict `release`-first guards + 34 Symbolic HotKeys + 600pt pointer calibration)
+/// - `DesktopDrawingOverlay`, `DesktopCanvasWindows`, `InkLayer` (synced to `AppState` live HUD)
+/// - `AccessibilityTreePresentation` (`inspect` diff + Tier 2 focused summary)
+/// - `SkydiveAppSession` (`confirm`/`confirm.cancel` countdown review + `task.activate`/`dismiss`/`finish` queue)
+/// - `ApplyPatchProcessor` + `VFSMemoryStore`
+@MainActor
+public final class DesktopSession {
+    public nonisolated static let fastPostActionSettleNs: UInt64 = 100_000_000
+    public nonisolated static let windowTransitionSettleNs: UInt64 = 280_000_000
+    public nonisolated static let defaultMaxToolSteps: Int = 40
+    public nonisolated static let maxBatchScreenshots: Int = 5
+
+    /// Pure desktop overlay / local metadata commands that do not mutate external macOS apps
+    /// and therefore do not force a follow-up screenshot continuation turn on their own.
+    public nonisolated static let overlayAndLocalOnlyCommands: Set<SkydiveAppEvent.Command.Kind> = [
+        .angle,
+        .box, .rect, .fill, .line, .circle, .arc, .polyline, .platter, .label, .annotationsClear,
+        .canvas, .canvasList, .ink,
+        .confirmCancel,
+        .stop, .hangup,
+        .taskActivate, .taskDismiss, .taskFinish
+    ]
+
+    /// Commands that mutate or observe external desktop state and therefore require a fresh post-action screenshot & Tier 2 feedback turn.
+    public nonisolated static let observationRequiringCommands: Set<SkydiveAppEvent.Command.Kind> =
+        Set(SkydiveAppEvent.Command.Kind.allCases).subtracting(overlayAndLocalOnlyCommands)
+
+    public struct BatchScreenshot: Sendable, Equatable {
+        public let stepIndex: Int
+        public let rawLine: String
+        public let commandKind: SkydiveAppEvent.Command.Kind
+        public let jpegData: Data
+        public let caption: String?
+        public let pruneMarker: String?
+        public let screenChanged: Bool
+
+        public init(
+            stepIndex: Int,
+            rawLine: String,
+            commandKind: SkydiveAppEvent.Command.Kind,
+            jpegData: Data,
+            caption: String? = nil,
+            pruneMarker: String? = nil,
+            screenChanged: Bool
+        ) {
+            self.stepIndex = stepIndex
+            self.rawLine = rawLine
+            self.commandKind = commandKind
+            self.jpegData = jpegData
+            self.caption = caption
+            self.pruneMarker = pruneMarker
+            self.screenChanged = screenChanged
+        }
+    }
+
+    /// Returns `true` when `current` is an intermediate pointer `move` immediately followed by
+    /// a `click` or `hold` in the same command batch, allowing us to skip a redundant intermediate screenshot.
+    public nonisolated static func shouldSkipIntermediateCapture(
+        current: SkydiveAppEvent.Command,
+        next: SkydiveAppEvent.Command?
+    ) -> Bool {
+        guard current.kind == .move, let next else { return false }
+        return next.kind == .click || next.kind == .hold
+    }
+
+    public nonisolated static func selectBatchScreenshots(
+        _ captured: [BatchScreenshot],
+        maxCount: Int = maxBatchScreenshots
+    ) -> [ScreenImageAttachment] {
+        guard !captured.isEmpty else { return [] }
+        let lastIndex = captured.count - 1
+        var selected: [BatchScreenshot] = []
+        selected.reserveCapacity(captured.count)
+        for (idx, item) in captured.enumerated() where !item.jpegData.isEmpty {
+            if item.screenChanged || item.commandKind == .inspect || idx == lastIndex {
+                selected.append(item)
+            }
+        }
+        guard !selected.isEmpty else { return [] }
+
+        let cap = max(1, maxCount)
+        if selected.count > cap {
+            if cap == 1 {
+                selected = [selected[selected.count - 1]]
+            } else {
+                var sampled: [BatchScreenshot] = []
+                sampled.reserveCapacity(cap)
+                var lastPicked = -1
+                for slot in 0..<cap {
+                    var idx = Int((Double(slot) * Double(selected.count - 1) / Double(cap - 1)).rounded())
+                    if slot == cap - 1 {
+                        idx = selected.count - 1
+                    } else if idx <= lastPicked {
+                        idx = min(selected.count - 1, lastPicked + 1)
+                    }
+                    sampled.append(selected[idx])
+                    lastPicked = idx
+                }
+                selected = sampled
+            }
+        }
+
+        if selected.count == 1 {
+            let only = selected[0]
+            return [ScreenImageAttachment(jpegData: only.jpegData, caption: only.caption, pruneMarker: only.pruneMarker)]
+        }
+
+        return selected.enumerated().map { idx, item in
+            let isFinal = (idx == selected.count - 1)
+            let data = isFinal
+                ? item.jpegData
+                : downscaleIntermediateBatchJPEG(item.jpegData, maxDimension: 768)
+            let stepLabel = "[Step \(item.stepIndex) screenshot after: \(item.rawLine)]"
+            let caption: String
+            if let existing = item.caption?.trimmingCharacters(in: .whitespacesAndNewlines), !existing.isEmpty {
+                caption = "\(stepLabel) \(existing)"
+            } else {
+                caption = stepLabel
+            }
+            return ScreenImageAttachment(jpegData: data, caption: caption, pruneMarker: item.pruneMarker)
+        }
+    }
+
+    private nonisolated static func downscaleIntermediateBatchJPEG(_ data: Data, maxDimension: Int) -> Data {
+        guard data.count > 24_000,
+              let source = CGImageSourceCreateWithData(data as CFData, nil) else {
+            return data
+        }
+        let thumbOpts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxDimension,
+            kCGImageSourceCreateThumbnailWithTransform: true
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOpts as CFDictionary) else {
+            return data
+        }
+        let out = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(out, "public.jpeg" as CFString, 1, nil) else {
+            return data
+        }
+        CGImageDestinationAddImage(dest, cgImage, [kCGImageDestinationLossyCompressionQuality: 0.60] as CFDictionary)
+        guard CGImageDestinationFinalize(dest), out.length > 0, out.length < data.count else {
+            return data
+        }
+        return out as Data
+    }
+
+    // MARK: - Subsystems & Public Surface
+
+    public let state: AppState
+    public private(set) var telemetry: TelemetryLogger
+    public let screenHistory: ScreenHistoryArchive
+    public let vfsMemory: VFSMemoryStore
+    public let actionGate: ActionGate
+    public let audio: AudioCaptureEngine
+
+    public let appSession: SkydiveAppSession
+    public let drawingOverlay: DesktopDrawingOverlay
+    public let canvasWindows: DesktopCanvasWindows
+    public let inkLayer: InkLayer
+    public let accessibilityPresentation: AccessibilityTreePresentation
+    public let commandExecutor: CommandExecutor
+    public let pointerHover: LocalPointerPassthrough
+
+    public var onToolExecuted: ((ToolExecutionRecord) -> Void)?
+    public var onTurnCompleted: ((_ reply: String, _ error: String?) -> Void)?
+
+    private let config: EnvConfig
+    private let auth: AuthProvider
+    private let realtime: RealtimeTransport
+    private let env: DesktopEnvironment
+    private let maxToolSteps: Int
+
+    public private(set) var speechOnsetSnapshot: SpeechOnsetSnapshot?
+    public private(set) var turnDefaultTargetApp: AppIdentity?
+    public private(set) var lastCapturedGeometry: DisplayGeometry?
+    public private(set) var lastFullScreenGeometry: DisplayGeometry?
+    public private(set) var lastPointerScreenPoint: CGPoint?
+    private var latestFrame: CapturedFrame?
+    private var prewarmedFrame: CapturedFrame?
+    private var cursorSpeedCancellable: AnyCancellable?
+
+    private var activeTurnTask: Task<Void, Never>?
+    private var activeTurnTaskID: UInt64 = 0
+    private var speechOnsetTask: Task<CapturedFrame?, Never>?
+    private var commandRunnerTask: Task<Void, Never>?
+    private var pendingCommands: [(rawLine: String, command: SkydiveAppEvent.Command)] = []
+
+    private var turnEpoch: UInt64 = 0
+    private var responseInFlight = false
+    private var activeTurnAwaitingCompletion = false
+    private var hasActiveTurn = false
+    private var isVoiceLiveActive = false
+    private var stepCount = 0
+    private var turnCommandIndex = 0
+    private var transcriptBuffer = ""
+    private var latestAssistantReply = ""
+    private var turnPromptSentAt: CFAbsoluteTime?
+    private var lastRoundTripSeconds: Double?
+    private var lastFrameMonotonicSeconds: Double = ProcessInfo.processInfo.systemUptime
+
+    private struct ReplyTurnState {
+        var parser = DesktopCommandSyntax.ReplyStreamParser()
+        var proseLines: [String] = []
+        var confirmedSummaries: [String] = []
+        var errorDiagnostics: [String] = []
+        var executedCommands: [SkydiveAppEvent.Command.Kind] = []
+        var batchScreenshots: [BatchScreenshot] = []
+        var dismissedAnnotationInTurn = false
+        var stoppedByControlCommand = false
+        var hungUpByControlCommand = false
+        var patchBufferLines: [String] = []
+        var insidePatchBlock = false
+        var patchSummaries: [String] = []
+
+        mutating func reset() {
+            let bounds = parser.pictureBounds
+            parser = DesktopCommandSyntax.ReplyStreamParser(pictureBounds: bounds)
+            proseLines.removeAll()
+            confirmedSummaries.removeAll()
+            errorDiagnostics.removeAll()
+            executedCommands.removeAll()
+            batchScreenshots.removeAll()
+            dismissedAnnotationInTurn = false
+            stoppedByControlCommand = false
+            hungUpByControlCommand = false
+            patchBufferLines.removeAll()
+            insidePatchBlock = false
+            patchSummaries.removeAll()
+        }
+    }
+
+    private var replyState = ReplyTurnState()
+
+    public var pendingCommandCount: Int { pendingCommands.count }
+    public var isCommandRunnerActive: Bool { commandRunnerTask != nil }
+
+    public static func makeDefaultTransport(
+        config: EnvConfig,
+        auth: AuthProvider,
+        telemetry: TelemetryLogger? = nil
+    ) -> RealtimeTransport {
+        ResponsesVoiceDirectTransport(
+            config: config,
+            auth: auth,
+            telemetry: telemetry ?? .shared
+        )
+    }
+
+    public init(
+        state: AppState,
+        config: EnvConfig = .shared,
+        realtime: RealtimeTransport? = nil,
+        audio: AudioCaptureEngine? = nil,
+        telemetry: TelemetryLogger = .shared,
+        vfsMemory: VFSMemoryStore? = nil,
+        actionGate: ActionGate = .shared,
+        screenHistory: ScreenHistoryArchive? = nil,
+        environment: DesktopEnvironment = .live,
+        maxToolSteps: Int = DesktopSession.defaultMaxToolSteps,
+        executorSettings: DesktopInput.Settings = DesktopInput.Settings()
+    ) {
+        self.state = state
+        self.config = config
+        self.maxToolSteps = max(1, maxToolSteps)
+        let auth = AuthProvider(config: config)
+        self.auth = auth
+        self.realtime = realtime ?? Self.makeDefaultTransport(config: config, auth: auth, telemetry: telemetry)
+        self.telemetry = telemetry
+        self.actionGate = actionGate
+        self.screenHistory = screenHistory ?? ScreenHistoryArchive()
+        if let providedVFS = vfsMemory {
+            self.vfsMemory = providedVFS
+        } else if NSClassFromString("XCTestCase") != nil {
+            let tmpDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("skydive-vfs-test-\(UUID().uuidString)", isDirectory: true)
+            self.vfsMemory = VFSMemoryStore(rootDirectory: tmpDir)
+        } else {
+            self.vfsMemory = VFSMemoryStore()
+        }
+        self.env = environment
+        self.audio = audio ?? AudioCaptureEngine()
+
+        self.appSession = SkydiveAppSession()
+        self.drawingOverlay = DesktopDrawingOverlay()
+        self.canvasWindows = DesktopCanvasWindows()
+        self.inkLayer = InkLayer()
+        self.accessibilityPresentation = AccessibilityTreePresentation()
+        self.pointerHover = LocalPointerPassthrough()
+
+        var settings = executorSettings
+        settings.cursorSpeedPreset = state.cursorSpeedPreset
+        if NSClassFromString("XCTestCase") != nil {
+            settings.postEvents = false
+        }
+        let defaultBounds = CGDisplayBounds(CGMainDisplayID())
+        let resolvedBounds = defaultBounds.width > 0 ? defaultBounds : CGRect(x: 0, y: 0, width: 1512, height: 982)
+        let defaultSpace = DisplayCoordinateSpace(
+            frameWidth: Double(max(1, resolvedBounds.width)),
+            frameHeight: Double(max(1, resolvedBounds.height)),
+            screenBounds: resolvedBounds
+        )
+        self.commandExecutor = CommandExecutor(
+            target: .localMac,
+            settings: settings,
+            coordinateSpace: defaultSpace,
+            physicalMonitor: .shared
+        )
+
+        self.state.backendLabel = "Responses Direct (\(config.responsesModel))"
+        self.state.voiceHotkeyLabel = config.voiceHotkeyDisplayLabel
+        if self.state.phase == .idle {
+            self.state.statusText = "就绪 · \(config.voiceHotkeyDisplayLabel) 唤醒"
+        }
+
+        self.cursorSpeedCancellable = state.$cursorSpeedPreset
+            .dropFirst()
+            .sink { [weak self] preset in
+                self?.commandExecutor.settings.cursorSpeedPreset = preset
+            }
+
+        wireExecutorDelegates()
+        wireAudioCallbacks()
+    }
+
+    private func wireAudioCallbacks() {
+        self.audio.onAudioLevel = { [weak state] rms, peak in
+            Task { @MainActor in
+                state?.audioRMS = rms
+                state?.audioPeak = peak
+            }
+        }
+        self.audio.onPCMChunk = { [weak self] data in
+            guard let self else { return }
+            let transport = self.realtime
+            Task {
+                await transport.appendAudioPCM16(data)
+            }
+        }
+    }
+
+    private func wireExecutorDelegates() {
+        var delegates = CommandExecutor.Delegates()
+
+        delegates.onCursorMoved = { [weak self] point in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.lastPointerScreenPoint = point
+                self.state.agentCursorVisible = true
+                self.state.agentCursorTarget = point
+                self.pointerHover.updatePosition(point, overlay: self.drawingOverlay)
+            }
+        }
+
+        delegates.onCursorClicked = { [weak self] point in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.lastPointerScreenPoint = point
+                self.state.agentCursorVisible = true
+                self.state.agentCursorTarget = point
+                self.state.triggerClickRipple(at: point)
+            }
+        }
+
+        delegates.onCursorAngleChanged = { [weak self] degrees in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.state.agentCursorVisible = true
+                self.state.agentCursorAngleDegrees = degrees
+                self.pointerHover.updateAngle(degrees)
+            }
+        }
+
+        delegates.onLeftClickDismissAnnotation = { [weak self] point in
+            guard let self else { return false }
+            let dismissed = self.drawingOverlay.dismissAnnotationAt(point: point, target: .desktop)
+            if dismissed {
+                Task { @MainActor [weak self] in
+                    self?.syncDrawingOverlayToAppState()
+                }
+            }
+            return dismissed
+        }
+
+        delegates.onDrawingCommand = { [weak self] command in
+            guard let self else { return "Overlay unavailable." }
+            let target: DesktopDrawingOverlay.Target = {
+                if let cid = command.placement?.canvasID, !cid.isEmpty {
+                    return .canvas(cid.lowercased())
+                }
+                return .desktop
+            }()
+            let summary = try self.drawingOverlay.apply(command: command, target: target)
+            Task { @MainActor [weak self] in
+                self?.syncDrawingOverlayToAppState()
+            }
+            return summary
+        }
+
+        delegates.onCanvasCommand = { [weak self] command in
+            guard let self else { return "Canvas manager unavailable." }
+            let summary = try self.canvasWindows.handle(command: command)
+            Task { @MainActor [weak self] in
+                self?.syncCanvasWindowsToAppState()
+            }
+            return summary
+        }
+
+        delegates.onInkCommand = { [weak self] ink in
+            guard let self else { return "Ink layer unavailable." }
+            let summary = try self.inkLayer.execute(ink)
+            Task { @MainActor [weak self] in
+                self?.syncInkLayerToAppState()
+            }
+            return summary
+        }
+
+        delegates.onInspect = { [weak self] in
+            guard let self else { return "Inspect unavailable." }
+            guard let snapshot = UIElementTreeTransaction().captureFrontmostLive() else {
+                return "Accessibility inspection unavailable (permission not granted or no active external app)."
+            }
+            let rendered = self.accessibilityPresentation.present(snapshot: snapshot)
+            self.appSession.recordInspection(
+                SkydiveAppSession.Inspection(
+                    timestampMonotonic: ProcessInfo.processInfo.systemUptime,
+                    summary: rendered,
+                    snapshot: snapshot
+                )
+            )
+            return rendered
+        }
+
+        delegates.onConfirm = { [weak self] durationMs, point in
+            guard let self else { return "Confirm unavailable." }
+            let review = try self.appSession.startConfirmReview(durationMs: durationMs, screenPoint: point)
+            Task { @MainActor [weak self] in
+                self?.state.statusText = "等待确认 (\(Int(durationMs))ms)…"
+                self?.state.agentCursorVisible = true
+                self?.state.agentCursorTarget = point
+            }
+            return "Started review countdown (\(Int(review.durationMs))ms) at (\(Int(point.x)),\(Int(point.y)))."
+        }
+
+        delegates.onConfirmCancel = { [weak self] in
+            guard let self else { return "No pending review." }
+            let msg = self.appSession.cancelPendingReview()
+            Task { @MainActor [weak self] in
+                self?.state.statusText = "已取消确认"
+            }
+            return msg
+        }
+
+        delegates.onTaskCommand = { [weak self] command in
+            guard let self else { throw DesktopControlError.noTaskSessionAvailable }
+            return try self.appSession.handleTaskCommand(command)
+        }
+
+        delegates.onSessionControl = { [weak self] command in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if command.kind == .stop {
+                    self.replyState.stoppedByControlCommand = true
+                } else if command.kind == .hangup {
+                    self.replyState.hungUpByControlCommand = true
+                    self.stopVoiceSession()
+                }
+            }
+            return command.kind == .stop ? "Stopped." : "Hung up."
+        }
+
+        delegates.checkSafetyPolicy = { [weak self] command, screenPoint in
+            guard let self else { return nil }
+            if let dockCheck = self.env.dockCheck, command.kind == .click, let pt = screenPoint, dockCheck(pt) {
+                return "Target coordinate falls inside the macOS system Dock."
+            }
+            return SkydiveActions.evaluateSafetyPolicy(
+                for: command,
+                screenPoint: screenPoint,
+                blockDockClicks: false
+            )
+        }
+
+        delegates.checkSecureInput = {
+            SecureInputFocus.isSecureInputActive()
+        }
+
+        if let sleepOverride = env.postActionSleep {
+            delegates.sleepAsync = sleepOverride
+        }
+
+        commandExecutor.delegates = delegates
+    }
+
+    // MARK: - Public Lifecycle & Interaction API
+
+    public func toggleListening() {
+        if state.isVoiceActive {
+            stopVoiceSession()
+        } else {
+            startVoiceSession()
+        }
+    }
+
+    public func toggleMute() {
+        guard state.isVoiceActive else { return }
+        state.isMuted.toggle()
+        audio.setMuted(state.isMuted)
+        state.phase = state.isMuted ? .muted : .listening
+        state.statusText = state.isMuted ? "已静音" : "正在聆听…"
+    }
+
+    public func startVoiceSession() {
+        guard !state.isVoiceActive else { return }
+        state.lastError = nil
+        state.isTextComposing = false
+        state.onReleaseFocus?()
+        state.isExpanded = true
+        state.phase = .listening
+        state.isVoiceActive = true
+        state.isMuted = false
+        state.statusText = "正在连接语音…"
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let micOK: Bool
+            if let override = self.env.micPermission {
+                micOK = await override()
+            } else {
+                micOK = await SkydivePermissions.requestMicrophoneIfNeeded()
+            }
+            guard micOK else {
+                self.state.isVoiceActive = false
+                self.state.phase = .idle
+                self.state.lastError = "麦克风权限未授予"
+                return
+            }
+
+            do {
+                await self.wireRealtimeEvents()
+                try await self.realtime.connect()
+                if let startOverride = self.env.audioStart {
+                    try startOverride()
+                } else {
+                    try self.audio.start()
+                }
+                self.isVoiceLiveActive = true
+                self.state.phase = .listening
+                self.state.statusText = "正在聆听…"
+                self.telemetry.logEvent("voice_session_started", fields: [:])
+            } catch {
+                self.isVoiceLiveActive = false
+                self.state.isVoiceActive = false
+                self.state.phase = .idle
+                self.state.lastError = error.localizedDescription
+                self.telemetry.logEvent("voice_session_error", fields: ["error": error.localizedDescription])
+            }
+        }
+    }
+
+    public func stopVoiceSession() {
+        audio.stop()
+        isVoiceLiveActive = false
+        state.isVoiceActive = false
+        state.isMuted = false
+        if !hasActiveTurn {
+            state.phase = .idle
+            state.statusText = "就绪 · \(config.voiceHotkeyDisplayLabel) 唤醒"
+        }
+        telemetry.logEvent("voice_session_stopped", fields: [:])
+    }
+
+    public func prewarmAuth() async {
+        await auth.prewarm()
+    }
+
+    public func interrupt() {
+        turnEpoch &+= 1
+        activeTurnTask?.cancel()
+        activeTurnTask = nil
+        commandRunnerTask?.cancel()
+        commandRunnerTask = nil
+        pendingCommands.removeAll()
+        _ = commandExecutor.releaseAllHeldInputs()
+        _ = appSession.cancelPendingReview()
+        PhysicalInputMonitor.shared.reset()
+        responseInFlight = false
+        hasActiveTurn = false
+
+        let transport = realtime
+        Task { await transport.cancelResponse() }
+
+        state.agentCursorVisible = false
+        state.agentCursorAngleDegrees = 0.0
+        state.phase = state.isVoiceActive ? (state.isMuted ? .muted : .listening) : .idle
+        state.statusText = "已中断"
+
+        if activeTurnAwaitingCompletion {
+            activeTurnAwaitingCompletion = false
+            onTurnCompleted?(latestAssistantReply, "Interrupted")
+        }
+    }
+
+    public func submitTextPrompt(_ rawText: String) {
+        let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+
+        state.onReleaseFocus?()
+        interruptActiveTurnSilently()
+        turnEpoch &+= 1
+        let epoch = turnEpoch
+
+        state.lastError = nil
+        state.streamingAnswer = ""
+        state.liveTranscript = trimmed
+        state.phase = .thinking
+        state.statusText = "正在观察屏幕…"
+        hasActiveTurn = true
+        activeTurnAwaitingCompletion = true
+        stepCount = 0
+        turnCommandIndex = 0
+        latestAssistantReply = ""
+        replyState.reset()
+        PhysicalInputMonitor.shared.reset()
+
+        let frontApp = currentFrontmostIdentity()
+        turnDefaultTargetApp = frontApp
+
+        activeTurnTaskID &+= 1
+        let taskID = activeTurnTaskID
+        activeTurnTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.runUserTurn(promptText: trimmed, epoch: epoch, taskID: taskID)
+        }
+    }
+
+    public func setTelemetry(_ logger: TelemetryLogger) {
+        self.telemetry = logger
+    }
+
+    public func resetForNextEvalCase() async {
+        interrupt()
+        state.resetCanvasAndTransientUI()
+        state.agentCursorAngleDegrees = 0.0
+        state.streamingAnswer = ""
+        state.liveTranscript = ""
+        state.lastError = nil
+        lastPointerScreenPoint = nil
+        drawingOverlay.clearAll()
+        inkLayer.reset()
+        accessibilityPresentation.reset()
+        for c in canvasWindows.listCanvases() {
+            _ = try? canvasWindows.handle(
+                command: SkydiveAppEvent.Command(
+                    kind: .canvas,
+                    placement: SkydiveAppEvent.Placement(canvasID: c.id),
+                    canvasOperation: .close
+                )
+            )
+        }
+        latestFrame = nil
+        prewarmedFrame = nil
+        lastCapturedGeometry = nil
+        lastFullScreenGeometry = nil
+        if let direct = realtime as? ResponsesVoiceDirectTransport {
+            await direct.responsesClient.resetConversation()
+        } else if let responses = realtime as? ResponsesClient {
+            await responses.resetConversation()
+        }
+        await realtime.disconnect()
+    }
+
+    public func shutdown() {
+        interrupt()
+        stopVoiceSession()
+        let transport = realtime
+        Task { await transport.disconnect() }
+    }
+
+    // MARK: - Testing Hooks
+
+    public func wireRealtimeEventsForTesting() async {
+        await wireRealtimeEvents()
+    }
+
+    public func dispatchEventForTesting(_ event: RealtimeEvent) {
+        handleRealtimeEvent(event)
+    }
+
+    /// Synchronously executes a single canonical `SkydiveAppEvent.Command` (convenience for tests & diagnostics).
+    @discardableResult
+    public func executeCommandForTesting(_ command: SkydiveAppEvent.Command) async throws -> DesktopInput.CompletedCommand {
+        try await commandExecutor.execute(command)
+    }
+
+    /// Builds a compact description of currently visible annotations & canvases.
+    public func buildVisibleOverlayContext() -> String {
+        let drawings = drawingOverlay.allDrawings(for: .desktop)
+        let canvases = canvasWindows.listCanvases()
+        if drawings.isEmpty && canvases.isEmpty {
+            return "No active desktop annotations or canvases."
+        }
+        var lines: [String] = []
+        if !drawings.isEmpty {
+            lines.append("Desktop annotations (\(drawings.count)): " + drawings.map { "\($0.id):\($0.kind.rawValue)" }.joined(separator: ", "))
+        }
+        if !canvases.isEmpty {
+            lines.append("Active canvases (\(canvases.count)): " + canvases.map(\.id).joined(separator: ", "))
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    // MARK: - Turn Execution Pipeline
+
+    private func interruptActiveTurnSilently() {
+        activeTurnTask?.cancel()
+        activeTurnTask = nil
+        commandRunnerTask?.cancel()
+        commandRunnerTask = nil
+        pendingCommands.removeAll()
+        _ = commandExecutor.releaseAllHeldInputs()
+        responseInFlight = false
+    }
+
+    private func wireRealtimeEvents() async {
+        await realtime.setEventHandler { [weak self] event in
+            Task { @MainActor [weak self] in
+                self?.handleRealtimeEvent(event)
+            }
+        }
+    }
+
+    private func runUserTurn(promptText: String, epoch: UInt64, taskID: UInt64) async {
+        defer {
+            if activeTurnTaskID == taskID {
+                activeTurnTask = nil
+            }
+        }
+        guard !Task.isCancelled, epoch == turnEpoch else { return }
+
+        do {
+            await wireRealtimeEvents()
+            if await !realtime.connected() {
+                try await realtime.connect()
+            }
+            guard !Task.isCancelled, epoch == turnEpoch else { return }
+
+            let frame = await captureLatestFrame(forceFresh: true)
+            guard !Task.isCancelled, epoch == turnEpoch else { return }
+
+            if let frame {
+                updateCoordinateSpace(from: frame)
+                lastFrameMonotonicSeconds = ProcessInfo.processInfo.systemUptime
+                appSession.recordPicture(
+                    SkydiveAppSession.Picture(
+                        width: frame.geometry.imageWidth,
+                        height: frame.geometry.imageHeight,
+                        displayPointsPerPixel: frame.geometry.screenWidth / Double(max(1, frame.geometry.imageWidth)),
+                        capturedAtMonotonic: lastFrameMonotonicSeconds
+                    )
+                )
+            }
+
+            let tier2Header = buildTier2TurnHeader(confirmedCommands: [], errorDiagnostics: [])
+            let combinedUserMessage = """
+            \(tier2Header)
+
+            User request:
+            \(promptText)
+            """
+
+            turnPromptSentAt = CFAbsoluteTimeGetCurrent()
+            responseInFlight = true
+            state.phase = .thinking
+            state.statusText = "思考中…"
+
+            try await realtime.sendUserText(
+                combinedUserMessage,
+                attachedJPEG: frame?.jpegData,
+                triggerResponse: true
+            )
+        } catch {
+            guard epoch == turnEpoch else { return }
+            failActiveTurn(error.localizedDescription)
+        }
+    }
+
+    // MARK: - Realtime Event Stream Handling
+
+    private func handleRealtimeEvent(_ event: RealtimeEvent) {
+        switch event {
+        case .connected(let backend):
+            state.backendLabel = backend
+
+        case .disconnected(let reason):
+            if state.isVoiceActive || isVoiceLiveActive {
+                audio.stop()
+                isVoiceLiveActive = false
+                state.isVoiceActive = false
+                state.isMuted = false
+            }
+            if hasActiveTurn {
+                failActiveTurn("Disconnected: \(reason)")
+            } else {
+                state.phase = .idle
+                state.statusText = "就绪 · \(config.voiceHotkeyDisplayLabel) 唤醒"
+            }
+
+        case .speechStarted:
+            state.phase = .listening
+            state.statusText = "正在聆听…"
+            let front = currentFrontmostIdentity()
+            speechOnsetSnapshot = SpeechOnsetSnapshot(
+                onsetAppPID: front.pid,
+                onsetAppName: front.name,
+                onsetBundleID: front.bundleID
+            )
+            speechOnsetTask?.cancel()
+            speechOnsetTask = Task { @MainActor [weak self] in
+                guard let self else { return nil }
+                let frame = await self.captureLatestFrame(forceFresh: true)
+                self.prewarmedFrame = frame
+                if let snap = self.speechOnsetSnapshot {
+                    self.speechOnsetSnapshot = snap.withPrewarmedFrame(frame)
+                }
+                return frame
+            }
+
+        case .speechStopped:
+            state.statusText = "转写中…"
+
+        case .userTranscript(let text, let isFinal):
+            transcriptBuffer = text
+            state.liveTranscript = text
+            if isFinal {
+                let finalPrompt = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !finalPrompt.isEmpty {
+                    submitTextPrompt(finalPrompt)
+                }
+            } else {
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty && prewarmedFrame == nil && speechOnsetTask == nil {
+                    speechOnsetTask = Task { @MainActor [weak self] in
+                        guard let self else { return nil }
+                        let frame = await self.captureLatestFrame(forceFresh: true)
+                        self.prewarmedFrame = frame
+                        return frame
+                    }
+                }
+            }
+
+        case .responseCreated:
+            responseInFlight = true
+            replyState.reset()
+            if let sentAt = turnPromptSentAt {
+                lastRoundTripSeconds = max(0, CFAbsoluteTimeGetCurrent() - sentAt)
+            }
+            state.phase = .responding
+            state.statusText = "响应中…"
+
+        case .assistantTextDelta(let delta):
+            consumeAssistantDelta(delta)
+
+        case .assistantTextDone(let fullText):
+            if replyState.proseLines.isEmpty && replyState.executedCommands.isEmpty && !fullText.isEmpty {
+                consumeAssistantDelta(fullText)
+            }
+
+        case .responseDone:
+            finalizeCurrentResponse()
+
+        case .error(let message):
+            failActiveTurn(message)
+        }
+    }
+
+    private func consumeAssistantDelta(_ delta: String) {
+        guard !delta.isEmpty else { return }
+        let items = replyState.parser.feed(delta)
+        handleParsedStreamItems(items)
+    }
+
+    private func handleParsedStreamItems(_ items: [DesktopCommandSyntax.StreamItem]) {
+        for item in items {
+            switch item {
+            case .proseLine(let line):
+                handleProseOrPatchLine(line)
+
+            case .patchBlock(let block):
+                applyVFSPatchBlock(block)
+
+            case .command(let cmd):
+                let rawLine = cmd.rawLine ?? cmd.kind.rawValue
+                enqueueParsedCommand(cmd, rawLine: rawLine)
+
+            case .error(let rawLine, let err):
+                let hint = SkydiveSystemPrompt.errorUsageHint(for: err)
+                let diag = "Rejected line '\(rawLine)': \(hint)"
+                replyState.errorDiagnostics.append(diag)
+                telemetry.logEvent("command_parse_error", fields: ["raw": rawLine, "error": hint])
+            }
+        }
+    }
+
+    private func handleProseOrPatchLine(_ line: String) {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        if trimmed == "*** Begin Patch" {
+            replyState.insidePatchBlock = true
+            replyState.patchBufferLines = [line]
+            return
+        }
+        if replyState.insidePatchBlock {
+            replyState.patchBufferLines.append(line)
+            if trimmed == "*** End Patch" {
+                let block = replyState.patchBufferLines.joined(separator: "\n")
+                replyState.insidePatchBlock = false
+                replyState.patchBufferLines.removeAll()
+                applyVFSPatchBlock(block)
+            }
+            return
+        }
+
+        // Plain natural-language assistant reply (no `say` verb required in original Skydive)
+        if !trimmed.isEmpty {
+            replyState.proseLines.append(line)
+            let merged = replyState.proseLines.joined(separator: "\n")
+            latestAssistantReply = merged
+            state.streamingAnswer = merged
+        }
+    }
+
+    private func applyVFSPatchBlock(_ patchText: String) {
+        let store = vfsMemory
+        let epoch = turnEpoch
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let summary = try await ApplyPatchProcessor.apply(patchText, to: store)
+                guard epoch == self.turnEpoch else { return }
+                self.replyState.patchSummaries.append(summary.description)
+                self.replyState.confirmedSummaries.append(summary.description)
+                self.telemetry.logEvent("vfs_patch_applied", fields: ["summary": summary.description])
+            } catch {
+                guard epoch == self.turnEpoch else { return }
+                let msg = error.localizedDescription
+                self.replyState.errorDiagnostics.append("apply_patch error: \(msg)")
+                self.telemetry.logEvent("vfs_patch_error", fields: ["error": msg])
+            }
+        }
+    }
+
+    private func enqueueParsedCommand(_ command: SkydiveAppEvent.Command, rawLine: String) {
+        pendingCommands.append((rawLine: rawLine, command: command))
+        if commandRunnerTask == nil {
+            let epoch = turnEpoch
+            commandRunnerTask = Task { @MainActor [weak self] in
+                await self?.drainPendingCommands(epoch: epoch)
+            }
+        }
+    }
+
+    private func drainPendingCommands(epoch: UInt64) async {
+        defer { commandRunnerTask = nil }
+
+        while !pendingCommands.isEmpty {
+            guard !Task.isCancelled, epoch == turnEpoch else { return }
+            let next = pendingCommands.removeFirst()
+
+            if stepCount >= maxToolSteps {
+                replyState.errorDiagnostics.append("Reached max command steps (\(maxToolSteps)).")
+                pendingCommands.removeAll()
+                return
+            }
+
+            stepCount += 1
+            turnCommandIndex += 1
+            let currentIndex = turnCommandIndex
+            let startTime = CFAbsoluteTimeGetCurrent()
+            let cmd = next.command
+            let rawLine = next.rawLine
+
+            state.phase = .working
+            state.statusText = "执行 \(cmd.kind.rawValue)…"
+            replyState.executedCommands.append(cmd.kind)
+
+            let argsJSON = encodeCommandSummaryJSON(cmd)
+            let frontBefore = currentFrontmostIdentity()
+
+            do {
+                if Self.observationRequiringCommands.contains(cmd.kind) && cmd.kind != .confirm && cmd.kind != .confirmCancel {
+                    try appSession.ensureNoPendingReview()
+                }
+                let completed = try await executeSingleCommand(cmd)
+                let durationMs = (CFAbsoluteTimeGetCurrent() - startTime) * 1000.0
+                if completed.dismissedAnnotation {
+                    replyState.dismissedAnnotationInTurn = true
+                }
+                replyState.confirmedSummaries.append("\(cmd.kind.rawValue): \(completed.summary)")
+
+                var screenChanged: Bool? = nil
+                let nextPendingCommand = pendingCommands.first?.command
+                let skipIntermediateCapture = Self.shouldSkipIntermediateCapture(current: cmd, next: nextPendingCommand)
+                if Self.observationRequiringCommands.contains(cmd.kind),
+                   cmd.kind != .sleep && cmd.kind != .wait && cmd.kind != .inspect,
+                   !skipIntermediateCapture {
+                    let settleNs = Self.fastPostActionSettleNs
+                    if let customSleep = env.postActionSleep {
+                        await customSleep(settleNs)
+                    } else {
+                        try? await Task.sleep(nanoseconds: settleNs)
+                    }
+                    let postFrame = await captureLatestFrame(forceFresh: true)
+                    if let postFrame {
+                        let changed: Bool
+                        if let lumaOverride = env.lumaChanged {
+                            changed = await lumaOverride()
+                        } else {
+                            changed = true
+                        }
+                        screenChanged = changed
+                        var outboundJPEG = postFrame.jpegData
+                        if config.pointerMarkerEnabled,
+                           let ptrScreen = lastPointerScreenPoint,
+                           [.move, .click, .drag, .hold].contains(cmd.kind) {
+                            let imgPt = postFrame.geometry.toImage(
+                                screenX: Double(ptrScreen.x),
+                                screenY: Double(ptrScreen.y)
+                            )
+                            if let annotated = PointerMarkerAnnotator.annotate(
+                                cgImage: postFrame.cgImage,
+                                imagePoint: imgPt
+                            ) {
+                                outboundJPEG = annotated
+                            }
+                        }
+                        replyState.batchScreenshots.append(
+                            BatchScreenshot(
+                                stepIndex: stepCount,
+                                rawLine: rawLine,
+                                commandKind: cmd.kind,
+                                jpegData: outboundJPEG,
+                                screenChanged: changed
+                            )
+                        )
+                    }
+                }
+
+                let frontAfter = currentFrontmostIdentity()
+                let record = ToolExecutionRecord(
+                    index: currentIndex,
+                    name: cmd.kind.rawValue,
+                    argumentsJSON: argsJSON,
+                    ok: true,
+                    durationMs: durationMs,
+                    screenChanged: screenChanged,
+                    noEffect: screenChanged == false,
+                    appSwitchedUnexpectedly: false,
+                    frontmostApp: frontAfter.name,
+                    error: nil
+                )
+                onToolExecuted?(record)
+                telemetry.logEvent(
+                    "command_executed",
+                    fields: [
+                        "kind": cmd.kind.rawValue,
+                        "ok": "true",
+                        "duration_ms": String(format: "%.1f", durationMs),
+                        "front_before": frontBefore.name,
+                        "front_after": frontAfter.name
+                    ]
+                )
+
+                if cmd.kind == .stop || cmd.kind == .hangup {
+                    pendingCommands.removeAll()
+                    return
+                }
+            } catch {
+                let durationMs = (CFAbsoluteTimeGetCurrent() - startTime) * 1000.0
+                let hint: String
+                if let controlError = error as? DesktopControlError {
+                    hint = SkydiveSystemPrompt.errorUsageHint(for: controlError)
+                } else {
+                    hint = error.localizedDescription
+                }
+                replyState.errorDiagnostics.append("\(cmd.kind.rawValue): \(hint)")
+
+                let frontAfter = currentFrontmostIdentity()
+                let record = ToolExecutionRecord(
+                    index: currentIndex,
+                    name: cmd.kind.rawValue,
+                    argumentsJSON: argsJSON,
+                    ok: false,
+                    durationMs: durationMs,
+                    screenChanged: nil,
+                    noEffect: false,
+                    appSwitchedUnexpectedly: false,
+                    frontmostApp: frontAfter.name,
+                    error: hint
+                )
+                onToolExecuted?(record)
+                telemetry.logEvent(
+                    "command_failed",
+                    fields: [
+                        "kind": cmd.kind.rawValue,
+                        "error": hint
+                    ]
+                )
+            }
+        }
+    }
+
+    private func executeSingleCommand(_ command: SkydiveAppEvent.Command) async throws -> DesktopInput.CompletedCommand {
+        if let interruptReason = env.interruptCheck?() {
+            throw DesktopControlError.userInputConflict(interruptReason)
+        }
+        // Check injected test overrides on `DesktopEnvironment` first when present
+        if let testTool = env.testTool {
+            if let result = await testTool(command.kind.rawValue, ["kind": command.kind.rawValue]) {
+                let ok = (result["ok"] as? Bool) ?? true
+                let summary = (result["summary"] as? String) ?? "Executed \(command.kind.rawValue)."
+                if !ok {
+                    throw DesktopControlError.invalidCommandArgument(summary)
+                }
+                return DesktopInput.CompletedCommand(command: command, summary: summary)
+            }
+        }
+
+        if command.kind == .move, (env.moveActionWithSpeed != nil || env.moveAction != nil) {
+            let space = lastCapturedGeometry.map(DisplayCoordinateSpace.init(geometry:)) ?? commandExecutor.coordinateSpace
+            let screenPt: CGPoint
+            if let pt = command.point {
+                screenPt = CoordinateResolver.resolve(
+                    pt.toCoordinateSpec(),
+                    in: space,
+                    currentCursor: lastPointerScreenPoint
+                )
+            } else {
+                screenPt = lastPointerScreenPoint ?? .zero
+            }
+            lastPointerScreenPoint = screenPt
+            state.agentCursorVisible = true
+            state.agentCursorTarget = screenPt
+            let explicitSpeed: Double? = {
+                if case .pointsPerSecond(let v) = command.moveSpeed { return v }
+                return nil
+            }()
+            if let hook = env.moveActionWithSpeed {
+                await hook(screenPt, explicitSpeed)
+            } else if let hook = env.moveAction {
+                await hook(screenPt)
+            }
+            return DesktopInput.CompletedCommand(command: command, summary: "Moved pointer to (\(Int(screenPt.x)),\(Int(screenPt.y))).")
+        }
+
+        if command.kind == .click, let clickHook = env.clickAction {
+            let space = lastCapturedGeometry.map(DisplayCoordinateSpace.init(geometry:)) ?? commandExecutor.coordinateSpace
+            let screenPt: CGPoint
+            if let pt = command.point {
+                screenPt = CoordinateResolver.resolve(
+                    pt.toCoordinateSpec(),
+                    in: space,
+                    currentCursor: lastPointerScreenPoint
+                )
+            } else {
+                screenPt = lastPointerScreenPoint ?? .zero
+            }
+            if let block = commandExecutor.delegates.checkSafetyPolicy?(command, screenPt) {
+                throw DesktopControlError.invalidCommandArgument(block)
+            }
+            lastPointerScreenPoint = screenPt
+            state.agentCursorVisible = true
+            state.agentCursorTarget = screenPt
+            let btn = (command.button ?? .left).rawValue
+            let count = command.clickCount ?? 1
+            await clickHook(screenPt, btn, count, [])
+            return DesktopInput.CompletedCommand(command: command, summary: "Clicked \(btn) at (\(Int(screenPt.x)),\(Int(screenPt.y))).")
+        }
+
+        if command.kind == .text, let textHook = env.textAction, let txt = command.text {
+            let res = await textHook(txt)
+            if !res.ok {
+                throw DesktopControlError.invalidCommandArgument(res.error ?? "Text entry failed.")
+            }
+            return DesktopInput.CompletedCommand(command: command, summary: "Typed \(txt.count) characters.")
+        }
+
+        if command.kind == .press, let pressHook = env.pressKeysAction, let token = command.keyToken {
+            let ok = await pressHook(token, 1)
+            if !ok {
+                throw DesktopControlError.invalidCommandArgument("Key press failed for '\(token)'.")
+            }
+            return DesktopInput.CompletedCommand(command: command, summary: "Pressed \(token).")
+        }
+
+        if command.kind == .scroll, let scrollHook = env.scrollAction {
+            let dy = command.scrollDY ?? 0
+            let dx = command.scrollDX ?? 0
+            await scrollHook(lastPointerScreenPoint, dx, dy)
+            return DesktopInput.CompletedCommand(command: command, summary: "Scrolled dy=\(dy), dx=\(dx).")
+        }
+
+        return try await commandExecutor.execute(command)
+    }
+
+    private func finalizeCurrentResponse() {
+        let trailing = replyState.parser.finish()
+        handleParsedStreamItems(trailing)
+
+        let epoch = turnEpoch
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            if let runner = self.commandRunnerTask {
+                await runner.value
+            }
+            guard epoch == self.turnEpoch else { return }
+
+            self.responseInFlight = false
+            let needsContinuation = self.shouldContinueAfterResponse()
+            if needsContinuation && self.stepCount < self.maxToolSteps {
+                await self.sendContinuationTurn(epoch: epoch)
+            } else {
+                self.completeActiveTurn()
+            }
+        }
+    }
+
+    private func shouldContinueAfterResponse() -> Bool {
+        if replyState.stoppedByControlCommand || replyState.hungUpByControlCommand {
+            return false
+        }
+        if !replyState.errorDiagnostics.isEmpty {
+            return true
+        }
+        return replyState.executedCommands.contains { Self.observationRequiringCommands.contains($0) }
+    }
+
+    private func sendContinuationTurn(epoch: UInt64) async {
+        guard epoch == turnEpoch else { return }
+        let frame = await captureLatestFrame(forceFresh: true)
+        guard epoch == turnEpoch else { return }
+
+        if let frame {
+            updateCoordinateSpace(from: frame)
+            lastFrameMonotonicSeconds = ProcessInfo.processInfo.systemUptime
+        }
+
+        let header = buildTier2TurnHeader(
+            confirmedCommands: replyState.confirmedSummaries,
+            errorDiagnostics: replyState.errorDiagnostics
+        )
+
+        var attachments = Self.selectBatchScreenshots(replyState.batchScreenshots)
+        if attachments.isEmpty, let frame {
+            attachments = [ScreenImageAttachment(jpegData: frame.jpegData)]
+        }
+
+        replyState.reset()
+        turnPromptSentAt = CFAbsoluteTimeGetCurrent()
+        responseInFlight = true
+        state.phase = .thinking
+        state.statusText = "继续执行…"
+
+        do {
+            try await realtime.sendUserText(
+                header,
+                attachedImages: attachments,
+                triggerResponse: true
+            )
+        } catch {
+            guard epoch == turnEpoch else { return }
+            failActiveTurn(error.localizedDescription)
+        }
+    }
+
+    private func completeActiveTurn() {
+        hasActiveTurn = false
+        responseInFlight = false
+        state.agentCursorVisible = false
+        state.phase = state.isVoiceActive ? (state.isMuted ? .muted : .listening) : .idle
+        state.statusText = state.isVoiceActive
+            ? (state.isMuted ? "已静音" : "正在聆听…")
+            : "就绪 · \(config.voiceHotkeyDisplayLabel) 唤醒"
+
+        let userPrompt = state.liveTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+        let reply = latestAssistantReply.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !userPrompt.isEmpty && !reply.isEmpty {
+            state.appendNote(user: userPrompt, assistant: reply)
+        }
+
+        if activeTurnAwaitingCompletion {
+            activeTurnAwaitingCompletion = false
+            onTurnCompleted?(reply, nil)
+        }
+    }
+
+    private func failActiveTurn(_ message: String) {
+        hasActiveTurn = false
+        responseInFlight = false
+        _ = commandExecutor.releaseAllHeldInputs()
+        state.agentCursorVisible = false
+        state.lastError = message
+        state.phase = state.isVoiceActive ? (state.isMuted ? .muted : .listening) : .idle
+        state.statusText = "出现错误"
+
+        if activeTurnAwaitingCompletion {
+            activeTurnAwaitingCompletion = false
+            onTurnCompleted?(latestAssistantReply, message)
+        }
+    }
+
+    // MARK: - Tier 2 Dynamic Frame Header Builder
+
+    private func buildTier2TurnHeader(
+        confirmedCommands: [String],
+        errorDiagnostics: [String]
+    ) -> String {
+        let now = Date()
+        let dateFormatter = DateFormatter()
+        dateFormatter.locale = Locale(identifier: "en_US_POSIX")
+        dateFormatter.dateFormat = "yyyy-MM-dd"
+        let timeFormatter = DateFormatter()
+        timeFormatter.locale = Locale(identifier: "en_US_POSIX")
+        timeFormatter.dateFormat = "HH:mm:ss"
+
+        let inputState = commandExecutor.state
+        let front = currentFrontmostIdentity()
+        let focusedSummary: String? = {
+            if let snap = appSession.latestInspection()?.snapshot,
+               let summary = AccessibilityTreePresentation.focusedSummary(from: snap) {
+                return summary
+            }
+            return "\(front.name) (\(front.bundleID))"
+        }()
+
+        let reviewSummary: String? = appSession.currentPendingReview.map { rev in
+            String(format: "confirm pending at (%d,%d), %.0fms", Int(rev.screenPoint.x), Int(rev.screenPoint.y), rev.durationMs)
+        }
+
+        let turnState = SkydiveSystemPrompt.TurnState(
+            dateString: dateFormatter.string(from: now),
+            timeString: timeFormatter.string(from: now),
+            monotonicSeconds: ProcessInfo.processInfo.systemUptime,
+            frameTimestampSeconds: lastFrameMonotonicSeconds,
+            roundTripSeconds: lastRoundTripSeconds,
+            heldModifiers: inputState.heldModifierNames,
+            heldKeys: inputState.heldRegularKeyNames,
+            heldMouseButtons: inputState.heldMouseButtonNames,
+            confirmedCommands: confirmedCommands,
+            focusedContextSummary: focusedSummary,
+            activeTaskSummary: appSession.taskSummaryLine(),
+            displayChangeNotice: nil,
+            pendingReviewSummary: reviewSummary,
+            dismissedAnnotationNotice: replyState.dismissedAnnotationInTurn
+        )
+
+        var header = SkydiveSystemPrompt.buildTurnHeader(turnState)
+        if !errorDiagnostics.isEmpty {
+            header += "\nCommand errors:\n" + errorDiagnostics.map { "- \($0)" }.joined(separator: "\n")
+        }
+        return header
+    }
+
+    // MARK: - Frame Capture & Coordinate Space
+
+    private func captureLatestFrame(forceFresh: Bool) async -> CapturedFrame? {
+        if let override = env.captureFrame {
+            let frame = await override(forceFresh)
+            setLatestFrame(frame)
+            return frame
+        }
+        if let overrideW = env.captureFrameWithWidth {
+            let frame = await overrideW(forceFresh, 1440)
+            setLatestFrame(frame)
+            return frame
+        }
+        let frame = try? await ScreenCaptureManager.shared.captureFrame(fresh: forceFresh)
+        setLatestFrame(frame)
+        return frame
+    }
+
+    private func setLatestFrame(_ frame: CapturedFrame?) {
+        latestFrame = frame
+        lastCapturedGeometry = frame?.geometry
+        lastFullScreenGeometry = frame?.geometry
+    }
+
+    private func updateCoordinateSpace(from frame: CapturedFrame) {
+        let g = frame.geometry
+        let space = DisplayCoordinateSpace(geometry: g)
+        let pictureSize = CGSize(width: space.frameWidth, height: space.frameHeight)
+        commandExecutor.updateCoordinateSpace(space)
+        replyState.parser.pictureBounds = DesktopCommandSyntax.PictureBounds(
+            width: Double(space.frameWidth),
+            height: Double(space.frameHeight)
+        )
+        drawingOverlay.pictureSize = pictureSize
+        inkLayer.pictureSize = pictureSize
+    }
+
+    private func picturePointToScreen(_ point: CGPoint, in space: DisplayCoordinateSpace) -> CGPoint {
+        CoordinateResolver.resolve(
+            CoordinateSpec(x: .pixel(Double(point.x)), y: .pixel(Double(point.y))),
+            in: space
+        )
+    }
+
+    private func currentFrontmostIdentity() -> AppIdentity {
+        if let provider = env.frontmostAppProvider {
+            return provider()
+        }
+        if let tuple = env.frontmostApp?() {
+            return AppIdentity(name: tuple.name, bundleID: tuple.bundleID, pid: tuple.pid)
+        }
+        return SecureInputFocus.frontmostExternalApp()
+    }
+
+    // MARK: - Sync Canonical Overlay / Canvas / Ink Models -> AppState HUD
+
+    private func syncDrawingOverlayToAppState() {
+        let space = commandExecutor.coordinateSpace
+        let picW = CGFloat(max(1, space.frameWidth))
+        let picH = CGFloat(max(1, space.frameHeight))
+        let scaleX = CGFloat(space.scaleX)
+        let scaleY = CGFloat(space.scaleY)
+        let allByTarget = drawingOverlay.allTargetsAndDrawings()
+
+        state.clearShapesOnly()
+        state.clearFloatingLabels()
+        state.clearGlassPlatters()
+
+        for (target, drawings) in allByTarget {
+            let canvasID: String? = {
+                if case .canvas(let id) = target { return id }
+                return nil
+            }()
+
+            for d in drawings {
+                switch d.kind {
+                case .box, .rect, .fill:
+                    if let r = d.rect {
+                        let screenRect = CGRect(
+                            origin: picturePointToScreen(r.origin, in: space),
+                            size: CGSize(
+                                width: r.width * scaleX,
+                                height: r.height * scaleY
+                            )
+                        )
+                        state.addShape(DrawnShape(
+                            kind: .rect,
+                            color: DrawnShapeColor.parse(d.strokeColor ?? d.fillColor),
+                            fillColor: d.fillColor.map { DrawnShapeColor.parse($0) },
+                            hasStroke: d.kind != .fill || d.strokeColor != nil,
+                            lineWidth: d.lineWidth,
+                            fillOpacity: d.kind == .fill ? 0.35 : (d.fillColor != nil ? 0.16 : 0.0),
+                            rect: screenRect,
+                            shapeID: d.id,
+                            canvasID: canvasID
+                        ))
+                    }
+
+                case .line:
+                    if d.points.count >= 2 {
+                        state.addShape(DrawnShape(
+                            kind: .line,
+                            color: DrawnShapeColor.parse(d.strokeColor),
+                            lineWidth: d.lineWidth,
+                            startPoint: picturePointToScreen(d.points[0], in: space),
+                            endPoint: picturePointToScreen(d.points[1], in: space),
+                            shapeID: d.id,
+                            canvasID: canvasID
+                        ))
+                    }
+
+                case .circle:
+                    if let c = d.center, let r = d.radius {
+                        state.addShape(DrawnShape(
+                            kind: .circle,
+                            color: DrawnShapeColor.parse(d.strokeColor ?? d.fillColor),
+                            fillColor: d.fillColor.map { DrawnShapeColor.parse($0) },
+                            lineWidth: d.lineWidth,
+                            center: picturePointToScreen(c, in: space),
+                            radius: r * scaleX,
+                            shapeID: d.id,
+                            canvasID: canvasID
+                        ))
+                    }
+
+                case .arc:
+                    if let c = d.center, let r = d.radius {
+                        state.addShape(DrawnShape(
+                            kind: .arc,
+                            color: DrawnShapeColor.parse(d.strokeColor),
+                            lineWidth: d.lineWidth,
+                            center: picturePointToScreen(c, in: space),
+                            radius: r * scaleX,
+                            startAngle: d.startAngle,
+                            endAngle: d.endAngle,
+                            shapeID: d.id,
+                            canvasID: canvasID
+                        ))
+                    }
+
+                case .polyline:
+                    if d.points.count >= 2 {
+                        state.addShape(DrawnShape(
+                            kind: .polyline,
+                            color: DrawnShapeColor.parse(d.strokeColor),
+                            lineWidth: d.lineWidth,
+                            points: d.points.map { picturePointToScreen($0, in: space) },
+                            shapeID: d.id,
+                            canvasID: canvasID
+                        ))
+                    }
+
+                case .platter:
+                    if let r = d.rect {
+                        let screenRect = CGRect(
+                            origin: picturePointToScreen(r.origin, in: space),
+                            size: CGSize(
+                                width: r.width * scaleX,
+                                height: r.height * scaleY
+                            )
+                        )
+                        state.upsertGlassPlatter(
+                            id: d.id,
+                            screenRect: screenRect,
+                            tint: d.fillColor.map { DrawnShapeColor.parse($0) },
+                            cornerRadius: d.cornerRadius,
+                            canvasID: canvasID
+                        )
+                    }
+
+                case .label:
+                    if let p = d.points.first, let txt = d.text {
+                        state.upsertFloatingLabel(
+                            id: d.id,
+                            text: txt,
+                            x: Double(p.x / picW),
+                            y: Double(p.y / picH),
+                            color: d.strokeColor,
+                            size: d.textStyle.map { String(Int($0.fontSize)) },
+                            style: d.textStyle?.styleName,
+                            emphasized: d.textStyle?.emphasized,
+                            backing: .off,
+                            canvasID: canvasID
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private func syncCanvasWindowsToAppState() {
+        let active = canvasWindows.listCanvases()
+        let activeIDs = Set(active.map(\.id))
+        for existing in state.floatingCanvases where !activeIDs.contains(existing.id) {
+            _ = state.closeFloatingCanvas(id: existing.id)
+        }
+        for c in active {
+            state.openFloatingCanvas(id: c.id, title: c.title, screenRect: c.frame)
+        }
+    }
+
+    private func syncInkLayerToAppState() {
+        let space = commandExecutor.coordinateSpace
+        for stroke in inkLayer.strokes where stroke.points.count >= 2 {
+            let idKey = "ink_\(stroke.id.uuidString.prefix(8).lowercased())"
+            if !state.drawnShapes.contains(where: { $0.shapeID == idKey }) {
+                state.addShape(DrawnShape(
+                    kind: .pen,
+                    color: DrawnShapeColor.parse(stroke.color),
+                    lineWidth: stroke.lineWidth,
+                    points: stroke.points.map { picturePointToScreen($0, in: space) },
+                    shapeID: idKey
+                ))
+            }
+        }
+    }
+
+    private func encodeCommandSummaryJSON(_ cmd: SkydiveAppEvent.Command) -> String {
+        guard let data = try? JSONEncoder().encode(cmd),
+              let str = String(data: data, encoding: .utf8) else {
+            return "{\"kind\":\"\(cmd.kind.rawValue)\"}"
+        }
+        return str
+    }
+}
