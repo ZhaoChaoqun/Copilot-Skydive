@@ -1530,37 +1530,34 @@ public enum SkydiveWire {
         "read_memory", "patch_memory"
     ]
 
-    /// Crisp pure-vision line-DSL specification covering all 30 executor tools in `.wire` mode.
+    /// Pure-original compact line-DSL spec tuned for `gpt-4.1` (`reasoning.effort = "none"`).
+    /// Underlying parser/executor remains 100% compatible with all 30 tools while surfacing only high-value verbs.
     public static func wireSystemPromptSection() -> String {
         """
         [SKYDIVE-WIRE v1 PROTOCOL]
-        ONE command per line — no JSON, no markdown fences, no prose outside `say`.
+        1 cmd/line; no JSON, fences, or prose outside `say`.
 
-        VERBS:
-        - click x y [button=right count=2 mod=cmd+shift] | double_click/right_click/hover x y
-        - type "text" [submit=true] | type_submit "text" | hotkey cmd+e | press return [repeat=2]
-        - read_clipboard | write_clipboard "text" (+ `hotkey cmd+v` for long/Unicode)
-        - scroll dy=400 [dx=0 at=x,y] (dy > 0 scrolls down, dy < 0 scrolls up) | drag x1 y1 x2 y2
-        - open_app "App" | open_url "https://..." | list_windows ["App"] | focus_window "App" [title="sub" index=0] | wait 250
-        - see_screen (1600px) | zoom x y w h (1600px ROI)
-        - recall_screen list [filter] | #3 #4 | 3-6 | last 10m [filter] | HH:MM:SS HH:MM:SS [filter]
-        - draw_shape circle x y r | rect x y w h | arrow/line x1 y1 x2 y2 | polyline points="x1,y1;..." [closed smooth color line_width fill_opacity label clear_existing]
-        - scale_shapes <factor> [dx dy] (0.25–4.0) | undo_shape | clear_shapes
-        - label <id> [<x> <y>] ["文本"] [color size track=face|none] | clear_labels [<id>]
-        - highlight x y w h caption="..." | clear_highlights | clear_annotations | show_card title="..." body="..." [badge] | clear_cards
-        - style_answer [color size=12..72 scale=0.25..4.0 bold reset text]
-        - read_memory [notes.md|memory.md|preferences.md] | patch_memory file=notes.md content="..." [mode=append|replace]
-        - say "回复" [color size bold] (lists: `\n` + one `- ` bullet per item) | done ["总结"]
+        TURN CONTRACT:
+        - Action turn: output ONLY cmd(s) & STOP — NEVER emit `say`/`done` with `open_app`/`open_url`/`focus_window`/`scroll`/`wait`/`recall_screen` or nav `click`.
+        - Final turn: ONLY once finished with zero actions left, emit `say "..."` + `done`.
+        - Ex: Action `open_app "Calendar"` (stop) | Final `say "Done."` + `done`.
+
+        VERBS (1280x720 pixel x y; ONLY `label` uses 0.0-1.0 ratio):
+        - click/double_click/right_click/hover x y [button count mod]
+        - type "t" [submit] | type_submit "t" | hotkey cmd+e | press return [repeat]
+        - scroll dy=400 [dx at=x,y] (dy>0 down, dy<0 up) | drag x1 y1 x2 y2
+        - open_app "App" | open_url "url" | focus_window "App" [title index] | wait <ms>
+        - read_clipboard | recall_screen list|#<n>|last <n>m [q]
+        - draw_shape circle x y r|rect x y w h|arrow/line x1 y1 x2 y2|polyline points="x,y;..." [closed smooth color line_width fill_opacity label]
+        - scale_shapes <f> [dx dy] | undo_shape | clear_shapes | style_answer [color size scale bold reset text]
+        - label <id> [x y] ["t"] [color size track=face|none] | clear_labels [id] | clear_annotations
+        - read_memory [file] | patch_memory file=notes.md content="t" [mode=append|replace]
+        - say "t" [color size bold] | done
 
         RULES:
-        - HOW TO CONTINUE VS FINISH (`done` SEMANTICS): To continue after a batch of actions, simply STOP outputting lines — do NOT emit `done`!
-        - NEVER emit `say` or `done` in the same response as `open_app`, `open_url`, `focus_window`, `scroll`, `wait`, `zoom`, `recall_screen`, `see_screen`, `read_memory`, `read_clipboard`, `list_windows`, or intermediate navigation clicks.
-        - Never narrate intermediate status ("正在打开/正在查看"); emit the single final `say "..."` + `done` ONLY on the final turn after seeing the result and needing no further actions.
-        - MULTI-COMMAND BATCHING: Batch deterministic lines in ONE response (`click` + `type_submit`, multiple `draw_shape`); stop after UI transitions.
-        - BATCH INSPECTION: Batch read-only inspection clicks in ONE response to get ALL changed step screenshots; keep edits single-step.
-        - FLOATING HUD & CANVAS OVERLAYS: `say`, `label` & `draw_shape` float over screen (see `[Visible ...]`). Restyle text via `style_answer` + `done`; resize drawings via `scale_shapes` + `done`. For names/tags/scores above people on FaceTime/Photo Booth/video, ALWAYS use `label <id> <x> <y> "文本" track=face` (never `highlight`/`draw_shape rect`), reusing `<id>` to update in place.
-        - HISTORICAL RECALL (ZERO SWITCHING): For previously viewed content, never switch apps first — answer from context or call `recall_screen`.
-        - NEVER emit `see_screen` immediately after `open_app`, `wait`, or another action; `open_app`/`open_url`/`focus_window` already capture a fresh screenshot so do NOT follow them with `wait 1000`. For overview queries (calendars, lists, tables), read from full-screen or `zoom` screenshots.
+        - Read each fresh 1280x720 frame directly; `type`/`type_submit` pastes long/Unicode; window switches already capture — NEVER follow `open_app` with `wait` (use `wait <ms>` only while dropdowns/pages/camera load).
+        - Batch deterministic cmds (`click`+`type_submit`, `draw_shape`, read-only clicks); stop on UI change. Past screens: never switch apps — use context/`recall_screen`.
+        - Overlays (`[Visible ...]`): `style_answer`+`done` (text), `scale_shapes`+`done` (drawings), 0.0-1.0 `label` on faces (`label p1 0.52 0.25 "Alex 0" track=face`, reuse `<id>`).
         """
     }
 
@@ -1579,16 +1576,16 @@ public enum SkydiveWire {
         }
         if hasScreenshot {
             if recalledOnly {
-                lines.append("\(screenshotCount) recalled historical screenshot(s) are attached with timestamps and frame IDs (zero desktop interaction performed).")
+                lines.append("\(screenshotCount) recalled historical screenshot(s) attached (zero desktop interaction performed).")
             } else if screenshotCount > 1 {
-                lines.append("\(screenshotCount) step screenshots are attached in chronological order with step labels. If a red crosshair appears, it marks where that step's click/drag landed.")
+                lines.append("\(screenshotCount) step screenshots are attached in chronological order; red crosshair marks where click/drag landed.")
             } else if let caption = screenshotCaption, !caption.isEmpty {
                 lines.append(caption)
             } else {
-                lines.append("Latest settled desktop screenshot is attached. If a red crosshair appears, it marks where the last click/drag landed.")
+                lines.append("Latest desktop screenshot attached; red crosshair marks where click/drag landed.")
             }
         }
-        lines.append("Emit next Skydive-Wire commands and stop (do NOT emit `done` if more steps remain), or emit `say \"...\"` + `done` ONLY when the entire request is 100% complete.")
+        lines.append("Action turn: output ONLY next command(s) and stop (no `say`/`done`). Final turn: output `say \"...\"` + `done` ONLY when completely done.")
         return lines.joined(separator: "\n")
     }
 }

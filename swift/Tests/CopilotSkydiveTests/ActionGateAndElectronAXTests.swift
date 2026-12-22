@@ -310,10 +310,10 @@ final class ActionGateAndElectronAXTests: XCTestCase {
         )
         XCTAssertFalse(prompt.contains("Cmd+4"), "Must not hardcode Teams Cmd+4 in system prompt")
         XCTAssertFalse(prompt.contains("[Active App Shortcuts"), "Must not inject hardcoded shortcut table in system prompt")
-        XCTAssertTrue(prompt.contains("Anti-duplicate-click rule"))
-        XCTAssertTrue(prompt.contains("NEVER repeat a click merely because a UI transition animation"))
-        XCTAssertTrue(prompt.contains("NEVER emit `see_screen` immediately after `open_app`, `wait`, or another action"))
-        XCTAssertTrue(prompt.contains("For overview queries (calendars, lists, tables)"))
+        XCTAssertTrue(prompt.contains("Anti-duplicate-click"))
+        XCTAssertTrue(prompt.contains("red crosshair"))
+        XCTAssertTrue(prompt.contains("NEVER follow `open_app` with `wait`"))
+        XCTAssertTrue(prompt.contains("NEVER alter user filters"))
 
         // Enriched user message omits hardcoded app shortcut blocks
         let enriched = AgentSession.formatEnrichedUserMessage(
@@ -332,7 +332,7 @@ final class ActionGateAndElectronAXTests: XCTestCase {
         )
         XCTAssertFalse(instructions.contains("[Active App Shortcuts"))
         XCTAssertFalse(instructions.contains("Cmd+K"))
-        XCTAssertTrue(instructions.contains("Anti-duplicate-click rule"))
+        XCTAssertTrue(instructions.contains("Anti-duplicate-click"))
     }
 
     // MARK: - Top 3.2: 1600px high-detail capture resolution
