@@ -131,9 +131,9 @@ public struct ClientEnergyVAD: Sendable {
         public init(
             sampleRate: Int = 24_000,
             speechStartThreshold: Double = 0.018,
-            speechStopThreshold: Double? = nil,
+            speechStopThreshold: Double? = 0.010,
             silenceDurationMs: Int = 600,
-            minSpeechMs: Int = 250,
+            minSpeechMs: Int = 120,
             maxTurnSeconds: Double = 30.0,
             preRollChunks: Int = 5,
             minOnsetFrames: Int = 2,
@@ -175,9 +175,9 @@ public struct ClientEnergyVAD: Sendable {
             Self.resolveRMSThreshold(speechStartThreshold)
         }
 
-        /// Normalized linear RMS continuation threshold in `[0, 1]`.
+        /// Normalized linear RMS continuation threshold in `[0, 1]`, clamped to never exceed `effectiveStartRMS`.
         public var effectiveStopRMS: Double {
-            Self.resolveRMSThreshold(speechStopThreshold ?? speechStartThreshold)
+            min(effectiveStartRMS, Self.resolveRMSThreshold(speechStopThreshold ?? speechStartThreshold))
         }
 
         private static func resolveRMSThreshold(_ value: Double) -> Double {
@@ -224,6 +224,10 @@ public struct ClientEnergyVAD: Sendable {
         public let endpointLatencyMs: Double?
         /// Neural speech probability in `[0, 1]` when a `SpeechActivityDetector` (Silero VAD) evaluated this frame.
         public let speechProbability: Float?
+        /// Accumulated speech duration (ms) that was discarded when `shouldClearBuffer == true`.
+        public let discardedSpeechMs: Double?
+        /// Effective minimum speech duration threshold (ms) applied when discarding a short burst.
+        public let minSpeechThresholdMs: Int?
 
         public init(
             rms: Double,
@@ -238,7 +242,9 @@ public struct ClientEnergyVAD: Sendable {
             chunksToSend: [Data],
             smartTurnProbe: SmartTurnProbeResult? = nil,
             endpointLatencyMs: Double? = nil,
-            speechProbability: Float? = nil
+            speechProbability: Float? = nil,
+            discardedSpeechMs: Double? = nil,
+            minSpeechThresholdMs: Int? = nil
         ) {
             self.rms = rms
             self.dBFS = dBFS
@@ -253,6 +259,8 @@ public struct ClientEnergyVAD: Sendable {
             self.smartTurnProbe = smartTurnProbe
             self.endpointLatencyMs = endpointLatencyMs
             self.speechProbability = speechProbability
+            self.discardedSpeechMs = discardedSpeechMs
+            self.minSpeechThresholdMs = minSpeechThresholdMs
         }
     }
 
@@ -384,6 +392,8 @@ public struct ClientEnergyVAD: Sendable {
         var didEndSpeech = false
         var shouldCommit = false
         var shouldClearBuffer = false
+        var discardedSpeechMs: Double? = nil
+        var minSpeechThresholdMs: Int? = nil
         var chunksToSend: [Data] = []
         var smartTurnProbe: SmartTurnProbeResult? = nil
         let isSpeechFrame: Bool
@@ -503,6 +513,8 @@ public struct ClientEnergyVAD: Sendable {
                     shouldCommit = true
                 } else {
                     shouldClearBuffer = true
+                    discardedSpeechMs = speechDurationMs
+                    minSpeechThresholdMs = activeMinSpeechMs
                     if !isSpeechFrame {
                         chunksToSend.removeAll()
                     }
@@ -514,6 +526,8 @@ public struct ClientEnergyVAD: Sendable {
                         didEndSpeech = true
                         measuredEndpointLatencyMs = trailingSilenceMs
                         shouldClearBuffer = true
+                        discardedSpeechMs = speechDurationMs
+                        minSpeechThresholdMs = activeMinSpeechMs
                         chunksToSend.removeAll()
                         resetActiveTurnState()
                     }
@@ -582,6 +596,8 @@ public struct ClientEnergyVAD: Sendable {
                     shouldCommit = true
                 } else {
                     shouldClearBuffer = true
+                    discardedSpeechMs = speechDurationMs
+                    minSpeechThresholdMs = activeMinSpeechMs
                     // No need to transmit the trailing silent frame if the brief burst is being discarded.
                     if !isSpeechFrame {
                         chunksToSend.removeAll()
@@ -604,7 +620,9 @@ public struct ClientEnergyVAD: Sendable {
             chunksToSend: chunksToSend,
             smartTurnProbe: smartTurnProbe,
             endpointLatencyMs: measuredEndpointLatencyMs,
-            speechProbability: speechProbability
+            speechProbability: speechProbability,
+            discardedSpeechMs: discardedSpeechMs,
+            minSpeechThresholdMs: minSpeechThresholdMs
         )
     }
 
@@ -627,7 +645,9 @@ public struct ClientEnergyVAD: Sendable {
             )
         }
 
-        let commit = speechDurationMs >= Double(effectiveMinSpeechMs)
+        let minThresholdMs = effectiveMinSpeechMs
+        let accumulatedSpeechMs = speechDurationMs
+        let commit = accumulatedSpeechMs >= Double(minThresholdMs)
         let measuredMs = trailingSilenceMs
         resetActiveTurnState()
 
@@ -642,7 +662,9 @@ public struct ClientEnergyVAD: Sendable {
             shouldCommit: commit,
             shouldClearBuffer: !commit,
             chunksToSend: [],
-            endpointLatencyMs: measuredMs
+            endpointLatencyMs: measuredMs,
+            discardedSpeechMs: commit ? nil : accumulatedSpeechMs,
+            minSpeechThresholdMs: commit ? nil : minThresholdMs
         )
     }
 
@@ -1440,6 +1462,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
             try await sendJSON(["type": "input_audio_buffer.commit"])
             resetIdleDormancyTimer()
         } else if decision.shouldClearBuffer {
+            logShortBurstDiscarded(decision, reason: "flush_turn")
             try await sendJSON(["type": "input_audio_buffer.clear"])
             resetIdleDormancyTimer()
         }
@@ -1697,6 +1720,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         } else if decision.shouldClearBuffer {
             // Silently clear discarded short noise without emitting `.speechStopped`,
             // preventing AgentSession HUD from getting stuck in "转写中…".
+            logShortBurstDiscarded(decision, reason: "pending_handshake")
             pendingActions.append(.clear)
         }
         return true
@@ -1931,6 +1955,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                 // Short noise (< minSpeechMs): clear server buffer silently without emitting
                 // `.speechStopped`, because no `.completed` will arrive and emitting `.speechStopped`
                 // would permanently stall AgentSession HUD in "转写中…".
+                logShortBurstDiscarded(decision, reason: "ready")
                 try? await sendJSON(["type": "input_audio_buffer.clear"])
                 resetIdleDormancyTimer()
             } else if !vad.isSpeaking && idleDormancyTask == nil {
@@ -1952,6 +1977,21 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
             }
             await sendAudioAppend(pcmData)
         }
+    }
+
+    private func logShortBurstDiscarded(_ decision: ClientEnergyVAD.Decision, reason: String) {
+        var fields: [String: Any] = [
+            "reason": reason,
+            "detector": vad.speechDetector?.name ?? "energy",
+            "min_speech_ms": decision.minSpeechThresholdMs ?? vad.effectiveMinSpeechMs
+        ]
+        if let speechMs = decision.discardedSpeechMs {
+            fields["speech_ms"] = (speechMs * 10.0).rounded() / 10.0
+        }
+        if let prob = decision.speechProbability {
+            fields["speech_prob"] = (Double(prob) * 1000.0).rounded() / 1000.0
+        }
+        telemetry.logEvent("vad.short_burst_discarded", fields: fields)
     }
 
     private func logSmartTurnProbe(_ probe: ClientEnergyVAD.SmartTurnProbeResult) {
