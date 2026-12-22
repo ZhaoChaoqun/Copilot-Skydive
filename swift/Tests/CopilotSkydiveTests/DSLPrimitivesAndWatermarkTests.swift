@@ -669,6 +669,42 @@ final class DSLPrimitivesAndWatermarkTests: XCTestCase {
         XCTAssertEqual(DesktopActions.releaseAllHeldInputs(inputTracker: tracker, registry: registry, postEvents: false), 0)
     }
 
+    func testClickInheritsHeldModifierFlagsAndClampsCountToTwo() {
+        let registry = DesktopActions.HeldInputRegistry()
+        let tracker = L2InputTracker()
+
+        // Orthogonal `hold opt` -> `click x y` -> `release` must carry .maskAlternate without clearing held state.
+        let held = DesktopActions.holdInput(target: "opt", inputTracker: tracker, registry: registry, postEvents: false)
+        XCTAssertTrue(held.ok)
+        XCTAssertEqual(DesktopActions.effectiveClickModifierFlags(registry: registry), .maskAlternate)
+
+        var observed: [(clickState: Int, downFlags: CGEventFlags, upFlags: CGEventFlags)] = []
+        let ok = DesktopActions.click(
+            at: CGPoint(x: 420, y: 260),
+            button: "left",
+            count: 3, // Must clamp to 2 (no triple click)
+            modifiers: [],
+            pacing: .fast,
+            inputTracker: tracker,
+            registry: registry,
+            postEvents: false,
+            eventObserver: { clickState, downFlags, upFlags in
+                observed.append((clickState, downFlags, upFlags))
+            }
+        )
+        XCTAssertTrue(ok)
+        XCTAssertEqual(observed.count, 2, "Click count must clamp to 1...2")
+        XCTAssertEqual(observed.map(\.clickState), [1, 2])
+        for entry in observed {
+            XCTAssertTrue(entry.downFlags.contains(.maskAlternate), "click down CGEvent must inherit held .maskAlternate")
+            XCTAssertTrue(entry.upFlags.contains(.maskAlternate), "click up CGEvent must inherit held .maskAlternate")
+        }
+        // Registry must still hold `opt` intact until explicit `release`.
+        XCTAssertEqual(registry.activeModifierFlags(), .maskAlternate)
+        XCTAssertEqual(DesktopActions.releaseAllHeldInputs(inputTracker: tracker, registry: registry, postEvents: false), 1)
+        XCTAssertEqual(registry.activeModifierFlags(), [])
+    }
+
     func testShowDesktopPrioritizesCoreDockSPIAndFallsBackToPublicAppKit() {
         defer {
             DesktopActions.ShowDesktopHooks.shared.spiOverride = nil

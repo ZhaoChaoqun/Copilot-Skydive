@@ -289,8 +289,8 @@ public struct SkydiveWireStreamParser: Sendable {
         let tailTokens = Array(tokens.dropFirst())
 
         switch verb {
-        case "click", "double_click", "right_click", "middle_click":
-            return parseClick(verb: verb, rawLine: cleaned, tailTokens: tailTokens)
+        case "click":
+            return parseClick(rawLine: cleaned, tailTokens: tailTokens)
 
         case "move":
             return parseMove(verb: verb, rawLine: cleaned, tailTokens: tailTokens)
@@ -407,53 +407,50 @@ public struct SkydiveWireStreamParser: Sendable {
 
     // MARK: - Verb translators
 
-    private static func parseClick(verb: String, rawLine: String, tailTokens: [Token]) -> SkydiveWireCommand? {
-        let parsed = splitFlags(tailTokens, recognizedKeys: [
-            "button", "count", "clicks", "mod", "mods", "modifiers", "x", "y", "label"
-        ])
+    private static func parseClick(rawLine: String, tailTokens: [Token]) -> SkydiveWireCommand? {
+        let parsed = splitFlags(tailTokens, recognizedKeys: ["x", "y", "label"])
         var args: [String: Any] = [:]
 
-        if verb == "double_click" {
-            args["count"] = 2
-        } else if verb == "right_click" {
-            args["button"] = "right"
-        } else if verb == "middle_click" {
-            args["button"] = "middle"
-        }
-
-        if let rawButton = parsed.flags["button"]?.lowercased(),
-           ["left", "right", "middle"].contains(rawButton) {
-            args["button"] = rawButton
-        }
         if let rawLabel = parsed.flags["label"], !rawLabel.isEmpty {
             args["label"] = rawLabel
-        }
-        if let rawCount = parsed.flags["count"] ?? parsed.flags["clicks"], let count = Int(rawCount) {
-            args["count"] = max(1, min(3, count))
-        }
-        if let rawMods = parsed.flags["mod"] ?? parsed.flags["mods"] ?? parsed.flags["modifiers"] {
-            let mods = parseModifierList(rawMods)
-            if !mods.isEmpty {
-                args["modifiers"] = mods
-            }
         }
         if let rawX = parsed.flags["x"], let rawY = parsed.flags["y"] {
             _ = assignCoordinateArgs(xToken: rawX, yToken: rawY, into: &args)
         }
 
         let pos = parsed.positionals
+        var trailingTokens: [Token] = []
         if args["x"] == nil {
-            if pos.count == 1, !pos[0].wasQuoted, let pair = parseCoordPairTokens(pos[0].text) {
-                _ = assignCoordinateArgs(xToken: pair.x, yToken: pair.y, into: &args)
-            } else if pos.count == 2, !pos[0].wasQuoted, !pos[1].wasQuoted {
-                _ = assignCoordinateArgs(xToken: pos[0].text, yToken: pos[1].text, into: &args)
+            if pos.count >= 2, !pos[0].wasQuoted, !pos[1].wasQuoted,
+               assignCoordinateArgs(xToken: pos[0].text, yToken: pos[1].text, into: &args) {
+                trailingTokens = Array(pos.dropFirst(2))
+            } else if pos.count >= 1, !pos[0].wasQuoted, let pair = parseCoordPairTokens(pos[0].text),
+                      assignCoordinateArgs(xToken: pair.x, yToken: pair.y, into: &args) {
+                trailingTokens = Array(pos.dropFirst(1))
+            }
+        } else {
+            trailingTokens = pos
+        }
+
+        for token in trailingTokens where !token.wasQuoted {
+            switch token.text.lowercased() {
+            case "left":
+                args["button"] = "left"
+            case "right":
+                args["button"] = "right"
+            case "middle":
+                args["button"] = "middle"
+            case "double":
+                args["count"] = 2
+            default:
+                break
             }
         }
 
         guard args["x"] != nil && args["y"] != nil else {
             return nil
         }
-        return makeTool(rawLine: rawLine, verb: verb, toolName: "click", args: args)
+        return makeTool(rawLine: rawLine, verb: "click", toolName: "click", args: args)
     }
 
     private static func parseMove(verb: String, rawLine: String, tailTokens: [Token]) -> SkydiveWireCommand? {
@@ -1640,12 +1637,6 @@ public struct SkydiveWireStreamParser: Sendable {
         return (x, y)
     }
 
-    private static func parseModifierList(_ raw: String) -> [String] {
-        raw.split(whereSeparator: { $0 == "+" || $0 == "," })
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
-            .filter { !$0.isEmpty }
-    }
-
     private static func parseBool(_ raw: String) -> Bool? {
         switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
         case "1", "true", "yes", "on": return true
@@ -1695,8 +1686,8 @@ public enum SkydiveWire {
         - Ex: Action `open_app "Calendar"` | Final `say "Done."` + `done`.
 
         VERBS (ALL coords = 1280x720 pixels x y; click/move take +dx -dy):
-        - click/double_click/right_click/move x y [button count mod] | drag x1 y1 x2 y2
-        - hold <key|mod|left|right|middle> [x y] | release [target]
+        - click x y [right|middle|double] | move x y | drag x1 y1 x2 y2
+        - hold <key|shift|cmd|opt|ctrl|left|right|middle> [x y] | release [target]
         - type "t" [submit] | type_submit "t" | press <k> [repeat] | hotkey <chord|show_desktop|mission_control|space_left|space_right|spotlight>
         - scroll dy=400 [dx at=x,y] (dy>0 down, dy<0 up) | open_app "App" | open_url "url" | focus_window "App" [title index] | wait <ms>
         - read_clipboard | recall_screen list|#<n>|last <n>m [q]

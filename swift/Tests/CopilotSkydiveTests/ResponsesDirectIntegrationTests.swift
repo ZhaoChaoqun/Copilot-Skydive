@@ -1132,8 +1132,8 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
                 deltas: [
                     "open_app \"Microsoft Teams\"\n",
                     "click 156 127\n",
-                    "double_click 200 200\n",
-                    "right_click 300 300\n",
+                    "click 200 200 double\n",
+                    "click 300 300 right\n",
                     "drag 100 100 200 200\n",
                     "scroll 0 -200\n"
                 ],
@@ -1221,7 +1221,7 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
         await fulfillment(of: [doneExp], timeout: 5.0)
 
         XCTAssertEqual(openedApps.get(), ["Microsoft Teams"])
-        XCTAssertEqual(clickCount.get(), 0, "Stale batched click/double_click/right_click after open_app must be dropped")
+        XCTAssertEqual(clickCount.get(), 0, "Stale batched click variants after open_app must be dropped")
         XCTAssertEqual(scrollCount.get(), 0, "Stale batched scroll after open_app must be dropped")
 
         let bodies = try await recorder.decodedBodies()

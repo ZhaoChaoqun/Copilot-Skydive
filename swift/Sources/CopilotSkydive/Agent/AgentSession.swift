@@ -376,11 +376,10 @@ public final class AgentSession {
     }
     public static let wireInteractiveUIActionTools: Set<String> = [
         "open_app", "open_url", "focus_window",
-        "click", "double_click", "right_click", "middle_click",
-        "type_text", "press_keys", "scroll", "drag", "move"
+        "click", "type_text", "press_keys", "scroll", "drag", "move"
     ]
     public static let wireCoordinateTargetTools: Set<String> = [
-        "click", "move", "double_click", "right_click", "middle_click", "drag", "scroll"
+        "click", "move", "drag", "scroll"
     ]
     public static func isCoordinateTargetingWireCommand(toolName: String, argumentsJSON: String) -> Bool {
         guard wireCoordinateTargetTools.contains(toolName) else { return false }
@@ -2524,9 +2523,10 @@ public final class AgentSession {
                 ]
 
             case "click":
-                let button = (args["button"] as? String) ?? "left"
-                let count = (args["count"] as? Int) ?? 1
-                let mods = (args["modifiers"] as? [String]) ?? []
+                let rawButton = ((args["button"] as? String) ?? "left").lowercased()
+                let button = ["left", "right", "middle"].contains(rawButton) ? rawButton : "left"
+                let count = max(1, min(2, (args["count"] as? Int) ?? 1))
+                let mods: [String] = []
 
                 guard let frame = await ensureFrame() else {
                     resultDict = ["ok": false, "error": "无可用屏幕帧"]
