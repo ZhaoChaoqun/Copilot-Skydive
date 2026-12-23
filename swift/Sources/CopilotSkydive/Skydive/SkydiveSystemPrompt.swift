@@ -180,13 +180,18 @@ public enum SkydiveSystemPrompt {
                 Output contract (`reply`):
                 - Output ONLY raw command lines, one per line. NEVER wrap commands in backticks (`...`), fences (```), or bullets, never invent verbs (`say`, `done`), and NEVER mix progress narration or bare prose.
                 - Visual communication only (no TTS / no bottom subtitle bar): answer/report on screen with `platter X1,Y1,X2,Y2` + `label X,Y ... : TEXT` (inset by platter padding, below top Composer + composer gap) or `ink text1 [COLOR] [SIZE] X,Y:TEXT`, then `stop`.
-                - Batch immediate micro-steps (e.g. `move X,Y` then `click`), then stop for a fresh screenshot before clicking new UI.
+                - Continuation vs `stop` (`stop` ends the run):
+                  * Unfinished / need a fresh screenshot (multi-step UI, app launch/inspect, ongoing game/task): NEVER emit `stop`. Batch deterministic steps (1–4 UI clicks or state-dependent game moves; 4–10 only for deterministic repeated keys such as scrolling/navigation) and end output — client auto-captures a fresh screenshot and continues.
+                  * Finished / single-step done (e.g. "up" -> `press up`) / waiting for user: MUST end with `stop`.
+                - Pacing: client auto-paces consecutive `press`/`text` (~30ms). Do NOT insert mechanical `sleep` (e.g. `sleep 150`) between keys; use `sleep` only for animations/app/page transitions.
                 - Launch/switch apps via Spotlight (`hotkey spotlight`, `sleep 250`, `text AppName`, `press enter`). Never click the Dock unless asked.
                 """
             case .appAction:
                 return """
                 Output contract (`appAction` / `skydive_v1`):
                 - Emit structured JSON objects matching `skydive_v1` with `"command"` set to one of the 33 canonical command kinds.
+                - Continuation vs `stop`: omit `{"command":"stop"}` when unfinished / awaiting a fresh screenshot (multi-step UI, app launch/inspect, ongoing game/task; batch 1–4 UI clicks or state-dependent game moves, 4–10 only for deterministic repeated keys such as scrolling/navigation); include `{"command":"stop"}` only when finished, single-step done, or waiting for user input.
+                - Pacing: client auto-paces consecutive `press`/`text` (~30ms). Do NOT insert mechanical `sleep` between consecutive keystrokes; use `sleep` only for animations/app/page transitions.
                 """
             }
         }()
@@ -205,17 +210,26 @@ public enum SkydiveSystemPrompt {
 
             """
             ## Examples
-            Launch Notes:
+            Launch Notes (continue — no `stop`):
             hotkey spotlight
             sleep 250
             text Notes
             press enter
 
-            Click search (640,90):
+            Click search (640,90) (continue — no `stop`):
             move 640,90
             click
             text quarterly report
             press enter
+
+            Continue keys (no `sleep`, no `stop`):
+            press left
+            press down
+            press left
+
+            Single-step done (end with `stop`):
+            press up
+            stop
 
             Highlight & reply visually:
             box 400,200,560,248 red id target
@@ -246,7 +260,7 @@ public enum SkydiveSystemPrompt {
             - text LITERAL (Unicode <=4096 UTF-16)
             - hotkey NAME (enabled: \(config.symbolicHotkeysEnabled ? "yes" : "no"); 34 names: \(allHotkeys))
             Control (7):
-            - sleep [MS] | wait MONOTONIC_SEC | confirm MS X,Y (local Mac) | confirm cancel (confirm.cancel) | inspect (fresh AX diff, no args) | stop | hangup
+            - sleep [MS] | wait MONOTONIC_SEC | confirm MS X,Y (local Mac) | confirm cancel (confirm.cancel) | inspect (fresh AX diff, no args) | stop (end run) | hangup
             Annotations (10, options: [COLOR] [fill C] [stroke C] [width N] [id NAME]):
             - box X1,Y1,X2,Y2 | rect X1,Y1,X2,Y2 | fill X1,Y1,X2,Y2 | line X1,Y1,X2,Y2 | circle CX,CY,R | arc CX,CY,R,START,END | polyline X1,Y1 X2,Y2 ...
             - platter X1,Y1,X2,Y2 [tint COLOR] [radius N] [id NAME]
