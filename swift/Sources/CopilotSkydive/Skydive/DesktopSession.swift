@@ -427,6 +427,12 @@ public final class DesktopSession {
     /// deterministically before frame capture. When `nil`, live captures query
     /// `ScreenCaptureManager.shared.activeDisplayBounds().displayID` (skipped for synthetic test overrides).
     public var physicalCursorDisplayProvider: (() -> CGDirectDisplayID)?
+    /// Optional test hook overriding `VirtualInput.currentCursor()` in live OS event mode
+    /// so relative-move cursor precedence can be verified deterministically without moving the real cursor.
+    internal var liveCursorProvider: (() -> CGPoint)?
+    /// Optional test hook intercepting the final `commandExecutor.execute(_:)` dispatch so tests
+    /// exercising `postEvents == true` validation never emit real OS mouse/keyboard events.
+    internal var executeCommandOverrideForTesting: ((SkydiveAppEvent.Command) async throws -> DesktopInput.CompletedCommand)?
 
     private struct DisplayTopologyEntry: Equatable {
         let displayID: CGDirectDisplayID
@@ -1819,13 +1825,12 @@ public final class DesktopSession {
                 let space = lastCapturedGeometry.map(DisplayCoordinateSpace.init(geometry:)) ?? commandExecutor.coordinateSpace
                 let activeBounds = space.screenBounds.standardized
                 let currentCursor: CGPoint = {
-                    if let last = lastPointerScreenPoint {
-                        return last
+                    if commandExecutor.settings.postEvents,
+                       env.moveAction == nil,
+                       env.moveActionWithSpeed == nil {
+                        return liveCursorProvider?() ?? VirtualInput.currentCursor()
                     }
-                    if commandExecutor.settings.postEvents {
-                        return VirtualInput.currentCursor()
-                    }
-                    return commandExecutor.state.cursorPosition
+                    return lastPointerScreenPoint ?? commandExecutor.state.cursorPosition
                 }()
                 let spec = pt.toCoordinateSpec()
                 let rawX: Double
@@ -1997,6 +2002,9 @@ public final class DesktopSession {
             return DesktopInput.CompletedCommand(command: effectiveCommand, summary: "Scrolled dy=\(dy), dx=\(dx).")
         }
 
+        if let executeOverride = executeCommandOverrideForTesting {
+            return try await executeOverride(effectiveCommand)
+        }
         return try await commandExecutor.execute(effectiveCommand)
     }
 

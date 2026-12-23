@@ -392,4 +392,103 @@ final class Issue5MultiDisplayFenceTests: XCTestCase {
         XCTAssertFalse(session.multiDisplayCoordinator.snapshot().holdingDisplaySwitchFrames)
         XCTAssertEqual(session.multiDisplayCoordinator.snapshot().activeDisplayID, secondaryID)
     }
+
+    @MainActor
+    func testLiveRelativeMovePrefersLiveCursorOverStaleCachedPointerAfterPhysicalCrossing() async throws {
+        let (state, cleanup) = try makeIsolatedState()
+        defer { cleanup() }
+        state.singleDisplayMode = false
+        state.followsDisplays = true
+
+        let mainID = CGMainDisplayID()
+        let secondaryID = mainID &+ 100
+        let display1Rect = CGRect(x: 0, y: 0, width: 1512, height: 982)
+        let display2Rect = CGRect(x: 1512, y: 0, width: 1920, height: 1080)
+        let displays = [
+            DisplayDescriptor(displayID: mainID, bounds: display1Rect, backingScaleFactor: 2.0, isMain: true, name: "Built-in"),
+            DisplayDescriptor(displayID: secondaryID, bounds: display2Rect, backingScaleFactor: 2.0, isMain: false, name: "External")
+        ]
+
+        let frame1 = try makeDisplayFrame(displayID: mainID, screenRect: display1Rect, fillRed: 0.1)
+        let frame2 = try makeDisplayFrame(displayID: secondaryID, screenRect: display2Rect, fillRed: 0.8)
+        let nextFrameBox = SharedLockedBox<CapturedFrame>(frame1)
+        let physicalDisplayBox = SharedLockedBox<CGDirectDisplayID>(mainID)
+        let liveCursorBox = SharedLockedBox<CGPoint>(CGPoint(x: 400, y: 300))
+
+        // No moveAction / moveActionWithSpeed hooks — exercises live OS cursor precedence path.
+        let env = DesktopEnvironment(captureFrame: { _ in nextFrameBox.value })
+        let session = DesktopSession(state: state, environment: env)
+        session.onlineDisplaysProvider = { displays }
+        session.physicalCursorDisplayProvider = { physicalDisplayBox.value }
+        session.liveCursorProvider = { liveCursorBox.value }
+
+        // 1. Capture Display 1 and execute a programmatic absolute move so `lastPointerScreenPoint` caches Display 1.
+        _ = await session.captureLatestFrameForTesting(forceFresh: true)
+        _ = try await session.executeSingleCommandForTesting(
+            SkydiveAppEvent.Command(
+                kind: .move,
+                point: SkydiveAppEvent.Point(x: 400, y: 300, relativeX: false, relativeY: false)
+            )
+        )
+        let cachedOnDisplay1 = await waitUntil {
+            await MainActor.run {
+                guard let pt = session.lastPointerScreenPoint else { return false }
+                return display1Rect.contains(pt)
+            }
+        }
+        XCTAssertTrue(cachedOnDisplay1, "Precondition: lastPointerScreenPoint must hold stale Display 1 coordinates")
+
+        // 2. User physically moves mouse to Display 2; capture switches active display to Display 2.
+        physicalDisplayBox.value = secondaryID
+        liveCursorBox.value = CGPoint(x: 2000, y: 500)
+        nextFrameBox.value = frame2
+        _ = await session.captureLatestFrameForTesting(forceFresh: true)
+        XCTAssertEqual(state.activeCapturedDisplayID, secondaryID)
+        XCTAssertTrue(
+            display1Rect.contains(try XCTUnwrap(session.lastPointerScreenPoint)),
+            "Precondition: lastPointerScreenPoint still holds stale Display 1 coordinates"
+        )
+
+        // 3. Enable live OS event mode (`postEvents == true`) while intercepting final executor dispatch
+        //    so real OS cursor events are never posted during the test.
+        var liveSettings = session.commandExecutor.settings
+        liveSettings.postEvents = true
+        session.commandExecutor.updateSettings(liveSettings)
+
+        var executedLiveCommands: [SkydiveAppEvent.Command] = []
+        session.executeCommandOverrideForTesting = { cmd in
+            executedLiveCommands.append(cmd)
+            return DesktopInput.CompletedCommand(command: cmd, summary: "Executed live \(cmd.kind.rawValue).")
+        }
+
+        // Valid relative move +30,+20 on Display 2 must succeed using the live Display 2 cursor.
+        let relMove = SkydiveAppEvent.Command(
+            kind: .move,
+            point: SkydiveAppEvent.Point(x: 30, y: 20, relativeX: true, relativeY: true)
+        )
+        let completed = try await session.executeSingleCommandForTesting(relMove)
+        XCTAssertEqual(completed.command.kind, .move)
+        XCTAssertEqual(executedLiveCommands.count, 1)
+
+        // 4. Negative check: if live cursor actually sits outside Display 2, relative move is still rejected.
+        liveCursorBox.value = CGPoint(x: 400, y: 300)
+        do {
+            _ = try await session.executeSingleCommandForTesting(relMove)
+            XCTFail("Expected pointerOutsideActiveDisplay when live cursor is outside active Display 2")
+        } catch let err as DesktopControlError {
+            XCTAssertEqual(err, .pointerOutsideActiveDisplay)
+        }
+        XCTAssertEqual(executedLiveCommands.count, 1)
+
+        // 5. Synthetic mode (`postEvents == false`) falls back to cached `lastPointerScreenPoint` (Display 1).
+        liveCursorBox.value = CGPoint(x: 2000, y: 500)
+        liveSettings.postEvents = false
+        session.commandExecutor.updateSettings(liveSettings)
+        do {
+            _ = try await session.executeSingleCommandForTesting(relMove)
+            XCTFail("Expected synthetic mode (postEvents == false) to fall back to stale Display 1 lastPointerScreenPoint")
+        } catch let err as DesktopControlError {
+            XCTAssertEqual(err, .pointerOutsideActiveDisplay)
+        }
+    }
 }
