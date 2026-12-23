@@ -90,6 +90,7 @@ public enum SkydiveSystemPrompt {
         public let composerPictureRect: CGRect?
         public let multiDisplaySummary: String?
         public var inputSource: String?
+        public let interruptedActionsSummary: String?
 
         public init(
             dateString: String,
@@ -111,7 +112,8 @@ public enum SkydiveSystemPrompt {
             displayPointsPerPixel: Double? = nil,
             composerPictureRect: CGRect? = nil,
             multiDisplaySummary: String? = nil,
-            inputSource: String? = nil
+            inputSource: String? = nil,
+            interruptedActionsSummary: String? = nil
         ) {
             self.dateString = dateString
             self.timeString = timeString
@@ -133,6 +135,7 @@ public enum SkydiveSystemPrompt {
             self.composerPictureRect = composerPictureRect
             self.multiDisplaySummary = multiDisplaySummary
             self.inputSource = inputSource
+            self.interruptedActionsSummary = interruptedActionsSummary
         }
     }
 
@@ -189,6 +192,7 @@ public enum SkydiveSystemPrompt {
                   * Finished / single-step done (e.g. "up" -> `press up`) / waiting for user: MUST end with `stop`.
                 - Pacing: client auto-paces consecutive `press`/`text` (~30ms). Do NOT insert mechanical `sleep` (e.g. `sleep 150`) between keys; use `sleep` only for animations/app/page transitions.
                 - Launch/switch apps via Spotlight (`hotkey spotlight`, `sleep 250`, `text AppName`, `press enter`). Never click the Dock unless asked.
+                - App boundaries & dialogs: after launching/switching an app via Spotlight (`hotkey spotlight` -> `text AppName` -> `press enter`) or clicking a button that may open a confirmation dialog/modal, do NOT blindly batch in-app shortcuts/URLs across the app boundary and do NOT emit `stop` until a fresh screenshot confirms the app or dialog state.
                 """
             case .appAction:
                 return """
@@ -196,6 +200,7 @@ public enum SkydiveSystemPrompt {
                 - Emit structured JSON objects matching `skydive_v1` with `"command"` set to one of the 32 canonical command kinds.
                 - Continuation vs `stop`: omit `{"command":"stop"}` when unfinished / awaiting a fresh screenshot (multi-step UI, app launch/inspect, ongoing game/task; batch 1–4 UI clicks or state-dependent game moves, 4–10 only for deterministic repeated keys such as scrolling/navigation); include `{"command":"stop"}` only when finished, single-step done, or waiting for user input.
                 - Pacing: client auto-paces consecutive `press`/`text` (~30ms). Do NOT insert mechanical `sleep` between consecutive keystrokes; use `sleep` only for animations/app/page transitions.
+                - App boundaries & dialogs: after launching/switching an app via Spotlight (`hotkey` `spotlight` -> `text` -> `press` `enter`) or clicking a button that may open a confirmation dialog/modal, do NOT blindly batch in-app shortcuts/URLs across the app boundary and do NOT emit `{"command":"stop"}` until a fresh screenshot confirms the app or dialog state.
                 """
             }
         }()
@@ -346,6 +351,10 @@ public enum SkydiveSystemPrompt {
             buttons: state.heldMouseButtons
         )
         lines.append("Held inputs: \(heldSummary)")
+
+        if let interrupted = state.interruptedActionsSummary, !interrupted.isEmpty {
+            lines.append("Interrupted prior turn executed: \(interrupted)")
+        }
 
         if !state.confirmedCommands.isEmpty {
             lines.append("Confirmed commands: \(state.confirmedCommands.joined(separator: "; "))")
