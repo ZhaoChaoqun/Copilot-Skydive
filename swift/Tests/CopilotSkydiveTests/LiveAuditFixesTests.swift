@@ -496,6 +496,49 @@ final class LiveAuditFixesTests: XCTestCase {
         XCTAssertTrue(prompt.contains("freehand sketches and drawings"))
     }
 
+    func testSystemPromptDisambiguatesStopContractAndKeystrokePacing() {
+        let prompt = SkydiveSystemPrompt.buildSessionPrompt(
+            config: SkydiveSystemPrompt.SessionConfiguration(
+                commandFormat: .reply,
+                pictureWidth: 1280,
+                pictureHeight: 800
+            )
+        )
+        XCTAssertFalse(
+            prompt.lowercased().contains("stop for a fresh screenshot"),
+            "Prompt must not use ambiguous 'stop for a fresh screenshot' phrasing that collides with literal `stop`"
+        )
+        XCTAssertTrue(prompt.contains("app launch/inspect"))
+        XCTAssertTrue(prompt.contains("NEVER emit `stop`"))
+        XCTAssertTrue(prompt.contains("MUST end with `stop`"))
+        XCTAssertTrue(prompt.contains("1–4 UI clicks or state-dependent game moves"))
+        XCTAssertTrue(prompt.contains("4–10 only for deterministic repeated keys"))
+        XCTAssertTrue(prompt.contains("~30ms"))
+        XCTAssertTrue(prompt.contains("Do NOT insert mechanical `sleep`"))
+
+        // High-value few-shot examples remain intact
+        XCTAssertTrue(prompt.contains("hotkey spotlight"))
+        XCTAssertTrue(prompt.contains("box 400,200,560,248 red id target"))
+        XCTAssertTrue(prompt.contains("ink text1 cyan"))
+        XCTAssertTrue(prompt.contains("X,Y:TEXT"))
+
+        // `.appAction` (`skydive_v1`) carries matching binary stop continuation and pacing rules
+        let appActionPrompt = SkydiveSystemPrompt.buildSessionPrompt(
+            config: SkydiveSystemPrompt.SessionConfiguration(
+                commandFormat: .appAction,
+                pictureWidth: 1280,
+                pictureHeight: 800
+            )
+        )
+        XCTAssertTrue(appActionPrompt.contains(#"omit `{"command":"stop"}`"#))
+        XCTAssertTrue(appActionPrompt.contains(#"include `{"command":"stop"}`"#))
+        XCTAssertTrue(appActionPrompt.contains("app launch/inspect"))
+        XCTAssertTrue(appActionPrompt.contains("1–4 UI clicks or state-dependent game moves"))
+        XCTAssertTrue(appActionPrompt.contains("4–10 only for deterministic repeated keys"))
+        XCTAssertTrue(appActionPrompt.contains("~30ms"))
+        XCTAssertTrue(appActionPrompt.contains("Do NOT insert mechanical `sleep`"))
+    }
+
     @MainActor
     func testBargeInSubmitPromptEmitsInterruptedTurnEnd() async throws {
         let tmpDir = FileManager.default.temporaryDirectory
