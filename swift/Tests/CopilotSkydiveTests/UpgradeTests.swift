@@ -374,7 +374,7 @@ final class UpgradeTests: XCTestCase {
 
     func testCanonicalSystemPromptAndReplyParserDefaults() {
         let prompt = SkydiveSystemPrompt.buildSessionPrompt()
-        XCTAssertTrue(prompt.contains("33-command desktop protocol"))
+        XCTAssertTrue(prompt.contains("32-command desktop protocol"))
         XCTAssertTrue(prompt.contains("Use release before text when any keys or modifiers are held."))
 
         // Pure-vision reply move + decoupled click supports pixel and normalized coordinates

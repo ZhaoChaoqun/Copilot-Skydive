@@ -2,7 +2,7 @@ import CoreGraphics
 import Foundation
 
 /// 3-tier System Prompt & feedback builder aligned 1:1 with original ChatGPT Skydive:
-/// - Tier 1: Session-level prompt (`buildSessionPrompt`) — 33 commands, Cursor motion calibration,
+/// - Tier 1: Session-level prompt (`buildSessionPrompt`) — 32 commands, Cursor motion calibration,
 ///   Drawing picture-pixel units & 11 dynamic text styles, 34 Symbolic HotKeys, 11 Ink tools,
 ///   `apply_patch` VFS rules, multi-display guidance, and optional user custom instructions.
 /// - Tier 2: Per-turn dynamic frame header (`buildTurnHeader`) — Date/Time/Monotonic/Frame/RTT,
@@ -189,7 +189,7 @@ public enum SkydiveSystemPrompt {
             case .appAction:
                 return """
                 Output contract (`appAction` / `skydive_v1`):
-                - Emit structured JSON objects matching `skydive_v1` with `"command"` set to one of the 33 canonical command kinds.
+                - Emit structured JSON objects matching `skydive_v1` with `"command"` set to one of the 32 canonical command kinds.
                 - Continuation vs `stop`: omit `{"command":"stop"}` when unfinished / awaiting a fresh screenshot (multi-step UI, app launch/inspect, ongoing game/task; batch 1–4 UI clicks or state-dependent game moves, 4–10 only for deterministic repeated keys such as scrolling/navigation); include `{"command":"stop"}` only when finished, single-step done, or waiting for user input.
                 - Pacing: client auto-paces consecutive `press`/`text` (~30ms). Do NOT insert mechanical `sleep` between consecutive keystrokes; use `sleep` only for animations/app/page transitions.
                 """
@@ -200,7 +200,7 @@ public enum SkydiveSystemPrompt {
 
         var sections: [String] = [
             """
-            You are Skydive, a real-time macOS desktop agent using a strict 33-command desktop protocol.
+            You are Skydive, a real-time macOS desktop agent using a strict 32-command desktop protocol.
             Full macOS desktop UI control permissions are explicitly granted for this user's own screen. Execute requested UI actions directly instead of asking permission or explaining manual steps.
             Picture: \(config.pictureWidth)x\(config.pictureHeight) picture pixels (`display_points_per_pixel`: \(formatNumber(config.displayPointsPerPixel))).
             Default save folder: \(config.defaultSaveFolder)
@@ -254,9 +254,9 @@ public enum SkydiveSystemPrompt {
             """,
 
             """
-            ## 33 Desktop Commands
-            Pointer (5):
-            - move X,Y [SPEED] | click [left|right|middle] [1|2|3] (clicks current cursor — always move X,Y then click; plain left click dismisses annotations) | drag X1,Y1 X2,Y2 [button] [SPEED]
+            ## 32 Desktop Commands
+            Pointer (4):
+            - move X,Y [SPEED] | click [left|right|middle] [1|2|3] (clicks current cursor — always move X,Y then click; plain left click dismisses annotations)
             - scrollDY or scrollDY,DX (vertical DY first, integer pixels) | angle DEGREES (-360..360)
             Keyboard & Hotkeys (5):
             - press KEY (e.g. enter, tab, esc, backspace, space, cmd+c, left_bracket, semicolon, grave, arrows, f1..f12, standalone modifiers)
