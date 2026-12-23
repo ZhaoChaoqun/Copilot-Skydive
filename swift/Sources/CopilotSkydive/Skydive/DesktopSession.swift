@@ -507,6 +507,7 @@ public final class DesktopSession {
     private var latestFrame: CapturedFrame?
     private var latestBackdropImage: CGImage?
     private var resolvedInkTextContrastByID: [UUID: (color: String?, backgroundColor: String?)] = [:]
+    private var inkTextAttachedPIDByID: [UUID: pid_t] = [:]
     internal private(set) var prewarmedFrame: CapturedFrame?
     private var currentTurnInputSource: String?
     private var pendingDisplayNotices: [String] = []
@@ -812,7 +813,22 @@ public final class DesktopSession {
 
         delegates.onLeftClickDismissAnnotation = { [weak self] point in
             guard let self else { return false }
-            let dismissed = self.drawingOverlay.dismissAnnotationAt(point: point, target: .desktop)
+            let picPoint = CoordinateResolver.cgPointToFramePixel(point, in: self.commandExecutor.coordinateSpace)
+            let activeCanvases = self.canvasWindows.listCanvases()
+            if let dismissedInkText = self.inkLayer.dismissTextAt(
+                point: picPoint,
+                excluding: { entry in
+                    activeCanvases.contains { $0.frame.contains(entry.anchor) }
+                }
+            ) {
+                Task { @MainActor [weak self] in
+                    self?.resolvedInkTextContrastByID.removeValue(forKey: dismissedInkText.id)
+                    self?.inkTextAttachedPIDByID.removeValue(forKey: dismissedInkText.id)
+                    self?.syncInkLayerToAppState()
+                }
+                return true
+            }
+            let dismissed = self.drawingOverlay.dismissAnnotationAt(point: picPoint, target: .desktop)
             if dismissed {
                 Task { @MainActor [weak self] in
                     self?.syncDrawingOverlayToAppState()
@@ -840,6 +856,7 @@ public final class DesktopSession {
             Task { @MainActor [weak self] in
                 if clearedDesktopInk {
                     self?.resolvedInkTextContrastByID.removeAll()
+                    self?.inkTextAttachedPIDByID.removeAll()
                 }
                 self?.syncDrawingOverlayToAppState()
             }
@@ -1134,6 +1151,7 @@ public final class DesktopSession {
         isVoiceLiveActive = false
         state.isVoiceActive = false
         state.isMuted = false
+        clearDesktopInkTexts()
         if !hasActiveTurn {
             state.phase = .idle
             state.statusText = "就绪 · \(config.voiceHotkeyDisplayLabel) 唤醒"
@@ -1203,6 +1221,7 @@ public final class DesktopSession {
         state.streamingAnswerIsProse = false
         state.currentTurnHasFormalVisualAnswer = false
         state.requestNarrationInterrupt(source == "voice" ? .newVoiceTurn : .newTask)
+        clearDesktopInkTexts()
         state.liveTranscript = trimmed
         state.phase = .thinking
         state.statusText = "正在观察屏幕…"
@@ -1271,6 +1290,7 @@ public final class DesktopSession {
         latestFrame = nil
         latestBackdropImage = nil
         resolvedInkTextContrastByID.removeAll()
+        inkTextAttachedPIDByID.removeAll()
         prewarmedFrame = nil
         currentTurnInputSource = nil
         lastCapturedGeometry = nil
@@ -3058,6 +3078,50 @@ public final class DesktopSession {
         return (raw.isFinite && raw > 0.1) ? raw : 1.0
     }
 
+    private func resolveDesktopAttachmentPID() -> pid_t? {
+        if env.frontmostAppProvider != nil || env.frontmostApp != nil {
+            let identity = currentFrontmostIdentity()
+            guard identity.pid > 0,
+                  !ExternalAppTracker.shared.isSelfApp(
+                      pid: identity.pid,
+                      bundleID: identity.bundleID,
+                      name: identity.name
+                  ) else {
+                return nil
+            }
+            return identity.pid
+        }
+        if let active = state.activeExternalAppPID, active > 0,
+           !ExternalAppTracker.shared.isSelfApp(pid: active) {
+            return active
+        }
+        let front = currentFrontmostIdentity()
+        guard front.pid > 0,
+              !ExternalAppTracker.shared.isSelfApp(
+                  pid: front.pid,
+                  bundleID: front.bundleID,
+                  name: front.name
+              ) else {
+            return nil
+        }
+        return front.pid
+    }
+
+    /// Clears stale desktop-scoped `ink text1` entries on the active display while preserving
+    /// non-text ink strokes and `ink text1` entries anchored inside open floating canvases.
+    private func clearDesktopInkTexts() {
+        let activeCanvases = canvasWindows.listCanvases()
+        let removed = inkLayer.clearTexts { entry in
+            activeCanvases.contains { $0.frame.contains(entry.anchor) }
+        }
+        guard !removed.isEmpty else { return }
+        for entry in removed {
+            resolvedInkTextContrastByID.removeValue(forKey: entry.id)
+            inkTextAttachedPIDByID.removeValue(forKey: entry.id)
+        }
+        syncInkLayerToAppState()
+    }
+
     private func syncInkLayerToAppState() {
         let space = commandExecutor.coordinateSpace
         let ptScale = Self.pictureToPointScale(in: space)
@@ -3120,6 +3184,9 @@ public final class DesktopSession {
         if !resolvedInkTextContrastByID.isEmpty {
             resolvedInkTextContrastByID = resolvedInkTextContrastByID.filter { liveTextUUIDs.contains($0.key) }
         }
+        if !inkTextAttachedPIDByID.isEmpty {
+            inkTextAttachedPIDByID = inkTextAttachedPIDByID.filter { liveTextUUIDs.contains($0.key) }
+        }
         state.floatingLabels.removeAll { label in
             label.id.hasPrefix("ink_text_") && !liveTextIDs.contains(label.id)
         }
@@ -3154,6 +3221,18 @@ public final class DesktopSession {
                 }
                 resolvedContrast = computed
             }
+            let resolvedAttachedPID: pid_t?
+            if targetCanvas != nil {
+                resolvedAttachedPID = nil
+            } else if let cachedPID = inkTextAttachedPIDByID[entry.id] {
+                resolvedAttachedPID = cachedPID
+            } else {
+                let pid = resolveDesktopAttachmentPID()
+                if let pid {
+                    inkTextAttachedPIDByID[entry.id] = pid
+                }
+                resolvedAttachedPID = pid
+            }
             state.upsertFloatingLabel(
                 id: idKey,
                 text: entry.text,
@@ -3168,6 +3247,7 @@ public final class DesktopSession {
                 backgroundColor: resolvedContrast.backgroundColor,
                 anchorTopLeft: true,
                 canvasID: targetCanvas?.id,
+                attachedAppPID: resolvedAttachedPID,
                 displayID: (targetCanvas == nil && activeDisplayID != 0) ? activeDisplayID : nil
             )
         }
