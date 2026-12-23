@@ -1786,6 +1786,8 @@ public final class AppState: ObservableObject {
     public var onReleaseFocus: (() -> Void)?
     public var onDismissOverlay: (() -> Void)?
     public var onFloatingLabelDismissed: ((String) -> Void)?
+    public var onGlassPlatterDismissed: ((_ platterID: String, _ removedLabelIDs: [String]) -> Void)?
+    public var onGlassPlatterMoved: ((_ platterID: String, _ newScreenRect: CGRect, _ movedLabels: [(id: String, x: Double, y: Double)]) -> Void)?
     public var onOpenNotes: (() -> Void)?
     public var onOpenPermissions: (() -> Void)?
     public var onQuit: (() -> Void)?
@@ -2488,6 +2490,7 @@ public final class AppState: ObservableObject {
         updated.screenRect.origin = origin
         glassPlatters[idx] = updated
 
+        var movedLabels: [(id: String, x: Double, y: Double)] = []
         if updated.canvasID == nil,
            let bounds = desktopBounds,
            bounds.width > 1, bounds.height > 1 {
@@ -2500,8 +2503,12 @@ public final class AppState: ObservableObject {
                 if hitRect.contains(CGPoint(x: lx, y: ly)) {
                     floatingLabels[i].x = min(1.0, max(0.0, floatingLabels[i].x + dxNorm))
                     floatingLabels[i].y = min(1.0, max(0.0, floatingLabels[i].y + dyNorm))
+                    movedLabels.append((id: floatingLabels[i].id, x: floatingLabels[i].x, y: floatingLabels[i].y))
                 }
             }
+        }
+        if updated.canvasID == nil {
+            onGlassPlatterMoved?(normalizedID, updated.screenRect, movedLabels)
         }
     }
 
@@ -2514,6 +2521,8 @@ public final class AppState: ObservableObject {
             .map(\.screenRect)
         let before = glassPlatters.count
         glassPlatters.removeAll { $0.id == normalizedID }
+        let didRemove = (glassPlatters.count != before)
+        var removedLabelIDs: [String] = []
         if !removedRects.isEmpty,
            let bounds = desktopBounds,
            bounds.width > 1, bounds.height > 1 {
@@ -2523,10 +2532,17 @@ public final class AppState: ObservableObject {
                     x: bounds.minX + CGFloat(label.x) * bounds.width,
                     y: bounds.minY + CGFloat(label.y) * bounds.height
                 )
-                return removedRects.contains { $0.insetBy(dx: -4, dy: -4).contains(pt) }
+                let enclosed = removedRects.contains { $0.insetBy(dx: -4, dy: -4).contains(pt) }
+                if enclosed {
+                    removedLabelIDs.append(label.id)
+                }
+                return enclosed
             }
         }
-        return glassPlatters.count != before
+        if didRemove {
+            onGlassPlatterDismissed?(normalizedID, removedLabelIDs)
+        }
+        return didRemove
     }
 
     public func clearGlassPlatters(canvasID: String? = nil) {

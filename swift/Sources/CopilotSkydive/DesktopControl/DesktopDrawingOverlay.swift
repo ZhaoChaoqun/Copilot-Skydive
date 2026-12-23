@@ -466,6 +466,76 @@ public final class DesktopDrawingOverlay: @unchecked Sendable {
         }
     }
 
+    /// Updates the picture-space `rect` of a matching `.platter` drawing (case-insensitive ID),
+    /// searching the active desktop/display target first before falling back to other targets.
+    @discardableResult
+    public func updatePlatterRect(id rawID: String, rect: CGRect) -> Bool {
+        let normalized = rawID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !normalized.isEmpty,
+              rect.origin.x.isFinite, rect.origin.y.isFinite,
+              rect.width.isFinite, rect.height.isFinite,
+              rect.width > 0, rect.height > 0 else {
+            return false
+        }
+        return lock.withLock {
+            func updateInTarget(_ key: Target) -> Bool {
+                guard var list = nodesByTarget[key], !list.isEmpty else { return false }
+                guard let idx = list.firstIndex(where: { $0.drawing.id == normalized && $0.drawing.kind == .platter }) else {
+                    return false
+                }
+                list[idx].drawing.rect = rect
+                nodesByTarget[key] = list
+                return true
+            }
+            let activeTarget = resolveTargetLocked(.desktop)
+            if updateInTarget(activeTarget) {
+                return true
+            }
+            for key in Array(nodesByTarget.keys) where key != activeTarget {
+                if updateInTarget(key) {
+                    return true
+                }
+            }
+            return false
+        }
+    }
+
+    /// Updates the picture-space origin of a matching `.label` drawing (case-insensitive ID),
+    /// searching the active desktop/display target first before falling back to other targets.
+    @discardableResult
+    public func updateLabelOrigin(id rawID: String, origin: CGPoint) -> Bool {
+        let normalized = rawID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !normalized.isEmpty, origin.x.isFinite, origin.y.isFinite else {
+            return false
+        }
+        return lock.withLock {
+            func updateInTarget(_ key: Target) -> Bool {
+                guard var list = nodesByTarget[key], !list.isEmpty else { return false }
+                guard let idx = list.firstIndex(where: { $0.drawing.id == normalized && $0.drawing.kind == .label }) else {
+                    return false
+                }
+                if var existingRect = list[idx].drawing.rect {
+                    existingRect.origin = origin
+                    list[idx].drawing.rect = existingRect
+                } else {
+                    list[idx].drawing.rect = CGRect(origin: origin, size: CGSize(width: 60, height: 24))
+                }
+                nodesByTarget[key] = list
+                return true
+            }
+            let activeTarget = resolveTargetLocked(.desktop)
+            if updateInTarget(activeTarget) {
+                return true
+            }
+            for key in Array(nodesByTarget.keys) where key != activeTarget {
+                if updateInTarget(key) {
+                    return true
+                }
+            }
+            return false
+        }
+    }
+
     @discardableResult
     public func hitTestDismiss(at point: CGPoint, target: Target = .desktop) -> Bool {
         dismissAnnotationAt(point: point, target: target)
