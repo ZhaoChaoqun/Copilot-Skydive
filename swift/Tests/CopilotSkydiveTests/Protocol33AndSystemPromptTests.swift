@@ -417,6 +417,30 @@ final class Protocol33AndSystemPromptTests: XCTestCase {
         XCTAssertTrue(fastPrompt.contains("preset=`fast` (instant jump"))
     }
 
+    func testTier1SessionPromptIncludesAppAgnosticPinyinContactSearchFallback() {
+        let expectedRule = #"When searching for a person or contact by a Chinese/non-Latin name returns no results, retry with romanized Pinyin (e.g., "Given Family" or "Family Given")."#
+        let disallowedAppNames = ["Teams", "Slack", "Outlook", "WeChat", "Messages", "WhatsApp"]
+
+        for format in [SkydiveSystemPrompt.CommandFormat.reply, .appAction] {
+            let prompt = SkydiveSystemPrompt.buildSessionPrompt(
+                config: SkydiveSystemPrompt.SessionConfiguration(commandFormat: format)
+            )
+            XCTAssertTrue(
+                prompt.contains(expectedRule),
+                "Expected Pinyin contact search fallback rule in \(format.rawValue) Tier-1 session prompt"
+            )
+            let occurrences = prompt.components(separatedBy: expectedRule).count - 1
+            XCTAssertEqual(occurrences, 1, "Fallback rule should appear once without duplication in \(format.rawValue) prompt")
+
+            for appName in disallowedAppNames {
+                XCTAssertFalse(
+                    prompt.localizedCaseInsensitiveContains(appName),
+                    "Tier-1 session prompt (\(format.rawValue)) should remain app-agnostic and not hardcode \(appName)"
+                )
+            }
+        }
+    }
+
     // MARK: - 5. Tier 2 `SkydiveSystemPrompt.buildTurnHeader`
 
     func testTier2TurnHeaderFormattingAllFieldsAndEmptyHeldState() {
