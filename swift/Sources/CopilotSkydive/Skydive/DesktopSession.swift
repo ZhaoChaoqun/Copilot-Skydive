@@ -874,7 +874,8 @@ public final class DesktopSession {
 
         delegates.onInkCommand = { [weak self] ink in
             guard let self else { return "Ink layer unavailable." }
-            let summary = try self.inkLayer.execute(ink)
+            let canvasFrames = self.canvasWindows.listCanvases().map(\.frame)
+            let summary = try self.inkLayer.execute(ink, canvasFrames: canvasFrames)
             Task { @MainActor [weak self] in
                 self?.syncInkLayerToAppState()
             }
@@ -3107,11 +3108,11 @@ public final class DesktopSession {
         return front.pid
     }
 
-    /// Clears stale desktop-scoped `ink text1` entries on the active display while preserving
+    /// Clears stale desktop-scoped `ink text1` entries across all displays while preserving
     /// non-text ink strokes and `ink text1` entries anchored inside open floating canvases.
     private func clearDesktopInkTexts() {
         let activeCanvases = canvasWindows.listCanvases()
-        let removed = inkLayer.clearTexts { entry in
+        let removed = inkLayer.clearTexts(allDisplays: true) { entry in
             activeCanvases.contains { $0.frame.contains(entry.anchor) }
         }
         guard !removed.isEmpty else { return }

@@ -508,4 +508,152 @@ final class Issue16InkTextAutoClearTests: XCTestCase {
         XCTAssertFalse(missResult.dismissedAnnotation)
         XCTAssertTrue(session.inkLayer.texts.contains(where: { $0.text == "Other Pill" }))
     }
+
+    // MARK: - 6. Multi-Display Cross-Display Cleanup & Canvas Overlap Isolation
+
+    @MainActor
+    func testMultiDisplayClearDesktopInkTextsPreventsDisplay1ResurrectionAfterSwitchingToDisplay2() async throws {
+        let state = AppState()
+        let frame = try makeFrame()
+        let cfg = EnvConfig(values: [:])
+        var env = DesktopEnvironment.live
+        env.captureFrame = { _ in frame }
+        env.audioStart = {}
+        env.postActionSleep = { _ in }
+
+        let session = DesktopSession(
+            state: state,
+            config: cfg,
+            realtime: StubTransport(),
+            audio: AudioCaptureEngine(),
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+            actionGate: ActionGate(),
+            environment: env
+        )
+        session.commandExecutor.updateCoordinateSpace(DisplayCoordinateSpace(geometry: frame.geometry))
+        session.inkLayer.pictureSize = CGSize(width: 1280, height: 800)
+        let bounds = DesktopCommandSyntax.PictureBounds(width: 1280, height: 800)
+
+        let display1: CGDirectDisplayID = 101
+        let display2: CGDirectDisplayID = 202
+
+        // Display 1: draw a pen stroke, a desktop ink text1, and a canvas-scoped ink text1.
+        session.inkLayer.setActiveDisplay(display1)
+        session.drawingOverlay.setActiveDisplay(display1)
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine(#"canvas open id board title "Board" 40,40,340,240"#, pictureBounds: bounds)
+        )
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("ink pen cyan 4 500,120 620,180", pictureBounds: bounds)
+        )
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("ink text1 white 16 100,100:Canvas Persisted", pictureBounds: bounds)
+        )
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("ink text1 white 16 600,300:Display 1 Stale Reply", pictureBounds: bounds)
+        )
+        let display1Synced = await waitUntil {
+            await MainActor.run {
+                state.floatingLabels.contains(where: { $0.text == "Display 1 Stale Reply" })
+            }
+        }
+        XCTAssertTrue(display1Synced)
+
+        // Switch active display to Display 2 and draw another desktop ink text1.
+        session.inkLayer.setActiveDisplay(display2)
+        session.drawingOverlay.setActiveDisplay(display2)
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("ink text1 white 16 520,260:Display 2 Stale Reply", pictureBounds: bounds)
+        )
+        let display2Synced = await waitUntil {
+            await MainActor.run {
+                state.floatingLabels.contains(where: { $0.text == "Display 2 Stale Reply" })
+            }
+        }
+        XCTAssertTrue(display2Synced)
+
+        // Submitting a new prompt on Display 2 must clear desktop ink texts on BOTH Display 1 and Display 2.
+        session.submitTextPrompt("Follow up on display 2")
+        XCTAssertEqual(session.inkLayer.texts(forDisplay: display1).map(\.text), ["Canvas Persisted"])
+        XCTAssertTrue(session.inkLayer.texts(forDisplay: display2).isEmpty)
+        XCTAssertEqual(session.inkLayer.strokes(forDisplay: display1).count, 1, "Display 1 strokes must be preserved")
+        XCTAssertFalse(state.floatingLabels.contains(where: { $0.text == "Display 1 Stale Reply" }))
+        XCTAssertFalse(state.floatingLabels.contains(where: { $0.text == "Display 2 Stale Reply" }))
+        session.interrupt()
+
+        // Returning to Display 1 must NOT resurrect the cleared Display 1 desktop pill.
+        session.inkLayer.setActiveDisplay(display1)
+        session.drawingOverlay.setActiveDisplay(display1)
+        session.syncDrawingOverlayToAppStateForTesting()
+        XCTAssertFalse(state.floatingLabels.contains(where: { $0.text == "Display 1 Stale Reply" }))
+        XCTAssertTrue(state.floatingLabels.contains(where: { $0.text == "Canvas Persisted" && $0.canvasID == "board" }))
+
+        // Repeat with stopVoiceSession() while active display is Display 2.
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("ink text1 white 16 620,340:Display 1 Voice Reply", pictureBounds: bounds)
+        )
+        session.inkLayer.setActiveDisplay(display2)
+        session.drawingOverlay.setActiveDisplay(display2)
+        session.stopVoiceSession()
+
+        XCTAssertEqual(session.inkLayer.texts(forDisplay: display1).map(\.text), ["Canvas Persisted"])
+        session.inkLayer.setActiveDisplay(display1)
+        session.drawingOverlay.setActiveDisplay(display1)
+        session.syncDrawingOverlayToAppStateForTesting()
+        XCTAssertFalse(
+            state.floatingLabels.contains(where: { $0.text == "Display 1 Voice Reply" }),
+            "stopVoiceSession on Display 2 must clear Display 1 desktop ink text1 without resurrection"
+        )
+    }
+
+    @MainActor
+    func testWideDesktopInkText1NearFloatingCanvasDoesNotRemoveCanvasScopedInkText1() async throws {
+        let state = AppState()
+        let frame = try makeFrame()
+        let cfg = EnvConfig(values: [:])
+        var env = DesktopEnvironment.live
+        env.captureFrame = { _ in frame }
+        env.audioStart = {}
+        env.postActionSleep = { _ in }
+
+        let session = DesktopSession(
+            state: state,
+            config: cfg,
+            realtime: StubTransport(),
+            audio: AudioCaptureEngine(),
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+            actionGate: ActionGate(),
+            environment: env
+        )
+        session.commandExecutor.updateCoordinateSpace(DisplayCoordinateSpace(geometry: frame.geometry))
+        session.inkLayer.pictureSize = CGSize(width: 1280, height: 800)
+        let bounds = DesktopCommandSyntax.PictureBounds(width: 1280, height: 800)
+
+        // Open floating canvas at x=[300, 620], y=[200, 420] and add a canvas-scoped ink text1 inside it.
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine(#"canvas open id board title "Board" 300,200,620,420"#, pictureBounds: bounds)
+        )
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("ink text1 white 16 320,240:Canvas Note", pictureBounds: bounds)
+        )
+
+        // Place a wide desktop pill anchored just left of the canvas so its estimated bounds extend past x=320.
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine(
+                "ink text1 white 16 180,240:This is a wide desktop reply extending across the canvas boundary",
+                pictureBounds: bounds
+            )
+        )
+
+        let synced = await waitUntil {
+            await MainActor.run {
+                state.floatingLabels.contains(where: { $0.text == "Canvas Note" && $0.canvasID == "board" })
+                    && state.floatingLabels.contains(where: {
+                        $0.text == "This is a wide desktop reply extending across the canvas boundary" && $0.canvasID == nil
+                    })
+            }
+        }
+        XCTAssertTrue(synced, "Wide desktop ink text1 near a floating canvas must not remove canvas-scoped ink text1 entries")
+        XCTAssertEqual(session.inkLayer.texts.count, 2)
+    }
 }

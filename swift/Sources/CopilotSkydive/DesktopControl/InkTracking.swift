@@ -294,31 +294,39 @@ public final class InkLayer: @unchecked Sendable {
         }
     }
 
-    /// Clears `ink text1` entries on `displayID` (or the active display when `nil`),
-    /// preserving strokes, background, and any entries for which `shouldKeep` returns `true`.
-    /// Returns the removed `InkText` entries.
+    /// Clears `ink text1` entries on `displayID` (or the active display when `displayID == nil` and `allDisplays == false`),
+    /// or across all displays when `allDisplays == true`, preserving strokes, background, and any entries for which
+    /// `shouldKeep` returns `true`. Returns the removed `InkText` entries.
     @discardableResult
     public func clearTexts(
         forDisplay displayID: CGDirectDisplayID? = nil,
+        allDisplays: Bool = false,
         keeping shouldKeep: ((InkText) -> Bool)? = nil
     ) -> [InkText] {
         lock.withLock {
-            let targetDisplay = displayID ?? _activeDisplayID
-            guard var state = statesByDisplay[targetDisplay], !state.texts.isEmpty else {
-                return []
-            }
+            let targetDisplays: [CGDirectDisplayID] = allDisplays
+                ? Array(statesByDisplay.keys)
+                : [displayID ?? _activeDisplayID]
             var removed: [InkText] = []
-            var kept: [InkText] = []
-            for entry in state.texts {
-                if let shouldKeep, shouldKeep(entry) {
-                    kept.append(entry)
-                } else {
-                    removed.append(entry)
+            for targetDisplay in targetDisplays {
+                guard var state = statesByDisplay[targetDisplay], !state.texts.isEmpty else {
+                    continue
+                }
+                var kept: [InkText] = []
+                var removedOnDisplay = false
+                for entry in state.texts {
+                    if let shouldKeep, shouldKeep(entry) {
+                        kept.append(entry)
+                    } else {
+                        removed.append(entry)
+                        removedOnDisplay = true
+                    }
+                }
+                if removedOnDisplay {
+                    state.texts = kept
+                    statesByDisplay[targetDisplay] = state
                 }
             }
-            guard !removed.isEmpty else { return [] }
-            state.texts = kept
-            statesByDisplay[targetDisplay] = state
             return removed
         }
     }
@@ -443,7 +451,7 @@ public final class InkLayer: @unchecked Sendable {
         }
     }
 
-    public func execute(_ cmd: InkCommand) throws -> String {
+    public func execute(_ cmd: InkCommand, canvasFrames: [CGRect] = []) throws -> String {
         if let speed = cmd.speed {
             _ = try InkPlayback.validateSpeed(speed)
         }
@@ -455,7 +463,7 @@ public final class InkLayer: @unchecked Sendable {
             case .bg:
                 output = try handleBackground(cmd, state: &state)
             case .text1:
-                output = try handleText1(cmd, state: &state)
+                output = try handleText1(cmd, state: &state, canvasFrames: canvasFrames)
             case .selection:
                 output = try handleSelection(cmd, state: &state)
             case .eraser:
@@ -512,7 +520,11 @@ public final class InkLayer: @unchecked Sendable {
         }
     }
 
-    private func handleText1(_ cmd: InkCommand, state: inout DisplayInkState) throws -> String {
+    private func handleText1(
+        _ cmd: InkCommand,
+        state: inout DisplayInkState,
+        canvasFrames: [CGRect] = []
+    ) throws -> String {
         guard let txt = cmd.text, !txt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw DesktopControlError.invalidText1Syntax
         }
@@ -554,8 +566,11 @@ public final class InkLayer: @unchecked Sendable {
             explicitBackground: explicitBackground
         )
         let newBounds = entry.estimatedPictureBounds(in: pictureSize)
+        let newCanvasIndex = canvasFrames.lastIndex { $0.contains(entry.anchor) }
         state.texts.removeAll { existing in
-            existing.estimatedPictureBounds(in: pictureSize).intersects(newBounds)
+            let existingCanvasIndex = canvasFrames.lastIndex { $0.contains(existing.anchor) }
+            guard existingCanvasIndex == newCanvasIndex else { return false }
+            return existing.estimatedPictureBounds(in: pictureSize).intersects(newBounds)
         }
         state.texts.append(entry)
         return "Rendered text1: \(txt)"
