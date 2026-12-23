@@ -99,11 +99,44 @@ public enum ActiveDisplayResolver {
     public struct ScreenDescriptor: Equatable, Sendable {
         public let frame: CGRect
         public let visibleFrame: CGRect
+        public let displayID: CGDirectDisplayID?
 
-        public init(frame: CGRect, visibleFrame: CGRect) {
+        public init(
+            frame: CGRect,
+            visibleFrame: CGRect,
+            displayID: CGDirectDisplayID? = nil
+        ) {
             self.frame = frame
             self.visibleFrame = visibleFrame
+            self.displayID = (displayID ?? 0) != 0 ? displayID : nil
         }
+    }
+
+    /// Resolves the index of the screen matching `displayID` (when non-zero), or `nil` if absent.
+    public static func screenIndex(
+        forDisplayID displayID: CGDirectDisplayID,
+        screens: [ScreenDescriptor]
+    ) -> Int? {
+        guard displayID != 0 else { return nil }
+        return screens.firstIndex(where: { $0.displayID == displayID })
+    }
+
+    /// Resolves the target screen index preferring `preferredDisplayID` when non-zero and present,
+    /// falling back to the screen containing `mouseLocation` / `mainScreenIndex` / first screen.
+    public static func resolvedScreenIndex(
+        preferredDisplayID: CGDirectDisplayID,
+        mouseLocation: CGPoint,
+        screens: [ScreenDescriptor],
+        mainScreenIndex: Int? = nil
+    ) -> Int? {
+        if let preferredIndex = screenIndex(forDisplayID: preferredDisplayID, screens: screens) {
+            return preferredIndex
+        }
+        return activeScreenIndex(
+            mouseLocation: mouseLocation,
+            screens: screens,
+            mainScreenIndex: mainScreenIndex
+        )
     }
 
     /// Selects the display containing `mouseLocation` (AppKit bottom-left screen coordinates),
@@ -157,6 +190,26 @@ public enum ActiveDisplayResolver {
         )
     }
 
+    /// Extracts the CoreGraphics display ID (`CGDirectDisplayID`) from an `NSScreen`'s `deviceDescription`.
+    @MainActor
+    public static func displayID(for screen: NSScreen) -> CGDirectDisplayID? {
+        guard let num = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else {
+            return nil
+        }
+        let id = CGDirectDisplayID(num.uint32Value)
+        return id != 0 ? id : nil
+    }
+
+    /// Resolves the live `NSScreen` matching `displayID` (when non-zero), or `nil` if not found.
+    @MainActor
+    public static func screen(
+        forDisplayID displayID: CGDirectDisplayID,
+        screens: [NSScreen] = NSScreen.screens
+    ) -> NSScreen? {
+        guard displayID != 0 else { return nil }
+        return screens.first { self.displayID(for: $0) == displayID }
+    }
+
     /// Resolves the live `NSScreen` containing `NSEvent.mouseLocation`,
     /// falling back to `NSScreen.main ?? NSScreen.screens.first`.
     @MainActor
@@ -166,7 +219,9 @@ public enum ActiveDisplayResolver {
         mainScreen: NSScreen? = NSScreen.main
     ) -> NSScreen? {
         guard !screens.isEmpty else { return mainScreen }
-        let descriptors = screens.map { ScreenDescriptor(frame: $0.frame, visibleFrame: $0.visibleFrame) }
+        let descriptors = screens.map {
+            ScreenDescriptor(frame: $0.frame, visibleFrame: $0.visibleFrame, displayID: displayID(for: $0))
+        }
         let mainIdx = mainScreen.flatMap { main in screens.firstIndex(where: { $0 === main }) }
         guard let idx = activeScreenIndex(
             mouseLocation: mouseLocation,
