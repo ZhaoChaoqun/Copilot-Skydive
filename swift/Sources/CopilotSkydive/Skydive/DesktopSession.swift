@@ -833,6 +833,9 @@ public final class DesktopSession {
             let clearedDesktopInk = (command.kind == .annotationsClear && target == .desktop)
             if clearedDesktopInk {
                 self.inkLayer.reset()
+                Task { @MainActor [weak self] in
+                    self?.state.requestNarrationInterrupt(.clearCommand)
+                }
             }
             Task { @MainActor [weak self] in
                 if clearedDesktopInk {
@@ -1163,6 +1166,8 @@ public final class DesktopSession {
 
         state.agentCursorVisible = false
         state.agentCursorAngleDegrees = 0.0
+        state.isStreamingAnswer = false
+        state.requestNarrationInterrupt(.escapeInterrupt)
         state.phase = state.isVoiceActive ? (state.isMuted ? .muted : .listening) : .idle
         state.statusText = "已中断"
 
@@ -1195,6 +1200,9 @@ public final class DesktopSession {
         state.lastError = nil
         state.streamingAnswer = ""
         state.isStreamingAnswer = false
+        state.streamingAnswerIsProse = false
+        state.currentTurnHasFormalVisualAnswer = false
+        state.requestNarrationInterrupt(source == "voice" ? .newVoiceTurn : .newTask)
         state.liveTranscript = trimmed
         state.phase = .thinking
         state.statusText = "正在观察屏幕…"
@@ -1481,6 +1489,7 @@ public final class DesktopSession {
             }
 
         case .speechStarted:
+            state.requestNarrationInterrupt(.newVoiceTurn)
             state.phase = .listening
             state.statusText = "正在聆听…"
             let front = currentFrontmostIdentity()
@@ -1643,14 +1652,15 @@ public final class DesktopSession {
             return
         }
 
-        // Non-visual record of any plain prose lines (original Skydive has no bottom fixed subtitle bar;
-        // on-screen text is rendered strictly via model-positioned `platter`+`label` or `ink text1`).
-        if !trimmed.isEmpty {
+        // Brief natural-language progress narration streams into the auto-fading bottom narration capsule
+        // via `AppState.streamingAnswer` / `isStreamingAnswer` (while final visual answers still use `ink text1` or `platter`+`label`).
+        // Publish the latest trimmed line in-place so multiple brief progress lines in one turn replace
+        // the single-line narration capsule cleanly instead of stacking into a multi-line banner.
+        let trimmedLine = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedLine.isEmpty {
             replyState.proseLines.append(line)
-            let merged = replyState.proseLines.joined(separator: "\n")
-            latestAssistantReply = merged
-            state.streamingAnswer = merged
-            state.isStreamingAnswer = true
+            latestAssistantReply = replyState.proseLines.joined(separator: "\n")
+            state.publishProseNarration(trimmedLine, isStreaming: true)
         }
     }
 
@@ -1784,8 +1794,14 @@ public final class DesktopSession {
                 }
                 replyState.confirmedSummaries.append("\(cmd.kind.rawValue): \(completed.summary)")
 
-                // Track visual on-screen text replies (`label` and `ink text1`) for turn completion,
-                // conversation notes, EvalRunner, and telemetry without any bottom fixed subtitle bar.
+                // Track formal visual on-screen replies (`platter`, `label`, and `ink text1`) for turn completion,
+                // narration auto-dismiss dwell selection, conversation notes, EvalRunner, and telemetry.
+                let isFormalVisualAnswer = (cmd.kind == .label)
+                    || (cmd.kind == .platter)
+                    || (cmd.kind == .ink && cmd.ink?.tool == .text1)
+                if isFormalVisualAnswer {
+                    state.currentTurnHasFormalVisualAnswer = true
+                }
                 let visualText: String? = {
                     if cmd.kind == .label {
                         return cmd.text?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1800,6 +1816,7 @@ public final class DesktopSession {
                     if replyState.proseLines.isEmpty {
                         let merged = replyState.visualReplyTexts.joined(separator: "\n")
                         latestAssistantReply = merged
+                        state.streamingAnswerIsProse = false
                         state.streamingAnswer = merged
                     }
                 }
@@ -2241,6 +2258,9 @@ public final class DesktopSession {
     private func finalizeCurrentResponse() {
         let trailing = replyState.parser.finish()
         handleParsedStreamItems(trailing)
+        if state.isStreamingAnswer {
+            state.isStreamingAnswer = false
+        }
 
         let rawOutput = replyState.rawAssistantText.trimmingCharacters(in: .whitespacesAndNewlines)
         if !rawOutput.isEmpty {
@@ -2288,7 +2308,7 @@ public final class DesktopSession {
                 let existing = self.latestAssistantReply.trimmingCharacters(in: .whitespacesAndNewlines)
                 let combined = existing.isEmpty ? notice : "\(existing)\n\n\(notice)"
                 self.latestAssistantReply = combined
-                self.state.streamingAnswer = combined
+                self.state.publishProseNarration(combined, isStreaming: false)
                 self.completeActiveTurn(statusOverride: "已连续执行 \(self.completedModelTurns) 轮并暂停")
             } else {
                 self.completeActiveTurn()
