@@ -928,13 +928,7 @@ private struct InkOverlayCanvasView: View {
         let desktopShapes = state.visibleDesktopShapes
         let desktopLabels = state.visibleDesktopLabels
         ZStack(alignment: .topLeading) {
-            if state.inkBackgroundOn && state.inkBackgroundCanvasID == nil {
-                (state.inkBackgroundColor?.swiftUIColor ?? Color(red: 0.06, green: 0.07, blue: 0.09))
-                    .opacity(0.88)
-                    .ignoresSafeArea()
-            } else {
-                Color.clear
-            }
+            Color.clear
 
             // Drawn ink shapes group + transient dashed marching-ants marquee during `scale_shapes` / `move_shapes` / `paste_shapes`
             ZStack(alignment: .topLeading) {
@@ -1035,12 +1029,33 @@ private struct InkOverlayCanvasView: View {
     }
 }
 
+/// True `width: fit-content; max-width: maxWidth` layout for floating label pills:
+/// hugs short single-line text to its intrinsic width while wrapping long text cleanly at `maxWidth`.
+internal struct FitContentMaxWidthLayout: Layout {
+    let maxWidth: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let subview = subviews.first else { return .zero }
+        let limit = max(1, min(proposal.width ?? maxWidth, maxWidth))
+        return subview.sizeThatFits(ProposedViewSize(width: limit, height: nil))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard let subview = subviews.first else { return }
+        subview.place(
+            at: bounds.origin,
+            anchor: .topLeading,
+            proposal: ProposedViewSize(width: bounds.width, height: bounds.height)
+        )
+    }
+}
+
 /// Original ChatGPT Skydive floating label renderer:
 /// - Default `bg=off`: borderless crisp SF Pro typography with subtle dual-layer contrast shadow
 ///   (matches original Photo Booth `Ryan 0` / `Luke 0` aesthetic over both bright and dark windows)
-/// - Optional `bg=glass` (translucent Liquid Glass pill) and `bg=dark` (high-contrast dark pill)
-/// - Supports all 11 Apple typography styles (`LabelFontStyle`), `emphasized`, and inline `[[sf:<name>]]` symbols.
-private struct FloatingLabelBadgeView: View {
+/// - Optional `bg=glass` (translucent Liquid Glass pill) and `bg=dark` (fit-content rounded pill for `ink text1`)
+/// - Supports all 11 Apple typography styles (`LabelFontStyle`), `emphasized`, custom pill tint, and inline `[[sf:<name>]]` symbols.
+internal struct FloatingLabelBadgeView: View {
     @Environment(\.colorScheme) private var colorScheme
     let label: FloatingLabel
     let canvasSize: CGSize
@@ -1057,6 +1072,43 @@ private struct FloatingLabelBadgeView: View {
             return style.fontWeight(emphasized: label.emphasized)
         }
         return label.emphasized ? .bold : .semibold
+    }
+
+    internal static func resolvePillColors(
+        backgroundColor: String?,
+        usesLightBacking: Bool
+    ) -> (fill: Color, border: Color) {
+        if let rawBG = backgroundColor?.trimmingCharacters(in: .whitespacesAndNewlines), !rawBG.isEmpty {
+            let lower = rawBG.lowercased()
+            switch lower {
+            case "black", "黑", "黑色":
+                return (
+                    fill: Color(red: 0.06, green: 0.07, blue: 0.09).opacity(0.92),
+                    border: Color.white.opacity(0.16)
+                )
+            case "white", "白", "白色":
+                return (
+                    fill: Color.white.opacity(0.94),
+                    border: Color.black.opacity(0.14)
+                )
+            case "clear", "transparent":
+                return (fill: Color.clear, border: Color.clear)
+            default:
+                let parsed = DrawnShapeColor.parse(rawBG)
+                let luma = 0.2126 * parsed.red + 0.7152 * parsed.green + 0.0722 * parsed.blue
+                return (
+                    fill: parsed.swiftUIColor.opacity(0.92),
+                    border: luma >= 0.65 ? Color.black.opacity(0.14) : Color.white.opacity(0.18)
+                )
+            }
+        }
+        let fill = usesLightBacking
+            ? Color.white.opacity(0.94)
+            : Color(red: 0.06, green: 0.07, blue: 0.09).opacity(0.92)
+        let border = usesLightBacking
+            ? Color.black.opacity(0.14)
+            : Color.white.opacity(0.16)
+        return (fill: fill, border: border)
     }
 
     var body: some View {
@@ -1087,22 +1139,30 @@ private struct FloatingLabelBadgeView: View {
             return min(max(minY, rawY), maxY)
         }()
 
+        let pillPadH: CGFloat = {
+            switch label.backing {
+            case .off: return 0
+            case .glass: return label.fontSize >= 28 ? 16 : 12
+            case .dark: return label.fontSize >= 48 ? 28 : (label.fontSize >= 28 ? 22 : 16)
+            }
+        }()
+
         let anchorPoint = CGPoint(x: clampedX, y: clampedY)
         let enclosingPlatter = platterLocalRects.last { $0.insetBy(dx: -4, dy: -4).contains(anchorPoint) }
         let maxTextWidth: CGFloat = {
             if label.anchorTopLeft {
                 if let platter = enclosingPlatter {
                     // Respect platter right padding (14pt) so multi-line replies stay neatly inside the glass platter.
-                    return max(80, platter.maxX - clampedX - 14)
+                    return max(80, platter.maxX - clampedX - 14 - pillPadH * 2)
                 }
-                return max(120, canvasSize.width - clampedX - (clampToDesktopInsets ? 18 : 12))
+                return max(120, canvasSize.width - clampedX - (clampToDesktopInsets ? 18 : 12) - pillPadH * 2)
             }
             if let platter = enclosingPlatter {
                 let halfSpan = min(clampedX - platter.minX, platter.maxX - clampedX)
-                return max(80, halfSpan * 2 - 20)
+                return max(80, halfSpan * 2 - 20 - pillPadH * 2)
             }
             let halfSpan = min(clampedX - 16, canvasSize.width - clampedX - 16)
-            return max(120, min(canvasSize.width - 32, halfSpan * 2))
+            return max(120, min(canvasSize.width - 32, halfSpan * 2) - pillPadH * 2)
         }()
 
         let resolvedFont: Font = {
@@ -1112,13 +1172,14 @@ private struct FloatingLabelBadgeView: View {
             return .system(size: label.fontSize, weight: resolvedFontWeight, design: .default)
         }()
 
-        let richText = SFSymbolRichText.renderText(label.text)
-            .font(resolvedFont)
-            .foregroundStyle(textColor)
-            .lineLimit(nil)
-            .multilineTextAlignment(label.anchorTopLeft ? .leading : .center)
-            .frame(maxWidth: maxTextWidth, alignment: label.anchorTopLeft ? .leading : .center)
-            .fixedSize(horizontal: false, vertical: true)
+        let richText = FitContentMaxWidthLayout(maxWidth: maxTextWidth) {
+            SFSymbolRichText.renderText(label.text)
+                .font(resolvedFont)
+                .foregroundStyle(textColor)
+                .lineLimit(nil)
+                .multilineTextAlignment(label.anchorTopLeft ? .leading : .center)
+                .fixedSize(horizontal: false, vertical: true)
+        }
 
         let badge = Group {
             switch label.backing {
@@ -1139,7 +1200,7 @@ private struct FloatingLabelBadgeView: View {
 
             case .glass:
                 richText
-                    .padding(.horizontal, label.fontSize >= 28 ? 16 : 12)
+                    .padding(.horizontal, pillPadH)
                     .padding(.vertical, label.fontSize >= 28 ? 7 : 5)
                     .skydiveLiquidGlass(
                         cornerRadius: label.fontSize >= 28 ? 18 : 14,
@@ -1149,24 +1210,27 @@ private struct FloatingLabelBadgeView: View {
                     )
 
             case .dark:
-                let backing = usesLightBacking
-                    ? Color.white.opacity(0.94)
-                    : Color(red: 0.06, green: 0.07, blue: 0.09).opacity(0.92)
-                let border = usesLightBacking
-                    ? Color.black.opacity(0.14)
-                    : Color.white.opacity(0.16)
+                let pillColors = Self.resolvePillColors(
+                    backgroundColor: label.backgroundColor,
+                    usesLightBacking: usesLightBacking
+                )
+                let isTransparentBG = ["clear", "transparent"].contains(
+                    label.backgroundColor?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+                )
+                let pillRadius: CGFloat = label.fontSize >= 48 ? 26 : (label.fontSize >= 28 ? 22 : 18)
+                let padV: CGFloat = label.fontSize >= 48 ? 14 : (label.fontSize >= 28 ? 11 : 7)
                 richText
-                    .padding(.horizontal, label.fontSize >= 28 ? 18 : 13)
-                    .padding(.vertical, label.fontSize >= 28 ? 8 : 6)
+                    .padding(.horizontal, pillPadH)
+                    .padding(.vertical, padV)
                     .background(
-                        RoundedRectangle(cornerRadius: label.fontSize >= 28 ? 18 : 14, style: .continuous)
-                            .fill(backing)
+                        RoundedRectangle(cornerRadius: pillRadius, style: .continuous)
+                            .fill(pillColors.fill)
                     )
                     .overlay(
-                        RoundedRectangle(cornerRadius: label.fontSize >= 28 ? 18 : 14, style: .continuous)
-                            .strokeBorder(border, lineWidth: 0.85)
+                        RoundedRectangle(cornerRadius: pillRadius, style: .continuous)
+                            .strokeBorder(pillColors.border, lineWidth: 0.85)
                     )
-                    .shadow(color: Color.black.opacity(0.32), radius: 10, x: 0, y: 4)
+                    .shadow(color: isTransparentBG ? Color.clear : Color.black.opacity(0.32), radius: 10, x: 0, y: 4)
             }
         }
 
@@ -2109,31 +2173,16 @@ private struct FloatingCanvasWindowView: View {
         let shapes = state.shapes(forCanvas: canvasID)
         let labels = state.labels(forCanvas: canvasID)
         let size = geometry.panelFrame.size
-        let hasInkBG = state.inkBackgroundOn
-            && state.inkBackgroundCanvasID?.lowercased() == canvasID.lowercased()
-        let inkBGColor = state.inkBackgroundColor ?? DrawnShapeColor(name: "black", red: 0.06, green: 0.07, blue: 0.09)
-        let inkBGIsDark = hasInkBG && (0.2126 * inkBGColor.red + 0.7152 * inkBGColor.green + 0.0722 * inkBGColor.blue) < 0.40
 
         ZStack(alignment: .topLeading) {
-            ZStack {
-                Color.clear
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .skydiveLiquidGlass(
-                        cornerRadius: 20,
-                        tint: nil,
-                        clearStyle: true,
-                        interactive: true
-                    )
-                if hasInkBG {
-                    RoundedRectangle(cornerRadius: 20, style: .continuous)
-                        .fill(inkBGColor.swiftUIColor.opacity(0.92))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                                .strokeBorder(Color.white.opacity(inkBGIsDark ? 0.14 : 0.20), lineWidth: 0.85)
-                        )
-                        .allowsHitTesting(false)
-                }
-            }
+            Color.clear
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .skydiveLiquidGlass(
+                    cornerRadius: 20,
+                    tint: nil,
+                    clearStyle: true,
+                    interactive: true
+                )
 
             // Isolated board drawings & labels
             ZStack(alignment: .topLeading) {
@@ -2164,7 +2213,7 @@ private struct FloatingCanvasWindowView: View {
                     .foregroundStyle(palette.accentBlue)
                 Text(title)
                     .font(.system(size: 12, weight: .semibold, design: .rounded))
-                    .foregroundStyle(inkBGIsDark ? Color.white.opacity(0.92) : palette.primaryText)
+                    .foregroundStyle(palette.primaryText)
                     .lineLimit(1)
                 Spacer()
                 if !shapes.isEmpty || !labels.isEmpty {

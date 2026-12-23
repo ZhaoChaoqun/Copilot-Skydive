@@ -138,10 +138,10 @@ public enum LabelFontStyle: String, Codable, CaseIterable, Sendable {
     }
 }
 
-/// Backing appearance for floating labels and `say` captions:
+/// Backing appearance for floating labels and `ink text1` replies:
 /// - `.off`: borderless crisp typography with subtle dual contrast shadow (default for `label`, matching original ChatGPT Skydive)
 /// - `.glass`: translucent Liquid Glass capsule
-/// - `.dark`: sleek high-contrast dark capsule (default for `say`)
+/// - `.dark`: sleek fit-content high-contrast pill (default for `ink text1`, tintable via `ink bg on [COLOR]`)
 public enum LabelBackingStyle: String, Codable, Equatable, CaseIterable, Sendable {
     case off
     case glass
@@ -240,7 +240,7 @@ public enum SFSymbolRichText {
 public struct FloatingLabel: Identifiable, Equatable, Codable, Sendable {
     public static let defaultFontSize: CGFloat = 20.0
     public static let minFontSize: CGFloat = 11.0
-    public static let maxFontSize: CGFloat = 72.0
+    public static let maxFontSize: CGFloat = 120.0
 
     public let id: String
     public var text: String
@@ -253,6 +253,8 @@ public struct FloatingLabel: Identifiable, Equatable, Codable, Sendable {
     public var fontName: String?
     public var emphasized: Bool
     public var backing: LabelBackingStyle
+    /// Optional pill fill color token (e.g. `"black"`, `"white"`, `"blue"`, `"#1e293b"`) used when `backing == .dark`.
+    public var backgroundColor: String?
     /// When `true`, `(x, y)` is treated as the label's top-left corner (`label X,Y ... : TEXT` / `ink text1`),
     /// otherwise centered around `(x, y)`.
     public var anchorTopLeft: Bool
@@ -274,6 +276,7 @@ public struct FloatingLabel: Identifiable, Equatable, Codable, Sendable {
         fontName: String? = nil,
         emphasized: Bool = false,
         backing: LabelBackingStyle = .off,
+        backgroundColor: String? = nil,
         anchorTopLeft: Bool = false,
         canvasID: String? = nil,
         attachedAppPID: pid_t? = nil,
@@ -291,6 +294,8 @@ public struct FloatingLabel: Identifiable, Equatable, Codable, Sendable {
         self.fontSize = CGFloat(min(Double(Self.maxFontSize), max(Double(Self.minFontSize), Double(effectiveSize))))
         self.emphasized = emphasized
         self.backing = backing
+        let trimmedBG = backgroundColor?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.backgroundColor = (trimmedBG?.isEmpty == false) ? trimmedBG : nil
         self.anchorTopLeft = anchorTopLeft
         let trimmedCanvas = canvasID?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.canvasID = (trimmedCanvas?.isEmpty == false) ? trimmedCanvas : nil
@@ -445,6 +450,10 @@ public struct DrawnShapeColor: Equatable, Codable, Sendable {
             return DrawnShapeColor(name: "white", red: 1.0, green: 1.0, blue: 1.0)
         case "black", "黑", "黑色":
             return DrawnShapeColor(name: "black", red: 0.08, green: 0.08, blue: 0.10)
+        case "gray", "grey", "灰", "灰色":
+            return DrawnShapeColor(name: "gray", red: 0.45, green: 0.47, blue: 0.52)
+        case "clear", "transparent":
+            return DrawnShapeColor(name: "clear", red: 0.0, green: 0.0, blue: 0.0, alpha: 0.0)
         default:
             return .defaultCyan
         }
@@ -1128,7 +1137,7 @@ public enum ShapeGroupScaler {
 public enum AnswerStyleResolver {
     public static let defaultFontSize: CGFloat = 15.0
     public static let minFontSize: CGFloat = 12.0
-    public static let maxFontSize: CGFloat = 72.0
+    public static let maxFontSize: CGFloat = 120.0
 
     public enum BackingTone: Equatable, Sendable {
         case adaptive
@@ -1711,7 +1720,8 @@ public final class AppState: ObservableObject {
     @Published public var floatingCanvases: [FloatingCanvasWindow] = []
     @Published public var inkBackgroundOn: Bool = false
     @Published public var inkBackgroundColor: DrawnShapeColor? = nil
-    /// Target floating canvas ID when `ink bg on [COLOR]` was invoked while a canvas is active (`nil` = desktop overlay).
+    /// Target floating canvas ID when `ink bg on [COLOR]` was invoked while a canvas is active (`nil` = desktop overlay);
+    /// tracks per-label `ink text1` pill state (never renders a fullscreen or full-canvas blackout backdrop).
     @Published public var inkBackgroundCanvasID: String? = nil
     @Published public var activeShapeMarquee: ShapeTransformMarquee? = nil
     /// PID of the currently active external macOS application (drives `windowAtAttachment` auto-hide/restore).
@@ -2282,6 +2292,7 @@ public final class AppState: ObservableObject {
         fontName: String? = nil,
         emphasized: Bool? = nil,
         backing: LabelBackingStyle? = nil,
+        backgroundColor: String? = nil,
         anchorTopLeft: Bool? = nil,
         canvasID: String? = nil,
         attachedAppPID: pid_t? = nil,
@@ -2363,6 +2374,12 @@ public final class AppState: ObservableObject {
             }
             if let emphasized { existing.emphasized = emphasized }
             if let backing { existing.backing = backing }
+            if let backgroundColor {
+                let trimmedBG = backgroundColor.trimmingCharacters(in: .whitespacesAndNewlines)
+                existing.backgroundColor = trimmedBG.isEmpty ? nil : trimmedBG
+            } else if backing == .off {
+                existing.backgroundColor = nil
+            }
             if let anchorTopLeft { existing.anchorTopLeft = anchorTopLeft }
             if let resolvedCanvas { existing.canvasID = resolvedCanvas }
             if let attachedAppPID, attachedAppPID > 0 { existing.attachedAppPID = attachedAppPID }
@@ -2389,6 +2406,7 @@ public final class AppState: ObservableObject {
             fontName: fontName,
             emphasized: emphasized ?? false,
             backing: backing ?? .off,
+            backgroundColor: backgroundColor,
             anchorTopLeft: anchorTopLeft ?? false,
             canvasID: resolvedCanvas,
             attachedAppPID: attachedAppPID,
