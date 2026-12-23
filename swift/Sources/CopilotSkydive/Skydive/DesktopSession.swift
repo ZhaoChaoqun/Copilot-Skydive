@@ -152,29 +152,48 @@ public final class DesktopSession {
         "Spotlight overlay did not appear; aborted trailing text/key commands to avoid typing into the foreground app."
 
     /// Returns `true` when a `CGWindowListCopyWindowInfo` dictionary represents a visible Spotlight search overlay.
-    public nonisolated static func isSpotlightWindowEntry(_ windowInfo: [String: Any]) -> Bool {
-        guard let owner = windowInfo[kCGWindowOwnerName as String] as? String,
-              owner == "Spotlight" else {
+    public nonisolated static func isSpotlightWindowEntry(
+        _ windowInfo: [String: Any],
+        spotlightPIDs: Set<pid_t> = []
+    ) -> Bool {
+        if !spotlightPIDs.isEmpty {
+            guard let ownerPID = (windowInfo[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+                  spotlightPIDs.contains(ownerPID) else {
+                return false
+            }
+        } else {
+            guard let owner = windowInfo[kCGWindowOwnerName as String] as? String,
+                  owner == "Spotlight" || owner == "聚焦" else {
+                return false
+            }
+        }
+        if let alpha = (windowInfo[kCGWindowAlpha as String] as? NSNumber)?.doubleValue,
+           alpha <= 0.01 {
             return false
         }
-        if let alpha = windowInfo[kCGWindowAlpha as String] as? Double, alpha <= 0.01 {
+        if let layer = (windowInfo[kCGWindowLayer as String] as? NSNumber)?.intValue,
+           layer < 0 {
             return false
         }
-        if let boundsDict = windowInfo[kCGWindowBounds as String] as? [String: Any],
-           let bounds = CGRect(dictionaryRepresentation: boundsDict as CFDictionary) {
-            // Spotlight search bar is ~680×56pt+; filter out tiny status-bar / helper windows.
-            return bounds.width >= 200 && bounds.height >= 40
+        guard let boundsDict = windowInfo[kCGWindowBounds as String] as? [String: Any],
+              let bounds = CGRect(dictionaryRepresentation: boundsDict as CFDictionary) else {
+            return false
         }
-        return true
+        // Spotlight search bar is ~680×56pt+; filter out tiny status-bar / helper windows.
+        return bounds.width >= 200 && bounds.height >= 40
     }
 
     /// Queries the live macOS WindowServer for an on-screen Spotlight search overlay window.
     public nonisolated static func isSpotlightOverlayVisibleLive() -> Bool {
+        let spotlightPIDs = Set(
+            NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.Spotlight")
+                .map(\.processIdentifier)
+        )
         let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
         guard let windowList = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else {
             return false
         }
-        return windowList.contains(where: isSpotlightWindowEntry)
+        return windowList.contains { isSpotlightWindowEntry($0, spotlightPIDs: spotlightPIDs) }
     }
 
     private nonisolated static func compactExternalActionDescription(for command: SkydiveAppEvent.Command) -> String {
@@ -1510,18 +1529,27 @@ public final class DesktopSession {
 
     // MARK: - Turn Execution Pipeline
 
-    @discardableResult
-    private func handleInterruptedExternalActionsIfNeeded() -> Bool {
-        guard activeTurnExecutedExternalAction else {
-            activeTurnExternalActionDescriptions.removeAll()
-            return false
-        }
+    private func invalidatePrewarmedFrames() {
         prewarmedFrame = nil
         speechOnsetTask?.cancel()
         speechOnsetTask = nil
         if let snap = speechOnsetSnapshot {
             speechOnsetSnapshot = snap.withPrewarmedFrame(nil)
         }
+    }
+
+    private func recordExternalOSActionExecuted() {
+        lastExternalActionAt = max(lastExternalActionAt, CFAbsoluteTimeGetCurrent())
+        invalidatePrewarmedFrames()
+    }
+
+    @discardableResult
+    private func handleInterruptedExternalActionsIfNeeded() -> Bool {
+        guard activeTurnExecutedExternalAction else {
+            activeTurnExternalActionDescriptions.removeAll()
+            return false
+        }
+        invalidatePrewarmedFrames()
         let recent = activeTurnExternalActionDescriptions.suffix(5)
         if !recent.isEmpty {
             lastInterruptedActionSummary = recent.joined(separator: ", ")
@@ -1710,11 +1738,12 @@ public final class DesktopSession {
                 onsetAppName: front.name,
                 onsetBundleID: front.bundleID
             )
+            let onsetCaptureStartedAt = CFAbsoluteTimeGetCurrent()
             speechOnsetTask?.cancel()
             speechOnsetTask = Task { @MainActor [weak self] in
                 guard let self else { return nil }
                 let frame = await self.captureLatestFrame(forceFresh: true)
-                guard !Task.isCancelled else { return nil }
+                guard !Task.isCancelled, onsetCaptureStartedAt >= self.lastExternalActionAt else { return nil }
                 self.prewarmedFrame = frame
                 if let snap = self.speechOnsetSnapshot {
                     self.speechOnsetSnapshot = snap.withPrewarmedFrame(frame)
@@ -1757,10 +1786,11 @@ public final class DesktopSession {
             } else {
                 let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !trimmed.isEmpty && prewarmedFrame == nil && speechOnsetTask == nil {
+                    let onsetCaptureStartedAt = CFAbsoluteTimeGetCurrent()
                     speechOnsetTask = Task { @MainActor [weak self] in
                         guard let self else { return nil }
                         let frame = await self.captureLatestFrame(forceFresh: true)
-                        guard !Task.isCancelled else { return nil }
+                        guard !Task.isCancelled, onsetCaptureStartedAt >= self.lastExternalActionAt else { return nil }
                         self.prewarmedFrame = frame
                         return frame
                     }
@@ -1995,7 +2025,7 @@ public final class DesktopSession {
                 }
             } else if replyState.awaitingSpotlightVerification,
                       [.click, .confirm, .stop, .hangup].contains(cmd.kind)
-                        || (cmd.kind == .hotkey && cmd.hotkeyName != SymbolicHotKey.spotlight.rawValue) {
+                        || (cmd.kind == .hotkey && cmd.hotkeyName.flatMap(SymbolicHotKey.parse) != .spotlight) {
                 replyState.awaitingSpotlightVerification = false
             }
 
@@ -2032,17 +2062,13 @@ public final class DesktopSession {
                     try appSession.ensureNoPendingReview()
                 }
                 if isExternalOSAction {
-                    lastExternalActionAt = max(lastExternalActionAt, CFAbsoluteTimeGetCurrent())
                     activeTurnExecutedExternalAction = true
                     activeTurnExternalActionDescriptions.append(Self.compactExternalActionDescription(for: cmd))
                     recordedExternalActionIndex = activeTurnExternalActionDescriptions.count - 1
                 }
                 let completed = try await executeSingleCommand(cmd)
-                if isExternalOSAction {
-                    lastExternalActionAt = max(lastExternalActionAt, CFAbsoluteTimeGetCurrent())
-                }
                 guard !Task.isCancelled, epoch == turnEpoch else { return }
-                if cmd.kind == .hotkey && cmd.hotkeyName == SymbolicHotKey.spotlight.rawValue {
+                if cmd.kind == .hotkey && cmd.hotkeyName.flatMap(SymbolicHotKey.parse) == .spotlight {
                     replyState.awaitingSpotlightVerification = true
                 }
                 let durationMs = (CFAbsoluteTimeGetCurrent() - startTime) * 1000.0
@@ -2299,9 +2325,13 @@ public final class DesktopSession {
         if let interruptReason = env.interruptCheck?() {
             throw DesktopControlError.userInputConflict(interruptReason)
         }
+        let isExternalOSAction = Self.externalOSActionCommands.contains(command.kind)
+        if isExternalOSAction {
+            recordExternalOSActionExecuted()
+        }
         let result = try await performSingleCommandExecution(command)
-        if Self.externalOSActionCommands.contains(command.kind) {
-            lastExternalActionAt = max(lastExternalActionAt, CFAbsoluteTimeGetCurrent())
+        if isExternalOSAction {
+            recordExternalOSActionExecuted()
         }
         return result
     }

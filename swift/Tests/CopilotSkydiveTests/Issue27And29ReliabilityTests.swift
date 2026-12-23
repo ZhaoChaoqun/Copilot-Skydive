@@ -537,6 +537,134 @@ final class Issue27And29ReliabilityTests: XCTestCase {
     }
 
     @MainActor
+    func testInFlightSpeechOnsetCaptureStartedBeforeExternalActionDoesNotWritePrewarmedFrame() async throws {
+        let transport = ReliabilityMockTransport()
+        let state = AppState()
+        let captureCalls = ReliabilityLockedBox(0)
+        let firstCaptureEntered = ReliabilityLockedBox(false)
+        let firstCaptureReturned = ReliabilityLockedBox(false)
+        let freshPostActionFrame = try makeSolidFrame(tagByte: 235)
+
+        let env = DesktopEnvironment(
+            captureFrame: { [self] _ in
+                var call = 0
+                captureCalls.mutate {
+                    $0 += 1
+                    call = $0
+                }
+                if call == 1 {
+                    firstCaptureEntered.value = true
+                    // Simulate non-cancellable screenshot + JPEG encode that finishes AFTER the OS action
+                    // and stamps `capturedAt` at completion time (post-action), even though pixels were pre-action.
+                    await withCheckedContinuation { continuation in
+                        DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(100)) {
+                            continuation.resume()
+                        }
+                    }
+                    firstCaptureReturned.value = true
+                    return try? self.makeSolidFrame(tagByte: 25, capturedAt: CFAbsoluteTimeGetCurrent())
+                }
+                return freshPostActionFrame
+            },
+            frontmostApp: { ("iTerm2", "com.googlecode.iterm2", 101) },
+            postActionSleep: { _ in },
+            symbolicShortcut: { name in (true, "Triggered \(name)") }
+        )
+
+        let session = DesktopSession(
+            state: state,
+            config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"]),
+            realtime: transport,
+            telemetry: TelemetryLogger(enabledOverride: false),
+            actionGate: ActionGate(),
+            environment: env
+        )
+
+        // 1. Speech onset begins capturing BEFORE the external OS action.
+        session.dispatchEventForTesting(.speechStarted)
+        let entered = await waitUntil { firstCaptureEntered.value }
+        XCTAssertTrue(entered)
+
+        // 2. External OS action executes while capture #1 is still encoding.
+        _ = try await session.executeSingleCommandForTesting(
+            SkydiveAppEvent.Command(kind: .hotkey, rawLine: "hotkey spotlight", hotkeyName: "spotlight")
+        )
+        XCTAssertGreaterThan(session.lastExternalActionAt, 0)
+
+        // 3. Wait for capture #1 to finish returning its post-stamped frame; it MUST be discarded.
+        let returned = await waitUntil { firstCaptureReturned.value }
+        XCTAssertTrue(returned)
+        try? await Task.sleep(nanoseconds: 40_000_000)
+
+        XCTAssertNil(
+            session.prewarmedFrame,
+            "In-flight speechOnsetTask started before external OS action must not write prewarmedFrame even if capturedAt > lastExternalActionAt"
+        )
+        XCTAssertNil(
+            session.speechOnsetSnapshot?.prewarmedFrame,
+            "speechOnsetSnapshot must not receive a pre-action frame that finished encoding after an external OS action"
+        )
+
+        // 4. Final transcript must force a fresh capture (#2) instead of reusing the raced pre-action capture.
+        session.dispatchEventForTesting(.userTranscript("打开备忘录", isFinal: true))
+        let sent = await waitUntil { await transport.sentTurns.count == 1 }
+        XCTAssertTrue(sent)
+        XCTAssertEqual(captureCalls.value, 2)
+        let turn = await transport.sentTurns[0]
+        XCTAssertEqual(turn.attachedImages.first?.jpegData, freshPostActionFrame.jpegData)
+    }
+
+    @MainActor
+    func testPartialTranscriptPrewarmStartedBeforeExternalActionDoesNotWritePrewarmedFrame() async throws {
+        let transport = ReliabilityMockTransport()
+        let state = AppState()
+        let firstCaptureEntered = ReliabilityLockedBox(false)
+        let firstCaptureReturned = ReliabilityLockedBox(false)
+
+        let env = DesktopEnvironment(
+            captureFrame: { [self] _ in
+                firstCaptureEntered.value = true
+                await withCheckedContinuation { continuation in
+                    DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(100)) {
+                        continuation.resume()
+                    }
+                }
+                firstCaptureReturned.value = true
+                return try? self.makeSolidFrame(tagByte: 40, capturedAt: CFAbsoluteTimeGetCurrent())
+            },
+            frontmostApp: { ("iTerm2", "com.googlecode.iterm2", 101) },
+            postActionSleep: { _ in },
+            symbolicShortcut: { name in (true, "Triggered \(name)") }
+        )
+
+        let session = DesktopSession(
+            state: state,
+            config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"]),
+            realtime: transport,
+            telemetry: TelemetryLogger(enabledOverride: false),
+            actionGate: ActionGate(),
+            environment: env
+        )
+
+        session.dispatchEventForTesting(.userTranscript("打开", isFinal: false))
+        let entered = await waitUntil { firstCaptureEntered.value }
+        XCTAssertTrue(entered)
+
+        _ = try await session.executeSingleCommandForTesting(
+            SkydiveAppEvent.Command(kind: .hotkey, rawLine: "hotkey spotlight", hotkeyName: "spotlight")
+        )
+
+        let returned = await waitUntil { firstCaptureReturned.value }
+        XCTAssertTrue(returned)
+        try? await Task.sleep(nanoseconds: 40_000_000)
+
+        XCTAssertNil(
+            session.prewarmedFrame,
+            "Partial-transcript prewarm started before external OS action must not write prewarmedFrame"
+        )
+    }
+
+    @MainActor
     func testInterruptingOverlayOnlyTurnDoesNotEmitInterruptedExternalActionNote() async throws {
         let frame = try makeSolidFrame(tagByte: 120, capturedAt: CFAbsoluteTimeGetCurrent() + 5.0)
         let transport = ReliabilityMockTransport()
@@ -753,39 +881,114 @@ final class Issue27And29ReliabilityTests: XCTestCase {
     }
 
     func testSpotlightWindowEntryFilterMatchesSearchOverlayAndRejectsTinyStatusItemsAndOtherApps() {
+        let validBounds: [String: Any] = [
+            "X": 416.0, "Y": 190.0, "Width": 680.0, "Height": 56.0
+        ]
         let overlayWindow: [String: Any] = [
             kCGWindowOwnerName as String: "Spotlight",
-            kCGWindowAlpha as String: 1.0,
-            kCGWindowBounds as String: [
-                "X": 416.0, "Y": 190.0, "Width": 680.0, "Height": 56.0
-            ],
+            kCGWindowOwnerPID as String: NSNumber(value: 4321),
+            kCGWindowAlpha as String: NSNumber(value: 1.0),
+            kCGWindowLayer as String: NSNumber(value: 20),
+            kCGWindowBounds as String: validBounds,
+        ]
+        let localizedChineseOverlayWindow: [String: Any] = [
+            kCGWindowOwnerName as String: "聚焦",
+            kCGWindowOwnerPID as String: NSNumber(value: 4321),
+            kCGWindowAlpha as String: NSNumber(value: 1.0),
+            kCGWindowLayer as String: NSNumber(value: 20),
+            kCGWindowBounds as String: validBounds,
+        ]
+        let localizedOtherLocaleOverlayWindow: [String: Any] = [
+            kCGWindowOwnerName as String: "スポットライト",
+            kCGWindowOwnerPID as String: NSNumber(value: 4321),
+            kCGWindowAlpha as String: NSNumber(value: 1.0),
+            kCGWindowLayer as String: NSNumber(value: 20),
+            kCGWindowBounds as String: validBounds,
+        ]
+        let wrongPIDWithEnglishName: [String: Any] = [
+            kCGWindowOwnerName as String: "Spotlight",
+            kCGWindowOwnerPID as String: NSNumber(value: 9999),
+            kCGWindowAlpha as String: NSNumber(value: 1.0),
+            kCGWindowLayer as String: NSNumber(value: 20),
+            kCGWindowBounds as String: validBounds,
         ]
         let tinyStatusItem: [String: Any] = [
-            kCGWindowOwnerName as String: "Spotlight",
-            kCGWindowAlpha as String: 1.0,
+            kCGWindowOwnerName as String: "聚焦",
+            kCGWindowOwnerPID as String: NSNumber(value: 4321),
+            kCGWindowAlpha as String: NSNumber(value: 1.0),
+            kCGWindowLayer as String: NSNumber(value: 25),
             kCGWindowBounds as String: [
                 "X": 1400.0, "Y": 0.0, "Width": 22.0, "Height": 24.0
             ],
         ]
         let transparentSpotlight: [String: Any] = [
             kCGWindowOwnerName as String: "Spotlight",
-            kCGWindowAlpha as String: 0.0,
-            kCGWindowBounds as String: [
-                "X": 416.0, "Y": 190.0, "Width": 680.0, "Height": 56.0
-            ],
+            kCGWindowOwnerPID as String: NSNumber(value: 4321),
+            kCGWindowAlpha as String: NSNumber(value: 0.0),
+            kCGWindowLayer as String: NSNumber(value: 20),
+            kCGWindowBounds as String: validBounds,
+        ]
+        let missingBoundsWindow: [String: Any] = [
+            kCGWindowOwnerName as String: "Spotlight",
+            kCGWindowOwnerPID as String: NSNumber(value: 4321),
+            kCGWindowAlpha as String: NSNumber(value: 1.0),
+            kCGWindowLayer as String: NSNumber(value: 20),
+        ]
+        let invalidBoundsWindow: [String: Any] = [
+            kCGWindowOwnerName as String: "Spotlight",
+            kCGWindowOwnerPID as String: NSNumber(value: 4321),
+            kCGWindowAlpha as String: NSNumber(value: 1.0),
+            kCGWindowLayer as String: NSNumber(value: 20),
+            kCGWindowBounds as String: ["Width": "bad"],
+        ]
+        let negativeLayerWindow: [String: Any] = [
+            kCGWindowOwnerName as String: "聚焦",
+            kCGWindowOwnerPID as String: NSNumber(value: 4321),
+            kCGWindowAlpha as String: NSNumber(value: 1.0),
+            kCGWindowLayer as String: NSNumber(value: -1),
+            kCGWindowBounds as String: validBounds,
         ]
         let terminalWindow: [String: Any] = [
             kCGWindowOwnerName as String: "iTerm2",
-            kCGWindowAlpha as String: 1.0,
+            kCGWindowOwnerPID as String: NSNumber(value: 8888),
+            kCGWindowAlpha as String: NSNumber(value: 1.0),
+            kCGWindowLayer as String: NSNumber(value: 0),
             kCGWindowBounds as String: [
                 "X": 0.0, "Y": 25.0, "Width": 1512.0, "Height": 900.0
             ],
         ]
 
+        let spotlightPIDs: Set<pid_t> = [4321]
+
+        // Locale-independent PID matching works for English, Simplified Chinese ("聚焦"), and any other macOS locale.
+        XCTAssertTrue(DesktopSession.isSpotlightWindowEntry(overlayWindow, spotlightPIDs: spotlightPIDs))
+        XCTAssertTrue(DesktopSession.isSpotlightWindowEntry(localizedChineseOverlayWindow, spotlightPIDs: spotlightPIDs))
+        XCTAssertTrue(DesktopSession.isSpotlightWindowEntry(localizedOtherLocaleOverlayWindow, spotlightPIDs: spotlightPIDs))
+        XCTAssertFalse(
+            DesktopSession.isSpotlightWindowEntry(wrongPIDWithEnglishName, spotlightPIDs: spotlightPIDs),
+            "Non-Spotlight PID must not match when authoritative spotlightPIDs set is provided"
+        )
+
+        // Fallback when spotlightPIDs is empty matches both English "Spotlight" and Simplified Chinese "聚焦".
         XCTAssertTrue(DesktopSession.isSpotlightWindowEntry(overlayWindow))
-        XCTAssertFalse(DesktopSession.isSpotlightWindowEntry(tinyStatusItem))
-        XCTAssertFalse(DesktopSession.isSpotlightWindowEntry(transparentSpotlight))
-        XCTAssertFalse(DesktopSession.isSpotlightWindowEntry(terminalWindow))
+        XCTAssertTrue(DesktopSession.isSpotlightWindowEntry(localizedChineseOverlayWindow))
+
+        // Tiny status-bar items, transparent windows, missing/invalid bounds (fail-closed), negative layer, and other apps are rejected.
+        XCTAssertFalse(DesktopSession.isSpotlightWindowEntry(tinyStatusItem, spotlightPIDs: spotlightPIDs))
+        XCTAssertFalse(DesktopSession.isSpotlightWindowEntry(transparentSpotlight, spotlightPIDs: spotlightPIDs))
+        XCTAssertFalse(
+            DesktopSession.isSpotlightWindowEntry(missingBoundsWindow, spotlightPIDs: spotlightPIDs),
+            "Missing kCGWindowBounds must fail closed (return false)"
+        )
+        XCTAssertFalse(
+            DesktopSession.isSpotlightWindowEntry(invalidBoundsWindow, spotlightPIDs: spotlightPIDs),
+            "Unparseable kCGWindowBounds must fail closed (return false)"
+        )
+        XCTAssertFalse(
+            DesktopSession.isSpotlightWindowEntry(negativeLayerWindow, spotlightPIDs: spotlightPIDs),
+            "Negative kCGWindowLayer must be rejected"
+        )
+        XCTAssertFalse(DesktopSession.isSpotlightWindowEntry(terminalWindow, spotlightPIDs: spotlightPIDs))
     }
 
     // MARK: - Issue #29: App-Agnostic Prompt Hardening
