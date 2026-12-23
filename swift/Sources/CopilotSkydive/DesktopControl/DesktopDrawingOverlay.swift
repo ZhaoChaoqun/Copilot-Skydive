@@ -375,6 +375,7 @@ public final class DesktopDrawingOverlay: @unchecked Sendable {
             }
             let fontSize: CGFloat
             let styleName = style.textStyle?.rawValue
+            let hasExplicitPixelSize = (styleName == nil && style.fontSize != nil)
             if let styleName, let spec = DrawingLabelLayer.spec(for: styleName) {
                 fontSize = spec.points
             } else {
@@ -385,7 +386,8 @@ public final class DesktopDrawingOverlay: @unchecked Sendable {
                 fontSize: fontSize,
                 fontName: style.fontName,
                 emphasized: style.emphasized,
-                colorName: style.color
+                colorName: style.color,
+                hasExplicitPixelSize: hasExplicitPixelSize
             )
             drawing = DesktopDrawing(
                 id: drawingID,

@@ -89,6 +89,7 @@ public enum SkydiveSystemPrompt {
         public let displayPointsPerPixel: Double?
         public let composerPictureRect: CGRect?
         public let multiDisplaySummary: String?
+        public var inputSource: String?
 
         public init(
             dateString: String,
@@ -109,7 +110,8 @@ public enum SkydiveSystemPrompt {
             pictureHeight: Int? = nil,
             displayPointsPerPixel: Double? = nil,
             composerPictureRect: CGRect? = nil,
-            multiDisplaySummary: String? = nil
+            multiDisplaySummary: String? = nil,
+            inputSource: String? = nil
         ) {
             self.dateString = dateString
             self.timeString = timeString
@@ -130,6 +132,7 @@ public enum SkydiveSystemPrompt {
             self.displayPointsPerPixel = displayPointsPerPixel
             self.composerPictureRect = composerPictureRect
             self.multiDisplaySummary = multiDisplaySummary
+            self.inputSource = inputSource
         }
     }
 
@@ -179,7 +182,7 @@ public enum SkydiveSystemPrompt {
                 return """
                 Output contract (`reply`):
                 - Output ONLY raw command lines, one per line. NEVER wrap commands in backticks (`...`), fences (```), or bullets, never invent verbs (`say`, `done`), and NEVER mix progress narration or bare prose.
-                - Visual communication only (no TTS / no bottom subtitle bar): default to `ink text1 [COLOR] [SIZE] X,Y:TEXT` (auto fit-content pill; `bg on [COLOR]|off` tints/hides it; below Composer+gap); use `platter`+`label` only for multi-item cards; run `clear` (or reuse `label id`) before resizing/replacing text; then `stop`.
+                - Visual communication only (no TTS / no bottom subtitle bar): default to `ink text1 [COLOR] [SIZE] X,Y:TEXT` (auto fit-content pill; match pill contrast to target backdrop: `ink text1 black` for white pill + black text over dark windows/terminals, `ink text1 white` for black pill + white text over light windows; `bg on [COLOR]|off` tints/hides it; below Composer+gap); use `platter`+`label` only for multi-item cards; run `clear` (or reuse `label id`) before resizing/replacing text; then `stop`.
                 - Continuation vs `stop` (`stop` ends the run):
                   * Unfinished / need a fresh screenshot (multi-step UI, app launch/inspect, ongoing game/task): NEVER emit `stop`. Batch deterministic steps (1–4 UI clicks or state-dependent game moves; 4–10 only for deterministic repeated keys such as scrolling/navigation) and end output — client auto-captures a fresh screenshot and continues.
                   * Finished / single-step done (e.g. "up" -> `press up`) / waiting for user: MUST end with `stop`.
@@ -196,12 +199,13 @@ public enum SkydiveSystemPrompt {
             }
         }()
 
-        let defaultText1SizePx = Int((16.0 * pxPerPt).rounded())
+        let defaultText1SizePx = Int((20.0 * pxPerPt).rounded())
 
         var sections: [String] = [
             """
             You are Skydive, a real-time macOS desktop agent using a strict 32-command desktop protocol.
             Full macOS desktop UI control permissions are explicitly granted for this user's own screen. Execute requested UI actions directly instead of asking permission or explaining manual steps.
+            When `Input: voice` is present, you are hearing the user live via their microphone (transcribed in real time), while your replies are rendered visually on screen (no TTS).
             Picture: \(config.pictureWidth)x\(config.pictureHeight) picture pixels (`display_points_per_pixel`: \(formatNumber(config.displayPointsPerPixel))).
             Default save folder: \(config.defaultSaveFolder)
 
@@ -302,6 +306,15 @@ public enum SkydiveSystemPrompt {
             String(format: "Monotonic time: %.3f", state.monotonicSeconds),
             String(format: "Frame time: %.3f", state.frameTimestampSeconds)
         ]
+
+        if let rawSource = state.inputSource?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           !rawSource.isEmpty {
+            if rawSource == "voice" {
+                lines.append("Input: voice (live microphone transcript)")
+            } else if rawSource == "text" {
+                lines.append("Input: text")
+            }
+        }
 
         if let w = state.pictureWidth, let h = state.pictureHeight, w > 0, h > 0 {
             if let ppp = state.displayPointsPerPixel, ppp.isFinite, ppp > 0 {

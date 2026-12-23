@@ -364,9 +364,9 @@ final class Protocol33AndSystemPromptTests: XCTestCase {
         )
         let retinaPrompt = SkydiveSystemPrompt.buildSessionPrompt(config: retinaConfig)
 
-        // Dynamic scaling at 0.5 pt/px -> pxPerPt = 2.0
+        // Dynamic scaling at 0.5 pt/px -> pxPerPt = 2.0 (default text1 baseline = 20pt -> 40px)
         XCTAssertTrue(retinaPrompt.contains("Picture: 2880x1800 picture pixels (`display_points_per_pixel`: 0.5)"))
-        XCTAssertTrue(retinaPrompt.contains("Stroke=4px, platter padding=28px, composer gap=32px, Default text1 SIZE=32px"))
+        XCTAssertTrue(retinaPrompt.contains("Stroke=4px, platter padding=28px, composer gap=32px, Default text1 SIZE=40px"))
         XCTAssertTrue(retinaPrompt.contains("Visual communication only (no TTS / no bottom subtitle bar)"))
         XCTAssertTrue(retinaPrompt.contains("largetitle=52/64px"))
         XCTAssertTrue(retinaPrompt.contains("title1=44/52px"))
