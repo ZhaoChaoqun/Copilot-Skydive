@@ -395,6 +395,30 @@ public struct EnvConfig: Sendable {
             return nil
         }
     }
+    /// Batch watermark threshold (`SKYDIVE_RESPONSES_IMAGE_WATERMARK_THRESHOLD`, default `24`) triggering
+    /// prompt-cache-friendly screenshot compaction when per-turn sliding pruning is disabled.
+    public var responsesImageWatermarkThreshold: Int {
+        guard let raw = self["SKYDIVE_RESPONSES_IMAGE_WATERMARK_THRESHOLD"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty,
+              let v = Int(raw), v >= 2 else {
+            return ResponsesConversationWindow.imageWatermarkThreshold
+        }
+        return ResponsesConversationWindow.clampWatermarkThreshold(v)
+    }
+    /// Number of newest screenshots retained after a batch watermark compaction
+    /// (`SKYDIVE_RESPONSES_IMAGE_WATERMARK_RETAIN`, default `8`, clamped strictly below `responsesImageWatermarkThreshold`).
+    public var responsesImageWatermarkRetainCount: Int {
+        let threshold = responsesImageWatermarkThreshold
+        let requested: Int
+        if let raw = self["SKYDIVE_RESPONSES_IMAGE_WATERMARK_RETAIN"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !raw.isEmpty,
+           let v = Int(raw), v >= ResponsesConversationWindow.minRetainedScreenshots {
+            requested = v
+        } else {
+            requested = ResponsesConversationWindow.imageWatermarkRetainCount
+        }
+        return ResponsesConversationWindow.clampWatermarkRetainCount(requested, threshold: threshold)
+    }
     /// `.env`-only A/B pipeline preset (`SKYDIVE_VOICE_PIPELINE`: `local_vad` | `azure_semantic_vad`).
     public var voicePipeline: VoicePipelinePreset {
         VoicePipelinePreset.parse(self["SKYDIVE_VOICE_PIPELINE"])

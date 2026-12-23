@@ -36,15 +36,18 @@ final class DSLPrimitivesAndWatermarkTests: XCTestCase {
 
     // MARK: - 1. Watermark Batch Pruning & HTTP 400 Image Limit Auto-Recovery
 
-    func testWatermarkBatchPruningKeeps39IntactThenPrunes25To15AndResetsServerChain() async throws {
+    func testWatermarkBatchPruningKeeps23IntactThenPrunes16To8AndResetsServerChain() async throws {
         // Part A: Pure ResponsesConversationWindow watermark batch behavior (default maxRetainedScreenshots == nil)
         var window = ResponsesConversationWindow(
             instructions: "STATIC_WATERMARK_PROMPT",
             sessionID: "watermark-test"
         )
         XCTAssertNil(window.maxRetainedScreenshots)
+        XCTAssertEqual(window.imageWatermarkThreshold, 24)
+        XCTAssertEqual(window.imageWatermarkRetainCount, 8)
 
-        for i in 1...39 {
+        var prefixAtTurn10: Data?
+        for i in 1...23 {
             let marker: String? = (i == 1) ? "[custom archive marker #1]" : nil
             let img = ScreenImageAttachment(
                 jpegData: Data("frame-\(i)".utf8),
@@ -52,26 +55,33 @@ final class DSLPrimitivesAndWatermarkTests: XCTestCase {
                 pruneMarker: marker
             )
             window.appendUserMessage(text: "Turn \(i)", images: [img], imageDetail: .auto)
+            if i == 10 {
+                prefixAtTurn10 = try JSONSerialization.data(
+                    withJSONObject: Array(window.serializedInput().prefix(10)),
+                    options: [.sortedKeys]
+                )
+            }
         }
 
-        XCTAssertEqual(window.retainedScreenshotCount, 39, "39 images must stay strictly append-only without pruning")
+        XCTAssertEqual(window.retainedScreenshotCount, 23, "23 images must stay strictly append-only without pruning")
         XCTAssertEqual(window.prunedScreenshotCount, 0)
 
-        let prefixBeforeWatermark = try JSONSerialization.data(
-            withJSONObject: Array(window.serializedInput().prefix(1)),
+        // Prefix items must remain byte-for-byte identical between turns 10..23 to preserve Azure Prompt Cache
+        let prefixAtTurn23 = try JSONSerialization.data(
+            withJSONObject: Array(window.serializedInput().prefix(10)),
             options: [.sortedKeys]
         )
-        XCTAssertFalse(prefixBeforeWatermark.isEmpty)
+        XCTAssertEqual(prefixAtTurn10, prefixAtTurn23, "Prefix must remain immutable between watermarks")
 
-        // Appending the 40th image crosses imageWatermarkThreshold (40) -> batch-prune oldest 25, retain latest 15
-        let img40 = ScreenImageAttachment(jpegData: Data("frame-40".utf8), caption: "Frame 40")
-        window.appendUserMessage(text: "Turn 40", images: [img40], imageDetail: .auto)
+        // Appending the 24th image crosses imageWatermarkThreshold (24) -> batch-prune oldest 16, retain latest 8
+        let img24 = ScreenImageAttachment(jpegData: Data("frame-24".utf8), caption: "Frame 24")
+        window.appendUserMessage(text: "Turn 24", images: [img24], imageDetail: .auto)
 
-        XCTAssertEqual(window.retainedScreenshotCount, 15, "Crossing 40 images must retain exactly 15 newest screenshots")
-        XCTAssertEqual(window.prunedScreenshotCount, 25, "Crossing 40 images must prune exactly 25 oldest screenshots")
+        XCTAssertEqual(window.retainedScreenshotCount, 8, "Crossing 24 images must retain exactly 8 newest screenshots")
+        XCTAssertEqual(window.prunedScreenshotCount, 16, "Crossing 24 images must prune exactly 16 oldest screenshots")
 
         let serializedAfterWatermark = window.serializedInput()
-        XCTAssertEqual(serializedAfterWatermark.count, 40)
+        XCTAssertEqual(serializedAfterWatermark.count, 24)
 
         // Verify item #1 used custom pruneMarker and item #2 used default archivedScreenshotMarker
         let item1Content = try XCTUnwrap(serializedAfterWatermark[0]["content"] as? [[String: Any]])
@@ -82,36 +92,58 @@ final class DSLPrimitivesAndWatermarkTests: XCTestCase {
         XCTAssertEqual(item2Content[2]["type"] as? String, "input_text")
         XCTAssertEqual(item2Content[2]["text"] as? String, ResponsesConversationWindow.archivedScreenshotMarker)
 
-        // Item #25 (index 24) pruned; item #26 (index 25) through #40 (index 39) retained as input_image
-        let item25Content = try XCTUnwrap(serializedAfterWatermark[24]["content"] as? [[String: Any]])
-        XCTAssertEqual(item25Content[2]["type"] as? String, "input_text")
-        let item26Content = try XCTUnwrap(serializedAfterWatermark[25]["content"] as? [[String: Any]])
-        XCTAssertEqual(item26Content[2]["type"] as? String, "input_image")
+        // Item #16 (index 15) pruned; item #17 (index 16) through #24 (index 23) retained as input_image
+        let item16Content = try XCTUnwrap(serializedAfterWatermark[15]["content"] as? [[String: Any]])
+        XCTAssertEqual(item16Content[2]["type"] as? String, "input_text")
+        let item17Content = try XCTUnwrap(serializedAfterWatermark[16]["content"] as? [[String: Any]])
+        XCTAssertEqual(item17Content[2]["type"] as? String, "input_image")
 
-        // Next 24 images (retained 16..39) must NOT prune again
-        for i in 41...64 {
+        let prefixAfterFirstPrune = try JSONSerialization.data(
+            withJSONObject: Array(window.serializedInput().prefix(24)),
+            options: [.sortedKeys]
+        )
+
+        // Next 15 images (retained 9..23) must NOT prune again and must keep the post-prune prefix immutable
+        for i in 25...39 {
             window.appendScreenAttachment(jpegData: Data("frame-\(i)".utf8), caption: "Frame \(i)")
+            XCTAssertLessThan(window.retainedScreenshotCount, 24)
         }
-        XCTAssertEqual(window.retainedScreenshotCount, 39)
-        XCTAssertEqual(window.prunedScreenshotCount, 25)
+        XCTAssertEqual(window.retainedScreenshotCount, 23)
+        XCTAssertEqual(window.prunedScreenshotCount, 16)
+        let prefixBeforeSecondPrune = try JSONSerialization.data(
+            withJSONObject: Array(window.serializedInput().prefix(24)),
+            options: [.sortedKeys]
+        )
+        XCTAssertEqual(prefixAfterFirstPrune, prefixBeforeSecondPrune, "Post-prune prefix must stay immutable until the next watermark")
 
-        // 65th image hits 40 retained again -> batch-prunes another 25 down to 15
-        window.appendScreenAttachment(jpegData: Data("frame-65".utf8), caption: "Frame 65")
-        XCTAssertEqual(window.retainedScreenshotCount, 15)
-        XCTAssertEqual(window.prunedScreenshotCount, 50)
+        // 40th image hits 24 retained again -> batch-prunes another 16 down to 8
+        window.appendScreenAttachment(jpegData: Data("frame-40".utf8), caption: "Frame 40")
+        XCTAssertEqual(window.retainedScreenshotCount, 8)
+        XCTAssertEqual(window.prunedScreenshotCount, 32)
 
-        // Part B: ResponsesClient synchronously resets server chain when watermark pruning triggers
+        // Part B: ResponsesClient synchronously resets server chain & emits telemetry when watermark pruning triggers
+        let eventsURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("skydive-watermark-telemetry-\(UUID().uuidString).jsonl")
+        defer { try? FileManager.default.removeItem(at: eventsURL) }
+
         let cfg = EnvConfig(values: [
             "AZURE_OPENAI_ENDPOINT": "https://example-resource.openai.azure.com",
             "AZURE_OPENAI_API_KEY": "mock-key"
         ])
+        let telemetry = TelemetryLogger(
+            config: cfg,
+            enabledOverride: true,
+            keepTextOverride: true,
+            saveScreenshotsOverride: false,
+            eventsFileURL: eventsURL
+        )
         let recorder = WatermarkRequestRecorder()
 
         let client = ResponsesClient(
             config: cfg,
             instructions: "STATIC_WATERMARK_CLIENT",
             sessionID: "wm-chain",
-            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+            telemetry: telemetry,
             headersProviderOverride: { ["api-key": "mock-key"] },
             streamExecutorOverride: { request in
                 await recorder.record(request)
@@ -135,28 +167,28 @@ final class DSLPrimitivesAndWatermarkTests: XCTestCase {
             }
         )
 
-        // Append 38 images without triggering response, then 39th image establishes server chain resp_wm_1
-        for i in 1...38 {
+        // Append 22 images without triggering response, then 23rd image establishes server chain resp_wm_1
+        for i in 1...22 {
             try await client.sendScreenAttachment(Data("s-\(i)".utf8), caption: "s\(i)")
         }
-        try await client.sendUserText("Turn 39", attachedJPEG: Data("s-39".utf8), triggerResponse: true)
-        let ridAt39 = await client.currentServerResponseID()
-        XCTAssertEqual(ridAt39, "resp_wm_1")
-        let snapAt39 = await client.conversationSnapshot()
-        XCTAssertEqual(snapAt39.retainedScreenshotCount, 39)
-        XCTAssertEqual(snapAt39.prunedScreenshotCount, 0)
+        try await client.sendUserText("Turn 23", attachedJPEG: Data("s-23".utf8), triggerResponse: true)
+        let ridAt23 = await client.currentServerResponseID()
+        XCTAssertEqual(ridAt23, "resp_wm_1")
+        let snapAt23 = await client.conversationSnapshot()
+        XCTAssertEqual(snapAt23.retainedScreenshotCount, 23)
+        XCTAssertEqual(snapAt23.prunedScreenshotCount, 0)
 
-        // Adding 40th image (even with triggerResponse: false) triggers watermark prune & resets server chain immediately
-        try await client.sendUserText("Turn 40", attachedJPEG: Data("s-40".utf8), triggerResponse: false)
+        // Adding 24th image (even with triggerResponse: false) triggers watermark prune & resets server chain immediately
+        try await client.sendUserText("Turn 24", attachedJPEG: Data("s-24".utf8), triggerResponse: false)
         let ridAfterWatermark = await client.currentServerResponseID()
         let syncedAfterWatermark = await client.currentSyncedItemCount()
-        let snapAt40 = await client.conversationSnapshot()
+        let snapAt24 = await client.conversationSnapshot()
         XCTAssertNil(ridAfterWatermark, "Watermark batch prune must synchronously reset server chain")
         XCTAssertEqual(syncedAfterWatermark, 0)
-        XCTAssertEqual(snapAt40.retainedScreenshotCount, 15)
-        XCTAssertEqual(snapAt40.prunedScreenshotCount, 25)
+        XCTAssertEqual(snapAt24.retainedScreenshotCount, 8)
+        XCTAssertEqual(snapAt24.prunedScreenshotCount, 16)
 
-        // Triggering response sends the full pruned window with NO previous_response_id and exactly 15 images
+        // Triggering response sends the full pruned window with NO previous_response_id and exactly 8 images
         try await client.createResponse()
         let bodies = try await recorder.decodedBodies()
         XCTAssertEqual(bodies.count, 2)
@@ -166,9 +198,84 @@ final class DSLPrimitivesAndWatermarkTests: XCTestCase {
             let parts = (item["content"] as? [[String: Any]]) ?? []
             acc += parts.filter { ($0["type"] as? String) == "input_image" }.count
         }
-        XCTAssertEqual(imageCountInPayload, 15)
+        XCTAssertEqual(imageCountInPayload, 8)
         let freshRID = await client.currentServerResponseID()
         XCTAssertEqual(freshRID, "resp_wm_2")
+
+        // Verify telemetry recorded batch watermark pruning and active_image_count on responses.usage
+        telemetry.flush()
+        let rawTelemetry = try String(contentsOf: eventsURL, encoding: .utf8)
+        let records: [[String: Any]] = rawTelemetry
+            .split(separator: "\n")
+            .compactMap { line in
+                guard let data = line.data(using: .utf8),
+                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+                return obj
+            }
+        let pruneEvent = try XCTUnwrap(records.first(where: { ($0["name"] as? String) == "responses.image_watermark_pruned" }))
+        XCTAssertEqual(pruneEvent["pruned_count"] as? Int, 16)
+        XCTAssertEqual(pruneEvent["retained_count"] as? Int, 8)
+        XCTAssertEqual(pruneEvent["total_pruned"] as? Int, 16)
+        XCTAssertEqual(pruneEvent["threshold"] as? Int, 24)
+        XCTAssertEqual(pruneEvent["retain_target"] as? Int, 8)
+        XCTAssertEqual(pruneEvent["mode"] as? String, "batch_watermark")
+
+        let usageEvents = records.filter { ($0["name"] as? String) == "responses.usage" }
+        XCTAssertEqual(usageEvents.count, 2)
+        XCTAssertEqual(usageEvents.compactMap { $0["active_image_count"] as? Int }, [23, 8])
+    }
+
+    func testConfigurableImageWatermarkEnvAndClamping() async throws {
+        let defaultCfg = EnvConfig(values: [:])
+        XCTAssertEqual(defaultCfg.responsesImageWatermarkThreshold, 24)
+        XCTAssertEqual(defaultCfg.responsesImageWatermarkRetainCount, 8)
+
+        let customCfg = EnvConfig(values: [
+            "AZURE_OPENAI_ENDPOINT": "https://example-resource.openai.azure.com",
+            "AZURE_OPENAI_API_KEY": "mock-key",
+            "SKYDIVE_RESPONSES_IMAGE_WATERMARK_THRESHOLD": "12",
+            "SKYDIVE_RESPONSES_IMAGE_WATERMARK_RETAIN": "4"
+        ])
+        XCTAssertEqual(customCfg.responsesImageWatermarkThreshold, 12)
+        XCTAssertEqual(customCfg.responsesImageWatermarkRetainCount, 4)
+
+        let client = ResponsesClient(
+            config: customCfg,
+            instructions: "CUSTOM_WATERMARK",
+            sessionID: "wm-custom",
+            telemetry: TelemetryLogger(config: customCfg, enabledOverride: false),
+            headersProviderOverride: { ["api-key": "mock-key"] }
+        )
+
+        for i in 1...11 {
+            try await client.sendScreenAttachment(Data("c-\(i)".utf8), caption: "c\(i)")
+        }
+        let snapBefore = await client.conversationSnapshot()
+        XCTAssertEqual(snapBefore.imageWatermarkThreshold, 12)
+        XCTAssertEqual(snapBefore.imageWatermarkRetainCount, 4)
+        XCTAssertEqual(snapBefore.retainedScreenshotCount, 11)
+        XCTAssertEqual(snapBefore.prunedScreenshotCount, 0)
+
+        try await client.sendScreenAttachment(Data("c-12".utf8), caption: "c12")
+        let snapAfter = await client.conversationSnapshot()
+        XCTAssertEqual(snapAfter.retainedScreenshotCount, 4)
+        XCTAssertEqual(snapAfter.prunedScreenshotCount, 8)
+
+        // Retain count >= threshold must clamp safely to threshold - 1 so pruning never fires every turn
+        let clampedCfg = EnvConfig(values: [
+            "SKYDIVE_RESPONSES_IMAGE_WATERMARK_THRESHOLD": "6",
+            "SKYDIVE_RESPONSES_IMAGE_WATERMARK_RETAIN": "10"
+        ])
+        XCTAssertEqual(clampedCfg.responsesImageWatermarkThreshold, 6)
+        XCTAssertEqual(clampedCfg.responsesImageWatermarkRetainCount, 5)
+
+        // Invalid / non-positive values fall back cleanly to defaults (24 / 8)
+        let invalidCfg = EnvConfig(values: [
+            "SKYDIVE_RESPONSES_IMAGE_WATERMARK_THRESHOLD": "1",
+            "SKYDIVE_RESPONSES_IMAGE_WATERMARK_RETAIN": "0"
+        ])
+        XCTAssertEqual(invalidCfg.responsesImageWatermarkThreshold, 24)
+        XCTAssertEqual(invalidCfg.responsesImageWatermarkRetainCount, 8)
     }
 
     func testHTTP400MaximumImagesErrorAutoPrunesTo12AndRetriesOnce() async throws {

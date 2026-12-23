@@ -57,7 +57,8 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
             self.transcriptionClient = AzureTranscriptionClient(
                 config: config,
                 configuration: Self.makeTranscriptionConfiguration(config: config),
-                auth: resolvedAuth
+                auth: resolvedAuth,
+                telemetry: telemetry
             )
         }
 
@@ -71,6 +72,8 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
                 instructions: Self.makeSystemInstructions(config: config),
                 reasoningEffort: config.responsesReasoningEffort,
                 maxRetainedScreenshots: config.responsesMaxRetainedScreenshots,
+                imageWatermarkThreshold: config.responsesImageWatermarkThreshold,
+                imageWatermarkRetainCount: config.responsesImageWatermarkRetainCount,
                 telemetry: telemetry
             )
         }
@@ -354,13 +357,16 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
         }
     }
 
-    private func handleTranscriptionEvent(_ event: AzureTranscriptionEvent) {
+    private func handleTranscriptionEvent(_ event: AzureTranscriptionEvent) async {
         switch event {
         case .connected(let model):
+            let epoch = voiceConnectEpoch
+            let activeVAD = await transcriptionClient.activeVADMode() ?? config.transcriptionVAD
+            guard voiceConnectEpoch == epoch else { return }
             isTranscriptionConnected = true
             telemetry.logEvent("transcription.connected", fields: [
                 "model": model,
-                "vad": config.transcriptionVAD
+                "vad": activeVAD
             ])
 
         case .disconnected(let reason):

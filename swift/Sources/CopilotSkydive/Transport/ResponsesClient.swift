@@ -138,15 +138,15 @@ public enum ResponsesConversationItem: Sendable, Equatable {
 /// Manages structured conversation turns for Azure `/openai/v1/responses` with append-only
 /// prefix immutability by default (`maxRetainedScreenshots == nil`) so Azure Prompt Cache
 /// prefix matching stays warm across turns, combined with Watermark Batch Pruning
-/// (`imageWatermarkThreshold = 40`, retaining `15`) to stay safely below Azure's 50-image
-/// chain limit. Optional per-turn sliding pruning activates when an explicit positive
-/// `maxRetainedScreenshots` cap is configured.
+/// (`imageWatermarkThreshold = 24`, retaining `8`) to cap visual token growth and TTFT while
+/// staying well below Azure's 50-image chain limit. Optional per-turn sliding pruning activates
+/// when an explicit positive `maxRetainedScreenshots` cap is configured.
 public struct ResponsesConversationWindow: Sendable, Equatable {
     public static let prunedScreenshotMarker = "[previous screenshot pruned]"
     public static let archivedScreenshotMarker = "[previous screenshot archived]"
     public static let defaultMaxRetainedScreenshots: Int? = nil
-    public static let imageWatermarkThreshold = 40
-    public static let imageWatermarkRetainCount = 15
+    public static let imageWatermarkThreshold = 24
+    public static let imageWatermarkRetainCount = 8
     public static let imageLimitRecoveryRetainCount = 12
     public static let minRetainedScreenshots = 1
     public static let maxAllowedRetainedScreenshots = 64
@@ -159,6 +159,8 @@ public struct ResponsesConversationWindow: Sendable, Equatable {
     public private(set) var instructions: String
     public private(set) var promptCacheKey: String
     public let maxRetainedScreenshots: Int?
+    public let imageWatermarkThreshold: Int
+    public let imageWatermarkRetainCount: Int
     public private(set) var items: [ResponsesConversationItem]
     public private(set) var prunedScreenshotCount: Int
     public private(set) var prunedItemCount: Int
@@ -166,11 +168,19 @@ public struct ResponsesConversationWindow: Sendable, Equatable {
     public init(
         instructions: String = SkydiveSystemPrompt.buildSessionPrompt(),
         sessionID: String? = nil,
-        maxRetainedScreenshots: Int? = ResponsesConversationWindow.defaultMaxRetainedScreenshots
+        maxRetainedScreenshots: Int? = ResponsesConversationWindow.defaultMaxRetainedScreenshots,
+        imageWatermarkThreshold: Int = ResponsesConversationWindow.imageWatermarkThreshold,
+        imageWatermarkRetainCount: Int = ResponsesConversationWindow.imageWatermarkRetainCount
     ) {
         self.instructions = instructions
         self.promptCacheKey = Self.makePromptCacheKey(sessionID: sessionID)
         self.maxRetainedScreenshots = maxRetainedScreenshots.map(Self.clampScreenshotLimit)
+        let clampedThreshold = Self.clampWatermarkThreshold(imageWatermarkThreshold)
+        self.imageWatermarkThreshold = clampedThreshold
+        self.imageWatermarkRetainCount = Self.clampWatermarkRetainCount(
+            imageWatermarkRetainCount,
+            threshold: clampedThreshold
+        )
         self.items = []
         self.prunedScreenshotCount = 0
         self.prunedItemCount = 0
@@ -178,6 +188,15 @@ public struct ResponsesConversationWindow: Sendable, Equatable {
 
     public static func clampScreenshotLimit(_ value: Int) -> Int {
         min(max(value, minRetainedScreenshots), maxAllowedRetainedScreenshots)
+    }
+
+    public static func clampWatermarkThreshold(_ value: Int) -> Int {
+        min(max(value, 2), maxAllowedRetainedScreenshots)
+    }
+
+    public static func clampWatermarkRetainCount(_ value: Int, threshold: Int) -> Int {
+        let clampedThreshold = clampWatermarkThreshold(threshold)
+        return min(max(value, minRetainedScreenshots), clampedThreshold - 1)
     }
 
     public static func makePromptCacheKey(sessionID: String? = nil) -> String {
@@ -325,16 +344,16 @@ public struct ResponsesConversationWindow: Sendable, Equatable {
     /// Automatic screenshot pruning policy:
     /// - When an explicit `maxRetainedScreenshots` cap is configured, slides per-turn to that cap.
     /// - In default mode (`maxRetainedScreenshots == nil`), stays strictly append-only until the window
-    ///   reaches `imageWatermarkThreshold` (40 images), then batch-prunes the oldest images down to
-    ///   `imageWatermarkRetainCount` (15 images) so KV Prompt Cache only refreshes once every 25 images.
+    ///   reaches `imageWatermarkThreshold` (default `24` images), then batch-prunes the oldest images down to
+    ///   `imageWatermarkRetainCount` (default `8` images) so KV Prompt Cache only refreshes once every `16` images.
     @discardableResult
     private mutating func pruneExcessScreenshotsInPlace() -> Int {
         if let maxRetained = maxRetainedScreenshots {
             return pruneScreenshotsToRetain(maxRetained, defaultMarker: Self.prunedScreenshotMarker)
         }
-        guard retainedScreenshotCount >= Self.imageWatermarkThreshold else { return 0 }
+        guard retainedScreenshotCount >= imageWatermarkThreshold else { return 0 }
         return pruneScreenshotsToRetain(
-            Self.imageWatermarkRetainCount,
+            imageWatermarkRetainCount,
             defaultMarker: Self.archivedScreenshotMarker
         )
     }
@@ -997,6 +1016,8 @@ public actor ResponsesClient: RealtimeTransport {
         instructions: String? = nil,
         reasoningEffort: ResponsesReasoningEffort = .none,
         maxRetainedScreenshots: Int? = nil,
+        imageWatermarkThreshold: Int? = nil,
+        imageWatermarkRetainCount: Int? = nil,
         defaultImageDetail: ResponsesImageDetail = .auto,
         maxOutputTokens: Int? = nil,
         sessionID: String? = nil,
@@ -1029,10 +1050,14 @@ public actor ResponsesClient: RealtimeTransport {
         self.nowProvider = nowProvider
 
         let retainedLimit = maxRetainedScreenshots ?? config.responsesMaxRetainedScreenshots
+        let resolvedWatermarkThreshold = imageWatermarkThreshold ?? config.responsesImageWatermarkThreshold
+        let resolvedWatermarkRetainCount = imageWatermarkRetainCount ?? config.responsesImageWatermarkRetainCount
         self.conversationWindow = ResponsesConversationWindow(
             instructions: instructions ?? SkydiveSystemPrompt.buildSessionPrompt(),
             sessionID: sessionID,
-            maxRetainedScreenshots: retainedLimit
+            maxRetainedScreenshots: retainedLimit,
+            imageWatermarkThreshold: resolvedWatermarkThreshold,
+            imageWatermarkRetainCount: resolvedWatermarkRetainCount
         )
     }
 
@@ -1409,7 +1434,10 @@ public actor ResponsesClient: RealtimeTransport {
             telemetry.logEvent("responses.image_watermark_pruned", fields: [
                 "pruned_count": newlyPrunedScreenshots,
                 "retained_count": conversationWindow.retainedScreenshotCount,
-                "total_pruned": conversationWindow.prunedScreenshotCount
+                "total_pruned": conversationWindow.prunedScreenshotCount,
+                "threshold": conversationWindow.imageWatermarkThreshold,
+                "retain_target": conversationWindow.imageWatermarkRetainCount,
+                "mode": conversationWindow.maxRetainedScreenshots == nil ? "batch_watermark" : "sliding_window"
             ])
         }
         if newlyPrunedItems > 0 {
@@ -1884,7 +1912,8 @@ public actor ResponsesClient: RealtimeTransport {
                     inputTokens: usage.inputTokens,
                     cachedTokens: usage.cachedTokens,
                     outputTokens: usage.outputTokens,
-                    reasoningTokens: usage.reasoningTokens
+                    reasoningTokens: usage.reasoningTokens,
+                    activeImageCount: conversationWindow.retainedScreenshotCount
                 )
             }
             inFlightResponseAppendedIndices.removeAll()

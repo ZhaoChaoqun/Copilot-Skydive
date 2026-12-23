@@ -142,16 +142,21 @@ public final class TelemetryLogger: @unchecked Sendable {
         inputTokens: Int,
         cachedTokens: Int,
         outputTokens: Int,
-        reasoningTokens: Int
+        reasoningTokens: Int,
+        activeImageCount: Int? = nil
     ) {
-        logEvent("responses.usage", fields: [
+        var fields: [String: Any] = [
             "model": model,
             "reasoning_effort": reasoningEffort,
             "input_tokens": inputTokens,
             "cached_tokens": cachedTokens,
             "output_tokens": outputTokens,
             "reasoning_tokens": reasoningTokens
-        ])
+        ]
+        if let activeImageCount {
+            fields["active_image_count"] = activeImageCount
+        }
+        logEvent("responses.usage", fields: fields)
     }
 
     public func logProtocolTiming(
