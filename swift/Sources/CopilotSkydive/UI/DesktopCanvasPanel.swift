@@ -1007,6 +1007,7 @@ private struct InkOverlayCanvasView: View {
     @State private var shapeGroupAnchor: UnitPoint = .center
     @State private var visibleMarquee: ShapeTransformMarquee? = nil
     @State private var marqueeOpacity: Double = 0.0
+    @State private var exitingLabels: [ExitingFloatingLabel] = []
 
     var body: some View {
         let canvasSize = geometry.panelFrame.size
@@ -1058,6 +1059,14 @@ private struct InkOverlayCanvasView: View {
             }
 
             let platterLocalRects = state.visibleDesktopPlatters.map { geometry.localRect(fromCG: $0.screenRect) }
+            ForEach(exitingLabels) { exiting in
+                FloatingLabelBadgeView(
+                    label: exiting.label,
+                    canvasSize: canvasSize,
+                    platterLocalRects: platterLocalRects,
+                    wipeExitStartTime: exiting.exitStartTime
+                )
+            }
             ForEach(desktopLabels) { label in
                 FloatingLabelBadgeView(
                     label: label,
@@ -1066,10 +1075,36 @@ private struct InkOverlayCanvasView: View {
                 )
             }
             .animation(.easeInOut(duration: 0.16), value: state.activeExternalAppPID)
+            .onChange(of: desktopLabels) { oldLabels, newLabels in
+                handleRemovedInkLabels(oldLabels: oldLabels, newLabels: newLabels)
+            }
         }
         .frame(width: canvasSize.width, height: canvasSize.height)
         .ignoresSafeArea()
         .allowsHitTesting(false)
+    }
+
+    private func handleRemovedInkLabels(oldLabels: [FloatingLabel], newLabels: [FloatingLabel]) {
+        let liveIDs = Set(newLabels.map(\.id))
+        let removedInk = oldLabels.filter { old in
+            !liveIDs.contains(old.id) && old.id.lowercased().hasPrefix("ink_text_")
+        }
+        guard !removedInk.isEmpty else { return }
+        let now = Date().timeIntervalSinceReferenceDate
+        let duration = InkTextPillTiming.default.wipeExitDuration
+        let newSnapshots = removedInk.map { label in
+            ExitingFloatingLabel(
+                id: "\(label.id)_exit_\(UUID().uuidString.prefix(6))",
+                label: label,
+                exitStartTime: now,
+                wipeDuration: duration
+            )
+        }
+        exitingLabels.append(contentsOf: newSnapshots)
+        let snapshotIDs = Set(newSnapshots.map(\.id))
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration + 0.05) {
+            exitingLabels.removeAll { snapshotIDs.contains($0.id) }
+        }
     }
 
     private func handleMarqueeChange(_ marquee: ShapeTransformMarquee?, canvasSize: CGSize) {
@@ -1147,6 +1182,11 @@ internal struct FloatingLabelBadgeView: View {
     var clampToDesktopInsets: Bool = true
     var topInset: CGFloat = 0
     var platterLocalRects: [CGRect] = []
+    var wipeExitStartTime: TimeInterval? = nil
+
+    private var isInkText: Bool {
+        label.id.lowercased().hasPrefix("ink_text_")
+    }
 
     private var usesLightBacking: Bool {
         AnswerStyleResolver.backingTone(for: label.color) == .lightHighContrast
@@ -1156,7 +1196,55 @@ internal struct FloatingLabelBadgeView: View {
         if let style = label.fontStyle {
             return style.fontWeight(emphasized: label.emphasized)
         }
+        if isInkText && !label.emphasized {
+            // Original ChatGPT Skydive `ink text1` uses crisp Regular system typography (PingFang SC Regular / SF Pro Regular)
+            return .regular
+        }
         return label.emphasized ? .bold : .semibold
+    }
+
+    private var resolvedNSFontWeight: NSFont.Weight {
+        if let style = label.fontStyle {
+            switch style.fontWeight(emphasized: label.emphasized) {
+            case .bold: return .bold
+            case .semibold: return .semibold
+            case .medium: return .medium
+            default: return .regular
+            }
+        }
+        if isInkText && !label.emphasized {
+            return .regular
+        }
+        return label.emphasized ? .bold : .semibold
+    }
+
+    internal static func resolveInkPillAppearance(
+        backgroundColor: String?,
+        usesLightBacking: Bool
+    ) -> (fill: Color, dotHole: Color, isTransparent: Bool) {
+        if let rawBG = backgroundColor?.trimmingCharacters(in: .whitespacesAndNewlines), !rawBG.isEmpty {
+            let lower = rawBG.lowercased()
+            switch lower {
+            case "black", "黑", "黑色":
+                // Pure opaque #000000 so capsule + concave metaball bridge + detached black circle merge with zero seam
+                return (fill: Color.black, dotHole: Color.white, isTransparent: false)
+            case "white", "白", "白色":
+                return (fill: Color.white, dotHole: Color.black, isTransparent: false)
+            case "clear", "transparent":
+                return (fill: Color.clear, dotHole: Color.white, isTransparent: true)
+            default:
+                let parsed = DrawnShapeColor.parse(rawBG)
+                let luma = 0.2126 * parsed.red + 0.7152 * parsed.green + 0.0722 * parsed.blue
+                return (
+                    fill: parsed.swiftUIColor,
+                    dotHole: luma >= 0.65 ? Color.black : Color.white,
+                    isTransparent: false
+                )
+            }
+        }
+        return usesLightBacking
+            ? (fill: Color.white, dotHole: Color.black, isTransparent: false)
+            : (fill: Color.black, dotHole: Color.white, isTransparent: false)
     }
 
     internal static func resolvePillColors(
@@ -1300,7 +1388,7 @@ internal struct FloatingLabelBadgeView: View {
         let badge = Group {
             switch label.backing {
             case .off:
-                richText
+                let borderless = richText
                     .shadow(
                         color: isBlackText ? Color.white.opacity(0.85) : Color.black.opacity(0.68),
                         radius: 1.4,
@@ -1313,9 +1401,14 @@ internal struct FloatingLabelBadgeView: View {
                         x: 0,
                         y: 2.0
                     )
+                if let exitStart = wipeExitStartTime {
+                    TimedWipeExitWrapper(startTime: exitStart) { borderless }
+                } else {
+                    borderless
+                }
 
             case .glass:
-                richText
+                let glassPill = richText
                     .padding(.horizontal, pillPadH)
                     .padding(.vertical, pad.vertical)
                     .skydiveLiquidGlass(
@@ -1324,28 +1417,61 @@ internal struct FloatingLabelBadgeView: View {
                         clearStyle: true,
                         interactive: false
                     )
+                if let exitStart = wipeExitStartTime {
+                    TimedWipeExitWrapper(startTime: exitStart) { glassPill }
+                } else {
+                    glassPill
+                }
 
             case .dark:
-                let pillColors = Self.resolvePillColors(
-                    backgroundColor: label.backgroundColor,
-                    usesLightBacking: usesLightBacking
-                )
-                let isTransparentBG = ["clear", "transparent"].contains(
-                    label.backgroundColor?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
-                )
-                let pillRadius: CGFloat = label.fontSize >= 48 ? 26 : (label.fontSize >= 28 ? 22 : 18)
-                richText
-                    .padding(.horizontal, pillPadH)
-                    .padding(.vertical, pad.vertical)
-                    .background(
-                        RoundedRectangle(cornerRadius: pillRadius, style: .continuous)
-                            .fill(pillColors.fill)
+                if isInkText {
+                    let inkAppearance = Self.resolveInkPillAppearance(
+                        backgroundColor: label.backgroundColor,
+                        usesLightBacking: usesLightBacking
                     )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: pillRadius, style: .continuous)
-                            .strokeBorder(pillColors.border, lineWidth: 0.85)
+                    InkTextPillAnimatedView(
+                        text: label.text,
+                        font: resolvedFont,
+                        nsFontWeight: resolvedNSFontWeight,
+                        fontSize: label.fontSize,
+                        fontName: label.fontName,
+                        textColor: textColor,
+                        pillFillColor: inkAppearance.fill,
+                        dotHoleColor: inkAppearance.dotHole,
+                        isTransparentBG: inkAppearance.isTransparent,
+                        maxTextWidth: maxTextWidth,
+                        horizontalPadding: pillPadH,
+                        verticalPadding: pad.vertical,
+                        multilineAlignment: label.anchorTopLeft ? .leading : .center,
+                        wipeExitStartTime: wipeExitStartTime
                     )
-                    .shadow(color: isTransparentBG ? Color.clear : Color.black.opacity(0.32), radius: 10, x: 0, y: 4)
+                } else {
+                    let pillColors = Self.resolvePillColors(
+                        backgroundColor: label.backgroundColor,
+                        usesLightBacking: usesLightBacking
+                    )
+                    let isTransparentBG = ["clear", "transparent"].contains(
+                        label.backgroundColor?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+                    )
+                    let pillRadius: CGFloat = label.fontSize >= 48 ? 26 : (label.fontSize >= 28 ? 22 : 18)
+                    let staticPill = richText
+                        .padding(.horizontal, pillPadH)
+                        .padding(.vertical, pad.vertical)
+                        .background(
+                            RoundedRectangle(cornerRadius: pillRadius, style: .continuous)
+                                .fill(pillColors.fill)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: pillRadius, style: .continuous)
+                                .strokeBorder(pillColors.border, lineWidth: 0.85)
+                        )
+                        .shadow(color: isTransparentBG ? Color.clear : Color.black.opacity(0.32), radius: 10, x: 0, y: 4)
+                    if let exitStart = wipeExitStartTime {
+                        TimedWipeExitWrapper(startTime: exitStart) { staticPill }
+                    } else {
+                        staticPill
+                    }
+                }
             }
         }
 
@@ -1356,9 +1482,9 @@ internal struct FloatingLabelBadgeView: View {
                 badge.position(x: clampedX, y: clampedY)
             }
         }
-        .animation(.spring(response: 0.26, dampingFraction: 0.82), value: label.fontSize)
-        .animation(.spring(response: 0.26, dampingFraction: 0.82), value: label.color)
-        .animation(.spring(response: 0.22, dampingFraction: 0.84), value: label.text)
+        .animation(isInkText ? nil : .spring(response: 0.26, dampingFraction: 0.82), value: label.fontSize)
+        .animation(isInkText ? nil : .spring(response: 0.26, dampingFraction: 0.82), value: label.color)
+        .animation(isInkText ? nil : .spring(response: 0.22, dampingFraction: 0.84), value: label.text)
     }
 }
 
@@ -2280,6 +2406,7 @@ private struct FloatingCanvasWindowView: View {
 
     @State private var hoveringClear = false
     @State private var hoveringClose = false
+    @State private var exitingLabels: [ExitingFloatingLabel] = []
 
     var body: some View {
         let palette = GlassPalette(colorScheme)
@@ -2308,6 +2435,15 @@ private struct FloatingCanvasWindowView: View {
                         canvasBounds: CGRect(origin: .zero, size: size)
                     )
                 }
+                ForEach(exitingLabels) { exiting in
+                    FloatingLabelBadgeView(
+                        label: exiting.label,
+                        canvasSize: size,
+                        clampToDesktopInsets: false,
+                        topInset: 34,
+                        wipeExitStartTime: exiting.exitStartTime
+                    )
+                }
                 ForEach(labels) { label in
                     FloatingLabelBadgeView(
                         label: label,
@@ -2315,6 +2451,28 @@ private struct FloatingCanvasWindowView: View {
                         clampToDesktopInsets: false,
                         topInset: 34
                     )
+                }
+            }
+            .onChange(of: labels) { oldLabels, newLabels in
+                let liveIDs = Set(newLabels.map(\.id))
+                let removedInk = oldLabels.filter { old in
+                    !liveIDs.contains(old.id) && old.id.lowercased().hasPrefix("ink_text_")
+                }
+                guard !removedInk.isEmpty else { return }
+                let now = Date().timeIntervalSinceReferenceDate
+                let duration = InkTextPillTiming.default.wipeExitDuration
+                let snapshots = removedInk.map { label in
+                    ExitingFloatingLabel(
+                        id: "\(label.id)_exit_\(UUID().uuidString.prefix(6))",
+                        label: label,
+                        exitStartTime: now,
+                        wipeDuration: duration
+                    )
+                }
+                exitingLabels.append(contentsOf: snapshots)
+                let ids = Set(snapshots.map(\.id))
+                DispatchQueue.main.asyncAfter(deadline: .now() + duration + 0.05) {
+                    exitingLabels.removeAll { ids.contains($0.id) }
                 }
             }
             .frame(width: size.width, height: size.height, alignment: .topLeading)
