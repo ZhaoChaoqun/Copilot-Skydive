@@ -126,6 +126,15 @@ public struct ClientEnergyVAD: Sendable {
         /// Consecutive positive neural frames required before declaring `didStartSpeech` (default `1` = 32–40 ms).
         public var neuralMinOnsetFrames: Int
 
+        /// Default cheap linear RMS pre-gate threshold applied before invoking CoreML Silero VAD
+        /// while `!isSpeaking` and no onset streak is active. Near-zero room silence (`rms < 0.004`,
+        /// ~= `-48 dBFS`) safely bypasses CoreML inference without delaying normal speech onset.
+        public static let defaultSileroRMSPreGateThreshold: Double = 0.004
+
+        /// Normalized linear RMS pre-gate threshold in `[0, 1]` before running CoreML Silero VAD while idle.
+        /// Set `<= 0` to disable pre-gating and evaluate Silero unconditionally on every frame.
+        public var sileroRMSPreGateThreshold: Double
+
         public static let `default` = Configuration()
 
         public init(
@@ -146,7 +155,8 @@ public struct ClientEnergyVAD: Sendable {
             sileroStartThreshold: Float = 0.50,
             sileroStopThreshold: Float = 0.35,
             neuralMinSpeechMs: Int = 80,
-            neuralMinOnsetFrames: Int = 1
+            neuralMinOnsetFrames: Int = 1,
+            sileroRMSPreGateThreshold: Double = Configuration.defaultSileroRMSPreGateThreshold
         ) {
             self.sampleRate = max(1, sampleRate)
             self.speechStartThreshold = speechStartThreshold
@@ -168,6 +178,9 @@ public struct ClientEnergyVAD: Sendable {
             self.sileroStopThreshold = min(clampedStart, max(0.0, sileroStopThreshold))
             self.neuralMinSpeechMs = max(0, neuralMinSpeechMs)
             self.neuralMinOnsetFrames = max(1, neuralMinOnsetFrames)
+            self.sileroRMSPreGateThreshold = sileroRMSPreGateThreshold.isFinite
+                ? min(1.0, max(0.0, sileroRMSPreGateThreshold))
+                : 0.0
         }
 
         /// Normalized linear RMS start threshold in `[0, 1]`.
@@ -272,6 +285,8 @@ public struct ClientEnergyVAD: Sendable {
     public private(set) var trailingSilenceMs: Double = 0
     public private(set) var turnDurationMs: Double = 0
     public private(set) var noiseFloorRMS: Double = 0
+    /// Number of idle silent frames that safely bypassed CoreML `speechDetector.evaluate` via the cheap RMS pre-gate.
+    public private(set) var neuralPreGateBypassCount: Int = 0
     private var preRollBuffer: [Data] = []
     private var pendingOnsetChunks: [Data] = []
     private var pendingOnsetDurationMs: Double = 0
@@ -357,6 +372,25 @@ public struct ClientEnergyVAD: Sendable {
         return (metrics.rms, metrics.dBFS)
     }
 
+    /// Pure pre-gate decision determining whether a 40ms PCM chunk should invoke CoreML `SpeechActivityDetector.evaluate`.
+    /// - Always returns `true` when already speaking (`isSpeaking == true`) or inside an active onset streak
+    ///   (`hasPendingOnset == true`) so quiet inter-word pauses and trailing-silence endpointing behave identically.
+    /// - When idle (`!isSpeaking && !hasPendingOnset`), skips CoreML inference when `rms < preGateThreshold`.
+    public static func shouldRunNeuralSpeechDetector(
+        rms: Double,
+        isSpeaking: Bool,
+        hasPendingOnset: Bool = false,
+        preGateThreshold: Double = Configuration.defaultSileroRMSPreGateThreshold
+    ) -> Bool {
+        if isSpeaking || hasPendingOnset {
+            return true
+        }
+        guard preGateThreshold > 0.0 else {
+            return true
+        }
+        return rms >= preGateThreshold
+    }
+
     /// Processes one PCM16 chunk and returns VAD state transitions, audio chunks to stream,
     /// and whether the client should commit or clear the server's input audio buffer.
     public mutating func process(_ pcmData: Data) -> Decision {
@@ -378,15 +412,34 @@ public struct ClientEnergyVAD: Sendable {
 
         let (rms, _, crestFactor, dBFS) = Self.computeEnergyMetrics(pcm16Data: pcmData)
         let chunkDurationMs = (Double(sampleCount) / Double(configuration.sampleRate)) * 1000.0
-        let neuralEval = speechDetector?.evaluate(
-            pcm24kMono: pcmData,
-            startThreshold: configuration.sileroStartThreshold,
-            stopThreshold: configuration.sileroStopThreshold,
-            isCurrentlySpeaking: isSpeaking
-        )
-        let speechProbability = neuralEval?.probability
-        let activeMinSpeechMs = (neuralEval != nil) ? configuration.neuralMinSpeechMs : configuration.minSpeechMs
-        let activeMinOnsetFrames = (neuralEval != nil) ? configuration.neuralMinOnsetFrames : configuration.minOnsetFrames
+        let neuralEval: SpeechActivityEvaluation?
+        let bypassedByRMSPreGate: Bool
+        if let speechDetector {
+            if Self.shouldRunNeuralSpeechDetector(
+                rms: rms,
+                isSpeaking: isSpeaking,
+                hasPendingOnset: !pendingOnsetChunks.isEmpty,
+                preGateThreshold: configuration.sileroRMSPreGateThreshold
+            ) {
+                neuralEval = speechDetector.evaluate(
+                    pcm24kMono: pcmData,
+                    startThreshold: configuration.sileroStartThreshold,
+                    stopThreshold: configuration.sileroStopThreshold,
+                    isCurrentlySpeaking: isSpeaking
+                )
+                bypassedByRMSPreGate = false
+            } else {
+                neuralEval = nil
+                bypassedByRMSPreGate = true
+                neuralPreGateBypassCount += 1
+            }
+        } else {
+            neuralEval = nil
+            bypassedByRMSPreGate = false
+        }
+        let speechProbability: Float? = bypassedByRMSPreGate ? 0.0 : neuralEval?.probability
+        let activeMinSpeechMs = (neuralEval != nil || bypassedByRMSPreGate) ? configuration.neuralMinSpeechMs : configuration.minSpeechMs
+        let activeMinOnsetFrames = (neuralEval != nil || bypassedByRMSPreGate) ? configuration.neuralMinOnsetFrames : configuration.minOnsetFrames
 
         var didStartSpeech = false
         var didEndSpeech = false
@@ -401,7 +454,9 @@ public struct ClientEnergyVAD: Sendable {
         if !isSpeaking {
             let passesCrest = configuration.maxOnsetCrestFactor <= 0.0 || crestFactor <= configuration.maxOnsetCrestFactor
             let isQualifiedOnsetFrame: Bool
-            if let neuralEval {
+            if bypassedByRMSPreGate {
+                isQualifiedOnsetFrame = false
+            } else if let neuralEval {
                 isQualifiedOnsetFrame = neuralEval.isSpeech
             } else {
                 let onsetThreshold = effectiveOnsetThreshold
@@ -677,17 +732,32 @@ public struct ClientEnergyVAD: Sendable {
         guard sampleCount > 0 else { return false }
 
         appendPreRoll(pcmData)
-        if let neuralEval = speechDetector?.evaluate(
-            pcm24kMono: pcmData,
-            startThreshold: configuration.sileroStartThreshold,
-            stopThreshold: configuration.sileroStopThreshold,
-            isCurrentlySpeaking: false
-        ) {
-            return neuralEval.isSpeech
-        }
-
         let metrics = Self.computeEnergyMetrics(pcm16Data: pcmData)
         let passesCrest = configuration.maxOnsetCrestFactor <= 0.0 || metrics.crestFactor <= configuration.maxOnsetCrestFactor
+
+        if let speechDetector {
+            if !Self.shouldRunNeuralSpeechDetector(
+                rms: metrics.rms,
+                isSpeaking: false,
+                hasPendingOnset: false,
+                preGateThreshold: configuration.sileroRMSPreGateThreshold
+            ) {
+                neuralPreGateBypassCount += 1
+                if passesCrest {
+                    updateNoiseFloor(with: metrics.rms)
+                }
+                return false
+            }
+            if let neuralEval = speechDetector.evaluate(
+                pcm24kMono: pcmData,
+                startThreshold: configuration.sileroStartThreshold,
+                stopThreshold: configuration.sileroStopThreshold,
+                isCurrentlySpeaking: false
+            ) {
+                return neuralEval.isSpeech
+            }
+        }
+
         let isSpeech = metrics.rms >= effectiveOnsetThreshold && metrics.rms > 0.0 && passesCrest
         if !isSpeech && passesCrest {
             updateNoiseFloor(with: metrics.rms)
@@ -703,17 +773,38 @@ public struct ClientEnergyVAD: Sendable {
         let sampleCount = pcmData.count / 2
         guard sampleCount > 0 else { return nil }
 
+        let metrics = Self.computeEnergyMetrics(pcm16Data: pcmData)
+        let passesCrest = configuration.maxOnsetCrestFactor <= 0.0 || metrics.crestFactor <= configuration.maxOnsetCrestFactor
+
         let isSpeech: Bool
-        if let neuralEval = speechDetector?.evaluate(
-            pcm24kMono: pcmData,
-            startThreshold: configuration.sileroStartThreshold,
-            stopThreshold: configuration.sileroStopThreshold,
-            isCurrentlySpeaking: false
-        ) {
-            isSpeech = neuralEval.isSpeech
+        if let speechDetector {
+            if !Self.shouldRunNeuralSpeechDetector(
+                rms: metrics.rms,
+                isSpeaking: false,
+                hasPendingOnset: false,
+                preGateThreshold: configuration.sileroRMSPreGateThreshold
+            ) {
+                neuralPreGateBypassCount += 1
+                if passesCrest {
+                    updateNoiseFloor(with: metrics.rms)
+                }
+                appendPreRoll(pcmData)
+                return nil
+            }
+            if let neuralEval = speechDetector.evaluate(
+                pcm24kMono: pcmData,
+                startThreshold: configuration.sileroStartThreshold,
+                stopThreshold: configuration.sileroStopThreshold,
+                isCurrentlySpeaking: false
+            ) {
+                isSpeech = neuralEval.isSpeech
+            } else {
+                isSpeech = metrics.rms >= effectiveOnsetThreshold && metrics.rms > 0.0 && passesCrest
+                if !isSpeech && passesCrest {
+                    updateNoiseFloor(with: metrics.rms)
+                }
+            }
         } else {
-            let metrics = Self.computeEnergyMetrics(pcm16Data: pcmData)
-            let passesCrest = configuration.maxOnsetCrestFactor <= 0.0 || metrics.crestFactor <= configuration.maxOnsetCrestFactor
             isSpeech = metrics.rms >= effectiveOnsetThreshold && metrics.rms > 0.0 && passesCrest
             if !isSpeech && passesCrest {
                 updateNoiseFloor(with: metrics.rms)
@@ -737,6 +828,7 @@ public struct ClientEnergyVAD: Sendable {
     public mutating func reset() {
         resetActiveTurnState()
         noiseFloorRMS = 0
+        neuralPreGateBypassCount = 0
         preRollBuffer.removeAll(keepingCapacity: false)
         speechDetector?.reset()
     }
@@ -895,11 +987,15 @@ public protocol AzureTranscriptionTransport: Sendable {
     /// `"client_energy"`, `"client_energy+smart_turn"`, `"azure_semantic_vad"`, `"server_vad"`, `"manual"`),
     /// or `nil` when the transport does not expose runtime detector state.
     func activeVADMode() async -> String?
+    /// Registers an optional lightweight callback fired when the transcription transport transitions
+    /// into or out of silent `.dormant` mode without emitting noisy protocol events.
+    func setDormancyHandler(_ handler: @escaping @Sendable (Bool) -> Void) async
 }
 
 public extension AzureTranscriptionTransport {
     nonisolated func consumeLastEndpointLatencyMs() -> Double? { nil }
     func activeVADMode() async -> String? { nil }
+    func setDormancyHandler(_ handler: @escaping @Sendable (Bool) -> Void) async {}
 }
 
 private final class EndpointLatencyQueue: @unchecked Sendable {
@@ -980,6 +1076,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
     private var vad: ClientEnergyVAD
     private let endpointLatencyQueue = EndpointLatencyQueue()
     private var eventHandler: (@Sendable (AzureTranscriptionEvent) -> Void)?
+    private var dormancyHandler: (@Sendable (Bool) -> Void)?
     private var readyWaiters: [UUID: CheckedContinuation<Void, Error>] = [:]
 
     public nonisolated func consumeLastEndpointLatencyMs() -> Double? {
@@ -1203,6 +1300,11 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
 
     public func setEventHandler(_ handler: @escaping @Sendable (AzureTranscriptionEvent) -> Void) {
         self.eventHandler = handler
+    }
+
+    public func setDormancyHandler(_ handler: @escaping @Sendable (Bool) -> Void) async {
+        self.dormancyHandler = handler
+        handler(handshakeState == .dormant)
     }
 
     public func connected() -> Bool {
@@ -1549,9 +1651,13 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                 activeSessionID = id
             }
             let wasReady = (handshakeState == .ready)
+            let wasDormant = (handshakeState == .dormant)
             wakingFromDormant = false
             handshakeState = .ready
             explicitlyDisconnected = false
+            if wasDormant {
+                dormancyHandler?(false)
+            }
             resumeAllReadyWaiters()
             if !wasReady {
                 eventHandler?(.connected(model: confirmedModel))
@@ -1659,6 +1765,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         reconnectTask?.cancel()
         reconnectTask = nil
         closeWebSocketOnly()
+        let wasDormant = (handshakeState == .dormant)
         handshakeState = .dormant
         wakingFromDormant = false
         isFlushingPending = false
@@ -1667,6 +1774,9 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         committedItemIDs.removeAll()
         lastCommittedItemID = nil
         activeSessionID = nil
+        if !wasDormant {
+            dormancyHandler?(true)
+        }
         failAllReadyWaiters(error: AzureTranscriptionError.serverError(code: reason, message: "Session entered dormant state"))
     }
 
@@ -1775,6 +1885,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         }
         wakingFromDormant = true
         handshakeState = .awaitingSessionCreated
+        dormancyHandler?(false)
         reconnectCount += 1
         telemetry.logEvent("transcription.wake_reconnect", fields: [
             "attempt": reconnectCount
@@ -2110,6 +2221,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         cancelIdleDormancyTimer()
         serverVADSpeechActive = false
         closeWebSocketOnly()
+        let wasDormant = (handshakeState == .dormant)
         handshakeState = .idle
         wakingFromDormant = false
         isFlushingPending = false
@@ -2118,6 +2230,9 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         lastCommittedItemID = nil
         activeSessionID = nil
         vad.reset()
+        if wasDormant {
+            dormancyHandler?(false)
+        }
         failAllReadyWaiters(error: AzureTranscriptionError.notConnected)
         if let reason {
             eventHandler?(.disconnected(reason: reason))

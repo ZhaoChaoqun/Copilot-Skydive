@@ -646,15 +646,69 @@ public final class SkydiveAudioLevelEMA {
     }
 }
 
+/// Pure, unit-testable `TimelineView` frame-rate scheduler for `SkydiveOrbView`.
+/// Keeps smooth 30fps animation during active `.working`, hover, and live speech energy,
+/// throttles low-level ambient tail decay to 8fps, and pauses completely (`0 FPS`) when
+/// muted, silent, or dormant — waking instantly on the first frame audio rises or work begins.
+public enum SkydiveOrbRenderCadence: Equatable, Sendable {
+    case paused
+    case fps(Double)
+
+    public static let activeFPS: Double = 30.0
+    public static let quietBreathingFPS: Double = 8.0
+    public static let liveSpeechAudioThreshold: Float = 0.015
+    public static let silencePauseAudioThreshold: Float = AudioMeterModel.silenceDeadbandThreshold
+
+    public var isPaused: Bool {
+        if case .paused = self { return true }
+        return false
+    }
+
+    public var minimumInterval: TimeInterval? {
+        switch self {
+        case .paused:
+            return nil
+        case .fps(let rate):
+            return 1.0 / max(1.0, rate)
+        }
+    }
+
+    public static func resolve(
+        orbState: SkydiveOrbState,
+        isMuted: Bool,
+        isHovered: Bool,
+        audioLevel: Float,
+        isDormant: Bool = false
+    ) -> SkydiveOrbRenderCadence {
+        switch orbState {
+        case .working:
+            return .fps(activeFPS)
+        case .listening:
+            if isMuted {
+                return .paused
+            }
+            let level = audioLevel.isFinite ? max(0.0, audioLevel) : 0.0
+            if isHovered || level >= liveSpeechAudioThreshold {
+                return .fps(activeFPS)
+            }
+            if isDormant || level < silencePauseAudioThreshold {
+                return .paused
+            }
+            return .fps(quietBreathingFPS)
+        }
+    }
+}
+
 /// Pure Alpha-Extracted 2-State Floating Crystal Orb (Scheme B1 — cross-platform RGBA PNGs, zero black frame/platter):
 /// - Mounts ONLY when in active orb mode (Listening / Muted / Working); Idle & Composing capsules run at 0fps.
 /// - Mounts the 2 alpha-extracted 512×512 RGBA PNG textures (`skydive_listening.png`, `skydive_responding.png`)
 ///   simultaneously in a stacked ZStack for zero-glitch 0.30s crossfade + spring morph.
-/// - Listening: EMA-smoothed mic RMS pulse (`1.00 -> 1.085`) + translucent cyan-blue concentric acoustic ripple ring.
-/// - Muted (`state == .listening && isMuted`): desaturated (`0.18`), gently dimmed (`0.66`), quiet halo with zero audio
-///   bounce, plus a compact `mic.slash.fill` badge at the bottom-right corner inside safe panel bounds.
-/// - Working: lifted 3D liquid-glass ribbon sculpture continuously rotating (`360° / ~9.5s`) with soft blue-violet aura;
-///   rotation continues smoothly during fade-out without snapping back to 0°.
+/// - Listening: EMA-smoothed mic RMS pulse (`1.00 -> 1.085`) + translucent cyan-blue concentric acoustic ripple ring;
+///   pauses `TimelineView` (`0 FPS`) during silent/dormant idle and wakes immediately when audio rises.
+/// - Muted (`state == .listening && isMuted`): static (`0 FPS`), desaturated (`0.18`), gently dimmed (`0.66`), quiet
+///   halo with zero audio bounce, plus a compact `mic.slash.fill` badge at the bottom-right corner inside safe bounds.
+/// - Working: lifted 3D liquid-glass ribbon sculpture continuously rotating (`360° / ~9.5s` at 30fps) with soft
+///   blue-violet aura; rotation continues smoothly during fade-out without snapping back to 0°.
 /// - Hover: `1.05×` micro-lift + compact translucent center affordance glyph (`stop.fill`).
 public struct SkydiveOrbView: View {
     public var state: SkydiveOrbState
@@ -662,6 +716,7 @@ public struct SkydiveOrbView: View {
     public var audioLevel: Float
     public var isHovering: Bool
     public var isPressed: Bool
+    public var isDormant: Bool
     public var size: CGFloat
 
     @State private var audioSmoother = SkydiveAudioLevelEMA(alpha: 0.25)
@@ -672,6 +727,7 @@ public struct SkydiveOrbView: View {
         audioLevel: Float = 0,
         isHovering: Bool = false,
         isPressed: Bool = false,
+        isDormant: Bool = false,
         size: CGFloat = 68
     ) {
         self.state = state
@@ -679,6 +735,7 @@ public struct SkydiveOrbView: View {
         self.audioLevel = audioLevel
         self.isHovering = isHovering
         self.isPressed = isPressed
+        self.isDormant = isDormant
         self.size = size
     }
 
@@ -697,39 +754,50 @@ public struct SkydiveOrbView: View {
         }
     }
 
-    private var timelineInterval: TimeInterval {
-        switch state {
-        case .working:
-            return 1.0 / 60.0
-        case .listening:
-            return isMuted ? (1.0 / 12.0) : (1.0 / 30.0)
-        }
+    private var renderCadence: SkydiveOrbRenderCadence {
+        SkydiveOrbRenderCadence.resolve(
+            orbState: state,
+            isMuted: isMuted,
+            isHovered: isHovering,
+            audioLevel: audioLevel,
+            isDormant: isDormant
+        )
     }
 
     public var body: some View {
         let style = visualStyle
+        let cadence = renderCadence
         let hoverPresentation = SkydiveOrbHoverPresentation.resolve(for: state, isMuted: isMuted)
         let interactiveScale: CGFloat = isPressed ? 0.94 : (isHovering ? SkydiveOrbVisualStyle.hoverInteractiveScale : 1.0)
         let mutedBadgeDiameter: CGFloat = max(18, round(size * 0.29))
+        let schedule = AnimationTimelineSchedule.animation(
+            minimumInterval: cadence.minimumInterval ?? (1.0 / SkydiveOrbRenderCadence.quietBreathingFPS),
+            paused: cadence.isPaused
+        )
 
-        TimelineView(.animation(minimumInterval: timelineInterval)) { timeline in
+        TimelineView(schedule) { timeline in
             let t = timeline.date.timeIntervalSinceReferenceDate
             let targetAudio: Float = style.reactsToAudioLevel ? audioLevel : 0.0
-            let rms: Double = style.reactsToAudioLevel
-                ? audioSmoother.step(toward: targetAudio)
-                : {
+            let rms: Double = {
+                guard style.reactsToAudioLevel else {
                     audioSmoother.reset(to: 0.0)
                     return 0.0
-                }()
+                }
+                if cadence.isPaused && targetAudio < SkydiveOrbRenderCadence.silencePauseAudioThreshold {
+                    audioSmoother.reset(to: 0.0)
+                    return 0.0
+                }
+                return audioSmoother.step(toward: targetAudio)
+            }()
 
-            // Listening (live): gentle ambient breath + EMA-smoothed RMS pulse (1.00 -> 1.085)
-            // Listening (muted): calm subtle stillness with zero reactive audio bounce
+            // Listening (live active): gentle ambient breath + EMA-smoothed RMS pulse (1.00 -> 1.085)
+            // Listening (muted / paused silent / dormant): calm static 1.0 stillness (0 FPS)
             // Working: subtle energized breath (0.985 <-> 1.015)
             let stateMotionScale: CGFloat = {
                 switch state {
                 case .listening:
-                    if isMuted {
-                        return CGFloat(1.0 + 0.005 * sin(t * 1.4))
+                    if isMuted || cadence.isPaused {
+                        return 1.0
                     }
                     return CGFloat(1.0 + 0.010 * sin(t * 2.2) + min(0.075, rms * 0.085))
                 case .working:
