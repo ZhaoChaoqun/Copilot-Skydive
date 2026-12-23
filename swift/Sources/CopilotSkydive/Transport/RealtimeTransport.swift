@@ -44,6 +44,9 @@ public protocol RealtimeTransport: Sendable {
     nonisolated func consumeLastEndpointLatencyMs() -> Double?
     /// Registers an optional lightweight callback notified when voice transcription enters or exits silent `.dormant` mode.
     func setDormancyHandler(_ handler: @escaping @Sendable (Bool) -> Void) async
+    /// Immediately disconnects the voice transcription WebSocket (if active) without disconnecting
+    /// or resetting the Responses reasoning transport or conversation history.
+    func stopVoiceTranscription() async
 }
 
 /// Default implementations so single-image transport mocks keep compiling cleanly.
@@ -54,4 +57,5 @@ public extension RealtimeTransport {
 
     nonisolated func consumeLastEndpointLatencyMs() -> Double? { nil }
     func setDormancyHandler(_ handler: @escaping @Sendable (Bool) -> Void) async {}
+    func stopVoiceTranscription() async {}
 }

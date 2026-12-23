@@ -27,6 +27,7 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
     private var childEventPumpTask: Task<Void, Never>?
     private var isConnected = false
     private var isTranscriptionConnected = false
+    private var voiceTranscriptionStopped = false
     private var voiceConnectEpoch: UInt64 = 0
     private var transcriptionConnectTask: Task<Void, Error>?
     private var pendingVoiceChunks: [Data] = []
@@ -74,6 +75,7 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
                 maxRetainedScreenshots: config.responsesMaxRetainedScreenshots,
                 imageWatermarkThreshold: config.responsesImageWatermarkThreshold,
                 imageWatermarkRetainCount: config.responsesImageWatermarkRetainCount,
+                defaultImageDetail: config.responsesImageDetail,
                 telemetry: telemetry
             )
         }
@@ -87,11 +89,12 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
         frontmostBundleID: String? = nil,
         frontmostAppName: String? = nil,
         cursorSpeedPreset: CursorSpeedPreset = CursorSpeedPreset.loadSaved(),
-        pictureWidth: Int = ScreenCaptureManager.defaultMaxWidth,
-        pictureHeight: Int = 720,
+        pictureWidth: Int? = nil,
+        pictureHeight: Int? = nil,
         displayPointsPerPixel: Double = 1.0
     ) -> String {
-        _ = config
+        let resolvedWidth = max(320, pictureWidth ?? config.captureMaxWidth)
+        let resolvedHeight = max(180, pictureHeight ?? Int((Double(resolvedWidth) * 9.0 / 16.0).rounded()))
         var customParts: [String] = []
         if let appName = frontmostAppName, !appName.isEmpty {
             if let bundleID = frontmostBundleID, !bundleID.isEmpty {
@@ -104,8 +107,8 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
             config: SkydiveSystemPrompt.SessionConfiguration(
                 cursorSpeedPreset: cursorSpeedPreset,
                 displayPointsPerPixel: displayPointsPerPixel,
-                pictureWidth: pictureWidth,
-                pictureHeight: pictureHeight,
+                pictureWidth: resolvedWidth,
+                pictureHeight: resolvedHeight,
                 userCustomInstructions: customParts.isEmpty ? nil : customParts.joined(separator: " ")
             )
         )
@@ -184,6 +187,7 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
             return
         }
         let epoch = voiceConnectEpoch
+        voiceTranscriptionStopped = false
         let client = transcriptionClient
         let task = Task<Void, Error> {
             try await client.connect()
@@ -194,6 +198,9 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
             if voiceConnectEpoch == epoch {
                 transcriptionConnectTask = nil
                 isTranscriptionConnected = true
+            } else if transcriptionConnectTask == nil && !isTranscriptionConnected {
+                // Voice was stopped while this handshake was in flight and no newer connect superseded it.
+                await client.disconnect()
             }
         } catch {
             if voiceConnectEpoch == epoch {
@@ -208,9 +215,23 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
         isTranscriptionConnected
     }
 
+    /// Immediately disconnects the Azure transcription WebSocket and resets local voice buffers/VAD
+    /// without disconnecting or resetting `responsesClient`, preserving text-turn conversation state.
+    public func stopVoiceTranscription() async {
+        isTranscriptionConnected = false
+        voiceTranscriptionStopped = true
+        voiceConnectEpoch &+= 1
+        transcriptionConnectTask?.cancel()
+        transcriptionConnectTask = nil
+        pendingVoiceChunks.removeAll()
+        partialTranscriptBuffer = ""
+        await transcriptionClient.disconnect()
+    }
+
     public func disconnect() async {
         isConnected = false
         isTranscriptionConnected = false
+        voiceTranscriptionStopped = true
         voiceConnectEpoch &+= 1
         transcriptionConnectTask?.cancel()
         transcriptionConnectTask = nil
@@ -366,7 +387,8 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
         case .connected(let model):
             let epoch = voiceConnectEpoch
             let activeVAD = await transcriptionClient.activeVADMode() ?? config.transcriptionVAD
-            guard voiceConnectEpoch == epoch else { return }
+            let clientConnected = await transcriptionClient.connected()
+            guard voiceConnectEpoch == epoch, !voiceTranscriptionStopped, clientConnected else { return }
             isTranscriptionConnected = true
             telemetry.logEvent("transcription.connected", fields: [
                 "model": model,
@@ -374,6 +396,11 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
             ])
 
         case .disconnected(let reason):
+            let epoch = voiceConnectEpoch
+            let clientConnected = await transcriptionClient.connected()
+            guard voiceConnectEpoch == epoch,
+                  transcriptionConnectTask == nil,
+                  !clientConnected else { return }
             let wasVoiceConnected = isTranscriptionConnected
             isTranscriptionConnected = false
             voiceConnectEpoch &+= 1

@@ -515,6 +515,36 @@ public struct EnvConfig: Sendable {
         }
         return parsed
     }
+    /// Phase 0 benchmark sweet spot (`1056×594`, 33×19 32px patches): cuts uncached vision tokens
+    /// by ~42% vs `1280×840` composite while preserving full 2048 & desktop coordinate accuracy.
+    public static let defaultCaptureMaxWidth: Int = 1056
+    public static let minCaptureMaxWidth: Int = 640
+
+    public static func parseResponsesImageDetail(_ raw: String?) -> ResponsesImageDetail {
+        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !raw.isEmpty else {
+            return .auto
+        }
+        return ResponsesImageDetail(rawValue: raw) ?? .auto
+    }
+
+    /// Vision image detail level (`SKYDIVE_IMAGE_DETAIL`: `auto` | `low` | `high`, default `auto`).
+    public var responsesImageDetail: ResponsesImageDetail {
+        Self.parseResponsesImageDetail(self["SKYDIVE_IMAGE_DETAIL"])
+    }
+
+    /// Consistent per-session screenshot capture width (`SKYDIVE_CAPTURE_MAX_WIDTH`, default `1056`,
+    /// clamped to `640...1600`). Keeping this constant across turns avoids mid-session `setInstructions`
+    /// churn that would invalidate Azure Prompt Cache.
+    public var captureMaxWidth: Int {
+        guard let raw = self["SKYDIVE_CAPTURE_MAX_WIDTH"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty,
+              let parsed = Int(raw) else {
+            return Self.defaultCaptureMaxWidth
+        }
+        return min(ScreenCaptureManager.highDetailMaxWidth, max(Self.minCaptureMaxWidth, parsed))
+    }
+
     /// Maximum screenshots attached per continuation turn (`SKYDIVE_MAX_BATCH_SCREENSHOTS`, default `1`; set `2..5` for multi-frame debugging).
     public var maxBatchScreenshots: Int {
         guard let raw = self["SKYDIVE_MAX_BATCH_SCREENSHOTS"]?.trimmingCharacters(in: .whitespacesAndNewlines),

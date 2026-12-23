@@ -639,7 +639,65 @@ public final class DesktopSession {
     private var responseInFlight = false
     private var activeTurnAwaitingCompletion = false
     private var hasActiveTurn = false
+    private final class VoiceForwardingGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var enabled = false
+        private var generation: UInt64 = 0
+
+        @discardableResult
+        func disableAndAdvance() -> UInt64 {
+            lock.withLock {
+                enabled = false
+                generation &+= 1
+                return generation
+            }
+        }
+
+        @discardableResult
+        func beginStart() -> UInt64 {
+            lock.withLock {
+                enabled = false
+                generation &+= 1
+                return generation
+            }
+        }
+
+        @discardableResult
+        func enableIfMatching(_ expectedGeneration: UInt64) -> Bool {
+            lock.withLock {
+                guard generation == expectedGeneration else { return false }
+                enabled = true
+                return true
+            }
+        }
+
+        func activeGenerationIfEnabled() -> UInt64? {
+            lock.withLock {
+                enabled ? generation : nil
+            }
+        }
+
+        func isCurrent(_ expectedGeneration: UInt64) -> Bool {
+            lock.withLock {
+                generation == expectedGeneration
+            }
+        }
+
+        func isEnabled(for expectedGeneration: UInt64) -> Bool {
+            lock.withLock {
+                enabled && generation == expectedGeneration
+            }
+        }
+
+        var currentGeneration: UInt64 {
+            lock.withLock { generation }
+        }
+    }
+
     private var isVoiceLiveActive = false
+    private let voiceForwardingGate = VoiceForwardingGate()
+    internal var voiceSessionGeneration: UInt64 { voiceForwardingGate.currentGeneration }
+    private var stopVoiceTranscriptionTask: Task<Void, Never>?
     private var stepCount = 0
     private var completedModelTurns = 0
     private var turnCommandIndex = 0
@@ -926,10 +984,14 @@ public final class DesktopSession {
                 state?.audioMeter.update(rms: filtered.rms, peak: filtered.peak)
             }
         }
+        let forwardingGate = self.voiceForwardingGate
         self.audio.onPCMChunk = { [weak self] data in
-            guard let self else { return }
+            guard let self, let generation = forwardingGate.activeGenerationIfEnabled() else {
+                return
+            }
             let transport = self.realtime
             Task {
+                guard forwardingGate.isEnabled(for: generation) else { return }
                 await transport.appendAudioPCM16(data)
             }
         }
@@ -1253,6 +1315,7 @@ public final class DesktopSession {
 
     public func startVoiceSession() {
         guard !state.isVoiceActive else { return }
+        let generation = voiceForwardingGate.beginStart()
         state.lastError = nil
         state.isTextComposing = false
         state.onReleaseFocus?()
@@ -1266,13 +1329,18 @@ public final class DesktopSession {
 
         Task { @MainActor [weak self] in
             guard let self else { return }
+            await self.stopVoiceTranscriptionTask?.value
+            guard self.voiceForwardingGate.isCurrent(generation) else { return }
+
             let micOK: Bool
             if let override = self.env.micPermission {
                 micOK = await override()
             } else {
                 micOK = await SkydivePermissions.requestMicrophoneIfNeeded()
             }
+            guard self.voiceForwardingGate.isCurrent(generation) else { return }
             guard micOK else {
+                _ = self.voiceForwardingGate.disableAndAdvance()
                 self.state.isVoiceActive = false
                 self.state.phase = .idle
                 self.state.lastError = "麦克风权限未授予"
@@ -1281,17 +1349,25 @@ public final class DesktopSession {
 
             do {
                 await self.wireRealtimeEvents()
+                guard self.voiceForwardingGate.isCurrent(generation) else { return }
                 try await self.realtime.connect()
+                guard self.voiceForwardingGate.enableIfMatching(generation) else { return }
                 if let startOverride = self.env.audioStart {
                     try startOverride()
                 } else {
                     try self.audio.start()
+                }
+                guard self.voiceForwardingGate.isCurrent(generation) else {
+                    self.audio.stop()
+                    return
                 }
                 self.isVoiceLiveActive = true
                 self.state.phase = .listening
                 self.state.statusText = "正在聆听…"
                 self.telemetry.logEvent("voice_session_started", fields: [:])
             } catch {
+                guard self.voiceForwardingGate.isCurrent(generation) else { return }
+                _ = self.voiceForwardingGate.disableAndAdvance()
                 self.isVoiceLiveActive = false
                 self.state.isVoiceActive = false
                 self.state.phase = .idle
@@ -1302,6 +1378,7 @@ public final class DesktopSession {
     }
 
     public func stopVoiceSession() {
+        _ = voiceForwardingGate.disableAndAdvance()
         audio.stop()
         audioMeterDispatchGate.reset()
         state.audioMeter.reset()
@@ -1309,6 +1386,12 @@ public final class DesktopSession {
         state.isVoiceActive = false
         state.isVoiceDormant = false
         state.isMuted = false
+        let previousStopTask = stopVoiceTranscriptionTask
+        let transport = realtime
+        stopVoiceTranscriptionTask = Task {
+            await previousStopTask?.value
+            await transport.stopVoiceTranscription()
+        }
         clearDesktopInkTexts()
         if !hasActiveTurn {
             state.phase = .idle
@@ -1497,8 +1580,14 @@ public final class DesktopSession {
     }
 
     @discardableResult
-    internal func captureLatestFrameForTesting(forceFresh: Bool = true) async -> CapturedFrame? {
-        let frame = await captureLatestFrame(forceFresh: forceFresh)
+    internal func captureLatestFrameForTesting(
+        forceFresh: Bool = true,
+        includeMultiDisplayStrip: Bool = true
+    ) async -> CapturedFrame? {
+        let frame = await captureLatestFrame(
+            forceFresh: forceFresh,
+            includeMultiDisplayStrip: includeMultiDisplayStrip
+        )
         if let frame {
             updateCoordinateSpace(from: frame)
         }
@@ -1716,6 +1805,7 @@ public final class DesktopSession {
         case .disconnected(let reason):
             telemetry.logWSEvent(direction: "in", eventType: "disconnected", fields: ["reason": reason])
             if state.isVoiceActive || isVoiceLiveActive {
+                _ = voiceForwardingGate.disableAndAdvance()
                 audio.stop()
                 isVoiceLiveActive = false
                 state.isVoiceActive = false
@@ -2691,6 +2781,27 @@ public final class DesktopSession {
         return false
     }
 
+    /// Periodic refresh cadence (in completed model turns) for re-attaching the multi-display
+    /// thumbnail strip during rapid single-display continuations.
+    public nonisolated static let continuationMultiDisplayStripRefreshInterval: Int = 6
+
+    /// Determines whether a continuation turn should compose the bottom multi-display thumbnail strip.
+    /// Returns `true` during display switches, peeking, pending display notices, or periodic refresh
+    /// turns; returns `false` on ordinary rapid single-display continuations to save vision tokens.
+    public nonisolated static func shouldIncludeMultiDisplayStripOnContinuation(
+        completedModelTurns: Int,
+        isPeekingDisplay: Bool,
+        holdingDisplaySwitchFrames: Bool,
+        hasPendingDisplayNotice: Bool,
+        refreshInterval: Int = DesktopSession.continuationMultiDisplayStripRefreshInterval
+    ) -> Bool {
+        if isPeekingDisplay || holdingDisplaySwitchFrames || hasPendingDisplayNotice {
+            return true
+        }
+        guard refreshInterval > 0 else { return false }
+        return completedModelTurns > 0 && (completedModelTurns % refreshInterval == 0)
+    }
+
     private func sendContinuationTurn(epoch: UInt64) async {
         guard !Task.isCancelled, epoch == turnEpoch else { return }
 
@@ -2723,7 +2834,14 @@ public final class DesktopSession {
                 guard !Task.isCancelled, epoch == turnEpoch else { return }
             }
 
-            let frame = await captureLatestFrame(forceFresh: true)
+            let fence = multiDisplayCoordinator.snapshot()
+            let includeStrip = Self.shouldIncludeMultiDisplayStripOnContinuation(
+                completedModelTurns: completedModelTurns,
+                isPeekingDisplay: fence.isPeekingDisplay,
+                holdingDisplaySwitchFrames: fence.holdingDisplaySwitchFrames,
+                hasPendingDisplayNotice: !pendingDisplayNotices.isEmpty
+            )
+            let frame = await captureLatestFrame(forceFresh: true, includeMultiDisplayStrip: includeStrip)
             guard !Task.isCancelled, epoch == turnEpoch else { return }
             if let frame {
                 updateCoordinateSpace(from: frame)
@@ -2905,7 +3023,10 @@ public final class DesktopSession {
 
     // MARK: - Frame Capture & Coordinate Space
 
-    private func captureLatestFrame(forceFresh: Bool) async -> CapturedFrame? {
+    private func captureLatestFrame(
+        forceFresh: Bool,
+        includeMultiDisplayStrip: Bool = true
+    ) async -> CapturedFrame? {
         multiDisplayCoordinator.singleDisplayLocked = state.singleDisplayMode
         multiDisplayCoordinator.lockedDisplayID = state.selectedDisplayID
         multiDisplayCoordinator.followsDisplays = state.followsDisplays
@@ -2921,6 +3042,7 @@ public final class DesktopSession {
             onlineDisplays = DisplayDescriptor.currentOnlineDisplays()
         }
 
+        var topologyChangedOrRecovered = false
         if !onlineDisplays.isEmpty {
             let currentTopology = onlineDisplays.map {
                 DisplayTopologyEntry(displayID: $0.displayID, bounds: $0.bounds)
@@ -2936,6 +3058,7 @@ public final class DesktopSession {
                 hasHeldInputs: hasAnyHeldInputs()
             )
             if topologyChanged || outcome.didRecover {
+                topologyChangedOrRecovered = true
                 thumbnailSource.invalidateAll()
             }
             if outcome.shouldReleaseHeldInputs {
@@ -2957,11 +3080,13 @@ public final class DesktopSession {
             }
             return nil
         }()
+        var physicalCursorCrossed = false
         if let physicalDisplayID = physicalCursorDisplayID, physicalDisplayID != 0 {
             if let crossing = multiDisplayCoordinator.handlePhysicalCursorCrossedDisplay(
                 to: physicalDisplayID,
                 hasHeldInputs: hasAnyHeldInputs()
             ) {
+                physicalCursorCrossed = true
                 if crossing.shouldReleaseHeldInputs {
                     _ = try? await commandExecutor.execute(SkydiveAppEvent.Command(kind: .release))
                 }
@@ -2985,15 +3110,27 @@ public final class DesktopSession {
             return nil
         }()
 
+        let forceStripBeforeCapture = topologyChangedOrRecovered
+            || physicalCursorCrossed
+            || fenceBefore.isPeekingDisplay
+            || fenceBefore.holdingDisplaySwitchFrames
+            || !pendingDisplayNotices.isEmpty
+        let willComposeMultiDisplayStrip = onlineDisplays.count > 1
+            && !state.singleDisplayMode
+            && (includeMultiDisplayStrip || forceStripBeforeCapture)
+
+        let captureWidth = config.captureMaxWidth
         let rawFrame: CapturedFrame?
         if let override = env.captureFrame {
             rawFrame = await override(forceFresh)
         } else if let overrideW = env.captureFrameWithWidth {
-            rawFrame = await overrideW(forceFresh, ScreenCaptureManager.defaultMaxWidth)
+            rawFrame = await overrideW(forceFresh, captureWidth)
         } else {
             rawFrame = try? await ScreenCaptureManager.shared.captureFrame(
                 fresh: forceFresh,
-                targetDisplayID: targetDisplayID
+                maxWidth: captureWidth,
+                targetDisplayID: targetDisplayID,
+                encodeJPEG: !willComposeMultiDisplayStrip
             )
         }
 
@@ -3003,6 +3140,10 @@ public final class DesktopSession {
         }
 
         let capturedDisplayID = frame.geometry.displayID
+        let switchedCapturedDisplay = capturedDisplayID != 0 && (
+            (lastCapturedGeometry != nil && lastCapturedGeometry?.displayID != capturedDisplayID)
+                || (drawingOverlay.activeDisplayID != 0 && drawingOverlay.activeDisplayID != capturedDisplayID)
+        )
         if capturedDisplayID != 0 {
             _ = multiDisplayCoordinator.acceptFrame(displayID: capturedDisplayID)
             let fenceAfter = multiDisplayCoordinator.snapshot()
@@ -3018,9 +3159,13 @@ public final class DesktopSession {
             }
         }
 
-        // Compose multi-display thumbnail strip only when >= 2 online displays and not locked to a single display.
-        if onlineDisplays.count > 1 && !state.singleDisplayMode {
-            let fenceAfter = multiDisplayCoordinator.snapshot()
+        // Compose multi-display thumbnail strip only when >= 2 online displays, not locked to a single display,
+        // and strip inclusion is requested or triggered by a display transition / peek / notice.
+        let fenceAfter = multiDisplayCoordinator.snapshot()
+        let shouldComposeStrip = onlineDisplays.count > 1
+            && !state.singleDisplayMode
+            && (includeMultiDisplayStrip || forceStripBeforeCapture || fenceAfter.isPeekingDisplay || switchedCapturedDisplay)
+        if shouldComposeStrip {
             let layout = MultiDisplayLayout.compute(
                 displays: onlineDisplays,
                 focusedDisplayID: capturedDisplayID != 0 ? capturedDisplayID : fenceAfter.activeDisplayID,
@@ -3029,7 +3174,6 @@ public final class DesktopSession {
                 mainImageHeight: frame.geometry.imageHeight,
                 singleDisplayLocked: state.singleDisplayMode
             )
-            lastMultiDisplayLayout = layout
 
             var thumbs = thumbnailSource.cachedThumbnails(for: onlineDisplays.map(\.displayID))
             if capturedDisplayID != 0 {
@@ -3048,6 +3192,7 @@ public final class DesktopSession {
                 layout: layout,
                 thumbnails: thumbs
             ) {
+                lastMultiDisplayLayout = layout
                 let primaryBackdrop = frame.backdropCGImage ?? frame.cgImage
                 let compositeFrame = CapturedFrame(
                     cgImage: composed.cgImage,
@@ -3064,8 +3209,35 @@ public final class DesktopSession {
                 setLatestFrame(compositeFrame, backdropImage: primaryBackdrop)
                 return compositeFrame
             }
-        } else {
-            lastMultiDisplayLayout = nil
+        }
+        lastMultiDisplayLayout = nil
+
+        // If raw JPEG encoding was skipped in anticipation of composition that failed, encode once as fallback.
+        if frame.jpegData.isEmpty {
+            do {
+                let fallbackJPEG = try ScreenCaptureManager.shared.encodeJPEG(
+                    frame.cgImage,
+                    quality: CaptureQualityMode.standard.jpegQuality
+                )
+                let encodedFrame = CapturedFrame(
+                    cgImage: frame.cgImage,
+                    jpegData: fallbackJPEG,
+                    geometry: frame.geometry,
+                    thumbnail: frame.thumbnail,
+                    capturedAt: frame.capturedAt,
+                    frameGeneration: frame.frameGeneration,
+                    activeWindowID: frame.activeWindowID,
+                    activeAppPID: frame.activeAppPID,
+                    windowFrame: frame.windowFrame,
+                    backdropCGImage: frame.backdropCGImage
+                )
+                setLatestFrame(encodedFrame)
+                return encodedFrame
+            } catch {
+                telemetry.logError(error.localizedDescription, context: "DesktopSession.captureLatestFrame.fallbackJPEG")
+                setLatestFrame(nil)
+                return nil
+            }
         }
 
         setLatestFrame(frame)
