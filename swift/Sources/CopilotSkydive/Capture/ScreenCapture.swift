@@ -261,6 +261,139 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
     public static let defaultMaxWidth: Int = 1280
     public static let highDetailMaxWidth: Int = 1600
     public static let defaultStreamFrameRate: Int = 15
+    public static let lumaThumbnailWidth: Int = 32
+    public static let lumaThumbnailHeight: Int = 20
+    public static let lumaThumbnailBlockSize: Int = 4
+    private static let thumbnailRingCapacity: Int = 8
+
+    public struct StreamThumbnailSample: Equatable, Sendable {
+        public let sequence: UInt64
+        public let displayID: CGDirectDisplayID
+        public let timestamp: CFAbsoluteTime
+        public let thumbnail: [UInt8]
+
+        public init(
+            sequence: UInt64,
+            displayID: CGDirectDisplayID,
+            timestamp: CFAbsoluteTime,
+            thumbnail: [UInt8]
+        ) {
+            self.sequence = sequence
+            self.displayID = displayID
+            self.timestamp = timestamp
+            self.thumbnail = thumbnail
+        }
+    }
+
+    public struct MotionStabilizationOutcome: Equatable, Sendable {
+        public enum Reason: String, Equatable, Sendable {
+            case stabilizedEarly = "stabilized_early"
+            case capped = "capped"
+            case unavailable = "unavailable"
+            case cancelled = "cancelled"
+        }
+
+        public let reason: Reason
+        public let elapsedMs: Double
+        public let polls: Int
+        public let sawMotion: Bool
+        public let lastMaxBlockMAD: Double?
+
+        public init(
+            reason: Reason,
+            elapsedMs: Double,
+            polls: Int,
+            sawMotion: Bool,
+            lastMaxBlockMAD: Double?
+        ) {
+            self.reason = reason
+            self.elapsedMs = elapsedMs
+            self.polls = polls
+            self.sawMotion = sawMotion
+            self.lastMaxBlockMAD = lastMaxBlockMAD
+        }
+    }
+
+    /// Pure state machine for SCStream 32×20 motion-stabilized early capture.
+    /// Evaluates successive 32×20 luma thumbnails via local `max-block diff` (`4×4` tiles):
+    /// returns `.stabilizedEarly` once motion has been observed (or `minFloorMs` elapsed) and
+    /// `requiredStableFrames` consecutive frames fall below `settleThreshold`, capped at `maxWaitMs`.
+    public struct MotionStabilizationDetector: Sendable {
+        public static let defaultPollIntervalMs: Double = 16.0
+        public static let defaultMinFloorMs: Double = 32.0
+        public static let defaultMaxWaitMs: Double = 120.0
+        public static let defaultMotionThreshold: Double = 4.0
+        public static let defaultSettleThreshold: Double = 3.0
+        public static let defaultRequiredStableFrames: Int = 2
+
+        public enum StepResult: Equatable, Sendable {
+            case keepWaiting
+            case stabilizedEarly
+            case capped
+        }
+
+        public let minFloorMs: Double
+        public let maxWaitMs: Double
+        public let motionThreshold: Double
+        public let settleThreshold: Double
+        public let requiredStableFrames: Int
+
+        private let baselineThumb: [UInt8]
+        private var previousThumb: [UInt8]
+        public private(set) var sawMotion: Bool = false
+        public private(set) var consecutiveStableFrames: Int = 0
+        public private(set) var lastMaxBlockMAD: Double = 0.0
+
+        public init(
+            baselineThumb: [UInt8],
+            minFloorMs: Double = defaultMinFloorMs,
+            maxWaitMs: Double = defaultMaxWaitMs,
+            motionThreshold: Double = defaultMotionThreshold,
+            settleThreshold: Double = defaultSettleThreshold,
+            requiredStableFrames: Int = defaultRequiredStableFrames
+        ) {
+            self.baselineThumb = baselineThumb
+            self.previousThumb = baselineThumb
+            self.minFloorMs = max(0.0, minFloorMs)
+            self.maxWaitMs = max(1.0, maxWaitMs)
+            self.motionThreshold = max(0.0, motionThreshold)
+            self.settleThreshold = max(0.0, settleThreshold)
+            self.requiredStableFrames = max(1, requiredStableFrames)
+        }
+
+        /// Seeds motion when an initial live thumbnail already diverges from a pre-action baseline.
+        public mutating func seedInitialObservation(_ currentThumb: [UInt8]) {
+            let diff = ScreenCaptureManager.thumbnailMaxBlockMAD(currentThumb, baselineThumb)
+            lastMaxBlockMAD = diff
+            if diff >= motionThreshold {
+                sawMotion = true
+            }
+            previousThumb = currentThumb
+        }
+
+        public mutating func observe(elapsedMs: Double, currentThumb: [UInt8]) -> StepResult {
+            let stepDiff = ScreenCaptureManager.thumbnailMaxBlockMAD(currentThumb, previousThumb)
+            let baseDiff = ScreenCaptureManager.thumbnailMaxBlockMAD(currentThumb, baselineThumb)
+            lastMaxBlockMAD = stepDiff
+            if stepDiff >= motionThreshold || baseDiff >= motionThreshold {
+                sawMotion = true
+            }
+            if stepDiff < settleThreshold {
+                consecutiveStableFrames += 1
+            } else {
+                consecutiveStableFrames = 0
+            }
+            previousThumb = currentThumb
+
+            if consecutiveStableFrames >= requiredStableFrames && (sawMotion || elapsedMs >= minFloorMs) {
+                return .stabilizedEarly
+            }
+            if elapsedMs >= maxWaitMs {
+                return .capped
+            }
+            return .keepWaiting
+        }
+    }
 
     private struct CachedDisplayFilter: @unchecked Sendable {
         let displayID: CGDirectDisplayID
@@ -284,6 +417,8 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
     private var latestPixelBuffer: CVPixelBuffer?
     private var latestTimestamp: CFAbsoluteTime = 0
     private var latestGeometry: DisplayGeometry?
+    private var thumbnailRing: [StreamThumbnailSample] = []
+    private var thumbnailSequence: UInt64 = 0
 
     private override init() {
         super.init()
@@ -367,6 +502,8 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
         streamPixelWidth = 0
         streamExcludedSelf = false
         latestPixelBuffer = nil
+        latestTimestamp = 0
+        thumbnailRing.removeAll()
         lock.unlock()
         if let active {
             Task { try? await active.stopCapture() }
@@ -749,14 +886,261 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
         return Double(sum) / Double(a.count)
     }
 
+    /// Computes the maximum per-block Mean Absolute Difference (0..255) across non-overlapping
+    /// `blockSize × blockSize` tiles of two grayscale luma thumbnails (default `32×20` divided into
+    /// `8×5 = 40` tiles of `4×4` pixels).
+    /// Avoids whole-screen averaging diluting a ~25% active region while still averaging 16 pixels
+    /// per tile to reject single-pixel jitter.
+    public static func thumbnailMaxBlockMAD(
+        _ a: [UInt8],
+        _ b: [UInt8],
+        width: Int = lumaThumbnailWidth,
+        height: Int = lumaThumbnailHeight,
+        blockSize: Int = lumaThumbnailBlockSize
+    ) -> Double {
+        guard a.count == b.count, !a.isEmpty else { return 255.0 }
+        guard width > 0, height > 0, blockSize > 0, a.count >= width * height else {
+            return thumbnailMAD(a, b)
+        }
+        var maxMAD = 0.0
+        var by = 0
+        while by < height {
+            let yEnd = min(by + blockSize, height)
+            var bx = 0
+            while bx < width {
+                let xEnd = min(bx + blockSize, width)
+                var sum = 0
+                var count = 0
+                var y = by
+                while y < yEnd {
+                    let rowOffset = y * width
+                    var x = bx
+                    while x < xEnd {
+                        sum += abs(Int(a[rowOffset + x]) - Int(b[rowOffset + x]))
+                        count += 1
+                        x += 1
+                    }
+                    y += 1
+                }
+                if count > 0 {
+                    let mad = Double(sum) / Double(count)
+                    if mad > maxMAD {
+                        maxMAD = mad
+                    }
+                }
+                bx += blockSize
+            }
+            by += blockSize
+        }
+        return maxMAD
+    }
+
+    /// Returns the latest fresh 32×20 luma thumbnail sample (with ring-buffer sequence & timestamp)
+    /// from the live persistent `SCStream`, or `nil` when the stream is unavailable, stale, not
+    /// self-excluding, or attached to a different display.
+    public func latestStreamThumbnailSample(
+        for targetDisplayID: CGDirectDisplayID? = nil,
+        maxAgeSeconds: TimeInterval = 2.0
+    ) -> StreamThumbnailSample? {
+        let now = CFAbsoluteTimeGetCurrent()
+        let (sample, fallbackPB, fallbackTS, dispID, seq): (StreamThumbnailSample?, CVPixelBuffer?, CFAbsoluteTime, CGDirectDisplayID, UInt64) = lock.withLock {
+            guard stream != nil, streamExcludedSelf else {
+                return (nil, nil, 0, 0, 0)
+            }
+            if let tid = targetDisplayID, tid != 0, streamDisplayID != tid {
+                return (nil, nil, 0, 0, 0)
+            }
+            if let latest = thumbnailRing.last, (now - latest.timestamp) < maxAgeSeconds {
+                return (latest, nil, 0, streamDisplayID, latest.sequence)
+            }
+            if let pb = latestPixelBuffer, (now - latestTimestamp) < maxAgeSeconds {
+                return (nil, pb, latestTimestamp, streamDisplayID, thumbnailSequence)
+            }
+            return (nil, nil, 0, 0, 0)
+        }
+        if let sample {
+            return sample
+        }
+        guard let pb = fallbackPB,
+              let thumb = makeLumaThumbnail(from: pb, w: Self.lumaThumbnailWidth, h: Self.lumaThumbnailHeight) else {
+            return nil
+        }
+        return StreamThumbnailSample(
+            sequence: seq,
+            displayID: dispID,
+            timestamp: fallbackTS,
+            thumbnail: thumb
+        )
+    }
+
     /// Samples a lightweight 32x20 luma thumbnail directly from the live persistent `SCStream`
-    /// hot frame buffer without triggering JPEG encoding or a new screenshot capture.
-    /// Returns `nil` when no recent stream frame (< 2s old) is available.
-    public func latestStreamThumbnail() -> [UInt8]? {
-        let (pb, ts) = lock.withLock { (latestPixelBuffer, latestTimestamp) }
-        guard let pb, CFAbsoluteTimeGetCurrent() - ts < 2.0 else { return nil }
-        guard let cg = makeCGImage(from: pb) else { return nil }
-        return makeLumaThumbnail(cg, w: 32, h: 20)
+    /// hot ring buffer without triggering JPEG encoding or a new screenshot capture.
+    /// Returns `nil` when no recent stream frame matching `targetDisplayID` is available.
+    public func latestStreamThumbnail(
+        for targetDisplayID: CGDirectDisplayID? = nil,
+        maxAgeSeconds: TimeInterval = 2.0
+    ) -> [UInt8]? {
+        latestStreamThumbnailSample(for: targetDisplayID, maxAgeSeconds: maxAgeSeconds)?.thumbnail
+    }
+
+    /// Returns recent fresh 32×20 luma thumbnail samples from the live `SCStream` ring buffer.
+    public func recentStreamThumbnails(
+        for targetDisplayID: CGDirectDisplayID? = nil,
+        maxAgeSeconds: TimeInterval = 2.0
+    ) -> [StreamThumbnailSample] {
+        let now = CFAbsoluteTimeGetCurrent()
+        return lock.withLock {
+            guard stream != nil, streamExcludedSelf else { return [] }
+            if let tid = targetDisplayID, tid != 0, streamDisplayID != tid {
+                return []
+            }
+            return thumbnailRing.filter { (now - $0.timestamp) < maxAgeSeconds }
+        }
+    }
+
+    /// Pure, headless-safe async waiter driving `MotionStabilizationDetector`:
+    /// polls `sampleThumbnail` at `pollIntervalMs` (~16ms) up to `maxWaitMs` (120ms), returning
+    /// immediately once motion is seen (or `minFloorMs` elapses) and `requiredStableFrames`
+    /// consecutive frames fall below `settleThreshold`.
+    /// Returns `.unavailable` immediately when `sampleThumbnail` produces `nil`.
+    public static func waitForMotionStabilization(
+        baselineThumb: [UInt8]? = nil,
+        sampleThumbnail: @Sendable () -> [UInt8]?,
+        pollIntervalMs: Double = MotionStabilizationDetector.defaultPollIntervalMs,
+        minFloorMs: Double = MotionStabilizationDetector.defaultMinFloorMs,
+        maxWaitMs: Double = MotionStabilizationDetector.defaultMaxWaitMs,
+        motionThreshold: Double = MotionStabilizationDetector.defaultMotionThreshold,
+        settleThreshold: Double = MotionStabilizationDetector.defaultSettleThreshold,
+        requiredStableFrames: Int = MotionStabilizationDetector.defaultRequiredStableFrames,
+        nowMs: (@Sendable () -> Double)? = nil,
+        isCancelled: @Sendable () -> Bool = { Task.isCancelled },
+        sleepNs: @Sendable (UInt64) async -> Bool
+    ) async -> MotionStabilizationOutcome {
+        guard !isCancelled() else {
+            return MotionStabilizationOutcome(reason: .cancelled, elapsedMs: 0, polls: 0, sawMotion: false, lastMaxBlockMAD: nil)
+        }
+        guard let initialSample = sampleThumbnail() else {
+            return MotionStabilizationOutcome(reason: .unavailable, elapsedMs: 0, polls: 0, sawMotion: false, lastMaxBlockMAD: nil)
+        }
+
+        let effectivePollMs = max(1.0, pollIntervalMs)
+        let effectiveMaxWaitMs = max(effectivePollMs, maxWaitMs)
+        var detector = MotionStabilizationDetector(
+            baselineThumb: baselineThumb ?? initialSample,
+            minFloorMs: minFloorMs,
+            maxWaitMs: effectiveMaxWaitMs,
+            motionThreshold: motionThreshold,
+            settleThreshold: settleThreshold,
+            requiredStableFrames: requiredStableFrames
+        )
+        if baselineThumb != nil {
+            detector.seedInitialObservation(initialSample)
+        }
+
+        let startWallMs = nowMs?()
+        var accumulatedMs = 0.0
+        var polls = 0
+
+        while !isCancelled() {
+            let currentElapsedMs: Double
+            if let startWall = startWallMs, let clock = nowMs {
+                currentElapsedMs = max(accumulatedMs, max(0.0, clock() - startWall))
+            } else {
+                currentElapsedMs = accumulatedMs
+            }
+            let remainingMs = effectiveMaxWaitMs - currentElapsedMs
+            if remainingMs <= 0.5 {
+                return MotionStabilizationOutcome(
+                    reason: .capped,
+                    elapsedMs: min(effectiveMaxWaitMs, currentElapsedMs),
+                    polls: polls,
+                    sawMotion: detector.sawMotion,
+                    lastMaxBlockMAD: polls > 0 ? detector.lastMaxBlockMAD : nil
+                )
+            }
+
+            let stepMs = min(effectivePollMs, remainingMs)
+            let stepNs = UInt64((stepMs * 1_000_000.0).rounded())
+            let completed = await sleepNs(stepNs)
+            guard completed, !isCancelled() else {
+                return MotionStabilizationOutcome(
+                    reason: .cancelled,
+                    elapsedMs: accumulatedMs,
+                    polls: polls,
+                    sawMotion: detector.sawMotion,
+                    lastMaxBlockMAD: polls > 0 ? detector.lastMaxBlockMAD : nil
+                )
+            }
+
+            accumulatedMs += stepMs
+            polls += 1
+            let observedElapsedMs: Double
+            if let startWall = startWallMs, let clock = nowMs {
+                observedElapsedMs = max(accumulatedMs, max(0.0, clock() - startWall))
+            } else {
+                observedElapsedMs = accumulatedMs
+            }
+
+            guard let current = sampleThumbnail() else {
+                return MotionStabilizationOutcome(
+                    reason: .unavailable,
+                    elapsedMs: observedElapsedMs,
+                    polls: polls,
+                    sawMotion: detector.sawMotion,
+                    lastMaxBlockMAD: detector.lastMaxBlockMAD
+                )
+            }
+
+            switch detector.observe(elapsedMs: observedElapsedMs, currentThumb: current) {
+            case .stabilizedEarly:
+                return MotionStabilizationOutcome(
+                    reason: .stabilizedEarly,
+                    elapsedMs: observedElapsedMs,
+                    polls: polls,
+                    sawMotion: detector.sawMotion,
+                    lastMaxBlockMAD: detector.lastMaxBlockMAD
+                )
+            case .capped:
+                return MotionStabilizationOutcome(
+                    reason: .capped,
+                    elapsedMs: min(effectiveMaxWaitMs, observedElapsedMs),
+                    polls: polls,
+                    sawMotion: detector.sawMotion,
+                    lastMaxBlockMAD: detector.lastMaxBlockMAD
+                )
+            case .keepWaiting:
+                continue
+            }
+        }
+
+        return MotionStabilizationOutcome(
+            reason: .cancelled,
+            elapsedMs: accumulatedMs,
+            polls: polls,
+            sawMotion: detector.sawMotion,
+            lastMaxBlockMAD: polls > 0 ? detector.lastMaxBlockMAD : nil
+        )
+    }
+
+    /// Observes the live persistent `SCStream` 32×20 luma ring buffer for `targetDisplayID` until
+    /// local `max-block diff` stabilizes across 2 consecutive frames (or hits the 120ms hard cap).
+    /// Returns `.unavailable` immediately when `SCStream` is not running, stale, or on another display.
+    public func waitForMotionStabilization(
+        targetDisplayID: CGDirectDisplayID? = nil,
+        baselineThumb: [UInt8]? = nil,
+        maxAgeSeconds: TimeInterval = 2.0,
+        isCancelled: @Sendable () -> Bool = { Task.isCancelled },
+        sleepNs: @Sendable (UInt64) async -> Bool
+    ) async -> MotionStabilizationOutcome {
+        await Self.waitForMotionStabilization(
+            baselineThumb: baselineThumb,
+            sampleThumbnail: { [weak self] in
+                self?.latestStreamThumbnail(for: targetDisplayID, maxAgeSeconds: maxAgeSeconds)
+            },
+            nowMs: { CFAbsoluteTimeGetCurrent() * 1000.0 },
+            isCancelled: isCancelled,
+            sleepNs: sleepNs
+        )
     }
 
     // MARK: - Persistent SCStream
@@ -814,9 +1198,25 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
 
     public func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
         guard type == .screen, sampleBuffer.isValid, let pb = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        let thumb = makeLumaThumbnail(from: pb, w: Self.lumaThumbnailWidth, h: Self.lumaThumbnailHeight)
+        let now = CFAbsoluteTimeGetCurrent()
         lock.withLock {
+            guard self.stream === stream else { return }
             latestPixelBuffer = pb
-            latestTimestamp = CFAbsoluteTimeGetCurrent()
+            latestTimestamp = now
+            thumbnailSequence &+= 1
+            if let thumb {
+                let sample = StreamThumbnailSample(
+                    sequence: thumbnailSequence,
+                    displayID: streamDisplayID,
+                    timestamp: now,
+                    thumbnail: thumb
+                )
+                thumbnailRing.append(sample)
+                if thumbnailRing.count > Self.thumbnailRingCapacity {
+                    thumbnailRing.removeFirst(thumbnailRing.count - Self.thumbnailRingCapacity)
+                }
+            }
         }
     }
 
@@ -827,11 +1227,57 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
             self.streamDisplayID = 0
             self.streamPixelWidth = 0
             self.streamExcludedSelf = false
+            self.latestPixelBuffer = nil
+            self.latestTimestamp = 0
+            self.thumbnailRing.removeAll()
         }
         lock.unlock()
     }
 
     // MARK: - Image processing
+
+    /// Fast CPU extraction of a 32×20 grayscale luma thumbnail directly from a 32BGRA `CVPixelBuffer`
+    /// using 4-tap cell averaging (zero GPU `CIContext` / `CGImage` allocation on every SCStream tick).
+    private func makeLumaThumbnail(from pixelBuffer: CVPixelBuffer, w: Int, h: Int) -> [UInt8]? {
+        guard w > 0, h > 0 else { return nil }
+        if CVPixelBufferGetPixelFormatType(pixelBuffer) == kCVPixelFormatType_32BGRA {
+            let srcW = CVPixelBufferGetWidth(pixelBuffer)
+            let srcH = CVPixelBufferGetHeight(pixelBuffer)
+            guard srcW > 0, srcH > 0 else { return nil }
+            let lockResult = CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
+            if lockResult == kCVReturnSuccess {
+                defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
+                if let base = CVPixelBufferGetBaseAddress(pixelBuffer) {
+                    let bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
+                    let buf = base.assumingMemoryBound(to: UInt8.self)
+                    var out = [UInt8](repeating: 0, count: w * h)
+                    for ty in 0..<h {
+                        let y0 = min(srcH - 1, (ty * 4 + 1) * srcH / (h * 4))
+                        let y1 = min(srcH - 1, (ty * 4 + 3) * srcH / (h * 4))
+                        let row0 = y0 * bytesPerRow
+                        let row1 = y1 * bytesPerRow
+                        let outRow = ty * w
+                        for tx in 0..<w {
+                            let x0 = min(srcW - 1, (tx * 4 + 1) * srcW / (w * 4)) * 4
+                            let x1 = min(srcW - 1, (tx * 4 + 3) * srcW / (w * 4)) * 4
+                            let p00 = row0 + x0
+                            let p01 = row0 + x1
+                            let p10 = row1 + x0
+                            let p11 = row1 + x1
+                            let l00 = (29 * Int(buf[p00]) + 150 * Int(buf[p00 + 1]) + 77 * Int(buf[p00 + 2])) >> 8
+                            let l01 = (29 * Int(buf[p01]) + 150 * Int(buf[p01 + 1]) + 77 * Int(buf[p01 + 2])) >> 8
+                            let l10 = (29 * Int(buf[p10]) + 150 * Int(buf[p10 + 1]) + 77 * Int(buf[p10 + 2])) >> 8
+                            let l11 = (29 * Int(buf[p11]) + 150 * Int(buf[p11 + 1]) + 77 * Int(buf[p11 + 2])) >> 8
+                            out[outRow + tx] = UInt8((l00 + l01 + l10 + l11) >> 2)
+                        }
+                    }
+                    return out
+                }
+            }
+        }
+        guard let cg = makeCGImage(from: pixelBuffer) else { return nil }
+        return makeLumaThumbnail(cg, w: w, h: h)
+    }
 
     private func makeCGImage(from pixelBuffer: CVPixelBuffer) -> CGImage? {
         let ci = CIImage(cvPixelBuffer: pixelBuffer)
