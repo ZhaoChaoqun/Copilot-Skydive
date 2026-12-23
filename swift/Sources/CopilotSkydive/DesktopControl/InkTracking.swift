@@ -808,8 +808,9 @@ public enum BackdropContrastResolver {
     }
 
     /// Normalized top-left anchor for sampling the backdrop behind the bottom-center narration capsule
-    /// (`x = 0.46` centers the 8%-wide patch across `0.46...0.54`; `y = 0.88` samples the bottom region above the Dock).
-    public static let narrationCapsuleNormalizedAnchor = CGPoint(x: 0.46, y: 0.88)
+    /// (`x = 0.46` centers the 8%-wide patch across `0.46...0.54`; `y = 0.82` samples `0.82...0.86`,
+    /// matching the pill's real position ~68pt above the Dock on both 1512×982 and 2048×1152 displays).
+    public static let narrationCapsuleNormalizedAnchor = CGPoint(x: 0.46, y: 0.82)
 
     /// Resolves whether the bottom narration capsule should render as a pure white `#FFFFFF` pill
     /// with black text (`true`) over dark backdrops (`luma < darkBackdropThreshold`), or as a pure
