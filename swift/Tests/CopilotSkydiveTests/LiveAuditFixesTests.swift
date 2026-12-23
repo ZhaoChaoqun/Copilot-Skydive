@@ -1177,6 +1177,77 @@ final class LiveAuditFixesTests: XCTestCase {
         XCTAssertEqual(styledLabel.fontSize, expectedTitle2Pts, accuracy: 0.5, "Named Apple style preset must remain in native screen points (unscaled by ptScale=2.0)")
     }
 
+    @MainActor
+    func testBareLabelWithoutStyleOrSizeRemainsNative17PtWhileExplicitSizeScalesByPtScale() async throws {
+        let state = AppState()
+        let cfg = EnvConfig(values: [:])
+        let session = DesktopSession(
+            state: state,
+            config: cfg,
+            realtime: StubTransport(),
+            audio: AudioCaptureEngine(),
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+            actionGate: ActionGate(),
+            audioStartHook: {},
+            postActionSleepHook: { _ in }
+        )
+        // 1280x720 picture -> 2560x1440 screen => ptScale = 2.0
+        session.commandExecutor.updateCoordinateSpace(
+            DisplayCoordinateSpace(
+                frameWidth: 1280,
+                frameHeight: 720,
+                screenBounds: CGRect(x: 0, y: 0, width: 2560, height: 1440)
+            )
+        )
+        let bounds = DesktopCommandSyntax.PictureBounds(width: 1280, height: 720)
+
+        // 1. Bare `label` with neither `style` nor `size` must NOT be multiplied by ptScale (stays native 17pt, not 34pt).
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("label 300,200 white id bare_lbl : Hello", pictureBounds: bounds)
+        )
+        // 2. Explicit numeric `size 14` scales from picture px to screen pt: 14 * 2.0 = 28pt.
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("label 300,280 white size 14 id scaled_lbl : Scaled", pictureBounds: bounds)
+        )
+        // 3. Named Apple style presets remain in native screen points (title1=22pt, title2=17pt).
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("label 300,360 white style title1 id title1_lbl : Title1", pictureBounds: bounds)
+        )
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("label 300,440 white style title2 id title2_lbl : Title2", pictureBounds: bounds)
+        )
+
+        let synced = await waitUntil {
+            await MainActor.run {
+                state.floatingLabels.contains(where: { $0.id == "bare_lbl" })
+                    && state.floatingLabels.contains(where: { $0.id == "scaled_lbl" })
+                    && state.floatingLabels.contains(where: { $0.id == "title1_lbl" })
+                    && state.floatingLabels.contains(where: { $0.id == "title2_lbl" })
+            }
+        }
+        XCTAssertTrue(synced)
+
+        let drawings = session.drawingOverlay.allDrawings(for: .desktop)
+        XCTAssertEqual(drawings.first(where: { $0.id == "bare_lbl" })?.textStyle?.hasExplicitPixelSize, false)
+        XCTAssertEqual(drawings.first(where: { $0.id == "scaled_lbl" })?.textStyle?.hasExplicitPixelSize, true)
+        XCTAssertEqual(drawings.first(where: { $0.id == "title1_lbl" })?.textStyle?.hasExplicitPixelSize, false)
+        XCTAssertEqual(drawings.first(where: { $0.id == "title2_lbl" })?.textStyle?.hasExplicitPixelSize, false)
+
+        let bareLabel = try XCTUnwrap(state.floatingLabels.first(where: { $0.id == "bare_lbl" }))
+        XCTAssertEqual(bareLabel.fontSize, 17.0, accuracy: 0.5, "Bare default label must stay native 17pt on ptScale=2.0 display (not 34pt)")
+
+        let scaledLabel = try XCTUnwrap(state.floatingLabels.first(where: { $0.id == "scaled_lbl" }))
+        XCTAssertEqual(scaledLabel.fontSize, 28.0, accuracy: 0.5, "Explicit numeric size 14px * 2.0 pt/px = 28pt")
+
+        let title1Label = try XCTUnwrap(state.floatingLabels.first(where: { $0.id == "title1_lbl" }))
+        let expectedTitle1Pts = try XCTUnwrap(DrawingLabelLayer.spec(for: "title1")?.points)
+        XCTAssertEqual(title1Label.fontSize, expectedTitle1Pts, accuracy: 0.5)
+
+        let title2Label = try XCTUnwrap(state.floatingLabels.first(where: { $0.id == "title2_lbl" }))
+        let expectedTitle2Pts = try XCTUnwrap(DrawingLabelLayer.spec(for: "title2")?.points)
+        XCTAssertEqual(title2Label.fontSize, expectedTitle2Pts, accuracy: 0.5)
+    }
+
     func testBackdropContrastResolverSamplesLuminanceWithTopLeftOriginAndEdgeClamping() throws {
         let darkImg = try makeSolidImage(r: 0.0, g: 0.0, b: 0.0)
         let lightImg = try makeSolidImage(r: 1.0, g: 1.0, b: 1.0)
@@ -1299,6 +1370,142 @@ final class LiveAuditFixesTests: XCTestCase {
         let borderless = try XCTUnwrap(state.floatingLabels.first(where: { $0.text == "Borderless White" }))
         XCTAssertEqual(borderless.backing, .off)
         XCTAssertNil(borderless.backgroundColor)
+    }
+
+    @MainActor
+    func testBareInkBgOnKeepsAutoContrastEnabledWhileExplicitBgColorLocksTint() async throws {
+        let state = AppState()
+        let cfg = EnvConfig(values: [:])
+        let session = DesktopSession(
+            state: state,
+            config: cfg,
+            realtime: StubTransport(),
+            audio: AudioCaptureEngine(),
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+            actionGate: ActionGate(),
+            audioStartHook: {},
+            postActionSleepHook: { _ in }
+        )
+        let darkFrame = makeFrame(
+            cgImage: try makeSolidImage(r: 0.0, g: 0.0, b: 0.0),
+            imageWidth: 1280,
+            imageHeight: 800,
+            screenWidth: 1280,
+            screenHeight: 800
+        )
+        session.commandExecutor.updateCoordinateSpace(DisplayCoordinateSpace(geometry: darkFrame.geometry))
+        session.setLatestFrameForTesting(darkFrame)
+        let bounds = DesktopCommandSyntax.PictureBounds(width: 1280, height: 800)
+
+        // Turn pill backing off, then re-enable with bare `ink bg on` (no color argument).
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("ink bg off", pictureBounds: bounds)
+        )
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("ink bg on", pictureBounds: bounds)
+        )
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("ink text1 white 14 200,120:Auto", pictureBounds: bounds)
+        )
+
+        // Now explicitly specify a background color with `ink bg on red`.
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("ink bg on red", pictureBounds: bounds)
+        )
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("ink text1 white 14 200,200:Red Pill", pictureBounds: bounds)
+        )
+
+        let synced = await waitUntil {
+            await MainActor.run {
+                state.floatingLabels.contains(where: { $0.text == "Auto" })
+                    && state.floatingLabels.contains(where: { $0.text == "Red Pill" })
+            }
+        }
+        XCTAssertTrue(synced)
+
+        let autoEntry = try XCTUnwrap(session.inkLayer.texts.first(where: { $0.text == "Auto" }))
+        XCTAssertFalse(autoEntry.explicitBackground, "Bare `ink bg on` must not set explicitBackground=true")
+        let autoLabel = try XCTUnwrap(state.floatingLabels.first(where: { $0.text == "Auto" }))
+        XCTAssertEqual(autoLabel.color, "black", "Auto-contrast over dark backdrop must resolve to black text on white pill")
+        XCTAssertEqual(autoLabel.backgroundColor, "white")
+        XCTAssertEqual(autoLabel.backing, .dark)
+
+        let redEntry = try XCTUnwrap(session.inkLayer.texts.first(where: { $0.text == "Red Pill" }))
+        XCTAssertTrue(redEntry.explicitBackground, "`ink bg on red` must set explicitBackground=true")
+        let redLabel = try XCTUnwrap(state.floatingLabels.first(where: { $0.text == "Red Pill" }))
+        XCTAssertEqual(redLabel.color, "white")
+        XCTAssertEqual(redLabel.backgroundColor, "red")
+        XCTAssertEqual(redLabel.backing, .dark)
+    }
+
+    @MainActor
+    func testHistoricalInkText1PillContrastIsCachedAcrossLaterBackdropFrameChanges() async throws {
+        let state = AppState()
+        let cfg = EnvConfig(values: [:])
+        let session = DesktopSession(
+            state: state,
+            config: cfg,
+            realtime: StubTransport(),
+            audio: AudioCaptureEngine(),
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+            actionGate: ActionGate(),
+            audioStartHook: {},
+            postActionSleepHook: { _ in }
+        )
+        let darkFrame = makeFrame(
+            cgImage: try makeSolidImage(r: 0.0, g: 0.0, b: 0.0),
+            imageWidth: 1280,
+            imageHeight: 800,
+            screenWidth: 1280,
+            screenHeight: 800
+        )
+        let lightFrame = makeFrame(
+            cgImage: try makeSolidImage(r: 1.0, g: 1.0, b: 1.0),
+            imageWidth: 1280,
+            imageHeight: 800,
+            screenWidth: 1280,
+            screenHeight: 800
+        )
+        session.commandExecutor.updateCoordinateSpace(DisplayCoordinateSpace(geometry: darkFrame.geometry))
+        session.setLatestFrameForTesting(darkFrame)
+        let bounds = DesktopCommandSyntax.PictureBounds(width: 1280, height: 800)
+
+        // 1. Create first `ink text1` over a dark (#000000) frame -> resolves to white pill with black text.
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("ink text1 white 16 200,120:First Pill", pictureBounds: bounds)
+        )
+        let firstSynced = await waitUntil {
+            await MainActor.run {
+                state.floatingLabels.contains(where: { $0.text == "First Pill" })
+            }
+        }
+        XCTAssertTrue(firstSynced)
+        let initialFirst = try XCTUnwrap(state.floatingLabels.first(where: { $0.text == "First Pill" }))
+        XCTAssertEqual(initialFirst.backgroundColor, "white")
+        XCTAssertEqual(initialFirst.color, "black")
+
+        // 2. Switch backdrop to a pure white (#FFFFFF) frame and add a second `ink text1` (triggers resync).
+        session.setLatestFrameForTesting(lightFrame)
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("ink text1 black 16 200,220:Second Pill", pictureBounds: bounds)
+        )
+        let secondSynced = await waitUntil {
+            await MainActor.run {
+                state.floatingLabels.contains(where: { $0.text == "Second Pill" })
+            }
+        }
+        XCTAssertTrue(secondSynced)
+
+        // First pill must retain its cached white pill contrast (never flip on subsequent frames).
+        let persistedFirst = try XCTUnwrap(state.floatingLabels.first(where: { $0.text == "First Pill" }))
+        XCTAssertEqual(persistedFirst.backgroundColor, "white", "Historical ink text1 pill must not flip when later frames change brightness")
+        XCTAssertEqual(persistedFirst.color, "black")
+
+        // Second pill resolves against the new light backdrop to black pill with white text.
+        let secondPill = try XCTUnwrap(state.floatingLabels.first(where: { $0.text == "Second Pill" }))
+        XCTAssertEqual(secondPill.backgroundColor, "black")
+        XCTAssertEqual(secondPill.color, "white")
     }
 
     @MainActor

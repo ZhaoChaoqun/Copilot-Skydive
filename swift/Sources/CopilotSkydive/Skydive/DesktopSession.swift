@@ -506,6 +506,7 @@ public final class DesktopSession {
 
     private var latestFrame: CapturedFrame?
     private var latestBackdropImage: CGImage?
+    private var resolvedInkTextContrastByID: [UUID: (color: String?, backgroundColor: String?)] = [:]
     internal private(set) var prewarmedFrame: CapturedFrame?
     private var currentTurnInputSource: String?
     private var pendingDisplayNotices: [String] = []
@@ -829,10 +830,14 @@ public final class DesktopSession {
                 return .desktop
             }()
             let summary = try self.drawingOverlay.apply(command: command, target: target)
-            if command.kind == .annotationsClear && target == .desktop {
+            let clearedDesktopInk = (command.kind == .annotationsClear && target == .desktop)
+            if clearedDesktopInk {
                 self.inkLayer.reset()
             }
             Task { @MainActor [weak self] in
+                if clearedDesktopInk {
+                    self?.resolvedInkTextContrastByID.removeAll()
+                }
                 self?.syncDrawingOverlayToAppState()
             }
             return summary
@@ -1257,6 +1262,7 @@ public final class DesktopSession {
         }
         latestFrame = nil
         latestBackdropImage = nil
+        resolvedInkTextContrastByID.removeAll()
         prewarmedFrame = nil
         currentTurnInputSource = nil
         lastCapturedGeometry = nil
@@ -2979,7 +2985,7 @@ public final class DesktopSession {
                             normY = min(1.0, max(0.0, Double(p.y / picH)))
                         }
                         let resolvedSize: String? = d.textStyle.map { ts in
-                            let pts = ts.styleName == nil ? (ts.fontSize * ptScale) : ts.fontSize
+                            let pts = ts.hasExplicitPixelSize ? (ts.fontSize * ptScale) : ts.fontSize
                             return String(Int(pts.rounded()))
                         }
                         state.upsertFloatingLabel(
@@ -3086,14 +3092,19 @@ public final class DesktopSession {
         }
 
         // 3. Sync `ink text1` entries as FloatingLabels with automatic fit-content pill backing.
+        let liveTexts = inkLayer.texts
         let liveTextIDs = Set(
-            inkLayer.texts.map { "ink_text_\($0.id.uuidString.prefix(8).lowercased())" }
+            liveTexts.map { "ink_text_\($0.id.uuidString.prefix(8).lowercased())" }
         )
+        let liveTextUUIDs = Set(liveTexts.map(\.id))
+        if !resolvedInkTextContrastByID.isEmpty {
+            resolvedInkTextContrastByID = resolvedInkTextContrastByID.filter { liveTextUUIDs.contains($0.key) }
+        }
         state.floatingLabels.removeAll { label in
             label.id.hasPrefix("ink_text_") && !liveTextIDs.contains(label.id)
         }
         let activeDisplayID = inkLayer.activeDisplayID
-        for entry in inkLayer.texts {
+        for entry in liveTexts {
             let idKey = "ink_text_\(entry.id.uuidString.prefix(8).lowercased())"
             let targetCanvas = canvasContaining(point: entry.anchor)
             let normX: Double
@@ -3105,15 +3116,24 @@ public final class DesktopSession {
                 normX = min(1.0, max(0.0, Double(entry.anchor.x / picW)))
                 normY = min(1.0, max(0.0, Double(entry.anchor.y / picH)))
             }
-            let resolvedContrast = BackdropContrastResolver.resolvePillContrast(
-                entryColor: entry.color,
-                entryBackgroundColor: entry.backgroundColor,
-                backgroundEnabled: entry.backgroundEnabled,
-                explicitBackground: entry.explicitBackground,
-                targetCanvasPresent: targetCanvas != nil,
-                backdropImage: latestBackdropImage,
-                normalizedAnchor: CGPoint(x: normX, y: normY)
-            )
+            let resolvedContrast: (color: String?, backgroundColor: String?)
+            if let cached = resolvedInkTextContrastByID[entry.id] {
+                resolvedContrast = cached
+            } else {
+                let computed = BackdropContrastResolver.resolvePillContrast(
+                    entryColor: entry.color,
+                    entryBackgroundColor: entry.backgroundColor,
+                    backgroundEnabled: entry.backgroundEnabled,
+                    explicitBackground: entry.explicitBackground,
+                    targetCanvasPresent: targetCanvas != nil,
+                    backdropImage: latestBackdropImage,
+                    normalizedAnchor: CGPoint(x: normX, y: normY)
+                )
+                if latestBackdropImage != nil || !entry.backgroundEnabled || entry.explicitBackground || targetCanvas != nil {
+                    resolvedInkTextContrastByID[entry.id] = computed
+                }
+                resolvedContrast = computed
+            }
             state.upsertFloatingLabel(
                 id: idKey,
                 text: entry.text,

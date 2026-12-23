@@ -445,7 +445,7 @@ public final class InkLayer: @unchecked Sendable {
         if state.background.isOn {
             backgroundEnabled = true
             backgroundColor = state.background.color ?? defaultPillColor
-            explicitBackground = true
+            explicitBackground = (state.background.color != nil)
         } else if state.bgExplicitlyOff {
             backgroundEnabled = false
             backgroundColor = nil
