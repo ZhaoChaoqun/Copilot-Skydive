@@ -1785,6 +1785,7 @@ public final class AppState: ObservableObject {
     public var onFocusText: (() -> Void)?
     public var onReleaseFocus: (() -> Void)?
     public var onDismissOverlay: (() -> Void)?
+    public var onFloatingLabelDismissed: ((String) -> Void)?
     public var onOpenNotes: (() -> Void)?
     public var onOpenPermissions: (() -> Void)?
     public var onQuit: (() -> Void)?
