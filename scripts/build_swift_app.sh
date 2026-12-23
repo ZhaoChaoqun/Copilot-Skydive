@@ -15,7 +15,8 @@ echo "Building pure native Swift ${APP_DIR} -> ${PROJECT_DIR}"
 
 # 1. Build Release Mach-O binary via SwiftPM (zero Python runtime, zero external Swift deps)
 swift build --package-path "$SWIFT_DIR" -c release --product CopilotSkydive
-SWIFT_BIN="$(swift build --package-path "$SWIFT_DIR" -c release --show-bin-path)/CopilotSkydive"
+SWIFT_BIN_DIR="$(swift build --package-path "$SWIFT_DIR" -c release --show-bin-path)"
+SWIFT_BIN="$SWIFT_BIN_DIR/CopilotSkydive"
 if [[ ! -x "$SWIFT_BIN" ]]; then
     echo "ERROR: Compiled binary not found at $SWIFT_BIN" >&2
     exit 1
@@ -25,6 +26,13 @@ rm -rf "$APP_DIR"
 mkdir -p "$MACOS_DIR" "$RES_DIR"
 cp "$SWIFT_BIN" "$MACOS_DIR/CopilotSkydive"
 chmod +x "$MACOS_DIR/CopilotSkydive"
+
+# Copy SwiftPM resource bundles (e.g. CopilotSkydive_CopilotSkydive.bundle) into Contents/Resources
+for res_bundle in "$SWIFT_BIN_DIR"/*.bundle; do
+    if [[ -d "$res_bundle" ]]; then
+        cp -R "$res_bundle" "$RES_DIR/"
+    fi
+done
 
 # 2. Package BrandIcon.png, AppIcon.icns, and Assets.car using macOS native tools only (sips + iconutil + actool)
 ICON_TMP_DIR=""
