@@ -627,6 +627,15 @@ public final class DesktopSession {
                 self?.commandExecutor.settings.cursorSpeedPreset = preset
             }
 
+        self.state.onFloatingLabelDismissed = { [weak self] labelID in
+            guard let self else { return }
+            if labelID.lowercased().hasPrefix("ink_text_") {
+                _ = self.inkLayer.removeText(matchingSyncID: labelID)
+            } else {
+                _ = self.drawingOverlay.removeDrawing(id: labelID)
+            }
+        }
+
         wireExecutorDelegates()
         wireAudioCallbacks()
     }

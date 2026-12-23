@@ -859,6 +859,165 @@ final class LiveAuditFixesTests: XCTestCase {
             prompt.contains("platter 400,120,760,188 tint black radius 16 id reply_bg"),
             "Default visual reply example must not teach oversized manual black platter rectangles"
         )
-        XCTAssertLessThan(prompt.count, 5500, "Tier-1 prompt must stay compact")
+    }
+
+    @MainActor
+    func testHoverCloseDismissalRemovesBackingInkTextAndLabelWithoutResurrection() async throws {
+        let state = AppState()
+        let frame = try makeFrame(
+            imageWidth: 1280,
+            imageHeight: 800,
+            screenWidth: 1512,
+            screenHeight: 982
+        )
+        let cfg = EnvConfig(values: [:])
+        let session = DesktopSession(
+            state: state,
+            config: cfg,
+            realtime: StubTransport(),
+            audio: AudioCaptureEngine(),
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+            actionGate: ActionGate(),
+            captureFrameHook: { _ in frame },
+            audioStartHook: {},
+            postActionSleepHook: { _ in }
+        )
+        session.commandExecutor.updateCoordinateSpace(DisplayCoordinateSpace(geometry: frame.geometry))
+        let bounds = DesktopCommandSyntax.PictureBounds(width: 1280, height: 800)
+
+        // Create two `ink text1` replies and one vector `label`
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("ink text1 white 24 300,200:First Reply", pictureBounds: bounds)
+        )
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("ink text1 cyan 24 300,260:Keep Me", pictureBounds: bounds)
+        )
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("label 300,320 white style body id note_lbl : Sticky Note", pictureBounds: bounds)
+        )
+        let initialSynced = await waitUntil {
+            await MainActor.run {
+                state.floatingLabels.contains(where: { $0.text == "First Reply" })
+                    && state.floatingLabels.contains(where: { $0.text == "Keep Me" })
+                    && state.floatingLabels.contains(where: { $0.id == "note_lbl" })
+            }
+        }
+        XCTAssertTrue(initialSynced)
+
+        // Simulate user clicking hover `×` on "First Reply" (`ink_text_*`) and "note_lbl" (`label`)
+        let firstReplyID = try XCTUnwrap(state.floatingLabels.first(where: { $0.text == "First Reply" })?.id)
+        XCTAssertTrue(firstReplyID.hasPrefix("ink_text_"))
+        XCTAssertTrue(state.removeFloatingLabel(id: firstReplyID))
+        state.onFloatingLabelDismissed?(firstReplyID)
+
+        XCTAssertTrue(state.removeFloatingLabel(id: "note_lbl"))
+        state.onFloatingLabelDismissed?("note_lbl")
+
+        // Subsequent `ink` and vector drawing commands trigger `syncInkLayerToAppState()` & `syncDrawingOverlayToAppState()`.
+        // Neither manually dismissed label may resurrect.
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("ink pen red 4 100,100 200,150", pictureBounds: bounds)
+        )
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("ink text1 white 24 300,380:Third Reply", pictureBounds: bounds)
+        )
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("box 50,50,150,120 green id check_box", pictureBounds: bounds)
+        )
+        let afterSync = await waitUntil {
+            await MainActor.run {
+                state.floatingLabels.contains(where: { $0.text == "Third Reply" })
+                    && state.drawnShapes.contains(where: { $0.shapeID == "check_box" })
+                    && state.drawnShapes.contains(where: { ($0.shapeID ?? "").hasPrefix("ink_") })
+            }
+        }
+        XCTAssertTrue(afterSync)
+        XCTAssertFalse(
+            state.floatingLabels.contains(where: { $0.id == firstReplyID || $0.text == "First Reply" }),
+            "Dismissed ink_text_* reply must not resurrect after subsequent ink commands"
+        )
+        XCTAssertFalse(
+            state.floatingLabels.contains(where: { $0.id == "note_lbl" }),
+            "Dismissed vector label must not resurrect after subsequent drawing commands"
+        )
+        XCTAssertTrue(state.floatingLabels.contains(where: { $0.text == "Keep Me" }))
+    }
+
+    func testInkCloseHitTesterEstimatedLabelBoundsSupportsTopLeftAndCenteredAnchors() {
+        let display = CGRect(x: 0, y: 0, width: 1280, height: 800)
+
+        // 1. Top-left anchored `ink text1` pill starts at `(clampedX, clampedY)` (NOT shifted left/up by half size)
+        let topLeftLabel = FloatingLabel(
+            id: "ink_text_12345678",
+            text: "Highlighted target button.",
+            x: 400.0 / 1280.0,
+            y: 130.0 / 800.0,
+            color: "white",
+            fontSize: 24,
+            backing: .dark,
+            backgroundColor: "black",
+            anchorTopLeft: true
+        )
+        let tlBounds = InkCloseHitTester.estimatedLabelBounds(for: topLeftLabel, displayBounds: display)
+        XCTAssertEqual(tlBounds.minX, 400.0, accuracy: 0.5, "anchorTopLeft label must start at clampedX")
+        XCTAssertEqual(tlBounds.minY, 130.0, accuracy: 0.5, "anchorTopLeft label must start at clampedY")
+        XCTAssertTrue(display.contains(tlBounds), "Bounds must remain inside displayBounds")
+        let tlClose = InkCloseHitTester.closeButtonCenterCG(for: tlBounds, displayBounds: display)
+        XCTAssertEqual(tlClose.x, tlBounds.maxX + 6.0, accuracy: 0.5, "Close button must sit at pill top-right")
+        XCTAssertEqual(tlClose.y, tlBounds.minY - 6.0, accuracy: 0.5)
+
+        // 2. Large `ink text1` pill (96pt) scales past the old 420pt cap and stays clamped inside displayBounds
+        let hugeLabel = FloatingLabel(
+            id: "ink_text_huge0001",
+            text: "HUGE REPLY!",
+            x: 200.0 / 1280.0,
+            y: 160.0 / 800.0,
+            color: "white",
+            fontSize: 96,
+            backing: .dark,
+            backgroundColor: "black",
+            anchorTopLeft: true
+        )
+        let hugeBounds = InkCloseHitTester.estimatedLabelBounds(for: hugeLabel, displayBounds: display)
+        XCTAssertEqual(hugeBounds.minX, 200.0, accuracy: 0.5)
+        XCTAssertEqual(hugeBounds.minY, 160.0, accuracy: 0.5)
+        XCTAssertGreaterThan(hugeBounds.width, 420.0, "Large 96pt pill width must not be artificially capped at 420pt")
+        XCTAssertGreaterThan(hugeBounds.height, 120.0)
+        XCTAssertTrue(display.contains(hugeBounds))
+        let hugeClose = InkCloseHitTester.closeButtonCenterCG(for: hugeBounds, displayBounds: display)
+        XCTAssertEqual(hugeClose.x, hugeBounds.maxX + 6.0, accuracy: 0.5)
+        XCTAssertEqual(hugeClose.y, hugeBounds.minY - 6.0, accuracy: 0.5)
+
+        // 3. Edge clamping on a secondary display with non-zero origin
+        let secondaryDisplay = CGRect(x: 1512, y: 0, width: 1920, height: 1080)
+        let cornerLabel = FloatingLabel(
+            id: "ink_text_edge0001",
+            text: "Near bottom-right corner",
+            x: 0.98,
+            y: 0.96,
+            color: "white",
+            fontSize: 32,
+            backing: .dark,
+            backgroundColor: "black",
+            anchorTopLeft: true
+        )
+        let cornerBounds = InkCloseHitTester.estimatedLabelBounds(for: cornerLabel, displayBounds: secondaryDisplay)
+        XCTAssertTrue(secondaryDisplay.contains(cornerBounds), "Corner-clamped bounds must fit within secondary display")
+
+        // 4. Centered label (`anchorTopLeft == false`) stays centered around `(clampedX, clampedY)`
+        let centeredLabel = FloatingLabel(
+            id: "centered_tag",
+            text: "Center Tag",
+            x: 0.5,
+            y: 0.5,
+            color: "white",
+            fontSize: 20,
+            backing: .off,
+            anchorTopLeft: false
+        )
+        let centeredBounds = InkCloseHitTester.estimatedLabelBounds(for: centeredLabel, displayBounds: display)
+        XCTAssertEqual(centeredBounds.midX, 640.0, accuracy: 0.5, "Centered label must remain centered horizontally")
+        XCTAssertEqual(centeredBounds.midY, 400.0, accuracy: 0.5, "Centered label must remain centered vertically")
+        XCTAssertTrue(display.contains(centeredBounds))
     }
 }

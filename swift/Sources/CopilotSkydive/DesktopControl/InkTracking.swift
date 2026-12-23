@@ -262,6 +262,36 @@ public final class InkLayer: @unchecked Sendable {
         }
     }
 
+    /// Removes any `ink text1` entry matching a synced `FloatingLabel` ID (`ink_text_<8-char-uuid-prefix>`).
+    /// Searches the active display first, then falls back to other displays if no match exists on the active display.
+    @discardableResult
+    public func removeText(matchingSyncID syncID: String) -> Bool {
+        let normalized = syncID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard normalized.hasPrefix("ink_text_") else { return false }
+        return lock.withLock {
+            func removeFromDisplay(_ displayID: CGDirectDisplayID) -> Bool {
+                guard var state = statesByDisplay[displayID] else { return false }
+                let before = state.texts.count
+                state.texts.removeAll { entry in
+                    "ink_text_\(entry.id.uuidString.prefix(8).lowercased())" == normalized
+                }
+                guard state.texts.count != before else { return false }
+                statesByDisplay[displayID] = state
+                return true
+            }
+            if removeFromDisplay(_activeDisplayID) {
+                return true
+            }
+            var removedAny = false
+            for displayID in Array(statesByDisplay.keys) where displayID != _activeDisplayID {
+                if removeFromDisplay(displayID) {
+                    removedAny = true
+                }
+            }
+            return removedAny
+        }
+    }
+
     public func allDisplayIDsWithInk() -> [CGDirectDisplayID] {
         lock.withLock {
             statesByDisplay.compactMap { displayID, state -> CGDirectDisplayID? in
