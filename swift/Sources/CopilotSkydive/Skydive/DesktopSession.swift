@@ -639,7 +639,65 @@ public final class DesktopSession {
     private var responseInFlight = false
     private var activeTurnAwaitingCompletion = false
     private var hasActiveTurn = false
+    private final class VoiceForwardingGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var enabled = false
+        private var generation: UInt64 = 0
+
+        @discardableResult
+        func disableAndAdvance() -> UInt64 {
+            lock.withLock {
+                enabled = false
+                generation &+= 1
+                return generation
+            }
+        }
+
+        @discardableResult
+        func beginStart() -> UInt64 {
+            lock.withLock {
+                enabled = false
+                generation &+= 1
+                return generation
+            }
+        }
+
+        @discardableResult
+        func enableIfMatching(_ expectedGeneration: UInt64) -> Bool {
+            lock.withLock {
+                guard generation == expectedGeneration else { return false }
+                enabled = true
+                return true
+            }
+        }
+
+        func activeGenerationIfEnabled() -> UInt64? {
+            lock.withLock {
+                enabled ? generation : nil
+            }
+        }
+
+        func isCurrent(_ expectedGeneration: UInt64) -> Bool {
+            lock.withLock {
+                generation == expectedGeneration
+            }
+        }
+
+        func isEnabled(for expectedGeneration: UInt64) -> Bool {
+            lock.withLock {
+                enabled && generation == expectedGeneration
+            }
+        }
+
+        var currentGeneration: UInt64 {
+            lock.withLock { generation }
+        }
+    }
+
     private var isVoiceLiveActive = false
+    private let voiceForwardingGate = VoiceForwardingGate()
+    internal var voiceSessionGeneration: UInt64 { voiceForwardingGate.currentGeneration }
+    private var stopVoiceTranscriptionTask: Task<Void, Never>?
     private var stepCount = 0
     private var completedModelTurns = 0
     private var turnCommandIndex = 0
@@ -926,10 +984,14 @@ public final class DesktopSession {
                 state?.audioMeter.update(rms: filtered.rms, peak: filtered.peak)
             }
         }
+        let forwardingGate = self.voiceForwardingGate
         self.audio.onPCMChunk = { [weak self] data in
-            guard let self else { return }
+            guard let self, let generation = forwardingGate.activeGenerationIfEnabled() else {
+                return
+            }
             let transport = self.realtime
             Task {
+                guard forwardingGate.isEnabled(for: generation) else { return }
                 await transport.appendAudioPCM16(data)
             }
         }
@@ -1253,6 +1315,7 @@ public final class DesktopSession {
 
     public func startVoiceSession() {
         guard !state.isVoiceActive else { return }
+        let generation = voiceForwardingGate.beginStart()
         state.lastError = nil
         state.isTextComposing = false
         state.onReleaseFocus?()
@@ -1266,13 +1329,18 @@ public final class DesktopSession {
 
         Task { @MainActor [weak self] in
             guard let self else { return }
+            await self.stopVoiceTranscriptionTask?.value
+            guard self.voiceForwardingGate.isCurrent(generation) else { return }
+
             let micOK: Bool
             if let override = self.env.micPermission {
                 micOK = await override()
             } else {
                 micOK = await SkydivePermissions.requestMicrophoneIfNeeded()
             }
+            guard self.voiceForwardingGate.isCurrent(generation) else { return }
             guard micOK else {
+                _ = self.voiceForwardingGate.disableAndAdvance()
                 self.state.isVoiceActive = false
                 self.state.phase = .idle
                 self.state.lastError = "麦克风权限未授予"
@@ -1281,17 +1349,25 @@ public final class DesktopSession {
 
             do {
                 await self.wireRealtimeEvents()
+                guard self.voiceForwardingGate.isCurrent(generation) else { return }
                 try await self.realtime.connect()
+                guard self.voiceForwardingGate.enableIfMatching(generation) else { return }
                 if let startOverride = self.env.audioStart {
                     try startOverride()
                 } else {
                     try self.audio.start()
+                }
+                guard self.voiceForwardingGate.isCurrent(generation) else {
+                    self.audio.stop()
+                    return
                 }
                 self.isVoiceLiveActive = true
                 self.state.phase = .listening
                 self.state.statusText = "正在聆听…"
                 self.telemetry.logEvent("voice_session_started", fields: [:])
             } catch {
+                guard self.voiceForwardingGate.isCurrent(generation) else { return }
+                _ = self.voiceForwardingGate.disableAndAdvance()
                 self.isVoiceLiveActive = false
                 self.state.isVoiceActive = false
                 self.state.phase = .idle
@@ -1302,6 +1378,7 @@ public final class DesktopSession {
     }
 
     public func stopVoiceSession() {
+        _ = voiceForwardingGate.disableAndAdvance()
         audio.stop()
         audioMeterDispatchGate.reset()
         state.audioMeter.reset()
@@ -1309,8 +1386,10 @@ public final class DesktopSession {
         state.isVoiceActive = false
         state.isVoiceDormant = false
         state.isMuted = false
+        let previousStopTask = stopVoiceTranscriptionTask
         let transport = realtime
-        Task {
+        stopVoiceTranscriptionTask = Task {
+            await previousStopTask?.value
             await transport.stopVoiceTranscription()
         }
         clearDesktopInkTexts()
@@ -1726,6 +1805,7 @@ public final class DesktopSession {
         case .disconnected(let reason):
             telemetry.logWSEvent(direction: "in", eventType: "disconnected", fields: ["reason": reason])
             if state.isVoiceActive || isVoiceLiveActive {
+                _ = voiceForwardingGate.disableAndAdvance()
                 audio.stop()
                 isVoiceLiveActive = false
                 state.isVoiceActive = false
@@ -3094,7 +3174,6 @@ public final class DesktopSession {
                 mainImageHeight: frame.geometry.imageHeight,
                 singleDisplayLocked: state.singleDisplayMode
             )
-            lastMultiDisplayLayout = layout
 
             var thumbs = thumbnailSource.cachedThumbnails(for: onlineDisplays.map(\.displayID))
             if capturedDisplayID != 0 {
@@ -3113,6 +3192,7 @@ public final class DesktopSession {
                 layout: layout,
                 thumbnails: thumbs
             ) {
+                lastMultiDisplayLayout = layout
                 let primaryBackdrop = frame.backdropCGImage ?? frame.cgImage
                 let compositeFrame = CapturedFrame(
                     cgImage: composed.cgImage,
@@ -3129,29 +3209,35 @@ public final class DesktopSession {
                 setLatestFrame(compositeFrame, backdropImage: primaryBackdrop)
                 return compositeFrame
             }
-        } else {
-            lastMultiDisplayLayout = nil
         }
+        lastMultiDisplayLayout = nil
 
         // If raw JPEG encoding was skipped in anticipation of composition that failed, encode once as fallback.
-        if frame.jpegData.isEmpty,
-           let fallbackJPEG = try? ScreenCaptureManager.shared.encodeJPEG(
-               frame.cgImage,
-               quality: CaptureQualityMode.standard.jpegQuality
-           ) {
-            let encodedFrame = CapturedFrame(
-                cgImage: frame.cgImage,
-                jpegData: fallbackJPEG,
-                geometry: frame.geometry,
-                thumbnail: frame.thumbnail,
-                capturedAt: frame.capturedAt,
-                frameGeneration: frame.frameGeneration,
-                activeWindowID: frame.activeWindowID,
-                activeAppPID: frame.activeAppPID,
-                windowFrame: frame.windowFrame
-            )
-            setLatestFrame(encodedFrame)
-            return encodedFrame
+        if frame.jpegData.isEmpty {
+            do {
+                let fallbackJPEG = try ScreenCaptureManager.shared.encodeJPEG(
+                    frame.cgImage,
+                    quality: CaptureQualityMode.standard.jpegQuality
+                )
+                let encodedFrame = CapturedFrame(
+                    cgImage: frame.cgImage,
+                    jpegData: fallbackJPEG,
+                    geometry: frame.geometry,
+                    thumbnail: frame.thumbnail,
+                    capturedAt: frame.capturedAt,
+                    frameGeneration: frame.frameGeneration,
+                    activeWindowID: frame.activeWindowID,
+                    activeAppPID: frame.activeAppPID,
+                    windowFrame: frame.windowFrame,
+                    backdropCGImage: frame.backdropCGImage
+                )
+                setLatestFrame(encodedFrame)
+                return encodedFrame
+            } catch {
+                telemetry.logError(error.localizedDescription, context: "DesktopSession.captureLatestFrame.fallbackJPEG")
+                setLatestFrame(nil)
+                return nil
+            }
         }
 
         setLatestFrame(frame)

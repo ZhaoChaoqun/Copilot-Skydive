@@ -38,6 +38,9 @@ private actor CountingTranscriptionMock: AzureTranscriptionTransport {
     private(set) var connectCount = 0
     private(set) var disconnectCount = 0
     private(set) var receivedChunks: [Data] = []
+    private var holdNextDisconnect = false
+    private var disconnectEnteredWaiters: [CheckedContinuation<Void, Never>] = []
+    private var disconnectReleaseContinuation: CheckedContinuation<Void, Never>?
 
     func setEventHandler(_ handler: @escaping @Sendable (AzureTranscriptionEvent) -> Void) async {
         self.handler = handler
@@ -49,8 +52,34 @@ private actor CountingTranscriptionMock: AzureTranscriptionTransport {
         handler?(.connected(model: "mai-transcribe-2-streaming"))
     }
 
+    func armDisconnectHold() {
+        holdNextDisconnect = true
+    }
+
+    func waitForDisconnectEntry() async {
+        if disconnectReleaseContinuation != nil { return }
+        await withCheckedContinuation { cont in
+            disconnectEnteredWaiters.append(cont)
+        }
+    }
+
+    func releaseHeldDisconnect() {
+        let cont = disconnectReleaseContinuation
+        disconnectReleaseContinuation = nil
+        cont?.resume()
+    }
+
     func disconnect() async {
         disconnectCount += 1
+        if holdNextDisconnect {
+            holdNextDisconnect = false
+            await withCheckedContinuation { cont in
+                disconnectReleaseContinuation = cont
+                let waiters = disconnectEnteredWaiters
+                disconnectEnteredWaiters.removeAll()
+                waiters.forEach { $0.resume() }
+            }
+        }
         isConnected = false
     }
 
@@ -60,8 +89,49 @@ private actor CountingTranscriptionMock: AzureTranscriptionTransport {
         receivedChunks.append(pcmData)
     }
 
+    func emit(_ event: AzureTranscriptionEvent) {
+        handler?(event)
+    }
+
     func commitAudioBuffer() async throws {}
     func clearAudioBuffer() async throws {}
+}
+
+private actor AsyncGate {
+    private var entered = false
+    private var enteredWaiters: [CheckedContinuation<Void, Never>] = []
+    private var released = false
+    private var releaseWaiters: [CheckedContinuation<Void, Never>] = []
+
+    func enterAndWait() async {
+        entered = true
+        let ew = enteredWaiters
+        enteredWaiters.removeAll()
+        ew.forEach { $0.resume() }
+        if released { return }
+        await withCheckedContinuation { cont in
+            releaseWaiters.append(cont)
+        }
+    }
+
+    func waitForEntry() async {
+        if entered { return }
+        await withCheckedContinuation { cont in
+            enteredWaiters.append(cont)
+        }
+    }
+
+    func release() {
+        released = true
+        let rw = releaseWaiters
+        releaseWaiters.removeAll()
+        rw.forEach { $0.resume() }
+    }
+}
+
+private actor EventCollectorBox {
+    private(set) var events: [RealtimeEvent] = []
+    func append(_ event: RealtimeEvent) { events.append(event) }
 }
 
 private actor CancelSignalProbe {
@@ -772,5 +842,379 @@ final class Issue28And31TransportCaptureTests: XCTestCase {
         let content = try XCTUnwrap(input[0]["content"] as? [[String: Any]])
         let imagePart = try XCTUnwrap(content.first(where: { ($0["type"] as? String) == "input_image" }))
         XCTAssertEqual(imagePart["detail"] as? String, "low")
+    }
+
+    // MARK: - PR #33 Review Regression Tests
+
+    func testStaleConnectedAndDisconnectedEventsAfterStopVoiceTranscriptionDoNotPoisonReconnect() async throws {
+        let cfg = EnvConfig(values: [
+            "AZURE_OPENAI_ENDPOINT": "https://voice-live-tip-resource.openai.azure.com",
+            "AZURE_OPENAI_API_KEY": "test-key"
+        ])
+        let mockSTT = CountingTranscriptionMock()
+        let responses = TerraResponsesClient(
+            config: cfg,
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+            headersProviderOverride: { ["api-key": "test-key"] }
+        )
+        let transport = TerraVoiceDirectTransport(
+            config: cfg,
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+            transcriptionClient: mockSTT,
+            responsesClient: responses
+        )
+        let collected = EventCollectorBox()
+        await transport.setEventHandler { ev in
+            Task { await collected.append(ev) }
+        }
+
+        try await transport.connect()
+        await transport.appendAudioPCM16(Data(repeating: 0x01, count: 640))
+        let connected1 = await transport.isVoiceTranscriptionConnected()
+        XCTAssertTrue(connected1)
+        let connects1 = await mockSTT.connectCount
+        XCTAssertEqual(connects1, 1)
+
+        // Stop voice transcription, then inject a stale `.connected` event from the closed socket.
+        await transport.stopVoiceTranscription()
+        await mockSTT.emit(.connected(model: "mai-transcribe-2-streaming"))
+        try await Task.sleep(nanoseconds: 40_000_000)
+
+        let connectedAfterStale = await transport.isVoiceTranscriptionConnected()
+        XCTAssertFalse(
+            connectedAfterStale,
+            "Stale .connected after stopVoiceTranscription() must NOT flip isTranscriptionConnected to true"
+        )
+
+        // Streaming fresh audio MUST reconnect cleanly instead of silently forwarding into a dead socket.
+        let freshChunk = Data(repeating: 0x02, count: 640)
+        await transport.appendAudioPCM16(freshChunk)
+        let reconnected = await transport.isVoiceTranscriptionConnected()
+        let connects2 = await mockSTT.connectCount
+        let chunks = await mockSTT.receivedChunks
+        XCTAssertTrue(reconnected)
+        XCTAssertEqual(connects2, 2, "Fresh appendAudioPCM16 after stale .connected must trigger a real reconnect")
+        XCTAssertEqual(chunks.last, freshChunk)
+
+        // Inject a stale `.disconnected` event while the new socket is connected -> must be ignored.
+        await mockSTT.emit(.disconnected(reason: "stale old socket"))
+        try await Task.sleep(nanoseconds: 40_000_000)
+
+        let stillVoiceConnected = await transport.isVoiceTranscriptionConnected()
+        let stillResponsesConnected = await transport.connected()
+        let events = await collected.events
+        let disconnectEvents = events.filter {
+            if case .disconnected = $0 { return true }
+            return false
+        }
+        XCTAssertTrue(stillVoiceConnected, "Stale .disconnected must be ignored while newer transcription socket is connected")
+        XCTAssertTrue(stillResponsesConnected)
+        XCTAssertTrue(disconnectEvents.isEmpty, "Stale .disconnected must not tear down session")
+    }
+
+    @MainActor
+    func testStopVoiceSessionDropsTrailingPCMChunksAndSerializesRapidStopRestartAndStartStop() async throws {
+        let cfg = EnvConfig(values: [
+            "AZURE_OPENAI_ENDPOINT": "https://voice-live-tip-resource.openai.azure.com",
+            "AZURE_OPENAI_API_KEY": "test-key"
+        ])
+        let mockSTT = CountingTranscriptionMock()
+        let responses = TerraResponsesClient(
+            config: cfg,
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+            headersProviderOverride: { ["api-key": "test-key"] }
+        )
+        let transport = TerraVoiceDirectTransport(
+            config: cfg,
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+            transcriptionClient: mockSTT,
+            responsesClient: responses
+        )
+
+        final class CounterBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = 0
+            func increment() { lock.withLock { value += 1 } }
+            func get() -> Int { lock.withLock { value } }
+        }
+        let audioStarts = CounterBox()
+        let state = AppState()
+        let session = DesktopSession(
+            state: state,
+            config: cfg,
+            realtime: transport,
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+            environment: DesktopEnvironment(
+                micPermission: { true },
+                audioStart: { audioStarts.increment() }
+            )
+        )
+
+        // 1. Normal start -> onPCMChunk forwards audio and lazily connects transcription.
+        session.startVoiceSession()
+        let started1 = await waitUntil { audioStarts.get() == 1 && state.statusText == "正在聆听…" }
+        XCTAssertTrue(started1)
+
+        let chunk1 = Data(repeating: 0x11, count: 640)
+        session.audio.onPCMChunk?(chunk1)
+        let delivered1 = await waitUntil { await mockSTT.receivedChunks.count == 1 }
+        XCTAssertTrue(delivered1)
+
+        // 2. Arm slow disconnect, stop voice, and IMMEDIATELY fire a trailing onPCMChunk + rapid restart.
+        await mockSTT.armDisconnectHold()
+        let genBeforeStop = session.voiceSessionGeneration
+        session.stopVoiceSession()
+        XCTAssertGreaterThan(session.voiceSessionGeneration, genBeforeStop)
+
+        // Trailing audio tap callback arriving after stopVoiceSession() must be dropped synchronously.
+        session.audio.onPCMChunk?(Data(repeating: 0x99, count: 640))
+
+        // Rapid restart while previous stopVoiceTranscription() is still suspended in disconnect().
+        await mockSTT.waitForDisconnectEntry()
+        session.startVoiceSession()
+        try await Task.sleep(nanoseconds: 40_000_000)
+        XCTAssertEqual(
+            audioStarts.get(),
+            1,
+            "Restart must await prior stopVoiceTranscriptionTask before starting audio"
+        )
+
+        // Release prior stop -> restart must complete cleanly without being killed by the old stop.
+        await mockSTT.releaseHeldDisconnect()
+        let restarted = await waitUntil { audioStarts.get() == 2 && state.isVoiceActive && state.statusText == "正在聆听…" }
+        XCTAssertTrue(restarted)
+
+        // Trailing 0x99 chunk was never delivered; new chunk 0x22 IS delivered cleanly on the restarted session.
+        let chunkAfterRestart = Data(repeating: 0x22, count: 640)
+        session.audio.onPCMChunk?(chunkAfterRestart)
+        let delivered2 = await waitUntil { await mockSTT.receivedChunks.count == 2 }
+        XCTAssertTrue(delivered2)
+        let allChunks = await mockSTT.receivedChunks
+        XCTAssertEqual(allChunks, [chunk1, chunkAfterRestart], "Trailing post-stop chunk must never reach transport")
+        let voiceConnected = await transport.isVoiceTranscriptionConnected()
+        XCTAssertTrue(voiceConnected)
+
+        // 3. Rapid start -> stop while micPermission is suspended must NOT start audio or enable forwarding.
+        let micGate = AsyncGate()
+        let audioStarts2 = CounterBox()
+        let mockSTT2 = CountingTranscriptionMock()
+        let transport2 = TerraVoiceDirectTransport(
+            config: cfg,
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+            transcriptionClient: mockSTT2,
+            responsesClient: TerraResponsesClient(
+                config: cfg,
+                telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+                headersProviderOverride: { ["api-key": "test-key"] }
+            )
+        )
+        let state2 = AppState()
+        let session2 = DesktopSession(
+            state: state2,
+            config: cfg,
+            realtime: transport2,
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+            environment: DesktopEnvironment(
+                micPermission: {
+                    await micGate.enterAndWait()
+                    return true
+                },
+                audioStart: { audioStarts2.increment() }
+            )
+        )
+        session2.startVoiceSession()
+        await micGate.waitForEntry()
+        session2.stopVoiceSession()
+        await micGate.release()
+        try await Task.sleep(nanoseconds: 50_000_000)
+
+        XCTAssertEqual(audioStarts2.get(), 0, "Stopped startVoiceSession must never call audioStart after micPermission resumes")
+        XCTAssertFalse(state2.isVoiceActive)
+        session2.audio.onPCMChunk?(Data(repeating: 0x77, count: 640))
+        try await Task.sleep(nanoseconds: 30_000_000)
+        let leakedChunks = await mockSTT2.receivedChunks
+        let leakedConnects = await mockSTT2.connectCount
+        XCTAssertTrue(leakedChunks.isEmpty)
+        XCTAssertEqual(leakedConnects, 0)
+    }
+
+    func testPreAppendCancelGateRollsBackTurnSuspendedInResolveAuthHeadersAndClearsActiveTaskOnError() async throws {
+        let cfg = EnvConfig(values: [
+            "AZURE_OPENAI_ENDPOINT": "https://voice-live-tip-resource.openai.azure.com",
+            "AZURE_OPENAI_API_KEY": "test-key"
+        ])
+        let authGate = AsyncGate()
+        final class HeaderCallCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var n = 0
+            func next() -> Int { lock.withLock { n += 1; return n } }
+        }
+        let headerCalls = HeaderCallCounter()
+        let recorder = RecordedTerraRequests()
+
+        let client = TerraResponsesClient(
+            config: cfg,
+            instructions: "SYSTEM_AUTH_RACE",
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+            headersProviderOverride: {
+                let call = headerCalls.next()
+                if call == 2 {
+                    // Hold Turn 2 inside buildURLRequestWithChain -> resolveAuthHeaders BEFORE activeStreamTask is set.
+                    await authGate.enterAndWait()
+                }
+                return ["api-key": "test-key"]
+            },
+            streamExecutorOverride: { request in
+                _ = await recorder.record(request)
+                let idx = await recorder.count()
+                if idx == 3 {
+                    // Non-cancellation HTTP 500 to verify defer clears activeStreamTask on error.
+                    return TerraHTTPStreamResponse(statusCode: 500, chunks: AsyncThrowingStream { cont in
+                        cont.yield(Data(#"{"error":{"message":"backend_500"}}"#.utf8))
+                        cont.finish()
+                    })
+                }
+                let rid = "resp_auth_\(idx)"
+                let sse = """
+                event: response.created
+                data: {"type":"response.created","response":{"id":"\(rid)"}}
+
+                event: response.output_text.done
+                data: {"type":"response.output_text.done","text":"ok_\(idx)"}
+
+                event: response.completed
+                data: {"type":"response.completed","response":{"id":"\(rid)","status":"completed","usage":{"input_tokens":500,"output_tokens":6}}}
+
+                """
+                return TerraHTTPStreamResponse(statusCode: 200, chunks: AsyncThrowingStream { cont in
+                    cont.yield(Data(sse.utf8))
+                    cont.finish()
+                })
+            }
+        )
+
+        let shot1 = Data("AUTH_SHOT_1".utf8)
+        let shot2Aborted = Data("AUTH_SHOT_2_ABORTED".utf8)
+        let shot3Replacement = Data("AUTH_SHOT_3_REPLACEMENT".utf8)
+
+        // Turn 1 completes cleanly (header call #1, request #1).
+        try await client.sendUserText("Turn 1", attachedJPEG: shot1, triggerResponse: true)
+        let rid1 = await client.currentServerResponseID()
+        XCTAssertEqual(rid1, "resp_auth_1")
+
+        // Turn 2 starts and suspends inside resolveAuthHeaders() (header call #2) before activeStreamTask is assigned.
+        let turn2Task = Task {
+            try await client.sendUserText("Turn 2 suspended in auth", attachedJPEG: shot2Aborted, triggerResponse: true)
+        }
+        await authGate.waitForEntry()
+
+        // Turn 3 arrives while Turn 2 is suspended in resolveAuthHeaders() -> must roll back Turn 2 BEFORE appending Turn 3.
+        try await client.sendUserText("Turn 3 replacement", attachedJPEG: shot3Replacement, triggerResponse: true)
+        await authGate.release()
+        try await turn2Task.value
+
+        let bodiesAfterTurn3 = await recorder.allBodies()
+        XCTAssertEqual(bodiesAfterTurn3.count, 2, "Suspended Turn 2 must NOT execute after being superseded by Turn 3")
+        XCTAssertEqual(bodiesAfterTurn3[1]["previous_response_id"] as? String, "resp_auth_1")
+        let turn3Input = try XCTUnwrap(bodiesAfterTurn3[1]["input"] as? [[String: Any]])
+        XCTAssertEqual(turn3Input.count, 1, "Turn 3 delta must contain ONLY Turn 3 (Turn 2 rolled back before append)")
+        let turn3JSON = String(
+            data: try JSONSerialization.data(withJSONObject: turn3Input, options: [.withoutEscapingSlashes]),
+            encoding: .utf8
+        ) ?? ""
+        XCTAssertTrue(turn3JSON.contains(shot3Replacement.base64EncodedString()))
+        XCTAssertFalse(turn3JSON.contains(shot2Aborted.base64EncodedString()))
+
+        // Trigger HTTP 500 (request #3) and confirm defer cleared activeStreamTask so Turn 5 runs cleanly.
+        do {
+            try await client.sendUserText("Turn 4 error", attachedJPEG: nil, triggerResponse: true)
+            XCTFail("Expected HTTP 500 error")
+        } catch let err as TerraResponsesError {
+            if case .httpError(let code, _) = err {
+                XCTAssertEqual(code, 500)
+            } else {
+                XCTFail("Unexpected error: \(err)")
+            }
+        }
+
+        try await client.sendUserText("Turn 5 recovery", attachedJPEG: nil, triggerResponse: true)
+        let finalRID = await client.currentServerResponseID()
+        XCTAssertEqual(finalRID, "resp_auth_4")
+    }
+
+    @MainActor
+    func testFallbackJPEGEncodingPreservesBackdropCGImageAndClearsStaleMultiDisplayLayout() async throws {
+        let mainImg = try makeSolidImage(width: 640, height: 360, r: 240, g: 240, b: 240)
+        let darkBackdrop = try makeSolidImage(width: 640, height: 360, r: 10, g: 12, b: 14)
+        let bounds = CGRect(x: 0, y: 0, width: 1280, height: 720)
+        let geom = DisplayGeometry(
+            displayID: 1,
+            originX: 0,
+            originY: 0,
+            screenWidth: 1280,
+            screenHeight: 720,
+            imageWidth: 640,
+            imageHeight: 360,
+            backingScaleFactor: 2.0
+        )
+        let unencodedWithBackdrop = CapturedFrame(
+            cgImage: mainImg,
+            jpegData: Data(),
+            geometry: geom,
+            thumbnail: [UInt8](repeating: 120, count: 640),
+            capturedAt: CFAbsoluteTimeGetCurrent(),
+            frameGeneration: 7,
+            backdropCGImage: darkBackdrop
+        )
+
+        // 1. ScreenCaptureManager.cropFrame -> ensureJPEGIfNeeded fallback preserves backdropCGImage.
+        let croppedFallback = try ScreenCaptureManager.cropFrame(
+            unencodedWithBackdrop,
+            roiScreenRect: CGRect(x: -5000, y: -5000, width: 10, height: 10),
+            encodeJPEG: true
+        )
+        XCTAssertFalse(croppedFallback.jpegData.isEmpty)
+        XCTAssertTrue(
+            croppedFallback.backdropCGImage === darkBackdrop,
+            "ensureJPEGIfNeeded must forward backdropCGImage"
+        )
+
+        // 2. DesktopSession.captureLatestFrame fallback encodedFrame preserves backdropCGImage and clears lastMultiDisplayLayout.
+        let cfg = EnvConfig(values: [:])
+        let state = AppState()
+        let transport = TerraResponsesClient(
+            config: cfg,
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+            headersProviderOverride: { ["api-key": "test-key"] }
+        )
+        let session = DesktopSession(
+            state: state,
+            config: cfg,
+            realtime: transport,
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+            environment: DesktopEnvironment(captureFrame: { _ in unencodedWithBackdrop })
+        )
+        session.onlineDisplaysProvider = {
+            [
+                DisplayDescriptor(displayID: 1, bounds: bounds, backingScaleFactor: 2.0, isMain: true, name: "Main"),
+                DisplayDescriptor(displayID: 2, bounds: CGRect(x: 1280, y: 0, width: 1280, height: 720), backingScaleFactor: 2.0, isMain: false, name: "Secondary")
+            ]
+        }
+
+        // First capture with strip -> sets lastMultiDisplayLayout.
+        let composedOpt = await session.captureLatestFrameForTesting(forceFresh: true, includeMultiDisplayStrip: true)
+        let composed = try XCTUnwrap(composedOpt)
+        XCTAssertNotNil(session.lastMultiDisplayLayout)
+        XCTAssertTrue(composed.backdropCGImage === darkBackdrop)
+
+        // Second capture omitting strip with empty raw jpegData -> encodes fallback JPEG, clears layout, preserves backdropCGImage.
+        let fallbackOpt = await session.captureLatestFrameForTesting(forceFresh: true, includeMultiDisplayStrip: false)
+        let fallback = try XCTUnwrap(fallbackOpt)
+        XCTAssertNil(session.lastMultiDisplayLayout, "Uncomposed capture must clear lastMultiDisplayLayout")
+        XCTAssertFalse(fallback.jpegData.isEmpty, "Fallback path must encode valid JPEG bytes")
+        XCTAssertTrue(
+            fallback.backdropCGImage === darkBackdrop,
+            "DesktopSession fallback encodedFrame must preserve backdropCGImage"
+        )
     }
 }

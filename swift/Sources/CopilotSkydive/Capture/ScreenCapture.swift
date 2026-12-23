@@ -734,7 +734,8 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
             frameGeneration: frame.frameGeneration,
             activeWindowID: frame.activeWindowID,
             activeAppPID: frame.activeAppPID,
-            windowFrame: frame.windowFrame
+            windowFrame: frame.windowFrame,
+            backdropCGImage: frame.backdropCGImage
         )
     }
 

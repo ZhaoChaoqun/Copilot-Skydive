@@ -1481,7 +1481,7 @@ public actor TerraResponsesClient: RealtimeTransport {
     }
 
     public func sendUserText(_ text: String, attachedJPEG: Data? = nil, triggerResponse: Bool = true) async throws {
-        if triggerResponse && activeStreamTask != nil {
+        if triggerResponse && (activeStreamTask != nil || !inFlightResponseAppendedIndices.isEmpty) {
             await cancelResponse()
         }
         let prunedBefore = conversationWindow.prunedScreenshotCount
@@ -1507,7 +1507,7 @@ public actor TerraResponsesClient: RealtimeTransport {
         attachedImages: [ScreenImageAttachment],
         triggerResponse: Bool = true
     ) async throws {
-        if triggerResponse && activeStreamTask != nil {
+        if triggerResponse && (activeStreamTask != nil || !inFlightResponseAppendedIndices.isEmpty) {
             await cancelResponse()
         }
         let prunedBefore = conversationWindow.prunedScreenshotCount
@@ -1561,7 +1561,7 @@ public actor TerraResponsesClient: RealtimeTransport {
     }
 
     public func sendScreenAttachment(_ jpeg: Data, caption: String, triggerResponse: Bool) async throws {
-        if triggerResponse && activeStreamTask != nil {
+        if triggerResponse && (activeStreamTask != nil || !inFlightResponseAppendedIndices.isEmpty) {
             await cancelResponse()
         }
         let prunedBefore = conversationWindow.prunedScreenshotCount
@@ -1643,6 +1643,7 @@ public actor TerraResponsesClient: RealtimeTransport {
             )
         }
         activeStreamTask = task
+        defer { clearActiveTaskIfMatching(generation: generation) }
 
         do {
             try await withTaskCancellationHandler {
@@ -1654,16 +1655,13 @@ public actor TerraResponsesClient: RealtimeTransport {
             if activeStreamGeneration == generation {
                 rollbackInFlightResponseItems()
             }
-            clearActiveTaskIfMatching(generation: generation)
             return
         } catch let urlError as URLError where urlError.code == .cancelled {
             if activeStreamGeneration == generation {
                 rollbackInFlightResponseItems()
             }
-            clearActiveTaskIfMatching(generation: generation)
             return
         }
-        clearActiveTaskIfMatching(generation: generation)
     }
 
     // MARK: - Streaming Execution

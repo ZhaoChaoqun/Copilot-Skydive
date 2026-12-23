@@ -27,6 +27,7 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
     private var childEventPumpTask: Task<Void, Never>?
     private var isConnected = false
     private var isTranscriptionConnected = false
+    private var voiceTranscriptionStopped = false
     private var voiceConnectEpoch: UInt64 = 0
     private var transcriptionConnectTask: Task<Void, Error>?
     private var pendingVoiceChunks: [Data] = []
@@ -186,6 +187,7 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
             return
         }
         let epoch = voiceConnectEpoch
+        voiceTranscriptionStopped = false
         let client = transcriptionClient
         let task = Task<Void, Error> {
             try await client.connect()
@@ -217,6 +219,7 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
     /// without disconnecting or resetting `responsesClient`, preserving text-turn conversation state.
     public func stopVoiceTranscription() async {
         isTranscriptionConnected = false
+        voiceTranscriptionStopped = true
         voiceConnectEpoch &+= 1
         transcriptionConnectTask?.cancel()
         transcriptionConnectTask = nil
@@ -228,6 +231,7 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
     public func disconnect() async {
         isConnected = false
         isTranscriptionConnected = false
+        voiceTranscriptionStopped = true
         voiceConnectEpoch &+= 1
         transcriptionConnectTask?.cancel()
         transcriptionConnectTask = nil
@@ -383,7 +387,8 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
         case .connected(let model):
             let epoch = voiceConnectEpoch
             let activeVAD = await transcriptionClient.activeVADMode() ?? config.transcriptionVAD
-            guard voiceConnectEpoch == epoch else { return }
+            let clientConnected = await transcriptionClient.connected()
+            guard voiceConnectEpoch == epoch, !voiceTranscriptionStopped, clientConnected else { return }
             isTranscriptionConnected = true
             telemetry.logEvent("transcription.connected", fields: [
                 "model": model,
@@ -391,6 +396,11 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
             ])
 
         case .disconnected(let reason):
+            let epoch = voiceConnectEpoch
+            let clientConnected = await transcriptionClient.connected()
+            guard voiceConnectEpoch == epoch,
+                  transcriptionConnectTask == nil,
+                  !clientConnected else { return }
             let wasVoiceConnected = isTranscriptionConnected
             isTranscriptionConnected = false
             voiceConnectEpoch &+= 1
