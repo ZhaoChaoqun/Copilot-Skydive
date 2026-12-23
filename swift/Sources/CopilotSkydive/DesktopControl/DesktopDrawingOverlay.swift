@@ -433,6 +433,39 @@ public final class DesktopDrawingOverlay: @unchecked Sendable {
         }
     }
 
+    /// Removes any drawing matching `id` (case-insensitive) from the active desktop/display target,
+    /// falling back to other targets if not found on the active target.
+    @discardableResult
+    public func removeDrawing(id rawID: String) -> Bool {
+        let normalized = rawID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !normalized.isEmpty else { return false }
+        return lock.withLock {
+            func removeFromTarget(_ key: Target) -> Bool {
+                guard var list = nodesByTarget[key], !list.isEmpty else { return false }
+                let before = list.count
+                list.removeAll { $0.drawing.id == normalized }
+                guard list.count != before else { return false }
+                if list.isEmpty {
+                    nodesByTarget.removeValue(forKey: key)
+                } else {
+                    nodesByTarget[key] = list
+                }
+                return true
+            }
+            let activeTarget = resolveTargetLocked(.desktop)
+            if removeFromTarget(activeTarget) {
+                return true
+            }
+            var removedAny = false
+            for key in Array(nodesByTarget.keys) where key != activeTarget {
+                if removeFromTarget(key) {
+                    removedAny = true
+                }
+            }
+            return removedAny
+        }
+    }
+
     @discardableResult
     public func hitTestDismiss(at point: CGPoint, target: Target = .desktop) -> Bool {
         dismissAnnotationAt(point: point, target: target)

@@ -1,5 +1,7 @@
+import AppKit
 import CoreGraphics
 import Foundation
+import SwiftUI
 import XCTest
 @testable import CopilotSkydive
 
@@ -251,6 +253,8 @@ final class LiveAuditFixesTests: XCTestCase {
         XCTAssertEqual(inkText.text, "画布笔记")
         XCTAssertEqual(inkText.fontSize, 26.0, accuracy: 0.5)
         XCTAssertEqual(inkText.canvasID, "sketch")
+        XCTAssertEqual(inkText.backing, .dark)
+        XCTAssertEqual(inkText.backgroundColor, "white")
 
         // Verify a subsequent drawing command does NOT wipe active ink strokes/texts/bg
         let boxCmd = try DesktopCommandSyntax.parseCommandLine("box 10,10,90,90 blue id after_ink", pictureBounds: bounds)
@@ -591,5 +595,429 @@ final class LiveAuditFixesTests: XCTestCase {
         XCTAssertEqual(turnEnd?["turn"] as? Int, 1)
         XCTAssertEqual(turnEnd?["status"] as? String, "interrupted")
         XCTAssertEqual(turnEnd?["interrupted"] as? Bool, true)
+    }
+
+    // MARK: - 5. Native `ink text1` Fit-Content Pill Replies & `ink bg on/off`
+
+    func testInkText1AutoPillDefaultCustomBgColorAndBgOff() throws {
+        let ink = InkLayer(pictureSize: CGSize(width: 1280, height: 800))
+
+        // Backwards compatibility: `background.isOn` starts false until `bg on` is called,
+        // while `text1` gets an automatic fit-content pill background by default.
+        XCTAssertFalse(ink.background.isOn)
+        _ = try ink.execute(InkCommand(
+            tool: .text1,
+            gesture: .text,
+            color: "white",
+            size: 24,
+            points: [SkydiveAppEvent.Point(x: 400, y: 200)],
+            text: "Default Pill"
+        ))
+        XCTAssertEqual(ink.texts.count, 1)
+        XCTAssertTrue(ink.texts[0].backgroundEnabled)
+        XCTAssertEqual(ink.texts[0].backgroundColor, "black")
+
+        // Dark text without explicit `bg on <color>` gets an auto-contrasting light pill.
+        _ = try ink.execute(InkCommand(
+            tool: .text1,
+            gesture: .text,
+            color: "black",
+            size: 24,
+            points: [SkydiveAppEvent.Point(x: 400, y: 240)],
+            text: "Dark Text"
+        ))
+        XCTAssertTrue(ink.texts[1].backgroundEnabled)
+        XCTAssertEqual(ink.texts[1].backgroundColor, "white")
+
+        // `bg on blue` applies custom pill tint to subsequent `text1` without mutating earlier entries.
+        _ = try ink.execute(InkCommand(tool: .bg, gesture: .on, color: "blue"))
+        XCTAssertTrue(ink.background.isOn)
+        XCTAssertEqual(ink.background.color, "blue")
+        _ = try ink.execute(InkCommand(
+            tool: .text1,
+            gesture: .text,
+            color: "white",
+            size: 28,
+            points: [SkydiveAppEvent.Point(x: 400, y: 280)],
+            text: "Blue Pill"
+        ))
+        XCTAssertEqual(ink.texts[0].backgroundColor, "black")
+        XCTAssertTrue(ink.texts[2].backgroundEnabled)
+        XCTAssertEqual(ink.texts[2].backgroundColor, "blue")
+
+        // `bg off` disables automatic pill backgrounds for subsequent `text1` entries only.
+        _ = try ink.execute(InkCommand(tool: .bg, gesture: .off))
+        XCTAssertFalse(ink.background.isOn)
+        _ = try ink.execute(InkCommand(
+            tool: .text1,
+            gesture: .text,
+            color: "cyan",
+            size: 24,
+            points: [SkydiveAppEvent.Point(x: 400, y: 320)],
+            text: "Borderless"
+        ))
+        XCTAssertFalse(ink.texts[3].backgroundEnabled)
+        XCTAssertNil(ink.texts[3].backgroundColor)
+        XCTAssertTrue(ink.texts[2].backgroundEnabled)
+        XCTAssertEqual(ink.texts[2].backgroundColor, "blue")
+
+        // `bg on` (no color) re-enables pill backgrounds with default contrast.
+        _ = try ink.execute(InkCommand(tool: .bg, gesture: .on))
+        XCTAssertTrue(ink.background.isOn)
+        _ = try ink.execute(InkCommand(
+            tool: .text1,
+            gesture: .text,
+            color: "white",
+            size: 24,
+            points: [SkydiveAppEvent.Point(x: 400, y: 360)],
+            text: "Back On"
+        ))
+        XCTAssertTrue(ink.texts[4].backgroundEnabled)
+        XCTAssertEqual(ink.texts[4].backgroundColor, "black")
+
+        // `reset()` clears `bgExplicitlyOff` so default auto-pill behavior is restored.
+        _ = try ink.execute(InkCommand(tool: .bg, gesture: .off))
+        ink.reset()
+        _ = try ink.execute(InkCommand(
+            tool: .text1,
+            gesture: .text,
+            color: "white",
+            size: 24,
+            points: [SkydiveAppEvent.Point(x: 400, y: 200)],
+            text: "Fresh"
+        ))
+        XCTAssertTrue(ink.texts[0].backgroundEnabled)
+        XCTAssertEqual(ink.texts[0].backgroundColor, "black")
+    }
+
+    @MainActor
+    func testDesktopSessionSyncInkText1MapsPillBackingCustomColorAndClearReplace() async throws {
+        let state = AppState()
+        let frame = try makeFrame(
+            imageWidth: 1280,
+            imageHeight: 800,
+            screenWidth: 1512,
+            screenHeight: 982
+        )
+        let cfg = EnvConfig(values: [:])
+        let session = DesktopSession(
+            state: state,
+            config: cfg,
+            realtime: StubTransport(),
+            audio: AudioCaptureEngine(),
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+            actionGate: ActionGate(),
+            captureFrameHook: { _ in frame },
+            audioStartHook: {},
+            postActionSleepHook: { _ in }
+        )
+        session.commandExecutor.updateCoordinateSpace(DisplayCoordinateSpace(geometry: frame.geometry))
+        let bounds = DesktopCommandSyntax.PictureBounds(width: 1280, height: 800)
+
+        // 1. Default `ink text1` -> `.dark` pill with `"black"` background
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("ink text1 white 24 400,200:Default Pill", pictureBounds: bounds)
+        )
+        // 2. `ink bg on blue` + enlarged `ink text1` -> `.dark` pill with `"blue"` background and 48pt font
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("ink bg on blue", pictureBounds: bounds)
+        )
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("ink text1 white 48 400,280:Big Blue", pictureBounds: bounds)
+        )
+        // 3. `ink bg off` + `ink text1` -> borderless `.off`
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("ink bg off", pictureBounds: bounds)
+        )
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("ink text1 cyan 24 400,360:Borderless", pictureBounds: bounds)
+        )
+        // 4. Regular `label` stays borderless `.off`
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("label 400,440 white style body id diagram_lbl : Diagram", pictureBounds: bounds)
+        )
+
+        let synced = await waitUntil {
+            await MainActor.run {
+                state.floatingLabels.contains(where: { $0.text == "Default Pill" })
+                    && state.floatingLabels.contains(where: { $0.text == "Big Blue" })
+                    && state.floatingLabels.contains(where: { $0.text == "Borderless" })
+                    && state.floatingLabels.contains(where: { $0.id == "diagram_lbl" })
+            }
+        }
+        XCTAssertTrue(synced)
+
+        let defaultPill = try XCTUnwrap(state.floatingLabels.first(where: { $0.text == "Default Pill" }))
+        XCTAssertEqual(defaultPill.backing, .dark)
+        XCTAssertEqual(defaultPill.backgroundColor, "black")
+        XCTAssertEqual(defaultPill.fontSize, 24.0, accuracy: 0.5)
+
+        let bigBlue = try XCTUnwrap(state.floatingLabels.first(where: { $0.text == "Big Blue" }))
+        XCTAssertEqual(bigBlue.backing, .dark)
+        XCTAssertEqual(bigBlue.backgroundColor, "blue")
+        XCTAssertEqual(bigBlue.fontSize, 48.0, accuracy: 0.5)
+
+        let borderless = try XCTUnwrap(state.floatingLabels.first(where: { $0.text == "Borderless" }))
+        XCTAssertEqual(borderless.backing, .off)
+        XCTAssertNil(borderless.backgroundColor)
+
+        let diagramLabel = try XCTUnwrap(state.floatingLabels.first(where: { $0.id == "diagram_lbl" }))
+        XCTAssertEqual(diagramLabel.backing, .off)
+        XCTAssertNil(diagramLabel.backgroundColor)
+
+        // 5. `clear` + resized `ink text1` cleanly replaces earlier text without stacking
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("clear", pictureBounds: bounds)
+        )
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("ink text1 white 96 400,200:Huge Reply", pictureBounds: bounds)
+        )
+        let replaced = await waitUntil {
+            await MainActor.run {
+                state.floatingLabels.count == 1 && state.floatingLabels[0].text == "Huge Reply"
+            }
+        }
+        XCTAssertTrue(replaced, "clear followed by ink text1 must replace prior labels without stacking")
+        XCTAssertEqual(state.floatingLabels[0].fontSize, 96.0, accuracy: 0.5)
+        XCTAssertEqual(state.floatingLabels[0].backing, .dark)
+        XCTAssertEqual(state.floatingLabels[0].backgroundColor, "black")
+    }
+
+    @MainActor
+    func testFitContentPillHugsShortTextWrapsLongTextAndScalesWithFontSize() {
+        let canvasSize = CGSize(width: 1280, height: 800)
+
+        let shortLabel = FloatingLabel(
+            id: "short",
+            text: "Done!",
+            x: 0.3,
+            y: 0.25,
+            color: "white",
+            fontSize: 20,
+            backing: .dark,
+            backgroundColor: "black",
+            anchorTopLeft: true
+        )
+        let longLabel = FloatingLabel(
+            id: "long",
+            text: "This is a much longer visual reply designed to exceed the available horizontal width so that the fit-content pill wraps cleanly onto multiple lines without overflowing the right edge of the desktop canvas.",
+            x: 0.3,
+            y: 0.25,
+            color: "white",
+            fontSize: 20,
+            backing: .dark,
+            backgroundColor: "black",
+            anchorTopLeft: true
+        )
+        let bigLabel = FloatingLabel(
+            id: "big",
+            text: "Done!",
+            x: 0.3,
+            y: 0.25,
+            color: "white",
+            fontSize: 56,
+            backing: .dark,
+            backgroundColor: "black",
+            anchorTopLeft: true
+        )
+
+        let shortHost = NSHostingView(rootView: FloatingLabelBadgeView(label: shortLabel, canvasSize: canvasSize))
+        let longHost = NSHostingView(rootView: FloatingLabelBadgeView(label: longLabel, canvasSize: canvasSize))
+        let bigHost = NSHostingView(rootView: FloatingLabelBadgeView(label: bigLabel, canvasSize: canvasSize))
+
+        let shortSize = shortHost.fittingSize
+        let longSize = longHost.fittingSize
+        let bigSize = bigHost.fittingSize
+
+        // Short single-line text must hug its content tightly (never stretch across the remaining ~896pt width)
+        XCTAssertGreaterThan(shortSize.width, 40)
+        XCTAssertLessThan(shortSize.width, 160, "Short pill must fit content tightly instead of stretching to maxTextWidth")
+
+        // Long text wraps cleanly within canvas bounds and grows vertically
+        let remainingWidth = canvasSize.width - CGFloat(longLabel.x) * canvasSize.width
+        XCTAssertLessThanOrEqual(longSize.width, remainingWidth)
+        XCTAssertGreaterThan(longSize.height, shortSize.height * 1.4, "Long text must wrap onto multiple lines")
+
+        // Enlarged font size visibly grows both width and height
+        XCTAssertGreaterThan(bigSize.width, shortSize.width * 1.8)
+        XCTAssertGreaterThan(bigSize.height, shortSize.height * 1.8)
+    }
+
+    func testSystemPromptDefaultsVisualRepliesToInkText1AndClearBeforeResize() {
+        let prompt = SkydiveSystemPrompt.buildSessionPrompt(
+            config: SkydiveSystemPrompt.SessionConfiguration(
+                commandFormat: .reply,
+                pictureWidth: 1280,
+                pictureHeight: 800
+            )
+        )
+        XCTAssertTrue(prompt.contains("default to `ink text1"), "Visual replies must default to ink text1")
+        XCTAssertTrue(prompt.contains("fit-content pill"), "Prompt must explain automatic fit-content pill backing")
+        XCTAssertTrue(prompt.contains("use `platter`+`label` only for multi-item cards"))
+        XCTAssertTrue(prompt.contains("run `clear` (or reuse `label id`) before resizing/replacing text"), "Prompt must instruct clearing prior text when resizing/replacing replies")
+        XCTAssertFalse(
+            prompt.contains("platter 400,120,760,188 tint black radius 16 id reply_bg"),
+            "Default visual reply example must not teach oversized manual black platter rectangles"
+        )
+    }
+
+    @MainActor
+    func testHoverCloseDismissalRemovesBackingInkTextAndLabelWithoutResurrection() async throws {
+        let state = AppState()
+        let frame = try makeFrame(
+            imageWidth: 1280,
+            imageHeight: 800,
+            screenWidth: 1512,
+            screenHeight: 982
+        )
+        let cfg = EnvConfig(values: [:])
+        let session = DesktopSession(
+            state: state,
+            config: cfg,
+            realtime: StubTransport(),
+            audio: AudioCaptureEngine(),
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+            actionGate: ActionGate(),
+            captureFrameHook: { _ in frame },
+            audioStartHook: {},
+            postActionSleepHook: { _ in }
+        )
+        session.commandExecutor.updateCoordinateSpace(DisplayCoordinateSpace(geometry: frame.geometry))
+        let bounds = DesktopCommandSyntax.PictureBounds(width: 1280, height: 800)
+
+        // Create two `ink text1` replies and one vector `label`
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("ink text1 white 24 300,200:First Reply", pictureBounds: bounds)
+        )
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("ink text1 cyan 24 300,260:Keep Me", pictureBounds: bounds)
+        )
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("label 300,320 white style body id note_lbl : Sticky Note", pictureBounds: bounds)
+        )
+        let initialSynced = await waitUntil {
+            await MainActor.run {
+                state.floatingLabels.contains(where: { $0.text == "First Reply" })
+                    && state.floatingLabels.contains(where: { $0.text == "Keep Me" })
+                    && state.floatingLabels.contains(where: { $0.id == "note_lbl" })
+            }
+        }
+        XCTAssertTrue(initialSynced)
+
+        // Simulate user clicking hover `×` on "First Reply" (`ink_text_*`) and "note_lbl" (`label`)
+        let firstReplyID = try XCTUnwrap(state.floatingLabels.first(where: { $0.text == "First Reply" })?.id)
+        XCTAssertTrue(firstReplyID.hasPrefix("ink_text_"))
+        XCTAssertTrue(state.removeFloatingLabel(id: firstReplyID))
+        state.onFloatingLabelDismissed?(firstReplyID)
+
+        XCTAssertTrue(state.removeFloatingLabel(id: "note_lbl"))
+        state.onFloatingLabelDismissed?("note_lbl")
+
+        // Subsequent `ink` and vector drawing commands trigger `syncInkLayerToAppState()` & `syncDrawingOverlayToAppState()`.
+        // Neither manually dismissed label may resurrect.
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("ink pen red 4 100,100 200,150", pictureBounds: bounds)
+        )
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("ink text1 white 24 300,380:Third Reply", pictureBounds: bounds)
+        )
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("box 50,50,150,120 green id check_box", pictureBounds: bounds)
+        )
+        let afterSync = await waitUntil {
+            await MainActor.run {
+                state.floatingLabels.contains(where: { $0.text == "Third Reply" })
+                    && state.drawnShapes.contains(where: { $0.shapeID == "check_box" })
+                    && state.drawnShapes.contains(where: { ($0.shapeID ?? "").hasPrefix("ink_") })
+            }
+        }
+        XCTAssertTrue(afterSync)
+        XCTAssertFalse(
+            state.floatingLabels.contains(where: { $0.id == firstReplyID || $0.text == "First Reply" }),
+            "Dismissed ink_text_* reply must not resurrect after subsequent ink commands"
+        )
+        XCTAssertFalse(
+            state.floatingLabels.contains(where: { $0.id == "note_lbl" }),
+            "Dismissed vector label must not resurrect after subsequent drawing commands"
+        )
+        XCTAssertTrue(state.floatingLabels.contains(where: { $0.text == "Keep Me" }))
+    }
+
+    func testInkCloseHitTesterEstimatedLabelBoundsSupportsTopLeftAndCenteredAnchors() {
+        let display = CGRect(x: 0, y: 0, width: 1280, height: 800)
+
+        // 1. Top-left anchored `ink text1` pill starts at `(clampedX, clampedY)` (NOT shifted left/up by half size)
+        let topLeftLabel = FloatingLabel(
+            id: "ink_text_12345678",
+            text: "Highlighted target button.",
+            x: 400.0 / 1280.0,
+            y: 130.0 / 800.0,
+            color: "white",
+            fontSize: 24,
+            backing: .dark,
+            backgroundColor: "black",
+            anchorTopLeft: true
+        )
+        let tlBounds = InkCloseHitTester.estimatedLabelBounds(for: topLeftLabel, displayBounds: display)
+        XCTAssertEqual(tlBounds.minX, 400.0, accuracy: 0.5, "anchorTopLeft label must start at clampedX")
+        XCTAssertEqual(tlBounds.minY, 130.0, accuracy: 0.5, "anchorTopLeft label must start at clampedY")
+        XCTAssertTrue(display.contains(tlBounds), "Bounds must remain inside displayBounds")
+        let tlClose = InkCloseHitTester.closeButtonCenterCG(for: tlBounds, displayBounds: display)
+        XCTAssertEqual(tlClose.x, tlBounds.maxX + 6.0, accuracy: 0.5, "Close button must sit at pill top-right")
+        XCTAssertEqual(tlClose.y, tlBounds.minY - 6.0, accuracy: 0.5)
+
+        // 2. Large `ink text1` pill (96pt) scales past the old 420pt cap and stays clamped inside displayBounds
+        let hugeLabel = FloatingLabel(
+            id: "ink_text_huge0001",
+            text: "HUGE REPLY!",
+            x: 200.0 / 1280.0,
+            y: 160.0 / 800.0,
+            color: "white",
+            fontSize: 96,
+            backing: .dark,
+            backgroundColor: "black",
+            anchorTopLeft: true
+        )
+        let hugeBounds = InkCloseHitTester.estimatedLabelBounds(for: hugeLabel, displayBounds: display)
+        XCTAssertEqual(hugeBounds.minX, 200.0, accuracy: 0.5)
+        XCTAssertEqual(hugeBounds.minY, 160.0, accuracy: 0.5)
+        XCTAssertGreaterThan(hugeBounds.width, 420.0, "Large 96pt pill width must not be artificially capped at 420pt")
+        XCTAssertGreaterThan(hugeBounds.height, 120.0)
+        XCTAssertTrue(display.contains(hugeBounds))
+        let hugeClose = InkCloseHitTester.closeButtonCenterCG(for: hugeBounds, displayBounds: display)
+        XCTAssertEqual(hugeClose.x, hugeBounds.maxX + 6.0, accuracy: 0.5)
+        XCTAssertEqual(hugeClose.y, hugeBounds.minY - 6.0, accuracy: 0.5)
+
+        // 3. Edge clamping on a secondary display with non-zero origin
+        let secondaryDisplay = CGRect(x: 1512, y: 0, width: 1920, height: 1080)
+        let cornerLabel = FloatingLabel(
+            id: "ink_text_edge0001",
+            text: "Near bottom-right corner",
+            x: 0.98,
+            y: 0.96,
+            color: "white",
+            fontSize: 32,
+            backing: .dark,
+            backgroundColor: "black",
+            anchorTopLeft: true
+        )
+        let cornerBounds = InkCloseHitTester.estimatedLabelBounds(for: cornerLabel, displayBounds: secondaryDisplay)
+        XCTAssertTrue(secondaryDisplay.contains(cornerBounds), "Corner-clamped bounds must fit within secondary display")
+
+        // 4. Centered label (`anchorTopLeft == false`) stays centered around `(clampedX, clampedY)`
+        let centeredLabel = FloatingLabel(
+            id: "centered_tag",
+            text: "Center Tag",
+            x: 0.5,
+            y: 0.5,
+            color: "white",
+            fontSize: 20,
+            backing: .off,
+            anchorTopLeft: false
+        )
+        let centeredBounds = InkCloseHitTester.estimatedLabelBounds(for: centeredLabel, displayBounds: display)
+        XCTAssertEqual(centeredBounds.midX, 640.0, accuracy: 0.5, "Centered label must remain centered horizontally")
+        XCTAssertEqual(centeredBounds.midY, 400.0, accuracy: 0.5, "Centered label must remain centered vertically")
+        XCTAssertTrue(display.contains(centeredBounds))
     }
 }
