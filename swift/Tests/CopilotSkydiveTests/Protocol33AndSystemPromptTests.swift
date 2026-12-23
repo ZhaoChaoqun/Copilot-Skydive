@@ -1082,4 +1082,91 @@ final class Protocol33AndSystemPromptTests: XCTestCase {
         _ = try await executor.execute(SkydiveAppEvent.Command(kind: .release))
         XCTAssertFalse(executor.state.hasAnyHeldInput)
     }
+
+    @MainActor
+    func testProtocolABTimingEmitsSkydive32() async throws {
+        actor RecordingTransport: RealtimeTransport {
+            private(set) var sentCount = 0
+            func setEventHandler(_ handler: @escaping @Sendable (RealtimeEvent) -> Void) async {}
+            func connected() async -> Bool { true }
+            func connect() async throws {}
+            func disconnect() async {}
+            func appendAudioPCM16(_ pcmData: Data) async {}
+            func sendScreenAttachment(_ jpegData: Data, caption: String) async throws {}
+            func sendUserText(_ text: String, attachedJPEG: Data?, triggerResponse: Bool) async throws {
+                sentCount += 1
+            }
+            func sendUserText(_ text: String, attachedImages: [ScreenImageAttachment], triggerResponse: Bool) async throws {
+                sentCount += 1
+            }
+            func sendToolResult(callID: String, outputJSON: String, triggerResponse: Bool) async throws {}
+            func createResponse() async throws {}
+            func cancelResponse() async {}
+        }
+
+        let eventsURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("skydive-ab-timing-\(UUID().uuidString).jsonl")
+        defer { try? FileManager.default.removeItem(at: eventsURL) }
+
+        let transport = RecordingTransport()
+        let telemetry = TelemetryLogger(
+            enabledOverride: true,
+            keepTextOverride: false,
+            saveScreenshotsOverride: false,
+            eventsFileURL: eventsURL
+        )
+        final class MoveFlag: @unchecked Sendable {
+            private let lock = NSLock()
+            private var moved = false
+            func mark() { lock.withLock { moved = true } }
+            func isMarked() -> Bool { lock.withLock { moved } }
+        }
+
+        let moveFlag = MoveFlag()
+        let session = DesktopSession(
+            state: AppState(),
+            config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"]),
+            realtime: transport,
+            telemetry: telemetry,
+            captureFrameHook: { _ in nil },
+            moveActionHook: { _ in moveFlag.mark() },
+            frontmostAppHook: { ("Notes", "com.apple.Notes", 101) },
+            postActionSleepHook: { _ in }
+        )
+
+        session.submitTextPrompt("move cursor")
+        for _ in 0..<40 {
+            if await transport.sentCount >= 1 { break }
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+        let sentCount = await transport.sentCount
+        XCTAssertEqual(sentCount, 1)
+
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("move 120,140\nstop\n"))
+        session.dispatchEventForTesting(.responseDone)
+
+        for _ in 0..<40 {
+            if moveFlag.isMarked() && !session.isCommandRunnerActive { break }
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+        XCTAssertTrue(moveFlag.isMarked())
+        telemetry.flush()
+
+        let text = try String(contentsOf: eventsURL, encoding: .utf8)
+        let timingEvents: [[String: Any]] = text.split(separator: "\n").compactMap { line in
+            guard let data = line.data(using: .utf8),
+                  let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                  (obj["name"] as? String) == "protocol.ab_timing" else {
+                return nil
+            }
+            return obj
+        }
+
+        let stages = Set(timingEvents.compactMap { $0["stage"] as? String })
+        XCTAssertEqual(stages, ["first_token", "first_command_dispatch"])
+        for evt in timingEvents {
+            XCTAssertEqual(evt["command_protocol"] as? String, "skydive_32")
+        }
+    }
 }

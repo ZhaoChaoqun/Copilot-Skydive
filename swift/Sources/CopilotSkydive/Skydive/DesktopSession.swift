@@ -1314,7 +1314,7 @@ public final class DesktopSession {
                     let firstTokenMs = max(0, (CFAbsoluteTimeGetCurrent() - sentAt) * 1000.0)
                     telemetry.logProtocolTiming(
                         stage: "first_token",
-                        commandProtocol: "skydive_33",
+                        commandProtocol: "skydive_32",
                         latencyMs: firstTokenMs,
                         schemaPromptChars: lastSyncedSystemPromptChars
                     )
@@ -1494,7 +1494,7 @@ public final class DesktopSession {
                     let dispatchMs = max(0, (CFAbsoluteTimeGetCurrent() - sentAt) * 1000.0)
                     telemetry.logProtocolTiming(
                         stage: "first_command_dispatch",
-                        commandProtocol: "skydive_33",
+                        commandProtocol: "skydive_32",
                         latencyMs: dispatchMs,
                         schemaPromptChars: lastSyncedSystemPromptChars,
                         tool: cmd.kind.rawValue
