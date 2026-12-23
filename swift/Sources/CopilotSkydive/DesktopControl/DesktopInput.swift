@@ -328,7 +328,10 @@ public final class CommandExecutor: @unchecked Sendable {
     // MARK: - Pointer Execution
 
     private func resolveScreenPoint(from point: SkydiveAppEvent.Point) throws -> CGPoint {
-        let (space, currentPos) = lock.withLock { (coordinateSpace, _state.cursorPosition) }
+        let (space, currentPos) = lock.withLock {
+            let cur = settings.postEvents ? VirtualInput.currentCursor() : _state.cursorPosition
+            return (coordinateSpace, cur)
+        }
         switch CoordinateResolver.resolveStrict(
             point.toCoordinateSpec(),
             in: space,
