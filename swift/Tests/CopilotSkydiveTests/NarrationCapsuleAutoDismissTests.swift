@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 import Foundation
 import XCTest
@@ -384,5 +385,274 @@ final class NarrationCapsuleAutoDismissTests: XCTestCase {
         XCTAssertEqual(proseLines, ["Opening 2048."])
         XCTAssertEqual(commandKinds, [.hotkey, .sleep, .text, .press, .stop])
         XCTAssertTrue(errors.isEmpty, "Unexpected parse errors: \(errors)")
+    }
+
+    // MARK: - 6. Click-Through Main Panel, Pill Hit-Test & Tiny 24×24 Hover Close Panel (P1 #2)
+
+    func testPillHitTestExcludesTrailingMetaballOverhangAndAnchors24ptCloseButton() {
+        let visibleFrame = CGRect(x: 0, y: 70, width: 1512, height: 912)
+        let pillSize = CGSize(width: 240, height: 40)
+        let panelFrame = NarrationCapsuleLayout.panelFrame(pillSize: pillSize, visibleFrame: visibleFrame)
+        let pillRect = NarrationCapsuleLayout.pillScreenRect(
+            panelFrame: panelFrame,
+            pillSize: pillSize,
+            visibleFrame: visibleFrame
+        )
+        let closeFrame = NarrationCapsuleLayout.closeButtonFrame(
+            forPillRect: pillRect,
+            visibleFrame: visibleFrame
+        )
+
+        XCTAssertEqual(pillRect.width, pillSize.width, accuracy: 0.1)
+        XCTAssertEqual(pillRect.height, pillSize.height, accuracy: 0.1)
+        XCTAssertEqual(closeFrame.width, 24.0, accuracy: 0.1)
+        XCTAssertEqual(closeFrame.height, 24.0, accuracy: 0.1)
+
+        // Inside the visible pill -> hovering
+        XCTAssertTrue(
+            NarrationCapsuleLayout.isPointerHovering(
+                appKitPoint: CGPoint(x: pillRect.midX, y: pillRect.midY),
+                pillRect: pillRect,
+                closeButtonFrame: closeFrame,
+                isCloseButtonVisible: false
+            )
+        )
+
+        // Inside the 56pt transparent trailing metaball overhang -> NOT hovering
+        let overhangPoint = CGPoint(x: pillRect.maxX + 24.0, y: pillRect.midY)
+        XCTAssertTrue(panelFrame.contains(overhangPoint), "Test point must lie inside transparent trailing panel overhang")
+        XCTAssertFalse(
+            NarrationCapsuleLayout.isPointerHovering(
+                appKitPoint: overhangPoint,
+                pillRect: pillRect,
+                closeButtonFrame: closeFrame,
+                isCloseButtonVisible: true
+            ),
+            "Transparent trailing metaball overhang must never trigger hover"
+        )
+
+        // Inside visible close button panel -> hovering
+        XCTAssertTrue(
+            NarrationCapsuleLayout.isPointerHovering(
+                appKitPoint: CGPoint(x: closeFrame.midX, y: closeFrame.midY),
+                pillRect: pillRect,
+                closeButtonFrame: closeFrame,
+                isCloseButtonVisible: true
+            )
+        )
+    }
+
+    @MainActor
+    func testMainNarrationPanelIsPermanentlyClickThroughWithSeparate24ptHoverClosePanel() async throws {
+        _ = NSApplication.shared
+        let suiteName = "skydive.test.narration.clickthrough.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let state = AppState(userDefaults: defaults)
+        let primaryVisible = CGRect(x: 0, y: 70, width: 1512, height: 912)
+        let controller = NarrationCapsulePanelController(state: state)
+        controller.hoverLeaveGraceNanoseconds = 30_000_000
+        controller.visibleFrameOverrideForTesting = { _ in primaryVisible }
+        var simulatedMouse = CGPoint(x: 50, y: 50)
+        controller.currentMouseLocationForTesting = { simulatedMouse }
+        defer { controller.hide() }
+
+        controller.show()
+        XCTAssertTrue(controller.panelIgnoresMouseEventsForTesting, "Main narration panel must ignore mouse events at init")
+        XCTAssertFalse(controller.closeButtonPanelIgnoresMouseEventsForTesting, "Close button panel accepts clicks when shown")
+
+        // Publish prose narration and finish streaming -> dwelling
+        state.publishProseNarration("Checking the active window.", isStreaming: false)
+        for _ in 0..<40 {
+            if controller.isCapsuleVisibleForTesting { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertTrue(controller.isCapsuleVisibleForTesting)
+        XCTAssertTrue(controller.panelIgnoresMouseEventsForTesting, "Main narration panel must stay click-through while visible")
+        XCTAssertTrue(controller.isHoverMonitorActiveForTesting, "Hover monitor activates while capsule is visible")
+        XCTAssertFalse(controller.isCloseButtonVisibleForTesting)
+
+        let pillRect = controller.currentPillScreenRectForTesting()
+
+        // Pointer in trailing overhang does NOT hover or show close panel
+        simulatedMouse = CGPoint(x: pillRect.maxX + 24.0, y: pillRect.midY)
+        controller.evaluateHoverForTesting(at: simulatedMouse)
+        XCTAssertFalse(controller.isHoveringForTesting)
+        XCTAssertFalse(controller.isCloseButtonVisibleForTesting)
+
+        // Pointer enters pill rect -> hover pauses countdown & shows tiny 24×24 close button panel
+        simulatedMouse = CGPoint(x: pillRect.midX, y: pillRect.midY)
+        controller.evaluateHoverForTesting(at: simulatedMouse)
+        XCTAssertTrue(controller.isHoveringForTesting)
+        XCTAssertTrue(controller.isCloseButtonVisibleForTesting)
+        XCTAssertEqual(controller.closeButtonPanelFrameForTesting.size, CGSize(width: 24, height: 24))
+        XCTAssertTrue(controller.panelIgnoresMouseEventsForTesting, "Main narration panel must stay click-through even while hovering")
+
+        // Pointer leaves both pill and close panel -> grace hides close button and resumes auto-dismiss
+        simulatedMouse = CGPoint(x: 10, y: 10)
+        controller.evaluateHoverForTesting(at: simulatedMouse)
+        for _ in 0..<40 {
+            if !controller.isHoveringForTesting && !controller.isCloseButtonVisibleForTesting { break }
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+        XCTAssertFalse(controller.isHoveringForTesting)
+        XCTAssertFalse(controller.isCloseButtonVisibleForTesting)
+
+        // Re-enter pill, then click manual close `×` -> 67ms activeInterrupt wipe, hides close panel, stops monitor
+        simulatedMouse = CGPoint(x: pillRect.midX, y: pillRect.midY)
+        controller.evaluateHoverForTesting(at: simulatedMouse)
+        XCTAssertTrue(controller.isCloseButtonVisibleForTesting)
+
+        controller.triggerManualCloseForTesting()
+        XCTAssertEqual(controller.activeExitKindForTesting, .activeInterrupt)
+        XCTAssertFalse(controller.isCloseButtonVisibleForTesting)
+        XCTAssertFalse(controller.isHoverMonitorActiveForTesting)
+        XCTAssertTrue(controller.panelIgnoresMouseEventsForTesting)
+    }
+
+    // MARK: - 7. Multi-Display Targeting via `state.activeCapturedDisplayID` (P1 #3)
+
+    @MainActor
+    func testMultiDisplayTargetingPrefersActiveCapturedDisplayOverMouseScreen() async throws {
+        let primary = ActiveDisplayResolver.ScreenDescriptor(
+            frame: CGRect(x: 0, y: 0, width: 1512, height: 982),
+            visibleFrame: CGRect(x: 0, y: 70, width: 1512, height: 874),
+            displayID: 101
+        )
+        let secondary = ActiveDisplayResolver.ScreenDescriptor(
+            frame: CGRect(x: 1512, y: 0, width: 1920, height: 1080),
+            visibleFrame: CGRect(x: 1512, y: 40, width: 1920, height: 1015),
+            displayID: 202
+        )
+        let screens = [primary, secondary]
+
+        // Physical mouse sits on primary display (101), but captured display is secondary (202) -> resolves secondary.
+        let resolvedSecondary = NarrationCapsuleLayout.targetVisibleFrame(
+            preferredDisplayID: 202,
+            mouseLocation: CGPoint(x: 300, y: 300),
+            screens: screens,
+            mainScreenIndex: 0
+        )
+        XCTAssertEqual(resolvedSecondary, secondary.visibleFrame)
+
+        // When activeCapturedDisplayID is 0 -> falls back to physical mouse screen (primary).
+        let fallbackPrimary = NarrationCapsuleLayout.targetVisibleFrame(
+            preferredDisplayID: 0,
+            mouseLocation: CGPoint(x: 300, y: 300),
+            screens: screens,
+            mainScreenIndex: 1
+        )
+        XCTAssertEqual(fallbackPrimary, primary.visibleFrame)
+
+        // Live NarrationCapsulePanelController relocates cleanly when state.activeCapturedDisplayID changes.
+        _ = NSApplication.shared
+        let suiteName = "skydive.test.narration.multidisplay.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let state = AppState(userDefaults: defaults)
+        state.activeCapturedDisplayID = 101
+
+        let controller = NarrationCapsulePanelController(state: state)
+        controller.visibleFrameOverrideForTesting = { displayID in
+            if displayID == 202 { return secondary.visibleFrame }
+            return primary.visibleFrame
+        }
+        defer { controller.hide() }
+
+        controller.show()
+        state.publishProseNarration("Scanning workspace.", isStreaming: false)
+        for _ in 0..<40 {
+            if controller.isCapsuleVisibleForTesting && primary.visibleFrame.contains(controller.currentPillScreenRectForTesting()) {
+                break
+            }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertTrue(primary.visibleFrame.contains(controller.currentPillScreenRectForTesting()))
+
+        // Switch captured display to secondary (202) -> narration panel relocates to secondary visibleFrame
+        state.activeCapturedDisplayID = 202
+        for _ in 0..<40 {
+            if secondary.visibleFrame.contains(controller.currentPillScreenRectForTesting()) { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let relocatedPill = controller.currentPillScreenRectForTesting()
+        XCTAssertTrue(
+            secondary.visibleFrame.contains(relocatedPill),
+            "Narration capsule must relocate to secondary display when activeCapturedDisplayID changes"
+        )
+        XCTAssertEqual(relocatedPill.midX, secondary.visibleFrame.midX, accuracy: 2.0)
+        XCTAssertEqual(
+            relocatedPill.minY,
+            secondary.visibleFrame.minY + NarrationCapsuleLayout.bottomOffsetAboveVisibleFrame,
+            accuracy: 2.0
+        )
+    }
+
+    // MARK: - 8. Latest-Line In-Place Replacement in `DesktopSession` (P1 #4)
+
+    @MainActor
+    func testDesktopSessionMultipleProseLinesReplaceStreamingAnswerInPlaceWithoutStacking() async throws {
+        actor NoopTransport: RealtimeTransport {
+            func setEventHandler(_ handler: @escaping @Sendable (RealtimeEvent) -> Void) async {}
+            func connected() async -> Bool { true }
+            func connect() async throws {}
+            func disconnect() async {}
+            func appendAudioPCM16(_ pcmData: Data) async {}
+            func sendScreenAttachment(_ jpegData: Data, caption: String) async throws {}
+            func sendUserText(_ text: String, attachedJPEG: Data?, triggerResponse: Bool) async throws {}
+            func sendUserText(_ text: String, attachedImages: [ScreenImageAttachment], triggerResponse: Bool) async throws {}
+            func sendToolResult(callID: String, outputJSON: String, triggerResponse: Bool) async throws {}
+            func createResponse() async throws {}
+            func cancelResponse() async {}
+        }
+
+        let suiteName = "skydive.test.narration.inplace.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let state = AppState(userDefaults: defaults)
+        let session = DesktopSession(
+            state: state,
+            config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"]),
+            realtime: NoopTransport(),
+            telemetry: TelemetryLogger(enabledOverride: false),
+            moveActionHook: { _ in },
+            frontmostAppHook: { ("Finder", "com.apple.finder", 101) },
+            postActionSleepHook: { _ in }
+        )
+
+        session.dispatchEventForTesting(.responseCreated)
+
+        // First prose line
+        session.dispatchEventForTesting(.assistantTextDelta("  Checking the window.  \nmove 200,200\n"))
+        XCTAssertEqual(state.streamingAnswer, "Checking the window.")
+        XCTAssertTrue(state.streamingAnswerIsProse)
+        XCTAssertTrue(state.isStreamingAnswer)
+        let rev1 = state.streamingAnswerRevision
+        XCTAssertGreaterThan(rev1, 0)
+
+        // Second prose line in the same turn replaces in-place (no newline stacking)
+        session.dispatchEventForTesting(.assistantTextDelta("Focusing the search field.\n"))
+        XCTAssertEqual(state.streamingAnswer, "Focusing the search field.")
+        XCTAssertFalse(state.streamingAnswer.contains("\n"), "Narration capsule must replace in-place without multi-line stacking")
+        XCTAssertTrue(state.streamingAnswerIsProse)
+        let rev2 = state.streamingAnswerRevision
+        XCTAssertGreaterThan(rev2, rev1)
+
+        // Third prose line in the same turn replaces again
+        session.dispatchEventForTesting(.assistantTextDelta("Applying the filter.\nstop\n"))
+        XCTAssertEqual(state.streamingAnswer, "Applying the filter.")
+        XCTAssertFalse(state.streamingAnswer.contains("\n"))
+        XCTAssertGreaterThan(state.streamingAnswerRevision, rev2)
+
+        session.dispatchEventForTesting(.responseDone)
+        for _ in 0..<40 {
+            if !state.isStreamingAnswer && !session.isCommandRunnerActive { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(state.streamingAnswer, "Applying the filter.")
+        XCTAssertFalse(state.isStreamingAnswer)
     }
 }

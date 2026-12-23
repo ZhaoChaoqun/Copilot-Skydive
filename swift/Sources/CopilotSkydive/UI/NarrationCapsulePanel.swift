@@ -1,15 +1,17 @@
 import AppKit
 import Combine
+import CoreGraphics
 import SwiftUI
 
-/// Non-activating borderless transparent floating panel for the Bottom Narration Capsule.
+/// Non-activating borderless transparent floating panel for the Bottom Narration Capsule
+/// and its lightweight hover-revealed close button.
 /// Never steals keyboard focus from the active macOS app or Composer HUD.
 private final class NarrationCapsuleFloatingPanel: NSPanel {
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
 }
 
-/// Pure, unit-testable layout metrics for the Bottom Narration Capsule panel.
+/// Pure, unit-testable layout metrics and hit-testing helpers for the Bottom Narration Capsule panel.
 public enum NarrationCapsuleLayout {
     public static let fontSize: CGFloat = 20.0
     public static let horizontalPadding: CGFloat = 16.0
@@ -19,12 +21,16 @@ public enum NarrationCapsuleLayout {
     public static let horizontalScreenInset: CGFloat = 160.0
 
     /// Asymmetric transparent padding around the settled pill inside the `NSPanel`:
-    /// - Leading/top/bottom accommodate drop shadow, `4pt` natural-exit blur, and the top-right hover `×`.
+    /// - Leading/top/bottom accommodate drop shadow and `4pt` natural-exit blur.
     /// - Trailing (`56pt`) accommodates the detached liquid-metaball solid black circle `⚫` (~26–36pt overhang) without clipping.
     public static let leadingPad: CGFloat = 18.0
     public static let topPad: CGFloat = 18.0
     public static let bottomPad: CGFloat = 18.0
     public static let trailingOverhangPad: CGFloat = 56.0
+
+    /// Tiny interactive `×` close-button panel dimensions (matching `InkCloseHitTester.closeButtonSize`).
+    public static let closeButtonSize: CGFloat = 24.0
+    public static let closeButtonHoverSlop: CGFloat = 4.0
 
     public static func maxCapsuleWidth(forVisibleWidth visibleWidth: CGFloat) -> CGFloat {
         max(220.0, min(maxWidthCap, visibleWidth - horizontalScreenInset))
@@ -62,6 +68,80 @@ public enum NarrationCapsuleLayout {
 
         return CGRect(x: originX, y: originY, width: panelW, height: panelH)
     }
+
+    /// Computes the exact on-screen AppKit bounding rect of the **visible pill** inside `panelFrame`,
+    /// excluding the `56pt` transparent trailing metaball overhang and transparent shadow margins.
+    public static func pillScreenRect(
+        panelFrame: CGRect,
+        pillSize: CGSize,
+        visibleFrame: CGRect
+    ) -> CGRect {
+        let clampedPillW = min(
+            maxCapsuleWidth(forVisibleWidth: visibleFrame.width),
+            max(48.0, pillSize.width)
+        )
+        let clampedPillH = max(36.0, pillSize.height)
+        let pillX = panelFrame.minX + leadingPad
+        let pillY = panelFrame.maxY - topPad - clampedPillH
+        return CGRect(x: pillX, y: pillY, width: clampedPillW, height: clampedPillH)
+    }
+
+    /// Computes the AppKit screen rect for the tiny `24×24pt` hover-revealed close-button panel
+    /// anchored at the top-right corner of `pillRect` (overlapping the corner slightly so moving from
+    /// the pill to the close button never crosses an empty gap), clamped within `visibleFrame`.
+    public static func closeButtonFrame(
+        forPillRect pillRect: CGRect,
+        visibleFrame: CGRect
+    ) -> CGRect {
+        let sz = closeButtonSize
+        let half = sz * 0.5
+        let idealCenterX = pillRect.maxX + 2.0
+        let idealCenterY = pillRect.maxY + 2.0
+        let minX = visibleFrame.minX + 4.0
+        let maxX = max(minX, visibleFrame.maxX - sz - 4.0)
+        let minY = visibleFrame.minY + 4.0
+        let maxY = max(minY, visibleFrame.maxY - sz - 4.0)
+        let originX = min(max(round(idealCenterX - half), minX), maxX)
+        let originY = min(max(round(idealCenterY - half), minY), maxY)
+        return CGRect(x: originX, y: originY, width: sz, height: sz)
+    }
+
+    /// Pure hit-test determining whether an AppKit pointer coordinate is hovering the visible pill
+    /// (excluding the `56pt` transparent trailing overhang) or the active `24×24pt` close-button panel.
+    public static func isPointerHovering(
+        appKitPoint: CGPoint,
+        pillRect: CGRect,
+        closeButtonFrame: CGRect,
+        isCloseButtonVisible: Bool
+    ) -> Bool {
+        if pillRect.contains(appKitPoint) {
+            return true
+        }
+        if isCloseButtonVisible
+            && closeButtonFrame.insetBy(dx: -closeButtonHoverSlop, dy: -closeButtonHoverSlop).contains(appKitPoint) {
+            return true
+        }
+        return false
+    }
+
+    /// Resolves the target display's `visibleFrame`, preferring `preferredDisplayID` (`state.activeCapturedDisplayID`)
+    /// over the physical mouse screen, with safe fallback to mouse/main/first screen when `preferredDisplayID == 0` or disconnected.
+    public static func targetVisibleFrame(
+        preferredDisplayID: CGDirectDisplayID,
+        mouseLocation: CGPoint,
+        screens: [ActiveDisplayResolver.ScreenDescriptor],
+        mainScreenIndex: Int? = nil
+    ) -> CGRect? {
+        guard let index = ActiveDisplayResolver.resolvedScreenIndex(
+            preferredDisplayID: preferredDisplayID,
+            mouseLocation: mouseLocation,
+            screens: screens,
+            mainScreenIndex: mainScreenIndex
+        ), screens.indices.contains(index) else {
+            return nil
+        }
+        return screens[index].visibleFrame
+    }
 }
 
 @MainActor
@@ -69,7 +149,6 @@ private final class NarrationCapsuleViewModel: ObservableObject {
     @Published var text: String = ""
     @Published var isVisible: Bool = false
     @Published var generation: UInt64 = 0
-    @Published var isHovering: Bool = false
     @Published var activeExitKind: NarrationExitKind? = nil
     @Published var activeExitStartTime: TimeInterval? = nil
     @Published var maxTextWidth: CGFloat = 648.0
@@ -84,7 +163,6 @@ private final class NarrationCapsuleViewModel: ObservableObject {
         if text != nextText { text = nextText }
         if isVisible != machine.isVisible { isVisible = machine.isVisible }
         if generation != machine.generation { generation = machine.generation }
-        if isHovering != machine.isHovering { isHovering = machine.isHovering }
 
         let nextKind = machine.activeExit?.kind
         let nextStart = machine.activeExit?.startedAt
@@ -97,6 +175,11 @@ private final class NarrationCapsuleViewModel: ObservableObject {
     }
 }
 
+@MainActor
+private final class NarrationCloseButtonModel: ObservableObject {
+    @Published var isHoveringButton: Bool = false
+}
+
 private struct NarrationPillSizeKey: PreferenceKey {
     static let defaultValue: CGSize = .zero
     static func reduce(value: inout CGSize, nextValue: () -> CGSize) {
@@ -107,10 +190,9 @@ private struct NarrationPillSizeKey: PreferenceKey {
     }
 }
 
+/// Pure visual root view hosted in the permanently click-through main narration `NSPanel`.
 private struct NarrationCapsuleRootView: View {
     @ObservedObject var model: NarrationCapsuleViewModel
-    let onHoverChanged: (Bool) -> Void
-    let onManualClose: () -> Void
     let onMeasuredPillSize: (CGSize) -> Void
 
     private var isNaturalTimeoutExiting: Bool {
@@ -136,56 +218,29 @@ private struct NarrationCapsuleRootView: View {
                         return model.policy.evaluateExit(kind: .naturalTimeout, elapsed: elapsed)
                     }()
 
-                    ZStack(alignment: .topTrailing) {
-                        InkTextPillAnimatedView(
-                            text: model.text,
-                            font: .system(size: NarrationCapsuleLayout.fontSize, weight: .regular, design: .default),
-                            nsFontWeight: .regular,
-                            fontSize: NarrationCapsuleLayout.fontSize,
-                            fontName: nil,
-                            textColor: .white,
-                            pillFillColor: .black,
-                            dotHoleColor: .white,
-                            isTransparentBG: false,
-                            maxTextWidth: model.maxTextWidth,
-                            horizontalPadding: NarrationCapsuleLayout.horizontalPadding,
-                            verticalPadding: NarrationCapsuleLayout.verticalPadding,
-                            multilineAlignment: .center,
-                            wipeExitStartTime: wipeExitStartTime,
-                            timing: model.policy.inkTiming
-                        )
-                        .id(model.generation)
-                        .background(
-                            GeometryReader { proxy in
-                                Color.clear.preference(key: NarrationPillSizeKey.self, value: proxy.size)
-                            }
-                        )
-
-                        if model.isHovering && model.activeExitKind == nil {
-                            Button(action: onManualClose) {
-                                ZStack {
-                                    Circle()
-                                        .fill(Color.black.opacity(0.84))
-                                    Circle()
-                                        .strokeBorder(Color.white.opacity(0.30), lineWidth: 0.75)
-                                    Image(systemName: "xmark")
-                                        .font(.system(size: 8.5, weight: .bold))
-                                        .foregroundStyle(Color.white.opacity(0.92))
-                                }
-                                .frame(width: 20, height: 20)
-                                .shadow(color: Color.black.opacity(0.30), radius: 4, x: 0, y: 1.5)
-                            }
-                            .buttonStyle(.plain)
-                            .help("关闭播报")
-                            .offset(x: 8, y: -8)
-                            .transition(.opacity)
+                    InkTextPillAnimatedView(
+                        text: model.text,
+                        font: .system(size: NarrationCapsuleLayout.fontSize, weight: .regular, design: .default),
+                        nsFontWeight: .regular,
+                        fontSize: NarrationCapsuleLayout.fontSize,
+                        fontName: nil,
+                        textColor: .white,
+                        pillFillColor: .black,
+                        dotHoleColor: .white,
+                        isTransparentBG: false,
+                        maxTextWidth: model.maxTextWidth,
+                        horizontalPadding: NarrationCapsuleLayout.horizontalPadding,
+                        verticalPadding: NarrationCapsuleLayout.verticalPadding,
+                        multilineAlignment: .center,
+                        wipeExitStartTime: wipeExitStartTime,
+                        timing: model.policy.inkTiming
+                    )
+                    .id(model.generation)
+                    .background(
+                        GeometryReader { proxy in
+                            Color.clear.preference(key: NarrationPillSizeKey.self, value: proxy.size)
                         }
-                    }
-                    .animation(.easeOut(duration: 0.12), value: model.isHovering)
-                    .contentShape(Rectangle().inset(by: -10))
-                    .onHover { hovering in
-                        onHoverChanged(hovering)
-                    }
+                    )
                     .scaleEffect(exitSnap?.scale ?? 1.0, anchor: .center)
                     .blur(radius: exitSnap?.blurRadius ?? 0.0)
                     .opacity(exitSnap?.opacity ?? 1.0)
@@ -203,7 +258,45 @@ private struct NarrationCapsuleRootView: View {
     }
 }
 
+/// Tiny `24×24pt` interactive `×` close-button view hosted in its own separate non-activating panel,
+/// matching `DesktopCanvasPanel`'s `InkClosePanel` pattern so the main narration capsule remains
+/// 100% click-through at all times.
+private struct NarrationCloseButtonView: View {
+    @ObservedObject var model: NarrationCloseButtonModel
+    let onHoverChanged: (Bool) -> Void
+    let onManualClose: () -> Void
+
+    var body: some View {
+        Button(action: onManualClose) {
+            ZStack {
+                Circle()
+                    .fill(Color.black.opacity(model.isHoveringButton ? 0.94 : 0.84))
+                Circle()
+                    .strokeBorder(Color.white.opacity(model.isHoveringButton ? 0.48 : 0.30), lineWidth: 0.75)
+                Image(systemName: "xmark")
+                    .font(.system(size: 8.5, weight: .bold))
+                    .foregroundStyle(Color.white.opacity(0.94))
+            }
+            .frame(width: 20, height: 20)
+            .shadow(color: Color.black.opacity(0.30), radius: 3, x: 0, y: 1.5)
+        }
+        .buttonStyle(.plain)
+        .frame(
+            width: NarrationCapsuleLayout.closeButtonSize,
+            height: NarrationCapsuleLayout.closeButtonSize
+        )
+        .contentShape(Circle())
+        .help("关闭播报")
+        .onHover { hovering in
+            onHoverChanged(hovering)
+        }
+    }
+}
+
 /// Manages the bottom-center floating narration capsule `NSPanel` for `AppState.streamingAnswer`.
+/// The main narration panel is permanently click-through (`ignoresMouseEvents = true`);
+/// hover-pause and manual dismissal are driven by lightweight mouse-move monitoring plus a separate
+/// tiny `24×24pt` close-button `NSPanel` (matching `DesktopCanvasPanel`'s `InkClosePanel` pattern).
 /// Owned by `DesktopCanvasPanelController` so it shares the overlay lifecycle and active-screen tracking
 /// without modifying `main.swift` or `ComposerPanel.swift`.
 @MainActor
@@ -211,11 +304,16 @@ public final class NarrationCapsulePanelController {
     private let state: AppState
     private let policy: NarrationAutoDismissPolicy
     private let viewModel: NarrationCapsuleViewModel
+    private let closeButtonModel = NarrationCloseButtonModel()
     private let panel: NarrationCapsuleFloatingPanel
+    private let closeButtonPanel: NarrationCapsuleFloatingPanel
 
     private var machine: NarrationCapsuleStateMachine
     private var cancellables = Set<AnyCancellable>()
     private var scheduleTask: Task<Void, Never>? = nil
+    private var hoverLeaveGraceTask: Task<Void, Never>? = nil
+    private var globalMouseMonitor: Any? = nil
+    private var localMouseMonitor: Any? = nil
 
     private var isHostShown: Bool = false
     private var lastObservedProseText: String = ""
@@ -223,12 +321,50 @@ public final class NarrationCapsulePanelController {
     private var lastObservedInterruptNonce: UInt64 = 0
     private var measuredPillSize: CGSize = CGSize(width: 180, height: 40)
 
+    /// Grace window (~200ms) after pointer leaves both the pill rect and close-button panel
+    /// before hiding the tiny close button and resuming the state machine's `0.8s` exit grace.
+    internal var hoverLeaveGraceNanoseconds: UInt64 = 200_000_000
+
+    /// Test-only override resolving `visibleFrame` for a given `activeCapturedDisplayID`
+    /// so multi-display narration relocation can be verified deterministically on single-display hosts.
+    internal var visibleFrameOverrideForTesting: ((CGDirectDisplayID) -> CGRect?)? = nil
+
+    /// Test-only override for current AppKit pointer location used during hover leave re-checks.
+    internal var currentMouseLocationForTesting: (() -> CGPoint)? = nil
+
+    internal var panelFrameForTesting: CGRect { panel.frame }
+    internal var panelIgnoresMouseEventsForTesting: Bool { panel.ignoresMouseEvents }
+    internal var closeButtonPanelFrameForTesting: CGRect { closeButtonPanel.frame }
+    internal var closeButtonPanelIgnoresMouseEventsForTesting: Bool { closeButtonPanel.ignoresMouseEvents }
+    internal var isCloseButtonVisibleForTesting: Bool { closeButtonPanel.isVisible }
+    internal var isHoverMonitorActiveForTesting: Bool { globalMouseMonitor != nil || localMouseMonitor != nil }
+    internal var isHoveringForTesting: Bool { machine.isHovering }
+    internal var activeExitKindForTesting: NarrationExitKind? { machine.activeExit?.kind }
+    internal var isCapsuleVisibleForTesting: Bool { machine.isVisible }
+
+    internal func currentPillScreenRectForTesting() -> CGRect {
+        NarrationCapsuleLayout.pillScreenRect(
+            panelFrame: panel.frame,
+            pillSize: measuredPillSize,
+            visibleFrame: activeVisibleFrame()
+        )
+    }
+
+    internal func evaluateHoverForTesting(at appKitPoint: CGPoint, now: TimeInterval = Date().timeIntervalSinceReferenceDate) {
+        evaluateHover(at: appKitPoint, now: now)
+    }
+
+    internal func triggerManualCloseForTesting() {
+        handleManualClose()
+    }
+
     public init(state: AppState, policy: NarrationAutoDismissPolicy = .default) {
         self.state = state
         self.policy = policy
         self.machine = NarrationCapsuleStateMachine(policy: policy)
         self.viewModel = NarrationCapsuleViewModel(policy: policy)
 
+        // 1. Main narration panel — PERMANENTLY click-through (`ignoresMouseEvents = true`).
         let initialRect = NSRect(x: 0, y: 0, width: 260, height: 80)
         let panel = NarrationCapsuleFloatingPanel(
             contentRect: initialRect,
@@ -236,51 +372,98 @@ public final class NarrationCapsulePanelController {
             backing: .buffered,
             defer: false
         )
-        panel.appearance = nil
-        panel.isOpaque = false
-        panel.backgroundColor = .clear
-        panel.hasShadow = false
-        panel.level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue)
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
-        panel.ignoresMouseEvents = true
-        panel.isMovableByWindowBackground = false
-        panel.acceptsMouseMovedEvents = true
-        panel.hidesOnDeactivate = false
-        panel.isReleasedWhenClosed = false
-        panel.animationBehavior = .none
-        applyOverlaySharingType(to: panel)
+        Self.configurePanel(
+            panel,
+            level: NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue),
+            ignoresMouseEvents: true
+        )
         self.panel = panel
+
+        // 2. Tiny 24×24pt interactive close-button panel (shown only while hovering the pill).
+        let closePanel = NarrationCapsuleFloatingPanel(
+            contentRect: NSRect(
+                x: 0,
+                y: 0,
+                width: NarrationCapsuleLayout.closeButtonSize,
+                height: NarrationCapsuleLayout.closeButtonSize
+            ),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        Self.configurePanel(
+            closePanel,
+            level: NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 1),
+            ignoresMouseEvents: false
+        )
+        self.closeButtonPanel = closePanel
 
         let rootView = NarrationCapsuleRootView(
             model: viewModel,
-            onHoverChanged: { [weak self] hovering in
-                self?.handleHoverChanged(hovering)
-            },
-            onManualClose: { [weak self] in
-                self?.handleManualClose()
-            },
             onMeasuredPillSize: { [weak self] size in
                 self?.handleMeasuredPillSize(size)
             }
         )
-        let host = NSHostingView(rootView: rootView)
-        host.sizingOptions = []
-        host.wantsLayer = true
-        host.layer?.backgroundColor = NSColor.clear.cgColor
-        host.frame = NSRect(origin: .zero, size: panel.frame.size)
-        host.autoresizingMask = [.width, .height]
-        panel.contentView = host
+        Self.attach(hostingView: NSHostingView(rootView: rootView), to: panel)
+
+        let closeView = NarrationCloseButtonView(
+            model: closeButtonModel,
+            onHoverChanged: { [weak self] hovering in
+                self?.handleCloseButtonHover(hovering)
+            },
+            onManualClose: { [weak self] in
+                self?.handleManualClose()
+            }
+        )
+        Self.attach(hostingView: NSHostingView(rootView: closeView), to: closePanel)
 
         bindState()
     }
 
     deinit {
         scheduleTask?.cancel()
+        hoverLeaveGraceTask?.cancel()
+        if let monitor = globalMouseMonitor {
+            NSEvent.removeMonitor(monitor)
+        }
+        if let monitor = localMouseMonitor {
+            NSEvent.removeMonitor(monitor)
+        }
+    }
+
+    private static func configurePanel(
+        _ panel: NSPanel,
+        level: NSWindow.Level,
+        ignoresMouseEvents: Bool
+    ) {
+        panel.appearance = nil
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = false
+        panel.level = level
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+        panel.ignoresMouseEvents = ignoresMouseEvents
+        panel.isMovableByWindowBackground = false
+        panel.acceptsMouseMovedEvents = !ignoresMouseEvents
+        panel.hidesOnDeactivate = false
+        panel.isReleasedWhenClosed = false
+        panel.animationBehavior = .none
+        applyOverlaySharingType(to: panel)
+    }
+
+    private static func attach<V: View>(hostingView: NSHostingView<V>, to panel: NSPanel) {
+        hostingView.sizingOptions = []
+        hostingView.wantsLayer = true
+        hostingView.layer?.backgroundColor = NSColor.clear.cgColor
+        hostingView.frame = NSRect(origin: .zero, size: panel.frame.size)
+        hostingView.autoresizingMask = [.width, .height]
+        panel.contentView = hostingView
     }
 
     public func show() {
         isHostShown = true
         applyOverlaySharingType(to: panel)
+        applyOverlaySharingType(to: closeButtonPanel)
         syncFromAppState()
     }
 
@@ -288,6 +471,8 @@ public final class NarrationCapsulePanelController {
         isHostShown = false
         scheduleTask?.cancel()
         scheduleTask = nil
+        stopHoverMonitor()
+        hideCloseButtonPanelImmediately()
         if panel.isVisible {
             panel.orderOut(nil)
         }
@@ -295,6 +480,9 @@ public final class NarrationCapsulePanelController {
 
     public func alignToActiveScreen(animated: Bool = false) {
         updatePanelFrame(animated: animated)
+        if closeButtonPanel.isVisible {
+            repositionCloseButtonPanel()
+        }
     }
 
     // MARK: - Reactive State Binding
@@ -316,13 +504,31 @@ public final class NarrationCapsulePanelController {
         }
         .store(in: &cancellables)
 
-        NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)
+        state.$activeCapturedDisplayID
+            .removeDuplicates()
+            .dropFirst()
             .sink { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    self?.updatePanelFrame(animated: false)
+                    self?.handleActiveDisplayChanged()
                 }
             }
             .store(in: &cancellables)
+
+        NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)
+            .sink { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.handleActiveDisplayChanged()
+                }
+            }
+            .store(in: &cancellables)
+    }
+
+    private func handleActiveDisplayChanged() {
+        hideCloseButtonPanelImmediately()
+        if machine.isHovering {
+            machine.setHovering(false, now: Date().timeIntervalSinceReferenceDate)
+        }
+        syncPanelAndTimer()
     }
 
     private func syncFromAppState() {
@@ -385,14 +591,187 @@ public final class NarrationCapsulePanelController {
         syncPanelAndTimer()
     }
 
-    private func handleHoverChanged(_ hovering: Bool) {
-        guard machine.isVisible, machine.activeExit == nil else { return }
-        let now = Date().timeIntervalSinceReferenceDate
-        machine.setHovering(hovering, now: now)
-        syncPanelAndTimer()
+    // MARK: - Lightweight Hover Monitor & Tiny 24×24 Close-Button Panel
+
+    private func syncHoverMonitor() {
+        let shouldMonitor = isHostShown && machine.isVisible && machine.activeExit == nil
+        if shouldMonitor {
+            startHoverMonitorIfNeeded()
+        } else {
+            stopHoverMonitor()
+            hideCloseButtonPanelImmediately()
+        }
+    }
+
+    private func startHoverMonitorIfNeeded() {
+        guard globalMouseMonitor == nil, localMouseMonitor == nil else { return }
+        globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved]) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.evaluateHoverAtCurrentCursor()
+            }
+        }
+        localMouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved]) { [weak self] event in
+            Task { @MainActor [weak self] in
+                self?.evaluateHoverAtCurrentCursor()
+            }
+            return event
+        }
+    }
+
+    private func stopHoverMonitor() {
+        if let monitor = globalMouseMonitor {
+            NSEvent.removeMonitor(monitor)
+            globalMouseMonitor = nil
+        }
+        if let monitor = localMouseMonitor {
+            NSEvent.removeMonitor(monitor)
+            localMouseMonitor = nil
+        }
+    }
+
+    private func currentAppKitMouseLocation() -> CGPoint {
+        currentMouseLocationForTesting?() ?? NSEvent.mouseLocation
+    }
+
+    private func evaluateHoverAtCurrentCursor() {
+        evaluateHover(at: currentAppKitMouseLocation(), now: Date().timeIntervalSinceReferenceDate)
+    }
+
+    private func evaluateHover(at appKitPoint: CGPoint, now: TimeInterval) {
+        guard isHostShown, machine.isVisible, machine.activeExit == nil else {
+            stopHoverMonitor()
+            hideCloseButtonPanelImmediately()
+            return
+        }
+
+        let visible = activeVisibleFrame()
+        let pillRect = NarrationCapsuleLayout.pillScreenRect(
+            panelFrame: panel.frame,
+            pillSize: measuredPillSize,
+            visibleFrame: visible
+        )
+        let closeFrame = NarrationCapsuleLayout.closeButtonFrame(
+            forPillRect: pillRect,
+            visibleFrame: visible
+        )
+        let isHovering = closeButtonModel.isHoveringButton
+            || NarrationCapsuleLayout.isPointerHovering(
+                appKitPoint: appKitPoint,
+                pillRect: pillRect,
+                closeButtonFrame: closeFrame,
+                isCloseButtonVisible: closeButtonPanel.isVisible
+            )
+
+        if isHovering {
+            hoverLeaveGraceTask?.cancel()
+            hoverLeaveGraceTask = nil
+            showCloseButtonPanel(at: closeFrame)
+            if !machine.isHovering {
+                machine.setHovering(true, now: now)
+                syncPanelAndTimer()
+            }
+        } else if machine.isHovering || closeButtonPanel.isVisible {
+            scheduleHoverLeaveGrace()
+        }
+    }
+
+    private func handleCloseButtonHover(_ hovering: Bool) {
+        closeButtonModel.isHoveringButton = hovering
+        if hovering {
+            hoverLeaveGraceTask?.cancel()
+            hoverLeaveGraceTask = nil
+            if isHostShown && machine.isVisible && machine.activeExit == nil && !machine.isHovering {
+                machine.setHovering(true, now: Date().timeIntervalSinceReferenceDate)
+                syncPanelAndTimer()
+            }
+        } else {
+            evaluateHoverAtCurrentCursor()
+        }
+    }
+
+    private func showCloseButtonPanel(at frame: CGRect) {
+        if closeButtonPanel.frame != frame {
+            closeButtonPanel.setFrame(frame, display: true)
+        }
+        if !closeButtonPanel.isVisible {
+            closeButtonPanel.alphaValue = 0.0
+            applyOverlaySharingType(to: closeButtonPanel)
+            closeButtonPanel.orderFrontRegardless()
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.12
+                closeButtonPanel.animator().alphaValue = 1.0
+            }
+        } else if closeButtonPanel.alphaValue < 0.99 {
+            closeButtonPanel.alphaValue = 1.0
+        }
+    }
+
+    private func repositionCloseButtonPanel() {
+        let visible = activeVisibleFrame()
+        let pillRect = NarrationCapsuleLayout.pillScreenRect(
+            panelFrame: panel.frame,
+            pillSize: measuredPillSize,
+            visibleFrame: visible
+        )
+        let closeFrame = NarrationCapsuleLayout.closeButtonFrame(
+            forPillRect: pillRect,
+            visibleFrame: visible
+        )
+        if closeButtonPanel.frame != closeFrame {
+            closeButtonPanel.setFrame(closeFrame, display: true)
+        }
+    }
+
+    private func scheduleHoverLeaveGrace() {
+        guard hoverLeaveGraceTask == nil else { return }
+        let graceNs = hoverLeaveGraceNanoseconds
+        hoverLeaveGraceTask = Task { @MainActor [weak self] in
+            if graceNs > 0 {
+                try? await Task.sleep(nanoseconds: graceNs)
+            }
+            guard let self, !Task.isCancelled else { return }
+            self.hoverLeaveGraceTask = nil
+            guard !self.closeButtonModel.isHoveringButton else { return }
+
+            let visible = self.activeVisibleFrame()
+            let pillRect = NarrationCapsuleLayout.pillScreenRect(
+                panelFrame: self.panel.frame,
+                pillSize: self.measuredPillSize,
+                visibleFrame: visible
+            )
+            let closeFrame = NarrationCapsuleLayout.closeButtonFrame(
+                forPillRect: pillRect,
+                visibleFrame: visible
+            )
+            let stillInside = NarrationCapsuleLayout.isPointerHovering(
+                appKitPoint: self.currentAppKitMouseLocation(),
+                pillRect: pillRect,
+                closeButtonFrame: closeFrame,
+                isCloseButtonVisible: self.closeButtonPanel.isVisible
+            )
+            guard !stillInside else { return }
+
+            self.hideCloseButtonPanelImmediately()
+            if self.machine.isHovering {
+                self.machine.setHovering(false, now: Date().timeIntervalSinceReferenceDate)
+                self.syncPanelAndTimer()
+            }
+        }
+    }
+
+    private func hideCloseButtonPanelImmediately() {
+        hoverLeaveGraceTask?.cancel()
+        hoverLeaveGraceTask = nil
+        closeButtonModel.isHoveringButton = false
+        if closeButtonPanel.isVisible {
+            closeButtonPanel.orderOut(nil)
+            closeButtonPanel.alphaValue = 1.0
+        }
     }
 
     private func handleManualClose() {
+        stopHoverMonitor()
+        hideCloseButtonPanelImmediately()
         let now = Date().timeIntervalSinceReferenceDate
         machine.triggerActiveInterrupt(.manualClose, now: now)
         syncPanelAndTimer()
@@ -405,6 +784,9 @@ public final class NarrationCapsulePanelController {
         measuredPillSize = size
         if machine.isVisible {
             updatePanelFrame(animated: false)
+            if closeButtonPanel.isVisible {
+                repositionCloseButtonPanel()
+            }
         }
     }
 
@@ -413,20 +795,27 @@ public final class NarrationCapsulePanelController {
         let maxTextW = NarrationCapsuleLayout.maxTextWidth(forVisibleWidth: visibleFrame.width)
         viewModel.apply(machine: machine, maxTextWidth: maxTextW)
 
+        // Main narration panel MUST remain permanently click-through.
+        if !panel.ignoresMouseEvents {
+            panel.ignoresMouseEvents = true
+        }
+
         if isHostShown && machine.isVisible {
-            panel.ignoresMouseEvents = (machine.activeExit != nil)
             updatePanelFrame(animated: false)
             if !panel.isVisible {
                 applyOverlaySharingType(to: panel)
                 panel.orderFrontRegardless()
             }
+            if closeButtonPanel.isVisible {
+                repositionCloseButtonPanel()
+            }
         } else {
-            panel.ignoresMouseEvents = true
             if panel.isVisible {
                 panel.orderOut(nil)
             }
         }
 
+        syncHoverMonitor()
         rescheduleDeadlineTimer()
     }
 
@@ -451,7 +840,14 @@ public final class NarrationCapsulePanelController {
     }
 
     private func activeVisibleFrame() -> CGRect {
-        ActiveDisplayResolver.currentActiveScreen()?.visibleFrame
+        if let override = visibleFrameOverrideForTesting?(state.activeCapturedDisplayID) {
+            return override
+        }
+        if state.activeCapturedDisplayID != 0,
+           let capturedScreen = ActiveDisplayResolver.screen(forDisplayID: state.activeCapturedDisplayID) {
+            return capturedScreen.visibleFrame
+        }
+        return ActiveDisplayResolver.currentActiveScreen()?.visibleFrame
             ?? NSScreen.main?.visibleFrame
             ?? CGRect(x: 0, y: 0, width: 1512, height: 940)
     }

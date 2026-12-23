@@ -1654,11 +1654,13 @@ public final class DesktopSession {
 
         // Brief natural-language progress narration streams into the auto-fading bottom narration capsule
         // via `AppState.streamingAnswer` / `isStreamingAnswer` (while final visual answers still use `ink text1` or `platter`+`label`).
-        if !trimmed.isEmpty {
+        // Publish the latest trimmed line in-place so multiple brief progress lines in one turn replace
+        // the single-line narration capsule cleanly instead of stacking into a multi-line banner.
+        let trimmedLine = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedLine.isEmpty {
             replyState.proseLines.append(line)
-            let merged = replyState.proseLines.joined(separator: "\n")
-            latestAssistantReply = merged
-            state.publishProseNarration(merged, isStreaming: true)
+            latestAssistantReply = replyState.proseLines.joined(separator: "\n")
+            state.publishProseNarration(trimmedLine, isStreaming: true)
         }
     }
 
