@@ -1309,6 +1309,10 @@ public final class DesktopSession {
         state.isVoiceActive = false
         state.isVoiceDormant = false
         state.isMuted = false
+        let transport = realtime
+        Task {
+            await transport.stopVoiceTranscription()
+        }
         clearDesktopInkTexts()
         if !hasActiveTurn {
             state.phase = .idle
@@ -1497,8 +1501,14 @@ public final class DesktopSession {
     }
 
     @discardableResult
-    internal func captureLatestFrameForTesting(forceFresh: Bool = true) async -> CapturedFrame? {
-        let frame = await captureLatestFrame(forceFresh: forceFresh)
+    internal func captureLatestFrameForTesting(
+        forceFresh: Bool = true,
+        includeMultiDisplayStrip: Bool = true
+    ) async -> CapturedFrame? {
+        let frame = await captureLatestFrame(
+            forceFresh: forceFresh,
+            includeMultiDisplayStrip: includeMultiDisplayStrip
+        )
         if let frame {
             updateCoordinateSpace(from: frame)
         }
@@ -2691,6 +2701,27 @@ public final class DesktopSession {
         return false
     }
 
+    /// Periodic refresh cadence (in completed model turns) for re-attaching the multi-display
+    /// thumbnail strip during rapid single-display continuations.
+    public nonisolated static let continuationMultiDisplayStripRefreshInterval: Int = 6
+
+    /// Determines whether a continuation turn should compose the bottom multi-display thumbnail strip.
+    /// Returns `true` during display switches, peeking, pending display notices, or periodic refresh
+    /// turns; returns `false` on ordinary rapid single-display continuations to save vision tokens.
+    public nonisolated static func shouldIncludeMultiDisplayStripOnContinuation(
+        completedModelTurns: Int,
+        isPeekingDisplay: Bool,
+        holdingDisplaySwitchFrames: Bool,
+        hasPendingDisplayNotice: Bool,
+        refreshInterval: Int = DesktopSession.continuationMultiDisplayStripRefreshInterval
+    ) -> Bool {
+        if isPeekingDisplay || holdingDisplaySwitchFrames || hasPendingDisplayNotice {
+            return true
+        }
+        guard refreshInterval > 0 else { return false }
+        return completedModelTurns > 0 && (completedModelTurns % refreshInterval == 0)
+    }
+
     private func sendContinuationTurn(epoch: UInt64) async {
         guard !Task.isCancelled, epoch == turnEpoch else { return }
 
@@ -2723,7 +2754,14 @@ public final class DesktopSession {
                 guard !Task.isCancelled, epoch == turnEpoch else { return }
             }
 
-            let frame = await captureLatestFrame(forceFresh: true)
+            let fence = multiDisplayCoordinator.snapshot()
+            let includeStrip = Self.shouldIncludeMultiDisplayStripOnContinuation(
+                completedModelTurns: completedModelTurns,
+                isPeekingDisplay: fence.isPeekingDisplay,
+                holdingDisplaySwitchFrames: fence.holdingDisplaySwitchFrames,
+                hasPendingDisplayNotice: !pendingDisplayNotices.isEmpty
+            )
+            let frame = await captureLatestFrame(forceFresh: true, includeMultiDisplayStrip: includeStrip)
             guard !Task.isCancelled, epoch == turnEpoch else { return }
             if let frame {
                 updateCoordinateSpace(from: frame)
@@ -2905,7 +2943,10 @@ public final class DesktopSession {
 
     // MARK: - Frame Capture & Coordinate Space
 
-    private func captureLatestFrame(forceFresh: Bool) async -> CapturedFrame? {
+    private func captureLatestFrame(
+        forceFresh: Bool,
+        includeMultiDisplayStrip: Bool = true
+    ) async -> CapturedFrame? {
         multiDisplayCoordinator.singleDisplayLocked = state.singleDisplayMode
         multiDisplayCoordinator.lockedDisplayID = state.selectedDisplayID
         multiDisplayCoordinator.followsDisplays = state.followsDisplays
@@ -2921,6 +2962,7 @@ public final class DesktopSession {
             onlineDisplays = DisplayDescriptor.currentOnlineDisplays()
         }
 
+        var topologyChangedOrRecovered = false
         if !onlineDisplays.isEmpty {
             let currentTopology = onlineDisplays.map {
                 DisplayTopologyEntry(displayID: $0.displayID, bounds: $0.bounds)
@@ -2936,6 +2978,7 @@ public final class DesktopSession {
                 hasHeldInputs: hasAnyHeldInputs()
             )
             if topologyChanged || outcome.didRecover {
+                topologyChangedOrRecovered = true
                 thumbnailSource.invalidateAll()
             }
             if outcome.shouldReleaseHeldInputs {
@@ -2957,11 +3000,13 @@ public final class DesktopSession {
             }
             return nil
         }()
+        var physicalCursorCrossed = false
         if let physicalDisplayID = physicalCursorDisplayID, physicalDisplayID != 0 {
             if let crossing = multiDisplayCoordinator.handlePhysicalCursorCrossedDisplay(
                 to: physicalDisplayID,
                 hasHeldInputs: hasAnyHeldInputs()
             ) {
+                physicalCursorCrossed = true
                 if crossing.shouldReleaseHeldInputs {
                     _ = try? await commandExecutor.execute(SkydiveAppEvent.Command(kind: .release))
                 }
@@ -2985,15 +3030,27 @@ public final class DesktopSession {
             return nil
         }()
 
+        let forceStripBeforeCapture = topologyChangedOrRecovered
+            || physicalCursorCrossed
+            || fenceBefore.isPeekingDisplay
+            || fenceBefore.holdingDisplaySwitchFrames
+            || !pendingDisplayNotices.isEmpty
+        let willComposeMultiDisplayStrip = onlineDisplays.count > 1
+            && !state.singleDisplayMode
+            && (includeMultiDisplayStrip || forceStripBeforeCapture)
+
+        let captureWidth = config.captureMaxWidth
         let rawFrame: CapturedFrame?
         if let override = env.captureFrame {
             rawFrame = await override(forceFresh)
         } else if let overrideW = env.captureFrameWithWidth {
-            rawFrame = await overrideW(forceFresh, ScreenCaptureManager.defaultMaxWidth)
+            rawFrame = await overrideW(forceFresh, captureWidth)
         } else {
             rawFrame = try? await ScreenCaptureManager.shared.captureFrame(
                 fresh: forceFresh,
-                targetDisplayID: targetDisplayID
+                maxWidth: captureWidth,
+                targetDisplayID: targetDisplayID,
+                encodeJPEG: !willComposeMultiDisplayStrip
             )
         }
 
@@ -3003,6 +3060,10 @@ public final class DesktopSession {
         }
 
         let capturedDisplayID = frame.geometry.displayID
+        let switchedCapturedDisplay = capturedDisplayID != 0 && (
+            (lastCapturedGeometry != nil && lastCapturedGeometry?.displayID != capturedDisplayID)
+                || (drawingOverlay.activeDisplayID != 0 && drawingOverlay.activeDisplayID != capturedDisplayID)
+        )
         if capturedDisplayID != 0 {
             _ = multiDisplayCoordinator.acceptFrame(displayID: capturedDisplayID)
             let fenceAfter = multiDisplayCoordinator.snapshot()
@@ -3018,9 +3079,13 @@ public final class DesktopSession {
             }
         }
 
-        // Compose multi-display thumbnail strip only when >= 2 online displays and not locked to a single display.
-        if onlineDisplays.count > 1 && !state.singleDisplayMode {
-            let fenceAfter = multiDisplayCoordinator.snapshot()
+        // Compose multi-display thumbnail strip only when >= 2 online displays, not locked to a single display,
+        // and strip inclusion is requested or triggered by a display transition / peek / notice.
+        let fenceAfter = multiDisplayCoordinator.snapshot()
+        let shouldComposeStrip = onlineDisplays.count > 1
+            && !state.singleDisplayMode
+            && (includeMultiDisplayStrip || forceStripBeforeCapture || fenceAfter.isPeekingDisplay || switchedCapturedDisplay)
+        if shouldComposeStrip {
             let layout = MultiDisplayLayout.compute(
                 displays: onlineDisplays,
                 focusedDisplayID: capturedDisplayID != 0 ? capturedDisplayID : fenceAfter.activeDisplayID,
@@ -3066,6 +3131,27 @@ public final class DesktopSession {
             }
         } else {
             lastMultiDisplayLayout = nil
+        }
+
+        // If raw JPEG encoding was skipped in anticipation of composition that failed, encode once as fallback.
+        if frame.jpegData.isEmpty,
+           let fallbackJPEG = try? ScreenCaptureManager.shared.encodeJPEG(
+               frame.cgImage,
+               quality: CaptureQualityMode.standard.jpegQuality
+           ) {
+            let encodedFrame = CapturedFrame(
+                cgImage: frame.cgImage,
+                jpegData: fallbackJPEG,
+                geometry: frame.geometry,
+                thumbnail: frame.thumbnail,
+                capturedAt: frame.capturedAt,
+                frameGeneration: frame.frameGeneration,
+                activeWindowID: frame.activeWindowID,
+                activeAppPID: frame.activeAppPID,
+                windowFrame: frame.windowFrame
+            )
+            setLatestFrame(encodedFrame)
+            return encodedFrame
         }
 
         setLatestFrame(frame)

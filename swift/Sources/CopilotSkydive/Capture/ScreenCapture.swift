@@ -381,7 +381,8 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
         mode: CaptureQualityMode = .standard,
         jpegQuality: CGFloat? = nil,
         roiScreenRect: CGRect? = nil,
-        targetDisplayID: CGDirectDisplayID? = nil
+        targetDisplayID: CGDirectDisplayID? = nil,
+        encodeJPEG: Bool = true
     ) async throws -> CapturedFrame {
         let displayID: CGDirectDisplayID
         let bounds: CGRect
@@ -422,7 +423,8 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
                         bounds: bounds,
                         backingScale: backingScale,
                         maxWidth: targetW,
-                        jpegQuality: effectiveQuality
+                        jpegQuality: effectiveQuality,
+                        encodeJPEG: encodeJPEG
                     )
                 }
             }
@@ -442,14 +444,16 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
             bounds: bounds,
             backingScale: backingScale,
             maxWidth: roiScreenRect != nil ? cgImage.width : targetW,
-            jpegQuality: effectiveQuality
+            jpegQuality: effectiveQuality,
+            encodeJPEG: roiScreenRect != nil ? false : encodeJPEG
         )
         if let roi = roiScreenRect {
             return try Self.cropFrame(
                 fullFrame,
                 roiScreenRect: roi,
                 maxWidth: targetW,
-                jpegQuality: effectiveQuality
+                jpegQuality: effectiveQuality,
+                encodeJPEG: encodeJPEG
             )
         }
         return fullFrame
@@ -661,12 +665,13 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
         _ frame: CapturedFrame,
         roiScreenRect: CGRect,
         maxWidth: Int? = nil,
-        jpegQuality: CGFloat = 0.78
+        jpegQuality: CGFloat = 0.78,
+        encodeJPEG: Bool = true
     ) throws -> CapturedFrame {
         let bounds = frame.geometry.screenRect
         let clipped = roiScreenRect.intersection(bounds)
         guard !clipped.isNull, clipped.width >= 1.0, clipped.height >= 1.0 else {
-            return frame
+            return try ensureJPEGIfNeeded(frame, encodeJPEG: encodeJPEG, jpegQuality: jpegQuality)
         }
 
         let rawW = max(1, frame.cgImage.width)
@@ -684,7 +689,7 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
 
         let pixelRect = CGRect(x: pxX, y: pxY, width: pxW, height: pxH)
         guard let cropped = frame.cgImage.cropping(to: pixelRect) else {
-            return frame
+            return try ensureJPEGIfNeeded(frame, encodeJPEG: encodeJPEG, jpegQuality: jpegQuality)
         }
 
         // Compute the exact screen bounds corresponding to the integer-clamped pixel crop so
@@ -702,9 +707,30 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
             backingScale: frame.geometry.backingScaleFactor,
             maxWidth: maxWidth ?? cropped.width,
             jpegQuality: jpegQuality,
+            encodeJPEG: encodeJPEG,
             captureWindowContext: false
         )
         return croppedFrame.withContext(
+            frameGeneration: frame.frameGeneration,
+            activeWindowID: frame.activeWindowID,
+            activeAppPID: frame.activeAppPID,
+            windowFrame: frame.windowFrame
+        )
+    }
+
+    private static func ensureJPEGIfNeeded(
+        _ frame: CapturedFrame,
+        encodeJPEG: Bool,
+        jpegQuality: CGFloat
+    ) throws -> CapturedFrame {
+        guard encodeJPEG, frame.jpegData.isEmpty else { return frame }
+        let encoded = try ScreenCaptureManager.shared.encodeJPEG(frame.cgImage, quality: jpegQuality)
+        return CapturedFrame(
+            cgImage: frame.cgImage,
+            jpegData: encoded,
+            geometry: frame.geometry,
+            thumbnail: frame.thumbnail,
+            capturedAt: frame.capturedAt,
             frameGeneration: frame.frameGeneration,
             activeWindowID: frame.activeWindowID,
             activeAppPID: frame.activeAppPID,
@@ -811,13 +837,14 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
         return ciContext.createCGImage(ci, from: ci.extent)
     }
 
-    private func buildCapturedFrame(
+    internal func buildCapturedFrame(
         rawImage: CGImage,
         displayID: CGDirectDisplayID,
         bounds: CGRect,
         backingScale: Double = 1.0,
         maxWidth: Int,
         jpegQuality: CGFloat? = nil,
+        encodeJPEG: Bool = true,
         captureWindowContext: Bool = true
     ) throws -> CapturedFrame {
         let finalImg: CGImage
@@ -828,7 +855,9 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
             finalImg = rawImage
         }
 
-        let jpeg = try encodeJPEG(finalImg, quality: jpegQuality ?? self.jpegQuality)
+        let jpeg: Data = encodeJPEG
+            ? try self.encodeJPEG(finalImg, quality: jpegQuality ?? self.jpegQuality)
+            : Data()
         let thumb = makeLumaThumbnail(finalImg, w: 32, h: 20)
         let geo = DisplayGeometry(
             displayID: displayID,
@@ -870,7 +899,7 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
         return ctx.makeImage()
     }
 
-    private func encodeJPEG(_ img: CGImage, quality: CGFloat) throws -> Data {
+    internal func encodeJPEG(_ img: CGImage, quality: CGFloat) throws -> Data {
         let data = NSMutableData()
         guard let dest = CGImageDestinationCreateWithData(data as CFMutableData, UTType.jpeg.identifier as CFString, 1, nil) else {
             throw NSError(domain: "CopilotSkydive.Capture", code: -2, userInfo: [NSLocalizedDescriptionKey: "JPEG encoder init failed"])

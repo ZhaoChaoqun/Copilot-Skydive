@@ -74,6 +74,7 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
                 maxRetainedScreenshots: config.terraMaxRetainedScreenshots,
                 imageWatermarkThreshold: config.terraImageWatermarkThreshold,
                 imageWatermarkRetainCount: config.terraImageWatermarkRetainCount,
+                defaultImageDetail: config.terraImageDetail,
                 telemetry: telemetry
             )
         }
@@ -87,11 +88,12 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
         frontmostBundleID: String? = nil,
         frontmostAppName: String? = nil,
         cursorSpeedPreset: CursorSpeedPreset = CursorSpeedPreset.loadSaved(),
-        pictureWidth: Int = ScreenCaptureManager.defaultMaxWidth,
-        pictureHeight: Int = 720,
+        pictureWidth: Int? = nil,
+        pictureHeight: Int? = nil,
         displayPointsPerPixel: Double = 1.0
     ) -> String {
-        _ = config
+        let resolvedWidth = max(320, pictureWidth ?? config.captureMaxWidth)
+        let resolvedHeight = max(180, pictureHeight ?? Int((Double(resolvedWidth) * 9.0 / 16.0).rounded()))
         var customParts: [String] = []
         if let appName = frontmostAppName, !appName.isEmpty {
             if let bundleID = frontmostBundleID, !bundleID.isEmpty {
@@ -104,8 +106,8 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
             config: SkydiveSystemPrompt.SessionConfiguration(
                 cursorSpeedPreset: cursorSpeedPreset,
                 displayPointsPerPixel: displayPointsPerPixel,
-                pictureWidth: pictureWidth,
-                pictureHeight: pictureHeight,
+                pictureWidth: resolvedWidth,
+                pictureHeight: resolvedHeight,
                 userCustomInstructions: customParts.isEmpty ? nil : customParts.joined(separator: " ")
             )
         )
@@ -194,6 +196,9 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
             if voiceConnectEpoch == epoch {
                 transcriptionConnectTask = nil
                 isTranscriptionConnected = true
+            } else if transcriptionConnectTask == nil && !isTranscriptionConnected {
+                // Voice was stopped while this handshake was in flight and no newer connect superseded it.
+                await client.disconnect()
             }
         } catch {
             if voiceConnectEpoch == epoch {
@@ -206,6 +211,18 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
 
     public func isVoiceTranscriptionConnected() -> Bool {
         isTranscriptionConnected
+    }
+
+    /// Immediately disconnects the Azure transcription WebSocket and resets local voice buffers/VAD
+    /// without disconnecting or resetting `responsesClient`, preserving text-turn conversation state.
+    public func stopVoiceTranscription() async {
+        isTranscriptionConnected = false
+        voiceConnectEpoch &+= 1
+        transcriptionConnectTask?.cancel()
+        transcriptionConnectTask = nil
+        pendingVoiceChunks.removeAll()
+        partialTranscriptBuffer = ""
+        await transcriptionClient.disconnect()
     }
 
     public func disconnect() async {

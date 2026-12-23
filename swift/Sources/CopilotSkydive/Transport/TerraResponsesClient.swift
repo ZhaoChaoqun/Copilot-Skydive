@@ -1004,6 +1004,7 @@ public actor TerraResponsesClient: RealtimeTransport {
     private var prewarmRunCount: Int = 0
     private var lastServerResponseID: String?
     private var syncedItemCount: Int = 0
+    private var committedItemCount: Int = 0
     private var syncedPrunedScreenshotCount: Int = 0
     private var syncedPrunedItemCount: Int = 0
     private var inFlightResponseAppendedIndices: [Int] = []
@@ -1018,7 +1019,7 @@ public actor TerraResponsesClient: RealtimeTransport {
         maxRetainedScreenshots: Int? = nil,
         imageWatermarkThreshold: Int? = nil,
         imageWatermarkRetainCount: Int? = nil,
-        defaultImageDetail: TerraImageDetail = .auto,
+        defaultImageDetail: TerraImageDetail? = nil,
         maxOutputTokens: Int? = nil,
         sessionID: String? = nil,
         telemetry: TelemetryLogger = .shared,
@@ -1040,7 +1041,7 @@ public actor TerraResponsesClient: RealtimeTransport {
             self.model = Self.defaultModel
         }
         self.reasoningEffort = reasoningEffort
-        self.defaultImageDetail = defaultImageDetail
+        self.defaultImageDetail = defaultImageDetail ?? config.terraImageDetail
         self.maxOutputTokens = maxOutputTokens
         self.telemetry = telemetry
         self.audioSink = audioSink
@@ -1180,6 +1181,7 @@ public actor TerraResponsesClient: RealtimeTransport {
 
     public func resetConversation(rotateCacheKey: Bool = false) {
         conversationWindow.resetConversation(rotateCacheKey: rotateCacheKey)
+        committedItemCount = 0
         inFlightResponseAppendedIndices.removeAll()
         resetServerChain()
     }
@@ -1201,10 +1203,31 @@ public actor TerraResponsesClient: RealtimeTransport {
 
     private func rollbackInFlightResponseItems() {
         guard !inFlightResponseAppendedIndices.isEmpty else { return }
-        let removed = conversationWindow.removeItems(at: inFlightResponseAppendedIndices)
+        // Roll back only unsynced items belonging to the aborted in-flight turn (`indices >= syncedItemCount`,
+        // including its unsynced user turn + uncached `input_image` and any partial assistant output)
+        // while preserving `lastServerResponseID` and `syncedItemCount` so Azure Prompt Cache stays warm.
+        let rollbackIndices = Set(inFlightResponseAppendedIndices).filter {
+            $0 >= syncedItemCount && $0 < conversationWindow.items.count
+        }
+        var rolledBackImages = 0
+        for idx in rollbackIndices {
+            if case .message(_, let parts) = conversationWindow.items[idx] {
+                rolledBackImages += parts.filter(\.isImage).count
+            }
+        }
+        let removed = conversationWindow.removeItems(at: Array(rollbackIndices))
         inFlightResponseAppendedIndices.removeAll()
-        if removed > 0, syncedItemCount > conversationWindow.items.count {
-            resetServerChain()
+        if removed > 0 {
+            committedItemCount = min(committedItemCount, conversationWindow.items.count)
+            if syncedItemCount > conversationWindow.items.count {
+                resetServerChain()
+            }
+            telemetry.logEvent("terra.aborted_turn_rollback", fields: [
+                "rolled_back_items": removed,
+                "rolled_back_images": rolledBackImages,
+                "retained_items": conversationWindow.items.count,
+                "preserved_chain": lastServerResponseID != nil
+            ])
         }
     }
 
@@ -1425,11 +1448,19 @@ public actor TerraResponsesClient: RealtimeTransport {
         await sink(pcmData)
     }
 
-    private func syncChainAfterWindowAppend(prunedScreenshotsBefore: Int, prunedItemsBefore: Int) {
+    private func syncChainAfterWindowAppend(
+        prunedScreenshotsBefore: Int,
+        prunedItemsBefore: Int,
+        uncommittedBeforeAppend: Int
+    ) {
         let newlyPrunedScreenshots = conversationWindow.prunedScreenshotCount - prunedScreenshotsBefore
         let newlyPrunedItems = conversationWindow.prunedItemCount - prunedItemsBefore
         guard newlyPrunedScreenshots > 0 || newlyPrunedItems > 0 else { return }
         resetServerChain()
+        if newlyPrunedItems > 0 {
+            let uncommittedAfter = uncommittedBeforeAppend + 1
+            committedItemCount = max(0, conversationWindow.items.count - uncommittedAfter)
+        }
         if newlyPrunedScreenshots > 0 {
             telemetry.logEvent("terra.image_watermark_pruned", fields: [
                 "pruned_count": newlyPrunedScreenshots,
@@ -1450,14 +1481,22 @@ public actor TerraResponsesClient: RealtimeTransport {
     }
 
     public func sendUserText(_ text: String, attachedJPEG: Data? = nil, triggerResponse: Bool = true) async throws {
+        if triggerResponse && activeStreamTask != nil {
+            await cancelResponse()
+        }
         let prunedBefore = conversationWindow.prunedScreenshotCount
         let prunedItemsBefore = conversationWindow.prunedItemCount
+        let uncommittedBefore = max(0, conversationWindow.items.count - committedItemCount)
         conversationWindow.appendUserMessage(
             text: text,
             jpegData: attachedJPEG,
             imageDetail: defaultImageDetail
         )
-        syncChainAfterWindowAppend(prunedScreenshotsBefore: prunedBefore, prunedItemsBefore: prunedItemsBefore)
+        syncChainAfterWindowAppend(
+            prunedScreenshotsBefore: prunedBefore,
+            prunedItemsBefore: prunedItemsBefore,
+            uncommittedBeforeAppend: uncommittedBefore
+        )
         if triggerResponse {
             try await createResponse()
         }
@@ -1468,14 +1507,22 @@ public actor TerraResponsesClient: RealtimeTransport {
         attachedImages: [ScreenImageAttachment],
         triggerResponse: Bool = true
     ) async throws {
+        if triggerResponse && activeStreamTask != nil {
+            await cancelResponse()
+        }
         let prunedBefore = conversationWindow.prunedScreenshotCount
         let prunedItemsBefore = conversationWindow.prunedItemCount
+        let uncommittedBefore = max(0, conversationWindow.items.count - committedItemCount)
         conversationWindow.appendUserMessage(
             text: text,
             images: attachedImages,
             imageDetail: defaultImageDetail
         )
-        syncChainAfterWindowAppend(prunedScreenshotsBefore: prunedBefore, prunedItemsBefore: prunedItemsBefore)
+        syncChainAfterWindowAppend(
+            prunedScreenshotsBefore: prunedBefore,
+            prunedItemsBefore: prunedItemsBefore,
+            uncommittedBeforeAppend: uncommittedBefore
+        )
         if triggerResponse {
             try await createResponse()
         }
@@ -1484,34 +1531,52 @@ public actor TerraResponsesClient: RealtimeTransport {
     public func sendScreenAttachment(_ jpeg: Data, caption: String) async throws {
         let prunedBefore = conversationWindow.prunedScreenshotCount
         let prunedItemsBefore = conversationWindow.prunedItemCount
+        let uncommittedBefore = max(0, conversationWindow.items.count - committedItemCount)
         conversationWindow.appendScreenAttachment(
             jpegData: jpeg,
             caption: caption,
             detail: defaultImageDetail
         )
-        syncChainAfterWindowAppend(prunedScreenshotsBefore: prunedBefore, prunedItemsBefore: prunedItemsBefore)
+        syncChainAfterWindowAppend(
+            prunedScreenshotsBefore: prunedBefore,
+            prunedItemsBefore: prunedItemsBefore,
+            uncommittedBeforeAppend: uncommittedBefore
+        )
     }
 
     public func sendScreenAttachment(_ jpeg: Data, caption: String, detail: TerraImageDetail) async throws {
         let prunedBefore = conversationWindow.prunedScreenshotCount
         let prunedItemsBefore = conversationWindow.prunedItemCount
+        let uncommittedBefore = max(0, conversationWindow.items.count - committedItemCount)
         conversationWindow.appendScreenAttachment(
             jpegData: jpeg,
             caption: caption,
             detail: detail
         )
-        syncChainAfterWindowAppend(prunedScreenshotsBefore: prunedBefore, prunedItemsBefore: prunedItemsBefore)
+        syncChainAfterWindowAppend(
+            prunedScreenshotsBefore: prunedBefore,
+            prunedItemsBefore: prunedItemsBefore,
+            uncommittedBeforeAppend: uncommittedBefore
+        )
     }
 
     public func sendScreenAttachment(_ jpeg: Data, caption: String, triggerResponse: Bool) async throws {
+        if triggerResponse && activeStreamTask != nil {
+            await cancelResponse()
+        }
         let prunedBefore = conversationWindow.prunedScreenshotCount
         let prunedItemsBefore = conversationWindow.prunedItemCount
+        let uncommittedBefore = max(0, conversationWindow.items.count - committedItemCount)
         conversationWindow.appendScreenAttachment(
             jpegData: jpeg,
             caption: caption,
             detail: defaultImageDetail
         )
-        syncChainAfterWindowAppend(prunedScreenshotsBefore: prunedBefore, prunedItemsBefore: prunedItemsBefore)
+        syncChainAfterWindowAppend(
+            prunedScreenshotsBefore: prunedBefore,
+            prunedItemsBefore: prunedItemsBefore,
+            uncommittedBeforeAppend: uncommittedBefore
+        )
         if triggerResponse {
             try await createResponse()
         }
@@ -1527,7 +1592,43 @@ public actor TerraResponsesClient: RealtimeTransport {
     public func createResponse() async throws {
         await cancelResponse()
         let generation = activeStreamGeneration
-        let (request, previousResponseID) = try await buildURLRequestWithChain(forceFullWindow: false)
+        let turnStart = max(committedItemCount, syncedItemCount)
+        if turnStart < conversationWindow.items.count {
+            inFlightResponseAppendedIndices = Array(turnStart..<conversationWindow.items.count)
+        } else {
+            inFlightResponseAppendedIndices.removeAll()
+        }
+
+        let request: URLRequest
+        let previousResponseID: String?
+        do {
+            let built = try await buildURLRequestWithChain(forceFullWindow: false)
+            request = built.request
+            previousResponseID = built.previousResponseID
+        } catch is CancellationError {
+            if activeStreamGeneration == generation {
+                rollbackInFlightResponseItems()
+            }
+            return
+        } catch let urlError as URLError where urlError.code == .cancelled {
+            if activeStreamGeneration == generation {
+                rollbackInFlightResponseItems()
+            }
+            return
+        } catch {
+            if activeStreamGeneration == generation {
+                inFlightResponseAppendedIndices.removeAll()
+            }
+            throw error
+        }
+
+        guard !Task.isCancelled, activeStreamGeneration == generation else {
+            if activeStreamGeneration == generation {
+                rollbackInFlightResponseItems()
+            }
+            return
+        }
+
         let executor = resolveStreamExecutor()
 
         let task = Task<Void, Error> {
@@ -1664,7 +1765,6 @@ public actor TerraResponsesClient: RealtimeTransport {
             let detail = Self.formatHTTPErrorDetail(body: errorBody, statusCode: streamResponse.statusCode)
             if allowImageLimitRecovery,
                Self.isImageLimitError(statusCode: streamResponse.statusCode, detail: detail) {
-                inFlightResponseAppendedIndices.removeAll()
                 let beforeRetained = conversationWindow.retainedScreenshotCount
                 let prunedNow = conversationWindow.pruneScreenshotsToRetain(
                     TerraConversationWindow.imageLimitRecoveryRetainCount,
@@ -1679,7 +1779,12 @@ public actor TerraResponsesClient: RealtimeTransport {
                     "detail": String(detail.prefix(200))
                 ])
                 let (recoveryRequest, _) = try await buildURLRequestWithChain(forceFullWindow: true)
-                guard !Task.isCancelled, activeStreamGeneration == generation else { return }
+                guard !Task.isCancelled, activeStreamGeneration == generation else {
+                    if activeStreamGeneration == generation {
+                        rollbackInFlightResponseItems()
+                    }
+                    return
+                }
                 try await runStreamingRequest(
                     request: recoveryRequest,
                     usedPreviousResponseID: nil,
@@ -1698,7 +1803,6 @@ public actor TerraResponsesClient: RealtimeTransport {
                    detail: detail,
                    previousResponseID: prevID
                ) {
-                inFlightResponseAppendedIndices.removeAll()
                 resetServerChain()
                 telemetry.logEvent("terra.previous_response_id_fallback", fields: [
                     "status_code": streamResponse.statusCode,
@@ -1706,7 +1810,12 @@ public actor TerraResponsesClient: RealtimeTransport {
                     "detail": String(detail.prefix(200))
                 ])
                 let (fallbackRequest, _) = try await buildURLRequestWithChain(forceFullWindow: true)
-                guard !Task.isCancelled, activeStreamGeneration == generation else { return }
+                guard !Task.isCancelled, activeStreamGeneration == generation else {
+                    if activeStreamGeneration == generation {
+                        rollbackInFlightResponseItems()
+                    }
+                    return
+                }
                 try await runStreamingRequest(
                     request: fallbackRequest,
                     usedPreviousResponseID: nil,
@@ -1917,6 +2026,7 @@ public actor TerraResponsesClient: RealtimeTransport {
                 )
             }
             inFlightResponseAppendedIndices.removeAll()
+            committedItemCount = conversationWindow.items.count
             let resolvedResponseID = turnResponseID ?? parser.lastResponseID
             if !parser.lastResponseWasIncomplete,
                !turnSawError,

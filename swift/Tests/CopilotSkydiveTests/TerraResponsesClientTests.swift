@@ -674,9 +674,9 @@ final class TerraResponsesClientTests: XCTestCase {
             }
         }
 
-        // Cancelled partial output must not pollute conversation history
+        // Cancelled in-flight turn (unsynced user prompt + any partial reply) must be rolled back cleanly
         let snapshot = await client.conversationSnapshot()
-        XCTAssertEqual(snapshot.items.count, 1, "Only the user prompt should exist; cancelled partial reply must not be stored")
+        XCTAssertEqual(snapshot.items.count, 0, "Aborted in-flight user prompt and partial reply must both be rolled back")
     }
 
     // MARK: 9. HTTP Error & Function Call Tool Output Round-Trip
@@ -1240,7 +1240,7 @@ final class TerraResponsesClientTests: XCTestCase {
         await probe.waitForTermination()
         try await turn2Task.value
 
-        // Server chain must STILL point to resp_turn_1, and aborted Turn 2 assistant output must be rolled back
+        // Server chain must STILL point to resp_turn_1, and aborted Turn 2 unsynced user + assistant items must be rolled back
         let ridAfterCancel = await client.currentServerResponseID()
         let syncedAfterCancel = await client.currentSyncedItemCount()
         XCTAssertEqual(ridAfterCancel, "resp_turn_1", "Cancelling in-flight Turn 2 must preserve Turn 1 lastServerResponseID")
@@ -1248,7 +1248,8 @@ final class TerraResponsesClientTests: XCTestCase {
         let windowAfterCancel = await client.conversationSnapshot().serializedInput()
         let windowJSON = String(data: try JSONSerialization.data(withJSONObject: windowAfterCancel), encoding: .utf8) ?? ""
         XCTAssertFalse(windowJSON.contains("partial_aborted_output"), "Aborted Turn 2 assistant output must be rolled back from conversationWindow")
-        XCTAssertEqual(windowAfterCancel.count, 3, "Window should retain Turn 1 user, Turn 1 assistant, and Turn 2 user only")
+        XCTAssertFalse(windowJSON.contains("继续第二步"), "Aborted Turn 2 unsynced user turn must be rolled back from conversationWindow")
+        XCTAssertEqual(windowAfterCancel.count, 2, "Window should retain Turn 1 user and Turn 1 assistant only")
 
         // Turn 3 (mid-execution steering) chains cleanly onto resp_turn_1 with delta-only input
         let shot3 = Data([0xFF, 0xD8, 0x33, 0xFF, 0xD9])
