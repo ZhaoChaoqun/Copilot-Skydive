@@ -292,6 +292,38 @@ public final class InkLayer: @unchecked Sendable {
         }
     }
 
+    /// Updates the picture-space anchor of any `ink text1` entry matching a synced `FloatingLabel` ID
+    /// (`ink_text_<8-char-uuid-prefix>`). Searches the active display first, then falls back to other displays.
+    @discardableResult
+    public func updateTextAnchor(matchingSyncID syncID: String, anchor: CGPoint) -> Bool {
+        let normalized = syncID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard normalized.hasPrefix("ink_text_"), anchor.x.isFinite, anchor.y.isFinite else {
+            return false
+        }
+        return lock.withLock {
+            func updateInDisplay(_ displayID: CGDirectDisplayID) -> Bool {
+                guard var state = statesByDisplay[displayID] else { return false }
+                guard let idx = state.texts.firstIndex(where: {
+                    "ink_text_\($0.id.uuidString.prefix(8).lowercased())" == normalized
+                }) else {
+                    return false
+                }
+                state.texts[idx].anchor = anchor
+                statesByDisplay[displayID] = state
+                return true
+            }
+            if updateInDisplay(_activeDisplayID) {
+                return true
+            }
+            for displayID in Array(statesByDisplay.keys) where displayID != _activeDisplayID {
+                if updateInDisplay(displayID) {
+                    return true
+                }
+            }
+            return false
+        }
+    }
+
     public func allDisplayIDsWithInk() -> [CGDirectDisplayID] {
         lock.withLock {
             statesByDisplay.compactMap { displayID, state -> CGDirectDisplayID? in

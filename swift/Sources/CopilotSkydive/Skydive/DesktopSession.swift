@@ -636,6 +636,47 @@ public final class DesktopSession {
             }
         }
 
+        self.state.onGlassPlatterDismissed = { [weak self] platterID, removedLabelIDs in
+            guard let self else { return }
+            _ = self.drawingOverlay.removeDrawing(id: platterID)
+            for labelID in removedLabelIDs {
+                if labelID.lowercased().hasPrefix("ink_text_") {
+                    _ = self.inkLayer.removeText(matchingSyncID: labelID)
+                } else {
+                    _ = self.drawingOverlay.removeDrawing(id: labelID)
+                }
+            }
+        }
+
+        self.state.onGlassPlatterMoved = { [weak self] platterID, newScreenRect, movedLabels in
+            guard let self else { return }
+            let space = self.commandExecutor.coordinateSpace
+            let scaleX = CGFloat(max(1e-6, space.scaleX))
+            let scaleY = CGFloat(max(1e-6, space.scaleY))
+            let picOrigin = CoordinateResolver.cgPointToFramePixel(newScreenRect.origin, in: space)
+            let picRect = CGRect(
+                x: picOrigin.x,
+                y: picOrigin.y,
+                width: newScreenRect.width / scaleX,
+                height: newScreenRect.height / scaleY
+            )
+            _ = self.drawingOverlay.updatePlatterRect(id: platterID, rect: picRect)
+
+            let picW = CGFloat(max(1.0, space.frameWidth))
+            let picH = CGFloat(max(1.0, space.frameHeight))
+            for moved in movedLabels {
+                let picPoint = CGPoint(
+                    x: CGFloat(moved.x) * picW,
+                    y: CGFloat(moved.y) * picH
+                )
+                if moved.id.lowercased().hasPrefix("ink_text_") {
+                    _ = self.inkLayer.updateTextAnchor(matchingSyncID: moved.id, anchor: picPoint)
+                } else {
+                    _ = self.drawingOverlay.updateLabelOrigin(id: moved.id, origin: picPoint)
+                }
+            }
+        }
+
         wireExecutorDelegates()
         wireAudioCallbacks()
     }
@@ -2455,6 +2496,10 @@ public final class DesktopSession {
     }
 
     // MARK: - Sync Canonical Overlay / Canvas / Ink Models -> AppState HUD
+
+    internal func syncDrawingOverlayToAppStateForTesting() {
+        syncDrawingOverlayToAppState()
+    }
 
     private func syncDrawingOverlayToAppState() {
         let space = commandExecutor.coordinateSpace
