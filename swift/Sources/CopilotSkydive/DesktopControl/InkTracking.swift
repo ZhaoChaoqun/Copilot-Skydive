@@ -46,6 +46,7 @@ public struct InkText: Equatable, Identifiable, Sendable {
     public var fontSize: CGFloat?
     public var backgroundEnabled: Bool
     public var backgroundColor: String?
+    public var explicitBackground: Bool
 
     public init(
         id: UUID = UUID(),
@@ -54,7 +55,8 @@ public struct InkText: Equatable, Identifiable, Sendable {
         color: String? = nil,
         fontSize: CGFloat? = nil,
         backgroundEnabled: Bool = true,
-        backgroundColor: String? = nil
+        backgroundColor: String? = nil,
+        explicitBackground: Bool = false
     ) {
         self.id = id
         self.anchor = anchor
@@ -63,6 +65,7 @@ public struct InkText: Equatable, Identifiable, Sendable {
         self.fontSize = fontSize
         self.backgroundEnabled = backgroundEnabled
         self.backgroundColor = backgroundColor
+        self.explicitBackground = explicitBackground
     }
 }
 
@@ -438,15 +441,19 @@ public final class InkLayer: @unchecked Sendable {
             : "black"
         let backgroundEnabled: Bool
         let backgroundColor: String?
+        let explicitBackground: Bool
         if state.background.isOn {
             backgroundEnabled = true
             backgroundColor = state.background.color ?? defaultPillColor
+            explicitBackground = (state.background.color != nil)
         } else if state.bgExplicitlyOff {
             backgroundEnabled = false
             backgroundColor = nil
+            explicitBackground = false
         } else {
             backgroundEnabled = true
             backgroundColor = defaultPillColor
+            explicitBackground = false
         }
         let entry = InkText(
             anchor: anchor,
@@ -454,7 +461,8 @@ public final class InkLayer: @unchecked Sendable {
             color: cmd.color,
             fontSize: cmd.size.map { CGFloat($0) },
             backgroundEnabled: backgroundEnabled,
-            backgroundColor: backgroundColor
+            backgroundColor: backgroundColor,
+            explicitBackground: explicitBackground
         )
         state.texts.append(entry)
         return "Rendered text1: \(txt)"
@@ -687,5 +695,115 @@ public final class InkLayer: @unchecked Sendable {
             throw DesktopControlError.absoluteCoordinatesOutOfPicture
         }
         return CGPoint(x: pt.x, y: pt.y)
+    }
+}
+
+/// Pure backdrop-luminance sampler & pill contrast resolver for desktop `ink text1` replies.
+/// Samples a small patch extending slightly right/down from the top-left normalized anchor
+/// and resolves crisp pure white/black pill contrast when the model uses default monochrome
+/// text without an explicit `ink bg on <color>` override.
+public enum BackdropContrastResolver {
+    public static let darkBackdropThreshold: Double = 0.35
+
+    private static let monochromeTokens: Set<String> = [
+        "white", "black", "白", "黑", "白色", "黑色"
+    ]
+
+    /// Returns `true` when `color` is `nil`, empty, or a monochrome white/black token
+    /// (preserving chromatic accent colors such as `"cyan"`, `"red"`, `"yellow"`).
+    public static func isMonochromeOrDefaultColor(_ color: String?) -> Bool {
+        guard let raw = color?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return true
+        }
+        return monochromeTokens.contains(raw.lowercased())
+    }
+
+    /// Samples a small patch around top-left `normalizedAnchor` (extending slightly right/down,
+    /// clamped inside image bounds) and returns mean Rec.709 relative luminance in `[0, 1]`.
+    public static func sampleRelativeLuminance(
+        in cgImage: CGImage,
+        normalizedAnchor: CGPoint
+    ) -> Double? {
+        let imgW = cgImage.width
+        let imgH = cgImage.height
+        guard imgW > 0, imgH > 0,
+              normalizedAnchor.x.isFinite, normalizedAnchor.y.isFinite else {
+            return nil
+        }
+
+        let nx = min(1.0, max(0.0, Double(normalizedAnchor.x)))
+        let ny = min(1.0, max(0.0, Double(normalizedAnchor.y)))
+
+        let patchW = min(imgW, max(4, min(120, Int((Double(imgW) * 0.08).rounded()))))
+        let patchH = min(imgH, max(4, min(40, Int((Double(imgH) * 0.04).rounded()))))
+
+        let x0 = max(0, min(imgW - 1, Int((nx * Double(imgW)).rounded(.down))))
+        let y0 = max(0, min(imgH - 1, Int((ny * Double(imgH)).rounded(.down))))
+        let cropW = max(1, min(patchW, imgW - x0))
+        let cropH = max(1, min(patchH, imgH - y0))
+
+        // `CGImage.cropping(to:)` uses upper-left pixel origin, matching normalized top-left anchor.
+        let cropRect = CGRect(x: x0, y: y0, width: cropW, height: cropH)
+        guard let cropped = cgImage.cropping(to: cropRect) else {
+            return nil
+        }
+
+        let sampleW = min(cropW, 16)
+        let sampleH = min(cropH, 8)
+        var pixels = [UInt8](repeating: 0, count: sampleW * sampleH * 4)
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        guard let ctx = CGContext(
+            data: &pixels,
+            width: sampleW,
+            height: sampleH,
+            bitsPerComponent: 8,
+            bytesPerRow: sampleW * 4,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo
+        ) else {
+            return nil
+        }
+        ctx.interpolationQuality = .low
+        ctx.draw(cropped, in: CGRect(x: 0, y: 0, width: sampleW, height: sampleH))
+
+        let pixelCount = sampleW * sampleH
+        guard pixelCount > 0 else { return nil }
+        var sum = 0.0
+        for i in 0..<pixelCount {
+            let offset = i * 4
+            let r = Double(pixels[offset]) / 255.0
+            let g = Double(pixels[offset + 1]) / 255.0
+            let b = Double(pixels[offset + 2]) / 255.0
+            sum += 0.2126 * r + 0.7152 * g + 0.0722 * b
+        }
+        return min(1.0, max(0.0, sum / Double(pixelCount)))
+    }
+
+    /// Resolves `(color, backgroundColor)` for a desktop `ink text1` entry using backdrop luminance
+    /// fallback when `backgroundEnabled == true`, no explicit `ink bg on` override was active,
+    /// `targetCanvasPresent == false`, the text color is monochrome/default, and a backdrop frame exists.
+    public static func resolvePillContrast(
+        entryColor: String?,
+        entryBackgroundColor: String?,
+        backgroundEnabled: Bool,
+        explicitBackground: Bool,
+        targetCanvasPresent: Bool,
+        backdropImage: CGImage?,
+        normalizedAnchor: CGPoint
+    ) -> (color: String?, backgroundColor: String?) {
+        guard backgroundEnabled,
+              !explicitBackground,
+              !targetCanvasPresent,
+              isMonochromeOrDefaultColor(entryColor),
+              let backdropImage,
+              let luma = sampleRelativeLuminance(in: backdropImage, normalizedAnchor: normalizedAnchor) else {
+            return (entryColor, entryBackgroundColor)
+        }
+        if luma < darkBackdropThreshold {
+            return (color: "black", backgroundColor: "white")
+        } else {
+            return (color: "white", backgroundColor: "black")
+        }
     }
 }

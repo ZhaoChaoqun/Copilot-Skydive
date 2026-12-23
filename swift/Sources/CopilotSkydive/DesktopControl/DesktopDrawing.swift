@@ -122,19 +122,22 @@ public struct DesktopDrawingTextStyle: Equatable, Sendable {
     public let fontName: String?
     public let emphasized: Bool
     public let colorName: String?
+    public let hasExplicitPixelSize: Bool
 
     public init(
         styleName: String? = nil,
         fontSize: CGFloat = 17.0,
         fontName: String? = nil,
         emphasized: Bool = false,
-        colorName: String? = nil
+        colorName: String? = nil,
+        hasExplicitPixelSize: Bool = false
     ) {
         self.styleName = styleName
         self.fontSize = fontSize
         self.fontName = fontName
         self.emphasized = emphasized
         self.colorName = colorName
+        self.hasExplicitPixelSize = hasExplicitPixelSize
     }
 }
 

@@ -251,7 +251,8 @@ final class LiveAuditFixesTests: XCTestCase {
 
         let inkText = try XCTUnwrap(state.floatingLabels.first(where: { $0.id.hasPrefix("ink_text_") }))
         XCTAssertEqual(inkText.text, "画布笔记")
-        XCTAssertEqual(inkText.fontSize, 26.0, accuracy: 0.5)
+        // Picture 1280x800 -> screen 1920x1200 (ptScale = 1.5): 26px -> 39pt
+        XCTAssertEqual(inkText.fontSize, 39.0, accuracy: 0.5)
         XCTAssertEqual(inkText.canvasID, "sketch")
         XCTAssertEqual(inkText.backing, .dark)
         XCTAssertEqual(inkText.backgroundColor, "white")
@@ -747,15 +748,16 @@ final class LiveAuditFixesTests: XCTestCase {
         }
         XCTAssertTrue(synced)
 
+        // Picture 1280x800 -> screen 1512x982 => ptScale = (1.18125 + 1.2275) * 0.5 = 1.204375
         let defaultPill = try XCTUnwrap(state.floatingLabels.first(where: { $0.text == "Default Pill" }))
         XCTAssertEqual(defaultPill.backing, .dark)
         XCTAssertEqual(defaultPill.backgroundColor, "black")
-        XCTAssertEqual(defaultPill.fontSize, 24.0, accuracy: 0.5)
+        XCTAssertEqual(defaultPill.fontSize, 29.0, accuracy: 0.5)
 
         let bigBlue = try XCTUnwrap(state.floatingLabels.first(where: { $0.text == "Big Blue" }))
         XCTAssertEqual(bigBlue.backing, .dark)
         XCTAssertEqual(bigBlue.backgroundColor, "blue")
-        XCTAssertEqual(bigBlue.fontSize, 48.0, accuracy: 0.5)
+        XCTAssertEqual(bigBlue.fontSize, 58.0, accuracy: 0.5)
 
         let borderless = try XCTUnwrap(state.floatingLabels.first(where: { $0.text == "Borderless" }))
         XCTAssertEqual(borderless.backing, .off)
@@ -778,7 +780,7 @@ final class LiveAuditFixesTests: XCTestCase {
             }
         }
         XCTAssertTrue(replaced, "clear followed by ink text1 must replace prior labels without stacking")
-        XCTAssertEqual(state.floatingLabels[0].fontSize, 96.0, accuracy: 0.5)
+        XCTAssertEqual(state.floatingLabels[0].fontSize, 116.0, accuracy: 0.5)
         XCTAssertEqual(state.floatingLabels[0].backing, .dark)
         XCTAssertEqual(state.floatingLabels[0].backgroundColor, "black")
     }
@@ -1019,5 +1021,569 @@ final class LiveAuditFixesTests: XCTestCase {
         XCTAssertEqual(centeredBounds.midX, 640.0, accuracy: 0.5, "Centered label must remain centered horizontally")
         XCTAssertEqual(centeredBounds.midY, 400.0, accuracy: 0.5, "Centered label must remain centered vertically")
         XCTAssertTrue(display.contains(centeredBounds))
+    }
+
+    // MARK: - 6. Picture-px -> Screen-pt Scaling, Backdrop Luminance Auto-Pill & Voice Modality
+
+    private func makeSolidImage(
+        width: Int = 160,
+        height: Int = 100,
+        r: CGFloat,
+        g: CGFloat,
+        b: CGFloat
+    ) throws -> CGImage {
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            throw NSError(domain: "LiveAuditFixesTests", code: 2)
+        }
+        ctx.setFillColor(red: r, green: g, blue: b, alpha: 1.0)
+        ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        guard let img = ctx.makeImage() else {
+            throw NSError(domain: "LiveAuditFixesTests", code: 3)
+        }
+        return img
+    }
+
+    private func makeSplitTopLightBottomDarkImage(width: Int = 200, height: Int = 100) throws -> CGImage {
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            throw NSError(domain: "LiveAuditFixesTests", code: 4)
+        }
+        // CGContext has bottom-left origin: y=[0, height/2) is bottom half (dark), y=[height/2, height) is top half (light).
+        ctx.setFillColor(red: 0.0, green: 0.0, blue: 0.0, alpha: 1.0)
+        ctx.fill(CGRect(x: 0, y: 0, width: width, height: height / 2))
+        ctx.setFillColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 1.0)
+        ctx.fill(CGRect(x: 0, y: height / 2, width: width, height: height / 2))
+        guard let img = ctx.makeImage() else {
+            throw NSError(domain: "LiveAuditFixesTests", code: 5)
+        }
+        return img
+    }
+
+    private func makeFrame(
+        cgImage: CGImage,
+        imageWidth: Int = 1280,
+        imageHeight: Int = 831,
+        screenWidth: Double = 1512,
+        screenHeight: Double = 982
+    ) -> CapturedFrame {
+        let geometry = DisplayGeometry(
+            displayID: 1,
+            originX: 0,
+            originY: 0,
+            screenWidth: screenWidth,
+            screenHeight: screenHeight,
+            imageWidth: imageWidth,
+            imageHeight: imageHeight,
+            backingScaleFactor: 2.0
+        )
+        return CapturedFrame(
+            cgImage: cgImage,
+            jpegData: Data([0xFF, 0xD8, 0x42, 0xFF, 0xD9]),
+            geometry: geometry,
+            thumbnail: [UInt8](repeating: 0x42, count: 640),
+            capturedAt: CFAbsoluteTimeGetCurrent()
+        )
+    }
+
+    @MainActor
+    func testInkText1AndExplicitLabelSizeScalePicturePixelsToScreenPointsWhilePreservingNamedStyles() async throws {
+        // 1. System prompt default baseline is 20pt converted to picture pixels across densities.
+        let mbpPrompt = SkydiveSystemPrompt.buildSessionPrompt(
+            config: SkydiveSystemPrompt.SessionConfiguration(
+                displayPointsPerPixel: 1512.0 / 1280.0,
+                pictureWidth: 1280,
+                pictureHeight: 831
+            )
+        )
+        XCTAssertTrue(mbpPrompt.contains("Default text1 SIZE=17px"), "20pt at 1.18125 pt/px should yield 17px")
+
+        let external4KPrompt = SkydiveSystemPrompt.buildSessionPrompt(
+            config: SkydiveSystemPrompt.SessionConfiguration(
+                displayPointsPerPixel: 2.0,
+                pictureWidth: 1280,
+                pictureHeight: 720
+            )
+        )
+        XCTAssertTrue(external4KPrompt.contains("Default text1 SIZE=10px"), "20pt at 2.0 pt/px should yield 10px")
+
+        // 2. DesktopSession scales `ink text1` and explicit numeric `label size N` from picture px -> screen pt,
+        //    while keeping named Apple typography `style` presets in native screen points.
+        let state = AppState()
+        let cfg = EnvConfig(values: [:])
+        let session = DesktopSession(
+            state: state,
+            config: cfg,
+            realtime: StubTransport(),
+            audio: AudioCaptureEngine(),
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+            actionGate: ActionGate(),
+            audioStartHook: {},
+            postActionSleepHook: { _ in }
+        )
+        // 1280x720 picture -> 2560x1440 screen => ptScale = 2.0
+        session.commandExecutor.updateCoordinateSpace(
+            DisplayCoordinateSpace(
+                frameWidth: 1280,
+                frameHeight: 720,
+                screenBounds: CGRect(x: 0, y: 0, width: 2560, height: 1440)
+            )
+        )
+        let bounds = DesktopCommandSyntax.PictureBounds(width: 1280, height: 720)
+
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("ink text1 white 10 300,200:Scaled Ink", pictureBounds: bounds)
+        )
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("label 300,280 white size 12 id num_lbl : Numeric Size", pictureBounds: bounds)
+        )
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("label 300,360 white style title2 id styled_lbl : Native Style", pictureBounds: bounds)
+        )
+
+        let synced = await waitUntil {
+            await MainActor.run {
+                state.floatingLabels.contains(where: { $0.text == "Scaled Ink" })
+                    && state.floatingLabels.contains(where: { $0.id == "num_lbl" })
+                    && state.floatingLabels.contains(where: { $0.id == "styled_lbl" })
+            }
+        }
+        XCTAssertTrue(synced)
+
+        let inkLabel = try XCTUnwrap(state.floatingLabels.first(where: { $0.text == "Scaled Ink" }))
+        XCTAssertEqual(inkLabel.fontSize, 20.0, accuracy: 0.5, "10px picture size * 2.0 pt/px = 20pt")
+
+        let numericLabel = try XCTUnwrap(state.floatingLabels.first(where: { $0.id == "num_lbl" }))
+        XCTAssertEqual(numericLabel.fontSize, 24.0, accuracy: 0.5, "12px explicit label size * 2.0 pt/px = 24pt")
+
+        let styledLabel = try XCTUnwrap(state.floatingLabels.first(where: { $0.id == "styled_lbl" }))
+        let expectedTitle2Pts = try XCTUnwrap(DrawingLabelLayer.spec(for: "title2")?.points)
+        XCTAssertEqual(styledLabel.fontSize, expectedTitle2Pts, accuracy: 0.5, "Named Apple style preset must remain in native screen points (unscaled by ptScale=2.0)")
+    }
+
+    @MainActor
+    func testBareLabelWithoutStyleOrSizeRemainsNative17PtWhileExplicitSizeScalesByPtScale() async throws {
+        let state = AppState()
+        let cfg = EnvConfig(values: [:])
+        let session = DesktopSession(
+            state: state,
+            config: cfg,
+            realtime: StubTransport(),
+            audio: AudioCaptureEngine(),
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+            actionGate: ActionGate(),
+            audioStartHook: {},
+            postActionSleepHook: { _ in }
+        )
+        // 1280x720 picture -> 2560x1440 screen => ptScale = 2.0
+        session.commandExecutor.updateCoordinateSpace(
+            DisplayCoordinateSpace(
+                frameWidth: 1280,
+                frameHeight: 720,
+                screenBounds: CGRect(x: 0, y: 0, width: 2560, height: 1440)
+            )
+        )
+        let bounds = DesktopCommandSyntax.PictureBounds(width: 1280, height: 720)
+
+        // 1. Bare `label` with neither `style` nor `size` must NOT be multiplied by ptScale (stays native 17pt, not 34pt).
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("label 300,200 white id bare_lbl : Hello", pictureBounds: bounds)
+        )
+        // 2. Explicit numeric `size 14` scales from picture px to screen pt: 14 * 2.0 = 28pt.
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("label 300,280 white size 14 id scaled_lbl : Scaled", pictureBounds: bounds)
+        )
+        // 3. Named Apple style presets remain in native screen points (title1=22pt, title2=17pt).
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("label 300,360 white style title1 id title1_lbl : Title1", pictureBounds: bounds)
+        )
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("label 300,440 white style title2 id title2_lbl : Title2", pictureBounds: bounds)
+        )
+
+        let synced = await waitUntil {
+            await MainActor.run {
+                state.floatingLabels.contains(where: { $0.id == "bare_lbl" })
+                    && state.floatingLabels.contains(where: { $0.id == "scaled_lbl" })
+                    && state.floatingLabels.contains(where: { $0.id == "title1_lbl" })
+                    && state.floatingLabels.contains(where: { $0.id == "title2_lbl" })
+            }
+        }
+        XCTAssertTrue(synced)
+
+        let drawings = session.drawingOverlay.allDrawings(for: .desktop)
+        XCTAssertEqual(drawings.first(where: { $0.id == "bare_lbl" })?.textStyle?.hasExplicitPixelSize, false)
+        XCTAssertEqual(drawings.first(where: { $0.id == "scaled_lbl" })?.textStyle?.hasExplicitPixelSize, true)
+        XCTAssertEqual(drawings.first(where: { $0.id == "title1_lbl" })?.textStyle?.hasExplicitPixelSize, false)
+        XCTAssertEqual(drawings.first(where: { $0.id == "title2_lbl" })?.textStyle?.hasExplicitPixelSize, false)
+
+        let bareLabel = try XCTUnwrap(state.floatingLabels.first(where: { $0.id == "bare_lbl" }))
+        XCTAssertEqual(bareLabel.fontSize, 17.0, accuracy: 0.5, "Bare default label must stay native 17pt on ptScale=2.0 display (not 34pt)")
+
+        let scaledLabel = try XCTUnwrap(state.floatingLabels.first(where: { $0.id == "scaled_lbl" }))
+        XCTAssertEqual(scaledLabel.fontSize, 28.0, accuracy: 0.5, "Explicit numeric size 14px * 2.0 pt/px = 28pt")
+
+        let title1Label = try XCTUnwrap(state.floatingLabels.first(where: { $0.id == "title1_lbl" }))
+        let expectedTitle1Pts = try XCTUnwrap(DrawingLabelLayer.spec(for: "title1")?.points)
+        XCTAssertEqual(title1Label.fontSize, expectedTitle1Pts, accuracy: 0.5)
+
+        let title2Label = try XCTUnwrap(state.floatingLabels.first(where: { $0.id == "title2_lbl" }))
+        let expectedTitle2Pts = try XCTUnwrap(DrawingLabelLayer.spec(for: "title2")?.points)
+        XCTAssertEqual(title2Label.fontSize, expectedTitle2Pts, accuracy: 0.5)
+    }
+
+    func testBackdropContrastResolverSamplesLuminanceWithTopLeftOriginAndEdgeClamping() throws {
+        let darkImg = try makeSolidImage(r: 0.0, g: 0.0, b: 0.0)
+        let lightImg = try makeSolidImage(r: 1.0, g: 1.0, b: 1.0)
+        let splitImg = try makeSplitTopLightBottomDarkImage()
+
+        let darkLuma = try XCTUnwrap(BackdropContrastResolver.sampleRelativeLuminance(in: darkImg, normalizedAnchor: CGPoint(x: 0.3, y: 0.3)))
+        let lightLuma = try XCTUnwrap(BackdropContrastResolver.sampleRelativeLuminance(in: lightImg, normalizedAnchor: CGPoint(x: 0.3, y: 0.3)))
+        XCTAssertEqual(darkLuma, 0.0, accuracy: 0.01)
+        XCTAssertEqual(lightLuma, 1.0, accuracy: 0.01)
+
+        // Top-left origin check: top half (y=0.1) is white (~1.0), bottom half (y=0.7) is black (~0.0)
+        let topLuma = try XCTUnwrap(BackdropContrastResolver.sampleRelativeLuminance(in: splitImg, normalizedAnchor: CGPoint(x: 0.2, y: 0.1)))
+        let bottomLuma = try XCTUnwrap(BackdropContrastResolver.sampleRelativeLuminance(in: splitImg, normalizedAnchor: CGPoint(x: 0.2, y: 0.7)))
+        XCTAssertGreaterThan(topLuma, 0.95)
+        XCTAssertLessThan(bottomLuma, 0.05)
+
+        // Edge-clamped anchor near bottom-right corner must remain valid without crashing or returning nil
+        let edgeLuma = try XCTUnwrap(BackdropContrastResolver.sampleRelativeLuminance(in: splitImg, normalizedAnchor: CGPoint(x: 0.995, y: 0.995)))
+        XCTAssertLessThan(edgeLuma, 0.05)
+
+        // Monochrome vs chromatic detection
+        XCTAssertTrue(BackdropContrastResolver.isMonochromeOrDefaultColor(nil))
+        XCTAssertTrue(BackdropContrastResolver.isMonochromeOrDefaultColor("white"))
+        XCTAssertTrue(BackdropContrastResolver.isMonochromeOrDefaultColor("BLACK"))
+        XCTAssertTrue(BackdropContrastResolver.isMonochromeOrDefaultColor("白色"))
+        XCTAssertTrue(BackdropContrastResolver.isMonochromeOrDefaultColor("黑"))
+        XCTAssertFalse(BackdropContrastResolver.isMonochromeOrDefaultColor("cyan"))
+        XCTAssertFalse(BackdropContrastResolver.isMonochromeOrDefaultColor("red"))
+        XCTAssertFalse(BackdropContrastResolver.isMonochromeOrDefaultColor("yellow"))
+    }
+
+    @MainActor
+    func testDesktopSessionAutoContrastInkText1OverDarkAndLightBackdropsPreservesAccentsAndExplicitBg() async throws {
+        // Tier-1 prompt guides backdrop contrast matching
+        let prompt = SkydiveSystemPrompt.buildSessionPrompt(
+            config: SkydiveSystemPrompt.SessionConfiguration(commandFormat: .reply)
+        )
+        XCTAssertTrue(prompt.contains("ink text1 black"))
+        XCTAssertTrue(prompt.contains("ink text1 white"))
+
+        let state = AppState()
+        let cfg = EnvConfig(values: [:])
+        let session = DesktopSession(
+            state: state,
+            config: cfg,
+            realtime: StubTransport(),
+            audio: AudioCaptureEngine(),
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+            actionGate: ActionGate(),
+            audioStartHook: {},
+            postActionSleepHook: { _ in }
+        )
+        let splitFrame = makeFrame(
+            cgImage: try makeSplitTopLightBottomDarkImage(width: 200, height: 100),
+            imageWidth: 1280,
+            imageHeight: 800,
+            screenWidth: 1280,
+            screenHeight: 800
+        )
+        session.commandExecutor.updateCoordinateSpace(DisplayCoordinateSpace(geometry: splitFrame.geometry))
+        session.setLatestFrameForTesting(splitFrame)
+        let bounds = DesktopCommandSyntax.PictureBounds(width: 1280, height: 800)
+
+        // 1. Dark bottom half (y=600 -> normY=0.75, luma < 0.35): default monochrome white flips to white pill + black text
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("ink text1 white 20 200,600:Over Dark", pictureBounds: bounds)
+        )
+        // 2. Light top half (y=100 -> normY=0.125, luma >= 0.35): monochrome black flips to black pill + white text
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("ink text1 black 20 200,100:Over Light", pictureBounds: bounds)
+        )
+        // 3. Chromatic accent color (`cyan`) over dark half is preserved untouched
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("ink text1 cyan 20 500,600:Accent Cyan", pictureBounds: bounds)
+        )
+        // 4. Explicit `ink bg on blue` overrides backdrop luminance fallback (even after subsequent `ink bg off`)
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("ink bg on blue", pictureBounds: bounds)
+        )
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("ink text1 white 20 800,600:Explicit Blue", pictureBounds: bounds)
+        )
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("ink bg off", pictureBounds: bounds)
+        )
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("ink text1 white 20 800,100:Borderless White", pictureBounds: bounds)
+        )
+
+        let synced = await waitUntil {
+            await MainActor.run {
+                state.floatingLabels.contains(where: { $0.text == "Over Dark" })
+                    && state.floatingLabels.contains(where: { $0.text == "Over Light" })
+                    && state.floatingLabels.contains(where: { $0.text == "Accent Cyan" })
+                    && state.floatingLabels.contains(where: { $0.text == "Explicit Blue" })
+                    && state.floatingLabels.contains(where: { $0.text == "Borderless White" })
+            }
+        }
+        XCTAssertTrue(synced)
+
+        let overDark = try XCTUnwrap(state.floatingLabels.first(where: { $0.text == "Over Dark" }))
+        XCTAssertEqual(overDark.color, "black")
+        XCTAssertEqual(overDark.backgroundColor, "white")
+        XCTAssertEqual(overDark.backing, .dark)
+
+        let overLight = try XCTUnwrap(state.floatingLabels.first(where: { $0.text == "Over Light" }))
+        XCTAssertEqual(overLight.color, "white")
+        XCTAssertEqual(overLight.backgroundColor, "black")
+        XCTAssertEqual(overLight.backing, .dark)
+
+        let accentCyan = try XCTUnwrap(state.floatingLabels.first(where: { $0.text == "Accent Cyan" }))
+        XCTAssertEqual(accentCyan.color, "cyan")
+        XCTAssertEqual(accentCyan.backgroundColor, "black")
+
+        let explicitBlue = try XCTUnwrap(state.floatingLabels.first(where: { $0.text == "Explicit Blue" }))
+        XCTAssertEqual(explicitBlue.color, "white")
+        XCTAssertEqual(explicitBlue.backgroundColor, "blue")
+        XCTAssertEqual(explicitBlue.backing, .dark)
+
+        let borderless = try XCTUnwrap(state.floatingLabels.first(where: { $0.text == "Borderless White" }))
+        XCTAssertEqual(borderless.backing, .off)
+        XCTAssertNil(borderless.backgroundColor)
+    }
+
+    @MainActor
+    func testBareInkBgOnKeepsAutoContrastEnabledWhileExplicitBgColorLocksTint() async throws {
+        let state = AppState()
+        let cfg = EnvConfig(values: [:])
+        let session = DesktopSession(
+            state: state,
+            config: cfg,
+            realtime: StubTransport(),
+            audio: AudioCaptureEngine(),
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+            actionGate: ActionGate(),
+            audioStartHook: {},
+            postActionSleepHook: { _ in }
+        )
+        let darkFrame = makeFrame(
+            cgImage: try makeSolidImage(r: 0.0, g: 0.0, b: 0.0),
+            imageWidth: 1280,
+            imageHeight: 800,
+            screenWidth: 1280,
+            screenHeight: 800
+        )
+        session.commandExecutor.updateCoordinateSpace(DisplayCoordinateSpace(geometry: darkFrame.geometry))
+        session.setLatestFrameForTesting(darkFrame)
+        let bounds = DesktopCommandSyntax.PictureBounds(width: 1280, height: 800)
+
+        // Turn pill backing off, then re-enable with bare `ink bg on` (no color argument).
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("ink bg off", pictureBounds: bounds)
+        )
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("ink bg on", pictureBounds: bounds)
+        )
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("ink text1 white 14 200,120:Auto", pictureBounds: bounds)
+        )
+
+        // Now explicitly specify a background color with `ink bg on red`.
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("ink bg on red", pictureBounds: bounds)
+        )
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("ink text1 white 14 200,200:Red Pill", pictureBounds: bounds)
+        )
+
+        let synced = await waitUntil {
+            await MainActor.run {
+                state.floatingLabels.contains(where: { $0.text == "Auto" })
+                    && state.floatingLabels.contains(where: { $0.text == "Red Pill" })
+            }
+        }
+        XCTAssertTrue(synced)
+
+        let autoEntry = try XCTUnwrap(session.inkLayer.texts.first(where: { $0.text == "Auto" }))
+        XCTAssertFalse(autoEntry.explicitBackground, "Bare `ink bg on` must not set explicitBackground=true")
+        let autoLabel = try XCTUnwrap(state.floatingLabels.first(where: { $0.text == "Auto" }))
+        XCTAssertEqual(autoLabel.color, "black", "Auto-contrast over dark backdrop must resolve to black text on white pill")
+        XCTAssertEqual(autoLabel.backgroundColor, "white")
+        XCTAssertEqual(autoLabel.backing, .dark)
+
+        let redEntry = try XCTUnwrap(session.inkLayer.texts.first(where: { $0.text == "Red Pill" }))
+        XCTAssertTrue(redEntry.explicitBackground, "`ink bg on red` must set explicitBackground=true")
+        let redLabel = try XCTUnwrap(state.floatingLabels.first(where: { $0.text == "Red Pill" }))
+        XCTAssertEqual(redLabel.color, "white")
+        XCTAssertEqual(redLabel.backgroundColor, "red")
+        XCTAssertEqual(redLabel.backing, .dark)
+    }
+
+    @MainActor
+    func testHistoricalInkText1PillContrastIsCachedAcrossLaterBackdropFrameChanges() async throws {
+        let state = AppState()
+        let cfg = EnvConfig(values: [:])
+        let session = DesktopSession(
+            state: state,
+            config: cfg,
+            realtime: StubTransport(),
+            audio: AudioCaptureEngine(),
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+            actionGate: ActionGate(),
+            audioStartHook: {},
+            postActionSleepHook: { _ in }
+        )
+        let darkFrame = makeFrame(
+            cgImage: try makeSolidImage(r: 0.0, g: 0.0, b: 0.0),
+            imageWidth: 1280,
+            imageHeight: 800,
+            screenWidth: 1280,
+            screenHeight: 800
+        )
+        let lightFrame = makeFrame(
+            cgImage: try makeSolidImage(r: 1.0, g: 1.0, b: 1.0),
+            imageWidth: 1280,
+            imageHeight: 800,
+            screenWidth: 1280,
+            screenHeight: 800
+        )
+        session.commandExecutor.updateCoordinateSpace(DisplayCoordinateSpace(geometry: darkFrame.geometry))
+        session.setLatestFrameForTesting(darkFrame)
+        let bounds = DesktopCommandSyntax.PictureBounds(width: 1280, height: 800)
+
+        // 1. Create first `ink text1` over a dark (#000000) frame -> resolves to white pill with black text.
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("ink text1 white 16 200,120:First Pill", pictureBounds: bounds)
+        )
+        let firstSynced = await waitUntil {
+            await MainActor.run {
+                state.floatingLabels.contains(where: { $0.text == "First Pill" })
+            }
+        }
+        XCTAssertTrue(firstSynced)
+        let initialFirst = try XCTUnwrap(state.floatingLabels.first(where: { $0.text == "First Pill" }))
+        XCTAssertEqual(initialFirst.backgroundColor, "white")
+        XCTAssertEqual(initialFirst.color, "black")
+
+        // 2. Switch backdrop to a pure white (#FFFFFF) frame and add a second `ink text1` (triggers resync).
+        session.setLatestFrameForTesting(lightFrame)
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("ink text1 black 16 200,220:Second Pill", pictureBounds: bounds)
+        )
+        let secondSynced = await waitUntil {
+            await MainActor.run {
+                state.floatingLabels.contains(where: { $0.text == "Second Pill" })
+            }
+        }
+        XCTAssertTrue(secondSynced)
+
+        // First pill must retain its cached white pill contrast (never flip on subsequent frames).
+        let persistedFirst = try XCTUnwrap(state.floatingLabels.first(where: { $0.text == "First Pill" }))
+        XCTAssertEqual(persistedFirst.backgroundColor, "white", "Historical ink text1 pill must not flip when later frames change brightness")
+        XCTAssertEqual(persistedFirst.color, "black")
+
+        // Second pill resolves against the new light backdrop to black pill with white text.
+        let secondPill = try XCTUnwrap(state.floatingLabels.first(where: { $0.text == "Second Pill" }))
+        XCTAssertEqual(secondPill.backgroundColor, "black")
+        XCTAssertEqual(secondPill.color, "white")
+    }
+
+    @MainActor
+    func testVoiceAndTextInputModalityAwarenessInSessionPromptAndTurnHeaders() async throws {
+        // 1. Session prompt explains voice modality + visual-only replies
+        let prompt = SkydiveSystemPrompt.buildSessionPrompt(
+            config: SkydiveSystemPrompt.SessionConfiguration(commandFormat: .reply)
+        )
+        XCTAssertTrue(prompt.contains("Input: voice"))
+        XCTAssertTrue(prompt.contains("microphone"))
+        XCTAssertTrue(prompt.contains("no TTS"))
+
+        // 2. TurnState & buildTurnHeader emit exact Input lines
+        var voiceState = SkydiveSystemPrompt.TurnState(
+            dateString: "2026-12-23",
+            timeString: "17:00:00",
+            monotonicSeconds: 10.0,
+            frameTimestampSeconds: 9.9
+        )
+        XCTAssertNil(voiceState.inputSource)
+        XCTAssertFalse(SkydiveSystemPrompt.buildTurnHeader(voiceState).contains("Input:"))
+
+        voiceState.inputSource = "voice"
+        XCTAssertTrue(
+            SkydiveSystemPrompt.buildTurnHeader(voiceState).contains("Input: voice (live microphone transcript)")
+        )
+
+        var textState = voiceState
+        textState.inputSource = "text"
+        let textHeader = SkydiveSystemPrompt.buildTurnHeader(textState)
+        XCTAssertTrue(textHeader.contains("Input: text"))
+        XCTAssertFalse(textHeader.contains("live microphone transcript"))
+
+        // 3. DesktopSession threads `source` end-to-end for both text and voice turns (+ continuation)
+        let frame = try makeFrame()
+        let transport = StubTransport()
+        let cfg = EnvConfig(values: [:])
+        var env = DesktopEnvironment.live
+        env.captureFrame = { _ in frame }
+        env.postActionSleep = { _ in }
+        env.pressKeysAction = { _, _ in true }
+
+        let session = DesktopSession(
+            state: AppState(),
+            config: cfg,
+            realtime: transport,
+            audio: AudioCaptureEngine(),
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+            actionGate: ActionGate(),
+            environment: env
+        )
+
+        // Text turn
+        session.submitTextPrompt("帮我看一下屏幕")
+        let textSent = await waitUntil { await transport.sentBatches.count == 1 }
+        XCTAssertTrue(textSent)
+        let firstBatch = await transport.sentBatches[0].text
+        XCTAssertTrue(firstBatch.contains("Input: text"), "Text prompt must emit 'Input: text' header")
+
+        // Voice turn via final microphone transcript + continuation turn
+        session.dispatchEventForTesting(.userTranscript("你能听到我说话吗", isFinal: true))
+        let voiceSent = await waitUntil { await transport.sentBatches.count == 2 }
+        XCTAssertTrue(voiceSent)
+        let secondBatch = await transport.sentBatches[1].text
+        XCTAssertTrue(
+            secondBatch.contains("Input: voice (live microphone transcript)"),
+            "Voice transcript turn must emit 'Input: voice (live microphone transcript)' header"
+        )
+
+        // Trigger a continuation within the voice turn and verify modality persists
+        session.dispatchEventForTesting(.assistantTextDelta("press enter\n"))
+        session.dispatchEventForTesting(.responseDone)
+        let contSent = await waitUntil { await transport.sentBatches.count == 3 }
+        XCTAssertTrue(contSent)
+        let thirdBatch = await transport.sentBatches[2].text
+        XCTAssertTrue(
+            thirdBatch.contains("Input: voice (live microphone transcript)"),
+            "Continuation within a voice turn must preserve 'Input: voice (live microphone transcript)'"
+        )
     }
 }
