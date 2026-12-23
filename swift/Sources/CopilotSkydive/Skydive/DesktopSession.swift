@@ -507,6 +507,7 @@ public final class DesktopSession {
     private var latestFrame: CapturedFrame?
     private var latestBackdropImage: CGImage?
     private var resolvedInkTextContrastByID: [UUID: (color: String?, backgroundColor: String?)] = [:]
+    private var resolvedNarrationUsesLightPillByRevision: [UInt64: Bool] = [:]
     internal private(set) var prewarmedFrame: CapturedFrame?
     private var currentTurnInputSource: String?
     private var pendingDisplayNotices: [String] = []
@@ -1271,6 +1272,7 @@ public final class DesktopSession {
         latestFrame = nil
         latestBackdropImage = nil
         resolvedInkTextContrastByID.removeAll()
+        resolvedNarrationUsesLightPillByRevision.removeAll()
         prewarmedFrame = nil
         currentTurnInputSource = nil
         lastCapturedGeometry = nil
@@ -1660,8 +1662,28 @@ public final class DesktopSession {
         if !trimmedLine.isEmpty {
             replyState.proseLines.append(line)
             latestAssistantReply = replyState.proseLines.joined(separator: "\n")
-            state.publishProseNarration(trimmedLine, isStreaming: true)
+            publishProseNarrationWithBackdropContrast(trimmedLine, isStreaming: true)
         }
+    }
+
+    private func publishProseNarrationWithBackdropContrast(_ text: String, isStreaming: Bool) {
+        let nextRevision = state.streamingAnswerRevision &+ 1
+        let usesLightPill = resolveNarrationUsesLightPill(forRevision: nextRevision)
+        state.publishProseNarration(text, isStreaming: isStreaming, usesLightPill: usesLightPill)
+    }
+
+    private func resolveNarrationUsesLightPill(forRevision revision: UInt64) -> Bool {
+        if let cached = resolvedNarrationUsesLightPillByRevision[revision] {
+            return cached
+        }
+        let usesLightPill = BackdropContrastResolver.resolveNarrationUsesLightPill(
+            backdropImage: latestBackdropImage
+        )
+        if resolvedNarrationUsesLightPillByRevision.count >= 64 {
+            resolvedNarrationUsesLightPillByRevision.removeAll(keepingCapacity: true)
+        }
+        resolvedNarrationUsesLightPillByRevision[revision] = usesLightPill
+        return usesLightPill
     }
 
     private func applyVFSPatchBlock(_ patchText: String) {
@@ -2308,7 +2330,7 @@ public final class DesktopSession {
                 let existing = self.latestAssistantReply.trimmingCharacters(in: .whitespacesAndNewlines)
                 let combined = existing.isEmpty ? notice : "\(existing)\n\n\(notice)"
                 self.latestAssistantReply = combined
-                self.state.publishProseNarration(combined, isStreaming: false)
+                self.publishProseNarrationWithBackdropContrast(combined, isStreaming: false)
                 self.completeActiveTurn(statusOverride: "已连续执行 \(self.completedModelTurns) 轮并暂停")
             } else {
                 self.completeActiveTurn()

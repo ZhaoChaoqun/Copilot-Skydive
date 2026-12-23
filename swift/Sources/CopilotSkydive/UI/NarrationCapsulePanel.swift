@@ -144,6 +144,48 @@ public enum NarrationCapsuleLayout {
     }
 }
 
+/// Pure, unit-testable high-contrast monochrome palette for the Bottom Narration Capsule & hover close button,
+/// matching `ink text1` auto-contrast 1:1 across dark (`luma < 0.35`) and light (`luma >= 0.35`) backdrops.
+public struct NarrationCapsuleAppearance: Equatable, Sendable {
+    public let usesLightPill: Bool
+    public let textColor: Color
+    public let pillFillColor: Color
+    public let dotHoleColor: Color
+    public let closeButtonFill: Color
+    public let closeButtonHoverFill: Color
+    public let closeButtonBorder: Color
+    public let closeButtonHoverBorder: Color
+    public let closeButtonIconColor: Color
+
+    public static func resolve(usesLightPill: Bool) -> NarrationCapsuleAppearance {
+        if usesLightPill {
+            return NarrationCapsuleAppearance(
+                usesLightPill: true,
+                textColor: .black,
+                pillFillColor: .white,
+                dotHoleColor: .black,
+                closeButtonFill: Color.white.opacity(0.92),
+                closeButtonHoverFill: Color.white.opacity(0.98),
+                closeButtonBorder: Color.black.opacity(0.22),
+                closeButtonHoverBorder: Color.black.opacity(0.38),
+                closeButtonIconColor: Color.black.opacity(0.88)
+            )
+        } else {
+            return NarrationCapsuleAppearance(
+                usesLightPill: false,
+                textColor: .white,
+                pillFillColor: .black,
+                dotHoleColor: .white,
+                closeButtonFill: Color.black.opacity(0.84),
+                closeButtonHoverFill: Color.black.opacity(0.94),
+                closeButtonBorder: Color.white.opacity(0.30),
+                closeButtonHoverBorder: Color.white.opacity(0.48),
+                closeButtonIconColor: Color.white.opacity(0.94)
+            )
+        }
+    }
+}
+
 @MainActor
 private final class NarrationCapsuleViewModel: ObservableObject {
     @Published var text: String = ""
@@ -152,13 +194,14 @@ private final class NarrationCapsuleViewModel: ObservableObject {
     @Published var activeExitKind: NarrationExitKind? = nil
     @Published var activeExitStartTime: TimeInterval? = nil
     @Published var maxTextWidth: CGFloat = 648.0
+    @Published var usesLightPill: Bool = false
     let policy: NarrationAutoDismissPolicy
 
     init(policy: NarrationAutoDismissPolicy) {
         self.policy = policy
     }
 
-    func apply(machine: NarrationCapsuleStateMachine, maxTextWidth: CGFloat) {
+    func apply(machine: NarrationCapsuleStateMachine, maxTextWidth: CGFloat, usesLightPill: Bool) {
         let nextText = machine.visibleText ?? ""
         if text != nextText { text = nextText }
         if isVisible != machine.isVisible { isVisible = machine.isVisible }
@@ -172,12 +215,16 @@ private final class NarrationCapsuleViewModel: ObservableObject {
         if abs(self.maxTextWidth - maxTextWidth) > 0.5 {
             self.maxTextWidth = maxTextWidth
         }
+        if self.usesLightPill != usesLightPill {
+            self.usesLightPill = usesLightPill
+        }
     }
 }
 
 @MainActor
 private final class NarrationCloseButtonModel: ObservableObject {
     @Published var isHoveringButton: Bool = false
+    @Published var usesLightPill: Bool = false
 }
 
 private struct NarrationPillSizeKey: PreferenceKey {
@@ -218,15 +265,16 @@ private struct NarrationCapsuleRootView: View {
                         return model.policy.evaluateExit(kind: .naturalTimeout, elapsed: elapsed)
                     }()
 
+                    let appearance = NarrationCapsuleAppearance.resolve(usesLightPill: model.usesLightPill)
                     InkTextPillAnimatedView(
                         text: model.text,
                         font: .system(size: NarrationCapsuleLayout.fontSize, weight: .regular, design: .default),
                         nsFontWeight: .regular,
                         fontSize: NarrationCapsuleLayout.fontSize,
                         fontName: nil,
-                        textColor: .white,
-                        pillFillColor: .black,
-                        dotHoleColor: .white,
+                        textColor: appearance.textColor,
+                        pillFillColor: appearance.pillFillColor,
+                        dotHoleColor: appearance.dotHoleColor,
                         isTransparentBG: false,
                         maxTextWidth: model.maxTextWidth,
                         horizontalPadding: NarrationCapsuleLayout.horizontalPadding,
@@ -267,15 +315,19 @@ private struct NarrationCloseButtonView: View {
     let onManualClose: () -> Void
 
     var body: some View {
+        let appearance = NarrationCapsuleAppearance.resolve(usesLightPill: model.usesLightPill)
         Button(action: onManualClose) {
             ZStack {
                 Circle()
-                    .fill(Color.black.opacity(model.isHoveringButton ? 0.94 : 0.84))
+                    .fill(model.isHoveringButton ? appearance.closeButtonHoverFill : appearance.closeButtonFill)
                 Circle()
-                    .strokeBorder(Color.white.opacity(model.isHoveringButton ? 0.48 : 0.30), lineWidth: 0.75)
+                    .strokeBorder(
+                        model.isHoveringButton ? appearance.closeButtonHoverBorder : appearance.closeButtonBorder,
+                        lineWidth: 0.75
+                    )
                 Image(systemName: "xmark")
                     .font(.system(size: 8.5, weight: .bold))
-                    .foregroundStyle(Color.white.opacity(0.94))
+                    .foregroundStyle(appearance.closeButtonIconColor)
             }
             .frame(width: 20, height: 20)
             .shadow(color: Color.black.opacity(0.30), radius: 3, x: 0, y: 1.5)
@@ -341,6 +393,8 @@ public final class NarrationCapsulePanelController {
     internal var isHoveringForTesting: Bool { machine.isHovering }
     internal var activeExitKindForTesting: NarrationExitKind? { machine.activeExit?.kind }
     internal var isCapsuleVisibleForTesting: Bool { machine.isVisible }
+    internal var usesLightPillForTesting: Bool { viewModel.usesLightPill }
+    internal var closeButtonUsesLightPillForTesting: Bool { closeButtonModel.usesLightPill }
 
     internal func currentPillScreenRectForTesting() -> CGRect {
         NarrationCapsuleLayout.pillScreenRect(
@@ -493,6 +547,7 @@ public final class NarrationCapsulePanelController {
             state.$isStreamingAnswer.map { _ in () }.eraseToAnyPublisher(),
             state.$streamingAnswerIsProse.map { _ in () }.eraseToAnyPublisher(),
             state.$streamingAnswerRevision.map { _ in () }.eraseToAnyPublisher(),
+            state.$narrationUsesLightPill.map { _ in () }.eraseToAnyPublisher(),
             state.$currentTurnHasFormalVisualAnswer.map { _ in () }.eraseToAnyPublisher(),
             state.$phase.map { _ in () }.eraseToAnyPublisher(),
             state.$narrationInterruptEvent.map { _ in () }.eraseToAnyPublisher()
@@ -793,7 +848,11 @@ public final class NarrationCapsulePanelController {
     private func syncPanelAndTimer() {
         let visibleFrame = activeVisibleFrame()
         let maxTextW = NarrationCapsuleLayout.maxTextWidth(forVisibleWidth: visibleFrame.width)
-        viewModel.apply(machine: machine, maxTextWidth: maxTextW)
+        let usesLightPill = state.narrationUsesLightPill
+        viewModel.apply(machine: machine, maxTextWidth: maxTextW, usesLightPill: usesLightPill)
+        if closeButtonModel.usesLightPill != usesLightPill {
+            closeButtonModel.usesLightPill = usesLightPill
+        }
 
         // Main narration panel MUST remain permanently click-through.
         if !panel.ignoresMouseEvents {
