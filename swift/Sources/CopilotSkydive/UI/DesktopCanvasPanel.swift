@@ -246,6 +246,13 @@ public final class DesktopCanvasPanelController {
     private var localMouseMonitor: Any? = nil
     private var inkCloseHideTask: Task<Void, Never>? = nil
 
+    /// Test-only override resolving `(frame, visibleFrame)` for a given `activeCapturedDisplayID`
+    /// so multi-display overlay relocation can be verified deterministically on single-display hosts.
+    internal var screenFrameOverrideForTesting: ((CGDirectDisplayID) -> (frame: CGRect, visibleFrame: CGRect)?)? = nil
+
+    internal var currentPanelFrameForTesting: CGRect { geometry.panelFrame }
+    internal var inkOverlayFrameForTesting: CGRect { inkOverlayPanel.frame }
+
     internal enum Metrics {
         static let padX: CGFloat = 26
         static let padTop: CGFloat = 14
@@ -264,7 +271,10 @@ public final class DesktopCanvasPanelController {
     public init(state: AppState) {
         self.state = state
 
-        let screenFrame = ActiveDisplayResolver.currentActiveScreen()?.frame
+        let initialScreen = (state.activeCapturedDisplayID != 0
+            ? ActiveDisplayResolver.screen(forDisplayID: state.activeCapturedDisplayID)
+            : nil) ?? ActiveDisplayResolver.currentActiveScreen()
+        let screenFrame = initialScreen?.frame
             ?? CGRect(x: 0, y: 0, width: 1512, height: 982)
         let primaryHeight = NSScreen.screens.first?.frame.height ?? screenFrame.height
         let geometry = CanvasGeometryModel(panelFrame: screenFrame, primaryScreenHeight: primaryHeight)
@@ -485,6 +495,20 @@ public final class DesktopCanvasPanelController {
         }
         .store(in: &cancellables)
 
+        state.$activeCapturedDisplayID
+            .removeDuplicates()
+            .dropFirst()
+            .sink { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.hideInkClosePanelImmediately()
+                    self.updateAllFrames(animated: false)
+                    self.syncGlassPlatterPanels()
+                    self.syncInkCloseMonitor()
+                }
+            }
+            .store(in: &cancellables)
+
         NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)
             .sink { [weak self] _ in
                 Task { @MainActor [weak self] in
@@ -513,7 +537,25 @@ public final class DesktopCanvasPanelController {
     // MARK: - Layout & Visibility Synchronization
 
     private func activeScreen() -> NSScreen? {
-        ActiveDisplayResolver.currentActiveScreen()
+        if state.activeCapturedDisplayID != 0,
+           let capturedScreen = ActiveDisplayResolver.screen(forDisplayID: state.activeCapturedDisplayID) {
+            return capturedScreen
+        }
+        return ActiveDisplayResolver.currentActiveScreen()
+    }
+
+    private func resolvedScreenFrame() -> CGRect {
+        if let override = screenFrameOverrideForTesting?(state.activeCapturedDisplayID) {
+            return override.frame
+        }
+        return activeScreen()?.frame ?? CGRect(x: 0, y: 0, width: 1512, height: 982)
+    }
+
+    private func resolvedVisibleFrame() -> NSRect {
+        if let override = screenFrameOverrideForTesting?(state.activeCapturedDisplayID) {
+            return override.visibleFrame
+        }
+        return activeScreen()?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1512, height: 940)
     }
 
     public func alignToActiveScreen(animated: Bool = false) {
@@ -521,7 +563,7 @@ public final class DesktopCanvasPanelController {
     }
 
     private func updateScreenGeometry() {
-        let screenFrame = activeScreen()?.frame ?? CGRect(x: 0, y: 0, width: 1512, height: 982)
+        let screenFrame = resolvedScreenFrame()
         let primaryHeight = NSScreen.screens.first?.frame.height ?? screenFrame.height
         geometry.update(panelFrame: screenFrame, primaryScreenHeight: primaryHeight)
         if inkOverlayPanel.frame != screenFrame {
@@ -577,7 +619,7 @@ public final class DesktopCanvasPanelController {
     }
 
     private func handleCardsHeightChange(_ height: CGFloat) {
-        let visible = activeScreen()?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1512, height: 940)
+        let visible = resolvedVisibleFrame()
         let maxHeight = max(240, visible.height - Metrics.cardsTopInset - 36)
         let clamped = min(max(height, Metrics.cardsMinHeight), maxHeight)
         guard abs(clamped - measuredCardsContentHeight) > 1.5 else { return }
@@ -909,7 +951,7 @@ public final class DesktopCanvasPanelController {
     }
 
     private func layoutCardsPanel(animated: Bool) {
-        let visible = activeScreen()?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1512, height: 940)
+        let visible = resolvedVisibleFrame()
         let maxContentHeight = max(240, visible.height - Metrics.cardsTopInset - 36)
         let contentHeight = min(max(measuredCardsContentHeight, Metrics.cardsMinHeight), maxContentHeight)
 
