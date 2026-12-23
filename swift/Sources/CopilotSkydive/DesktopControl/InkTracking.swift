@@ -44,19 +44,25 @@ public struct InkText: Equatable, Identifiable, Sendable {
     public var text: String
     public var color: String?
     public var fontSize: CGFloat?
+    public var backgroundEnabled: Bool
+    public var backgroundColor: String?
 
     public init(
         id: UUID = UUID(),
         anchor: CGPoint,
         text: String,
         color: String? = nil,
-        fontSize: CGFloat? = nil
+        fontSize: CGFloat? = nil,
+        backgroundEnabled: Bool = true,
+        backgroundColor: String? = nil
     ) {
         self.id = id
         self.anchor = anchor
         self.text = text
         self.color = color
         self.fontSize = fontSize
+        self.backgroundEnabled = backgroundEnabled
+        self.backgroundColor = backgroundColor
     }
 }
 
@@ -122,6 +128,9 @@ public struct DisplayInkState: Equatable, Sendable {
     public var strokes: [InkStroke]
     public var texts: [InkText]
     public var background: InkBackground
+    /// Tracks whether `ink bg off` was explicitly issued on this display.
+    /// By default (`false`), `ink text1` gets an automatic fit-content pill background.
+    public var bgExplicitlyOff: Bool
     public var selection: InkSelectionEdit
     public var activeTool: InkTool?
     public var activeStroke: InkStroke?
@@ -137,6 +146,7 @@ public struct DisplayInkState: Equatable, Sendable {
         strokes: [InkStroke] = [],
         texts: [InkText] = [],
         background: InkBackground = InkBackground(),
+        bgExplicitlyOff: Bool = false,
         selection: InkSelectionEdit = InkSelectionEdit(),
         activeTool: InkTool? = nil,
         activeStroke: InkStroke? = nil,
@@ -149,6 +159,7 @@ public struct DisplayInkState: Equatable, Sendable {
         self.strokes = strokes
         self.texts = texts
         self.background = background
+        self.bgExplicitlyOff = bgExplicitlyOff
         self.selection = selection
         self.activeTool = activeTool
         self.activeStroke = activeStroke
@@ -251,6 +262,36 @@ public final class InkLayer: @unchecked Sendable {
         }
     }
 
+    /// Removes any `ink text1` entry matching a synced `FloatingLabel` ID (`ink_text_<8-char-uuid-prefix>`).
+    /// Searches the active display first, then falls back to other displays if no match exists on the active display.
+    @discardableResult
+    public func removeText(matchingSyncID syncID: String) -> Bool {
+        let normalized = syncID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard normalized.hasPrefix("ink_text_") else { return false }
+        return lock.withLock {
+            func removeFromDisplay(_ displayID: CGDirectDisplayID) -> Bool {
+                guard var state = statesByDisplay[displayID] else { return false }
+                let before = state.texts.count
+                state.texts.removeAll { entry in
+                    "ink_text_\(entry.id.uuidString.prefix(8).lowercased())" == normalized
+                }
+                guard state.texts.count != before else { return false }
+                statesByDisplay[displayID] = state
+                return true
+            }
+            if removeFromDisplay(_activeDisplayID) {
+                return true
+            }
+            var removedAny = false
+            for displayID in Array(statesByDisplay.keys) where displayID != _activeDisplayID {
+                if removeFromDisplay(displayID) {
+                    removedAny = true
+                }
+            }
+            return removedAny
+        }
+    }
+
     public func allDisplayIDsWithInk() -> [CGDirectDisplayID] {
         lock.withLock {
             statesByDisplay.compactMap { displayID, state -> CGDirectDisplayID? in
@@ -307,12 +348,14 @@ public final class InkLayer: @unchecked Sendable {
         switch cmd.gesture {
         case .on:
             state.background = InkBackground(isOn: true, color: cmd.color)
+            state.bgExplicitlyOff = false
             return "Ink background turned on\(cmd.color.map { " (\($0))" } ?? "")."
         case .off:
             guard cmd.color == nil, cmd.points.isEmpty else {
                 throw DesktopControlError.bgOffTakesNoArguments
             }
             state.background = InkBackground(isOn: false, color: nil)
+            state.bgExplicitlyOff = true
             return "Ink background turned off."
         case .move:
             guard cmd.color == nil, cmd.size == nil, let pt = cmd.points.first else {
@@ -358,11 +401,28 @@ public final class InkLayer: @unchecked Sendable {
         } else {
             anchor = CGPoint(x: pictureSize.width * 0.5, y: pictureSize.height * 0.85)
         }
+        let defaultPillColor = AnswerStyleResolver.backingTone(for: cmd.color) == .lightHighContrast
+            ? "white"
+            : "black"
+        let backgroundEnabled: Bool
+        let backgroundColor: String?
+        if state.background.isOn {
+            backgroundEnabled = true
+            backgroundColor = state.background.color ?? defaultPillColor
+        } else if state.bgExplicitlyOff {
+            backgroundEnabled = false
+            backgroundColor = nil
+        } else {
+            backgroundEnabled = true
+            backgroundColor = defaultPillColor
+        }
         let entry = InkText(
             anchor: anchor,
             text: txt,
             color: cmd.color,
-            fontSize: cmd.size.map { CGFloat($0) }
+            fontSize: cmd.size.map { CGFloat($0) },
+            backgroundEnabled: backgroundEnabled,
+            backgroundColor: backgroundColor
         )
         state.texts.append(entry)
         return "Rendered text1: \(txt)"

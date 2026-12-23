@@ -179,7 +179,7 @@ public enum SkydiveSystemPrompt {
                 return """
                 Output contract (`reply`):
                 - Output ONLY raw command lines, one per line. NEVER wrap commands in backticks (`...`), fences (```), or bullets, never invent verbs (`say`, `done`), and NEVER mix progress narration or bare prose.
-                - Visual communication only (no TTS / no bottom subtitle bar): answer/report on screen with `platter X1,Y1,X2,Y2` + `label X,Y ... : TEXT` (inset by platter padding, below top Composer + composer gap) or `ink text1 [COLOR] [SIZE] X,Y:TEXT`, then `stop`.
+                - Visual communication only (no TTS / no bottom subtitle bar): default to `ink text1 [COLOR] [SIZE] X,Y:TEXT` (auto fit-content pill; `bg on [COLOR]|off` tints/hides it; below Composer+gap); use `platter`+`label` only for multi-item cards; run `clear` (or reuse `label id`) before resizing/replacing text; then `stop`.
                 - Continuation vs `stop` (`stop` ends the run):
                   * Unfinished / need a fresh screenshot (multi-step UI, app launch/inspect, ongoing game/task): NEVER emit `stop`. Batch deterministic steps (1–4 UI clicks or state-dependent game moves; 4–10 only for deterministic repeated keys such as scrolling/navigation) and end output — client auto-captures a fresh screenshot and continues.
                   * Finished / single-step done (e.g. "up" -> `press up`) / waiting for user: MUST end with `stop`.
@@ -231,14 +231,18 @@ public enum SkydiveSystemPrompt {
             press up
             stop
 
-            Highlight & reply visually:
+            Highlight & reply (`ink text1` auto-pill):
             box 400,200,560,248 red id target
-            platter 400,120,760,188 tint black radius 16 id reply_bg
-            label 418,140 white style body id reply_text : Highlighted target button.
+            ink text1 white \(defaultText1SizePx) 400,130:Done.
             stop
 
             Short callout:
             ink text1 cyan \(defaultText1SizePx) 640,360:Done!
+            stop
+
+            Resize/replace reply:
+            clear
+            ink text1 white \(defaultText1SizePx * 2) 400,130:Bigger!
             stop
             """,
 
@@ -268,8 +272,8 @@ public enum SkydiveSystemPrompt {
             - clear (annotations.clear, no args)
             Canvas & Ink (3):
             - canvas [open|close|focus|clear|move|resize|rename] [id NAME] [title "T"] [X1,Y1,X2,Y2] | canvas.list
-            - ink (11 tools: pen, pen2..pen7, bg, eraser, selection, text1): `pen [down|move|up] [COLOR] [SIZE] [@1..@10000] X,Y ...`, `bg on [COLOR]|off|move|down|up`, `selection down|move|up|copy|cut|paste`, `text1 [COLOR] [SIZE] X,Y:TEXT`
-            - Tool choice: use box/circle/line/platter/label for UI callouts and structured diagrams; use `ink` (`pen`/`pen2..pen7`) or smooth `polyline` for freehand sketches and drawings (e.g. flowers, doodles, handwriting).
+            - ink (11 tools: pen, pen2..pen7, bg, eraser, selection, text1): `pen [down|move|up] [COLOR] [SIZE] [@1..@10000] X,Y ...`, `bg on [COLOR]|off|move|down|up` (`text1` pill bg), `selection down|move|up|copy|cut|paste`, `text1 [COLOR] [SIZE] X,Y:TEXT`
+            - Tool choice: `ink text1` for short replies/callouts; box/circle/line/platter/label for UI callouts/multi-item cards/diagrams; `ink` (`pen..pen7`) or smooth `polyline` for freehand sketches and drawings.
             Tasks (3): task.activate ID | task.dismiss ID | task.finish [ID]
             """,
 
