@@ -468,9 +468,17 @@ final class Protocol33AndSystemPromptTests: XCTestCase {
     func testComposerRectProjectionAndTier2HeaderInjection() {
         // 1. Strip transparent shadow margins (padX=24, padTop=16, padBottom=24) and convert AppKit -> CG top-left
         let primaryHeight: CGFloat = 982
+        let padX = ComposerPanelController.Metrics.padX
+        let padTop = ComposerPanelController.Metrics.padTop
+        let padBottom = ComposerPanelController.Metrics.padBottom
         // AppKit panel frame at top-center of 1512x982 screen:
-        // Visible content should be x=600, w=312, cgTop=38, h=48 => AppKit maxY = 982 - 38 = 944 => panel maxY = 944 + 16 = 960
-        let panelFrame = CGRect(x: 600 - 24, y: 960 - (48 + 16 + 24), width: 312 + 48, height: 48 + 16 + 24)
+        // Visible content should be x=600, w=312, cgTop=38, h=48 => AppKit maxY = 982 - 38 = 944 => panel maxY = 944 + padTop
+        let panelFrame = CGRect(
+            x: 600 - padX,
+            y: (944 + padTop) - (48 + padTop + padBottom),
+            width: 312 + padX * 2,
+            height: 48 + padTop + padBottom
+        )
         let cgRect = ComposerPanelController.visibleContentRectCG(
             panelFrame: panelFrame,
             primaryScreenHeight: primaryHeight

@@ -617,10 +617,25 @@ final class DSLPrimitivesAndWatermarkTests: XCTestCase {
         XCTAssertEqual(cursorView.width, 22)
         XCTAssertEqual(cursorView.height, 26)
 
-        let listeningOrb = SkydiveCloudOrbView(isWorking: false, isMuted: false, audioLevel: 0.3, size: 68)
-        let workingOrb = SkydiveCloudOrbView(isWorking: true, isMuted: false, audioLevel: 0.5, size: 68)
+        let listeningOrb = SkydiveOrbView(state: .listening, isMuted: false, audioLevel: 0.3, size: 68)
+        let mutedOrb = SkydiveOrbView(state: .listening, isMuted: true, audioLevel: 0.3, size: 68)
+        let workingOrb = SkydiveOrbView(state: .working, isMuted: false, audioLevel: 0.5, size: 68)
         XCTAssertEqual(listeningOrb.size, 68)
+        XCTAssertEqual(mutedOrb.size, 68)
         XCTAssertEqual(workingOrb.size, 68)
+        XCTAssertTrue(mutedOrb.isMuted)
+
+        XCTAssertEqual(SkydiveOrbState.allCases, [.listening, .working])
+        XCTAssertNil(
+            SkydiveOrbAssets.resolveResourceBundle().url(forResource: "skydive_idle", withExtension: "png"),
+            "skydive_idle.png must NOT be bundled — Idle uses the Liquid Glass input capsule"
+        )
+        for orbState in SkydiveOrbState.allCases {
+            let img = SkydiveOrbAssets.image(for: orbState)
+            XCTAssertNotNil(img, "Bundled orb texture for \(orbState.rawValue) must load from SwiftPM resources")
+            XCTAssertEqual(img?.size.width ?? 0, 512, accuracy: 1.0)
+            XCTAssertEqual(img?.size.height ?? 0, 512, accuracy: 1.0)
+        }
     }
 
     // MARK: - 5. Original ChatGPT Skydive Canvas: pen/eraser/arc/fill/platter/copy+paste/canvas/InkTracking/text1
