@@ -457,8 +457,55 @@ public final class DesktopSession {
     public private(set) var lastMultiDisplayLayout: MultiDisplayLayout?
     public private(set) var lastPointerScreenPoint: CGPoint?
     public private(set) var lastOutboundAnnotatedJPEG: Data?
+    /// Thread-safe turn-epoch coordinator allowing off-MainActor sleeps (`performAdaptiveSleep`,
+    /// inter-command settle sleeps, post-action settle sleeps) to observe `turnEpoch` and wake
+    /// immediately whenever the epoch advances.
+    private final class TurnEpochCoordinator: @unchecked Sendable {
+        private let lock = NSLock()
+        private var _epoch: UInt64 = 0
+        private var nextWaiterID: UInt64 = 0
+        private var waiters: [UInt64: @Sendable () -> Void] = [:]
+
+        var currentEpoch: UInt64 {
+            lock.withLock { _epoch }
+        }
+
+        @discardableResult
+        func advance() -> UInt64 {
+            let (newEpoch, callbacks): (UInt64, [@Sendable () -> Void]) = lock.withLock {
+                _epoch &+= 1
+                let cbs = Array(waiters.values)
+                waiters.removeAll()
+                return (_epoch, cbs)
+            }
+            for cancel in callbacks {
+                cancel()
+            }
+            return newEpoch
+        }
+
+        func registerCancelHandler(
+            expectedEpoch: UInt64,
+            onCancel: @escaping @Sendable () -> Void
+        ) -> UInt64? {
+            lock.withLock {
+                guard _epoch == expectedEpoch else { return nil }
+                nextWaiterID &+= 1
+                let id = nextWaiterID
+                waiters[id] = onCancel
+                return id
+            }
+        }
+
+        func unregisterCancelHandler(_ id: UInt64) {
+            lock.withLock {
+                _ = waiters.removeValue(forKey: id)
+            }
+        }
+    }
+
     private var latestFrame: CapturedFrame?
-    private var prewarmedFrame: CapturedFrame?
+    internal private(set) var prewarmedFrame: CapturedFrame?
     private var pendingDisplayNotices: [String] = []
     private var lastObservedDisplayTopology: [DisplayTopologyEntry]?
     private var cursorSpeedCancellable: AnyCancellable?
@@ -466,11 +513,15 @@ public final class DesktopSession {
 
     private var activeTurnTask: Task<Void, Never>?
     private var activeTurnTaskID: UInt64 = 0
-    private var speechOnsetTask: Task<CapturedFrame?, Never>?
+    internal private(set) var speechOnsetTask: Task<CapturedFrame?, Never>?
     private var commandRunnerTask: Task<Void, Never>?
+    private var commandRunnerTaskID: UInt64 = 0
+    private var finalizeResponseTask: Task<Void, Never>?
+    private var finalizeResponseTaskID: UInt64 = 0
     private var pendingCommands: [(rawLine: String, command: SkydiveAppEvent.Command)] = []
 
-    private var turnEpoch: UInt64 = 0
+    private nonisolated let epochCoordinator = TurnEpochCoordinator()
+    private var turnEpoch: UInt64 { epochCoordinator.currentEpoch }
     private var responseInFlight = false
     private var activeTurnAwaitingCompletion = false
     private var hasActiveTurn = false
@@ -877,24 +928,89 @@ public final class DesktopSession {
         if let sleepOverride = env.postActionSleep {
             delegates.sleepAsync = sleepOverride
         } else {
+            let coordinator = self.epochCoordinator
             delegates.sleepAsync = { nanoseconds in
-                await Self.performAdaptiveSleep(nanoseconds: nanoseconds)
+                let expectedEpoch = coordinator.currentEpoch
+                await Self.performAdaptiveSleep(
+                    nanoseconds: nanoseconds,
+                    expectedEpoch: expectedEpoch,
+                    coordinator: coordinator
+                )
             }
         }
 
         commandExecutor.delegates = delegates
     }
 
-    /// Adaptive app-agnostic sleep used by `CommandExecutor` for `sleep` commands:
+    @discardableResult
+    private func bumpTurnEpoch() -> UInt64 {
+        epochCoordinator.advance()
+    }
+
+    /// Epoch-aware sleep primitive backed by `Task.sleep`: wakes immediately (< 5ms) when either
+    /// the enclosing Swift `Task` is cancelled OR `coordinator` advances past `expectedEpoch`.
+    /// Returns `true` if the full duration elapsed without cancellation/epoch change, `false` otherwise.
+    private nonisolated static func sleepCheckingEpoch(
+        nanoseconds: UInt64,
+        expectedEpoch: UInt64,
+        coordinator: TurnEpochCoordinator
+    ) async -> Bool {
+        guard nanoseconds > 0 else {
+            return !Task.isCancelled && coordinator.currentEpoch == expectedEpoch
+        }
+        guard !Task.isCancelled, coordinator.currentEpoch == expectedEpoch else {
+            return false
+        }
+
+        let sleepTask = Task {
+            try await Task.sleep(nanoseconds: nanoseconds)
+        }
+        guard let token = coordinator.registerCancelHandler(expectedEpoch: expectedEpoch, onCancel: {
+            sleepTask.cancel()
+        }) else {
+            sleepTask.cancel()
+            return false
+        }
+
+        return await withTaskCancellationHandler {
+            defer { coordinator.unregisterCancelHandler(token) }
+            do {
+                try await sleepTask.value
+                return !Task.isCancelled && coordinator.currentEpoch == expectedEpoch
+            } catch {
+                return false
+            }
+        } onCancel: {
+            sleepTask.cancel()
+            coordinator.unregisterCancelHandler(token)
+        }
+    }
+
+    /// Adaptive app-agnostic sleep used by `CommandExecutor` for `sleep` / `wait` commands:
     /// - Sleeps verbatim for micro-waits (`< 500ms`) so quick animations/focus settle completely.
     /// - For longer waits (`>= 500ms`), polls `EarlyExitWaitDetector` every 100ms using only
     ///   frontmost PID + live `SCStream` 32x20 luma thumbnails so finished transitions return early
     ///   while never exceeding the requested sleep budget.
-    private nonisolated static func performAdaptiveSleep(nanoseconds: UInt64) async {
+    /// - Observes both `Task.isCancelled` and `turnEpoch` via `TurnEpochCoordinator` so any
+    ///   interrupt or new turn wakes the sleep immediately without leaking across turns.
+    private nonisolated static func performAdaptiveSleep(
+        nanoseconds: UInt64,
+        expectedEpoch: UInt64,
+        coordinator: TurnEpochCoordinator
+    ) async {
+        let isAborted: () -> Bool = {
+            Task.isCancelled || coordinator.currentEpoch != expectedEpoch
+        }
+        guard !isAborted() else { return }
+
         let requestedMs = Double(nanoseconds) / 1_000_000.0
         guard requestedMs >= EarlyExitWaitDetector.activationThresholdMs else {
             if nanoseconds > 0 {
-                try? await Task.sleep(nanoseconds: nanoseconds)
+                _ = await sleepCheckingEpoch(
+                    nanoseconds: nanoseconds,
+                    expectedEpoch: expectedEpoch,
+                    coordinator: coordinator
+                )
             }
             return
         }
@@ -903,19 +1019,24 @@ public final class DesktopSession {
         let basePID = await MainActor.run {
             NSWorkspace.shared.frontmostApplication?.processIdentifier
         }
+        guard !isAborted() else { return }
         let baseThumb = ScreenCaptureManager.shared.latestStreamThumbnail()
         var detector = EarlyExitWaitDetector(baselinePID: basePID, baselineThumb: baseThumb)
         let pollNs = UInt64(EarlyExitWaitDetector.pollIntervalMs * 1_000_000.0)
 
-        while !Task.isCancelled {
+        while !isAborted() {
             let elapsedMs = (CFAbsoluteTimeGetCurrent() - start) * 1000.0
             let remainingMs = requestedMs - elapsedMs
             if remainingMs <= 1.0 {
                 break
             }
             let stepNs = min(pollNs, UInt64(remainingMs * 1_000_000.0))
-            try? await Task.sleep(nanoseconds: stepNs)
-            guard !Task.isCancelled else { break }
+            let completedStep = await sleepCheckingEpoch(
+                nanoseconds: stepNs,
+                expectedEpoch: expectedEpoch,
+                coordinator: coordinator
+            )
+            guard completedStep, !isAborted() else { break }
 
             let nowElapsedMs = (CFAbsoluteTimeGetCurrent() - start) * 1000.0
             if nowElapsedMs >= requestedMs {
@@ -924,6 +1045,7 @@ public final class DesktopSession {
             let curPID = await MainActor.run {
                 NSWorkspace.shared.frontmostApplication?.processIdentifier
             }
+            guard !isAborted() else { break }
             let curThumb = ScreenCaptureManager.shared.latestStreamThumbnail()
             if detector.observe(elapsedMs: nowElapsedMs, currentPID: curPID, currentThumb: curThumb) {
                 break
@@ -1015,11 +1137,13 @@ public final class DesktopSession {
 
     public func interrupt() {
         let wasActive = hasActiveTurn
-        turnEpoch &+= 1
+        bumpTurnEpoch()
         activeTurnTask?.cancel()
         activeTurnTask = nil
         commandRunnerTask?.cancel()
         commandRunnerTask = nil
+        finalizeResponseTask?.cancel()
+        finalizeResponseTask = nil
         pendingCommands.removeAll()
         _ = commandExecutor.releaseAllHeldInputs()
         _ = appSession.cancelPendingReview()
@@ -1059,8 +1183,7 @@ public final class DesktopSession {
 
         state.onReleaseFocus?()
         interruptActiveTurnSilently()
-        turnEpoch &+= 1
-        let epoch = turnEpoch
+        let epoch = bumpTurnEpoch()
 
         state.lastError = nil
         state.streamingAnswer = ""
@@ -1202,6 +1325,8 @@ public final class DesktopSession {
         activeTurnTask = nil
         commandRunnerTask?.cancel()
         commandRunnerTask = nil
+        finalizeResponseTask?.cancel()
+        finalizeResponseTask = nil
         pendingCommands.removeAll()
         _ = commandExecutor.releaseAllHeldInputs()
         responseInFlight = false
@@ -1346,6 +1471,7 @@ public final class DesktopSession {
             speechOnsetTask = Task { @MainActor [weak self] in
                 guard let self else { return nil }
                 let frame = await self.captureLatestFrame(forceFresh: true)
+                guard !Task.isCancelled else { return nil }
                 self.prewarmedFrame = frame
                 if let snap = self.speechOnsetSnapshot {
                     self.speechOnsetSnapshot = snap.withPrewarmedFrame(frame)
@@ -1364,6 +1490,26 @@ public final class DesktopSession {
                 if !finalPrompt.isEmpty {
                     let onset = speechOnsetSnapshot
                     submitPrompt(finalPrompt, source: "voice", speechOnset: onset)
+                } else {
+                    telemetry.logEvent(
+                        "transcription.empty_completed",
+                        fields: [
+                            "raw_length": text.count,
+                            "had_active_turn": hasActiveTurn,
+                        ]
+                    )
+                    speechOnsetTask?.cancel()
+                    speechOnsetTask = nil
+                    speechOnsetSnapshot = nil
+                    prewarmedFrame = nil
+                    transcriptBuffer = ""
+                    state.liveTranscript = ""
+                    if !hasActiveTurn {
+                        state.phase = state.isVoiceActive ? (state.isMuted ? .muted : .listening) : .idle
+                        state.statusText = state.isVoiceActive
+                            ? (state.isMuted ? "已静音" : "正在聆听…")
+                            : "就绪 · \(config.voiceHotkeyDisplayLabel) 唤醒"
+                    }
                 }
             } else {
                 let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1371,6 +1517,7 @@ public final class DesktopSession {
                     speechOnsetTask = Task { @MainActor [weak self] in
                         guard let self else { return nil }
                         let frame = await self.captureLatestFrame(forceFresh: true)
+                        guard !Task.isCancelled else { return nil }
                         self.prewarmedFrame = frame
                         return frame
                     }
@@ -1513,14 +1660,20 @@ public final class DesktopSession {
         pendingCommands.append((rawLine: rawLine, command: command))
         if commandRunnerTask == nil {
             let epoch = turnEpoch
+            commandRunnerTaskID &+= 1
+            let runnerID = commandRunnerTaskID
             commandRunnerTask = Task { @MainActor [weak self] in
-                await self?.drainPendingCommands(epoch: epoch)
+                await self?.drainPendingCommands(epoch: epoch, runnerID: runnerID)
             }
         }
     }
 
-    private func drainPendingCommands(epoch: UInt64) async {
-        defer { commandRunnerTask = nil }
+    private func drainPendingCommands(epoch: UInt64, runnerID: UInt64) async {
+        defer {
+            if commandRunnerTaskID == runnerID {
+                commandRunnerTask = nil
+            }
+        }
 
         while !pendingCommands.isEmpty {
             guard !Task.isCancelled, epoch == turnEpoch else { return }
@@ -1528,6 +1681,7 @@ public final class DesktopSession {
 
             if replyState.batchExecutedCount >= maxCommandsPerBatch {
                 let skippedCount = pendingCommands.count + 1
+                replyState.abortedBatchOnError = true
                 replyState.errorDiagnostics.append(
                     "Reached per-batch command limit (\(maxCommandsPerBatch)); skipped \(skippedCount) remaining command(s)."
                 )
@@ -1554,7 +1708,11 @@ public final class DesktopSession {
                         if let customSleep = env.postActionSleep {
                             await customSleep(remainingNs)
                         } else {
-                            try? await Task.sleep(nanoseconds: remainingNs)
+                            _ = await Self.sleepCheckingEpoch(
+                                nanoseconds: remainingNs,
+                                expectedEpoch: epoch,
+                                coordinator: epochCoordinator
+                            )
                         }
                         guard !Task.isCancelled, epoch == turnEpoch else { return }
                     }
@@ -1592,6 +1750,7 @@ public final class DesktopSession {
                     try appSession.ensureNoPendingReview()
                 }
                 let completed = try await executeSingleCommand(cmd)
+                guard !Task.isCancelled, epoch == turnEpoch else { return }
                 let durationMs = (CFAbsoluteTimeGetCurrent() - startTime) * 1000.0
                 replyState.lastExecutedCommand = cmd
                 replyState.lastExecutedCommandAt = CFAbsoluteTimeGetCurrent()
@@ -1643,10 +1802,16 @@ public final class DesktopSession {
                             if let customSleep = env.postActionSleep {
                                 await customSleep(settleNs)
                             } else {
-                                try? await Task.sleep(nanoseconds: settleNs)
+                                _ = await Self.sleepCheckingEpoch(
+                                    nanoseconds: settleNs,
+                                    expectedEpoch: epoch,
+                                    coordinator: epochCoordinator
+                                )
                             }
+                            guard !Task.isCancelled, epoch == turnEpoch else { return }
                         }
                         let postFrame = await captureLatestFrame(forceFresh: true)
+                        guard !Task.isCancelled, epoch == turnEpoch else { return }
                         if let postFrame {
                             updateCoordinateSpace(from: postFrame)
                             lastFrameMonotonicSeconds = ProcessInfo.processInfo.systemUptime
@@ -1656,6 +1821,7 @@ public final class DesktopSession {
                             } else {
                                 changed = true
                             }
+                            guard !Task.isCancelled, epoch == turnEpoch else { return }
                             screenChanged = changed
                             var outboundJPEG = postFrame.jpegData
                             if config.pointerMarkerEnabled,
@@ -1726,6 +1892,7 @@ public final class DesktopSession {
                     return
                 }
             } catch {
+                guard !Task.isCancelled, epoch == turnEpoch else { return }
                 let durationMs = (CFAbsoluteTimeGetCurrent() - startTime) * 1000.0
                 let hint: String
                 if let controlError = error as? DesktopControlError {
@@ -2065,12 +2232,20 @@ public final class DesktopSession {
         }
 
         let epoch = turnEpoch
-        Task { @MainActor [weak self] in
+        finalizeResponseTask?.cancel()
+        finalizeResponseTaskID &+= 1
+        let finalizeID = finalizeResponseTaskID
+        finalizeResponseTask = Task { @MainActor [weak self] in
             guard let self else { return }
+            defer {
+                if self.finalizeResponseTaskID == finalizeID {
+                    self.finalizeResponseTask = nil
+                }
+            }
             if let runner = self.commandRunnerTask {
                 await runner.value
             }
-            guard epoch == self.turnEpoch else { return }
+            guard !Task.isCancelled, epoch == self.turnEpoch else { return }
 
             self.responseInFlight = false
             self.completedModelTurns += 1
@@ -2121,7 +2296,7 @@ public final class DesktopSession {
     }
 
     private func sendContinuationTurn(epoch: UInt64) async {
-        guard epoch == turnEpoch else { return }
+        guard !Task.isCancelled, epoch == turnEpoch else { return }
 
         var attachments = Self.selectBatchScreenshots(
             replyState.batchScreenshots,
@@ -2143,13 +2318,17 @@ public final class DesktopSession {
                 if let customSleep = env.postActionSleep {
                     await customSleep(settleNs)
                 } else {
-                    try? await Task.sleep(nanoseconds: settleNs)
+                    _ = await Self.sleepCheckingEpoch(
+                        nanoseconds: settleNs,
+                        expectedEpoch: epoch,
+                        coordinator: epochCoordinator
+                    )
                 }
-                guard epoch == turnEpoch else { return }
+                guard !Task.isCancelled, epoch == turnEpoch else { return }
             }
 
             let frame = await captureLatestFrame(forceFresh: true)
-            guard epoch == turnEpoch else { return }
+            guard !Task.isCancelled, epoch == turnEpoch else { return }
             if let frame {
                 updateCoordinateSpace(from: frame)
                 await syncTransportPictureGeometryIfNeeded(from: frame)
