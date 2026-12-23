@@ -639,43 +639,177 @@ final class Issue30ContinuousSpeedEngineTests: XCTestCase {
         let base = makeThumbnail(base: 100)
         let changed = makeThumbnail(base: 100, patches: [(x: 0..<4, y: 0..<4, value: 160)])
 
-        // 4a. Live SCStream 15fps sequence protection: unchanged sequence inside < 70ms does NOT falsely abort!
+        // 4a. Live SCStream 15 fps / 60 Hz 5-vsync tolerance: unchanged sequence at 25ms, 50ms,
+        // and 84ms (> 83.3ms 5-vsync jitter) must NOT falsely count as a no-op under the 95ms window.
+        XCTAssertEqual(RapidPressBurstWatchdog.defaultStreamNoDamageIntervalSeconds, 0.095, accuracy: 1e-9)
         var watchdog = RapidPressBurstWatchdog()
         watchdog.beginIfNeeded(
             initialPID: 42,
             initialReading: RapidPressBurstWatchdog.ThumbnailReading(thumbnail: base, sequence: 10, timestamp: 100.0),
             now: 100.0
         )
-        XCTAssertNil(watchdog.recordExecutedStep(
-            currentPID: 42,
-            reading: RapidPressBurstWatchdog.ThumbnailReading(thumbnail: base, sequence: 10, timestamp: 100.0),
-            now: 100.025,
-            remainingQueuedPressCount: 5
-        ))
-        XCTAssertNil(watchdog.recordExecutedStep(
-            currentPID: 42,
-            reading: RapidPressBurstWatchdog.ThumbnailReading(thumbnail: base, sequence: 10, timestamp: 100.0),
-            now: 100.050,
-            remainingQueuedPressCount: 4
-        ))
-        XCTAssertEqual(watchdog.consecutiveNoOps, 0)
+        for t in [100.025, 100.050, 100.084] {
+            XCTAssertNil(watchdog.recordExecutedStep(
+                currentPID: 42,
+                reading: RapidPressBurstWatchdog.ThumbnailReading(thumbnail: base, sequence: 10, timestamp: 100.0),
+                stepStartedAt: t - 0.025,
+                now: t,
+                remainingQueuedPressCount: 5
+            ))
+            XCTAssertEqual(watchdog.consecutiveNoOps, 0, "83.3ms 5-vsync spacing at t=\(t) must not trigger false no-op")
+        }
 
-        // Once 75ms passes with still no new stream sequence, counts as no-op #1; a new changed frame resets to 0!
+        // Once >= 95ms passes with still no new stream sequence, counts as no-op #1; a new changed frame resets to 0.
         XCTAssertNil(watchdog.recordExecutedStep(
             currentPID: 42,
             reading: RapidPressBurstWatchdog.ThumbnailReading(thumbnail: base, sequence: 10, timestamp: 100.0),
-            now: 100.075,
+            stepStartedAt: 100.075,
+            now: 100.096,
             remainingQueuedPressCount: 3
         ))
         XCTAssertEqual(watchdog.consecutiveNoOps, 1)
 
         XCTAssertNil(watchdog.recordExecutedStep(
             currentPID: 42,
-            reading: RapidPressBurstWatchdog.ThumbnailReading(thumbnail: changed, sequence: 11, timestamp: 100.095),
-            now: 100.100,
+            reading: RapidPressBurstWatchdog.ThumbnailReading(thumbnail: changed, sequence: 11, timestamp: 100.115),
+            stepStartedAt: 100.100,
+            now: 100.120,
             remainingQueuedPressCount: 2
         ))
         XCTAssertEqual(watchdog.consecutiveNoOps, 0)
+    }
+
+    func testLaggingPreStepFrameSyncsBaselineWithoutCountingAsFalseNoOp() {
+        let base = makeThumbnail(base: 100)
+        let almostSame = makeThumbnail(base: 100, patches: [(x: 0..<1, y: 0..<1, value: 101)])
+
+        var watchdog = RapidPressBurstWatchdog()
+        watchdog.beginIfNeeded(
+            initialPID: 42,
+            initialReading: RapidPressBurstWatchdog.ThumbnailReading(thumbnail: base, sequence: 10, timestamp: 100.000),
+            now: 100.000
+        )
+
+        // Step starts at 100.050 and finishes at 100.075; a lagging distinct sequence (seq=11)
+        // rendered at 100.040 (< stepStartedAt) arrives with zero diff — must sync without incrementing consecutiveNoOps!
+        XCTAssertNil(watchdog.recordExecutedStep(
+            currentPID: 42,
+            reading: RapidPressBurstWatchdog.ThumbnailReading(thumbnail: almostSame, sequence: 11, timestamp: 100.040),
+            stepStartedAt: 100.050,
+            now: 100.075,
+            remainingQueuedPressCount: 5
+        ))
+        XCTAssertEqual(watchdog.consecutiveNoOps, 0, "Lagging frame predating stepStartedAt must not count as a no-op")
+
+        // Subsequent genuinely post-step unchanged distinct frames (timestamp >= stepStartedAt) DO count as no-ops and abort on the 2nd.
+        XCTAssertNil(watchdog.recordExecutedStep(
+            currentPID: 42,
+            reading: RapidPressBurstWatchdog.ThumbnailReading(thumbnail: almostSame, sequence: 12, timestamp: 100.095),
+            stepStartedAt: 100.080,
+            now: 100.105,
+            remainingQueuedPressCount: 4
+        ))
+        XCTAssertEqual(watchdog.consecutiveNoOps, 1)
+
+        let abort = watchdog.recordExecutedStep(
+            currentPID: 42,
+            reading: RapidPressBurstWatchdog.ThumbnailReading(thumbnail: almostSame, sequence: 13, timestamp: 100.125),
+            stepStartedAt: 100.110,
+            now: 100.135,
+            remainingQueuedPressCount: 3
+        )
+        XCTAssertEqual(abort?.reason, .consecutiveVisualNoOps)
+        XCTAssertEqual(abort?.abortedCount, 3)
+    }
+
+    func testSequenceAwareMotionStabilizationIgnoresRepeated15fpsSequencePolls() async {
+        let f0 = makeThumbnail(base: 80)
+        let fPostAction = makeThumbnail(base: 80, patches: [(x: 8..<16, y: 4..<12, value: 150)])
+
+        // Case A: Live 15 fps SCStream holds seq=10 across polls at 16ms, 32ms, 48ms, then delivers
+        // post-action motion at 64ms (seq=11), followed by 2 new stable sequences at 80ms (seq=12) and 96ms (seq=13).
+        // Must NOT falsely exit at 32ms on repeated seq=10!
+        let framesA: [(thumbnail: [UInt8], sequence: UInt64?)] = [
+            (f0, 10),         // t=0 initial sample
+            (f0, 10),         // t=16ms same seq
+            (f0, 10),         // t=32ms same seq (must NOT falsely stabilize here!)
+            (f0, 10),         // t=48ms same seq
+            (fPostAction, 11),// t=64ms new seq with motion
+            (fPostAction, 12),// t=80ms new seq stable #1
+            (fPostAction, 13),// t=96ms new seq stable #2 -> stabilizes!
+        ]
+        let boxA = Issue30LockedBox(framesA)
+        let outcomeA = await ScreenCaptureManager.waitForMotionStabilization(
+            sampleFrame: {
+                boxA.mutate { arr in
+                    arr.isEmpty ? (fPostAction, 13) : arr.removeFirst()
+                }
+            },
+            sleepNs: { _ in true }
+        )
+        XCTAssertEqual(outcomeA.reason, .stabilizedEarly)
+        XCTAssertTrue(outcomeA.sawMotion)
+        XCTAssertEqual(outcomeA.polls, 6)
+        XCTAssertEqual(outcomeA.elapsedMs, 96.0, accuracy: 0.5)
+
+        // Case B: Genuinely static screen (seq=10 never changes): must NOT exit at 32ms;
+        // waits the full 95ms no-damage quiet window (poll 6 at 96ms) before stabilizing cleanly.
+        let outcomeB = await ScreenCaptureManager.waitForMotionStabilization(
+            sampleFrame: { (f0, 10) },
+            sleepNs: { _ in true }
+        )
+        XCTAssertEqual(outcomeB.reason, .stabilizedEarly)
+        XCTAssertFalse(outcomeB.sawMotion)
+        XCTAssertGreaterThanOrEqual(outcomeB.elapsedMs, ScreenCaptureManager.MotionStabilizationDetector.defaultNoDamageQuietMs)
+        XCTAssertLessThan(outcomeB.elapsedMs, 120.0)
+    }
+
+    func testIsRapidKeyboardContinuationRejectsModifiedAndBoundaryKeysAndAcceptsRapidPressBursts() {
+        let left = SkydiveAppEvent.Command(kind: .press, keyToken: "left")
+        let down = SkydiveAppEvent.Command(kind: .press, keyToken: "down")
+        let cmdT = SkydiveAppEvent.Command(kind: .press, keyToken: "cmd+t")
+        let cmdTab = SkydiveAppEvent.Command(kind: .press, keyToken: "cmd+tab")
+        let ret = SkydiveAppEvent.Command(kind: .press, keyToken: "return")
+        let tab = SkydiveAppEvent.Command(kind: .press, keyToken: "tab")
+        let esc = SkydiveAppEvent.Command(kind: .press, keyToken: "escape")
+        let text = SkydiveAppEvent.Command(kind: .text, text: "hello")
+        let click = SkydiveAppEvent.Command(kind: .click, button: .left, clickCount: 1)
+
+        // Pure rapid unmodified press bursts qualify.
+        XCTAssertTrue(DesktopSession.isRapidKeyboardContinuation(executedCommands: [left, down]))
+        XCTAssertTrue(DesktopSession.isRapidKeyboardContinuation(executedCommands: [left]))
+
+        // Modified shortcuts, boundary keys, text, and clicks must NOT qualify for early-exit capture.
+        XCTAssertFalse(DesktopSession.isRapidKeyboardContinuation(executedCommands: [cmdT]))
+        XCTAssertFalse(DesktopSession.isRapidKeyboardContinuation(executedCommands: [cmdTab]))
+        XCTAssertFalse(DesktopSession.isRapidKeyboardContinuation(executedCommands: [ret]))
+        XCTAssertFalse(DesktopSession.isRapidKeyboardContinuation(executedCommands: [tab]))
+        XCTAssertFalse(DesktopSession.isRapidKeyboardContinuation(executedCommands: [esc]))
+        XCTAssertFalse(DesktopSession.isRapidKeyboardContinuation(executedCommands: [left, ret]))
+        XCTAssertFalse(DesktopSession.isRapidKeyboardContinuation(executedCommands: [text]))
+        XCTAssertFalse(DesktopSession.isRapidKeyboardContinuation(executedCommands: [click, left]))
+        XCTAssertFalse(DesktopSession.isRapidKeyboardContinuation(executedCommands: [left, down], activeModifierFlags: [.maskCommand]))
+    }
+
+    func testStaticStreamThumbnailBufferStaysFreshAcrossMultiSecondLLMTTFTViaIdleHeartbeats() {
+        let staticThumb = makeThumbnail(base: 110)
+        var buffer = ScreenCaptureManager.StreamThumbnailBuffer(capacity: 8)
+        buffer.start(displayID: 1, excludedSelf: true, at: 100.0)
+        let recorded = buffer.recordFrame(thumbnail: staticThumb, at: 100.0)
+        XCTAssertNotNil(recorded)
+
+        // 3.1 seconds pass during LLM TTFT on a static screen while SCStream delivers `.idle` callbacks.
+        buffer.recordIdleHeartbeat(at: 102.9)
+        let stillFresh = buffer.latestSample(for: 1, now: 103.1, maxAgeSeconds: 2.0)
+        XCTAssertEqual(stillFresh?.thumbnail, staticThumb, "Static stream with recent .idle liveness must stay readable past 2.0s LLM TTFT")
+        XCTAssertEqual(buffer.recentSamples(for: 1, now: 103.1, maxAgeSeconds: 2.0).count, 1)
+
+        // Different target display returns nil.
+        XCTAssertNil(buffer.latestSample(for: 2, now: 103.1, maxAgeSeconds: 2.0))
+
+        // If stream truly goes silent (no frames AND no .idle heartbeats) for > 2.0s, returns nil as stale.
+        XCTAssertNil(buffer.latestSample(for: 1, now: 105.5, maxAgeSeconds: 2.0))
+        XCTAssertTrue(buffer.recentSamples(for: 1, now: 105.5, maxAgeSeconds: 2.0).isEmpty)
     }
 
     // MARK: - 5. Prompt Updates: 6–10 Step Micro-Batch + Voice Homophone Tolerance + Zero Hardcoded App Names

@@ -16,9 +16,9 @@ public struct RapidPressBurstWatchdog: Sendable {
     /// Consecutive visual no-ops required before aborting remaining queued `press` steps.
     public static let defaultMaxConsecutiveNoOps: Int = 2
     /// Minimum elapsed seconds without a new `SCStream` sequence tick before treating silence
-    /// from the 15 fps damage-driven stream as a visual no-op (prevents false aborts when
-    /// keys fire at ~25 ms/key inside a single ~67 ms stream frame window).
-    public static let defaultStreamNoDamageIntervalSeconds: TimeInterval = 0.070
+    /// from the 15 fps damage-driven stream as a visual no-op (95 ms tolerates 60 Hz 5-vsync
+    /// 83.3 ms delivery jitter without false aborts).
+    public static let defaultStreamNoDamageIntervalSeconds: TimeInterval = 0.095
 
     public enum AbortReason: String, Equatable, Sendable {
         case foregroundAppChanged = "foreground_app_changed"
@@ -141,9 +141,12 @@ public struct RapidPressBurstWatchdog: Sendable {
 
     /// Records a completed rapid unmodified `press` step and returns an `AbortDecision` when
     /// remaining queued `press` steps in a `>= 3` step burst must be aborted immediately.
+    /// Pass `stepStartedAt` so lagging `SCStream` frames rendered before this keystroke started
+    /// sync the baseline without falsely incrementing `consecutiveNoOps`.
     public mutating func recordExecutedStep(
         currentPID: pid_t,
         reading: ThumbnailReading?,
+        stepStartedAt: CFAbsoluteTime? = nil,
         now: CFAbsoluteTime = CFAbsoluteTimeGetCurrent(),
         remainingQueuedPressCount: Int
     ) -> AbortDecision? {
@@ -176,10 +179,13 @@ public struct RapidPressBurstWatchdog: Sendable {
                     lastEvaluatedThumb = reading.thumbnail
                     lastEvaluatedSequence = reading.sequence
                     lastEvaluatedAt = now
-                    if diff < noOpThreshold {
-                        consecutiveNoOps += 1
-                    } else {
+
+                    let isLaggingPreStepFrame = (reading.sequence != nil)
+                        && (stepStartedAt.map { reading.timestamp < $0 } ?? false)
+                    if diff >= noOpThreshold {
                         consecutiveNoOps = 0
+                    } else if !isLaggingPreStepFrame {
+                        consecutiveNoOps += 1
                     }
                 } else if (now - lastEvaluatedAt) >= streamNoDamageIntervalSeconds {
                     // Damage-driven SCStream stayed silent across a full frame interval: count as no-op.

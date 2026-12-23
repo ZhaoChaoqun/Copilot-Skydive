@@ -314,14 +314,134 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
         }
     }
 
+    /// Thread-safe, unit-testable ring buffer and liveness tracker for live 32×20 `SCStream`
+    /// luma thumbnails. Tracks `lastAliveTimestamp` across damage-driven `.idle` callbacks (where
+    /// `CMSampleBufferGetImageBuffer == nil`) so a static screen during a 2–3s LLM TTFT remains valid.
+    public struct StreamThumbnailBuffer: Sendable {
+        public let capacity: Int
+        public private(set) var isRunning: Bool = false
+        public private(set) var displayID: CGDirectDisplayID = 0
+        public private(set) var excludedSelf: Bool = false
+        public private(set) var sequence: UInt64 = 0
+        public private(set) var lastAliveTimestamp: CFAbsoluteTime = 0
+        public private(set) var samples: [StreamThumbnailSample] = []
+
+        public init(capacity: Int = 8) {
+            self.capacity = max(1, capacity)
+        }
+
+        public mutating func start(
+            displayID: CGDirectDisplayID,
+            excludedSelf: Bool,
+            at now: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
+        ) {
+            isRunning = true
+            self.displayID = displayID
+            self.excludedSelf = excludedSelf
+            lastAliveTimestamp = now
+        }
+
+        public mutating func recordIdleHeartbeat(at now: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()) {
+            guard isRunning else { return }
+            lastAliveTimestamp = max(lastAliveTimestamp, now)
+        }
+
+        @discardableResult
+        public mutating func recordFrame(
+            thumbnail: [UInt8],
+            at now: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
+        ) -> StreamThumbnailSample? {
+            guard isRunning else { return nil }
+            sequence &+= 1
+            lastAliveTimestamp = max(lastAliveTimestamp, now)
+            let sample = StreamThumbnailSample(
+                sequence: sequence,
+                displayID: displayID,
+                timestamp: now,
+                thumbnail: thumbnail
+            )
+            samples.append(sample)
+            if samples.count > capacity {
+                samples.removeFirst(samples.count - capacity)
+            }
+            return sample
+        }
+
+        public mutating func reset() {
+            isRunning = false
+            displayID = 0
+            excludedSelf = false
+            lastAliveTimestamp = 0
+            samples.removeAll()
+        }
+
+        public func latestSample(
+            for targetDisplayID: CGDirectDisplayID? = nil,
+            now: CFAbsoluteTime = CFAbsoluteTimeGetCurrent(),
+            maxAgeSeconds: TimeInterval = 2.0
+        ) -> StreamThumbnailSample? {
+            guard isRunning, excludedSelf else { return nil }
+            if let tid = targetDisplayID, tid != 0, displayID != tid {
+                return nil
+            }
+            guard let latest = samples.last else { return nil }
+            guard ScreenCaptureManager.isStreamSampleFresh(
+                sampleTimestamp: latest.timestamp,
+                lastAliveTimestamp: lastAliveTimestamp,
+                now: now,
+                maxAgeSeconds: maxAgeSeconds
+            ) else {
+                return nil
+            }
+            return latest
+        }
+
+        public func recentSamples(
+            for targetDisplayID: CGDirectDisplayID? = nil,
+            now: CFAbsoluteTime = CFAbsoluteTimeGetCurrent(),
+            maxAgeSeconds: TimeInterval = 2.0
+        ) -> [StreamThumbnailSample] {
+            guard isRunning, excludedSelf else { return [] }
+            if let tid = targetDisplayID, tid != 0, displayID != tid {
+                return []
+            }
+            if ScreenCaptureManager.isStreamSampleFresh(
+                sampleTimestamp: samples.last?.timestamp ?? 0,
+                lastAliveTimestamp: lastAliveTimestamp,
+                now: now,
+                maxAgeSeconds: maxAgeSeconds
+            ) {
+                return samples
+            }
+            return []
+        }
+    }
+
+    /// Returns `true` when either the sample itself or the owning stream's latest liveness heartbeat
+    /// (including damage-driven `.idle` callbacks with `imageBuffer == nil`) falls within `maxAgeSeconds`.
+    public static func isStreamSampleFresh(
+        sampleTimestamp: CFAbsoluteTime,
+        lastAliveTimestamp: CFAbsoluteTime,
+        now: CFAbsoluteTime = CFAbsoluteTimeGetCurrent(),
+        maxAgeSeconds: TimeInterval = 2.0
+    ) -> Bool {
+        let freshest = max(sampleTimestamp, lastAliveTimestamp)
+        guard freshest > 0 else { return false }
+        return (now - freshest) < maxAgeSeconds
+    }
+
     /// Pure state machine for SCStream 32×20 motion-stabilized early capture.
     /// Evaluates successive 32×20 luma thumbnails via local `max-block diff` (`4×4` tiles):
-    /// returns `.stabilizedEarly` once motion has been observed (or `minFloorMs` elapsed) and
-    /// `requiredStableFrames` consecutive frames fall below `settleThreshold`, capped at `maxWaitMs`.
+    /// - When frame `sequence` is provided (live 15 fps `SCStream`), repeated polls of the exact same
+    ///   `sequence` do NOT count as new stable frames; stabilization requires either `requiredStableFrames`
+    ///   new distinct sequences below `settleThreshold`, or a full no-damage quiet window (`noDamageQuietMs`,
+    ///   default `95ms`) after `sawMotion || elapsedMs >= minFloorMs`.
+    /// - When `sequence` is `nil` (unsequenced test double), each poll counts as an independent frame.
     public struct MotionStabilizationDetector: Sendable {
         public static let defaultPollIntervalMs: Double = 16.0
         public static let defaultMinFloorMs: Double = 32.0
         public static let defaultMaxWaitMs: Double = 120.0
+        public static let defaultNoDamageQuietMs: Double = 95.0
         public static let defaultMotionThreshold: Double = 4.0
         public static let defaultSettleThreshold: Double = 3.0
         public static let defaultRequiredStableFrames: Int = 2
@@ -334,44 +454,71 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
 
         public let minFloorMs: Double
         public let maxWaitMs: Double
+        public let noDamageQuietMs: Double
         public let motionThreshold: Double
         public let settleThreshold: Double
         public let requiredStableFrames: Int
 
         private let baselineThumb: [UInt8]
         private var previousThumb: [UInt8]
+        private var lastSequence: UInt64?
+        private var lastSequenceChangeElapsedMs: Double = 0.0
         public private(set) var sawMotion: Bool = false
         public private(set) var consecutiveStableFrames: Int = 0
         public private(set) var lastMaxBlockMAD: Double = 0.0
 
         public init(
             baselineThumb: [UInt8],
+            initialSequence: UInt64? = nil,
             minFloorMs: Double = defaultMinFloorMs,
             maxWaitMs: Double = defaultMaxWaitMs,
+            noDamageQuietMs: Double = defaultNoDamageQuietMs,
             motionThreshold: Double = defaultMotionThreshold,
             settleThreshold: Double = defaultSettleThreshold,
             requiredStableFrames: Int = defaultRequiredStableFrames
         ) {
             self.baselineThumb = baselineThumb
             self.previousThumb = baselineThumb
+            self.lastSequence = initialSequence
             self.minFloorMs = max(0.0, minFloorMs)
             self.maxWaitMs = max(1.0, maxWaitMs)
+            self.noDamageQuietMs = max(0.0, noDamageQuietMs)
             self.motionThreshold = max(0.0, motionThreshold)
             self.settleThreshold = max(0.0, settleThreshold)
             self.requiredStableFrames = max(1, requiredStableFrames)
         }
 
         /// Seeds motion when an initial live thumbnail already diverges from a pre-action baseline.
-        public mutating func seedInitialObservation(_ currentThumb: [UInt8]) {
+        public mutating func seedInitialObservation(_ currentThumb: [UInt8], sequence: UInt64? = nil) {
             let diff = ScreenCaptureManager.thumbnailMaxBlockMAD(currentThumb, baselineThumb)
             lastMaxBlockMAD = diff
             if diff >= motionThreshold {
                 sawMotion = true
             }
             previousThumb = currentThumb
+            lastSequence = sequence
+            lastSequenceChangeElapsedMs = 0.0
         }
 
-        public mutating func observe(elapsedMs: Double, currentThumb: [UInt8]) -> StepResult {
+        public mutating func observe(
+            elapsedMs: Double,
+            currentThumb: [UInt8],
+            sequence: UInt64? = nil
+        ) -> StepResult {
+            // Live 15 fps SCStream mode: ignore repeated polls of the exact same sequence buffer
+            // until either a new distinct sequence arrives or a full no-damage quiet window elapses.
+            if let seq = sequence, let prevSeq = lastSequence, seq == prevSeq {
+                if (sawMotion || elapsedMs >= minFloorMs),
+                   (elapsedMs - lastSequenceChangeElapsedMs) >= noDamageQuietMs {
+                    lastMaxBlockMAD = 0.0
+                    return .stabilizedEarly
+                }
+                if elapsedMs >= maxWaitMs {
+                    return .capped
+                }
+                return .keepWaiting
+            }
+
             let stepDiff = ScreenCaptureManager.thumbnailMaxBlockMAD(currentThumb, previousThumb)
             let baseDiff = ScreenCaptureManager.thumbnailMaxBlockMAD(currentThumb, baselineThumb)
             lastMaxBlockMAD = stepDiff
@@ -384,6 +531,10 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
                 consecutiveStableFrames = 0
             }
             previousThumb = currentThumb
+            if let seq = sequence {
+                lastSequence = seq
+                lastSequenceChangeElapsedMs = elapsedMs
+            }
 
             if consecutiveStableFrames >= requiredStableFrames && (sawMotion || elapsedMs >= minFloorMs) {
                 return .stabilizedEarly
@@ -417,8 +568,7 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
     private var latestPixelBuffer: CVPixelBuffer?
     private var latestTimestamp: CFAbsoluteTime = 0
     private var latestGeometry: DisplayGeometry?
-    private var thumbnailRing: [StreamThumbnailSample] = []
-    private var thumbnailSequence: UInt64 = 0
+    private var thumbnailBuffer = StreamThumbnailBuffer(capacity: ScreenCaptureManager.thumbnailRingCapacity)
 
     private override init() {
         super.init()
@@ -503,7 +653,7 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
         streamExcludedSelf = false
         latestPixelBuffer = nil
         latestTimestamp = 0
-        thumbnailRing.removeAll()
+        thumbnailBuffer.reset()
         lock.unlock()
         if let active {
             Task { try? await active.stopCapture() }
@@ -950,11 +1100,17 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
             if let tid = targetDisplayID, tid != 0, streamDisplayID != tid {
                 return (nil, nil, 0, 0, 0)
             }
-            if let latest = thumbnailRing.last, (now - latest.timestamp) < maxAgeSeconds {
+            if let latest = thumbnailBuffer.latestSample(for: targetDisplayID, now: now, maxAgeSeconds: maxAgeSeconds) {
                 return (latest, nil, 0, streamDisplayID, latest.sequence)
             }
-            if let pb = latestPixelBuffer, (now - latestTimestamp) < maxAgeSeconds {
-                return (nil, pb, latestTimestamp, streamDisplayID, thumbnailSequence)
+            if let pb = latestPixelBuffer,
+               Self.isStreamSampleFresh(
+                sampleTimestamp: latestTimestamp,
+                lastAliveTimestamp: thumbnailBuffer.lastAliveTimestamp,
+                now: now,
+                maxAgeSeconds: maxAgeSeconds
+               ) {
+                return (nil, pb, latestTimestamp, streamDisplayID, thumbnailBuffer.sequence)
             }
             return (nil, nil, 0, 0, 0)
         }
@@ -991,24 +1147,22 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
         let now = CFAbsoluteTimeGetCurrent()
         return lock.withLock {
             guard stream != nil, streamExcludedSelf else { return [] }
-            if let tid = targetDisplayID, tid != 0, streamDisplayID != tid {
-                return []
-            }
-            return thumbnailRing.filter { (now - $0.timestamp) < maxAgeSeconds }
+            return thumbnailBuffer.recentSamples(for: targetDisplayID, now: now, maxAgeSeconds: maxAgeSeconds)
         }
     }
 
-    /// Pure, headless-safe async waiter driving `MotionStabilizationDetector`:
-    /// polls `sampleThumbnail` at `pollIntervalMs` (~16ms) up to `maxWaitMs` (120ms), returning
-    /// immediately once motion is seen (or `minFloorMs` elapses) and `requiredStableFrames`
-    /// consecutive frames fall below `settleThreshold`.
-    /// Returns `.unavailable` immediately when `sampleThumbnail` produces `nil`.
+    /// Sequence-aware pure, headless-safe async waiter driving `MotionStabilizationDetector`:
+    /// polls `sampleFrame` at `pollIntervalMs` (~16ms) up to `maxWaitMs` (120ms), returning early
+    /// once motion is seen (or `minFloorMs` elapses) and either `requiredStableFrames` new distinct
+    /// sequences stabilize below `settleThreshold` or a full no-damage quiet window (`noDamageQuietMs`)
+    /// confirms a static screen. Returns `.unavailable` immediately when `sampleFrame` produces `nil`.
     public static func waitForMotionStabilization(
         baselineThumb: [UInt8]? = nil,
-        sampleThumbnail: @Sendable () -> [UInt8]?,
+        sampleFrame: @Sendable () -> (thumbnail: [UInt8], sequence: UInt64?)?,
         pollIntervalMs: Double = MotionStabilizationDetector.defaultPollIntervalMs,
         minFloorMs: Double = MotionStabilizationDetector.defaultMinFloorMs,
         maxWaitMs: Double = MotionStabilizationDetector.defaultMaxWaitMs,
+        noDamageQuietMs: Double = MotionStabilizationDetector.defaultNoDamageQuietMs,
         motionThreshold: Double = MotionStabilizationDetector.defaultMotionThreshold,
         settleThreshold: Double = MotionStabilizationDetector.defaultSettleThreshold,
         requiredStableFrames: Int = MotionStabilizationDetector.defaultRequiredStableFrames,
@@ -1019,32 +1173,34 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
         guard !isCancelled() else {
             return MotionStabilizationOutcome(reason: .cancelled, elapsedMs: 0, polls: 0, sawMotion: false, lastMaxBlockMAD: nil)
         }
-        guard let initialSample = sampleThumbnail() else {
+        guard let initialSample = sampleFrame() else {
             return MotionStabilizationOutcome(reason: .unavailable, elapsedMs: 0, polls: 0, sawMotion: false, lastMaxBlockMAD: nil)
         }
 
         let effectivePollMs = max(1.0, pollIntervalMs)
         let effectiveMaxWaitMs = max(effectivePollMs, maxWaitMs)
         var detector = MotionStabilizationDetector(
-            baselineThumb: baselineThumb ?? initialSample,
+            baselineThumb: baselineThumb ?? initialSample.thumbnail,
+            initialSequence: initialSample.sequence,
             minFloorMs: minFloorMs,
             maxWaitMs: effectiveMaxWaitMs,
+            noDamageQuietMs: noDamageQuietMs,
             motionThreshold: motionThreshold,
             settleThreshold: settleThreshold,
             requiredStableFrames: requiredStableFrames
         )
         if baselineThumb != nil {
-            detector.seedInitialObservation(initialSample)
+            detector.seedInitialObservation(initialSample.thumbnail, sequence: initialSample.sequence)
         }
 
-        let startWallMs = nowMs?()
+        let startMonotonicMs = nowMs?()
         var accumulatedMs = 0.0
         var polls = 0
 
         while !isCancelled() {
             let currentElapsedMs: Double
-            if let startWall = startWallMs, let clock = nowMs {
-                currentElapsedMs = max(accumulatedMs, max(0.0, clock() - startWall))
+            if let startM = startMonotonicMs, let clock = nowMs {
+                currentElapsedMs = max(accumulatedMs, max(0.0, clock() - startM))
             } else {
                 currentElapsedMs = accumulatedMs
             }
@@ -1075,13 +1231,13 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
             accumulatedMs += stepMs
             polls += 1
             let observedElapsedMs: Double
-            if let startWall = startWallMs, let clock = nowMs {
-                observedElapsedMs = max(accumulatedMs, max(0.0, clock() - startWall))
+            if let startM = startMonotonicMs, let clock = nowMs {
+                observedElapsedMs = max(accumulatedMs, max(0.0, clock() - startM))
             } else {
                 observedElapsedMs = accumulatedMs
             }
 
-            guard let current = sampleThumbnail() else {
+            guard let current = sampleFrame() else {
                 return MotionStabilizationOutcome(
                     reason: .unavailable,
                     elapsedMs: observedElapsedMs,
@@ -1091,7 +1247,11 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
                 )
             }
 
-            switch detector.observe(elapsedMs: observedElapsedMs, currentThumb: current) {
+            switch detector.observe(
+                elapsedMs: observedElapsedMs,
+                currentThumb: current.thumbnail,
+                sequence: current.sequence
+            ) {
             case .stabilizedEarly:
                 return MotionStabilizationOutcome(
                     reason: .stabilizedEarly,
@@ -1122,8 +1282,43 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
         )
     }
 
+    /// Convenience unsequenced overload for test doubles injecting raw 32×20 `[UInt8]?` thumbnails.
+    public static func waitForMotionStabilization(
+        baselineThumb: [UInt8]? = nil,
+        sampleThumbnail: @Sendable () -> [UInt8]?,
+        pollIntervalMs: Double = MotionStabilizationDetector.defaultPollIntervalMs,
+        minFloorMs: Double = MotionStabilizationDetector.defaultMinFloorMs,
+        maxWaitMs: Double = MotionStabilizationDetector.defaultMaxWaitMs,
+        noDamageQuietMs: Double = MotionStabilizationDetector.defaultNoDamageQuietMs,
+        motionThreshold: Double = MotionStabilizationDetector.defaultMotionThreshold,
+        settleThreshold: Double = MotionStabilizationDetector.defaultSettleThreshold,
+        requiredStableFrames: Int = MotionStabilizationDetector.defaultRequiredStableFrames,
+        nowMs: (@Sendable () -> Double)? = nil,
+        isCancelled: @Sendable () -> Bool = { Task.isCancelled },
+        sleepNs: @Sendable (UInt64) async -> Bool
+    ) async -> MotionStabilizationOutcome {
+        await waitForMotionStabilization(
+            baselineThumb: baselineThumb,
+            sampleFrame: {
+                guard let thumb = sampleThumbnail() else { return nil }
+                return (thumbnail: thumb, sequence: nil)
+            },
+            pollIntervalMs: pollIntervalMs,
+            minFloorMs: minFloorMs,
+            maxWaitMs: maxWaitMs,
+            noDamageQuietMs: noDamageQuietMs,
+            motionThreshold: motionThreshold,
+            settleThreshold: settleThreshold,
+            requiredStableFrames: requiredStableFrames,
+            nowMs: nowMs,
+            isCancelled: isCancelled,
+            sleepNs: sleepNs
+        )
+    }
+
     /// Observes the live persistent `SCStream` 32×20 luma ring buffer for `targetDisplayID` until
-    /// local `max-block diff` stabilizes across 2 consecutive frames (or hits the 120ms hard cap).
+    /// local `max-block diff` stabilizes across 2 consecutive distinct frames or a full no-damage
+    /// quiet window (capped at 120ms). Uses monotonic `systemUptime` for elapsed tracking.
     /// Returns `.unavailable` immediately when `SCStream` is not running, stale, or on another display.
     public func waitForMotionStabilization(
         targetDisplayID: CGDirectDisplayID? = nil,
@@ -1134,10 +1329,16 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
     ) async -> MotionStabilizationOutcome {
         await Self.waitForMotionStabilization(
             baselineThumb: baselineThumb,
-            sampleThumbnail: { [weak self] in
-                self?.latestStreamThumbnail(for: targetDisplayID, maxAgeSeconds: maxAgeSeconds)
+            sampleFrame: { [weak self] in
+                guard let sample = self?.latestStreamThumbnailSample(
+                    for: targetDisplayID,
+                    maxAgeSeconds: maxAgeSeconds
+                ) else {
+                    return nil
+                }
+                return (thumbnail: sample.thumbnail, sequence: sample.sequence)
             },
-            nowMs: { CFAbsoluteTimeGetCurrent() * 1000.0 },
+            nowMs: { ProcessInfo.processInfo.systemUptime * 1000.0 },
             isCancelled: isCancelled,
             sleepNs: sleepNs
         )
@@ -1188,34 +1389,37 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
         try newStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: streamQueue)
         try await newStream.startCapture()
 
+        let startedAt = CFAbsoluteTimeGetCurrent()
         lock.withLock {
             self.stream = newStream
             self.streamDisplayID = displayID
             self.streamPixelWidth = pixelSize.width
             self.streamExcludedSelf = hasSelfExclusion
+            self.thumbnailBuffer.start(displayID: displayID, excludedSelf: hasSelfExclusion, at: startedAt)
         }
     }
 
     public func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
-        guard type == .screen, sampleBuffer.isValid, let pb = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-        let thumb = makeLumaThumbnail(from: pb, w: Self.lumaThumbnailWidth, h: Self.lumaThumbnailHeight)
+        guard type == .screen, sampleBuffer.isValid else { return }
         let now = CFAbsoluteTimeGetCurrent()
+        guard let pb = CMSampleBufferGetImageBuffer(sampleBuffer) else {
+            // Damage-driven SCStream delivers `.idle` sample buffers with nil imageBuffer while the
+            // screen is static (e.g. during 2-3s LLM TTFT). Refresh liveness so cached static frames stay valid.
+            lock.withLock {
+                guard self.stream === stream else { return }
+                thumbnailBuffer.recordIdleHeartbeat(at: now)
+            }
+            return
+        }
+        let thumb = makeLumaThumbnail(from: pb, w: Self.lumaThumbnailWidth, h: Self.lumaThumbnailHeight)
         lock.withLock {
             guard self.stream === stream else { return }
             latestPixelBuffer = pb
             latestTimestamp = now
-            thumbnailSequence &+= 1
             if let thumb {
-                let sample = StreamThumbnailSample(
-                    sequence: thumbnailSequence,
-                    displayID: streamDisplayID,
-                    timestamp: now,
-                    thumbnail: thumb
-                )
-                thumbnailRing.append(sample)
-                if thumbnailRing.count > Self.thumbnailRingCapacity {
-                    thumbnailRing.removeFirst(thumbnailRing.count - Self.thumbnailRingCapacity)
-                }
+                _ = thumbnailBuffer.recordFrame(thumbnail: thumb, at: now)
+            } else {
+                thumbnailBuffer.recordIdleHeartbeat(at: now)
             }
         }
     }
@@ -1229,7 +1433,7 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
             self.streamExcludedSelf = false
             self.latestPixelBuffer = nil
             self.latestTimestamp = 0
-            self.thumbnailRing.removeAll()
+            self.thumbnailBuffer.reset()
         }
         lock.unlock()
     }
@@ -1247,8 +1451,8 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
             let lockResult = CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
             if lockResult == kCVReturnSuccess {
                 defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
-                if let base = CVPixelBufferGetBaseAddress(pixelBuffer) {
-                    let bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
+                let bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
+                if bytesPerRow >= srcW * 4, let base = CVPixelBufferGetBaseAddress(pixelBuffer) {
                     let buf = base.assumingMemoryBound(to: UInt8.self)
                     var out = [UInt8](repeating: 0, count: w * h)
                     for ty in 0..<h {

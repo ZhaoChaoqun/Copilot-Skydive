@@ -329,15 +329,19 @@ public final class DesktopSession {
         return 0
     }
 
-    /// Returns `true` when the completed batch executed rapid keyboard actions only
-    /// (at least one `.press` or `.text` and no pointer, hotkey, or wait commands),
+    /// Returns `true` ONLY when every observation-requiring command executed in the batch is a
+    /// rapid unmodified `press` command (excluding modified shortcuts like `cmd+t`/`cmd+tab`,
+    /// UI-boundary keys `return`/`tab`/`escape`, `text`, pointer, hotkey, and wait commands),
     /// qualifying for SCStream 32×20 motion-stabilized early capture instead of a blind 100ms wait.
     public nonisolated static func isRapidKeyboardContinuation(
-        executedCommands: [SkydiveAppEvent.Command.Kind]
+        executedCommands: [SkydiveAppEvent.Command],
+        activeModifierFlags: CGEventFlags = []
     ) -> Bool {
-        let observed = executedCommands.filter { observationRequiringCommands.contains($0) }
+        let observed = executedCommands.filter { observationRequiringCommands.contains($0.kind) }
         guard !observed.isEmpty else { return false }
-        return observed.allSatisfy { $0 == .press || $0 == .text }
+        return observed.allSatisfy {
+            DesktopInput.isRapidUnmodifiedPress($0, activeModifierFlags: activeModifierFlags)
+        }
     }
 
     /// 100% generic, app-agnostic early-exit detector for long `sleep` waits (`>= 500ms`).
@@ -741,6 +745,7 @@ public final class DesktopSession {
         var confirmedSummaries: [String] = []
         var errorDiagnostics: [String] = []
         var executedCommands: [SkydiveAppEvent.Command.Kind] = []
+        var executedCommandEntries: [SkydiveAppEvent.Command] = []
         var batchExecutedCount: Int = 0
         var batchScreenshots: [BatchScreenshot] = []
         var lastExecutedCommand: SkydiveAppEvent.Command? = nil
@@ -751,6 +756,7 @@ public final class DesktopSession {
         var rapidPressBurstWatchdog = RapidPressBurstWatchdog()
         var consecutiveRapidPressCount: Int = 0
         var rapidPressRunInitialPID: pid_t = 0
+        var rapidPressRunInitialReading: RapidPressBurstWatchdog.ThumbnailReading? = nil
         var batchBaselineThumb: [UInt8]? = nil
         var dismissedAnnotationInTurn = false
         var stoppedByControlCommand = false
@@ -771,6 +777,7 @@ public final class DesktopSession {
             confirmedSummaries.removeAll()
             errorDiagnostics.removeAll()
             executedCommands.removeAll()
+            executedCommandEntries.removeAll()
             batchExecutedCount = 0
             batchScreenshots.removeAll()
             lastExecutedCommand = nil
@@ -781,6 +788,7 @@ public final class DesktopSession {
             rapidPressBurstWatchdog.reset()
             consecutiveRapidPressCount = 0
             rapidPressRunInitialPID = 0
+            rapidPressRunInitialReading = nil
             batchBaselineThumb = nil
             dismissedAnnotationInTurn = false
             stoppedByControlCommand = false
@@ -2160,6 +2168,11 @@ public final class DesktopSession {
             if isRapidPressStep {
                 if replyState.consecutiveRapidPressCount == 0 {
                     replyState.rapidPressRunInitialPID = frontBefore.pid
+                    // Capture initial baseline reading on step 1 for live SCStream (zero side effect on
+                    // injected test sequences for < 3-step batches).
+                    replyState.rapidPressRunInitialReading = (env.streamThumbnail == nil)
+                        ? currentWatchdogThumbnailReading()
+                        : nil
                 }
                 let queuedAhead = RapidPressBurstWatchdog.countLeadingRapidUnmodifiedPresses(
                     in: pendingCommands.map(\.command),
@@ -2171,7 +2184,7 @@ public final class DesktopSession {
                         currentPID: frontBefore.pid,
                         queuedPressCountIncludingCurrent: 1 + queuedAhead
                     ) {
-                        abortRapidPressBurst(preAbort)
+                        abortRapidPressBurst(preAbort, includesCurrentUnfiredCommand: true)
                         return
                     }
                 } else if projectedBurstLength >= RapidPressBurstWatchdog.minimumBurstLength {
@@ -2180,7 +2193,7 @@ public final class DesktopSession {
                         : frontBefore.pid
                     replyState.rapidPressBurstWatchdog.beginIfNeeded(
                         initialPID: initialPID,
-                        initialReading: currentWatchdogThumbnailReading(),
+                        initialReading: replyState.rapidPressRunInitialReading ?? currentWatchdogThumbnailReading(),
                         priorExecutedSteps: replyState.consecutiveRapidPressCount
                     )
                     if replyState.consecutiveRapidPressCount > 0,
@@ -2196,7 +2209,7 @@ public final class DesktopSession {
                                 abortedCount: 1 + queuedAhead
                             )
                         )
-                        abortRapidPressBurst(decision)
+                        abortRapidPressBurst(decision, includesCurrentUnfiredCommand: true)
                         return
                     }
                 }
@@ -2204,12 +2217,13 @@ public final class DesktopSession {
                 replyState.rapidPressBurstWatchdog.reset()
                 replyState.consecutiveRapidPressCount = 0
                 replyState.rapidPressRunInitialPID = 0
+                replyState.rapidPressRunInitialReading = nil
             }
 
-            // Capture a pre-action live SCStream baseline once per rapid keyboard batch (production only,
-            // never consuming injected `env.streamThumbnail` test sequences).
-            if replyState.batchBaselineThumb == nil,
-               (cmd.kind == .press || cmd.kind == .text),
+            // Refresh pre-command live SCStream baseline before each rapid unmodified `press` so
+            // motion-stabilized early capture compares against the immediately preceding step rather
+            // than a stale step-1 baseline from earlier in a multi-key burst.
+            if isRapidPressStep,
                env.streamThumbnail == nil,
                env.captureFrame == nil,
                env.captureFrameWithWidth == nil,
@@ -2228,6 +2242,7 @@ public final class DesktopSession {
             state.phase = .working
             state.statusText = "执行 \(cmd.kind.rawValue)…"
             replyState.executedCommands.append(cmd.kind)
+            replyState.executedCommandEntries.append(cmd)
             if !replyState.loggedFirstCommandDispatch {
                 replyState.loggedFirstCommandDispatch = true
                 if let sentAt = turnPromptSentAt {
@@ -2419,6 +2434,7 @@ public final class DesktopSession {
                         if let abortDecision = replyState.rapidPressBurstWatchdog.recordExecutedStep(
                             currentPID: frontAfter.pid,
                             reading: currentWatchdogThumbnailReading(),
+                            stepStartedAt: startTime,
                             remainingQueuedPressCount: remainingRapidPress
                         ) {
                             abortRapidPressBurst(abortDecision)
@@ -2525,14 +2541,23 @@ public final class DesktopSession {
         )
     }
 
-    private func abortRapidPressBurst(_ decision: RapidPressBurstWatchdog.AbortDecision) {
+    private func abortRapidPressBurst(
+        _ decision: RapidPressBurstWatchdog.AbortDecision,
+        includesCurrentUnfiredCommand: Bool = false
+    ) {
+        let droppedPending = pendingCommands.count + (includesCurrentUnfiredCommand ? 1 : 0)
+        let effectiveAbortedCount = max(decision.abortedCount, droppedPending)
+        let diagnostic = RapidPressBurstWatchdog.diagnosticMessage(
+            reason: decision.reason,
+            abortedCount: effectiveAbortedCount
+        )
         replyState.abortedBatchOnError = true
-        replyState.errorDiagnostics.append(decision.diagnostic)
+        replyState.errorDiagnostics.append(diagnostic)
         telemetry.logEvent(
             "rapid_press_burst.aborted",
             fields: [
                 "reason": decision.reason.rawValue,
-                "aborted_steps": decision.abortedCount,
+                "aborted_steps": effectiveAbortedCount,
                 "executed_steps": decision.executedInBurst,
             ]
         )
@@ -2540,7 +2565,10 @@ public final class DesktopSession {
     }
 
     private func performPostActionSettleBeforeContinuation(epoch: UInt64) async {
-        let isRapidKeyboard = Self.isRapidKeyboardContinuation(executedCommands: replyState.executedCommands)
+        let isRapidKeyboard = Self.isRapidKeyboardContinuation(
+            executedCommands: replyState.executedCommandEntries,
+            activeModifierFlags: commandExecutor.state.activeModifierFlags
+        )
         if isRapidKeyboard {
             let hasTestOverrideWithoutStreamHook = (env.streamThumbnail == nil) && (
                 env.captureFrame != nil
