@@ -597,7 +597,48 @@ public final class DesktopSession {
         }
     }
 
+    private final class AudioMeterDispatchGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var hasDispatched = false
+        private var lastRMS: Float = 0.0
+        private var lastPeak: Float = 0.0
+
+        func filter(rms rawRMS: Float, peak rawPeak: Float) -> (rms: Float, peak: Float)? {
+            lock.lock()
+            defer { lock.unlock() }
+            if !hasDispatched {
+                let qRMS = AudioMeterModel.quantize(rawRMS)
+                let qPeak = AudioMeterModel.quantize(rawPeak)
+                hasDispatched = true
+                lastRMS = qRMS
+                lastPeak = qPeak
+                return (qRMS, qPeak)
+            }
+            let decision = AudioMeterModel.evaluateUpdate(
+                previousRMS: lastRMS,
+                previousPeak: lastPeak,
+                rawRMS: rawRMS,
+                rawPeak: rawPeak
+            )
+            guard decision.shouldPublish else {
+                return nil
+            }
+            lastRMS = decision.nextRMS
+            lastPeak = decision.nextPeak
+            return (decision.nextRMS, decision.nextPeak)
+        }
+
+        func reset() {
+            lock.lock()
+            defer { lock.unlock() }
+            hasDispatched = false
+            lastRMS = 0.0
+            lastPeak = 0.0
+        }
+    }
+
     private var replyState = ReplyTurnState()
+    private let audioMeterDispatchGate = AudioMeterDispatchGate()
 
     public var pendingCommandCount: Int { pendingCommands.count }
     public var isCommandRunnerActive: Bool { commandRunnerTask != nil }
@@ -764,10 +805,13 @@ public final class DesktopSession {
     }
 
     private func wireAudioCallbacks() {
+        let gate = self.audioMeterDispatchGate
         self.audio.onAudioLevel = { [weak state] rms, peak in
+            guard let filtered = gate.filter(rms: rms, peak: peak) else {
+                return
+            }
             Task { @MainActor in
-                state?.audioRMS = rms
-                state?.audioPeak = peak
+                state?.audioMeter.update(rms: filtered.rms, peak: filtered.peak)
             }
         }
         self.audio.onPCMChunk = { [weak self] data in
@@ -1107,7 +1151,9 @@ public final class DesktopSession {
         state.isExpanded = true
         state.phase = .listening
         state.isVoiceActive = true
+        state.isVoiceDormant = false
         state.isMuted = false
+        audioMeterDispatchGate.reset()
         state.statusText = "正在连接语音…"
 
         Task { @MainActor [weak self] in
@@ -1149,8 +1195,11 @@ public final class DesktopSession {
 
     public func stopVoiceSession() {
         audio.stop()
+        audioMeterDispatchGate.reset()
+        state.audioMeter.reset()
         isVoiceLiveActive = false
         state.isVoiceActive = false
+        state.isVoiceDormant = false
         state.isMuted = false
         clearDesktopInkTexts()
         if !hasActiveTurn {
@@ -1386,6 +1435,15 @@ public final class DesktopSession {
         await realtime.setEventHandler { [weak self] event in
             Task { @MainActor [weak self] in
                 self?.handleRealtimeEvent(event)
+            }
+        }
+        await realtime.setDormancyHandler { [weak self] dormant in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let effectiveDormant = dormant && self.state.isVoiceActive
+                if self.state.isVoiceDormant != effectiveDormant {
+                    self.state.isVoiceDormant = effectiveDormant
+                }
             }
         }
     }

@@ -227,4 +227,65 @@ final class AudioCaptureEngineTests: XCTestCase {
         XCTAssertEqual(outputs.count, 1)
         XCTAssertTrue(outputs[0].text.contains("open_app"), "Deprecated extension verb must trigger structured error feedback")
     }
+
+    func testVisualLevelLinearRMSFloorGatesRoomNoiseAndDecaysCleanlyToZero() throws {
+        // 1) Pure helper aligns linear RMS floor with Silero pre-gate (0.004 ~= -48 dBFS)
+        XCTAssertEqual(
+            AudioCaptureEngine.visualLevelLinearRMSFloor,
+            Float(ClientEnergyVAD.Configuration.defaultSileroRMSPreGateThreshold),
+            accuracy: 1e-6
+        )
+        for roomNoiseRMS: Float in [0.0, 0.0005, 0.0020, 0.0039, -0.01, .nan] {
+            XCTAssertEqual(
+                AudioCaptureEngine.visualLevel(fromLinearRMS: roomNoiseRMS),
+                0.0,
+                accuracy: 1e-6,
+                "Room noise RMS \(roomNoiseRMS) must map cleanly to 0.0"
+            )
+        }
+
+        let lowSpeech = AudioCaptureEngine.visualLevel(fromLinearRMS: 0.01)
+        let normalSpeech = AudioCaptureEngine.visualLevel(fromLinearRMS: 0.05)
+        XCTAssertGreaterThan(lowSpeech, 0.10, "Speech RMS 0.01 must produce responsive visual level")
+        XCTAssertGreaterThan(normalSpeech, lowSpeech)
+        XCTAssertLessThanOrEqual(normalSpeech, 1.0)
+
+        // 2) End-to-end processInputBuffer: speech rises cleanly, then realistic room noise (rms ~= 0.002)
+        //    decays smoothedLevel all the way to exact 0.0 (snapping below silenceDeadbandThreshold)
+        let engine = AudioCaptureEngine()
+        var lastLevel: Float = -1
+        engine.onAudioLevel = { rms, _ in
+            lastLevel = rms
+        }
+
+        let monoFmt = try XCTUnwrap(
+            AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 24_000, channels: 1, interleaved: false)
+        )
+        let converter = try AudioCaptureEngine.makeCaptureConverter(from: monoFmt)
+        let frames: AVAudioFrameCount = 960
+
+        func makeSineBuffer(amplitude: Float) throws -> AVAudioPCMBuffer {
+            let buf = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: monoFmt, frameCapacity: frames))
+            buf.frameLength = frames
+            let ptr = try XCTUnwrap(buf.floatChannelData?[0])
+            for i in 0..<Int(frames) {
+                ptr[i] = amplitude * sinf(2.0 * Float.pi * 440.0 * Float(i) / 24_000.0)
+            }
+            return buf
+        }
+
+        let speechBuf = try makeSineBuffer(amplitude: 0.10) // linear rms ~= 0.0707
+        let roomNoiseBuf = try makeSineBuffer(amplitude: 0.0028) // linear rms ~= 0.0020 (-54 dBFS)
+
+        engine.processInputBuffer(speechBuf, captureConverter: converter)
+        XCTAssertGreaterThan(lastLevel, 0.15)
+
+        // Feed room noise frames with >16ms spacing until smoothed decay reaches 0.0
+        for _ in 0..<30 {
+            usleep(18_000)
+            engine.processInputBuffer(roomNoiseBuf, captureConverter: converter)
+            if lastLevel == 0.0 { break }
+        }
+        XCTAssertEqual(lastLevel, 0.0, accuracy: 1e-6, "Room noise (-54 dBFS) must decay smoothed visual level to exact 0.0")
+    }
 }
