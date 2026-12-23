@@ -83,98 +83,120 @@ public enum DesktopCommandSyntax {
             throw DesktopControlError.unsupportedCommand(lowerHead)
         }
 
+        // Ordinary Title-Case English prose sentences starting with a command word
+        // (e.g. "Click the button below.", "Press enter to continue.", "Click here next. move 400,200")
+        // must remain `.prose` rather than throwing a command error or misparsing as `press`.
+        if isCapitalizedEnglishWord(head) && !rest.isEmpty {
+            if lowerHead == "press" || lowerHead == "hold" {
+                if rest.contains(where: { $0.isWhitespace }) {
+                    return .prose(trimmed)
+                }
+            } else if lowerHead == "text" {
+                if let last = trimmed.last, ".!?。！？".contains(last), rest.contains(where: { $0.isWhitespace }) {
+                    return .prose(trimmed)
+                }
+            }
+        }
+
         // Dispatch exact 32-command line syntax + direct ink tool verbs.
-        switch lowerHead {
-        case "move":
-            return .command(try parseMove(rest: rest, rawLine: trimmed, pictureBounds: pictureBounds))
-        case "click":
-            return .command(try parseClick(rest: rest, rawLine: trimmed, pictureBounds: pictureBounds))
-        case "scroll":
-            return .command(try parseScroll(rest: rest, rawLine: trimmed))
-        case "angle":
-            return .command(try parseAngle(rest: rest, rawLine: trimmed))
-        case "press":
-            return .command(try parsePress(rest: rest, rawLine: trimmed))
-        case "hold":
-            return .command(try parseHold(rest: rest, rawLine: trimmed))
-        case "release":
-            return .command(try parseRelease(rest: rest, rawLine: trimmed))
-        case "text":
-            return .command(try parseText(rawLine: trimmed))
-        case "hotkey":
-            return .command(try parseHotkey(rest: rest, rawLine: trimmed))
-        case "sleep":
-            return .command(try parseSleep(rest: rest, rawLine: trimmed))
-        case "wait":
-            return .command(try parseWait(rest: rest, rawLine: trimmed))
-        case "confirm":
-            return .command(try parseConfirm(rest: rest, rawLine: trimmed, pictureBounds: pictureBounds))
-        case "confirm.cancel":
-            guard rest.trimmingCharacters(in: .whitespaces).isEmpty else {
-                throw DesktopControlError.invalidCommandArgument("confirm.cancel takes no arguments.")
+        do {
+            switch lowerHead {
+            case "move":
+                return .command(try parseMove(rest: rest, rawLine: trimmed, pictureBounds: pictureBounds))
+            case "click":
+                return .command(try parseClick(rest: rest, rawLine: trimmed, pictureBounds: pictureBounds))
+            case "scroll":
+                return .command(try parseScroll(rest: rest, rawLine: trimmed))
+            case "angle":
+                return .command(try parseAngle(rest: rest, rawLine: trimmed))
+            case "press":
+                return .command(try parsePress(rest: rest, rawLine: trimmed))
+            case "hold":
+                return .command(try parseHold(rest: rest, rawLine: trimmed))
+            case "release":
+                return .command(try parseRelease(rest: rest, rawLine: trimmed))
+            case "text":
+                return .command(try parseText(rawLine: trimmed))
+            case "hotkey":
+                return .command(try parseHotkey(rest: rest, rawLine: trimmed))
+            case "sleep":
+                return .command(try parseSleep(rest: rest, rawLine: trimmed))
+            case "wait":
+                return .command(try parseWait(rest: rest, rawLine: trimmed))
+            case "confirm":
+                return .command(try parseConfirm(rest: rest, rawLine: trimmed, pictureBounds: pictureBounds))
+            case "confirm.cancel":
+                guard rest.trimmingCharacters(in: .whitespaces).isEmpty else {
+                    throw DesktopControlError.invalidCommandArgument("confirm.cancel takes no arguments.")
+                }
+                return .command(SkydiveAppEvent.Command(kind: .confirmCancel, rawLine: trimmed))
+            case "inspect":
+                guard rest.trimmingCharacters(in: .whitespaces).isEmpty else {
+                    throw DesktopControlError.inspectTakesNoArguments
+                }
+                return .command(SkydiveAppEvent.Command(kind: .inspect, rawLine: trimmed))
+            case "stop":
+                guard rest.trimmingCharacters(in: .whitespaces).isEmpty else {
+                    throw DesktopControlError.invalidCommandArgument("stop takes no arguments.")
+                }
+                return .command(SkydiveAppEvent.Command(kind: .stop, rawLine: trimmed))
+            case "hangup":
+                guard rest.trimmingCharacters(in: .whitespaces).isEmpty else {
+                    throw DesktopControlError.invalidCommandArgument("hangup takes no arguments.")
+                }
+                return .command(SkydiveAppEvent.Command(kind: .hangup, rawLine: trimmed))
+            case "box", "rect", "fill":
+                return .command(try parseBoxLike(kindName: lowerHead, rest: rest, rawLine: trimmed, pictureBounds: pictureBounds))
+            case "line":
+                return .command(try parseLine(rest: rest, rawLine: trimmed, pictureBounds: pictureBounds))
+            case "circle":
+                return .command(try parseCircle(rest: rest, rawLine: trimmed, pictureBounds: pictureBounds))
+            case "arc":
+                return .command(try parseArc(rest: rest, rawLine: trimmed, pictureBounds: pictureBounds))
+            case "polyline":
+                return .command(try parsePolyline(rest: rest, rawLine: trimmed, pictureBounds: pictureBounds))
+            case "platter":
+                return .command(try parsePlatter(rest: rest, rawLine: trimmed, pictureBounds: pictureBounds))
+            case "label":
+                return .command(try parseLabel(rest: rest, rawLine: trimmed, pictureBounds: pictureBounds))
+            case "clear", "annotations.clear":
+                guard rest.trimmingCharacters(in: .whitespaces).isEmpty else {
+                    throw DesktopControlError.clearTakesNoArguments
+                }
+                return .command(SkydiveAppEvent.Command(kind: .annotationsClear, rawLine: trimmed))
+            case "canvas":
+                return .command(try parseCanvas(rest: rest, rawLine: trimmed, pictureBounds: pictureBounds))
+            case "canvas.list":
+                guard rest.trimmingCharacters(in: .whitespaces).isEmpty else {
+                    throw DesktopControlError.invalidCommandArgument("canvas.list takes no arguments.")
+                }
+                return .command(SkydiveAppEvent.Command(kind: .canvasList, rawLine: trimmed))
+            case "ink":
+                return .command(try parseInkPrefixed(rest: rest, rawLine: trimmed, pictureBounds: pictureBounds))
+            case "pen", "pen2", "pen3", "pen4", "pen5", "pen6", "pen7", "bg", "eraser", "selection", "text1":
+                return .command(try parseInkDirect(toolName: lowerHead, rest: rest, rawLine: trimmed, pictureBounds: pictureBounds))
+            case "task.activate":
+                return .command(try parseTask(kind: .taskActivate, rest: rest, rawLine: trimmed, requireID: true))
+            case "task.dismiss":
+                return .command(try parseTask(kind: .taskDismiss, rest: rest, rawLine: trimmed, requireID: true))
+            case "task.finish":
+                return .command(try parseTask(kind: .taskFinish, rest: rest, rawLine: trimmed, requireID: false))
+            default:
+                // Any line that looks like a dotted command namespace (e.g. `foo.bar`) is treated as unsupported command.
+                // Require letters on both sides of the dot so numbered prose lines like `1. Done` or `1. \`click\`` are never rejected as dotted commands.
+                if lowerHead.contains("."),
+                   lowerHead.first?.isLetter == true,
+                   lowerHead.last?.isLetter == true,
+                   lowerHead.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "." || $0 == "_" }) {
+                    throw DesktopControlError.unsupportedCommand(lowerHead)
+                }
+                return .prose(trimmed)
             }
-            return .command(SkydiveAppEvent.Command(kind: .confirmCancel, rawLine: trimmed))
-        case "inspect":
-            guard rest.trimmingCharacters(in: .whitespaces).isEmpty else {
-                throw DesktopControlError.inspectTakesNoArguments
+        } catch {
+            if isCapitalizedEnglishWord(head) && !rest.isEmpty {
+                return .prose(trimmed)
             }
-            return .command(SkydiveAppEvent.Command(kind: .inspect, rawLine: trimmed))
-        case "stop":
-            guard rest.trimmingCharacters(in: .whitespaces).isEmpty else {
-                throw DesktopControlError.invalidCommandArgument("stop takes no arguments.")
-            }
-            return .command(SkydiveAppEvent.Command(kind: .stop, rawLine: trimmed))
-        case "hangup":
-            guard rest.trimmingCharacters(in: .whitespaces).isEmpty else {
-                throw DesktopControlError.invalidCommandArgument("hangup takes no arguments.")
-            }
-            return .command(SkydiveAppEvent.Command(kind: .hangup, rawLine: trimmed))
-        case "box", "rect", "fill":
-            return .command(try parseBoxLike(kindName: lowerHead, rest: rest, rawLine: trimmed, pictureBounds: pictureBounds))
-        case "line":
-            return .command(try parseLine(rest: rest, rawLine: trimmed, pictureBounds: pictureBounds))
-        case "circle":
-            return .command(try parseCircle(rest: rest, rawLine: trimmed, pictureBounds: pictureBounds))
-        case "arc":
-            return .command(try parseArc(rest: rest, rawLine: trimmed, pictureBounds: pictureBounds))
-        case "polyline":
-            return .command(try parsePolyline(rest: rest, rawLine: trimmed, pictureBounds: pictureBounds))
-        case "platter":
-            return .command(try parsePlatter(rest: rest, rawLine: trimmed, pictureBounds: pictureBounds))
-        case "label":
-            return .command(try parseLabel(rest: rest, rawLine: trimmed, pictureBounds: pictureBounds))
-        case "clear", "annotations.clear":
-            guard rest.trimmingCharacters(in: .whitespaces).isEmpty else {
-                throw DesktopControlError.clearTakesNoArguments
-            }
-            return .command(SkydiveAppEvent.Command(kind: .annotationsClear, rawLine: trimmed))
-        case "canvas":
-            return .command(try parseCanvas(rest: rest, rawLine: trimmed, pictureBounds: pictureBounds))
-        case "canvas.list":
-            guard rest.trimmingCharacters(in: .whitespaces).isEmpty else {
-                throw DesktopControlError.invalidCommandArgument("canvas.list takes no arguments.")
-            }
-            return .command(SkydiveAppEvent.Command(kind: .canvasList, rawLine: trimmed))
-        case "ink":
-            return .command(try parseInkPrefixed(rest: rest, rawLine: trimmed, pictureBounds: pictureBounds))
-        case "pen", "pen2", "pen3", "pen4", "pen5", "pen6", "pen7", "bg", "eraser", "selection", "text1":
-            return .command(try parseInkDirect(toolName: lowerHead, rest: rest, rawLine: trimmed, pictureBounds: pictureBounds))
-        case "task.activate":
-            return .command(try parseTask(kind: .taskActivate, rest: rest, rawLine: trimmed, requireID: true))
-        case "task.dismiss":
-            return .command(try parseTask(kind: .taskDismiss, rest: rest, rawLine: trimmed, requireID: true))
-        case "task.finish":
-            return .command(try parseTask(kind: .taskFinish, rest: rest, rawLine: trimmed, requireID: false))
-        default:
-            // Any line that looks like a dotted command namespace (e.g. `foo.bar`) is treated as unsupported command.
-            // Require letters on both sides of the dot so numbered prose lines like `1. Done` or `1. \`click\`` are never rejected as dotted commands.
-            if lowerHead.contains("."),
-               lowerHead.first?.isLetter == true,
-               lowerHead.last?.isLetter == true,
-               lowerHead.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "." || $0 == "_" }) {
-                throw DesktopControlError.unsupportedCommand(lowerHead)
-            }
-            return .prose(trimmed)
+            throw error
         }
     }
 
@@ -189,6 +211,204 @@ public enum DesktopCommandSyntax {
         case .empty, .prose:
             throw DesktopControlError.expectedSkydiveAppCommand
         }
+    }
+
+    // MARK: - Inline Prose + Trailing Command Splitting
+
+    private enum InlineSplitBoundary {
+        case cjkSentenceEnding      // 。 ！ ？ ：
+        case cjkClausePunctuation   // ；
+        case asciiSentenceTerminator // . ! ?
+        case asciiClausePunctuation  // : ;
+        case whitespaceAfterCJK
+    }
+
+    private static let cjkSentenceEndingPunctuation: Set<Character> = ["。", "！", "？", "："]
+    private static let cjkClausePunctuation: Set<Character> = ["；"]
+    private static let asciiSentenceTerminatorPunctuation: Set<Character> = [".", "!", "?"]
+    private static let asciiClausePunctuation: Set<Character> = [":", ";"]
+
+    /// Conservatively detects when a prose line ends with a concatenated canonical Skydive command
+    /// after sentence punctuation (`。`, `.`, `!`, `！`, `?`, `？`, `：`, `:`, `;`, `；`) or
+    /// whitespace following CJK characters (e.g. `我先打开应用。hotkey spotlight`, `Opening now. move 400,200`,
+    /// `Done！stop`), returning the trimmed prose prefix and strictly parsed command with `rawLine` set
+    /// to the command suffix alone.
+    ///
+    /// Returns `nil` for ordinary prose sentences (such as `"Please wait a moment."`,
+    /// `"Click the button below."`, `"I will stop after this."`, `"Press enter to continue."`).
+    public static func splitInlineProseAndCommand(
+        _ rawLine: String,
+        pictureBounds: PictureBounds? = nil
+    ) -> (prose: String, command: SkydiveAppEvent.Command)? {
+        guard !rawLine.contains("\n"), !rawLine.contains("\r") else { return nil }
+        let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty else { return nil }
+
+        var idx = trimmed.startIndex
+        while idx < trimmed.endIndex {
+            let ch = trimmed[idx]
+            let nextIdx = trimmed.index(after: idx)
+            let boundary: InlineSplitBoundary?
+            let prefixEnd: String.Index
+
+            if cjkSentenceEndingPunctuation.contains(ch) {
+                boundary = .cjkSentenceEnding
+                prefixEnd = nextIdx
+            } else if cjkClausePunctuation.contains(ch) {
+                boundary = .cjkClausePunctuation
+                prefixEnd = nextIdx
+            } else if asciiSentenceTerminatorPunctuation.contains(ch) {
+                boundary = .asciiSentenceTerminator
+                prefixEnd = nextIdx
+            } else if asciiClausePunctuation.contains(ch) {
+                boundary = .asciiClausePunctuation
+                prefixEnd = nextIdx
+            } else if ch.isWhitespace,
+                      idx > trimmed.startIndex,
+                      isCJKOrFullwidthCharacter(trimmed[trimmed.index(before: idx)]) {
+                boundary = .whitespaceAfterCJK
+                prefixEnd = idx
+            } else {
+                boundary = nil
+                prefixEnd = idx
+            }
+
+            if let boundary {
+                var suffixStart = prefixEnd
+                while suffixStart < trimmed.endIndex && trimmed[suffixStart].isWhitespace {
+                    suffixStart = trimmed.index(after: suffixStart)
+                }
+                if suffixStart < trimmed.endIndex {
+                    let prosePrefix = String(trimmed[..<prefixEnd]).trimmingCharacters(in: .whitespaces)
+                    let commandSuffix = String(trimmed[suffixStart...]).trimmingCharacters(in: .whitespaces)
+                    if !prosePrefix.isEmpty,
+                       !commandSuffix.isEmpty,
+                       let cmd = parseEligibleInlineCommandSuffix(
+                           commandSuffix,
+                           boundary: boundary,
+                           pictureBounds: pictureBounds
+                       ) {
+                        return (prose: prosePrefix, command: cmd)
+                    }
+                }
+            }
+
+            idx = nextIdx
+        }
+
+        return nil
+    }
+
+    private static func parseEligibleInlineCommandSuffix(
+        _ suffix: String,
+        boundary: InlineSplitBoundary,
+        pictureBounds: PictureBounds?
+    ) -> SkydiveAppEvent.Command? {
+        let (head, rest) = splitFirstToken(suffix)
+        guard let firstScalar = head.unicodeScalars.first,
+              firstScalar.isASCII,
+              firstScalar.value >= 97 && firstScalar.value <= 122 else {
+            // Canonical Skydive commands always start with a lowercase ASCII verb.
+            // Rejecting Title-Case English sentence starts prevents false splits like `"Step 1. Text me."`.
+            return nil
+        }
+        guard !head.unicodeScalars.contains(where: { $0.isASCII && $0.value >= 65 && $0.value <= 90 }) else {
+            return nil
+        }
+        guard let cmd = try? parseCommandLine(suffix, pictureBounds: pictureBounds) else {
+            return nil
+        }
+
+        switch cmd.kind {
+        case .stop, .hangup, .inspect, .release:
+            return boundary == .cjkSentenceEnding ? cmd : nil
+
+        case .annotationsClear:
+            if head == "annotations.clear" {
+                return cmd
+            }
+            return boundary == .cjkSentenceEnding ? cmd : nil
+
+        case .click:
+            if !rest.isEmpty {
+                return cmd
+            }
+            return boundary == .cjkSentenceEnding ? cmd : nil
+
+        case .sleep:
+            // Require explicit numeric duration (`sleep 250` or `sleep250`), never bare `sleep`.
+            return (head != "sleep" || !rest.isEmpty) ? cmd : nil
+
+        case .press:
+            guard !rest.isEmpty,
+                  !rest.contains(where: { $0.isWhitespace }),
+                  (try? DesktopText.Layout.parseChord(rest)) != nil else {
+                return nil
+            }
+            return cmd
+
+        case .hold:
+            guard !rest.isEmpty,
+                  !rest.contains(where: { $0.isWhitespace }),
+                  SkydiveAppEvent.MouseButton.parse(rest) != nil || (try? DesktopText.Layout.parseChord(rest)) != nil else {
+                return nil
+            }
+            return cmd
+
+        case .text:
+            // Restrict freeform `text` splitting strictly to explicit sentence-ending punctuation
+            // (`.cjkSentenceEnding` or `.asciiSentenceTerminator`) so bilingual prose like
+            // `"正在检查 text 输入框。"` or `"Checking: text field is empty."` is never falsely split.
+            guard !rest.isEmpty,
+                  boundary == .cjkSentenceEnding || boundary == .asciiSentenceTerminator else {
+                return nil
+            }
+            return cmd
+
+        case .canvas:
+            let (firstArg, _) = splitFirstToken(rest)
+            let lowerArg = firstArg.lowercased()
+            let isExplicitCanvasSyntax =
+                SkydiveAppEvent.CanvasOperation(rawValue: lowerArg) != nil
+                || lowerArg == "list"
+                || lowerArg == "id"
+                || lowerArg == "title"
+                || parseCSVNumbers(firstArg, expectedCount: 4) != nil
+            return isExplicitCanvasSyntax ? cmd : nil
+
+        case .move, .scroll, .angle, .hotkey, .wait, .confirm, .confirmCancel,
+             .box, .rect, .fill, .line, .circle, .arc, .polyline, .platter, .label,
+             .canvasList, .ink, .taskActivate, .taskDismiss, .taskFinish:
+            return cmd
+        }
+    }
+
+    private static func isCapitalizedEnglishWord(_ token: String) -> Bool {
+        let scalars = Array(token.unicodeScalars)
+        guard scalars.count >= 2,
+              scalars[0].isASCII, scalars[0].value >= 65 && scalars[0].value <= 90 else {
+            return false
+        }
+        return scalars.dropFirst().allSatisfy { $0.isASCII && $0.value >= 97 && $0.value <= 122 }
+    }
+
+    private static func isCJKOrFullwidthCharacter(_ ch: Character) -> Bool {
+        for scalar in ch.unicodeScalars {
+            switch scalar.value {
+            case 0x3000...0x303F, // CJK Symbols and Punctuation
+                 0x3040...0x30FF, // Hiragana & Katakana
+                 0x3400...0x4DBF, // CJK Unified Ideographs Extension A
+                 0x4E00...0x9FFF, // CJK Unified Ideographs
+                 0xAC00...0xD7AF, // Hangul Syllables
+                 0xF900...0xFAFF, // CJK Compatibility Ideographs
+                 0xFF00...0xFFEF, // Halfwidth and Fullwidth Forms
+                 0x20000...0x2A6DF: // CJK Extension B
+                return true
+            default:
+                continue
+            }
+        }
+        return false
     }
 
     // MARK: - Compact Prefix Forms (`moveX,Y`, `scrollDY[,DX]`, `sleepMS`)
@@ -1642,6 +1862,15 @@ public enum DesktopCommandSyntax {
                        let parsed = try? DesktopCommandSyntax.parseReplyLine(unwrapped, pictureBounds: pictureBounds),
                        case .command(let cmd) = parsed {
                         return [.command(cmd)]
+                    }
+                    // Recover when brief narration and the first canonical command are concatenated
+                    // onto the same line without a newline separator (e.g. `我先打开应用。hotkey spotlight`
+                    // or `Opening now. move 400,200`).
+                    if let split = DesktopCommandSyntax.splitInlineProseAndCommand(
+                        text,
+                        pictureBounds: pictureBounds
+                    ) {
+                        return [.proseLine(split.prose), .command(split.command)]
                     }
                     return [.proseLine(text)]
                 }

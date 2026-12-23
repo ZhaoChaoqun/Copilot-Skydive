@@ -1660,8 +1660,15 @@ public final class DesktopSession {
         if !trimmedLine.isEmpty {
             replyState.proseLines.append(line)
             latestAssistantReply = replyState.proseLines.joined(separator: "\n")
-            state.publishProseNarration(trimmedLine, isStreaming: true)
+            publishProseNarrationWithBackdropContrast(trimmedLine, isStreaming: true)
         }
+    }
+
+    private func publishProseNarrationWithBackdropContrast(_ text: String, isStreaming: Bool) {
+        let usesLightPill = BackdropContrastResolver.resolveNarrationUsesLightPill(
+            backdropImage: latestBackdropImage
+        )
+        state.publishProseNarration(text, isStreaming: isStreaming, usesLightPill: usesLightPill)
     }
 
     private func applyVFSPatchBlock(_ patchText: String) {
@@ -2308,7 +2315,7 @@ public final class DesktopSession {
                 let existing = self.latestAssistantReply.trimmingCharacters(in: .whitespacesAndNewlines)
                 let combined = existing.isEmpty ? notice : "\(existing)\n\n\(notice)"
                 self.latestAssistantReply = combined
-                self.state.publishProseNarration(combined, isStreaming: false)
+                self.publishProseNarrationWithBackdropContrast(combined, isStreaming: false)
                 self.completeActiveTurn(statusOverride: "已连续执行 \(self.completedModelTurns) 轮并暂停")
             } else {
                 self.completeActiveTurn()

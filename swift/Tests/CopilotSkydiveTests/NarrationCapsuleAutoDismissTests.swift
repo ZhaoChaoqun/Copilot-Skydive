@@ -1,6 +1,7 @@
 import AppKit
 import CoreGraphics
 import Foundation
+import SwiftUI
 import XCTest
 @testable import CopilotSkydive
 
@@ -654,5 +655,349 @@ final class NarrationCapsuleAutoDismissTests: XCTestCase {
         }
         XCTAssertEqual(state.streamingAnswer, "Applying the filter.")
         XCTAssertFalse(state.isStreamingAnswer)
+    }
+
+    // MARK: - 9. Issue #17: Inline Prose + Command Splitting & Prompt Newline Hardening
+
+    func testReplyStreamParserSplitsConcatenatedProseAndCanonicalCommands() {
+        let bounds = DesktopCommandSyntax.PictureBounds(width: 1440, height: 900)
+        var parser = DesktopCommandSyntax.ReplyStreamParser(pictureBounds: bounds)
+
+        let cases: [(line: String, expectedProse: String, expectedKind: SkydiveAppEvent.Command.Kind, expectedRaw: String)] = [
+            ("我先打开应用。hotkey spotlight", "我先打开应用。", .hotkey, "hotkey spotlight"),
+            ("我先打开应用。 hotkey spotlight", "我先打开应用。", .hotkey, "hotkey spotlight"),
+            ("Checking now. move 400,200", "Checking now.", .move, "move 400,200"),
+            ("Opening now. move 400,200", "Opening now.", .move, "move 400,200"),
+            ("Done！stop", "Done！", .stop, "stop"),
+            ("完成。clear", "完成。", .annotationsClear, "clear"),
+            ("检查界面：inspect", "检查界面：", .inspect, "inspect"),
+            ("松开按键。release", "松开按键。", .release, "release"),
+            ("点这里！click", "点这里！", .click, "click"),
+            ("结束？hangup", "结束？", .hangup, "hangup"),
+            ("正在打开应用 hotkey spotlight", "正在打开应用", .hotkey, "hotkey spotlight"),
+            ("Ready! press enter", "Ready!", .press, "press enter"),
+            ("Clicking target: click left", "Clicking target:", .click, "click left"),
+            ("Waiting briefly. sleep 250", "Waiting briefly.", .sleep, "sleep 250"),
+            ("Typing query. text Notes", "Typing query.", .text, "text Notes"),
+            ("我先打开应用。text Notes", "我先打开应用。", .text, "text Notes"),
+            ("现在输入：text Notes", "现在输入：", .text, "text Notes"),
+            ("标注结果。ink text1 white 20 400,200:Done.", "标注结果。", .ink, "ink text1 white 20 400,200:Done."),
+            ("Highlighting target. box 100,100,400,300 red id target", "Highlighting target.", .box, "box 100,100,400,300 red id target"),
+        ]
+
+        for entry in cases {
+            let items = parser.feed("\(entry.line)\n")
+            XCTAssertEqual(items.count, 2, "Expected [.proseLine, .command] for '\(entry.line)', got \(items)")
+            guard items.count == 2 else { continue }
+            XCTAssertEqual(items[0], .proseLine(entry.expectedProse), "Prose mismatch for '\(entry.line)'")
+            if case .command(let cmd) = items[1] {
+                XCTAssertEqual(cmd.kind, entry.expectedKind, "Command kind mismatch for '\(entry.line)'")
+                XCTAssertEqual(cmd.rawLine, entry.expectedRaw, "rawLine mismatch for '\(entry.line)'")
+            } else {
+                XCTFail("Expected .command at index 1 for '\(entry.line)', got \(items[1])")
+            }
+        }
+    }
+
+    func testReplyStreamParserDoesNotFalselySplitNormalEnglishOrChineseProse() {
+        let bounds = DesktopCommandSyntax.PictureBounds(width: 1440, height: 900)
+        var parser = DesktopCommandSyntax.ReplyStreamParser(pictureBounds: bounds)
+
+        let normalProseLines: [String] = [
+            "Please wait a moment.",
+            "Please wait.",
+            "Click the button below.",
+            "Click here to open.",
+            "Press enter to continue.",
+            "Please stop here.",
+            "I will stop now.",
+            "I will stop after this.",
+            "I will wait for you.",
+            "Checking: text field is empty.",
+            "Done. stop",
+            "Ready? clear",
+            "Step 1. Text me later.",
+            "Please click left.",
+            "请稍等一下，我来检查。",
+            "请点击按钮继续。",
+            "正在检查 text 输入框。",
+            "未找到 text 字段。",
+            "检查一下；text 输入框。",
+        ]
+
+        for line in normalProseLines {
+            XCTAssertNil(
+                DesktopCommandSyntax.splitInlineProseAndCommand(line, pictureBounds: bounds),
+                "Normal prose must not split: '\(line)'"
+            )
+            let items = parser.feed("\(line)\n")
+            XCTAssertEqual(items, [.proseLine(line)], "Normal prose must remain untouched .proseLine: '\(line)'")
+        }
+    }
+
+    @MainActor
+    func testDesktopSessionExecutesInlineSplitCommandWithoutLeakingCommandIntoNarrationCapsule() async throws {
+        actor NoopTransport: RealtimeTransport {
+            func setEventHandler(_ handler: @escaping @Sendable (RealtimeEvent) -> Void) async {}
+            func connected() async -> Bool { true }
+            func connect() async throws {}
+            func disconnect() async {}
+            func appendAudioPCM16(_ pcmData: Data) async {}
+            func sendScreenAttachment(_ jpegData: Data, caption: String) async throws {}
+            func sendUserText(_ text: String, attachedJPEG: Data?, triggerResponse: Bool) async throws {}
+            func sendUserText(_ text: String, attachedImages: [ScreenImageAttachment], triggerResponse: Bool) async throws {}
+            func sendToolResult(callID: String, outputJSON: String, triggerResponse: Bool) async throws {}
+            func createResponse() async throws {}
+            func cancelResponse() async {}
+        }
+
+        final class ExecutionLog: @unchecked Sendable {
+            private let lock = NSLock()
+            var records: [ToolExecutionRecord] = []
+            func record(_ rec: ToolExecutionRecord) {
+                lock.lock()
+                records.append(rec)
+                lock.unlock()
+            }
+            func snapshot() -> [ToolExecutionRecord] {
+                lock.lock()
+                defer { lock.unlock() }
+                return records
+            }
+        }
+
+        let log = ExecutionLog()
+        let suiteName = "skydive.test.issue17.inline.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let state = AppState(userDefaults: defaults)
+        let session = DesktopSession(
+            state: state,
+            config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"]),
+            realtime: NoopTransport(),
+            telemetry: TelemetryLogger(enabledOverride: false),
+            frontmostAppHook: { ("Terminal", "com.apple.Terminal", 101) },
+            textActionHook: { _ in (true, nil) },
+            pressKeysActionHook: { _, _ in true },
+            postActionSleepHook: { _ in },
+            symbolicShortcutHook: { name in (true, "Triggered \(name)") }
+        )
+        session.onToolExecuted = { rec in
+            log.record(rec)
+        }
+
+        let wire = """
+        我先打开应用。hotkey spotlight
+        sleep 250
+        text Notes
+        press enter
+        stop
+        """
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta(wire + "\n"))
+        session.dispatchEventForTesting(.responseDone)
+
+        for _ in 0..<100 {
+            if !session.isCommandRunnerActive && !state.isStreamingAnswer && log.snapshot().count >= 5 {
+                break
+            }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+
+        let recs = log.snapshot()
+        XCTAssertEqual(state.streamingAnswer, "我先打开应用。", "Raw command text must never leak into narration capsule")
+        XCTAssertFalse(state.streamingAnswer.contains("hotkey"))
+        XCTAssertEqual(
+            recs.map(\.name),
+            ["hotkey", "sleep", "text", "press", "stop"],
+            "Split hotkey command must execute before subsequent sleep + text + press enter + stop"
+        )
+        XCTAssertTrue(recs.allSatisfy(\.ok), "All commands must succeed")
+        XCTAssertTrue(recs.first?.argumentsJSON.contains("spotlight") == true)
+    }
+
+    func testSystemPromptEnforcesNarrationNewlineAndIncludesAppAgnosticExample() {
+        let prompt = SkydiveSystemPrompt.buildSessionPrompt(
+            config: SkydiveSystemPrompt.SessionConfiguration(commandFormat: .reply)
+        )
+        XCTAssertTrue(prompt.contains("own separate line followed by a newline"))
+        XCTAssertTrue(prompt.contains("NEVER place a command on the same line as narration"))
+        XCTAssertTrue(
+            prompt.contains("Opening Notes.\nhotkey spotlight\nsleep 250\ntext Notes\npress enter"),
+            "Expected app-agnostic 2-line narration+command example in ## Examples"
+        )
+
+        let disallowedAppNames = ["Teams", "Slack", "Outlook", "WeChat", "Messages", "WhatsApp"]
+        for appName in disallowedAppNames {
+            XCTAssertFalse(
+                prompt.localizedCaseInsensitiveContains(appName),
+                "System prompt must remain app-agnostic and not mention \(appName)"
+            )
+        }
+    }
+
+    // MARK: - 10. Issue #20: Dark/Light Backdrop Auto-Contrast on Bottom Narration Capsule
+
+    private func makeSolidBackdropImage(r: CGFloat, g: CGFloat, b: CGFloat, width: Int = 200, height: Int = 100) throws -> CGImage {
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        let ctx = try XCTUnwrap(CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo
+        ))
+        ctx.setFillColor(red: r, green: g, blue: b, alpha: 1.0)
+        ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        return try XCTUnwrap(ctx.makeImage())
+    }
+
+    private func makeCapturedTestFrame(cgImage: CGImage) -> CapturedFrame {
+        let geometry = DisplayGeometry(
+            displayID: 1,
+            originX: 0,
+            originY: 0,
+            screenWidth: 1280,
+            screenHeight: 800,
+            imageWidth: 1280,
+            imageHeight: 800
+        )
+        return CapturedFrame(
+            cgImage: cgImage,
+            jpegData: Data(),
+            geometry: geometry,
+            thumbnail: [],
+            capturedAt: CFAbsoluteTimeGetCurrent()
+        )
+    }
+
+    func testNarrationCapsuleAppearanceAndBackdropContrastResolver() throws {
+        XCTAssertEqual(BackdropContrastResolver.narrationCapsuleNormalizedAnchor, CGPoint(x: 0.46, y: 0.82))
+
+        let darkImg = try makeSolidBackdropImage(r: 0.0, g: 0.0, b: 0.0)
+        let lightImg = try makeSolidBackdropImage(r: 1.0, g: 1.0, b: 1.0)
+
+        XCTAssertTrue(
+            BackdropContrastResolver.resolveNarrationUsesLightPill(backdropImage: darkImg),
+            "Dark backdrop (#000000) must select light (white) narration pill"
+        )
+        XCTAssertFalse(
+            BackdropContrastResolver.resolveNarrationUsesLightPill(backdropImage: lightImg),
+            "Light backdrop (#FFFFFF) must select dark (black) narration pill"
+        )
+        XCTAssertFalse(
+            BackdropContrastResolver.resolveNarrationUsesLightPill(backdropImage: nil),
+            "Missing backdrop must default to dark (black) narration pill"
+        )
+
+        // Verify y=0.82...0.86 samples the dark window above a bright Dock strip at the bottom 10%
+        let width = 200
+        let height = 100
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        let ctx = try XCTUnwrap(CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo
+        ))
+        // CoreGraphics context origin is bottom-left: fill bottom 10% (y=0..<10 in CG = top-left y=0.90...1.00) white, rest black.
+        ctx.setFillColor(red: 0.0, green: 0.0, blue: 0.0, alpha: 1.0)
+        ctx.fill(CGRect(x: 0, y: 10, width: width, height: 90))
+        ctx.setFillColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 1.0)
+        ctx.fill(CGRect(x: 0, y: 0, width: width, height: 10))
+        let darkWindowWithLightDock = try XCTUnwrap(ctx.makeImage())
+        XCTAssertTrue(
+            BackdropContrastResolver.resolveNarrationUsesLightPill(backdropImage: darkWindowWithLightDock),
+            "Anchor at y=0.82 must sample the dark window above a bright bottom Dock strip"
+        )
+
+        let lightPill = NarrationCapsuleAppearance.resolve(usesLightPill: true)
+        XCTAssertTrue(lightPill.usesLightPill)
+        XCTAssertEqual(lightPill.pillFillColor, .white)
+        XCTAssertEqual(lightPill.textColor, .black)
+        XCTAssertEqual(lightPill.dotHoleColor, .black)
+
+        let darkPill = NarrationCapsuleAppearance.resolve(usesLightPill: false)
+        XCTAssertFalse(darkPill.usesLightPill)
+        XCTAssertEqual(darkPill.pillFillColor, .black)
+        XCTAssertEqual(darkPill.textColor, .white)
+        XCTAssertEqual(darkPill.dotHoleColor, .white)
+    }
+
+    @MainActor
+    func testDesktopSessionAndNarrationCapsuleAdaptContrastForDarkAndLightBackdropsWithoutMidSentenceFlicker() async throws {
+        actor NoopTransport: RealtimeTransport {
+            func setEventHandler(_ handler: @escaping @Sendable (RealtimeEvent) -> Void) async {}
+            func connected() async -> Bool { true }
+            func connect() async throws {}
+            func disconnect() async {}
+            func appendAudioPCM16(_ pcmData: Data) async {}
+            func sendScreenAttachment(_ jpegData: Data, caption: String) async throws {}
+            func sendUserText(_ text: String, attachedJPEG: Data?, triggerResponse: Bool) async throws {}
+            func sendUserText(_ text: String, attachedImages: [ScreenImageAttachment], triggerResponse: Bool) async throws {}
+            func sendToolResult(callID: String, outputJSON: String, triggerResponse: Bool) async throws {}
+            func createResponse() async throws {}
+            func cancelResponse() async {}
+        }
+
+        _ = NSApplication.shared
+        let suiteName = "skydive.test.issue20.contrast.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let state = AppState(userDefaults: defaults)
+        let primaryVisible = CGRect(x: 0, y: 70, width: 1512, height: 912)
+        let controller = NarrationCapsulePanelController(state: state)
+        controller.visibleFrameOverrideForTesting = { _ in primaryVisible }
+        defer { controller.hide() }
+        controller.show()
+
+        let session = DesktopSession(
+            state: state,
+            config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"]),
+            realtime: NoopTransport(),
+            telemetry: TelemetryLogger(enabledOverride: false),
+            frontmostAppHook: { ("Terminal", "com.apple.Terminal", 101) },
+            postActionSleepHook: { _ in }
+        )
+
+        let darkFrame = makeCapturedTestFrame(cgImage: try makeSolidBackdropImage(r: 0.0, g: 0.0, b: 0.0))
+        let lightFrame = makeCapturedTestFrame(cgImage: try makeSolidBackdropImage(r: 1.0, g: 1.0, b: 1.0))
+
+        // 1. Over pure black (#000000) backdrop -> white pill + black text
+        session.setLatestFrameForTesting(darkFrame)
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("Scanning dark terminal.\n"))
+
+        XCTAssertTrue(state.narrationUsesLightPill)
+        for _ in 0..<40 {
+            if controller.isCapsuleVisibleForTesting && controller.usesLightPillForTesting { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertTrue(controller.usesLightPillForTesting)
+        XCTAssertTrue(controller.closeButtonUsesLightPillForTesting)
+
+        // 2. Updating backdrop mid-sentence does NOT flicker the already-published revision
+        session.setLatestFrameForTesting(lightFrame)
+        XCTAssertTrue(state.narrationUsesLightPill)
+        XCTAssertTrue(controller.usesLightPillForTesting)
+
+        // 3. New narration sentence over pure white (#FFFFFF) backdrop -> black pill + white text
+        session.dispatchEventForTesting(.assistantTextDelta("Checking light document.\nstop\n"))
+        XCTAssertFalse(state.narrationUsesLightPill)
+        for _ in 0..<40 {
+            if !controller.usesLightPillForTesting && !controller.closeButtonUsesLightPillForTesting { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertFalse(controller.usesLightPillForTesting)
+        XCTAssertFalse(controller.closeButtonUsesLightPillForTesting)
     }
 }
