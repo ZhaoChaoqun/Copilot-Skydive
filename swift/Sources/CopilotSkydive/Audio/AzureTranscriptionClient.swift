@@ -891,10 +891,15 @@ public protocol AzureTranscriptionTransport: Sendable {
     func clearAudioBuffer() async throws
     /// Pops the measured client-side endpointing latency (ms) associated with the most recent `.speechStopped` event, or `nil` when server-side VAD fired.
     nonisolated func consumeLastEndpointLatencyMs() -> Double?
+    /// Returns the runtime-active VAD telemetry tag (e.g. `"silero_vad"`, `"silero_vad+smart_turn"`,
+    /// `"client_energy"`, `"client_energy+smart_turn"`, `"azure_semantic_vad"`, `"server_vad"`, `"manual"`),
+    /// or `nil` when the transport does not expose runtime detector state.
+    func activeVADMode() async -> String?
 }
 
 public extension AzureTranscriptionTransport {
     nonisolated func consumeLastEndpointLatencyMs() -> Double? { nil }
+    func activeVADMode() async -> String? { nil }
 }
 
 private final class EndpointLatencyQueue: @unchecked Sendable {
@@ -1226,7 +1231,45 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
     }
 
     public func smartTurnEnabled() -> Bool {
-        turnPredictor != nil
+        vad.predictor != nil
+    }
+
+    public func sileroVADEnabled() -> Bool {
+        vad.speechDetector != nil
+    }
+
+    /// Resolves the accurate runtime VAD telemetry tag from the active turn-detection mode and
+    /// loaded local CoreML detectors, reserving `"client_energy"` strictly for the energy-only fallback path.
+    public static func resolveVADTag(
+        turnDetectionMode: AzureTurnDetectionMode,
+        hasSpeechDetector: Bool,
+        hasTurnPredictor: Bool
+    ) -> String {
+        switch turnDetectionMode {
+        case .serverVAD(let type, _):
+            return type
+        case .manualCommit:
+            return "manual"
+        case .clientEnergyVAD:
+            switch (hasSpeechDetector, hasTurnPredictor) {
+            case (true, true):
+                return "silero_vad+smart_turn"
+            case (true, false):
+                return "silero_vad"
+            case (false, true):
+                return "client_energy+smart_turn"
+            case (false, false):
+                return "client_energy"
+            }
+        }
+    }
+
+    public func activeVADMode() async -> String? {
+        Self.resolveVADTag(
+            turnDetectionMode: configuration.turnDetectionMode,
+            hasSpeechDetector: vad.speechDetector != nil,
+            hasTurnPredictor: vad.predictor != nil
+        )
     }
 
     // MARK: - Connection Lifecycle
