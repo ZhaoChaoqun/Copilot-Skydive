@@ -806,4 +806,23 @@ public enum BackdropContrastResolver {
             return (color: "white", backgroundColor: "black")
         }
     }
+
+    /// Normalized top-left anchor for sampling the backdrop behind the bottom-center narration capsule
+    /// (`x = 0.46` centers the 8%-wide patch across `0.46...0.54`; `y = 0.82` samples `0.82...0.86`,
+    /// matching the pill's real position ~68pt above the Dock on both 1512×982 and 2048×1152 displays).
+    public static let narrationCapsuleNormalizedAnchor = CGPoint(x: 0.46, y: 0.82)
+
+    /// Resolves whether the bottom narration capsule should render as a pure white `#FFFFFF` pill
+    /// with black text (`true`) over dark backdrops (`luma < darkBackdropThreshold`), or as a pure
+    /// black `#000000` pill with white text (`false`) over light backdrops / when no backdrop exists.
+    public static func resolveNarrationUsesLightPill(
+        backdropImage: CGImage?,
+        normalizedAnchor: CGPoint = narrationCapsuleNormalizedAnchor
+    ) -> Bool {
+        guard let backdropImage,
+              let luma = sampleRelativeLuminance(in: backdropImage, normalizedAnchor: normalizedAnchor) else {
+            return false
+        }
+        return luma < darkBackdropThreshold
+    }
 }

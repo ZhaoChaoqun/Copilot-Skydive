@@ -1705,6 +1705,10 @@ public final class AppState: ObservableObject {
     /// Monotonic revision bumped whenever a new prose narration chunk arrives so identical
     /// strings in subsequent steps still re-trigger display while already-dismissed text never replays.
     @Published public var streamingAnswerRevision: UInt64 = 0
+    /// True when the bottom narration capsule sits over a dark backdrop (`luma < 0.35`) and should
+    /// render a pure white `#FFFFFF` pill with black text & black inner dot; `false` renders a pure
+    /// black `#000000` pill with white text & white inner dot (matching `ink text1` contrast 1:1).
+    @Published public var narrationUsesLightPill: Bool = false
     /// True when the current turn emitted a formal visual answer (`ink text1` or `platter` + `label`).
     @Published public var currentTurnHasFormalVisualAnswer: Bool = false
     /// Monotonic active-interrupt trigger for the bottom narration capsule (67ms wipe exit).
@@ -1713,7 +1717,14 @@ public final class AppState: ObservableObject {
 
     private var narrationInterruptCounter: UInt64 = 0
 
-    public func publishProseNarration(_ text: String, isStreaming: Bool) {
+    public func publishProseNarration(
+        _ text: String,
+        isStreaming: Bool,
+        usesLightPill: Bool? = nil
+    ) {
+        if let usesLightPill {
+            narrationUsesLightPill = usesLightPill
+        }
         streamingAnswerIsProse = true
         streamingAnswer = text
         isStreamingAnswer = isStreaming
@@ -2736,6 +2747,7 @@ public final class AppState: ObservableObject {
         streamingAnswer = ""
         isStreamingAnswer = false
         streamingAnswerIsProse = false
+        narrationUsesLightPill = false
         currentTurnHasFormalVisualAnswer = false
         requestNarrationInterrupt(.clearCommand)
         lastUserPrompt = ""
