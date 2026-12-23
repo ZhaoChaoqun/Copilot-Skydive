@@ -516,8 +516,9 @@ final class LiveAuditFixesTests: XCTestCase {
         XCTAssertTrue(prompt.contains("app launch/inspect"))
         XCTAssertTrue(prompt.contains("NEVER emit `stop`"))
         XCTAssertTrue(prompt.contains("MUST end with `stop`"))
-        XCTAssertTrue(prompt.contains("1–4 UI clicks or state-dependent game moves"))
-        XCTAssertTrue(prompt.contains("4–10 only for deterministic repeated keys"))
+        XCTAssertTrue(prompt.contains("1–4 UI clicks/dialog steps"))
+        XCTAssertTrue(prompt.contains("6–10 speculative keyboard micro-batch steps"))
+        XCTAssertTrue(prompt.contains("~25ms"))
         XCTAssertTrue(prompt.contains("~30ms"))
         XCTAssertTrue(prompt.contains("Do NOT insert mechanical `sleep`"))
 
@@ -538,8 +539,9 @@ final class LiveAuditFixesTests: XCTestCase {
         XCTAssertTrue(appActionPrompt.contains(#"omit `{"command":"stop"}`"#))
         XCTAssertTrue(appActionPrompt.contains(#"include `{"command":"stop"}`"#))
         XCTAssertTrue(appActionPrompt.contains("app launch/inspect"))
-        XCTAssertTrue(appActionPrompt.contains("1–4 UI clicks or state-dependent game moves"))
-        XCTAssertTrue(appActionPrompt.contains("4–10 only for deterministic repeated keys"))
+        XCTAssertTrue(appActionPrompt.contains("1–4 UI clicks/dialog steps"))
+        XCTAssertTrue(appActionPrompt.contains("6–10 speculative keyboard micro-batch steps"))
+        XCTAssertTrue(appActionPrompt.contains("~25ms"))
         XCTAssertTrue(appActionPrompt.contains("~30ms"))
         XCTAssertTrue(appActionPrompt.contains("Do NOT insert mechanical `sleep`"))
     }
