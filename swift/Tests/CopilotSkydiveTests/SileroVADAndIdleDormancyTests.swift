@@ -746,6 +746,86 @@ final class SileroVADAndIdleDormancyTests: XCTestCase {
         XCTAssertEqual(recorder.snapshot(), [false, true, false])
     }
 
+    func testSileroPreGateResetsStatefulDetectorOnceOnIdleTransitionAndNotPerSilentFrame() {
+        let detector = StubSpeechActivityDetector(probabilities: [
+            0.05, // loud non-speech evaluated in Route A process -> marks detector dirty
+            0.92, // next speech onset after idle reset -> wakes immediately on clean state
+            0.10, // trailing silence commits (40ms silenceDurationMs)
+            0.04, // Route B observeStandbyFrame loud non-speech -> marks detector dirty
+            0.03, // Route B evaluateDormantWakeFrame loud non-speech -> marks detector dirty
+            0.90  // Route B evaluateDormantWakeFrame speech onset -> wakes cleanly
+        ])
+        let cfg = ClientEnergyVAD.Configuration(
+            silenceDurationMs: 40,
+            preRollChunks: 2,
+            neuralMinSpeechMs: 40,
+            neuralMinOnsetFrames: 1,
+            sileroRMSPreGateThreshold: 0.004
+        )
+        var vad = ClientEnergyVAD(configuration: cfg, speechDetector: detector)
+
+        let silent = makePCMChunk(amplitude: 60) // rms ~= 0.00129 < 0.004
+        let loud = makePCMChunk(amplitude: 4_000) // rms ~= 0.0863 >= 0.004
+
+        // 1) Initial idle silence before any evaluation: detector is clean -> 0 resets, 0 evaluations
+        for _ in 0..<4 {
+            _ = vad.process(silent)
+        }
+        XCTAssertEqual(detector.callCount, 0)
+        XCTAssertEqual(detector.resetCount, 0, "Clean detector must not be reset before any evaluation")
+
+        // 2) Evaluated loud non-speech frame marks detector dirty; entering idle silence resets ONCE
+        _ = vad.process(loud)
+        XCTAssertEqual(detector.callCount, 1)
+        XCTAssertEqual(detector.resetCount, 0)
+
+        for _ in 0..<5 {
+            _ = vad.process(silent)
+        }
+        XCTAssertEqual(detector.callCount, 1, "Consecutive silent frames must remain bypassed")
+        XCTAssertEqual(detector.resetCount, 1, "Stateful detector must reset exactly ONCE when entering idle pre-gate bypass")
+
+        // 3) Next speech utterance runs cleanly on fresh detector state, then post-turn idle resets ONCE again
+        let onset = vad.process(loud)
+        XCTAssertTrue(onset.didStartSpeech)
+        XCTAssertEqual(detector.callCount, 2)
+        XCTAssertEqual(detector.resetCount, 1)
+
+        // Trailing silence while isSpeaking == true evaluates Silero and commits turn
+        let endTurn = vad.process(silent)
+        XCTAssertTrue(endTurn.shouldCommit)
+        XCTAssertFalse(endTurn.isSpeaking)
+        XCTAssertEqual(detector.callCount, 3)
+        XCTAssertEqual(detector.resetCount, 1)
+
+        // Entering post-turn idle silence resets dirty detector ONCE (not per silent frame)
+        for _ in 0..<4 {
+            _ = vad.process(silent)
+        }
+        XCTAssertEqual(detector.callCount, 3)
+        XCTAssertEqual(detector.resetCount, 2)
+
+        // 4) Route B standby & dormant wake paths also reset dirty detector exactly once on silent transition
+        XCTAssertFalse(vad.observeStandbyFrame(loud))
+        XCTAssertEqual(detector.callCount, 4)
+        XCTAssertEqual(detector.resetCount, 2)
+        XCTAssertFalse(vad.observeStandbyFrame(silent))
+        XCTAssertFalse(vad.observeStandbyFrame(silent))
+        XCTAssertEqual(detector.resetCount, 3)
+
+        XCTAssertNil(vad.evaluateDormantWakeFrame(loud))
+        XCTAssertEqual(detector.callCount, 5)
+        XCTAssertEqual(detector.resetCount, 3)
+        XCTAssertNil(vad.evaluateDormantWakeFrame(silent))
+        XCTAssertNil(vad.evaluateDormantWakeFrame(silent))
+        XCTAssertEqual(detector.resetCount, 4)
+
+        let wakeChunks = vad.evaluateDormantWakeFrame(loud)
+        XCTAssertNotNil(wakeChunks)
+        XCTAssertEqual(detector.callCount, 6)
+        XCTAssertEqual(detector.resetCount, 4)
+    }
+
     // MARK: - Helper
 
     private func extractAppendedAudioChunks(from outboundJSONs: [String]) -> [Data] {

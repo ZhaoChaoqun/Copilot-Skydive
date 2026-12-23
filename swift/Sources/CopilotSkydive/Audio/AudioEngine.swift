@@ -481,6 +481,22 @@ public final class AudioCaptureEngine: @unchecked Sendable {
         }
     }
 
+    /// Linear RMS floor aligned with `ClientEnergyVAD.Configuration.defaultSileroRMSPreGateThreshold` (`0.004`).
+    /// Mic room silence (`-66 dBFS .. -48 dBFS`) gates cleanly to `0.0` instead of being expanded by `powf(..., 0.70)`.
+    public static let visualLevelLinearRMSFloor: Float = Float(ClientEnergyVAD.Configuration.defaultSileroRMSPreGateThreshold)
+
+    /// Maps linear microphone RMS in `[0, 1]` to a compressed visual level in `[0, 1]`,
+    /// returning `0.0` for room noise below `linearRMSFloor` (`0.004`).
+    public static func visualLevel(
+        fromLinearRMS rms: Float,
+        linearRMSFloor: Float = AudioCaptureEngine.visualLevelLinearRMSFloor
+    ) -> Float {
+        guard rms.isFinite, rms >= linearRMSFloor, rms > 0.0 else {
+            return 0.0
+        }
+        return min(1.0, powf(rms * 5.6, 0.70))
+    }
+
     internal func processInputBuffer(
         _ buffer: AVAudioPCMBuffer,
         captureConverter: AudioCaptureConverter
@@ -493,9 +509,13 @@ public final class AudioCaptureEngine: @unchecked Sendable {
             smoothedLevel = 0
             zeroPCMWatchdog.resetConsecutiveCount()
         } else {
-            let compressed = min(1.0, powf(rms * 5.6, 0.70))
+            let compressed = Self.visualLevel(fromLinearRMS: rms)
             let alpha: Float = compressed > smoothedLevel ? 0.58 : 0.24
-            smoothedLevel = smoothedLevel + (compressed - smoothedLevel) * alpha
+            var nextLevel = smoothedLevel + (compressed - smoothedLevel) * alpha
+            if compressed == 0.0 && nextLevel < AudioMeterModel.silenceDeadbandThreshold {
+                nextLevel = 0.0
+            }
+            smoothedLevel = nextLevel
         }
         let levelOut = smoothedLevel
         let peakOut = muted ? 0 : min(1.0, peak * 1.4)

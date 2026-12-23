@@ -697,6 +697,22 @@ public enum SkydiveOrbRenderCadence: Equatable, Sendable {
             return .fps(quietBreathingFPS)
         }
     }
+
+    /// Resolves the smoothed orb audio level for a timeline tick, unconditionally resetting the EMA
+    /// smoother to `0.0` whenever `reactsToAudioLevel == false` or `cadence.isPaused` so muted/silent/dormant
+    /// states never leave a frozen partial halo or acoustic ripple ring.
+    public static func resolveSmoothedAudioLevel(
+        smoother: SkydiveAudioLevelEMA,
+        targetAudio: Float,
+        reactsToAudioLevel: Bool,
+        cadence: SkydiveOrbRenderCadence
+    ) -> Double {
+        guard reactsToAudioLevel, !cadence.isPaused else {
+            smoother.reset(to: 0.0)
+            return 0.0
+        }
+        return smoother.step(toward: targetAudio)
+    }
 }
 
 /// Pure Alpha-Extracted 2-State Floating Crystal Orb (Scheme B1 — cross-platform RGBA PNGs, zero black frame/platter):
@@ -778,17 +794,12 @@ public struct SkydiveOrbView: View {
         TimelineView(schedule) { timeline in
             let t = timeline.date.timeIntervalSinceReferenceDate
             let targetAudio: Float = style.reactsToAudioLevel ? audioLevel : 0.0
-            let rms: Double = {
-                guard style.reactsToAudioLevel else {
-                    audioSmoother.reset(to: 0.0)
-                    return 0.0
-                }
-                if cadence.isPaused && targetAudio < SkydiveOrbRenderCadence.silencePauseAudioThreshold {
-                    audioSmoother.reset(to: 0.0)
-                    return 0.0
-                }
-                return audioSmoother.step(toward: targetAudio)
-            }()
+            let rms: Double = SkydiveOrbRenderCadence.resolveSmoothedAudioLevel(
+                smoother: audioSmoother,
+                targetAudio: targetAudio,
+                reactsToAudioLevel: style.reactsToAudioLevel,
+                cadence: cadence
+            )
 
             // Listening (live active): gentle ambient breath + EMA-smoothed RMS pulse (1.00 -> 1.085)
             // Listening (muted / paused silent / dormant): calm static 1.0 stillness (0 FPS)

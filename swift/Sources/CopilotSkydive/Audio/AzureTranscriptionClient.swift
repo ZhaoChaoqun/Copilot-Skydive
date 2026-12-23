@@ -287,6 +287,8 @@ public struct ClientEnergyVAD: Sendable {
     public private(set) var noiseFloorRMS: Double = 0
     /// Number of idle silent frames that safely bypassed CoreML `speechDetector.evaluate` via the cheap RMS pre-gate.
     public private(set) var neuralPreGateBypassCount: Int = 0
+    /// Tracks whether `speechDetector` has accumulated streaming audio / LSTM state since its last `reset()`.
+    private var neuralDetectorDirty: Bool = false
     private var preRollBuffer: [Data] = []
     private var pendingOnsetChunks: [Data] = []
     private var pendingOnsetDurationMs: Double = 0
@@ -421,6 +423,7 @@ public struct ClientEnergyVAD: Sendable {
                 hasPendingOnset: !pendingOnsetChunks.isEmpty,
                 preGateThreshold: configuration.sileroRMSPreGateThreshold
             ) {
+                neuralDetectorDirty = true
                 neuralEval = speechDetector.evaluate(
                     pcm24kMono: pcmData,
                     startThreshold: configuration.sileroStartThreshold,
@@ -429,6 +432,7 @@ public struct ClientEnergyVAD: Sendable {
                 )
                 bypassedByRMSPreGate = false
             } else {
+                resetNeuralDetectorIfDirty()
                 neuralEval = nil
                 bypassedByRMSPreGate = true
                 neuralPreGateBypassCount += 1
@@ -742,12 +746,14 @@ public struct ClientEnergyVAD: Sendable {
                 hasPendingOnset: false,
                 preGateThreshold: configuration.sileroRMSPreGateThreshold
             ) {
+                resetNeuralDetectorIfDirty()
                 neuralPreGateBypassCount += 1
                 if passesCrest {
                     updateNoiseFloor(with: metrics.rms)
                 }
                 return false
             }
+            neuralDetectorDirty = true
             if let neuralEval = speechDetector.evaluate(
                 pcm24kMono: pcmData,
                 startThreshold: configuration.sileroStartThreshold,
@@ -784,6 +790,7 @@ public struct ClientEnergyVAD: Sendable {
                 hasPendingOnset: false,
                 preGateThreshold: configuration.sileroRMSPreGateThreshold
             ) {
+                resetNeuralDetectorIfDirty()
                 neuralPreGateBypassCount += 1
                 if passesCrest {
                     updateNoiseFloor(with: metrics.rms)
@@ -791,6 +798,7 @@ public struct ClientEnergyVAD: Sendable {
                 appendPreRoll(pcmData)
                 return nil
             }
+            neuralDetectorDirty = true
             if let neuralEval = speechDetector.evaluate(
                 pcm24kMono: pcmData,
                 startThreshold: configuration.sileroStartThreshold,
@@ -829,8 +837,15 @@ public struct ClientEnergyVAD: Sendable {
         resetActiveTurnState()
         noiseFloorRMS = 0
         neuralPreGateBypassCount = 0
+        neuralDetectorDirty = false
         preRollBuffer.removeAll(keepingCapacity: false)
         speechDetector?.reset()
+    }
+
+    private mutating func resetNeuralDetectorIfDirty() {
+        guard neuralDetectorDirty else { return }
+        speechDetector?.reset()
+        neuralDetectorDirty = false
     }
 
     private mutating func resetActiveTurnState() {

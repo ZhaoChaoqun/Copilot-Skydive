@@ -1711,12 +1711,15 @@ public final class AudioMeterModel: ObservableObject {
 
     /// Pure deduplication and silence-deadband decision reusable on both audio callback threads
     /// (to avoid spawning redundant `MainActor` tasks during silence) and `MainActor` model updates.
+    /// Only `audioRMS` drives SwiftUI views, so `shouldPublish` is gated strictly on `rmsChanged`
+    /// (`audioPeak`-only fluctuations never trigger SwiftUI invalidations or `MainActor` hops).
     public nonisolated static func evaluateUpdate(
         previousRMS: Float,
         previousPeak: Float,
         rawRMS: Float,
         rawPeak: Float
     ) -> (shouldPublish: Bool, nextRMS: Float, nextPeak: Float) {
+        _ = previousPeak
         let nextRMS = quantize(rawRMS)
         let nextPeak = quantize(rawPeak)
 
@@ -1729,24 +1732,16 @@ public final class AudioMeterModel: ObservableObject {
             rmsChanged = abs(nextRMS - previousRMS) >= minPublishDelta
         }
 
-        let peakChanged: Bool
-        if nextPeak == 0.0 && previousPeak == 0.0 {
-            peakChanged = false
-        } else if nextPeak == 0.0 || previousPeak == 0.0 {
-            peakChanged = true
-        } else {
-            peakChanged = abs(nextPeak - previousPeak) >= minPublishDelta
-        }
-
         return (
-            shouldPublish: rmsChanged || peakChanged,
+            shouldPublish: rmsChanged,
             nextRMS: rmsChanged ? nextRMS : previousRMS,
-            nextPeak: peakChanged ? nextPeak : previousPeak
+            nextPeak: nextPeak
         )
     }
 
-    /// Updates `audioRMS` and `audioPeak` atomically, emitting at most one `objectWillChange`
-    /// broadcast — and zero broadcasts when both remain in the silence deadband or within `minPublishDelta`.
+    /// Updates `audioRMS` and `audioPeak`, emitting at most one `objectWillChange` broadcast —
+    /// strictly when `audioRMS` meaningfully changes. `audioPeak` updates passively without
+    /// invalidating SwiftUI observers.
     @discardableResult
     public func update(rms rawRMS: Float, peak rawPeak: Float) -> Bool {
         let decision = Self.evaluateUpdate(
@@ -1756,6 +1751,7 @@ public final class AudioMeterModel: ObservableObject {
             rawPeak: rawPeak
         )
         guard decision.shouldPublish else {
+            audioPeak = decision.nextPeak
             return false
         }
         objectWillChange.send()
