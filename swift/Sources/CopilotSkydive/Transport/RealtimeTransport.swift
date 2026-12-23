@@ -42,6 +42,8 @@ public protocol RealtimeTransport: Sendable {
     func cancelResponse() async
     /// Pops the real measured client-side endpointing latency (ms) associated with the most recent `.speechStopped` event, or `nil` when server-side VAD fired.
     nonisolated func consumeLastEndpointLatencyMs() -> Double?
+    /// Registers an optional lightweight callback notified when voice transcription enters or exits silent `.dormant` mode.
+    func setDormancyHandler(_ handler: @escaping @Sendable (Bool) -> Void) async
 }
 
 /// Default implementations so single-image transport mocks keep compiling cleanly.
@@ -51,4 +53,5 @@ public extension RealtimeTransport {
     }
 
     nonisolated func consumeLastEndpointLatencyMs() -> Double? { nil }
+    func setDormancyHandler(_ handler: @escaping @Sendable (Bool) -> Void) async {}
 }

@@ -1,5 +1,6 @@
 import AppKit
 import Carbon
+import Combine
 import CoreGraphics
 import Foundation
 import SwiftUI
@@ -864,5 +865,179 @@ final class UILayoutAndAppearanceTests: XCTestCase {
         XCTAssertEqual(interruptCount, interruptsBeforeEsc)
 
         controller.hide()
+    }
+
+    @MainActor
+    func testAudioMeterModelIsolationSilenceDeadbandAndBackwardCompatibility() {
+        let state = AppState()
+        var appStateInvalidations = 0
+        var meterInvalidations = 0
+        var cancellables = Set<AnyCancellable>()
+
+        state.objectWillChange
+            .sink { appStateInvalidations += 1 }
+            .store(in: &cancellables)
+        state.audioMeter.objectWillChange
+            .sink { meterInvalidations += 1 }
+            .store(in: &cancellables)
+
+        // 1) Near-zero room silence (< 0.005) clamps cleanly to 0.0 with ZERO invalidations
+        for level: Float in [0.0, 0.0004, 0.002, 0.0049, -0.1, .nan] {
+            XCTAssertFalse(state.audioMeter.update(rms: level, peak: level))
+            XCTAssertEqual(state.audioRMS, 0.0, accuracy: 1e-6)
+            XCTAssertEqual(state.audioPeak, 0.0, accuracy: 1e-6)
+        }
+        XCTAssertEqual(meterInvalidations, 0, "Repeated silent updates must emit 0 AudioMeterModel broadcasts")
+        XCTAssertEqual(appStateInvalidations, 0, "Audio meter updates must NEVER invalidate top-level AppState")
+        XCTAssertEqual(state.audioMeter.publishCount, 0)
+
+        // 2) Live speech wakes audioMeter atomically (1 broadcast for both rms & peak), still 0 AppState broadcasts
+        XCTAssertTrue(state.audioMeter.update(rms: 0.24, peak: 0.48))
+        XCTAssertEqual(state.audioRMS, 0.24, accuracy: 1e-5)
+        XCTAssertEqual(state.audioPeak, 0.48, accuracy: 1e-5)
+        XCTAssertEqual(meterInvalidations, 1)
+        XCTAssertEqual(appStateInvalidations, 0)
+
+        // 3) Sub-epsilon jitter (< 0.002) is deduplicated cleanly
+        XCTAssertFalse(state.audioMeter.update(rms: 0.241, peak: 0.481))
+        XCTAssertEqual(meterInvalidations, 1)
+
+        // 4) Backward-compatible `state.audioRMS` / `state.audioPeak` setters route through audioMeter without firing AppState;
+        //    `audioPeak`-only updates never emit `objectWillChange` because no SwiftUI view reads `audioPeak`.
+        state.audioRMS = 0.52
+        XCTAssertEqual(state.audioMeter.audioRMS, 0.52, accuracy: 1e-5)
+        XCTAssertEqual(meterInvalidations, 2)
+        XCTAssertEqual(appStateInvalidations, 0, "Backward-compatible state.audioRMS writes must not fire AppState.objectWillChange")
+
+        state.audioPeak = 0.78
+        XCTAssertEqual(state.audioMeter.audioPeak, 0.78, accuracy: 1e-5)
+        XCTAssertEqual(meterInvalidations, 2, "audioPeak-only updates must NOT fire AudioMeterModel.objectWillChange")
+        XCTAssertFalse(state.audioMeter.update(rms: 0.52, peak: 0.96))
+        XCTAssertEqual(state.audioPeak, 0.96, accuracy: 1e-5)
+        XCTAssertEqual(meterInvalidations, 2, "Peak fluctuations with unchanged RMS must not invalidate SwiftUI views")
+        XCTAssertFalse(
+            AudioMeterModel.evaluateUpdate(previousRMS: 0.0, previousPeak: 0.0, rawRMS: 0.0, rawPeak: 0.42).shouldPublish,
+            "Peak-only spike while RMS stays 0.0 must be suppressed by evaluateUpdate / AudioMeterDispatchGate"
+        )
+
+        // 5) Falling back into silence deadband publishes ONCE to settle to 0.0, then stays completely silent
+        XCTAssertTrue(state.audioMeter.update(rms: 0.003, peak: 0.004))
+        XCTAssertEqual(state.audioRMS, 0.0, accuracy: 1e-6)
+        XCTAssertEqual(state.audioPeak, 0.0, accuracy: 1e-6)
+        XCTAssertEqual(meterInvalidations, 3)
+
+        XCTAssertFalse(state.audioMeter.update(rms: 0.002, peak: 0.35))
+        XCTAssertEqual(meterInvalidations, 3)
+        XCTAssertEqual(appStateInvalidations, 0)
+    }
+
+    func testSkydiveOrbRenderCadenceAcrossAllStateTransitions() {
+        // 1) Active `.working` always runs smooth 30fps regardless of mute/hover/audio/dormancy
+        for isMuted in [false, true] {
+            for isDormant in [false, true] {
+                let cadence = SkydiveOrbRenderCadence.resolve(
+                    orbState: .working,
+                    isMuted: isMuted,
+                    isHovered: false,
+                    audioLevel: 0.0,
+                    isDormant: isDormant
+                )
+                XCTAssertEqual(cadence, .fps(30.0))
+                XCTAssertFalse(cadence.isPaused)
+                XCTAssertEqual(cadence.minimumInterval ?? 0, 1.0 / 30.0, accuracy: 1e-6)
+            }
+        }
+
+        // 2) Muted listening is ALWAYS paused (0 FPS) even if hovered or non-zero residual audio
+        XCTAssertEqual(
+            SkydiveOrbRenderCadence.resolve(orbState: .listening, isMuted: true, isHovered: false, audioLevel: 0.0, isDormant: false),
+            .paused
+        )
+        XCTAssertEqual(
+            SkydiveOrbRenderCadence.resolve(orbState: .listening, isMuted: true, isHovered: true, audioLevel: 0.5, isDormant: false),
+            .paused
+        )
+        XCTAssertTrue(SkydiveOrbRenderCadence.paused.isPaused)
+        XCTAssertNil(SkydiveOrbRenderCadence.paused.minimumInterval)
+
+        // 3) Live listening with speech energy (>= 0.015) or hover runs smooth 30fps (wakes instantly even if dormant)
+        XCTAssertEqual(
+            SkydiveOrbRenderCadence.resolve(orbState: .listening, isMuted: false, isHovered: false, audioLevel: 0.015, isDormant: false),
+            .fps(30.0)
+        )
+        XCTAssertEqual(
+            SkydiveOrbRenderCadence.resolve(orbState: .listening, isMuted: false, isHovered: false, audioLevel: 0.08, isDormant: true),
+            .fps(30.0)
+        )
+        XCTAssertEqual(
+            SkydiveOrbRenderCadence.resolve(orbState: .listening, isMuted: false, isHovered: true, audioLevel: 0.0, isDormant: true),
+            .fps(30.0)
+        )
+
+        // 4) Low ambient / tail decay energy (0.005 <= rms < 0.015) while active (non-dormant) runs gentle 8fps
+        let quietBreathing = SkydiveOrbRenderCadence.resolve(
+            orbState: .listening,
+            isMuted: false,
+            isHovered: false,
+            audioLevel: 0.010,
+            isDormant: false
+        )
+        XCTAssertEqual(quietBreathing, .fps(8.0))
+        XCTAssertEqual(quietBreathing.minimumInterval ?? 0, 1.0 / 8.0, accuracy: 1e-6)
+
+        // 5) Silent listening (< 0.005) or dormant quiet listening (< 0.015) pauses at 0 FPS
+        XCTAssertEqual(
+            SkydiveOrbRenderCadence.resolve(orbState: .listening, isMuted: false, isHovered: false, audioLevel: 0.0, isDormant: false),
+            .paused
+        )
+        XCTAssertEqual(
+            SkydiveOrbRenderCadence.resolve(orbState: .listening, isMuted: false, isHovered: false, audioLevel: 0.0049, isDormant: false),
+            .paused
+        )
+        XCTAssertEqual(
+            SkydiveOrbRenderCadence.resolve(orbState: .listening, isMuted: false, isHovered: false, audioLevel: 0.010, isDormant: true),
+            .paused
+        )
+        XCTAssertEqual(
+            SkydiveOrbRenderCadence.resolve(orbState: .listening, isMuted: false, isHovered: false, audioLevel: .nan, isDormant: false),
+            .paused
+        )
+
+        // 6) Paused cadence unconditionally clears EMA smoother to 0.0 — even when dormant with
+        //    low ambient audio (0.005 <= targetAudio < 0.015) so the halo never freezes partially expanded.
+        let smoother = SkydiveAudioLevelEMA(initial: 0.45, alpha: 0.25)
+        let dormantPaused = SkydiveOrbRenderCadence.resolve(
+            orbState: .listening,
+            isMuted: false,
+            isHovered: false,
+            audioLevel: 0.010,
+            isDormant: true
+        )
+        XCTAssertEqual(dormantPaused, .paused)
+        let resolvedDormantRMS = SkydiveOrbRenderCadence.resolveSmoothedAudioLevel(
+            smoother: smoother,
+            targetAudio: 0.010,
+            reactsToAudioLevel: true,
+            cadence: dormantPaused
+        )
+        XCTAssertEqual(resolvedDormantRMS, 0.0, accuracy: 1e-6)
+        XCTAssertEqual(smoother.smoothed, 0.0, accuracy: 1e-6)
+
+        // Waking immediately on speech frame resumes EMA stepping cleanly from 0.0
+        let wokenCadence = SkydiveOrbRenderCadence.resolve(
+            orbState: .listening,
+            isMuted: false,
+            isHovered: false,
+            audioLevel: 0.40,
+            isDormant: true
+        )
+        XCTAssertEqual(wokenCadence, .fps(30.0))
+        let resolvedWokenRMS = SkydiveOrbRenderCadence.resolveSmoothedAudioLevel(
+            smoother: smoother,
+            targetAudio: 0.40,
+            reactsToAudioLevel: true,
+            cadence: wokenCadence
+        )
+        XCTAssertEqual(resolvedWokenRMS, 0.10, accuracy: 1e-6)
     }
 }

@@ -1188,8 +1188,8 @@ private struct ComposerRootView: View {
                     .help("发送 (Enter)")
                 } else if state.isVoiceActive || isBusy {
                     HStack(spacing: 8) {
-                        SkydiveAudioDotsView(
-                            audioLevel: state.audioRMS,
+                        MeteredSkydiveAudioDotsView(
+                            audioMeter: state.audioMeter,
                             active: state.isVoiceActive && !state.isMuted
                         )
                         SkydiveStopCircleButton(
@@ -1255,12 +1255,13 @@ private struct ComposerRootView: View {
                 onPressChanged: { isOrbPressed = $0 },
                 onTap: { NativeHUDInteraction.handleOrbTap(state: state) }
             ) {
-                SkydiveOrbView(
+                MeteredSkydiveOrbView(
+                    audioMeter: state.audioMeter,
                     state: orbState,
                     isMuted: isMuted,
-                    audioLevel: state.audioRMS,
                     isHovering: showClose,
                     isPressed: isOrbPressed,
+                    isDormant: state.isVoiceDormant,
                     size: ComposerPanelController.Metrics.orbCoreDiameter
                 )
                 .contentShape(Circle())
@@ -1310,6 +1311,43 @@ private struct ComposerRootView: View {
         }
         .buttonStyle(.plain)
         .help("点击关闭提示")
+    }
+}
+
+/// Leaf observer isolating high-frequency `AudioMeterModel` updates strictly to `SkydiveOrbView`
+/// so `ComposerRootView` and other `AppState` observers are never invalidated on mic level changes.
+private struct MeteredSkydiveOrbView: View {
+    @ObservedObject var audioMeter: AudioMeterModel
+    let state: SkydiveOrbState
+    let isMuted: Bool
+    let isHovering: Bool
+    let isPressed: Bool
+    let isDormant: Bool
+    let size: CGFloat
+
+    var body: some View {
+        SkydiveOrbView(
+            state: state,
+            isMuted: isMuted,
+            audioLevel: audioMeter.audioRMS,
+            isHovering: isHovering,
+            isPressed: isPressed,
+            isDormant: isDormant,
+            size: size
+        )
+    }
+}
+
+/// Leaf observer isolating `AudioMeterModel` updates strictly to `SkydiveAudioDotsView`.
+private struct MeteredSkydiveAudioDotsView: View {
+    @ObservedObject var audioMeter: AudioMeterModel
+    let active: Bool
+
+    var body: some View {
+        SkydiveAudioDotsView(
+            audioLevel: audioMeter.audioRMS,
+            active: active
+        )
     }
 }
 

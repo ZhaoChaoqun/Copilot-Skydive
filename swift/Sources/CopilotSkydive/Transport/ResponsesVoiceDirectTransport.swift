@@ -150,6 +150,10 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
         await ensureChildHandlersWired()
     }
 
+    public func setDormancyHandler(_ handler: @escaping @Sendable (Bool) -> Void) async {
+        await transcriptionClient.setDormancyHandler(handler)
+    }
+
     /// Connects the Responses SSE transport immediately without blocking on the voice transcription
     /// WebSocket handshake (transcription connects lazily on first audio/voice operation).
     public func connect() async throws {

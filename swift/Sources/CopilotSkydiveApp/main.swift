@@ -101,8 +101,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     guard let self, self.state.isDemoMode else { return }
                     let t = CFAbsoluteTimeGetCurrent()
                     let wave = Float(0.32 + 0.24 * sin(t * 2.8) + 0.12 * cos(t * 5.3))
-                    self.state.audioRMS = max(0.05, min(0.95, wave))
-                    self.state.audioPeak = min(1.0, self.state.audioRMS * 1.3)
+                    let rms = max(0.05, min(0.95, wave))
+                    self.state.audioMeter.update(rms: rms, peak: min(1.0, rms * 1.3))
                 }
             }
         } else {

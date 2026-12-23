@@ -122,9 +122,10 @@ final class SileroVADAndIdleDormancyTests: XCTestCase {
     // MARK: - 1. Issue 1: Single-Syllable Short Utterance & Neural Noise Rejection
 
     func testNeuralVADCommitsShortSingleSyllableCommandWithoutDiscard() {
-        // 3 active 40ms frames = 120ms ("上" / "左"), followed by 15 silent frames = 600ms
-        var probs: [Float?] = [0.02, 0.03] // 2 pre-roll silence frames
-        probs.append(contentsOf: [0.85, 0.90, 0.78]) // 120ms single-syllable command
+        // 2 silent pre-roll frames bypass CoreML via RMS pre-gate (zero stub pops).
+        // 3 active 40ms frames = 120ms ("上" / "左"), followed by 15 trailing silence frames = 600ms
+        // (all evaluated while isSpeaking == true; frame 16 after endpointing bypasses CoreML again).
+        var probs: [Float?] = [0.85, 0.90, 0.78] // 120ms single-syllable command
         probs.append(contentsOf: Array(repeating: 0.05, count: 16)) // trailing silence
 
         let detector = StubSpeechActivityDetector(probabilities: probs)
@@ -133,10 +134,12 @@ final class SileroVADAndIdleDormancyTests: XCTestCase {
         let silent = makePCMChunk(amplitude: 0)
         let speech = makePCMChunk(amplitude: 4_000)
 
-        // Pre-roll idle frames
+        // Pre-roll idle frames bypass CoreML inference cleanly while still rolling preRollBuffer
         XCTAssertFalse(vad.process(silent).didStartSpeech)
         XCTAssertFalse(vad.process(silent).didStartSpeech)
         XCTAssertEqual(vad.preRollCount, 2)
+        XCTAssertEqual(detector.callCount, 0, "Idle silent frames below RMS pre-gate must skip CoreML evaluation")
+        XCTAssertEqual(vad.neuralPreGateBypassCount, 2)
 
         // First neural-positive frame triggers immediately (neuralMinOnsetFrames == 1) with pre-roll attached
         let onset = vad.process(speech)
@@ -159,6 +162,7 @@ final class SileroVADAndIdleDormancyTests: XCTestCase {
         }
         XCTAssertTrue(committed, "120ms single-syllable command must commit under neural VAD")
         XCTAssertFalse(cleared, "120ms single-syllable command must NOT be cleared as short noise")
+        XCTAssertEqual(vad.neuralPreGateBypassCount, 3, "Frame 16 after endpointing must resume RMS pre-gate bypass")
     }
 
     func testNeuralVADRejectsLoudKeyboardNoiseAndFallsBackSafelyOnNil() {
@@ -271,8 +275,7 @@ final class SileroVADAndIdleDormancyTests: XCTestCase {
     func testRouteALocalIdleTimeoutEntersDormantSilentlyAndWakesWithPreRoll() async {
         let box = SyncEventBox()
         let detector = StubSpeechActivityDetector(probabilities: [
-            0.02, 0.02, // pre-roll during dormancy
-            0.92        // waking speech onset
+            0.92 // waking speech onset (the 2 silent pre-roll frames bypass CoreML via RMS pre-gate)
         ])
         let config = AzureTranscriptionConfiguration(
             rawModel: "azure-streaming-asr",
@@ -304,7 +307,7 @@ final class SileroVADAndIdleDormancyTests: XCTestCase {
             return false
         }), "Local idle dormancy must not emit .error or .disconnected")
 
-        // While dormant: 2 silent frames roll into preRollBuffer (stay dormant)
+        // While dormant: 2 silent frames roll into preRollBuffer (stay dormant) with 0 CoreML evaluations
         let pre1 = makePCMChunk(amplitude: 0, tagByte: 11)
         let pre2 = makePCMChunk(amplitude: 0, tagByte: 22)
         let wake = makePCMChunk(amplitude: 5_000, tagByte: 33)
@@ -312,9 +315,11 @@ final class SileroVADAndIdleDormancyTests: XCTestCase {
         await client.appendAudioPCM16(pre2)
         let stillDormant = await client.currentHandshakeState()
         XCTAssertEqual(stillDormant, .dormant)
+        XCTAssertEqual(detector.callCount, 0, "Dormant silence must bypass Silero CoreML inference")
 
-        // Speech onset wakes and buffers preRoll + wake frame
+        // Speech onset wakes immediately on frame 1 and buffers preRoll + wake frame
         await client.appendAudioPCM16(wake)
+        XCTAssertEqual(detector.callCount, 1)
         let wakingState = await client.currentHandshakeState()
         XCTAssertEqual(wakingState, .awaitingSessionCreated)
 
@@ -329,9 +334,8 @@ final class SileroVADAndIdleDormancyTests: XCTestCase {
     func testRouteBServerVADRetainsSileroPreRollDormantWakeAndIdleDormancy() async {
         let box = SyncEventBox()
         let detector = StubSpeechActivityDetector(probabilities: [
-            0.01,       // ready standby silence
-            0.02, 0.03, // dormant silence + keyboard click rejected by Silero (rolled into preRollBuffer)
-            0.88        // dormant speech onset -> wakes with preRoll + wake chunk!
+            0.03, // loud dormant keyboard click rejected by Silero (silent ready/dormant frames bypass CoreML)
+            0.88  // dormant speech onset -> wakes with preRoll + wake chunk!
         ])
         let config = AzureTranscriptionConfiguration(
             rawModel: "azure-speech-streaming",
@@ -350,21 +354,24 @@ final class SileroVADAndIdleDormancyTests: XCTestCase {
         await client.handleServerEventJSON(#"{"type":"session.created","session":{"id":"b1"}}"#)
         await client.handleServerEventJSON(#"{"type":"session.updated","session":{"id":"b1"}}"#)
 
-        // During `.ready`, Route B streams audio straight to Azure without blocking
+        // During `.ready`, Route B streams audio straight to Azure without blocking (silent standby bypasses CoreML)
         let readyFrame = makePCMChunk(amplitude: 0, tagByte: 1)
         await client.appendAudioPCM16(readyFrame)
         XCTAssertEqual(extractAppendedAudioChunks(from: box.snapshotOutbound()), [readyFrame])
+        XCTAssertEqual(detector.callCount, 0)
 
         // Wait for local idle timeout -> Route B enters `.dormant` silently!
         try? await Task.sleep(nanoseconds: 250_000_000)
         let dormantState = await client.currentHandshakeState()
         XCTAssertEqual(dormantState, .dormant)
 
-        // While `.dormant`: silence & loud keyboard click (Silero prob 0.03) stay dormant and roll into preRollBuffer
+        // While `.dormant`: silence bypasses CoreML; loud keyboard click invokes Silero (prob 0.03 -> rejected)
         let dormPre1 = makePCMChunk(amplitude: 0, tagByte: 2)
         let dormClick = makePCMChunk(amplitude: 16_000, tagByte: 3)
         await client.appendAudioPCM16(dormPre1)
+        XCTAssertEqual(detector.callCount, 0)
         await client.appendAudioPCM16(dormClick)
+        XCTAssertEqual(detector.callCount, 1)
         let stillDormant = await client.currentHandshakeState()
         XCTAssertEqual(stillDormant, .dormant)
 
@@ -372,6 +379,7 @@ final class SileroVADAndIdleDormancyTests: XCTestCase {
         let wakeFrame = makePCMChunk(amplitude: 6_000, tagByte: 4)
         let inFlightFrame = makePCMChunk(amplitude: 6_000, tagByte: 5)
         await client.appendAudioPCM16(wakeFrame)
+        XCTAssertEqual(detector.callCount, 2)
         let wakingState = await client.currentHandshakeState()
         XCTAssertEqual(wakingState, .awaitingSessionCreated)
 
@@ -606,6 +614,216 @@ final class SileroVADAndIdleDormancyTests: XCTestCase {
         XCTAssertEqual(connectedEvent["model"] as? String, expectedModel)
 
         await transport.disconnect()
+    }
+
+    // MARK: - 6. Issue #22: Cheap RMS Pre-Gate Before Silero VAD CoreML & Dormancy Handler
+
+    func testSileroRMSPreGateDecisionBoundaryAndBypassWhileIdle() {
+        let threshold = ClientEnergyVAD.Configuration.defaultSileroRMSPreGateThreshold
+        XCTAssertEqual(threshold, 0.004, accuracy: 1e-6)
+
+        // Pure decision helper across boundary values
+        XCTAssertFalse(ClientEnergyVAD.shouldRunNeuralSpeechDetector(rms: 0.0, isSpeaking: false))
+        XCTAssertFalse(ClientEnergyVAD.shouldRunNeuralSpeechDetector(rms: 0.0039, isSpeaking: false))
+        XCTAssertTrue(ClientEnergyVAD.shouldRunNeuralSpeechDetector(rms: 0.004, isSpeaking: false))
+        XCTAssertTrue(ClientEnergyVAD.shouldRunNeuralSpeechDetector(rms: 0.05, isSpeaking: false))
+        // While already speaking or inside a pending onset streak, even 0.0 RMS runs Silero
+        XCTAssertTrue(ClientEnergyVAD.shouldRunNeuralSpeechDetector(rms: 0.0, isSpeaking: true))
+        XCTAssertTrue(ClientEnergyVAD.shouldRunNeuralSpeechDetector(rms: 0.001, isSpeaking: true))
+        XCTAssertTrue(ClientEnergyVAD.shouldRunNeuralSpeechDetector(rms: 0.0, isSpeaking: false, hasPendingOnset: true))
+        // Threshold <= 0 disables pre-gate completely
+        XCTAssertTrue(ClientEnergyVAD.shouldRunNeuralSpeechDetector(rms: 0.0, isSpeaking: false, preGateThreshold: 0.0))
+
+        // End-to-end ClientEnergyVAD:
+        // 1) Near-zero room silence (rms ~= 0.0021 < 0.004) while !isSpeaking bypasses CoreML completely,
+        //    still rolling preRollBuffer and tracking noise floor.
+        let detector = StubSpeechActivityDetector(probabilities: [
+            0.91, // Frame 1 of speech onset -> immediate wake
+            0.40, // Quiet inter-word pause while isSpeaking == true (>= stopThreshold 0.35 -> speech continues!)
+            0.10, 0.08, 0.05 // Trailing silence (3 * 40ms = 120ms >= silenceDurationMs 120ms -> commits)
+        ])
+        let cfg = ClientEnergyVAD.Configuration(
+            silenceDurationMs: 120,
+            preRollChunks: 3,
+            neuralMinSpeechMs: 80,
+            neuralMinOnsetFrames: 1,
+            sileroRMSPreGateThreshold: 0.004
+        )
+        var vad = ClientEnergyVAD(configuration: cfg, speechDetector: detector)
+
+        let roomSilence = makePCMChunk(amplitude: 100) // rms ~= 0.00216 < 0.004
+        let speechFrame = makePCMChunk(amplitude: 3_000) // rms ~= 0.0647 >= 0.004
+        let quietPause = makePCMChunk(amplitude: 40) // rms ~= 0.00086 < 0.004
+
+        for _ in 0..<10 {
+            let d = vad.process(roomSilence)
+            XCTAssertFalse(d.isSpeechFrame)
+            XCTAssertFalse(d.didStartSpeech)
+            XCTAssertFalse(d.isSpeaking)
+            XCTAssertEqual(d.speechProbability, 0.0)
+        }
+        XCTAssertEqual(detector.callCount, 0, "10 silent frames below RMS pre-gate must make 0 CoreML calls")
+        XCTAssertEqual(vad.neuralPreGateBypassCount, 10)
+        XCTAssertEqual(vad.preRollCount, 3)
+        XCTAssertGreaterThan(vad.noiseFloorRMS, 0.0, "Bypassed silent frames must still update ambient noise floor")
+
+        // 2) First speech-level frame invokes Silero immediately on frame 1 (zero latency penalty)
+        let onset = vad.process(speechFrame)
+        XCTAssertEqual(detector.callCount, 1)
+        XCTAssertTrue(onset.didStartSpeech)
+        XCTAssertTrue(onset.isSpeaking)
+        XCTAssertEqual(onset.chunksToSend.count, 4) // 3 pre-roll + 1 onset
+        XCTAssertEqual(onset.speechProbability ?? -1, 0.91, accuracy: 0.001)
+
+        // 3) Quiet inter-word pause frame (rms < 0.004) while isSpeaking == true MUST still invoke Silero
+        let pauseDecision = vad.process(quietPause)
+        XCTAssertEqual(detector.callCount, 2, "Quiet pause during active speech must still evaluate Silero")
+        XCTAssertEqual(vad.neuralPreGateBypassCount, 10)
+        XCTAssertTrue(pauseDecision.isSpeechFrame, "Hysteresis stopThreshold (0.35) must apply during active speech")
+        XCTAssertTrue(pauseDecision.isSpeaking)
+
+        // 4) Trailing silence frames while isSpeaking == true also invoke Silero until endpointing completes
+        XCTAssertFalse(vad.process(quietPause).shouldCommit)
+        XCTAssertFalse(vad.process(quietPause).shouldCommit)
+        let endDecision = vad.process(quietPause)
+        XCTAssertTrue(endDecision.didEndSpeech)
+        XCTAssertTrue(endDecision.shouldCommit)
+        XCTAssertFalse(endDecision.isSpeaking)
+        XCTAssertEqual(detector.callCount, 5)
+
+        // 5) Immediately after endpointing (isSpeaking == false), silent frames resume bypassing CoreML
+        let postEndSilent = vad.process(roomSilence)
+        XCTAssertFalse(postEndSilent.isSpeaking)
+        XCTAssertEqual(detector.callCount, 5, "Silent frames after turn end must immediately resume pre-gate bypass")
+        XCTAssertEqual(vad.neuralPreGateBypassCount, 11)
+    }
+
+    func testDormancyHandlerNotifiesEnterAndWakeTransitionsWithoutEmittingProtocolEvents() async {
+        final class DormancyRecorder: @unchecked Sendable {
+            private let lock = NSLock()
+            private var values: [Bool] = []
+
+            func record(_ value: Bool) {
+                lock.lock()
+                defer { lock.unlock() }
+                values.append(value)
+            }
+
+            func snapshot() -> [Bool] {
+                lock.lock()
+                defer { lock.unlock() }
+                return values
+            }
+        }
+
+        let box = SyncEventBox()
+        let recorder = DormancyRecorder()
+        let detector = StubSpeechActivityDetector(probabilities: [0.95])
+        let config = AzureTranscriptionConfiguration(
+            rawModel: "azure-streaming-asr",
+            turnDetectionMode: .clientEnergyVAD,
+            idleDormancySeconds: 0.08
+        )
+        let client = AzureTranscriptionClient(
+            config: EnvConfig(values: [:]),
+            configuration: config,
+            outboundSenderOverride: { payload in box.recordOutbound(payload) },
+            speechDetector: detector
+        )
+        await client.setEventHandler { event in box.recordEvent(event) }
+        await client.setDormancyHandler { dormant in recorder.record(dormant) }
+
+        await client.handleServerEventJSON(#"{"type":"session.created","session":{"id":"d1"}}"#)
+        await client.handleServerEventJSON(#"{"type":"session.updated","session":{"id":"d1"}}"#)
+
+        try? await Task.sleep(nanoseconds: 180_000_000)
+        let dormantState = await client.currentHandshakeState()
+        XCTAssertEqual(dormantState, .dormant)
+        XCTAssertEqual(recorder.snapshot(), [false, true])
+
+        // Wake via speech frame -> notifies dormancy = false immediately
+        await client.appendAudioPCM16(makePCMChunk(amplitude: 5_000))
+        XCTAssertEqual(recorder.snapshot(), [false, true, false])
+    }
+
+    func testSileroPreGateResetsStatefulDetectorOnceOnIdleTransitionAndNotPerSilentFrame() {
+        let detector = StubSpeechActivityDetector(probabilities: [
+            0.05, // loud non-speech evaluated in Route A process -> marks detector dirty
+            0.92, // next speech onset after idle reset -> wakes immediately on clean state
+            0.10, // trailing silence commits (40ms silenceDurationMs)
+            0.04, // Route B observeStandbyFrame loud non-speech -> marks detector dirty
+            0.03, // Route B evaluateDormantWakeFrame loud non-speech -> marks detector dirty
+            0.90  // Route B evaluateDormantWakeFrame speech onset -> wakes cleanly
+        ])
+        let cfg = ClientEnergyVAD.Configuration(
+            silenceDurationMs: 40,
+            preRollChunks: 2,
+            neuralMinSpeechMs: 40,
+            neuralMinOnsetFrames: 1,
+            sileroRMSPreGateThreshold: 0.004
+        )
+        var vad = ClientEnergyVAD(configuration: cfg, speechDetector: detector)
+
+        let silent = makePCMChunk(amplitude: 60) // rms ~= 0.00129 < 0.004
+        let loud = makePCMChunk(amplitude: 4_000) // rms ~= 0.0863 >= 0.004
+
+        // 1) Initial idle silence before any evaluation: detector is clean -> 0 resets, 0 evaluations
+        for _ in 0..<4 {
+            _ = vad.process(silent)
+        }
+        XCTAssertEqual(detector.callCount, 0)
+        XCTAssertEqual(detector.resetCount, 0, "Clean detector must not be reset before any evaluation")
+
+        // 2) Evaluated loud non-speech frame marks detector dirty; entering idle silence resets ONCE
+        _ = vad.process(loud)
+        XCTAssertEqual(detector.callCount, 1)
+        XCTAssertEqual(detector.resetCount, 0)
+
+        for _ in 0..<5 {
+            _ = vad.process(silent)
+        }
+        XCTAssertEqual(detector.callCount, 1, "Consecutive silent frames must remain bypassed")
+        XCTAssertEqual(detector.resetCount, 1, "Stateful detector must reset exactly ONCE when entering idle pre-gate bypass")
+
+        // 3) Next speech utterance runs cleanly on fresh detector state, then post-turn idle resets ONCE again
+        let onset = vad.process(loud)
+        XCTAssertTrue(onset.didStartSpeech)
+        XCTAssertEqual(detector.callCount, 2)
+        XCTAssertEqual(detector.resetCount, 1)
+
+        // Trailing silence while isSpeaking == true evaluates Silero and commits turn
+        let endTurn = vad.process(silent)
+        XCTAssertTrue(endTurn.shouldCommit)
+        XCTAssertFalse(endTurn.isSpeaking)
+        XCTAssertEqual(detector.callCount, 3)
+        XCTAssertEqual(detector.resetCount, 1)
+
+        // Entering post-turn idle silence resets dirty detector ONCE (not per silent frame)
+        for _ in 0..<4 {
+            _ = vad.process(silent)
+        }
+        XCTAssertEqual(detector.callCount, 3)
+        XCTAssertEqual(detector.resetCount, 2)
+
+        // 4) Route B standby & dormant wake paths also reset dirty detector exactly once on silent transition
+        XCTAssertFalse(vad.observeStandbyFrame(loud))
+        XCTAssertEqual(detector.callCount, 4)
+        XCTAssertEqual(detector.resetCount, 2)
+        XCTAssertFalse(vad.observeStandbyFrame(silent))
+        XCTAssertFalse(vad.observeStandbyFrame(silent))
+        XCTAssertEqual(detector.resetCount, 3)
+
+        XCTAssertNil(vad.evaluateDormantWakeFrame(loud))
+        XCTAssertEqual(detector.callCount, 5)
+        XCTAssertEqual(detector.resetCount, 3)
+        XCTAssertNil(vad.evaluateDormantWakeFrame(silent))
+        XCTAssertNil(vad.evaluateDormantWakeFrame(silent))
+        XCTAssertEqual(detector.resetCount, 4)
+
+        let wakeChunks = vad.evaluateDormantWakeFrame(loud)
+        XCTAssertNotNil(wakeChunks)
+        XCTAssertEqual(detector.callCount, 6)
+        XCTAssertEqual(detector.resetCount, 4)
     }
 
     // MARK: - Helper
