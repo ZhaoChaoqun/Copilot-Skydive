@@ -181,8 +181,9 @@ public enum SkydiveSystemPrompt {
             case .reply:
                 return """
                 Output contract (`reply`):
-                - Output ONLY raw command lines, one per line. NEVER wrap commands in backticks (`...`), fences (```), or bullets, never invent verbs (`say`, `done`), and NEVER mix progress narration or bare prose.
-                - Visual communication only (no TTS / no bottom subtitle bar): default to `ink text1 [COLOR] [SIZE] X,Y:TEXT` (auto fit-content pill; match pill contrast to target backdrop: `ink text1 black` for white pill + black text over dark windows/terminals, `ink text1 white` for black pill + white text over light windows; `bg on [COLOR]|off` tints/hides it; below Composer+gap); use `platter`+`label` only for multi-item cards; run `clear` (or reuse `label id`) before resizing/replacing text; then `stop`.
+                - Output raw command lines, one per line. NEVER wrap commands in backticks (`...`), fences (```), or bullets, and never invent verbs (`say`, `done`).
+                - Optional brief narration: you may optionally emit one ultra-brief natural-language progress narration line (e.g., `Checking the window.`) alongside commands — it streams into the auto-fading bottom narration capsule. Keep it to one short sentence; never write multi-paragraph prose.
+                - Final visual answers (no TTS): default to `ink text1 [COLOR] [SIZE] X,Y:TEXT` (auto fit-content pill; match pill contrast to target backdrop: `ink text1 black` for white pill + black text over dark windows/terminals, `ink text1 white` for black pill + white text over light windows; `bg on [COLOR]|off` tints/hides it; below Composer+gap); use `platter`+`label` only for multi-item cards; run `clear` (or reuse `label id`) before resizing/replacing text; then `stop`.
                 - Continuation vs `stop` (`stop` ends the run):
                   * Unfinished / need a fresh screenshot (multi-step UI, app launch/inspect, ongoing game/task): NEVER emit `stop`. Batch deterministic steps (1–4 UI clicks or state-dependent game moves; 4–10 only for deterministic repeated keys such as scrolling/navigation) and end output — client auto-captures a fresh screenshot and continues.
                   * Finished / single-step done (e.g. "up" -> `press up`) / waiting for user: MUST end with `stop`.

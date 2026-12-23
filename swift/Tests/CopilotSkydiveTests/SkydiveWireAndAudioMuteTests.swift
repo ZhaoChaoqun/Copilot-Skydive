@@ -604,7 +604,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         let result = try XCTUnwrap(completedReply.value)
         XCTAssertNil(result.error)
         XCTAssertEqual(result.reply, "The editor window is open.\nAll checks are green.")
-        XCTAssertEqual(state.streamingAnswer, "The editor window is open.\nAll checks are green.")
+        XCTAssertEqual(state.streamingAnswer, "All checks are green.")
         XCTAssertTrue(executedTools.value.isEmpty)
         let sentCount = await transport.userTexts.count
         XCTAssertEqual(sentCount, 1, "Pure prose turn must complete without continuation or legacy done verb")

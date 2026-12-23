@@ -497,7 +497,7 @@ final class LiveAuditFixesTests: XCTestCase {
         )
         XCTAssertFalse(prompt.contains("click [left|right|middle] [X,Y]"), "Prompt must not advertise coordinates on click")
         XCTAssertTrue(prompt.contains("always move X,Y then click"))
-        XCTAssertTrue(prompt.contains("NEVER mix progress narration"))
+        XCTAssertTrue(prompt.contains("auto-fading bottom narration capsule"))
         XCTAssertTrue(prompt.contains("freehand sketches and drawings"))
     }
 
