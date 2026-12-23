@@ -230,6 +230,7 @@ public final class DesktopCanvasPanelController {
     private let inkClosePanel: InteractiveOverlayPanel
     private let inkCloseModel = InkCloseHoverModel()
     private let pinnedCardsPanel: InteractiveOverlayPanel
+    private let narrationCapsuleController: NarrationCapsulePanelController
 
     private var platterPanels: [String: InteractiveOverlayPanel] = [:]
     private var platterMoveObservers: [String: NSObjectProtocol] = [:]
@@ -316,6 +317,7 @@ public final class DesktopCanvasPanelController {
         )
         Self.configureBasePanel(cardsPanel, ignoresMouseEvents: false, movableByBackground: false)
         self.pinnedCardsPanel = cardsPanel
+        self.narrationCapsuleController = NarrationCapsulePanelController(state: state)
 
         // Attach interactive SwiftUI hosting views after `self` is initialized so callbacks can reference `self` weakly.
         let cardsHost = NSHostingView(
@@ -393,10 +395,12 @@ public final class DesktopCanvasPanelController {
         syncFloatingCanvasPanels()
         syncCardsPanelVisibility(animated: false)
         syncInkCloseMonitor()
+        narrationCapsuleController.show()
     }
 
     public func hide() {
         isShown = false
+        narrationCapsuleController.hide()
         stopInkCloseMonitor()
         hideInkClosePanelImmediately()
         inkOverlayPanel.orderOut(nil)
@@ -574,6 +578,7 @@ public final class DesktopCanvasPanelController {
     private func updateAllFrames(animated: Bool) {
         updateScreenGeometry()
         layoutCardsPanel(animated: animated)
+        narrationCapsuleController.alignToActiveScreen(animated: animated)
     }
 
     private func shouldShowPinnedCards() -> Bool {

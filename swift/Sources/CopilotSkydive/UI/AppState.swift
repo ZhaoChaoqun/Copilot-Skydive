@@ -1699,7 +1699,31 @@ public final class AppState: ObservableObject {
     @Published public var lastUserPrompt: String = ""
     @Published public var streamingAnswer: String = ""
     @Published public var isStreamingAnswer: Bool = false
+    /// True when the current `streamingAnswer` came from natural-language prose narration
+    /// (as opposed to visual-only `ink text1` / `label` mirroring for evals & notes).
+    @Published public var streamingAnswerIsProse: Bool = false
+    /// Monotonic revision bumped whenever a new prose narration chunk arrives so identical
+    /// strings in subsequent steps still re-trigger display while already-dismissed text never replays.
+    @Published public var streamingAnswerRevision: UInt64 = 0
+    /// True when the current turn emitted a formal visual answer (`ink text1` or `platter` + `label`).
+    @Published public var currentTurnHasFormalVisualAnswer: Bool = false
+    /// Monotonic active-interrupt trigger for the bottom narration capsule (67ms wipe exit).
+    @Published public var narrationInterruptEvent: (nonce: UInt64, reason: NarrationInterruptReason)? = nil
     @Published public var lastError: String? = nil
+
+    private var narrationInterruptCounter: UInt64 = 0
+
+    public func publishProseNarration(_ text: String, isStreaming: Bool) {
+        streamingAnswerIsProse = true
+        streamingAnswer = text
+        isStreamingAnswer = isStreaming
+        streamingAnswerRevision &+= 1
+    }
+
+    public func requestNarrationInterrupt(_ reason: NarrationInterruptReason) {
+        narrationInterruptCounter &+= 1
+        narrationInterruptEvent = (nonce: narrationInterruptCounter, reason: reason)
+    }
 
     /// Live visible screen rect of the floating Composer HUD in CoreGraphics top-left display
     /// coordinates (transparent shadow padding stripped; `nil` when hidden). Kept non-`@Published`
@@ -2711,6 +2735,9 @@ public final class AppState: ObservableObject {
         agentActionLabel = nil
         streamingAnswer = ""
         isStreamingAnswer = false
+        streamingAnswerIsProse = false
+        currentTurnHasFormalVisualAnswer = false
+        requestNarrationInterrupt(.clearCommand)
         lastUserPrompt = ""
         liveTranscript = ""
         composerText = ""
