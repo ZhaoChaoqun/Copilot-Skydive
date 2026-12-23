@@ -67,6 +67,35 @@ public struct InkText: Equatable, Identifiable, Sendable {
         self.backgroundColor = backgroundColor
         self.explicitBackground = explicitBackground
     }
+
+    /// Estimates the picture-coordinate bounding box of this top-left anchored `ink text1` pill
+    /// for overlap replacement and plain left-click dismissal hit testing.
+    public func estimatedPictureBounds(in pictureSize: CGSize) -> CGRect {
+        let resolvedSize = max(11.0, fontSize ?? 17.0)
+        let padH: CGFloat = backgroundEnabled ? (resolvedSize >= 48.0 ? 24.0 : (resolvedSize >= 28.0 ? 18.0 : 14.0)) : 0.0
+        let padV: CGFloat = backgroundEnabled ? 2.0 : 0.0
+        let availableRight = max(48.0, pictureSize.width - anchor.x - 12.0)
+        let maxTextWidth = max(24.0, availableRight - padH * 2.0)
+
+        let logicalLines = text.split(separator: "\n", omittingEmptySubsequences: false)
+        var totalWrappedLines = 0
+        var longestLineWidth: CGFloat = 0
+        for line in logicalLines {
+            var lineWidth: CGFloat = 0
+            for scalar in line.unicodeScalars {
+                lineWidth += scalar.isASCII ? (resolvedSize * 0.60) : resolvedSize
+            }
+            let wrapped = max(1, Int(ceil(lineWidth / maxTextWidth)))
+            totalWrappedLines += wrapped
+            longestLineWidth = max(longestLineWidth, min(lineWidth, maxTextWidth))
+        }
+        totalWrappedLines = max(1, totalWrappedLines)
+
+        let minWidth = max(36.0, resolvedSize * 1.5 + padH * 2.0)
+        let width = min(availableRight, max(minWidth, longestLineWidth + padH * 2.0))
+        let height = max(16.0, CGFloat(totalWrappedLines) * (resolvedSize * 1.25) + padV * 2.0)
+        return CGRect(x: anchor.x, y: anchor.y, width: width, height: height)
+    }
 }
 
 public struct InkPlatter: Equatable, Sendable {
@@ -265,6 +294,74 @@ public final class InkLayer: @unchecked Sendable {
         }
     }
 
+    /// Clears `ink text1` entries on `displayID` (or the active display when `displayID == nil` and `allDisplays == false`),
+    /// or across all displays when `allDisplays == true`, preserving strokes, background, and any entries for which
+    /// `shouldKeep` returns `true`. Returns the removed `InkText` entries.
+    @discardableResult
+    public func clearTexts(
+        forDisplay displayID: CGDirectDisplayID? = nil,
+        allDisplays: Bool = false,
+        keeping shouldKeep: ((InkText) -> Bool)? = nil
+    ) -> [InkText] {
+        lock.withLock {
+            let targetDisplays: [CGDirectDisplayID] = allDisplays
+                ? Array(statesByDisplay.keys)
+                : [displayID ?? _activeDisplayID]
+            var removed: [InkText] = []
+            for targetDisplay in targetDisplays {
+                guard var state = statesByDisplay[targetDisplay], !state.texts.isEmpty else {
+                    continue
+                }
+                var kept: [InkText] = []
+                var removedOnDisplay = false
+                for entry in state.texts {
+                    if let shouldKeep, shouldKeep(entry) {
+                        kept.append(entry)
+                    } else {
+                        removed.append(entry)
+                        removedOnDisplay = true
+                    }
+                }
+                if removedOnDisplay {
+                    state.texts = kept
+                    statesByDisplay[targetDisplay] = state
+                }
+            }
+            return removed
+        }
+    }
+
+    /// Plain left-click hit test: dismisses the topmost `ink text1` entry on the active display
+    /// whose estimated pill bounds (expanded by `tolerance`) contain `point` in picture coordinates.
+    /// Entries for which `shouldSkip` returns `true` (e.g. canvas-scoped entries) are skipped.
+    /// Returns the dismissed `InkText`, or `nil` if nothing was hit.
+    @discardableResult
+    public func dismissTextAt(
+        point: CGPoint,
+        tolerance: CGFloat = 8.0,
+        excluding shouldSkip: ((InkText) -> Bool)? = nil
+    ) -> InkText? {
+        guard point.x.isFinite, point.y.isFinite else { return nil }
+        return lock.withLock {
+            guard var state = statesByDisplay[_activeDisplayID], !state.texts.isEmpty else {
+                return nil
+            }
+            for idx in stride(from: state.texts.count - 1, through: 0, by: -1) {
+                let entry = state.texts[idx]
+                if let shouldSkip, shouldSkip(entry) {
+                    continue
+                }
+                let hitRect = entry.estimatedPictureBounds(in: pictureSize).insetBy(dx: -tolerance, dy: -tolerance)
+                if hitRect.contains(point) {
+                    let removed = state.texts.remove(at: idx)
+                    statesByDisplay[_activeDisplayID] = state
+                    return removed
+                }
+            }
+            return nil
+        }
+    }
+
     /// Removes any `ink text1` entry matching a synced `FloatingLabel` ID (`ink_text_<8-char-uuid-prefix>`).
     /// Searches the active display first, then falls back to other displays if no match exists on the active display.
     @discardableResult
@@ -354,7 +451,7 @@ public final class InkLayer: @unchecked Sendable {
         }
     }
 
-    public func execute(_ cmd: InkCommand) throws -> String {
+    public func execute(_ cmd: InkCommand, canvasFrames: [CGRect] = []) throws -> String {
         if let speed = cmd.speed {
             _ = try InkPlayback.validateSpeed(speed)
         }
@@ -366,7 +463,7 @@ public final class InkLayer: @unchecked Sendable {
             case .bg:
                 output = try handleBackground(cmd, state: &state)
             case .text1:
-                output = try handleText1(cmd, state: &state)
+                output = try handleText1(cmd, state: &state, canvasFrames: canvasFrames)
             case .selection:
                 output = try handleSelection(cmd, state: &state)
             case .eraser:
@@ -423,7 +520,11 @@ public final class InkLayer: @unchecked Sendable {
         }
     }
 
-    private func handleText1(_ cmd: InkCommand, state: inout DisplayInkState) throws -> String {
+    private func handleText1(
+        _ cmd: InkCommand,
+        state: inout DisplayInkState,
+        canvasFrames: [CGRect] = []
+    ) throws -> String {
         guard let txt = cmd.text, !txt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw DesktopControlError.invalidText1Syntax
         }
@@ -464,6 +565,13 @@ public final class InkLayer: @unchecked Sendable {
             backgroundColor: backgroundColor,
             explicitBackground: explicitBackground
         )
+        let newBounds = entry.estimatedPictureBounds(in: pictureSize)
+        let newCanvasIndex = canvasFrames.lastIndex { $0.contains(entry.anchor) }
+        state.texts.removeAll { existing in
+            let existingCanvasIndex = canvasFrames.lastIndex { $0.contains(existing.anchor) }
+            guard existingCanvasIndex == newCanvasIndex else { return false }
+            return existing.estimatedPictureBounds(in: pictureSize).intersects(newBounds)
+        }
         state.texts.append(entry)
         return "Rendered text1: \(txt)"
     }
