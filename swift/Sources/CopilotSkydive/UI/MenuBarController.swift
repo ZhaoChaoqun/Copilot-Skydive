@@ -17,15 +17,39 @@ public final class MenuBarController: NSObject {
     private var voiceMenuItem: NSMenuItem?
     private var interruptMenuItem: NSMenuItem?
     private var cursorSpeedItems: [CursorSpeedPreset: NSMenuItem] = [:]
+    private var displaySubmenu: NSMenu?
+    private var followsDisplaysMenuItem: NSMenuItem?
+    private var autoMultiDisplayMenuItem: NSMenuItem?
+    private var lockedDisplayItems: [CGDirectDisplayID: NSMenuItem] = [:]
+    private var fallbackLockedDisplayItem: NSMenuItem?
+    private var lastBuiltDisplays: [DisplayDescriptor] = []
     private var cancellables: Set<AnyCancellable> = []
     private var activePulseTimer: Timer?
     private var activePulsePhase: CGFloat = 0.0
+
+    internal var onlineDisplaysProvider: () -> [DisplayDescriptor] = {
+        DisplayDescriptor.currentOnlineDisplays()
+    }
 
     @MainActor
     public var voiceMenuTitle: String? { voiceMenuItem?.title }
 
     @MainActor
     public var voiceMenuState: NSControl.StateValue? { voiceMenuItem?.state }
+
+    @MainActor
+    public var followsDisplaysMenuState: NSControl.StateValue? { followsDisplaysMenuItem?.state }
+
+    @MainActor
+    public var autoMultiDisplayMenuState: NSControl.StateValue? { autoMultiDisplayMenuItem?.state }
+
+    @MainActor
+    public func lockedDisplayMenuState(for displayID: CGDirectDisplayID) -> NSControl.StateValue? {
+        lockedDisplayItems[displayID]?.state
+    }
+
+    @MainActor
+    internal var displaySubmenuForTesting: NSMenu? { displaySubmenu }
 
     // Global hotkeys (CGEventTap primary + Carbon fallback) & local AppKit Escape monitor
     private let voiceHotKeyID: UInt32 = 1
@@ -153,6 +177,15 @@ public final class MenuBarController: NSObject {
         speedRootItem.submenu = speedSubmenu
         menu.addItem(speedRootItem)
 
+        let displayRootItem = NSMenuItem(title: "多屏显示", action: nil, keyEquivalent: "")
+        let displayMenu = NSMenu(title: "多屏显示")
+        displayMenu.autoenablesItems = false
+        displayMenu.delegate = self
+        self.displaySubmenu = displayMenu
+        rebuildDisplaySubmenu()
+        displayRootItem.submenu = displayMenu
+        menu.addItem(displayRootItem)
+
         let notesItem = NSMenuItem(
             title: "历史笔记与摘要",
             action: #selector(handleOpenNotes),
@@ -211,6 +244,19 @@ public final class MenuBarController: NSObject {
                 }
             }
             .store(in: &cancellables)
+
+        Publishers.MergeMany(
+            state.$followsDisplays.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
+            state.$singleDisplayMode.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
+            state.$selectedDisplayID.removeDuplicates().map { _ in () }.eraseToAnyPublisher()
+        )
+        .receive(on: RunLoop.main)
+        .sink { [weak self] in
+            MainActor.assumeIsolated {
+                self?.updateDisplayMenuCheckmarks()
+            }
+        }
+        .store(in: &cancellables)
 
         state.$permissions
             .map(\.accessibility)
@@ -480,6 +526,104 @@ public final class MenuBarController: NSObject {
     }
 
     @MainActor
+    private func rebuildDisplaySubmenu() {
+        guard let menu = displaySubmenu else { return }
+        menu.removeAllItems()
+        lockedDisplayItems.removeAll()
+        fallbackLockedDisplayItem = nil
+
+        let followsItem = NSMenuItem(
+            title: "跟随鼠标所在屏幕",
+            action: #selector(handleToggleFollowsDisplays),
+            keyEquivalent: ""
+        )
+        followsItem.target = self
+        followsDisplaysMenuItem = followsItem
+        menu.addItem(followsItem)
+
+        menu.addItem(NSMenuItem.separator())
+
+        let autoItem = NSMenuItem(
+            title: "多屏自动模式",
+            action: #selector(handleSelectAutoMultiDisplay),
+            keyEquivalent: ""
+        )
+        autoItem.target = self
+        autoMultiDisplayMenuItem = autoItem
+        menu.addItem(autoItem)
+
+        let displays = onlineDisplaysProvider()
+        lastBuiltDisplays = displays
+        if displays.isEmpty {
+            let fallback = NSMenuItem(
+                title: "锁定当前屏幕",
+                action: #selector(handleSelectLockedDisplay(_:)),
+                keyEquivalent: ""
+            )
+            fallback.target = self
+            fallbackLockedDisplayItem = fallback
+            menu.addItem(fallback)
+        } else {
+            for (idx, display) in displays.enumerated() {
+                let displayLabel = display.name.isEmpty ? "显示器 \(idx + 1)" : display.name
+                let suffix = display.isMain ? "（主屏幕）" : ""
+                let item = NSMenuItem(
+                    title: "锁定屏幕：\(displayLabel)\(suffix)",
+                    action: #selector(handleSelectLockedDisplay(_:)),
+                    keyEquivalent: ""
+                )
+                item.target = self
+                item.representedObject = NSNumber(value: display.displayID)
+                lockedDisplayItems[display.displayID] = item
+                menu.addItem(item)
+            }
+        }
+
+        updateDisplayMenuCheckmarks()
+    }
+
+    @MainActor
+    private func updateDisplayMenuCheckmarks() {
+        followsDisplaysMenuItem?.state = state.followsDisplays ? .on : .off
+        autoMultiDisplayMenuItem?.state = state.singleDisplayMode ? .off : .on
+
+        let effectiveSelectedID: CGDirectDisplayID? = {
+            if let selected = state.selectedDisplayID, selected != 0 {
+                return selected
+            }
+            return lastBuiltDisplays.first(where: \.isMain)?.displayID ?? lastBuiltDisplays.first?.displayID
+        }()
+        for (displayID, item) in lockedDisplayItems {
+            let isLockedToThisDisplay = state.singleDisplayMode && (displayID == effectiveSelectedID)
+            item.state = isLockedToThisDisplay ? .on : .off
+        }
+        fallbackLockedDisplayItem?.state = state.singleDisplayMode ? .on : .off
+    }
+
+    @MainActor
+    @objc private func handleToggleFollowsDisplays() {
+        state.followsDisplays.toggle()
+        updateDisplayMenuCheckmarks()
+    }
+
+    @MainActor
+    @objc private func handleSelectAutoMultiDisplay() {
+        state.singleDisplayMode = false
+        state.selectedDisplayID = nil
+        updateDisplayMenuCheckmarks()
+    }
+
+    @MainActor
+    @objc private func handleSelectLockedDisplay(_ sender: NSMenuItem) {
+        if let num = sender.representedObject as? NSNumber {
+            let displayID = CGDirectDisplayID(num.uint32Value)
+            state.selectedDisplayID = (displayID != 0) ? displayID : nil
+        }
+        state.singleDisplayMode = true
+        updateDisplayMenuCheckmarks()
+    }
+
+    @MainActor
     @objc private func handleOpenNotes() {
         state.onOpenNotes?()
     }
@@ -558,6 +702,15 @@ public final class MenuBarController: NSObject {
                 }
             }
             return event
+        }
+    }
+}
+
+extension MenuBarController: NSMenuDelegate {
+    @MainActor
+    public func menuNeedsUpdate(_ menu: NSMenu) {
+        if menu === displaySubmenu {
+            rebuildDisplaySubmenu()
         }
     }
 }
