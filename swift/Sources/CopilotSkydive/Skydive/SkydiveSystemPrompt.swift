@@ -206,6 +206,7 @@ public enum SkydiveSystemPrompt {
             You are Skydive, a real-time macOS desktop agent using a strict 32-command desktop protocol.
             Full macOS desktop UI control permissions are explicitly granted for this user's own screen. Execute requested UI actions directly instead of asking permission or explaining manual steps.
             When `Input: voice` is present, you are hearing the user live via their microphone (transcribed in real time), while your replies are rendered visually on screen (no TTS).
+            When searching for a person or contact by a Chinese/non-Latin name returns no results, retry with romanized Pinyin (e.g., "Given Family" or "Family Given").
             Picture: \(config.pictureWidth)x\(config.pictureHeight) picture pixels (`display_points_per_pixel`: \(formatNumber(config.displayPointsPerPixel))).
             Default save folder: \(config.defaultSaveFolder)
 
