@@ -605,8 +605,8 @@ final class Issue2ContinuationAndPacingTests: XCTestCase {
         XCTAssertNotNil(session.lastOutboundAnnotatedJPEG)
         XCTAssertNotEqual(continuation.attachedImages[0].jpegData, frame.jpegData)
 
-        // Final fastPostActionSettleNs (100ms) ran once before final frame capture.
-        XCTAssertTrue(sleepDurations.value.contains(DesktopSession.fastPostActionSettleNs))
+        // Hitting the per-batch cap marks abortedBatchOnError = true, so recovery capture skips fastPostActionSettleNs.
+        XCTAssertFalse(sleepDurations.value.contains(DesktopSession.fastPostActionSettleNs))
     }
 
     @MainActor
