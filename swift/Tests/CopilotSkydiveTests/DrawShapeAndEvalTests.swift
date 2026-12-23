@@ -137,9 +137,9 @@ final class DrawShapeAndEvalTests: XCTestCase {
         XCTAssertEqual(localRect.height, 200, accuracy: 0.5)
     }
 
-    func testCanonical33CommandsIncludeVectorAnnotationsAndClear() {
+    func testCanonical32CommandsIncludeVectorAnnotationsAndClear() {
         let kinds = Set(SkydiveAppEvent.Command.Kind.allCases)
-        XCTAssertEqual(kinds.count, 33)
+        XCTAssertEqual(kinds.count, 32)
         XCTAssertTrue(kinds.contains(.circle))
         XCTAssertTrue(kinds.contains(.arc))
         XCTAssertTrue(kinds.contains(.platter))
@@ -288,7 +288,7 @@ final class DrawShapeAndEvalTests: XCTestCase {
         XCTAssertEqual(c2.postVerify?.readbackAXOCR, true)
         XCTAssertEqual(c2.assertions.expectedScreenContains, ["auto-test-{{timestamp}}"])
 
-        // Verify Case 3 asserts canonical 33-command circle + red
+        // Verify Case 3 asserts canonical 32-command circle + red
         let c3 = suite.cases[2]
         XCTAssertEqual(c3.assertions.mustCallTools, ["circle"])
         XCTAssertEqual(c3.assertions.forbidTools, ["annotations.clear"])

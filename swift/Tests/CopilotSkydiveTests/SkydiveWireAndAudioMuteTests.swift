@@ -436,17 +436,16 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         XCTAssertEqual(emittedCounts, [2, 3, 4])
     }
 
-    // MARK: - 4. All 33 Canonical Commands Parity (`reply` Line vs `appAction` JSON)
+    // MARK: - 4. All 32 Canonical Commands Parity (`reply` Line vs `appAction` JSON)
 
-    func testAll33CanonicalCommandsParityBetweenReplyLineAndAppActionJSON() throws {
-        XCTAssertEqual(SkydiveAppEvent.Command.Kind.allCases.count, 33)
+    func testAll32CanonicalCommandsParityBetweenReplyLineAndAppActionJSON() throws {
+        XCTAssertEqual(SkydiveAppEvent.Command.Kind.allCases.count, 32)
         let bounds = DesktopCommandSyntax.PictureBounds(width: 1280, height: 720)
 
         let cases: [(kind: SkydiveAppEvent.Command.Kind, line: String, json: String)] = [
-            // Pointer / Mouse (5)
+            // Pointer / Mouse (4)
             (.move, "move 420,280 balanced", #"{"command":"move","point":{"x":420,"y":280},"speed":"balanced"}"#),
             (.click, "click right 2", #"{"command":"click","button":"right","count":2}"#),
-            (.drag, "drag 100,120 300,260 left 900", #"{"command":"drag","from":{"x":100,"y":120},"to":{"x":300,"y":260},"button":"left","speed":900}"#),
             (.scroll, "scroll -120,40", #"{"command":"scroll","dy":-120,"dx":40}"#),
             (.angle, "angle 45", #"{"command":"angle","angle":45}"#),
 
@@ -489,7 +488,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             (.taskFinish, "task.finish task_1", #"{"command":"task.finish","task_id":"task_1"}"#)
         ]
 
-        XCTAssertEqual(cases.count, 33)
+        XCTAssertEqual(cases.count, 32)
         XCTAssertEqual(Set(cases.map(\.kind)), Set(SkydiveAppEvent.Command.Kind.allCases))
 
         for entry in cases {
@@ -519,6 +518,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         let explicitlyRetired: [(verb: String, line: String)] = [
             ("say", #"say "Hello world""#),
             ("done", #"done "Completed""#),
+            ("drag", "drag 100,100 500,400"),
             ("open_app", "open_app Safari"),
             ("open_url", "open_url https://example.com"),
             ("zoom", "zoom 100,100,400,300"),
