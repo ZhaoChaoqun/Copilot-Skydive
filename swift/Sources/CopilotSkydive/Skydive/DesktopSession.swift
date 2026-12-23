@@ -136,6 +136,93 @@ public final class DesktopSession {
     public nonisolated static let observationRequiringCommands: Set<SkydiveAppEvent.Command.Kind> =
         Set(SkydiveAppEvent.Command.Kind.allCases).subtracting(overlayAndLocalOnlyCommands)
 
+    /// Direct external OS input commands that mutate macOS focus, pointer, or window state.
+    public nonisolated static let externalOSActionCommands: Set<SkydiveAppEvent.Command.Kind> = [
+        .move, .click, .scroll, .press, .hold, .release, .text, .hotkey
+    ]
+
+    /// Follow-up keyboard/text commands that must not fire into the foreground app if Spotlight failed to open.
+    public nonisolated static let spotlightGuardedFollowUpCommands: Set<SkydiveAppEvent.Command.Kind> = [
+        .text, .press, .hold
+    ]
+
+    public nonisolated static let spotlightVerificationTimeoutNs: UInt64 = 350_000_000
+    public nonisolated static let spotlightVerificationPollIntervalNs: UInt64 = 25_000_000
+    public nonisolated static let spotlightVerificationFailureDiagnostic =
+        "Spotlight overlay did not appear; aborted trailing text/key commands to avoid typing into the foreground app."
+
+    /// Returns `true` when a `CGWindowListCopyWindowInfo` dictionary represents a visible Spotlight search overlay.
+    public nonisolated static func isSpotlightWindowEntry(_ windowInfo: [String: Any]) -> Bool {
+        guard let owner = windowInfo[kCGWindowOwnerName as String] as? String,
+              owner == "Spotlight" else {
+            return false
+        }
+        if let alpha = windowInfo[kCGWindowAlpha as String] as? Double, alpha <= 0.01 {
+            return false
+        }
+        if let boundsDict = windowInfo[kCGWindowBounds as String] as? [String: Any],
+           let bounds = CGRect(dictionaryRepresentation: boundsDict as CFDictionary) {
+            // Spotlight search bar is ~680×56pt+; filter out tiny status-bar / helper windows.
+            return bounds.width >= 200 && bounds.height >= 40
+        }
+        return true
+    }
+
+    /// Queries the live macOS WindowServer for an on-screen Spotlight search overlay window.
+    public nonisolated static func isSpotlightOverlayVisibleLive() -> Bool {
+        let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
+        guard let windowList = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else {
+            return false
+        }
+        return windowList.contains(where: isSpotlightWindowEntry)
+    }
+
+    private nonisolated static func compactExternalActionDescription(for command: SkydiveAppEvent.Command) -> String {
+        switch command.kind {
+        case .hotkey:
+            if let name = command.hotkeyName, !name.isEmpty {
+                return "hotkey \(name)"
+            }
+            return "hotkey"
+        case .press:
+            if let key = command.keyToken, !key.isEmpty {
+                return "press \(key)"
+            }
+            return "press"
+        case .click:
+            let btn = (command.button ?? .left).rawValue
+            if let count = command.clickCount, count > 1 {
+                return "click \(btn) \(count)"
+            }
+            return "click \(btn)"
+        case .text:
+            if let txt = command.text, !txt.isEmpty {
+                let clipped = txt.count > 24 ? String(txt.prefix(24)) + "…" : txt
+                return "text \(clipped)"
+            }
+            return "text"
+        case .move:
+            if let pt = command.point {
+                return "move \(Int(pt.x.rounded())),\(Int(pt.y.rounded()))"
+            }
+            return "move"
+        case .scroll:
+            return "scroll \(command.scrollDY ?? 0),\(command.scrollDX ?? 0)"
+        case .hold:
+            if let key = command.keyToken, !key.isEmpty {
+                return "hold \(key)"
+            }
+            if let btn = command.button {
+                return "hold \(btn.rawValue)"
+            }
+            return "hold"
+        case .release:
+            return "release"
+        default:
+            return command.kind.rawValue
+        }
+    }
+
     public struct BatchScreenshot: Sendable, Equatable {
         public let stepIndex: Int
         public let rawLine: String
@@ -509,6 +596,10 @@ public final class DesktopSession {
     private var resolvedInkTextContrastByID: [UUID: (color: String?, backgroundColor: String?)] = [:]
     private var inkTextAttachedPIDByID: [UUID: pid_t] = [:]
     internal private(set) var prewarmedFrame: CapturedFrame?
+    internal private(set) var lastExternalActionAt: CFAbsoluteTime = 0
+    private var activeTurnExecutedExternalAction = false
+    private var activeTurnExternalActionDescriptions: [String] = []
+    internal private(set) var lastInterruptedActionSummary: String?
     private var currentTurnInputSource: String?
     private var pendingDisplayNotices: [String] = []
     private var lastObservedDisplayTopology: [DisplayTopologyEntry]?
@@ -559,6 +650,7 @@ public final class DesktopSession {
         var lastExecutedCommandAt: CFAbsoluteTime? = nil
         var hadPointerCommandInBatch = false
         var abortedBatchOnError = false
+        var awaitingSpotlightVerification = false
         var dismissedAnnotationInTurn = false
         var stoppedByControlCommand = false
         var hungUpByControlCommand = false
@@ -584,6 +676,7 @@ public final class DesktopSession {
             lastExecutedCommandAt = nil
             hadPointerCommandInBatch = false
             abortedBatchOnError = false
+            awaitingSpotlightVerification = false
             dismissedAnnotationInTurn = false
             stoppedByControlCommand = false
             hungUpByControlCommand = false
@@ -993,10 +1086,6 @@ public final class DesktopSession {
             )
         }
 
-        delegates.checkSecureInput = {
-            SecureInputFocus.isSecureInputActive()
-        }
-
         if let sleepOverride = env.postActionSleep {
             delegates.sleepAsync = sleepOverride
         } else {
@@ -1215,6 +1304,7 @@ public final class DesktopSession {
 
     public func interrupt() {
         let wasActive = hasActiveTurn
+        _ = handleInterruptedExternalActionsIfNeeded()
         bumpTurnEpoch()
         activeTurnTask?.cancel()
         activeTurnTask = nil
@@ -1262,7 +1352,7 @@ public final class DesktopSession {
         guard !trimmed.isEmpty else { return }
 
         state.onReleaseFocus?()
-        interruptActiveTurnSilently()
+        let invalidatedPrewarmedFrame = interruptActiveTurnSilently()
         let epoch = bumpTurnEpoch()
 
         state.lastError = nil
@@ -1300,7 +1390,9 @@ public final class DesktopSession {
         activeTurnTaskID &+= 1
         let taskID = activeTurnTaskID
         currentTurnInputSource = source
-        let prewarmed = speechOnset?.prewarmedFrame ?? (source == "voice" ? prewarmedFrame : nil)
+        let prewarmed = invalidatedPrewarmedFrame
+            ? nil
+            : (speechOnset?.prewarmedFrame ?? (source == "voice" ? prewarmedFrame : nil))
         activeTurnTask = Task { @MainActor [weak self] in
             guard let self else { return }
             await self.runUserTurn(
@@ -1342,6 +1434,10 @@ public final class DesktopSession {
         resolvedInkTextContrastByID.removeAll()
         inkTextAttachedPIDByID.removeAll()
         prewarmedFrame = nil
+        lastExternalActionAt = 0
+        activeTurnExecutedExternalAction = false
+        activeTurnExternalActionDescriptions.removeAll()
+        lastInterruptedActionSummary = nil
         currentTurnInputSource = nil
         lastCapturedGeometry = nil
         lastFullScreenGeometry = nil
@@ -1414,8 +1510,37 @@ public final class DesktopSession {
 
     // MARK: - Turn Execution Pipeline
 
-    private func interruptActiveTurnSilently() {
+    @discardableResult
+    private func handleInterruptedExternalActionsIfNeeded() -> Bool {
+        guard activeTurnExecutedExternalAction else {
+            activeTurnExternalActionDescriptions.removeAll()
+            return false
+        }
+        prewarmedFrame = nil
+        speechOnsetTask?.cancel()
+        speechOnsetTask = nil
+        if let snap = speechOnsetSnapshot {
+            speechOnsetSnapshot = snap.withPrewarmedFrame(nil)
+        }
+        let recent = activeTurnExternalActionDescriptions.suffix(5)
+        if !recent.isEmpty {
+            lastInterruptedActionSummary = recent.joined(separator: ", ")
+        }
+        activeTurnExecutedExternalAction = false
+        activeTurnExternalActionDescriptions.removeAll()
+        return true
+    }
+
+    private func consumeInterruptedActionSummary() -> String? {
+        let summary = lastInterruptedActionSummary
+        lastInterruptedActionSummary = nil
+        return summary
+    }
+
+    @discardableResult
+    private func interruptActiveTurnSilently() -> Bool {
         let wasActive = hasActiveTurn
+        let invalidatedPrewarmedFrame = handleInterruptedExternalActionsIfNeeded()
         activeTurnTask?.cancel()
         activeTurnTask = nil
         commandRunnerTask?.cancel()
@@ -1429,6 +1554,7 @@ public final class DesktopSession {
         if wasActive {
             telemetry.finishTurn(status: "interrupted", interrupted: true)
         }
+        return invalidatedPrewarmedFrame
     }
 
     private func wireRealtimeEvents() async {
@@ -1470,10 +1596,16 @@ public final class DesktopSession {
             guard !Task.isCancelled, epoch == turnEpoch else { return }
 
             let frame: CapturedFrame?
-            if let prewarmedFrame {
+            if let prewarmedFrame, prewarmedFrame.capturedAt >= lastExternalActionAt {
                 setLatestFrame(prewarmedFrame)
                 frame = prewarmedFrame
             } else {
+                if prewarmedFrame != nil {
+                    self.prewarmedFrame = nil
+                    if let snap = self.speechOnsetSnapshot {
+                        self.speechOnsetSnapshot = snap.withPrewarmedFrame(nil)
+                    }
+                }
                 frame = await captureLatestFrame(forceFresh: true)
             }
             guard !Task.isCancelled, epoch == turnEpoch else { return }
@@ -1501,7 +1633,8 @@ public final class DesktopSession {
             let tier2Header = buildTier2TurnHeader(
                 confirmedCommands: [],
                 errorDiagnostics: [],
-                inputSource: source
+                inputSource: source,
+                interruptedActionsSummary: consumeInterruptedActionSummary()
             )
             let combinedUserMessage = """
             \(tier2Header)
@@ -1837,6 +1970,35 @@ public final class DesktopSession {
                 }
             }
 
+            // Deterministic Spotlight focus verification: before firing trailing keyboard/text commands
+            // after `hotkey spotlight` in the same batch, confirm Spotlight's search overlay actually
+            // appeared so keystrokes never leak into the foreground app (e.g. terminal).
+            if replyState.awaitingSpotlightVerification,
+               Self.spotlightGuardedFollowUpCommands.contains(cmd.kind),
+               shouldVerifySpotlightFocus() {
+                let spotlightVisible = await verifySpotlightOverlayVisible(epoch: epoch)
+                guard !Task.isCancelled, epoch == turnEpoch else { return }
+                replyState.awaitingSpotlightVerification = false
+                if !spotlightVisible {
+                    let skippedCount = pendingCommands.count + 1
+                    replyState.abortedBatchOnError = true
+                    replyState.errorDiagnostics.append(Self.spotlightVerificationFailureDiagnostic)
+                    telemetry.logEvent(
+                        "spotlight.focus_verification_failed",
+                        fields: [
+                            "aborted_command": cmd.kind.rawValue,
+                            "skipped_commands": skippedCount,
+                        ]
+                    )
+                    pendingCommands.removeAll()
+                    return
+                }
+            } else if replyState.awaitingSpotlightVerification,
+                      [.click, .confirm, .stop, .hangup].contains(cmd.kind)
+                        || (cmd.kind == .hotkey && cmd.hotkeyName != SymbolicHotKey.spotlight.rawValue) {
+                replyState.awaitingSpotlightVerification = false
+            }
+
             stepCount += 1
             replyState.batchExecutedCount += 1
             turnCommandIndex += 1
@@ -1862,13 +2024,27 @@ public final class DesktopSession {
 
             let argsJSON = encodeCommandSummaryJSON(cmd)
             let frontBefore = currentFrontmostIdentity()
+            let isExternalOSAction = Self.externalOSActionCommands.contains(cmd.kind)
+            var recordedExternalActionIndex: Int? = nil
 
             do {
                 if Self.observationRequiringCommands.contains(cmd.kind) && cmd.kind != .confirm && cmd.kind != .confirmCancel {
                     try appSession.ensureNoPendingReview()
                 }
+                if isExternalOSAction {
+                    lastExternalActionAt = max(lastExternalActionAt, CFAbsoluteTimeGetCurrent())
+                    activeTurnExecutedExternalAction = true
+                    activeTurnExternalActionDescriptions.append(Self.compactExternalActionDescription(for: cmd))
+                    recordedExternalActionIndex = activeTurnExternalActionDescriptions.count - 1
+                }
                 let completed = try await executeSingleCommand(cmd)
+                if isExternalOSAction {
+                    lastExternalActionAt = max(lastExternalActionAt, CFAbsoluteTimeGetCurrent())
+                }
                 guard !Task.isCancelled, epoch == turnEpoch else { return }
+                if cmd.kind == .hotkey && cmd.hotkeyName == SymbolicHotKey.spotlight.rawValue {
+                    replyState.awaitingSpotlightVerification = true
+                }
                 let durationMs = (CFAbsoluteTimeGetCurrent() - startTime) * 1000.0
                 replyState.lastExecutedCommand = cmd
                 replyState.lastExecutedCommandAt = CFAbsoluteTimeGetCurrent()
@@ -2018,6 +2194,12 @@ public final class DesktopSession {
                 }
             } catch {
                 guard !Task.isCancelled, epoch == turnEpoch else { return }
+                if let idx = recordedExternalActionIndex, idx < activeTurnExternalActionDescriptions.count {
+                    activeTurnExternalActionDescriptions.remove(at: idx)
+                    if activeTurnExternalActionDescriptions.isEmpty {
+                        activeTurnExecutedExternalAction = false
+                    }
+                }
                 let durationMs = (CFAbsoluteTimeGetCurrent() - startTime) * 1000.0
                 let hint: String
                 if let controlError = error as? DesktopControlError {
@@ -2073,10 +2255,58 @@ public final class DesktopSession {
         }
     }
 
+    private func shouldVerifySpotlightFocus() -> Bool {
+        if env.isSpotlightVisible != nil {
+            return true
+        }
+        return commandExecutor.settings.postEvents
+            && env.symbolicShortcut == nil
+            && env.postActionSleep == nil
+            && env.testTool == nil
+            && executeCommandOverrideForTesting == nil
+    }
+
+    private func verifySpotlightOverlayVisible(epoch: UInt64) async -> Bool {
+        let checkVisible: @Sendable () -> Bool = env.isSpotlightVisible ?? {
+            Self.isSpotlightOverlayVisibleLive()
+        }
+        let pollIntervalNs = Self.spotlightVerificationPollIntervalNs
+        let maxIntervals = max(1, Int(Self.spotlightVerificationTimeoutNs / pollIntervalNs))
+        for attempt in 0...maxIntervals {
+            guard !Task.isCancelled, epoch == turnEpoch else { return false }
+            if checkVisible() {
+                return true
+            }
+            if attempt < maxIntervals {
+                if let customSleep = env.postActionSleep {
+                    await customSleep(pollIntervalNs)
+                } else {
+                    let completed = await Self.sleepCheckingEpoch(
+                        nanoseconds: pollIntervalNs,
+                        expectedEpoch: epoch,
+                        coordinator: epochCoordinator
+                    )
+                    if !completed {
+                        return false
+                    }
+                }
+            }
+        }
+        return false
+    }
+
     private func executeSingleCommand(_ command: SkydiveAppEvent.Command) async throws -> DesktopInput.CompletedCommand {
         if let interruptReason = env.interruptCheck?() {
             throw DesktopControlError.userInputConflict(interruptReason)
         }
+        let result = try await performSingleCommandExecution(command)
+        if Self.externalOSActionCommands.contains(command.kind) {
+            lastExternalActionAt = max(lastExternalActionAt, CFAbsoluteTimeGetCurrent())
+        }
+        return result
+    }
+
+    private func performSingleCommandExecution(_ command: SkydiveAppEvent.Command) async throws -> DesktopInput.CompletedCommand {
         // Check injected test overrides on `DesktopEnvironment` first when present
         if let testTool = env.testTool {
             var hookArgs: [String: Any] = ["kind": command.kind.rawValue]
@@ -2335,6 +2565,14 @@ public final class DesktopSession {
             return DesktopInput.CompletedCommand(command: effectiveCommand, summary: "Scrolled dy=\(dy), dx=\(dx).")
         }
 
+        if effectiveCommand.kind == .hotkey, let shortcutHook = env.symbolicShortcut, let name = effectiveCommand.hotkeyName {
+            let res = await shortcutHook(name)
+            if !res.ok {
+                throw DesktopControlError.executionFailed(res.detail)
+            }
+            return DesktopInput.CompletedCommand(command: effectiveCommand, summary: res.detail)
+        }
+
         if let executeOverride = executeCommandOverrideForTesting {
             return try await executeOverride(effectiveCommand)
         }
@@ -2510,6 +2748,8 @@ public final class DesktopSession {
     private func completeActiveTurn(statusOverride: String? = nil) {
         hasActiveTurn = false
         responseInFlight = false
+        activeTurnExecutedExternalAction = false
+        activeTurnExternalActionDescriptions.removeAll()
         state.isStreamingAnswer = false
         state.agentCursorVisible = false
         state.phase = state.isVoiceActive ? (state.isMuted ? .muted : .listening) : .idle
@@ -2538,6 +2778,8 @@ public final class DesktopSession {
     private func failActiveTurn(_ message: String) {
         hasActiveTurn = false
         responseInFlight = false
+        activeTurnExecutedExternalAction = false
+        activeTurnExternalActionDescriptions.removeAll()
         state.isStreamingAnswer = false
         _ = commandExecutor.releaseAllHeldInputs()
         state.agentCursorVisible = false
@@ -2559,7 +2801,8 @@ public final class DesktopSession {
     private func buildTier2TurnHeader(
         confirmedCommands: [String],
         errorDiagnostics: [String],
-        inputSource: String? = nil
+        inputSource: String? = nil,
+        interruptedActionsSummary: String? = nil
     ) -> String {
         let now = Date()
         let dateFormatter = DateFormatter()
@@ -2619,7 +2862,8 @@ public final class DesktopSession {
             displayPointsPerPixel: pointsPerPixel,
             composerPictureRect: composerPictureRect,
             multiDisplaySummary: multiDisplaySummary,
-            inputSource: inputSource
+            inputSource: inputSource,
+            interruptedActionsSummary: interruptedActionsSummary
         )
 
         var header = SkydiveSystemPrompt.buildTurnHeader(turnState)
@@ -2774,6 +3018,7 @@ public final class DesktopSession {
                 layout: layout,
                 thumbnails: thumbs
             ) {
+                let primaryBackdrop = frame.backdropCGImage ?? frame.cgImage
                 let compositeFrame = CapturedFrame(
                     cgImage: composed.cgImage,
                     jpegData: composed.jpegData,
@@ -2783,9 +3028,10 @@ public final class DesktopSession {
                     frameGeneration: fenceAfter.displayGeneration,
                     activeWindowID: frame.activeWindowID,
                     activeAppPID: frame.activeAppPID,
-                    windowFrame: frame.windowFrame
+                    windowFrame: frame.windowFrame,
+                    backdropCGImage: primaryBackdrop
                 )
-                setLatestFrame(compositeFrame, backdropImage: frame.cgImage)
+                setLatestFrame(compositeFrame, backdropImage: primaryBackdrop)
                 return compositeFrame
             }
         } else {
@@ -2850,7 +3096,7 @@ public final class DesktopSession {
 
     private func setLatestFrame(_ frame: CapturedFrame?, backdropImage: CGImage? = nil) {
         latestFrame = frame
-        latestBackdropImage = backdropImage ?? frame?.cgImage
+        latestBackdropImage = backdropImage ?? frame?.backdropCGImage ?? frame?.cgImage
         lastCapturedGeometry = frame?.geometry
         lastFullScreenGeometry = frame?.geometry
     }

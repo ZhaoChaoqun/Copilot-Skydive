@@ -38,6 +38,7 @@ public struct DesktopEnvironment: Sendable {
     public var holdInput: (@Sendable (String, CGPoint?) async -> (ok: Bool, detail: String))?
     public var releaseInput: (@Sendable (String) async -> (ok: Bool, releasedCount: Int, detail: String))?
     public var heldInputsSnapshot: (@Sendable () -> [String])?
+    public var isSpotlightVisible: (@Sendable () -> Bool)?
 
     public init(
         captureFrame: (@Sendable (Bool) async -> CapturedFrame?)? = nil,
@@ -70,7 +71,8 @@ public struct DesktopEnvironment: Sendable {
         symbolicShortcut: (@Sendable (String) async -> (ok: Bool, detail: String))? = nil,
         holdInput: (@Sendable (String, CGPoint?) async -> (ok: Bool, detail: String))? = nil,
         releaseInput: (@Sendable (String) async -> (ok: Bool, releasedCount: Int, detail: String))? = nil,
-        heldInputsSnapshot: (@Sendable () -> [String])? = nil
+        heldInputsSnapshot: (@Sendable () -> [String])? = nil,
+        isSpotlightVisible: (@Sendable () -> Bool)? = nil
     ) {
         self.captureFrame = captureFrame
         self.captureFrameWithWidth = captureFrameWithWidth
@@ -103,5 +105,6 @@ public struct DesktopEnvironment: Sendable {
         self.holdInput = holdInput
         self.releaseInput = releaseInput
         self.heldInputsSnapshot = heldInputsSnapshot
+        self.isSpotlightVisible = isSpotlightVisible
     }
 }

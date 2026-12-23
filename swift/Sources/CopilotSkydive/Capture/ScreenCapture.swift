@@ -128,6 +128,7 @@ public struct CapturedFrame: @unchecked Sendable {
     public let activeWindowID: CGWindowID?
     public let activeAppPID: pid_t?
     public let windowFrame: CGRect?
+    public let backdropCGImage: CGImage?
 
     public init(
         cgImage: CGImage,
@@ -138,7 +139,8 @@ public struct CapturedFrame: @unchecked Sendable {
         frameGeneration: UInt64 = 0,
         activeWindowID: CGWindowID? = nil,
         activeAppPID: pid_t? = nil,
-        windowFrame: CGRect? = nil
+        windowFrame: CGRect? = nil,
+        backdropCGImage: CGImage? = nil
     ) {
         self.cgImage = cgImage
         self.jpegData = jpegData
@@ -149,6 +151,7 @@ public struct CapturedFrame: @unchecked Sendable {
         self.activeWindowID = activeWindowID
         self.activeAppPID = activeAppPID
         self.windowFrame = windowFrame
+        self.backdropCGImage = backdropCGImage
     }
 
     public func withContext(
@@ -166,7 +169,8 @@ public struct CapturedFrame: @unchecked Sendable {
             frameGeneration: frameGeneration ?? self.frameGeneration,
             activeWindowID: activeWindowID ?? self.activeWindowID,
             activeAppPID: activeAppPID ?? self.activeAppPID,
-            windowFrame: windowFrame ?? self.windowFrame
+            windowFrame: windowFrame ?? self.windowFrame,
+            backdropCGImage: backdropCGImage
         )
     }
 }

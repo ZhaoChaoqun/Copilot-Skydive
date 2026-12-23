@@ -1,0 +1,824 @@
+import CoreGraphics
+import Foundation
+import ImageIO
+import UniformTypeIdentifiers
+import XCTest
+@testable import CopilotSkydive
+
+private actor ReliabilityMockTransport: RealtimeTransport {
+    struct SentTurn: Sendable {
+        let text: String
+        let attachedImages: [ScreenImageAttachment]
+        let triggerResponse: Bool
+    }
+
+    private var handler: (@Sendable (RealtimeEvent) -> Void)?
+    private var isConnected = true
+    private(set) var sentTurns: [SentTurn] = []
+
+    func setEventHandler(_ handler: @escaping @Sendable (RealtimeEvent) -> Void) async {
+        self.handler = handler
+    }
+
+    func connect() async throws { isConnected = true }
+    func disconnect() async { isConnected = false }
+    func connected() async -> Bool { isConnected }
+    func appendAudioPCM16(_ pcmData: Data) async {}
+
+    func sendUserText(_ text: String, attachedJPEG: Data?, triggerResponse: Bool) async throws {
+        let images = attachedJPEG.map { [ScreenImageAttachment(jpegData: $0)] } ?? []
+        sentTurns.append(SentTurn(text: text, attachedImages: images, triggerResponse: triggerResponse))
+    }
+
+    func sendUserText(
+        _ text: String,
+        attachedImages: [ScreenImageAttachment],
+        triggerResponse: Bool
+    ) async throws {
+        sentTurns.append(SentTurn(text: text, attachedImages: attachedImages, triggerResponse: triggerResponse))
+    }
+
+    func sendScreenAttachment(_ jpeg: Data, caption: String) async throws {}
+    func createResponse() async throws {}
+    func cancelResponse() async {}
+}
+
+private final class ReliabilityLockedBox<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: Value
+
+    init(_ value: Value) {
+        self.storage = value
+    }
+
+    var value: Value {
+        get { lock.withLock { storage } }
+        set { lock.withLock { storage = newValue } }
+    }
+
+    func mutate(_ transform: (inout Value) -> Void) {
+        lock.withLock { transform(&storage) }
+    }
+}
+
+final class Issue27And29ReliabilityTests: XCTestCase {
+
+    // MARK: - Helpers
+
+    private func encodeJPEG(_ image: CGImage, quality: CGFloat = 0.8) throws -> Data {
+        let out = NSMutableData()
+        let dest = try XCTUnwrap(
+            CGImageDestinationCreateWithData(out, UTType.jpeg.identifier as CFString, 1, nil)
+        )
+        CGImageDestinationAddImage(
+            dest,
+            image,
+            [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary
+        )
+        XCTAssertTrue(CGImageDestinationFinalize(dest))
+        return out as Data
+    }
+
+    /// Creates a `1280×720` primary frame reproducing Issue #27 (`7fd4d7c3`):
+    /// top `90%` (`y = 0..<648` in top-left coords, covering `ny = 0.82 -> y = 590`) is pure black `#000000`,
+    /// while bottom `10%` (`y = 648..<720` in top-left coords) is pure white `#FFFFFF` (wallpaper/Dock edge).
+    /// When composed into a `1280×840` multi-display frame (appending a `120px` thumbnail strip at the bottom),
+    /// sampling `ny = 0.82` on the composite shifts downward to `y = 688..722` (the bright bottom strip!).
+    private func makeIssue27PrimaryFrame(
+        displayID: CGDirectDisplayID = 101,
+        width: Int = 1280,
+        height: Int = 720,
+        capturedAt: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
+    ) throws -> CapturedFrame {
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        let ctx = try XCTUnwrap(CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo
+        ))
+        // CoreGraphics origin is bottom-left: y=0..<72 is the bottom 10% (top-left y=648..<720).
+        let bottomStripHeight = height / 10
+        ctx.setFillColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 1.0)
+        ctx.fill(CGRect(x: 0, y: 0, width: width, height: bottomStripHeight))
+        ctx.setFillColor(red: 0.0, green: 0.0, blue: 0.0, alpha: 1.0)
+        ctx.fill(CGRect(x: 0, y: bottomStripHeight, width: width, height: height - bottomStripHeight))
+
+        let cgImage = try XCTUnwrap(ctx.makeImage())
+        let jpeg = try encodeJPEG(cgImage)
+        let geo = DisplayGeometry(
+            displayID: displayID,
+            originX: 0,
+            originY: 0,
+            screenWidth: 1512,
+            screenHeight: 982,
+            imageWidth: width,
+            imageHeight: height,
+            backingScaleFactor: 2.0
+        )
+        return CapturedFrame(
+            cgImage: cgImage,
+            jpegData: jpeg,
+            geometry: geo,
+            thumbnail: [UInt8](repeating: 16, count: 640),
+            capturedAt: capturedAt
+        )
+    }
+
+    private func makeSolidFrame(
+        tagByte: UInt8,
+        capturedAt: CFAbsoluteTime = CFAbsoluteTimeGetCurrent(),
+        width: Int = 640,
+        height: Int = 360
+    ) throws -> CapturedFrame {
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        let pixels = [UInt8](repeating: tagByte, count: width * height * 4)
+        let provider = try XCTUnwrap(CGDataProvider(data: Data(pixels) as CFData))
+        let cgImage = try XCTUnwrap(CGImage(
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bytesPerRow: width * 4,
+            space: colorSpace,
+            bitmapInfo: CGBitmapInfo(rawValue: bitmapInfo),
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: false,
+            intent: .defaultIntent
+        ))
+        var jpeg = try encodeJPEG(cgImage)
+        // Append distinct JPEG comment-like marker tail isn't needed; solid luma tagByte already makes JPEGs distinct,
+        // and appending a tiny deterministic sentinel guarantees strict inequality even across encoder compression.
+        jpeg.append(contentsOf: [tagByte])
+        let geo = DisplayGeometry(
+            displayID: 1,
+            originX: 0,
+            originY: 0,
+            screenWidth: 1280,
+            screenHeight: 720,
+            imageWidth: width,
+            imageHeight: height
+        )
+        return CapturedFrame(
+            cgImage: cgImage,
+            jpegData: jpeg,
+            geometry: geo,
+            thumbnail: [UInt8](repeating: tagByte, count: 640),
+            capturedAt: capturedAt
+        )
+    }
+
+    private func waitUntil(
+        timeoutSeconds: Double = 3.0,
+        condition: @escaping () async -> Bool
+    ) async -> Bool {
+        let deadline = Date().addingTimeInterval(timeoutSeconds)
+        while Date() < deadline {
+            if await condition() { return true }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        return await condition()
+    }
+
+    // MARK: - Issue #27: Multi-display `prewarmedFrame` preserves uncomposed primary backdrop
+
+    @MainActor
+    func testMultiDisplayPrewarmedVoiceTurnPreservesUncomposedPrimaryBackdropForNarrationAndInkText() async throws {
+        let suiteName = "skydive.test.issue27.backdrop.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let primaryID: CGDirectDisplayID = 101
+        let secondaryID: CGDirectDisplayID = 202
+        let displays = [
+            DisplayDescriptor(
+                displayID: primaryID,
+                bounds: CGRect(x: 0, y: 0, width: 1512, height: 982),
+                backingScaleFactor: 2.0,
+                isMain: true,
+                name: "Built-in"
+            ),
+            DisplayDescriptor(
+                displayID: secondaryID,
+                bounds: CGRect(x: 1512, y: 0, width: 1920, height: 1080),
+                backingScaleFactor: 2.0,
+                isMain: false,
+                name: "External"
+            ),
+        ]
+
+        let primaryFrame = try makeIssue27PrimaryFrame(displayID: primaryID)
+        let captureCount = ReliabilityLockedBox(0)
+        let transport = ReliabilityMockTransport()
+        let state = AppState(userDefaults: defaults)
+        state.singleDisplayMode = false
+
+        let env = DesktopEnvironment(
+            captureFrame: { _ in
+                captureCount.mutate { $0 += 1 }
+                return primaryFrame
+            },
+            frontmostApp: { ("iTerm2", "com.googlecode.iterm2", 777) },
+            postActionSleep: { _ in }
+        )
+        let session = DesktopSession(
+            state: state,
+            config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"]),
+            realtime: transport,
+            telemetry: TelemetryLogger(enabledOverride: false),
+            actionGate: ActionGate(),
+            environment: env
+        )
+        session.onlineDisplaysProvider = { displays }
+        session.physicalCursorDisplayProvider = { primaryID }
+
+        // 1. Speech onset prewarms the multi-display composite frame (1280×840) while preserving uncomposed 1280×720 backdrop.
+        session.dispatchEventForTesting(.speechStarted)
+        let prewarmedReady = await waitUntil { session.prewarmedFrame != nil }
+        XCTAssertTrue(prewarmedReady)
+
+        let prewarmed = try XCTUnwrap(session.prewarmedFrame)
+        XCTAssertEqual(prewarmed.cgImage.width, 1280)
+        XCTAssertGreaterThan(prewarmed.cgImage.height, 720, "Multi-display composite must append the bottom thumbnail strip")
+        let uncomposedBackdrop = try XCTUnwrap(
+            prewarmed.backdropCGImage,
+            "Multi-display composite prewarmedFrame must retain uncomposed primary CGImage"
+        )
+        XCTAssertEqual(uncomposedBackdrop.width, 1280)
+        XCTAssertEqual(uncomposedBackdrop.height, 720)
+
+        // Confirm the test fixture reproduces the exact Issue #27 geometry shift:
+        // Sampling ny=0.82 on the 1280×840 composite hits the bright bottom strip (false light backdrop),
+        // whereas sampling ny=0.82 on the uncomposed 1280×720 primary image sees the pure black window.
+        XCTAssertFalse(
+            BackdropContrastResolver.resolveNarrationUsesLightPill(backdropImage: prewarmed.cgImage),
+            "Sampling the composed 1280×840 image at ny=0.82 must reproduce the bright-strip false classification"
+        )
+        XCTAssertTrue(
+            BackdropContrastResolver.resolveNarrationUsesLightPill(backdropImage: uncomposedBackdrop),
+            "Sampling the uncomposed 1280×720 primary image at ny=0.82 must classify the dark window correctly"
+        )
+        XCTAssertEqual(captureCount.value, 1)
+
+        // 2. Final voice transcript reuses `prewarmedFrame` without triggering a duplicate capture.
+        session.dispatchEventForTesting(.speechStopped)
+        session.dispatchEventForTesting(.userTranscript("打开2048", isFinal: true))
+        let sentFirst = await waitUntil { await transport.sentTurns.count == 1 }
+        XCTAssertTrue(sentFirst)
+        XCTAssertEqual(captureCount.value, 1, "Voice turn must reuse prewarmedFrame")
+
+        // 3. Stream both prose narration and desktop `ink text1` over the dark primary display region (y=590 -> ny=0.82).
+        let responseWire = """
+        我先打开 2048，等你指挥
+        ink text1 white 24 580,590:准备好了
+        stop
+        """
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta(responseWire + "\n"))
+        session.dispatchEventForTesting(.responseDone)
+
+        let rendered = await waitUntil {
+            !session.isCommandRunnerActive
+                && state.streamingAnswer == "我先打开 2048，等你指挥"
+                && state.floatingLabels.contains(where: { $0.text == "准备好了" })
+        }
+        XCTAssertTrue(rendered)
+
+        XCTAssertTrue(
+            state.narrationUsesLightPill,
+            "Narration capsule over dark window on multi-display prewarmed voice turn must flip to white pill (light pill)"
+        )
+        let inkLabel = try XCTUnwrap(state.floatingLabels.first(where: { $0.text == "准备好了" }))
+        XCTAssertEqual(inkLabel.color, "black", "Desktop ink text1 over dark primary backdrop must resolve black text")
+        XCTAssertEqual(inkLabel.backgroundColor, "white", "Desktop ink text1 over dark primary backdrop must resolve white pill")
+    }
+
+    func testCapturedFrameWithContextPreservesBackdropCGImage() throws {
+        let primary = try makeIssue27PrimaryFrame()
+        let composite = try makeSolidFrame(tagByte: 200, width: 1280, height: 840)
+        let frame = CapturedFrame(
+            cgImage: composite.cgImage,
+            jpegData: composite.jpegData,
+            geometry: primary.geometry,
+            thumbnail: primary.thumbnail,
+            capturedAt: primary.capturedAt,
+            backdropCGImage: primary.cgImage
+        )
+
+        let updated = frame.withContext(frameGeneration: 42, activeAppPID: 999)
+        XCTAssertEqual(updated.frameGeneration, 42)
+        XCTAssertEqual(updated.activeAppPID, 999)
+        XCTAssertEqual(updated.backdropCGImage?.width, primary.cgImage.width)
+        XCTAssertEqual(updated.backdropCGImage?.height, primary.cgImage.height)
+    }
+
+    // MARK: - Issue #29: Stale `prewarmedFrame` invalidation & Interrupted-Action Tier-2 Summary
+
+    @MainActor
+    func testInterruptedTurnAfterExternalActionInvalidatesPrewarmedFrameAndSurfacesTier2SummaryOnce() async throws {
+        let preActionFrame = try makeSolidFrame(tagByte: 30, capturedAt: CFAbsoluteTimeGetCurrent() - 1.0)
+        let postActionFrame = try makeSolidFrame(tagByte: 210, capturedAt: CFAbsoluteTimeGetCurrent())
+        let captureIndex = ReliabilityLockedBox(0)
+        let sleepEntered = ReliabilityLockedBox(false)
+        let transport = ReliabilityMockTransport()
+        let state = AppState()
+
+        let env = DesktopEnvironment(
+            captureFrame: { _ in
+                var idx = 0
+                captureIndex.mutate {
+                    $0 += 1
+                    idx = $0
+                }
+                // Captures 1 (Turn 1 input) and 2 (Turn 2 speechStarted prewarm before interrupt) return preActionFrame;
+                // Capture 3 (fresh post-interrupt Turn 2 capture) returns postActionFrame.
+                return idx <= 2 ? preActionFrame : postActionFrame
+            },
+            frontmostApp: { ("iTerm2", "com.googlecode.iterm2", 101) },
+            postActionSleep: { ns in
+                if ns >= 200_000_000 {
+                    sleepEntered.value = true
+                    try? await Task.sleep(nanoseconds: 500_000_000)
+                }
+            },
+            symbolicShortcut: { name in (true, "Triggered \(name)") }
+        )
+
+        let session = DesktopSession(
+            state: state,
+            config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"]),
+            realtime: transport,
+            telemetry: TelemetryLogger(enabledOverride: false),
+            actionGate: ActionGate(),
+            environment: env
+        )
+
+        // Turn 1 starts and executes `hotkey spotlight`, then sits inside `sleep 250`.
+        session.submitTextPrompt("打开2048")
+        let turn1Sent = await waitUntil { await transport.sentTurns.count == 1 }
+        XCTAssertTrue(turn1Sent)
+
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("hotkey spotlight\nsleep 250\n"))
+        let hotkeyRanAndSleeping = await waitUntil {
+            sleepEntered.value && session.lastExternalActionAt > 0
+        }
+        XCTAssertTrue(hotkeyRanAndSleeping)
+
+        // While Turn 1 is still active, user begins Turn 2 voice utterance -> speechStarted prewarms a stale frame.
+        session.dispatchEventForTesting(.speechStarted)
+        let prewarmedReady = await waitUntil { session.prewarmedFrame != nil }
+        XCTAssertTrue(prewarmedReady)
+        XCTAssertEqual(captureIndex.value, 2)
+
+        // Turn 2 final transcript arrives -> interrupts Turn 1, discards prewarmed frame, captures fresh frame, and injects Tier-2 note.
+        session.dispatchEventForTesting(.speechStopped)
+        session.dispatchEventForTesting(.userTranscript("I say command and you act.", isFinal: true))
+        let turn2Sent = await waitUntil { await transport.sentTurns.count == 2 }
+        XCTAssertTrue(turn2Sent)
+
+        XCTAssertGreaterThanOrEqual(
+            captureIndex.value,
+            3,
+            "Interrupting an active turn that executed hotkey spotlight must discard prewarmedFrame and force fresh capture"
+        )
+        let turn2 = await transport.sentTurns[1]
+        XCTAssertEqual(
+            turn2.attachedImages.first?.jpegData,
+            postActionFrame.jpegData,
+            "Turn 2 must send the freshly captured post-action screenshot, not the stale prewarmedFrame"
+        )
+        XCTAssertTrue(
+            turn2.text.contains("Interrupted prior turn executed: hotkey spotlight"),
+            "Turn 2 Tier-2 header must inform the model about the interrupted turn's executed OS action"
+        )
+        XCTAssertNil(session.lastInterruptedActionSummary, "Interrupted action summary must be consumed once")
+
+        // Turn 3 must NOT repeat the consumed interrupted-action note.
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("stop\n"))
+        session.dispatchEventForTesting(.responseDone)
+        let turn2Finished = await waitUntil { !session.isCommandRunnerActive && state.phase == .idle }
+        XCTAssertTrue(turn2Finished)
+
+        session.submitTextPrompt("继续")
+        let turn3Sent = await waitUntil { await transport.sentTurns.count == 3 }
+        XCTAssertTrue(turn3Sent)
+        let turn3 = await transport.sentTurns[2]
+        XCTAssertFalse(
+            turn3.text.contains("Interrupted prior turn executed:"),
+            "Interrupted action summary must only appear once on the immediately following turn"
+        )
+    }
+
+    @MainActor
+    func testRunUserTurnDiscardsBackdatedPrewarmedFramePredatingLastExternalActionAt() async throws {
+        let transport = ReliabilityMockTransport()
+        let state = AppState()
+        let captureCallCount = ReliabilityLockedBox(0)
+        let freshFrame = try makeSolidFrame(tagByte: 245, capturedAt: CFAbsoluteTimeGetCurrent() + 10.0)
+        let backdatedTimestamp = CFAbsoluteTimeGetCurrent() - 120.0
+        let staleFrame = try makeSolidFrame(tagByte: 20, capturedAt: backdatedTimestamp)
+
+        let env = DesktopEnvironment(
+            captureFrame: { _ in
+                var call = 0
+                captureCallCount.mutate {
+                    $0 += 1
+                    call = $0
+                }
+                return call == 1 ? staleFrame : freshFrame
+            },
+            frontmostApp: { ("iTerm2", "com.googlecode.iterm2", 101) },
+            postActionSleep: { _ in },
+            symbolicShortcut: { name in (true, "Triggered \(name)") }
+        )
+
+        let session = DesktopSession(
+            state: state,
+            config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"]),
+            realtime: transport,
+            telemetry: TelemetryLogger(enabledOverride: false),
+            actionGate: ActionGate(),
+            environment: env
+        )
+
+        // Execute an external OS action so `lastExternalActionAt` is set to ~now.
+        _ = try await session.executeSingleCommandForTesting(
+            SkydiveAppEvent.Command(kind: .hotkey, rawLine: "hotkey spotlight", hotkeyName: "spotlight")
+        )
+        XCTAssertGreaterThan(session.lastExternalActionAt, backdatedTimestamp)
+
+        // Simulate speechStarted receiving a prewarmed frame captured strictly before `lastExternalActionAt`.
+        session.dispatchEventForTesting(.speechStarted)
+        let prewarmReady = await waitUntil { session.prewarmedFrame != nil }
+        XCTAssertTrue(prewarmReady)
+        XCTAssertEqual(captureCallCount.value, 1)
+
+        // Voice turn arrives without interrupting an active turn; `runUserTurn` must still reject the backdated frame.
+        session.dispatchEventForTesting(.userTranscript("Check Spotlight", isFinal: true))
+        let sent = await waitUntil { await transport.sentTurns.count == 1 }
+        XCTAssertTrue(sent)
+
+        XCTAssertEqual(captureCallCount.value, 2, "Stale prewarmedFrame (capturedAt < lastExternalActionAt) must force fresh capture")
+        let turn = await transport.sentTurns[0]
+        XCTAssertEqual(turn.attachedImages.first?.jpegData, freshFrame.jpegData)
+    }
+
+    @MainActor
+    func testExplicitInterruptClearsPrewarmedFrameAndCancelsInFlightSpeechOnsetTaskAfterExternalAction() async throws {
+        let frame = try makeSolidFrame(tagByte: 90)
+        let transport = ReliabilityMockTransport()
+        let state = AppState()
+        let sleepEntered = ReliabilityLockedBox(false)
+        let captureCalls = ReliabilityLockedBox(0)
+
+        let env = DesktopEnvironment(
+            captureFrame: { _ in
+                var call = 0
+                captureCalls.mutate {
+                    $0 += 1
+                    call = $0
+                }
+                if call == 2 {
+                    // Slow speechOnset prewarm capture so we verify interrupt() cancels it before it writes prewarmedFrame.
+                    try? await Task.sleep(nanoseconds: 120_000_000)
+                }
+                return frame
+            },
+            frontmostApp: { ("iTerm2", "com.googlecode.iterm2", 101) },
+            postActionSleep: { ns in
+                if ns >= 200_000_000 {
+                    sleepEntered.value = true
+                    try? await Task.sleep(nanoseconds: 500_000_000)
+                }
+            },
+            symbolicShortcut: { name in (true, "Triggered \(name)") }
+        )
+
+        let session = DesktopSession(
+            state: state,
+            config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"]),
+            realtime: transport,
+            telemetry: TelemetryLogger(enabledOverride: false),
+            actionGate: ActionGate(),
+            environment: env
+        )
+
+        session.submitTextPrompt("打开应用")
+        let sent1 = await waitUntil { await transport.sentTurns.count == 1 }
+        XCTAssertTrue(sent1)
+
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("hotkey spotlight\nsleep 250\n"))
+        let activeAfterHotkey = await waitUntil { sleepEntered.value }
+        XCTAssertTrue(activeAfterHotkey)
+
+        // Start in-flight speechOnsetTask, then trigger explicit user Escape interrupt().
+        session.dispatchEventForTesting(.speechStarted)
+        XCTAssertNotNil(session.speechOnsetTask)
+
+        session.interrupt()
+
+        XCTAssertNil(session.prewarmedFrame, "interrupt() must clear prewarmedFrame after external action")
+        XCTAssertNil(session.speechOnsetTask, "interrupt() must cancel speechOnsetTask after external action")
+        XCTAssertNil(session.speechOnsetSnapshot?.prewarmedFrame, "interrupt() must clear speechOnsetSnapshot's prewarmed frame")
+        XCTAssertEqual(session.lastInterruptedActionSummary, "hotkey spotlight")
+
+        // Ensure the cancelled onset task never repopulates prewarmedFrame after its sleep finishes.
+        try? await Task.sleep(nanoseconds: 150_000_000)
+        XCTAssertNil(session.prewarmedFrame, "Cancelled speechOnsetTask must not repopulate prewarmedFrame")
+    }
+
+    @MainActor
+    func testInterruptingOverlayOnlyTurnDoesNotEmitInterruptedExternalActionNote() async throws {
+        let frame = try makeSolidFrame(tagByte: 120, capturedAt: CFAbsoluteTimeGetCurrent() + 5.0)
+        let transport = ReliabilityMockTransport()
+        let state = AppState()
+        let captureCalls = ReliabilityLockedBox(0)
+
+        let env = DesktopEnvironment(
+            captureFrame: { _ in
+                captureCalls.mutate { $0 += 1 }
+                return frame
+            },
+            frontmostApp: { ("Notes", "com.apple.Notes", 202) },
+            postActionSleep: { _ in }
+        )
+
+        let session = DesktopSession(
+            state: state,
+            config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"]),
+            realtime: transport,
+            telemetry: TelemetryLogger(enabledOverride: false),
+            actionGate: ActionGate(),
+            environment: env
+        )
+
+        session.submitTextPrompt("圈一下按钮")
+        let sent1 = await waitUntil { await transport.sentTurns.count == 1 }
+        XCTAssertTrue(sent1)
+
+        // Execute only an overlay annotation (no external OS action) and keep turn open.
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("box 100,100,300,200 red id hint\n"))
+        let boxDrawn = await waitUntil { !session.drawingOverlay.allDrawings(for: .desktop).isEmpty }
+        XCTAssertTrue(boxDrawn)
+        XCTAssertEqual(session.lastExternalActionAt, 0)
+
+        // Incoming voice turn prewarms frame and interrupts the overlay-only turn.
+        session.dispatchEventForTesting(.speechStarted)
+        let prewarmReady = await waitUntil { session.prewarmedFrame != nil }
+        XCTAssertTrue(prewarmReady)
+        let capturesBeforeTurn2 = captureCalls.value
+
+        session.dispatchEventForTesting(.userTranscript("换成蓝色", isFinal: true))
+        let sent2 = await waitUntil { await transport.sentTurns.count == 2 }
+        XCTAssertTrue(sent2)
+
+        XCTAssertEqual(captureCalls.value, capturesBeforeTurn2, "Overlay-only interrupt must not invalidate valid prewarmedFrame")
+        let turn2 = await transport.sentTurns[1]
+        XCTAssertFalse(
+            turn2.text.contains("Interrupted prior turn executed:"),
+            "Overlay-only interrupt must not inject external-action Tier-2 note"
+        )
+    }
+
+    // MARK: - Issue #29: Spotlight Deterministic Focus Verification
+
+    @MainActor
+    func testSpotlightFocusVerificationProceedsImmediatelyWhenSpotlightAppears() async throws {
+        let frame = try makeSolidFrame(tagByte: 180)
+        let transport = ReliabilityMockTransport()
+        let state = AppState()
+        let pollCount = ReliabilityLockedBox(0)
+        let typedTexts = ReliabilityLockedBox<[String]>([])
+        let pressedKeys = ReliabilityLockedBox<[String]>([])
+        let pollSleepsNs = ReliabilityLockedBox<[UInt64]>([])
+
+        let env = DesktopEnvironment(
+            captureFrame: { _ in frame },
+            frontmostApp: { ("iTerm2", "com.googlecode.iterm2", 101) },
+            textAction: { text in
+                typedTexts.mutate { $0.append(text) }
+                return (true, nil)
+            },
+            pressKeysAction: { key, _ in
+                pressedKeys.mutate { $0.append(key) }
+                return true
+            },
+            postActionSleep: { ns in
+                pollSleepsNs.mutate { $0.append(ns) }
+            },
+            symbolicShortcut: { name in (true, "Triggered \(name)") },
+            isSpotlightVisible: {
+                var current = 0
+                pollCount.mutate {
+                    $0 += 1
+                    current = $0
+                }
+                // Appear on the 3rd check (~50ms after initial check) and verify early exit.
+                return current >= 3
+            }
+        )
+
+        let session = DesktopSession(
+            state: state,
+            config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"]),
+            realtime: transport,
+            telemetry: TelemetryLogger(enabledOverride: false),
+            actionGate: ActionGate(),
+            environment: env
+        )
+
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("hotkey spotlight\ntext Notes\npress enter\nstop\n"))
+        session.dispatchEventForTesting(.responseDone)
+
+        let done = await waitUntil {
+            !session.isCommandRunnerActive && typedTexts.value == ["Notes"] && pressedKeys.value == ["enter"]
+        }
+        XCTAssertTrue(done)
+        XCTAssertEqual(pollCount.value, 3, "Verification must proceed immediately once Spotlight becomes visible")
+        let spotlightPollSleeps = pollSleepsNs.value.filter { $0 == DesktopSession.spotlightVerificationPollIntervalNs }
+        XCTAssertEqual(spotlightPollSleeps.count, 2, "Should sleep only between failed polls before early success")
+    }
+
+    @MainActor
+    func testSpotlightFocusVerificationAbortsTrailingTextAndKeysWhenSpotlightNeverAppears() async throws {
+        let frame = try makeSolidFrame(tagByte: 180)
+        let transport = ReliabilityMockTransport()
+        let state = AppState()
+        let pollCount = ReliabilityLockedBox(0)
+        let typedTexts = ReliabilityLockedBox<[String]>([])
+        let pressedKeys = ReliabilityLockedBox<[String]>([])
+        let triggeredHotkeys = ReliabilityLockedBox<[String]>([])
+
+        let env = DesktopEnvironment(
+            captureFrame: { _ in frame },
+            frontmostApp: { ("iTerm2", "com.googlecode.iterm2", 101) },
+            textAction: { text in
+                typedTexts.mutate { $0.append(text) }
+                return (true, nil)
+            },
+            pressKeysAction: { key, _ in
+                pressedKeys.mutate { $0.append(key) }
+                return true
+            },
+            postActionSleep: { _ in },
+            symbolicShortcut: { name in
+                triggeredHotkeys.mutate { $0.append(name) }
+                return (true, "Triggered \(name)")
+            },
+            isSpotlightVisible: {
+                pollCount.mutate { $0 += 1 }
+                return false
+            }
+        )
+
+        let session = DesktopSession(
+            state: state,
+            config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"]),
+            realtime: transport,
+            telemetry: TelemetryLogger(enabledOverride: false),
+            actionGate: ActionGate(),
+            environment: env
+        )
+
+        session.submitTextPrompt("打开浏览器")
+        let initialSent = await waitUntil { await transport.sentTurns.count == 1 }
+        XCTAssertTrue(initialSent)
+
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta(
+            "hotkey spotlight\nsleep 250\ntext Google Chrome\npress enter\npress cmd+l\ntext https://play2048.co/\npress enter\n"
+        ))
+        session.dispatchEventForTesting(.responseDone)
+
+        let continuationSent = await waitUntil { await transport.sentTurns.count == 2 }
+        XCTAssertTrue(continuationSent)
+
+        XCTAssertEqual(triggeredHotkeys.value, ["spotlight"])
+        XCTAssertTrue(typedTexts.value.isEmpty, "Zero text keystrokes must leak into the foreground app when Spotlight fails to appear")
+        XCTAssertTrue(pressedKeys.value.isEmpty, "Zero press commands must leak into the foreground app when Spotlight fails to appear")
+        XCTAssertGreaterThan(pollCount.value, 1, "Verification must poll across the retry window before aborting")
+
+        let continuation = await transport.sentTurns[1]
+        XCTAssertTrue(
+            continuation.text.contains(DesktopSession.spotlightVerificationFailureDiagnostic),
+            "Continuation Tier-2 header must surface the Spotlight abort diagnostic"
+        )
+    }
+
+    @MainActor
+    func testStandaloneHotkeySpotlightWithoutTrailingKeyboardInputSkipsSpotlightPoll() async throws {
+        let frame = try makeSolidFrame(tagByte: 180)
+        let transport = ReliabilityMockTransport()
+        let state = AppState()
+        let pollCount = ReliabilityLockedBox(0)
+
+        let env = DesktopEnvironment(
+            captureFrame: { _ in frame },
+            frontmostApp: { ("iTerm2", "com.googlecode.iterm2", 101) },
+            postActionSleep: { _ in },
+            symbolicShortcut: { name in (true, "Triggered \(name)") },
+            isSpotlightVisible: {
+                pollCount.mutate { $0 += 1 }
+                return false
+            }
+        )
+
+        let session = DesktopSession(
+            state: state,
+            config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"]),
+            realtime: transport,
+            telemetry: TelemetryLogger(enabledOverride: false),
+            actionGate: ActionGate(),
+            environment: env
+        )
+
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("hotkey spotlight\nstop\n"))
+        session.dispatchEventForTesting(.responseDone)
+
+        let done = await waitUntil { !session.isCommandRunnerActive }
+        XCTAssertTrue(done)
+        XCTAssertEqual(pollCount.value, 0, "Standalone hotkey spotlight with no trailing text/key commands must not poll or abort")
+    }
+
+    func testSpotlightWindowEntryFilterMatchesSearchOverlayAndRejectsTinyStatusItemsAndOtherApps() {
+        let overlayWindow: [String: Any] = [
+            kCGWindowOwnerName as String: "Spotlight",
+            kCGWindowAlpha as String: 1.0,
+            kCGWindowBounds as String: [
+                "X": 416.0, "Y": 190.0, "Width": 680.0, "Height": 56.0
+            ],
+        ]
+        let tinyStatusItem: [String: Any] = [
+            kCGWindowOwnerName as String: "Spotlight",
+            kCGWindowAlpha as String: 1.0,
+            kCGWindowBounds as String: [
+                "X": 1400.0, "Y": 0.0, "Width": 22.0, "Height": 24.0
+            ],
+        ]
+        let transparentSpotlight: [String: Any] = [
+            kCGWindowOwnerName as String: "Spotlight",
+            kCGWindowAlpha as String: 0.0,
+            kCGWindowBounds as String: [
+                "X": 416.0, "Y": 190.0, "Width": 680.0, "Height": 56.0
+            ],
+        ]
+        let terminalWindow: [String: Any] = [
+            kCGWindowOwnerName as String: "iTerm2",
+            kCGWindowAlpha as String: 1.0,
+            kCGWindowBounds as String: [
+                "X": 0.0, "Y": 25.0, "Width": 1512.0, "Height": 900.0
+            ],
+        ]
+
+        XCTAssertTrue(DesktopSession.isSpotlightWindowEntry(overlayWindow))
+        XCTAssertFalse(DesktopSession.isSpotlightWindowEntry(tinyStatusItem))
+        XCTAssertFalse(DesktopSession.isSpotlightWindowEntry(transparentSpotlight))
+        XCTAssertFalse(DesktopSession.isSpotlightWindowEntry(terminalWindow))
+    }
+
+    // MARK: - Issue #29: App-Agnostic Prompt Hardening
+
+    func testSystemPromptGuardsCrossAppBatchingAndConfirmationDialogsAppAgnostically() {
+        let disallowedAppNames = ["Teams", "Slack", "Outlook", "WeChat", "Messages", "WhatsApp"]
+
+        for format in [SkydiveSystemPrompt.CommandFormat.reply, .appAction] {
+            let prompt = SkydiveSystemPrompt.buildSessionPrompt(
+                config: SkydiveSystemPrompt.SessionConfiguration(commandFormat: format)
+            )
+            XCTAssertTrue(
+                prompt.contains("do NOT blindly batch in-app shortcuts/URLs across the app boundary"),
+                "Expected anti-blind-cross-app-batching rule in \(format.rawValue) prompt"
+            )
+            XCTAssertTrue(
+                prompt.contains("confirmation dialog/modal"),
+                "Expected confirmation dialog verification rule in \(format.rawValue) prompt"
+            )
+            XCTAssertTrue(
+                prompt.contains("until a fresh screenshot confirms the app or dialog state"),
+                "Expected fresh-screenshot verification guard before stop in \(format.rawValue) prompt"
+            )
+            XCTAssertFalse(
+                prompt.lowercased().contains("stop for a fresh screenshot"),
+                "Must never reintroduce ambiguous 'stop for a fresh screenshot' wording"
+            )
+            for appName in disallowedAppNames {
+                XCTAssertFalse(
+                    prompt.localizedCaseInsensitiveContains(appName),
+                    "System prompt (\(format.rawValue)) must remain 100% app-agnostic and never mention \(appName)"
+                )
+            }
+        }
+    }
+}
