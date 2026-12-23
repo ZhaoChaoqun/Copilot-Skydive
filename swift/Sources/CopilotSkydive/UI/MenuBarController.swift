@@ -149,7 +149,7 @@ public final class MenuBarController: NSObject {
         menu.addItem(composerItem)
 
         let interruptItem = NSMenuItem(
-            title: "中断当前任务 (Esc)",
+            title: "中断当前任务 (双击 Esc)",
             action: #selector(handleInterrupt),
             keyEquivalent: ""
         )
@@ -687,9 +687,11 @@ public final class MenuBarController: NSObject {
     private func installLocalKeyMonitor() {
         localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self else { return event }
-            // Escape (keyCode 53) interrupts busy agent phases
+            // Escape (keyCode 53) interrupts busy agent phases only when NOT inline text composing
+            // (single Escape while composing is handled by FloatingKeyPanel.cancelOperation to dismiss input).
             if event.keyCode == 53 {
                 let intercepted = MainActor.assumeIsolated { () -> Bool in
+                    guard !self.state.isTextComposing else { return false }
                     let phase = self.state.phase
                     if phase == .thinking || phase == .working || phase == .responding {
                         self.state.onInterrupt?()

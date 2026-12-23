@@ -2,12 +2,13 @@ import AppKit
 import Combine
 import SwiftUI
 
-/// Borderless floating panel that can accept keyboard focus (for inline text composing)
-/// without becoming the application's main window.
+/// Borderless floating panel that can accept keyboard focus ONLY when inline text composing is active,
+/// remaining strictly non-activating and non-key across Idle, Listening, Muted, and Working states.
 private final class FloatingKeyPanel: NSPanel {
     var onEscape: (() -> Void)?
+    var allowsKeyFocus: Bool = false
 
-    override var canBecomeKey: Bool { true }
+    override var canBecomeKey: Bool { allowsKeyFocus }
     override var canBecomeMain: Bool { false }
 
     override func cancelOperation(_ sender: Any?) {
@@ -19,8 +20,10 @@ private final class FloatingKeyPanel: NSPanel {
 @MainActor
 private final class ComposerFocusCoordinator: ObservableObject {
     @Published var focusTick: UInt64 = 0
+    private(set) var lastFocusRequestAt: CFAbsoluteTime = 0
 
     func requestFocus() {
+        lastFocusRequestAt = CFAbsoluteTimeGetCurrent()
         focusTick &+= 1
     }
 }
@@ -242,17 +245,34 @@ private final class HUDDragBridge {
     var onDragEnd: (() -> Void)?
 }
 
-// MARK: - Original ChatGPT Skydive 4-State Polymorphic HUD Mode
+// MARK: - Hybrid Liquid Glass Capsule + 2-State Scheme B1 Crystal Orb HUD Mode
 
 public enum SkydiveHUDMode: Equatable, Sendable {
-    /// State A: Compact frosted capsule (`Control computer` + mic) when voice is off/idle.
+    /// State A: Compact Liquid Glass input capsule (`Control computer` + mic) when voice is off/idle (0fps).
     case idleCapsule
-    /// State B: Focused inline text input capsule (`Control computer` / `Talk or type`) with crisp 2.1pt blue focus ring.
+    /// State B: Focused inline text input capsule (`Control computer` / `Talk or type`) with crisp 2.1pt blue focus ring (0fps).
     case composing
-    /// State C: Floating 6-lobe translucent cloud orb + `Listening` / `Muted` micro-pill with solid Stop button.
+    /// State C: Floating Scheme B1 pure-alpha crystal orb (`skydive_listening.png`) with acoustic halo (or desaturated muted cue).
     case listeningOrb
-    /// State D: Luminous electric sky-blue 6-lobe cloud orb + `Working` / action micro-pill with solid Stop button.
+    /// State D: Floating Scheme B1 rotating ribbon crystal orb (`skydive_responding.png`) while thinking/working/responding.
     case workingOrb
+
+    /// Maps the HUD mode to the 2-state B1 crystal orb texture state, or `nil` when rendered as a Liquid Glass capsule.
+    public var orbState: SkydiveOrbState? {
+        switch self {
+        case .idleCapsule, .composing:
+            return nil
+        case .listeningOrb:
+            return .listening
+        case .workingOrb:
+            return .working
+        }
+    }
+
+    /// True ONLY when an active orb (`SkydiveOrbView`) is mounted; Idle and Composing run at 0fps with no `TimelineView`.
+    public var mountsOrbTimeline: Bool {
+        orbState != nil
+    }
 
     public static func resolve(
         phase: AgentPhase,
@@ -266,12 +286,10 @@ public enum SkydiveHUDMode: Equatable, Sendable {
         switch phase {
         case .thinking, .working, .responding:
             return .workingOrb
-        case .listening, .muted:
-            return .listeningOrb
+        case .listening, .muted, .idle:
+            return isVoiceActive ? .listeningOrb : .idleCapsule
         case .composing:
             return .composing
-        case .idle:
-            return isVoiceActive ? .listeningOrb : .idleCapsule
         }
     }
 
@@ -286,37 +304,24 @@ public enum SkydiveHUDMode: Equatable, Sendable {
         )
     }
 
-    /// Resolves concise single-line text shown inside the 29pt micro-pill below the 68pt cloud orb.
-    public static func statusPillText(
+    /// Returns `true` when the active orb should render the distinct Muted visual cue
+    /// (voice active + muted while in `.listeningOrb`, never while `.workingOrb` or capsule modes).
+    public static func isMutedOrb(
+        mode: SkydiveHUDMode,
         phase: AgentPhase,
-        isMuted: Bool,
-        statusText: String = ""
-    ) -> String {
-        switch phase {
-        case .muted:
-            return "Muted"
-        case .listening:
-            return isMuted ? "Muted" : "Listening"
-        case .working:
-            let cleaned = statusText
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-                .trimmingCharacters(in: CharacterSet(charactersIn: "… ."))
-            let genericPrefixes = ["就绪", "正在聆听", "正在连接", "已连接", "已静音", "完成", "思考中", "转写中", "已打断", "已中断"]
-            if !cleaned.isEmpty,
-               cleaned.count <= 12,
-               !genericPrefixes.contains(where: { cleaned.hasPrefix($0) }) {
-                return cleaned
-            }
-            return "Working"
-        case .thinking, .responding:
-            return "Working"
-        case .idle, .composing:
-            return isMuted ? "Muted" : "Listening"
-        }
+        isMuted: Bool
+    ) -> Bool {
+        mode == .listeningOrb && (isMuted || phase == .muted)
+    }
+
+    @MainActor
+    public static func isMutedOrb(for state: AppState) -> Bool {
+        let mode = resolve(for: state)
+        return isMutedOrb(mode: mode, phase: state.phase, isMuted: state.isMuted)
     }
 }
 
-// MARK: - ComposerPanelController (Top-Center Anchored Polymorphic Liquid Glass HUD)
+// MARK: - ComposerPanelController (Top-Center Anchored Hybrid Capsule + B1 Crystal Orb HUD)
 
 @MainActor
 public final class ComposerPanelController {
@@ -332,10 +337,10 @@ public final class ComposerPanelController {
     private var isProgrammaticFrameChange = false
     private var programmaticAnimationCount = 0
 
-    /// Exact ChatGPT Skydive / MiniSkydive metrics with transparent shadow padding.
+    /// Hybrid Capsule + 2-State Scheme B1 Crystal Orb layout metrics with symmetric 24pt halo/shadow padding.
     public enum Metrics {
         public static let padX: CGFloat = 24
-        public static let padTop: CGFloat = 16
+        public static let padTop: CGFloat = 24
         public static let padBottom: CGFloat = 24
         public static let topMenuBarGap: CGFloat = 12
 
@@ -343,20 +348,15 @@ public final class ComposerPanelController {
         public static let idleCapsuleWidth: CGFloat = 248
         public static let capsuleHeight: CGFloat = 44
 
-        // State B: Focused inline text composer (`308 / 346 / 384 x 44pt`) + optional `30pt` mini cloud (`-6pt` overlap)
+        // State B: Focused inline text composer (`308 / 346 / 384 x 44pt`)
         public static let composingMinWidth: CGFloat = 308
         public static let composingMidWidth: CGFloat = 346
         public static let composingMaxWidth: CGFloat = 384
-        public static let miniCloudDiameter: CGFloat = 30
-        public static let miniCloudTopOverlap: CGFloat = 6
 
-        // State C & D: `68pt` 6-lobe cloud orb + `29pt` overlapping (`-10pt`) liquid glass status/stop micro-pill
+        // State C & D: `68pt` Scheme B1 pure-alpha RGBA PNG crystal orb (`skydive_listening.png` / `skydive_responding.png`)
         public static let orbCoreDiameter: CGFloat = 68
-        public static let statusPillHeight: CGFloat = 29
-        public static let statusPillTopOverlap: CGFloat = 10
-        public static let orbMicroContentWidth: CGFloat = 188
 
-        // Auxiliary downward micro-pill (live transcript / error notice)
+        // Temporary downward error micro-pill (shown ONLY when `lastError` is non-empty)
         public static let auxStripSpacing: CGFloat = 6
         public static let auxStripHeight: CGFloat = 28
         public static let auxStripWidth: CGFloat = 288
@@ -371,6 +371,7 @@ public final class ComposerPanelController {
     internal var hostingViewSizingOptions: NSHostingSizingOptions { hostingView.sizingOptions }
     internal var panelAppearanceName: NSAppearance.Name? { panel.appearance?.name }
     internal var panelAcceptsMouseMovedEvents: Bool { panel.acceptsMouseMovedEvents }
+    internal var panelCanBecomeKey: Bool { panel.canBecomeKey }
     internal var isHoveringControls: Bool { hoverCoordinator.isHovering }
 
     internal func setHoveringForTesting(_ hovering: Bool) {
@@ -461,8 +462,10 @@ public final class ComposerPanelController {
         repositionToActiveScreenIfNeeded(animated: false)
         applyOverlaySharingType(to: panel)
         if state.isTextComposing {
+            panel.allowsKeyFocus = true
             panel.makeKeyAndOrderFront(nil)
         } else {
+            panel.allowsKeyFocus = false
             panel.orderFrontRegardless()
         }
         syncComposerScreenRect(for: panel.frame, visible: true)
@@ -474,6 +477,8 @@ public final class ComposerPanelController {
         hoverCoordinator.reset()
         if state.isTextComposing {
             releaseFocusAndRestoreExternalApp()
+        } else {
+            panel.allowsKeyFocus = false
         }
         panel.orderOut(nil)
         syncComposerScreenRect(for: panel.frame, visible: false)
@@ -498,6 +503,7 @@ public final class ComposerPanelController {
         }
         repositionToActiveScreenIfNeeded(animated: true)
         applyOverlaySharingType(to: panel)
+        panel.allowsKeyFocus = true
         NSApp.activate(ignoringOtherApps: true)
         panel.makeKeyAndOrderFront(nil)
         focusCoordinator.requestFocus()
@@ -514,6 +520,7 @@ public final class ComposerPanelController {
         if panel.isKeyWindow {
             panel.resignKey()
         }
+        panel.allowsKeyFocus = false
         panel.orderFrontRegardless()
         ExternalAppTracker.shared.reactivateLastExternalApp()
     }
@@ -617,18 +624,17 @@ public final class ComposerPanelController {
             .removeDuplicates()
             .map { _ in () }
             .eraseToAnyPublisher()
-        let pTranscript: AnyPublisher<Void, Never> = state.$liveTranscript
-            .map { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-            .removeDuplicates()
-            .map { _ in () }
-            .eraseToAnyPublisher()
 
-        Publishers.MergeMany([pComposing, pVoice, pMuted, pPhase, pDraft, pError, pTranscript])
+        Publishers.MergeMany([pComposing, pVoice, pMuted, pPhase, pDraft, pError])
             .sink { [weak self] in
                 Task { @MainActor [weak self] in
                     guard let self else { return }
-                    if self.state.isTextComposing && self.hoverCoordinator.isHovering {
-                        self.hoverCoordinator.reset()
+                    if self.state.isTextComposing {
+                        if self.hoverCoordinator.isHovering {
+                            self.hoverCoordinator.reset()
+                        }
+                    } else {
+                        self.panel.allowsKeyFocus = false
                     }
                     self.resizePanelToFit(animated: true)
                 }
@@ -722,6 +728,8 @@ public final class ComposerPanelController {
         )
     }
 
+    /// Single-press `Esc` while the Composing capsule is key cancels composing and restores external focus
+    /// without interrupting background work (background interrupt uses double-Esc via `PhysicalInputMonitor`).
     private func handleEscape() {
         let hasDraft = !state.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         if state.isTextComposing || hasDraft {
@@ -729,42 +737,32 @@ public final class ComposerPanelController {
                 NativeHUDInteraction.dismissTextComposing(state: state, clearDraft: true)
             }
             releaseFocusAndRestoreExternalApp()
-        } else if NativeHUDInteraction.isBusyPhase(state.phase) {
-            state.onInterrupt?()
         }
     }
 
     /// Computes exact top-center panel size across all 4 `SkydiveHUDMode` states.
-    /// Deliberately invariant to `isHovering` so hovering NEVER resizes or flickers the NSPanel.
+    /// Deliberately invariant to `isHovering` and across Listening / Muted / Working orb transitions
+    /// so hovering or muting NEVER resizes or flickers the NSPanel.
     internal static func panelSize(for state: AppState, isHovering: Bool = false) -> CGSize {
         _ = isHovering
         let mode = SkydiveHUDMode.resolve(for: state)
+        let hasError = !(state.lastError ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let contentSize: CGSize
 
         switch mode {
         case .idleCapsule:
-            let hasError = !(state.lastError ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             let width = hasError ? max(Metrics.idleCapsuleWidth, Metrics.auxStripWidth) : Metrics.idleCapsuleWidth
             let height = Metrics.capsuleHeight + (hasError ? (Metrics.auxStripSpacing + Metrics.auxStripHeight) : 0)
             contentSize = CGSize(width: width, height: height)
 
         case .composing:
             let width = Self.composingWidth(for: state.composerText)
-            let miniCloudExtra: CGFloat = state.isVoiceActive
-                ? (Metrics.miniCloudDiameter - Metrics.miniCloudTopOverlap)
-                : 0
-            contentSize = CGSize(width: width, height: Metrics.capsuleHeight + miniCloudExtra)
+            contentSize = CGSize(width: width, height: Metrics.capsuleHeight)
 
-        case .listeningOrb:
-            let hasTranscript = !state.liveTranscript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            let width = hasTranscript ? max(Metrics.orbMicroContentWidth, Metrics.auxStripWidth) : Metrics.orbMicroContentWidth
-            let orbStackHeight = Metrics.orbCoreDiameter + Metrics.statusPillHeight - Metrics.statusPillTopOverlap
-            let height = orbStackHeight + (hasTranscript ? (Metrics.auxStripSpacing + Metrics.auxStripHeight) : 0)
+        case .listeningOrb, .workingOrb:
+            let width = hasError ? max(Metrics.orbCoreDiameter, Metrics.auxStripWidth) : Metrics.orbCoreDiameter
+            let height = Metrics.orbCoreDiameter + (hasError ? (Metrics.auxStripSpacing + Metrics.auxStripHeight) : 0)
             contentSize = CGSize(width: width, height: height)
-
-        case .workingOrb:
-            let orbStackHeight = Metrics.orbCoreDiameter + Metrics.statusPillHeight - Metrics.statusPillTopOverlap
-            contentSize = CGSize(width: Metrics.orbMicroContentWidth, height: orbStackHeight)
         }
 
         return CGSize(
@@ -827,7 +825,7 @@ public final class ComposerPanelController {
 // MARK: - HUD Presentation & Interaction Helpers
 
 public enum CollapsedOrbStyle {
-    /// Floating cloud orb renders purely transparently without a dark circular platter behind it.
+    /// Floating B1 crystal orb renders purely transparently from alpha-extracted RGBA PNGs without a dark platter.
     public static let usesDarkPlatter: Bool = false
     public static let orbDimension: CGFloat = ComposerPanelController.Metrics.orbCoreDiameter
     public static let orbCoreDiameter: CGFloat = ComposerPanelController.Metrics.orbCoreDiameter
@@ -890,28 +888,25 @@ public struct VoiceMicButtonPresentation: Equatable, Sendable {
     }
 }
 
-/// Centralized, testable interaction handlers for the 4-state ChatGPT Skydive HUD.
+/// Centralized, testable interaction handlers for the Hybrid Capsule + 2-State B1 Crystal Orb HUD.
 public enum NativeHUDInteraction {
     public static func isBusyPhase(_ phase: AgentPhase) -> Bool {
         phase == .thinking || phase == .working || phase == .responding
     }
 
-    /// Tapping the 68pt cloud orb enters focused `composing` text input (matching original ChatGPT Skydive).
+    /// Single-click action on the 68pt B1 crystal orb:
+    /// - `Working` (`thinking` / `working` / `responding`): immediately interrupts active execution (`onInterrupt`)
+    /// - `Listening` / `Muted`: stops voice session and expands back to the `idleCapsule` (`onToggleVoice`)
     @MainActor
-    public static func handleOrbTap(state: AppState, fallbackFocus: (() -> Void)? = nil) {
-        if let focus = state.onFocusText {
-            focus()
-        } else if let fallbackFocus {
-            fallbackFocus()
-        } else {
-            state.isTextComposing = true
-            if state.phase == .idle {
-                state.phase = .composing
-            }
+    public static func handleOrbTap(state: AppState) {
+        if isBusyPhase(state.phase) {
+            state.onInterrupt?()
+        } else if state.isVoiceActive || state.phase == .listening || state.phase == .muted {
+            state.onToggleVoice?()
         }
     }
 
-    /// Tapping the solid circular Stop button interrupts when working/thinking/responding,
+    /// Tapping the solid circular Stop button inside the Composing capsule interrupts when working/thinking/responding,
     /// or stops voice listening and returns to `idleCapsule` when listening/muted.
     @MainActor
     public static func handleStopButtonTap(state: AppState) {
@@ -922,7 +917,8 @@ public enum NativeHUDInteraction {
         }
     }
 
-    /// Submits non-empty text from the inline composer and collapses immediately back to cloud orb or idle capsule.
+    /// Submits non-empty text from the inline composer, releases focus back to the external app,
+    /// and transitions to the active B1 orb (Working when task runs) or Idle capsule.
     @MainActor
     @discardableResult
     public static func submitComposerText(state: AppState) -> Bool {
@@ -952,7 +948,7 @@ public enum NativeHUDInteraction {
     }
 }
 
-// MARK: - SwiftUI 4-State ChatGPT Skydive / MiniSkydive Polymorphic HUD
+// MARK: - SwiftUI Hybrid Capsule + 2-State Scheme B1 Crystal Orb HUD
 
 private struct ComposerRootView: View {
     @Environment(\.colorScheme) private var colorScheme
@@ -966,9 +962,14 @@ private struct ComposerRootView: View {
     let padBottom: CGFloat
 
     @FocusState private var isInputFocused: Bool
+    @State private var isOrbPressed: Bool = false
 
     private var mode: SkydiveHUDMode {
         SkydiveHUDMode.resolve(for: state)
+    }
+
+    private var isMutedOrb: Bool {
+        SkydiveHUDMode.isMutedOrb(mode: mode, phase: state.phase, isMuted: state.isMuted)
     }
 
     private var trimmedDraft: String {
@@ -977,10 +978,6 @@ private struct ComposerRootView: View {
 
     private var isBusy: Bool {
         NativeHUDInteraction.isBusyPhase(state.phase)
-    }
-
-    private var trimmedTranscript: String {
-        state.liveTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private var trimmedError: String {
@@ -993,11 +990,8 @@ private struct ComposerRootView: View {
         VStack(alignment: .center, spacing: ComposerPanelController.Metrics.auxStripSpacing) {
             primaryHUD(palette: palette)
 
-            if mode == .idleCapsule, !trimmedError.isEmpty {
+            if mode != .composing, !trimmedError.isEmpty {
                 errorMicroPill(trimmedError, palette: palette)
-                    .transition(.opacity.combined(with: .move(edge: .top)))
-            } else if mode == .listeningOrb, !trimmedTranscript.isEmpty {
-                transcriptMicroPill(trimmedTranscript, palette: palette)
                     .transition(.opacity.combined(with: .move(edge: .top)))
             }
         }
@@ -1009,11 +1003,16 @@ private struct ComposerRootView: View {
             Button(state.isVoiceActive ? "停止语音 (\(state.voiceHotkeyLabel))" : "开启语音 (\(state.voiceHotkeyLabel))") {
                 state.onToggleVoice?()
             }
+            if state.isVoiceActive {
+                Button(state.isMuted ? "取消静音" : "静音麦克风") {
+                    state.onToggleMute?()
+                }
+            }
             Button("键入指令 (⌥K)") {
                 onBeginComposing()
             }
             if isBusy {
-                Button("中断当前任务 (Esc)") {
+                Button("中断当前任务 (双击 Esc)") {
                     state.onInterrupt?()
                 }
             }
@@ -1031,7 +1030,7 @@ private struct ComposerRootView: View {
                 state.onOpenPermissions?()
             }
             Divider()
-            Button("隐藏悬浮条") {
+            Button(mode.mountsOrbTimeline ? "隐藏悬浮球" : "隐藏悬浮条") {
                 CollapsedOrbStyle.handleCloseTap(state: state)
             }
             Button("退出 Copilot Skydive") {
@@ -1044,30 +1043,36 @@ private struct ComposerRootView: View {
         }
         .animation(.spring(response: 0.28, dampingFraction: 0.84), value: mode)
         .animation(.easeOut(duration: 0.16), value: trimmedError.isEmpty)
-        .animation(.easeOut(duration: 0.16), value: trimmedTranscript.isEmpty)
         .onChange(of: focusCoordinator.focusTick) { _, _ in
+            let expectedTick = focusCoordinator.focusTick
             DispatchQueue.main.async {
-                isInputFocused = true
+                if state.isTextComposing && focusCoordinator.focusTick == expectedTick {
+                    isInputFocused = true
+                }
             }
         }
         .onChange(of: state.isTextComposing) { _, composing in
             if composing {
                 hoverCoordinator.reset()
+                let expectedTick = focusCoordinator.focusTick
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) {
-                    isInputFocused = true
+                    if state.isTextComposing && focusCoordinator.focusTick == expectedTick {
+                        isInputFocused = true
+                    }
                 }
             } else {
                 isInputFocused = false
             }
         }
         .onChange(of: isInputFocused) { wasFocused, nowFocused in
-            if wasFocused && !nowFocused && state.isTextComposing && trimmedDraft.isEmpty {
+            let recentlyRequestedFocus = (CFAbsoluteTimeGetCurrent() - focusCoordinator.lastFocusRequestAt) < 0.15
+            if wasFocused && !nowFocused && !recentlyRequestedFocus && state.isTextComposing && trimmedDraft.isEmpty {
                 NativeHUDInteraction.dismissTextComposing(state: state, clearDraft: false)
             }
         }
     }
 
-    // MARK: - Primary 4-State Polymorphic Surface
+    // MARK: - Primary Hybrid Capsule + 2-State B1 Crystal Orb Surface
 
     @ViewBuilder
     private func primaryHUD(palette: GlassPalette) -> some View {
@@ -1078,16 +1083,16 @@ private struct ComposerRootView: View {
         case .composing:
             composingCapsuleView(palette: palette)
                 .transition(.scale(scale: 0.96, anchor: .top).combined(with: .opacity))
-        case .listeningOrb:
-            activeCloudOrbView(isWorking: false, palette: palette)
-                .transition(.scale(scale: 0.86, anchor: .top).combined(with: .opacity))
-        case .workingOrb:
-            activeCloudOrbView(isWorking: true, palette: palette)
-                .transition(.scale(scale: 0.90, anchor: .top).combined(with: .opacity))
+        case .listeningOrb, .workingOrb:
+            activeCrystalOrbView(
+                orbState: mode == .workingOrb ? .working : .listening,
+                isMuted: mode == .listeningOrb ? isMutedOrb : false
+            )
+            .transition(.scale(scale: 0.88, anchor: .top).combined(with: .opacity))
         }
     }
 
-    // MARK: - State A: Idle Compact Capsule (`Control computer` + mic)
+    // MARK: - State A: Idle Compact Capsule (`Control computer` + mic, 0fps)
 
     private func idleCapsuleView(palette: GlassPalette) -> some View {
         let showClose = hoverCoordinator.isHovering
@@ -1147,190 +1152,143 @@ private struct ComposerRootView: View {
         }
     }
 
-    // MARK: - State B: Focused Inline Text Composing Capsule (`308–384 x 44pt` + 2.1pt Blue Focus Ring)
+    // MARK: - State B: Focused Inline Text Composing Capsule (`308–384 x 44pt` + 2.1pt Blue Focus Ring, 0fps)
 
     private func composingCapsuleView(palette: GlassPalette) -> some View {
         let placeholder = state.isVoiceActive ? "Talk or type" : "Control computer"
         let width = ComposerPanelController.composingWidth(for: state.composerText)
 
-        return VStack(spacing: 0) {
-            ZStack(alignment: .topLeading) {
-                HStack(spacing: 8) {
-                    TextField(placeholder, text: $state.composerText)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 13.5, weight: .regular))
-                        .foregroundStyle(palette.primaryText)
-                        .focused($isInputFocused)
-                        .onSubmit {
-                            withAnimation(.spring(response: 0.26, dampingFraction: 0.85)) {
-                                _ = NativeHUDInteraction.submitComposerText(state: state)
-                            }
+        return ZStack(alignment: .topLeading) {
+            HStack(spacing: 8) {
+                TextField(placeholder, text: $state.composerText)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 13.5, weight: .regular))
+                    .foregroundStyle(palette.primaryText)
+                    .focused($isInputFocused)
+                    .onSubmit {
+                        withAnimation(.spring(response: 0.26, dampingFraction: 0.85)) {
+                            _ = NativeHUDInteraction.submitComposerText(state: state)
                         }
-
-                    if !trimmedDraft.isEmpty {
-                        Button {
-                            withAnimation(.spring(response: 0.26, dampingFraction: 0.85)) {
-                                _ = NativeHUDInteraction.submitComposerText(state: state)
-                            }
-                        } label: {
-                            Image(systemName: "arrow.up")
-                                .font(.system(size: 12, weight: .bold))
-                                .foregroundStyle(.white)
-                                .frame(width: 26, height: 26)
-                                .background(Circle().fill(palette.accentBlue))
-                                .contentShape(Circle())
-                        }
-                        .buttonStyle(.plain)
-                        .help("发送 (Enter)")
-                    } else if state.isVoiceActive || isBusy {
-                        HStack(spacing: 8) {
-                            SkydiveAudioDotsView(
-                                audioLevel: state.audioRMS,
-                                active: state.isVoiceActive && !state.isMuted
-                            )
-                            SkydiveStopCircleButton(
-                                diameter: 26,
-                                helpText: isBusy ? "中断任务 (Esc)" : "停止聆听 (\(state.voiceHotkeyLabel))"
-                            ) {
-                                NativeHUDInteraction.dismissTextComposing(state: state, clearDraft: false)
-                                NativeHUDInteraction.handleStopButtonTap(state: state)
-                            }
-                        }
-                    } else {
-                        Button {
-                            VoiceMicButtonPresentation.handleVoiceButtonTap(state: state)
-                        } label: {
-                            Image(systemName: "mic")
-                                .font(.system(size: 14.5, weight: .regular))
-                                .foregroundStyle(palette.iconPrimary)
-                                .frame(width: 30, height: 30)
-                                .contentShape(Circle())
-                        }
-                        .buttonStyle(.plain)
-                        .help("开启语音聆听 (\(state.voiceHotkeyLabel))")
                     }
-                }
-                .padding(.leading, 18)
-                .padding(.trailing, 9)
-                .frame(width: width, height: ComposerPanelController.Metrics.capsuleHeight)
-                .skydiveLiquidGlass(cornerRadius: 22, interactive: true, focusRing: true)
 
-                SkydiveCornerCloseButton(
-                    diameter: ComposerPanelController.Metrics.capsuleCloseDiameter,
-                    helpText: (state.isVoiceActive || isBusy || !trimmedDraft.isEmpty) ? "收起输入 (Esc)" : "关闭 (Esc)"
-                ) {
-                    if !trimmedDraft.isEmpty || state.isVoiceActive || isBusy {
-                        NativeHUDInteraction.dismissTextComposing(state: state, clearDraft: true)
-                    } else {
-                        NativeHUDInteraction.dismissTextComposing(state: state, clearDraft: true)
-                        CollapsedOrbStyle.handleCloseTap(state: state)
+                if !trimmedDraft.isEmpty {
+                    Button {
+                        withAnimation(.spring(response: 0.26, dampingFraction: 0.85)) {
+                            _ = NativeHUDInteraction.submitComposerText(state: state)
+                        }
+                    } label: {
+                        Image(systemName: "arrow.up")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundStyle(.white)
+                            .frame(width: 26, height: 26)
+                            .background(Circle().fill(palette.accentBlue))
+                            .contentShape(Circle())
                     }
+                    .buttonStyle(.plain)
+                    .help("发送 (Enter)")
+                } else if state.isVoiceActive || isBusy {
+                    HStack(spacing: 8) {
+                        SkydiveAudioDotsView(
+                            audioLevel: state.audioRMS,
+                            active: state.isVoiceActive && !state.isMuted
+                        )
+                        SkydiveStopCircleButton(
+                            diameter: 26,
+                            helpText: isBusy ? "中断任务 (双击 Esc)" : "停止聆听 (\(state.voiceHotkeyLabel))"
+                        ) {
+                            NativeHUDInteraction.dismissTextComposing(state: state, clearDraft: false)
+                            NativeHUDInteraction.handleStopButtonTap(state: state)
+                        }
+                    }
+                } else {
+                    Button {
+                        VoiceMicButtonPresentation.handleVoiceButtonTap(state: state)
+                    } label: {
+                        Image(systemName: "mic")
+                            .font(.system(size: 14.5, weight: .regular))
+                            .foregroundStyle(palette.iconPrimary)
+                            .frame(width: 30, height: 30)
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("开启语音聆听 (\(state.voiceHotkeyLabel))")
                 }
-                .offset(x: -6, y: -6)
             }
+            .padding(.leading, 18)
+            .padding(.trailing, 9)
+            .frame(width: width, height: ComposerPanelController.Metrics.capsuleHeight)
+            .skydiveLiquidGlass(cornerRadius: 22, interactive: true, focusRing: true)
 
-            if state.isVoiceActive {
-                Button {
-                    NativeHUDInteraction.dismissTextComposing(state: state, clearDraft: false)
-                } label: {
-                    SkydiveCloudOrbView(
-                        isWorking: isBusy,
-                        isMuted: state.isMuted,
-                        isSpeaking: state.phase == .responding,
-                        audioLevel: state.audioRMS,
-                        size: ComposerPanelController.Metrics.miniCloudDiameter,
-                        miniMode: true
-                    )
+            SkydiveCornerCloseButton(
+                diameter: ComposerPanelController.Metrics.capsuleCloseDiameter,
+                helpText: (state.isVoiceActive || isBusy || !trimmedDraft.isEmpty) ? "收起输入 (Esc)" : "关闭 (Esc)"
+            ) {
+                if !trimmedDraft.isEmpty || state.isVoiceActive || isBusy {
+                    NativeHUDInteraction.dismissTextComposing(state: state, clearDraft: true)
+                } else {
+                    NativeHUDInteraction.dismissTextComposing(state: state, clearDraft: true)
+                    CollapsedOrbStyle.handleCloseTap(state: state)
                 }
-                .buttonStyle(.plain)
-                .padding(.top, -ComposerPanelController.Metrics.miniCloudTopOverlap)
-                .help("折回悬浮云球")
             }
+            .offset(x: -6, y: -6)
         }
         .animation(.spring(response: 0.24, dampingFraction: 0.84), value: width)
     }
 
-    // MARK: - State C & D: 68pt 6-Lobe Translucent Cloud Orb + Overlapping 29pt Status & Stop Micro-Pill
+    // MARK: - State C & D: 68pt Scheme B1 Pure-Alpha Crystal Orb (Listening / Muted / Working, zero status/transcript pills)
 
-    private func activeCloudOrbView(isWorking: Bool, palette: GlassPalette) -> some View {
+    private func activeCrystalOrbView(orbState: SkydiveOrbState, isMuted: Bool) -> some View {
         let showClose = hoverCoordinator.isHovering
-        let pillLabel = SkydiveHUDMode.statusPillText(
-            phase: state.phase,
-            isMuted: state.isMuted,
-            statusText: state.statusText
+        let hoverPresentation = SkydiveOrbHoverPresentation.resolve(
+            for: orbState,
+            isMuted: isMuted,
+            hotkeyLabel: state.voiceHotkeyLabel
         )
 
-        return VStack(spacing: 0) {
-            ZStack(alignment: .topLeading) {
-                HUDDraggableTapArea(
-                    dragBridge: dragBridge,
-                    onDragStarted: { hoverCoordinator.reset() },
-                    onTap: { onBeginComposing() }
-                ) {
-                    SkydiveCloudOrbView(
-                        isWorking: isWorking,
-                        isMuted: state.isMuted,
-                        isSpeaking: state.phase == .responding,
-                        audioLevel: state.audioRMS,
-                        size: ComposerPanelController.Metrics.orbCoreDiameter,
-                        miniMode: false
-                    )
-                    .contentShape(Circle())
-                }
-                .help("点击输入文字 · 拖拽移动 · 右键打开菜单")
-                .onHover { hoverCoordinator.setZone("surface", hovering: $0) }
-
-                SkydiveCornerCloseButton(
-                    diameter: ComposerPanelController.Metrics.orbCloseDiameter,
-                    helpText: "隐藏悬浮云球",
-                    onHoverChanged: { hoverCoordinator.setSecondaryZone("close", hovering: $0) }
-                ) {
+        return ZStack(alignment: .topLeading) {
+            HUDDraggableTapArea(
+                dragBridge: dragBridge,
+                onDragStarted: {
+                    isOrbPressed = false
                     hoverCoordinator.reset()
-                    CollapsedOrbStyle.handleCloseTap(state: state)
-                }
-                .offset(x: -2, y: 0)
-                .opacity(showClose ? 1 : 0)
-                .scaleEffect(showClose ? 1.0 : 0.82)
-                .allowsHitTesting(showClose)
-                .animation(.easeOut(duration: 0.14), value: showClose)
+                },
+                onPressChanged: { isOrbPressed = $0 },
+                onTap: { NativeHUDInteraction.handleOrbTap(state: state) }
+            ) {
+                SkydiveOrbView(
+                    state: orbState,
+                    isMuted: isMuted,
+                    audioLevel: state.audioRMS,
+                    isHovering: showClose,
+                    isPressed: isOrbPressed,
+                    size: ComposerPanelController.Metrics.orbCoreDiameter
+                )
+                .contentShape(Circle())
             }
+            .help(hoverPresentation.helpText)
+            .onHover { hoverCoordinator.setZone("orb", hovering: $0) }
 
-            // Signature ChatGPT Skydive overlapping 29pt liquid glass micro-pill + 20pt solid Stop button
-            HStack(spacing: 8) {
-                Text(pillLabel)
-                    .font(.system(size: 12.5, weight: .medium))
-                    .foregroundStyle(palette.primaryText)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-
-                SkydiveStopCircleButton(
-                    diameter: 20,
-                    helpText: isWorking ? "中断当前任务 (Esc)" : "停止语音聆听 (\(state.voiceHotkeyLabel))"
-                ) {
-                    NativeHUDInteraction.handleStopButtonTap(state: state)
-                }
+            SkydiveCornerCloseButton(
+                diameter: ComposerPanelController.Metrics.orbCloseDiameter,
+                helpText: "隐藏悬浮球",
+                onHoverChanged: { hoverCoordinator.setSecondaryZone("close", hovering: $0) }
+            ) {
+                hoverCoordinator.reset()
+                CollapsedOrbStyle.handleCloseTap(state: state)
             }
-            .padding(.leading, 12)
-            .padding(.trailing, 5)
-            .frame(height: ComposerPanelController.Metrics.statusPillHeight)
-            .skydiveLiquidGlass(cornerRadius: 14.5, interactive: true)
-            .padding(.top, -ComposerPanelController.Metrics.statusPillTopOverlap)
-            .onHover { hoverCoordinator.setZone("pill", hovering: $0) }
+            .offset(x: -5, y: -3)
+            .opacity(showClose ? 1 : 0)
+            .scaleEffect(showClose ? 1.0 : 0.82)
+            .allowsHitTesting(showClose)
+            .animation(.easeOut(duration: 0.14), value: showClose)
         }
+        .frame(
+            width: ComposerPanelController.Metrics.orbCoreDiameter,
+            height: ComposerPanelController.Metrics.orbCoreDiameter
+        )
     }
 
-    // MARK: - Auxiliary Micro-Pills (Live Transcript & Error Notice)
-
-    private func transcriptMicroPill(_ text: String, palette: GlassPalette) -> some View {
-        Text(text)
-            .font(.system(size: 12, weight: .regular))
-            .foregroundStyle(palette.secondaryText)
-            .lineLimit(1)
-            .truncationMode(.head)
-            .padding(.horizontal, 12)
-            .frame(maxWidth: ComposerPanelController.Metrics.auxStripWidth - 8, minHeight: ComposerPanelController.Metrics.auxStripHeight)
-            .skydiveLiquidGlass(cornerRadius: 14, clearStyle: true, interactive: false)
-    }
+    // MARK: - Auxiliary Micro-Pill (Temporary Error Notice Only)
 
     private func errorMicroPill(_ message: String, palette: GlassPalette) -> some View {
         Button {
@@ -1355,10 +1313,11 @@ private struct ComposerRootView: View {
     }
 }
 
-/// Unified tap-vs-drag wrapper: clicks (<4pt travel) enter text composing while drags smoothly reposition the floating panel.
+/// Unified tap-vs-drag wrapper: clicks (<4pt travel) trigger `onTap` while drags smoothly reposition the floating panel.
 private struct HUDDraggableTapArea<Content: View>: View {
     let dragBridge: HUDDragBridge
     let onDragStarted: () -> Void
+    var onPressChanged: ((Bool) -> Void)? = nil
     let onTap: () -> Void
     @ViewBuilder let content: () -> Content
 
@@ -1376,12 +1335,14 @@ private struct HUDDraggableTapArea<Content: View>: View {
                             dragStartMouse = screenMouse
                             dragStartOrigin = dragBridge.originProvider?()
                             didExceedDragThreshold = false
+                            onPressChanged?(true)
                         }
                         guard let startMouse = dragStartMouse, let startOrigin = dragStartOrigin else { return }
                         let dx = screenMouse.x - startMouse.x
                         let dy = screenMouse.y - startMouse.y
                         if !didExceedDragThreshold && hypot(dx, dy) >= 4.0 {
                             didExceedDragThreshold = true
+                            onPressChanged?(false)
                             onDragStarted()
                         }
                         if didExceedDragThreshold {
@@ -1393,6 +1354,7 @@ private struct HUDDraggableTapArea<Content: View>: View {
                         dragStartMouse = nil
                         dragStartOrigin = nil
                         didExceedDragThreshold = false
+                        onPressChanged?(false)
                         if wasDrag {
                             dragBridge.onDragEnd?()
                         } else {
