@@ -2658,7 +2658,8 @@ public final class DesktopSession {
         let activeCanvases = canvasWindows.listCanvases()
         let focusedCanvas = canvasWindows.activeCanvas() ?? activeCanvases.last
 
-        // 1. Sync `ink bg` state (targets active canvas when one is open, else desktop overlay).
+        // 1. Sync `ink bg` state (controls per-label automatic fit-content pill backgrounds on `ink text1`;
+        //    never renders a fullscreen or full-canvas blackout backdrop).
         state.inkBackgroundOn = inkLayer.background.isOn
         state.inkBackgroundColor = inkLayer.background.color.map { DrawnShapeColor.parse($0) }
         state.inkBackgroundCanvasID = inkLayer.background.isOn ? focusedCanvas?.id : nil
@@ -2702,13 +2703,14 @@ public final class DesktopSession {
             }
         }
 
-        // 3. Sync `ink text1` entries as FloatingLabels.
+        // 3. Sync `ink text1` entries as FloatingLabels with automatic fit-content pill backing.
         let liveTextIDs = Set(
             inkLayer.texts.map { "ink_text_\($0.id.uuidString.prefix(8).lowercased())" }
         )
         state.floatingLabels.removeAll { label in
             label.id.hasPrefix("ink_text_") && !liveTextIDs.contains(label.id)
         }
+        let activeDisplayID = inkLayer.activeDisplayID
         for entry in inkLayer.texts {
             let idKey = "ink_text_\(entry.id.uuidString.prefix(8).lowercased())"
             let targetCanvas = canvasContaining(point: entry.anchor)
@@ -2731,9 +2733,11 @@ public final class DesktopSession {
                 style: nil,
                 fontName: nil,
                 emphasized: nil,
-                backing: .off,
+                backing: entry.backgroundEnabled ? .dark : .off,
+                backgroundColor: entry.backgroundColor,
                 anchorTopLeft: true,
-                canvasID: targetCanvas?.id
+                canvasID: targetCanvas?.id,
+                displayID: (targetCanvas == nil && activeDisplayID != 0) ? activeDisplayID : nil
             )
         }
     }
