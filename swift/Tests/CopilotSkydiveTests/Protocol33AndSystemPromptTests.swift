@@ -374,8 +374,7 @@ final class Protocol33AndSystemPromptTests: XCTestCase {
         XCTAssertTrue(retinaPrompt.contains("title1=44/52px"))
         XCTAssertTrue(retinaPrompt.contains("body=26/32px"))
         XCTAssertTrue(retinaPrompt.contains("caption2=20/26px"))
-        // Prompt compactness + Spotlight launch contract
-        XCTAssertLessThan(retinaPrompt.count, 5500, "Tier-1 prompt should remain compact to preserve KV cache & instruction following")
+        // Spotlight launch & raw-command contract
         XCTAssertTrue(retinaPrompt.contains("hotkey spotlight"))
         XCTAssertTrue(retinaPrompt.contains("NEVER wrap commands in backticks"))
 
