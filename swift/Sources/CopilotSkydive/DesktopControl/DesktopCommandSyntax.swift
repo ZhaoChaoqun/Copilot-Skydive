@@ -356,8 +356,11 @@ public enum DesktopCommandSyntax {
             return cmd
 
         case .text:
-            // Avoid splitting ordinary English clauses after `:` or `;` (e.g. `"Checking: text field is empty."`).
-            guard !rest.isEmpty, boundary != .asciiClausePunctuation else {
+            // Restrict freeform `text` splitting strictly to explicit sentence-ending punctuation
+            // (`.cjkSentenceEnding` or `.asciiSentenceTerminator`) so bilingual prose like
+            // `"正在检查 text 输入框。"` or `"Checking: text field is empty."` is never falsely split.
+            guard !rest.isEmpty,
+                  boundary == .cjkSentenceEnding || boundary == .asciiSentenceTerminator else {
                 return nil
             }
             return cmd

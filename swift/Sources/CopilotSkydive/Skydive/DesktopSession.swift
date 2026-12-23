@@ -507,7 +507,6 @@ public final class DesktopSession {
     private var latestFrame: CapturedFrame?
     private var latestBackdropImage: CGImage?
     private var resolvedInkTextContrastByID: [UUID: (color: String?, backgroundColor: String?)] = [:]
-    private var resolvedNarrationUsesLightPillByRevision: [UInt64: Bool] = [:]
     internal private(set) var prewarmedFrame: CapturedFrame?
     private var currentTurnInputSource: String?
     private var pendingDisplayNotices: [String] = []
@@ -1272,7 +1271,6 @@ public final class DesktopSession {
         latestFrame = nil
         latestBackdropImage = nil
         resolvedInkTextContrastByID.removeAll()
-        resolvedNarrationUsesLightPillByRevision.removeAll()
         prewarmedFrame = nil
         currentTurnInputSource = nil
         lastCapturedGeometry = nil
@@ -1667,23 +1665,10 @@ public final class DesktopSession {
     }
 
     private func publishProseNarrationWithBackdropContrast(_ text: String, isStreaming: Bool) {
-        let nextRevision = state.streamingAnswerRevision &+ 1
-        let usesLightPill = resolveNarrationUsesLightPill(forRevision: nextRevision)
-        state.publishProseNarration(text, isStreaming: isStreaming, usesLightPill: usesLightPill)
-    }
-
-    private func resolveNarrationUsesLightPill(forRevision revision: UInt64) -> Bool {
-        if let cached = resolvedNarrationUsesLightPillByRevision[revision] {
-            return cached
-        }
         let usesLightPill = BackdropContrastResolver.resolveNarrationUsesLightPill(
             backdropImage: latestBackdropImage
         )
-        if resolvedNarrationUsesLightPillByRevision.count >= 64 {
-            resolvedNarrationUsesLightPillByRevision.removeAll(keepingCapacity: true)
-        }
-        resolvedNarrationUsesLightPillByRevision[revision] = usesLightPill
-        return usesLightPill
+        state.publishProseNarration(text, isStreaming: isStreaming, usesLightPill: usesLightPill)
     }
 
     private func applyVFSPatchBlock(_ patchText: String) {

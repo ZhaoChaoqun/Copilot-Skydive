@@ -679,6 +679,7 @@ final class NarrationCapsuleAutoDismissTests: XCTestCase {
             ("Clicking target: click left", "Clicking target:", .click, "click left"),
             ("Waiting briefly. sleep 250", "Waiting briefly.", .sleep, "sleep 250"),
             ("Typing query. text Notes", "Typing query.", .text, "text Notes"),
+            ("我先打开应用。text Notes", "我先打开应用。", .text, "text Notes"),
             ("现在输入：text Notes", "现在输入：", .text, "text Notes"),
             ("标注结果。ink text1 white 20 400,200:Done.", "标注结果。", .ink, "ink text1 white 20 400,200:Done."),
             ("Highlighting target. box 100,100,400,300 red id target", "Highlighting target.", .box, "box 100,100,400,300 red id target"),
@@ -719,6 +720,9 @@ final class NarrationCapsuleAutoDismissTests: XCTestCase {
             "Please click left.",
             "请稍等一下，我来检查。",
             "请点击按钮继续。",
+            "正在检查 text 输入框。",
+            "未找到 text 字段。",
+            "检查一下；text 输入框。",
         ]
 
         for line in normalProseLines {
@@ -872,6 +876,8 @@ final class NarrationCapsuleAutoDismissTests: XCTestCase {
     }
 
     func testNarrationCapsuleAppearanceAndBackdropContrastResolver() throws {
+        XCTAssertEqual(BackdropContrastResolver.narrationCapsuleNormalizedAnchor, CGPoint(x: 0.46, y: 0.82))
+
         let darkImg = try makeSolidBackdropImage(r: 0.0, g: 0.0, b: 0.0)
         let lightImg = try makeSolidBackdropImage(r: 1.0, g: 1.0, b: 1.0)
 
@@ -886,6 +892,31 @@ final class NarrationCapsuleAutoDismissTests: XCTestCase {
         XCTAssertFalse(
             BackdropContrastResolver.resolveNarrationUsesLightPill(backdropImage: nil),
             "Missing backdrop must default to dark (black) narration pill"
+        )
+
+        // Verify y=0.82...0.86 samples the dark window above a bright Dock strip at the bottom 10%
+        let width = 200
+        let height = 100
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        let ctx = try XCTUnwrap(CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo
+        ))
+        // CoreGraphics context origin is bottom-left: fill bottom 10% (y=0..<10 in CG = top-left y=0.90...1.00) white, rest black.
+        ctx.setFillColor(red: 0.0, green: 0.0, blue: 0.0, alpha: 1.0)
+        ctx.fill(CGRect(x: 0, y: 10, width: width, height: 90))
+        ctx.setFillColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 1.0)
+        ctx.fill(CGRect(x: 0, y: 0, width: width, height: 10))
+        let darkWindowWithLightDock = try XCTUnwrap(ctx.makeImage())
+        XCTAssertTrue(
+            BackdropContrastResolver.resolveNarrationUsesLightPill(backdropImage: darkWindowWithLightDock),
+            "Anchor at y=0.82 must sample the dark window above a bright bottom Dock strip"
         )
 
         let lightPill = NarrationCapsuleAppearance.resolve(usesLightPill: true)
