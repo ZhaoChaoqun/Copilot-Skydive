@@ -411,8 +411,15 @@ final class Issue2ContinuationAndPacingTests: XCTestCase {
         XCTAssertEqual(DesktopSession.interCommandSettleNs(previous: hotkeyCmd, next: textCmd), DesktopSession.uiTriggerTransitionSettleNs)
         XCTAssertEqual(DesktopSession.interCommandSettleNs(previous: clickCmd, next: pressCmd), DesktopSession.uiTriggerTransitionSettleNs)
 
-        // Consecutive keyboard commands (`press`/`text`) get 30ms pacing.
-        XCTAssertEqual(DesktopSession.interCommandSettleNs(previous: pressCmd, next: pressCmd), DesktopSession.keyboardPacingSettleNs)
+        // Consecutive rapid unmodified `press` commands are deduplicated to 0ms here because
+        // `DesktopInput.executePress` already enforces the single clean ~25ms/key cadence.
+        // Modified chords, special boundary keys (`return`/`tab`/`escape`), and `press <-> text`
+        // preserve the full 30ms keyboard pacing.
+        let modifiedPressCmd = SkydiveAppEvent.Command(kind: .press, keyToken: "cmd+c")
+        let returnPressCmd = SkydiveAppEvent.Command(kind: .press, keyToken: "return")
+        XCTAssertEqual(DesktopSession.interCommandSettleNs(previous: pressCmd, next: pressCmd), 0)
+        XCTAssertEqual(DesktopSession.interCommandSettleNs(previous: modifiedPressCmd, next: pressCmd), DesktopSession.keyboardPacingSettleNs)
+        XCTAssertEqual(DesktopSession.interCommandSettleNs(previous: returnPressCmd, next: pressCmd), DesktopSession.keyboardPacingSettleNs)
         XCTAssertEqual(DesktopSession.interCommandSettleNs(previous: pressCmd, next: textCmd), DesktopSession.keyboardPacingSettleNs)
         XCTAssertEqual(DesktopSession.interCommandSettleNs(previous: textCmd, next: pressCmd), DesktopSession.keyboardPacingSettleNs)
 

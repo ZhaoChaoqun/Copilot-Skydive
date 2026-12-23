@@ -133,6 +133,96 @@ public enum DesktopInput {
         public var errorDescription: String? { reason }
     }
 
+    /// Virtual key codes for UI-boundary keys (`return`/`enter`, `tab`, `escape`) that always
+    /// retain full safe pacing rather than rapid unmodified keystroke cadence.
+    public static let boundaryKeyCodes: Set<CGKeyCode> = [36, 48, 53]
+
+    /// Keystroke timing profile for `press` commands.
+    public struct PressPacing: Equatable, Sendable {
+        public let keyDownHoldUs: UInt32
+        public let postKeyUpSettleUs: UInt32
+        public let isRapidUnmodified: Bool
+
+        public init(
+            keyDownHoldUs: UInt32,
+            postKeyUpSettleUs: UInt32,
+            isRapidUnmodified: Bool
+        ) {
+            self.keyDownHoldUs = keyDownHoldUs
+            self.postKeyUpSettleUs = postKeyUpSettleUs
+            self.isRapidUnmodified = isRapidUnmodified
+        }
+
+        public var totalUs: UInt32 { keyDownHoldUs + postKeyUpSettleUs }
+        public var keyDownHoldNs: UInt64 { UInt64(keyDownHoldUs) * 1_000 }
+        public var postKeyUpSettleNs: UInt64 { UInt64(postKeyUpSettleUs) * 1_000 }
+        public var totalNs: UInt64 { UInt64(totalUs) * 1_000 }
+
+        /// Single clean OS-safe cadence (~25ms/key) for rapid unmodified single-key presses
+        /// (arrows, letters, digits, space, navigation keys) without double-sleeping in `DesktopSession`.
+        public static let rapidUnmodified = PressPacing(
+            keyDownHoldUs: 10_000,
+            postKeyUpSettleUs: 15_000,
+            isRapidUnmodified: true
+        )
+
+        /// Full safe cadence (~42ms) for modified chords (`cmd+...`, `ctrl+...`), standalone modifiers,
+        /// and UI-boundary keys (`return`/`enter`, `tab`, `escape`).
+        public static let standard = PressPacing(
+            keyDownHoldUs: 18_000,
+            postKeyUpSettleUs: 24_000,
+            isRapidUnmodified: false
+        )
+    }
+
+    /// Returns `true` when `chord` (with `activeModifierFlags`) is an unmodified single regular key
+    /// eligible for deduplicated rapid ~25ms/key cadence.
+    public static func isRapidUnmodifiedPress(
+        chord: DesktopText.ParsedChord,
+        activeModifierFlags: CGEventFlags = []
+    ) -> Bool {
+        guard chord.standaloneModifier == nil,
+              let key = chord.key,
+              !key.isModifier,
+              chord.modifierFlags.isEmpty,
+              activeModifierFlags.isEmpty,
+              !boundaryKeyCodes.contains(key.keyCode) else {
+            return false
+        }
+        return true
+    }
+
+    /// Returns `true` when `command` is a rapid unmodified `press` command eligible for deduplicated
+    /// ~25ms/key cadence and speculative micro-batch watchdog tracking.
+    public static func isRapidUnmodifiedPress(
+        _ command: SkydiveAppEvent.Command,
+        activeModifierFlags: CGEventFlags = []
+    ) -> Bool {
+        pressPacing(for: command, activeModifierFlags: activeModifierFlags).isRapidUnmodified
+    }
+
+    public static func pressPacing(
+        for chord: DesktopText.ParsedChord,
+        activeModifierFlags: CGEventFlags = []
+    ) -> PressPacing {
+        isRapidUnmodifiedPress(chord: chord, activeModifierFlags: activeModifierFlags)
+            ? .rapidUnmodified
+            : .standard
+    }
+
+    public static func pressPacing(
+        for command: SkydiveAppEvent.Command,
+        activeModifierFlags: CGEventFlags = []
+    ) -> PressPacing {
+        guard command.kind == .press,
+              let rawToken = command.keyToken,
+              !rawToken.isEmpty,
+              let chord = try? DesktopText.Layout.parseChord(rawToken) else {
+            return .standard
+        }
+        return pressPacing(for: chord, activeModifierFlags: activeModifierFlags)
+    }
+
     /// Guard checking held-input invariants strictly following original Skydive's `release`-first policy.
     public enum InputGuard {
         public static func ensureKeyNotHeld(keyCode: CGKeyCode, displayName: String, state: State) throws {
@@ -188,6 +278,7 @@ public final class CommandExecutor: @unchecked Sendable {
         public var checkSecureInput: (@Sendable () -> Bool)?
         public var nowMonotonicSeconds: (@Sendable () -> Double)?
         public var sleepAsync: (@Sendable (UInt64) async -> Void)?
+        public var pressPacingSleepAsync: (@Sendable (UInt64) async -> Void)?
 
         public init() {}
     }
@@ -543,21 +634,77 @@ public final class CommandExecutor: @unchecked Sendable {
             )
         }
 
+        let pacing = DesktopInput.pressPacing(for: chord, activeModifierFlags: currentState.activeModifierFlags)
         let effectiveFlags = chord.modifierFlags.union(currentState.activeModifierFlags)
         let postEvents = lock.withLock { settings.postEvents }
+        let injectedSleep: (@Sendable (UInt64) async -> Void)? = delegates.pressPacingSleepAsync ?? (postEvents ? delegates.sleepAsync : nil)
+
+        if let asyncSleep = injectedSleep {
+            if let standalone = chord.standaloneModifier {
+                let downResult = await VirtualInput.performOffMain { () -> Result<Void, DesktopControlError> in
+                    do {
+                        try VirtualInput.postKey(keyCode: standalone.keyCode, down: true, flags: effectiveFlags, isModifierFlagsChanged: true, postEvents: postEvents)
+                        return .success(())
+                    } catch let err as DesktopControlError {
+                        return .failure(err)
+                    } catch {
+                        return .failure(.executionFailed(error.localizedDescription))
+                    }
+                }
+                try downResult.get()
+                await asyncSleep(pacing.keyDownHoldNs)
+                let upResult = await VirtualInput.performOffMain { () -> Result<Void, DesktopControlError> in
+                    do {
+                        try VirtualInput.postKey(keyCode: standalone.keyCode, down: false, flags: currentState.activeModifierFlags, isModifierFlagsChanged: true, postEvents: postEvents)
+                        return .success(())
+                    } catch let err as DesktopControlError {
+                        return .failure(err)
+                    } catch {
+                        return .failure(.executionFailed(error.localizedDescription))
+                    }
+                }
+                try upResult.get()
+            } else if let key = chord.key {
+                let downResult = await VirtualInput.performOffMain { () -> Result<Void, DesktopControlError> in
+                    do {
+                        try VirtualInput.postKey(keyCode: key.keyCode, down: true, flags: effectiveFlags, postEvents: postEvents)
+                        return .success(())
+                    } catch let err as DesktopControlError {
+                        return .failure(err)
+                    } catch {
+                        return .failure(.executionFailed(error.localizedDescription))
+                    }
+                }
+                try downResult.get()
+                await asyncSleep(pacing.keyDownHoldNs)
+                let upResult = await VirtualInput.performOffMain { () -> Result<Void, DesktopControlError> in
+                    do {
+                        try VirtualInput.postKey(keyCode: key.keyCode, down: false, flags: effectiveFlags, postEvents: postEvents)
+                        return .success(())
+                    } catch let err as DesktopControlError {
+                        return .failure(err)
+                    } catch {
+                        return .failure(.executionFailed(error.localizedDescription))
+                    }
+                }
+                try upResult.get()
+            }
+            await asyncSleep(pacing.postKeyUpSettleNs)
+            return DesktopInput.CompletedCommand(command: command, summary: "Pressed \(rawToken).")
+        }
 
         let result = await VirtualInput.performOffMain { () -> Result<Void, DesktopControlError> in
             do {
                 if let standalone = chord.standaloneModifier {
                     try VirtualInput.postKey(keyCode: standalone.keyCode, down: true, flags: effectiveFlags, isModifierFlagsChanged: true, postEvents: postEvents)
-                    if postEvents { usleep(18_000) }
+                    if postEvents { usleep(pacing.keyDownHoldUs) }
                     try VirtualInput.postKey(keyCode: standalone.keyCode, down: false, flags: currentState.activeModifierFlags, isModifierFlagsChanged: true, postEvents: postEvents)
                 } else if let key = chord.key {
                     try VirtualInput.postKey(keyCode: key.keyCode, down: true, flags: effectiveFlags, postEvents: postEvents)
-                    if postEvents { usleep(18_000) }
+                    if postEvents { usleep(pacing.keyDownHoldUs) }
                     try VirtualInput.postKey(keyCode: key.keyCode, down: false, flags: effectiveFlags, postEvents: postEvents)
                 }
-                if postEvents { usleep(24_000) }
+                if postEvents { usleep(pacing.postKeyUpSettleUs) }
                 return .success(())
             } catch let err as DesktopControlError {
                 return .failure(err)
