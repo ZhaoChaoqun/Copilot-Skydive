@@ -1083,12 +1083,12 @@ private struct ComposerRootView: View {
         case .composing:
             composingCapsuleView(palette: palette)
                 .transition(.scale(scale: 0.96, anchor: .top).combined(with: .opacity))
-        case .listeningOrb:
-            activeCrystalOrbView(orbState: .listening, isMuted: isMutedOrb)
-                .transition(.scale(scale: 0.86, anchor: .top).combined(with: .opacity))
-        case .workingOrb:
-            activeCrystalOrbView(orbState: .working, isMuted: false)
-                .transition(.scale(scale: 0.90, anchor: .top).combined(with: .opacity))
+        case .listeningOrb, .workingOrb:
+            activeCrystalOrbView(
+                orbState: mode == .workingOrb ? .working : .listening,
+                isMuted: mode == .listeningOrb ? isMutedOrb : false
+            )
+            .transition(.scale(scale: 0.88, anchor: .top).combined(with: .opacity))
         }
     }
 

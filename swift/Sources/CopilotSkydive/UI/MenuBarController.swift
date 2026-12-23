@@ -149,7 +149,7 @@ public final class MenuBarController: NSObject {
         menu.addItem(composerItem)
 
         let interruptItem = NSMenuItem(
-            title: "中断当前任务 (Esc)",
+            title: "中断当前任务 (双击 Esc)",
             action: #selector(handleInterrupt),
             keyEquivalent: ""
         )
