@@ -50,6 +50,12 @@ private final class StubSpeechActivityDetector: SpeechActivityDetector, @uncheck
     }
 }
 
+private final class StubAcousticTurnPredictor: AcousticTurnPredictor, @unchecked Sendable {
+    func predictEndOfTurn(pcm24kMono: [Int16]) -> Double? {
+        0.95
+    }
+}
+
 private final class SyncEventBox: @unchecked Sendable {
     private let lock = NSLock()
     private var events: [AzureTranscriptionEvent] = []
@@ -401,6 +407,205 @@ final class SileroVADAndIdleDormancyTests: XCTestCase {
         try? await Task.sleep(nanoseconds: 180_000_000)
         let state = await client.currentHandshakeState()
         XCTAssertEqual(state, .ready)
+    }
+
+    // MARK: - 5. Accurate VAD Telemetry Tagging (Silero VAD vs Energy Fallback)
+
+    func testActiveVADModeTagAccuracyAcrossSileroSmartTurnAndFallbackModes() async {
+        XCTAssertEqual(
+            AzureTranscriptionClient.resolveVADTag(turnDetectionMode: .clientEnergyVAD, hasSpeechDetector: true, hasTurnPredictor: false),
+            "silero_vad"
+        )
+        XCTAssertEqual(
+            AzureTranscriptionClient.resolveVADTag(turnDetectionMode: .clientEnergyVAD, hasSpeechDetector: true, hasTurnPredictor: true),
+            "silero_vad+smart_turn"
+        )
+        XCTAssertEqual(
+            AzureTranscriptionClient.resolveVADTag(turnDetectionMode: .clientEnergyVAD, hasSpeechDetector: false, hasTurnPredictor: false),
+            "client_energy"
+        )
+        XCTAssertEqual(
+            AzureTranscriptionClient.resolveVADTag(turnDetectionMode: .clientEnergyVAD, hasSpeechDetector: false, hasTurnPredictor: true),
+            "client_energy+smart_turn"
+        )
+        XCTAssertEqual(
+            AzureTranscriptionClient.resolveVADTag(turnDetectionMode: .serverVAD(type: "azure_semantic_vad", silenceDurationMs: 200), hasSpeechDetector: true, hasTurnPredictor: false),
+            "azure_semantic_vad"
+        )
+        XCTAssertEqual(
+            AzureTranscriptionClient.resolveVADTag(turnDetectionMode: .manualCommit, hasSpeechDetector: true, hasTurnPredictor: true),
+            "manual"
+        )
+
+        let sileroOnly = AzureTranscriptionClient(
+            config: EnvConfig(values: [:]),
+            configuration: AzureTranscriptionConfiguration(turnDetectionMode: .clientEnergyVAD),
+            outboundSenderOverride: { _ in },
+            useDefaultTurnPredictor: false,
+            speechDetector: StubSpeechActivityDetector(probabilities: [])
+        )
+        let sileroOnlyEnabled = await sileroOnly.sileroVADEnabled()
+        let sileroOnlySmartTurn = await sileroOnly.smartTurnEnabled()
+        let sileroOnlyTag = await sileroOnly.activeVADMode()
+        XCTAssertTrue(sileroOnlyEnabled)
+        XCTAssertFalse(sileroOnlySmartTurn)
+        XCTAssertEqual(sileroOnlyTag, "silero_vad")
+
+        let sileroAndSmartTurn = AzureTranscriptionClient(
+            config: EnvConfig(values: [:]),
+            configuration: AzureTranscriptionConfiguration(turnDetectionMode: .clientEnergyVAD),
+            outboundSenderOverride: { _ in },
+            turnPredictor: StubAcousticTurnPredictor(),
+            speechDetector: StubSpeechActivityDetector(probabilities: [])
+        )
+        let sileroSmartTurnTag = await sileroAndSmartTurn.activeVADMode()
+        XCTAssertEqual(sileroSmartTurnTag, "silero_vad+smart_turn")
+
+        let energyFallback = AzureTranscriptionClient(
+            config: EnvConfig(values: [:]),
+            configuration: AzureTranscriptionConfiguration(turnDetectionMode: .clientEnergyVAD),
+            outboundSenderOverride: { _ in },
+            useDefaultTurnPredictor: false,
+            useDefaultSpeechDetector: false
+        )
+        let fallbackSileroEnabled = await energyFallback.sileroVADEnabled()
+        let fallbackTag = await energyFallback.activeVADMode()
+        XCTAssertFalse(fallbackSileroEnabled)
+        XCTAssertEqual(fallbackTag, "client_energy")
+
+        let serverVADWithStandbySilero = AzureTranscriptionClient(
+            config: EnvConfig(values: [:]),
+            configuration: AzureTranscriptionConfiguration(
+                rawModel: "azure-speech-streaming",
+                turnDetectionMode: .serverVAD(type: "azure_semantic_vad", silenceDurationMs: 200)
+            ),
+            outboundSenderOverride: { _ in },
+            speechDetector: StubSpeechActivityDetector(probabilities: [])
+        )
+        let serverVADTag = await serverVADWithStandbySilero.activeVADMode()
+        XCTAssertEqual(serverVADTag, "azure_semantic_vad")
+    }
+
+    func testTranscriptionConnectedTelemetryReportsSileroVADAndEnergyFallbackAccurately() async throws {
+        try await assertTranscriptionConnectedVADTag(
+            envValues: [
+                "AZURE_OPENAI_ENDPOINT": "https://demo-vad.cognitiveservices.azure.com",
+                "AZURE_OPENAI_API_KEY": "mock-key"
+            ],
+            speechDetector: StubSpeechActivityDetector(probabilities: []),
+            turnPredictor: nil,
+            expectedVAD: "silero_vad",
+            expectedModel: "mai-transcribe-2-streaming"
+        )
+
+        try await assertTranscriptionConnectedVADTag(
+            envValues: [
+                "AZURE_OPENAI_ENDPOINT": "https://demo-vad.cognitiveservices.azure.com",
+                "AZURE_OPENAI_API_KEY": "mock-key"
+            ],
+            speechDetector: StubSpeechActivityDetector(probabilities: []),
+            turnPredictor: StubAcousticTurnPredictor(),
+            expectedVAD: "silero_vad+smart_turn",
+            expectedModel: "mai-transcribe-2-streaming"
+        )
+
+        try await assertTranscriptionConnectedVADTag(
+            envValues: [
+                "AZURE_OPENAI_ENDPOINT": "https://demo-vad.cognitiveservices.azure.com",
+                "AZURE_OPENAI_API_KEY": "mock-key"
+            ],
+            speechDetector: nil,
+            turnPredictor: nil,
+            expectedVAD: "client_energy",
+            expectedModel: "mai-transcribe-2-streaming"
+        )
+
+        try await assertTranscriptionConnectedVADTag(
+            envValues: [
+                "AZURE_OPENAI_ENDPOINT": "https://demo-vad.cognitiveservices.azure.com",
+                "AZURE_OPENAI_API_KEY": "mock-key",
+                "SKYDIVE_VOICE_PIPELINE": "azure_semantic_vad"
+            ],
+            speechDetector: StubSpeechActivityDetector(probabilities: []),
+            turnPredictor: nil,
+            expectedVAD: "azure_semantic_vad",
+            expectedModel: "azure-speech-streaming"
+        )
+    }
+
+    private func assertTranscriptionConnectedVADTag(
+        envValues: [String: String],
+        speechDetector: (any SpeechActivityDetector)?,
+        turnPredictor: (any AcousticTurnPredictor)?,
+        expectedVAD: String,
+        expectedModel: String
+    ) async throws {
+        let eventsURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("skydive-vad-telemetry-\(UUID().uuidString).jsonl")
+        defer { try? FileManager.default.removeItem(at: eventsURL) }
+
+        let env = EnvConfig(values: envValues)
+        let telemetry = TelemetryLogger(
+            config: env,
+            enabledOverride: true,
+            keepTextOverride: true,
+            saveScreenshotsOverride: false,
+            eventsFileURL: eventsURL
+        )
+        let txClient = AzureTranscriptionClient(
+            config: env,
+            configuration: TerraVoiceDirectTransport.makeTranscriptionConfiguration(config: env),
+            outboundSenderOverride: { _ in },
+            turnPredictor: turnPredictor,
+            useDefaultTurnPredictor: false,
+            speechDetector: speechDetector,
+            useDefaultSpeechDetector: false,
+            telemetry: telemetry
+        )
+        let responsesClient = TerraResponsesClient(
+            config: env,
+            telemetry: telemetry,
+            headersProviderOverride: { ["api-key": "mock-key"] },
+            streamExecutorOverride: { _ in
+                let stream = AsyncThrowingStream<Data, Error> { $0.finish() }
+                return TerraHTTPStreamResponse(statusCode: 200, chunks: stream)
+            }
+        )
+        let transport = TerraVoiceDirectTransport(
+            config: env,
+            telemetry: telemetry,
+            transcriptionClient: txClient,
+            responsesClient: responsesClient
+        )
+
+        await transport.setEventHandler { _ in }
+        await txClient.handleServerEventJSON(#"{"type":"session.created","session":{"id":"sess_vad"}}"#)
+        await txClient.handleServerEventJSON(#"{"type":"session.updated","session":{"id":"sess_vad"}}"#)
+
+        // Allow childEventPumpTask to process the bridged `.connected` event and flush telemetry
+        for _ in 0..<25 {
+            if await transport.isVoiceTranscriptionConnected() { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        telemetry.flush()
+
+        let raw = try String(contentsOf: eventsURL, encoding: .utf8)
+        let records: [[String: Any]] = raw
+            .split(separator: "\n")
+            .compactMap { line in
+                guard let data = line.data(using: .utf8),
+                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+                return obj
+            }
+
+        let connectedEvent = try XCTUnwrap(
+            records.first(where: { ($0["name"] as? String) == "transcription.connected" }),
+            "Expected transcription.connected telemetry event for vad=\(expectedVAD)"
+        )
+        XCTAssertEqual(connectedEvent["vad"] as? String, expectedVAD)
+        XCTAssertEqual(connectedEvent["model"] as? String, expectedModel)
+
+        await transport.disconnect()
     }
 
     // MARK: - Helper
