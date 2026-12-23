@@ -505,7 +505,9 @@ public final class DesktopSession {
     }
 
     private var latestFrame: CapturedFrame?
+    private var latestBackdropImage: CGImage?
     internal private(set) var prewarmedFrame: CapturedFrame?
+    private var currentTurnInputSource: String?
     private var pendingDisplayNotices: [String] = []
     private var lastObservedDisplayTopology: [DisplayTopologyEntry]?
     private var cursorSpeedCancellable: AnyCancellable?
@@ -1215,11 +1217,13 @@ public final class DesktopSession {
 
         activeTurnTaskID &+= 1
         let taskID = activeTurnTaskID
+        currentTurnInputSource = source
         let prewarmed = speechOnset?.prewarmedFrame ?? (source == "voice" ? prewarmedFrame : nil)
         activeTurnTask = Task { @MainActor [weak self] in
             guard let self else { return }
             await self.runUserTurn(
                 promptText: trimmed,
+                source: source,
                 epoch: epoch,
                 taskID: taskID,
                 prewarmedFrame: prewarmed
@@ -1252,7 +1256,9 @@ public final class DesktopSession {
             )
         }
         latestFrame = nil
+        latestBackdropImage = nil
         prewarmedFrame = nil
+        currentTurnInputSource = nil
         lastCapturedGeometry = nil
         lastFullScreenGeometry = nil
         if let direct = realtime as? TerraVoiceDirectTransport {
@@ -1298,6 +1304,11 @@ public final class DesktopSession {
             updateCoordinateSpace(from: frame)
         }
         return frame
+    }
+
+    /// Injects or clears the latest captured frame (and its backdrop image) for deterministic unit tests.
+    public func setLatestFrameForTesting(_ frame: CapturedFrame?) {
+        setLatestFrame(frame)
     }
 
     /// Builds a compact description of currently visible annotations & canvases.
@@ -1346,6 +1357,7 @@ public final class DesktopSession {
 
     private func runUserTurn(
         promptText: String,
+        source: String,
         epoch: UInt64,
         taskID: UInt64,
         prewarmedFrame: CapturedFrame? = nil
@@ -1393,7 +1405,11 @@ public final class DesktopSession {
                 )?.lastPathComponent
             }
 
-            let tier2Header = buildTier2TurnHeader(confirmedCommands: [], errorDiagnostics: [])
+            let tier2Header = buildTier2TurnHeader(
+                confirmedCommands: [],
+                errorDiagnostics: [],
+                inputSource: source
+            )
             let combinedUserMessage = """
             \(tier2Header)
 
@@ -2357,7 +2373,8 @@ public final class DesktopSession {
 
         let header = buildTier2TurnHeader(
             confirmedCommands: replyState.confirmedSummaries,
-            errorDiagnostics: replyState.errorDiagnostics
+            errorDiagnostics: replyState.errorDiagnostics,
+            inputSource: currentTurnInputSource
         )
 
         replyState.reset()
@@ -2429,7 +2446,8 @@ public final class DesktopSession {
 
     private func buildTier2TurnHeader(
         confirmedCommands: [String],
-        errorDiagnostics: [String]
+        errorDiagnostics: [String],
+        inputSource: String? = nil
     ) -> String {
         let now = Date()
         let dateFormatter = DateFormatter()
@@ -2488,7 +2506,8 @@ public final class DesktopSession {
             pictureHeight: pictureH,
             displayPointsPerPixel: pointsPerPixel,
             composerPictureRect: composerPictureRect,
-            multiDisplaySummary: multiDisplaySummary
+            multiDisplaySummary: multiDisplaySummary,
+            inputSource: inputSource
         )
 
         var header = SkydiveSystemPrompt.buildTurnHeader(turnState)
@@ -2654,7 +2673,7 @@ public final class DesktopSession {
                     activeAppPID: frame.activeAppPID,
                     windowFrame: frame.windowFrame
                 )
-                setLatestFrame(compositeFrame)
+                setLatestFrame(compositeFrame, backdropImage: frame.cgImage)
                 return compositeFrame
             }
         } else {
@@ -2717,8 +2736,9 @@ public final class DesktopSession {
         return notices.joined(separator: " ")
     }
 
-    private func setLatestFrame(_ frame: CapturedFrame?) {
+    private func setLatestFrame(_ frame: CapturedFrame?, backdropImage: CGImage? = nil) {
         latestFrame = frame
+        latestBackdropImage = backdropImage ?? frame?.cgImage
         lastCapturedGeometry = frame?.geometry
         lastFullScreenGeometry = frame?.geometry
     }
@@ -2946,6 +2966,7 @@ public final class DesktopSession {
 
                 case .label:
                     if let p = d.rect?.origin ?? d.points.first, let txt = d.text {
+                        let ptScale = Self.pictureToPointScale(in: space)
                         let normX: Double
                         let normY: Double
                         if let cid = canvasID?.lowercased(),
@@ -2957,13 +2978,17 @@ public final class DesktopSession {
                             normX = min(1.0, max(0.0, Double(p.x / picW)))
                             normY = min(1.0, max(0.0, Double(p.y / picH)))
                         }
+                        let resolvedSize: String? = d.textStyle.map { ts in
+                            let pts = ts.styleName == nil ? (ts.fontSize * ptScale) : ts.fontSize
+                            return String(Int(pts.rounded()))
+                        }
                         state.upsertFloatingLabel(
                             id: d.id,
                             text: txt,
                             x: normX,
                             y: normY,
                             color: d.textStyle?.colorName ?? d.strokeColor,
-                            size: d.textStyle.map { String(Int($0.fontSize.rounded())) },
+                            size: resolvedSize,
                             style: d.textStyle?.styleName,
                             fontName: d.textStyle?.fontName,
                             emphasized: d.textStyle?.emphasized,
@@ -3002,8 +3027,14 @@ public final class DesktopSession {
         }
     }
 
+    private static func pictureToPointScale(in space: DisplayCoordinateSpace) -> CGFloat {
+        let raw = CGFloat((space.scaleX + space.scaleY) * 0.5)
+        return (raw.isFinite && raw > 0.1) ? raw : 1.0
+    }
+
     private func syncInkLayerToAppState() {
         let space = commandExecutor.coordinateSpace
+        let ptScale = Self.pictureToPointScale(in: space)
         let picW = CGFloat(max(1, space.frameWidth))
         let picH = CGFloat(max(1, space.frameHeight))
         let activeCanvases = canvasWindows.listCanvases()
@@ -3074,18 +3105,27 @@ public final class DesktopSession {
                 normX = min(1.0, max(0.0, Double(entry.anchor.x / picW)))
                 normY = min(1.0, max(0.0, Double(entry.anchor.y / picH)))
             }
+            let resolvedContrast = BackdropContrastResolver.resolvePillContrast(
+                entryColor: entry.color,
+                entryBackgroundColor: entry.backgroundColor,
+                backgroundEnabled: entry.backgroundEnabled,
+                explicitBackground: entry.explicitBackground,
+                targetCanvasPresent: targetCanvas != nil,
+                backdropImage: latestBackdropImage,
+                normalizedAnchor: CGPoint(x: normX, y: normY)
+            )
             state.upsertFloatingLabel(
                 id: idKey,
                 text: entry.text,
                 x: normX,
                 y: normY,
-                color: entry.color,
-                size: entry.fontSize.map { String(Int($0.rounded())) },
+                color: resolvedContrast.color,
+                size: entry.fontSize.map { String(Int(($0 * ptScale).rounded())) },
                 style: nil,
                 fontName: nil,
                 emphasized: nil,
                 backing: entry.backgroundEnabled ? .dark : .off,
-                backgroundColor: entry.backgroundColor,
+                backgroundColor: resolvedContrast.backgroundColor,
                 anchorTopLeft: true,
                 canvasID: targetCanvas?.id,
                 displayID: (targetCanvas == nil && activeDisplayID != 0) ? activeDisplayID : nil
