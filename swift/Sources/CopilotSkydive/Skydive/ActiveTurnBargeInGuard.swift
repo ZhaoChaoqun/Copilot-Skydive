@@ -93,7 +93,8 @@ public struct ActiveTurnBargeInGuard: Sendable, Equatable {
     private static let exactControlCommands: Set<String> = [
         // Chinese control / barge-in commands
         "停", "停停", "停停停", "停下", "停一下", "停住", "停止", "别动", "不要动",
-        "别发", "别点", "不要发", "不要点", "取消", "算了", "算了吧",
+        "别发", "别发了", "别点", "别点了", "不要", "不要了", "不要发", "不要发了", "不要点", "不要点了",
+        "取消", "算了", "算了吧", "不用了",
         "等一下", "等等", "等会", "等会儿", "暂停", "换", "换个", "换一个",
         "快点", "慢点", "更快", "更慢",
         "重来", "撤回", "撤销",
@@ -101,6 +102,79 @@ public struct ActiveTurnBargeInGuard: Sendable, Equatable {
         "stop", "cancel", "wait", "pause", "abort", "faster", "slower",
         "dont", "holdon", "nevermind", "undo"
     ]
+
+    private static let exactCancelCommands: Set<String> = [
+        // Chinese explicit stop / cancel / abort utterances (excludes speed/direction commands)
+        "停", "停停", "停停停", "停下", "停一下", "停住", "停止", "别动", "不要动",
+        "别发", "别发了", "别点", "别点了", "不要", "不要了", "不要发", "不要发了",
+        "不要点", "不要点了", "不要做", "不要执行", "取消", "取消吧", "算了", "算了吧",
+        "暂停", "撤回", "撤销", "不用", "不用了",
+        // English explicit stop / cancel / abort utterances
+        "stop", "cancel", "abort", "nevermind", "dont", "donot", "pause", "undo", "forgetit"
+    ]
+
+    private static let shortCancelPrefixesZH: [String] = [
+        "停止", "停下", "停一", "停停", "停住", "停别", "停不要",
+        "别动", "不要动", "别发", "别点", "不要发", "不要点", "不要继续",
+        "取消", "算了", "暂停", "不用了"
+    ]
+
+    private static let shortCancelFirstWordsEN: Set<String> = [
+        "stop", "cancel", "abort", "pause"
+    ]
+
+    private static let cancelNegatedActionVerbsEN: Set<String> = [
+        "send", "click", "do", "run", "type", "press", "submit", "post",
+        "delete", "touch", "move", "open", "execute", "continue"
+    ]
+
+    /// Returns `true` when `transcript` is an explicit stop/cancel/abort utterance so any pending
+    /// un-acted voice fragments are discarded rather than executed after the user cancelled.
+    /// Does NOT match pacing/speed (`"慢一点"`, `"快点"`, `"faster"`, `"slower"`, `"不要太快"`,
+    /// `"don't go so fast"`) or directional commands (`"上"`, `"下"`, `"up"`, `"down"`).
+    public static func isExplicitCancelOrStopUtterance(_ transcript: String) -> Bool {
+        let segments = normalizedSegments(from: transcript)
+        guard !segments.isEmpty else { return false }
+        return matchesAfterStrippingInterjections(segments: segments) { compact, spaceJoined, curSegments in
+            matchesCancelCore(compact: compact, spaceJoined: spaceJoined, segments: curSegments)
+        }
+    }
+
+    private static func matchesCancelCore(
+        compact: String,
+        spaceJoined: String,
+        segments: [String]
+    ) -> Bool {
+        if exactCancelCommands.contains(compact) || exactCancelCommands.contains(spaceJoined) {
+            return true
+        }
+        if compact.count <= 10 {
+            if segments.first == "停" && compact.count <= 8 {
+                return true
+            }
+            for prefix in shortCancelPrefixesZH where compact.hasPrefix(prefix) {
+                return true
+            }
+        }
+        if segments.count <= 4, let first = segments.first {
+            if shortCancelFirstWordsEN.contains(first) {
+                return true
+            }
+            if first == "dont", segments.count >= 2, cancelNegatedActionVerbsEN.contains(segments[1]) {
+                return true
+            }
+            if segments.count >= 2 {
+                let pair = (segments[0], segments[1])
+                if pair == ("never", "mind") || pair == ("forget", "it") {
+                    return true
+                }
+                if pair == ("do", "not"), segments.count >= 3, cancelNegatedActionVerbsEN.contains(segments[2]) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
 
     private static let shortControlPrefixesZH: [String] = [
         "停止", "停下", "停一", "停停", "停住", "停别", "停不要",
@@ -110,7 +184,7 @@ public struct ActiveTurnBargeInGuard: Sendable, Equatable {
     ]
 
     private static let shortControlFirstWordsEN: Set<String> = [
-        "stop", "cancel", "abort", "pause", "wait", "dont"
+        "stop", "cancel", "abort", "pause", "wait"
     ]
 
     private static let leadingInterjectionPrefixesZH: [String] = [
@@ -157,18 +231,17 @@ public struct ActiveTurnBargeInGuard: Sendable, Equatable {
             .filter { !$0.isEmpty }
     }
 
-    private static func isExplicitControlCommand(
-        compact: String,
-        spaceJoined: String,
-        segments: [String]
+    private static func matchesAfterStrippingInterjections(
+        segments: [String],
+        matcher: (_ compact: String, _ spaceJoined: String, _ segments: [String]) -> Bool
     ) -> Bool {
-        if matchesControlCore(compact: compact, spaceJoined: spaceJoined, segments: segments) {
+        var curSegments = segments
+        var curCompact = segments.joined()
+        if matcher(curCompact, segments.joined(separator: " "), curSegments) {
             return true
         }
         // Strip up to two leading single filler/interjection prefixes (e.g. "先停一下", "oh, please stop")
         // while never stripping an utterance down to empty.
-        var curSegments = segments
-        var curCompact = compact
         for _ in 0..<2 {
             var stripped = false
             if curSegments.count > 1, let first = curSegments.first, leadingInterjectionWordsEN.contains(first) {
@@ -190,15 +263,23 @@ public struct ActiveTurnBargeInGuard: Sendable, Equatable {
                 }
             }
             guard stripped else { break }
-            if matchesControlCore(
-                compact: curCompact,
-                spaceJoined: curSegments.joined(separator: " "),
-                segments: curSegments
-            ) {
+            if matcher(curCompact, curSegments.joined(separator: " "), curSegments) {
                 return true
             }
         }
         return false
+    }
+
+    private static func isExplicitControlCommand(
+        compact: String,
+        spaceJoined: String,
+        segments: [String]
+    ) -> Bool {
+        _ = (compact, spaceJoined)
+        return matchesAfterStrippingInterjections(segments: segments) { curCompact, curSpaceJoined, curSegments in
+            matchesControlCore(compact: curCompact, spaceJoined: curSpaceJoined, segments: curSegments)
+                || matchesCancelCore(compact: curCompact, spaceJoined: curSpaceJoined, segments: curSegments)
+        }
     }
 
     private static func matchesControlCore(
@@ -264,5 +345,90 @@ public struct ActiveTurnBargeInGuard: Sendable, Equatable {
             }
         }
         return dp[chars.count]
+    }
+}
+
+/// Captures bounded un-acted voice fragments from in-flight turns silently interrupted before
+/// executing any command (e.g. rapid consecutive spoken utterances during TTFT), so they can be
+/// coalesced into the next voice turn in layered format instead of silently disappearing.
+public struct UnactedVoiceFragment: Equatable, Sendable {
+    public let text: String
+    public let capturedAt: CFAbsoluteTime
+
+    public init(text: String, capturedAt: CFAbsoluteTime) {
+        self.text = text
+        self.capturedAt = capturedAt
+    }
+}
+
+public struct UnactedVoiceFragmentBuffer: Equatable, Sendable {
+    public static let defaultMaxFragments: Int = 4
+    public static let defaultMaxWindowSeconds: TimeInterval = 10.0
+
+    public let maxFragments: Int
+    public let maxWindowSeconds: TimeInterval
+    public private(set) var entries: [UnactedVoiceFragment] = []
+
+    public init(
+        maxFragments: Int = UnactedVoiceFragmentBuffer.defaultMaxFragments,
+        maxWindowSeconds: TimeInterval = UnactedVoiceFragmentBuffer.defaultMaxWindowSeconds
+    ) {
+        self.maxFragments = max(1, maxFragments)
+        self.maxWindowSeconds = max(0.0, maxWindowSeconds)
+    }
+
+    public var isEmpty: Bool { entries.isEmpty }
+    public var count: Int { entries.count }
+
+    public mutating func pruneExpired(now: CFAbsoluteTime) {
+        entries.removeAll { entry in
+            (now - entry.capturedAt) > maxWindowSeconds
+        }
+    }
+
+    public mutating func record(
+        fragment rawText: String,
+        at timestamp: CFAbsoluteTime,
+        now: CFAbsoluteTime
+    ) {
+        pruneExpired(now: now)
+        let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        guard !ActiveTurnBargeInGuard.isExplicitCancelOrStopUtterance(trimmed) else { return }
+        guard (now - timestamp) <= maxWindowSeconds else { return }
+        entries.append(UnactedVoiceFragment(text: trimmed, capturedAt: timestamp))
+        if entries.count > maxFragments {
+            entries.removeFirst(entries.count - maxFragments)
+        }
+    }
+
+    public mutating func composePrompt(
+        latestVoice rawLatest: String,
+        now: CFAbsoluteTime
+    ) -> (prompt: String, coalescedCount: Int, discardedCount: Int) {
+        pruneExpired(now: now)
+        let latest = rawLatest.trimmingCharacters(in: .whitespacesAndNewlines)
+        if ActiveTurnBargeInGuard.isExplicitCancelOrStopUtterance(latest) {
+            let discarded = entries.count
+            entries.removeAll()
+            return (latest, 0, discarded)
+        }
+        guard !entries.isEmpty else {
+            return (latest, 0, 0)
+        }
+        let earlier = entries.map(\.text).joined(separator: " | ")
+        let prompt = "[Earlier unexecuted voice]: \(earlier)\n[Latest voice]: \(latest)"
+        return (prompt, entries.count, 0)
+    }
+
+    public mutating func clear() {
+        entries.removeAll()
+    }
+
+    @discardableResult
+    public mutating func clearAndCount() -> Int {
+        let count = entries.count
+        entries.removeAll()
+        return count
     }
 }

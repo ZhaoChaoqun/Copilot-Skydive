@@ -536,4 +536,133 @@ final class InkCanvasAndComposerFixesTests: XCTestCase {
         XCTAssertEqual(controller.panelFrame.midX, initialMidX, accuracy: 0.5)
         XCTAssertEqual(controller.panelFrame.maxY, initialMaxY, accuracy: 0.5)
     }
+
+    // MARK: - Fix 4: Tolerate Redundant Color/Size Tokens on `ink pen up`
+
+    @MainActor
+    func testInkPenUpToleratesRedundantColorAndSizeTokensWhileRejectingInvalidSyntax() async throws {
+        // 1. Parsing tolerance for redundant color/size tokens on pen up.
+        let withColorAndSize = try DesktopCommandSyntax.parseCommandLine(
+            "ink pen up blue 5 800,250",
+            pictureBounds: pictureBounds
+        )
+        XCTAssertEqual(withColorAndSize.kind, .ink)
+        XCTAssertEqual(withColorAndSize.ink?.tool, .pen)
+        XCTAssertEqual(withColorAndSize.ink?.gesture, .up)
+        XCTAssertEqual(withColorAndSize.ink?.points, [SkydiveAppEvent.Point(x: 800, y: 250)])
+
+        let withColorOnly = try DesktopCommandSyntax.parseCommandLine(
+            "ink pen up red 800,250",
+            pictureBounds: pictureBounds
+        )
+        XCTAssertEqual(withColorOnly.ink?.gesture, .up)
+        XCTAssertEqual(withColorOnly.ink?.points, [SkydiveAppEvent.Point(x: 800, y: 250)])
+
+        let withSizeOnly = try DesktopCommandSyntax.parseCommandLine(
+            "ink pen up 5 800,250",
+            pictureBounds: pictureBounds
+        )
+        XCTAssertEqual(withSizeOnly.ink?.gesture, .up)
+        XCTAssertEqual(withSizeOnly.ink?.points, [SkydiveAppEvent.Point(x: 800, y: 250)])
+
+        let withAttrsNoPoint = try DesktopCommandSyntax.parseCommandLine(
+            "ink pen up blue 5",
+            pictureBounds: pictureBounds
+        )
+        XCTAssertEqual(withAttrsNoPoint.ink?.gesture, .up)
+        XCTAssertTrue(withAttrsNoPoint.ink?.points.isEmpty ?? false)
+
+        let bareUp = try DesktopCommandSyntax.parseCommandLine("ink pen up", pictureBounds: pictureBounds)
+        XCTAssertEqual(bareUp.ink?.gesture, .up)
+        XCTAssertTrue(bareUp.ink?.points.isEmpty ?? false)
+
+        let pointOnlyUp = try DesktopCommandSyntax.parseCommandLine("ink pen up 800,250", pictureBounds: pictureBounds)
+        XCTAssertEqual(pointOnlyUp.ink?.gesture, .up)
+        XCTAssertEqual(pointOnlyUp.ink?.points, [SkydiveAppEvent.Point(x: 800, y: 250)])
+
+        let pen2Up = try DesktopCommandSyntax.parseCommandLine("ink pen2 up #ff0000 3.5 800,250", pictureBounds: pictureBounds)
+        XCTAssertEqual(pen2Up.ink?.tool, .pen2)
+        XCTAssertEqual(pen2Up.ink?.gesture, .up)
+        XCTAssertEqual(pen2Up.ink?.points, [SkydiveAppEvent.Point(x: 800, y: 250)])
+
+        // 2. Invalid tokens, multiple points, negative/zero size, attributes after points, duplicate attributes, and eraser color must fail.
+        for badLine in [
+            "ink pen up 300,200 400,200",
+            "ink pen up blue 5 300,200 400,200",
+            "ink pen up notacolor 800,250",
+            "ink pen up blue -5 800,250",
+            "ink pen up blue 0 800,250",
+            "ink pen up 800,250 blue",
+            "ink pen up blue red 800,250",
+            "ink pen up 5 6 800,250",
+            "ink eraser up red 800,250"
+        ] {
+            XCTAssertThrowsError(
+                try DesktopCommandSyntax.parseCommandLine(badLine, pictureBounds: pictureBounds),
+                "Expected invalidUpSyntax for '\(badLine)'"
+            ) { error in
+                XCTAssertEqual(error as? DesktopControlError, .invalidUpSyntax)
+            }
+        }
+
+        // Out-of-bounds `ink pen up` defers bounds check to execution layer so command batch aborts atomically
+        // rather than letting trailing commands execute with the pen stuck down.
+        let oobUp = try DesktopCommandSyntax.parseCommandLine("ink pen up 2000,20", pictureBounds: pictureBounds)
+        XCTAssertEqual(oobUp.ink?.gesture, .up)
+        XCTAssertEqual(oobUp.ink?.points, [SkydiveAppEvent.Point(x: 2000, y: 20)])
+
+        let pressedAfterOOB = SharedLockedBox<[String]>([])
+        let (oobState, cleanupOOB) = try makeIsolatedState()
+        defer { cleanupOOB() }
+        let oobFrame = try makeDisplayFrame()
+        let oobEnv = DesktopEnvironment(
+            captureFrame: { _ in oobFrame },
+            pressKeysAction: { key, _ in
+                pressedAfterOOB.mutate { $0.append(key) }
+                return true
+            },
+            postActionSleep: { _ in }
+        )
+        let oobSession = DesktopSession(
+            state: oobState,
+            config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"]),
+            telemetry: TelemetryLogger(enabledOverride: false),
+            environment: oobEnv
+        )
+        oobSession.commandExecutor.updateCoordinateSpace(DisplayCoordinateSpace(geometry: oobFrame.geometry))
+        oobSession.drawingOverlay.pictureSize = CGSize(width: 1280, height: 720)
+        oobSession.inkLayer.pictureSize = CGSize(width: 1280, height: 720)
+        oobSession.dispatchEventForTesting(.responseCreated)
+        oobSession.dispatchEventForTesting(.assistantTextDelta("ink pen down blue 5 500,250\nink pen up 2000,20\npress enter\nstop\n"))
+        oobSession.dispatchEventForTesting(.responseDone)
+        let oobDone = await waitUntil(timeoutSeconds: 2.0) { @MainActor in !oobSession.isCommandRunnerActive }
+        XCTAssertTrue(oobDone)
+        XCTAssertTrue(
+            pressedAfterOOB.value.isEmpty,
+            "Out-of-bounds ink pen up must abort batch at execution time so trailing 'press enter' never fires"
+        )
+
+        // `ink bg up` remains strictly zero-argument.
+        XCTAssertThrowsError(try DesktopCommandSyntax.parseCommandLine("ink bg up 800,250", pictureBounds: pictureBounds)) { error in
+            XCTAssertEqual(error as? DesktopControlError, .bgUpTakesNoArguments)
+        }
+
+        // 3. End-to-end stroke lifecycle: pen lifts cleanly so subsequent `ink pen down` never fails with stuck tool.
+        let (_, session, cleanup) = try makeSession()
+        defer { cleanup() }
+        let reply = """
+        ink pen down blue 5 500,250
+        ink pen up blue 5 800,250
+        ink pen down red 4 100,100
+        ink pen up 200,200
+        """
+        let commands = parseCommandsFromReply(reply)
+        XCTAssertEqual(commands.count, 4)
+        for cmd in commands {
+            _ = try await session.executeCommandForTesting(cmd)
+        }
+        XCTAssertEqual(session.inkLayer.strokes.count, 2)
+        XCTAssertEqual(session.inkLayer.strokes[0].points, [CGPoint(x: 500, y: 250), CGPoint(x: 800, y: 250)])
+        XCTAssertEqual(session.inkLayer.strokes[1].points, [CGPoint(x: 100, y: 100), CGPoint(x: 200, y: 200)])
+    }
 }

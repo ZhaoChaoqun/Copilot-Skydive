@@ -195,7 +195,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             text: command.text,
             hotkeyName: command.hotkeyName,
             durationMs: command.durationMs,
-            waitTimestamp: command.waitTimestamp,
+            hardSleep: command.hardSleep,
             ink: command.ink,
             canvasOperation: command.canvasOperation,
             taskID: command.taskID
@@ -436,10 +436,10 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         XCTAssertEqual(emittedCounts, [2, 3, 4])
     }
 
-    // MARK: - 4. All 32 Canonical Commands Parity (`reply` Line vs `appAction` JSON)
+    // MARK: - 4. All 31 Canonical Commands Parity (`reply` Line vs `appAction` JSON)
 
-    func testAll32CanonicalCommandsParityBetweenReplyLineAndAppActionJSON() throws {
-        XCTAssertEqual(SkydiveAppEvent.Command.Kind.allCases.count, 32)
+    func testAll31CanonicalCommandsParityBetweenReplyLineAndAppActionJSON() throws {
+        XCTAssertEqual(SkydiveAppEvent.Command.Kind.allCases.count, 31)
         let bounds = DesktopCommandSyntax.PictureBounds(width: 1280, height: 720)
 
         let cases: [(kind: SkydiveAppEvent.Command.Kind, line: String, json: String)] = [
@@ -456,9 +456,8 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             (.text, "text Hello Skydive!", #"{"command":"text","text":"Hello Skydive!"}"#),
             (.hotkey, "hotkey mission_control", #"{"command":"hotkey","name":"mission_control"}"#),
 
-            // Timing / Review / Control (7)
+            // Timing / Review / Control (6)
             (.sleep, "sleep 250", #"{"command":"sleep","ms":250}"#),
-            (.wait, "wait 120.5", #"{"command":"wait","timestamp":120.5}"#),
             (.confirm, "confirm 2000 500,300", #"{"command":"confirm","ms":2000,"point":{"x":500,"y":300}}"#),
             (.confirmCancel, "confirm.cancel", #"{"command":"confirm.cancel"}"#),
             (.inspect, "inspect", #"{"command":"inspect"}"#),
@@ -488,8 +487,14 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             (.taskFinish, "task.finish task_1", #"{"command":"task.finish","task_id":"task_1"}"#)
         ]
 
-        XCTAssertEqual(cases.count, 32)
+        XCTAssertEqual(cases.count, 31)
         XCTAssertEqual(Set(cases.map(\.kind)), Set(SkydiveAppEvent.Command.Kind.allCases))
+
+        // Hard sleep parity between reply line and appAction JSON.
+        let hardLineCmd = try DesktopCommandSyntax.parseCommandLine("sleep 1000 hard", pictureBounds: bounds)
+        let hardJSONCmd = try DesktopCommandSyntax.parseAppActionJSON(Data(#"{"command":"sleep","ms":1000,"hard":true}"#.utf8), pictureBounds: bounds)
+        XCTAssertEqual(strippingRawLine(hardLineCmd), strippingRawLine(hardJSONCmd))
+        XCTAssertTrue(hardLineCmd.hardSleep)
 
         for entry in cases {
             let lineCmd = try DesktopCommandSyntax.parseCommandLine(entry.line, pictureBounds: bounds)

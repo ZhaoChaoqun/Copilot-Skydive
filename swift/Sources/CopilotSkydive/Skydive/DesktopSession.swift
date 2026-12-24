@@ -217,11 +217,21 @@ public final class DesktopSession {
     /// Optional test hook intercepting the final `commandExecutor.execute(_:)` dispatch so tests
     /// exercising `postEvents == true` validation never emit real OS mouse/keyboard events.
     internal var executeCommandOverrideForTesting: ((SkydiveAppEvent.Command) async throws -> DesktopInput.CompletedCommand)?
+    /// Optional test hook supplying deterministic Spotlight WindowServer snapshots (for macOS 27.3
+    /// `com.apple.campo` pre-hotkey/post-hotkey Guard 2 verification without disturbing `env.isSpotlightVisible` tests).
+    internal var spotlightWindowSnapshotProvider: (@Sendable () -> SpotlightWindowSnapshot?)?
+    /// Clock provider for deterministic testing of voice-fragment coalescing expiry windows.
+    internal var nowProvider: () -> CFAbsoluteTime = { CFAbsoluteTimeGetCurrent() }
 
     internal let config: EnvConfig
     private let auth: AuthProvider
     internal let realtime: RealtimeTransport
     internal let env: DesktopEnvironment
+    private nonisolated let telemetryStorageLock = NSLock()
+    private nonisolated(unsafe) var _telemetryStorage: TelemetryLogger
+    private nonisolated func currentTelemetry() -> TelemetryLogger {
+        telemetryStorageLock.withLock { _telemetryStorage }
+    }
     /// Maximum LLM turns per user request (`0` = unlimited).
     private let maxContinuationTurns: Int
     /// Safety cap on atomic commands executed within a single LLM response batch.
@@ -247,6 +257,9 @@ public final class DesktopSession {
     private var activeTurnExternalActionDescriptions: [String] = []
     internal private(set) var lastInterruptedActionSummary: String?
     private var currentTurnInputSource: String?
+    internal private(set) var unactedVoiceBuffer = UnactedVoiceFragmentBuffer()
+    private var activeTurnRawVoicePrompt: String?
+    private var activeTurnStartedAt: CFAbsoluteTime?
     internal var pendingDisplayNotices: [String] = []
     internal var pendingMemoryUpdateNotices: [String] = []
     internal var unconsolidatedTrajectories: [MemoryTrajectoryRecord] = []
@@ -254,6 +267,7 @@ public final class DesktopSession {
     private var activeTurnFrontmostApps: [String] = []
     private var activeTurnExecutedMemoryCommands: [MemoryExecutedCommand] = []
     private var activeTurnAppliedLongTermMemoryPatch = false
+    private var activeTurnAppliedAnyVFSPatch = false
     private var memoryConsolidationTask: Task<Void, Never>?
     private var memoryConsolidationTaskID: UInt64 = 0
     private var consolidationRetryCount: Int = 0
@@ -367,6 +381,7 @@ public final class DesktopSession {
         var hadPointerCommandInBatch = false
         var abortedBatchOnError = false
         var awaitingSpotlightVerification = false
+        var preHotkeySpotlightSnapshot: SpotlightWindowSnapshot? = nil
         var rapidPressBurstWatchdog = RapidPressBurstWatchdog()
         var consecutiveRapidPressCount: Int = 0
         var rapidPressRunInitialPID: pid_t = 0
@@ -383,8 +398,10 @@ public final class DesktopSession {
         var loggedFirstCommandDispatch = false
         var rawAssistantText = ""
 
-        mutating func reset() {
+        mutating func reset(preserveSpotlightVerification: Bool = false) {
             let bounds = parser.pictureBounds
+            let savedAwaitingSpotlight = preserveSpotlightVerification ? awaitingSpotlightVerification : false
+            let savedPreHotkeySnapshot = preserveSpotlightVerification ? preHotkeySpotlightSnapshot : nil
             parser = DesktopCommandSyntax.ReplyStreamParser(pictureBounds: bounds)
             proseLines.removeAll()
             visualReplyTexts.removeAll()
@@ -398,7 +415,8 @@ public final class DesktopSession {
             lastExecutedCommandAt = nil
             hadPointerCommandInBatch = false
             abortedBatchOnError = false
-            awaitingSpotlightVerification = false
+            awaitingSpotlightVerification = savedAwaitingSpotlight
+            preHotkeySpotlightSnapshot = savedPreHotkeySnapshot
             rapidPressBurstWatchdog.reset()
             consecutiveRapidPressCount = 0
             rapidPressRunInitialPID = 0
@@ -502,6 +520,7 @@ public final class DesktopSession {
         let auth = AuthProvider(config: config)
         self.auth = auth
         self.telemetry = telemetry
+        self._telemetryStorage = telemetry
         self.actionGate = actionGate
         let resolvedVFS: VFSMemoryStore
         if let providedVFS = vfsMemory {
@@ -807,18 +826,65 @@ public final class DesktopSession {
             )
         }
 
+        let coordinator = self.epochCoordinator
+        let initialTelemetry = self.telemetry
         if let sleepOverride = env.postActionSleep {
             delegates.sleepAsync = sleepOverride
             delegates.pressPacingSleepAsync = sleepOverride
+            delegates.sleepWithModeAsync = { [weak self] nanoseconds, hard in
+                let expectedEpoch = coordinator.currentEpoch
+                let requestedMs = Double(nanoseconds) / 1_000_000.0
+                let effectiveHard = hard || requestedMs < EarlyExitWaitDetector.activationThresholdMs
+                let start = CFAbsoluteTimeGetCurrent()
+                if nanoseconds > 0 {
+                    await sleepOverride(nanoseconds)
+                }
+                let actualMs = max(0.0, (CFAbsoluteTimeGetCurrent() - start) * 1000.0)
+                let cancelled = Task.isCancelled || coordinator.currentEpoch != expectedEpoch
+                let outcome = SleepExecutionOutcome(
+                    requestedMs: requestedMs,
+                    actualMs: actualMs,
+                    requestedHard: hard,
+                    effectiveHard: effectiveHard,
+                    earlyExited: false,
+                    exitReason: cancelled ? .cancelled : .completed
+                )
+                let logger = self?.currentTelemetry() ?? initialTelemetry
+                logger.logEvent("sleep.executed", fields: outcome.telemetryFields)
+            }
         } else {
-            let coordinator = self.epochCoordinator
+            let streamThumbOverride = env.streamThumbnail
+            let frontmostProviderOverride = env.frontmostAppProvider
+            let frontmostOverride = env.frontmostApp
             delegates.sleepAsync = { nanoseconds in
                 let expectedEpoch = coordinator.currentEpoch
-                await Self.performAdaptiveSleep(
+                _ = await Self.performAdaptiveSleep(
                     nanoseconds: nanoseconds,
+                    hard: false,
                     expectedEpoch: expectedEpoch,
                     coordinator: coordinator
                 )
+            }
+            delegates.sleepWithModeAsync = { [weak self] nanoseconds, hard in
+                let expectedEpoch = coordinator.currentEpoch
+                let pidProvider: (@Sendable () async -> pid_t?)?
+                if let f = frontmostProviderOverride {
+                    pidProvider = { f().pid }
+                } else if let f = frontmostOverride {
+                    pidProvider = { f().pid }
+                } else {
+                    pidProvider = nil
+                }
+                let outcome = await Self.performAdaptiveSleep(
+                    nanoseconds: nanoseconds,
+                    hard: hard,
+                    expectedEpoch: expectedEpoch,
+                    coordinator: coordinator,
+                    frontmostPIDProvider: pidProvider,
+                    streamThumbnailProvider: streamThumbOverride
+                )
+                let logger = self?.currentTelemetry() ?? initialTelemetry
+                logger.logEvent("sleep.executed", fields: outcome.telemetryFields)
             }
             delegates.pressPacingSleepAsync = nil
         }
@@ -965,6 +1031,9 @@ public final class DesktopSession {
             await transport.stopVoiceTranscription()
         }
         clearDesktopInkTexts()
+        unactedVoiceBuffer.clear()
+        activeTurnRawVoicePrompt = nil
+        activeTurnStartedAt = nil
         if hasActiveTurn {
             recordActiveTurnTrajectoryIfNonEmpty(interrupted: true)
         } else {
@@ -983,6 +1052,12 @@ public final class DesktopSession {
 
     public func interrupt() {
         let wasActive = hasActiveTurn
+        unactedVoiceBuffer.clear()
+        activeTurnRawVoicePrompt = nil
+        activeTurnStartedAt = nil
+        activeTurnAppliedAnyVFSPatch = false
+        replyState.awaitingSpotlightVerification = false
+        replyState.preHotkeySpotlightSnapshot = nil
         if wasActive {
             recordActiveTurnTrajectoryIfNonEmpty(interrupted: true)
         }
@@ -1033,9 +1108,61 @@ public final class DesktopSession {
         let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
 
+        let now = nowProvider()
+        let previousWasUnactedVoiceTurn =
+            hasActiveTurn
+            && currentTurnInputSource == "voice"
+            && !activeTurnExecutedExternalAction
+            && replyState.patchSummaries.isEmpty
+            && !activeTurnAppliedLongTermMemoryPatch
+            && !activeTurnAppliedAnyVFSPatch
+            && pendingVFSPatchTasks.isEmpty
+        let previousRawVoicePrompt = activeTurnRawVoicePrompt
+        let previousTurnStartedAt = activeTurnStartedAt
+
         state.onReleaseFocus?()
-        let invalidatedPrewarmedFrame = interruptActiveTurnSilently()
+        let invalidatedPrewarmedFrame = interruptActiveTurnSilently(
+            skipTrajectoryRecord: previousWasUnactedVoiceTurn
+        )
         let epoch = bumpTurnEpoch()
+
+        let effectivePrompt: String
+        if source == "voice" {
+            if ActiveTurnBargeInGuard.isExplicitCancelOrStopUtterance(trimmed) {
+                let discardedBuffered = unactedVoiceBuffer.clearAndCount()
+                let totalDiscarded = discardedBuffered + (previousWasUnactedVoiceTurn ? 1 : 0)
+                if totalDiscarded > 0 {
+                    telemetry.logEvent("voice.unacted_discarded", fields: [
+                        "reason": "explicit_cancel",
+                        "discarded_count": totalDiscarded,
+                    ])
+                }
+                effectivePrompt = trimmed
+            } else {
+                if previousWasUnactedVoiceTurn, let prevPrompt = previousRawVoicePrompt {
+                    unactedVoiceBuffer.record(
+                        fragment: prevPrompt,
+                        at: previousTurnStartedAt ?? now,
+                        now: now
+                    )
+                } else {
+                    unactedVoiceBuffer.clear()
+                }
+                let composed = unactedVoiceBuffer.composePrompt(latestVoice: trimmed, now: now)
+                effectivePrompt = composed.prompt
+                if composed.coalescedCount > 0 {
+                    telemetry.logEvent("voice.unacted_coalesced", fields: [
+                        "fragment_count": composed.coalescedCount,
+                    ])
+                }
+            }
+            activeTurnRawVoicePrompt = trimmed
+        } else {
+            unactedVoiceBuffer.clear()
+            activeTurnRawVoicePrompt = nil
+            effectivePrompt = trimmed
+        }
+        activeTurnStartedAt = now
 
         state.lastError = nil
         state.streamingAnswer = ""
@@ -1055,7 +1182,7 @@ public final class DesktopSession {
         latestAssistantReply = ""
         replyState.reset()
         PhysicalInputMonitor.shared.reset()
-        let allowDock = ActionGate.targetsSystemChrome(trimmed)
+        let allowDock = ActionGate.targetsSystemChrome(effectivePrompt)
         dockPolicyLock.withLock { allowSystemChromeClicksForTurn = allowDock }
 
         let targetApp: AppIdentity
@@ -1065,12 +1192,13 @@ public final class DesktopSession {
             targetApp = currentFrontmostIdentity()
         }
         turnDefaultTargetApp = targetApp
-        activeTurnUserPrompt = trimmed
+        activeTurnUserPrompt = effectivePrompt
         activeTurnFrontmostApps = targetApp.name.isEmpty ? [] : [targetApp.name]
         activeTurnExecutedMemoryCommands.removeAll()
         activeTurnAppliedLongTermMemoryPatch = false
+        activeTurnAppliedAnyVFSPatch = false
 
-        telemetry.newTurn(source: source, prompt: trimmed, frontmostApp: targetApp.name)
+        telemetry.newTurn(source: source, prompt: effectivePrompt, frontmostApp: targetApp.name)
         telemetry.logUserInput(source: source, text: trimmed, isFinal: true)
 
         activeTurnTaskID &+= 1
@@ -1082,7 +1210,7 @@ public final class DesktopSession {
         activeTurnTask = Task { @MainActor [weak self] in
             guard let self else { return }
             await self.runUserTurn(
-                promptText: trimmed,
+                promptText: effectivePrompt,
                 source: source,
                 epoch: epoch,
                 taskID: taskID,
@@ -1093,6 +1221,7 @@ public final class DesktopSession {
 
     public func setTelemetry(_ logger: TelemetryLogger) {
         self.telemetry = logger
+        self.telemetryStorageLock.withLock { self._telemetryStorage = logger }
     }
 
     public func resetForNextEvalCase() async {
@@ -1125,11 +1254,17 @@ public final class DesktopSession {
         activeTurnExternalActionDescriptions.removeAll()
         lastInterruptedActionSummary = nil
         currentTurnInputSource = nil
+        unactedVoiceBuffer.clear()
+        activeTurnRawVoicePrompt = nil
+        activeTurnStartedAt = nil
         pendingMemoryUpdateNotices.removeAll()
         activeTurnUserPrompt = ""
         activeTurnFrontmostApps.removeAll()
         activeTurnExecutedMemoryCommands.removeAll()
         activeTurnAppliedLongTermMemoryPatch = false
+        activeTurnAppliedAnyVFSPatch = false
+        replyState.awaitingSpotlightVerification = false
+        replyState.preHotkeySpotlightSnapshot = nil
         cancelMemoryConsolidation(clearBufferedTrajectories: true)
         lastCapturedGeometry = nil
         lastFullScreenGeometry = nil
@@ -1205,10 +1340,18 @@ public final class DesktopSession {
     }
 
     @discardableResult
-    private func interruptActiveTurnSilently() -> Bool {
+    private func interruptActiveTurnSilently(skipTrajectoryRecord: Bool = false) -> Bool {
         let wasActive = hasActiveTurn
         if wasActive {
-            recordActiveTurnTrajectoryIfNonEmpty(interrupted: true)
+            if skipTrajectoryRecord {
+                activeTurnUserPrompt = ""
+                activeTurnFrontmostApps.removeAll()
+                activeTurnExecutedMemoryCommands.removeAll()
+                activeTurnAppliedLongTermMemoryPatch = false
+                activeTurnAppliedAnyVFSPatch = false
+            } else {
+                recordActiveTurnTrajectoryIfNonEmpty(interrupted: true)
+            }
         }
         let invalidatedPrewarmedFrame = handleInterruptedExternalActionsIfNeeded()
         activeTurnTask?.cancel()
@@ -1471,7 +1614,7 @@ public final class DesktopSession {
 
         case .responseCreated:
             responseInFlight = true
-            replyState.reset()
+            replyState.reset(preserveSpotlightVerification: true)
             if let sentAt = turnPromptSentAt {
                 lastRoundTripSeconds = max(0, CFAbsoluteTimeGetCurrent() - sentAt)
             }
@@ -1488,7 +1631,7 @@ public final class DesktopSession {
                     let firstTokenMs = max(0, (CFAbsoluteTimeGetCurrent() - sentAt) * 1000.0)
                     telemetry.logProtocolTiming(
                         stage: "first_token",
-                        commandProtocol: "skydive_32",
+                        commandProtocol: "skydive_31",
                         latencyMs: firstTokenMs,
                         schemaPromptChars: lastSyncedSystemPromptChars
                     )
@@ -1585,6 +1728,7 @@ public final class DesktopSession {
 
     @discardableResult
     private func applyVFSPatchBlock(_ patchText: String) -> Task<Void, Never> {
+        unactedVoiceBuffer.clear()
         let store = vfsMemory
         let epoch = turnEpoch
         let patchTaskID = UUID()
@@ -1602,6 +1746,7 @@ public final class DesktopSession {
                 await self.refreshMemoryStateFromStore()
                 self.telemetry.logEvent("vfs_patch_applied", fields: ["summary": summary.description])
                 guard epoch == self.turnEpoch else { return }
+                self.activeTurnAppliedAnyVFSPatch = true
                 if summary.mutatedLongTermMemory {
                     self.activeTurnAppliedLongTermMemoryPatch = true
                 }
@@ -1701,7 +1846,7 @@ public final class DesktopSession {
                     let dispatchMs = max(0, (CFAbsoluteTimeGetCurrent() - sentAt) * 1000.0)
                     telemetry.logProtocolTiming(
                         stage: "first_command_dispatch",
-                        commandProtocol: "skydive_32",
+                        commandProtocol: "skydive_31",
                         latencyMs: dispatchMs,
                         schemaPromptChars: lastSyncedSystemPromptChars,
                         tool: cmd.kind.rawValue
@@ -1712,10 +1857,18 @@ public final class DesktopSession {
             let argsJSON = encodeCommandSummaryJSON(cmd)
             let isExternalOSAction = Self.externalOSActionCommands.contains(cmd.kind)
             var recordedExternalActionIndex: Int? = nil
+            let isSpotlightHotkey = (cmd.kind == .hotkey && cmd.hotkeyName.flatMap(SymbolicHotKey.parse) == .spotlight)
+            var preHotkeySpotlightSnapshot: SpotlightWindowSnapshot? = nil
 
             do {
                 if Self.observationRequiringCommands.contains(cmd.kind) && cmd.kind != .confirm && cmd.kind != .confirmCancel {
                     try appSession.ensureNoPendingReview()
+                }
+                if isSpotlightHotkey && shouldVerifySpotlightFocus() && env.isSpotlightVisible == nil {
+                    let snapshotProvider = spotlightWindowSnapshotProvider ?? {
+                        Self.visibleSpotlightWindowSnapshotLive()
+                    }
+                    preHotkeySpotlightSnapshot = snapshotProvider()
                 }
                 if isExternalOSAction {
                     activeTurnExecutedExternalAction = true
@@ -1724,8 +1877,12 @@ public final class DesktopSession {
                 }
                 let completed = try await executeSingleCommand(cmd)
                 guard !Task.isCancelled, epoch == turnEpoch else { return }
-                if cmd.kind == .hotkey && cmd.hotkeyName.flatMap(SymbolicHotKey.parse) == .spotlight {
+                if isExternalOSAction {
+                    unactedVoiceBuffer.clear()
+                }
+                if isSpotlightHotkey {
                     replyState.awaitingSpotlightVerification = true
+                    replyState.preHotkeySpotlightSnapshot = preHotkeySpotlightSnapshot
                 }
                 let durationMs = (CFAbsoluteTimeGetCurrent() - startTime) * 1000.0
                 replyState.lastExecutedCommand = cmd
@@ -2124,14 +2281,13 @@ public final class DesktopSession {
             maxCount: batchScreenshotLimit
         )
         let lastExecuted = replyState.executedCommands.last
-        let needsPostWaitFreshFrame = (lastExecuted == .sleep || lastExecuted == .wait)
+        let needsPostWaitFreshFrame = (lastExecuted == .sleep)
             && replyState.batchScreenshots.last?.commandKind != lastExecuted
         if attachments.isEmpty || needsPostWaitFreshFrame {
             let needsPostActionSettle =
                 !replyState.abortedBatchOnError
                 && replyState.executedCommands.contains(where: { Self.observationRequiringCommands.contains($0) })
                 && lastExecuted != .sleep
-                && lastExecuted != .wait
                 && lastExecuted != .inspect
                 && lastExecuted != .canvasList
             if needsPostActionSettle {
@@ -2168,7 +2324,7 @@ public final class DesktopSession {
             inputSource: currentTurnInputSource
         )
 
-        replyState.reset()
+        replyState.reset(preserveSpotlightVerification: true)
         turnPromptSentAt = CFAbsoluteTimeGetCurrent()
         responseInFlight = true
         state.phase = .thinking
@@ -2191,6 +2347,12 @@ public final class DesktopSession {
         responseInFlight = false
         activeTurnExecutedExternalAction = false
         activeTurnExternalActionDescriptions.removeAll()
+        unactedVoiceBuffer.clear()
+        activeTurnRawVoicePrompt = nil
+        activeTurnStartedAt = nil
+        activeTurnAppliedAnyVFSPatch = false
+        replyState.awaitingSpotlightVerification = false
+        replyState.preHotkeySpotlightSnapshot = nil
         state.isStreamingAnswer = false
         state.agentCursorVisible = false
         state.phase = state.isVoiceActive ? (state.isMuted ? .muted : .listening) : .idle
@@ -2237,6 +2399,7 @@ public final class DesktopSession {
         activeTurnFrontmostApps.removeAll()
         activeTurnExecutedMemoryCommands.removeAll()
         activeTurnAppliedLongTermMemoryPatch = false
+        activeTurnAppliedAnyVFSPatch = false
     }
 
     private static func isRetryableConsolidationSkipReason(_ skipReason: String?) -> Bool {
@@ -2308,10 +2471,24 @@ public final class DesktopSession {
         if hasActiveTurn {
             recordActiveTurnTrajectoryIfNonEmpty(interrupted: true)
         }
+        bumpTurnEpoch()
+        activeTurnTask?.cancel()
+        activeTurnTask = nil
+        commandRunnerTask?.cancel()
+        commandRunnerTask = nil
+        finalizeResponseTask?.cancel()
+        finalizeResponseTask = nil
+        pendingCommands.removeAll()
         hasActiveTurn = false
         responseInFlight = false
         activeTurnExecutedExternalAction = false
         activeTurnExternalActionDescriptions.removeAll()
+        unactedVoiceBuffer.clear()
+        activeTurnRawVoicePrompt = nil
+        activeTurnStartedAt = nil
+        activeTurnAppliedAnyVFSPatch = false
+        replyState.awaitingSpotlightVerification = false
+        replyState.preHotkeySpotlightSnapshot = nil
         state.isStreamingAnswer = false
         _ = commandExecutor.releaseAllHeldInputs()
         state.agentCursorVisible = false
