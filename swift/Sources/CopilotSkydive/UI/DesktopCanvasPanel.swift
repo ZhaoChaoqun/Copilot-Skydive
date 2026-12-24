@@ -536,11 +536,7 @@ public final class DesktopCanvasPanelController {
                         canvasID: boardID,
                         geometry: localGeo,
                         onClear: { [weak self] in
-                            guard let self else { return }
-                            let ids = Set(self.state.shapes(forCanvas: boardID).map(\.id))
-                            self.state.removeShapes(ids: ids)
-                            self.state.clearFloatingLabels(canvasID: boardID)
-                            self.state.clearGlassPlatters(canvasID: boardID)
+                            self?.state.clearFloatingCanvasContents(id: boardID)
                         },
                         onClose: { [weak self] in
                             _ = self?.state.closeFloatingCanvas(id: boardID)

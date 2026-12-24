@@ -230,6 +230,9 @@ public final class AppState: ObservableObject {
     public var onShapeGroupDismissed: ((Set<String>) -> Void)?
     public var onGlassPlatterDismissed: ((_ platterID: String, _ removedLabelIDs: [String]) -> Void)?
     public var onGlassPlatterMoved: ((_ platterID: String, _ newScreenRect: CGRect, _ movedLabels: [(id: String, x: Double, y: Double)]) -> Void)?
+    public var onFloatingCanvasCleared: ((String) -> Void)?
+    public var onFloatingCanvasClosed: ((String) -> Void)?
+    public var onFloatingCanvasMoved: ((_ canvasID: String, _ newScreenRect: CGRect) -> Void)?
     public var onMemoryStoreMutated: ((_ notices: [String]) -> Void)?
     public var onMemoryCleared: (() -> Void)?
     public var onOpenNotes: (() -> Void)?
@@ -857,6 +860,14 @@ public final class AppState: ObservableObject {
         var updated = floatingCanvases[idx]
         updated.screenRect = rect
         floatingCanvases[idx] = updated
+        onFloatingCanvasMoved?(normalizedID, rect)
+    }
+
+    public func clearFloatingCanvasContents(id rawID: String) {
+        let normalizedID = rawID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !normalizedID.isEmpty else { return }
+        clearCanvasContents(canvasID: normalizedID)
+        onFloatingCanvasCleared?(normalizedID)
     }
 
     private func clearCanvasContents(canvasID: String) {
@@ -868,19 +879,28 @@ public final class AppState: ObservableObject {
     }
 
     @discardableResult
-    public func closeFloatingCanvas(id rawID: String? = nil) -> Int {
+    public func closeFloatingCanvas(id rawID: String? = nil, notifyCanonical: Bool = true) -> Int {
         let trimmed = rawID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
         if trimmed.isEmpty || trimmed == "all" {
-            let count = floatingCanvases.count
-            for board in floatingCanvases {
+            let boards = floatingCanvases
+            let count = boards.count
+            for board in boards {
                 clearCanvasContents(canvasID: board.id)
             }
             floatingCanvases.removeAll()
+            if notifyCanonical {
+                for board in boards {
+                    onFloatingCanvasClosed?(board.id)
+                }
+            }
             return count
         }
         guard let idx = floatingCanvases.firstIndex(where: { $0.id == trimmed }) else { return 0 }
         let removed = floatingCanvases.remove(at: idx)
         clearCanvasContents(canvasID: removed.id)
+        if notifyCanonical {
+            onFloatingCanvasClosed?(removed.id)
+        }
         return 1
     }
 
@@ -938,7 +958,7 @@ public final class AppState: ObservableObject {
         clearShapes()
         clearFloatingLabels()
         clearGlassPlatters()
-        _ = closeFloatingCanvas(id: "all")
+        _ = closeFloatingCanvas(id: "all", notifyCanonical: false)
         clearHighlights()
         clickRipples.removeAll()
         isPeekingDisplay = false

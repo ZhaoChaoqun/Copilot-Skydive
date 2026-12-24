@@ -507,8 +507,12 @@ public final class DesktopSession {
         var dismissedAnnotationInTurn = false
         var stoppedByControlCommand = false
         var hungUpByControlCommand = false
+        var terminationQueued = false
         var hasTerminatedByControlCommand: Bool {
             stoppedByControlCommand || hungUpByControlCommand
+        }
+        var isLockedAgainstFurtherStreamItems: Bool {
+            hasTerminatedByControlCommand || terminationQueued
         }
         var patchBufferLines: [String] = []
         var insidePatchBlock = false
@@ -549,6 +553,7 @@ public final class DesktopSession {
             dismissedAnnotationInTurn = false
             stoppedByControlCommand = false
             hungUpByControlCommand = false
+            terminationQueued = false
             patchBufferLines.removeAll()
             insidePatchBlock = false
             patchSummaries.removeAll()
@@ -1391,6 +1396,7 @@ public final class DesktopSession {
         replyState.dismissedStreamingText1 = false
         replyState.streamedPartialProse = nil
         cancelAllStreamingInkTexts()
+        inkLayer.cancelActiveTools()
         resetTurnLatencyMilestones()
         clearPendingVoiceTranscriptionHUD(cancelAwaitingFinal: !wasActive)
         _ = commandExecutor.releaseAllHeldInputs()
@@ -2937,7 +2943,7 @@ public final class DesktopSession {
     }
 
     private func canStreamInkText1PreviewNow() -> Bool {
-        guard !replyState.abortedBatchOnError, !replyState.hasTerminatedByControlCommand else { return false }
+        guard !replyState.abortedBatchOnError, !replyState.isLockedAgainstFurtherStreamItems else { return false }
         if let kind = replyState.executingCommandKind {
             if kind == .ink || kind == .annotationsClear || kind == .canvas || kind == .stop || kind == .hangup || Self.observationRequiringCommands.contains(kind) {
                 return false
@@ -2955,7 +2961,7 @@ public final class DesktopSession {
     private func updatePartialLineStreamingPreview() {
         guard !replyState.insidePatchBlock,
               !replyState.abortedBatchOnError,
-              !replyState.hasTerminatedByControlCommand else { return }
+              !replyState.isLockedAgainstFurtherStreamItems else { return }
         switch replyState.parser.currentPartialPreview() {
         case .none:
             return
@@ -3066,7 +3072,7 @@ public final class DesktopSession {
         for item in items {
             switch item {
             case .proseLine(let line):
-                if replyState.hasTerminatedByControlCommand {
+                if replyState.isLockedAgainstFurtherStreamItems {
                     continue
                 }
                 replyState.dismissedStreamingText1 = false
@@ -3074,7 +3080,7 @@ public final class DesktopSession {
                 handleProseOrPatchLine(line)
 
             case .patchBlock(let block):
-                if replyState.hasTerminatedByControlCommand {
+                if replyState.isLockedAgainstFurtherStreamItems {
                     continue
                 }
                 replyState.dismissedStreamingText1 = false
@@ -3083,7 +3089,7 @@ public final class DesktopSession {
                 applyVFSPatchBlock(block)
 
             case .command(let cmd):
-                if replyState.hasTerminatedByControlCommand {
+                if replyState.isLockedAgainstFurtherStreamItems {
                     cancelActiveStreamingInkTextPreviewIfAny()
                     continue
                 }
@@ -3117,7 +3123,7 @@ public final class DesktopSession {
                 enqueueParsedCommand(cmd, rawLine: rawLine, streamingInkTextID: matchedStreamingID)
 
             case .error(let rawLine, let err):
-                if replyState.hasTerminatedByControlCommand {
+                if replyState.isLockedAgainstFurtherStreamItems {
                     cancelActiveStreamingInkTextPreviewIfAny()
                     continue
                 }
@@ -3225,14 +3231,17 @@ public final class DesktopSession {
         streamingInkTextID: UUID? = nil
     ) {
         // Fail-fast: ignore trailing streamed commands from the same response once an earlier command errored
-        // or an explicit `.stop` / `.hangup` control command has already terminated the batch.
-        if replyState.abortedBatchOnError || replyState.hasTerminatedByControlCommand {
+        // or an explicit `.stop` / `.hangup` control command has already been queued or executed.
+        if replyState.abortedBatchOnError || replyState.isLockedAgainstFurtherStreamItems {
             if let streamingInkTextID {
                 cancelStreamingInkText1(id: streamingInkTextID)
             }
             return
         }
         pendingCommands.append((rawLine: rawLine, command: command, streamingInkTextID: streamingInkTextID))
+        if command.kind == .stop || command.kind == .hangup {
+            replyState.terminationQueued = true
+        }
         if commandRunnerTask == nil {
             let epoch = turnEpoch
             commandRunnerTaskID &+= 1
@@ -3545,7 +3554,7 @@ public final class DesktopSession {
            epoch == turnEpoch,
            responseInFlight,
            !replyState.abortedBatchOnError,
-           !replyState.hasTerminatedByControlCommand {
+           !replyState.isLockedAgainstFurtherStreamItems {
             updatePartialLineStreamingPreview()
         }
     }
@@ -4021,6 +4030,7 @@ public final class DesktopSession {
         replyState.dismissedStreamingText1 = false
         replyState.streamedPartialProse = nil
         cancelAllStreamingInkTexts()
+        inkLayer.cancelActiveTools()
         resetTurnLatencyMilestones()
         state.isStreamingAnswer = false
         state.transcriptFeedback.clear()
@@ -4159,6 +4169,7 @@ public final class DesktopSession {
         replyState.dismissedStreamingText1 = false
         replyState.streamedPartialProse = nil
         cancelAllStreamingInkTexts()
+        inkLayer.cancelActiveTools()
         resetTurnLatencyMilestones()
         if !wasActive && pendingAnonymousCancelledFinalCount > 0 && !voiceUtteranceActive && !awaitingVoiceUtteranceFinal {
             pendingAnonymousCancelledFinalCount -= 1
@@ -4249,7 +4260,7 @@ public final class DesktopSession {
         let memoryUpdateNotices = consumePendingNotices
             ? consumeMemoryUpdateNotices()
             : peekMemoryUpdateNotices().notices
-        let activeCanvases = canvasWindows.listCanvases()
+        let activeCanvases = canvasWindows.listCanvases(forDisplay: currentEffectiveDisplayID())
         let activeCanvasesSummary: String? = activeCanvases.isEmpty
             ? nil
             : activeCanvases.map(DesktopCanvasWindows.formattedSummary(for:)).joined(separator: "; ")

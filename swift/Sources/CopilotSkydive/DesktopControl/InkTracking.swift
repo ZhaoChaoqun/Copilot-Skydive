@@ -591,7 +591,30 @@ public final class InkLayer: @unchecked Sendable {
         }
     }
 
-    public func execute(_ cmd: InkCommand, canvasFrames: [CGRect] = [], targetCanvasID: String? = nil) throws -> String {
+    /// Cancels any dangling unclosed interactive ink tool gesture (`pen`/`bg`/`eraser`/`selection` down)
+    /// across all displays without disturbing already-committed strokes, texts, or background settings.
+    public func cancelActiveTools() {
+        lock.withLock {
+            for displayID in Array(statesByDisplay.keys) {
+                guard var state = statesByDisplay[displayID] else { continue }
+                guard state.activeTool != nil || state.activeStroke != nil || state.selectionStartPoint != nil else {
+                    continue
+                }
+                state.activeTool = nil
+                state.activeStroke = nil
+                state.selectionStartPoint = nil
+                state.platterCursor.activeTool = nil
+                statesByDisplay[displayID] = state
+            }
+        }
+    }
+
+    public func execute(
+        _ cmd: InkCommand,
+        canvasFrames: [CGRect] = [],
+        targetCanvasID: String? = nil,
+        resolvePasteCanvasID: (([CGPoint]) -> String?)? = nil
+    ) throws -> String {
         if let speed = cmd.speed {
             _ = try InkPlayback.validateSpeed(speed)
         }
@@ -605,7 +628,12 @@ public final class InkLayer: @unchecked Sendable {
             case .text1:
                 output = try handleText1(cmd, state: &state, canvasFrames: canvasFrames, targetCanvasID: targetCanvasID)
             case .selection:
-                output = try handleSelection(cmd, state: &state, targetCanvasID: targetCanvasID)
+                output = try handleSelection(
+                    cmd,
+                    state: &state,
+                    targetCanvasID: targetCanvasID,
+                    resolvePasteCanvasID: resolvePasteCanvasID
+                )
             case .eraser:
                 output = try handleEraser(cmd, state: &state)
             case .pen, .pen2, .pen3, .pen4, .pen5, .pen6, .pen7:
@@ -1080,7 +1108,12 @@ public final class InkLayer: @unchecked Sendable {
         }
     }
 
-    private func handleSelection(_ cmd: InkCommand, state: inout DisplayInkState, targetCanvasID: String? = nil) throws -> String {
+    private func handleSelection(
+        _ cmd: InkCommand,
+        state: inout DisplayInkState,
+        targetCanvasID: String? = nil,
+        resolvePasteCanvasID: (([CGPoint]) -> String?)? = nil
+    ) throws -> String {
         if cmd.color != nil || cmd.size != nil || cmd.speed != nil {
             throw DesktopControlError.selectionRejectsAttributes
         }
@@ -1160,12 +1193,18 @@ public final class InkLayer: @unchecked Sendable {
             let dy: CGFloat = targetCenter.map { $0.y - origBounds.midY } ?? 24.0
             for s in state.selection.clipboardStrokes {
                 let shifted = s.points.map { CGPoint(x: $0.x + dx, y: $0.y + dy) }
+                let resolvedCanvasID: String? = {
+                    if let resolvePasteCanvasID {
+                        return resolvePasteCanvasID(shifted)
+                    }
+                    return targetCanvasID
+                }()
                 pasted.append(InkStroke(
                     tool: s.tool,
                     points: shifted,
                     color: s.color,
                     lineWidth: s.lineWidth,
-                    targetCanvasID: targetCanvasID ?? s.targetCanvasID
+                    targetCanvasID: resolvedCanvasID
                 ))
             }
             state.strokes.append(contentsOf: pasted)

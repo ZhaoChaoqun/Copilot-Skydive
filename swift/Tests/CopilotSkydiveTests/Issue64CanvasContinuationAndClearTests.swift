@@ -121,8 +121,10 @@ final class Issue64CanvasContinuationAndClearTests: XCTestCase {
         session.commandExecutor.updateCoordinateSpace(DisplayCoordinateSpace(geometry: frame.geometry))
         session.drawingOverlay.pictureSize = CGSize(width: 1280, height: 720)
         session.inkLayer.pictureSize = CGSize(width: 1280, height: 720)
+        session.canvasWindows.pictureSize = CGSize(width: 1280, height: 720)
         session.drawingOverlay.setActiveDisplay(displayID)
         session.inkLayer.setActiveDisplay(displayID)
+        session.canvasWindows.setActiveDisplay(displayID)
         return (state, session, transport, { defaults.removePersistentDomain(forName: suiteName) })
     }
 
@@ -400,6 +402,10 @@ final class Issue64CanvasContinuationAndClearTests: XCTestCase {
         XCTAssertTrue(
             header.contains("Active canvases (hidden from screenshot; draw inside bounds):"),
             "Tier-2 header must surface active hidden floating canvases: \(header)"
+        )
+        XCTAssertTrue(
+            header.contains("For vector shapes, platter and label, explicitly specify canvas <id> (e.g. circle 300,250,40 yellow canvas a). Ink uses spatial targeting."),
+            "Tier-2 header must include explicit vector canvas binding hint: \(header)"
         )
 
         // Verify `buildVisibleOverlayContext()` also includes id, [focused], title, and picture coordinates.
@@ -776,5 +782,322 @@ final class Issue64CanvasContinuationAndClearTests: XCTestCase {
         XCTAssertEqual(session.pendingCommandCount, 0)
         let sentCount = await transport.sentMessages.count
         XCTAssertEqual(sentCount, 0, "Turn terminated by `stop` must never emit a continuation")
+    }
+
+    // MARK: - 6. P1-1: Same-Delta `.patchBlock` After `.stop` Never Touches VFS
+
+    @MainActor
+    func testSameDeltaPatchBlockAfterStopNeverTouchesVFS() async throws {
+        _ = NSApplication.shared
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("skydive-issue64-vfs-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let suiteName = "skydive.test.issue64.vfs.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let state = AppState(userDefaults: defaults)
+        let transport = Issue64MockTransport()
+        let frame = makeDisplayFrame()
+        let vfs = VFSMemoryStore(rootDirectory: tempDir)
+        let session = DesktopSession(
+            state: state,
+            config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"]),
+            realtime: transport,
+            audio: AudioCaptureEngine(),
+            telemetry: TelemetryLogger(enabledOverride: false),
+            vfsMemory: vfs,
+            actionGate: ActionGate(),
+            environment: DesktopEnvironment(
+                captureFrame: { _ in frame },
+                audioStart: {},
+                frontmostApp: { ("Safari", "com.apple.Safari", 2064) },
+                postActionSleep: { _ in }
+            )
+        )
+        session.commandExecutor.updateCoordinateSpace(DisplayCoordinateSpace(geometry: frame.geometry))
+        session.drawingOverlay.pictureSize = CGSize(width: 1280, height: 720)
+        session.inkLayer.pictureSize = CGSize(width: 1280, height: 720)
+        session.canvasWindows.pictureSize = CGSize(width: 1280, height: 720)
+
+        // Single SSE delta containing a command before `stop`, `stop`, and a trailing VFS patch + command.
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("""
+        box 40,40,140,140 red id before_stop_vfs
+        stop
+        *** Begin Patch
+        *** Add File: task1/notes.md
+        +should never be written after stop
+        *** End Patch
+        box 200,200,300,300 blue id after_stop_vfs
+        """))
+        session.dispatchEventForTesting(.responseDone)
+
+        let ranFirst = await waitUntil {
+            await MainActor.run {
+                !session.isCommandRunnerActive
+                    && session.drawingOverlay.allDrawings(for: .desktop).contains(where: { $0.id == "before_stop_vfs" })
+            }
+        }
+        XCTAssertTrue(ranFirst, "Command preceding `stop` must still execute")
+        try await Task.sleep(nanoseconds: 80_000_000)
+
+        let addedContent = try? await vfs.read(path: "task1/notes.md")
+        XCTAssertNil(addedContent, "VFS patch block after `stop` in the same SSE delta must never create files")
+        let defaultNotes = (try? await vfs.read(path: "notes.md")) ?? ""
+        XCTAssertFalse(defaultNotes.contains("should never be written after stop"))
+        XCTAssertEqual(session.drawingOverlay.allDrawings(for: .desktop).map(\.id), ["before_stop_vfs"])
+        let sentCount = await transport.sentMessages.count
+        XCTAssertEqual(sentCount, 0)
+    }
+
+    // MARK: - 7. P1-2: `ink selection paste` onto Desktop Does Not Fall Back to Source Canvas
+
+    @MainActor
+    func testInkSelectionCutFromCanvasAndPasteToDesktopSurvivesCanvasClear() async throws {
+        let (state, session, _, cleanup) = makeSession()
+        defer { cleanup() }
+
+        for line in [
+            #"canvas open id a title "Canvas A" 100,100,450,350"#,
+            "ink pen pink 5 150,150 220,200",
+            "ink selection down 120,120",
+            "ink selection up 250,230",
+            "ink selection cut",
+            "ink selection paste 800,550",
+        ] {
+            _ = try await session.executeCommandForTesting(
+                try DesktopCommandSyntax.parseCommandLine(line, pictureBounds: pictureBounds)
+            )
+        }
+        session.syncCanvasWindowsToAppState()
+        session.syncDrawingOverlayToAppStateForTesting()
+
+        XCTAssertEqual(session.inkLayer.strokes.count, 1)
+        XCTAssertNil(
+            session.inkLayer.strokes[0].targetCanvasID,
+            "Stroke pasted onto desktop coordinates must have targetCanvasID == nil, not source canvas 'a'"
+        )
+        XCTAssertTrue(state.shapes(forCanvas: "a").isEmpty)
+        XCTAssertEqual(state.visibleDesktopShapes.count, 1)
+
+        // Clearing Canvas A must preserve the stroke that was pasted onto the desktop.
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("canvas clear id a", pictureBounds: pictureBounds)
+        )
+        session.syncCanvasWindowsToAppState()
+        session.syncDrawingOverlayToAppStateForTesting()
+
+        XCTAssertEqual(session.inkLayer.strokes.count, 1, "canvas clear id a must preserve desktop-pasted stroke")
+        XCTAssertEqual(state.visibleDesktopShapes.count, 1)
+    }
+
+    // MARK: - 8. P1-3: Display-Scoped Canvases & Point-Containment Stroke Targeting
+
+    @MainActor
+    func testCanvasDisplayBindingAndPointContainmentPreventMisattribution() async throws {
+        let display1: CGDirectDisplayID = 401
+        let display2: CGDirectDisplayID = 402
+        let (state, session, _, cleanup) = makeSession(displayID: display1)
+        defer { cleanup() }
+
+        // Open Canvas A on Display 1 at (200,150,500,350).
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine(#"canvas open id a title "Display 1 Board" 200,150,500,350"#, pictureBounds: pictureBounds)
+        )
+        XCTAssertEqual(session.canvasWindows.listCanvases().first?.displayID, display1)
+
+        // Draw an L-shaped desktop stroke AROUND Canvas A whose boundingRect encloses Canvas A
+        // even though none of its vertices lie inside Canvas A.
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("ink pen green 4 100,50 100,450 600,450", pictureBounds: pictureBounds)
+        )
+        let aroundStroke = try XCTUnwrap(session.inkLayer.strokes.first)
+        XCTAssertNil(
+            aroundStroke.targetCanvasID,
+            "Desktop stroke passing around a canvas must not be captured by loose boundingRect.intersects"
+        )
+
+        // Switch to Display 2 and draw at (250,220) — overlapping Canvas A's picture coordinates on Display 1.
+        session.drawingOverlay.setActiveDisplay(display2)
+        session.inkLayer.setActiveDisplay(display2)
+        session.canvasWindows.setActiveDisplay(display2)
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("ink pen blue 4 250,220 340,260", pictureBounds: pictureBounds)
+        )
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("ink text1 white 18 260,230:Display 2 Note", pictureBounds: pictureBounds)
+        )
+        session.syncDrawingOverlayToAppStateForTesting()
+
+        XCTAssertNil(
+            session.inkLayer.strokes(forDisplay: display2).first?.targetCanvasID,
+            "Stroke on Display 2 must never attach to Canvas A bound to Display 1"
+        )
+        XCTAssertNil(
+            session.inkLayer.texts(forDisplay: display2).first?.targetCanvasID,
+            "ink text1 on Display 2 must never attach to Canvas A bound to Display 1"
+        )
+        XCTAssertEqual(state.visibleDesktopShapes.count, 1)
+        XCTAssertEqual(state.visibleDesktopLabels.count, 1)
+
+        // Clearing Canvas A on Display 1 must preserve both Display 1's around-stroke and Display 2's desktop ink.
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("canvas clear id a", pictureBounds: pictureBounds)
+        )
+        XCTAssertEqual(session.inkLayer.strokes(forDisplay: display1).count, 1)
+        XCTAssertEqual(session.inkLayer.strokes(forDisplay: display2).count, 1)
+        XCTAssertEqual(session.inkLayer.texts(forDisplay: display2).count, 1)
+    }
+
+    // MARK: - 9. P1-4: Native Canvas UI Clear / Move / Close Sync Back to Canonical Storage
+
+    @MainActor
+    func testNativeCanvasUIClearMoveAndCloseSyncCanonicalStorageWithoutResurrection() async throws {
+        let (state, session, _, cleanup) = makeSession()
+        defer { cleanup() }
+
+        for line in [
+            #"canvas open id a title "Board A" 100,100,500,400"#,
+            "box 120,120,220,220 red canvas a id a_box",
+            "platter 130,240,320,340 tint cyan canvas a id a_platter",
+            "label 140,260 white canvas a id a_label : Note A",
+            "ink pen pink 5 160,160 280,220",
+            "ink text1 cyan 18 170,170:Ink A",
+            #"canvas open id b title "Board B" 620,100,1020,400"#,
+            "box 640,120,740,220 blue canvas b id b_box",
+        ] {
+            _ = try await session.executeCommandForTesting(
+                try DesktopCommandSyntax.parseCommandLine(line, pictureBounds: pictureBounds)
+            )
+        }
+        session.syncCanvasWindowsToAppState()
+        session.syncDrawingOverlayToAppStateForTesting()
+
+        // 1. Native trash button clears Canvas A -> canonical models must also clear so nothing resurrects.
+        state.clearFloatingCanvasContents(id: "a")
+        XCTAssertTrue(session.drawingOverlay.allDrawings(for: .canvas("a")).isEmpty)
+        XCTAssertFalse(session.inkLayer.strokes.contains(where: { $0.targetCanvasID == "a" }))
+        XCTAssertFalse(session.inkLayer.texts.contains(where: { $0.targetCanvasID == "a" }))
+        XCTAssertTrue(state.shapes(forCanvas: "a").isEmpty)
+        XCTAssertTrue(state.labels(forCanvas: "a").isEmpty)
+        XCTAssertTrue(state.platters(forCanvas: "a").isEmpty)
+
+        // Running `canvas.list` and clearing Canvas B must NEVER resurrect Canvas A's cleared contents.
+        let listBeforeMove = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("canvas.list", pictureBounds: pictureBounds)
+        )
+        XCTAssertTrue(listBeforeMove.summary.contains("a"))
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("canvas clear id b", pictureBounds: pictureBounds)
+        )
+        session.syncCanvasWindowsToAppState()
+        session.syncDrawingOverlayToAppStateForTesting()
+        XCTAssertTrue(state.shapes(forCanvas: "a").isEmpty, "Clearing Canvas B must not resurrect Canvas A")
+        XCTAssertTrue(state.labels(forCanvas: "a").isEmpty)
+        XCTAssertTrue(state.platters(forCanvas: "a").isEmpty)
+
+        // 2. Native drag moves Canvas A (`ptScale = 2.0`: screen (600,300,800x600) -> picture (300,150,700,450)).
+        state.moveFloatingCanvas(id: "a", toScreenRect: CGRect(x: 600, y: 300, width: 800, height: 600))
+        let listAfterMove = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("canvas.list", pictureBounds: pictureBounds)
+        )
+        XCTAssertTrue(
+            listAfterMove.summary.contains("300,150,700,450"),
+            "Native canvas drag must sync updated picture bounds back to canvasWindows: \(listAfterMove.summary)"
+        )
+        XCTAssertTrue(session.buildVisibleOverlayContext().contains("300,150,700,450"))
+
+        // 3. Native close button closes Canvas A -> removed from canvasWindows & canonical storage.
+        _ = state.closeFloatingCanvas(id: "a")
+        XCTAssertFalse(session.canvasWindows.listCanvases().contains(where: { $0.id == "a" }))
+        let listAfterClose = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("canvas.list", pictureBounds: pictureBounds)
+        )
+        XCTAssertFalse(listAfterClose.summary.contains("Board A"), "Closed canvas must disappear from canvas.list: \(listAfterClose.summary)")
+    }
+
+    // MARK: - 10. P1-6: Safe Canvas Coordinate Validation & Non-Trapping Summary Formatting
+
+    func testCanvasBoundsValidationRejectsExtremeDoublesAndFormattedSummaryNeverTraps() throws {
+        // Text syntax parser rejects out-of-picture / extreme x2,y2 values cleanly.
+        XCTAssertThrowsError(
+            try DesktopCommandSyntax.parseCommandLine(
+                #"canvas open id bad title "Bad" 100,100,1e300,1e300"#,
+                pictureBounds: pictureBounds
+            )
+        )
+        XCTAssertThrowsError(
+            try DesktopCommandSyntax.parseCommandLine(
+                #"canvas open id oob title "OOB" 100,100,2000,900"#,
+                pictureBounds: pictureBounds
+            )
+        )
+
+        // JSON `appAction` parser rejects out-of-picture / extreme coordinates cleanly.
+        XCTAssertThrowsError(
+            try DesktopCommandSyntax.parseAppActionJSON(
+                Data(#"{"command":"canvas","operation":"open","id":"bad","x1":0,"y1":0,"x2":1e300,"y2":1e300}"#.utf8),
+                pictureBounds: pictureBounds
+            )
+        )
+        XCTAssertThrowsError(
+            try DesktopCommandSyntax.parseAppActionJSON(
+                Data(#"{"command":"canvas","operation":"open","id":"oob","x1":10,"y1":10,"x2":1500,"y2":800}"#.utf8),
+                pictureBounds: pictureBounds
+            )
+        )
+
+        // Direct `DesktopCanvasWindows.handle` rejects non-finite / out-of-picture coordinates.
+        let windows = DesktopCanvasWindows(pictureSize: CGSize(width: 1280, height: 720))
+        XCTAssertThrowsError(
+            try windows.handle(command: SkydiveAppEvent.Command(
+                kind: .canvas,
+                placement: SkydiveAppEvent.Placement(canvasID: "bad", x1: 0, y1: 0, x2: 1e300, y2: 1e300),
+                canvasOperation: .open
+            ))
+        )
+
+        // `formattedSummary(for:)` clamps extreme/non-finite CGRects safely without integer overflow traps.
+        let extremeCanvas = DesktopCanvasWindows.Canvas(
+            id: "extreme",
+            title: "Extreme",
+            frame: CGRect(x: 1e300, y: -1e300, width: .infinity, height: .nan),
+            isFocused: true
+        )
+        let summary = DesktopCanvasWindows.formattedSummary(for: extremeCanvas)
+        XCTAssertTrue(summary.contains("extreme [focused] \"Extreme\""))
+    }
+
+    // MARK: - 11. P2: Interrupted Unclosed `ink pen down` Does Not Leak Into Next Turn
+
+    @MainActor
+    func testInterruptedUnclosedInkPenDoesNotLeakContinuationIntoNextTurn() async throws {
+        let (state, session, transport, cleanup) = makeSession()
+        defer { cleanup() }
+
+        // Turn 1 leaves an unclosed `ink pen down` and is then interrupted by the user.
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("ink pen down pink 5 300,200", pictureBounds: pictureBounds)
+        )
+        XCTAssertEqual(session.inkLayer.activeTool, .pen)
+
+        session.interrupt(playCue: false)
+        XCTAssertNil(session.inkLayer.activeTool, "Interrupt must clear dangling unclosed ink activeTool state")
+
+        // Turn 2 emits only a terminal `ink text1` (no `stop`) -> must finish cleanly in 1 turn (0 continuations).
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("ink text1 cyan 20 400,200:Fresh reply\n"))
+        session.dispatchEventForTesting(.responseDone)
+
+        let rendered = await waitUntil {
+            await MainActor.run { state.floatingLabels.contains(where: { $0.text == "Fresh reply" }) }
+        }
+        XCTAssertTrue(rendered)
+        try await Task.sleep(nanoseconds: 80_000_000)
+        let sentCount = await transport.sentMessages.count
+        XCTAssertEqual(sentCount, 0, "Interrupted prior turn's unclosed ink pen must not force continuation on next turn")
     }
 }

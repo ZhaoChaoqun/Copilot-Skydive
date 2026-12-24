@@ -390,6 +390,7 @@ public enum SkydiveSystemPrompt {
 
         if let canvases = state.activeCanvasesSummary, !canvases.isEmpty {
             lines.append("Active canvases (hidden from screenshot; draw inside bounds): \(canvases)")
+            lines.append("For vector shapes, platter and label, explicitly specify canvas <id> (e.g. circle 300,250,40 yellow canvas a). Ink uses spatial targeting.")
         }
 
         if state.dismissedAnnotationNotice {
