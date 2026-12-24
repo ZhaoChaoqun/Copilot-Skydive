@@ -206,7 +206,7 @@ final class SmartTurnDetectorTests: XCTestCase {
             smartTurnThreshold: 0.50,
             smartTurnMaxSilenceMs: 1200
         )
-        var vad = ClientEnergyVAD(configuration: cfg, predictor: predictor)
+        let vad = ClientEnergyVAD(configuration: cfg, predictor: predictor)
 
         let pre1 = makeConstantPCM16Chunk(sampleValue: 1, durationMs: 50)
         let pre2 = makeConstantPCM16Chunk(sampleValue: 2, durationMs: 50)
@@ -269,7 +269,7 @@ final class SmartTurnDetectorTests: XCTestCase {
             smartTurnThreshold: 0.50,
             smartTurnMaxSilenceMs: 1200
         )
-        var vad = ClientEnergyVAD(configuration: cfg, predictor: predictor)
+        let vad = ClientEnergyVAD(configuration: cfg, predictor: predictor)
 
         let speech = makePCM16Chunk(durationMs: 50, amplitude: 0.25)
         let silence = makePCM16Chunk(durationMs: 50, amplitude: 0.0)
@@ -311,7 +311,7 @@ final class SmartTurnDetectorTests: XCTestCase {
             smartTurnThreshold: 0.50,
             smartTurnMaxSilenceMs: 1200
         )
-        var vad = ClientEnergyVAD(configuration: cfg, predictor: predictor)
+        let vad = ClientEnergyVAD(configuration: cfg, predictor: predictor)
 
         let speech = makePCM16Chunk(durationMs: 50, amplitude: 0.25)
         let silence = makePCM16Chunk(durationMs: 50, amplitude: 0.0)
@@ -358,7 +358,7 @@ final class SmartTurnDetectorTests: XCTestCase {
             smartTurnThreshold: 0.50,
             smartTurnMaxSilenceMs: 1200
         )
-        var vad = ClientEnergyVAD(configuration: cfg, predictor: predictor)
+        let vad = ClientEnergyVAD(configuration: cfg, predictor: predictor)
 
         let pre = makeConstantPCM16Chunk(sampleValue: 7, durationMs: 50)
         let speech = makePCM16Chunk(durationMs: 50, amplitude: 0.25)
@@ -416,7 +416,7 @@ final class SmartTurnDetectorTests: XCTestCase {
             smartTurnThreshold: 0.50,
             smartTurnMaxSilenceMs: 1200
         )
-        var vad = ClientEnergyVAD(configuration: cfg, predictor: predictor)
+        let vad = ClientEnergyVAD(configuration: cfg, predictor: predictor)
 
         let click = makePCM16Chunk(durationMs: 100, amplitude: 0.30)
         let silence = makePCM16Chunk(durationMs: 100, amplitude: 0.0)
@@ -446,7 +446,7 @@ final class SmartTurnDetectorTests: XCTestCase {
             smartTurnThreshold: 0.50,
             smartTurnMaxSilenceMs: 1200
         )
-        var vad = ClientEnergyVAD(configuration: cfg, predictor: nil)
+        let vad = ClientEnergyVAD(configuration: cfg, predictor: nil)
 
         let speech = makePCM16Chunk(durationMs: 100, amplitude: 0.25)
         let silence = makePCM16Chunk(durationMs: 100, amplitude: 0.0)
@@ -513,7 +513,7 @@ final class SmartTurnDetectorTests: XCTestCase {
             smartTurnThreshold: 0.50,
             smartTurnMaxSilenceMs: 1200
         )
-        var vad = ClientEnergyVAD(configuration: cfg, predictor: failingPredictor)
+        let vad = ClientEnergyVAD(configuration: cfg, predictor: failingPredictor)
 
         let speech = makePCM16Chunk(durationMs: 100, amplitude: 0.25)
         let silence = makePCM16Chunk(durationMs: 100, amplitude: 0.0)

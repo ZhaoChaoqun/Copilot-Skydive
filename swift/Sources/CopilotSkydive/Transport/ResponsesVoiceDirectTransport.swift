@@ -21,6 +21,36 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
     private let telemetry: TelemetryLogger
     private let baseReasoningEffort: ResponsesReasoningEffort
 
+    private final class AtomicLatencySlot: @unchecked Sendable {
+        enum State {
+            case empty
+            case value(Double?)
+        }
+
+        private let lock = NSLock()
+        private var state: State = .empty
+
+        func store(_ value: Double?) {
+            lock.lock()
+            state = .value(value)
+            lock.unlock()
+        }
+
+        func take() -> State {
+            lock.lock()
+            let current = state
+            state = .empty
+            lock.unlock()
+            return current
+        }
+
+        func clear() {
+            lock.lock()
+            state = .empty
+            lock.unlock()
+        }
+    }
+
     private var eventHandler: (@Sendable (RealtimeEvent) -> Void)?
     private var childHandlersWired = false
     private var childEventContinuation: AsyncStream<ChildEvent>.Continuation?
@@ -33,6 +63,8 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
     private var pendingVoiceChunks: [Data] = []
     private var isDrainingPendingVoice = false
     private var partialTranscriptBuffer = ""
+    private var lastSpeechStoppedMetrics: SpeechUtteranceMetrics?
+    private let lastEndpointLatencySlot = AtomicLatencySlot()
 
     deinit {
         childEventContinuation?.finish()
@@ -136,12 +168,14 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
 
     /// Constructs `AzureTranscriptionConfiguration` from `EnvConfig`.
     public static func makeTranscriptionConfiguration(config: EnvConfig) -> AzureTranscriptionConfiguration {
-        AzureTranscriptionConfiguration(
+        var vadConfig = HybridVoiceActivityDetector.Configuration.default
+        vadConfig.minUtterancePeakRMS = config.vadMinUtterancePeakRMS
+        return AzureTranscriptionConfiguration(
             rawModel: config.transcriptionModel,
             language: config.transcriptionLanguage,
             sampleRate: 24_000,
             turnDetectionMode: config.transcriptionTurnDetectionMode,
-            vadConfiguration: .default,
+            vadConfiguration: vadConfig,
             idleDormancySeconds: config.transcriptionIdleDormancySeconds
         )
     }
@@ -225,6 +259,8 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
         transcriptionConnectTask = nil
         pendingVoiceChunks.removeAll()
         partialTranscriptBuffer = ""
+        lastSpeechStoppedMetrics = nil
+        lastEndpointLatencySlot.clear()
         await transcriptionClient.disconnect()
     }
 
@@ -237,6 +273,8 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
         transcriptionConnectTask = nil
         pendingVoiceChunks.removeAll()
         partialTranscriptBuffer = ""
+        lastSpeechStoppedMetrics = nil
+        lastEndpointLatencySlot.clear()
         await transcriptionClient.disconnect()
         await responsesClient.disconnect()
     }
@@ -340,7 +378,12 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
     }
 
     public nonisolated func consumeLastEndpointLatencyMs() -> Double? {
-        transcriptionClient.consumeLastEndpointLatencyMs()
+        switch lastEndpointLatencySlot.take() {
+        case .value(let measured):
+            return measured
+        case .empty:
+            return transcriptionClient.consumeLastEndpointLatencyMs()
+        }
     }
 
     public func resetConversation(rotateCacheKey: Bool = false) async {
@@ -407,6 +450,8 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
             transcriptionConnectTask?.cancel()
             transcriptionConnectTask = nil
             pendingVoiceChunks.removeAll()
+            lastSpeechStoppedMetrics = nil
+            lastEndpointLatencySlot.clear()
             if wasVoiceConnected && isConnected {
                 isConnected = false
                 eventHandler?(.disconnected(reason: "transcription: \(reason)"))
@@ -421,7 +466,9 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
             }
             eventHandler?(.speechStarted)
 
-        case .speechStopped:
+        case .speechStopped(let endpointLatencyMs, let metrics):
+            lastEndpointLatencySlot.store(endpointLatencyMs)
+            lastSpeechStoppedMetrics = metrics
             eventHandler?(.speechStopped)
 
         case .intermediateHypothesis(let text):
@@ -432,11 +479,19 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
             partialTranscriptBuffer += text
             eventHandler?(.userTranscript(partialTranscriptBuffer, isFinal: false))
 
-        case .completed(_, let transcript):
+        case .completed(_, let transcript, let metrics):
             partialTranscriptBuffer = ""
-            eventHandler?(.userTranscript(transcript, isFinal: true))
+            let resolvedMetrics: SpeechUtteranceMetrics?
+            if let metrics {
+                resolvedMetrics = metrics
+            } else {
+                resolvedMetrics = lastSpeechStoppedMetrics
+                lastSpeechStoppedMetrics = nil
+            }
+            eventHandler?(.userTranscript(transcript, isFinal: true, utteranceMetrics: resolvedMetrics))
 
         case .error(let code, let message):
+            lastSpeechStoppedMetrics = nil
             let detail: String
             if let code, !code.isEmpty {
                 detail = "[\(code)] \(message)"

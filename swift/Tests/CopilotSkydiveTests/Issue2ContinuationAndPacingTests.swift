@@ -201,7 +201,7 @@ final class Issue2ContinuationAndPacingTests: XCTestCase {
             preRollChunks: 1,
             minOnsetFrames: 1
         )
-        var vad = ClientEnergyVAD(configuration: vadCfg)
+        let vad = ClientEnergyVAD(configuration: vadCfg)
         let speech60ms = makePCM16Chunk(durationMs: 60, amplitude: 0.15)
         let silence120ms = makePCM16Chunk(durationMs: 120, amplitude: 0.0)
 

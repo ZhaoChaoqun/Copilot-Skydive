@@ -129,7 +129,7 @@ final class SileroVADAndIdleDormancyTests: XCTestCase {
         probs.append(contentsOf: Array(repeating: 0.05, count: 16)) // trailing silence
 
         let detector = StubSpeechActivityDetector(probabilities: probs)
-        var vad = ClientEnergyVAD(configuration: .default, speechDetector: detector)
+        let vad = ClientEnergyVAD(configuration: .default, speechDetector: detector)
 
         let silent = makePCMChunk(amplitude: 0)
         let speech = makePCMChunk(amplitude: 4_000)
@@ -169,7 +169,7 @@ final class SileroVADAndIdleDormancyTests: XCTestCase {
         // Frame 1: loud audio but neural says 0.05 (keyboard slam) -> rejected!
         // Frame 2-3: neural returns nil -> gracefully falls back to energy VAD rules.
         let detector = StubSpeechActivityDetector(probabilities: [0.05, nil, nil])
-        var vad = ClientEnergyVAD(configuration: .default, speechDetector: detector)
+        let vad = ClientEnergyVAD(configuration: .default, speechDetector: detector)
 
         let loudTone = makePCMChunk(amplitude: 16_000)
 
@@ -649,7 +649,7 @@ final class SileroVADAndIdleDormancyTests: XCTestCase {
             neuralMinOnsetFrames: 1,
             sileroRMSPreGateThreshold: 0.004
         )
-        var vad = ClientEnergyVAD(configuration: cfg, speechDetector: detector)
+        let vad = ClientEnergyVAD(configuration: cfg, speechDetector: detector)
 
         let roomSilence = makePCMChunk(amplitude: 100) // rms ~= 0.00216 < 0.004
         let speechFrame = makePCMChunk(amplitude: 3_000) // rms ~= 0.0647 >= 0.004
@@ -762,7 +762,7 @@ final class SileroVADAndIdleDormancyTests: XCTestCase {
             neuralMinOnsetFrames: 1,
             sileroRMSPreGateThreshold: 0.004
         )
-        var vad = ClientEnergyVAD(configuration: cfg, speechDetector: detector)
+        let vad = ClientEnergyVAD(configuration: cfg, speechDetector: detector)
 
         let silent = makePCMChunk(amplitude: 60) // rms ~= 0.00129 < 0.004
         let loud = makePCMChunk(amplitude: 4_000) // rms ~= 0.0863 >= 0.004
