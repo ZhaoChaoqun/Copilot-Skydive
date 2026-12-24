@@ -14,16 +14,62 @@ public struct ScreenImageAttachment: Sendable, Equatable {
     }
 }
 
+/// Buffered SSE snapshot handed off atomically when an isolated speculative response
+/// passes the Final Verification Gate and promotes into the active formal turn.
+public struct SpeculativePromotionSnapshot: Sendable, Equatable {
+    public let id: UUID
+    public let receivedResponseCreated: Bool
+    public let bufferedDeltas: [String]
+    public let fullAssistantTextIfNoDeltas: String?
+    public let isCompleted: Bool
+    public let isIncomplete: Bool
+    /// Monotonic response stream generation bound to this promoted stream on the transport,
+    /// allowing `DesktopSession` to drop late events from superseded turns deterministically.
+    public let responseGeneration: UInt64?
+
+    public init(
+        id: UUID,
+        receivedResponseCreated: Bool,
+        bufferedDeltas: [String],
+        fullAssistantTextIfNoDeltas: String? = nil,
+        isCompleted: Bool,
+        isIncomplete: Bool = false,
+        responseGeneration: UInt64? = nil
+    ) {
+        self.id = id
+        self.receivedResponseCreated = receivedResponseCreated
+        self.bufferedDeltas = bufferedDeltas
+        self.fullAssistantTextIfNoDeltas = fullAssistantTextIfNoDeltas
+        self.isCompleted = isCompleted
+        self.isIncomplete = isIncomplete
+        self.responseGeneration = responseGeneration
+    }
+
+    public var bufferedCharCount: Int {
+        let deltaChars = bufferedDeltas.reduce(0) { $0 + $1.count }
+        if deltaChars > 0 { return deltaChars }
+        return fullAssistantTextIfNoDeltas?.count ?? 0
+    }
+}
+
+/// Result of attempting to promote an isolated speculative response into the formal turn.
+public enum SpeculativePromotionResult: Sendable, Equatable {
+    case promoted(SpeculativePromotionSnapshot)
+    case failed(reason: String)
+}
+
 public enum RealtimeEvent: Sendable {
     case connected(backend: String)
     case disconnected(reason: String)
     case speechStarted
     case speechStopped
-    case userTranscript(String, isFinal: Bool, utteranceMetrics: SpeechUtteranceMetrics? = nil)
+    case stablePartialTranscript(String, utteranceMetrics: SpeechUtteranceMetrics? = nil, itemID: String? = nil)
+    case userTranscript(String, isFinal: Bool, utteranceMetrics: SpeechUtteranceMetrics? = nil, itemID: String? = nil)
     case responseCreated
     case assistantTextDelta(String)
     case assistantTextDone(String)
     case responseDone
+    case responseIncomplete
     case error(String)
 }
 
@@ -31,17 +77,56 @@ public enum RealtimeEvent: Sendable {
 /// `TerraResponsesClient` (direct Responses SSE client), mockable in unit tests.
 public protocol RealtimeTransport: Sendable {
     func setEventHandler(_ handler: @escaping @Sendable (RealtimeEvent) -> Void) async
+    /// Registers a generation-aware event handler receiving `(event, responseGeneration)`.
+    /// Response stream events from generation-tracked transports carry their exact monotonic
+    /// `responseGeneration` so `DesktopSession` can drop stale events from superseded turns deterministically.
+    func setVersionedEventHandler(_ handler: @escaping @Sendable (RealtimeEvent, UInt64?) -> Void) async
+    /// Synchronously allocates a fresh monotonic response stream generation token, or returns `nil`
+    /// for stateless/legacy mocks that do not tag response events with generations.
+    nonisolated func reserveResponseGeneration() -> UInt64?
     func connect() async throws
     func disconnect() async
     func connected() async -> Bool
     func appendAudioPCM16(_ pcmData: Data) async
     func sendUserText(_ text: String, attachedJPEG: Data?, triggerResponse: Bool) async throws
     func sendUserText(_ text: String, attachedImages: [ScreenImageAttachment], triggerResponse: Bool) async throws
+    func sendUserText(
+        _ text: String,
+        attachedImages: [ScreenImageAttachment],
+        triggerResponse: Bool,
+        responseGeneration: UInt64?
+    ) async throws
     func sendScreenAttachment(_ jpeg: Data, caption: String) async throws
     func createResponse() async throws
     func cancelResponse() async
     /// Pops the real measured client-side endpointing latency (ms) associated with the most recent `.speechStopped` event, or `nil` when server-side VAD fired.
     nonisolated func consumeLastEndpointLatencyMs() -> Double?
+    /// Peeks the acoustic utterance metrics associated with the most recent `.speechStopped` event, if available.
+    nonisolated func lastSpeechStoppedUtteranceMetrics() -> SpeechUtteranceMetrics?
+    /// Peeks the utterance/item identifier associated with the most recent `.speechStopped` event, if available.
+    nonisolated func lastSpeechStoppedItemID() -> String?
+    /// Whether this transport supports isolated speculative responses (`startSpeculativeResponse` / `promoteSpeculativeResponse` / `discardSpeculativeResponse`).
+    nonisolated var supportsSpeculativeResponses: Bool { get }
+    /// Pure read-only check whether the transport's currently synced Tier-1 picture geometry already matches
+    /// the given frame geometry, so speculative launches never mutate live instructions or reset the server chain.
+    func matchesSyncedPictureGeometry(
+        pictureWidth: Int,
+        pictureHeight: Int,
+        displayPointsPerPixel: Double,
+        cursorSpeedPreset: CursorSpeedPreset
+    ) async -> Bool
+    /// Launches an isolated speculative response from an immutable snapshot of the current conversation
+    /// without mutating formal conversation history or emitting formal events.
+    func startSpeculativeResponse(_ text: String, attachedJPEG: Data?) async -> UUID?
+    func startSpeculativeResponse(_ text: String, attachedImages: [ScreenImageAttachment]) async -> UUID?
+    /// Atomically commits an unpromoted speculative response into formal conversation state and
+    /// adopts its live stream / completion state.
+    func promoteSpeculativeResponse(id: UUID) async -> SpeculativePromotionResult
+    /// Cancels and discards an unpromoted speculative response, leaving formal conversation state untouched.
+    func discardSpeculativeResponse(id: UUID) async
+    /// Cancels a previously promoted speculative response ONLY if it is still the active stream (by `id`),
+    /// guaranteeing late cancellation cleanup from a superseded turn never cancels a newer Turn B.
+    func cancelPromotedSpeculativeResponse(id: UUID) async
     /// Registers an optional lightweight callback notified when voice transcription enters or exits silent `.dormant` mode.
     func setDormancyHandler(_ handler: @escaping @Sendable (Bool) -> Void) async
     /// Immediately disconnects the voice transcription WebSocket (if active) without disconnecting
@@ -62,11 +147,57 @@ public protocol RealtimeTransport: Sendable {
 
 /// Default implementations so single-image transport mocks keep compiling cleanly.
 public extension RealtimeTransport {
+    func setVersionedEventHandler(_ handler: @escaping @Sendable (RealtimeEvent, UInt64?) -> Void) async {
+        await setEventHandler { event in
+            handler(event, nil)
+        }
+    }
+
+    nonisolated func reserveResponseGeneration() -> UInt64? { nil }
+
     func sendUserText(_ text: String, attachedImages: [ScreenImageAttachment], triggerResponse: Bool) async throws {
         try await sendUserText(text, attachedJPEG: attachedImages.last?.jpegData, triggerResponse: triggerResponse)
     }
 
+    func sendUserText(
+        _ text: String,
+        attachedImages: [ScreenImageAttachment],
+        triggerResponse: Bool,
+        responseGeneration: UInt64?
+    ) async throws {
+        _ = responseGeneration
+        try await sendUserText(text, attachedImages: attachedImages, triggerResponse: triggerResponse)
+    }
+
     nonisolated func consumeLastEndpointLatencyMs() -> Double? { nil }
+    nonisolated func lastSpeechStoppedUtteranceMetrics() -> SpeechUtteranceMetrics? { nil }
+    nonisolated func lastSpeechStoppedItemID() -> String? { nil }
+    nonisolated var supportsSpeculativeResponses: Bool { false }
+
+    func matchesSyncedPictureGeometry(
+        pictureWidth: Int,
+        pictureHeight: Int,
+        displayPointsPerPixel: Double,
+        cursorSpeedPreset: CursorSpeedPreset
+    ) async -> Bool {
+        true
+    }
+
+    func startSpeculativeResponse(_ text: String, attachedJPEG: Data?) async -> UUID? {
+        let images = attachedJPEG.flatMap { $0.isEmpty ? nil : [ScreenImageAttachment(jpegData: $0)] } ?? []
+        return await startSpeculativeResponse(text, attachedImages: images)
+    }
+
+    func startSpeculativeResponse(_ text: String, attachedImages: [ScreenImageAttachment]) async -> UUID? {
+        nil
+    }
+
+    func promoteSpeculativeResponse(id: UUID) async -> SpeculativePromotionResult {
+        .failed(reason: "unsupported")
+    }
+
+    func discardSpeculativeResponse(id: UUID) async {}
+    func cancelPromotedSpeculativeResponse(id: UUID) async {}
     func setDormancyHandler(_ handler: @escaping @Sendable (Bool) -> Void) async {}
     func stopVoiceTranscription() async {}
     func resetConversation(rotateCacheKey: Bool) async {}

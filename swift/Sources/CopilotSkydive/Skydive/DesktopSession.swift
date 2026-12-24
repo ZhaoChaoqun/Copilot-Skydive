@@ -312,11 +312,82 @@ public final class DesktopSession {
     private var activeTurnLoggedTTFMeaningful = false
     private var activeTurnLoggedTTFAction = false
     private var awaitingVoiceUtteranceFinal = false
-    private var discardCancelledVoiceUtterance = false
+    private var voiceUtteranceActive = false
+    private var activeUtteranceID: String?
+    private var cancelledUtteranceIDs: Set<String> = []
+    private var cancelledUtteranceOrder: [String] = []
+    private var stoppedOrSupersededUtteranceIDs: Set<String> = []
+    private var stoppedOrSupersededUtteranceOrder: [String] = []
+    private var pendingAnonymousCancelledFinalCount = 0
+    private var memoryRevision: UInt64 = 0
+    private var activePromotedSpeculativeID: UUID?
+
+    private enum SpeculativeTriggerSource: String {
+        case stablePartial = "stable_partial"
+        case speechStopped = "speech_stopped"
+    }
+
+    private struct PendingSpeculativeTurn {
+        enum LaunchState {
+            case launching(task: Task<Void, Never>)
+            case active(id: UUID)
+            case failed(reason: String)
+            case skipped
+        }
+
+        let token: UUID
+        let partialText: String
+        let strictPromotionKey: String
+        let turnEpoch: UInt64
+        let frontmostPID: pid_t
+        let frontmostWindowID: CGWindowID?
+        var displayID: CGDirectDisplayID?
+        let memoryRevision: UInt64
+        let targetApp: AppIdentity
+        let speechOnset: SpeechOnsetSnapshot?
+        let launchedAtMonotonic: TimeInterval
+        let launchedAtWall: CFAbsoluteTime
+        var frame: CapturedFrame?
+        var peekedDisplayNoticeCount: Int
+        var peekedIncludedDisplayRecovery: Bool
+        var peekedMemoryNoticeCount: Int
+        var peekedInterruptedActionSummary: String?
+        var launchState: LaunchState
+    }
+
+    private var pendingSpeculativeTurn: PendingSpeculativeTurn?
+    private var speculativePromotionTask: Task<Void, Never>?
+    private var speculativePromotionTaskID: UInt64 = 0
+    private var isPromotingSpeculative = false
+    private var isReplayingPromotedSpeculative = false
+    private var deferredPostPromoteEvents: [(event: RealtimeEvent, responseGeneration: UInt64?)] = []
+    internal var activeDisplayIDProviderForTesting: (() -> CGDirectDisplayID)?
+    internal var frontmostWindowIDProviderForTesting: ((pid_t) -> CGWindowID?)?
+
+    internal var hasPendingSpeculativeTurnForTesting: Bool {
+        pendingSpeculativeTurn != nil
+    }
+
+    internal var cancelledUtteranceIDsForTesting: Set<String> {
+        cancelledUtteranceIDs
+    }
+
+    internal var activeUtteranceIDForTesting: String? {
+        activeUtteranceID
+    }
+
+    internal var activeResponseGenerationForTesting: UInt64? {
+        activeResponseGeneration
+    }
+
+    internal var pendingCancelledFinalCountForTesting: Int {
+        cancelledUtteranceIDs.count + pendingAnonymousCancelledFinalCount
+    }
 
     internal nonisolated let epochCoordinator = TurnEpochCoordinator()
     internal var turnEpoch: UInt64 { epochCoordinator.currentEpoch }
     private var responseInFlight = false
+    private var activeResponseGeneration: UInt64?
     private var activeTurnAwaitingCompletion = false
     private var hasActiveTurn = false
     private final class VoiceForwardingGate: @unchecked Sendable {
@@ -665,10 +736,13 @@ public final class DesktopSession {
 
     private func wireMemoryAppStateCallbacks() {
         state.onMemoryStoreMutated = { [weak self] notices in
-            self?.queueMemoryUpdateNotices(notices)
+            guard let self else { return }
+            self.memoryRevision &+= 1
+            self.queueMemoryUpdateNotices(notices)
         }
         state.onMemoryCleared = { [weak self] in
             guard let self else { return }
+            self.memoryRevision &+= 1
             self.cancelMemoryConsolidation(clearBufferedTrajectories: true)
             for task in self.pendingVFSPatchTasks.values {
                 task.cancel()
@@ -689,12 +763,17 @@ public final class DesktopSession {
 
     /// Queues concise single-line notices for the very next Tier-2 turn header (append-only, 0% Tier-1 cache bust).
     public func queueMemoryUpdateNotices(_ notices: [String]) {
+        var addedAny = false
         for raw in notices {
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { continue }
             if pendingMemoryUpdateNotices.last != trimmed {
                 pendingMemoryUpdateNotices.append(trimmed)
+                addedAny = true
             }
+        }
+        if addedAny {
+            memoryRevision &+= 1
         }
         if pendingMemoryUpdateNotices.count > 12 {
             pendingMemoryUpdateNotices.removeFirst(pendingMemoryUpdateNotices.count - 12)
@@ -708,14 +787,29 @@ public final class DesktopSession {
         return notices
     }
 
+    internal func peekMemoryUpdateNotices() -> (notices: [String], count: Int) {
+        (pendingMemoryUpdateNotices, pendingMemoryUpdateNotices.count)
+    }
+
+    internal func consumePeekedMemoryUpdateNotices(count: Int) {
+        guard count > 0 else { return }
+        pendingMemoryUpdateNotices.removeFirst(min(count, pendingMemoryUpdateNotices.count))
+    }
+
     public func refreshMemoryStateFromStore() async {
         let memory = await vfsMemory.readEntries(from: .memory)
         let prefs = await vfsMemory.readEntries(from: .preferences)
+        var changed = false
         if state.memoryEntries != memory {
             state.memoryEntries = memory
+            changed = true
         }
         if state.preferenceEntries != prefs {
             state.preferenceEntries = prefs
+            changed = true
+        }
+        if changed {
+            memoryRevision &+= 1
         }
     }
 
@@ -987,12 +1081,49 @@ public final class DesktopSession {
         }
     }
 
+    private func recordCancelledUtteranceID(_ id: String) {
+        guard !id.isEmpty else { return }
+        if cancelledUtteranceIDs.insert(id).inserted {
+            cancelledUtteranceOrder.append(id)
+            while cancelledUtteranceOrder.count > 64 {
+                let evicted = cancelledUtteranceOrder.removeFirst()
+                cancelledUtteranceIDs.remove(evicted)
+            }
+        }
+    }
+
+    private func recordStoppedOrSupersededUtteranceID(_ id: String) {
+        guard !id.isEmpty else { return }
+        if stoppedOrSupersededUtteranceIDs.insert(id).inserted {
+            stoppedOrSupersededUtteranceOrder.append(id)
+            while stoppedOrSupersededUtteranceOrder.count > 64 {
+                let evicted = stoppedOrSupersededUtteranceOrder.removeFirst()
+                stoppedOrSupersededUtteranceIDs.remove(evicted)
+            }
+        }
+    }
+
+    private func resetCancelledUtteranceTracking() {
+        activeUtteranceID = nil
+        cancelledUtteranceIDs.removeAll()
+        cancelledUtteranceOrder.removeAll()
+        stoppedOrSupersededUtteranceIDs.removeAll()
+        stoppedOrSupersededUtteranceOrder.removeAll()
+        pendingAnonymousCancelledFinalCount = 0
+    }
+
     private func clearPendingVoiceTranscriptionHUD(cancelAwaitingFinal: Bool) {
         transcriptBuffer = ""
         lastSpeechStoppedAt = nil
         state.transcriptFeedback.clear()
+        voiceUtteranceActive = false
         if cancelAwaitingFinal && awaitingVoiceUtteranceFinal {
-            discardCancelledVoiceUtterance = true
+            if let utteranceID = activeUtteranceID, !utteranceID.isEmpty {
+                recordCancelledUtteranceID(utteranceID)
+            } else {
+                pendingAnonymousCancelledFinalCount += 1
+            }
+            activeUtteranceID = nil
             awaitingVoiceUtteranceFinal = false
             speechOnsetTask?.cancel()
             speechOnsetTask = nil
@@ -1005,8 +1136,12 @@ public final class DesktopSession {
         guard state.isVoiceActive else { return }
         state.isMuted.toggle()
         audio.setMuted(state.isMuted)
-        if state.isMuted && !hasActiveTurn {
-            clearPendingVoiceTranscriptionHUD(cancelAwaitingFinal: true)
+        if state.isMuted {
+            discardPendingSpeculative(reason: "cancelled")
+            cancelSpeculativePromotionInFlight()
+            if !hasActiveTurn {
+                clearPendingVoiceTranscriptionHUD(cancelAwaitingFinal: true)
+            }
         }
         state.phase = state.isMuted ? .muted : .listening
         state.statusText = state.isMuted ? "已静音" : "正在聆听…"
@@ -1015,8 +1150,11 @@ public final class DesktopSession {
     public func startVoiceSession() {
         guard !state.isVoiceActive else { return }
         let generation = voiceForwardingGate.beginStart()
+        discardPendingSpeculative(reason: "cancelled")
+        cancelSpeculativePromotionInFlight()
         awaitingVoiceUtteranceFinal = false
-        discardCancelledVoiceUtterance = false
+        voiceUtteranceActive = false
+        resetCancelledUtteranceTracking()
         state.lastError = nil
         state.isTextComposing = false
         state.onReleaseFocus?()
@@ -1087,6 +1225,8 @@ public final class DesktopSession {
         state.isVoiceActive = false
         state.isVoiceDormant = false
         state.isMuted = false
+        discardPendingSpeculative(reason: "cancelled")
+        cancelSpeculativePromotionInFlight()
         let previousStopTask = stopVoiceTranscriptionTask
         let transport = realtime
         stopVoiceTranscriptionTask = Task {
@@ -1116,6 +1256,9 @@ public final class DesktopSession {
 
     public func interrupt() {
         let wasActive = hasActiveTurn
+        discardPendingSpeculative(reason: "cancelled")
+        cancelSpeculativePromotionInFlight()
+        activePromotedSpeculativeID = nil
         unactedVoiceBuffer.clear()
         activeTurnRawVoicePrompt = nil
         activeTurnStartedAt = nil
@@ -1144,6 +1287,7 @@ public final class DesktopSession {
         _ = appSession.cancelPendingReview()
         PhysicalInputMonitor.shared.reset()
         responseInFlight = false
+        activeResponseGeneration = realtime.reserveResponseGeneration()
         hasActiveTurn = false
 
         let transport = realtime
@@ -1178,6 +1322,9 @@ public final class DesktopSession {
     ) {
         let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+
+        discardPendingSpeculative(reason: "cancelled")
+        cancelSpeculativePromotionInFlight()
 
         let now = nowProvider()
         let previousWasUnactedVoiceTurn =
@@ -1243,7 +1390,7 @@ public final class DesktopSession {
         state.requestNarrationInterrupt(source == "voice" ? .newVoiceTurn : .newTask)
         clearDesktopInkTexts()
         awaitingVoiceUtteranceFinal = false
-        discardCancelledVoiceUtterance = false
+        voiceUtteranceActive = false
         state.liveTranscript = trimmed
         transcriptBuffer = ""
         state.transcriptFeedback.showAcknowledged(trimmed, source: source)
@@ -1281,6 +1428,8 @@ public final class DesktopSession {
         activeTurnTaskID &+= 1
         let taskID = activeTurnTaskID
         currentTurnInputSource = source
+        let responseGeneration = realtime.reserveResponseGeneration()
+        activeResponseGeneration = responseGeneration
         let prewarmed = invalidatedPrewarmedFrame
             ? nil
             : (speechOnset?.prewarmedFrame ?? (source == "voice" ? prewarmedFrame : nil))
@@ -1291,6 +1440,7 @@ public final class DesktopSession {
                 source: source,
                 epoch: epoch,
                 taskID: taskID,
+                responseGeneration: responseGeneration,
                 prewarmedFrame: prewarmed
             )
         }
@@ -1335,7 +1485,11 @@ public final class DesktopSession {
         activeTurnRawVoicePrompt = nil
         activeTurnStartedAt = nil
         awaitingVoiceUtteranceFinal = false
-        discardCancelledVoiceUtterance = false
+        voiceUtteranceActive = false
+        resetCancelledUtteranceTracking()
+        activePromotedSpeculativeID = nil
+        discardPendingSpeculative(reason: nil)
+        cancelSpeculativePromotionInFlight()
         lastSpeechStoppedAt = nil
         transcriptBuffer = ""
         pendingMemoryUpdateNotices.removeAll()
@@ -1368,7 +1522,11 @@ public final class DesktopSession {
     }
 
     public func dispatchEventForTesting(_ event: RealtimeEvent) {
-        handleRealtimeEvent(event)
+        handleRealtimeEvent(event, responseGeneration: nil)
+    }
+
+    internal func dispatchEventForTesting(_ event: RealtimeEvent, responseGeneration: UInt64?) {
+        handleRealtimeEvent(event, responseGeneration: responseGeneration)
     }
 
     /// Synchronously executes a single canonical `SkydiveAppEvent.Command` (convenience for tests & diagnostics).
@@ -1420,6 +1578,15 @@ public final class DesktopSession {
         return summary
     }
 
+    private func peekInterruptedActionSummary() -> String? {
+        lastInterruptedActionSummary
+    }
+
+    private func consumePeekedInterruptedActionSummary(matching expected: String?) {
+        guard let expected, lastInterruptedActionSummary == expected else { return }
+        lastInterruptedActionSummary = nil
+    }
+
     @discardableResult
     private func interruptActiveTurnSilently(skipTrajectoryRecord: Bool = false) -> Bool {
         let wasActive = hasActiveTurn
@@ -1447,6 +1614,11 @@ public final class DesktopSession {
         replyState.streamedPartialProse = nil
         cancelAllStreamingInkTexts()
         _ = commandExecutor.releaseAllHeldInputs()
+        if let oldPromotedID = activePromotedSpeculativeID {
+            activePromotedSpeculativeID = nil
+            let transport = realtime
+            Task { await transport.cancelPromotedSpeculativeResponse(id: oldPromotedID) }
+        }
         responseInFlight = false
         hasActiveTurn = false
         if wasActive {
@@ -1456,9 +1628,9 @@ public final class DesktopSession {
     }
 
     private func wireRealtimeEvents() async {
-        await realtime.setEventHandler { [weak self] event in
+        await realtime.setVersionedEventHandler { [weak self] event, generation in
             Task { @MainActor [weak self] in
-                self?.handleRealtimeEvent(event)
+                self?.handleRealtimeEvent(event, responseGeneration: generation)
             }
         }
         await realtime.setDormancyHandler { [weak self] dormant in
@@ -1477,6 +1649,7 @@ public final class DesktopSession {
         source: String,
         epoch: UInt64,
         taskID: UInt64,
+        responseGeneration: UInt64?,
         prewarmedFrame: CapturedFrame? = nil
     ) async {
         defer {
@@ -1556,10 +1729,17 @@ public final class DesktopSession {
             state.phase = .thinking
             state.statusText = "思考中…"
 
+            let images: [ScreenImageAttachment]
+            if let jpeg = frame?.jpegData, !jpeg.isEmpty {
+                images = [ScreenImageAttachment(jpegData: jpeg)]
+            } else {
+                images = []
+            }
             try await realtime.sendUserText(
                 combinedUserMessage,
-                attachedJPEG: frame?.jpegData,
-                triggerResponse: true
+                attachedImages: images,
+                triggerResponse: true,
+                responseGeneration: responseGeneration
             )
         } catch {
             guard epoch == turnEpoch else { return }
@@ -1567,9 +1747,695 @@ public final class DesktopSession {
         }
     }
 
+    // MARK: - Isolated Partial ASR Speculative Inference & Final Verification Gate
+
+    private func currentActiveDisplayID(fallbackFrame: CapturedFrame? = nil) -> CGDirectDisplayID? {
+        if let override = activeDisplayIDProviderForTesting {
+            return override()
+        }
+        if let screen = ActiveDisplayResolver.currentActiveScreen(),
+           let liveID = ActiveDisplayResolver.displayID(for: screen) {
+            return liveID
+        }
+        if state.activeCapturedDisplayID != kCGNullDirectDisplay {
+            return state.activeCapturedDisplayID
+        }
+        if let frameID = fallbackFrame?.geometry.displayID, frameID != kCGNullDirectDisplay {
+            return frameID
+        }
+        if let latestID = latestFrame?.geometry.displayID, latestID != kCGNullDirectDisplay {
+            return latestID
+        }
+        return nil
+    }
+
+    private func currentFrontmostWindowID(forPID pid: pid_t) -> CGWindowID? {
+        if let override = frontmostWindowIDProviderForTesting {
+            return override(pid)
+        }
+        return SecureInputFocus.frontmostWindowID(forPID: pid)
+    }
+
+    /// Captures a read-only screenshot for speculative inference without mutating `latestFrame`,
+    /// overlays, coordinate space, display coordinator state, or releasing held inputs.
+    private func captureReadOnlySpeculativeFrame(targetDisplayID: CGDirectDisplayID?) async -> CapturedFrame? {
+        let captureWidth = config.captureMaxWidth
+        if let override = env.captureFrame {
+            return await override(true)
+        }
+        if let overrideW = env.captureFrameWithWidth {
+            return await overrideW(true, captureWidth)
+        }
+        return try? await ScreenCaptureManager.shared.captureFrame(
+            fresh: true,
+            maxWidth: captureWidth,
+            targetDisplayID: targetDisplayID,
+            encodeJPEG: true
+        )
+    }
+
+    /// Pure read-only check verifying that `frame` matches the already-synced Tier-1 picture geometry
+    /// so speculative launches NEVER call `setInstructions` or `resetServerChain()`.
+    private func isPictureGeometryCompatibleForSpeculation(_ frame: CapturedFrame) async -> Bool {
+        let g = frame.geometry
+        let w = max(1, g.imageWidth)
+        let h = max(1, g.imageHeight)
+        let ppp = (g.screenWidth / Double(w) * 100.0).rounded() / 100.0
+        if let syncedW = lastSyncedPictureWidth,
+           let syncedH = lastSyncedPictureHeight,
+           let syncedPPP = lastSyncedPointsPerPixel {
+            return syncedW == w && syncedH == h && abs(syncedPPP - ppp) < 0.01
+        }
+        return await realtime.matchesSyncedPictureGeometry(
+            pictureWidth: w,
+            pictureHeight: h,
+            displayPointsPerPixel: ppp,
+            cursorSpeedPreset: state.cursorSpeedPreset
+        )
+    }
+
+    private func invalidateSpeechOnsetForFreshFallback() {
+        speechOnsetTask?.cancel()
+        speechOnsetTask = nil
+        speechOnsetSnapshot = nil
+        prewarmedFrame = nil
+    }
+
+    private func cancelSpeculativePromotionInFlight() {
+        speculativePromotionTaskID &+= 1
+        speculativePromotionTask?.cancel()
+        speculativePromotionTask = nil
+        isPromotingSpeculative = false
+        isReplayingPromotedSpeculative = false
+        deferredPostPromoteEvents.removeAll()
+    }
+
+    private func discardPendingSpeculative(reason: String?) {
+        guard let pending = pendingSpeculativeTurn else { return }
+        pendingSpeculativeTurn = nil
+        switch pending.launchState {
+        case .launching(let task):
+            task.cancel()
+        case .active(let id):
+            let transport = realtime
+            Task { await transport.discardSpeculativeResponse(id: id) }
+        case .failed, .skipped:
+            break
+        }
+        if let reason {
+            if case .skipped = pending.launchState { return }
+            telemetry.logEvent("speculative.outcome", fields: [
+                "hit": false,
+                "reason": reason,
+            ])
+        }
+    }
+
+    private func maybeLaunchSpeculativeInference(
+        partialText: String,
+        utteranceMetrics: SpeechUtteranceMetrics?,
+        trigger: SpeculativeTriggerSource
+    ) {
+        guard config.speculativePartialASREnabled,
+              realtime.supportsSpeculativeResponses,
+              !hasActiveTurn,
+              !isPromotingSpeculative,
+              (state.isVoiceActive || isVoiceLiveActive),
+              !state.isMuted else {
+            return
+        }
+        switch trigger {
+        case .stablePartial:
+            guard pendingAnonymousCancelledFinalCount == 0 || voiceUtteranceActive else { return }
+        case .speechStopped:
+            guard awaitingVoiceUtteranceFinal else { return }
+        }
+
+        // Skip speculation during unstable multi-display transitions so speculative capture never
+        // races with display switches or triggers side-effecting `.release`.
+        let fence = multiDisplayCoordinator.snapshot()
+        if fence.holdingDisplaySwitchFrames || fence.isPeekingDisplay {
+            telemetry.logEvent("speculative.skipped", fields: ["reason": "display_transition"])
+            return
+        }
+
+        let trimmed = partialText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let strictKey = PartialASRShadowEvaluator.strictPromotionKey(trimmed)
+        guard !trimmed.isEmpty, !strictKey.isEmpty else { return }
+        guard !ActiveTurnBargeInGuard.isExplicitCancelOrStopUtterance(trimmed) else { return }
+
+        let minPeakRMS = config.vadMinUtterancePeakRMS
+        if let metrics = utteranceMetrics, minPeakRMS > 0.0, metrics.peakRMS < minPeakRMS {
+            return
+        }
+
+        if let existing = pendingSpeculativeTurn {
+            if existing.strictPromotionKey == strictKey && existing.turnEpoch == turnEpoch {
+                // Already speculating on the exact same strict hypothesis; keep earlier launch for maximum head_start_ms.
+                return
+            }
+            discardPendingSpeculative(reason: "text_mismatch")
+        }
+
+        let token = UUID()
+        let snapshotEpoch = turnEpoch
+        let front = currentFrontmostIdentity()
+        let frontWindowID = currentFrontmostWindowID(forPID: front.pid)
+        let onset = speechOnsetSnapshot
+        let targetApp: AppIdentity
+        if let onset {
+            targetApp = AppIdentity(name: onset.onsetAppName, bundleID: onset.onsetBundleID, pid: onset.onsetAppPID)
+        } else {
+            targetApp = front
+        }
+        let initialDisplayID = currentActiveDisplayID(fallbackFrame: onset?.prewarmedFrame ?? prewarmedFrame)
+        let snapshotMemoryRevision = memoryRevision
+        let launchedAtMonotonic = monotonicNowProvider()
+        let launchedAtWall = CFAbsoluteTimeGetCurrent()
+
+        let launchTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.runSpeculativeLaunch(
+                token: token,
+                partialText: trimmed,
+                snapshotEpoch: snapshotEpoch,
+                targetApp: targetApp,
+                speechOnset: onset,
+                targetDisplayID: initialDisplayID
+            )
+        }
+
+        pendingSpeculativeTurn = PendingSpeculativeTurn(
+            token: token,
+            partialText: trimmed,
+            strictPromotionKey: strictKey,
+            turnEpoch: snapshotEpoch,
+            frontmostPID: front.pid,
+            frontmostWindowID: frontWindowID,
+            displayID: initialDisplayID,
+            memoryRevision: snapshotMemoryRevision,
+            targetApp: targetApp,
+            speechOnset: onset,
+            launchedAtMonotonic: launchedAtMonotonic,
+            launchedAtWall: launchedAtWall,
+            frame: nil,
+            peekedDisplayNoticeCount: 0,
+            peekedIncludedDisplayRecovery: false,
+            peekedMemoryNoticeCount: 0,
+            peekedInterruptedActionSummary: nil,
+            launchState: .launching(task: launchTask)
+        )
+    }
+
+    private func runSpeculativeLaunch(
+        token: UUID,
+        partialText: String,
+        snapshotEpoch: UInt64,
+        targetApp: AppIdentity,
+        speechOnset: SpeechOnsetSnapshot?,
+        targetDisplayID: CGDirectDisplayID?
+    ) async {
+        func isStillValid() -> Bool {
+            !Task.isCancelled
+                && pendingSpeculativeTurn?.token == token
+                && turnEpoch == snapshotEpoch
+                && !hasActiveTurn
+                && !state.isMuted
+        }
+
+        guard isStillValid() else { return }
+        await wireRealtimeEvents()
+        if await !realtime.connected() {
+            do {
+                try await realtime.connect()
+            } catch {
+                if pendingSpeculativeTurn?.token == token {
+                    pendingSpeculativeTurn?.launchState = .failed(reason: "speculative_failed")
+                }
+                return
+            }
+        }
+        guard isStillValid() else { return }
+
+        // Pure read-only frame resolution: NEVER mutates latestFrame, overlays, coordinateSpace,
+        // live instructions, or executes `.release` prior to Final verification!
+        let resolvedFrame: CapturedFrame?
+        let candidatePrewarmed = speechOnset?.prewarmedFrame ?? prewarmedFrame
+        if let prewarmed = candidatePrewarmed, prewarmed.capturedAt >= lastExternalActionAt {
+            resolvedFrame = prewarmed
+        } else if let onsetTask = speechOnsetTask,
+                  let awaitedFrame = await onsetTask.value,
+                  awaitedFrame.capturedAt >= lastExternalActionAt {
+            guard isStillValid() else { return }
+            resolvedFrame = awaitedFrame
+        } else {
+            let effectiveTargetDisplayID: CGDirectDisplayID? = state.singleDisplayMode
+                ? (state.selectedDisplayID ?? targetDisplayID)
+                : targetDisplayID
+            resolvedFrame = await captureReadOnlySpeculativeFrame(targetDisplayID: effectiveTargetDisplayID)
+        }
+        guard isStillValid() else { return }
+
+        if let frame = resolvedFrame {
+            let geometryCompatible = await isPictureGeometryCompatibleForSpeculation(frame)
+            guard isStillValid() else { return }
+            if !geometryCompatible {
+                telemetry.logEvent("speculative.skipped", fields: ["reason": "geometry_changed"])
+                if pendingSpeculativeTurn?.token == token {
+                    pendingSpeculativeTurn?.launchState = .skipped
+                    pendingSpeculativeTurn = nil
+                }
+                return
+            }
+            if pendingSpeculativeTurn?.displayID == nil {
+                pendingSpeculativeTurn?.displayID = currentActiveDisplayID(fallbackFrame: frame)
+            }
+        }
+
+        let peekedDisplay = peekDisplayChangeNotice()
+        let peekedMemory = peekMemoryUpdateNotices()
+        let peekedInterrupted = peekInterruptedActionSummary()
+        let tier2Header = buildTier2TurnHeader(
+            confirmedCommands: [],
+            errorDiagnostics: [],
+            inputSource: "voice",
+            interruptedActionsSummary: peekedInterrupted,
+            targetAppOverride: targetApp,
+            frameOverride: resolvedFrame,
+            consumePendingNotices: false
+        )
+        let combinedUserMessage = """
+        \(tier2Header)
+
+        User request:
+        \(partialText)
+        """
+
+        guard isStillValid() else { return }
+        pendingSpeculativeTurn?.frame = resolvedFrame
+        pendingSpeculativeTurn?.peekedDisplayNoticeCount = peekedDisplay.pendingCount
+        pendingSpeculativeTurn?.peekedIncludedDisplayRecovery = peekedDisplay.includedRecovery
+        pendingSpeculativeTurn?.peekedMemoryNoticeCount = peekedMemory.count
+        pendingSpeculativeTurn?.peekedInterruptedActionSummary = peekedInterrupted
+
+        let handleID = await realtime.startSpeculativeResponse(
+            combinedUserMessage,
+            attachedJPEG: resolvedFrame?.jpegData
+        )
+        guard let handleID else {
+            if pendingSpeculativeTurn?.token == token {
+                pendingSpeculativeTurn?.launchState = .failed(reason: "speculative_failed")
+            }
+            return
+        }
+        guard isStillValid() else {
+            await realtime.discardSpeculativeResponse(id: handleID)
+            return
+        }
+        pendingSpeculativeTurn?.launchState = .active(id: handleID)
+    }
+
+    /// Evaluates context invariants `(frontmostPID, frontmostWindowID, liveDisplayID, memoryRevision)`.
+    /// Returns the miss reason string if any context invariant diverged, or `nil` when all match.
+    private func verifySpeculativeContextInvariants(_ pending: PendingSpeculativeTurn) -> String? {
+        let liveFront = currentFrontmostIdentity()
+        if liveFront.pid != pending.frontmostPID {
+            return "frontmost_changed"
+        }
+        if currentFrontmostWindowID(forPID: liveFront.pid) != pending.frontmostWindowID {
+            return "window_changed"
+        }
+        if let expectedDisplayID = pending.displayID,
+           let liveDisplayID = currentActiveDisplayID(),
+           liveDisplayID != expectedDisplayID {
+            return "display_changed"
+        }
+        if memoryRevision != pending.memoryRevision {
+            return "memory_changed"
+        }
+        return nil
+    }
+
+    private func handleFinalTranscriptWithPendingSpeculative(
+        finalPrompt: String,
+        rawText: String,
+        onset: SpeechOnsetSnapshot?
+    ) {
+        guard let pending = pendingSpeculativeTurn else {
+            submitPrompt(finalPrompt, source: "voice", speechOnset: onset)
+            return
+        }
+
+        if turnEpoch != pending.turnEpoch || state.isMuted {
+            discardPendingSpeculative(reason: "cancelled")
+            submitPrompt(finalPrompt, source: "voice", speechOnset: onset)
+            return
+        }
+
+        if case .skipped = pending.launchState {
+            pendingSpeculativeTurn = nil
+            submitPrompt(finalPrompt, source: "voice", speechOnset: onset)
+            return
+        }
+
+        // Verify context invariants (app/window/display/memory) BEFORE text mismatch so a
+        // simultaneous mismatch + window/display switch still invalidates stale onset & recaptures fresh!
+        if let contextMiss = verifySpeculativeContextInvariants(pending) {
+            discardPendingSpeculative(reason: contextMiss)
+            invalidateSpeechOnsetForFreshFallback()
+            submitPrompt(finalPrompt, source: "voice", speechOnset: nil)
+            return
+        }
+
+        if !PartialASRShadowEvaluator.matchesForSpeculativePromotion(
+            partial: pending.partialText,
+            final: finalPrompt
+        ) {
+            discardPendingSpeculative(reason: "text_mismatch")
+            submitPrompt(finalPrompt, source: "voice", speechOnset: onset)
+            return
+        }
+
+        if case .failed(let failReason) = pending.launchState {
+            discardPendingSpeculative(reason: failReason)
+            submitPrompt(finalPrompt, source: "voice", speechOnset: onset)
+            return
+        }
+
+        let finalArrivedAtMonotonic = monotonicNowProvider()
+        let verifyEpoch = turnEpoch
+        isPromotingSpeculative = true
+
+        speculativePromotionTask?.cancel()
+        speculativePromotionTaskID &+= 1
+        let promotionTaskID = speculativePromotionTaskID
+        speculativePromotionTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.promotePendingSpeculativeTurn(
+                promotionTaskID: promotionTaskID,
+                expectedToken: pending.token,
+                verifyEpoch: verifyEpoch,
+                finalPrompt: finalPrompt,
+                rawText: rawText,
+                finalArrivedAtMonotonic: finalArrivedAtMonotonic,
+                fallbackOnset: onset
+            )
+        }
+    }
+
+    private func promotePendingSpeculativeTurn(
+        promotionTaskID: UInt64,
+        expectedToken: UUID,
+        verifyEpoch: UInt64,
+        finalPrompt: String,
+        rawText: String,
+        finalArrivedAtMonotonic: TimeInterval,
+        fallbackOnset: SpeechOnsetSnapshot?
+    ) async {
+        defer {
+            if speculativePromotionTaskID == promotionTaskID {
+                isPromotingSpeculative = false
+                if isReplayingPromotedSpeculative {
+                    isReplayingPromotedSpeculative = false
+                    deferredPostPromoteEvents.removeAll()
+                }
+                speculativePromotionTask = nil
+            }
+        }
+
+        if let current = pendingSpeculativeTurn,
+           current.token == expectedToken,
+           case .launching(let launchTask) = current.launchState {
+            await launchTask.value
+        }
+
+        guard !Task.isCancelled, verifyEpoch == turnEpoch, !hasActiveTurn, !state.isMuted else {
+            if let stale = pendingSpeculativeTurn, stale.token == expectedToken {
+                discardPendingSpeculative(reason: "cancelled")
+            }
+            return
+        }
+
+        guard let resolved = pendingSpeculativeTurn, resolved.token == expectedToken else {
+            submitPrompt(finalPrompt, source: "voice", speechOnset: fallbackOnset)
+            return
+        }
+
+        if case .skipped = resolved.launchState {
+            pendingSpeculativeTurn = nil
+            submitPrompt(finalPrompt, source: "voice", speechOnset: fallbackOnset)
+            return
+        }
+
+        if let contextMiss = verifySpeculativeContextInvariants(resolved) {
+            discardPendingSpeculative(reason: contextMiss)
+            invalidateSpeechOnsetForFreshFallback()
+            submitPrompt(finalPrompt, source: "voice", speechOnset: nil)
+            return
+        }
+
+        pendingSpeculativeTurn = nil
+
+        let handleID: UUID
+        switch resolved.launchState {
+        case .active(let id):
+            handleID = id
+        case .failed(let failReason):
+            telemetry.logEvent("speculative.outcome", fields: [
+                "hit": false,
+                "reason": failReason,
+            ])
+            submitPrompt(finalPrompt, source: "voice", speechOnset: fallbackOnset)
+            return
+        case .skipped:
+            submitPrompt(finalPrompt, source: "voice", speechOnset: fallbackOnset)
+            return
+        case .launching:
+            telemetry.logEvent("speculative.outcome", fields: [
+                "hit": false,
+                "reason": "speculative_failed",
+            ])
+            submitPrompt(finalPrompt, source: "voice", speechOnset: fallbackOnset)
+            return
+        }
+
+        // Only open post-promote event deferral right before calling `promoteSpeculativeResponse(id:)`.
+        isReplayingPromotedSpeculative = true
+        deferredPostPromoteEvents.removeAll()
+        let promotionResult = await realtime.promoteSpeculativeResponse(id: handleID)
+
+        guard !Task.isCancelled, verifyEpoch == turnEpoch, !hasActiveTurn, !state.isMuted else {
+            if case .promoted = promotionResult {
+                let transport = realtime
+                Task { await transport.cancelPromotedSpeculativeResponse(id: handleID) }
+            }
+            return
+        }
+
+        switch promotionResult {
+        case .failed(let failReason):
+            isReplayingPromotedSpeculative = false
+            deferredPostPromoteEvents.removeAll()
+            telemetry.logEvent("speculative.outcome", fields: [
+                "hit": false,
+                "reason": failReason,
+            ])
+            submitPrompt(finalPrompt, source: "voice", speechOnset: fallbackOnset)
+
+        case .promoted(let snapshot):
+            adoptPromotedSpeculativeTurn(
+                resolved: resolved,
+                snapshot: snapshot,
+                finalPrompt: finalPrompt,
+                rawText: rawText,
+                finalArrivedAtMonotonic: finalArrivedAtMonotonic
+            )
+        }
+    }
+
+    private func adoptPromotedSpeculativeTurn(
+        resolved: PendingSpeculativeTurn,
+        snapshot: SpeculativePromotionSnapshot,
+        finalPrompt: String,
+        rawText: String,
+        finalArrivedAtMonotonic: TimeInterval
+    ) {
+        let now = nowProvider()
+        state.onReleaseFocus?()
+        let epoch = bumpTurnEpoch()
+
+        unactedVoiceBuffer.clear()
+        activeTurnRawVoicePrompt = finalPrompt
+        activeTurnStartedAt = now
+        state.lastError = nil
+        state.streamingAnswer = ""
+        state.isStreamingAnswer = false
+        state.streamingAnswerIsProse = false
+        state.currentTurnHasFormalVisualAnswer = false
+        state.requestNarrationInterrupt(.newVoiceTurn)
+        clearDesktopInkTexts()
+        awaitingVoiceUtteranceFinal = false
+        voiceUtteranceActive = false
+        state.liveTranscript = rawText
+        transcriptBuffer = ""
+        state.transcriptFeedback.showAcknowledged(finalPrompt, source: "voice")
+        state.phase = .thinking
+        state.statusText = "思考中…"
+        hasActiveTurn = true
+        activeTurnAwaitingCompletion = true
+        currentTurnInputSource = "voice"
+        stepCount = 0
+        completedModelTurns = 0
+        turnCommandIndex = 0
+        latestAssistantReply = ""
+        replyState.reset()
+        resetTurnLatencyMilestones(origin: monotonicNowProvider())
+        PhysicalInputMonitor.shared.reset()
+        let allowDock = ActionGate.targetsSystemChrome(finalPrompt)
+        dockPolicyLock.withLock { allowSystemChromeClicksForTurn = allowDock }
+
+        turnDefaultTargetApp = resolved.targetApp
+        activeTurnUserPrompt = finalPrompt
+        activeTurnFrontmostApps = resolved.targetApp.name.isEmpty ? [] : [resolved.targetApp.name]
+        activeTurnExecutedMemoryCommands.removeAll()
+        activeTurnAppliedLongTermMemoryPatch = false
+        activeTurnAppliedAnyVFSPatch = false
+
+        // Apply the speculative frame to live session state ONLY upon confirmed promotion.
+        if let frame = resolved.frame {
+            setLatestFrame(frame)
+            updateCoordinateSpace(from: frame)
+            lastFrameMonotonicSeconds = ProcessInfo.processInfo.systemUptime
+            appSession.recordPicture(
+                SkydiveAppSession.Picture(
+                    width: frame.geometry.imageWidth,
+                    height: frame.geometry.imageHeight,
+                    displayPointsPerPixel: frame.geometry.screenWidth / Double(max(1, frame.geometry.imageWidth)),
+                    capturedAtMonotonic: lastFrameMonotonicSeconds
+                )
+            )
+            if lastSyncedPictureWidth == nil {
+                let w = max(1, frame.geometry.imageWidth)
+                let h = max(1, frame.geometry.imageHeight)
+                let ppp = (frame.geometry.screenWidth / Double(w) * 100.0).rounded() / 100.0
+                lastSyncedPictureWidth = w
+                lastSyncedPictureHeight = h
+                lastSyncedPointsPerPixel = ppp
+            }
+        }
+
+        consumePeekedDisplayChangeNotice(
+            pendingCount: resolved.peekedDisplayNoticeCount,
+            includedRecovery: resolved.peekedIncludedDisplayRecovery
+        )
+        consumePeekedMemoryUpdateNotices(count: resolved.peekedMemoryNoticeCount)
+        consumePeekedInterruptedActionSummary(matching: resolved.peekedInterruptedActionSummary)
+
+        telemetry.newTurn(source: "voice", prompt: finalPrompt, frontmostApp: resolved.targetApp.name)
+        telemetry.logUserInput(source: "voice", text: finalPrompt, isFinal: true)
+        emitTurnTTFAcknowledgeIfNeeded(source: "voice")
+
+        let inputScreenshotName = resolved.frame.flatMap {
+            telemetry.saveScreenshot($0.jpegData, step: 0, action: "input")?.lastPathComponent
+        }
+        var wsFields: [String: Any] = ["speculative": true]
+        if let g = resolved.frame?.geometry {
+            wsFields["picture_w"] = g.imageWidth
+            wsFields["picture_h"] = g.imageHeight
+        }
+        if let shot = inputScreenshotName {
+            wsFields["screenshot"] = shot
+        }
+        telemetry.logWSEvent(direction: "out", eventType: "turn.input", fields: wsFields)
+
+        let headStartMs = max(0.0, (finalArrivedAtMonotonic - resolved.launchedAtMonotonic) * 1000.0)
+        telemetry.logEvent("speculative.outcome", fields: [
+            "hit": true,
+            "head_start_ms": (headStartMs * 10.0).rounded() / 10.0,
+            "buffered_chars": snapshot.bufferedCharCount,
+        ])
+
+        turnPromptSentAt = resolved.launchedAtWall
+        activeResponseGeneration = snapshot.responseGeneration
+        responseInFlight = true
+        activePromotedSpeculativeID = snapshot.isCompleted ? nil : snapshot.id
+
+        if snapshot.receivedResponseCreated {
+            processRealtimeEventDirect(.responseCreated)
+        }
+        for delta in snapshot.bufferedDeltas {
+            guard turnEpoch == epoch else { break }
+            processRealtimeEventDirect(.assistantTextDelta(delta))
+        }
+        if snapshot.bufferedDeltas.isEmpty,
+           let fullText = snapshot.fullAssistantTextIfNoDeltas,
+           !fullText.isEmpty,
+           turnEpoch == epoch {
+            processRealtimeEventDirect(.assistantTextDone(fullText))
+        }
+        if snapshot.isCompleted, turnEpoch == epoch {
+            processRealtimeEventDirect(snapshot.isIncomplete ? .responseIncomplete : .responseDone)
+        }
+
+        isReplayingPromotedSpeculative = false
+        let deferred = deferredPostPromoteEvents
+        deferredPostPromoteEvents.removeAll()
+        var replayedCreated = snapshot.receivedResponseCreated
+        let alreadyCompleted = snapshot.isCompleted
+        for entry in deferred {
+            guard turnEpoch == epoch else { break }
+            if alreadyCompleted { break }
+            if let gen = entry.responseGeneration, gen != activeResponseGeneration { continue }
+            if case .responseCreated = entry.event, replayedCreated { continue }
+            if case .responseCreated = entry.event { replayedCreated = true }
+            processRealtimeEventDirect(entry.event)
+        }
+    }
+
     // MARK: - Realtime Event Stream Handling
 
-    private func handleRealtimeEvent(_ event: RealtimeEvent) {
+    private func handleRealtimeEvent(_ event: RealtimeEvent, responseGeneration: UInt64?) {
+        if isReplayingPromotedSpeculative {
+            switch event {
+            case .responseCreated,
+                 .assistantTextDelta,
+                 .assistantTextDone,
+                 .responseDone,
+                 .responseIncomplete,
+                 .error:
+                deferredPostPromoteEvents.append((event: event, responseGeneration: responseGeneration))
+                return
+            case .connected,
+                 .disconnected,
+                 .speechStarted,
+                 .speechStopped,
+                 .stablePartialTranscript,
+                 .userTranscript:
+                break
+            }
+        }
+        if let gen = responseGeneration {
+            switch event {
+            case .responseCreated,
+                 .assistantTextDelta,
+                 .assistantTextDone,
+                 .responseDone,
+                 .responseIncomplete,
+                 .error:
+                guard gen == activeResponseGeneration else { return }
+            case .connected,
+                 .disconnected,
+                 .speechStarted,
+                 .speechStopped,
+                 .stablePartialTranscript,
+                 .userTranscript:
+                break
+            }
+        }
+        processRealtimeEventDirect(event)
+    }
+
+    private func processRealtimeEventDirect(_ event: RealtimeEvent) {
         switch event {
         case .connected(let backend):
             state.backendLabel = backend
@@ -1585,6 +2451,12 @@ public final class DesktopSession {
 
         case .disconnected(let reason):
             telemetry.logWSEvent(direction: "in", eventType: "disconnected", fields: ["reason": reason])
+            discardPendingSpeculative(reason: "cancelled")
+            cancelSpeculativePromotionInFlight()
+            activePromotedSpeculativeID = nil
+            resetCancelledUtteranceTracking()
+            voiceUtteranceActive = false
+            awaitingVoiceUtteranceFinal = false
             if state.isVoiceActive || isVoiceLiveActive {
                 _ = voiceForwardingGate.disableAndAdvance()
                 audio.stop()
@@ -1595,15 +2467,20 @@ public final class DesktopSession {
             if hasActiveTurn {
                 failActiveTurn("Disconnected: \(reason)")
             } else {
-                clearPendingVoiceTranscriptionHUD(cancelAwaitingFinal: true)
+                clearPendingVoiceTranscriptionHUD(cancelAwaitingFinal: false)
                 state.phase = .idle
                 state.statusText = "就绪 · \(config.voiceHotkeyDisplayLabel) 唤醒"
             }
 
         case .speechStarted:
-            discardCancelledVoiceUtterance = false
-            guard !hasActiveTurn else { return }
-            awaitingVoiceUtteranceFinal = true
+            discardPendingSpeculative(reason: "cancelled")
+            guard !hasActiveTurn, !isPromotingSpeculative else { return }
+            if let prevID = activeUtteranceID, !prevID.isEmpty {
+                recordStoppedOrSupersededUtteranceID(prevID)
+            }
+            voiceUtteranceActive = true
+            awaitingVoiceUtteranceFinal = false
+            activeUtteranceID = nil
             lastSpeechStoppedAt = nil
             transcriptBuffer = ""
             state.transcriptFeedback.clear()
@@ -1630,31 +2507,101 @@ public final class DesktopSession {
             }
 
         case .speechStopped:
-            if !hasActiveTurn {
+            voiceUtteranceActive = false
+            if !hasActiveTurn && !isPromotingSpeculative {
                 awaitingVoiceUtteranceFinal = true
-                discardCancelledVoiceUtterance = false
+                if let stoppedItemID = realtime.lastSpeechStoppedItemID(),
+                   !stoppedItemID.isEmpty,
+                   !stoppedOrSupersededUtteranceIDs.contains(stoppedItemID),
+                   !cancelledUtteranceIDs.contains(stoppedItemID) {
+                    activeUtteranceID = stoppedItemID
+                }
                 lastSpeechStoppedAt = monotonicNowProvider()
                 state.phase = .thinking
                 state.statusText = "转写中…"
                 state.transcriptFeedback.showTranscribing(partialText: transcriptBuffer)
+                let currentPartial = transcriptBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !currentPartial.isEmpty {
+                    maybeLaunchSpeculativeInference(
+                        partialText: currentPartial,
+                        utteranceMetrics: realtime.lastSpeechStoppedUtteranceMetrics(),
+                        trigger: .speechStopped
+                    )
+                }
             }
 
-        case .userTranscript(let text, let isFinal, let utteranceMetrics):
+        case .stablePartialTranscript(let text, let utteranceMetrics, let itemID):
+            guard !hasActiveTurn, !isPromotingSpeculative else { return }
+            if let itemID, !itemID.isEmpty {
+                if cancelledUtteranceIDs.contains(itemID) || stoppedOrSupersededUtteranceIDs.contains(itemID) {
+                    return
+                }
+                if let current = activeUtteranceID, current != itemID, awaitingVoiceUtteranceFinal {
+                    return
+                }
+                activeUtteranceID = itemID
+            } else {
+                guard pendingAnonymousCancelledFinalCount == 0 || voiceUtteranceActive else { return }
+            }
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return }
+            if transcriptBuffer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                transcriptBuffer = trimmed
+            }
+            maybeLaunchSpeculativeInference(
+                partialText: trimmed,
+                utteranceMetrics: utteranceMetrics,
+                trigger: .stablePartial
+            )
+
+        case .userTranscript(let text, let isFinal, let utteranceMetrics, let itemID):
+            let normalizedItemID = (itemID?.isEmpty == false) ? itemID : nil
             if isFinal {
-                if discardCancelledVoiceUtterance {
-                    discardCancelledVoiceUtterance = false
-                    awaitingVoiceUtteranceFinal = false
-                    speechOnsetTask?.cancel()
-                    speechOnsetTask = nil
-                    speechOnsetSnapshot = nil
-                    prewarmedFrame = nil
-                    transcriptBuffer = ""
-                    lastSpeechStoppedAt = nil
+                if let id = normalizedItemID {
+                    recordStoppedOrSupersededUtteranceID(id)
+                    if cancelledUtteranceIDs.remove(id) != nil {
+                        let newerUtteranceInProgress =
+                            (activeUtteranceID != nil && activeUtteranceID != id)
+                            || voiceUtteranceActive
+                            || awaitingVoiceUtteranceFinal
+                        if !newerUtteranceInProgress {
+                            discardPendingSpeculative(reason: "cancelled")
+                            invalidateSpeechOnsetForFreshFallback()
+                            transcriptBuffer = ""
+                            lastSpeechStoppedAt = nil
+                        }
+                        telemetry.logEvent("voice.cancelled_transcript_discarded", fields: [
+                            "raw_length": text.count,
+                            "had_active_turn": hasActiveTurn,
+                            "item_id": id,
+                            "preserved_newer_utterance": newerUtteranceInProgress,
+                        ])
+                        if !hasActiveTurn && !newerUtteranceInProgress {
+                            state.liveTranscript = ""
+                            state.transcriptFeedback.clear()
+                            state.phase = state.isVoiceActive ? (state.isMuted ? .muted : .listening) : .idle
+                            state.statusText = state.isVoiceActive
+                                ? (state.isMuted ? "已静音" : "正在聆听…")
+                                : "就绪 · \(config.voiceHotkeyDisplayLabel) 唤醒"
+                        }
+                        return
+                    }
+                } else if pendingAnonymousCancelledFinalCount > 0 {
+                    pendingAnonymousCancelledFinalCount -= 1
+                    let newerUtteranceInProgress = voiceUtteranceActive || awaitingVoiceUtteranceFinal
+                    if !newerUtteranceInProgress {
+                        discardPendingSpeculative(reason: "cancelled")
+                        invalidateSpeechOnsetForFreshFallback()
+                        transcriptBuffer = ""
+                        lastSpeechStoppedAt = nil
+                    }
                     telemetry.logEvent("voice.cancelled_transcript_discarded", fields: [
                         "raw_length": text.count,
                         "had_active_turn": hasActiveTurn,
+                        "remaining_cancelled": pendingAnonymousCancelledFinalCount,
+                        "preserved_newer_utterance": newerUtteranceInProgress,
                     ])
-                    if !hasActiveTurn {
+                    if !hasActiveTurn && !newerUtteranceInProgress {
                         state.liveTranscript = ""
                         state.transcriptFeedback.clear()
                         state.phase = state.isVoiceActive ? (state.isMuted ? .muted : .listening) : .idle
@@ -1664,10 +2611,19 @@ public final class DesktopSession {
                     }
                     return
                 }
-                awaitingVoiceUtteranceFinal = false
+
                 let finalPrompt = text.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !finalPrompt.isEmpty {
+                    let belongsToCurrentUtterance = (normalizedItemID == nil)
+                        || (activeUtteranceID == nil)
+                        || (activeUtteranceID == normalizedItemID)
+                    if belongsToCurrentUtterance {
+                        awaitingVoiceUtteranceFinal = false
+                        voiceUtteranceActive = false
+                        activeUtteranceID = nil
+                    }
                     if hasActiveTurn {
+                        discardPendingSpeculative(reason: "cancelled")
                         let bargeInGuard = ActiveTurnBargeInGuard(
                             minUtterancePeakRMS: config.vadMinUtterancePeakRMS,
                             activeTurnMinPeakRMS: config.vadActiveTurnMinPeakRMS
@@ -1693,19 +2649,37 @@ public final class DesktopSession {
                     transcriptBuffer = text
                     state.liveTranscript = text
                     let onset = speechOnsetSnapshot
-                    submitPrompt(finalPrompt, source: "voice", speechOnset: onset)
+                    if !hasActiveTurn && !isPromotingSpeculative && pendingSpeculativeTurn != nil {
+                        handleFinalTranscriptWithPendingSpeculative(
+                            finalPrompt: finalPrompt,
+                            rawText: text,
+                            onset: onset
+                        )
+                    } else {
+                        submitPrompt(finalPrompt, source: "voice", speechOnset: onset)
+                    }
                 } else {
+                    // Guard late empty `.completed` from an older utterance A so it never wipes a newer active B's HUD/speculation.
+                    let belongsToActiveUtterance: Bool
+                    if let id = normalizedItemID {
+                        belongsToActiveUtterance = (activeUtteranceID == nil || activeUtteranceID == id)
+                    } else {
+                        belongsToActiveUtterance = !voiceUtteranceActive
+                    }
                     telemetry.logEvent(
                         "transcription.empty_completed",
                         fields: [
                             "raw_length": text.count,
                             "had_active_turn": hasActiveTurn,
+                            "preserved_newer_utterance": !belongsToActiveUtterance,
                         ]
                     )
-                    speechOnsetTask?.cancel()
-                    speechOnsetTask = nil
-                    speechOnsetSnapshot = nil
-                    prewarmedFrame = nil
+                    guard belongsToActiveUtterance else { return }
+                    awaitingVoiceUtteranceFinal = false
+                    voiceUtteranceActive = false
+                    activeUtteranceID = nil
+                    discardPendingSpeculative(reason: "empty_final")
+                    invalidateSpeechOnsetForFreshFallback()
                     transcriptBuffer = ""
                     lastSpeechStoppedAt = nil
                     if !hasActiveTurn {
@@ -1718,8 +2692,20 @@ public final class DesktopSession {
                     }
                 }
             } else {
-                guard !discardCancelledVoiceUtterance, !hasActiveTurn else { return }
-                awaitingVoiceUtteranceFinal = true
+                guard !hasActiveTurn, !isPromotingSpeculative else { return }
+                if let id = normalizedItemID {
+                    if cancelledUtteranceIDs.contains(id) || stoppedOrSupersededUtteranceIDs.contains(id) {
+                        return
+                    }
+                    // Lock activeUtteranceID once an utterance has stopped awaiting its Final so a late
+                    // partial from an older utterance A can never hijack B's cancel target or HUD.
+                    if let current = activeUtteranceID, current != id, awaitingVoiceUtteranceFinal {
+                        return
+                    }
+                    activeUtteranceID = id
+                } else {
+                    guard pendingAnonymousCancelledFinalCount == 0 || voiceUtteranceActive else { return }
+                }
                 transcriptBuffer = text
                 state.liveTranscript = text
                 state.transcriptFeedback.showListeningPartial(text)
@@ -1781,10 +2767,17 @@ public final class DesktopSession {
             }
 
         case .responseDone:
+            activePromotedSpeculativeID = nil
             telemetry.logWSEvent(direction: "in", eventType: "response.done")
-            finalizeCurrentResponse()
+            finalizeCurrentResponse(incomplete: false)
+
+        case .responseIncomplete:
+            activePromotedSpeculativeID = nil
+            telemetry.logWSEvent(direction: "in", eventType: "response.incomplete")
+            finalizeCurrentResponse(incomplete: true)
 
         case .error(let message):
+            activePromotedSpeculativeID = nil
             telemetry.logWSEvent(direction: "in", eventType: "error", fields: ["message": message])
             failActiveTurn(message)
         }
@@ -2043,6 +3036,7 @@ public final class DesktopSession {
             do {
                 let summary = try await ApplyPatchProcessor.apply(patchText, to: store)
                 guard let self, !Task.isCancelled else { return }
+                self.memoryRevision &+= 1
                 if !summary.memoryNotices.isEmpty {
                     self.queueMemoryUpdateNotices(summary.memoryNotices)
                 }
@@ -2524,9 +3518,22 @@ public final class DesktopSession {
         return try await commandExecutor.execute(effectiveCommand)
     }
 
-    private func finalizeCurrentResponse() {
-        let trailing = replyState.parser.finish()
-        handleParsedStreamItems(trailing)
+    private func finalizeCurrentResponse(incomplete: Bool = false) {
+        if incomplete {
+            cancelActiveStreamingInkTextPreviewIfAny()
+            if let discarded = replyState.parser.discardIncompleteTrailingBuffer() {
+                let preview = telemetry.keepText
+                    ? String(discarded.prefix(80))
+                    : "<redacted:\(discarded.count)>"
+                telemetry.logEvent("response.incomplete_trailing_discarded", fields: [
+                    "discarded_chars": discarded.count,
+                    "discarded_preview": preview,
+                ])
+            }
+        } else {
+            let trailing = replyState.parser.finish()
+            handleParsedStreamItems(trailing)
+        }
         if state.isStreamingAnswer {
             state.isStreamingAnswer = false
         }
@@ -2664,6 +3671,8 @@ public final class DesktopSession {
         )
 
         replyState.reset(preserveSpotlightVerification: true)
+        let continuationGen = realtime.reserveResponseGeneration()
+        activeResponseGeneration = continuationGen
         turnPromptSentAt = CFAbsoluteTimeGetCurrent()
         responseInFlight = true
         state.phase = .thinking
@@ -2673,7 +3682,8 @@ public final class DesktopSession {
             try await realtime.sendUserText(
                 header,
                 attachedImages: attachments,
-                triggerResponse: true
+                triggerResponse: true,
+                responseGeneration: continuationGen
             )
         } catch {
             guard epoch == turnEpoch else { return }
@@ -2684,6 +3694,7 @@ public final class DesktopSession {
     private func completeActiveTurn(statusOverride: String? = nil) {
         hasActiveTurn = false
         responseInFlight = false
+        activePromotedSpeculativeID = nil
         activeTurnExecutedExternalAction = false
         activeTurnExternalActionDescriptions.removeAll()
         unactedVoiceBuffer.clear()
@@ -2813,7 +3824,12 @@ public final class DesktopSession {
     }
 
     private func failActiveTurn(_ message: String) {
-        if hasActiveTurn {
+        let wasActive = hasActiveTurn
+        if !wasActive {
+            discardPendingSpeculative(reason: "cancelled")
+        }
+        cancelSpeculativePromotionInFlight()
+        if wasActive {
             recordActiveTurnTrajectoryIfNonEmpty(interrupted: true)
         }
         bumpTurnEpoch()
@@ -2829,9 +3845,15 @@ public final class DesktopSession {
         replyState.streamedPartialProse = nil
         cancelAllStreamingInkTexts()
         resetTurnLatencyMilestones()
+        if !wasActive && pendingAnonymousCancelledFinalCount > 0 && !voiceUtteranceActive && !awaitingVoiceUtteranceFinal {
+            pendingAnonymousCancelledFinalCount -= 1
+        }
         clearPendingVoiceTranscriptionHUD(cancelAwaitingFinal: false)
         awaitingVoiceUtteranceFinal = false
-        discardCancelledVoiceUtterance = false
+        voiceUtteranceActive = false
+        activeUtteranceID = nil
+        activePromotedSpeculativeID = nil
+        activeResponseGeneration = realtime.reserveResponseGeneration()
         hasActiveTurn = false
         responseInFlight = false
         activeTurnExecutedExternalAction = false
@@ -2864,7 +3886,10 @@ public final class DesktopSession {
         confirmedCommands: [String],
         errorDiagnostics: [String],
         inputSource: String? = nil,
-        interruptedActionsSummary: String? = nil
+        interruptedActionsSummary: String? = nil,
+        targetAppOverride: AppIdentity? = nil,
+        frameOverride: CapturedFrame? = nil,
+        consumePendingNotices: Bool = true
     ) -> String {
         let now = Date()
         let dateFormatter = DateFormatter()
@@ -2875,9 +3900,9 @@ public final class DesktopSession {
         timeFormatter.dateFormat = "HH:mm:ss"
 
         let inputState = commandExecutor.state
-        // On initial user turn (`confirmedCommands.isEmpty`), prefer `turnDefaultTargetApp` so voice turns
-        // preserve the speech-onset app even if the user switched focus while speaking.
-        let front = (confirmedCommands.isEmpty ? turnDefaultTargetApp : nil) ?? currentFrontmostIdentity()
+        // On initial user turn (`confirmedCommands.isEmpty`), prefer `targetAppOverride` / `turnDefaultTargetApp`
+        // so voice turns preserve the speech-onset app even if the user switched focus while speaking.
+        let front = targetAppOverride ?? (confirmedCommands.isEmpty ? turnDefaultTargetApp : nil) ?? currentFrontmostIdentity()
         let focusedSummary: String? = {
             if let snap = appSession.latestInspection()?.snapshot,
                let summary = AccessibilityTreePresentation.focusedSummary(from: snap) {
@@ -2890,20 +3915,24 @@ public final class DesktopSession {
             String(format: "confirm pending at (%d,%d), %.0fms", Int(rev.screenPoint.x), Int(rev.screenPoint.y), rev.durationMs)
         }
 
-        let geometry = lastCapturedGeometry
-        let pictureW = lastMultiDisplayLayout?.compositeWidth ?? geometry?.imageWidth
-        let pictureH = lastMultiDisplayLayout?.compositeHeight ?? geometry?.imageHeight
+        let geometry = frameOverride?.geometry ?? lastCapturedGeometry
+        let pictureW = (frameOverride == nil ? lastMultiDisplayLayout?.compositeWidth : nil) ?? geometry?.imageWidth
+        let pictureH = (frameOverride == nil ? lastMultiDisplayLayout?.compositeHeight : nil) ?? geometry?.imageHeight
         let pointsPerPixel: Double? = geometry.map { $0.screenWidth / Double(max(1, $0.imageWidth)) }
         let composerPictureRect: CGRect? = geometry.flatMap { geom in
             state.composerScreenRectCG.flatMap { geom.projectToImageRect($0) }
         }
         let multiDisplaySummary: String? = {
-            guard let layout = lastMultiDisplayLayout, layout.isMultiDisplay else { return nil }
+            guard frameOverride == nil, let layout = lastMultiDisplayLayout, layout.isMultiDisplay else { return nil }
             let summary = layout.thumbnailBoundsSummaryLine()
             return summary.isEmpty ? nil : summary
         }()
-        let displayChangeNotice = consumeDisplayChangeNotice()
-        let memoryUpdateNotices = consumeMemoryUpdateNotices()
+        let displayChangeNotice = consumePendingNotices
+            ? consumeDisplayChangeNotice()
+            : peekDisplayChangeNotice().notice
+        let memoryUpdateNotices = consumePendingNotices
+            ? consumeMemoryUpdateNotices()
+            : peekMemoryUpdateNotices().notices
 
         let turnState = SkydiveSystemPrompt.TurnState(
             dateString: dateFormatter.string(from: now),

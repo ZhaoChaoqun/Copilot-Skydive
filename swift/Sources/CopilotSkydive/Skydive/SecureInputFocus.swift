@@ -269,4 +269,32 @@ public enum SecureInputFocus {
         guard pid > 0, !ExternalAppTracker.shared.isSelfApp(pid: pid) else { return nil }
         return listVisibleWindows().first(where: { $0.pid == pid })?.frame
     }
+
+    /// Returns the frontmost on-screen layer-0 `CGWindowID` owned by `pid` (if any),
+    /// allowing same-app window switch detection without requiring Accessibility permissions.
+    public static func frontmostWindowID(forPID pid: pid_t) -> CGWindowID? {
+        guard pid > 0, !ExternalAppTracker.shared.isSelfApp(pid: pid) else { return nil }
+        guard let infoList = CGWindowListCopyWindowInfo(
+            [.optionOnScreenOnly, .excludeDesktopElements],
+            kCGNullWindowID
+        ) as? [[String: Any]] else {
+            return nil
+        }
+        for info in infoList {
+            let layer = info[kCGWindowLayer as String] as? Int ?? 0
+            if layer != 0 { continue }
+            let ownerPID = pid_t(info[kCGWindowOwnerPID as String] as? Int ?? 0)
+            if ownerPID != pid { continue }
+            guard let b = info[kCGWindowBounds as String] as? [String: Any],
+                  let w = b["Width"] as? Double, let h = b["Height"] as? Double,
+                  w >= 60, h >= 40 else { continue }
+            if let num = info[kCGWindowNumber as String] as? NSNumber {
+                let wid = CGWindowID(num.uint32Value)
+                if wid != kCGNullWindowID {
+                    return wid
+                }
+            }
+        }
+        return nil
+    }
 }
