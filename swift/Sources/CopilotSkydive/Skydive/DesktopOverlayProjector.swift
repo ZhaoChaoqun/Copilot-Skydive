@@ -67,17 +67,101 @@ extension DesktopSession {
                 }
             }
         }
+
+        state.onFloatingCanvasCleared = { [weak self] canvasID in
+            guard let self else { return }
+            let removedTextIDs = self.clearCanonicalCanvasContents(canvasIDs: [canvasID.lowercased()])
+            self.cleanupClearedCanvasTextCaches(removedTextIDs)
+            self.syncDrawingOverlayToAppState()
+        }
+
+        state.onFloatingCanvasClosed = { [weak self] canvasID in
+            guard let self else { return }
+            let key = canvasID.lowercased()
+            _ = self.canvasWindows.removeCanvas(id: key)
+            let removedTextIDs = self.clearCanonicalCanvasContents(canvasIDs: [key])
+            self.cleanupClearedCanvasTextCaches(removedTextIDs)
+            self.syncDrawingOverlayToAppState()
+        }
+
+        state.onFloatingCanvasMoved = { [weak self] canvasID, newScreenRect in
+            guard let self else { return }
+            let currentSpace = self.commandExecutor.coordinateSpace
+            let currentDisplayID = self.currentEffectiveDisplayID()
+            let center = CGPoint(x: newScreenRect.midX, y: newScreenRect.midY)
+
+            let candidateDisplays: [DisplayDescriptor] = {
+                if let customProvider = self.onlineDisplaysProvider {
+                    return customProvider()
+                }
+                if currentSpace.screenBounds.contains(center) {
+                    return []
+                }
+                return DisplayDescriptor.currentOnlineDisplays()
+            }()
+
+            let targetSpace: DisplayCoordinateSpace
+            let targetDisplayID: CGDirectDisplayID
+            if let matched = candidateDisplays.first(where: { $0.bounds.contains(center) }) {
+                targetDisplayID = matched.displayID
+                if matched.displayID == currentDisplayID
+                    || (abs(matched.bounds.minX - currentSpace.screenBounds.minX) < 1.0
+                        && abs(matched.bounds.minY - currentSpace.screenBounds.minY) < 1.0
+                        && abs(matched.bounds.width - currentSpace.screenBounds.width) < 1.0
+                        && abs(matched.bounds.height - currentSpace.screenBounds.height) < 1.0) {
+                    targetSpace = currentSpace
+                } else {
+                    let pixelSize = ScreenCaptureManager.computeCapturePixelSize(
+                        logicalWidth: Int(matched.bounds.width.rounded()),
+                        logicalHeight: Int(matched.bounds.height.rounded()),
+                        backingScale: matched.backingScaleFactor,
+                        targetMaxWidth: self.config.captureMaxWidth
+                    )
+                    targetSpace = DisplayCoordinateSpace(
+                        frameWidth: Double(max(1, pixelSize.width)),
+                        frameHeight: Double(max(1, pixelSize.height)),
+                        screenBounds: matched.bounds
+                    )
+                }
+            } else {
+                targetDisplayID = currentDisplayID
+                targetSpace = currentSpace
+            }
+
+            let scaleX = CGFloat(max(1e-6, targetSpace.scaleX))
+            let scaleY = CGFloat(max(1e-6, targetSpace.scaleY))
+            let picOrigin = CoordinateResolver.cgPointToFramePixel(newScreenRect.origin, in: targetSpace)
+            let picRect = CGRect(
+                x: picOrigin.x,
+                y: picOrigin.y,
+                width: newScreenRect.width / scaleX,
+                height: newScreenRect.height / scaleY
+            )
+            if let previousCanvas = self.canvasWindows.updateCanvasFrame(
+                id: canvasID,
+                frame: picRect,
+                displayID: targetDisplayID != 0 ? targetDisplayID : nil
+            ) {
+                self.inkLayer.migrateCanvasInk(
+                    canvasID: canvasID,
+                    fromFrame: previousCanvas.frame,
+                    toFrame: picRect,
+                    toDisplayID: targetDisplayID
+                )
+            }
+        }
     }
 
     // MARK: - Canonical Model Command Handlers (CommandExecutor Delegates)
 
     internal nonisolated func handleLeftClickDismissAnnotation(at point: CGPoint) -> Bool {
         let picPoint = CoordinateResolver.cgPointToFramePixel(point, in: commandExecutor.coordinateSpace)
-        let activeCanvases = canvasWindows.listCanvases()
+        let activeCanvasIDs = Set(canvasWindows.listCanvases().map { $0.id.lowercased() })
         if let dismissedInkText = inkLayer.dismissTextAt(
             point: picPoint,
             excluding: { entry in
-                activeCanvases.contains { $0.frame.contains(entry.anchor) }
+                guard let cid = entry.targetCanvasID?.lowercased() else { return false }
+                return activeCanvasIDs.contains(cid)
             }
         ) {
             Task { @MainActor [weak self] in
@@ -128,16 +212,193 @@ extension DesktopSession {
         return summary
     }
 
+    internal nonisolated func currentEffectiveDisplayID() -> CGDirectDisplayID {
+        let drawingDisplay = drawingOverlay.currentActiveDisplayID()
+        if drawingDisplay != 0 { return drawingDisplay }
+        let inkDisplay = inkLayer.currentActiveDisplayID()
+        if inkDisplay != 0 { return inkDisplay }
+        return canvasWindows.currentActiveDisplayID()
+    }
+
+    private nonisolated static func canvasContaining(
+        points: [CGPoint],
+        activeCanvases: [DesktopCanvasWindows.Canvas],
+        focusedCanvas: DesktopCanvasWindows.Canvas?
+    ) -> DesktopCanvasWindows.Canvas? {
+        guard let first = points.first else { return nil }
+        // Prefer the canvas containing the stroke's starting anchor point; otherwise require
+        // an actual stroke vertex inside the canvas (never loose boundingRect intersection).
+        if let owner = canvasContaining(point: first, activeCanvases: activeCanvases, focusedCanvas: focusedCanvas) {
+            return owner
+        }
+        if let focused = focusedCanvas, points.contains(where: { focused.frame.contains($0) }) {
+            return focused
+        }
+        return activeCanvases.last { canvas in
+            points.contains(where: { canvas.frame.contains($0) })
+        }
+    }
+
+    private nonisolated static func canvasContaining(
+        point: CGPoint,
+        activeCanvases: [DesktopCanvasWindows.Canvas],
+        focusedCanvas: DesktopCanvasWindows.Canvas?
+    ) -> DesktopCanvasWindows.Canvas? {
+        if let focused = focusedCanvas, focused.frame.contains(point) {
+            return focused
+        }
+        return activeCanvases.last { $0.frame.contains(point) }
+    }
+
+    private nonisolated func resolveInkTargetCanvasID(
+        for ink: SkydiveAppEvent.Ink,
+        activeCanvases: [DesktopCanvasWindows.Canvas],
+        focusedCanvas: DesktopCanvasWindows.Canvas?
+    ) -> String? {
+        guard !activeCanvases.isEmpty else { return nil }
+        switch ink.tool {
+        case .text1:
+            let anchor: CGPoint
+            if let pt = ink.points.first, pt.isAbsolute {
+                anchor = CGPoint(x: pt.x, y: pt.y)
+            } else {
+                anchor = CGPoint(x: inkLayer.pictureSize.width * 0.5, y: inkLayer.pictureSize.height * 0.85)
+            }
+            return Self.canvasContaining(
+                point: anchor,
+                activeCanvases: activeCanvases,
+                focusedCanvas: focusedCanvas
+            )?.id.lowercased()
+
+        case .pen, .pen2, .pen3, .pen4, .pen5, .pen6, .pen7, .bg:
+            guard ink.gesture == .stroke || ink.gesture == .down || ink.gesture == .hold else {
+                return nil
+            }
+            let absPoints = ink.points.filter(\.isAbsolute).map { CGPoint(x: $0.x, y: $0.y) }
+            guard !absPoints.isEmpty else {
+                if ink.tool == .bg, ink.gesture == .down {
+                    return Self.canvasContaining(
+                        point: inkLayer.cursor.position,
+                        activeCanvases: activeCanvases,
+                        focusedCanvas: focusedCanvas
+                    )?.id.lowercased()
+                }
+                return nil
+            }
+            return Self.canvasContaining(
+                points: absPoints,
+                activeCanvases: activeCanvases,
+                focusedCanvas: focusedCanvas
+            )?.id.lowercased()
+
+        case .selection:
+            guard ink.gesture == .paste, let pt = ink.points.first, pt.isAbsolute else {
+                return nil
+            }
+            return Self.canvasContaining(
+                point: CGPoint(x: pt.x, y: pt.y),
+                activeCanvases: activeCanvases,
+                focusedCanvas: focusedCanvas
+            )?.id.lowercased()
+
+        case .eraser:
+            return nil
+        }
+    }
+
+    @discardableResult
+    private nonisolated func clearCanonicalCanvasContents(canvasIDs: Set<String>, clearAllCanvasDrawings: Bool = false) -> [UUID] {
+        if clearAllCanvasDrawings {
+            drawingOverlay.clearAllCanvases()
+        } else {
+            for id in canvasIDs {
+                drawingOverlay.clearAll(target: .canvas(id))
+            }
+        }
+        guard !canvasIDs.isEmpty else { return [] }
+        _ = inkLayer.removeStrokes(allDisplays: true) { stroke in
+            guard let cid = stroke.targetCanvasID?.lowercased() else { return false }
+            return canvasIDs.contains(cid)
+        }
+        let removedTexts = inkLayer.clearTexts(allDisplays: true) { entry in
+            guard let cid = entry.targetCanvasID?.lowercased() else { return true }
+            return !canvasIDs.contains(cid)
+        }
+        return removedTexts.map(\.id)
+    }
+
+    private func cleanupClearedCanvasTextCaches(_ removedTextIDs: [UUID]) {
+        for textID in removedTextIDs {
+            resolvedInkTextContrastByID.removeValue(forKey: textID)
+            inkTextAttachedPIDByID.removeValue(forKey: textID)
+            if replyState.activeStreamingInkText?.id == textID {
+                replyState.activeStreamingInkText = nil
+            }
+        }
+    }
+
     internal nonisolated func handleCanvasCommand(_ command: SkydiveAppEvent.Command) throws -> String {
-        let summary = try canvasWindows.handle(command: command)
+        let activeCanvasesBefore = canvasWindows.listCanvases()
+        let effectiveDisplayID = currentEffectiveDisplayID()
+        let summary = try canvasWindows.handle(command: command, activeDisplayID: effectiveDisplayID)
+
+        // `canvas.list` is strictly read-only and must never trigger HUD re-projection or mutate overlays.
+        if command.kind == .canvasList {
+            return summary
+        }
+
+        var removedTextIDs: [UUID] = []
+        if command.kind == .canvas {
+            let operation = command.canvasOperation ?? .open
+            let rawID = (command.placement?.canvasID ?? command.placement?.id)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+
+            switch operation {
+            case .clear:
+                if let id = rawID, !id.isEmpty {
+                    removedTextIDs = clearCanonicalCanvasContents(canvasIDs: [id])
+                } else {
+                    let allIDs = Set(activeCanvasesBefore.map { $0.id.lowercased() })
+                    removedTextIDs = clearCanonicalCanvasContents(canvasIDs: allIDs, clearAllCanvasDrawings: true)
+                }
+            case .close:
+                if let id = rawID, !id.isEmpty {
+                    removedTextIDs = clearCanonicalCanvasContents(canvasIDs: [id])
+                }
+            default:
+                break
+            }
+        }
+
         Task { @MainActor [weak self] in
-            self?.syncCanvasWindowsToAppState()
+            guard let self else { return }
+            self.cleanupClearedCanvasTextCaches(removedTextIDs)
+            self.syncCanvasWindowsToAppState()
+            self.syncDrawingOverlayToAppState()
         }
         return summary
     }
 
     internal nonisolated func handleInkCommand(_ ink: SkydiveAppEvent.Ink) throws -> String {
-        let canvasFrames = canvasWindows.listCanvases().map(\.frame)
+        let activeDisplayID = inkLayer.currentActiveDisplayID()
+        let activeCanvases = canvasWindows.listCanvases(forDisplay: activeDisplayID)
+        let focusedCanvas = canvasWindows.activeCanvas(forDisplay: activeDisplayID) ?? activeCanvases.last
+        let canvasFrames = activeCanvases.map(\.frame)
+        let targetCanvasID = resolveInkTargetCanvasID(
+            for: ink,
+            activeCanvases: activeCanvases,
+            focusedCanvas: focusedCanvas
+        )
+        let resolvePasteCanvasID: (([CGPoint]) -> String?)? = (ink.tool == .selection && ink.gesture == .paste)
+            ? { shiftedPoints in
+                Self.canvasContaining(
+                    points: shiftedPoints,
+                    activeCanvases: activeCanvases,
+                    focusedCanvas: focusedCanvas
+                )?.id.lowercased()
+            }
+            : nil
         let streamingID = consumeFinalizingStreamingInkTextID()
         let summary: String
         do {
@@ -145,10 +406,16 @@ extension DesktopSession {
                 summary = try inkLayer.finalizeStreamingText1(
                     id: streamingID,
                     command: ink,
-                    canvasFrames: canvasFrames
+                    canvasFrames: canvasFrames,
+                    targetCanvasID: targetCanvasID
                 )
             } else {
-                summary = try inkLayer.execute(ink, canvasFrames: canvasFrames)
+                summary = try inkLayer.execute(
+                    ink,
+                    canvasFrames: canvasFrames,
+                    targetCanvasID: targetCanvasID,
+                    resolvePasteCanvasID: resolvePasteCanvasID
+                )
             }
         } catch {
             Task { @MainActor [weak self] in
@@ -167,7 +434,17 @@ extension DesktopSession {
         id: UUID,
         preview: DesktopCommandSyntax.PartialInkText1Preview
     ) -> Bool {
-        let canvasFrames = canvasWindows.listCanvases().map(\.frame)
+        let activeDisplayID = inkLayer.currentActiveDisplayID()
+        let activeCanvases = canvasWindows.listCanvases(forDisplay: activeDisplayID)
+        let focusedCanvas = canvasWindows.activeCanvas(forDisplay: activeDisplayID) ?? activeCanvases.last
+        let canvasFrames = activeCanvases.map(\.frame)
+        let targetCanvasID: String? = preview.point.isAbsolute
+            ? Self.canvasContaining(
+                point: CGPoint(x: preview.point.x, y: preview.point.y),
+                activeCanvases: activeCanvases,
+                focusedCanvas: focusedCanvas
+            )?.id.lowercased()
+            : nil
         do {
             _ = try inkLayer.beginOrUpdateStreamingText1(
                 id: id,
@@ -175,7 +452,8 @@ extension DesktopSession {
                 text: preview.text,
                 color: preview.color,
                 size: preview.size,
-                canvasFrames: canvasFrames
+                canvasFrames: canvasFrames,
+                targetCanvasID: targetCanvasID
             )
             syncInkLayerToAppState()
             return true
@@ -238,7 +516,7 @@ extension DesktopSession {
     /// Builds a compact description of currently visible annotations & canvases.
     public func buildVisibleOverlayContext() -> String {
         let drawings = drawingOverlay.allDrawings(for: .desktop)
-        let canvases = canvasWindows.listCanvases()
+        let canvases = canvasWindows.listCanvases(forDisplay: currentEffectiveDisplayID())
         if drawings.isEmpty && canvases.isEmpty {
             return "No active desktop annotations or canvases."
         }
@@ -247,7 +525,10 @@ extension DesktopSession {
             lines.append("Desktop annotations (\(drawings.count)): " + drawings.map { "\($0.id):\($0.kind.rawValue)" }.joined(separator: ", "))
         }
         if !canvases.isEmpty {
-            lines.append("Active canvases (\(canvases.count)): " + canvases.map(\.id).joined(separator: ", "))
+            lines.append(
+                "Active canvases (\(canvases.count)): "
+                    + canvases.map(DesktopCanvasWindows.formattedSummary(for:)).joined(separator: "; ")
+            )
         }
         return lines.joined(separator: "\n")
     }
@@ -451,16 +732,21 @@ extension DesktopSession {
         let active = canvasWindows.listCanvases()
         let activeIDs = Set(active.map(\.id))
         for existing in state.floatingCanvases where !activeIDs.contains(existing.id) {
-            _ = state.closeFloatingCanvas(id: existing.id)
+            _ = state.closeFloatingCanvas(id: existing.id, notifyCanonical: false)
         }
+        let currentDisplayID = currentEffectiveDisplayID()
         for c in active {
-            let screenRect = CGRect(
-                origin: picturePointToScreen(c.frame.origin, in: space),
-                size: CGSize(
-                    width: c.frame.width * scaleX,
-                    height: c.frame.height * scaleY
+            let belongsToCurrentDisplay = (currentDisplayID == 0 || c.displayID == 0 || c.displayID == currentDisplayID)
+            let alreadyProjected = state.floatingCanvases.contains(where: { $0.id == c.id })
+            let screenRect: CGRect? = (belongsToCurrentDisplay || !alreadyProjected)
+                ? CGRect(
+                    origin: picturePointToScreen(c.frame.origin, in: space),
+                    size: CGSize(
+                        width: c.frame.width * scaleX,
+                        height: c.frame.height * scaleY
+                    )
                 )
-            )
+                : nil
             state.openFloatingCanvas(id: c.id, title: c.title, screenRect: screenRect)
         }
     }
@@ -502,9 +788,10 @@ extension DesktopSession {
     /// Clears stale desktop-scoped `ink text1` entries across all displays while preserving
     /// non-text ink strokes and `ink text1` entries anchored inside open floating canvases.
     internal func clearDesktopInkTexts() {
-        let activeCanvases = canvasWindows.listCanvases()
+        let activeCanvasIDs = Set(canvasWindows.listCanvases().map { $0.id.lowercased() })
         let removed = inkLayer.clearTexts(allDisplays: true) { entry in
-            activeCanvases.contains { $0.frame.contains(entry.anchor) }
+            guard let cid = entry.targetCanvasID?.lowercased() else { return false }
+            return activeCanvasIDs.contains(cid)
         }
         guard !removed.isEmpty else { return }
         for entry in removed {
@@ -519,28 +806,18 @@ extension DesktopSession {
         let ptScale = Self.pictureToPointScale(in: space)
         let picW = CGFloat(max(1, space.frameWidth))
         let picH = CGFloat(max(1, space.frameHeight))
-        let activeCanvases = canvasWindows.listCanvases()
-        let focusedCanvas = canvasWindows.activeCanvas() ?? activeCanvases.last
+        let activeDisplayID = inkLayer.activeDisplayID
+        let activeCanvases = canvasWindows.listCanvases(forDisplay: activeDisplayID)
+        let focusedCanvas = canvasWindows.activeCanvas(forDisplay: activeDisplayID) ?? activeCanvases.last
+        let canvasesByID = Dictionary(
+            uniqueKeysWithValues: activeCanvases.map { ($0.id.lowercased(), $0) }
+        )
 
         // 1. Sync `ink bg` state (controls per-label automatic fit-content pill backgrounds on `ink text1`;
         //    never renders a fullscreen or full-canvas blackout backdrop).
         state.inkBackgroundOn = inkLayer.background.isOn
         state.inkBackgroundColor = inkLayer.background.color.map { DrawnShapeColor.parse($0) }
         state.inkBackgroundCanvasID = inkLayer.background.isOn ? focusedCanvas?.id : nil
-
-        // Helper: resolve which open canvas (if any) contains a picture-space point or bounds.
-        func canvasContaining(rect: CGRect) -> DesktopCanvasWindows.Canvas? {
-            if let focused = focusedCanvas, focused.frame.intersects(rect) {
-                return focused
-            }
-            return activeCanvases.last { $0.frame.intersects(rect) }
-        }
-        func canvasContaining(point: CGPoint) -> DesktopCanvasWindows.Canvas? {
-            if let focused = focusedCanvas, focused.frame.contains(point) {
-                return focused
-            }
-            return activeCanvases.last { $0.frame.contains(point) }
-        }
 
         // 2. Sync ink strokes (remove erased/cut/reset pen strokes, upsert active ones).
         //    Filter strictly by `shape.kind == .pen` so vector shapes explicitly named e.g. `"ink_box"`
@@ -556,7 +833,7 @@ extension DesktopSession {
         }
         for stroke in inkLayer.strokes where stroke.points.count >= 2 {
             let idKey = "ink_\(stroke.id.uuidString.prefix(8).lowercased())"
-            let targetCanvas = canvasContaining(rect: stroke.boundingRect)
+            let targetCanvas = stroke.targetCanvasID.flatMap { canvasesByID[$0.lowercased()] }
             if !state.drawnShapes.contains(where: { $0.shapeID == idKey }) {
                 state.addShape(DrawnShape(
                     kind: .pen,
@@ -584,10 +861,9 @@ extension DesktopSession {
         state.floatingLabels.removeAll { label in
             label.id.hasPrefix("ink_text_") && !liveTextIDs.contains(label.id)
         }
-        let activeDisplayID = inkLayer.activeDisplayID
         for entry in liveTexts {
             let idKey = "ink_text_\(entry.id.uuidString.prefix(8).lowercased())"
-            let targetCanvas = canvasContaining(point: entry.anchor)
+            let targetCanvas = entry.targetCanvasID.flatMap { canvasesByID[$0.lowercased()] }
             let normX: Double
             let normY: Double
             if let cf = targetCanvas?.frame, cf.width > 0, cf.height > 0 {

@@ -8,13 +8,23 @@ public struct InkStroke: Equatable, Identifiable, Sendable {
     public var points: [CGPoint]
     public let color: String?
     public let lineWidth: CGFloat
+    public var targetCanvasID: String?
 
-    public init(id: UUID = UUID(), tool: InkTool, points: [CGPoint], color: String? = nil, lineWidth: CGFloat = 4.0) {
+    public init(
+        id: UUID = UUID(),
+        tool: InkTool,
+        points: [CGPoint],
+        color: String? = nil,
+        lineWidth: CGFloat = 4.0,
+        targetCanvasID: String? = nil
+    ) {
         self.id = id
         self.tool = tool
         self.points = points
         self.color = color
         self.lineWidth = lineWidth
+        let trimmedCanvas = targetCanvasID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self.targetCanvasID = (trimmedCanvas?.isEmpty == false) ? trimmedCanvas : nil
     }
 
     public var boundingRect: CGRect {
@@ -48,6 +58,7 @@ public struct InkText: Equatable, Identifiable, Sendable {
     public var backgroundColor: String?
     public var explicitBackground: Bool
     public var isStreaming: Bool
+    public var targetCanvasID: String?
 
     public init(
         id: UUID = UUID(),
@@ -58,7 +69,8 @@ public struct InkText: Equatable, Identifiable, Sendable {
         backgroundEnabled: Bool = true,
         backgroundColor: String? = nil,
         explicitBackground: Bool = false,
-        isStreaming: Bool = false
+        isStreaming: Bool = false,
+        targetCanvasID: String? = nil
     ) {
         self.id = id
         self.anchor = anchor
@@ -69,6 +81,8 @@ public struct InkText: Equatable, Identifiable, Sendable {
         self.backgroundColor = backgroundColor
         self.explicitBackground = explicitBackground
         self.isStreaming = isStreaming
+        let trimmedCanvas = targetCanvasID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self.targetCanvasID = (trimmedCanvas?.isEmpty == false) ? trimmedCanvas : nil
     }
 
     /// Estimates the picture-coordinate bounding box of this top-left anchored `ink text1` pill
@@ -355,6 +369,56 @@ public final class InkLayer: @unchecked Sendable {
         }
     }
 
+    /// Removes ink strokes on `displayID` (or the active display when `displayID == nil` and `allDisplays == false`),
+    /// or across all displays when `allDisplays == true`, for which `shouldRemove` returns `true`.
+    /// Also clears any matching in-progress `activeStroke` and drops removed IDs from `selection.selectedStrokeIDs`.
+    @discardableResult
+    public func removeStrokes(
+        forDisplay displayID: CGDirectDisplayID? = nil,
+        allDisplays: Bool = false,
+        where shouldRemove: (InkStroke) -> Bool
+    ) -> [InkStroke] {
+        lock.withLock {
+            let targetDisplays: [CGDirectDisplayID] = allDisplays
+                ? Array(statesByDisplay.keys)
+                : [displayID ?? _activeDisplayID]
+            var removed: [InkStroke] = []
+            for targetDisplay in targetDisplays {
+                guard var state = statesByDisplay[targetDisplay] else { continue }
+                var removedUUIDs = Set<UUID>()
+                var kept: [InkStroke] = []
+                var mutated = false
+                for stroke in state.strokes {
+                    if shouldRemove(stroke) {
+                        removed.append(stroke)
+                        removedUUIDs.insert(stroke.id)
+                        mutated = true
+                    } else {
+                        kept.append(stroke)
+                    }
+                }
+                if let active = state.activeStroke, shouldRemove(active) {
+                    removed.append(active)
+                    removedUUIDs.insert(active.id)
+                    state.activeStroke = nil
+                    if state.activeTool == active.tool {
+                        state.activeTool = nil
+                    }
+                    if state.platterCursor.activeTool == active.tool {
+                        state.platterCursor.activeTool = nil
+                    }
+                    mutated = true
+                }
+                if mutated {
+                    state.strokes = kept
+                    state.selection.selectedStrokeIDs.subtract(removedUUIDs)
+                    statesByDisplay[targetDisplay] = state
+                }
+            }
+            return removed
+        }
+    }
+
     /// Plain left-click hit test: dismisses the topmost `ink text1` entry on the active display
     /// whose estimated pill bounds (expanded by `tolerance`) contain `point` in picture coordinates.
     /// Entries for which `shouldSkip` returns `true` (e.g. canvas-scoped entries) are skipped.
@@ -527,7 +591,111 @@ public final class InkLayer: @unchecked Sendable {
         }
     }
 
-    public func execute(_ cmd: InkCommand, canvasFrames: [CGRect] = []) throws -> String {
+    /// Migrates all ink strokes and `ink text1` entries bound to `canvasID` from `oldFrame` to `newFrame`,
+    /// moving them to `targetDisplayID` when dragged across displays so canvas ink stays attached.
+    public func migrateCanvasInk(
+        canvasID rawID: String,
+        fromFrame oldFrame: CGRect,
+        toFrame newFrame: CGRect,
+        toDisplayID targetDisplayID: CGDirectDisplayID
+    ) {
+        let key = rawID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !key.isEmpty,
+              oldFrame.width > 0, oldFrame.height > 0,
+              newFrame.width > 0, newFrame.height > 0 else {
+            return
+        }
+        func remap(_ point: CGPoint) -> CGPoint {
+            let nx = (point.x - oldFrame.minX) / oldFrame.width
+            let ny = (point.y - oldFrame.minY) / oldFrame.height
+            return CGPoint(
+                x: newFrame.minX + nx * newFrame.width,
+                y: newFrame.minY + ny * newFrame.height
+            )
+        }
+        lock.withLock {
+            var movedStrokes: [InkStroke] = []
+            var movedTexts: [InkText] = []
+            for sourceDisplayID in Array(statesByDisplay.keys) {
+                guard var state = statesByDisplay[sourceDisplayID] else { continue }
+                let movingAcrossDisplays = (targetDisplayID != 0 && sourceDisplayID != targetDisplayID)
+                var mutated = false
+                var removedStrokeIDs = Set<UUID>()
+
+                if movingAcrossDisplays {
+                    var keptStrokes: [InkStroke] = []
+                    for var stroke in state.strokes {
+                        if stroke.targetCanvasID?.lowercased() == key {
+                            stroke.points = stroke.points.map(remap)
+                            movedStrokes.append(stroke)
+                            removedStrokeIDs.insert(stroke.id)
+                            mutated = true
+                        } else {
+                            keptStrokes.append(stroke)
+                        }
+                    }
+                    state.strokes = keptStrokes
+                    if !removedStrokeIDs.isEmpty {
+                        state.selection.selectedStrokeIDs.subtract(removedStrokeIDs)
+                    }
+                    var keptTexts: [InkText] = []
+                    for var text in state.texts {
+                        if text.targetCanvasID?.lowercased() == key {
+                            text.anchor = remap(text.anchor)
+                            movedTexts.append(text)
+                            mutated = true
+                        } else {
+                            keptTexts.append(text)
+                        }
+                    }
+                    state.texts = keptTexts
+                } else {
+                    for i in state.strokes.indices where state.strokes[i].targetCanvasID?.lowercased() == key {
+                        state.strokes[i].points = state.strokes[i].points.map(remap)
+                        mutated = true
+                    }
+                    for i in state.texts.indices where state.texts[i].targetCanvasID?.lowercased() == key {
+                        state.texts[i].anchor = remap(state.texts[i].anchor)
+                        mutated = true
+                    }
+                }
+                if mutated {
+                    statesByDisplay[sourceDisplayID] = state
+                }
+            }
+            if !movedStrokes.isEmpty || !movedTexts.isEmpty {
+                var dest = statesByDisplay[targetDisplayID] ?? DisplayInkState()
+                dest.strokes.append(contentsOf: movedStrokes)
+                dest.texts.append(contentsOf: movedTexts)
+                statesByDisplay[targetDisplayID] = dest
+            }
+        }
+    }
+
+    /// Cancels any dangling unclosed interactive ink tool gesture (`pen`/`bg`/`eraser`/`selection` down)
+    /// across all displays without disturbing already-committed strokes, texts, or background settings.
+    public func cancelActiveTools() {
+        lock.withLock {
+            for displayID in Array(statesByDisplay.keys) {
+                guard var state = statesByDisplay[displayID] else { continue }
+                guard state.activeTool != nil || state.activeStroke != nil || state.selectionStartPoint != nil else {
+                    continue
+                }
+                state.activeTool = nil
+                state.activeStroke = nil
+                state.selectionStartPoint = nil
+                state.platterCursor.activeTool = nil
+                statesByDisplay[displayID] = state
+            }
+        }
+    }
+
+    public func execute(
+        _ cmd: InkCommand,
+        canvasFrames: [CGRect] = [],
+        targetCanvasID: String? = nil,
+        resolvePasteCanvasID: (([CGPoint]) -> String?)? = nil
+    ) throws -> String {
         if let speed = cmd.speed {
             _ = try InkPlayback.validateSpeed(speed)
         }
@@ -537,22 +705,27 @@ public final class InkLayer: @unchecked Sendable {
             let output: String
             switch cmd.tool {
             case .bg:
-                output = try handleBackground(cmd, state: &state)
+                output = try handleBackground(cmd, state: &state, targetCanvasID: targetCanvasID)
             case .text1:
-                output = try handleText1(cmd, state: &state, canvasFrames: canvasFrames)
+                output = try handleText1(cmd, state: &state, canvasFrames: canvasFrames, targetCanvasID: targetCanvasID)
             case .selection:
-                output = try handleSelection(cmd, state: &state)
+                output = try handleSelection(
+                    cmd,
+                    state: &state,
+                    targetCanvasID: targetCanvasID,
+                    resolvePasteCanvasID: resolvePasteCanvasID
+                )
             case .eraser:
                 output = try handleEraser(cmd, state: &state)
             case .pen, .pen2, .pen3, .pen4, .pen5, .pen6, .pen7:
-                output = try handlePen(cmd, state: &state)
+                output = try handlePen(cmd, state: &state, targetCanvasID: targetCanvasID)
             }
             statesByDisplay[displayID] = state
             return output
         }
     }
 
-    private func handleBackground(_ cmd: InkCommand, state: inout DisplayInkState) throws -> String {
+    private func handleBackground(_ cmd: InkCommand, state: inout DisplayInkState, targetCanvasID: String? = nil) throws -> String {
         switch cmd.gesture {
         case .on:
             state.background = InkBackground(isOn: true, color: cmd.color)
@@ -597,7 +770,13 @@ public final class InkLayer: @unchecked Sendable {
             let first = points[0]
             let last = points.last!
             state.activeTool = .bg
-            state.activeStroke = InkStroke(tool: .bg, points: points, color: cmd.color, lineWidth: CGFloat(cmd.size ?? 18.0))
+            state.activeStroke = InkStroke(
+                tool: .bg,
+                points: points,
+                color: cmd.color,
+                lineWidth: CGFloat(cmd.size ?? 18.0),
+                targetCanvasID: targetCanvasID
+            )
             state.bgPositionedPoint = last
             state.platterCursor = InkPlatterCursor(position: last, activeTool: .bg)
             return "Ink bg down at (\(Int(first.x)),\(Int(first.y)))."
@@ -645,7 +824,8 @@ public final class InkLayer: @unchecked Sendable {
         text: String,
         color: String?,
         size: Double?,
-        canvasFrames: [CGRect] = []
+        canvasFrames: [CGRect] = [],
+        targetCanvasID: String? = nil
     ) throws -> InkText {
         return try lock.withLock {
             let displayID = _activeDisplayID
@@ -661,15 +841,22 @@ public final class InkLayer: @unchecked Sendable {
                 backgroundEnabled: bg.enabled,
                 backgroundColor: bg.color,
                 explicitBackground: bg.explicit,
-                isStreaming: true
+                isStreaming: true,
+                targetCanvasID: targetCanvasID
             )
             let newBounds = entry.estimatedPictureBounds(in: pictureSize)
             let newCanvasIndex = canvasFrames.lastIndex { $0.contains(entry.anchor) }
             var stashed = stashedTextsByStreamingID[displayID]?[id] ?? []
             state.texts.removeAll { existing in
                 guard existing.id != id else { return false }
-                let existingCanvasIndex = canvasFrames.lastIndex { $0.contains(existing.anchor) }
-                guard existingCanvasIndex == newCanvasIndex else { return false }
+                let sameScope: Bool
+                if existing.targetCanvasID != nil || entry.targetCanvasID != nil {
+                    sameScope = existing.targetCanvasID == entry.targetCanvasID
+                } else {
+                    let existingCanvasIndex = canvasFrames.lastIndex { $0.contains(existing.anchor) }
+                    sameScope = existingCanvasIndex == newCanvasIndex
+                }
+                guard sameScope else { return false }
                 guard existing.estimatedPictureBounds(in: pictureSize).intersects(newBounds) else {
                     return false
                 }
@@ -716,10 +903,11 @@ public final class InkLayer: @unchecked Sendable {
     public func finalizeStreamingText1(
         id: UUID,
         command cmd: InkCommand,
-        canvasFrames: [CGRect] = []
+        canvasFrames: [CGRect] = [],
+        targetCanvasID: String? = nil
     ) throws -> String {
         guard cmd.tool == .text1 else {
-            return try execute(cmd, canvasFrames: canvasFrames)
+            return try execute(cmd, canvasFrames: canvasFrames, targetCanvasID: targetCanvasID)
         }
         if let speed = cmd.speed {
             _ = try InkPlayback.validateSpeed(speed)
@@ -728,7 +916,13 @@ public final class InkLayer: @unchecked Sendable {
             let displayID = _activeDisplayID
             var state = statesByDisplay[displayID] ?? DisplayInkState()
             do {
-                let output = try handleText1(cmd, state: &state, canvasFrames: canvasFrames, existingID: id)
+                let output = try handleText1(
+                    cmd,
+                    state: &state,
+                    canvasFrames: canvasFrames,
+                    existingID: id,
+                    targetCanvasID: targetCanvasID
+                )
                 stashedTextsByStreamingID[displayID]?.removeValue(forKey: id)
                 if stashedTextsByStreamingID[displayID]?.isEmpty == true {
                     stashedTextsByStreamingID.removeValue(forKey: displayID)
@@ -797,7 +991,8 @@ public final class InkLayer: @unchecked Sendable {
         _ cmd: InkCommand,
         state: inout DisplayInkState,
         canvasFrames: [CGRect] = [],
-        existingID: UUID? = nil
+        existingID: UUID? = nil,
+        targetCanvasID: String? = nil
     ) throws -> String {
         guard let txt = cmd.text, !txt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw DesktopControlError.invalidText1Syntax
@@ -822,14 +1017,21 @@ public final class InkLayer: @unchecked Sendable {
             backgroundEnabled: bg.enabled,
             backgroundColor: bg.color,
             explicitBackground: bg.explicit,
-            isStreaming: false
+            isStreaming: false,
+            targetCanvasID: targetCanvasID
         )
         let newBounds = entry.estimatedPictureBounds(in: pictureSize)
         let newCanvasIndex = canvasFrames.lastIndex { $0.contains(entry.anchor) }
         state.texts.removeAll { existing in
             guard existing.id != resolvedID else { return false }
-            let existingCanvasIndex = canvasFrames.lastIndex { $0.contains(existing.anchor) }
-            guard existingCanvasIndex == newCanvasIndex else { return false }
+            let sameScope: Bool
+            if existing.targetCanvasID != nil || entry.targetCanvasID != nil {
+                sameScope = existing.targetCanvasID == entry.targetCanvasID
+            } else {
+                let existingCanvasIndex = canvasFrames.lastIndex { $0.contains(existing.anchor) }
+                sameScope = existingCanvasIndex == newCanvasIndex
+            }
+            guard sameScope else { return false }
             return existing.estimatedPictureBounds(in: pictureSize).intersects(newBounds)
         }
         if let existingIdx = state.texts.firstIndex(where: { $0.id == resolvedID }) {
@@ -840,7 +1042,7 @@ public final class InkLayer: @unchecked Sendable {
         return "Rendered text1: \(txt)"
     }
 
-    private func handlePen(_ cmd: InkCommand, state: inout DisplayInkState) throws -> String {
+    private func handlePen(_ cmd: InkCommand, state: inout DisplayInkState, targetCanvasID: String? = nil) throws -> String {
         switch cmd.gesture {
         case .stroke:
             guard !cmd.points.isEmpty else { throw DesktopControlError.supplyAtLeastOneDrawingPoint }
@@ -849,7 +1051,13 @@ public final class InkLayer: @unchecked Sendable {
             }
             let cgPoints = try resolvePoints(cmd.points, startingFrom: nil)
             let width = CGFloat(cmd.size ?? Double(penWidth(for: cmd.tool)))
-            let stroke = InkStroke(tool: cmd.tool, points: cgPoints, color: cmd.color, lineWidth: width)
+            let stroke = InkStroke(
+                tool: cmd.tool,
+                points: cgPoints,
+                color: cmd.color,
+                lineWidth: width,
+                targetCanvasID: targetCanvasID
+            )
             state.strokes.append(stroke)
             if let last = cgPoints.last {
                 state.platterCursor = InkPlatterCursor(position: last, activeTool: nil)
@@ -867,7 +1075,13 @@ public final class InkLayer: @unchecked Sendable {
             let last = cgPoints.last!
             let width = CGFloat(cmd.size ?? Double(penWidth(for: cmd.tool)))
             state.activeTool = cmd.tool
-            state.activeStroke = InkStroke(tool: cmd.tool, points: cgPoints, color: cmd.color, lineWidth: width)
+            state.activeStroke = InkStroke(
+                tool: cmd.tool,
+                points: cgPoints,
+                color: cmd.color,
+                lineWidth: width,
+                targetCanvasID: targetCanvasID
+            )
             state.platterCursor = InkPlatterCursor(position: last, activeTool: cmd.tool)
             return "Ink \(cmd.tool.rawValue) down at (\(Int(first.x)),\(Int(first.y)))\(cgPoints.count > 1 ? " (\(cgPoints.count) pts)" : "")."
 
@@ -975,7 +1189,12 @@ public final class InkLayer: @unchecked Sendable {
         }
     }
 
-    private func handleSelection(_ cmd: InkCommand, state: inout DisplayInkState) throws -> String {
+    private func handleSelection(
+        _ cmd: InkCommand,
+        state: inout DisplayInkState,
+        targetCanvasID: String? = nil,
+        resolvePasteCanvasID: (([CGPoint]) -> String?)? = nil
+    ) throws -> String {
         if cmd.color != nil || cmd.size != nil || cmd.speed != nil {
             throw DesktopControlError.selectionRejectsAttributes
         }
@@ -1055,7 +1274,19 @@ public final class InkLayer: @unchecked Sendable {
             let dy: CGFloat = targetCenter.map { $0.y - origBounds.midY } ?? 24.0
             for s in state.selection.clipboardStrokes {
                 let shifted = s.points.map { CGPoint(x: $0.x + dx, y: $0.y + dy) }
-                pasted.append(InkStroke(tool: s.tool, points: shifted, color: s.color, lineWidth: s.lineWidth))
+                let resolvedCanvasID: String? = {
+                    if let resolvePasteCanvasID {
+                        return resolvePasteCanvasID(shifted)
+                    }
+                    return targetCanvasID
+                }()
+                pasted.append(InkStroke(
+                    tool: s.tool,
+                    points: shifted,
+                    color: s.color,
+                    lineWidth: s.lineWidth,
+                    targetCanvasID: resolvedCanvasID
+                ))
             }
             state.strokes.append(contentsOf: pasted)
             return "Pasted \(pasted.count) ink stroke(s)."

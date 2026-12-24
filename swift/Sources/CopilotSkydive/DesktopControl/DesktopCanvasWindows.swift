@@ -8,12 +8,20 @@ public final class DesktopCanvasWindows: @unchecked Sendable {
         public var title: String
         public var frame: CGRect
         public var isFocused: Bool
+        public var displayID: CGDirectDisplayID
 
-        public init(id: String, title: String, frame: CGRect, isFocused: Bool = false) {
+        public init(
+            id: String,
+            title: String,
+            frame: CGRect,
+            isFocused: Bool = false,
+            displayID: CGDirectDisplayID = 0
+        ) {
             self.id = id
             self.title = title
             self.frame = frame
             self.isFocused = isFocused
+            self.displayID = displayID
         }
     }
 
@@ -31,35 +39,148 @@ public final class DesktopCanvasWindows: @unchecked Sendable {
     private var windowsByID: [String: CanvasWindow] = [:]
     private var nextZOrder: Int = 1
     private var activeCanvasID: String?
+    private var _activeDisplayID: CGDirectDisplayID = 0
+    private var _pictureSize: CGSize = CGSize(width: 1512, height: 982)
 
-    public init() {}
+    public var activeDisplayID: CGDirectDisplayID {
+        get { lock.withLock { _activeDisplayID } }
+        set { lock.withLock { _activeDisplayID = newValue } }
+    }
 
-    public func listCanvases() -> [Canvas] {
+    public var pictureSize: CGSize {
+        get { lock.withLock { _pictureSize } }
+        set { lock.withLock { _pictureSize = newValue } }
+    }
+
+    public init(pictureSize: CGSize = CGSize(width: 1512, height: 982)) {
+        self._pictureSize = pictureSize
+    }
+
+    public func setActiveDisplay(_ displayID: CGDirectDisplayID) {
         lock.withLock {
-            windowsByID.values
-                .sorted { $0.zOrder < $1.zOrder }
-                .map(\.canvas)
+            _activeDisplayID = displayID
         }
     }
 
-    public func activeCanvas() -> Canvas? {
+    public func currentActiveDisplayID() -> CGDirectDisplayID {
+        lock.withLock { _activeDisplayID }
+    }
+
+    public func listCanvases(forDisplay displayID: CGDirectDisplayID? = nil) -> [Canvas] {
         lock.withLock {
-            guard let id = activeCanvasID else { return nil }
-            return windowsByID[id]?.canvas
+            let sorted = windowsByID.values
+                .sorted { $0.zOrder < $1.zOrder }
+                .map(\.canvas)
+            guard let displayID, displayID != 0 else {
+                return sorted
+            }
+            return sorted.filter { $0.displayID == displayID || $0.displayID == 0 }
         }
+    }
+
+    public func activeCanvas(forDisplay displayID: CGDirectDisplayID? = nil) -> Canvas? {
+        lock.withLock {
+            if let id = activeCanvasID, let active = windowsByID[id]?.canvas {
+                if let displayID, displayID != 0, active.displayID != displayID, active.displayID != 0 {
+                    return windowsByID.values
+                        .filter { $0.canvas.displayID == displayID || $0.canvas.displayID == 0 }
+                        .max(by: { $0.zOrder < $1.zOrder })?
+                        .canvas
+                }
+                return active
+            }
+            if let displayID, displayID != 0 {
+                return windowsByID.values
+                    .filter { $0.canvas.displayID == displayID || $0.canvas.displayID == 0 }
+                    .max(by: { $0.zOrder < $1.zOrder })?
+                    .canvas
+            }
+            return nil
+        }
+    }
+
+    @discardableResult
+    public func removeCanvas(id rawID: String) -> Bool {
+        let id = rawID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !id.isEmpty else { return false }
+        return lock.withLock {
+            guard windowsByID.removeValue(forKey: id) != nil else { return false }
+            if activeCanvasID == id {
+                activeCanvasID = windowsByID.values.max(by: { $0.zOrder < $1.zOrder })?.canvas.id
+            }
+            return true
+        }
+    }
+
+    @discardableResult
+    public func updateCanvasFrame(
+        id rawID: String,
+        frame: CGRect,
+        displayID: CGDirectDisplayID? = nil
+    ) -> Canvas? {
+        let id = rawID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !id.isEmpty,
+              frame.origin.x.isFinite, frame.origin.y.isFinite,
+              frame.width.isFinite, frame.height.isFinite,
+              frame.width > 0, frame.height > 0 else {
+            return nil
+        }
+        return lock.withLock {
+            guard let existing = windowsByID[id] else { return nil }
+            let previous = existing.canvas
+            var canvas = previous
+            canvas.frame = frame
+            if let displayID, displayID != 0 {
+                canvas.displayID = displayID
+            }
+            windowsByID[id] = CanvasWindow(canvas: canvas, zOrder: existing.zOrder)
+            return previous
+        }
+    }
+
+    private static func safeRoundedInt(_ value: CGFloat) -> Int {
+        guard value.isFinite else { return 0 }
+        let clamped = min(max(value.rounded(), CGFloat(-1_000_000)), CGFloat(1_000_000))
+        return Int(clamped)
+    }
+
+    public static func formattedSummary(for canvas: Canvas) -> String {
+        let x1 = safeRoundedInt(canvas.frame.minX)
+        let y1 = safeRoundedInt(canvas.frame.minY)
+        let x2 = safeRoundedInt(canvas.frame.maxX)
+        let y2 = safeRoundedInt(canvas.frame.maxY)
+        let w = safeRoundedInt(canvas.frame.width)
+        let h = safeRoundedInt(canvas.frame.height)
+        let focusTag = canvas.isFocused ? " [focused]" : ""
+        return "\(canvas.id)\(focusTag) \"\(canvas.title)\" (\(x1),\(y1),\(x2),\(y2); \(w)x\(h))"
+    }
+
+    private func validateCanvasCoordinates(x1: Double, y1: Double, x2: Double, y2: Double, pictureSize: CGSize) throws -> CGRect {
+        guard x1.isFinite, y1.isFinite, x2.isFinite, y2.isFinite else {
+            throw DesktopControlError.absoluteCoordinatesOutOfPicture
+        }
+        let maxW = max(1.0, Double(pictureSize.width))
+        let maxH = max(1.0, Double(pictureSize.height))
+        guard x1 >= 0, y1 >= 0, x2 >= 0, y2 >= 0,
+              x1 <= maxW, y1 <= maxH, x2 <= maxW, y2 <= maxH else {
+            throw DesktopControlError.absoluteCoordinatesOutOfPicture
+        }
+        return CGRect(
+            x: min(x1, x2),
+            y: min(y1, y2),
+            width: max(120, abs(x2 - x1)),
+            height: max(100, abs(y2 - y1))
+        )
     }
 
     /// Executes `canvas` or `canvas.list` commands (`create`, `open`, `focus`, `close`, `move`, `resize`, `list`).
-    public func handle(command: SkydiveAppEvent.Command) throws -> String {
+    public func handle(command: SkydiveAppEvent.Command, activeDisplayID overrideDisplayID: CGDirectDisplayID? = nil) throws -> String {
         if command.kind == .canvasList {
             let list = listCanvases()
             if list.isEmpty {
                 return "No active canvases."
             }
-            let lines = list.map { c in
-                let focusTag = c.isFocused ? " [focused]" : ""
-                return "- \(c.id)\(focusTag) \"\(c.title)\" (\(Int(c.frame.origin.x)),\(Int(c.frame.origin.y)),\(Int(c.frame.width))x\(Int(c.frame.height)))"
-            }
+            let lines = list.map { "- \(Self.formattedSummary(for: $0))" }
             return (["Active canvases (\(list.count)):"] + lines).joined(separator: "\n")
         }
 
@@ -73,33 +194,26 @@ public final class DesktopCanvasWindows: @unchecked Sendable {
             guard let id = rawID, !id.isEmpty else {
                 throw DesktopControlError.targetWindowNotVisible
             }
-            let removed = lock.withLock { () -> Bool in
-                guard windowsByID.removeValue(forKey: id) != nil else { return false }
-                if activeCanvasID == id {
-                    activeCanvasID = windowsByID.values.max(by: { $0.zOrder < $1.zOrder })?.canvas.id
-                }
-                return true
-            }
-            guard removed else { throw DesktopControlError.targetWindowNotVisible }
+            guard removeCanvas(id: id) else { throw DesktopControlError.targetWindowNotVisible }
             return "Closed canvas '\(id)'."
 
         case .focus:
             guard let id = rawID, !id.isEmpty else {
                 throw DesktopControlError.targetWindowNotVisible
             }
-            let ok = lock.withLock { () -> Bool in
-                guard let existing = windowsByID[id] else { return false }
+            let focused: Canvas? = lock.withLock {
+                guard let existing = windowsByID[id] else { return nil }
                 bringToFrontLocked(id: id, canvas: existing.canvas)
-                return true
+                return windowsByID[id]?.canvas
             }
-            guard ok else { throw DesktopControlError.targetWindowNotVisible }
-            return "Focused canvas '\(id)'."
+            guard let focused else { throw DesktopControlError.targetWindowNotVisible }
+            return "Focused canvas \(Self.formattedSummary(for: focused))."
 
         case .clear:
             if let id = rawID, !id.isEmpty {
-                let exists = lock.withLock { windowsByID[id] != nil }
-                guard exists else { throw DesktopControlError.targetWindowNotVisible }
-                return "Cleared canvas '\(id)'."
+                let existing = lock.withLock { windowsByID[id]?.canvas }
+                guard let existing else { throw DesktopControlError.targetWindowNotVisible }
+                return "Cleared canvas \(Self.formattedSummary(for: existing))."
             }
             closeAll()
             return "Cleared all canvases."
@@ -110,52 +224,67 @@ public final class DesktopCanvasWindows: @unchecked Sendable {
             }
             let newTitle = (command.placement?.title ?? command.text)?
                 .trimmingCharacters(in: .whitespacesAndNewlines) ?? id
-            let updated = lock.withLock { () -> Bool in
-                guard let existing = windowsByID[id] else { return false }
+            let updated: Canvas? = lock.withLock {
+                guard let existing = windowsByID[id] else { return nil }
                 var canvas = existing.canvas
                 canvas.title = newTitle
                 windowsByID[id] = CanvasWindow(canvas: canvas, zOrder: existing.zOrder)
-                return true
+                return canvas
             }
-            guard updated else { throw DesktopControlError.targetWindowNotVisible }
-            return "Renamed canvas '\(id)' to '\(newTitle)'."
+            guard let updated else { throw DesktopControlError.targetWindowNotVisible }
+            return "Renamed canvas \(Self.formattedSummary(for: updated))."
 
         case .move, .resize, .open:
             // open / create / update / move / resize
-            let id = (rawID?.isEmpty == false) ? rawID! : "canvas_\(nextZOrder)"
             let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyz0123456789_-")
-            guard id.unicodeScalars.allSatisfy({ allowed.contains($0) }) else {
-                throw DesktopControlError.invalidCommandArgument("Canvas ID must match [a-z0-9_-].")
+            if let rawID, !rawID.isEmpty {
+                guard rawID.unicodeScalars.allSatisfy({ allowed.contains($0) }) else {
+                    throw DesktopControlError.invalidCommandArgument("Canvas ID must match [a-z0-9_-].")
+                }
             }
-            let rect: CGRect = {
-                if let pl = command.placement,
-                   let x1 = pl.x1, let y1 = pl.y1, let x2 = pl.x2, let y2 = pl.y2 {
-                    return CGRect(
-                        x: min(x1, x2),
-                        y: min(y1, y2),
-                        width: max(120, abs(x2 - x1)),
-                        height: max(100, abs(y2 - y1))
-                    )
+            let currentPictureSize = pictureSize
+            let rect: CGRect = try {
+                if let pl = command.placement {
+                    let hasAnyCoord = pl.x1 != nil || pl.y1 != nil || pl.x2 != nil || pl.y2 != nil
+                    if hasAnyCoord {
+                        guard let x1 = pl.x1, let y1 = pl.y1, let x2 = pl.x2, let y2 = pl.y2 else {
+                            throw DesktopControlError.absoluteCoordinatesOutOfPicture
+                        }
+                        return try validateCanvasCoordinates(x1: x1, y1: y1, x2: x2, y2: y2, pictureSize: currentPictureSize)
+                    }
                 }
                 if let p1 = command.point, let p2 = command.secondaryPoint {
-                    return CGRect(
-                        x: min(p1.x, p2.x),
-                        y: min(p1.y, p2.y),
-                        width: max(120, abs(p2.x - p1.x)),
-                        height: max(100, abs(p2.y - p1.y))
-                    )
+                    return try validateCanvasCoordinates(x1: p1.x, y1: p1.y, x2: p2.x, y2: p2.y, pictureSize: currentPictureSize)
                 }
                 return CGRect(x: 160, y: 120, width: 720, height: 520)
             }()
             let rawTitle = (command.placement?.title ?? command.text)?
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            let title = (rawTitle?.isEmpty == false) ? rawTitle! : id
 
-            let canvas = Canvas(id: id, title: title, frame: rect, isFocused: true)
-            lock.withLock {
+            let opened: Canvas = lock.withLock {
+                let id = (rawID?.isEmpty == false) ? rawID! : "canvas_\(nextZOrder)"
+                let existing = windowsByID[id]?.canvas
+                let title = (rawTitle?.isEmpty == false) ? rawTitle! : (existing?.title ?? id)
+                let resolvedDisplayID: CGDirectDisplayID = {
+                    if let overrideDisplayID, overrideDisplayID != 0 {
+                        return overrideDisplayID
+                    }
+                    if _activeDisplayID != 0 {
+                        return _activeDisplayID
+                    }
+                    return existing?.displayID ?? 0
+                }()
+                let canvas = Canvas(
+                    id: id,
+                    title: title,
+                    frame: rect,
+                    isFocused: true,
+                    displayID: resolvedDisplayID
+                )
                 bringToFrontLocked(id: id, canvas: canvas)
+                return windowsByID[id]?.canvas ?? canvas
             }
-            return "Opened canvas '\(id)' (\(Int(rect.width))x\(Int(rect.height)))."
+            return "Opened canvas \(Self.formattedSummary(for: opened))."
         }
     }
 

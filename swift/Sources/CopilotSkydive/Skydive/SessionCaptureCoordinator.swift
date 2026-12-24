@@ -869,8 +869,10 @@ extension DesktopSession {
 
             let displayChanged = (drawingOverlay.activeDisplayID != capturedDisplayID)
                 || (inkLayer.activeDisplayID != capturedDisplayID)
+                || (canvasWindows.activeDisplayID != capturedDisplayID)
             drawingOverlay.setActiveDisplay(capturedDisplayID)
             inkLayer.setActiveDisplay(capturedDisplayID)
+            canvasWindows.setActiveDisplay(capturedDisplayID)
             if displayChanged {
                 syncDrawingOverlayToAppState()
             }
@@ -1143,6 +1145,7 @@ extension DesktopSession {
         )
         drawingOverlay.pictureSize = pictureSize
         inkLayer.pictureSize = pictureSize
+        canvasWindows.pictureSize = pictureSize
     }
 
     internal func syncTransportPictureGeometryIfNeeded(from frame: CapturedFrame) async {

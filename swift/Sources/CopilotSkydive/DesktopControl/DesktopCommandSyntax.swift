@@ -1057,9 +1057,13 @@ public enum DesktopCommandSyntax {
                 title = tokens[idx + 1]
                 idx += 2
             } else if let rect = parseCSVNumbers(tok, expectedCount: 4) {
+                guard rect.allSatisfy({ $0.isFinite && $0 >= 0 && $0 <= 1_000_000 }) else {
+                    throw DesktopControlError.absoluteCoordinatesOutOfPicture
+                }
                 if let bounds = pictureBounds {
-                    guard bounds.contains(x: rect[0], y: rect[1]) else {
-                        throw DesktopControlError.invalidCommandArgument("Canvas bounds must start inside the picture.")
+                    guard bounds.contains(x: rect[0], y: rect[1]),
+                          bounds.contains(x: rect[2], y: rect[3]) else {
+                        throw DesktopControlError.absoluteCoordinatesOutOfPicture
                     }
                 }
                 x1 = rect[0]; y1 = rect[1]; x2 = rect[2]; y2 = rect[3]
@@ -1744,15 +1748,32 @@ public enum DesktopCommandSyntax {
         case .canvas:
             let opStr = (obj["operation"] as? String) ?? (obj["action"] as? String) ?? "open"
             let op = SkydiveAppEvent.CanvasOperation(rawValue: opStr.lowercased()) ?? .open
+            let x1 = doubleVal("x1", "x")
+            let y1 = doubleVal("y1", "y")
+            let x2 = doubleVal("x2")
+            let y2 = doubleVal("y2")
+            if x1 != nil || y1 != nil || x2 != nil || y2 != nil {
+                guard let cx1 = x1, let cy1 = y1, let cx2 = x2, let cy2 = y2,
+                      cx1.isFinite, cy1.isFinite, cx2.isFinite, cy2.isFinite,
+                      cx1 >= 0, cy1 >= 0, cx2 >= 0, cy2 >= 0,
+                      cx1 <= 1_000_000, cy1 <= 1_000_000, cx2 <= 1_000_000, cy2 <= 1_000_000 else {
+                    throw DesktopControlError.absoluteCoordinatesOutOfPicture
+                }
+                if let bounds = pictureBounds {
+                    guard bounds.contains(x: cx1, y: cy1), bounds.contains(x: cx2, y: cy2) else {
+                        throw DesktopControlError.absoluteCoordinatesOutOfPicture
+                    }
+                }
+            }
             return SkydiveAppEvent.Command(
                 kind: .canvas,
                 placement: SkydiveAppEvent.Placement(
                     canvasID: obj["id"] as? String,
                     title: obj["title"] as? String,
-                    x1: doubleVal("x1", "x"),
-                    y1: doubleVal("y1", "y"),
-                    x2: doubleVal("x2"),
-                    y2: doubleVal("y2")
+                    x1: x1,
+                    y1: y1,
+                    x2: x2,
+                    y2: y2
                 ),
                 canvasOperation: op
             )

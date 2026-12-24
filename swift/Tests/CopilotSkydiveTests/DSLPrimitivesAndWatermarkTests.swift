@@ -874,12 +874,18 @@ final class DSLPrimitivesAndWatermarkTests: XCTestCase {
             func cancelResponse() async {}
         }
         let transport = CanvasMockTransport()
+        let syntheticFrame = makeSharedSyntheticFrame(
+            screenRect: CGRect(x: 0, y: 0, width: 1280, height: 720),
+            imageWidth: 1280,
+            imageHeight: 720
+        )
         let session = DesktopSession(
             state: state,
             config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"]),
             realtime: transport,
             telemetry: TelemetryLogger(enabledOverride: false),
             environment: DesktopEnvironment(
+                captureFrame: { _ in syntheticFrame },
                 frontmostApp: { ("Safari", "com.apple.Safari", 2002) }
             )
         )
@@ -888,6 +894,7 @@ final class DSLPrimitivesAndWatermarkTests: XCTestCase {
         platter 120,120,460,300 tint cyan radius 24 id notes_bg
         canvas open id board1 title "草稿板" 200,140,500,360
         白板已建好
+        stop
         """))
         session.dispatchEventForTesting(.responseDone)
         for _ in 0..<60 {
@@ -896,10 +903,10 @@ final class DSLPrimitivesAndWatermarkTests: XCTestCase {
         }
         XCTAssertTrue(state.glassPlatters.contains(where: { $0.id == "notes_bg" }))
         XCTAssertEqual(state.streamingAnswer, "白板已建好")
-        // Overlay-only turn must complete in 1 turn without continuation!
+        // Explicit `stop` after platter + canvas open + prose must complete in 1 turn without continuation.
         try await Task.sleep(nanoseconds: 60_000_000)
         let contCountBeforeList = (await transport.userTexts).count
-        XCTAssertEqual(contCountBeforeList, 0, "Overlay platter+canvas+prose must finish in 1 turn")
+        XCTAssertEqual(contCountBeforeList, 0, "Overlay platter+canvas+prose+stop must finish in 1 turn")
 
         // `canvas.list` is a read-only observation query and returns open board metadata in continuation
         session.dispatchEventForTesting(.responseCreated)
@@ -911,6 +918,7 @@ final class DSLPrimitivesAndWatermarkTests: XCTestCase {
         }
         let listReply = (await transport.userTexts)[0]
         XCTAssertTrue(listReply.contains("board1"), "canvas.list must report open canvas ID: \(listReply)")
+        XCTAssertTrue(listReply.contains("200,140,500,360"), "canvas.list must report canvas picture bounds: \(listReply)")
     }
 
     // MARK: - 6. `move X,Y [SPEED]`, CursorSpeedPreset & Decoupled `click` / `hold`
