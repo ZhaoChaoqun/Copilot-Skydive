@@ -68,9 +68,9 @@ final class DrawShapeAndEvalTests: XCTestCase {
         XCTAssertEqual(localRect.height, 200, accuracy: 0.5)
     }
 
-    func testCanonical32CommandsIncludeVectorAnnotationsAndClear() {
+    func testCanonical31CommandsIncludeVectorAnnotationsAndClear() {
         let kinds = Set(SkydiveAppEvent.Command.Kind.allCases)
-        XCTAssertEqual(kinds.count, 32)
+        XCTAssertEqual(kinds.count, 31)
         XCTAssertTrue(kinds.contains(.circle))
         XCTAssertTrue(kinds.contains(.arc))
         XCTAssertTrue(kinds.contains(.platter))

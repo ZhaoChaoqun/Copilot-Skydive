@@ -28,9 +28,6 @@ final class Protocol32AndSystemPromptTests: XCTestCase {
         if safeDelegates.sleepAsync == nil {
             safeDelegates.sleepAsync = { _ in }
         }
-        if safeDelegates.nowMonotonicSeconds == nil {
-            safeDelegates.nowMonotonicSeconds = { 100.0 }
-        }
         let noopPeriodGuard = PeriodSubstitutionGuard(
             readEnabled: { false },
             writeEnabled: { _ in }
@@ -48,10 +45,10 @@ final class Protocol32AndSystemPromptTests: XCTestCase {
         )
     }
 
-    // MARK: - 1. All 32 Command Kinds in `reply` Line Syntax
+    // MARK: - 1. All 31 Command Kinds in `reply` Line Syntax
 
-    func testAll32CommandsParsedInReplySyntax() throws {
-        XCTAssertEqual(SkydiveAppEvent.Command.Kind.allCases.count, 32)
+    func testAll31CommandsParsedInReplySyntax() throws {
+        XCTAssertEqual(SkydiveAppEvent.Command.Kind.allCases.count, 31)
 
         let replySamples: [(String, SkydiveAppEvent.Command.Kind)] = [
             // Pointer & Mouse (4)
@@ -67,9 +64,8 @@ final class Protocol32AndSystemPromptTests: XCTestCase {
             ("text Hello Skydive 👋", .text),
             ("hotkey mission_control", .hotkey),
 
-            // Timing, Review, Inspection & Session Control (7)
+            // Timing, Review, Inspection & Session Control (6)
             ("sleep 250", .sleep),
-            ("wait 1234.5", .wait),
             ("confirm 3000 720,450", .confirm),
             ("confirm.cancel", .confirmCancel),
             ("inspect", .inspect),
@@ -160,9 +156,9 @@ final class Protocol32AndSystemPromptTests: XCTestCase {
         XCTAssertEqual(directPen.ink?.tool, .pen2)
     }
 
-    // MARK: - 2. All 32 Command Kinds in `appAction` JSON (`skydive_v1`)
+    // MARK: - 2. All 31 Command Kinds in `appAction` JSON (`skydive_v1`)
 
-    func testAll32CommandsParsedInAppActionJSON() throws {
+    func testAll31CommandsParsedInAppActionJSON() throws {
         let jsonObjects: [([String: Any], SkydiveAppEvent.Command.Kind)] = [
             (["command": "move", "point": ["x": 200, "y": 150], "speed": "deliberate"], .move),
             (["command": "click", "button": "middle", "count": 2], .click),
@@ -176,7 +172,6 @@ final class Protocol32AndSystemPromptTests: XCTestCase {
             (["command": "hotkey", "name": "spotlight"], .hotkey),
 
             (["command": "sleep", "milliseconds": 150], .sleep),
-            (["command": "wait", "timestamp": 55.25], .wait),
             (["command": "confirm", "milliseconds": 2000, "point": ["x": 500, "y": 400]], .confirm),
             (["command": "confirm.cancel"], .confirmCancel),
             (["command": "inspect"], .inspect),
@@ -278,10 +273,8 @@ final class Protocol32AndSystemPromptTests: XCTestCase {
             (.useReleaseBeforeHotkey, "Use release before a symbolic hotkey when keys or mouse buttons are held."),
             (.useReleaseBeforeConfirm, "Use release before confirm."),
             (.oversizedTextCommand, "Oversized text command."),
-            (.invalidSleepSyntax, "Use sleep or sleepMILLISECONDS."),
+            (.invalidSleepSyntax, "Use sleep or sleep MILLISECONDS [hard]."),
             (.invalidDuration, "Duration must be a finite, non-negative number of milliseconds."),
-            (.invalidWaitTimestamp, "Use wait TIMESTAMP with one finite, nonnegative monotonic reference timestamp in seconds."),
-            (.waitTimestampTooLarge, "The wait timestamp is too large."),
             (.confirmRequiresPositiveDuration, "Use confirm MILLISECONDS X,Y with a positive duration."),
             (.confirmRequiresAbsoluteCoordinates, "Use confirm MILLISECONDS X,Y with absolute picture coordinates."),
             (.reviewPending, "A review is pending. Click or press a key when ready, or use confirm cancel to dismiss it."),
@@ -306,14 +299,11 @@ final class Protocol32AndSystemPromptTests: XCTestCase {
         XCTAssertThrowsError(try DesktopCommandSyntax.parseCommandLine("sleep 100 200")) {
             XCTAssertEqual($0 as? DesktopControlError, .invalidSleepSyntax)
         }
+        XCTAssertThrowsError(try DesktopCommandSyntax.parseCommandLine("sleep hard")) {
+            XCTAssertEqual($0 as? DesktopControlError, .invalidSleepSyntax)
+        }
         XCTAssertThrowsError(try DesktopCommandSyntax.parseCommandLine("sleep -5")) {
             XCTAssertEqual($0 as? DesktopControlError, .invalidDuration)
-        }
-        XCTAssertThrowsError(try DesktopCommandSyntax.parseCommandLine("wait -1")) {
-            XCTAssertEqual($0 as? DesktopControlError, .invalidWaitTimestamp)
-        }
-        XCTAssertThrowsError(try DesktopCommandSyntax.parseCommandLine("wait 2000000000")) {
-            XCTAssertEqual($0 as? DesktopControlError, .waitTimestampTooLarge)
         }
         XCTAssertThrowsError(try DesktopCommandSyntax.parseCommandLine("angle 361")) {
             XCTAssertEqual($0 as? DesktopControlError, .invalidMouseAngle)
@@ -1036,17 +1026,21 @@ final class Protocol32AndSystemPromptTests: XCTestCase {
         let localReplyPrompt = SkydiveSystemPrompt.buildSessionPrompt(
             config: SkydiveSystemPrompt.SessionConfiguration(commandFormat: .reply, isLocalMac: true)
         )
-        XCTAssertTrue(localReplyPrompt.contains("32-command desktop protocol"))
-        XCTAssertTrue(localReplyPrompt.contains("## 32 Desktop Commands"))
+        XCTAssertTrue(localReplyPrompt.contains("31-command desktop protocol"))
+        XCTAssertTrue(localReplyPrompt.contains("## 31 Desktop Commands"))
         XCTAssertTrue(localReplyPrompt.contains("Pointer (4):"))
         XCTAssertFalse(localReplyPrompt.contains("drag X1,Y1"))
+        XCTAssertFalse(localReplyPrompt.contains("wait MONOTONIC_SEC"))
+        XCTAssertTrue(localReplyPrompt.contains("sleep [MS] [hard]"))
+        XCTAssertTrue(localReplyPrompt.contains("sleep 1000 hard"))
         XCTAssertTrue(localReplyPrompt.contains("For a straight drag, hold the mouse button, send one timed move to the destination such as `move X,Y 600`, then release."))
 
         let appActionPrompt = SkydiveSystemPrompt.buildSessionPrompt(
             config: SkydiveSystemPrompt.SessionConfiguration(commandFormat: .appAction, isLocalMac: false)
         )
-        XCTAssertTrue(appActionPrompt.contains("32 canonical command kinds"))
+        XCTAssertTrue(appActionPrompt.contains("31 canonical command kinds"))
         XCTAssertFalse(appActionPrompt.contains("drag X1,Y1"))
+        XCTAssertFalse(appActionPrompt.contains("wait MONOTONIC_SEC"))
         XCTAssertTrue(appActionPrompt.contains("For a drag, hold the mouse button, move along the path to the destination, then release."))
     }
 
@@ -1119,7 +1113,7 @@ final class Protocol32AndSystemPromptTests: XCTestCase {
     }
 
     @MainActor
-    func testProtocolABTimingEmitsSkydive32() async throws {
+    func testProtocolABTimingEmitsSkydive31() async throws {
         actor RecordingTransport: RealtimeTransport {
             private(set) var sentCount = 0
             func setEventHandler(_ handler: @escaping @Sendable (RealtimeEvent) -> Void) async {}
@@ -1201,7 +1195,218 @@ final class Protocol32AndSystemPromptTests: XCTestCase {
         let stages = Set(timingEvents.compactMap { $0["stage"] as? String })
         XCTAssertEqual(stages, ["first_token", "first_command_dispatch"])
         for evt in timingEvents {
-            XCTAssertEqual(evt["command_protocol"] as? String, "skydive_32")
+            XCTAssertEqual(evt["command_protocol"] as? String, "skydive_31")
         }
+    }
+
+    // MARK: - 10. Explicit `sleep <ms> [hard]`, Clean `wait` Removal & `sleep.executed` Telemetry
+
+    func testSleepHardParsingAndWaitCleanRemoval() throws {
+        XCTAssertEqual(SkydiveAppEvent.Command.Kind.allCases.count, 31)
+        XCTAssertNil(SkydiveAppEvent.Command.Kind(rawValue: "wait"))
+        XCTAssertFalse(DesktopCommandSyntax.retiredLegacyVerbs.contains("wait"))
+
+        // `wait` falls through cleanly to `.prose` in reply mode (no legacy error), and fails in strict/JSON modes.
+        XCTAssertEqual(try DesktopCommandSyntax.parseReplyLine("wait 123.4"), .prose("wait 123.4"))
+        XCTAssertThrowsError(try DesktopCommandSyntax.parseCommandLine("wait 123.4")) {
+            XCTAssertEqual($0 as? DesktopControlError, .expectedSkydiveAppCommand)
+        }
+        XCTAssertThrowsError(try DesktopCommandSyntax.parseAppActionObject(["command": "wait", "timestamp": 123.4])) {
+            XCTAssertEqual($0 as? DesktopControlError, .unsupportedCommand("wait"))
+        }
+
+        // Valid `sleep` forms: bare, soft, compact, spaced hard, compact hard, case-insensitive, JSON.
+        let bare = try DesktopCommandSyntax.parseCommandLine("sleep")
+        XCTAssertEqual(bare.durationMs, 0.0)
+        XCTAssertFalse(bare.hardSleep)
+
+        let soft = try DesktopCommandSyntax.parseCommandLine("sleep 1000")
+        XCTAssertEqual(soft.durationMs, 1000.0)
+        XCTAssertFalse(soft.hardSleep)
+
+        let hard = try DesktopCommandSyntax.parseCommandLine("sleep 1000 hard")
+        XCTAssertEqual(hard.durationMs, 1000.0)
+        XCTAssertTrue(hard.hardSleep)
+
+        let hardUpper = try DesktopCommandSyntax.parseCommandLine("sleep 750 HARD")
+        XCTAssertEqual(hardUpper.durationMs, 750.0)
+        XCTAssertTrue(hardUpper.hardSleep)
+
+        let compactHard = try DesktopCommandSyntax.parseCommandLine("sleep1000 hard")
+        XCTAssertEqual(compactHard.durationMs, 1000.0)
+        XCTAssertTrue(compactHard.hardSleep)
+
+        let jsonSoft = try DesktopCommandSyntax.parseAppActionJSON(Data(#"{"command":"sleep","ms":1000}"#.utf8))
+        XCTAssertEqual(jsonSoft.durationMs, 1000.0)
+        XCTAssertFalse(jsonSoft.hardSleep)
+
+        let jsonHard = try DesktopCommandSyntax.parseAppActionJSON(Data(#"{"command":"sleep","ms":1000,"hard":true}"#.utf8))
+        XCTAssertEqual(jsonHard.durationMs, 1000.0)
+        XCTAssertTrue(jsonHard.hardSleep)
+
+        // Invalid `sleep` forms rejected cleanly.
+        for invalid in ["sleep hard", "sleep 1000 foo", "sleep 1000 hard extra"] {
+            XCTAssertThrowsError(try DesktopCommandSyntax.parseCommandLine(invalid), "Expected invalidSleepSyntax for '\(invalid)'") {
+                XCTAssertEqual($0 as? DesktopControlError, .invalidSleepSyntax)
+            }
+        }
+        XCTAssertThrowsError(try DesktopCommandSyntax.parseCommandLine("sleep -10 hard")) {
+            XCTAssertEqual($0 as? DesktopControlError, .invalidDuration)
+        }
+        XCTAssertThrowsError(try DesktopCommandSyntax.parseAppActionJSON(Data(#"{"command":"sleep","ms":1000,"hard":"yes"}"#.utf8))) {
+            XCTAssertEqual($0 as? DesktopControlError, .invalidSleepSyntax)
+        }
+        XCTAssertThrowsError(try DesktopCommandSyntax.parseAppActionJSON(Data(#"{"command":"sleep","ms":1000,"hard":1}"#.utf8))) {
+            XCTAssertEqual($0 as? DesktopControlError, .invalidSleepSyntax)
+        }
+
+        // System prompt documents `sleep 1000 hard` and anti-false-completion rule.
+        for format in [SkydiveSystemPrompt.CommandFormat.reply, .appAction] {
+            let prompt = SkydiveSystemPrompt.buildSessionPrompt(
+                config: SkydiveSystemPrompt.SessionConfiguration(commandFormat: format)
+            )
+            XCTAssertTrue(prompt.contains("Never claim a send, submit, or save action succeeded unless you actually executed that action"))
+            XCTAssertTrue(prompt.contains("sleep MS hard"))
+            XCTAssertTrue(prompt.contains("sleep 1000 hard"))
+        }
+    }
+
+    @MainActor
+    func testSleepHardBypassesEarlyExitWaitDetectorWhileSoftSleepUsesItAndEmitsTelemetry() async throws {
+        final class CounterBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var pidCount = 0
+            private var thumbCount = 0
+            func nextPID() -> pid_t {
+                lock.withLock {
+                    pidCount += 1
+                    // Return baseline PID 100 on initial sample, then switched PID 200 on polls.
+                    return pidCount == 1 ? 100 : 200
+                }
+            }
+            func nextThumb() -> [UInt8] {
+                lock.withLock {
+                    thumbCount += 1
+                    // Baseline dark frame, then settled bright frames (2 quiet polls trigger EarlyExitWaitDetector).
+                    return thumbCount == 1
+                        ? [UInt8](repeating: 20, count: 640)
+                        : [UInt8](repeating: 140, count: 640)
+                }
+            }
+            func counts() -> (pid: Int, thumb: Int) {
+                lock.withLock { (pidCount, thumbCount) }
+            }
+            func reset() {
+                lock.withLock {
+                    pidCount = 0
+                    thumbCount = 0
+                }
+            }
+        }
+
+        let eventsURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("skydive-sleep-telemetry-\(UUID().uuidString).jsonl")
+        defer { try? FileManager.default.removeItem(at: eventsURL) }
+
+        let telemetry = TelemetryLogger(
+            enabledOverride: true,
+            keepTextOverride: false,
+            saveScreenshotsOverride: false,
+            eventsFileURL: eventsURL
+        )
+        let probe = CounterBox()
+        let env = DesktopEnvironment(
+            frontmostAppProvider: { AppIdentity(name: "App", bundleID: "com.test.app", pid: probe.nextPID()) },
+            streamThumbnail: { probe.nextThumb() }
+        )
+        let session = DesktopSession(
+            state: AppState(),
+            config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"]),
+            telemetry: telemetry,
+            environment: env
+        )
+
+        // 1. Soft `sleep 1000` (>= 500ms) invokes EarlyExitWaitDetector and exits early.
+        _ = try await session.executeCommandForTesting(
+            SkydiveAppEvent.Command(kind: .sleep, durationMs: 1000, hardSleep: false)
+        )
+        let softCounts = probe.counts()
+        XCTAssertGreaterThanOrEqual(softCounts.pid, 2, "Soft sleep >= 500ms must poll EarlyExitWaitDetector")
+        XCTAssertGreaterThanOrEqual(softCounts.thumb, 2, "Soft sleep >= 500ms must poll live thumbnails")
+
+        // 2. Hard `sleep 550 hard` (>= 500ms) MUST bypass EarlyExitWaitDetector completely and sleep full duration.
+        probe.reset()
+        let hardStart = CFAbsoluteTimeGetCurrent()
+        _ = try await session.executeCommandForTesting(
+            SkydiveAppEvent.Command(kind: .sleep, durationMs: 550, hardSleep: true)
+        )
+        let hardElapsedMs = (CFAbsoluteTimeGetCurrent() - hardStart) * 1000.0
+        let hardCounts = probe.counts()
+        XCTAssertEqual(hardCounts.pid, 0, "Hard sleep must NEVER invoke EarlyExitWaitDetector PID polling")
+        XCTAssertEqual(hardCounts.thumb, 0, "Hard sleep must NEVER invoke EarlyExitWaitDetector thumbnail polling")
+        XCTAssertGreaterThanOrEqual(hardElapsedMs, 500.0, "Hard sleep must wait the full requested duration")
+
+        // 3. Soft micro-sleep (`< 500ms`) runs effective hard literal sleep without EarlyExitWaitDetector.
+        probe.reset()
+        _ = try await session.executeCommandForTesting(
+            SkydiveAppEvent.Command(kind: .sleep, durationMs: 60, hardSleep: false)
+        )
+        XCTAssertEqual(probe.counts().pid, 0)
+        XCTAssertEqual(probe.counts().thumb, 0)
+
+        // 4. Hard sleep remains immediately interruptible (< 150ms) when turnEpoch advances via interrupt().
+        let cancelledTask = Task {
+            try await session.executeCommandForTesting(
+                SkydiveAppEvent.Command(kind: .sleep, durationMs: 2000, hardSleep: true)
+            )
+        }
+        try? await Task.sleep(nanoseconds: 35_000_000)
+        let interruptAt = CFAbsoluteTimeGetCurrent()
+        session.interrupt()
+        _ = try await cancelledTask.value
+        let wakeLatencyMs = (CFAbsoluteTimeGetCurrent() - interruptAt) * 1000.0
+        XCTAssertLessThan(wakeLatencyMs, 150.0, "Hard sleep must still wake immediately on interrupt()")
+
+        telemetry.flush()
+        let raw = try String(contentsOf: eventsURL, encoding: .utf8)
+        let sleepEvents: [[String: Any]] = raw.split(separator: "\n").compactMap { line in
+            guard let data = line.data(using: .utf8),
+                  let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                  (obj["name"] as? String) == "sleep.executed" else {
+                return nil
+            }
+            return obj
+        }
+        XCTAssertEqual(sleepEvents.count, 4, "Expected 4 sleep.executed telemetry events")
+
+        // Event 0: soft 1000ms early exit
+        XCTAssertEqual(sleepEvents[0]["requested_mode"] as? String, "soft")
+        XCTAssertEqual(sleepEvents[0]["effective_mode"] as? String, "soft")
+        XCTAssertEqual(sleepEvents[0]["requested_ms"] as? Int, 1000)
+        XCTAssertEqual(sleepEvents[0]["early_exited"] as? Bool, true)
+        XCTAssertEqual(sleepEvents[0]["exit_reason"] as? String, "early_exit")
+        XCTAssertLessThan(sleepEvents[0]["actual_ms"] as? Int ?? 1000, 850)
+
+        // Event 1: hard 550ms full completion
+        XCTAssertEqual(sleepEvents[1]["requested_mode"] as? String, "hard")
+        XCTAssertEqual(sleepEvents[1]["effective_mode"] as? String, "hard")
+        XCTAssertEqual(sleepEvents[1]["requested_ms"] as? Int, 550)
+        XCTAssertEqual(sleepEvents[1]["early_exited"] as? Bool, false)
+        XCTAssertEqual(sleepEvents[1]["exit_reason"] as? String, "completed")
+        XCTAssertGreaterThanOrEqual(sleepEvents[1]["actual_ms"] as? Int ?? 0, 500)
+
+        // Event 2: soft 60ms -> effective_mode hard (< 500ms)
+        XCTAssertEqual(sleepEvents[2]["requested_mode"] as? String, "soft")
+        XCTAssertEqual(sleepEvents[2]["effective_mode"] as? String, "hard")
+        XCTAssertEqual(sleepEvents[2]["requested_ms"] as? Int, 60)
+        XCTAssertEqual(sleepEvents[2]["early_exited"] as? Bool, false)
+        XCTAssertEqual(sleepEvents[2]["exit_reason"] as? String, "completed")
+
+        // Event 3: hard 2000ms cancelled via interrupt()
+        XCTAssertEqual(sleepEvents[3]["requested_mode"] as? String, "hard")
+        XCTAssertEqual(sleepEvents[3]["effective_mode"] as? String, "hard")
+        XCTAssertEqual(sleepEvents[3]["requested_ms"] as? Int, 2000)
+        XCTAssertEqual(sleepEvents[3]["early_exited"] as? Bool, false)
+        XCTAssertEqual(sleepEvents[3]["exit_reason"] as? String, "cancelled")
     }
 }

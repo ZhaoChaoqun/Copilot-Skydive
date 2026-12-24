@@ -404,7 +404,7 @@ final class Issue2ContinuationAndPacingTests: XCTestCase {
         let pressCmd = SkydiveAppEvent.Command(kind: .press, keyToken: "up")
         let textCmd = SkydiveAppEvent.Command(kind: .text, text: "Safari")
         let sleepCmd = SkydiveAppEvent.Command(kind: .sleep, durationMs: 250)
-        let waitCmd = SkydiveAppEvent.Command(kind: .wait, waitTimestamp: 10.0)
+        let hardSleepCmd = SkydiveAppEvent.Command(kind: .sleep, durationMs: 1000, hardSleep: true)
 
         // UI focus triggers (`click`, `hotkey`) -> subsequent action get 80ms transition settle.
         XCTAssertEqual(DesktopSession.interCommandSettleNs(previous: clickCmd, next: textCmd), DesktopSession.uiTriggerTransitionSettleNs)
@@ -429,11 +429,11 @@ final class Issue2ContinuationAndPacingTests: XCTestCase {
         XCTAssertEqual(DesktopSession.interCommandSettleNs(previous: holdCmd, next: moveCmd), 0)
         XCTAssertEqual(DesktopSession.interCommandSettleNs(previous: moveCmd, next: releaseCmd), 0)
 
-        // Explicit `sleep` / `wait` already pace themselves -> 0ms before or after.
+        // Explicit `sleep` / `sleep ... hard` already pace themselves -> 0ms before or after.
         XCTAssertEqual(DesktopSession.interCommandSettleNs(previous: clickCmd, next: sleepCmd), 0)
-        XCTAssertEqual(DesktopSession.interCommandSettleNs(previous: hotkeyCmd, next: waitCmd), 0)
+        XCTAssertEqual(DesktopSession.interCommandSettleNs(previous: hotkeyCmd, next: hardSleepCmd), 0)
         XCTAssertEqual(DesktopSession.interCommandSettleNs(previous: sleepCmd, next: textCmd), 0)
-        XCTAssertEqual(DesktopSession.interCommandSettleNs(previous: waitCmd, next: pressCmd), 0)
+        XCTAssertEqual(DesktopSession.interCommandSettleNs(previous: hardSleepCmd, next: pressCmd), 0)
     }
 
     // MARK: - 5. Continuation Turn Counting, User-Facing Pause Notice & Unlimited (0) Mode

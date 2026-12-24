@@ -36,8 +36,6 @@ public enum DesktopControlError: Error, Equatable, LocalizedError, Sendable {
     // MARK: - Timing, Confirm, Inspect & Tasks
     case invalidSleepSyntax
     case invalidDuration
-    case invalidWaitTimestamp
-    case waitTimestampTooLarge
     case confirmRequiresPositiveDuration
     case confirmRequiresAbsoluteCoordinates
     case confirmRequiresLocalMac
@@ -152,13 +150,9 @@ public enum DesktopControlError: Error, Equatable, LocalizedError, Sendable {
 
         // Timing, Confirm, Inspect & Tasks
         case .invalidSleepSyntax:
-            return "Use sleep or sleepMILLISECONDS."
+            return "Use sleep or sleep MILLISECONDS [hard]."
         case .invalidDuration:
             return "Duration must be a finite, non-negative number of milliseconds."
-        case .invalidWaitTimestamp:
-            return "Use wait TIMESTAMP with one finite, nonnegative monotonic reference timestamp in seconds."
-        case .waitTimestampTooLarge:
-            return "The wait timestamp is too large."
         case .confirmRequiresPositiveDuration:
             return "Use confirm MILLISECONDS X,Y with a positive duration."
         case .confirmRequiresAbsoluteCoordinates:

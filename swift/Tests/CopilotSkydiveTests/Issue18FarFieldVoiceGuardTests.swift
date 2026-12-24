@@ -1094,4 +1094,160 @@ final class Issue18FarFieldVoiceGuardTests: XCTestCase {
         await fulfillment(of: [postErrorFinal], timeout: 2.0)
         XCTAssertNil(recorder.snapshot.last?.1, ".error must clear stale lastSpeechStoppedMetrics")
     }
+
+    // MARK: - 7. Coalescing Un-Acted In-Flight Voice Transcripts
+
+    @MainActor
+    func testUnactedVoiceFragmentsCoalesceDiscardOnCancelSkipAfterActionAndExpireAfter10s() async throws {
+        // 1. Explicit cancel/stop classifier matches cancellations while excluding pacing/direction commands.
+        for cancelPhrase in [
+            "停", "停止", "算了", "取消", "别发了", "不要", "不要了",
+            "stop", "cancel", "never mind", "abort", "oh, please stop", "先停一下"
+        ] {
+            XCTAssertTrue(
+                ActiveTurnBargeInGuard.isExplicitCancelOrStopUtterance(cancelPhrase),
+                "Expected '\(cancelPhrase)' to classify as explicit cancel/stop"
+            )
+        }
+        for nonCancelPhrase in [
+            "慢一点", "慢点", "快点", "不要太快", "上右", "下", "up", "slower", "faster", "click the stop button"
+        ] {
+            XCTAssertFalse(
+                ActiveTurnBargeInGuard.isExplicitCancelOrStopUtterance(nonCancelPhrase),
+                "Expected '\(nonCancelPhrase)' NOT to classify as explicit cancel/stop"
+            )
+        }
+
+        // 2. End-to-end DesktopSession coalescing with deterministic virtual clock.
+        final class ClockBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value: CFAbsoluteTime
+            init(_ initial: CFAbsoluteTime) { self.value = initial }
+            func now() -> CFAbsoluteTime { lock.withLock { value } }
+            func advance(by delta: TimeInterval) { lock.withLock { value += delta } }
+        }
+
+        let clock = ClockBox(1_000.0)
+        let frame = try makeSyntheticFrame()
+        let transport = Issue18MockRealtimeTransport()
+        let pressedKeys = SharedLockedBox<[String]>([])
+        let env = DesktopEnvironment(
+            captureFrame: { _ in frame },
+            audioStart: {},
+            pressKeysAction: { key, _ in
+                pressedKeys.mutate { $0.append(key) }
+                return true
+            },
+            postActionSleep: { _ in }
+        )
+        let session = DesktopSession(
+            state: AppState(),
+            config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"]),
+            realtime: transport,
+            audio: AudioCaptureEngine(),
+            telemetry: TelemetryLogger(enabledOverride: false),
+            actionGate: ActionGate(),
+            environment: env
+        )
+        session.nowProvider = { clock.now() }
+
+        let nearField = SpeechUtteranceMetrics(peakRMS: 0.065, meanRMS: 0.050, speechDurationMs: 180, frameCount: 4)
+
+        // Rapid consecutive un-acted voice turns ("慢一点" -> "上右" -> "下") during TTFT coalesce cleanly.
+        session.dispatchEventForTesting(.userTranscript("慢一点", isFinal: true, utteranceMetrics: nearField))
+        let sent1 = await waitUntil { await transport.sentTurns.count == 1 }
+        XCTAssertTrue(sent1)
+
+        clock.advance(by: 1.0)
+        session.dispatchEventForTesting(.userTranscript("上右", isFinal: true, utteranceMetrics: nearField))
+        let sent2 = await waitUntil { await transport.sentTurns.count == 2 }
+        XCTAssertTrue(sent2)
+        let turn2 = await transport.sentTurns[1]
+        XCTAssertTrue(
+            turn2.contains("[Earlier unexecuted voice]: 慢一点\n[Latest voice]: 上右"),
+            "Turn 2 must coalesce un-acted Turn 1 voice fragment; got:\n\(turn2)"
+        )
+
+        clock.advance(by: 1.0)
+        session.dispatchEventForTesting(.userTranscript("下", isFinal: true, utteranceMetrics: nearField))
+        let sent3 = await waitUntil { await transport.sentTurns.count == 3 }
+        XCTAssertTrue(sent3)
+        let turn3 = await transport.sentTurns[2]
+        XCTAssertTrue(
+            turn3.contains("[Earlier unexecuted voice]: 慢一点 | 上右\n[Latest voice]: 下"),
+            "Turn 3 must retain both earlier un-acted fragments in layered format; got:\n\(turn3)"
+        )
+
+        // Explicit cancel ("算了") discards buffered un-acted fragments completely without coalescing.
+        clock.advance(by: 0.8)
+        session.dispatchEventForTesting(.userTranscript("算了", isFinal: true, utteranceMetrics: nearField))
+        let sent4 = await waitUntil { await transport.sentTurns.count == 4 }
+        XCTAssertTrue(sent4)
+        let turn4 = await transport.sentTurns[3]
+        XCTAssertFalse(
+            turn4.contains("[Earlier unexecuted voice]"),
+            "Explicit cancel must discard un-acted fragments instead of coalescing; got:\n\(turn4)"
+        )
+        XCTAssertTrue(turn4.contains("User request:\n算了"))
+        XCTAssertTrue(session.unactedVoiceBuffer.isEmpty)
+
+        // Next voice utterance after cancel does NOT coalesce the cancel utterance itself.
+        clock.advance(by: 0.5)
+        session.dispatchEventForTesting(.userTranscript("上", isFinal: true, utteranceMetrics: nearField))
+        let sent5 = await waitUntil { await transport.sentTurns.count == 5 }
+        XCTAssertTrue(sent5)
+        let turn5 = await transport.sentTurns[4]
+        XCTAssertFalse(
+            turn5.contains("[Earlier unexecuted voice]"),
+            "Cancel utterance must not be captured into un-acted buffer; got:\n\(turn5)"
+        )
+
+        // Once a turn executes an action (`press up`), interrupting it MUST NOT coalesce its voice prompt.
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("press up\n"))
+        let pressedUp = await waitUntil { pressedKeys.value == ["up"] }
+        XCTAssertTrue(pressedUp)
+
+        clock.advance(by: 0.5)
+        session.dispatchEventForTesting(.userTranscript("左", isFinal: true, utteranceMetrics: nearField))
+        let sent6 = await waitUntil { await transport.sentTurns.count == 6 }
+        XCTAssertTrue(sent6)
+        let turn6 = await transport.sentTurns[5]
+        XCTAssertFalse(
+            turn6.contains("[Earlier unexecuted voice]"),
+            "Turn that already executed an action must NOT coalesce into the interrupting turn; got:\n\(turn6)"
+        )
+        XCTAssertTrue(turn6.contains("Interrupted prior turn executed: press up"))
+
+        // Stale un-acted fragments (> 10.0s) expire instead of coalescing.
+        clock.advance(by: 10.5)
+        session.dispatchEventForTesting(.userTranscript("右", isFinal: true, utteranceMetrics: nearField))
+        let sent7 = await waitUntil { await transport.sentTurns.count == 7 }
+        XCTAssertTrue(sent7)
+        let turn7 = await transport.sentTurns[6]
+        XCTAssertFalse(
+            turn7.contains("[Earlier unexecuted voice]"),
+            "Un-acted fragments older than 10.0s must expire; got:\n\(turn7)"
+        )
+
+        // Buffer enforces max 4 earlier fragments.
+        var expectedTurns = 7
+        for label in ["f1", "f2", "f3", "f4", "f5"] {
+            clock.advance(by: 0.5)
+            expectedTurns += 1
+            let target = expectedTurns
+            session.dispatchEventForTesting(.userTranscript(label, isFinal: true, utteranceMetrics: nearField))
+            let reached = await waitUntil { await transport.sentTurns.count == target }
+            XCTAssertTrue(reached)
+        }
+        let turn12 = await transport.sentTurns[11]
+        XCTAssertTrue(
+            turn12.contains("[Earlier unexecuted voice]: f1 | f2 | f3 | f4\n[Latest voice]: f5"),
+            "Expected max 4 earlier fragments (f1..f4) before f5; got:\n\(turn12)"
+        )
+
+        // Explicit interrupt() clears the buffer cleanly.
+        session.interrupt()
+        XCTAssertTrue(session.unactedVoiceBuffer.isEmpty)
+    }
 }

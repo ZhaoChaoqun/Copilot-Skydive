@@ -1,6 +1,6 @@
 # Copilot Skydive
 
-A pure native Swift macOS 15+ voice-and-vision computer-use copilot: **streaming voice / text input → local Silero VAD + Smart-Turn v3.2 CoreML acoustic endpointing → Azure `terra-direct` multimodal reasoning (`gpt-6.1-terra` `/openai/v1/responses`) → canonical 32-command line-streaming execution → CGEvent + Accessibility control → Liquid Glass overlay**.
+A pure native Swift macOS 15+ voice-and-vision computer-use copilot: **streaming voice / text input → local Silero VAD + Smart-Turn v3.2 CoreML acoustic endpointing → Azure `terra-direct` multimodal reasoning (`gpt-6.1-terra` `/openai/v1/responses`) → canonical 31-command line-streaming execution → CGEvent + Accessibility control → Liquid Glass overlay**.
 
 Built as a self-contained SwiftPM package (`swift/`) with zero external Swift dependencies and silent visual output (floating Liquid Glass narration capsule, desktop ink annotations, platters, and canvases — zero TTS playback).
 
@@ -38,11 +38,11 @@ open ~/Applications/"Copilot Skydive.app"
 
 ## Pipeline & Configuration
 
-Copilot Skydive runs a streamlined **`terra-direct` + 32-command protocol** pipeline:
+Copilot Skydive runs a streamlined **`terra-direct` + 31-command protocol** pipeline:
 
 - **Voice capture & acoustic endpointing**: capture-only `AudioCaptureEngine` + `AzureTranscriptionClient` (`mai-transcribe-2-streaming` over Voice Live v1, auto-language detection by default, with 60s idle `.dormant` WebSocket teardown) paired with on-device **Silero VAD** (`SileroVADDetector`) and **Smart-Turn v3.2 CoreML** (`SmartTurnDetector`).
 - **Vision & reasoning**: `TerraResponsesClient` (`gpt-6.1-terra` over Azure `/openai/v1/responses` SSE with `store: true` + `previous_response_id` delta chaining, 24→8 batch screenshot watermark compaction, aborted-turn tail rollback, `1056px` default capture width via `SKYDIVE_CAPTURE_MAX_WIDTH`, and `SKYDIVE_IMAGE_DETAIL` / `SKYDIVE_TERRA_REASONING_EFFORT` controls).
-- **Command execution**: `DesktopCommandSyntax` (`ReplyStreamParser`) parses the canonical **32-command protocol** (pointer, keyboard, timing, AX inspection, vector/ink/platter/canvas annotations, and session control) incrementally during streaming, dispatching through `CommandExecutor` + `DesktopSession` with motion-stabilized ScreenCaptureKit capture, `RapidPressBurstWatchdog`, and red crosshair calibration (enabled by default via `SKYDIVE_POINTER_MARKER=1`; set `0` to disable).
+- **Command execution**: `DesktopCommandSyntax` (`ReplyStreamParser`) parses the canonical **31-command protocol** (pointer, keyboard, timing, AX inspection, vector/ink/platter/canvas annotations, and session control) incrementally during streaming, dispatching through `CommandExecutor` + `DesktopSession` with motion-stabilized ScreenCaptureKit capture, `RapidPressBurstWatchdog`, and red crosshair calibration (enabled by default via `SKYDIVE_POINTER_MARKER=1`; set `0` to disable).
 
 Key runtime environment variables (see `.env.example` for the full list):
 
@@ -60,7 +60,7 @@ Key runtime environment variables (see `.env.example` for the full list):
 
 | Module (`swift/Sources/`) | Responsibilities |
 |---|---|
-| `CopilotSkydive/Skydive/` | `DesktopSession`, `SkydiveAppSession`, `SkydiveAppEvent` (32 canonical commands), `SkydiveSystemPrompt`, `SkydiveActions` (`ActionGate`), `MultiDisplayCoordinator`, `RapidPressBurstWatchdog`, `PhysicalInputMonitor` (`DoubleEscapeDetector`), `SecureInputFocus` (`ExternalAppTracker`), `VirtualInput`, `SkydivePermissions`, `AgentCursorView` |
+| `CopilotSkydive/Skydive/` | `DesktopSession`, `SkydiveAppSession`, `SkydiveAppEvent` (31 canonical commands), `SkydiveSystemPrompt`, `SkydiveActions` (`ActionGate`), `MultiDisplayCoordinator`, `RapidPressBurstWatchdog`, `PhysicalInputMonitor` (`DoubleEscapeDetector`), `SecureInputFocus` (`ExternalAppTracker`), `VirtualInput`, `SkydivePermissions`, `AgentCursorView` |
 | `CopilotSkydive/DesktopControl/` | `DesktopCommandSyntax` (`ReplyStreamParser`), `DesktopInput` (`CommandExecutor`), `DesktopText`, `DesktopAction` (`PointerController`), `ClickPacing`, `SymbolicHotKeys`, `DesktopDrawing`, `DesktopDrawingOverlay`, `DesktopCanvasWindows`, `InkTracking`, `InkMotion`, `InkTextPillAnimation`, `DrawingLabelLayer`, `NarrationCapsuleController`, `PointerHover`, `DesktopEnvironment`, `DesktopControlError` |
 | `CopilotSkydive/Capture/` | Persistent `ScreenCaptureKit` stream & motion-stabilized capture (`ScreenCapture`), `CoordinateResolver`, `MultiDisplayComposition`, `PointerMarkerAnnotator` |
 | `CopilotSkydive/Audio/` | Capture-only `AudioCaptureEngine`, `AzureTranscriptionClient` (streaming STT + hybrid VAD + idle dormancy), `SileroVADDetector`, `SmartTurnDetector` (CoreML acoustic endpointing) |

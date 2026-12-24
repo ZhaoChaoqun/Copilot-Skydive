@@ -257,7 +257,7 @@ public enum DesktopInput {
     }
 }
 
-/// Core 32-command desktop execution engine (`CommandExecutor`) aligned 1:1 with original ChatGPT Skydive.
+/// Core 31-command desktop execution engine (`CommandExecutor`) aligned with Skydive.
 /// Strictly enforces `release`-first held-input guards, 600pt logarithmic cursor speed calibration,
 /// 34 macOS Symbolic HotKeys, 4096 UTF-16 Unicode text injection, Secure Input checks, and safety policies.
 public final class CommandExecutor: @unchecked Sendable {
@@ -276,8 +276,8 @@ public final class CommandExecutor: @unchecked Sendable {
         public var onSessionControl: (@Sendable (SkydiveAppEvent.Command) async throws -> String)?
         public var checkSafetyPolicy: (@Sendable (SkydiveAppEvent.Command, CGPoint?) -> String?)?
         public var checkSecureInput: (@Sendable () -> Bool)?
-        public var nowMonotonicSeconds: (@Sendable () -> Double)?
         public var sleepAsync: (@Sendable (UInt64) async -> Void)?
+        public var sleepWithModeAsync: (@Sendable (UInt64, Bool) async -> Void)?
         public var pressPacingSleepAsync: (@Sendable (UInt64) async -> Void)?
 
         public init() {}
@@ -374,11 +374,9 @@ public final class CommandExecutor: @unchecked Sendable {
         case .hotkey:
             return try await executeHotkey(command)
 
-        // MARK: Timing / Review / Inspect / Control (7)
+        // MARK: Timing / Review / Inspect / Control (6)
         case .sleep:
             return try await executeSleep(command)
-        case .wait:
-            return try await executeWait(command)
         case .confirm:
             return try await executeConfirm(command)
         case .confirmCancel:
@@ -892,35 +890,19 @@ public final class CommandExecutor: @unchecked Sendable {
         let ms = command.durationMs ?? 0.0
         guard ms.isFinite, ms >= 0.0 else { throw DesktopControlError.invalidDuration }
         let clampedMs = min(ms, 60_000.0)
-        if clampedMs > 0 {
-            let ns = UInt64(clampedMs * 1_000_000.0)
+        let hard = command.hardSleep
+        let ns = UInt64(clampedMs * 1_000_000.0)
+        if let sleepWithMode = delegates.sleepWithModeAsync {
+            await sleepWithMode(ns, hard)
+        } else if clampedMs > 0 {
             if let customSleep = delegates.sleepAsync {
                 await customSleep(ns)
             } else {
                 try? await Task.sleep(nanoseconds: ns)
             }
         }
-        return DesktopInput.CompletedCommand(command: command, summary: String(format: "Slept %.0fms.", clampedMs))
-    }
-
-    private func executeWait(_ command: SkydiveAppEvent.Command) async throws -> DesktopInput.CompletedCommand {
-        guard let targetTs = command.waitTimestamp, targetTs.isFinite, targetTs >= 0.0 else {
-            throw DesktopControlError.invalidWaitTimestamp
-        }
-        if targetTs > DesktopCommandSyntax.maxWaitTimestampSeconds {
-            throw DesktopControlError.waitTimestampTooLarge
-        }
-        let now = delegates.nowMonotonicSeconds?() ?? ProcessInfo.processInfo.systemUptime
-        let deltaSec = max(0.0, min(60.0, targetTs - now))
-        if deltaSec > 0.001 {
-            let ns = UInt64(deltaSec * 1_000_000_000.0)
-            if let customSleep = delegates.sleepAsync {
-                await customSleep(ns)
-            } else {
-                try? await Task.sleep(nanoseconds: ns)
-            }
-        }
-        return DesktopInput.CompletedCommand(command: command, summary: String(format: "Waited until %.3fs.", targetTs))
+        let modeSuffix = hard ? " (hard)" : ""
+        return DesktopInput.CompletedCommand(command: command, summary: String(format: "Slept %.0fms%@.", clampedMs, modeSuffix))
     }
 
     private func executeConfirm(_ command: SkydiveAppEvent.Command) async throws -> DesktopInput.CompletedCommand {

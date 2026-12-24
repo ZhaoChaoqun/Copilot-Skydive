@@ -19,6 +19,38 @@ extension DesktopSession {
 
     // MARK: - Spotlight Window Visibility Verification
 
+    public enum SpotlightWindowSource: Equatable, Sendable {
+        case legacySpotlight
+        case campoSearchBar
+    }
+
+    public struct SpotlightWindowMatch: Equatable, Sendable {
+        public let windowID: Int
+        public let source: SpotlightWindowSource
+
+        public init(windowID: Int, source: SpotlightWindowSource) {
+            self.windowID = windowID
+            self.source = source
+        }
+    }
+
+    public struct SpotlightWindowSnapshot: Equatable, Sendable {
+        public let legacySpotlightWindowIDs: Set<Int>
+        public let campoOverlayWindowIDs: Set<Int>
+
+        public var isVisible: Bool {
+            !legacySpotlightWindowIDs.isEmpty || !campoOverlayWindowIDs.isEmpty
+        }
+
+        public init(
+            legacySpotlightWindowIDs: Set<Int> = [],
+            campoOverlayWindowIDs: Set<Int> = []
+        ) {
+            self.legacySpotlightWindowIDs = legacySpotlightWindowIDs
+            self.campoOverlayWindowIDs = campoOverlayWindowIDs
+        }
+    }
+
     /// Follow-up keyboard/text commands that must not fire into the foreground app if Spotlight failed to open.
     public nonisolated static let spotlightGuardedFollowUpCommands: Set<SkydiveAppEvent.Command.Kind> = [
         .text, .press, .hold
@@ -26,56 +58,190 @@ extension DesktopSession {
 
     public nonisolated static let spotlightVerificationTimeoutNs: UInt64 = 350_000_000
     public nonisolated static let spotlightVerificationPollIntervalNs: UInt64 = 25_000_000
+    public nonisolated static let spotlightCampoCenterTolerancePt: CGFloat = 120.0
     public nonisolated static let spotlightVerificationFailureDiagnostic =
         "Spotlight overlay did not appear; aborted trailing text/key commands to avoid typing into the foreground app."
+
+    /// Thread-safe display frames in CoreGraphics coordinates (whose X / `midX` matches both
+    /// `kCGWindowBounds` and `NSScreen.screens.map(\.frame)`).
+    public nonisolated static func currentDisplayFramesForSpotlight() -> [CGRect] {
+        var displayCount: UInt32 = 0
+        if CGGetOnlineDisplayList(0, nil, &displayCount) == .success, displayCount > 0 {
+            var buffer = [CGDirectDisplayID](repeating: 0, count: Int(displayCount))
+            var actualCount: UInt32 = 0
+            if CGGetOnlineDisplayList(displayCount, &buffer, &actualCount) == .success, actualCount > 0 {
+                return buffer.prefix(Int(actualCount)).map { CGDisplayBounds($0) }
+            }
+        }
+        let mainID = CGMainDisplayID()
+        if mainID != kCGNullDirectDisplay {
+            return [CGDisplayBounds(mainID)]
+        }
+        return []
+    }
+
+    /// Evaluates a `CGWindowListCopyWindowInfo` dictionary against both legacy macOS Spotlight
+    /// (`com.apple.Spotlight`, `"Spotlight"` / `"聚焦"`) and macOS 27.3 Siri AI Spotlight
+    /// (`com.apple.campo`, `"Siri"` / `"Siri AI"`, with centered wide search-bar geometry guards).
+    public nonisolated static func spotlightWindowMatch(
+        _ windowInfo: [String: Any],
+        spotlightPIDs: Set<pid_t> = [],
+        campoPIDs: Set<pid_t> = [],
+        screenFrames: [CGRect]? = nil
+    ) -> SpotlightWindowMatch? {
+        let ownerPID = (windowInfo[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value
+        let ownerName = windowInfo[kCGWindowOwnerName as String] as? String
+
+        let source: SpotlightWindowSource
+        if !spotlightPIDs.isEmpty || !campoPIDs.isEmpty {
+            if let pid = ownerPID, spotlightPIDs.contains(pid) {
+                source = .legacySpotlight
+            } else if let pid = ownerPID, campoPIDs.contains(pid) {
+                source = .campoSearchBar
+            } else {
+                return nil
+            }
+        } else {
+            if ownerName == "Spotlight" || ownerName == "聚焦" {
+                source = .legacySpotlight
+            } else if ownerName == "Siri" || ownerName == "Siri AI" {
+                source = .campoSearchBar
+            } else {
+                return nil
+            }
+        }
+
+        if let alpha = (windowInfo[kCGWindowAlpha as String] as? NSNumber)?.doubleValue {
+            if alpha <= 0.01 {
+                return nil
+            }
+        } else if source == .campoSearchBar {
+            return nil
+        }
+
+        guard let boundsDict = windowInfo[kCGWindowBounds as String] as? [String: Any],
+              let bounds = CGRect(dictionaryRepresentation: boundsDict as CFDictionary) else {
+            return nil
+        }
+
+        switch source {
+        case .legacySpotlight:
+            if let layer = (windowInfo[kCGWindowLayer as String] as? NSNumber)?.intValue,
+               layer < 0 {
+                return nil
+            }
+            // Legacy Spotlight search bar is ~680×56pt+; filter out tiny status-bar / helper windows.
+            guard bounds.width >= 200 && bounds.height >= 40 else {
+                return nil
+            }
+
+        case .campoSearchBar:
+            // macOS 27.3 hosts Spotlight inside `com.apple.campo` ("Siri" / "Siri AI") at Layer 23
+            // as a centered wide search bar (~640×57pt, alpha=0 when closed). Guard strictly against
+            // top-right regular Siri popovers and low-layer helper windows.
+            guard let layer = (windowInfo[kCGWindowLayer as String] as? NSNumber)?.intValue,
+                  layer >= 20 else {
+                return nil
+            }
+            guard bounds.width >= 480 && bounds.height >= 40 else {
+                return nil
+            }
+            if let frames = screenFrames, !frames.isEmpty {
+                let isCentered = frames.contains { frame in
+                    abs(bounds.midX - frame.midX) <= Self.spotlightCampoCenterTolerancePt
+                }
+                guard isCentered else {
+                    return nil
+                }
+            }
+        }
+
+        let windowID = (windowInfo[kCGWindowNumber as String] as? NSNumber)?.intValue ?? 0
+        return SpotlightWindowMatch(windowID: windowID, source: source)
+    }
 
     /// Returns `true` when a `CGWindowListCopyWindowInfo` dictionary represents a visible Spotlight search overlay.
     public nonisolated static func isSpotlightWindowEntry(
         _ windowInfo: [String: Any],
-        spotlightPIDs: Set<pid_t> = []
+        spotlightPIDs: Set<pid_t> = [],
+        campoPIDs: Set<pid_t> = [],
+        screenFrames: [CGRect]? = nil
     ) -> Bool {
-        if !spotlightPIDs.isEmpty {
-            guard let ownerPID = (windowInfo[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
-                  spotlightPIDs.contains(ownerPID) else {
-                return false
-            }
-        } else {
-            guard let owner = windowInfo[kCGWindowOwnerName as String] as? String,
-                  owner == "Spotlight" || owner == "聚焦" else {
-                return false
-            }
-        }
-        if let alpha = (windowInfo[kCGWindowAlpha as String] as? NSNumber)?.doubleValue,
-           alpha <= 0.01 {
-            return false
-        }
-        if let layer = (windowInfo[kCGWindowLayer as String] as? NSNumber)?.intValue,
-           layer < 0 {
-            return false
-        }
-        guard let boundsDict = windowInfo[kCGWindowBounds as String] as? [String: Any],
-              let bounds = CGRect(dictionaryRepresentation: boundsDict as CFDictionary) else {
-            return false
-        }
-        // Spotlight search bar is ~680×56pt+; filter out tiny status-bar / helper windows.
-        return bounds.width >= 200 && bounds.height >= 40
+        spotlightWindowMatch(
+            windowInfo,
+            spotlightPIDs: spotlightPIDs,
+            campoPIDs: campoPIDs,
+            screenFrames: screenFrames
+        ) != nil
     }
 
-    /// Queries the live macOS WindowServer for an on-screen Spotlight search overlay window.
-    public nonisolated static func isSpotlightOverlayVisibleLive() -> Bool {
+    /// Snapshots all currently visible Spotlight search overlay window IDs from the live WindowServer.
+    public nonisolated static func visibleSpotlightWindowSnapshotLive(
+        screenFrames: [CGRect]? = nil
+    ) -> SpotlightWindowSnapshot {
         let spotlightPIDs = Set(
             NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.Spotlight")
                 .map(\.processIdentifier)
         )
+        let campoPIDs = Set(
+            NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.campo")
+                .map(\.processIdentifier)
+        )
         let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
         guard let windowList = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else {
-            return false
+            return SpotlightWindowSnapshot()
         }
-        return windowList.contains { isSpotlightWindowEntry($0, spotlightPIDs: spotlightPIDs) }
+        let resolvedFrames = screenFrames ?? Self.currentDisplayFramesForSpotlight()
+        var legacyIDs: Set<Int> = []
+        var campoIDs: Set<Int> = []
+        for entry in windowList {
+            guard let match = spotlightWindowMatch(
+                entry,
+                spotlightPIDs: spotlightPIDs,
+                campoPIDs: campoPIDs,
+                screenFrames: resolvedFrames
+            ) else {
+                continue
+            }
+            switch match.source {
+            case .legacySpotlight:
+                legacyIDs.insert(match.windowID)
+            case .campoSearchBar:
+                campoIDs.insert(match.windowID)
+            }
+        }
+        return SpotlightWindowSnapshot(
+            legacySpotlightWindowIDs: legacyIDs,
+            campoOverlayWindowIDs: campoIDs
+        )
+    }
+
+    /// Queries the live macOS WindowServer for an on-screen Spotlight search overlay window.
+    public nonisolated static func isSpotlightOverlayVisibleLive(
+        screenFrames: [CGRect]? = nil
+    ) -> Bool {
+        visibleSpotlightWindowSnapshotLive(screenFrames: screenFrames).isVisible
+    }
+
+    /// Guard 2: evaluates post-hotkey Spotlight visibility against the pre-hotkey snapshot so a
+    /// pre-existing unrelated `com.apple.campo` Siri window cannot trigger a false positive when
+    /// `hotkey spotlight` failed to open a new centered Spotlight overlay, while normal fresh opens
+    /// (`wasVisible == false -> isVisible == true`) and already-open legacy Spotlight pass cleanly.
+    public nonisolated static func isSpotlightVisibleAfterHotkey(
+        preSnapshot: SpotlightWindowSnapshot?,
+        postSnapshot: SpotlightWindowSnapshot
+    ) -> Bool {
+        if !postSnapshot.legacySpotlightWindowIDs.isEmpty {
+            return true
+        }
+        guard let preSnapshot else {
+            return !postSnapshot.campoOverlayWindowIDs.isEmpty
+        }
+        return !postSnapshot.campoOverlayWindowIDs.subtracting(preSnapshot.campoOverlayWindowIDs).isEmpty
     }
 
     internal func shouldVerifySpotlightFocus() -> Bool {
-        if env.isSpotlightVisible != nil {
+        if env.isSpotlightVisible != nil || spotlightWindowSnapshotProvider != nil {
             return true
         }
         return commandExecutor.settings.postEvents
@@ -85,15 +251,54 @@ extension DesktopSession {
             && executeCommandOverrideForTesting == nil
     }
 
-    internal func verifySpotlightOverlayVisible(epoch: UInt64) async -> Bool {
-        let checkVisible: @Sendable () -> Bool = env.isSpotlightVisible ?? {
-            Self.isSpotlightOverlayVisibleLive()
-        }
+    internal func verifySpotlightOverlayVisible(
+        epoch: UInt64,
+        preHotkeySnapshot: SpotlightWindowSnapshot? = nil
+    ) async -> Bool {
         let pollIntervalNs = Self.spotlightVerificationPollIntervalNs
         let maxIntervals = max(1, Int(Self.spotlightVerificationTimeoutNs / pollIntervalNs))
+
+        if let boolCheck = env.isSpotlightVisible {
+            for attempt in 0...maxIntervals {
+                guard !Task.isCancelled, epoch == turnEpoch else { return false }
+                if boolCheck() {
+                    return true
+                }
+                if attempt < maxIntervals {
+                    if let customSleep = env.postActionSleep {
+                        await customSleep(pollIntervalNs)
+                    } else {
+                        let completed = await Self.sleepCheckingEpoch(
+                            nanoseconds: pollIntervalNs,
+                            expectedEpoch: epoch,
+                            coordinator: epochCoordinator
+                        )
+                        if !completed {
+                            return false
+                        }
+                    }
+                }
+            }
+            return false
+        }
+
+        let snapshotCheck: @Sendable () -> SpotlightWindowSnapshot = spotlightWindowSnapshotProvider ?? {
+            Self.visibleSpotlightWindowSnapshotLive()
+        }
+        var remainingPreCampoIDs = preHotkeySnapshot?.campoOverlayWindowIDs ?? []
         for attempt in 0...maxIntervals {
             guard !Task.isCancelled, epoch == turnEpoch else { return false }
-            if checkVisible() {
+            let current = snapshotCheck()
+            // If a previously visible Campo window hid/closed during the hotkey transition,
+            // stop excluding its ID so a subsequent reappearance of the same CGWindowID counts as fresh.
+            remainingPreCampoIDs.formIntersection(current.campoOverlayWindowIDs)
+            let effectivePre = preHotkeySnapshot.map {
+                SpotlightWindowSnapshot(
+                    legacySpotlightWindowIDs: $0.legacySpotlightWindowIDs,
+                    campoOverlayWindowIDs: remainingPreCampoIDs
+                )
+            }
+            if Self.isSpotlightVisibleAfterHotkey(preSnapshot: effectivePre, postSnapshot: current) {
                 return true
             }
             if attempt < maxIntervals {
@@ -124,9 +329,14 @@ extension DesktopSession {
         if replyState.awaitingSpotlightVerification,
            Self.spotlightGuardedFollowUpCommands.contains(cmd.kind),
            shouldVerifySpotlightFocus() {
-            let spotlightVisible = await verifySpotlightOverlayVisible(epoch: epoch)
+            let preSnapshot = replyState.preHotkeySpotlightSnapshot
+            let spotlightVisible = await verifySpotlightOverlayVisible(
+                epoch: epoch,
+                preHotkeySnapshot: preSnapshot
+            )
             guard !Task.isCancelled, epoch == turnEpoch else { return false }
             replyState.awaitingSpotlightVerification = false
+            replyState.preHotkeySpotlightSnapshot = nil
             if !spotlightVisible {
                 let skippedCount = pendingCommands.count + 1
                 replyState.abortedBatchOnError = true
@@ -145,6 +355,7 @@ extension DesktopSession {
                   [.click, .confirm, .stop, .hangup].contains(cmd.kind)
                     || (cmd.kind == .hotkey && cmd.hotkeyName.flatMap(SymbolicHotKey.parse) != .spotlight) {
             replyState.awaitingSpotlightVerification = false
+            replyState.preHotkeySpotlightSnapshot = nil
         }
         return true
     }
@@ -182,8 +393,8 @@ extension DesktopSession {
     /// Returns `true` when `current` is an intermediate step whose post-action screenshot would be
     /// redundant or stale:
     /// 1. `move` immediately followed by `click` or `hold` in the same batch;
-    /// 2. any observation-requiring UI action immediately followed by `sleep` or `wait` (since a fresh
-    ///    post-sleep/post-wait frame will be captured after the wait settles).
+    /// 2. any observation-requiring UI action immediately followed by `sleep` (since a fresh
+    ///    post-sleep frame will be captured after the wait settles).
     public nonisolated static func shouldSkipIntermediateCapture(
         current: SkydiveAppEvent.Command,
         next: SkydiveAppEvent.Command?
@@ -192,9 +403,9 @@ extension DesktopSession {
         if current.kind == .move && (next.kind == .click || next.kind == .hold) {
             return true
         }
-        if (next.kind == .sleep || next.kind == .wait),
+        if next.kind == .sleep,
            observationRequiringCommands.contains(current.kind),
-           current.kind != .sleep && current.kind != .wait && current.kind != .inspect && current.kind != .canvasList {
+           current.kind != .sleep && current.kind != .inspect && current.kind != .canvasList {
             return true
         }
         return false
@@ -929,11 +1140,11 @@ extension DesktopSession {
         }
         let nextPendingCommand = pendingCommands.first?.command
         let skipIntermediateCapture = Self.shouldSkipIntermediateCapture(current: cmd, next: nextPendingCommand)
-        let isBatchEndWait = (cmd.kind == .sleep || cmd.kind == .wait) && nextPendingCommand == nil
+        let isBatchEndWait = (cmd.kind == .sleep) && nextPendingCommand == nil
         let shouldCapturePostFrame =
             isBatchEndWait ||
             (Self.observationRequiringCommands.contains(cmd.kind)
-                && cmd.kind != .sleep && cmd.kind != .wait && cmd.kind != .inspect && cmd.kind != .canvasList
+                && cmd.kind != .sleep && cmd.kind != .inspect && cmd.kind != .canvasList
                 && !skipIntermediateCapture)
         guard shouldCapturePostFrame else {
             return (nil, nil)
