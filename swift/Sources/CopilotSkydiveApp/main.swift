@@ -5,6 +5,7 @@ import Foundation
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private let state = AppState()
+    private let vfsMemory = VFSMemoryStore()
     private var transport: TerraVoiceDirectTransport!
     private var session: DesktopSession!
     private var composerPanel: ComposerPanelController!
@@ -25,12 +26,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.setActivationPolicy(AppLifecycle.activationPolicy)
         ExternalAppTracker.shared.startObserving()
 
-        transport = TerraVoiceDirectTransport(config: .shared, telemetry: .shared)
-        session = DesktopSession(state: state, config: .shared, realtime: transport)
+        transport = TerraVoiceDirectTransport(config: .shared, telemetry: .shared, vfsMemory: vfsMemory)
+        session = DesktopSession(state: state, config: .shared, realtime: transport, vfsMemory: vfsMemory)
         composerPanel = ComposerPanelController(state: state)
         canvasPanel = DesktopCanvasPanelController(state: state)
         agentCursorPanel = AgentCursorPanelController(state: state)
-        notesWindow = NotesWindowController(state: state)
+        notesWindow = NotesWindowController(state: state, vfsMemory: vfsMemory)
         permissionsWindow = PermissionsWindowController(state: state)
 
         // Wire callbacks between UI panels and single-process AgentSession

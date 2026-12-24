@@ -20,6 +20,13 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
     private let config: EnvConfig
     private let telemetry: TelemetryLogger
     private let baseReasoningEffort: TerraReasoningEffort
+    private let userCustomInstructions: String?
+    private var frozenMemorySnapshot: String?
+    private let memorySnapshotLoader: (@Sendable () -> String?)?
+    private var lastSyncedPictureWidth: Int?
+    private var lastSyncedPictureHeight: Int?
+    private var lastSyncedPointsPerPixel: Double?
+    private var lastSyncedCursorSpeedPreset: CursorSpeedPreset = CursorSpeedPreset.loadSaved()
 
     private final class AtomicLatencySlot: @unchecked Sendable {
         enum State {
@@ -72,10 +79,20 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
         transcriptionConnectTask?.cancel()
     }
 
+    private nonisolated static func normalizeMemorySnapshot(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+
     public init(
         config: EnvConfig = .shared,
         auth: AuthProvider? = nil,
         telemetry: TelemetryLogger = .shared,
+        vfsMemory: VFSMemoryStore? = nil,
+        memorySnapshot: String? = nil,
+        userCustomInstructions: String? = nil,
         transcriptionClient: (any AzureTranscriptionTransport)? = nil,
         responsesClient: TerraResponsesClient? = nil
     ) {
@@ -83,6 +100,35 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
         self.config = config
         self.telemetry = telemetry
         self.baseReasoningEffort = config.terraReasoningEffort
+        self.userCustomInstructions = userCustomInstructions
+
+        let resolvedLoader: (@Sendable () -> String?)?
+        let resolvedSnapshot: String?
+        if let memorySnapshot {
+            resolvedSnapshot = Self.normalizeMemorySnapshot(memorySnapshot)
+            if let vfsMemory {
+                resolvedLoader = { Self.normalizeMemorySnapshot(vfsMemory.readLongTermMemorySnapshotSync()) }
+            } else {
+                resolvedLoader = nil
+            }
+        } else if let vfsMemory {
+            let loader: @Sendable () -> String? = {
+                Self.normalizeMemorySnapshot(vfsMemory.readLongTermMemorySnapshotSync())
+            }
+            resolvedSnapshot = loader()
+            resolvedLoader = loader
+        } else if NSClassFromString("XCTestCase") == nil {
+            let loader: @Sendable () -> String? = {
+                Self.normalizeMemorySnapshot(VFSMemoryStore.readLongTermMemorySnapshotSync())
+            }
+            resolvedSnapshot = loader()
+            resolvedLoader = loader
+        } else {
+            resolvedSnapshot = nil
+            resolvedLoader = nil
+        }
+        self.frozenMemorySnapshot = resolvedSnapshot
+        self.memorySnapshotLoader = resolvedLoader
 
         if let transcriptionClient {
             self.transcriptionClient = transcriptionClient
@@ -102,13 +148,19 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
                 config: config,
                 auth: resolvedAuth,
                 model: config.terraModel,
-                instructions: Self.makeSystemInstructions(config: config),
+                instructions: Self.makeSystemInstructions(
+                    config: config,
+                    userCustomInstructions: userCustomInstructions,
+                    memorySnapshot: resolvedSnapshot
+                ),
+                userCustomInstructions: userCustomInstructions,
                 reasoningEffort: config.terraReasoningEffort,
                 maxRetainedScreenshots: config.terraMaxRetainedScreenshots,
                 imageWatermarkThreshold: config.terraImageWatermarkThreshold,
                 imageWatermarkRetainCount: config.terraImageWatermarkRetainCount,
                 defaultImageDetail: config.terraImageDetail,
-                telemetry: telemetry
+                telemetry: telemetry,
+                memorySnapshot: resolvedSnapshot
             )
         }
     }
@@ -123,7 +175,9 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
         cursorSpeedPreset: CursorSpeedPreset = CursorSpeedPreset.loadSaved(),
         pictureWidth: Int? = nil,
         pictureHeight: Int? = nil,
-        displayPointsPerPixel: Double = 1.0
+        displayPointsPerPixel: Double = 1.0,
+        userCustomInstructions: String? = nil,
+        memorySnapshot: String? = nil
     ) -> String {
         let resolvedWidth = max(320, pictureWidth ?? config.captureMaxWidth)
         let resolvedHeight = max(180, pictureHeight ?? Int((Double(resolvedWidth) * 9.0 / 16.0).rounded()))
@@ -135,32 +189,42 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
                 customParts.append("Current frontmost app: \(appName).")
             }
         }
+        if let extra = userCustomInstructions?.trimmingCharacters(in: .whitespacesAndNewlines), !extra.isEmpty {
+            customParts.append(extra)
+        }
         return SkydiveSystemPrompt.buildSessionPrompt(
             config: SkydiveSystemPrompt.SessionConfiguration(
                 cursorSpeedPreset: cursorSpeedPreset,
                 displayPointsPerPixel: displayPointsPerPixel,
                 pictureWidth: resolvedWidth,
                 pictureHeight: resolvedHeight,
-                userCustomInstructions: customParts.isEmpty ? nil : customParts.joined(separator: " ")
+                userCustomInstructions: customParts.isEmpty ? nil : customParts.joined(separator: "\n"),
+                memorySnapshot: memorySnapshot
             )
         )
     }
 
     /// Synchronizes Tier-1 system instructions with actual captured frame geometry.
-    /// No-ops cleanly if the rebuilt instructions are identical (preserving Azure Prompt Cache).
+    /// Threads the startup-frozen `frozenMemorySnapshot` without re-reading disk, preserving Azure Prompt Cache.
     @discardableResult
     public func syncPictureGeometry(
         pictureWidth: Int,
         pictureHeight: Int,
         displayPointsPerPixel: Double,
-        cursorSpeedPreset: CursorSpeedPreset = CursorSpeedPreset.loadSaved()
+        cursorSpeedPreset: CursorSpeedPreset
     ) async -> Int? {
+        lastSyncedPictureWidth = pictureWidth
+        lastSyncedPictureHeight = pictureHeight
+        lastSyncedPointsPerPixel = displayPointsPerPixel
+        lastSyncedCursorSpeedPreset = cursorSpeedPreset
         let updated = Self.makeSystemInstructions(
             config: config,
             cursorSpeedPreset: cursorSpeedPreset,
             pictureWidth: pictureWidth,
             pictureHeight: pictureHeight,
-            displayPointsPerPixel: displayPointsPerPixel
+            displayPointsPerPixel: displayPointsPerPixel,
+            userCustomInstructions: userCustomInstructions,
+            memorySnapshot: frozenMemorySnapshot
         )
         await responsesClient.setInstructions(updated)
         return updated.count
@@ -386,10 +450,30 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
         }
     }
 
-    public func resetConversation(rotateCacheKey: Bool = false) async {
+    public func resetConversation(rotateCacheKey: Bool) async {
         partialTranscriptBuffer = ""
         await responsesClient.setReasoningEffort(baseReasoningEffort)
-        await responsesClient.resetConversation(rotateCacheKey: rotateCacheKey)
+        if let loader = memorySnapshotLoader {
+            await responsesClient.resetConversationPreservingInstructions(rotateCacheKey: rotateCacheKey)
+            let refreshed = loader()
+            frozenMemorySnapshot = refreshed
+            let updated = Self.makeSystemInstructions(
+                config: config,
+                cursorSpeedPreset: lastSyncedCursorSpeedPreset,
+                pictureWidth: lastSyncedPictureWidth,
+                pictureHeight: lastSyncedPictureHeight,
+                displayPointsPerPixel: lastSyncedPointsPerPixel ?? 1.0,
+                userCustomInstructions: userCustomInstructions,
+                memorySnapshot: refreshed
+            )
+            await responsesClient.setInstructions(updated)
+        } else {
+            await responsesClient.resetConversation(rotateCacheKey: rotateCacheKey)
+        }
+    }
+
+    public func currentFrozenMemorySnapshot() -> String? {
+        frozenMemorySnapshot
     }
 
     // MARK: - Event Bridging

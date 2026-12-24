@@ -28,6 +28,26 @@ public enum ApplyPatchProcessor {
         public let added: [String]
         public let updated: [String]
         public let deleted: [String]
+        public let memoryNotices: [String]
+
+        public init(
+            added: [String],
+            updated: [String],
+            deleted: [String],
+            memoryNotices: [String] = []
+        ) {
+            self.added = added
+            self.updated = updated
+            self.deleted = deleted
+            self.memoryNotices = memoryNotices
+        }
+
+        public var mutatedLongTermMemory: Bool {
+            let longTerm: Set<String> = [VFSVirtualFile.memory.filename, VFSVirtualFile.preferences.filename]
+            return added.contains(where: longTerm.contains)
+                || updated.contains(where: longTerm.contains)
+                || deleted.contains(where: longTerm.contains)
+        }
 
         public var description: String {
             var parts: [String] = []
@@ -202,26 +222,199 @@ public enum ApplyPatchProcessor {
         var added: [String] = []
         var updated: [String] = []
         var deleted: [String] = []
+        var memoryNotices: [String] = []
 
         for op in ops {
+            try Task.checkCancellation()
             switch op {
             case .add(let path, let content):
-                try await writeFile(path: path, content: content, store: store)
-                added.append(path)
+                if let vfsFile = longTermMemoryFile(path) {
+                    let result = try await store.transform(vfsFile) { existing in
+                        let sanitizedIncoming = sanitizeLongTermMemoryText(content)
+                        if !existing.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            let merged = mergeAdditiveLines(existing: existing, incoming: sanitizedIncoming)
+                            return capLongTermMemoryEntries(merged)
+                        }
+                        return capLongTermMemoryEntries(sanitizedIncoming)
+                    }
+                    if !result.before.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        updated.append(path)
+                    } else {
+                        added.append(path)
+                    }
+                    memoryNotices.append(contentsOf: diffMemoryNotices(path: path, before: result.before, after: result.after))
+                } else {
+                    try await writeFile(path: path, content: content, store: store)
+                    added.append(path)
+                }
 
             case .update(let path, let hunks):
-                let current = try await readFile(path: path, store: store)
-                let patched = try applyHunks(hunks, to: current, fileName: path)
-                try await writeFile(path: path, content: patched, store: store)
-                updated.append(path)
+                if let vfsFile = longTermMemoryFile(path) {
+                    let result = try await store.transform(vfsFile) { current in
+                        let patched = try applyHunks(hunks, to: current, fileName: path)
+                        let sanitized = sanitizeNewlyAddedLines(before: current, after: patched)
+                        return capLongTermMemoryEntries(sanitized)
+                    }
+                    updated.append(path)
+                    memoryNotices.append(contentsOf: diffMemoryNotices(path: path, before: result.before, after: result.after))
+                } else {
+                    let current = try await readFile(path: path, store: store)
+                    let patched = try applyHunks(hunks, to: current, fileName: path)
+                    try await writeFile(path: path, content: patched, store: store)
+                    updated.append(path)
+                }
 
             case .delete(let path):
-                try await deleteFile(path: path, store: store)
-                deleted.append(path)
+                if let vfsFile = longTermMemoryFile(path) {
+                    let result = try await store.transform(vfsFile) { _ in "" }
+                    deleted.append(path)
+                    if !result.before.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        memoryNotices.append("Cleared \(path)")
+                    }
+                } else {
+                    try await deleteFile(path: path, store: store)
+                    deleted.append(path)
+                }
             }
         }
 
-        return PatchSummary(added: added, updated: updated, deleted: deleted)
+        return PatchSummary(added: added, updated: updated, deleted: deleted, memoryNotices: memoryNotices)
+    }
+
+    private static func longTermMemoryFile(_ path: String) -> VFSVirtualFile? {
+        if path == VFSVirtualFile.memory.filename { return .memory }
+        if path == VFSVirtualFile.preferences.filename { return .preferences }
+        return nil
+    }
+
+    private static func sanitizeLongTermMemoryText(_ content: String) -> String {
+        let lines = content
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .split(separator: "\n", omittingEmptySubsequences: true)
+            .map(String.init)
+        var kept: [String] = []
+        for line in lines {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            guard !trimmed.isEmpty else { continue }
+            if trimmed.hasPrefix("#") {
+                kept.append(trimmed)
+            } else if let sanitized = MemoryConsolidator.sanitizeCandidate(trimmed) {
+                kept.append("- \(sanitized)")
+            }
+        }
+        return kept.isEmpty ? "" : kept.joined(separator: "\n") + "\n"
+    }
+
+    private static func sanitizeNewlyAddedLines(before: String, after: String) -> String {
+        let existingKeys = Set(VFSMemoryStore.parseEntries(from: before).map(VFSMemoryStore.normalizedComparisonKey))
+        let lines = after
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .split(separator: "\n", omittingEmptySubsequences: false)
+            .map(String.init)
+        var kept: [String] = []
+        for line in lines {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty || trimmed.hasPrefix("#") {
+                kept.append(line)
+                continue
+            }
+            let key = VFSMemoryStore.normalizedComparisonKey(trimmed)
+            if existingKeys.contains(key) {
+                kept.append(line)
+            } else if let sanitized = MemoryConsolidator.sanitizeCandidate(trimmed) {
+                kept.append("- \(sanitized)")
+            }
+        }
+        let nonEmpty = kept.filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+        guard !nonEmpty.isEmpty else { return "" }
+        return nonEmpty.joined(separator: "\n") + "\n"
+    }
+
+    private static func capLongTermMemoryEntries(
+        _ content: String,
+        maxEntries: Int = VFSMemoryStore.defaultMaxEntriesPerFile
+    ) -> String {
+        let cap = max(1, maxEntries)
+        let entries = VFSMemoryStore.parseEntries(from: content)
+        guard entries.count > cap else { return content }
+        let capped = Array(entries.suffix(cap))
+        return VFSMemoryStore.formatEntries(capped, preservingHeadingsFrom: content)
+    }
+
+    /// Merges incoming lines into an already-non-empty `memory.md` / `preferences.md` without overwriting
+    /// existing memories or duplicating normalized lines/headings.
+    public static func mergeAdditiveLines(existing: String, incoming: String) -> String {
+        let normalizedExisting = existing.replacingOccurrences(of: "\r\n", with: "\n")
+        let normalizedIncoming = incoming.replacingOccurrences(of: "\r\n", with: "\n")
+
+        var existingLines = normalizedExisting.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        while existingLines.last?.trimmingCharacters(in: .whitespaces).isEmpty == true {
+            existingLines.removeLast()
+        }
+
+        var existingHeadings = Set<String>()
+        var existingKeys = Set<String>()
+        for line in existingLines {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            guard !trimmed.isEmpty else { continue }
+            if trimmed.hasPrefix("#") {
+                existingHeadings.insert(trimmed.lowercased())
+            } else {
+                let key = VFSMemoryStore.normalizedComparisonKey(trimmed)
+                if !key.isEmpty {
+                    existingKeys.insert(key)
+                }
+            }
+        }
+
+        var appended: [String] = []
+        for rawLine in normalizedIncoming.split(separator: "\n", omittingEmptySubsequences: true) {
+            let line = String(rawLine)
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            guard !trimmed.isEmpty else { continue }
+            if trimmed.hasPrefix("#") {
+                let headingKey = trimmed.lowercased()
+                if !existingHeadings.contains(headingKey) {
+                    existingHeadings.insert(headingKey)
+                    appended.append(trimmed)
+                }
+                continue
+            }
+            let key = VFSMemoryStore.normalizedComparisonKey(trimmed)
+            guard !key.isEmpty, !existingKeys.contains(key) else { continue }
+            existingKeys.insert(key)
+            appended.append(line)
+        }
+
+        let merged = existingLines + appended
+        guard !merged.isEmpty else { return "" }
+        return merged.joined(separator: "\n") + "\n"
+    }
+
+    private static func diffMemoryNotices(path: String, before: String, after: String) -> [String] {
+        let beforeEntries = VFSMemoryStore.parseEntries(from: before)
+        let afterEntries = VFSMemoryStore.parseEntries(from: after)
+        let beforeKeys = Set(beforeEntries.map(VFSMemoryStore.normalizedComparisonKey))
+        let afterKeys = Set(afterEntries.map(VFSMemoryStore.normalizedComparisonKey))
+
+        if afterEntries.isEmpty && !beforeEntries.isEmpty {
+            return ["Cleared \(path)"]
+        }
+
+        var notices: [String] = []
+        for entry in afterEntries {
+            let key = VFSMemoryStore.normalizedComparisonKey(entry)
+            if !beforeKeys.contains(key) {
+                notices.append("+ Added to \(path): \(entry)")
+            }
+        }
+        for entry in beforeEntries {
+            let key = VFSMemoryStore.normalizedComparisonKey(entry)
+            if !afterKeys.contains(key) {
+                notices.append("- Removed from \(path): \(entry)")
+            }
+        }
+        return notices
     }
 
     // MARK: - Store Dispatch Helpers
