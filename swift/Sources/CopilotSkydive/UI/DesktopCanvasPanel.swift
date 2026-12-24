@@ -8,8 +8,8 @@ private final class InkOverlayPanel: NSPanel {
     override var canBecomeMain: Bool { false }
 }
 
-/// Interactive non-activating floating panel used for Answer Platter and Pinned Cards so buttons work on first click
-/// without stealing keyboard focus from underlying apps or the Composer panel.
+/// Interactive non-activating floating panel used for InkClose, GlassPlatter, and FloatingCanvas windows
+/// so buttons and drag handles work on first click without stealing keyboard focus from underlying apps.
 private final class InteractiveOverlayPanel: NSPanel {
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
@@ -220,7 +220,6 @@ private final class InkCloseHoverModel: ObservableObject {
 /// 2. Lightweight interactive 24×24pt `InkClosePanel` (hover-revealed per-group/per-label `×` eraser)
 /// 3. Interactive draggable `GlassPlatter` Liquid Glass backing containers (model-positioned `platter` + `label` replies)
 /// 4. Standalone translucent Liquid Glass whiteboard windows (`FloatingCanvasWindow`)
-/// 5. Compact interactive `PinnedCardsPanel` (right-side floating summary cards)
 @MainActor
 public final class DesktopCanvasPanelController {
     private let state: AppState
@@ -229,7 +228,6 @@ public final class DesktopCanvasPanelController {
     private let inkOverlayPanel: InkOverlayPanel
     private let inkClosePanel: InteractiveOverlayPanel
     private let inkCloseModel = InkCloseHoverModel()
-    private let pinnedCardsPanel: InteractiveOverlayPanel
     private let narrationCapsuleController: NarrationCapsulePanelController
 
     private var platterPanels: [String: InteractiveOverlayPanel] = [:]
@@ -239,7 +237,6 @@ public final class DesktopCanvasPanelController {
 
     private var cancellables = Set<AnyCancellable>()
     private var isShown: Bool = false
-    private var measuredCardsContentHeight: CGFloat = 280
 
     private var workspaceActivationObserver: NSObjectProtocol? = nil
 
@@ -253,17 +250,6 @@ public final class DesktopCanvasPanelController {
 
     internal var currentPanelFrameForTesting: CGRect { geometry.panelFrame }
     internal var inkOverlayFrameForTesting: CGRect { inkOverlayPanel.frame }
-
-    internal enum Metrics {
-        static let padX: CGFloat = 26
-        static let padTop: CGFloat = 14
-        static let padBottom: CGFloat = 32
-
-        static let cardsWidth: CGFloat = 304
-        static let cardsRightMargin: CGFloat = 20
-        static let cardsTopInset: CGFloat = 76
-        static let cardsMinHeight: CGFloat = 110
-    }
 
     private static var canvasLevel: NSWindow.Level {
         NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue - 1)
@@ -303,37 +289,7 @@ public final class DesktopCanvasPanelController {
         Self.configureBasePanel(closePanel, ignoresMouseEvents: false, movableByBackground: false)
         closePanel.level = NSWindow.Level(rawValue: Self.canvasLevel.rawValue + 1)
         self.inkClosePanel = closePanel
-
-        // 2. Interactive PinnedCardsPanel
-        let initialCardsSize = CGSize(
-            width: Metrics.cardsWidth + Metrics.padX * 2,
-            height: 280 + Metrics.padTop + Metrics.padBottom
-        )
-        let cardsPanel = InteractiveOverlayPanel(
-            contentRect: NSRect(origin: .zero, size: initialCardsSize),
-            styleMask: [.borderless, .nonactivatingPanel],
-            backing: .buffered,
-            defer: false
-        )
-        Self.configureBasePanel(cardsPanel, ignoresMouseEvents: false, movableByBackground: false)
-        self.pinnedCardsPanel = cardsPanel
         self.narrationCapsuleController = NarrationCapsulePanelController(state: state)
-
-        // Attach interactive SwiftUI hosting views after `self` is initialized so callbacks can reference `self` weakly.
-        let cardsHost = NSHostingView(
-            rootView: PinnedCardsRootView(
-                state: state,
-                cardWidth: Metrics.cardsWidth,
-                padX: Metrics.padX,
-                padTop: Metrics.padTop,
-                padBottom: Metrics.padBottom
-            ) { [weak self] measuredHeight in
-                Task { @MainActor [weak self] in
-                    self?.handleCardsHeightChange(measuredHeight)
-                }
-            }
-        )
-        Self.attach(hostingView: cardsHost, to: cardsPanel)
 
         let closeHost = NSHostingView(
             rootView: InkCloseButtonView(
@@ -388,12 +344,10 @@ public final class DesktopCanvasPanelController {
         }
         applyOverlaySharingType(to: inkOverlayPanel)
         applyOverlaySharingType(to: inkClosePanel)
-        applyOverlaySharingType(to: pinnedCardsPanel)
 
         inkOverlayPanel.orderFrontRegardless()
         syncGlassPlatterPanels()
         syncFloatingCanvasPanels()
-        syncCardsPanelVisibility(animated: false)
         syncInkCloseMonitor()
         narrationCapsuleController.show()
     }
@@ -404,7 +358,6 @@ public final class DesktopCanvasPanelController {
         stopInkCloseMonitor()
         hideInkClosePanelImmediately()
         inkOverlayPanel.orderOut(nil)
-        pinnedCardsPanel.orderOut(nil)
         for panel in platterPanels.values {
             panel.orderOut(nil)
         }
@@ -479,14 +432,6 @@ public final class DesktopCanvasPanelController {
             }
             .store(in: &cancellables)
 
-        state.$pinnedCards
-            .sink { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    self?.syncCardsPanelVisibility(animated: true)
-                }
-            }
-            .store(in: &cancellables)
-
         Publishers.Merge(
             state.$highlights.map { !$0.isEmpty }.eraseToAnyPublisher(),
             state.$clickRipples.map { !$0.isEmpty }.eraseToAnyPublisher()
@@ -555,13 +500,6 @@ public final class DesktopCanvasPanelController {
         return activeScreen()?.frame ?? CGRect(x: 0, y: 0, width: 1512, height: 982)
     }
 
-    private func resolvedVisibleFrame() -> NSRect {
-        if let override = screenFrameOverrideForTesting?(state.activeCapturedDisplayID) {
-            return override.visibleFrame
-        }
-        return activeScreen()?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1512, height: 940)
-    }
-
     public func alignToActiveScreen(animated: Bool = false) {
         updateAllFrames(animated: animated)
     }
@@ -577,12 +515,7 @@ public final class DesktopCanvasPanelController {
 
     private func updateAllFrames(animated: Bool) {
         updateScreenGeometry()
-        layoutCardsPanel(animated: animated)
         narrationCapsuleController.alignToActiveScreen(animated: animated)
-    }
-
-    private func shouldShowPinnedCards() -> Bool {
-        isShown && !state.pinnedCards.isEmpty
     }
 
     private func resolveCurrentExternalAppPID() -> pid_t? {
@@ -600,19 +533,6 @@ public final class DesktopCanvasPanelController {
         return nil
     }
 
-    private func syncCardsPanelVisibility(animated: Bool) {
-        if shouldShowPinnedCards() {
-            updateScreenGeometry()
-            layoutCardsPanel(animated: animated && pinnedCardsPanel.isVisible)
-            if !pinnedCardsPanel.isVisible {
-                applyOverlaySharingType(to: pinnedCardsPanel)
-                pinnedCardsPanel.orderFrontRegardless()
-            }
-        } else if pinnedCardsPanel.isVisible {
-            pinnedCardsPanel.orderOut(nil)
-        }
-    }
-
     private func handleExternalAppActivation(pid: pid_t, bundleID: String?, name: String?) {
         // Update `windowAtAttachment` active external PID for all attached shapes/labels/platters.
         if pid > 0 && !ExternalAppTracker.shared.isSelfApp(pid: pid, bundleID: bundleID, name: name) {
@@ -620,17 +540,6 @@ public final class DesktopCanvasPanelController {
                 state.activeExternalAppPID = pid
             }
             hideInkClosePanelImmediately()
-        }
-    }
-
-    private func handleCardsHeightChange(_ height: CGFloat) {
-        let visible = resolvedVisibleFrame()
-        let maxHeight = max(240, visible.height - Metrics.cardsTopInset - 36)
-        let clamped = min(max(height, Metrics.cardsMinHeight), maxHeight)
-        guard abs(clamped - measuredCardsContentHeight) > 1.5 else { return }
-        measuredCardsContentHeight = clamped
-        if shouldShowPinnedCards() {
-            layoutCardsPanel(animated: pinnedCardsPanel.isVisible)
         }
     }
 
@@ -954,51 +863,6 @@ public final class DesktopCanvasPanelController {
             }
         }
     }
-
-    private func layoutCardsPanel(animated: Bool) {
-        let visible = resolvedVisibleFrame()
-        let maxContentHeight = max(240, visible.height - Metrics.cardsTopInset - 36)
-        let contentHeight = min(max(measuredCardsContentHeight, Metrics.cardsMinHeight), maxContentHeight)
-
-        let panelWidth = Metrics.cardsWidth + Metrics.padX * 2
-        let panelHeight = contentHeight + Metrics.padTop + Metrics.padBottom
-
-        let originX = round(visible.maxX - Metrics.cardsRightMargin + Metrics.padX - panelWidth)
-        let originY = round(visible.maxY - Metrics.cardsTopInset + Metrics.padTop - panelHeight)
-        let targetFrame = NSRect(x: originX, y: max(visible.minY + 12, originY), width: panelWidth, height: panelHeight)
-
-        applyFrame(targetFrame, to: pinnedCardsPanel, animated: animated)
-    }
-
-    private func applyFrame(
-        _ targetFrame: NSRect,
-        to panel: NSPanel,
-        animated: Bool,
-        onComplete: (() -> Void)? = nil
-    ) {
-        let current = panel.frame
-        if abs(current.origin.x - targetFrame.origin.x) < 0.5 &&
-            abs(current.origin.y - targetFrame.origin.y) < 0.5 &&
-            abs(current.width - targetFrame.width) < 0.5 &&
-            abs(current.height - targetFrame.height) < 0.5 {
-            onComplete?()
-            return
-        }
-        if animated && panel.isVisible {
-            NSAnimationContext.runAnimationGroup({ ctx in
-                ctx.duration = 0.22
-                ctx.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-                panel.animator().setFrame(targetFrame, display: true)
-            }, completionHandler: {
-                Task { @MainActor in
-                    onComplete?()
-                }
-            })
-        } else {
-            panel.setFrame(targetFrame, display: true)
-            onComplete?()
-        }
-    }
 }
 
 // MARK: - 1. Full-Screen Click-Through Ink Overlay View
@@ -1007,11 +871,6 @@ private struct InkOverlayCanvasView: View {
     @ObservedObject var state: AppState
     @ObservedObject var geometry: CanvasGeometryModel
 
-    @State private var shapeGroupScale: CGFloat = 1.0
-    @State private var shapeGroupOffset: CGSize = .zero
-    @State private var shapeGroupAnchor: UnitPoint = .center
-    @State private var visibleMarquee: ShapeTransformMarquee? = nil
-    @State private var marqueeOpacity: Double = 0.0
     @State private var exitingLabels: [ExitingFloatingLabel] = []
 
     var body: some View {
@@ -1021,32 +880,17 @@ private struct InkOverlayCanvasView: View {
         ZStack(alignment: .topLeading) {
             Color.clear
 
-            // Drawn ink shapes group + transient dashed marching-ants marquee during `scale_shapes` / `move_shapes` / `paste_shapes`
             ZStack(alignment: .topLeading) {
                 ForEach(desktopShapes) { shape in
-                    let isTargeted = visibleMarquee.map { $0.targetShapeIDs?.contains(shape.id) ?? true } ?? false
                     DrawnShapeOverlayView(
                         shape: shape,
                         geometry: geometry,
                         canvasBounds: CGRect(origin: .zero, size: canvasSize)
                     )
-                    .scaleEffect(isTargeted ? shapeGroupScale : 1.0, anchor: shapeGroupAnchor)
-                    .offset(isTargeted ? shapeGroupOffset : .zero)
-                }
-
-                if let marquee = visibleMarquee {
-                    let localRect = geometry.localRect(fromCG: marquee.newBounds)
-                    ShapeSelectionMarqueeView(localRect: localRect)
-                        .opacity(marqueeOpacity)
-                        .scaleEffect(shapeGroupScale, anchor: shapeGroupAnchor)
-                        .offset(shapeGroupOffset)
                 }
             }
             .frame(width: canvasSize.width, height: canvasSize.height, alignment: .topLeading)
             .animation(.easeInOut(duration: 0.16), value: state.activeExternalAppPID)
-            .onChange(of: state.activeShapeMarquee) { _, newValue in
-                handleMarqueeChange(newValue, canvasSize: canvasSize)
-            }
 
             ForEach(state.highlights) { highlight in
                 let localRect = geometry.localRect(fromCG: highlight.screenRect)
@@ -1109,47 +953,6 @@ private struct InkOverlayCanvasView: View {
         let snapshotIDs = Set(newSnapshots.map(\.id))
         DispatchQueue.main.asyncAfter(deadline: .now() + duration + 0.05) {
             exitingLabels.removeAll { snapshotIDs.contains($0.id) }
-        }
-    }
-
-    private func handleMarqueeChange(_ marquee: ShapeTransformMarquee?, canvasSize: CGSize) {
-        if let marquee {
-            let oldLocal = geometry.localRect(fromCG: marquee.oldBounds)
-            let newLocal = geometry.localRect(fromCG: marquee.newBounds)
-            let safeW = max(1.0, canvasSize.width)
-            let safeH = max(1.0, canvasSize.height)
-            let anchor = UnitPoint(x: newLocal.midX / safeW, y: newLocal.midY / safeH)
-            let startScale = marquee.factor > 0.01 ? (1.0 / marquee.factor) : 1.0
-            let startOffset = CGSize(width: oldLocal.midX - newLocal.midX, height: oldLocal.midY - newLocal.midY)
-
-            var snap = Transaction()
-            snap.disablesAnimations = true
-            withTransaction(snap) {
-                visibleMarquee = marquee
-                shapeGroupAnchor = anchor
-                shapeGroupScale = startScale
-                shapeGroupOffset = startOffset
-                marqueeOpacity = 0.0
-            }
-
-            DispatchQueue.main.async {
-                withAnimation(.easeOut(duration: 0.14)) {
-                    marqueeOpacity = 1.0
-                }
-                withAnimation(.spring(response: 0.36, dampingFraction: 0.78)) {
-                    shapeGroupScale = 1.0
-                    shapeGroupOffset = .zero
-                }
-            }
-        } else {
-            withAnimation(.easeOut(duration: 0.24)) {
-                marqueeOpacity = 0.0
-            }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.26) {
-                if state.activeShapeMarquee == nil {
-                    visibleMarquee = nil
-                }
-            }
         }
     }
 }
@@ -1490,47 +1293,6 @@ internal struct FloatingLabelBadgeView: View {
         .animation(isInkText ? nil : .spring(response: 0.26, dampingFraction: 0.82), value: label.fontSize)
         .animation(isInkText ? nil : .spring(response: 0.26, dampingFraction: 0.82), value: label.color)
         .animation(isInkText ? nil : .spring(response: 0.22, dampingFraction: 0.84), value: label.text)
-    }
-}
-
-/// Animated marching-ants dashed selection marquee with corner handles shown briefly (~0.45s)
-/// during `scale_shapes`, `move_shapes`, and `paste_shapes`.
-private struct ShapeSelectionMarqueeView: View {
-    let localRect: CGRect
-
-    var body: some View {
-        let padded = localRect.insetBy(dx: -12, dy: -12)
-        let w = max(28, padded.width)
-        let h = max(28, padded.height)
-        let accent = Color(red: 0.22, green: 0.84, blue: 1.0)
-
-        TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { timeline in
-            let phase = -CGFloat(timeline.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1.0)) * 22.0
-            ZStack {
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(accent.opacity(0.05))
-
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .stroke(
-                        accent.opacity(0.90),
-                        style: StrokeStyle(lineWidth: 1.6, lineCap: .round, dash: [6, 5], dashPhase: phase)
-                    )
-                    .shadow(color: accent.opacity(0.45), radius: 5)
-
-                ForEach(0..<4, id: \.self) { idx in
-                    let isRight = (idx == 1 || idx == 3)
-                    let isBottom = (idx == 2 || idx == 3)
-                    Circle()
-                        .fill(Color.white)
-                        .overlay(Circle().stroke(accent, lineWidth: 1.5))
-                        .frame(width: 7.5, height: 7.5)
-                        .shadow(color: Color.black.opacity(0.28), radius: 2)
-                        .position(x: isRight ? w : 0, y: isBottom ? h : 0)
-                }
-            }
-            .frame(width: w, height: h)
-            .position(x: padded.minX + w * 0.5, y: padded.minY + h * 0.5)
-        }
     }
 }
 
@@ -2084,198 +1846,7 @@ private struct ClickRippleView: View {
     }
 }
 
-// MARK: - 2. Interactive Pinned Cards Column View
-
-private struct PinnedCardsRootView: View {
-    @ObservedObject var state: AppState
-    let cardWidth: CGFloat
-    let padX: CGFloat
-    let padTop: CGFloat
-    let padBottom: CGFloat
-    let onHeightMeasured: (CGFloat) -> Void
-
-    var body: some View {
-        ScrollView(.vertical, showsIndicators: false) {
-            VStack(alignment: .trailing, spacing: 11) {
-                ForEach(state.pinnedCards) { card in
-                    PinnedCardView(card: card) {
-                        withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
-                            state.removeCard(id: card.id)
-                        }
-                    }
-                    .frame(width: cardWidth)
-                    .transition(.move(edge: .trailing).combined(with: .opacity))
-                }
-
-                if state.pinnedCards.count >= 2 {
-                    ClearAllCardsChip {
-                        withAnimation(.easeOut(duration: 0.22)) {
-                            state.clearCards()
-                        }
-                    }
-                    .transition(.opacity)
-                }
-            }
-            .background(
-                GeometryReader { geo in
-                    Color.clear
-                        .preference(key: CardsHeightPreferenceKey.self, value: geo.size.height)
-                }
-            )
-            .padding(.leading, padX)
-            .padding(.trailing, padX)
-            .padding(.top, padTop)
-            .padding(.bottom, padBottom)
-        }
-        .onPreferenceChange(CardsHeightPreferenceKey.self) { height in
-            if height > 1 {
-                onHeightMeasured(height)
-            }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
-        .animation(.spring(response: 0.30, dampingFraction: 0.84), value: state.pinnedCards)
-    }
-}
-
-private struct PinnedCardView: View {
-    @Environment(\.colorScheme) private var colorScheme
-    let card: PinnedCard
-    let onClose: () -> Void
-
-    @State private var isHoveringClose = false
-
-    private func badgeStyle(palette: GlassPalette) -> (color: Color, icon: String) {
-        switch card.badge.uppercased() {
-        case "SCHEDULE":
-            return (palette.accentBlue, "calendar")
-        case "ACTION":
-            return (palette.accentAmber, "bolt.fill")
-        case "INSIGHT":
-            return (palette.accentViolet, "sparkles")
-        default:
-            return (palette.accentGreen, "pin.fill")
-        }
-    }
-
-    var body: some View {
-        let palette = GlassPalette(colorScheme)
-        let style = badgeStyle(palette: palette)
-
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 6) {
-                HStack(spacing: 4) {
-                    Image(systemName: style.icon)
-                        .font(.system(size: 9.5, weight: .bold))
-                    Text(card.badge.uppercased())
-                        .font(.system(size: 9.5, weight: .bold, design: .rounded))
-                        .tracking(0.5)
-                }
-                .foregroundStyle(style.color)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 3.5)
-                .background(
-                    Capsule()
-                        .fill(style.color.opacity(palette.isDark ? 0.16 : 0.12))
-                        .overlay(
-                            Capsule()
-                                .strokeBorder(style.color.opacity(palette.isDark ? 0.32 : 0.28), lineWidth: 0.7)
-                        )
-                )
-
-                Spacer()
-
-                Button(action: onClose) {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 15, weight: .medium))
-                        .foregroundStyle(isHoveringClose ? palette.primaryText : palette.iconMuted)
-                }
-                .buttonStyle(.plain)
-                .onHover { hovering in
-                    withAnimation(.easeOut(duration: 0.14)) {
-                        isHoveringClose = hovering
-                    }
-                }
-                .help("移除此卡片")
-            }
-
-            Text(card.title)
-                .font(.system(size: 14, weight: .semibold, design: .rounded))
-                .foregroundStyle(palette.primaryText)
-                .lineLimit(2)
-
-            markdownText(card.body)
-                .font(.system(size: 12.5, weight: .regular))
-                .foregroundStyle(palette.secondaryText)
-                .lineSpacing(3.5)
-                .multilineTextAlignment(.leading)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .liquidGlassPlatter(cornerRadius: 18, tint: nil, interactive: true)
-    }
-}
-
-private struct ClearAllCardsChip: View {
-    @Environment(\.colorScheme) private var colorScheme
-    let action: () -> Void
-    @State private var isHovering = false
-
-    var body: some View {
-        let palette = GlassPalette(colorScheme)
-
-        Button(action: action) {
-            HStack(spacing: 5) {
-                Image(systemName: "xmark")
-                    .font(.system(size: 9.5, weight: .bold))
-                Text("清除全部")
-                    .font(.system(size: 11, weight: .medium, design: .rounded))
-            }
-            .foregroundStyle(isHovering ? palette.primaryText : palette.secondaryText)
-            .padding(.horizontal, 11)
-            .frame(height: 28)
-            .background(
-                Capsule()
-                    .fill(isHovering ? palette.chipHoverFill : Color.clear)
-            )
-            .contentShape(Capsule())
-            .liquidGlassPlatter(
-                cornerRadius: 14,
-                tint: nil,
-                clearStyle: true,
-                interactive: true
-            )
-        }
-        .buttonStyle(.plain)
-        .onHover { hovering in
-            withAnimation(.easeOut(duration: 0.14)) {
-                isHovering = hovering
-            }
-        }
-    }
-}
-
-// MARK: - Shared Helpers
-
-private struct CardsHeightPreferenceKey: PreferenceKey {
-    static let defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
-        value = max(value, nextValue())
-    }
-}
-
-private func markdownText(_ raw: String) -> Text {
-    let options = AttributedString.MarkdownParsingOptions(
-        interpretedSyntax: .inlineOnlyPreservingWhitespace
-    )
-    if let attributed = try? AttributedString(markdown: raw, options: options) {
-        return Text(attributed)
-    }
-    return Text(raw)
-}
-
-// MARK: - 4. InkClosePanel Hover-Reveal Close Button
+// MARK: - 2. InkClosePanel Hover-Reveal Close Button
 
 private struct InkCloseButtonView: View {
     @Environment(\.colorScheme) private var colorScheme

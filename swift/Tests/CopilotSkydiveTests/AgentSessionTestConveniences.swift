@@ -13,7 +13,6 @@ extension DesktopSession {
         telemetry: TelemetryLogger = .shared,
         vfsMemory: VFSMemoryStore? = nil,
         actionGate: ActionGate = .shared,
-        screenHistory: ScreenHistoryArchive? = nil,
         captureFrameHook: (@Sendable (Bool) async -> CapturedFrame?)? = nil,
         captureFrameWithWidthHook: (@Sendable (Bool, Int) async -> CapturedFrame?)? = nil,
         frontmostAppProvider: (@Sendable () -> AppIdentity)? = nil,
@@ -55,7 +54,6 @@ extension DesktopSession {
             telemetry: telemetry,
             vfsMemory: vfsMemory,
             actionGate: actionGate,
-            screenHistory: screenHistory,
             environment: DesktopEnvironment(
                 captureFrame: captureFrameHook,
                 captureFrameWithWidth: captureFrameWithWidthHook,

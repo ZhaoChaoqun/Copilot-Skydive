@@ -129,9 +129,9 @@ private func makeTestFrame(
 
 final class ActionGateAndElectronAXTests: XCTestCase {
 
-    // MARK: - Top 1.5: Double-Escape state machine (400ms window) & InterruptGuard
+    // MARK: - Top 1.5: Double-Escape state machine (400ms window)
 
-    func testDoubleEscapeDetectorAndInterruptGuard() {
+    func testDoubleEscapeDetector() {
         let callbackCount = LockedBox(0)
         let detector = DoubleEscapeDetector(windowSeconds: 0.40) {
             callbackCount.mutate { $0 += 1 }
@@ -155,29 +155,8 @@ final class ActionGateAndElectronAXTests: XCTestCase {
         XCTAssertTrue(detector.isTriggered)
         XCTAssertEqual(callbackCount.value, 1)
 
-        // InterruptGuard immediately reacts to double-Esc even when cursor did not move
-        let cursor = LockedBox(CGPoint(x: 300, y: 300))
-        let guardWithEsc = InterruptGuard(
-            threshold: 28.0,
-            escapeDetector: detector,
-            cursorProvider: { cursor.value }
-        )
-        XCTAssertTrue(guardWithEsc.checkInterrupted())
-        XCTAssertTrue(guardWithEsc.interruptReason?.contains("Esc") == true)
-
-        // Reset Esc -> mouse jitter >28px must NOT cause false interruption (only double-Esc interrupts)
         detector.reset()
-        let guardMouse = InterruptGuard(
-            threshold: 28.0,
-            escapeDetector: detector,
-            cursorProvider: { cursor.value }
-        )
-        cursor.value = CGPoint(x: 310, y: 310)
-        XCTAssertFalse(guardMouse.checkInterrupted())
-
-        cursor.value = CGPoint(x: 380, y: 300)
-        XCTAssertFalse(guardMouse.checkInterrupted())
-        XCTAssertNil(guardMouse.interruptReason)
+        XCTAssertFalse(detector.isTriggered)
     }
 
     // MARK: - Top 1.6: Direct Unicode `text <literal>` chunking, oversized guard & PeriodSubstitutionGuard

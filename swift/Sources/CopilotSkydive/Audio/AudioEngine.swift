@@ -101,11 +101,9 @@ public final class AudioCaptureEngine: @unchecked Sendable {
     private var pendingPCM = Data()
     private var lastMeterTime: CFAbsoluteTime = 0
     private var smoothedLevel: Float = 0
-    private var zeroPCMWatchdog = AudioZeroPCMWatchdog()
 
     public var onPCMChunk: ((Data) -> Void)?
     public var onAudioLevel: ((Float, Float) -> Void)?
-    public var onAudioDiagnostic: ((String, [String: String]) -> Void)?
 
     public init() {
         let queue = DispatchQueue(label: "copilot.skydive.audio.engine", qos: .userInitiated)
@@ -125,7 +123,6 @@ public final class AudioCaptureEngine: @unchecked Sendable {
         if muted {
             pendingPCM.removeAll(keepingCapacity: true)
             smoothedLevel = 0
-            zeroPCMWatchdog.resetConsecutiveCount()
         }
         lock.unlock()
         if muted {
@@ -193,7 +190,6 @@ public final class AudioCaptureEngine: @unchecked Sendable {
         let captureConverter = try Self.makeCaptureConverter(from: inputFormat)
 
         lock.lock()
-        zeroPCMWatchdog.reset()
         pendingPCM.removeAll(keepingCapacity: false)
         lock.unlock()
 
@@ -225,14 +221,6 @@ public final class AudioCaptureEngine: @unchecked Sendable {
         configObserver = observer
         isRunning = true
         lock.unlock()
-
-        onAudioDiagnostic?("audio.capture_tap_installed", [
-            "input_channels": String(inputFormat.channelCount),
-            "sample_rate": String(Int(round(inputFormat.sampleRate))),
-            "interleaved": inputFormat.isInterleaved ? "true" : "false",
-            "mono_extracted": captureConverter.extractsChannel0MonoFloat32 ? "true" : "false",
-            "common_format": Self.commonFormatName(inputFormat.commonFormat)
-        ])
     }
 
     private func scheduleConfigurationRecovery(forEpoch epoch: UInt64) {
@@ -269,7 +257,6 @@ public final class AudioCaptureEngine: @unchecked Sendable {
         captureEngine = nil
         isRunning = false
         pendingPCM.removeAll(keepingCapacity: false)
-        zeroPCMWatchdog.reset()
         lock.unlock()
 
         if let observer {
@@ -470,17 +457,6 @@ public final class AudioCaptureEngine: @unchecked Sendable {
         return UnsafePointer(mData.assumingMemoryBound(to: Float.self))
     }
 
-    private static func commonFormatName(_ format: AVAudioCommonFormat) -> String {
-        switch format {
-        case .pcmFormatFloat32: return "float32"
-        case .pcmFormatFloat64: return "float64"
-        case .pcmFormatInt16: return "int16"
-        case .pcmFormatInt32: return "int32"
-        case .otherFormat: return "other"
-        @unknown default: return "unknown"
-        }
-    }
-
     /// Linear RMS floor aligned with `ClientEnergyVAD.Configuration.defaultSileroRMSPreGateThreshold` (`0.004`).
     /// Mic room silence (`-66 dBFS .. -48 dBFS`) gates cleanly to `0.0` instead of being expanded by `powf(..., 0.70)`.
     public static let visualLevelLinearRMSFloor: Float = Float(ClientEnergyVAD.Configuration.defaultSileroRMSPreGateThreshold)
@@ -507,7 +483,6 @@ public final class AudioCaptureEngine: @unchecked Sendable {
         let muted = isMuted
         if muted {
             smoothedLevel = 0
-            zeroPCMWatchdog.resetConsecutiveCount()
         } else {
             let compressed = Self.visualLevel(fromLinearRMS: rms)
             let alpha: Float = compressed > smoothedLevel ? 0.58 : 0.24
@@ -533,15 +508,6 @@ public final class AudioCaptureEngine: @unchecked Sendable {
         if muted { return }
 
         let frameData = Self.convertCaptureBufferToPCM16(buffer, using: captureConverter)
-        let outputPeak = frameData.map(Self.maxAbsPCM16) ?? 0
-        evaluateZeroPCMWatchdog(
-            isMuted: false,
-            inputRMS: rms,
-            inputPeak: peak,
-            outputPCM16Peak: outputPeak,
-            format: buffer.format
-        )
-
         guard let frameData, !frameData.isEmpty else { return }
 
         var readyChunks: [Data] = []
@@ -556,33 +522,6 @@ public final class AudioCaptureEngine: @unchecked Sendable {
         for chunk in readyChunks {
             onPCMChunk?(chunk)
         }
-    }
-
-    internal func evaluateZeroPCMWatchdog(
-        isMuted: Bool,
-        inputRMS: Float,
-        inputPeak: Float,
-        outputPCM16Peak: Int,
-        format: AVAudioFormat
-    ) {
-        lock.lock()
-        let triggered = zeroPCMWatchdog.observe(
-            isMuted: isMuted,
-            inputRMS: inputRMS,
-            outputPCM16Peak: outputPCM16Peak
-        )
-        let consecutiveCount = zeroPCMWatchdog.consecutiveZeroPCMCount
-        lock.unlock()
-
-        guard triggered else { return }
-        onAudioDiagnostic?("audio.zero_pcm_warning", [
-            "consecutive_buffers": String(consecutiveCount),
-            "input_rms": String(format: "%.5f", inputRMS),
-            "input_peak": String(format: "%.5f", inputPeak),
-            "input_channels": String(format.channelCount),
-            "sample_rate": String(Int(round(format.sampleRate))),
-            "interleaved": format.isInterleaved ? "true" : "false"
-        ])
     }
 
     public static func computeMeter(_ buffer: AVAudioPCMBuffer) -> (rms: Float, peak: Float) {
