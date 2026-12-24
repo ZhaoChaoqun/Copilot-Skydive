@@ -11,6 +11,19 @@ private final class FloatingKeyPanel: NSPanel {
     override var canBecomeKey: Bool { allowsKeyFocus }
     override var canBecomeMain: Bool { false }
 
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        // Allow transparent top padding (`padTop`) to overlap the menu bar band up to `screen.frame.maxY`
+        // so `orderFrontRegardless()` preserves `anchorTopCenter.y` without a 12pt vertical shift.
+        guard let targetScreen = screen ?? self.screen ?? NSScreen.main else {
+            return frameRect
+        }
+        var adjusted = frameRect
+        if adjusted.maxY > targetScreen.frame.maxY {
+            adjusted.origin.y = targetScreen.frame.maxY - adjusted.height
+        }
+        return adjusted
+    }
+
     override func cancelOperation(_ sender: Any?) {
         onEscape?()
     }
@@ -336,6 +349,22 @@ public final class ComposerPanelController {
     private var anchorTopCenter: NSPoint = .zero
     private var isProgrammaticFrameChange = false
     private var programmaticAnimationCount = 0
+    private var frameTransitionGeneration: UInt64 = 0
+    private var reconcileTask: Task<Void, Never>?
+
+    private struct DraftLayoutBucket: Equatable {
+        let width: CGFloat
+        let hasDraft: Bool
+    }
+
+    private struct PanelLayoutSnapshot: Equatable {
+        let phase: AgentPhase
+        let isVoiceActive: Bool
+        let isTextComposing: Bool
+        let composingWidth: CGFloat
+        let hasDraft: Bool
+        let hasError: Bool
+    }
 
     /// Hybrid Capsule + 2-State Scheme B1 Crystal Orb layout metrics with symmetric 24pt halo/shadow padding.
     public enum Metrics {
@@ -367,6 +396,7 @@ public final class ComposerPanelController {
     }
 
     internal var panelFrame: NSRect { panel.frame }
+    internal var hostingViewFrame: NSRect { hostingView.frame }
     internal var currentAnchorTopCenter: NSPoint { anchorTopCenter }
     internal var hostingViewSizingOptions: NSHostingSizingOptions { hostingView.sizingOptions }
     internal var panelAppearanceName: NSAppearance.Name? { panel.appearance?.name }
@@ -606,37 +636,44 @@ public final class ComposerPanelController {
     // MARK: - Private State Bindings & Layout Math
 
     private func bindState() {
-        let pComposing: AnyPublisher<Void, Never> = state.$isTextComposing.removeDuplicates().map { _ in () }.eraseToAnyPublisher()
-        let pVoice: AnyPublisher<Void, Never> = state.$isVoiceActive.removeDuplicates().map { _ in () }.eraseToAnyPublisher()
-        let pMuted: AnyPublisher<Void, Never> = state.$isMuted.removeDuplicates().map { _ in () }.eraseToAnyPublisher()
-        let pPhase: AnyPublisher<Void, Never> = state.$phase.removeDuplicates().map { _ in () }.eraseToAnyPublisher()
-        let pDraft: AnyPublisher<Void, Never> = state.$composerText
-            .map { text -> Int in
-                let w = Int(Self.composingWidth(for: text))
-                let hasDraft = !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                return w * 2 + (hasDraft ? 1 : 0)
+        let pPhase = state.$phase.removeDuplicates()
+        let pVoice = state.$isVoiceActive.removeDuplicates()
+        let pComposing = state.$isTextComposing.removeDuplicates()
+        let pDraft = state.$composerText
+            .map { text -> DraftLayoutBucket in
+                DraftLayoutBucket(
+                    width: Self.composingWidth(for: text),
+                    hasDraft: !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                )
             }
             .removeDuplicates()
-            .map { _ in () }
-            .eraseToAnyPublisher()
-        let pError: AnyPublisher<Void, Never> = state.$lastError
+        let pError = state.$lastError
             .map { !($0 ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
             .removeDuplicates()
-            .map { _ in () }
-            .eraseToAnyPublisher()
 
-        Publishers.MergeMany([pComposing, pVoice, pMuted, pPhase, pDraft, pError])
-            .sink { [weak self] in
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    if self.state.isTextComposing {
-                        if self.hoverCoordinator.isHovering {
-                            self.hoverCoordinator.reset()
-                        }
-                    } else {
-                        self.panel.allowsKeyFocus = false
+        Publishers.CombineLatest4(pPhase, pVoice, pComposing, pDraft)
+            .combineLatest(pError)
+            .map { tuple, hasError -> PanelLayoutSnapshot in
+                PanelLayoutSnapshot(
+                    phase: tuple.0,
+                    isVoiceActive: tuple.1,
+                    isTextComposing: tuple.2,
+                    composingWidth: tuple.3.width,
+                    hasDraft: tuple.3.hasDraft,
+                    hasError: hasError
+                )
+            }
+            .removeDuplicates()
+            .dropFirst()
+            .sink { [weak self] snapshot in
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated {
+                        self?.handleLayoutSnapshotChange(snapshot)
                     }
-                    self.resizePanelToFit(animated: true)
+                } else {
+                    Task { @MainActor [weak self] in
+                        self?.handleLayoutSnapshotChange(snapshot)
+                    }
                 }
             }
             .store(in: &cancellables)
@@ -662,6 +699,61 @@ public final class ComposerPanelController {
                 }
             }
             .store(in: &cancellables)
+    }
+
+    private func handleLayoutSnapshotChange(_ snapshot: PanelLayoutSnapshot) {
+        if snapshot.isTextComposing {
+            if hoverCoordinator.isHovering {
+                hoverCoordinator.reset()
+            }
+        } else {
+            panel.allowsKeyFocus = false
+        }
+
+        let targetSize = Self.panelSize(
+            phase: snapshot.phase,
+            isVoiceActive: snapshot.isVoiceActive,
+            isTextComposing: snapshot.isTextComposing,
+            composingWidth: snapshot.composingWidth,
+            hasDraft: snapshot.hasDraft,
+            hasError: snapshot.hasError
+        )
+
+        var didExpandSynchronously = false
+        if hasPositionedOnce {
+            let current = panel.frame
+            let isExpanding = targetSize.width > current.width + 0.5
+                || targetSize.height > current.height + 0.5
+            if isExpanding {
+                let visible = (panel.screen ?? NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
+                let targetFrame = Self.computeAnchoredFrame(
+                    anchorTopCenter: anchorTopCenter,
+                    size: targetSize,
+                    visibleFrame: visible
+                )
+                applyPanelFrame(targetFrame, animated: false)
+                didExpandSynchronously = true
+            }
+        }
+
+        reconcileTask?.cancel()
+        reconcileTask = Task { @MainActor [weak self] in
+            guard let self, !Task.isCancelled else { return }
+            if self.state.isTextComposing {
+                if self.hoverCoordinator.isHovering {
+                    self.hoverCoordinator.reset()
+                }
+            } else {
+                self.panel.allowsKeyFocus = false
+            }
+            self.resizePanelToFit(animated: true)
+            if didExpandSynchronously {
+                self.syncHostingViewFrame(to: self.panel.frame.size)
+                self.panel.invalidateShadow()
+            } else {
+                self.reconcileHostingViewFrameIfNeeded()
+            }
+        }
     }
 
     private func applyUserDragOrigin(_ origin: CGPoint) {
@@ -740,13 +832,22 @@ public final class ComposerPanelController {
         }
     }
 
-    /// Computes exact top-center panel size across all 4 `SkydiveHUDMode` states.
-    /// Deliberately invariant to `isHovering` and across Listening / Muted / Working orb transitions
-    /// so hovering or muting NEVER resizes or flickers the NSPanel.
-    internal static func panelSize(for state: AppState, isHovering: Bool = false) -> CGSize {
-        _ = isHovering
-        let mode = SkydiveHUDMode.resolve(for: state)
-        let hasError = !(state.lastError ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    /// Computes exact top-center panel size directly from emitted HUD state fields so `willSet`
+    /// observers can expand the backing `NSPanel` synchronously before SwiftUI mounts wider views.
+    nonisolated internal static func panelSize(
+        phase: AgentPhase,
+        isVoiceActive: Bool,
+        isTextComposing: Bool,
+        composingWidth: CGFloat,
+        hasDraft: Bool,
+        hasError: Bool
+    ) -> CGSize {
+        let mode = SkydiveHUDMode.resolve(
+            phase: phase,
+            isVoiceActive: isVoiceActive,
+            isTextComposing: isTextComposing,
+            hasDraft: hasDraft
+        )
         let contentSize: CGSize
 
         switch mode {
@@ -756,8 +857,7 @@ public final class ComposerPanelController {
             contentSize = CGSize(width: width, height: height)
 
         case .composing:
-            let width = Self.composingWidth(for: state.composerText)
-            contentSize = CGSize(width: width, height: Metrics.capsuleHeight)
+            contentSize = CGSize(width: composingWidth, height: Metrics.capsuleHeight)
 
         case .listeningOrb, .workingOrb:
             let width = hasError ? max(Metrics.orbCoreDiameter, Metrics.auxStripWidth) : Metrics.orbCoreDiameter
@@ -768,6 +868,23 @@ public final class ComposerPanelController {
         return CGSize(
             width: contentSize.width + Metrics.padX * 2,
             height: contentSize.height + Metrics.padTop + Metrics.padBottom
+        )
+    }
+
+    /// Computes exact top-center panel size across all 4 `SkydiveHUDMode` states.
+    /// Deliberately invariant to `isHovering` and across Listening / Muted / Working orb transitions
+    /// so hovering or muting NEVER resizes or flickers the NSPanel.
+    internal static func panelSize(for state: AppState, isHovering: Bool = false) -> CGSize {
+        _ = isHovering
+        let hasDraft = !state.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasError = !(state.lastError ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return panelSize(
+            phase: state.phase,
+            isVoiceActive: state.isVoiceActive,
+            isTextComposing: state.isTextComposing,
+            composingWidth: Self.composingWidth(for: state.composerText),
+            hasDraft: hasDraft,
+            hasError: hasError
         )
     }
 
@@ -790,6 +907,7 @@ public final class ComposerPanelController {
             abs(current.origin.y - targetFrame.origin.y) < 0.5 &&
             abs(current.width - targetFrame.width) < 0.5 &&
             abs(current.height - targetFrame.height) < 0.5 {
+            reconcileHostingViewFrameIfNeeded()
             return
         }
 
@@ -798,7 +916,28 @@ public final class ComposerPanelController {
         applyPanelFrame(targetFrame, animated: animated && !isExpanding)
     }
 
+    private func syncHostingViewFrame(to size: CGSize) {
+        hostingView.frame = NSRect(origin: .zero, size: size)
+        hostingView.needsLayout = true
+        hostingView.layoutSubtreeIfNeeded()
+    }
+
+    private func reconcileHostingViewFrameIfNeeded() {
+        let expectedSize = panel.frame.size
+        let hostFrame = hostingView.frame
+        if abs(hostFrame.origin.x) > 0.5
+            || abs(hostFrame.origin.y) > 0.5
+            || abs(hostFrame.width - expectedSize.width) > 0.5
+            || abs(hostFrame.height - expectedSize.height) > 0.5 {
+            syncHostingViewFrame(to: expectedSize)
+            panel.invalidateShadow()
+        }
+    }
+
     private func applyPanelFrame(_ targetFrame: NSRect, animated: Bool) {
+        frameTransitionGeneration &+= 1
+        let generation = frameTransitionGeneration
+
         if animated && panel.isVisible {
             programmaticAnimationCount += 1
             isProgrammaticFrameChange = true
@@ -810,12 +949,24 @@ public final class ComposerPanelController {
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     self.programmaticAnimationCount = max(0, self.programmaticAnimationCount - 1)
+                    guard self.frameTransitionGeneration == generation else { return }
+                    self.syncHostingViewFrame(to: self.panel.frame.size)
+                    self.panel.invalidateShadow()
                 }
             })
             isProgrammaticFrameChange = false
         } else {
             isProgrammaticFrameChange = true
+            if programmaticAnimationCount > 0 {
+                NSAnimationContext.runAnimationGroup { ctx in
+                    ctx.duration = 0
+                    ctx.allowsImplicitAnimation = false
+                    panel.animator().setFrame(targetFrame, display: false)
+                }
+            }
             panel.setFrame(targetFrame, display: true)
+            syncHostingViewFrame(to: targetFrame.size)
+            panel.invalidateShadow()
             isProgrammaticFrameChange = false
         }
         syncComposerScreenRect(for: targetFrame, visible: panel.isVisible)

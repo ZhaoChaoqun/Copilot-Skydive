@@ -81,6 +81,14 @@ public final class DesktopCanvasPanelController {
     internal var inkOverlayFrameForTesting: CGRect { inkOverlayPanel.frame }
     internal var inkOverlayPanelForTesting: NSPanel { inkOverlayPanel }
 
+    internal func floatingCanvasPanelForTesting(id: String) -> NSPanel? {
+        canvasPanels[id]?.panel
+    }
+
+    internal func glassPlatterPanelForTesting(id: String) -> NSPanel? {
+        platterPanels[id]
+    }
+
     internal func dismissInkCloseTargetForTesting(_ target: InkCloseTarget) {
         inkCloseController.dismiss(target)
     }
@@ -193,13 +201,32 @@ public final class DesktopCanvasPanelController {
         applyOverlaySharingType(to: panel)
     }
 
-    internal static func attach<V: View>(hostingView: NSHostingView<V>, to panel: NSPanel) {
+    internal static func attach<V: View>(
+        hostingView: NSHostingView<V>,
+        to panel: NSPanel,
+        clippedCornerRadius: CGFloat? = nil
+    ) {
         hostingView.sizingOptions = []
         hostingView.wantsLayer = true
-        hostingView.layer?.backgroundColor = NSColor.clear.cgColor
         hostingView.frame = NSRect(origin: .zero, size: panel.frame.size)
         hostingView.autoresizingMask = [.width, .height]
         panel.contentView = hostingView
+        hostingView.layoutSubtreeIfNeeded()
+        applyCornerClip(to: hostingView, cornerRadius: clippedCornerRadius)
+    }
+
+    internal static func applyCornerClip(to view: NSView, cornerRadius: CGFloat?) {
+        view.wantsLayer = true
+        guard let layer = view.layer else { return }
+        layer.backgroundColor = NSColor.clear.cgColor
+        if let radius = cornerRadius, radius > 0 {
+            layer.cornerRadius = radius
+            layer.cornerCurve = .continuous
+            layer.masksToBounds = true
+        } else {
+            layer.cornerRadius = 0
+            layer.masksToBounds = false
+        }
     }
 
     // MARK: - Reactive State Binding & Observers
@@ -388,11 +415,25 @@ public final class DesktopCanvasPanelController {
         for platter in visible {
             let targetFrame = cgRectToAppKit(platter.screenRect)
             if let existing = platterPanels[platter.id] {
+                var needsShadowInvalidation = false
                 if abs(existing.frame.width - targetFrame.width) > 1.0
                     || abs(existing.frame.height - targetFrame.height) > 1.0
                     || abs(existing.frame.minX - targetFrame.minX) > 1.0
                     || abs(existing.frame.minY - targetFrame.minY) > 1.0 {
                     existing.setFrame(targetFrame, display: true)
+                    needsShadowInvalidation = true
+                }
+                let expectedMask = platter.cornerRadius > 0
+                let expectedRadius = expectedMask ? platter.cornerRadius : 0
+                if let contentView = existing.contentView,
+                   abs((contentView.layer?.cornerRadius ?? 0) - expectedRadius) > 0.5
+                    || (contentView.layer?.masksToBounds ?? false) != expectedMask
+                    || (expectedMask && contentView.layer?.cornerCurve != .continuous) {
+                    Self.applyCornerClip(to: contentView, cornerRadius: platter.cornerRadius)
+                    needsShadowInvalidation = true
+                }
+                if needsShadowInvalidation {
+                    existing.invalidateShadow()
                 }
                 if !existing.isVisible {
                     applyOverlaySharingType(to: existing)
@@ -406,6 +447,7 @@ public final class DesktopCanvasPanelController {
                     defer: false
                 )
                 Self.configureBasePanel(panel, ignoresMouseEvents: false, movableByBackground: true)
+                panel.hasShadow = true
                 panel.level = NSWindow.Level(rawValue: Self.canvasLevel.rawValue - 1)
                 let platterID = platter.id
                 let host = NSHostingView(
@@ -419,7 +461,8 @@ public final class DesktopCanvasPanelController {
                         }
                     )
                 )
-                Self.attach(hostingView: host, to: panel)
+                Self.attach(hostingView: host, to: panel, clippedCornerRadius: platter.cornerRadius)
+                panel.invalidateShadow()
                 platterPanels[platterID] = panel
                 platterMoveObservers[platterID] = NotificationCenter.default.addObserver(
                     forName: NSWindow.didMoveNotification,
@@ -469,6 +512,7 @@ public final class DesktopCanvasPanelController {
                     || abs(existing.panel.frame.minY - targetFrame.minY) > 1.0 {
                     existing.panel.setFrame(targetFrame, display: true)
                     existing.geometry.update(panelFrame: targetFrame, primaryScreenHeight: primaryHeight)
+                    existing.panel.invalidateShadow()
                 }
                 if !existing.panel.isVisible {
                     applyOverlaySharingType(to: existing.panel)
@@ -482,6 +526,7 @@ public final class DesktopCanvasPanelController {
                     defer: false
                 )
                 Self.configureBasePanel(panel, ignoresMouseEvents: false, movableByBackground: true)
+                panel.hasShadow = true
                 panel.level = Self.canvasLevel
                 let localGeo = CanvasGeometryModel(panelFrame: targetFrame, primaryScreenHeight: primaryHeight)
                 let boardID = board.id
@@ -502,7 +547,8 @@ public final class DesktopCanvasPanelController {
                         }
                     )
                 )
-                Self.attach(hostingView: host, to: panel)
+                Self.attach(hostingView: host, to: panel, clippedCornerRadius: FloatingCanvasWindowView.cornerRadius)
+                panel.invalidateShadow()
                 canvasPanels[boardID] = (panel, localGeo)
                 canvasMoveObservers[boardID] = NotificationCenter.default.addObserver(
                     forName: NSWindow.didMoveNotification,
