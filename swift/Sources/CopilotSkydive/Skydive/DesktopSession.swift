@@ -136,6 +136,12 @@ public final class DesktopSession {
         .move, .click, .scroll, .press, .hold, .release, .text, .hotkey
     ]
 
+    /// Direct external OS keyboard commands that require Composer focus to be released beforehand
+    /// so injected keystrokes never type back into Copilot Skydive's own input box.
+    public nonisolated static let externalOSKeyboardCommands: Set<SkydiveAppEvent.Command.Kind> = [
+        .text, .press, .hotkey, .hold
+    ]
+
     private nonisolated static func compactExternalActionDescription(for command: SkydiveAppEvent.Command) -> String {
         switch command.kind {
         case .hotkey:
@@ -190,6 +196,7 @@ public final class DesktopSession {
     public let memoryConsolidator: MemoryConsolidator
     public let actionGate: ActionGate
     public let audio: AudioCaptureEngine
+    public let voiceCuePlayer: VoiceCueSoundPlayer
 
     public let appSession: SkydiveAppSession
     public let drawingOverlay: DesktopDrawingOverlay
@@ -615,6 +622,7 @@ public final class DesktopSession {
         config: EnvConfig = .shared,
         realtime: RealtimeTransport? = nil,
         audio: AudioCaptureEngine? = nil,
+        voiceCuePlayer: VoiceCueSoundPlayer? = nil,
         telemetry: TelemetryLogger = .shared,
         vfsMemory: VFSMemoryStore? = nil,
         memoryConsolidator: MemoryConsolidator? = nil,
@@ -669,6 +677,16 @@ public final class DesktopSession {
         )
         self.env = environment
         self.audio = audio ?? AudioCaptureEngine()
+        if let providedCuePlayer = voiceCuePlayer {
+            self.voiceCuePlayer = providedCuePlayer
+        } else if NSClassFromString("XCTestCase") != nil {
+            self.voiceCuePlayer = VoiceCueSoundPlayer(
+                config: config,
+                playbackHandler: { _, _ in false }
+            )
+        } else {
+            self.voiceCuePlayer = .shared
+        }
 
         self.appSession = SkydiveAppSession()
         self.drawingOverlay = DesktopDrawingOverlay()
@@ -727,6 +745,7 @@ public final class DesktopSession {
 
         wireOverlayAppStateCallbacks()
         wireMemoryAppStateCallbacks()
+        wireVoiceCueAppStateCallbacks()
         wireExecutorDelegates()
         wireAudioCallbacks()
         Task { @MainActor [weak self] in
@@ -813,10 +832,27 @@ public final class DesktopSession {
         }
     }
 
+    private func wireVoiceCueAppStateCallbacks() {
+        let cuePlayer = self.voiceCuePlayer
+        state.onVoiceCueSoundsEnabledChanged = { enabled in
+            cuePlayer.setEnabled(enabled)
+        }
+    }
+
+    internal func shouldSuppressVisualMeterForVoiceCue(now: CFAbsoluteTime? = nil) -> Bool {
+        voiceCuePlayer.isWithinVisualMeterGuardWindow(now: now)
+    }
+
     private func wireAudioCallbacks() {
         let gate = self.audioMeterDispatchGate
+        let cuePlayer = self.voiceCuePlayer
         self.audio.onAudioLevel = { [weak state] rms, peak in
-            guard let filtered = gate.filter(rms: rms, peak: peak) else {
+            // During the brief (~90ms) cue chime window, feed (0, 0) instead of early-returning so a
+            // previously elevated meter reading (e.g. 0.45 before interrupt) settles to 0 instead of freezing.
+            let isVisualGuardActive = cuePlayer.isWithinVisualMeterGuardWindow()
+            let effectiveRMS: Float = isVisualGuardActive ? 0.0 : rms
+            let effectivePeak: Float = isVisualGuardActive ? 0.0 : peak
+            guard let filtered = gate.filter(rms: effectiveRMS, peak: effectivePeak) else {
                 return
             }
             Task { @MainActor in
@@ -825,6 +861,8 @@ public final class DesktopSession {
         }
         let forwardingGate = self.voiceForwardingGate
         self.audio.onPCMChunk = { [weak self] data in
+            // Never drop raw PCM16 uplink frames during the brief cue chime window so immediate short
+            // utterances (e.g. "上" / "右") spoken right after opening mic are preserved intact.
             guard let self, let generation = forwardingGate.activeGenerationIfEnabled() else {
                 return
             }
@@ -1143,8 +1181,10 @@ public final class DesktopSession {
                 clearPendingVoiceTranscriptionHUD(cancelAwaitingFinal: true)
             }
         }
-        state.phase = state.isMuted ? .muted : .listening
-        state.statusText = state.isMuted ? "已静音" : "正在聆听…"
+        if !hasActiveTurn {
+            state.phase = state.isMuted ? .muted : .listening
+            state.statusText = state.isMuted ? "已静音" : "正在聆听…"
+        }
     }
 
     public func startVoiceSession() {
@@ -1163,6 +1203,7 @@ public final class DesktopSession {
         state.isVoiceActive = true
         state.isVoiceDormant = false
         state.isMuted = false
+        audio.setMuted(false)
         audioMeterDispatchGate.reset()
         state.statusText = "正在连接语音…"
 
@@ -1203,6 +1244,7 @@ public final class DesktopSession {
                 self.isVoiceLiveActive = true
                 self.state.phase = .listening
                 self.state.statusText = "正在聆听…"
+                self.voiceCuePlayer.play(.startListening)
                 self.telemetry.logEvent("voice_session_started", fields: [:])
             } catch {
                 guard self.voiceForwardingGate.isCurrent(generation) else { return }
@@ -1216,8 +1258,10 @@ public final class DesktopSession {
         }
     }
 
-    public func stopVoiceSession(triggerConsolidation: Bool = true) {
+    public func stopVoiceSession(triggerConsolidation: Bool = true, playCue: Bool = true) {
+        let wasVoiceActive = state.isVoiceActive || isVoiceLiveActive
         _ = voiceForwardingGate.disableAndAdvance()
+        audio.setMuted(false)
         audio.stop()
         audioMeterDispatchGate.reset()
         state.audioMeter.reset()
@@ -1225,6 +1269,9 @@ public final class DesktopSession {
         state.isVoiceActive = false
         state.isVoiceDormant = false
         state.isMuted = false
+        if playCue && wasVoiceActive {
+            voiceCuePlayer.play(.stopListening)
+        }
         discardPendingSpeculative(reason: "cancelled")
         cancelSpeculativePromotionInFlight()
         let previousStopTask = stopVoiceTranscriptionTask
@@ -1241,6 +1288,7 @@ public final class DesktopSession {
         if hasActiveTurn {
             recordActiveTurnTrajectoryIfNonEmpty(interrupted: true)
         } else {
+            state.blossomStatus.clearTaskTitle()
             state.phase = .idle
             state.statusText = "就绪 · \(config.voiceHotkeyDisplayLabel) 唤醒"
         }
@@ -1250,12 +1298,66 @@ public final class DesktopSession {
         }
     }
 
+    /// Unified stop entry point wired to the Status Pill Stop button: cancels any active turn,
+    /// command runner, speculative inference, or pending voice utterance (checked via real execution
+    /// state rather than UI `phase` alone), stops voice capture, returns cleanly to Idle `Control computer`,
+    /// and plays at most ONE voice cue (`.interrupt` if cancelling an active task, else `.stopListening`).
+    public func stopAll(triggerConsolidation: Bool = true, playCue: Bool = true) {
+        let hadActiveTask = hasActiveTurn
+            || commandRunnerTask != nil
+            || activeTurnTask != nil
+            || finalizeResponseTask != nil
+            || responseInFlight
+            || pendingSpeculativeTurn != nil
+            || isPromotingSpeculative
+            || NativeHUDInteraction.isBusyPhase(state.phase)
+        let hadPendingVoiceWork = awaitingVoiceUtteranceFinal || voiceUtteranceActive
+        let wasVoiceActive = state.isVoiceActive || isVoiceLiveActive
+
+        if hadActiveTask || hadPendingVoiceWork {
+            interrupt(playCue: false)
+        }
+        if wasVoiceActive {
+            stopVoiceSession(triggerConsolidation: triggerConsolidation, playCue: false)
+        }
+
+        state.isVoiceActive = false
+        state.isVoiceDormant = false
+        state.isMuted = false
+        audio.setMuted(false)
+        state.blossomStatus.clearTaskTitle()
+        state.phase = .idle
+        state.statusText = hadActiveTask ? "已中断" : "就绪 · \(config.voiceHotkeyDisplayLabel) 唤醒"
+
+        if playCue {
+            if hadActiveTask {
+                voiceCuePlayer.play(.interrupt)
+            } else if wasVoiceActive {
+                voiceCuePlayer.play(.stopListening)
+            }
+        }
+    }
+
     public func prewarmAuth() async {
         await auth.prewarm()
     }
 
-    public func interrupt() {
+    public func interrupt(playCue: Bool = true) {
         let wasActive = hasActiveTurn
+        let hadInterruptibleWork = wasActive
+            || commandRunnerTask != nil
+            || activeTurnTask != nil
+            || finalizeResponseTask != nil
+            || responseInFlight
+            || awaitingVoiceUtteranceFinal
+            || pendingSpeculativeTurn != nil
+            || isPromotingSpeculative
+            || NativeHUDInteraction.isBusyPhase(state.phase)
+        if playCue && hadInterruptibleWork {
+            voiceCuePlayer.play(.interrupt)
+        }
+        audioMeterDispatchGate.reset()
+        state.audioMeter.reset()
         discardPendingSpeculative(reason: "cancelled")
         cancelSpeculativePromotionInFlight()
         activePromotedSpeculativeID = nil
@@ -1297,6 +1399,7 @@ public final class DesktopSession {
         state.agentCursorAngleDegrees = 0.0
         state.isStreamingAnswer = false
         state.transcriptFeedback.clear()
+        state.blossomStatus.clearTaskTitle()
         state.requestNarrationInterrupt(.escapeInterrupt)
         state.phase = state.isVoiceActive ? (state.isMuted ? .muted : .listening) : .idle
         state.statusText = "已中断"
@@ -1338,7 +1441,9 @@ public final class DesktopSession {
         let previousRawVoicePrompt = activeTurnRawVoicePrompt
         let previousTurnStartedAt = activeTurnStartedAt
 
-        state.onReleaseFocus?()
+        if !(source == "text" && state.keepFocusAfterSubmit) {
+            state.onReleaseFocus?()
+        }
         let invalidatedPrewarmedFrame = interruptActiveTurnSilently(
             skipTrajectoryRecord: previousWasUnactedVoiceTurn
         )
@@ -1394,6 +1499,7 @@ public final class DesktopSession {
         state.liveTranscript = trimmed
         transcriptBuffer = ""
         state.transcriptFeedback.showAcknowledged(trimmed, source: source)
+        state.blossomStatus.clearTaskTitle()
         state.phase = .thinking
         state.statusText = "正在观察屏幕…"
         hasActiveTurn = true
@@ -1508,8 +1614,7 @@ public final class DesktopSession {
     }
 
     public func shutdown() {
-        interrupt()
-        stopVoiceSession(triggerConsolidation: false)
+        stopAll(triggerConsolidation: false, playCue: false)
         cancelMemoryConsolidation(clearBufferedTrajectories: false)
         let transport = realtime
         Task { await transport.disconnect() }
@@ -2279,6 +2384,7 @@ public final class DesktopSession {
         state.liveTranscript = rawText
         transcriptBuffer = ""
         state.transcriptFeedback.showAcknowledged(finalPrompt, source: "voice")
+        state.blossomStatus.clearTaskTitle()
         state.phase = .thinking
         state.statusText = "思考中…"
         hasActiveTurn = true
@@ -2468,6 +2574,7 @@ public final class DesktopSession {
                 failActiveTurn("Disconnected: \(reason)")
             } else {
                 clearPendingVoiceTranscriptionHUD(cancelAwaitingFinal: false)
+                state.blossomStatus.clearTaskTitle()
                 state.phase = .idle
                 state.statusText = "就绪 · \(config.voiceHotkeyDisplayLabel) 唤醒"
             }
@@ -2726,6 +2833,7 @@ public final class DesktopSession {
             responseInFlight = true
             cancelAllStreamingInkTexts()
             replyState.reset(preserveSpotlightVerification: true)
+            state.blossomStatus.beginResponseTurn()
             if !hasActiveTurn {
                 resetTurnLatencyMilestones(origin: monotonicNowProvider())
             }
@@ -3148,6 +3256,7 @@ public final class DesktopSession {
 
             state.phase = .working
             state.statusText = "执行 \(cmd.kind.rawValue)…"
+            state.blossomStatus.setCommandTaskTitle(for: cmd)
             replyState.executedCommands.append(cmd.kind)
             replyState.executedCommandEntries.append(cmd)
             if !replyState.loggedFirstCommandDispatch {
@@ -3381,6 +3490,10 @@ public final class DesktopSession {
             throw DesktopControlError.userInputConflict(interruptReason)
         }
         let isExternalOSAction = Self.externalOSActionCommands.contains(command.kind)
+        if Self.externalOSKeyboardCommands.contains(command.kind),
+           (state.isTextComposing || (state.isComposerHoldingKeyboardFocus?() ?? false)) {
+            state.onReleaseFocus?()
+        }
         if isExternalOSAction {
             recordExternalOSActionExecuted()
         }
@@ -3710,6 +3823,7 @@ public final class DesktopSession {
         resetTurnLatencyMilestones()
         state.isStreamingAnswer = false
         state.transcriptFeedback.clear()
+        state.blossomStatus.clearTaskTitle()
         state.agentCursorVisible = false
         state.phase = state.isVoiceActive ? (state.isMuted ? .muted : .listening) : .idle
         if let statusOverride {
@@ -3865,6 +3979,7 @@ public final class DesktopSession {
         replyState.awaitingSpotlightVerification = false
         replyState.preHotkeySpotlightSnapshot = nil
         state.isStreamingAnswer = false
+        state.blossomStatus.clearTaskTitle()
         _ = commandExecutor.releaseAllHeldInputs()
         state.agentCursorVisible = false
         state.lastError = message

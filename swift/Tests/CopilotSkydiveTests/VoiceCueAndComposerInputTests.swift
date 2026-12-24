@@ -126,14 +126,15 @@ final class VoiceCueAndComposerInputTests: XCTestCase {
         XCTAssertNotEqual(startWAV, interruptWAV)
         XCTAssertNotEqual(stopWAV, interruptWAV)
 
-        // Duration ordering: interrupt (~110ms) < startListening (~140ms) < stopListening (~150ms)
+        // Duration ordering: startListening (ultra-short <= 85ms) < interrupt (110ms) < stopListening (150ms)
+        XCTAssertLessThanOrEqual(VoiceCueKind.startListening.durationMs, 85)
+        XCTAssertEqual(VoiceCueKind.startListening.durationMs, 80)
         XCTAssertEqual(VoiceCueKind.interrupt.durationMs, 110)
-        XCTAssertEqual(VoiceCueKind.startListening.durationMs, 140)
         XCTAssertEqual(VoiceCueKind.stopListening.durationMs, 150)
 
-        // Start cue rises in pitch between tone 1 (0..45ms) and tone 2 (80..130ms).
-        let startFirstHz = estimatedFrequencyHz(of: startSamples[Int(0.005 * sr)..<Int(0.045 * sr)], sampleRate: sr)
-        let startSecondHz = estimatedFrequencyHz(of: startSamples[Int(0.080 * sr)..<Int(0.130 * sr)], sampleRate: sr)
+        // Start cue rises in pitch between tone 1 (4..30ms) and tone 2 (44..74ms).
+        let startFirstHz = estimatedFrequencyHz(of: startSamples[Int(0.004 * sr)..<Int(0.030 * sr)], sampleRate: sr)
+        let startSecondHz = estimatedFrequencyHz(of: startSamples[Int(0.044 * sr)..<Int(0.074 * sr)], sampleRate: sr)
         XCTAssertGreaterThan(
             startSecondHz,
             startFirstHz * 1.25,
@@ -890,5 +891,329 @@ final class VoiceCueAndComposerInputTests: XCTestCase {
         let nanElapsed = SubmittedInkCurve.evaluate(elapsed: .nan, duration: 0.28, reduceMotion: false)
         XCTAssertTrue(nanElapsed.isFinished)
         XCTAssertEqual(nanElapsed.opacity, 0.0, accuracy: 1e-9)
+    }
+
+    // MARK: - 4. DesktopSession VoiceCue Lifecycle, Echo-Guard Suppression & Toggle Sync
+
+    private actor VoiceCueSessionMockTransport: RealtimeTransport {
+        private(set) var appendedChunks: [Data] = []
+        func setEventHandler(_ handler: @escaping @Sendable (RealtimeEvent) -> Void) async {}
+        func connect() async throws {}
+        func disconnect() async {}
+        func connected() async -> Bool { true }
+        func appendAudioPCM16(_ pcmData: Data) async { appendedChunks.append(pcmData) }
+        func sendUserText(_ text: String, attachedJPEG: Data?, triggerResponse: Bool) async throws {}
+        func sendScreenAttachment(_ jpeg: Data, caption: String) async throws {}
+        func createResponse() async throws {}
+        func cancelResponse() async {}
+    }
+
+    @MainActor
+    func testDesktopSessionVoiceCueLifecycleEchoGuardAndAppStateToggle() async throws {
+        let (defaults, cleanup) = try makeIsolatedDefaults()
+        defer { cleanup() }
+
+        let playedCues = LockedBox<[VoiceCueKind]>([])
+        let fakeClock = LockedBox<CFAbsoluteTime>(1000.0)
+        let cuePlayer = VoiceCueSoundPlayer(
+            config: EnvConfig(values: [:]),
+            userDefaults: defaults,
+            echoGuardPaddingSeconds: 0.120,
+            clock: { fakeClock.value },
+            playbackHandler: { cue, _ in
+                playedCues.mutate { $0.append(cue) }
+                return true
+            }
+        )
+
+        let state = AppState(userDefaults: defaults)
+        let transport = VoiceCueSessionMockTransport()
+        let session = DesktopSession(
+            state: state,
+            realtime: transport,
+            voiceCuePlayer: cuePlayer,
+            telemetry: TelemetryLogger(enabledOverride: false),
+            environment: DesktopEnvironment(
+                micPermission: { true },
+                audioStart: {}
+            )
+        )
+
+        // 1. startVoiceSession plays ultra-short .startListening (<=85ms) & synchronously pre-arms brief visual meter guard.
+        session.startVoiceSession()
+        let started = await waitUntil { state.isVoiceActive && state.statusText == "正在聆听…" }
+        XCTAssertTrue(started)
+        cuePlayer.waitForPendingPlayback()
+        XCTAssertEqual(playedCues.value, [.startListening])
+        XCTAssertTrue(session.shouldSuppressVisualMeterForVoiceCue(now: 1000.05))
+
+        // During the brief ~90ms chime window:
+        // (a) Short speech PCM chunks (e.g. "上" / "右") MUST NEVER be dropped from VAD/ASR uplink!
+        // (b) Visual audioMeter feeds (0, 0) instead of bouncing on chime audio or freezing a prior reading!
+        state.audioMeter.update(rms: 0.45, peak: 0.70)
+        XCTAssertEqual(state.audioRMS, 0.45, accuracy: 0.01)
+        session.audio.onPCMChunk?(Data([0x10, 0x20, 0x30, 0x40]))
+        session.audio.onAudioLevel?(0.45, 0.70)
+        let deliveredImmediate = await waitUntil { await transport.appendedChunks.count == 1 && state.audioRMS == 0.0 }
+        XCTAssertTrue(
+            deliveredImmediate,
+            "Immediate short-speech PCM chunks must reach transport right after .startListening while visual meter settles to 0"
+        )
+
+        // After brief ~90ms visual guard expires: audio meter resumes reacting normally.
+        fakeClock.value = 1000.15
+        XCTAssertFalse(session.shouldSuppressVisualMeterForVoiceCue())
+        session.audio.onPCMChunk?(Data([0x01, 0x02, 0x03, 0x04]))
+        session.audio.onAudioLevel?(0.25, 0.40)
+        let forwarded = await waitUntil { await transport.appendedChunks.count == 2 && state.audioRMS > 0.2 }
+        XCTAssertTrue(forwarded)
+
+        // 2. interrupt() resets any elevated meter (0.45 -> 0.0), feeds (0,0) during interrupt cue, and plays .interrupt.
+        state.phase = .working
+        session.interrupt()
+        cuePlayer.waitForPendingPlayback()
+        XCTAssertEqual(playedCues.value, [.startListening, .interrupt])
+        XCTAssertEqual(state.audioRMS, 0.0, accuracy: 1e-6, "interrupt() must not leave audioMeter frozen at pre-interrupt RMS")
+
+        // 3. stopVoiceSession() plays .stopListening once (redundant stop when idle does not replay).
+        session.stopVoiceSession(triggerConsolidation: false)
+        cuePlayer.waitForPendingPlayback()
+        XCTAssertEqual(playedCues.value, [.startListening, .interrupt, .stopListening])
+
+        session.stopVoiceSession(triggerConsolidation: false)
+        cuePlayer.waitForPendingPlayback()
+        XCTAssertEqual(playedCues.value, [.startListening, .interrupt, .stopListening])
+
+        // 4. shutdown() must NEVER play a stray voice cue on app termination.
+        session.startVoiceSession()
+        let startedBeforeShutdown = await waitUntil { state.isVoiceActive && state.statusText == "正在聆听…" }
+        XCTAssertTrue(startedBeforeShutdown)
+        cuePlayer.waitForPendingPlayback()
+        XCTAssertEqual(playedCues.value, [.startListening, .interrupt, .stopListening, .startListening])
+        session.shutdown()
+        cuePlayer.waitForPendingPlayback()
+        XCTAssertEqual(
+            playedCues.value,
+            [.startListening, .interrupt, .stopListening, .startListening],
+            "shutdown() must silence stop/interrupt cues so quitting never plays a stray chime"
+        )
+
+        // 5. Composer context menu toggle (`state.voiceCueSoundsEnabled`) syncs directly into session.voiceCuePlayer.
+        state.voiceCueSoundsEnabled = false
+        XCTAssertFalse(cuePlayer.isEnabled)
+        session.startVoiceSession()
+        let restarted = await waitUntil { state.isVoiceActive && state.statusText == "正在聆听…" }
+        XCTAssertTrue(restarted)
+        cuePlayer.waitForPendingPlayback()
+        XCTAssertEqual(
+            playedCues.value,
+            [.startListening, .interrupt, .stopListening, .startListening],
+            "Disabled voice cues must stay silent"
+        )
+        session.stopVoiceSession(triggerConsolidation: false)
+    }
+
+    @MainActor
+    func testStopAllCancelsActiveTaskEvenWhileMutedPlaysSingleCueAndMutedStopRestartUnmutesAudioEngine() async throws {
+        let (defaults, cleanup) = try makeIsolatedDefaults()
+        defer { cleanup() }
+
+        let playedCues = LockedBox<[VoiceCueKind]>([])
+        let cuePlayer = VoiceCueSoundPlayer(
+            config: EnvConfig(values: [:]),
+            userDefaults: defaults,
+            playbackHandler: { cue, _ in
+                playedCues.mutate { $0.append(cue) }
+                return true
+            }
+        )
+
+        let state = AppState(userDefaults: defaults)
+        let transport = VoiceCueSessionMockTransport()
+        let session = DesktopSession(
+            state: state,
+            realtime: transport,
+            voiceCuePlayer: cuePlayer,
+            telemetry: TelemetryLogger(enabledOverride: false),
+            environment: DesktopEnvironment(
+                micPermission: { true },
+                audioStart: {}
+            )
+        )
+        state.onStopAll = { [weak session] in
+            session?.stopAll(triggerConsolidation: false)
+        }
+
+        // 1. Muted -> Stop -> Start MUST explicitly reset audio.muted == false so PCM frames are never dropped silently.
+        session.startVoiceSession()
+        let started1 = await waitUntil { state.isVoiceActive && state.statusText == "正在聆听…" }
+        XCTAssertTrue(started1)
+        session.toggleMute()
+        XCTAssertTrue(state.isMuted)
+        XCTAssertTrue(session.audio.muted)
+
+        session.stopVoiceSession(triggerConsolidation: false)
+        XCTAssertFalse(state.isMuted)
+        XCTAssertFalse(session.audio.muted, "stopVoiceSession must reset AudioCaptureEngine muted state")
+
+        // Simulate stale muted AudioCaptureEngine right before restart as belt-and-suspenders check.
+        session.audio.setMuted(true)
+        session.startVoiceSession()
+        let started2 = await waitUntil { state.isVoiceActive && state.statusText == "正在聆听…" }
+        XCTAssertTrue(started2)
+        XCTAssertFalse(session.audio.muted, "startVoiceSession must explicitly unmute AudioCaptureEngine")
+
+        // 2. Active task + muted (even if phase were forced to .muted): clicking Status Pill Stop via stopAll()
+        //    MUST cancel the active command runner/turn, stop voice, return cleanly to Idle, and play AT MOST ONE cue (.interrupt).
+        cuePlayer.waitForPendingPlayback()
+        playedCues.mutate { $0.removeAll() }
+
+        session.submitTextPrompt("测试任务")
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("sleep 5000\n"))
+        let runnerStarted = await waitUntil { session.isCommandRunnerActive }
+        XCTAssertTrue(runnerStarted)
+
+        // Mute while active task is running; even if UI phase is mutated to .muted, stopAll() inspects real execution state.
+        session.toggleMute()
+        XCTAssertTrue(state.isMuted)
+        state.phase = .muted
+
+        NativeHUDInteraction.handleStopButtonTap(state: state)
+        cuePlayer.waitForPendingPlayback()
+
+        XCTAssertFalse(session.isCommandRunnerActive, "stopAll() must cancel active command runner even when muted")
+        XCTAssertFalse(state.isVoiceActive, "stopAll() must stop active voice capture")
+        XCTAssertFalse(state.isMuted)
+        XCTAssertFalse(session.audio.muted)
+        XCTAssertEqual(state.phase, .idle)
+        XCTAssertEqual(SkydiveHUDMode.resolve(for: state), .idleCapsule)
+        XCTAssertEqual(
+            playedCues.value,
+            [.interrupt],
+            "stopAll() cancelling an active task while voice is active must play exactly ONE cue (.interrupt)"
+        )
+
+        // 3. stopAll() during pure Listening (no active task) plays exactly ONE cue (.stopListening) and returns to Idle.
+        session.startVoiceSession()
+        let started3 = await waitUntil { state.isVoiceActive && state.statusText == "正在聆听…" }
+        XCTAssertTrue(started3)
+        cuePlayer.waitForPendingPlayback()
+        playedCues.mutate { $0.removeAll() }
+
+        NativeHUDInteraction.handleStopButtonTap(state: state)
+        cuePlayer.waitForPendingPlayback()
+        XCTAssertFalse(state.isVoiceActive)
+        XCTAssertEqual(state.phase, .idle)
+        XCTAssertEqual(playedCues.value, [.stopListening])
+    }
+
+    @MainActor
+    func testKeepFocusAfterSubmitReleasesFocusBeforeExternalOSKeyboardActions() async throws {
+        let (defaults, cleanup) = try makeIsolatedDefaults()
+        defer { cleanup() }
+
+        let state = AppState(userDefaults: defaults)
+        state.keepFocusAfterSubmit = true
+        state.isTextComposing = true
+
+        let releaseEvents = LockedBox<[String]>([])
+        state.onReleaseFocus = {
+            releaseEvents.mutate { $0.append("releaseFocus") }
+            state.isTextComposing = false
+        }
+
+        let env = DesktopEnvironment(
+            textAction: { text in
+                releaseEvents.mutate { $0.append("text:\(text)") }
+                return (ok: true, error: nil)
+            },
+            pressKeysAction: { key, _ in
+                releaseEvents.mutate { $0.append("press:\(key)") }
+                return true
+            },
+            symbolicShortcut: { name in
+                releaseEvents.mutate { $0.append("hotkey:\(name)") }
+                return (ok: true, detail: "ok")
+            }
+        )
+        let session = DesktopSession(
+            state: state,
+            realtime: VoiceCueSessionMockTransport(),
+            telemetry: TelemetryLogger(enabledOverride: false),
+            environment: env
+        )
+
+        // 1. External OS `text` command MUST invoke onReleaseFocus BEFORE typing keystrokes.
+        _ = try await session.executeSingleCommandForTesting(
+            SkydiveAppEvent.Command(kind: .text, text: "hello")
+        )
+        XCTAssertEqual(releaseEvents.value, ["releaseFocus", "text:hello"])
+        XCTAssertFalse(state.isTextComposing)
+
+        // 2. External OS `press` command with keepFocusAfterSubmit=true also releases focus first.
+        releaseEvents.mutate { $0.removeAll() }
+        state.isTextComposing = true
+        _ = try await session.executeSingleCommandForTesting(
+            SkydiveAppEvent.Command(kind: .press, keyToken: "return")
+        )
+        XCTAssertEqual(releaseEvents.value, ["releaseFocus", "press:return"])
+        XCTAssertFalse(state.isTextComposing)
+
+        // 3. External OS `hotkey` command also releases focus first.
+        releaseEvents.mutate { $0.removeAll() }
+        state.isTextComposing = true
+        _ = try await session.executeSingleCommandForTesting(
+            SkydiveAppEvent.Command(kind: .hotkey, hotkeyName: "spotlight")
+        )
+        XCTAssertEqual(releaseEvents.value, ["releaseFocus", "hotkey:spotlight"])
+        XCTAssertFalse(state.isTextComposing)
+
+        // 4. Keyboard `hold` releases focus when live focus predicate reports panel is key (even if isTextComposing is false).
+        releaseEvents.mutate { $0.removeAll() }
+        var simulatedPanelKey = true
+        state.isTextComposing = false
+        state.isComposerHoldingKeyboardFocus = { simulatedPanelKey }
+        state.onReleaseFocus = {
+            releaseEvents.mutate { $0.append("releaseFocus") }
+            state.isTextComposing = false
+            simulatedPanelKey = false
+        }
+        let holdSession = DesktopSession(
+            state: state,
+            realtime: VoiceCueSessionMockTransport(),
+            telemetry: TelemetryLogger(enabledOverride: false)
+        )
+        holdSession.executeCommandOverrideForTesting = { cmd in
+            releaseEvents.mutate { $0.append("hold:\(cmd.keyToken ?? "")") }
+            return DesktopInput.CompletedCommand(command: cmd, summary: "held")
+        }
+        _ = try await holdSession.executeSingleCommandForTesting(
+            SkydiveAppEvent.Command(kind: .hold, keyToken: "cmd")
+        )
+        XCTAssertEqual(releaseEvents.value, ["releaseFocus", "hold:cmd"])
+        XCTAssertFalse(simulatedPanelKey)
+
+        // 5. Multi-step sequence `hotkey spotlight -> text -> press enter` with keepFocusAfterSubmit=true
+        //    MUST release focus ONLY ONCE on step 1 and NEVER re-invoke onReleaseFocus on step 2 or 3
+        //    (otherwise Spotlight would lose focus before text/enter execute!).
+        releaseEvents.mutate { $0.removeAll() }
+        state.keepFocusAfterSubmit = true
+        state.isTextComposing = true
+        simulatedPanelKey = true
+        _ = try await session.executeSingleCommandForTesting(
+            SkydiveAppEvent.Command(kind: .hotkey, hotkeyName: "spotlight")
+        )
+        _ = try await session.executeSingleCommandForTesting(
+            SkydiveAppEvent.Command(kind: .text, text: "Calculator")
+        )
+        _ = try await session.executeSingleCommandForTesting(
+            SkydiveAppEvent.Command(kind: .press, keyToken: "return")
+        )
+        XCTAssertEqual(
+            releaseEvents.value,
+            ["releaseFocus", "hotkey:spotlight", "text:Calculator", "press:return"],
+            "onReleaseFocus must fire ONLY once while Composer holds focus, never stealing focus from Spotlight on steps 2 & 3"
+        )
     }
 }

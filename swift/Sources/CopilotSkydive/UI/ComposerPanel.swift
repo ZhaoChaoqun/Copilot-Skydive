@@ -29,23 +29,94 @@ private final class FloatingKeyPanel: NSPanel {
     }
 }
 
-/// Permanently click-through, non-activating companion panel for immediate `<200ms` live voice
-/// transcript & turn acknowledgement feedback anchored beneath the Composer orb without altering
-/// the orb panel's fixed geometry.
-private final class TranscriptFeedbackFloatingPanel: NSPanel {
+/// Permanently click-through, non-activating companion panel for the minimalist Liquid Glass
+/// status pill (`Listening` / `Muted` / concise real task phrase) anchored beneath the 6-petal Blossom.
+/// Surrounding transparent shadow padding and text label remain 100% click-through at WindowServer level.
+private final class BlossomStatusPillFloatingPanel: NSPanel {
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
 }
 
-/// Bridges imperative focus triggers from AppKit (`ComposerPanelController`) into SwiftUI `@FocusState`.
+/// Tight, zero-padding interactive companion panel hosting ONLY the visible circular Stop (and Unmute
+/// when Muted) buttons aligned pixel-for-pixel inside the trailing slot of `BlossomStatusPillFloatingPanel`.
+private final class BlossomStatusControlsFloatingPanel: NSPanel {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+}
+
+/// Custom `NSHostingView` enforcing strict circular hit-testing inside `BlossomStatusControlsFloatingPanel`
+/// so only the visible Stop / Unmute button circles ever receive pointer clicks.
+@MainActor
+private final class InteractiveControlHitTestHostingView<Content: View>: NSHostingView<Content> {
+    var currentMetrics: BlossomStatusPillLayout.Metrics?
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard let metrics = currentMetrics else { return nil }
+        let localPoint = convert(point, from: superview)
+        guard BlossomStatusPillLayout.isPointInInteractiveControl(localPoint, metrics: metrics) else {
+            return nil
+        }
+        return super.hitTest(point)
+    }
+}
+
+/// Bridges imperative focus triggers, one-shot submitted-text ink dissolve snapshots,
+/// active transition envelopes, and hidden-panel dormancy from AppKit (`ComposerPanelController`)
+/// into SwiftUI without polluting top-level `AppState`.
 @MainActor
 private final class ComposerFocusCoordinator: ObservableObject {
     @Published var focusTick: UInt64 = 0
+    @Published var submittedInkSnapshot: SubmittedInkSnapshot? = nil
+    @Published var activeTransitionEnvelope: ComposerTransitionEnvelope? = nil
+    @Published var isPanelHidden: Bool = false
     private(set) var lastFocusRequestAt: CFAbsoluteTime = 0
 
     func requestFocus() {
         lastFocusRequestAt = CFAbsoluteTimeGetCurrent()
         focusTick &+= 1
+    }
+
+    func triggerSubmittedInk(_ snapshot: SubmittedInkSnapshot) {
+        submittedInkSnapshot = snapshot
+    }
+
+    func clearSubmittedInk(id: UUID) {
+        if submittedInkSnapshot?.id == id {
+            submittedInkSnapshot = nil
+        }
+    }
+}
+
+/// Shared leaf observable synchronizing presentation and measured layout metrics across the
+/// click-through glass pill panel and the tight interactive controls panel.
+@MainActor
+private final class BlossomStatusPillCoordinator: ObservableObject {
+    @Published private(set) var presentation: BlossomStatusPillPresentation
+    @Published private(set) var metrics: BlossomStatusPillLayout.Metrics
+
+    init() {
+        let initial = BlossomStatusPillPresentation(
+            mode: .hidden,
+            label: "",
+            showsUnmuteButton: false,
+            showsStopButton: false,
+            unmuteHelpText: nil,
+            stopHelpText: ""
+        )
+        self.presentation = initial
+        self.metrics = BlossomStatusPillLayout.measure(for: initial)
+    }
+
+    func update(
+        presentation: BlossomStatusPillPresentation,
+        metrics: BlossomStatusPillLayout.Metrics
+    ) {
+        if self.presentation != presentation {
+            self.presentation = presentation
+        }
+        if self.metrics != metrics {
+            self.metrics = metrics
+        }
     }
 }
 
@@ -266,49 +337,53 @@ private final class HUDDragBridge {
     var onDragEnd: (() -> Void)?
 }
 
-// MARK: - Hybrid Liquid Glass Capsule + 2-State Scheme B1 Crystal Orb HUD Mode
+// MARK: - Unified Liquid Glass Capsule <-> 6-Petal Blossom HUD Mode
 
 public enum SkydiveHUDMode: Equatable, Sendable {
-    /// State A: Compact Liquid Glass input capsule (`Control computer` + mic) when voice is off/idle (0fps).
+    /// State A: Compact Liquid Glass input capsule (`Control computer` + mic) when voice is off/idle (0 FPS).
     case idleCapsule
-    /// State B: Focused inline text input capsule (`Control computer` / `Talk or type`) with crisp 2.1pt blue focus ring (0fps).
+    /// State B: Focused multi-line auto-growing composer capsule (`308–384pt x 44..4 lines`) with 2.1pt focus ring (0 FPS).
     case composing
-    /// State C: Floating Scheme B1 pure-alpha crystal orb (`skydive_listening.png`) with acoustic halo (or desaturated muted cue).
-    case listeningOrb
-    /// State D: Floating Scheme B1 rotating ribbon crystal orb (`skydive_responding.png`) while thinking/working/responding.
-    case workingOrb
+    /// State C: Floating 68pt 6-petal Metal Blossom in Listening (or frosted Muted) state.
+    case listeningBlossom
+    /// State D: Floating 68pt 6-petal Metal Blossom in Working/Thinking/Responding state.
+    case workingBlossom
 
-    /// Maps the HUD mode to the 2-state B1 crystal orb texture state, or `nil` when rendered as a Liquid Glass capsule.
-    public var orbState: SkydiveOrbState? {
+    /// Source-compatibility aliases for callers referencing the previous mode names.
+    public static let listeningOrb: SkydiveHUDMode = .listeningBlossom
+    public static let workingOrb: SkydiveHUDMode = .workingBlossom
+
+    /// True ONLY when rendered as the 6-petal Blossom (`blossomProgress == 1.0`).
+    public var isBlossomMode: Bool {
         switch self {
+        case .listeningBlossom, .workingBlossom:
+            return true
         case .idleCapsule, .composing:
-            return nil
-        case .listeningOrb:
-            return .listening
-        case .workingOrb:
-            return .working
+            return false
         }
     }
 
-    /// True ONLY when an active orb (`SkydiveOrbView`) is mounted; Idle and Composing run at 0fps with no `TimelineView`.
-    public var mountsOrbTimeline: Bool {
-        orbState != nil
+    /// Continuous morph target (`0.0` = capsule, `1.0` = 6-petal Blossom).
+    public var blossomProgress: CGFloat {
+        isBlossomMode ? 1.0 : 0.0
     }
 
     public static func resolve(
         phase: AgentPhase,
         isVoiceActive: Bool,
         isTextComposing: Bool,
-        hasDraft: Bool
+        hasDraft: Bool = false
     ) -> SkydiveHUDMode {
-        if isTextComposing || hasDraft {
+        // Preserved drafts intentionally do not trap the HUD in `.composing` once dismissed via `Esc`.
+        _ = hasDraft
+        if isTextComposing || phase == .composing {
             return .composing
         }
         switch phase {
         case .thinking, .working, .responding:
-            return .workingOrb
+            return .workingBlossom
         case .listening, .muted, .idle:
-            return isVoiceActive ? .listeningOrb : .idleCapsule
+            return isVoiceActive ? .listeningBlossom : .idleCapsule
         case .composing:
             return .composing
         }
@@ -316,43 +391,170 @@ public enum SkydiveHUDMode: Equatable, Sendable {
 
     @MainActor
     public static func resolve(for state: AppState) -> SkydiveHUDMode {
-        let hasDraft = !state.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        return resolve(
+        resolve(
             phase: state.phase,
             isVoiceActive: state.isVoiceActive,
-            isTextComposing: state.isTextComposing,
-            hasDraft: hasDraft
+            isTextComposing: state.isTextComposing
         )
     }
 
-    /// Returns `true` when the active orb should render the distinct Muted visual cue
-    /// (voice active + muted while in `.listeningOrb`, never while `.workingOrb` or capsule modes).
-    public static func isMutedOrb(
+    /// Returns `true` when the active 6-petal Blossom should render the calm frosted Muted state
+    /// (voice active + muted while in `.listeningBlossom`, never while `.workingBlossom` or capsule modes).
+    public static func isMutedBlossom(
         mode: SkydiveHUDMode,
         phase: AgentPhase,
         isMuted: Bool
     ) -> Bool {
-        mode == .listeningOrb && (isMuted || phase == .muted)
+        mode == .listeningBlossom && (isMuted || phase == .muted)
     }
 
     @MainActor
-    public static func isMutedOrb(for state: AppState) -> Bool {
+    public static func isMutedBlossom(for state: AppState) -> Bool {
         let mode = resolve(for: state)
-        return isMutedOrb(mode: mode, phase: state.phase, isMuted: state.isMuted)
+        return isMutedBlossom(mode: mode, phase: state.phase, isMuted: state.isMuted)
     }
 }
 
-// MARK: - ComposerPanelController (Top-Center Anchored Hybrid Capsule + B1 Crystal Orb HUD)
+/// Symmetric per-axis maximum envelope locking both `NSPanel` and `BlossomSurfaceView` bounds
+/// across any Capsule (`248–384 × 44+`) <-> 6-Petal Blossom (`68 × 68`) transition (and during
+/// `SubmittedInkOverlay` dissolve) so neither axis shrinks early, `fitScale` stays `1.0`, and
+/// submitted ink text renders at full caption width instead of being crushed to `8pt`.
+public struct ComposerTransitionEnvelope: Equatable, Sendable {
+    public let contentSize: CGSize
+    public let panelSize: CGSize
+    public let blossomViewportSize: CGSize
+
+    public static func resolve(
+        from previousContentSize: CGSize,
+        to targetContentSize: CGSize,
+        padX: CGFloat = ComposerPanelController.Metrics.padX,
+        padTop: CGFloat = ComposerPanelController.Metrics.padTop,
+        padBottom: CGFloat = ComposerPanelController.Metrics.padBottom
+    ) -> ComposerTransitionEnvelope {
+        let envW = max(previousContentSize.width, targetContentSize.width)
+        let envH = max(previousContentSize.height, targetContentSize.height)
+        let content = CGSize(width: envW, height: envH)
+        let panel = CGSize(width: envW + padX * 2, height: envH + padTop + padBottom)
+        let blossomViewport = CGSize(
+            width: min(panel.width, envW + 24),
+            height: min(panel.height, envH + 24)
+        )
+        return ComposerTransitionEnvelope(
+            contentSize: content,
+            panelSize: panel,
+            blossomViewportSize: blossomViewport
+        )
+    }
+}
+
+/// Pure, unit-testable builder translating Composer HUD state into `BlossomSurfaceState`
+/// while strictly enforcing TRUE 0 FPS in Idle, Composing, Muted, Silent, and Hidden states.
+public enum ComposerBlossomStateBuilder {
+    public static func resolve(
+        mode: SkydiveHUDMode,
+        isMuted: Bool,
+        isHovering: Bool,
+        isPressed: Bool,
+        isVoiceDormant: Bool,
+        isCapsuleDormant: Bool,
+        isPanelHidden: Bool = false,
+        capsuleSize: CGSize,
+        blossomDiameter: CGFloat = ComposerPanelController.Metrics.orbCoreDiameter,
+        voiceLevel: Float,
+        reduceMotion: Bool,
+        isDarkAppearance: Bool
+    ) -> BlossomSurfaceState {
+        if isPanelHidden {
+            return BlossomSurfaceState(
+                blossomProgress: mode.blossomProgress,
+                capsuleSize: capsuleSize,
+                blossomDiameter: blossomDiameter,
+                voiceLevel: 0.0,
+                isVoiceActive: false,
+                isWorking: false,
+                isMuted: false,
+                isHovering: false,
+                isPressed: false,
+                isDormant: true,
+                reduceMotion: reduceMotion,
+                isDarkAppearance: isDarkAppearance
+            )
+        }
+        switch mode {
+        case .idleCapsule, .composing:
+            // Negative-latch `isCapsuleDormant`: starts `true` on cold idle launch (0 FPS from frame 0),
+            // flips to `false` while in Blossom so frame 0 of `Blossom -> Capsule` runs smoothly at 120fps
+            // with zero snap, then re-arms to `true` once settled (~280ms) to guarantee TRUE 0 FPS.
+            let dormant = reduceMotion || isCapsuleDormant
+            return BlossomSurfaceState(
+                blossomProgress: 0.0,
+                capsuleSize: capsuleSize,
+                blossomDiameter: blossomDiameter,
+                voiceLevel: 0.0,
+                isVoiceActive: false,
+                isWorking: false,
+                isMuted: false,
+                isHovering: false,
+                isPressed: false,
+                isDormant: dormant,
+                reduceMotion: reduceMotion,
+                isDarkAppearance: isDarkAppearance
+            )
+
+        case .listeningBlossom:
+            // Silent or dormant listening stays visually vibrant cyan while pausing automatically at 0 FPS
+            // whenever `voiceLevel <= BlossomAcousticEngine.noiseFloor` (0.004).
+            let effectiveVoiceLevel: Float = (isMuted || (isVoiceDormant && voiceLevel <= BlossomAcousticEngine.noiseFloor))
+                ? 0.0
+                : voiceLevel
+            return BlossomSurfaceState(
+                blossomProgress: 1.0,
+                capsuleSize: capsuleSize,
+                blossomDiameter: blossomDiameter,
+                voiceLevel: effectiveVoiceLevel,
+                isVoiceActive: true,
+                isWorking: false,
+                isMuted: isMuted,
+                isHovering: isHovering,
+                isPressed: isPressed,
+                isDormant: false,
+                reduceMotion: reduceMotion,
+                isDarkAppearance: isDarkAppearance
+            )
+
+        case .workingBlossom:
+            return BlossomSurfaceState(
+                blossomProgress: 1.0,
+                capsuleSize: capsuleSize,
+                blossomDiameter: blossomDiameter,
+                voiceLevel: isMuted ? 0.0 : voiceLevel,
+                isVoiceActive: false,
+                isWorking: true,
+                isMuted: false,
+                isHovering: isHovering,
+                isPressed: isPressed,
+                isDormant: false,
+                reduceMotion: reduceMotion,
+                isDarkAppearance: isDarkAppearance
+            )
+        }
+    }
+}
+
+// MARK: - ComposerPanelController (Top-Center Anchored Capsule <-> 6-Petal Blossom HUD)
 
 @MainActor
 public final class ComposerPanelController {
     private let state: AppState
     private let focusCoordinator = ComposerFocusCoordinator()
     private let hoverCoordinator = HUDHoverCoordinator()
+    private let statusPillCoordinator = BlossomStatusPillCoordinator()
     private let dragBridge = HUDDragBridge()
     private let panel: FloatingKeyPanel
     private let hostingView: NSHostingView<ComposerRootView>
-    private let transcriptFeedbackPanel: TranscriptFeedbackFloatingPanel
+    private let statusPillPanel: BlossomStatusPillFloatingPanel
+    private let statusControlsPanel: BlossomStatusControlsFloatingPanel
+    private let statusControlsHostingView: InteractiveControlHitTestHostingView<BlossomStatusControlsRootView>
     private var cancellables = Set<AnyCancellable>()
     private var hasPositionedOnce = false
     private var anchorTopCenter: NSPoint = .zero
@@ -360,11 +562,19 @@ public final class ComposerPanelController {
     private var programmaticAnimationCount = 0
     private var frameTransitionGeneration: UInt64 = 0
     private var lastTargetPanelFrame: NSRect?
+    private var lastLayoutMode: SkydiveHUDMode
+    private var lastTargetContentSize: CGSize
+    private var liveComposingLayoutOverride: GrowingComposerLayout?
     private var reconcileTask: Task<Void, Never>?
+    private var transitionEnvelopeTask: Task<Void, Never>?
+    internal var reduceMotionProvider: () -> Bool = {
+        NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    }
+    internal static let transitionEnvelopeDurationNs: UInt64 = 290_000_000
 
     private struct DraftLayoutBucket: Equatable {
         let width: CGFloat
-        let hasDraft: Bool
+        let height: CGFloat
     }
 
     private struct PanelLayoutSnapshot: Equatable {
@@ -372,11 +582,11 @@ public final class ComposerPanelController {
         let isVoiceActive: Bool
         let isTextComposing: Bool
         let composingWidth: CGFloat
-        let hasDraft: Bool
+        let composingHeight: CGFloat
         let hasError: Bool
     }
 
-    /// Hybrid Capsule + 2-State Scheme B1 Crystal Orb layout metrics with symmetric 24pt halo/shadow padding.
+    /// Unified Capsule <-> 6-Petal Blossom layout metrics with symmetric 24pt shadow/AA-skirt padding.
     public enum Metrics {
         public static let padX: CGFloat = 24
         public static let padTop: CGFloat = 24
@@ -387,12 +597,13 @@ public final class ComposerPanelController {
         public static let idleCapsuleWidth: CGFloat = 248
         public static let capsuleHeight: CGFloat = 44
 
-        // State B: Focused inline text composer (`308 / 346 / 384 x 44pt`)
-        public static let composingMinWidth: CGFloat = 308
-        public static let composingMidWidth: CGFloat = 346
-        public static let composingMaxWidth: CGFloat = 384
+        // State B: Multi-line auto-growing text composer (`308..384pt x 44..4 lines`)
+        public static let composingMinWidth: CGFloat = GrowingComposerMetrics.defaultMinWidth
+        public static let composingMaxWidth: CGFloat = GrowingComposerMetrics.defaultMaxWidth
+        public static let composingMaxLines: Int = GrowingComposerMetrics.defaultMaxLines
+        public static let composingChromeHorizontalInset: CGFloat = GrowingComposerMetrics.defaultChromeHorizontalInset
 
-        // State C & D: `68pt` Scheme B1 pure-alpha RGBA PNG crystal orb (`skydive_listening.png` / `skydive_responding.png`)
+        // State C & D: `68pt` continuous 6-petal Metal Blossom
         public static let orbCoreDiameter: CGFloat = 68
 
         // Temporary downward error micro-pill (shown ONLY when `lastError` is non-empty)
@@ -403,13 +614,6 @@ public final class ComposerPanelController {
         // Corner dismiss button sizes
         public static let capsuleCloseDiameter: CGFloat = 20
         public static let orbCloseDiameter: CGFloat = 18
-
-        // Companion permanently click-through live transcript / acknowledge HUD pill (fixed frame = zero jitter)
-        public static let transcriptPillMaxWidth: CGFloat = 320
-        public static let transcriptPillHeight: CGFloat = 30
-        public static let transcriptPanelPadX: CGFloat = 16
-        public static let transcriptPanelPadY: CGFloat = 10
-        public static let transcriptGapBelowHUD: CGFloat = 6
     }
 
     internal var panelFrame: NSRect { panel.frame }
@@ -420,8 +624,29 @@ public final class ComposerPanelController {
     internal var panelAcceptsMouseMovedEvents: Bool { panel.acceptsMouseMovedEvents }
     internal var panelCanBecomeKey: Bool { panel.canBecomeKey }
     internal var isHoveringControls: Bool { hoverCoordinator.isHovering }
-    internal var transcriptFeedbackPanelForTesting: NSPanel { transcriptFeedbackPanel }
-    internal var isTranscriptFeedbackVisibleForTesting: Bool { transcriptFeedbackPanel.isVisible }
+    internal var statusPillPanelForTesting: NSPanel { statusPillPanel }
+    internal var statusControlsPanelForTesting: NSPanel { statusControlsPanel }
+    internal var isStatusPillVisibleForTesting: Bool { statusPillPanel.isVisible }
+    internal var isStatusControlsVisibleForTesting: Bool { statusControlsPanel.isVisible }
+    internal var currentStatusPillPresentationForTesting: BlossomStatusPillPresentation {
+        statusPillCoordinator.presentation
+    }
+    internal var currentStatusPillMetricsForTesting: BlossomStatusPillLayout.Metrics {
+        statusPillCoordinator.metrics
+    }
+    internal var latestSubmittedInkSnapshotForTesting: SubmittedInkSnapshot? {
+        focusCoordinator.submittedInkSnapshot
+    }
+    internal var activeTransitionEnvelopeForTesting: ComposerTransitionEnvelope? {
+        focusCoordinator.activeTransitionEnvelope
+    }
+    internal var isBlossomDisplayLinkPausedForTesting: Bool {
+        findBlossomHostView(in: hostingView)?.isDisplayLinkPaused ?? true
+    }
+
+    internal func hitTestStatusControlsForTesting(localPoint: CGPoint) -> NSView? {
+        statusControlsHostingView.hitTest(localPoint)
+    }
 
     internal func setHoveringForTesting(_ hovering: Bool) {
         hoverCoordinator.setHoveringImmediately(hovering)
@@ -432,10 +657,19 @@ public final class ComposerPanelController {
         handleEscape()
     }
 
+    internal func applyLiveComposingLayoutForTesting(_ layout: GrowingComposerLayout) {
+        handleLiveComposingLayoutChange(layout)
+    }
+
     public init(state: AppState) {
         self.state = state
 
         let initialSize = Self.panelSize(for: state, isHovering: false)
+        self.lastLayoutMode = SkydiveHUDMode.resolve(for: state)
+        self.lastTargetContentSize = CGSize(
+            width: max(1, initialSize.width - Metrics.padX * 2),
+            height: max(1, initialSize.height - Metrics.padTop - Metrics.padBottom)
+        )
         let panel = FloatingKeyPanel(
             contentRect: NSRect(origin: .zero, size: initialSize),
             styleMask: [.borderless, .nonactivatingPanel],
@@ -457,12 +691,18 @@ public final class ComposerPanelController {
         applyOverlaySharingType(to: panel)
 
         var beginComposingBridge: (() -> Void)? = nil
+        var escapeComposingBridge: (() -> Void)? = nil
+        var liveLayoutBridge: ((GrowingComposerLayout) -> Void)? = nil
+        var flushLiveEditorBridge: (() -> String?)? = nil
         let rootView = ComposerRootView(
             state: state,
             focusCoordinator: focusCoordinator,
             hoverCoordinator: hoverCoordinator,
             dragBridge: dragBridge,
             onBeginComposing: { beginComposingBridge?() },
+            onEscapeComposing: { escapeComposingBridge?() },
+            onLiveComposingLayoutChange: { liveLayoutBridge?($0) },
+            onFlushLiveEditorText: { flushLiveEditorBridge?() },
             padX: Metrics.padX,
             padTop: Metrics.padTop,
             padBottom: Metrics.padBottom
@@ -478,37 +718,83 @@ public final class ComposerPanelController {
         self.panel = panel
         self.hostingView = hostingView
 
-        let feedbackSize = Self.transcriptFeedbackPanelSize()
-        let feedbackPanel = TranscriptFeedbackFloatingPanel(
-            contentRect: NSRect(origin: .zero, size: feedbackSize),
+        // 1. Permanently click-through glass status pill panel beneath the 6-petal Blossom.
+        let statusPillSize = BlossomStatusPillLayout.pillPanelSize()
+        let statusPanel = BlossomStatusPillFloatingPanel(
+            contentRect: NSRect(origin: .zero, size: statusPillSize),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
         )
-        feedbackPanel.appearance = nil
-        feedbackPanel.isOpaque = false
-        feedbackPanel.backgroundColor = .clear
-        feedbackPanel.hasShadow = false
-        feedbackPanel.level = .floating
-        feedbackPanel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        feedbackPanel.ignoresMouseEvents = true
-        feedbackPanel.acceptsMouseMovedEvents = false
-        feedbackPanel.isMovableByWindowBackground = false
-        feedbackPanel.hidesOnDeactivate = false
-        feedbackPanel.isReleasedWhenClosed = false
-        feedbackPanel.animationBehavior = .none
-        applyOverlaySharingType(to: feedbackPanel)
+        statusPanel.appearance = nil
+        statusPanel.isOpaque = false
+        statusPanel.backgroundColor = .clear
+        statusPanel.hasShadow = false
+        statusPanel.level = .floating
+        statusPanel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        statusPanel.ignoresMouseEvents = true
+        statusPanel.acceptsMouseMovedEvents = false
+        statusPanel.isMovableByWindowBackground = false
+        statusPanel.hidesOnDeactivate = false
+        statusPanel.isReleasedWhenClosed = false
+        statusPanel.animationBehavior = .none
+        applyOverlaySharingType(to: statusPanel)
 
-        let feedbackHosting = NSHostingView(
-            rootView: TranscriptFeedbackPillRootView(model: state.transcriptFeedback)
+        let statusHosting = NSHostingView(
+            rootView: BlossomStatusPillRootView(coordinator: statusPillCoordinator)
         )
-        feedbackHosting.sizingOptions = []
-        feedbackHosting.wantsLayer = true
-        feedbackHosting.layer?.backgroundColor = NSColor.clear.cgColor
-        feedbackHosting.frame = NSRect(origin: .zero, size: feedbackSize)
-        feedbackHosting.autoresizingMask = [.width, .height]
-        feedbackPanel.contentView = feedbackHosting
-        self.transcriptFeedbackPanel = feedbackPanel
+        statusHosting.sizingOptions = []
+        statusHosting.wantsLayer = true
+        statusHosting.layer?.backgroundColor = NSColor.clear.cgColor
+        statusHosting.frame = NSRect(origin: .zero, size: statusPillSize)
+        statusHosting.autoresizingMask = [.width, .height]
+        statusPanel.contentView = statusHosting
+        self.statusPillPanel = statusPanel
+
+        // 2. Tight zero-padding interactive controls panel hosting ONLY Stop (and Unmute when Muted).
+        let initialControlsSize = statusPillCoordinator.metrics.controlsSize
+        let controlsPanel = BlossomStatusControlsFloatingPanel(
+            contentRect: NSRect(origin: .zero, size: initialControlsSize),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        controlsPanel.appearance = nil
+        controlsPanel.isOpaque = false
+        controlsPanel.backgroundColor = .clear
+        controlsPanel.hasShadow = false
+        controlsPanel.level = .floating
+        controlsPanel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        controlsPanel.ignoresMouseEvents = false
+        controlsPanel.acceptsMouseMovedEvents = true
+        controlsPanel.isMovableByWindowBackground = false
+        controlsPanel.hidesOnDeactivate = false
+        controlsPanel.isReleasedWhenClosed = false
+        controlsPanel.animationBehavior = .none
+        applyOverlaySharingType(to: controlsPanel)
+
+        let controlsHosting = InteractiveControlHitTestHostingView(
+            rootView: BlossomStatusControlsRootView(
+                coordinator: statusPillCoordinator,
+                onUnmute: { [weak state] in
+                    guard let state else { return }
+                    NativeHUDInteraction.handleUnmuteButtonTap(state: state)
+                },
+                onStop: { [weak state] in
+                    guard let state else { return }
+                    NativeHUDInteraction.handleStopButtonTap(state: state)
+                }
+            )
+        )
+        controlsHosting.sizingOptions = []
+        controlsHosting.wantsLayer = true
+        controlsHosting.layer?.backgroundColor = NSColor.clear.cgColor
+        controlsHosting.frame = NSRect(origin: .zero, size: initialControlsSize)
+        controlsHosting.autoresizingMask = [.width, .height]
+        controlsHosting.currentMetrics = statusPillCoordinator.metrics
+        controlsPanel.contentView = controlsHosting
+        self.statusControlsPanel = controlsPanel
+        self.statusControlsHostingView = controlsHosting
 
         beginComposingBridge = { [weak self] in
             guard let self else { return }
@@ -517,6 +803,24 @@ public final class ComposerPanelController {
             } else {
                 self.focusTextInput()
             }
+        }
+        escapeComposingBridge = { [weak self] in
+            self?.handleEscape()
+        }
+        liveLayoutBridge = { [weak self] layout in
+            self?.handleLiveComposingLayoutChange(layout)
+        }
+        flushLiveEditorBridge = { [weak self] in
+            self?.flushLiveComposerEditorText()
+        }
+
+        let previousSubmittedInk = state.onSubmittedInk
+        state.onSubmittedInk = { [weak focusCoordinator] snapshot in
+            focusCoordinator?.triggerSubmittedInk(snapshot)
+            previousSubmittedInk?(snapshot)
+        }
+        state.isComposerHoldingKeyboardFocus = { [weak panel] in
+            panel?.isKeyWindow ?? false
         }
 
         dragBridge.originProvider = { [weak self] in
@@ -540,6 +844,7 @@ public final class ComposerPanelController {
     }
 
     public func show() {
+        focusCoordinator.isPanelHidden = false
         repositionToActiveScreenIfNeeded(animated: false)
         applyOverlaySharingType(to: panel)
         if state.isTextComposing {
@@ -555,12 +860,18 @@ public final class ComposerPanelController {
     public var isPanelVisible: Bool { panel.isVisible }
 
     public func hide() {
+        transitionEnvelopeTask?.cancel()
+        transitionEnvelopeTask = nil
+        focusCoordinator.activeTransitionEnvelope = nil
+        focusCoordinator.isPanelHidden = true
         hoverCoordinator.reset()
+        liveComposingLayoutOverride = nil
         if state.isTextComposing {
             releaseFocusAndRestoreExternalApp()
         } else {
             panel.allowsKeyFocus = false
         }
+        findBlossomHostView(in: hostingView)?.stop()
         panel.orderOut(nil)
         syncComposerScreenRect(for: panel.frame, visible: false)
     }
@@ -576,6 +887,7 @@ public final class ComposerPanelController {
     public func focusTextInput() {
         // Record the external frontmost app BEFORE activating CopilotSkydive for text input.
         ExternalAppTracker.shared.captureFrontmostIfExternal()
+        focusCoordinator.isPanelHidden = false
         hoverCoordinator.reset()
         state.isExpanded = true
         state.isTextComposing = true
@@ -591,9 +903,31 @@ public final class ComposerPanelController {
         syncComposerScreenRect(for: panel.frame, visible: true)
     }
 
+    private func flushLiveComposerEditorText() -> String? {
+        guard let textView = panel.firstResponder as? GrowingComposerTextView else {
+            return nil
+        }
+        if textView.hasMarkedText() {
+            textView.unmarkText()
+        }
+        return textView.string
+    }
+
+    private func findBlossomHostView(in root: NSView?) -> BlossomHostView? {
+        guard let root else { return nil }
+        if let host = root as? BlossomHostView { return host }
+        for subview in root.subviews {
+            if let found = findBlossomHostView(in: subview) {
+                return found
+            }
+        }
+        return nil
+    }
+
     /// Drops Composer key focus cleanly while keeping the floating HUD visible, and reactivates
     /// the previously active external application so subsequent screenshots target it.
     public func releaseFocusAndRestoreExternalApp() {
+        liveComposingLayoutOverride = nil
         if state.isTextComposing {
             state.isTextComposing = false
         }
@@ -606,12 +940,27 @@ public final class ComposerPanelController {
         ExternalAppTracker.shared.reactivateLastExternalApp()
     }
 
-    /// Dynamic width of State B (`composing`) scaling cleanly across `308 -> 346 -> 384pt`.
+    /// Exact CoreText/NSLayoutManager layout for State B (`composing`), scaling width across `308...384pt`
+    /// and height from `44pt` up to 4 lines before switching to smooth internal vertical scrolling.
+    nonisolated public static func composingLayout(for draftText: String) -> GrowingComposerLayout {
+        GrowingComposerMetrics.computeLayout(
+            text: draftText,
+            minWidth: Metrics.composingMinWidth,
+            maxWidth: Metrics.composingMaxWidth,
+            singleLineHeight: Metrics.capsuleHeight,
+            maxLines: Metrics.composingMaxLines,
+            chromeHorizontalInset: Metrics.composingChromeHorizontalInset
+        )
+    }
+
+    /// Real glyph-measured width of State B (`composing`), scaling continuously across `308...384pt`.
     nonisolated public static func composingWidth(for draftText: String) -> CGFloat {
-        let count = draftText.count
-        if count > 26 { return Metrics.composingMaxWidth }
-        if count > 14 { return Metrics.composingMidWidth }
-        return Metrics.composingMinWidth
+        composingLayout(for: draftText).width
+    }
+
+    /// Real glyph-measured height of State B (`composing`), growing from `44pt` up to 4 lines.
+    nonisolated public static func composingHeight(for draftText: String) -> CGFloat {
+        composingLayout(for: draftText).height
     }
 
     nonisolated public static func computeAnchoredFrame(
@@ -692,10 +1041,8 @@ public final class ComposerPanelController {
         let pComposing = state.$isTextComposing.removeDuplicates()
         let pDraft = state.$composerText
             .map { text -> DraftLayoutBucket in
-                DraftLayoutBucket(
-                    width: Self.composingWidth(for: text),
-                    hasDraft: !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                )
+                let layout = Self.composingLayout(for: text)
+                return DraftLayoutBucket(width: layout.width, height: layout.height)
             }
             .removeDuplicates()
         let pError = state.$lastError
@@ -710,7 +1057,7 @@ public final class ComposerPanelController {
                     isVoiceActive: tuple.1,
                     isTextComposing: tuple.2,
                     composingWidth: tuple.3.width,
-                    hasDraft: tuple.3.hasDraft,
+                    composingHeight: tuple.3.height,
                     hasError: hasError
                 )
             }
@@ -725,6 +1072,33 @@ public final class ComposerPanelController {
                     Task { @MainActor [weak self] in
                         self?.handleLayoutSnapshotChange(snapshot)
                     }
+                }
+            }
+            .store(in: &cancellables)
+
+        // Sync minimalist status pill + Stop/Unmute controls whenever voice, mute, phase, hotkey, error, or task title changes.
+        Publishers.CombineLatest4(
+            state.$phase.removeDuplicates(),
+            state.$isVoiceActive.removeDuplicates(),
+            state.$isMuted.removeDuplicates(),
+            state.$isTextComposing.removeDuplicates()
+        )
+        .combineLatest(
+            state.$lastError.removeDuplicates(),
+            state.$voiceHotkeyLabel.removeDuplicates()
+        )
+        .dropFirst()
+        .sink { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.syncStatusPillPanels()
+            }
+        }
+        .store(in: &cancellables)
+
+        state.blossomStatus.objectWillChange
+            .sink { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.syncStatusPillPanels()
                 }
             }
             .store(in: &cancellables)
@@ -751,13 +1125,41 @@ public final class ComposerPanelController {
             }
             .store(in: &cancellables)
 
-        state.transcriptFeedback.objectWillChange
+        NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification, object: panel)
             .sink { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    self?.syncTranscriptFeedbackPanel()
+                    self?.handlePanelDidResignKey()
                 }
             }
             .store(in: &cancellables)
+    }
+
+    private func handlePanelDidResignKey() {
+        let recentlyRequestedFocus = (CFAbsoluteTimeGetCurrent() - focusCoordinator.lastFocusRequestAt) < 0.15
+        guard !recentlyRequestedFocus, state.isTextComposing else { return }
+        // Preserve typed draft when user clicks away to another app without stealing focus back.
+        liveComposingLayoutOverride = nil
+        state.isTextComposing = false
+        if state.phase == .composing {
+            state.phase = state.isVoiceActive ? (state.isMuted ? .muted : .listening) : .idle
+        }
+        panel.allowsKeyFocus = false
+    }
+
+    private func handleLiveComposingLayoutChange(_ layout: GrowingComposerLayout) {
+        guard state.isTextComposing || state.phase == .composing else { return }
+        guard liveComposingLayoutOverride != layout else { return }
+        liveComposingLayoutOverride = layout
+        let hasError = !(state.lastError ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let snapshot = PanelLayoutSnapshot(
+            phase: state.phase,
+            isVoiceActive: state.isVoiceActive,
+            isTextComposing: state.isTextComposing,
+            composingWidth: layout.width,
+            composingHeight: layout.height,
+            hasError: hasError
+        )
+        handleLayoutSnapshotChange(snapshot)
     }
 
     private func handleLayoutSnapshotChange(_ snapshot: PanelLayoutSnapshot) {
@@ -766,32 +1168,95 @@ public final class ComposerPanelController {
                 hoverCoordinator.reset()
             }
         } else {
+            liveComposingLayoutOverride = nil
             panel.allowsKeyFocus = false
         }
 
+        let newMode = SkydiveHUDMode.resolve(
+            phase: snapshot.phase,
+            isVoiceActive: snapshot.isVoiceActive,
+            isTextComposing: snapshot.isTextComposing
+        )
         let targetSize = Self.panelSize(
             phase: snapshot.phase,
             isVoiceActive: snapshot.isVoiceActive,
             isTextComposing: snapshot.isTextComposing,
             composingWidth: snapshot.composingWidth,
-            hasDraft: snapshot.hasDraft,
+            composingHeight: snapshot.composingHeight,
             hasError: snapshot.hasError
         )
+        let targetContentSize = CGSize(
+            width: max(1, targetSize.width - Metrics.padX * 2),
+            height: max(1, targetSize.height - Metrics.padTop - Metrics.padBottom)
+        )
 
+        let previousMode = lastLayoutMode
+        let previousContentSize = lastTargetContentSize
+        lastLayoutMode = newMode
+        lastTargetContentSize = targetContentSize
+
+        let reduceMotion = reduceMotionProvider()
+        let isBlossomTransition = (previousMode.isBlossomMode != newMode.isBlossomMode)
+        let activeInkWidth = focusCoordinator.submittedInkSnapshot?.sourceWidth
+        let needsInkEnvelope = (activeInkWidth != nil && targetContentSize.width < (activeInkWidth ?? 0) - 0.5)
+
+        var didApplyEnvelopeSynchronously = false
         var didExpandSynchronously = false
-        if hasPositionedOnce {
-            let current = panel.frame
-            let isExpanding = targetSize.width > current.width + 0.5
-                || targetSize.height > current.height + 0.5
-            if isExpanding {
-                let visible = (panel.screen ?? NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
-                let targetFrame = Self.computeAnchoredFrame(
-                    anchorTopCenter: anchorTopCenter,
-                    size: targetSize,
-                    visibleFrame: visible
-                )
-                applyPanelFrame(targetFrame, animated: false)
-                didExpandSynchronously = true
+
+        if hasPositionedOnce && panel.isVisible && !reduceMotion && (isBlossomTransition || needsInkEnvelope) {
+            let currentEnvelopeContent = focusCoordinator.activeTransitionEnvelope?.contentSize ?? .zero
+            let envelopePrevSize = CGSize(
+                width: max(previousContentSize.width, max(activeInkWidth ?? 0, currentEnvelopeContent.width)),
+                height: max(previousContentSize.height, currentEnvelopeContent.height)
+            )
+            let envelope = ComposerTransitionEnvelope.resolve(
+                from: envelopePrevSize,
+                to: targetContentSize
+            )
+            focusCoordinator.activeTransitionEnvelope = envelope
+            let visible = (panel.screen ?? NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
+            let envelopeFrame = Self.computeAnchoredFrame(
+                anchorTopCenter: anchorTopCenter,
+                size: envelope.panelSize,
+                visibleFrame: visible
+            )
+            applyPanelFrame(envelopeFrame, animated: false)
+            didApplyEnvelopeSynchronously = true
+
+            transitionEnvelopeTask?.cancel()
+            transitionEnvelopeTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: Self.transitionEnvelopeDurationNs)
+                guard let self, !Task.isCancelled else { return }
+                self.focusCoordinator.activeTransitionEnvelope = nil
+                self.resizePanelToFit(animated: false)
+            }
+        } else {
+            if let activeEnvelope = focusCoordinator.activeTransitionEnvelope {
+                let mustCancelEnvelope = reduceMotion
+                    || !panel.isVisible
+                    || newMode == .composing
+                    || targetContentSize.width > activeEnvelope.contentSize.width + 0.5
+                    || targetContentSize.height > activeEnvelope.contentSize.height + 0.5
+                if mustCancelEnvelope {
+                    transitionEnvelopeTask?.cancel()
+                    transitionEnvelopeTask = nil
+                    focusCoordinator.activeTransitionEnvelope = nil
+                }
+            }
+            if hasPositionedOnce && focusCoordinator.activeTransitionEnvelope == nil {
+                let current = panel.frame
+                let isExpanding = targetSize.width > current.width + 0.5
+                    || targetSize.height > current.height + 0.5
+                if isExpanding || reduceMotion {
+                    let visible = (panel.screen ?? NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
+                    let targetFrame = Self.computeAnchoredFrame(
+                        anchorTopCenter: anchorTopCenter,
+                        size: targetSize,
+                        visibleFrame: visible
+                    )
+                    applyPanelFrame(targetFrame, animated: false)
+                    didExpandSynchronously = true
+                }
             }
         }
 
@@ -805,13 +1270,14 @@ public final class ComposerPanelController {
             } else {
                 self.panel.allowsKeyFocus = false
             }
-            self.resizePanelToFit(animated: true)
-            if didExpandSynchronously {
+            self.resizePanelToFit(animated: !didApplyEnvelopeSynchronously)
+            if didExpandSynchronously || didApplyEnvelopeSynchronously {
                 self.syncHostingViewFrame(to: self.panel.frame.size)
                 self.panel.invalidateShadow()
             } else {
                 self.reconcileHostingViewFrameIfNeeded()
             }
+            self.syncStatusPillPanels()
         }
     }
 
@@ -866,54 +1332,30 @@ public final class ComposerPanelController {
         return CGRect(x: appKitMinX, y: cgY, width: contentW, height: contentH)
     }
 
-    nonisolated public static func transcriptFeedbackPanelSize() -> CGSize {
-        CGSize(
-            width: Metrics.transcriptPillMaxWidth + Metrics.transcriptPanelPadX * 2,
-            height: Metrics.transcriptPillHeight + Metrics.transcriptPanelPadY * 2
-        )
-    }
-
-    /// Computes the fixed-size AppKit screen rect for the click-through companion transcript/acknowledge pill
-    /// centered cleanly beneath `composerPanelFrame` without resizing the main orb panel.
-    nonisolated public static func transcriptFeedbackFrame(
-        forComposerPanelFrame composerFrame: CGRect,
-        visibleFrame: CGRect?
-    ) -> CGRect {
-        let size = transcriptFeedbackPanelSize()
-        var originX = round(composerFrame.midX - size.width * 0.5)
-        // Align visible pill top `transcriptGapBelowHUD` pt beneath the visible orb/capsule bottom edge.
-        let visibleHUDBottomY = composerFrame.minY + Metrics.padBottom
-        var originY = round(visibleHUDBottomY - Metrics.transcriptGapBelowHUD - Metrics.transcriptPillHeight - Metrics.transcriptPanelPadY)
-
-        if let visible = visibleFrame {
-            let minX = visible.minX - Metrics.transcriptPanelPadX + 8
-            let maxX = visible.maxX - size.width + Metrics.transcriptPanelPadX - 8
-            if minX <= maxX {
-                originX = min(max(originX, minX), maxX)
-            }
-            let minY = visible.minY - Metrics.transcriptPanelPadY + 8
-            if originY < minY {
-                originY = minY
-            }
-        }
-        return CGRect(origin: CGPoint(x: originX, y: originY), size: size)
-    }
-
-    private func syncTranscriptFeedbackPanel(
+    private func syncStatusPillPanels(
         composerFrame: NSRect? = nil,
         composerVisible: Bool? = nil
     ) {
         let isComposerShown = composerVisible ?? panel.isVisible
         let mode = SkydiveHUDMode.resolve(for: state)
         let hasError = !(state.lastError ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let shouldShow = isComposerShown
-            && state.transcriptFeedback.isVisible
-            && (mode == .listeningOrb || mode == .workingOrb)
-            && !hasError
+        let presentation = BlossomStatusPillPresentation.resolve(
+            hudMode: mode,
+            isMuted: SkydiveHUDMode.isMutedBlossom(mode: mode, phase: state.phase, isMuted: state.isMuted),
+            taskTitle: state.blossomStatus.taskTitle,
+            hasError: hasError,
+            hotkeyLabel: state.voiceHotkeyLabel
+        )
+        let metrics = BlossomStatusPillLayout.measure(for: presentation)
+        statusPillCoordinator.update(presentation: presentation, metrics: metrics)
+        statusControlsHostingView.currentMetrics = presentation.isVisible ? metrics : nil
 
-        guard shouldShow else {
-            if transcriptFeedbackPanel.isVisible {
-                transcriptFeedbackPanel.orderOut(nil)
+        guard isComposerShown && presentation.isVisible else {
+            if statusControlsPanel.isVisible {
+                statusControlsPanel.orderOut(nil)
+            }
+            if statusPillPanel.isVisible {
+                statusPillPanel.orderOut(nil)
             }
             return
         }
@@ -921,26 +1363,44 @@ public final class ComposerPanelController {
         let baseFrame = composerFrame
             ?? (programmaticAnimationCount > 0 ? (lastTargetPanelFrame ?? panel.frame) : panel.frame)
         let visible = (panel.screen ?? ActiveDisplayResolver.currentActiveScreen())?.visibleFrame
-        let targetFrame = Self.transcriptFeedbackFrame(
+        let pillFrame = BlossomStatusPillLayout.pillPanelFrame(
             forComposerPanelFrame: baseFrame,
             visibleFrame: visible
         )
-        if abs(transcriptFeedbackPanel.frame.origin.x - targetFrame.origin.x) > 0.5
-            || abs(transcriptFeedbackPanel.frame.origin.y - targetFrame.origin.y) > 0.5
-            || abs(transcriptFeedbackPanel.frame.width - targetFrame.width) > 0.5
-            || abs(transcriptFeedbackPanel.frame.height - targetFrame.height) > 0.5 {
-            transcriptFeedbackPanel.setFrame(targetFrame, display: true)
+        let controlsFrame = BlossomStatusPillLayout.controlsPanelFrame(
+            forPillPanelFrame: pillFrame,
+            metrics: metrics
+        )
+
+        if abs(statusPillPanel.frame.origin.x - pillFrame.origin.x) > 0.5
+            || abs(statusPillPanel.frame.origin.y - pillFrame.origin.y) > 0.5
+            || abs(statusPillPanel.frame.width - pillFrame.width) > 0.5
+            || abs(statusPillPanel.frame.height - pillFrame.height) > 0.5 {
+            statusPillPanel.setFrame(pillFrame, display: true)
         }
-        applyOverlaySharingType(to: transcriptFeedbackPanel)
-        if !transcriptFeedbackPanel.isVisible {
-            transcriptFeedbackPanel.orderFrontRegardless()
+        if abs(statusControlsPanel.frame.origin.x - controlsFrame.origin.x) > 0.5
+            || abs(statusControlsPanel.frame.origin.y - controlsFrame.origin.y) > 0.5
+            || abs(statusControlsPanel.frame.width - controlsFrame.width) > 0.5
+            || abs(statusControlsPanel.frame.height - controlsFrame.height) > 0.5 {
+            statusControlsPanel.setFrame(controlsFrame, display: true)
+            statusControlsHostingView.frame = NSRect(origin: .zero, size: controlsFrame.size)
         }
+
+        applyOverlaySharingType(to: statusPillPanel)
+        applyOverlaySharingType(to: statusControlsPanel)
+        if !statusPillPanel.isVisible {
+            statusPillPanel.orderFrontRegardless()
+        }
+        if !statusControlsPanel.isVisible {
+            statusControlsPanel.orderFrontRegardless()
+        }
+        statusControlsPanel.order(.above, relativeTo: statusPillPanel.windowNumber)
     }
 
     private func syncComposerScreenRect(for frame: NSRect, visible: Bool) {
         guard visible else {
             state.composerScreenRectCG = nil
-            syncTranscriptFeedbackPanel(composerFrame: frame, composerVisible: false)
+            syncStatusPillPanels(composerFrame: frame, composerVisible: false)
             return
         }
         let primaryHeight = NSScreen.screens.first?.frame.height
@@ -949,36 +1409,34 @@ public final class ComposerPanelController {
             panelFrame: frame,
             primaryScreenHeight: primaryHeight
         )
-        syncTranscriptFeedbackPanel(composerFrame: frame, composerVisible: true)
+        syncStatusPillPanels(composerFrame: frame, composerVisible: true)
     }
 
-    /// Single-press `Esc` while the Composing capsule is key cancels composing and restores external focus
-    /// without interrupting background work (background interrupt uses double-Esc via `PhysicalInputMonitor`).
+    /// Single-press `Esc` while the Composing capsule is key dismisses composing while preserving any
+    /// unsent draft text (unless explicitly cleared via the close button or context menu) and restores
+    /// external app focus without interrupting background work (background interrupt uses double-Esc).
     private func handleEscape() {
-        let hasDraft = !state.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        if state.isTextComposing || hasDraft {
-            withAnimation(.spring(response: 0.26, dampingFraction: 0.85)) {
-                NativeHUDInteraction.dismissTextComposing(state: state, clearDraft: true)
-            }
-            releaseFocusAndRestoreExternalApp()
+        guard state.isTextComposing || state.phase == .composing else { return }
+        withAnimation(.spring(response: 0.26, dampingFraction: 0.85)) {
+            NativeHUDInteraction.dismissTextComposing(state: state, clearDraft: false)
         }
+        releaseFocusAndRestoreExternalApp()
     }
 
-    /// Computes exact top-center panel size directly from emitted HUD state fields so `willSet`
-    /// observers can expand the backing `NSPanel` synchronously before SwiftUI mounts wider views.
+    /// Computes exact top-center panel size directly from emitted HUD state fields so synchronous
+    /// observers can expand the backing `NSPanel` before SwiftUI mounts wider or multi-line views.
     nonisolated internal static func panelSize(
         phase: AgentPhase,
         isVoiceActive: Bool,
         isTextComposing: Bool,
         composingWidth: CGFloat,
-        hasDraft: Bool,
+        composingHeight: CGFloat = Metrics.capsuleHeight,
         hasError: Bool
     ) -> CGSize {
         let mode = SkydiveHUDMode.resolve(
             phase: phase,
             isVoiceActive: isVoiceActive,
-            isTextComposing: isTextComposing,
-            hasDraft: hasDraft
+            isTextComposing: isTextComposing
         )
         let contentSize: CGSize
 
@@ -989,9 +1447,12 @@ public final class ComposerPanelController {
             contentSize = CGSize(width: width, height: height)
 
         case .composing:
-            contentSize = CGSize(width: composingWidth, height: Metrics.capsuleHeight)
+            contentSize = CGSize(
+                width: max(Metrics.composingMinWidth, composingWidth),
+                height: max(Metrics.capsuleHeight, composingHeight)
+            )
 
-        case .listeningOrb, .workingOrb:
+        case .listeningBlossom, .workingBlossom:
             let width = hasError ? max(Metrics.orbCoreDiameter, Metrics.auxStripWidth) : Metrics.orbCoreDiameter
             let height = Metrics.orbCoreDiameter + (hasError ? (Metrics.auxStripSpacing + Metrics.auxStripHeight) : 0)
             contentSize = CGSize(width: width, height: height)
@@ -1004,18 +1465,22 @@ public final class ComposerPanelController {
     }
 
     /// Computes exact top-center panel size across all 4 `SkydiveHUDMode` states.
-    /// Deliberately invariant to `isHovering` and across Listening / Muted / Working orb transitions
+    /// Deliberately invariant to `isHovering` and across Listening / Muted / Working Blossom transitions
     /// so hovering or muting NEVER resizes or flickers the NSPanel.
-    internal static func panelSize(for state: AppState, isHovering: Bool = false) -> CGSize {
+    internal static func panelSize(
+        for state: AppState,
+        isHovering: Bool = false,
+        composingLayoutOverride: GrowingComposerLayout? = nil
+    ) -> CGSize {
         _ = isHovering
-        let hasDraft = !state.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let hasError = !(state.lastError ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let layout = composingLayoutOverride ?? Self.composingLayout(for: state.composerText)
         return panelSize(
             phase: state.phase,
             isVoiceActive: state.isVoiceActive,
             isTextComposing: state.isTextComposing,
-            composingWidth: Self.composingWidth(for: state.composerText),
-            hasDraft: hasDraft,
+            composingWidth: layout.width,
+            composingHeight: layout.height,
             hasError: hasError
         )
     }
@@ -1026,7 +1491,16 @@ public final class ComposerPanelController {
             return
         }
 
-        let newSize = Self.panelSize(for: state, isHovering: false)
+        let newSize: CGSize
+        if let envelope = focusCoordinator.activeTransitionEnvelope {
+            newSize = envelope.panelSize
+        } else {
+            newSize = Self.panelSize(
+                for: state,
+                isHovering: false,
+                composingLayoutOverride: state.isTextComposing ? liveComposingLayoutOverride : nil
+            )
+        }
         let visible = (panel.screen ?? NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
         let targetFrame = Self.computeAnchoredFrame(
             anchorTopCenter: anchorTopCenter,
@@ -1040,11 +1514,11 @@ public final class ComposerPanelController {
             abs(current.width - targetFrame.width) < 0.5 &&
             abs(current.height - targetFrame.height) < 0.5 {
             reconcileHostingViewFrameIfNeeded()
-            syncTranscriptFeedbackPanel(composerFrame: targetFrame, composerVisible: panel.isVisible)
+            syncStatusPillPanels(composerFrame: targetFrame, composerVisible: panel.isVisible)
             return
         }
 
-        // Expand transparent backing NSPanel immediately so SwiftUI spring transitions never clip.
+        // Expand transparent backing NSPanel immediately so SwiftUI & multi-line editor never clip.
         let isExpanding = targetFrame.width > current.width + 0.5 || targetFrame.height > current.height + 0.5
         applyPanelFrame(targetFrame, animated: animated && !isExpanding)
     }
@@ -1072,7 +1546,8 @@ public final class ComposerPanelController {
         let generation = frameTransitionGeneration
         lastTargetPanelFrame = targetFrame
 
-        if animated && panel.isVisible {
+        let shouldAnimate = animated && panel.isVisible && !reduceMotionProvider()
+        if shouldAnimate {
             programmaticAnimationCount += 1
             isProgrammaticFrameChange = true
             NSAnimationContext.runAnimationGroup({ ctx in
@@ -1086,7 +1561,7 @@ public final class ComposerPanelController {
                     guard self.frameTransitionGeneration == generation else { return }
                     self.syncHostingViewFrame(to: self.panel.frame.size)
                     self.panel.invalidateShadow()
-                    self.syncTranscriptFeedbackPanel(
+                    self.syncStatusPillPanels(
                         composerFrame: self.panel.frame,
                         composerVisible: self.panel.isVisible
                     )
@@ -1114,7 +1589,7 @@ public final class ComposerPanelController {
 // MARK: - HUD Presentation & Interaction Helpers
 
 public enum CollapsedOrbStyle {
-    /// Floating B1 crystal orb renders purely transparently from alpha-extracted RGBA PNGs without a dark platter.
+    /// Floating 6-petal Metal Blossom renders purely transparently over the desktop without a dark platter.
     public static let usesDarkPlatter: Bool = false
     public static let orbDimension: CGFloat = ComposerPanelController.Metrics.orbCoreDiameter
     public static let orbCoreDiameter: CGFloat = ComposerPanelController.Metrics.orbCoreDiameter
@@ -1177,15 +1652,15 @@ public struct VoiceMicButtonPresentation: Equatable, Sendable {
     }
 }
 
-/// Centralized, testable interaction handlers for the Hybrid Capsule + 2-State B1 Crystal Orb HUD.
+/// Centralized, testable interaction handlers for the Unified Liquid Glass Capsule <-> 6-Petal Blossom HUD.
 public enum NativeHUDInteraction {
     public static func isBusyPhase(_ phase: AgentPhase) -> Bool {
         phase == .thinking || phase == .working || phase == .responding
     }
 
-    /// Single-click action on the 68pt B1 crystal orb:
+    /// Single-click action on the 68pt 6-petal Blossom:
     /// - `Working` (`thinking` / `working` / `responding`): immediately interrupts active execution (`onInterrupt`)
-    /// - `Listening` / `Muted`: stops voice session and expands back to the `idleCapsule` (`onToggleVoice`)
+    /// - `Listening` / `Muted`: stops voice session and smoothly reverses Blossom (`1 -> 0`) into `idleCapsule`
     @MainActor
     public static func handleOrbTap(state: AppState) {
         if isBusyPhase(state.phase) {
@@ -1195,35 +1670,62 @@ public enum NativeHUDInteraction {
         }
     }
 
-    /// Tapping the solid circular Stop button inside the Composing capsule interrupts when working/thinking/responding,
-    /// or stops voice listening and returns to `idleCapsule` when listening/muted.
+    /// Tapping the always-visible Stop circle stops EVERYTHING via the unified `onStopAll` path
+    /// (cancels any active task/commands even while muted, stops voice capture, plays at most one cue,
+    /// and reverses the 6-petal Blossom `1 -> 0` cleanly back into the `Control computer` capsule).
     @MainActor
     public static func handleStopButtonTap(state: AppState) {
-        if isBusyPhase(state.phase) {
+        if let onStopAll = state.onStopAll {
+            onStopAll()
+            return
+        }
+        let wasBusy = isBusyPhase(state.phase)
+        let wasVoiceActive = state.isVoiceActive || state.phase == .listening || state.phase == .muted
+        if wasBusy {
             state.onInterrupt?()
-        } else if state.isVoiceActive || state.phase == .listening || state.phase == .muted {
+        }
+        if wasVoiceActive || state.isVoiceActive {
             state.onToggleVoice?()
         }
     }
 
-    /// Submits non-empty text from the inline composer, releases focus back to the external app,
-    /// and transitions to the active B1 orb (Working when task runs) or Idle capsule.
+    /// Tapping the Unmute circle in Muted state unmutes microphone capture without ending the voice session.
+    @MainActor
+    public static func handleUnmuteButtonTap(state: AppState) {
+        if state.isVoiceActive && (state.isMuted || state.phase == .muted) {
+            state.onToggleMute?()
+        }
+    }
+
+    /// Submits non-empty text from the multi-line composer, captures full source capsule width for
+    /// `SubmittedInkSnapshot` dissolve, and either retains focus (`keepFocusAfterSubmit == true`)
+    /// or releases focus cleanly back to the external macOS app (`keepFocusAfterSubmit == false`, default).
     @MainActor
     @discardableResult
-    public static func submitComposerText(state: AppState) -> Bool {
-        let prompt = state.composerText.trimmingCharacters(in: .whitespacesAndNewlines)
+    public static func submitComposerText(state: AppState, overrideText: String? = nil) -> Bool {
+        let rawDraft = overrideText ?? state.composerText
+        let prompt = rawDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prompt.isEmpty else { return false }
+        let sourceWidth = ComposerPanelController.composingWidth(for: rawDraft)
+        let snapshot = SubmittedInkSnapshot(text: prompt, sourceWidth: sourceWidth)
+        state.onSubmittedInk?(snapshot)
         state.composerText = ""
-        state.isTextComposing = false
-        if state.phase == .composing {
-            state.phase = state.isVoiceActive ? (state.isMuted ? .muted : .listening) : .idle
+        if state.keepFocusAfterSubmit {
+            state.isTextComposing = true
+            state.onSubmitText?(prompt)
+        } else {
+            state.isTextComposing = false
+            if state.phase == .composing {
+                state.phase = state.isVoiceActive ? (state.isMuted ? .muted : .listening) : .idle
+            }
+            state.onReleaseFocus?()
+            state.onSubmitText?(prompt)
         }
-        state.onReleaseFocus?()
-        state.onSubmitText?(prompt)
         return true
     }
 
     /// Collapses inline text composing cleanly without interrupting active work.
+    /// Preserves unsent draft by default (`clearDraft == false`) unless explicitly cleared.
     @MainActor
     public static func dismissTextComposing(state: AppState, clearDraft: Bool = false) {
         if clearDraft {
@@ -1237,28 +1739,35 @@ public enum NativeHUDInteraction {
     }
 }
 
-// MARK: - SwiftUI Hybrid Capsule + 2-State Scheme B1 Crystal Orb HUD
+// MARK: - SwiftUI Unified Liquid Glass Capsule <-> 6-Petal Metal Blossom HUD
 
 private struct ComposerRootView: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ObservedObject var state: AppState
     @ObservedObject var focusCoordinator: ComposerFocusCoordinator
     @ObservedObject var hoverCoordinator: HUDHoverCoordinator
     let dragBridge: HUDDragBridge
     let onBeginComposing: () -> Void
+    let onEscapeComposing: () -> Void
+    let onLiveComposingLayoutChange: (GrowingComposerLayout) -> Void
+    let onFlushLiveEditorText: () -> String?
     let padX: CGFloat
     let padTop: CGFloat
     let padBottom: CGFloat
 
-    @FocusState private var isInputFocused: Bool
-    @State private var isOrbPressed: Bool = false
+    @State private var isBlossomPressed: Bool = false
+    @State private var isCapsulePressed: Bool = false
+    @State private var isCapsuleDormant: Bool = true
+    @State private var reverseMorphSettleTask: Task<Void, Never>? = nil
+    @State private var liveComposingLayout: GrowingComposerLayout? = nil
 
     private var mode: SkydiveHUDMode {
         SkydiveHUDMode.resolve(for: state)
     }
 
-    private var isMutedOrb: Bool {
-        SkydiveHUDMode.isMutedOrb(mode: mode, phase: state.phase, isMuted: state.isMuted)
+    private var isMutedBlossom: Bool {
+        SkydiveHUDMode.isMutedBlossom(mode: mode, phase: state.phase, isMuted: state.isMuted)
     }
 
     private var trimmedDraft: String {
@@ -1273,15 +1782,37 @@ private struct ComposerRootView: View {
         (state.lastError ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    private var activeComposingLayout: GrowingComposerLayout {
+        liveComposingLayout ?? ComposerPanelController.composingLayout(for: state.composerText)
+    }
+
+    private var activeCapsuleSize: CGSize {
+        if mode == .composing {
+            return CGSize(width: activeComposingLayout.width, height: activeComposingLayout.height)
+        }
+        return CGSize(
+            width: ComposerPanelController.Metrics.idleCapsuleWidth,
+            height: ComposerPanelController.Metrics.capsuleHeight
+        )
+    }
+
+    private var surfaceWidth: CGFloat {
+        mode.isBlossomMode ? ComposerPanelController.Metrics.orbCoreDiameter : activeCapsuleSize.width
+    }
+
+    private var surfaceHeight: CGFloat {
+        mode.isBlossomMode ? ComposerPanelController.Metrics.orbCoreDiameter : activeCapsuleSize.height
+    }
+
     var body: some View {
         let palette = GlassPalette(colorScheme)
 
         VStack(alignment: .center, spacing: ComposerPanelController.Metrics.auxStripSpacing) {
-            primaryHUD(palette: palette)
+            unifiedPrimarySurface(palette: palette)
 
             if mode != .composing, !trimmedError.isEmpty {
                 errorMicroPill(trimmedError, palette: palette)
-                    .transition(.opacity.combined(with: .move(edge: .top)))
+                    .transition(.opacity)
             }
         }
         .padding(.horizontal, padX)
@@ -1300,11 +1831,19 @@ private struct ComposerRootView: View {
             Button("键入指令 (⌥K)") {
                 onBeginComposing()
             }
+            if !trimmedDraft.isEmpty {
+                Button("清空草稿") {
+                    state.composerText = ""
+                }
+            }
             if isBusy {
                 Button("中断当前任务 (双击 Esc)") {
                     state.onInterrupt?()
                 }
             }
+            Divider()
+            Toggle("语音提示音", isOn: $state.voiceCueSoundsEnabled)
+            Toggle("发送后保持焦点", isOn: $state.keepFocusAfterSubmit)
             Divider()
             if !state.drawnShapes.isEmpty || !state.highlights.isEmpty || !state.floatingLabels.isEmpty {
                 Button("清除屏幕标注") {
@@ -1319,7 +1858,7 @@ private struct ComposerRootView: View {
                 state.onOpenPermissions?()
             }
             Divider()
-            Button(mode.mountsOrbTimeline ? "隐藏悬浮球" : "隐藏悬浮条") {
+            Button(mode.isBlossomMode ? "隐藏悬浮花瓣" : "隐藏悬浮条") {
                 CollapsedOrbStyle.handleCloseTap(state: state)
             }
             Button("退出 Copilot Skydive") {
@@ -1330,141 +1869,286 @@ private struct ComposerRootView: View {
                 }
             }
         }
-        .animation(.spring(response: 0.28, dampingFraction: 0.84), value: mode)
-        .animation(.easeOut(duration: 0.16), value: trimmedError.isEmpty)
-        .onChange(of: focusCoordinator.focusTick) { _, _ in
-            let expectedTick = focusCoordinator.focusTick
-            DispatchQueue.main.async {
-                if state.isTextComposing && focusCoordinator.focusTick == expectedTick {
-                    isInputFocused = true
+        .animation(
+            reduceMotion ? .easeOut(duration: 0.12) : .spring(response: 0.26, dampingFraction: 0.84),
+            value: mode
+        )
+        .animation(
+            reduceMotion ? .easeOut(duration: 0.10) : .easeOut(duration: 0.16),
+            value: trimmedError.isEmpty
+        )
+        .onChange(of: mode) { oldMode, newMode in
+            reverseMorphSettleTask?.cancel()
+            reverseMorphSettleTask = nil
+
+            if newMode != .composing {
+                liveComposingLayout = nil
+            }
+            if newMode.isBlossomMode {
+                isCapsulePressed = false
+                isCapsuleDormant = false
+            } else {
+                isBlossomPressed = false
+                if oldMode.isBlossomMode && !reduceMotion {
+                    isCapsuleDormant = false
+                    reverseMorphSettleTask = Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: ComposerPanelController.transitionEnvelopeDurationNs)
+                        guard !Task.isCancelled else { return }
+                        isCapsuleDormant = true
+                    }
+                } else {
+                    isCapsuleDormant = true
                 }
             }
         }
         .onChange(of: state.isTextComposing) { _, composing in
             if composing {
                 hoverCoordinator.reset()
-                let expectedTick = focusCoordinator.focusTick
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) {
-                    if state.isTextComposing && focusCoordinator.focusTick == expectedTick {
-                        isInputFocused = true
-                    }
-                }
             } else {
-                isInputFocused = false
+                liveComposingLayout = nil
             }
         }
-        .onChange(of: isInputFocused) { wasFocused, nowFocused in
-            let recentlyRequestedFocus = (CFAbsoluteTimeGetCurrent() - focusCoordinator.lastFocusRequestAt) < 0.15
-            if wasFocused && !nowFocused && !recentlyRequestedFocus && state.isTextComposing && trimmedDraft.isEmpty {
-                NativeHUDInteraction.dismissTextComposing(state: state, clearDraft: false)
-            }
+        .onDisappear {
+            reverseMorphSettleTask?.cancel()
+            reverseMorphSettleTask = nil
         }
     }
 
-    // MARK: - Primary Hybrid Capsule + 2-State B1 Crystal Orb Surface
+    // MARK: - Single Persistent Morphing Primary Surface (Idle <-> Composing <-> 6-Petal Blossom)
+
+    private func unifiedPrimarySurface(palette: GlassPalette) -> some View {
+        let isBlossom = mode.isBlossomMode
+        let showClose = (mode == .composing) ? true : hoverCoordinator.isHovering
+        let closeDiameter = isBlossom
+            ? ComposerPanelController.Metrics.orbCloseDiameter
+            : ComposerPanelController.Metrics.capsuleCloseDiameter
+        let closeHelpText: String = {
+            if mode == .composing {
+                return (state.isVoiceActive || isBusy || !trimmedDraft.isEmpty) ? "清空并收起 (Esc)" : "关闭 (Esc)"
+            }
+            return isBlossom ? "隐藏悬浮花瓣" : "隐藏悬浮条"
+        }()
+
+        let envelope = focusCoordinator.activeTransitionEnvelope
+        let containerWidth = max(surfaceWidth, envelope?.contentSize.width ?? surfaceWidth)
+        let containerHeight = max(surfaceHeight, envelope?.contentSize.height ?? surfaceHeight)
+        let blossomViewportWidth = envelope?.blossomViewportSize.width
+            ?? max(surfaceWidth + 24, ComposerPanelController.Metrics.orbCoreDiameter + 20)
+        let blossomViewportHeight = envelope?.blossomViewportSize.height
+            ?? max(surfaceHeight + 24, ComposerPanelController.Metrics.orbCoreDiameter + 20)
+        let inkSnapshot = focusCoordinator.submittedInkSnapshot
+        let inkWidth = max(surfaceWidth, inkSnapshot?.sourceWidth ?? surfaceWidth)
+        let inkHeight = max(surfaceHeight, ComposerPanelController.Metrics.capsuleHeight)
+
+        return ZStack(alignment: .top) {
+            // 1. Single persistent 6-Petal Metal Blossom surface locked to `envelope.blossomViewportSize`
+            //    throughout forward & reverse morphs so `BlossomContour.fitScale` stays 1.0 (zero mini-pill compression).
+            MeteredBlossomSurfaceView(
+                audioMeter: state.audioMeter,
+                mode: mode,
+                isMuted: isMutedBlossom,
+                isHovering: hoverCoordinator.isHovering,
+                isPressed: isBlossomPressed,
+                isVoiceDormant: state.isVoiceDormant,
+                isCapsuleDormant: isCapsuleDormant,
+                isPanelHidden: focusCoordinator.isPanelHidden,
+                capsuleSize: activeCapsuleSize,
+                blossomDiameter: ComposerPanelController.Metrics.orbCoreDiameter,
+                reduceMotion: reduceMotion,
+                isDarkAppearance: colorScheme == .dark
+            )
+            .frame(width: blossomViewportWidth, height: blossomViewportHeight)
+            .frame(width: containerWidth, height: surfaceHeight, alignment: .center)
+            .opacity(isBlossom ? 1.0 : 0.0)
+            .shadow(
+                color: palette.ambientShadowColor.opacity(isBlossom ? 0.55 : 0.0),
+                radius: 10,
+                x: 0,
+                y: 4
+            )
+            .allowsHitTesting(false)
+            .animation(
+                reduceMotion
+                    ? .easeOut(duration: 0.12)
+                    : .easeInOut(duration: isBlossom ? 0.16 : 0.24),
+                value: isBlossom
+            )
+
+            // 2. Visible primary interactive shell (`surfaceWidth x surfaceHeight`) with Liquid Glass capsule
+            //    backdrop and top-left corner close button anchored tightly to the visible shell corner.
+            ZStack(alignment: .topLeading) {
+                ZStack {
+                    Color.clear
+                        .frame(width: surfaceWidth, height: surfaceHeight)
+                        .skydiveLiquidGlass(
+                            cornerRadius: 22,
+                            interactive: true,
+                            focusRing: mode == .composing
+                        )
+                        .opacity(isBlossom ? 0.0 : 1.0)
+                        .allowsHitTesting(false)
+                        .animation(
+                            reduceMotion ? .easeOut(duration: 0.12) : .easeInOut(duration: 0.22),
+                            value: isBlossom
+                        )
+
+                    foregroundContent(palette: palette)
+                        .frame(width: surfaceWidth, height: surfaceHeight)
+                }
+                .frame(width: surfaceWidth, height: surfaceHeight)
+                .scaleEffect((!reduceMotion && mode == .idleCapsule && isCapsulePressed) ? 0.975 : 1.0)
+                .animation(
+                    reduceMotion ? nil : .spring(response: 0.18, dampingFraction: 0.68),
+                    value: isCapsulePressed
+                )
+
+                SkydiveCornerCloseButton(
+                    diameter: closeDiameter,
+                    helpText: closeHelpText,
+                    onHoverChanged: {
+                        if mode != .composing {
+                            hoverCoordinator.setSecondaryZone("close", hovering: $0)
+                        }
+                    }
+                ) {
+                    hoverCoordinator.reset()
+                    if mode == .composing {
+                        if !trimmedDraft.isEmpty || state.isVoiceActive || isBusy {
+                            NativeHUDInteraction.dismissTextComposing(state: state, clearDraft: true)
+                        } else {
+                            NativeHUDInteraction.dismissTextComposing(state: state, clearDraft: true)
+                            CollapsedOrbStyle.handleCloseTap(state: state)
+                        }
+                    } else {
+                        CollapsedOrbStyle.handleCloseTap(state: state)
+                    }
+                }
+                .offset(x: isBlossom ? -5 : -6, y: isBlossom ? -3 : -6)
+                .opacity(showClose ? 1 : 0)
+                .scaleEffect(reduceMotion ? 1.0 : (showClose ? 1.0 : 0.82))
+                .allowsHitTesting(showClose)
+                .animation(.easeOut(duration: 0.14), value: showClose)
+            }
+            .frame(width: surfaceWidth, height: surfaceHeight)
+            .animation(
+                reduceMotion ? nil : .spring(response: 0.22, dampingFraction: 0.84),
+                value: surfaceWidth
+            )
+            .animation(
+                reduceMotion ? nil : .spring(response: 0.22, dampingFraction: 0.84),
+                value: surfaceHeight
+            )
+
+            // 3. Persistent one-shot submitted-text ink-dissolve overlay sized to full captured `sourceWidth`
+            //    (`308–384pt`) inside the transition envelope so text never squeezes to `8pt` on Blossom morph.
+            SubmittedInkOverlay(
+                snapshot: inkSnapshot,
+                font: .system(size: 13.5, weight: .regular),
+                lineLimit: ComposerPanelController.Metrics.composingMaxLines,
+                alignment: .leading,
+                onComplete: { completedID in
+                    focusCoordinator.clearSubmittedInk(id: completedID)
+                }
+            )
+            .padding(.leading, 18)
+            .padding(.trailing, 42)
+            .frame(width: inkWidth, height: inkHeight, alignment: .leading)
+        }
+        .frame(width: containerWidth, height: containerHeight, alignment: .top)
+    }
 
     @ViewBuilder
-    private func primaryHUD(palette: GlassPalette) -> some View {
+    private func foregroundContent(palette: GlassPalette) -> some View {
         switch mode {
         case .idleCapsule:
-            idleCapsuleView(palette: palette)
-                .transition(.scale(scale: 0.94, anchor: .top).combined(with: .opacity))
+            idleCapsuleForeground(palette: palette)
         case .composing:
-            composingCapsuleView(palette: palette)
-                .transition(.scale(scale: 0.96, anchor: .top).combined(with: .opacity))
-        case .listeningOrb, .workingOrb:
-            activeCrystalOrbView(
-                orbState: mode == .workingOrb ? .working : .listening,
-                isMuted: mode == .listeningOrb ? isMutedOrb : false
+            composingCapsuleForeground(palette: palette)
+        case .listeningBlossom, .workingBlossom:
+            blossomInteractiveForeground(
+                isWorking: mode == .workingBlossom,
+                isMuted: mode == .listeningBlossom ? isMutedBlossom : false
             )
-            .transition(.scale(scale: 0.88, anchor: .top).combined(with: .opacity))
         }
     }
 
-    // MARK: - State A: Idle Compact Capsule (`Control computer` + mic, 0fps)
+    // MARK: - State A Foreground: Idle Compact Capsule (`Control computer` + mic, 0 FPS)
 
-    private func idleCapsuleView(palette: GlassPalette) -> some View {
-        let showClose = hoverCoordinator.isHovering
+    private func idleCapsuleForeground(palette: GlassPalette) -> some View {
+        let showHoverFill = hoverCoordinator.isHovering
 
-        return ZStack(alignment: .topLeading) {
-            HStack(spacing: 8) {
-                HUDDraggableTapArea(
-                    dragBridge: dragBridge,
-                    onDragStarted: { hoverCoordinator.reset() },
-                    onTap: { onBeginComposing() }
-                ) {
-                    Text("Control computer")
-                        .font(.system(size: 13.5, weight: .regular))
-                        .foregroundStyle(palette.placeholderText)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .frame(height: ComposerPanelController.Metrics.capsuleHeight)
-                        .contentShape(Rectangle())
-                }
-
-                Button {
-                    VoiceMicButtonPresentation.handleVoiceButtonTap(state: state)
-                } label: {
-                    Image(systemName: "mic")
-                        .font(.system(size: 14.5, weight: .regular))
-                        .foregroundStyle(palette.iconPrimary)
-                        .frame(width: 30, height: 30)
-                        .background(
-                            Circle().fill(showClose ? palette.controlFill : Color.clear)
-                        )
-                        .contentShape(Circle())
-                }
-                .buttonStyle(.plain)
-                .help("开启语音聆听 (\(state.voiceHotkeyLabel))")
-            }
-            .padding(.leading, 18)
-            .padding(.trailing, 8)
-            .frame(
-                width: ComposerPanelController.Metrics.idleCapsuleWidth,
-                height: ComposerPanelController.Metrics.capsuleHeight
-            )
-            .skydiveLiquidGlass(cornerRadius: 22, interactive: true)
-            .onHover { hoverCoordinator.setZone("surface", hovering: $0) }
-
-            SkydiveCornerCloseButton(
-                diameter: ComposerPanelController.Metrics.capsuleCloseDiameter,
-                helpText: "隐藏悬浮条",
-                onHoverChanged: { hoverCoordinator.setSecondaryZone("close", hovering: $0) }
+        return HStack(spacing: 8) {
+            HUDDraggableTapArea(
+                dragBridge: dragBridge,
+                onDragStarted: {
+                    isCapsulePressed = false
+                    hoverCoordinator.reset()
+                },
+                onPressChanged: { isCapsulePressed = $0 },
+                onTap: { onBeginComposing() }
             ) {
-                hoverCoordinator.reset()
-                CollapsedOrbStyle.handleCloseTap(state: state)
+                Text("Control computer")
+                    .font(.system(size: 13.5, weight: .regular))
+                    .foregroundStyle(palette.placeholderText)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .frame(height: ComposerPanelController.Metrics.capsuleHeight)
+                    .contentShape(Rectangle())
             }
-            .offset(x: -6, y: -6)
-            .opacity(showClose ? 1 : 0)
-            .scaleEffect(showClose ? 1.0 : 0.82)
-            .allowsHitTesting(showClose)
-            .animation(.easeOut(duration: 0.14), value: showClose)
+
+            Button {
+                VoiceMicButtonPresentation.handleVoiceButtonTap(state: state)
+            } label: {
+                Image(systemName: "mic")
+                    .font(.system(size: 14.5, weight: .regular))
+                    .foregroundStyle(palette.iconPrimary)
+                    .frame(width: 30, height: 30)
+                    .background(
+                        Circle().fill(showHoverFill ? palette.controlFill : Color.clear)
+                    )
+                    .contentShape(Circle())
+            }
+            .buttonStyle(ComposerPressButtonStyle(pressedScale: 0.90))
+            .help("开启语音聆听 (\(state.voiceHotkeyLabel))")
         }
+        .padding(.leading, 18)
+        .padding(.trailing, 8)
+        .onHover { hoverCoordinator.setZone("surface", hovering: $0) }
     }
 
-    // MARK: - State B: Focused Inline Text Composing Capsule (`308–384 x 44pt` + 2.1pt Blue Focus Ring, 0fps)
+    // MARK: - State B Foreground: Multi-line GrowingComposerEditor (`308..384pt x 44..4 lines`, 0 FPS)
 
-    private func composingCapsuleView(palette: GlassPalette) -> some View {
+    private func composingCapsuleForeground(palette: GlassPalette) -> some View {
         let placeholder = state.isVoiceActive ? "Talk or type" : "Control computer"
-        let width = ComposerPanelController.composingWidth(for: state.composerText)
 
-        return ZStack(alignment: .topLeading) {
+        return HStack(alignment: .bottom, spacing: 8) {
+            GrowingComposerEditor(
+                text: $state.composerText,
+                placeholder: placeholder,
+                minWidth: ComposerPanelController.Metrics.composingMinWidth,
+                maxWidth: ComposerPanelController.Metrics.composingMaxWidth,
+                singleLineHeight: ComposerPanelController.Metrics.capsuleHeight,
+                maxLines: ComposerPanelController.Metrics.composingMaxLines,
+                chromeHorizontalInset: ComposerPanelController.Metrics.composingChromeHorizontalInset,
+                keepFocusAfterSubmit: state.keepFocusAfterSubmit,
+                focusRequestToken: focusCoordinator.focusTick,
+                onSubmit: { submitted in
+                    submitComposerDraft(overrideText: submitted)
+                },
+                onEscape: {
+                    onEscapeComposing()
+                },
+                onReleaseFocus: nil,
+                onLayoutChange: { layout in
+                    liveComposingLayout = layout
+                    onLiveComposingLayoutChange(layout)
+                }
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+
             HStack(spacing: 8) {
-                TextField(placeholder, text: $state.composerText)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 13.5, weight: .regular))
-                    .foregroundStyle(palette.primaryText)
-                    .focused($isInputFocused)
-                    .onSubmit {
-                        withAnimation(.spring(response: 0.26, dampingFraction: 0.85)) {
-                            _ = NativeHUDInteraction.submitComposerText(state: state)
-                        }
-                    }
-
                 if !trimmedDraft.isEmpty {
                     Button {
-                        withAnimation(.spring(response: 0.26, dampingFraction: 0.85)) {
-                            _ = NativeHUDInteraction.submitComposerText(state: state)
-                        }
+                        submitComposerDraft(overrideText: onFlushLiveEditorText())
                     } label: {
                         Image(systemName: "arrow.up")
                             .font(.system(size: 12, weight: .bold))
@@ -1473,21 +2157,19 @@ private struct ComposerRootView: View {
                             .background(Circle().fill(palette.accentBlue))
                             .contentShape(Circle())
                     }
-                    .buttonStyle(.plain)
-                    .help("发送 (Enter)")
+                    .buttonStyle(ComposerPressButtonStyle(pressedScale: 0.90))
+                    .help("发送 (Enter · Shift+Enter 换行)")
                 } else if state.isVoiceActive || isBusy {
-                    HStack(spacing: 8) {
-                        MeteredSkydiveAudioDotsView(
-                            audioMeter: state.audioMeter,
-                            active: state.isVoiceActive && !state.isMuted
-                        )
-                        SkydiveStopCircleButton(
-                            diameter: 26,
-                            helpText: isBusy ? "中断任务 (双击 Esc)" : "停止聆听 (\(state.voiceHotkeyLabel))"
-                        ) {
-                            NativeHUDInteraction.dismissTextComposing(state: state, clearDraft: false)
-                            NativeHUDInteraction.handleStopButtonTap(state: state)
-                        }
+                    MeteredSkydiveAudioDotsView(
+                        audioMeter: state.audioMeter,
+                        active: state.isVoiceActive && !state.isMuted
+                    )
+                    SkydiveStopCircleButton(
+                        diameter: 26,
+                        helpText: isBusy ? "中断任务 (双击 Esc)" : "停止聆听 (\(state.voiceHotkeyLabel))"
+                    ) {
+                        NativeHUDInteraction.dismissTextComposing(state: state, clearDraft: false)
+                        NativeHUDInteraction.handleStopButtonTap(state: state)
                     }
                 } else {
                     Button {
@@ -1499,83 +2181,80 @@ private struct ComposerRootView: View {
                             .frame(width: 30, height: 30)
                             .contentShape(Circle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(ComposerPressButtonStyle(pressedScale: 0.90))
                     .help("开启语音聆听 (\(state.voiceHotkeyLabel))")
                 }
             }
-            .padding(.leading, 18)
-            .padding(.trailing, 9)
-            .frame(width: width, height: ComposerPanelController.Metrics.capsuleHeight)
-            .skydiveLiquidGlass(cornerRadius: 22, interactive: true, focusRing: true)
-
-            SkydiveCornerCloseButton(
-                diameter: ComposerPanelController.Metrics.capsuleCloseDiameter,
-                helpText: (state.isVoiceActive || isBusy || !trimmedDraft.isEmpty) ? "收起输入 (Esc)" : "关闭 (Esc)"
-            ) {
-                if !trimmedDraft.isEmpty || state.isVoiceActive || isBusy {
-                    NativeHUDInteraction.dismissTextComposing(state: state, clearDraft: true)
-                } else {
-                    NativeHUDInteraction.dismissTextComposing(state: state, clearDraft: true)
-                    CollapsedOrbStyle.handleCloseTap(state: state)
-                }
-            }
-            .offset(x: -6, y: -6)
+            .frame(height: ComposerPanelController.Metrics.capsuleHeight)
         }
-        .animation(.spring(response: 0.24, dampingFraction: 0.84), value: width)
+        .padding(.leading, 18)
+        .padding(.trailing, 9)
     }
 
-    // MARK: - State C & D: 68pt Scheme B1 Pure-Alpha Crystal Orb (Listening / Muted / Working, zero status/transcript pills)
+    private func submitComposerDraft(overrideText: String? = nil) {
+        let didSubmit: Bool
+        if reduceMotion {
+            didSubmit = NativeHUDInteraction.submitComposerText(state: state, overrideText: overrideText)
+        } else {
+            didSubmit = withAnimation(.spring(response: 0.26, dampingFraction: 0.85)) {
+                NativeHUDInteraction.submitComposerText(state: state, overrideText: overrideText)
+            }
+        }
+        if didSubmit && state.keepFocusAfterSubmit {
+            focusCoordinator.requestFocus()
+        }
+    }
 
-    private func activeCrystalOrbView(orbState: SkydiveOrbState, isMuted: Bool) -> some View {
-        let showClose = hoverCoordinator.isHovering
-        let hoverPresentation = SkydiveOrbHoverPresentation.resolve(
-            for: orbState,
+    // MARK: - State C & D Foreground: 68pt 6-Petal Blossom Hit Area + Muted Corner Cue
+
+    private func blossomInteractiveForeground(isWorking: Bool, isMuted: Bool) -> some View {
+        let hoverPresentation = BlossomHoverPresentation.resolve(
+            isWorking: isWorking,
             isMuted: isMuted,
             hotkeyLabel: state.voiceHotkeyLabel
         )
+        let mutedBadgeDiameter: CGFloat = max(18, round(ComposerPanelController.Metrics.orbCoreDiameter * 0.29))
 
-        return ZStack(alignment: .topLeading) {
+        return ZStack(alignment: .bottomTrailing) {
             HUDDraggableTapArea(
                 dragBridge: dragBridge,
                 onDragStarted: {
-                    isOrbPressed = false
+                    isBlossomPressed = false
                     hoverCoordinator.reset()
                 },
-                onPressChanged: { isOrbPressed = $0 },
+                onPressChanged: { isBlossomPressed = $0 },
                 onTap: { NativeHUDInteraction.handleOrbTap(state: state) }
             ) {
-                MeteredSkydiveOrbView(
-                    audioMeter: state.audioMeter,
-                    state: orbState,
-                    isMuted: isMuted,
-                    isHovering: showClose,
-                    isPressed: isOrbPressed,
-                    isDormant: state.isVoiceDormant,
-                    size: ComposerPanelController.Metrics.orbCoreDiameter
-                )
-                .contentShape(Circle())
+                Circle()
+                    .fill(Color.clear)
+                    .frame(
+                        width: ComposerPanelController.Metrics.orbCoreDiameter,
+                        height: ComposerPanelController.Metrics.orbCoreDiameter
+                    )
+                    .contentShape(Circle())
             }
             .help(hoverPresentation.helpText)
-            .onHover { hoverCoordinator.setZone("orb", hovering: $0) }
+            .onHover { hoverCoordinator.setZone("blossom", hovering: $0) }
 
-            SkydiveCornerCloseButton(
-                diameter: ComposerPanelController.Metrics.orbCloseDiameter,
-                helpText: "隐藏悬浮球",
-                onHoverChanged: { hoverCoordinator.setSecondaryZone("close", hovering: $0) }
-            ) {
-                hoverCoordinator.reset()
-                CollapsedOrbStyle.handleCloseTap(state: state)
+            if isMuted && !isWorking {
+                ZStack {
+                    Circle()
+                        .fill(Color(red: 0.18, green: 0.19, blue: 0.23).opacity(0.92))
+                        .overlay(
+                            Circle()
+                                .strokeBorder(Color.white.opacity(0.82), lineWidth: 1.0)
+                        )
+                        .shadow(color: Color.black.opacity(0.28), radius: 3, y: 1)
+                    Image(systemName: "mic.slash.fill")
+                        .font(.system(size: max(9, mutedBadgeDiameter * 0.48), weight: .semibold))
+                        .foregroundStyle(Color(red: 1.0, green: 0.48, blue: 0.42))
+                }
+                .frame(width: mutedBadgeDiameter, height: mutedBadgeDiameter)
+                .offset(x: 2, y: 2)
+                .allowsHitTesting(false)
+                .transition(.opacity)
             }
-            .offset(x: -5, y: -3)
-            .opacity(showClose ? 1 : 0)
-            .scaleEffect(showClose ? 1.0 : 0.82)
-            .allowsHitTesting(showClose)
-            .animation(.easeOut(duration: 0.14), value: showClose)
         }
-        .frame(
-            width: ComposerPanelController.Metrics.orbCoreDiameter,
-            height: ComposerPanelController.Metrics.orbCoreDiameter
-        )
     }
 
     // MARK: - Auxiliary Micro-Pill (Temporary Error Notice Only)
@@ -1598,86 +2277,149 @@ private struct ComposerRootView: View {
             .frame(maxWidth: ComposerPanelController.Metrics.auxStripWidth - 8, minHeight: ComposerPanelController.Metrics.auxStripHeight)
             .skydiveLiquidGlass(cornerRadius: 14, tint: NSColor.systemRed.withAlphaComponent(0.10), interactive: true)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(ComposerPressButtonStyle(pressedScale: 0.96))
         .help("点击关闭提示")
     }
 }
 
-/// Leaf observer rendering the crisp `<200ms` live voice transcript & turn acknowledgement pill
-/// inside `TranscriptFeedbackFloatingPanel`, completely isolated from top-level `AppState`.
-private struct TranscriptFeedbackPillRootView: View {
+/// Permanently click-through glass status pill beneath the 6-petal Blossom displaying ONLY the minimalist
+/// state label (`Listening`, `Muted`, or concise real working task phrase) with exact trailing room reserved
+/// for the separate tight interactive controls panel (`BlossomStatusControlsRootView`).
+private struct BlossomStatusPillRootView: View {
     @Environment(\.colorScheme) private var colorScheme
-    @ObservedObject var model: TranscriptHUDModel
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ObservedObject var coordinator: BlossomStatusPillCoordinator
 
     var body: some View {
         let palette = GlassPalette(colorScheme)
+        let presentation = coordinator.presentation
+        let metrics = coordinator.metrics
+
         ZStack(alignment: .center) {
             Color.clear
-            if model.isVisible {
-                HStack(spacing: 6) {
-                    statusGlyph(palette: palette)
-                    Text(model.text)
-                        .font(.system(size: 12.0, weight: .medium))
+            if presentation.isVisible {
+                HStack(spacing: BlossomStatusPillLayout.textToControlsSpacing) {
+                    Text(presentation.label)
+                        .font(.system(size: BlossomStatusPillLayout.labelFontSize, weight: .medium))
                         .foregroundStyle(palette.primaryText)
                         .lineLimit(1)
                         .truncationMode(.tail)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                    Color.clear
+                        .frame(
+                            width: metrics.controlsSize.width,
+                            height: metrics.controlsSize.height
+                        )
                 }
-                .padding(.horizontal, 12)
-                .frame(height: ComposerPanelController.Metrics.transcriptPillHeight)
-                .frame(maxWidth: ComposerPanelController.Metrics.transcriptPillMaxWidth)
-                .skydiveLiquidGlass(cornerRadius: 15, clearStyle: false, interactive: false)
+                .padding(.leading, BlossomStatusPillLayout.leadingPadding)
+                .padding(.trailing, BlossomStatusPillLayout.trailingPadding)
+                .frame(width: metrics.pillSize.width, height: metrics.pillSize.height)
+                .skydiveLiquidGlass(
+                    cornerRadius: BlossomStatusPillLayout.pillHeight * 0.5,
+                    clearStyle: false,
+                    interactive: false
+                )
                 .transition(.opacity)
             }
         }
-        .padding(.horizontal, ComposerPanelController.Metrics.transcriptPanelPadX)
-        .padding(.vertical, ComposerPanelController.Metrics.transcriptPanelPadY)
+        .padding(.horizontal, BlossomStatusPillLayout.panelPadX)
+        .padding(.vertical, BlossomStatusPillLayout.panelPadY)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
-        .animation(.easeOut(duration: 0.14), value: model.isVisible)
+        .animation(reduceMotion ? .easeOut(duration: 0.10) : .easeOut(duration: 0.14), value: presentation.isVisible)
         .allowsHitTesting(false)
-    }
-
-    @ViewBuilder
-    private func statusGlyph(palette: GlassPalette) -> some View {
-        switch model.phase {
-        case .hidden:
-            EmptyView()
-        case .listeningPartial:
-            Image(systemName: "waveform")
-                .font(.system(size: 10.5, weight: .semibold))
-                .foregroundStyle(palette.accentCyan)
-        case .transcribing:
-            Image(systemName: "ellipsis.bubble.fill")
-                .font(.system(size: 10.5, weight: .semibold))
-                .foregroundStyle(palette.accentBlue)
-        case .acknowledged:
-            Image(systemName: "checkmark.circle.fill")
-                .font(.system(size: 11.0, weight: .semibold))
-                .foregroundStyle(palette.accentBlue)
-        }
     }
 }
 
-/// Leaf observer isolating high-frequency `AudioMeterModel` updates strictly to `SkydiveOrbView`
+/// Tight zero-padding interactive control cluster hosting ONLY the always-visible Stop circle (and distinct
+/// Unmute circle in Muted state) pixel-aligned inside the trailing slot of `BlossomStatusPillFloatingPanel`.
+private struct BlossomStatusControlsRootView: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ObservedObject var coordinator: BlossomStatusPillCoordinator
+    let onUnmute: () -> Void
+    let onStop: () -> Void
+
+    @State private var hoveringUnmute = false
+
+    var body: some View {
+        let palette = GlassPalette(colorScheme)
+        let presentation = coordinator.presentation
+        let diameter = BlossomStatusPillLayout.controlDiameter
+
+        HStack(spacing: BlossomStatusPillLayout.controlsSpacing) {
+            if presentation.showsUnmuteButton {
+                Button(action: onUnmute) {
+                    ZStack {
+                        Circle()
+                            .fill(hoveringUnmute ? palette.controlHoverFill : palette.controlFill)
+                            .overlay(
+                                Circle()
+                                    .strokeBorder(palette.controlBorder, lineWidth: 0.85)
+                            )
+                            .frame(width: diameter, height: diameter)
+                        Image(systemName: "mic.fill")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(palette.accentBlue)
+                    }
+                    .scaleEffect(!reduceMotion && hoveringUnmute ? 1.07 : 1.0)
+                    .contentShape(Circle())
+                }
+                .buttonStyle(ComposerPressButtonStyle(pressedScale: 0.90))
+                .onHover { h in
+                    withAnimation(.easeOut(duration: 0.12)) { hoveringUnmute = h }
+                }
+                .help(presentation.unmuteHelpText ?? "取消静音")
+            }
+
+            if presentation.showsStopButton {
+                SkydiveStopCircleButton(
+                    diameter: diameter,
+                    helpText: presentation.stopHelpText,
+                    action: onStop
+                )
+            }
+        }
+        .frame(
+            width: coordinator.metrics.controlsSize.width,
+            height: coordinator.metrics.controlsSize.height,
+            alignment: .trailing
+        )
+    }
+}
+
+/// Leaf observer isolating high-frequency `AudioMeterModel` updates strictly to `BlossomSurfaceView`
 /// so `ComposerRootView` and other `AppState` observers are never invalidated on mic level changes.
-private struct MeteredSkydiveOrbView: View {
+private struct MeteredBlossomSurfaceView: View {
     @ObservedObject var audioMeter: AudioMeterModel
-    let state: SkydiveOrbState
+    let mode: SkydiveHUDMode
     let isMuted: Bool
     let isHovering: Bool
     let isPressed: Bool
-    let isDormant: Bool
-    let size: CGFloat
+    let isVoiceDormant: Bool
+    let isCapsuleDormant: Bool
+    let isPanelHidden: Bool
+    let capsuleSize: CGSize
+    let blossomDiameter: CGFloat
+    let reduceMotion: Bool
+    let isDarkAppearance: Bool
 
     var body: some View {
-        SkydiveOrbView(
-            state: state,
+        let surfaceState = ComposerBlossomStateBuilder.resolve(
+            mode: mode,
             isMuted: isMuted,
-            audioLevel: audioMeter.audioRMS,
             isHovering: isHovering,
             isPressed: isPressed,
-            isDormant: isDormant,
-            size: size
+            isVoiceDormant: isVoiceDormant,
+            isCapsuleDormant: isCapsuleDormant,
+            isPanelHidden: isPanelHidden,
+            capsuleSize: capsuleSize,
+            blossomDiameter: blossomDiameter,
+            voiceLevel: audioMeter.audioRMS,
+            reduceMotion: reduceMotion,
+            isDarkAppearance: isDarkAppearance
         )
+        BlossomSurfaceView(state: surfaceState)
     }
 }
 

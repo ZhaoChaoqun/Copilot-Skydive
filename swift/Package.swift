@@ -14,9 +14,6 @@ let package = Package(
         .target(
             name: "CopilotSkydive",
             path: "Sources/CopilotSkydive",
-            resources: [
-                .process("Resources")
-            ],
             swiftSettings: [
                 .swiftLanguageMode(.v5)
             ],

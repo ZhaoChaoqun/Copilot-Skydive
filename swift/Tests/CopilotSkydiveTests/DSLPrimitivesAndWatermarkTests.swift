@@ -688,25 +688,34 @@ final class DSLPrimitivesAndWatermarkTests: XCTestCase {
         XCTAssertEqual(cursorView.width, 22)
         XCTAssertEqual(cursorView.height, 26)
 
-        let listeningOrb = SkydiveOrbView(state: .listening, isMuted: false, audioLevel: 0.3, size: 68)
-        let mutedOrb = SkydiveOrbView(state: .listening, isMuted: true, audioLevel: 0.3, size: 68)
-        let workingOrb = SkydiveOrbView(state: .working, isMuted: false, audioLevel: 0.5, size: 68)
-        XCTAssertEqual(listeningOrb.size, 68)
-        XCTAssertEqual(mutedOrb.size, 68)
-        XCTAssertEqual(workingOrb.size, 68)
-        XCTAssertTrue(mutedOrb.isMuted)
-
-        XCTAssertEqual(SkydiveOrbState.allCases, [.listening, .working])
-        XCTAssertNil(
-            SkydiveOrbAssets.resolveResourceBundle().url(forResource: "skydive_idle", withExtension: "png"),
-            "skydive_idle.png must NOT be bundled — Idle uses the Liquid Glass input capsule"
+        let listeningBlossom = BlossomSurfaceView(
+            state: BlossomSurfaceState(blossomProgress: 1.0, blossomDiameter: 68, voiceLevel: 0.3, isVoiceActive: true)
         )
-        for orbState in SkydiveOrbState.allCases {
-            let img = SkydiveOrbAssets.image(for: orbState)
-            XCTAssertNotNil(img, "Bundled orb texture for \(orbState.rawValue) must load from SwiftPM resources")
-            XCTAssertEqual(img?.size.width ?? 0, 512, accuracy: 1.0)
-            XCTAssertEqual(img?.size.height ?? 0, 512, accuracy: 1.0)
-        }
+        let mutedBlossom = BlossomSurfaceView(
+            state: BlossomSurfaceState(blossomProgress: 1.0, blossomDiameter: 68, voiceLevel: 0.0, isVoiceActive: true, isMuted: true)
+        )
+        let workingBlossom = BlossomSurfaceView(
+            state: BlossomSurfaceState(blossomProgress: 1.0, blossomDiameter: 68, voiceLevel: 0.5, isWorking: true)
+        )
+        XCTAssertEqual(listeningBlossom.state.blossomDiameter, 68)
+        XCTAssertEqual(mutedBlossom.state.blossomDiameter, 68)
+        XCTAssertEqual(workingBlossom.state.blossomDiameter, 68)
+        XCTAssertTrue(mutedBlossom.state.isMuted)
+
+        // Crystal orb PNGs are completely retired; zero PNG assets remain in Sources/CopilotSkydive/Resources.
+        let repoResourcesDir = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/CopilotSkydive/Resources")
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: repoResourcesDir.appendingPathComponent("skydive_listening.png").path),
+            "skydive_listening.png must be retired"
+        )
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: repoResourcesDir.appendingPathComponent("skydive_responding.png").path),
+            "skydive_responding.png must be retired"
+        )
     }
 
     // MARK: - 5. Original ChatGPT Skydive Canvas: pen/arc/fill/platter/canvas/InkTracking/text1

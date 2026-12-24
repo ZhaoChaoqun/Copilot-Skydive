@@ -339,15 +339,22 @@ final class BlossomSurfaceTests: XCTestCase {
         XCTAssertEqual(motion.press, 1)
         XCTAssertEqual(motion.cadence, .paused)
 
-        // Smooth ~140ms mood transition settles to paused, while Reduce Motion snaps immediately.
+        // Crisp ~200ms mood transition settles cleanly to paused at 60fps, while Reduce Motion snaps immediately.
         motion.setTarget(.init(isVoiceActive: true, isPressed: true))
         XCTAssertEqual(motion.cadence, .active)
-        motion.advance(by: 0.14)
+        motion.advance(by: 0.040)
         XCTAssertGreaterThan(motion.mood.listening, 0.55)
         XCTAssertLessThan(motion.mood.listening, 0.75)
-        for _ in 0..<60 { motion.advance(by: 0.05) }
+        // 13 additional 60fps frames (~217ms) must settle completely to 1.0 and pause (<= ~260ms total, never ~967ms).
+        for _ in 0..<13 { motion.advance(by: 1.0 / 60.0) }
         XCTAssertEqual(motion.mood.listening, 1)
         XCTAssertEqual(motion.cadence, .paused)
+
+        // Dormant idle capsule keeps neutral glass mood (0, 0, 0) instead of forcing muted silver.
+        let dormantIdleMood = BlossomMoodWeights(state: .init(blossomProgress: 0, isDormant: true))
+        XCTAssertEqual(dormantIdleMood.listening, 0)
+        XCTAssertEqual(dormantIdleMood.working, 0)
+        XCTAssertEqual(dormantIdleMood.muted, 0)
 
         motion.setTarget(.init(blossomProgress: 1, isWorking: true, reduceMotion: true))
         XCTAssertEqual(motion.presentation.blossomProgress, 1)

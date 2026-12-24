@@ -110,8 +110,13 @@ public final class AppState: ObservableObject {
     public let audioMeter = AudioMeterModel()
 
     /// Dedicated lightweight leaf observable for immediate `<200ms` live transcript & turn
-    /// acknowledgement HUD feedback so rapid partial ASR updates never fire `AppState.objectWillChange`.
+    /// acknowledgement telemetry/state, kept internal while the under-blossom UI renders the
+    /// minimalist `BlossomStatusPillModel`.
     public let transcriptFeedback = TranscriptHUDModel()
+
+    /// Dedicated lightweight leaf observable for the minimalist status + always-visible Stop pill
+    /// anchored beneath the 6-petal Blossom (`Listening` / `Muted` / concise real task phrase).
+    public let blossomStatus = BlossomStatusPillModel()
 
     /// Backward-compatible accessors forwarding to `audioMeter` without invalidating top-level `AppState`.
     public var audioRMS: Float {
@@ -149,6 +154,7 @@ public final class AppState: ObservableObject {
     public static let followsDisplaysDefaultsKey = "skydive.followsDisplays"
     public static let singleDisplayDefaultsKey = "skydive.singleDisplay"
     public static let selectedDisplayIDDefaultsKey = "skydive.selectedDisplayID"
+    public static let keepFocusAfterSubmitDefaultsKey = "skydive.keepFocusAfterSubmit"
 
     private let userDefaults: UserDefaults
 
@@ -174,6 +180,26 @@ public final class AppState: ObservableObject {
     @Published public var isPeekingDisplay: Bool = false
     @Published public var activeCapturedDisplayID: CGDirectDisplayID = 0
 
+    /// Composer preference: when `false` (default), submitting text releases focus cleanly back to the
+    /// previously active external macOS app; when `true`, the multi-line composer stays focused.
+    @Published public var keepFocusAfterSubmit: Bool {
+        didSet {
+            userDefaults.set(keepFocusAfterSubmit, forKey: Self.keepFocusAfterSubmitDefaultsKey)
+        }
+    }
+
+    /// Tactile voice lifecycle cue audio preference (`语音提示音`), synced with `VoiceCueSoundPlayer`.
+    @Published public var voiceCueSoundsEnabled: Bool {
+        didSet {
+            userDefaults.set(voiceCueSoundsEnabled, forKey: VoiceCueSoundPlayer.userDefaultsKey)
+            if let callback = onVoiceCueSoundsEnabledChanged {
+                callback(voiceCueSoundsEnabled)
+            } else if userDefaults === UserDefaults.standard {
+                VoiceCueSoundPlayer.shared.setEnabled(voiceCueSoundsEnabled)
+            }
+        }
+    }
+
     // Independent Agent Cursor overlay
     @Published public var agentCursorVisible: Bool = false
     @Published public var agentCursorTarget: CGPoint = CGPoint(x: 640, y: 400)
@@ -192,9 +218,13 @@ public final class AppState: ObservableObject {
     public var onToggleVoice: (() -> Void)?
     public var onToggleMute: (() -> Void)?
     public var onInterrupt: (() -> Void)?
+    public var onStopAll: (() -> Void)?
     public var onSubmitText: ((String) -> Void)?
+    public var onSubmittedInk: ((SubmittedInkSnapshot) -> Void)?
+    public var onVoiceCueSoundsEnabledChanged: ((Bool) -> Void)?
     public var onFocusText: (() -> Void)?
     public var onReleaseFocus: (() -> Void)?
+    public var isComposerHoldingKeyboardFocus: (() -> Bool)?
     public var onDismissOverlay: (() -> Void)?
     public var onFloatingLabelDismissed: ((String) -> Void)?
     public var onShapeGroupDismissed: ((Set<String>) -> Void)?
@@ -214,6 +244,8 @@ public final class AppState: ObservableObject {
         self.userDefaults = userDefaults
         let savedFollows = userDefaults.object(forKey: Self.followsDisplaysDefaultsKey) as? Bool ?? true
         let savedSingle = userDefaults.object(forKey: Self.singleDisplayDefaultsKey) as? Bool ?? false
+        let savedKeepFocus = userDefaults.object(forKey: Self.keepFocusAfterSubmitDefaultsKey) as? Bool ?? false
+        let savedVoiceCues = VoiceCueSoundPlayer.resolveInitialEnabled(userDefaults: userDefaults)
         let savedSelectedID: CGDirectDisplayID? = {
             guard let num = userDefaults.object(forKey: Self.selectedDisplayIDDefaultsKey) as? NSNumber else {
                 return nil
@@ -224,6 +256,8 @@ public final class AppState: ObservableObject {
         self._followsDisplays = Published(initialValue: savedFollows)
         self._singleDisplayMode = Published(initialValue: savedSingle)
         self._selectedDisplayID = Published(initialValue: savedSelectedID)
+        self._keepFocusAfterSubmit = Published(initialValue: savedKeepFocus)
+        self._voiceCueSoundsEnabled = Published(initialValue: savedVoiceCues)
         self._clickEffectStyle = Published(initialValue: clickEffectStyle ?? ClickEffectStyle.loadSaved(defaults: userDefaults))
         if let cursorSpeedPreset {
             self.cursorSpeedPreset = cursorSpeedPreset
@@ -917,6 +951,7 @@ public final class AppState: ObservableObject {
         requestNarrationInterrupt(.clearCommand)
         liveTranscript = ""
         transcriptFeedback.clear()
+        blossomStatus.clearTaskTitle()
         composerText = ""
         lastError = nil
         isTextComposing = false
@@ -945,6 +980,7 @@ public final class AppState: ObservableObject {
             audioRMS = 0.52
             audioPeak = 0.78
             statusText = "正在聆听…"
+            blossomStatus.clearTaskTitle()
             liveTranscript = "帮我总结今天下午的日程安排并标注重要会议"
         case "composing":
             phase = .composing
@@ -967,6 +1003,7 @@ public final class AppState: ObservableObject {
             audioRMS = 0.42
             audioPeak = 0.65
             statusText = "点击 日历 · 下午日程"
+            blossomStatus.setTaskTitle("扫描今日日历与待办")
             let demoReply = "已为你扫描今日日历与待办事项：\n1. 14:00 架构评审会（需提前 10 分钟打开设计文档）\n2. 16:30 Copilot Skydive 原生版验收"
             streamingAnswer = demoReply
             let platterRect = CGRect(
