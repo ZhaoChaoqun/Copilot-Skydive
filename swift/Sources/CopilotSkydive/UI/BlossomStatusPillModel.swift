@@ -113,6 +113,7 @@ public final class BlossomStatusPillModel: ObservableObject {
     public private(set) var taskTitle: String = ""
     public private(set) var hasProseTitleForCurrentResponse: Bool = false
     public private(set) var revision: UInt64 = 0
+    internal let taskTitleDidChange = PassthroughSubject<String, Never>()
 
     public init() {}
 
@@ -180,9 +181,10 @@ public final class BlossomStatusPillModel: ObservableObject {
         }
     }
 
-    /// Marks the start of a new model response step so fresh prose or command titles take precedence.
+    /// Marks the start of a new model response step and clears any prior step's title
+    /// so stale prose or an earlier step's command label never carries over.
     public func beginResponseTurn() {
-        hasProseTitleForCurrentResponse = false
+        _ = clearTaskTitle()
     }
 
     /// Sets the concise working phrase directly from real model prose narration.
@@ -195,6 +197,7 @@ public final class BlossomStatusPillModel: ObservableObject {
         objectWillChange.send()
         taskTitle = formatted
         revision &+= 1
+        taskTitleDidChange.send(formatted)
         return true
     }
 
@@ -208,6 +211,7 @@ public final class BlossomStatusPillModel: ObservableObject {
         objectWillChange.send()
         taskTitle = label
         revision &+= 1
+        taskTitleDidChange.send(label)
         return true
     }
 
@@ -223,6 +227,7 @@ public final class BlossomStatusPillModel: ObservableObject {
         objectWillChange.send()
         taskTitle = formatted
         revision &+= 1
+        taskTitleDidChange.send(formatted)
         return true
     }
 
@@ -233,6 +238,7 @@ public final class BlossomStatusPillModel: ObservableObject {
         objectWillChange.send()
         taskTitle = ""
         revision &+= 1
+        taskTitleDidChange.send("")
         return true
     }
 }

@@ -207,12 +207,52 @@ final class ArchitectureContractTests: XCTestCase {
             XCTAssertFalse(entry.panel.canBecomeMain, "\(entry.name) must never become main window")
             XCTAssertFalse(entry.panel.isOpaque, "\(entry.name) must be transparent")
             XCTAssertFalse(entry.panel.hidesOnDeactivate, "\(entry.name) must remain visible across app switches")
+            XCTAssertTrue(
+                entry.panel.collectionBehavior.contains(.stationary),
+                "\(entry.name) must include `.stationary` so Exposé / hotkey show_desktop never hides it off-screen"
+            )
+            XCTAssertEqual(
+                entry.panel.level,
+                .normal,
+                "\(entry.name) must drop to `.normal` window level under XCTest so `swift test` never floats over live desktop apps"
+            )
             XCTAssertEqual(
                 entry.panel.sharingType,
                 expectedDefaultSharing,
                 "\(entry.name) sharingType must match applyOverlaySharingType(to:) policy"
             )
         }
+
+        // All 4 Composer-related panels (main panel, status pill, controls, flight carrier) must include
+        // `.stationary` (Show Desktop / Exposé immunity) and drop to `.normal` level under XCTest.
+        let composerPanels: [(name: String, panel: NSPanel)] = [
+            ("Composer.MainPanel", composerController.composerPanelForTesting),
+            ("Composer.StatusPillPanel", composerController.statusPillPanelForTesting),
+            ("Composer.StatusControlsPanel", composerController.statusControlsPanelForTesting),
+            ("Composer.FlightCarrierPanel", composerController.flightCarrierPanelForTesting),
+        ]
+        for entry in composerPanels {
+            XCTAssertTrue(
+                entry.panel.collectionBehavior.contains(.stationary),
+                "\(entry.name) must set `.stationary` so `hotkey show_desktop` / Exposé never banishes Composer off-screen"
+            )
+            XCTAssertTrue(entry.panel.collectionBehavior.contains(.canJoinAllSpaces))
+            XCTAssertTrue(entry.panel.collectionBehavior.contains(.fullScreenAuxiliary))
+            XCTAssertEqual(
+                entry.panel.level,
+                .normal,
+                "\(entry.name) must run at `.normal` level under XCTest so tests never overlay the live desktop"
+            )
+        }
+
+        // Verify production vs XCTest level resolution contract explicitly.
+        XCTAssertTrue(isRunningUnderXCTest)
+        XCTAssertEqual(resolveOverlayWindowLevel(.floating, underXCTest: false), .floating)
+        XCTAssertEqual(resolveOverlayWindowLevel(.statusBar, underXCTest: false), .statusBar)
+        XCTAssertEqual(resolveOverlayWindowLevel(.screenSaver, underXCTest: false), .screenSaver)
+        XCTAssertEqual(resolveOverlayWindowLevel(.floating, underXCTest: true), .normal)
+        XCTAssertEqual(resolveOverlayWindowLevel(.statusBar, underXCTest: true), .normal)
+        XCTAssertEqual(resolveOverlayWindowLevel(.screenSaver, underXCTest: true), .normal)
 
         // Tight interactive Stop/Unmute controls panel must remain strictly non-activating & non-key.
         let controlsPanel = composerController.statusControlsPanelForTesting

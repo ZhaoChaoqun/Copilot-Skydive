@@ -75,8 +75,7 @@ public final class NotesWindowController {
         Task { @MainActor [weak self] in
             await self?.refreshMemoryFromDisk()
         }
-        NSApp.activate(ignoringOtherApps: true)
-        win.makeKeyAndOrderFront(nil)
+        orderOverlayPanelKeyOrBack(win, activateApp: true)
     }
 
     public func close() { window?.close() }
@@ -599,8 +598,7 @@ public final class PermissionsWindowController {
     public func show() {
         state.refreshPermissions()
         let win = ensureWindow()
-        NSApp.activate(ignoringOtherApps: true)
-        win.makeKeyAndOrderFront(nil)
+        orderOverlayPanelKeyOrBack(win, activateApp: true)
     }
 
     public func close() { window?.close() }

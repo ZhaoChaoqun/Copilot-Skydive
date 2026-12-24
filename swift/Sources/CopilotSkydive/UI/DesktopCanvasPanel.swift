@@ -94,7 +94,7 @@ public final class DesktopCanvasPanelController {
     }
 
     private static var canvasLevel: NSWindow.Level {
-        NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue - 1)
+        resolveOverlayWindowLevel(NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue - 1))
     }
 
     public init(state: AppState) {
@@ -125,7 +125,7 @@ public final class DesktopCanvasPanelController {
         self.inkCloseController = InkCloseHoverController(
             state: state,
             geometry: geometry,
-            level: NSWindow.Level(rawValue: Self.canvasLevel.rawValue + 1)
+            level: resolveOverlayWindowLevel(NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue))
         )
         self.narrationCapsuleController = NarrationCapsulePanelController(state: state)
 
@@ -158,7 +158,7 @@ public final class DesktopCanvasPanelController {
         }
         applyOverlaySharingType(to: inkOverlayPanel)
 
-        inkOverlayPanel.orderFrontRegardless()
+        orderOverlayPanelFront(inkOverlayPanel)
         syncGlassPlatterPanels()
         syncFloatingCanvasPanels()
         inkCloseController.show()
@@ -437,7 +437,7 @@ public final class DesktopCanvasPanelController {
                 }
                 if !existing.isVisible {
                     applyOverlaySharingType(to: existing)
-                    existing.orderFrontRegardless()
+                    orderOverlayPanelFront(existing)
                 }
             } else {
                 let panel = InteractiveOverlayPanel(
@@ -448,7 +448,7 @@ public final class DesktopCanvasPanelController {
                 )
                 Self.configureBasePanel(panel, ignoresMouseEvents: false, movableByBackground: true)
                 panel.hasShadow = true
-                panel.level = NSWindow.Level(rawValue: Self.canvasLevel.rawValue - 1)
+                panel.level = resolveOverlayWindowLevel(NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue - 2))
                 let platterID = platter.id
                 let host = NSHostingView(
                     rootView: GlassPlatterPanelView(
@@ -479,7 +479,7 @@ public final class DesktopCanvasPanelController {
                     }
                 }
                 applyOverlaySharingType(to: panel)
-                panel.orderFrontRegardless()
+                orderOverlayPanelFront(panel)
             }
         }
     }
@@ -516,7 +516,7 @@ public final class DesktopCanvasPanelController {
                 }
                 if !existing.panel.isVisible {
                     applyOverlaySharingType(to: existing.panel)
-                    existing.panel.orderFrontRegardless()
+                    orderOverlayPanelFront(existing.panel)
                 }
             } else {
                 let panel = InteractiveOverlayPanel(
@@ -565,7 +565,7 @@ public final class DesktopCanvasPanelController {
                     }
                 }
                 applyOverlaySharingType(to: panel)
-                panel.orderFrontRegardless()
+                orderOverlayPanelFront(panel)
             }
         }
     }

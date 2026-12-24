@@ -204,7 +204,7 @@ internal final class InkCloseHoverController {
             ignoresMouseEvents: false,
             movableByBackground: false
         )
-        closePanel.level = level
+        closePanel.level = resolveOverlayWindowLevel(level)
         self.panel = closePanel
 
         let closeHost = NSHostingView(
@@ -365,7 +365,7 @@ internal final class InkCloseHoverController {
             if !panel.isVisible {
                 panel.alphaValue = 0.0
                 applyOverlaySharingType(to: panel)
-                panel.orderFrontRegardless()
+                orderOverlayPanelFront(panel)
                 NSAnimationContext.runAnimationGroup { ctx in
                     ctx.duration = 0.14
                     panel.animator().alphaValue = 1.0

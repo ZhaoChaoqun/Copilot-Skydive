@@ -634,15 +634,35 @@ final class TTFT3StreamingAndHUDTests: XCTestCase {
         XCTAssertEqual(state.transcriptFeedback.source, "voice")
         XCTAssertEqual(controller.currentStatusPillPresentationForTesting.label, "Working")
 
-        // Real model prose narration updates the Working status pill with a concise real task phrase.
+        // Real model prose narration streams EXCLUSIVELY to the bottom narration capsule — it MUST NOT
+        // duplicate into the top Blossom Status Pill (which stays minimalist on "Working" until a real command runs).
         session.dispatchEventForTesting(.responseCreated)
         session.dispatchEventForTesting(.assistantTextDelta("正在打开设置"))
-        await Task.yield()
         XCTAssertEqual(state.transcriptFeedback.phase, .hidden)
-        XCTAssertEqual(state.blossomStatus.taskTitle, "正在打开设置")
+        XCTAssertEqual(state.streamingAnswer, "正在打开设置")
+        XCTAssertTrue(state.streamingAnswerIsProse)
+        XCTAssertEqual(state.blossomStatus.taskTitle, "", "Prose narration must never duplicate into Blossom status pill")
+        XCTAssertEqual(statusLeafInvalidations, 0)
+        XCTAssertEqual(controller.currentStatusPillPresentationForTesting.mode, .working)
+        XCTAssertEqual(controller.currentStatusPillPresentationForTesting.label, "Working")
+
+        // Real command execution updates the top Blossom Status Pill with its concise action label,
+        // and a subsequent continuation step (`responseCreated` -> `beginResponseTurn()`) clears stale titles.
+        session.dispatchEventForTesting(.assistantTextDelta("\nclick left\n"))
+        let clickCommandApplied = await waitUntil {
+            state.blossomStatus.taskTitle == "Clicking"
+        }
+        XCTAssertTrue(clickCommandApplied)
         XCTAssertGreaterThanOrEqual(statusLeafInvalidations, 1)
         XCTAssertEqual(controller.currentStatusPillPresentationForTesting.mode, .working)
-        XCTAssertEqual(controller.currentStatusPillPresentationForTesting.label, "正在打开设置")
+        XCTAssertEqual(controller.currentStatusPillPresentationForTesting.label, "Clicking")
+
+        // Even if an explicit prose title were set manually, starting a new response turn clears stale text cleanly.
+        state.blossomStatus.setProseTaskTitle("旧步骤的残留文案")
+        XCTAssertEqual(controller.currentStatusPillPresentationForTesting.label, "旧步骤的残留文案")
+        session.dispatchEventForTesting(.responseCreated)
+        XCTAssertEqual(state.blossomStatus.taskTitle, "", "beginResponseTurn() must clear stale taskTitle from prior step")
+        XCTAssertEqual(controller.currentStatusPillPresentationForTesting.label, "Working")
 
         // Fresh speech turn with NO partial transcript must NOT flash stale Turn 1 transcript on `.speechStopped`.
         session.interrupt()
@@ -1132,5 +1152,205 @@ final class TTFT3StreamingAndHUDTests: XCTestCase {
         let records = try readTelemetryRecords(at: tempFile)
         let actionEvents = records.filter { ($0["name"] as? String) == "turn.ttf_action" }
         XCTAssertEqual(actionEvents.count, 0, "Failed external action must NOT emit turn.ttf_action")
+    }
+
+    // MARK: - 7. Composer State Machine Hardening (Issue #63)
+
+    @MainActor
+    func testStartVoiceSessionProtectsActiveTurnPhaseBothSynchronouslyAndAfterAudioStart() async throws {
+        _ = NSApplication.shared
+        let (state, cleanup) = try makeIsolatedState()
+        defer { cleanup() }
+
+        let frame = try makeSolidFrame()
+        let audioStarts = TTFT3LockedBox(0)
+        let transport = TTFT3MockRealtimeTransport()
+        let session = DesktopSession(
+            state: state,
+            realtime: transport,
+            telemetry: TelemetryLogger(enabledOverride: false),
+            environment: DesktopEnvironment(
+                captureFrame: { _ in frame },
+                micPermission: { true },
+                audioStart: { audioStarts.value += 1 },
+                postActionSleep: { _ in }
+            )
+        )
+
+        // Start a text task -> hasActiveTurn == true, phase == .thinking -> .responding.
+        session.submitTextPrompt("打开设置")
+        let sent = await waitUntil { await transport.sentTexts.count == 1 }
+        XCTAssertTrue(sent)
+        session.dispatchEventForTesting(.responseCreated)
+        XCTAssertEqual(state.phase, .responding)
+        let activeStatusBeforeVoice = state.statusText
+
+        // Toggle voice ON while the text turn is actively running: must NOT clobber `.responding` to `.listening`
+        // either synchronously or after async `audio.start()` completes.
+        session.startVoiceSession()
+        XCTAssertTrue(state.isVoiceActive)
+        XCTAssertEqual(state.phase, .responding, "startVoiceSession must not synchronously overwrite active turn phase")
+        XCTAssertEqual(state.statusText, activeStatusBeforeVoice)
+
+        let started = await waitUntil { audioStarts.value == 1 }
+        XCTAssertTrue(started)
+        await Task.yield()
+        XCTAssertTrue(state.isVoiceActive)
+        XCTAssertEqual(state.phase, .responding, "startVoiceSession must not overwrite active turn phase after audio.start()")
+        XCTAssertEqual(state.statusText, activeStatusBeforeVoice)
+
+        // Even if mic permission fails while a text turn is active, do NOT overwrite active turn phase to `.idle`.
+        session.stopVoiceSession(triggerConsolidation: false)
+        let (state2, cleanup2) = try makeIsolatedState()
+        defer { cleanup2() }
+        let transport2 = TTFT3MockRealtimeTransport()
+        let failingVoiceSession = DesktopSession(
+            state: state2,
+            realtime: transport2,
+            telemetry: TelemetryLogger(enabledOverride: false),
+            environment: DesktopEnvironment(
+                captureFrame: { _ in frame },
+                micPermission: { false },
+                postActionSleep: { _ in }
+            )
+        )
+        failingVoiceSession.submitTextPrompt("继续工作")
+        let sent2 = await waitUntil { await transport2.sentTexts.count == 1 }
+        XCTAssertTrue(sent2)
+        failingVoiceSession.dispatchEventForTesting(.responseCreated)
+        XCTAssertEqual(state2.phase, .responding)
+
+        failingVoiceSession.startVoiceSession()
+        let micRejected = await waitUntil { !state2.isVoiceActive && state2.lastError != nil }
+        XCTAssertTrue(micRejected)
+        XCTAssertEqual(state2.phase, .responding, "Failed mic permission during active turn must not clobber active phase to .idle")
+    }
+
+    @MainActor
+    func testOrphanedSpeechStoppedWatchdogRecoversFromStallAndCancelsCleanlyOnLifecycleEvents() async throws {
+        _ = NSApplication.shared
+        let (state, cleanup) = try makeIsolatedState()
+        defer { cleanup() }
+
+        let frame = try makeSolidFrame()
+        let transport = TTFT3MockRealtimeTransport()
+        let session = DesktopSession(
+            state: state,
+            realtime: transport,
+            telemetry: TelemetryLogger(enabledOverride: false),
+            environment: DesktopEnvironment(
+                captureFrame: { _ in frame },
+                micPermission: { true },
+                audioStart: {},
+                postActionSleep: { _ in }
+            )
+        )
+        session.speechStoppedFinalTimeoutSeconds = 0.06
+
+        // 1. Orphaned `.speechStopped` with no final transcript recovers cleanly to `.listening` after timeout.
+        state.isVoiceActive = true
+        state.isMuted = false
+        state.phase = .listening
+        session.dispatchEventForTesting(.speechStarted)
+        session.dispatchEventForTesting(.userTranscript("模糊噪声", isFinal: false))
+        session.dispatchEventForTesting(.speechStopped)
+        XCTAssertEqual(state.phase, .thinking)
+        XCTAssertTrue(session.isSpeechStoppedWatchdogArmedForTesting)
+
+        let recovered = await waitUntil(timeoutSeconds: 1.0) {
+            state.phase == .listening && !session.isSpeechStoppedWatchdogArmedForTesting
+        }
+        XCTAssertTrue(recovered, "Watchdog must recover orphaned speechStopped -> .thinking back to .listening")
+        XCTAssertEqual(state.transcriptFeedback.phase, .hidden)
+
+        // Subsequent real anonymous utterance must NOT be wrongly swallowed after watchdog recovery.
+        session.dispatchEventForTesting(.speechStarted)
+        session.dispatchEventForTesting(.speechStopped)
+        session.dispatchEventForTesting(.userTranscript("帮我截屏", isFinal: true))
+        XCTAssertFalse(session.isSpeechStoppedWatchdogArmedForTesting, "Final transcript must cancel watchdog")
+        let submittedAfterRecovery = await waitUntil { await transport.sentTexts.count == 1 }
+        XCTAssertTrue(submittedAfterRecovery, "Next anonymous final utterance after watchdog recovery must submit normally")
+
+        // Verify waiting past the watchdog timeout never disturbs the active turn started by that final transcript.
+        try await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertTrue(NativeHUDInteraction.isBusyPhase(state.phase))
+
+        // 2. Verify every required lifecycle event cancels an armed watchdog cleanly.
+        let cancellationTriggers: [(name: String, action: () async -> Void)] = [
+            ("speechStarted", { session.dispatchEventForTesting(.speechStarted) }),
+            ("userTranscriptFinalEmpty", { session.dispatchEventForTesting(.userTranscript("", isFinal: true)) }),
+            ("submitPrompt", { session.submitTextPrompt("测试取消") }),
+            ("interrupt", { session.interrupt() }),
+            ("stopVoiceSession", { session.stopVoiceSession(triggerConsolidation: false) }),
+            ("stopAll", { session.stopAll(triggerConsolidation: false) }),
+            ("disconnected", { session.dispatchEventForTesting(.disconnected(reason: "drop")) }),
+            ("failActiveTurn", { session.dispatchEventForTesting(.error("err")) }),
+            ("resetForNextEvalCase", { await session.resetForNextEvalCase() }),
+        ]
+
+        for trigger in cancellationTriggers {
+            session.interrupt()
+            state.isVoiceActive = true
+            state.isMuted = false
+            state.phase = .listening
+            session.dispatchEventForTesting(.speechStarted)
+            session.dispatchEventForTesting(.speechStopped)
+            XCTAssertTrue(session.isSpeechStoppedWatchdogArmedForTesting, "Watchdog should arm before \(trigger.name)")
+            await trigger.action()
+            XCTAssertFalse(
+                session.isSpeechStoppedWatchdogArmedForTesting,
+                "\(trigger.name) must cancel armed speechStopped watchdog cleanly"
+            )
+        }
+    }
+
+    @MainActor
+    func testStaleLastErrorClearsOnSpeechStartedStopVoiceSessionAndStopAllRestoringStatusPill() async throws {
+        _ = NSApplication.shared
+        let (state, cleanup) = try makeIsolatedState()
+        defer { cleanup() }
+
+        let controller = ComposerPanelController(state: state)
+        defer { controller.hide() }
+
+        let frame = try makeSolidFrame()
+        let session = DesktopSession(
+            state: state,
+            realtime: TTFT3MockRealtimeTransport(),
+            telemetry: TelemetryLogger(enabledOverride: false),
+            environment: DesktopEnvironment(
+                captureFrame: { _ in frame },
+                micPermission: { true },
+                audioStart: {},
+                postActionSleep: { _ in }
+            )
+        )
+
+        // 1. Stale `lastError` hides Status/Stop pill; `.speechStarted` clears it and restores pill immediately.
+        state.isVoiceActive = true
+        state.isMuted = false
+        state.phase = .listening
+        controller.show()
+        state.lastError = "上次请求超时"
+        XCTAssertEqual(controller.currentStatusPillPresentationForTesting.mode, .hidden)
+        XCTAssertFalse(controller.isStatusPillVisibleForTesting)
+
+        session.dispatchEventForTesting(.speechStarted)
+        XCTAssertNil(state.lastError, "speechStarted must clear stale lastError")
+        XCTAssertEqual(controller.currentStatusPillPresentationForTesting.mode, .listening)
+        XCTAssertTrue(controller.isStatusPillVisibleForTesting)
+        XCTAssertTrue(controller.isStatusControlsVisibleForTesting)
+
+        // 2. `stopVoiceSession` clears stale `lastError`.
+        state.lastError = "语音异常"
+        session.stopVoiceSession(triggerConsolidation: false)
+        XCTAssertNil(state.lastError, "stopVoiceSession must clear stale lastError")
+
+        // 3. `stopAll` clears stale `lastError`.
+        state.isVoiceActive = true
+        state.phase = .working
+        state.lastError = "任务异常"
+        session.stopAll(triggerConsolidation: false)
+        XCTAssertNil(state.lastError, "stopAll must clear stale lastError")
     }
 }

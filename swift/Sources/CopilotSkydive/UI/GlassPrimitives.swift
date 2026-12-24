@@ -687,6 +687,64 @@ public struct SkydiveCornerCloseButton: View {
     }
 }
 
+/// Returns `true` when executing inside an `XCTest` host process (`swift test`).
+public var isRunningUnderXCTest: Bool {
+    NSClassFromString("XCTestCase") != nil
+}
+
+/// Resolves the AppKit window level for an overlay panel.
+/// Under `XCTest`, floating/statusBar/screenSaver overlays drop to `.normal` so background
+/// `swift test` runs never render floating panels on top of the user's live desktop apps.
+public func resolveOverlayWindowLevel(
+    _ productionLevel: NSWindow.Level,
+    underXCTest: Bool = isRunningUnderXCTest
+) -> NSWindow.Level {
+    underXCTest ? .normal : productionLevel
+}
+
+/// Orders an overlay panel visible while keeping `XCTest` runs non-intrusive:
+/// - Production: calls `orderFrontRegardless()`.
+/// - XCTest: enforces `.normal` level and calls `orderBack(nil)` so `isVisible` and
+///   layout/hit-test assertions remain intact without overlaying user apps or stealing focus.
+@MainActor
+public func orderOverlayPanelFront(
+    _ panel: NSWindow,
+    underXCTest: Bool = isRunningUnderXCTest
+) {
+    if underXCTest {
+        if panel.level != .normal {
+            panel.level = .normal
+        }
+        panel.orderBack(nil)
+    } else {
+        panel.orderFrontRegardless()
+    }
+}
+
+/// Orders a key-capable panel visible for inline keyboard composition while keeping `XCTest`
+/// runs strictly non-activating and behind user apps:
+/// - Production: activates the app when `activateApp == true` and calls `makeKeyAndOrderFront(nil)`.
+/// - XCTest: never calls `NSApp.activate(ignoringOtherApps: true)`, enforces `.normal` level,
+///   and calls `orderBack(nil)`.
+@MainActor
+public func orderOverlayPanelKeyOrBack(
+    _ panel: NSWindow,
+    activateApp: Bool = false,
+    underXCTest: Bool = isRunningUnderXCTest
+) {
+    if underXCTest {
+        if panel.level != .normal {
+            panel.level = .normal
+        }
+        panel.orderBack(nil)
+    } else {
+        if activateApp {
+            NSApp.activate(ignoringOtherApps: true)
+        }
+        panel.makeKeyAndOrderFront(nil)
+    }
+}
+
 /// Configures window sharing type so macOS user screenshots (Cmd+Shift+4/5) capture our overlay
 /// by default while `ScreenCaptureManager` excludes our own PID internally via `SCContentFilter`.
 /// Set `SKYDIVE_OVERLAY_CAPTURABLE=0` to hide our windows from all screen capture.

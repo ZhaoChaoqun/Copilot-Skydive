@@ -436,7 +436,7 @@ public final class NarrationCapsulePanelController {
         )
         Self.configurePanel(
             panel,
-            level: NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue),
+            level: resolveOverlayWindowLevel(NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue)),
             ignoresMouseEvents: true
         )
         self.panel = panel
@@ -455,7 +455,7 @@ public final class NarrationCapsulePanelController {
         )
         Self.configurePanel(
             closePanel,
-            level: NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 1),
+            level: resolveOverlayWindowLevel(NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 1)),
             ignoresMouseEvents: false
         )
         self.closeButtonPanel = closePanel
@@ -759,7 +759,7 @@ public final class NarrationCapsulePanelController {
         if !closeButtonPanel.isVisible {
             closeButtonPanel.alphaValue = 0.0
             applyOverlaySharingType(to: closeButtonPanel)
-            closeButtonPanel.orderFrontRegardless()
+            orderOverlayPanelFront(closeButtonPanel)
             NSAnimationContext.runAnimationGroup { ctx in
                 ctx.duration = 0.12
                 closeButtonPanel.animator().alphaValue = 1.0
@@ -871,7 +871,7 @@ public final class NarrationCapsulePanelController {
             updatePanelFrame(animated: false)
             if !panel.isVisible {
                 applyOverlaySharingType(to: panel)
-                panel.orderFrontRegardless()
+                orderOverlayPanelFront(panel)
             }
             if closeButtonPanel.isVisible {
                 repositionCloseButtonPanel()

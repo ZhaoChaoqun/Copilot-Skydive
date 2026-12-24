@@ -1201,4 +1201,80 @@ final class UILayoutAndAppearanceTests: XCTestCase {
             "Non-UI properties (statusText, liveTranscript, backendLabel, inkBackground*) must not trigger AppState.objectWillChange"
         )
     }
+
+    @MainActor
+    func testStatusPillSynchronizesFrameLockedWithoutAsyncLagAndRespectsXCTestNonFloatingContract() throws {
+        _ = NSApplication.shared
+        let suiteName = "skydive.framelocked.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let state = AppState(userDefaults: defaults)
+        let controller = ComposerPanelController(state: state)
+        defer { controller.hide() }
+
+        // All 4 Composer panels carry `.stationary` and stay at `.normal` level under XCTest.
+        for panel in [
+            controller.composerPanelForTesting,
+            controller.statusPillPanelForTesting,
+            controller.statusControlsPanelForTesting,
+            controller.flightCarrierPanelForTesting,
+        ] {
+            XCTAssertTrue(panel.collectionBehavior.contains(.stationary))
+            XCTAssertEqual(panel.level, .normal)
+        }
+
+        controller.show()
+
+        // Synchronous (zero `Task.yield()`) frame-locked Status Pill transitions across every mode & taskTitle:
+        state.isVoiceActive = true
+        state.isMuted = false
+        state.phase = .listening
+        XCTAssertEqual(controller.currentStatusPillPresentationForTesting.mode, .listening)
+        XCTAssertEqual(controller.currentStatusPillPresentationForTesting.label, "Listening")
+        XCTAssertTrue(controller.isStatusPillVisibleForTesting)
+        XCTAssertTrue(controller.isStatusControlsVisibleForTesting)
+
+        state.isMuted = true
+        state.phase = .muted
+        XCTAssertEqual(controller.currentStatusPillPresentationForTesting.mode, .muted)
+        XCTAssertEqual(controller.currentStatusPillPresentationForTesting.label, "Muted")
+        XCTAssertTrue(controller.currentStatusPillPresentationForTesting.showsUnmuteButton)
+
+        state.isMuted = false
+        state.phase = .working
+        XCTAssertEqual(controller.currentStatusPillPresentationForTesting.mode, .working)
+        XCTAssertEqual(controller.currentStatusPillPresentationForTesting.label, "Working")
+
+        let clickCmd = SkydiveAppEvent.Command(kind: .click, button: .left)
+        state.blossomStatus.setCommandTaskTitle(for: clickCmd)
+        XCTAssertEqual(controller.currentStatusPillPresentationForTesting.label, "Clicking")
+
+        state.lastError = "Network error"
+        XCTAssertEqual(controller.currentStatusPillPresentationForTesting.mode, .hidden)
+        XCTAssertFalse(controller.isStatusPillVisibleForTesting)
+        XCTAssertFalse(controller.isStatusControlsVisibleForTesting)
+
+        state.lastError = nil
+        XCTAssertEqual(controller.currentStatusPillPresentationForTesting.mode, .working)
+        XCTAssertEqual(controller.currentStatusPillPresentationForTesting.label, "Clicking")
+        XCTAssertTrue(controller.isStatusPillVisibleForTesting)
+        XCTAssertTrue(controller.isStatusControlsVisibleForTesting)
+
+        state.blossomStatus.beginResponseTurn()
+        XCTAssertEqual(controller.currentStatusPillPresentationForTesting.label, "Working")
+
+        state.isVoiceActive = false
+        state.phase = .idle
+        XCTAssertEqual(controller.currentStatusPillPresentationForTesting.mode, .hidden)
+        XCTAssertFalse(controller.isStatusPillVisibleForTesting)
+        XCTAssertFalse(controller.isStatusControlsVisibleForTesting)
+
+        // Under XCTest, focusTextInput() must NEVER float above user apps or activate NSApp.
+        controller.focusTextInput()
+        XCTAssertTrue(state.isTextComposing)
+        XCTAssertTrue(controller.panelCanBecomeKey)
+        XCTAssertTrue(controller.isBackingPanelVisibleForTesting)
+        XCTAssertEqual(controller.composerPanelForTesting.level, .normal)
+    }
 }

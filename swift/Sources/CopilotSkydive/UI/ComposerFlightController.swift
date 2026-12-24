@@ -453,8 +453,8 @@ public final class ComposerFlightController {
         carrier.isOpaque = false
         carrier.backgroundColor = .clear
         carrier.hasShadow = false
-        carrier.level = .statusBar
-        carrier.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        carrier.level = resolveOverlayWindowLevel(.statusBar)
+        carrier.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
         carrier.ignoresMouseEvents = true
         carrier.acceptsMouseMovedEvents = false
         carrier.isMovableByWindowBackground = false
@@ -603,7 +603,7 @@ public final class ComposerFlightController {
         // rendering the first frame, and creating a fresh screen-bound CADisplayLink.
         positionCarrier(center: initialSample.center, size: carrierSize)
         applyOverlaySharingType(to: panel)
-        panel.orderFrontRegardless()
+        orderOverlayPanelFront(panel)
         renderSample(initialSample, for: flight)
         startDisplayLink()
         scheduleSafetyTimeout(for: flight)
