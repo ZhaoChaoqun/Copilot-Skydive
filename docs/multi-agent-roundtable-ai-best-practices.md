@@ -4,7 +4,7 @@
 >
 > 文中所有 PR 编号、Commit SHA、Swift 文件路径与行号、测试数及工具实现均已基于 `ZhaoChaoqun/Copilot-Skydive` `origin/main`（`96b36a6`）以及全局技能 `~/.copilot/skills/multi-agent-roundtable/SKILL.md`、`scripts/roundtable_helper.py` 逐项核实。
 >
-> 同系列深度架构文档：[`barge-in-and-sse-interruption-architecture.md`](./barge-in-and-sse-interruption-architecture.md) · [`dsl-design-and-33-to-31-evolution.md`](./dsl-design-and-33-to-31-evolution.md) · [`streaming-command-interpreter-architecture.md`](./streaming-command-interpreter-architecture.md)
+> 同系列深度架构文档：[`barge-in-and-sse-interruption-architecture.md`](./barge-in-and-sse-interruption-architecture.md) · [`cascaded-asr-llm-vs-voice-live-architecture.md`](./cascaded-asr-llm-vs-voice-live-architecture.md) · [`dsl-design-and-33-to-31-evolution.md`](./dsl-design-and-33-to-31-evolution.md) · [`streaming-command-interpreter-architecture.md`](./streaming-command-interpreter-architecture.md)
 
 ---
 
