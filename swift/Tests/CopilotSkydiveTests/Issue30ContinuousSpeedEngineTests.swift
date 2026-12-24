@@ -812,12 +812,12 @@ final class Issue30ContinuousSpeedEngineTests: XCTestCase {
         XCTAssertTrue(buffer.recentSamples(for: 1, now: 105.5, maxAgeSeconds: 2.0).isEmpty)
     }
 
-    // MARK: - 5. Prompt Updates: 6–10 Step Micro-Batch + Voice Homophone Tolerance + Zero Hardcoded App Names
+    // MARK: - 5. Prompt Updates: Principle-Based Batching + Voice Homophone Tolerance + Zero Hardcoded App Names
 
     func testSystemPromptIssue30MicroBatchVoiceHomophoneAndAppAgnosticInvariants() throws {
         let disallowedAppOrGameNames = [
             "2048", "Tetris", "Snake", "Wordle",
-            "Teams", "Slack", "Outlook", "WeChat", "Messages", "WhatsApp",
+            "Teams", "Slack", "Outlook", "WeChat", "Messages", "WhatsApp", "Discord",
             "Chrome", "Safari", "Firefox", "Finder", "VSCode", "Terminal.app", "iTerm"
         ]
 
@@ -826,10 +826,21 @@ final class Issue30ContinuousSpeedEngineTests: XCTestCase {
                 config: SkydiveSystemPrompt.SessionConfiguration(commandFormat: format)
             )
 
-            // 6–10 step speculative keyboard micro-batch guidance + early-abort note
+            // Principle-based two-axis batching (throughput + boundary) without magic step-count quotas
+            XCTAssertFalse(
+                prompt.contains("1–4") || prompt.contains("1-4") || prompt.contains("6–10") || prompt.contains("6-10"),
+                "Prompt (\(format.rawValue)) must not hardcode magic step-count ranges (1–4 / 6–10)"
+            )
             XCTAssertTrue(
-                prompt.contains("6–10 speculative keyboard micro-batch steps"),
-                "Missing 6–10 micro-batch guidance in \(format.rawValue) prompt"
+                prompt.contains("outcomes are predictable from the current screenshot")
+                    && prompt.contains("batch aggressively during continuous keyboard-driven tasks"),
+                "Missing throughput batching principle in \(format.rawValue) prompt"
+            )
+            XCTAssertTrue(
+                prompt.contains("unseen UI state")
+                    && prompt.contains("app/dialog/modal/irreversible boundary")
+                    && prompt.contains("high outcome uncertainty"),
+                "Missing boundary continuation principle in \(format.rawValue) prompt"
             )
             XCTAssertTrue(
                 prompt.contains("focus change") && prompt.contains("consecutive visual no-ops"),

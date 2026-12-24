@@ -385,6 +385,7 @@ public final class NarrationCapsulePanelController {
     internal var currentMouseLocationForTesting: (() -> CGPoint)? = nil
 
     internal var panelFrameForTesting: CGRect { panel.frame }
+    internal var mainPanelForTesting: NSPanel { panel }
     internal var panelIgnoresMouseEventsForTesting: Bool { panel.ignoresMouseEvents }
     internal var closeButtonPanelFrameForTesting: CGRect { closeButtonPanel.frame }
     internal var closeButtonPanelIgnoresMouseEventsForTesting: Bool { closeButtonPanel.ignoresMouseEvents }

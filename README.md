@@ -42,7 +42,7 @@ Copilot Skydive runs a streamlined **`terra-direct` + 32-command protocol** pipe
 
 - **Voice capture & acoustic endpointing**: capture-only `AudioCaptureEngine` + `AzureTranscriptionClient` (`mai-transcribe-2-streaming` over Voice Live v1, auto-language detection by default, with 60s idle `.dormant` WebSocket teardown) paired with on-device **Silero VAD** (`SileroVADDetector`) and **Smart-Turn v3.2 CoreML** (`SmartTurnDetector`).
 - **Vision & reasoning**: `TerraResponsesClient` (`gpt-6.1-terra` over Azure `/openai/v1/responses` SSE with `store: true` + `previous_response_id` delta chaining, 24→8 batch screenshot watermark compaction, aborted-turn tail rollback, `1056px` default capture width via `SKYDIVE_CAPTURE_MAX_WIDTH`, and `SKYDIVE_IMAGE_DETAIL` / `SKYDIVE_TERRA_REASONING_EFFORT` controls).
-- **Command execution**: `DesktopCommandSyntax` (`ReplyStreamParser`) parses the canonical **32-command protocol** (pointer, keyboard, timing, AX inspection, vector/ink/platter/canvas annotations, and session control) incrementally during streaming, dispatching through `CommandExecutor` + `DesktopSession` with motion-stabilized ScreenCaptureKit capture, `RapidPressBurstWatchdog`, and optional red crosshair calibration (`SKYDIVE_POINTER_MARKER=1`).
+- **Command execution**: `DesktopCommandSyntax` (`ReplyStreamParser`) parses the canonical **32-command protocol** (pointer, keyboard, timing, AX inspection, vector/ink/platter/canvas annotations, and session control) incrementally during streaming, dispatching through `CommandExecutor` + `DesktopSession` with motion-stabilized ScreenCaptureKit capture, `RapidPressBurstWatchdog`, and red crosshair calibration (enabled by default via `SKYDIVE_POINTER_MARKER=1`; set `0` to disable).
 
 Key runtime environment variables (see `.env.example` for the full list):
 
@@ -51,7 +51,7 @@ Key runtime environment variables (see `.env.example` for the full list):
 - `SKYDIVE_TERRA_REASONING_EFFORT`: base reasoning effort (`none|low|medium|high`, default `none`).
 - `SKYDIVE_CAPTURE_MAX_WIDTH` / `SKYDIVE_IMAGE_DETAIL`: consistent per-session capture width (`640..1600`, default `1056`) and vision detail (`auto|low|high`, default `auto`).
 - `SKYDIVE_TRANSCRIPTION_MODEL` / `SKYDIVE_STT_LANG` / `SKYDIVE_TRANSCRIPTION_VAD`: streaming STT model, optional language override (unset = auto-detect), and endpointing mode (`client_energy|server_vad|azure_semantic_vad|manual`).
-- `SKYDIVE_POINTER_MARKER=1`: annotates post-click/drag screenshots with a red crosshair for coordinate calibration.
+- `SKYDIVE_POINTER_MARKER`: annotates post-click/drag screenshots with a red crosshair for coordinate calibration (defaults to `1`, enabled by default; set `0` to disable).
 - `SKYDIVE_VOICE_HOTKEY=ctrl+opt+space`: global summon hotkey (`⌃⌥Space`).
 
 `.env` files are loaded in priority order (process environment overrides files): current working directory, parent directory, app bundle `Resources/.env`, `CopilotSkydiveProjectDir/.env`, and `~/Library/Application Support/CopilotSkydive/.env`.
