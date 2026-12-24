@@ -211,8 +211,13 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         /// Already-VAD-processed audio (pre-roll + speech frames) queued during dormant wake-up;
         /// flushed directly via `sendAudioAppend` without running `vad.process` a second time.
         case rawAudio(Data)
-        case commit
+        case commit(metrics: SpeechUtteranceMetrics?)
         case clear
+    }
+
+    private struct PendingCommitEntry: Sendable {
+        let token: UUID
+        let metrics: SpeechUtteranceMetrics?
     }
 
     private static let defaultRealtimePath = "/voice-live/realtime"
@@ -243,8 +248,8 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
     private var reconnectCount = 0
     private var pendingActions: [PendingAction] = []
     private var committedItemIDs: [String] = []
-    private var pendingCommitMetrics: [SpeechUtteranceMetrics?] = []
-    private var committedItemMetrics: [String: SpeechUtteranceMetrics] = [:]
+    private var pendingCommitMetrics: [PendingCommitEntry] = []
+    private var committedItemMetrics: [String: SpeechUtteranceMetrics?] = [:]
     private var lastCommittedItemID: String?
     private var confirmedModel: String
     private var activeSessionID: String?
@@ -670,6 +675,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
             speechDetector: speechDetector
         )
         serverVADSpeechActive = false
+        clearCommitTrackingState()
         if handshakeState == .ready || handshakeState == .awaitingSessionUpdated {
             try await sendSessionUpdate()
         }
@@ -714,31 +720,39 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         guard !explicitlyDisconnected else { throw AzureTranscriptionError.notConnected }
 
         if handshakeState == .ready && !isFlushingPending {
+            let stopInfo: (Double, SpeechUtteranceMetrics?)?
             if configuration.turnDetectionMode == .clientEnergyVAD && vad.isSpeaking {
                 let measuredMs = vad.trailingSilenceMs
                 let metrics = vad.currentUtteranceMetrics
                 vad.reset()
-                recordCommittedUtterance(endpointLatencyMs: measuredMs, metrics: metrics, enqueueForServerCommit: true)
+                stopInfo = (measuredMs, metrics)
+            } else {
+                stopInfo = nil
             }
-            try await sendJSON(["type": "input_audio_buffer.commit"])
+            try await sendCommit(metrics: stopInfo?.1)
+            if let (measuredMs, metrics) = stopInfo {
+                notifySpeechStopped(endpointLatencyMs: measuredMs, metrics: metrics)
+            }
             resetIdleDormancyTimer()
             return
         }
 
         if handshakeState == .dormant {
+            var commitMetrics: SpeechUtteranceMetrics? = nil
             if configuration.turnDetectionMode == .clientEnergyVAD && vad.isSpeaking {
                 let measuredMs = vad.trailingSilenceMs
                 let metrics = vad.currentUtteranceMetrics
                 vad.reset()
-                recordCommittedUtterance(endpointLatencyMs: measuredMs, metrics: metrics, enqueueForServerCommit: true)
+                commitMetrics = metrics
+                notifySpeechStopped(endpointLatencyMs: measuredMs, metrics: metrics)
             }
-            pendingActions.append(.commit)
+            pendingActions.append(.commit(metrics: commitMetrics))
             triggerDormantReconnectIfNeeded()
             return
         }
 
         if shouldBufferBeforeReady() {
-            pendingActions.append(.commit)
+            pendingActions.append(.commit(metrics: nil))
             return
         }
 
@@ -757,13 +771,11 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
 
         if handshakeState == .dormant {
             pendingActions.removeAll()
-            pendingCommitMetrics.removeAll()
             return
         }
 
         if shouldBufferBeforeReady() {
             pendingActions.removeAll()
-            pendingCommitMetrics.removeAll()
             return
         }
 
@@ -775,22 +787,40 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
     public func flushTurnIfSpeaking() async throws {
         guard configuration.turnDetectionMode == .clientEnergyVAD else { return }
         let decision = vad.forceEndTurn()
-        if decision.shouldCommit {
-            recordCommittedUtterance(
-                endpointLatencyMs: decision.endpointLatencyMs,
-                metrics: decision.utteranceMetrics,
-                enqueueForServerCommit: handshakeState == .ready
-            )
-        } else if decision.shouldClearBuffer {
-            logDiscardedUtterance(decision, reason: "flush_turn")
+
+        if handshakeState == .ready && !isFlushingPending {
+            if decision.shouldCommit {
+                try await sendCommit(metrics: decision.utteranceMetrics)
+                notifySpeechStopped(
+                    endpointLatencyMs: decision.endpointLatencyMs,
+                    metrics: decision.utteranceMetrics
+                )
+                resetIdleDormancyTimer()
+            } else if decision.shouldClearBuffer {
+                logDiscardedUtterance(decision, reason: "flush_turn")
+                try await sendJSON(["type": "input_audio_buffer.clear"])
+                resetIdleDormancyTimer()
+            }
+            return
         }
-        guard handshakeState == .ready else { return }
-        if decision.shouldCommit {
-            try await sendJSON(["type": "input_audio_buffer.commit"])
-            resetIdleDormancyTimer()
-        } else if decision.shouldClearBuffer {
-            try await sendJSON(["type": "input_audio_buffer.clear"])
-            resetIdleDormancyTimer()
+
+        if shouldBufferBeforeReady() {
+            if decision.shouldCommit {
+                notifySpeechStopped(
+                    endpointLatencyMs: decision.endpointLatencyMs,
+                    metrics: decision.utteranceMetrics
+                )
+                pendingActions.append(.commit(metrics: decision.utteranceMetrics))
+            } else if decision.shouldClearBuffer {
+                logDiscardedUtterance(decision, reason: "flush_turn")
+                pendingActions.append(.clear)
+            }
+            return
+        }
+
+        // Not ready and not buffering (e.g. disconnected/idle): never emit an orphan `.speechStopped`.
+        if decision.shouldClearBuffer {
+            logDiscardedUtterance(decision, reason: "flush_turn")
         }
     }
 
@@ -909,6 +939,9 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                 enterDormantState(reason: code ?? "session_idle_timeout")
                 return
             }
+            if Self.isCommitError(code: code, message: message), !pendingCommitMetrics.isEmpty {
+                pendingCommitMetrics.removeFirst()
+            }
             eventHandler?(.error(code: code, message: message))
             if handshakeState != .ready {
                 failAllReadyWaiters(error: AzureTranscriptionError.serverError(code: code, message: message))
@@ -937,6 +970,19 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
             || lowerMsg.contains("inactivity timeout")
     }
 
+    /// Pure classifier for commit-related server errors (such as `input_audio_buffer_commit_empty`)
+    /// so the `pendingCommitMetrics` FIFO pops the failed commit and never shifts off-by-one.
+    public static func isCommitError(code: String?, message: String) -> Bool {
+        if let code = code?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           code.contains("commit") || code == "audio_too_short" {
+            return true
+        }
+        let lowerMsg = message.lowercased()
+        return lowerMsg.contains("commit")
+            || lowerMsg.contains("buffer too small")
+            || lowerMsg.contains("empty audio buffer")
+    }
+
     // MARK: - Dormancy & Reconnect Pipeline
 
     private func enterDormantState(reason: String) {
@@ -955,10 +1001,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         isFlushingPending = false
         // Keep `vad` intact so `preRollBuffer` continues rolling across dormancy!
         pendingActions.removeAll()
-        committedItemIDs.removeAll()
-        pendingCommitMetrics.removeAll()
-        committedItemMetrics.removeAll()
-        lastCommittedItemID = nil
+        clearCommitTrackingState()
         activeSessionID = nil
         if !wasDormant {
             dormancyHandler?(true)
@@ -1053,12 +1096,11 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
             enqueuePendingRawAudio(chunk)
         }
         if decision.shouldCommit {
-            recordCommittedUtterance(
+            notifySpeechStopped(
                 endpointLatencyMs: decision.endpointLatencyMs,
-                metrics: decision.utteranceMetrics,
-                enqueueForServerCommit: true
+                metrics: decision.utteranceMetrics
             )
-            pendingActions.append(.commit)
+            pendingActions.append(.commit(metrics: decision.utteranceMetrics))
         } else if decision.shouldClearBuffer {
             // Silently clear discarded short noise or far-field utterances without emitting
             // `.speechStopped`, preventing AgentSession HUD from getting stuck in "转写中…".
@@ -1180,6 +1222,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
 
         cancelIdleDormancyTimer()
         serverVADSpeechActive = false
+        clearCommitTrackingState()
         closeWebSocketOnly()
         handshakeState = .idle
         telemetry.logEvent("transcription.transient_drop", fields: [
@@ -1259,18 +1302,22 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                 await processReadyAudioChunk(chunk)
             case .rawAudio(let chunk):
                 await sendAudioAppend(chunk)
-            case .commit:
-                if configuration.turnDetectionMode == .clientEnergyVAD && vad.isSpeaking {
-                    let measuredMs = vad.trailingSilenceMs
-                    let metrics = vad.currentUtteranceMetrics
+            case .commit(let queuedMetrics):
+                var metricsToSend = queuedMetrics
+                var stopLatencyToEmit: Double? = nil
+                if queuedMetrics == nil && configuration.turnDetectionMode == .clientEnergyVAD && vad.isSpeaking {
+                    stopLatencyToEmit = vad.trailingSilenceMs
+                    metricsToSend = vad.currentUtteranceMetrics
                     vad.reset()
-                    recordCommittedUtterance(
-                        endpointLatencyMs: measuredMs,
-                        metrics: metrics,
-                        enqueueForServerCommit: true
-                    )
                 }
-                try? await sendJSON(["type": "input_audio_buffer.commit"])
+                do {
+                    try await sendCommit(metrics: metricsToSend)
+                    if let measuredMs = stopLatencyToEmit {
+                        notifySpeechStopped(endpointLatencyMs: measuredMs, metrics: metricsToSend)
+                    }
+                } catch {
+                    // Commit failed to transmit; rollback already cleared the FIFO slot.
+                }
             case .clear:
                 try? await sendJSON(["type": "input_audio_buffer.clear"])
             }
@@ -1294,12 +1341,15 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                 await sendAudioAppend(chunk)
             }
             if decision.shouldCommit {
-                recordCommittedUtterance(
-                    endpointLatencyMs: decision.endpointLatencyMs,
-                    metrics: decision.utteranceMetrics,
-                    enqueueForServerCommit: true
-                )
-                try? await sendJSON(["type": "input_audio_buffer.commit"])
+                do {
+                    try await sendCommit(metrics: decision.utteranceMetrics)
+                    notifySpeechStopped(
+                        endpointLatencyMs: decision.endpointLatencyMs,
+                        metrics: decision.utteranceMetrics
+                    )
+                } catch {
+                    // Commit failed to transmit; FIFO slot rolled back and no orphan `.speechStopped` emitted.
+                }
                 resetIdleDormancyTimer()
             } else if decision.shouldClearBuffer {
                 // Short noise (< minSpeechMs) or far-field speech (< minUtterancePeakRMS):
@@ -1329,22 +1379,40 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         }
     }
 
-    private func recordCommittedUtterance(
+    /// Sends `input_audio_buffer.commit` and records `metrics` in `pendingCommitMetrics`
+    /// atomically with rollback if transmission throws, keeping FIFO alignment 1:1 with server commits.
+    private func sendCommit(metrics: SpeechUtteranceMetrics?) async throws {
+        let token = UUID()
+        pendingCommitMetrics.append(PendingCommitEntry(token: token, metrics: metrics))
+        while pendingCommitMetrics.count > Self.maxTrackedCommittedItemIDs {
+            pendingCommitMetrics.removeFirst()
+        }
+        do {
+            try await sendJSON(["type": "input_audio_buffer.commit"])
+        } catch {
+            if let idx = pendingCommitMetrics.lastIndex(where: { $0.token == token }) {
+                pendingCommitMetrics.remove(at: idx)
+            }
+            throw error
+        }
+    }
+
+    private func notifySpeechStopped(
         endpointLatencyMs: Double?,
-        metrics: SpeechUtteranceMetrics?,
-        enqueueForServerCommit: Bool
+        metrics: SpeechUtteranceMetrics?
     ) {
         lastEndpointLatencyMs.store(endpointLatencyMs)
-        if enqueueForServerCommit {
-            pendingCommitMetrics.append(metrics)
-            while pendingCommitMetrics.count > Self.maxTrackedCommittedItemIDs {
-                pendingCommitMetrics.removeFirst()
-            }
-        }
         if let metrics {
             logUtteranceMetrics(metrics, endpointLatencyMs: endpointLatencyMs)
         }
         eventHandler?(.speechStopped(endpointLatencyMs: endpointLatencyMs, metrics: metrics))
+    }
+
+    private func clearCommitTrackingState() {
+        committedItemIDs.removeAll()
+        pendingCommitMetrics.removeAll()
+        committedItemMetrics.removeAll()
+        lastCommittedItemID = nil
     }
 
     private func logUtteranceMetrics(_ metrics: SpeechUtteranceMetrics, endpointLatencyMs: Double?) {
@@ -1478,10 +1546,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         wakingFromDormant = false
         isFlushingPending = false
         pendingActions.removeAll()
-        committedItemIDs.removeAll()
-        pendingCommitMetrics.removeAll()
-        committedItemMetrics.removeAll()
-        lastCommittedItemID = nil
+        clearCommitTrackingState()
         lastEndpointLatencyMs.store(nil)
         activeSessionID = nil
         vad.reset()
@@ -1499,8 +1564,9 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
     private func recordCommittedItemID(_ itemID: String) {
         lastCommittedItemID = itemID
         committedItemIDs.append(itemID)
-        if !pendingCommitMetrics.isEmpty, let metrics = pendingCommitMetrics.removeFirst() {
-            committedItemMetrics[itemID] = metrics
+        if !pendingCommitMetrics.isEmpty {
+            let entry = pendingCommitMetrics.removeFirst()
+            committedItemMetrics[itemID] = entry.metrics
         }
         while committedItemIDs.count > Self.maxTrackedCommittedItemIDs {
             let evicted = committedItemIDs.removeFirst()
@@ -1529,7 +1595,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
             return (itemID, bound)
         }
         if !pendingCommitMetrics.isEmpty {
-            return (itemID, pendingCommitMetrics.removeFirst())
+            return (itemID, pendingCommitMetrics.removeFirst().metrics)
         }
         return (itemID, nil)
     }

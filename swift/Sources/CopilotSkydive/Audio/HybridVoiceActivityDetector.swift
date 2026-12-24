@@ -397,6 +397,15 @@ public final class HybridVoiceActivityDetector: @unchecked Sendable {
         return effectiveOnsetThresholdLocked()
     }
 
+    /// Adaptive near-field onset RMS floor applied to neural speech onset & dormant wake when
+    /// `minUtterancePeakRMS > 0` (`max(noiseFloorRMS * 1.6, min(minUtterancePeakRMS * 0.65, 0.010))`);
+    /// returns `0` when `minUtterancePeakRMS == 0`.
+    public var effectiveNeuralOnsetRMSFloor: Double {
+        lock.lock()
+        defer { lock.unlock() }
+        return effectiveNeuralOnsetRMSFloorLocked()
+    }
+
     public init(
         configuration: Configuration = .default,
         predictor: (any AcousticTurnPredictor)? = nil,
@@ -498,6 +507,8 @@ public final class HybridVoiceActivityDetector: @unchecked Sendable {
 
         let (rms, _, crestFactor, dBFS) = Self.computeEnergyMetrics(pcm16Data: pcmData)
         let chunkDurationMs = (Double(sampleCount) / Double(configuration.sampleRate)) * 1000.0
+        let neuralOnsetFloor = effectiveNeuralOnsetRMSFloorLocked()
+        let effectiveIdlePreGateThreshold = max(configuration.sileroRMSPreGateThreshold, neuralOnsetFloor)
         let neuralEval: SpeechActivityEvaluation?
         let bypassedByRMSPreGate: Bool
         if let speechDetector {
@@ -505,7 +516,7 @@ public final class HybridVoiceActivityDetector: @unchecked Sendable {
                 rms: rms,
                 isSpeaking: _isSpeaking,
                 hasPendingOnset: !pendingOnsetChunks.isEmpty,
-                preGateThreshold: configuration.sileroRMSPreGateThreshold
+                preGateThreshold: effectiveIdlePreGateThreshold
             ) {
                 neuralDetectorDirty = true
                 neuralEval = speechDetector.evaluate(
@@ -547,7 +558,7 @@ public final class HybridVoiceActivityDetector: @unchecked Sendable {
             if bypassedByRMSPreGate {
                 isQualifiedOnsetFrame = false
             } else if let neuralEval {
-                isQualifiedOnsetFrame = neuralEval.isSpeech
+                isQualifiedOnsetFrame = neuralEval.isSpeech && (neuralOnsetFloor <= 0.0 || rms >= neuralOnsetFloor)
             } else {
                 let onsetThreshold = effectiveOnsetThresholdLocked()
                 let passesEnergy = rms >= onsetThreshold && rms > 0.0
@@ -668,16 +679,12 @@ public final class HybridVoiceActivityDetector: @unchecked Sendable {
                 shouldClearBuffer = true
                 discardedSpeechMs = _speechDurationMs
                 minSpeechThresholdMs = activeMinSpeechMs
-                if !isSpeechFrame {
-                    chunksToSend.removeAll()
-                }
+                chunksToSend.removeAll()
             } else if configuration.minUtterancePeakRMS > 0.0 && metrics.peakRMS < configuration.minUtterancePeakRMS {
                 shouldCommit = false
                 shouldClearBuffer = true
                 rejectedAsFarField = true
-                if !isSpeechFrame {
-                    chunksToSend.removeAll()
-                }
+                chunksToSend.removeAll()
             } else {
                 shouldCommit = true
             }
@@ -776,6 +783,7 @@ public final class HybridVoiceActivityDetector: @unchecked Sendable {
             pendingOnsetChunks.removeAll(keepingCapacity: true)
             pendingOnsetFrameRMS.removeAll(keepingCapacity: true)
             pendingOnsetDurationMs = 0
+            resetNeuralDetectorIfDirtyLocked()
             return Decision(
                 rms: 0.0,
                 dBFS: -120.0,
@@ -795,6 +803,7 @@ public final class HybridVoiceActivityDetector: @unchecked Sendable {
         let metrics = buildUtteranceMetricsLocked()
         let measuredMs = _trailingSilenceMs
         resetActiveTurnStateLocked()
+        resetNeuralDetectorIfDirtyLocked()
 
         if accumulatedSpeechMs < Double(minThresholdMs) {
             return Decision(
@@ -865,13 +874,15 @@ public final class HybridVoiceActivityDetector: @unchecked Sendable {
         appendPreRollLocked(pcmData)
         let metrics = Self.computeEnergyMetrics(pcm16Data: pcmData)
         let passesCrest = configuration.maxOnsetCrestFactor <= 0.0 || metrics.crestFactor <= configuration.maxOnsetCrestFactor
+        let neuralOnsetFloor = effectiveNeuralOnsetRMSFloorLocked()
+        let effectiveIdlePreGateThreshold = max(configuration.sileroRMSPreGateThreshold, neuralOnsetFloor)
 
         if let speechDetector {
             if !Self.shouldRunNeuralSpeechDetector(
                 rms: metrics.rms,
                 isSpeaking: false,
                 hasPendingOnset: false,
-                preGateThreshold: configuration.sileroRMSPreGateThreshold
+                preGateThreshold: effectiveIdlePreGateThreshold
             ) {
                 resetNeuralDetectorIfDirtyLocked()
                 _neuralPreGateBypassCount += 1
@@ -887,7 +898,11 @@ public final class HybridVoiceActivityDetector: @unchecked Sendable {
                 stopThreshold: configuration.sileroStopThreshold,
                 isCurrentlySpeaking: false
             ) {
-                return neuralEval.isSpeech
+                let isSpeech = neuralEval.isSpeech && (neuralOnsetFloor <= 0.0 || metrics.rms >= neuralOnsetFloor)
+                if !isSpeech && passesCrest {
+                    updateNoiseFloorLocked(with: metrics.rms)
+                }
+                return isSpeech
             }
         }
 
@@ -911,6 +926,8 @@ public final class HybridVoiceActivityDetector: @unchecked Sendable {
 
         let metrics = Self.computeEnergyMetrics(pcm16Data: pcmData)
         let passesCrest = configuration.maxOnsetCrestFactor <= 0.0 || metrics.crestFactor <= configuration.maxOnsetCrestFactor
+        let neuralOnsetFloor = effectiveNeuralOnsetRMSFloorLocked()
+        let effectiveIdlePreGateThreshold = max(configuration.sileroRMSPreGateThreshold, neuralOnsetFloor)
 
         let isSpeech: Bool
         if let speechDetector {
@@ -918,7 +935,7 @@ public final class HybridVoiceActivityDetector: @unchecked Sendable {
                 rms: metrics.rms,
                 isSpeaking: false,
                 hasPendingOnset: false,
-                preGateThreshold: configuration.sileroRMSPreGateThreshold
+                preGateThreshold: effectiveIdlePreGateThreshold
             ) {
                 resetNeuralDetectorIfDirtyLocked()
                 _neuralPreGateBypassCount += 1
@@ -935,7 +952,10 @@ public final class HybridVoiceActivityDetector: @unchecked Sendable {
                 stopThreshold: configuration.sileroStopThreshold,
                 isCurrentlySpeaking: false
             ) {
-                isSpeech = neuralEval.isSpeech
+                isSpeech = neuralEval.isSpeech && (neuralOnsetFloor <= 0.0 || metrics.rms >= neuralOnsetFloor)
+                if !isSpeech && passesCrest {
+                    updateNoiseFloorLocked(with: metrics.rms)
+                }
             } else {
                 isSpeech = metrics.rms >= effectiveOnsetThresholdLocked() && metrics.rms > 0.0 && passesCrest
                 if !isSpeech && passesCrest {
@@ -978,6 +998,12 @@ public final class HybridVoiceActivityDetector: @unchecked Sendable {
         let staticThreshold = configuration.effectiveStartRMS
         guard configuration.noiseFloorMultiplier > 0 else { return staticThreshold }
         return max(staticThreshold, _noiseFloorRMS * configuration.noiseFloorMultiplier)
+    }
+
+    private func effectiveNeuralOnsetRMSFloorLocked() -> Double {
+        guard configuration.minUtterancePeakRMS > 0.0 else { return 0.0 }
+        let staticFloor = min(configuration.minUtterancePeakRMS * 0.65, 0.010)
+        return max(_noiseFloorRMS * 1.6, staticFloor)
     }
 
     private func buildUtteranceMetricsLocked() -> SpeechUtteranceMetrics {

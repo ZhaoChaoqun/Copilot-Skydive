@@ -92,25 +92,41 @@ public struct ActiveTurnBargeInGuard: Sendable, Equatable {
 
     private static let exactControlCommands: Set<String> = [
         // Chinese control / barge-in commands
-        "停", "停下", "停一下", "停止", "别动", "不要动", "取消", "算了",
-        "等一下", "等等", "等会", "等会儿", "暂停", "换", "快点", "慢点",
+        "停", "停停", "停停停", "停下", "停一下", "停住", "停止", "别动", "不要动",
+        "别发", "别点", "不要发", "不要点", "取消", "算了", "算了吧",
+        "等一下", "等等", "等会", "等会儿", "暂停", "换", "换个", "换一个",
+        "快点", "慢点", "更快", "更慢",
         "重来", "撤回", "撤销",
         // English control / barge-in commands
         "stop", "cancel", "wait", "pause", "abort", "faster", "slower",
-        "holdon", "nevermind", "undo"
+        "dont", "holdon", "nevermind", "undo"
     ]
 
-    private static let shortHardStopPrefixesZH: [String] = [
-        "停止", "停下", "停一下", "别动", "不要动", "取消", "暂停", "等一下", "等等"
+    private static let shortControlPrefixesZH: [String] = [
+        "停止", "停下", "停一", "停停", "停住", "停别", "停不要",
+        "别动", "不要动", "别发", "别点", "不要发", "不要点",
+        "取消", "算了吧", "暂停", "等一下", "等等",
+        "更快", "更慢", "换个", "换一个"
     ]
 
-    private static let shortHardStopFirstWordsEN: Set<String> = [
-        "stop", "cancel", "abort", "pause", "wait"
+    private static let shortControlFirstWordsEN: Set<String> = [
+        "stop", "cancel", "abort", "pause", "wait", "dont"
+    ]
+
+    private static let leadingInterjectionPrefixesZH: [String] = [
+        "嗯", "啊", "诶", "先", "快"
+    ]
+
+    private static let leadingInterjectionWordsEN: Set<String> = [
+        "oh", "hey", "no", "please"
     ]
 
     private static let directionalCommands: Set<String> = [
         "上", "下", "左", "右",
-        "up", "down", "left", "right"
+        "往上", "往下", "往左", "往右",
+        "向上", "向下", "向左", "向右",
+        "up", "down", "left", "right",
+        "goup", "godown", "goleft", "goright"
     ]
 
     private static let fillerTokensEN: Set<String> = [
@@ -135,6 +151,8 @@ public struct ActiveTurnBargeInGuard: Sendable, Equatable {
 
     private static func normalizedSegments(from raw: String) -> [String] {
         raw.lowercased()
+            .replacingOccurrences(of: "'", with: "")
+            .replacingOccurrences(of: "’", with: "")
             .components(separatedBy: stripSeparators)
             .filter { !$0.isEmpty }
     }
@@ -144,16 +162,64 @@ public struct ActiveTurnBargeInGuard: Sendable, Equatable {
         spaceJoined: String,
         segments: [String]
     ) -> Bool {
-        if exactControlCommands.contains(compact) || exactControlCommands.contains(spaceJoined) {
+        if matchesControlCore(compact: compact, spaceJoined: spaceJoined, segments: segments) {
             return true
         }
-        // Short hard-stop / cancel commands with brief trailing words (e.g. "停止执行", "stop now", "cancel that").
-        if compact.count <= 10 {
-            for prefix in shortHardStopPrefixesZH where compact.hasPrefix(prefix) {
+        // Strip up to two leading single filler/interjection prefixes (e.g. "先停一下", "oh, please stop")
+        // while never stripping an utterance down to empty.
+        var curSegments = segments
+        var curCompact = compact
+        for _ in 0..<2 {
+            var stripped = false
+            if curSegments.count > 1, let first = curSegments.first, leadingInterjectionWordsEN.contains(first) {
+                curSegments.removeFirst()
+                curCompact = curSegments.joined()
+                stripped = true
+            } else {
+                for prefix in leadingInterjectionPrefixesZH where curCompact.hasPrefix(prefix) && curCompact.count > prefix.count {
+                    curCompact = String(curCompact.dropFirst(prefix.count))
+                    if let first = curSegments.first {
+                        if first == prefix && curSegments.count > 1 {
+                            curSegments.removeFirst()
+                        } else if first.hasPrefix(prefix) && first.count > prefix.count {
+                            curSegments[0] = String(first.dropFirst(prefix.count))
+                        }
+                    }
+                    stripped = true
+                    break
+                }
+            }
+            guard stripped else { break }
+            if matchesControlCore(
+                compact: curCompact,
+                spaceJoined: curSegments.joined(separator: " "),
+                segments: curSegments
+            ) {
                 return true
             }
         }
-        if segments.count <= 3, let first = segments.first, shortHardStopFirstWordsEN.contains(first) {
+        return false
+    }
+
+    private static func matchesControlCore(
+        compact: String,
+        spaceJoined: String,
+        segments: [String]
+    ) -> Bool {
+        if exactControlCommands.contains(compact) || exactControlCommands.contains(spaceJoined) {
+            return true
+        }
+        // Short urgent stop / prohibition / speed / switch commands with brief trailing words
+        // (e.g. "停，别发了", "停停停", "别点那个", "换一个方向", "don't send", "stop now").
+        if compact.count <= 10 {
+            if segments.first == "停" && compact.count <= 8 {
+                return true
+            }
+            for prefix in shortControlPrefixesZH where compact.hasPrefix(prefix) {
+                return true
+            }
+        }
+        if segments.count <= 3, let first = segments.first, shortControlFirstWordsEN.contains(first) {
             return true
         }
         return false

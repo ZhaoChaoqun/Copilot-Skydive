@@ -380,7 +380,6 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
     public nonisolated func consumeLastEndpointLatencyMs() -> Double? {
         switch lastEndpointLatencySlot.take() {
         case .value(let measured):
-            _ = transcriptionClient.consumeLastEndpointLatencyMs()
             return measured
         case .empty:
             return transcriptionClient.consumeLastEndpointLatencyMs()
@@ -451,6 +450,8 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
             transcriptionConnectTask?.cancel()
             transcriptionConnectTask = nil
             pendingVoiceChunks.removeAll()
+            lastSpeechStoppedMetrics = nil
+            lastEndpointLatencySlot.clear()
             if wasVoiceConnected && isConnected {
                 isConnected = false
                 eventHandler?(.disconnected(reason: "transcription: \(reason)"))
@@ -480,11 +481,17 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
 
         case .completed(_, let transcript, let metrics):
             partialTranscriptBuffer = ""
-            let resolvedMetrics = metrics ?? lastSpeechStoppedMetrics
-            lastSpeechStoppedMetrics = nil
+            let resolvedMetrics: SpeechUtteranceMetrics?
+            if let metrics {
+                resolvedMetrics = metrics
+            } else {
+                resolvedMetrics = lastSpeechStoppedMetrics
+                lastSpeechStoppedMetrics = nil
+            }
             eventHandler?(.userTranscript(transcript, isFinal: true, utteranceMetrics: resolvedMetrics))
 
         case .error(let code, let message):
+            lastSpeechStoppedMetrics = nil
             let detail: String
             if let code, !code.isEmpty {
                 detail = "[\(code)] \(message)"

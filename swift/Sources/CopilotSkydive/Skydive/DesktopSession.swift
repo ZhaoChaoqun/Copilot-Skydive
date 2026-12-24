@@ -1854,11 +1854,10 @@ public final class DesktopSession {
             }
 
         case .speechStarted:
-            if !hasActiveTurn {
-                state.requestNarrationInterrupt(.newVoiceTurn)
-                state.phase = .listening
-                state.statusText = "正在聆听…"
-            }
+            guard !hasActiveTurn else { return }
+            state.requestNarrationInterrupt(.newVoiceTurn)
+            state.phase = .listening
+            state.statusText = "正在聆听…"
             let front = currentFrontmostIdentity()
             speechOnsetSnapshot = SpeechOnsetSnapshot(
                 onsetAppPID: front.pid,
@@ -1907,10 +1906,6 @@ public final class DesktopSession {
                                 fields["duration_ms"] = (metrics.speechDurationMs * 10.0).rounded() / 10.0
                             }
                             telemetry.logEvent("voice.barge_in_ignored", fields: fields)
-                            speechOnsetTask?.cancel()
-                            speechOnsetTask = nil
-                            speechOnsetSnapshot = nil
-                            prewarmedFrame = nil
                             return
                         }
                     }
@@ -1940,10 +1935,9 @@ public final class DesktopSession {
                     }
                 }
             } else {
-                if !hasActiveTurn {
-                    transcriptBuffer = text
-                    state.liveTranscript = text
-                }
+                guard !hasActiveTurn else { return }
+                transcriptBuffer = text
+                state.liveTranscript = text
                 let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !trimmed.isEmpty && prewarmedFrame == nil && speechOnsetTask == nil {
                     let onsetCaptureStartedAt = CFAbsoluteTimeGetCurrent()

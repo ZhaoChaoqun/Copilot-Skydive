@@ -468,7 +468,7 @@ public struct EnvConfig: Sendable {
         int("SKYDIVE_VAD_SILENCE_MS", default: 200)
     }
     public static let defaultVADMinUtterancePeakRMS: Double = 0.015
-    public static let defaultVADActiveTurnMinPeakRMS: Double = 0.030
+    public static let defaultVADActiveTurnMinPeakRMS: Double = 0.024
     public static let maxVADPeakRMSThreshold: Double = 0.5
     /// Minimum utterance peak linear RMS required for a completed local-VAD utterance to commit to ASR
     /// (`SKYDIVE_VAD_MIN_UTTERANCE_PEAK_RMS`, default `0.015`, clamped to `0.0...0.5`; `0` disables).
@@ -482,7 +482,7 @@ public struct EnvConfig: Sendable {
         return min(Self.maxVADPeakRMSThreshold, max(0.0, parsed))
     }
     /// Stricter near-field utterance peak linear RMS required to interrupt an already-active turn
-    /// (`SKYDIVE_VAD_ACTIVE_TURN_MIN_PEAK_RMS`, default `0.030`, clamped to `0.0...0.5`; `0` disables).
+    /// (`SKYDIVE_VAD_ACTIVE_TURN_MIN_PEAK_RMS`, default `0.024`, clamped to `0.0...0.5`; `0` disables).
     public var vadActiveTurnMinPeakRMS: Double {
         guard let raw = self["SKYDIVE_VAD_ACTIVE_TURN_MIN_PEAK_RMS"]?.trimmingCharacters(in: .whitespacesAndNewlines),
               !raw.isEmpty,

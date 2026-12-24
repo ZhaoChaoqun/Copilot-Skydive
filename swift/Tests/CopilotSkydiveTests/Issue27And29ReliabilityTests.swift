@@ -336,9 +336,9 @@ final class Issue27And29ReliabilityTests: XCTestCase {
                     $0 += 1
                     idx = $0
                 }
-                // Captures 1 (Turn 1 input) and 2 (Turn 2 speechStarted prewarm before interrupt) return preActionFrame;
-                // Capture 3 (fresh post-interrupt Turn 2 capture) returns postActionFrame.
-                return idx <= 2 ? preActionFrame : postActionFrame
+                // Capture 1 (Turn 1 input) returns preActionFrame;
+                // Capture 2 (fresh post-interrupt Turn 2 capture) returns postActionFrame.
+                return idx <= 1 ? preActionFrame : postActionFrame
             },
             frontmostApp: { ("iTerm2", "com.googlecode.iterm2", 101) },
             postActionSleep: { ns in
@@ -371,22 +371,22 @@ final class Issue27And29ReliabilityTests: XCTestCase {
         }
         XCTAssertTrue(hotkeyRanAndSleeping)
 
-        // While Turn 1 is still active, user begins Turn 2 voice utterance -> speechStarted prewarms a stale frame.
+        // While Turn 1 is still active, speechStarted must NOT waste a prewarm screenshot capture.
         session.dispatchEventForTesting(.speechStarted)
-        let prewarmedReady = await waitUntil { session.prewarmedFrame != nil }
-        XCTAssertTrue(prewarmedReady)
-        XCTAssertEqual(captureIndex.value, 2)
+        try? await Task.sleep(nanoseconds: 40_000_000)
+        XCTAssertNil(session.prewarmedFrame, "speechStarted during an active turn must not prewarm a stale frame")
+        XCTAssertEqual(captureIndex.value, 1)
 
-        // Turn 2 final transcript arrives -> interrupts Turn 1, discards prewarmed frame, captures fresh frame, and injects Tier-2 note.
+        // Turn 2 final transcript arrives -> interrupts Turn 1, captures fresh post-action frame, and injects Tier-2 note.
         session.dispatchEventForTesting(.speechStopped)
         session.dispatchEventForTesting(.userTranscript("I say command and you act.", isFinal: true))
         let turn2Sent = await waitUntil { await transport.sentTurns.count == 2 }
         XCTAssertTrue(turn2Sent)
 
-        XCTAssertGreaterThanOrEqual(
+        XCTAssertEqual(
             captureIndex.value,
-            3,
-            "Interrupting an active turn that executed hotkey spotlight must discard prewarmedFrame and force fresh capture"
+            2,
+            "Interrupting an active turn that executed hotkey spotlight must capture a fresh post-action frame"
         )
         let turn2 = await transport.sentTurns[1]
         XCTAssertEqual(
@@ -520,20 +520,20 @@ final class Issue27And29ReliabilityTests: XCTestCase {
         let activeAfterHotkey = await waitUntil { sleepEntered.value }
         XCTAssertTrue(activeAfterHotkey)
 
-        // Start in-flight speechOnsetTask, then trigger explicit user Escape interrupt().
+        // speechStarted while Turn 1 is active must not spawn a wasted prewarm capture task.
         session.dispatchEventForTesting(.speechStarted)
-        XCTAssertNotNil(session.speechOnsetTask)
+        XCTAssertNil(session.speechOnsetTask)
 
         session.interrupt()
 
         XCTAssertNil(session.prewarmedFrame, "interrupt() must clear prewarmedFrame after external action")
-        XCTAssertNil(session.speechOnsetTask, "interrupt() must cancel speechOnsetTask after external action")
+        XCTAssertNil(session.speechOnsetTask, "interrupt() must leave speechOnsetTask cleared after external action")
         XCTAssertNil(session.speechOnsetSnapshot?.prewarmedFrame, "interrupt() must clear speechOnsetSnapshot's prewarmed frame")
         XCTAssertEqual(session.lastInterruptedActionSummary, "hotkey spotlight")
 
-        // Ensure the cancelled onset task never repopulates prewarmedFrame after its sleep finishes.
+        // Ensure no background capture repopulates prewarmedFrame after interrupt().
         try? await Task.sleep(nanoseconds: 150_000_000)
-        XCTAssertNil(session.prewarmedFrame, "Cancelled speechOnsetTask must not repopulate prewarmedFrame")
+        XCTAssertNil(session.prewarmedFrame, "prewarmedFrame must remain nil after interrupt()")
     }
 
     @MainActor
@@ -700,17 +700,18 @@ final class Issue27And29ReliabilityTests: XCTestCase {
         XCTAssertTrue(boxDrawn)
         XCTAssertEqual(session.lastExternalActionAt, 0)
 
-        // Incoming voice turn prewarms frame and interrupts the overlay-only turn.
-        session.dispatchEventForTesting(.speechStarted)
-        let prewarmReady = await waitUntil { session.prewarmedFrame != nil }
-        XCTAssertTrue(prewarmReady)
+        // speechStarted during an active overlay-only turn skips premature prewarm; interrupting captures fresh once without external-action note.
         let capturesBeforeTurn2 = captureCalls.value
+        session.dispatchEventForTesting(.speechStarted)
+        try? await Task.sleep(nanoseconds: 40_000_000)
+        XCTAssertNil(session.prewarmedFrame)
+        XCTAssertEqual(captureCalls.value, capturesBeforeTurn2)
 
         session.dispatchEventForTesting(.userTranscript("换成蓝色", isFinal: true))
         let sent2 = await waitUntil { await transport.sentTurns.count == 2 }
         XCTAssertTrue(sent2)
 
-        XCTAssertEqual(captureCalls.value, capturesBeforeTurn2, "Overlay-only interrupt must not invalidate valid prewarmedFrame")
+        XCTAssertEqual(captureCalls.value, capturesBeforeTurn2 + 1, "Interrupting Turn 2 must capture fresh once")
         let turn2 = await transport.sentTurns[1]
         XCTAssertFalse(
             turn2.text.contains("Interrupted prior turn executed:"),
