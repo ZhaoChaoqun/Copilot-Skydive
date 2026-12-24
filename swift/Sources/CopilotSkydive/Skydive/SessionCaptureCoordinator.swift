@@ -1,0 +1,999 @@
+import AppKit
+import CoreGraphics
+import Foundation
+import ImageIO
+
+// MARK: - Session Capture, Multi-Display Topology, Coordinate Space & Spotlight Verification
+
+extension DesktopSession {
+
+    internal struct DisplayTopologyEntry: Equatable {
+        let displayID: CGDirectDisplayID
+        let bounds: CGRect
+    }
+
+    internal enum MultiDisplayCommandRoute {
+        case proceed(SkydiveAppEvent.Command)
+        case handled(DesktopInput.CompletedCommand)
+    }
+
+    // MARK: - Spotlight Window Visibility Verification
+
+    /// Follow-up keyboard/text commands that must not fire into the foreground app if Spotlight failed to open.
+    public nonisolated static let spotlightGuardedFollowUpCommands: Set<SkydiveAppEvent.Command.Kind> = [
+        .text, .press, .hold
+    ]
+
+    public nonisolated static let spotlightVerificationTimeoutNs: UInt64 = 350_000_000
+    public nonisolated static let spotlightVerificationPollIntervalNs: UInt64 = 25_000_000
+    public nonisolated static let spotlightVerificationFailureDiagnostic =
+        "Spotlight overlay did not appear; aborted trailing text/key commands to avoid typing into the foreground app."
+
+    /// Returns `true` when a `CGWindowListCopyWindowInfo` dictionary represents a visible Spotlight search overlay.
+    public nonisolated static func isSpotlightWindowEntry(
+        _ windowInfo: [String: Any],
+        spotlightPIDs: Set<pid_t> = []
+    ) -> Bool {
+        if !spotlightPIDs.isEmpty {
+            guard let ownerPID = (windowInfo[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+                  spotlightPIDs.contains(ownerPID) else {
+                return false
+            }
+        } else {
+            guard let owner = windowInfo[kCGWindowOwnerName as String] as? String,
+                  owner == "Spotlight" || owner == "聚焦" else {
+                return false
+            }
+        }
+        if let alpha = (windowInfo[kCGWindowAlpha as String] as? NSNumber)?.doubleValue,
+           alpha <= 0.01 {
+            return false
+        }
+        if let layer = (windowInfo[kCGWindowLayer as String] as? NSNumber)?.intValue,
+           layer < 0 {
+            return false
+        }
+        guard let boundsDict = windowInfo[kCGWindowBounds as String] as? [String: Any],
+              let bounds = CGRect(dictionaryRepresentation: boundsDict as CFDictionary) else {
+            return false
+        }
+        // Spotlight search bar is ~680×56pt+; filter out tiny status-bar / helper windows.
+        return bounds.width >= 200 && bounds.height >= 40
+    }
+
+    /// Queries the live macOS WindowServer for an on-screen Spotlight search overlay window.
+    public nonisolated static func isSpotlightOverlayVisibleLive() -> Bool {
+        let spotlightPIDs = Set(
+            NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.Spotlight")
+                .map(\.processIdentifier)
+        )
+        let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
+        guard let windowList = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else {
+            return false
+        }
+        return windowList.contains { isSpotlightWindowEntry($0, spotlightPIDs: spotlightPIDs) }
+    }
+
+    internal func shouldVerifySpotlightFocus() -> Bool {
+        if env.isSpotlightVisible != nil {
+            return true
+        }
+        return commandExecutor.settings.postEvents
+            && env.symbolicShortcut == nil
+            && env.postActionSleep == nil
+            && env.testTool == nil
+            && executeCommandOverrideForTesting == nil
+    }
+
+    internal func verifySpotlightOverlayVisible(epoch: UInt64) async -> Bool {
+        let checkVisible: @Sendable () -> Bool = env.isSpotlightVisible ?? {
+            Self.isSpotlightOverlayVisibleLive()
+        }
+        let pollIntervalNs = Self.spotlightVerificationPollIntervalNs
+        let maxIntervals = max(1, Int(Self.spotlightVerificationTimeoutNs / pollIntervalNs))
+        for attempt in 0...maxIntervals {
+            guard !Task.isCancelled, epoch == turnEpoch else { return false }
+            if checkVisible() {
+                return true
+            }
+            if attempt < maxIntervals {
+                if let customSleep = env.postActionSleep {
+                    await customSleep(pollIntervalNs)
+                } else {
+                    let completed = await Self.sleepCheckingEpoch(
+                        nanoseconds: pollIntervalNs,
+                        expectedEpoch: epoch,
+                        coordinator: epochCoordinator
+                    )
+                    if !completed {
+                        return false
+                    }
+                }
+            }
+        }
+        return false
+    }
+
+    /// Deterministic Spotlight focus verification before firing trailing keyboard/text commands
+    /// after `hotkey spotlight` in the same batch. Returns `true` when command execution may proceed,
+    /// or `false` when cancelled / aborted because Spotlight did not appear.
+    internal func verifySpotlightBeforeCommandIfNeeded(
+        _ cmd: SkydiveAppEvent.Command,
+        epoch: UInt64
+    ) async -> Bool {
+        if replyState.awaitingSpotlightVerification,
+           Self.spotlightGuardedFollowUpCommands.contains(cmd.kind),
+           shouldVerifySpotlightFocus() {
+            let spotlightVisible = await verifySpotlightOverlayVisible(epoch: epoch)
+            guard !Task.isCancelled, epoch == turnEpoch else { return false }
+            replyState.awaitingSpotlightVerification = false
+            if !spotlightVisible {
+                let skippedCount = pendingCommands.count + 1
+                replyState.abortedBatchOnError = true
+                replyState.errorDiagnostics.append(Self.spotlightVerificationFailureDiagnostic)
+                telemetry.logEvent(
+                    "spotlight.focus_verification_failed",
+                    fields: [
+                        "aborted_command": cmd.kind.rawValue,
+                        "skipped_commands": skippedCount,
+                    ]
+                )
+                pendingCommands.removeAll()
+                return false
+            }
+        } else if replyState.awaitingSpotlightVerification,
+                  [.click, .confirm, .stop, .hangup].contains(cmd.kind)
+                    || (cmd.kind == .hotkey && cmd.hotkeyName.flatMap(SymbolicHotKey.parse) != .spotlight) {
+            replyState.awaitingSpotlightVerification = false
+        }
+        return true
+    }
+
+    // MARK: - Batch Screenshot Selection & Multi-Display Strip Cadence
+
+    public struct BatchScreenshot: Sendable, Equatable {
+        public let stepIndex: Int
+        public let rawLine: String
+        public let commandKind: SkydiveAppEvent.Command.Kind
+        public let jpegData: Data
+        public let caption: String?
+        public let pruneMarker: String?
+        public let screenChanged: Bool
+
+        public init(
+            stepIndex: Int,
+            rawLine: String,
+            commandKind: SkydiveAppEvent.Command.Kind,
+            jpegData: Data,
+            caption: String? = nil,
+            pruneMarker: String? = nil,
+            screenChanged: Bool
+        ) {
+            self.stepIndex = stepIndex
+            self.rawLine = rawLine
+            self.commandKind = commandKind
+            self.jpegData = jpegData
+            self.caption = caption
+            self.pruneMarker = pruneMarker
+            self.screenChanged = screenChanged
+        }
+    }
+
+    /// Returns `true` when `current` is an intermediate step whose post-action screenshot would be
+    /// redundant or stale:
+    /// 1. `move` immediately followed by `click` or `hold` in the same batch;
+    /// 2. any observation-requiring UI action immediately followed by `sleep` or `wait` (since a fresh
+    ///    post-sleep/post-wait frame will be captured after the wait settles).
+    public nonisolated static func shouldSkipIntermediateCapture(
+        current: SkydiveAppEvent.Command,
+        next: SkydiveAppEvent.Command?
+    ) -> Bool {
+        guard let next else { return false }
+        if current.kind == .move && (next.kind == .click || next.kind == .hold) {
+            return true
+        }
+        if (next.kind == .sleep || next.kind == .wait),
+           observationRequiringCommands.contains(current.kind),
+           current.kind != .sleep && current.kind != .wait && current.kind != .inspect && current.kind != .canvasList {
+            return true
+        }
+        return false
+    }
+
+    public nonisolated static func selectBatchScreenshots(
+        _ captured: [BatchScreenshot],
+        maxCount: Int = maxBatchScreenshots
+    ) -> [ScreenImageAttachment] {
+        guard !captured.isEmpty else { return [] }
+        let lastIndex = captured.count - 1
+        var selected: [BatchScreenshot] = []
+        selected.reserveCapacity(captured.count)
+        for (idx, item) in captured.enumerated() where !item.jpegData.isEmpty {
+            if item.screenChanged || item.commandKind == .inspect || idx == lastIndex {
+                selected.append(item)
+            }
+        }
+        guard !selected.isEmpty else { return [] }
+
+        let cap = max(1, maxCount)
+        if selected.count > cap {
+            if cap == 1 {
+                selected = [selected[selected.count - 1]]
+            } else {
+                var sampled: [BatchScreenshot] = []
+                sampled.reserveCapacity(cap)
+                var lastPicked = -1
+                for slot in 0..<cap {
+                    var idx = Int((Double(slot) * Double(selected.count - 1) / Double(cap - 1)).rounded())
+                    if slot == cap - 1 {
+                        idx = selected.count - 1
+                    } else if idx <= lastPicked {
+                        idx = min(selected.count - 1, lastPicked + 1)
+                    }
+                    sampled.append(selected[idx])
+                    lastPicked = idx
+                }
+                selected = sampled
+            }
+        }
+
+        if selected.count == 1 {
+            let only = selected[0]
+            return [ScreenImageAttachment(jpegData: only.jpegData, caption: only.caption, pruneMarker: only.pruneMarker)]
+        }
+
+        return selected.enumerated().map { idx, item in
+            let isFinal = (idx == selected.count - 1)
+            let data = isFinal
+                ? item.jpegData
+                : downscaleIntermediateBatchJPEG(item.jpegData, maxDimension: 768)
+            let stepLabel = "[Step \(item.stepIndex) screenshot after: \(item.rawLine)]"
+            let caption: String
+            if let existing = item.caption?.trimmingCharacters(in: .whitespacesAndNewlines), !existing.isEmpty {
+                caption = "\(stepLabel) \(existing)"
+            } else {
+                caption = stepLabel
+            }
+            return ScreenImageAttachment(jpegData: data, caption: caption, pruneMarker: item.pruneMarker)
+        }
+    }
+
+    private nonisolated static func downscaleIntermediateBatchJPEG(_ data: Data, maxDimension: Int) -> Data {
+        guard data.count > 24_000,
+              let source = CGImageSourceCreateWithData(data as CFData, nil) else {
+            return data
+        }
+        let thumbOpts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxDimension,
+            kCGImageSourceCreateThumbnailWithTransform: true
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOpts as CFDictionary) else {
+            return data
+        }
+        let out = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(out, "public.jpeg" as CFString, 1, nil) else {
+            return data
+        }
+        CGImageDestinationAddImage(dest, cgImage, [kCGImageDestinationLossyCompressionQuality: 0.60] as CFDictionary)
+        guard CGImageDestinationFinalize(dest), out.length > 0, out.length < data.count else {
+            return data
+        }
+        return out as Data
+    }
+
+    /// Periodic refresh cadence (in completed model turns) for re-attaching the multi-display
+    /// thumbnail strip during rapid single-display continuations.
+    public nonisolated static let continuationMultiDisplayStripRefreshInterval: Int = 6
+
+    /// Determines whether a continuation turn should compose the bottom multi-display thumbnail strip.
+    /// Returns `true` during display switches, peeking, pending display notices, or periodic refresh
+    /// turns; returns `false` on ordinary rapid single-display continuations to save vision tokens.
+    public nonisolated static func shouldIncludeMultiDisplayStripOnContinuation(
+        completedModelTurns: Int,
+        isPeekingDisplay: Bool,
+        holdingDisplaySwitchFrames: Bool,
+        hasPendingDisplayNotice: Bool,
+        refreshInterval: Int = DesktopSession.continuationMultiDisplayStripRefreshInterval
+    ) -> Bool {
+        if isPeekingDisplay || holdingDisplaySwitchFrames || hasPendingDisplayNotice {
+            return true
+        }
+        guard refreshInterval > 0 else { return false }
+        return completedModelTurns > 0 && (completedModelTurns % refreshInterval == 0)
+    }
+
+    // MARK: - Testing Hooks
+
+    @discardableResult
+    internal func captureLatestFrameForTesting(
+        forceFresh: Bool = true,
+        includeMultiDisplayStrip: Bool = true
+    ) async -> CapturedFrame? {
+        await captureLatestFrame(
+            forceFresh: forceFresh,
+            includeMultiDisplayStrip: includeMultiDisplayStrip
+        )
+    }
+
+    /// Injects or clears the latest captured frame (and its backdrop image) for deterministic unit tests.
+    public func setLatestFrameForTesting(_ frame: CapturedFrame?) {
+        setLatestFrame(frame)
+    }
+
+    // MARK: - Live Stream Display Targeting
+
+    internal func currentTargetDisplayIDForStream() -> CGDirectDisplayID? {
+        if state.singleDisplayMode, let selected = state.selectedDisplayID, selected != 0 {
+            return selected
+        }
+        let fence = multiDisplayCoordinator.snapshot()
+        if fence.holdingDisplaySwitchFrames, let pending = fence.pendingDisplayID, pending != 0 {
+            return pending
+        }
+        if let lastID = lastCapturedGeometry?.displayID, lastID != 0 {
+            return lastID
+        }
+        return fence.activeDisplayID != 0 ? fence.activeDisplayID : nil
+    }
+
+    internal func currentWatchdogThumbnailReading() -> RapidPressBurstWatchdog.ThumbnailReading? {
+        if let injected = env.streamThumbnail {
+            guard let thumb = injected() else { return nil }
+            return RapidPressBurstWatchdog.ThumbnailReading(thumbnail: thumb, sequence: nil)
+        }
+        let hasMockOverrides = env.captureFrame != nil
+            || env.captureFrameWithWidth != nil
+            || env.postActionSleep != nil
+            || env.pressKeysAction != nil
+        guard !hasMockOverrides else { return nil }
+        guard let sample = ScreenCaptureManager.shared.latestStreamThumbnailSample(
+            for: currentTargetDisplayIDForStream()
+        ) else {
+            return nil
+        }
+        return RapidPressBurstWatchdog.ThumbnailReading(
+            thumbnail: sample.thumbnail,
+            sequence: sample.sequence,
+            timestamp: sample.timestamp
+        )
+    }
+
+    // MARK: - Frame Capture & Atomic Display-Switch Synchronization (#35)
+
+    internal func captureLatestFrame(
+        forceFresh: Bool,
+        includeMultiDisplayStrip: Bool = true
+    ) async -> CapturedFrame? {
+        multiDisplayCoordinator.singleDisplayLocked = state.singleDisplayMode
+        multiDisplayCoordinator.lockedDisplayID = state.selectedDisplayID
+        multiDisplayCoordinator.followsDisplays = state.followsDisplays
+
+        let hasTestCaptureOverride = (env.captureFrame != nil || env.captureFrameWithWidth != nil)
+        let onlineDisplays: [DisplayDescriptor]
+        if let customProvider = onlineDisplaysProvider {
+            onlineDisplays = customProvider()
+        } else if hasTestCaptureOverride {
+            // Preserve synthetic test frames' exact JPEG bytes regardless of the host Mac's physical displays.
+            onlineDisplays = []
+        } else {
+            onlineDisplays = DisplayDescriptor.currentOnlineDisplays()
+        }
+
+        var topologyChangedOrRecovered = false
+        if !onlineDisplays.isEmpty {
+            let currentTopology = onlineDisplays.map {
+                DisplayTopologyEntry(displayID: $0.displayID, bounds: $0.bounds)
+            }
+            var topologyChanged = false
+            if let previousTopology = lastObservedDisplayTopology, previousTopology != currentTopology {
+                topologyChanged = true
+            }
+            lastObservedDisplayTopology = currentTopology
+
+            let outcome = multiDisplayCoordinator.reconcileOnlineDisplays(
+                onlineDisplays,
+                hasHeldInputs: hasAnyHeldInputs()
+            )
+            if topologyChanged || outcome.didRecover {
+                topologyChangedOrRecovered = true
+                thumbnailSource.invalidateAll()
+            }
+            if outcome.shouldReleaseHeldInputs {
+                _ = try? await commandExecutor.execute(SkydiveAppEvent.Command(kind: .release))
+            }
+            if let notice = outcome.notice, !notice.isEmpty {
+                pendingDisplayNotices.append(notice)
+            }
+        }
+
+        // Check physical cursor display crossing BEFORE snapshotting the fence and capturing `rawFrame`
+        // so the capture immediately targets the newly entered display instead of returning a stale frame.
+        let physicalCursorDisplayID: CGDirectDisplayID? = {
+            if let provider = physicalCursorDisplayProvider {
+                return provider()
+            }
+            if !hasTestCaptureOverride {
+                return ScreenCaptureManager.shared.activeDisplayBounds().displayID
+            }
+            return nil
+        }()
+        var physicalCursorCrossed = false
+        if let physicalDisplayID = physicalCursorDisplayID, physicalDisplayID != 0 {
+            if let crossing = multiDisplayCoordinator.handlePhysicalCursorCrossedDisplay(
+                to: physicalDisplayID,
+                hasHeldInputs: hasAnyHeldInputs()
+            ) {
+                physicalCursorCrossed = true
+                if crossing.shouldReleaseHeldInputs {
+                    _ = try? await commandExecutor.execute(SkydiveAppEvent.Command(kind: .release))
+                }
+                if let notice = crossing.notice, !notice.isEmpty {
+                    pendingDisplayNotices.append(notice)
+                }
+            }
+        }
+
+        let fenceBefore = multiDisplayCoordinator.snapshot()
+        let targetDisplayID: CGDirectDisplayID? = {
+            if state.singleDisplayMode {
+                return state.selectedDisplayID ?? fenceBefore.activeDisplayID
+            }
+            if fenceBefore.holdingDisplaySwitchFrames {
+                return fenceBefore.pendingDisplayID ?? fenceBefore.activeDisplayID
+            }
+            if fenceBefore.isPeekingDisplay {
+                return fenceBefore.activeDisplayID
+            }
+            return nil
+        }()
+
+        let forceStripBeforeCapture = topologyChangedOrRecovered
+            || physicalCursorCrossed
+            || fenceBefore.isPeekingDisplay
+            || fenceBefore.holdingDisplaySwitchFrames
+            || !pendingDisplayNotices.isEmpty
+        let willComposeMultiDisplayStrip = onlineDisplays.count > 1
+            && !state.singleDisplayMode
+            && (includeMultiDisplayStrip || forceStripBeforeCapture)
+
+        let captureWidth = config.captureMaxWidth
+        let rawFrame: CapturedFrame?
+        if let override = env.captureFrame {
+            rawFrame = await override(forceFresh)
+        } else if let overrideW = env.captureFrameWithWidth {
+            rawFrame = await overrideW(forceFresh, captureWidth)
+        } else {
+            rawFrame = try? await ScreenCaptureManager.shared.captureFrame(
+                fresh: forceFresh,
+                maxWidth: captureWidth,
+                targetDisplayID: targetDisplayID,
+                encodeJPEG: !willComposeMultiDisplayStrip
+            )
+        }
+
+        guard let frame = rawFrame else {
+            setLatestFrame(nil)
+            return nil
+        }
+
+        let capturedDisplayID = frame.geometry.displayID
+        let switchedCapturedDisplay = capturedDisplayID != 0 && (
+            (lastCapturedGeometry != nil && lastCapturedGeometry?.displayID != capturedDisplayID)
+                || (drawingOverlay.activeDisplayID != 0 && drawingOverlay.activeDisplayID != capturedDisplayID)
+        )
+        if capturedDisplayID != 0 {
+            _ = multiDisplayCoordinator.acceptFrame(displayID: capturedDisplayID)
+        }
+
+        // Compose multi-display thumbnail strip only when >= 2 online displays, not locked to a single display,
+        // and strip inclusion is requested or triggered by a display transition / peek / notice.
+        let fenceAfter = multiDisplayCoordinator.snapshot()
+        let shouldComposeStrip = onlineDisplays.count > 1
+            && !state.singleDisplayMode
+            && (includeMultiDisplayStrip || forceStripBeforeCapture || fenceAfter.isPeekingDisplay || switchedCapturedDisplay)
+        if shouldComposeStrip {
+            let layout = MultiDisplayLayout.compute(
+                displays: onlineDisplays,
+                focusedDisplayID: capturedDisplayID != 0 ? capturedDisplayID : fenceAfter.activeDisplayID,
+                cursorDisplayID: fenceAfter.cursorDisplayID,
+                mainImageWidth: frame.geometry.imageWidth,
+                mainImageHeight: frame.geometry.imageHeight,
+                singleDisplayLocked: state.singleDisplayMode
+            )
+
+            var thumbs = thumbnailSource.cachedThumbnails(for: onlineDisplays.map(\.displayID))
+            if capturedDisplayID != 0 {
+                thumbs[capturedDisplayID] = frame.cgImage
+            }
+
+            let source = thumbnailSource
+            let displaysToRefresh = onlineDisplays
+            let excludeID = capturedDisplayID != 0 ? capturedDisplayID : fenceAfter.activeDisplayID
+            Task.detached(priority: .utility) {
+                await source.refreshIfNeeded(displays: displaysToRefresh, excluding: excludeID)
+            }
+
+            if let composed = MultiDisplayComposition.compose(
+                mainImage: frame.cgImage,
+                layout: layout,
+                thumbnails: thumbs
+            ) {
+                lastMultiDisplayLayout = layout
+                let primaryBackdrop = frame.backdropCGImage ?? frame.cgImage
+                let compositeFrame = CapturedFrame(
+                    cgImage: composed.cgImage,
+                    jpegData: composed.jpegData,
+                    geometry: frame.geometry,
+                    thumbnail: frame.thumbnail,
+                    capturedAt: frame.capturedAt,
+                    frameGeneration: fenceAfter.displayGeneration,
+                    activeWindowID: frame.activeWindowID,
+                    activeAppPID: frame.activeAppPID,
+                    windowFrame: frame.windowFrame,
+                    backdropCGImage: primaryBackdrop
+                )
+                return finalizeCapturedFrame(
+                    compositeFrame,
+                    backdropImage: primaryBackdrop,
+                    capturedDisplayID: capturedDisplayID,
+                    fenceAfter: fenceAfter
+                )
+            }
+        }
+        lastMultiDisplayLayout = nil
+
+        // If raw JPEG encoding was skipped in anticipation of composition that failed, encode once as fallback.
+        if frame.jpegData.isEmpty {
+            do {
+                let fallbackJPEG = try ScreenCaptureManager.shared.encodeJPEG(
+                    frame.cgImage,
+                    quality: CaptureQualityMode.standard.jpegQuality
+                )
+                let encodedFrame = CapturedFrame(
+                    cgImage: frame.cgImage,
+                    jpegData: fallbackJPEG,
+                    geometry: frame.geometry,
+                    thumbnail: frame.thumbnail,
+                    capturedAt: frame.capturedAt,
+                    frameGeneration: frame.frameGeneration,
+                    activeWindowID: frame.activeWindowID,
+                    activeAppPID: frame.activeAppPID,
+                    windowFrame: frame.windowFrame,
+                    backdropCGImage: frame.backdropCGImage
+                )
+                return finalizeCapturedFrame(
+                    encodedFrame,
+                    backdropImage: frame.backdropCGImage ?? frame.cgImage,
+                    capturedDisplayID: capturedDisplayID,
+                    fenceAfter: fenceAfter
+                )
+            } catch {
+                telemetry.logError(error.localizedDescription, context: "DesktopSession.captureLatestFrame.fallbackJPEG")
+                setLatestFrame(nil)
+                return nil
+            }
+        }
+
+        return finalizeCapturedFrame(
+            frame,
+            backdropImage: frame.backdropCGImage ?? frame.cgImage,
+            capturedDisplayID: capturedDisplayID,
+            fenceAfter: fenceAfter
+        )
+    }
+
+    /// Enforces the atomic Issue #35 state transition order for every finalized frame:
+    /// 1. `setLatestFrame(finalFrame, backdropImage: backdropImage)` (preserving uncomposed primary backdrop #27)
+    /// 2. `updateCoordinateSpace(from: finalFrame)` (updating `commandExecutor.coordinateSpace`, parser bounds,
+    ///    `drawingOverlay.pictureSize`, and `inkLayer.pictureSize`)
+    /// 3. `drawingOverlay.setActiveDisplay` + `inkLayer.setActiveDisplay` + `syncDrawingOverlayToAppState()`
+    ///    when the active display changed — guaranteeing the very first overlay projection after a display
+    ///    switch uses the new display's geometry and backdrop contrast rather than the previous display's.
+    private func finalizeCapturedFrame(
+        _ finalFrame: CapturedFrame,
+        backdropImage: CGImage?,
+        capturedDisplayID: CGDirectDisplayID,
+        fenceAfter: DisplayFrameFence
+    ) -> CapturedFrame {
+        setLatestFrame(finalFrame, backdropImage: backdropImage)
+        updateCoordinateSpace(from: finalFrame)
+
+        if capturedDisplayID != 0 {
+            state.activeCapturedDisplayID = capturedDisplayID
+            state.isPeekingDisplay = fenceAfter.isPeekingDisplay
+
+            let displayChanged = (drawingOverlay.activeDisplayID != capturedDisplayID)
+                || (inkLayer.activeDisplayID != capturedDisplayID)
+            drawingOverlay.setActiveDisplay(capturedDisplayID)
+            inkLayer.setActiveDisplay(capturedDisplayID)
+            if displayChanged {
+                syncDrawingOverlayToAppState()
+            }
+        }
+
+        return finalFrame
+    }
+
+    // MARK: - Multi-Display Command Fence & Peek/Commit Routing
+
+    internal func validateAndRouteMultiDisplayCommand(
+        _ command: SkydiveAppEvent.Command
+    ) async throws -> MultiDisplayCommandRoute {
+        let fenceBeforeAutoCapture = multiDisplayCoordinator.snapshot()
+        if (command.kind == .move || command.kind == .click),
+           lastCapturedGeometry == nil,
+           !fenceBeforeAutoCapture.holdingDisplaySwitchFrames,
+           let frame = await captureLatestFrame(forceFresh: false) {
+            updateCoordinateSpace(from: frame)
+        }
+
+        // Validate frame generation & display-switch fence before pointer/display-targeted commands.
+        let pointerDisplayCommands: Set<SkydiveAppEvent.Command.Kind> = [.move, .click, .hold, .scroll, .confirm]
+        if pointerDisplayCommands.contains(command.kind) {
+            let fence = multiDisplayCoordinator.snapshot()
+            let isMultiDisplay = (lastMultiDisplayLayout?.isMultiDisplay == true)
+            if isMultiDisplay || fence.holdingDisplaySwitchFrames {
+                let hasCurrentPicture = (latestFrame != nil || lastCapturedGeometry != nil)
+                let frameGen: UInt64? = latestFrame.flatMap { $0.frameGeneration != 0 ? $0.frameGeneration : nil }
+                do {
+                    try multiDisplayCoordinator.validateCommand(
+                        frameGeneration: frameGen,
+                        hasCurrentPicture: hasCurrentPicture
+                    )
+                } catch let err as StaleDisplayInputError {
+                    throw mapStaleDisplayInputError(err)
+                }
+            }
+        }
+
+        // Guard relative moves against peeking and out-of-display destinations.
+        var effectiveCommand = command
+        if effectiveCommand.kind == .move,
+           let pt = effectiveCommand.point,
+           pt.relativeX || pt.relativeY {
+            if multiDisplayCoordinator.snapshot().isPeekingDisplay {
+                throw mapStaleDisplayInputError(.pointerOutsideActiveDisplay)
+            }
+            let onlineDisplayBounds: [CGRect] = {
+                if let layout = lastMultiDisplayLayout, layout.isMultiDisplay, !layout.thumbnails.isEmpty {
+                    return layout.thumbnails.map(\.desktopBounds)
+                }
+                if let customProvider = onlineDisplaysProvider {
+                    let bounds = customProvider().map(\.bounds)
+                    if !bounds.isEmpty { return bounds }
+                }
+                if !(env.captureFrame != nil || env.captureFrameWithWidth != nil) {
+                    let bounds = DisplayDescriptor.currentOnlineDisplays().map(\.bounds)
+                    if !bounds.isEmpty { return bounds }
+                }
+                return []
+            }()
+            if !onlineDisplayBounds.isEmpty {
+                let space = lastCapturedGeometry.map(DisplayCoordinateSpace.init(geometry:)) ?? commandExecutor.coordinateSpace
+                let activeBounds = space.screenBounds.standardized
+                let currentCursor: CGPoint = {
+                    if commandExecutor.settings.postEvents,
+                       env.moveAction == nil,
+                       env.moveActionWithSpeed == nil {
+                        return liveCursorProvider?() ?? VirtualInput.currentCursor()
+                    }
+                    return lastPointerScreenPoint ?? commandExecutor.state.cursorPosition
+                }()
+                let spec = pt.toCoordinateSpec()
+                let rawX: Double
+                switch spec.x {
+                case .pixel(let px):
+                    rawX = Double(activeBounds.origin.x) + px * space.scaleX
+                case .normalized(let nx):
+                    rawX = Double(activeBounds.origin.x) + nx * Double(activeBounds.width)
+                case .relative(let dx):
+                    rawX = Double(currentCursor.x) + dx * space.scaleX
+                }
+                let rawY: Double
+                switch spec.y {
+                case .pixel(let py):
+                    rawY = Double(activeBounds.origin.y) + py * space.scaleY
+                case .normalized(let ny):
+                    rawY = Double(activeBounds.origin.y) + ny * Double(activeBounds.height)
+                case .relative(let dy):
+                    rawY = Double(currentCursor.y) + dy * space.scaleY
+                }
+                let targetPoint = CGPoint(x: rawX, y: rawY)
+                do {
+                    try multiDisplayCoordinator.validateRelativeMove(
+                        currentCursorPoint: currentCursor,
+                        activeDisplayBounds: activeBounds,
+                        targetPoint: targetPoint,
+                        onlineDisplayBounds: onlineDisplayBounds
+                    )
+                } catch let err as StaleDisplayInputError {
+                    throw mapStaleDisplayInputError(err)
+                }
+            }
+        }
+
+        // Multi-display Peek / Commit pointer routing (thumbnail strip vs focused main view).
+        if let layout = lastMultiDisplayLayout, layout.isMultiDisplay {
+            let hasHeld = hasAnyHeldInputs()
+            if effectiveCommand.kind == .move,
+               let pt = effectiveCommand.point,
+               let compositePoint = resolveCompositePicturePoint(pt, layout: layout) {
+                let hit = layout.hitTest(compositePoint: compositePoint)
+                let decision = multiDisplayCoordinator.routeMove(
+                    compositePoint: compositePoint,
+                    hitRegion: hit,
+                    hasHeldInputs: hasHeld
+                )
+                switch decision {
+                case .moveThumbnailPointer(let displayID, _):
+                    state.isPeekingDisplay = multiDisplayCoordinator.snapshot().isPeekingDisplay
+                    return .handled(
+                        DesktopInput.CompletedCommand(
+                            command: effectiveCommand,
+                            summary: "Hovered display \(displayID) thumbnail without moving real cursor."
+                        )
+                    )
+                case .moveRealCursor(_, let localPoint, let committedSwitch, let releaseHeld, let notice):
+                    if releaseHeld {
+                        _ = try? await commandExecutor.execute(SkydiveAppEvent.Command(kind: .release))
+                    }
+                    if let notice, !notice.isEmpty {
+                        pendingDisplayNotices.append(notice)
+                    }
+                    if committedSwitch {
+                        state.isPeekingDisplay = false
+                    }
+                    effectiveCommand = effectiveCommand.withPoint(
+                        SkydiveAppEvent.Point(
+                            x: Double(localPoint.x),
+                            y: Double(localPoint.y),
+                            relativeX: false,
+                            relativeY: false
+                        )
+                    )
+                case .reject(let err):
+                    throw mapStaleDisplayInputError(err)
+                }
+            } else if effectiveCommand.kind == .click {
+                let clickDecision = multiDisplayCoordinator.routeClick(hasHeldInputs: hasHeld)
+                switch clickDecision {
+                case .peekDisplay(let targetDisplayID, _, let releaseHeld, let notice):
+                    if releaseHeld {
+                        _ = try? await commandExecutor.execute(SkydiveAppEvent.Command(kind: .release))
+                    }
+                    if let notice, !notice.isEmpty {
+                        pendingDisplayNotices.append(notice)
+                    }
+                    state.isPeekingDisplay = true
+                    return .handled(
+                        DesktopInput.CompletedCommand(
+                            command: effectiveCommand,
+                            summary: notice ?? "Peeking display \(targetDisplayID) without moving the real cursor."
+                        )
+                    )
+                case .clickRealCursor:
+                    break
+                case .reject(let err):
+                    throw mapStaleDisplayInputError(err)
+                }
+            }
+        }
+
+        return .proceed(effectiveCommand)
+    }
+
+    // MARK: - Coordinate Space, Geometry Sync & Display Helpers
+
+    internal func mapStaleDisplayInputError(_ error: StaleDisplayInputError) -> DesktopControlError {
+        switch error {
+        case .noCurrentDisplayPicture:
+            return .invalidCommandArgument(error.errorDescription)
+        case .pointerChangedDisplays:
+            return .pointerChangedDisplays
+        case .pointerOutsideActiveDisplay:
+            return .pointerOutsideActiveDisplay
+        case .moveOutsideAnyDisplay:
+            return .mouseMoveMustEndWithinDisplay
+        case .selectedDisplayUnavailable:
+            return .selectedDisplayUnavailable
+        }
+    }
+
+    internal func hasAnyHeldInputs() -> Bool {
+        let s = commandExecutor.state
+        return !s.heldModifierNames.isEmpty
+            || !s.heldRegularKeyNames.isEmpty
+            || !s.heldMouseButtonNames.isEmpty
+    }
+
+    internal func resolveCompositePicturePoint(
+        _ point: SkydiveAppEvent.Point,
+        layout: MultiDisplayLayout
+    ) -> CGPoint? {
+        guard !point.relativeX && !point.relativeY else { return nil }
+        let x: Double
+        if point.x >= 0.0 && point.x <= 1.0 && layout.compositeWidth > 1 && point.x != floor(point.x) {
+            x = point.x * Double(layout.compositeWidth)
+        } else {
+            x = point.x
+        }
+        let y: Double
+        if point.y >= 0.0 && point.y <= 1.0 && layout.compositeHeight > 1 && point.y != floor(point.y) {
+            y = point.y * Double(layout.compositeHeight)
+        } else {
+            y = point.y
+        }
+        return CGPoint(x: x, y: y)
+    }
+
+    internal func consumeDisplayChangeNotice() -> String? {
+        var notices = pendingDisplayNotices
+        pendingDisplayNotices.removeAll()
+        if let recovery = multiDisplayCoordinator.consumePendingRecoveryNotice(), !recovery.isEmpty {
+            notices.append(recovery)
+        }
+        guard !notices.isEmpty else { return nil }
+        return notices.joined(separator: " ")
+    }
+
+    internal func setLatestFrame(_ frame: CapturedFrame?, backdropImage: CGImage? = nil) {
+        latestFrame = frame
+        latestBackdropImage = backdropImage ?? frame?.backdropCGImage ?? frame?.cgImage
+        lastCapturedGeometry = frame?.geometry
+        lastFullScreenGeometry = frame?.geometry
+    }
+
+    internal func updateCoordinateSpace(from frame: CapturedFrame) {
+        let g = frame.geometry
+        let space = DisplayCoordinateSpace(geometry: g)
+        let pictureSize = CGSize(width: space.frameWidth, height: space.frameHeight)
+        commandExecutor.updateCoordinateSpace(space)
+        let parserW = Double(lastMultiDisplayLayout?.compositeWidth ?? Int(space.frameWidth))
+        let parserH = Double(lastMultiDisplayLayout?.compositeHeight ?? Int(space.frameHeight))
+        replyState.parser.pictureBounds = DesktopCommandSyntax.PictureBounds(
+            width: parserW,
+            height: parserH
+        )
+        drawingOverlay.pictureSize = pictureSize
+        inkLayer.pictureSize = pictureSize
+    }
+
+    internal func syncTransportPictureGeometryIfNeeded(from frame: CapturedFrame) async {
+        let g = frame.geometry
+        let w = max(1, g.imageWidth)
+        let h = max(1, g.imageHeight)
+        let ppp = (g.screenWidth / Double(w) * 100.0).rounded() / 100.0
+        if lastSyncedPictureWidth == w,
+           lastSyncedPictureHeight == h,
+           let prevPPP = lastSyncedPointsPerPixel,
+           abs(prevPPP - ppp) < 0.01 {
+            return
+        }
+        lastSyncedPictureWidth = w
+        lastSyncedPictureHeight = h
+        lastSyncedPointsPerPixel = ppp
+
+        if let syncedChars = await realtime.syncPictureGeometry(
+            pictureWidth: w,
+            pictureHeight: h,
+            displayPointsPerPixel: ppp,
+            cursorSpeedPreset: state.cursorSpeedPreset
+        ) {
+            lastSyncedSystemPromptChars = syncedChars
+        }
+    }
+
+    internal func picturePointToScreen(_ point: CGPoint, in space: DisplayCoordinateSpace) -> CGPoint {
+        CoordinateResolver.resolve(
+            CoordinateSpec(x: .pixel(Double(point.x)), y: .pixel(Double(point.y))),
+            in: space
+        )
+    }
+
+    internal func annotateOutboundJPEGIfNeeded(
+        for frame: CapturedFrame,
+        annotatePointer: Bool
+    ) -> Data {
+        guard config.pointerMarkerEnabled,
+              annotatePointer,
+              let ptrScreen = lastPointerScreenPoint else {
+            return frame.jpegData
+        }
+        let imgPt = frame.geometry.toImage(
+            screenX: Double(ptrScreen.x),
+            screenY: Double(ptrScreen.y)
+        )
+        if let annotated = PointerMarkerAnnotator.annotate(
+            cgImage: frame.cgImage,
+            imagePoint: imgPt
+        ) {
+            lastOutboundAnnotatedJPEG = annotated
+            return annotated
+        }
+        return frame.jpegData
+    }
+
+    /// Captures and records a mid-batch post-action screenshot when multi-frame debug capture
+    /// (`batchScreenshotLimit > 1`) is enabled. Returns `nil` if cancelled or epoch advanced.
+    internal func captureMidBatchPostStepScreenshotIfNeeded(
+        cmd: SkydiveAppEvent.Command,
+        rawLine: String,
+        epoch: UInt64
+    ) async -> (screenChanged: Bool?, screenshotName: String?)? {
+        guard batchScreenshotLimit > 1 else {
+            return (nil, nil)
+        }
+        let nextPendingCommand = pendingCommands.first?.command
+        let skipIntermediateCapture = Self.shouldSkipIntermediateCapture(current: cmd, next: nextPendingCommand)
+        let isBatchEndWait = (cmd.kind == .sleep || cmd.kind == .wait) && nextPendingCommand == nil
+        let shouldCapturePostFrame =
+            isBatchEndWait ||
+            (Self.observationRequiringCommands.contains(cmd.kind)
+                && cmd.kind != .sleep && cmd.kind != .wait && cmd.kind != .inspect && cmd.kind != .canvasList
+                && !skipIntermediateCapture)
+        guard shouldCapturePostFrame else {
+            return (nil, nil)
+        }
+
+        if !isBatchEndWait {
+            let settleNs = Self.fastPostActionSettleNs
+            if let customSleep = env.postActionSleep {
+                await customSleep(settleNs)
+            } else {
+                _ = await Self.sleepCheckingEpoch(
+                    nanoseconds: settleNs,
+                    expectedEpoch: epoch,
+                    coordinator: epochCoordinator
+                )
+            }
+            guard !Task.isCancelled, epoch == turnEpoch else { return nil }
+        }
+
+        let postFrame = await captureLatestFrame(forceFresh: true)
+        guard !Task.isCancelled, epoch == turnEpoch else { return nil }
+        guard let postFrame else {
+            return (nil, nil)
+        }
+
+        updateCoordinateSpace(from: postFrame)
+        lastFrameMonotonicSeconds = ProcessInfo.processInfo.systemUptime
+        let changed: Bool
+        if let lumaOverride = env.lumaChanged {
+            changed = await lumaOverride()
+        } else {
+            changed = true
+        }
+        guard !Task.isCancelled, epoch == turnEpoch else { return nil }
+
+        let outboundJPEG = annotateOutboundJPEGIfNeeded(
+            for: postFrame,
+            annotatePointer: [.move, .click, .hold].contains(cmd.kind)
+        )
+        let postScreenshotName = telemetry.saveScreenshot(
+            outboundJPEG,
+            step: stepCount,
+            action: cmd.kind.rawValue
+        )?.lastPathComponent
+        replyState.batchScreenshots.append(
+            BatchScreenshot(
+                stepIndex: stepCount,
+                rawLine: rawLine,
+                commandKind: cmd.kind,
+                jpegData: outboundJPEG,
+                screenChanged: changed
+            )
+        )
+        return (changed, postScreenshotName)
+    }
+
+    internal func currentFrontmostIdentity() -> AppIdentity {
+        if let provider = env.frontmostAppProvider {
+            return provider()
+        }
+        if let tuple = env.frontmostApp?() {
+            return AppIdentity(name: tuple.name, bundleID: tuple.bundleID, pid: tuple.pid)
+        }
+        return SecureInputFocus.frontmostExternalApp()
+    }
+}
