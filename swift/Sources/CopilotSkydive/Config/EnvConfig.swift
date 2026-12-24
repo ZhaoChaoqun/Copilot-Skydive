@@ -470,6 +470,49 @@ public struct EnvConfig: Sendable {
     public static let defaultVADMinUtterancePeakRMS: Double = 0.015
     public static let defaultVADActiveTurnMinPeakRMS: Double = 0.024
     public static let maxVADPeakRMSThreshold: Double = 0.5
+    public static let defaultSmartTurnEarlyMinSilenceMs: Int = 220
+    public static let defaultSmartTurnEarlyThreshold: Double = 0.92
+
+    /// Explicit environment override for `SKYDIVE_SMART_TURN_EARLY_MIN_SILENCE_MS`, or `nil` when unset/invalid.
+    /// Accepts `"0"`, `"off"`, `"false"`, `"none"`, or `"disabled"` to disable early stepped Smart-Turn probing.
+    public var smartTurnEarlyMinSilenceMsOverride: Int? {
+        guard let raw = self["SKYDIVE_SMART_TURN_EARLY_MIN_SILENCE_MS"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            return nil
+        }
+        switch raw.lowercased() {
+        case "0", "off", "false", "none", "disabled":
+            return 0
+        default:
+            guard let parsed = Int(raw), parsed >= 0 else { return nil }
+            return parsed
+        }
+    }
+
+    /// Minimum trailing silence (ms) before running a stepped high-confidence early Smart-Turn probe
+    /// (`SKYDIVE_SMART_TURN_EARLY_MIN_SILENCE_MS`, default `220`; `0` / `off` disables early probing).
+    public var smartTurnEarlyMinSilenceMs: Int {
+        smartTurnEarlyMinSilenceMsOverride ?? Self.defaultSmartTurnEarlyMinSilenceMs
+    }
+
+    /// Explicit environment override for `SKYDIVE_SMART_TURN_EARLY_THRESHOLD`, or `nil` when unset/invalid.
+    public var smartTurnEarlyThresholdOverride: Double? {
+        guard let raw = self["SKYDIVE_SMART_TURN_EARLY_THRESHOLD"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty,
+              let parsed = Double(raw),
+              parsed.isFinite else {
+            return nil
+        }
+        return min(1.0, max(0.0, parsed))
+    }
+
+    /// High-confidence completion probability threshold in `[0, 1]` required for early stepped Smart-Turn commits
+    /// (`SKYDIVE_SMART_TURN_EARLY_THRESHOLD`, default `0.92`).
+    public var smartTurnEarlyThreshold: Double {
+        smartTurnEarlyThresholdOverride ?? Self.defaultSmartTurnEarlyThreshold
+    }
     /// Minimum utterance peak linear RMS required for a completed local-VAD utterance to commit to ASR
     /// (`SKYDIVE_VAD_MIN_UTTERANCE_PEAK_RMS`, default `0.015`, clamped to `0.0...0.5`; `0` disables).
     public var vadMinUtterancePeakRMS: Double {
