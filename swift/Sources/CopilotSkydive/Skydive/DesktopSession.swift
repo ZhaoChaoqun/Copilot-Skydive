@@ -962,6 +962,10 @@ public final class DesktopSession {
             }
         }
 
+        self.state.onShapeGroupDismissed = { [weak self] shapeIDs in
+            self?.handleShapeGroupDismissed(shapeIDs)
+        }
+
         self.state.onGlassPlatterDismissed = { [weak self] platterID, removedLabelIDs in
             guard let self else { return }
             _ = self.drawingOverlay.removeDrawing(id: platterID)
@@ -3632,6 +3636,29 @@ public final class DesktopSession {
     }
 
     // MARK: - Sync Canonical Overlay / Canvas / Ink Models -> AppState HUD
+
+    private func handleShapeGroupDismissed(_ shapeIDs: Set<String>) {
+        guard !shapeIDs.isEmpty else { return }
+        var removedFromCanonical = false
+        for rawID in shapeIDs {
+            let normalized = rawID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !normalized.isEmpty else { continue }
+            if normalized.hasPrefix("ink_") && !normalized.hasPrefix("ink_text_") {
+                if inkLayer.removeStroke(matchingSyncID: normalized) {
+                    removedFromCanonical = true
+                    continue
+                }
+            }
+            if drawingOverlay.removeDrawing(id: normalized) {
+                removedFromCanonical = true
+            } else if inkLayer.removeStroke(matchingSyncID: normalized) {
+                removedFromCanonical = true
+            }
+        }
+        if removedFromCanonical {
+            syncDrawingOverlayToAppState()
+        }
+    }
 
     internal func syncDrawingOverlayToAppStateForTesting() {
         syncDrawingOverlayToAppState()

@@ -1,0 +1,987 @@
+import AppKit
+import SwiftUI
+
+// MARK: - 1. Full-Screen Click-Through Ink Overlay View
+
+internal struct InkOverlayCanvasView: View {
+    @ObservedObject var state: AppState
+    @ObservedObject var geometry: CanvasGeometryModel
+
+    @State private var exitingLabels: [ExitingFloatingLabel] = []
+
+    var body: some View {
+        let canvasSize = geometry.panelFrame.size
+        let desktopShapes = state.visibleDesktopShapes
+        let desktopLabels = state.visibleDesktopLabels
+        ZStack(alignment: .topLeading) {
+            Color.clear
+
+            ZStack(alignment: .topLeading) {
+                ForEach(desktopShapes) { shape in
+                    DrawnShapeOverlayView(
+                        shape: shape,
+                        geometry: geometry,
+                        canvasBounds: CGRect(origin: .zero, size: canvasSize)
+                    )
+                }
+            }
+            .frame(width: canvasSize.width, height: canvasSize.height, alignment: .topLeading)
+            .animation(.easeInOut(duration: 0.16), value: state.activeExternalAppPID)
+
+            ForEach(state.highlights) { highlight in
+                let localRect = geometry.localRect(fromCG: highlight.screenRect)
+                HighlightCalloutView(
+                    highlight: highlight,
+                    localRect: localRect,
+                    canvasBounds: CGRect(origin: .zero, size: canvasSize)
+                )
+            }
+
+            ForEach(state.clickRipples) { ripple in
+                let localPt = geometry.localPoint(fromCG: ripple.screenPoint)
+                ClickRippleView()
+                    .position(x: localPt.x, y: localPt.y)
+            }
+
+            let platterLocalRects = state.visibleDesktopPlatters.map { geometry.localRect(fromCG: $0.screenRect) }
+            ForEach(exitingLabels) { exiting in
+                FloatingLabelBadgeView(
+                    label: exiting.label,
+                    canvasSize: canvasSize,
+                    platterLocalRects: platterLocalRects,
+                    wipeExitStartTime: exiting.exitStartTime
+                )
+            }
+            ForEach(desktopLabels) { label in
+                FloatingLabelBadgeView(
+                    label: label,
+                    canvasSize: canvasSize,
+                    platterLocalRects: platterLocalRects
+                )
+            }
+            .animation(.easeInOut(duration: 0.16), value: state.activeExternalAppPID)
+            .onChange(of: desktopLabels) { oldLabels, newLabels in
+                handleRemovedInkLabels(oldLabels: oldLabels, newLabels: newLabels)
+            }
+        }
+        .frame(width: canvasSize.width, height: canvasSize.height)
+        .ignoresSafeArea()
+        .allowsHitTesting(false)
+    }
+
+    private func handleRemovedInkLabels(oldLabels: [FloatingLabel], newLabels: [FloatingLabel]) {
+        let liveIDs = Set(newLabels.map(\.id))
+        let removedInk = oldLabels.filter { old in
+            !liveIDs.contains(old.id) && old.id.lowercased().hasPrefix("ink_text_")
+        }
+        guard !removedInk.isEmpty else { return }
+        let now = Date().timeIntervalSinceReferenceDate
+        let duration = InkTextPillTiming.default.wipeExitDuration
+        let newSnapshots = removedInk.map { label in
+            ExitingFloatingLabel(
+                id: "\(label.id)_exit_\(UUID().uuidString.prefix(6))",
+                label: label,
+                exitStartTime: now,
+                wipeDuration: duration
+            )
+        }
+        exitingLabels.append(contentsOf: newSnapshots)
+        let snapshotIDs = Set(newSnapshots.map(\.id))
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration + 0.05) {
+            exitingLabels.removeAll { snapshotIDs.contains($0.id) }
+        }
+    }
+}
+
+/// True `width: fit-content; max-width: maxWidth` layout for floating label pills:
+/// hugs short single-line text to its intrinsic width while wrapping long text cleanly at `maxWidth`.
+internal struct FitContentMaxWidthLayout: Layout {
+    let maxWidth: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let subview = subviews.first else { return .zero }
+        let limit = max(1, min(proposal.width ?? maxWidth, maxWidth))
+        return subview.sizeThatFits(ProposedViewSize(width: limit, height: nil))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard let subview = subviews.first else { return }
+        subview.place(
+            at: bounds.origin,
+            anchor: .topLeading,
+            proposal: ProposedViewSize(width: bounds.width, height: bounds.height)
+        )
+    }
+}
+
+/// Original ChatGPT Skydive floating label renderer:
+/// - Default `bg=off`: borderless crisp SF Pro typography with subtle dual-layer contrast shadow
+///   (matches original Photo Booth `Ryan 0` / `Luke 0` aesthetic over both bright and dark windows)
+/// - Optional `bg=glass` (translucent Liquid Glass pill) and `bg=dark` (fit-content rounded pill for `ink text1`)
+/// - Supports all 11 Apple typography styles (`LabelFontStyle`), `emphasized`, custom pill tint, and inline `[[sf:<name>]]` symbols.
+internal struct FloatingLabelBadgeView: View {
+    @Environment(\.colorScheme) private var colorScheme
+    let label: FloatingLabel
+    let canvasSize: CGSize
+    var clampToDesktopInsets: Bool = true
+    var topInset: CGFloat = 0
+    var platterLocalRects: [CGRect] = []
+    var wipeExitStartTime: TimeInterval? = nil
+
+    private var isInkText: Bool {
+        label.id.lowercased().hasPrefix("ink_text_")
+    }
+
+    private var usesLightBacking: Bool {
+        AnswerStyleResolver.backingTone(for: label.color) == .lightHighContrast
+    }
+
+    private var resolvedFontWeight: Font.Weight {
+        if let style = label.fontStyle {
+            return style.fontWeight(emphasized: label.emphasized)
+        }
+        if isInkText && !label.emphasized {
+            // Original ChatGPT Skydive `ink text1` uses crisp Regular system typography (PingFang SC Regular / SF Pro Regular)
+            return .regular
+        }
+        return label.emphasized ? .bold : .semibold
+    }
+
+    private var resolvedNSFontWeight: NSFont.Weight {
+        if let style = label.fontStyle {
+            switch style.fontWeight(emphasized: label.emphasized) {
+            case .bold: return .bold
+            case .semibold: return .semibold
+            case .medium: return .medium
+            default: return .regular
+            }
+        }
+        if isInkText && !label.emphasized {
+            return .regular
+        }
+        return label.emphasized ? .bold : .semibold
+    }
+
+    internal static func resolveInkPillAppearance(
+        backgroundColor: String?,
+        usesLightBacking: Bool
+    ) -> (fill: Color, dotHole: Color, isTransparent: Bool) {
+        if let rawBG = backgroundColor?.trimmingCharacters(in: .whitespacesAndNewlines), !rawBG.isEmpty {
+            let lower = rawBG.lowercased()
+            switch lower {
+            case "black", "黑", "黑色":
+                // Pure opaque #000000 so capsule + concave metaball bridge + detached black circle merge with zero seam
+                return (fill: Color.black, dotHole: Color.white, isTransparent: false)
+            case "white", "白", "白色":
+                return (fill: Color.white, dotHole: Color.black, isTransparent: false)
+            case "clear", "transparent":
+                return (fill: Color.clear, dotHole: Color.white, isTransparent: true)
+            default:
+                let parsed = DrawnShapeColor.parse(rawBG)
+                let luma = 0.2126 * parsed.red + 0.7152 * parsed.green + 0.0722 * parsed.blue
+                return (
+                    fill: parsed.swiftUIColor,
+                    dotHole: luma >= 0.65 ? Color.black : Color.white,
+                    isTransparent: false
+                )
+            }
+        }
+        return usesLightBacking
+            ? (fill: Color.white, dotHole: Color.black, isTransparent: false)
+            : (fill: Color.black, dotHole: Color.white, isTransparent: false)
+    }
+
+    internal static func resolvePillColors(
+        backgroundColor: String?,
+        usesLightBacking: Bool
+    ) -> (fill: Color, border: Color) {
+        if let rawBG = backgroundColor?.trimmingCharacters(in: .whitespacesAndNewlines), !rawBG.isEmpty {
+            let lower = rawBG.lowercased()
+            switch lower {
+            case "black", "黑", "黑色":
+                return (
+                    fill: Color(red: 0.06, green: 0.07, blue: 0.09).opacity(0.92),
+                    border: Color.white.opacity(0.16)
+                )
+            case "white", "白", "白色":
+                return (
+                    fill: Color.white.opacity(0.94),
+                    border: Color.black.opacity(0.14)
+                )
+            case "clear", "transparent":
+                return (fill: Color.clear, border: Color.clear)
+            default:
+                let parsed = DrawnShapeColor.parse(rawBG)
+                let luma = 0.2126 * parsed.red + 0.7152 * parsed.green + 0.0722 * parsed.blue
+                return (
+                    fill: parsed.swiftUIColor.opacity(0.92),
+                    border: luma >= 0.65 ? Color.black.opacity(0.14) : Color.white.opacity(0.18)
+                )
+            }
+        }
+        let fill = usesLightBacking
+            ? Color.white.opacity(0.94)
+            : Color(red: 0.06, green: 0.07, blue: 0.09).opacity(0.92)
+        let border = usesLightBacking
+            ? Color.black.opacity(0.14)
+            : Color.white.opacity(0.16)
+        return (fill: fill, border: border)
+    }
+
+    internal static func pillPadding(
+        backing: LabelBackingStyle,
+        fontSize: CGFloat
+    ) -> (horizontal: CGFloat, vertical: CGFloat) {
+        switch backing {
+        case .off:
+            return (0, 0)
+        case .glass:
+            return (
+                horizontal: fontSize >= 28 ? 16 : 12,
+                vertical: fontSize >= 28 ? 7 : 5
+            )
+        case .dark:
+            return (
+                horizontal: fontSize >= 48 ? 28 : (fontSize >= 28 ? 22 : 16),
+                vertical: fontSize >= 48 ? 14 : (fontSize >= 28 ? 11 : 7)
+            )
+        }
+    }
+
+    internal static func clampedAnchor(
+        for label: FloatingLabel,
+        canvasSize: CGSize,
+        clampToDesktopInsets: Bool = true,
+        topInset: CGFloat = 0
+    ) -> CGPoint {
+        let rawX = CGFloat(label.x) * canvasSize.width
+        let rawY = CGFloat(label.y) * canvasSize.height
+        let clampedX: CGFloat = {
+            if label.anchorTopLeft {
+                return clampToDesktopInsets
+                    ? min(max(12, rawX), max(12, canvasSize.width - 48))
+                    : min(max(8, rawX), max(8, canvasSize.width - 36))
+            }
+            return clampToDesktopInsets
+                ? min(max(44, rawX), max(44, canvasSize.width - 44))
+                : min(max(24, rawX), max(24, canvasSize.width - 24))
+        }()
+        let clampedY: CGFloat = {
+            if label.anchorTopLeft {
+                let minY = max(topInset, clampToDesktopInsets ? 12 : 8)
+                let maxY = max(minY, canvasSize.height - (clampToDesktopInsets ? 28 : 24))
+                return min(max(minY, rawY), maxY)
+            }
+            let minY = max(topInset + 10, clampToDesktopInsets ? 42 : 20)
+            let maxY = max(minY, canvasSize.height - (clampToDesktopInsets ? 24 : 20))
+            return min(max(minY, rawY), maxY)
+        }()
+        return CGPoint(x: clampedX, y: clampedY)
+    }
+
+    var body: some View {
+        let palette = GlassPalette(colorScheme)
+        let textColor = AnswerStyleResolver.resolveSwiftUIColor(label.color, palette: palette)
+        let isBlackText = (label.color?.lowercased() == "black")
+
+        let anchorPoint = Self.clampedAnchor(
+            for: label,
+            canvasSize: canvasSize,
+            clampToDesktopInsets: clampToDesktopInsets,
+            topInset: topInset
+        )
+        let clampedX = anchorPoint.x
+        let clampedY = anchorPoint.y
+
+        let pad = Self.pillPadding(backing: label.backing, fontSize: label.fontSize)
+        let pillPadH = pad.horizontal
+
+        let enclosingPlatter = platterLocalRects.last { $0.insetBy(dx: -4, dy: -4).contains(anchorPoint) }
+        let maxTextWidth: CGFloat = {
+            if label.anchorTopLeft {
+                if let platter = enclosingPlatter {
+                    // Respect platter right padding (14pt) so multi-line replies stay neatly inside the glass platter.
+                    return max(80, platter.maxX - clampedX - 14 - pillPadH * 2)
+                }
+                return max(120, canvasSize.width - clampedX - (clampToDesktopInsets ? 18 : 12) - pillPadH * 2)
+            }
+            if let platter = enclosingPlatter {
+                let halfSpan = min(clampedX - platter.minX, platter.maxX - clampedX)
+                return max(80, halfSpan * 2 - 20 - pillPadH * 2)
+            }
+            let halfSpan = min(clampedX - 16, canvasSize.width - clampedX - 16)
+            return max(120, min(canvasSize.width - 32, halfSpan * 2) - pillPadH * 2)
+        }()
+
+        let resolvedFont: Font = {
+            if let customName = label.fontName, !customName.isEmpty {
+                return .custom(customName, size: label.fontSize).weight(resolvedFontWeight)
+            }
+            return .system(size: label.fontSize, weight: resolvedFontWeight, design: .default)
+        }()
+
+        let richText = FitContentMaxWidthLayout(maxWidth: maxTextWidth) {
+            SFSymbolRichText.renderText(label.text)
+                .font(resolvedFont)
+                .foregroundStyle(textColor)
+                .lineLimit(nil)
+                .multilineTextAlignment(label.anchorTopLeft ? .leading : .center)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+
+        let badge = Group {
+            switch label.backing {
+            case .off:
+                let borderless = richText
+                    .shadow(
+                        color: isBlackText ? Color.white.opacity(0.85) : Color.black.opacity(0.68),
+                        radius: 1.4,
+                        x: 0,
+                        y: 0.8
+                    )
+                    .shadow(
+                        color: isBlackText ? Color.white.opacity(0.45) : Color.black.opacity(0.42),
+                        radius: 5.5,
+                        x: 0,
+                        y: 2.0
+                    )
+                if let exitStart = wipeExitStartTime {
+                    TimedWipeExitWrapper(startTime: exitStart) { borderless }
+                } else {
+                    borderless
+                }
+
+            case .glass:
+                let glassPill = richText
+                    .padding(.horizontal, pillPadH)
+                    .padding(.vertical, pad.vertical)
+                    .skydiveLiquidGlass(
+                        cornerRadius: label.fontSize >= 28 ? 18 : 14,
+                        tint: nil,
+                        clearStyle: true,
+                        interactive: false
+                    )
+                if let exitStart = wipeExitStartTime {
+                    TimedWipeExitWrapper(startTime: exitStart) { glassPill }
+                } else {
+                    glassPill
+                }
+
+            case .dark:
+                if isInkText {
+                    let inkAppearance = Self.resolveInkPillAppearance(
+                        backgroundColor: label.backgroundColor,
+                        usesLightBacking: usesLightBacking
+                    )
+                    InkTextPillAnimatedView(
+                        text: label.text,
+                        font: resolvedFont,
+                        nsFontWeight: resolvedNSFontWeight,
+                        fontSize: label.fontSize,
+                        fontName: label.fontName,
+                        textColor: textColor,
+                        pillFillColor: inkAppearance.fill,
+                        dotHoleColor: inkAppearance.dotHole,
+                        isTransparentBG: inkAppearance.isTransparent,
+                        maxTextWidth: maxTextWidth,
+                        horizontalPadding: pillPadH,
+                        verticalPadding: pad.vertical,
+                        multilineAlignment: label.anchorTopLeft ? .leading : .center,
+                        wipeExitStartTime: wipeExitStartTime
+                    )
+                } else {
+                    let pillColors = Self.resolvePillColors(
+                        backgroundColor: label.backgroundColor,
+                        usesLightBacking: usesLightBacking
+                    )
+                    let isTransparentBG = ["clear", "transparent"].contains(
+                        label.backgroundColor?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+                    )
+                    let pillRadius: CGFloat = label.fontSize >= 48 ? 26 : (label.fontSize >= 28 ? 22 : 18)
+                    let staticPill = richText
+                        .padding(.horizontal, pillPadH)
+                        .padding(.vertical, pad.vertical)
+                        .background(
+                            RoundedRectangle(cornerRadius: pillRadius, style: .continuous)
+                                .fill(pillColors.fill)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: pillRadius, style: .continuous)
+                                .strokeBorder(pillColors.border, lineWidth: 0.85)
+                        )
+                        .shadow(color: isTransparentBG ? Color.clear : Color.black.opacity(0.32), radius: 10, x: 0, y: 4)
+                    if let exitStart = wipeExitStartTime {
+                        TimedWipeExitWrapper(startTime: exitStart) { staticPill }
+                    } else {
+                        staticPill
+                    }
+                }
+            }
+        }
+
+        Group {
+            if label.anchorTopLeft {
+                badge.offset(x: clampedX, y: clampedY)
+            } else {
+                badge.position(x: clampedX, y: clampedY)
+            }
+        }
+        .animation(isInkText ? nil : .spring(response: 0.26, dampingFraction: 0.82), value: label.fontSize)
+        .animation(isInkText ? nil : .spring(response: 0.26, dampingFraction: 0.82), value: label.color)
+        .animation(isInkText ? nil : .spring(response: 0.22, dampingFraction: 0.84), value: label.text)
+    }
+}
+
+// MARK: - 2. Vector & Pen Shape Overlay Views
+
+internal struct DrawnShapeOverlayView: View {
+    let shape: DrawnShape
+    @ObservedObject var geometry: CanvasGeometryModel
+    let canvasBounds: CGRect
+
+    @State private var strokeProgress: CGFloat = 0.0
+    @State private var fillProgress: Double = 0.0
+    @State private var labelOpacity: Double = 0.0
+
+    private static let strokeDuration: Double = 0.22
+    private static let fillDuration: Double = 0.15
+
+    private var strokeColor: Color {
+        shape.color.swiftUIColor
+    }
+
+    private var effectiveFillColor: Color {
+        (shape.fillColor ?? shape.color).swiftUIColor
+    }
+
+    private var roundStroke: StrokeStyle {
+        StrokeStyle(lineWidth: shape.lineWidth, lineCap: .round, lineJoin: .round)
+    }
+
+    private var localBounds: CGRect {
+        geometry.localRect(fromCG: shape.screenBounds)
+    }
+
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            shapeBody
+
+            if !shape.label.isEmpty {
+                let bounds = localBounds
+                let labelX = max(12, min(bounds.minX, canvasBounds.width - 180))
+                let placeAbove = bounds.minY >= 38
+                let labelY = placeAbove ? (bounds.minY - 34) : min(canvasBounds.height - 36, bounds.maxY + 10)
+
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(strokeColor)
+                        .frame(width: 7, height: 7)
+                        .shadow(color: strokeColor.opacity(0.85), radius: 4)
+
+                    Text(shape.label)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Color.white.opacity(0.96))
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .liquidGlassPlatter(
+                    cornerRadius: 11,
+                    tint: NSColor(
+                        calibratedRed: shape.color.red,
+                        green: shape.color.green,
+                        blue: shape.color.blue,
+                        alpha: 0.28
+                    ),
+                    interactive: false
+                )
+                .offset(x: labelX, y: max(10, labelY))
+                .opacity(labelOpacity)
+            }
+        }
+        .frame(width: canvasBounds.width, height: canvasBounds.height, alignment: .topLeading)
+        .onAppear {
+            let delay = shape.animationDelay
+            let dur = shape.kind == .pen ? 0.26 : Self.strokeDuration
+            withAnimation(.easeOut(duration: dur).delay(delay)) {
+                strokeProgress = 1.0
+            }
+            withAnimation(.easeOut(duration: Self.fillDuration).delay(delay + dur * 0.78)) {
+                fillProgress = 1.0
+                labelOpacity = 1.0
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var shapeBody: some View {
+        switch shape.kind {
+        case .circle:
+            let center = geometry.localPoint(fromCG: shape.center ?? CGPoint(x: shape.rect?.midX ?? 0, y: shape.rect?.midY ?? 0))
+            let radius = max(8, shape.radius ?? ((shape.rect?.width ?? 120) / 2.0))
+            let diameter = radius * 2.0
+            ZStack {
+                if shape.fillOpacity > 0.001 {
+                    Circle()
+                        .fill(effectiveFillColor.opacity(shape.fillOpacity * fillProgress))
+                }
+                if shape.hasStroke {
+                    Circle()
+                        .trim(from: 0, to: strokeProgress)
+                        .stroke(strokeColor, style: roundStroke)
+                        .rotationEffect(.degrees(-90))
+                        .shadow(color: strokeColor.opacity(0.45), radius: 5)
+                }
+            }
+            .frame(width: diameter, height: diameter)
+            .position(x: center.x, y: center.y)
+
+        case .arc:
+            let center = geometry.localPoint(fromCG: shape.center ?? CGPoint(x: shape.rect?.midX ?? 0, y: shape.rect?.midY ?? 0))
+            let radius = max(8, shape.radius ?? ((shape.rect?.width ?? 120) / 2.0))
+            ArcVectorShape(
+                center: center,
+                radius: radius,
+                startAngleDegrees: shape.startAngle ?? 0.0,
+                endAngleDegrees: shape.endAngle ?? 180.0
+            )
+            .trim(from: 0, to: strokeProgress)
+            .stroke(strokeColor, style: roundStroke)
+            .shadow(color: strokeColor.opacity(0.42), radius: 4)
+
+        case .rect:
+            let localRect = localBounds
+            let w = max(12, localRect.width)
+            let h = max(12, localRect.height)
+            ZStack {
+                if shape.fillOpacity > 0.001 {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(effectiveFillColor.opacity(shape.fillOpacity * fillProgress))
+                }
+                if shape.hasStroke {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .trim(from: 0, to: strokeProgress)
+                        .stroke(strokeColor, style: roundStroke)
+                        .shadow(color: strokeColor.opacity(0.45), radius: 5)
+                }
+            }
+            .frame(width: w, height: h)
+            .position(x: localRect.minX + w / 2.0, y: localRect.minY + h / 2.0)
+
+        case .line:
+            let start = geometry.localPoint(fromCG: shape.startPoint ?? localBounds.origin)
+            let end = geometry.localPoint(fromCG: shape.endPoint ?? CGPoint(x: localBounds.maxX, y: localBounds.maxY))
+            LineVectorShape(start: start, end: end)
+                .trim(from: 0, to: strokeProgress)
+                .stroke(strokeColor, style: roundStroke)
+                .shadow(color: strokeColor.opacity(0.42), radius: 4)
+
+        case .arrow:
+            let start = geometry.localPoint(fromCG: shape.startPoint ?? localBounds.origin)
+            let end = geometry.localPoint(fromCG: shape.endPoint ?? CGPoint(x: localBounds.maxX, y: localBounds.maxY))
+            ArrowVectorShape(start: start, end: end, headLength: max(16, shape.lineWidth * 4.0))
+                .trim(from: 0, to: strokeProgress)
+                .stroke(strokeColor, style: roundStroke)
+                .shadow(color: strokeColor.opacity(0.45), radius: 5)
+
+        case .polyline:
+            let localPoints = (shape.points ?? []).map { geometry.localPoint(fromCG: $0) }
+            if localPoints.count >= 2 {
+                let vectorShape = PolylineVectorShape(
+                    points: localPoints,
+                    closed: shape.closed,
+                    smooth: shape.smooth
+                )
+                ZStack {
+                    if shape.closed && shape.fillOpacity > 0.001 {
+                        vectorShape
+                            .fill(effectiveFillColor.opacity(shape.fillOpacity * fillProgress))
+                    }
+                    if shape.hasStroke {
+                        vectorShape
+                            .trim(from: 0, to: strokeProgress)
+                            .stroke(strokeColor, style: roundStroke)
+                            .shadow(color: strokeColor.opacity(0.40), radius: 4)
+                    }
+                }
+            }
+
+        case .pen:
+            // True hand-drawn marker ink: Catmull-Rom spline passing through every point,
+            // round cap/join, rich flat pigment with subtle natural contact shadow (NO neon glow or double outline).
+            let localPoints = (shape.points ?? []).map { geometry.localPoint(fromCG: $0) }
+            if localPoints.count >= 2 {
+                let inkShape = CatmullRomVectorShape(points: localPoints, closed: shape.closed)
+                ZStack {
+                    if shape.fillOpacity > 0.001 && (shape.closed || shape.fillColor != nil) {
+                        inkShape
+                            .fill(effectiveFillColor.opacity(shape.fillOpacity * fillProgress))
+                    }
+                    inkShape
+                        .trim(from: 0, to: strokeProgress)
+                        .stroke(strokeColor, style: roundStroke)
+                        .shadow(color: Color.black.opacity(0.18), radius: 1.5, x: 0, y: 0.8)
+                }
+            }
+        }
+    }
+}
+
+/// `Shape` conformers so SwiftUI `.trim(from: 0, to:)` animates stroke-by-stroke cleanly at 120fps.
+private struct LineVectorShape: Shape {
+    let start: CGPoint
+    let end: CGPoint
+
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        path.move(to: start)
+        path.addLine(to: end)
+        return path
+    }
+}
+
+private struct ArcVectorShape: Shape {
+    let center: CGPoint
+    let radius: CGFloat
+    let startAngleDegrees: Double
+    let endAngleDegrees: Double
+
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        path.addArc(
+            center: center,
+            radius: radius,
+            startAngle: .degrees(startAngleDegrees),
+            endAngle: .degrees(endAngleDegrees),
+            clockwise: endAngleDegrees < startAngleDegrees
+        )
+        return path
+    }
+}
+
+private struct PolylineVectorShape: Shape {
+    let points: [CGPoint]
+    let closed: Bool
+    let smooth: Bool
+
+    func path(in rect: CGRect) -> Path {
+        InkPathBuilder.polylinePath(points: points, closed: closed, smooth: smooth)
+    }
+}
+
+private struct CatmullRomVectorShape: Shape {
+    let points: [CGPoint]
+    let closed: Bool
+
+    func path(in rect: CGRect) -> Path {
+        InkPathBuilder.catmullRomPath(points: points, closed: closed)
+    }
+}
+
+/// Builds smooth (Catmull-Rom cubic / quadratic midpoint Bézier) or straight SwiftUI `Path`s.
+public enum InkPathBuilder {
+    /// Interpolating Catmull-Rom spline converted to cubic Bézier segments so freehand `.pen`
+    /// strokes pass smoothly through every control point with authentic marker feel.
+    public static func catmullRomPath(points: [CGPoint], closed: Bool = false) -> Path {
+        guard points.count >= 2 else { return Path() }
+        if points.count == 2 {
+            return Path { p in
+                p.move(to: points[0])
+                p.addLine(to: points[1])
+            }
+        }
+        return Path { path in
+            let n = points.count
+            path.move(to: points[0])
+            let segCount = closed ? n : (n - 1)
+            for i in 0..<segCount {
+                let p0 = closed ? points[(i - 1 + n) % n] : points[max(0, i - 1)]
+                let p1 = points[i]
+                let p2 = closed ? points[(i + 1) % n] : points[min(n - 1, i + 1)]
+                let p3 = closed ? points[(i + 2) % n] : points[min(n - 1, i + 2)]
+
+                let c1 = CGPoint(
+                    x: p1.x + (p2.x - p0.x) / 6.0,
+                    y: p1.y + (p2.y - p0.y) / 6.0
+                )
+                let c2 = CGPoint(
+                    x: p2.x - (p3.x - p1.x) / 6.0,
+                    y: p2.y - (p3.y - p1.y) / 6.0
+                )
+                path.addCurve(to: p2, control1: c1, control2: c2)
+            }
+            if closed {
+                path.closeSubpath()
+            }
+        }
+    }
+
+    public static func polylinePath(points: [CGPoint], closed: Bool, smooth: Bool) -> Path {
+        guard points.count >= 2 else { return Path() }
+        return Path { path in
+            if smooth && points.count >= 3 {
+                if closed {
+                    let n = points.count
+                    let startMid = CGPoint(
+                        x: (points[n - 1].x + points[0].x) * 0.5,
+                        y: (points[n - 1].y + points[0].y) * 0.5
+                    )
+                    path.move(to: startMid)
+                    for i in 0..<n {
+                        let next = points[(i + 1) % n]
+                        let mid = CGPoint(
+                            x: (points[i].x + next.x) * 0.5,
+                            y: (points[i].y + next.y) * 0.5
+                        )
+                        path.addQuadCurve(to: mid, control: points[i])
+                    }
+                    path.closeSubpath()
+                } else {
+                    path.move(to: points[0])
+                    for i in 1..<(points.count - 1) {
+                        let mid = CGPoint(
+                            x: (points[i].x + points[i + 1].x) * 0.5,
+                            y: (points[i].y + points[i + 1].y) * 0.5
+                        )
+                        path.addQuadCurve(to: mid, control: points[i])
+                    }
+                    path.addLine(to: points[points.count - 1])
+                }
+            } else {
+                path.move(to: points[0])
+                for pt in points.dropFirst() {
+                    path.addLine(to: pt)
+                }
+                if closed {
+                    path.closeSubpath()
+                }
+            }
+        }
+    }
+}
+
+private struct ArrowVectorShape: Shape {
+    let start: CGPoint
+    let end: CGPoint
+    let headLength: CGFloat
+
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        path.move(to: start)
+        path.addLine(to: end)
+
+        let angle = atan2(end.y - start.y, end.x - start.x)
+        let wingAngle: CGFloat = .pi / 6.2
+        let p1 = CGPoint(
+            x: end.x - headLength * cos(angle - wingAngle),
+            y: end.y - headLength * sin(angle - wingAngle)
+        )
+        let p2 = CGPoint(
+            x: end.x - headLength * cos(angle + wingAngle),
+            y: end.y - headLength * sin(angle + wingAngle)
+        )
+        path.move(to: end)
+        path.addLine(to: p1)
+        path.move(to: end)
+        path.addLine(to: p2)
+        return path
+    }
+}
+
+// MARK: - 3. Screen Highlight Callout & Click Ripple Views
+
+private struct HighlightCalloutView: View {
+    @Environment(\.colorScheme) private var colorScheme
+    let highlight: ScreenHighlight
+    let localRect: CGRect
+    let canvasBounds: CGRect
+
+    @State private var pulse = false
+    @State private var appeared = false
+
+    private let cornerRadius: CGFloat = 14
+
+    private var strokeGradient: LinearGradient {
+        LinearGradient(
+            colors: [
+                Color(red: 0.08, green: 0.78, blue: 1.0),
+                Color(red: 0.24, green: 0.50, blue: 1.0),
+                Color(red: 0.58, green: 0.36, blue: 1.0)
+            ],
+            startPoint: .topLeading,
+            endPoint: .bottomTrailing
+        )
+    }
+
+    var body: some View {
+        let palette = GlassPalette(colorScheme)
+        let clampedX = max(8, min(localRect.origin.x, canvasBounds.width - max(localRect.width, 40) - 8))
+        let clampedY = max(8, min(localRect.origin.y, canvasBounds.height - max(localRect.height, 40) - 8))
+        let placeCaptionAbove = clampedY >= 38
+
+        ZStack(alignment: .topLeading) {
+            // Luminous highlight callout frame (vivid over both light & dark desktop windows)
+            ZStack {
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [
+                                Color(red: 0.08, green: 0.74, blue: 1.0).opacity(pulse ? 0.14 : 0.08),
+                                Color(red: 0.38, green: 0.42, blue: 1.0).opacity(pulse ? 0.11 : 0.06)
+                            ],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .strokeBorder(strokeGradient, lineWidth: 2.2)
+                    .shadow(color: Color(red: 0.06, green: 0.58, blue: 0.96).opacity(pulse ? 0.58 : 0.32), radius: 9)
+
+                CornerBracketsShape(cornerRadius: cornerRadius, armLength: min(18, min(localRect.width, localRect.height) * 0.24))
+                    .stroke(
+                        Color(red: 0.16, green: 0.84, blue: 1.0),
+                        style: StrokeStyle(lineWidth: 3.0, lineCap: .round, lineJoin: .round)
+                    )
+                    .shadow(color: Color(red: 0.06, green: 0.62, blue: 1.0).opacity(0.75), radius: 5)
+            }
+            .frame(width: max(localRect.width, 24), height: max(localRect.height, 24))
+            .position(
+                x: clampedX + max(localRect.width, 24) / 2.0,
+                y: clampedY + max(localRect.height, 24) / 2.0
+            )
+            .scaleEffect(appeared ? 1.0 : 0.94)
+            .opacity(appeared ? 1.0 : 0.0)
+
+            // Top-left adaptive Liquid Glass caption pill
+            if !highlight.caption.isEmpty {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(palette.accentCyan)
+                        .frame(width: 6, height: 6)
+                        .shadow(color: palette.accentCyan.opacity(0.65), radius: 3)
+
+                    Text(highlight.caption)
+                        .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+                        .foregroundStyle(palette.primaryText)
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .liquidGlassPlatter(
+                    cornerRadius: 11,
+                    tint: NSColor.systemCyan.withAlphaComponent(0.10),
+                    interactive: false
+                )
+                .offset(
+                    x: clampedX,
+                    y: placeCaptionAbove ? (clampedY - 32) : (clampedY + 8)
+                )
+                .opacity(appeared ? 1.0 : 0.0)
+            }
+        }
+        .onAppear {
+            withAnimation(.spring(response: 0.34, dampingFraction: 0.80)) {
+                appeared = true
+            }
+            withAnimation(.easeInOut(duration: 1.5).repeatForever(autoreverses: true)) {
+                pulse = true
+            }
+        }
+    }
+}
+
+/// Draws four luminous rounded corner brackets around a highlight callout frame.
+private struct CornerBracketsShape: Shape {
+    var cornerRadius: CGFloat
+    var armLength: CGFloat
+
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        let r = min(cornerRadius, min(rect.width, rect.height) / 2.0)
+        let arm = max(armLength, r + 4)
+
+        // Top-left
+        path.move(to: CGPoint(x: rect.minX, y: rect.minY + arm))
+        path.addLine(to: CGPoint(x: rect.minX, y: rect.minY + r))
+        path.addQuadCurve(to: CGPoint(x: rect.minX + r, y: rect.minY), control: CGPoint(x: rect.minX, y: rect.minY))
+        path.addLine(to: CGPoint(x: rect.minX + arm, y: rect.minY))
+
+        // Top-right
+        path.move(to: CGPoint(x: rect.maxX - arm, y: rect.minY))
+        path.addLine(to: CGPoint(x: rect.maxX - r, y: rect.minY))
+        path.addQuadCurve(to: CGPoint(x: rect.maxX, y: rect.minY + r), control: CGPoint(x: rect.maxX, y: rect.minY))
+        path.addLine(to: CGPoint(x: rect.maxX, y: rect.minY + arm))
+
+        // Bottom-right
+        path.move(to: CGPoint(x: rect.maxX, y: rect.maxY - arm))
+        path.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY - r))
+        path.addQuadCurve(to: CGPoint(x: rect.maxX - r, y: rect.maxY), control: CGPoint(x: rect.maxX, y: rect.maxY))
+        path.addLine(to: CGPoint(x: rect.maxX - arm, y: rect.maxY))
+
+        // Bottom-left
+        path.move(to: CGPoint(x: rect.minX + arm, y: rect.maxY))
+        path.addLine(to: CGPoint(x: rect.minX + r, y: rect.maxY))
+        path.addQuadCurve(to: CGPoint(x: rect.minX, y: rect.maxY - r), control: CGPoint(x: rect.minX, y: rect.maxY))
+        path.addLine(to: CGPoint(x: rect.minX, y: rect.maxY - arm))
+
+        return path
+    }
+}
+
+/// Concentric expanding luminous glass ripple rings triggered on agent clicks.
+private struct ClickRippleView: View {
+    @State private var expanded = false
+
+    var body: some View {
+        ZStack {
+            // Outer trailing halo ring
+            Circle()
+                .stroke(
+                    LinearGradient(
+                        colors: [
+                            Color(red: 0.08, green: 0.78, blue: 1.0),
+                            Color(red: 0.38, green: 0.44, blue: 1.0)
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    lineWidth: expanded ? 1.2 : 3.0
+                )
+                .frame(width: 28, height: 28)
+                .scaleEffect(expanded ? 2.8 : 0.35)
+                .opacity(expanded ? 0.0 : 0.92)
+
+            // Secondary azure-cyan wave ring (visible over both light and dark windows)
+            Circle()
+                .stroke(Color(red: 0.14, green: 0.66, blue: 1.0).opacity(0.90), lineWidth: expanded ? 0.9 : 2.2)
+                .frame(width: 22, height: 22)
+                .scaleEffect(expanded ? 2.1 : 0.25)
+                .opacity(expanded ? 0.0 : 0.88)
+
+            // Inner luminous core flash
+            Circle()
+                .fill(
+                    RadialGradient(
+                        colors: [
+                            Color.white.opacity(0.95),
+                            Color(red: 0.12, green: 0.76, blue: 1.0).opacity(0.65),
+                            Color.clear
+                        ],
+                        center: .center,
+                        startRadius: 0,
+                        endRadius: 14
+                    )
+                )
+                .frame(width: 24, height: 24)
+                .scaleEffect(expanded ? 1.35 : 0.4)
+                .opacity(expanded ? 0.0 : 0.95)
+        }
+        .shadow(color: Color(red: 0.08, green: 0.64, blue: 1.0).opacity(0.62), radius: 8)
+        .onAppear {
+            withAnimation(.easeOut(duration: 0.85)) {
+                expanded = true
+            }
+        }
+    }
+}
