@@ -401,7 +401,8 @@ final class BlossomFlightAndFlexTests: XCTestCase {
         XCTAssertEqual(horizontalBlur[(cy - 18) * size + cx], .zero, "Horizontal shutter must not smear vertically")
         XCTAssertEqual(horizontalBlur[(cy + 18) * size + cx], .zero, "Horizontal shutter must not smear vertically")
 
-        // 4. Full two-pass encodeWithShutter rendering real 6-petal Blossom into shared destination texture.
+        // 4. Full two-pass encodeWithShutter rendering real 6-petal Blossom into shared destination texture,
+        //    plus verifying single-pass stationary bypass preserves partial opacity < 1.0.
         let carrierSize = 160
         let blossomDestDesc = MTLTextureDescriptor.texture2DDescriptor(
             pixelFormat: .bgra8Unorm, width: carrierSize, height: carrierSize, mipmapped: false
@@ -412,7 +413,7 @@ final class BlossomFlightAndFlexTests: XCTestCase {
         let blossomState = BlossomSurfaceState(blossomProgress: 1, blossomDiameter: 68, isVoiceActive: true)
 
         @MainActor
-        func renderBlossomShutter(_ shutter: SIMD2<Float>) throws -> [SIMD4<UInt8>] {
+        func renderBlossomShutter(_ shutter: SIMD2<Float>, opacity: Float = 1.0) throws -> [SIMD4<UInt8>] {
             let buffer = try XCTUnwrap(first.queue.makeCommandBuffer())
             first.encodeWithShutter(
                 into: buffer,
@@ -422,7 +423,7 @@ final class BlossomFlightAndFlexTests: XCTestCase {
                 acoustics: BlossomAcousticEngine(),
                 press: 0,
                 shutter: shutter,
-                opacity: 1.0
+                opacity: opacity
             )
             buffer.commit()
             buffer.waitUntilCompleted()
@@ -432,8 +433,15 @@ final class BlossomFlightAndFlexTests: XCTestCase {
             return pixels
         }
 
-        let staticBlossom = try renderBlossomShutter(.zero)
-        let streakedBlossom = try renderBlossomShutter(SIMD2(0, 0.16))
+        let staticBlossom = try renderBlossomShutter(.zero, opacity: 1.0)
+        let halfOpacityStatic = try renderBlossomShutter(.zero, opacity: 0.5)
+        let centerIdx = (carrierSize / 2) * carrierSize + (carrierSize / 2)
+        XCTAssertGreaterThan(staticBlossom[centerIdx].w, 220)
+        XCTAssertLessThan(halfOpacityStatic[centerIdx].w, staticBlossom[centerIdx].w / 2 + 8)
+        XCTAssertGreaterThan(halfOpacityStatic[centerIdx].w, staticBlossom[centerIdx].w / 2 - 8)
+        XCTAssertTrue(halfOpacityStatic.allSatisfy { max($0.x, $0.y, $0.z) <= $0.w })
+
+        let streakedBlossom = try renderBlossomShutter(SIMD2(0, 0.16), opacity: 1.0)
         XCTAssertEqual(streakedBlossom[0], .zero)
         XCTAssertEqual(streakedBlossom[carrierSize - 1], .zero)
         XCTAssertEqual(streakedBlossom[(carrierSize - 1) * carrierSize], .zero)
@@ -584,24 +592,51 @@ final class BlossomFlightAndFlexTests: XCTestCase {
         let midHideSample = try XCTUnwrap(flight.stepFlightForTesting(elapsed: 0.13))
         XCTAssertFalse(midHideSample.isComplete)
         let midAirCenter = midHideSample.center
+        let midAirVelocity = midHideSample.velocity
+        XCTAssertLessThan(midAirVelocity.dy, -100, "Downward hide flight must carry negative Y velocity at midpoint")
+        let hideDisplayLinkCreations = flight.displayLinkCreationCountForTesting
 
-        // 2. Rapid Hide -> Show reversal mid-flight increments monotonic flightGeneration and reverses from live mid-air center.
+        // 2. Rapid Hide -> Show reversal mid-flight increments monotonic flightGeneration, recreates a fresh
+        //    screen-bound DisplayLink, preserves first-order velocity, reverses from live mid-air center,
+        //    and keeps the backing main panel hidden & non-interactive (zero dual Metal rendering!).
         controller.show()
-        XCTAssertTrue(controller.isPanelVisible)
-        XCTAssertEqual(controller.panelAlphaValueForTesting, 0.0, accuracy: 1e-4, "Real panel stays transparent while carrier completes reveal flight")
+        XCTAssertTrue(controller.isPanelVisible, "Logical visibility must report true while revealing from Dock")
+        XCTAssertTrue(controller.isAwaitingRevealFlightForTesting)
+        XCTAssertTrue(controller.isPanelHiddenForTesting, "Main panel must stay dormant during .fromDock carrier flight (no dual Metal)")
+        XCTAssertFalse(controller.isBackingPanelVisibleForTesting, "Backing NSPanel must stay ordered out until arrival")
+        XCTAssertTrue(controller.panelIgnoresMouseEventsForTesting, "Transparent main panel must ignore mouse events while revealing")
+        XCTAssertEqual(controller.panelAlphaValueForTesting, 0.0, accuracy: 1e-4)
         XCTAssertTrue(flight.isFlying)
         XCTAssertEqual(flight.activeDirection, .fromDock)
         XCTAssertGreaterThan(flight.flightGeneration, genAfterHide)
+        XCTAssertGreaterThan(
+            flight.displayLinkCreationCountForTesting,
+            hideDisplayLinkCreations,
+            "Reversal must invalidate prior DisplayLink and create a fresh screen-bound link"
+        )
         let reversedStartCenter = try XCTUnwrap(flight.activeFlightCenter)
         XCTAssertEqual(reversedStartCenter.x, midAirCenter.x, accuracy: 1.0, "Reversal must start seamlessly from live mid-air position")
         XCTAssertEqual(reversedStartCenter.y, midAirCenter.y, accuracy: 1.0, "Reversal must start seamlessly from live mid-air position")
+        let reversedStartVelocity = try XCTUnwrap(flight.activeFlightVelocity)
+        XCTAssertLessThan(reversedStartVelocity.dy, -100, "Mid-air reversal must preserve first-order launch velocity continuously")
 
-        // Stepping reveal flight to completion restores alphaValue = 1.0, hides carrier, and pauses DisplayLink to 0 FPS.
+        // Toggling visibility while awaiting reveal must recognize reveal state and cleanly reverse back to .toDock.
+        controller.toggleVisibility()
+        XCTAssertFalse(controller.isPanelVisible)
+        XCTAssertEqual(flight.activeDirection, .toDock)
+        XCTAssertTrue(flight.isFlying)
+
+        // Reveal again and step to completion: restores alpha=1, ignoresMouseEvents=false, isPanelHidden=false, 0 FPS carrier.
+        controller.show()
+        XCTAssertEqual(flight.activeDirection, .fromDock)
         let arrivedSample = try XCTUnwrap(flight.stepFlightForTesting(elapsed: 0.35))
         XCTAssertTrue(arrivedSample.isComplete)
         XCTAssertFalse(flight.isFlying)
         XCTAssertFalse(controller.flightCarrierPanelForTesting.isVisible)
         XCTAssertTrue(flight.isDisplayLinkPausedForTesting, "Completed flight must pause DisplayLink cleanly (0 FPS)")
+        XCTAssertFalse(controller.isPanelHiddenForTesting)
+        XCTAssertTrue(controller.isBackingPanelVisibleForTesting)
+        XCTAssertFalse(controller.panelIgnoresMouseEventsForTesting)
         XCTAssertEqual(controller.panelAlphaValueForTesting, 1.0, accuracy: 1e-4)
 
         // 3. Rapid Show -> Hide -> focusTextInput() cancels flight immediately and keeps panel opaque & key-ready.
@@ -613,6 +648,9 @@ final class BlossomFlightAndFlexTests: XCTestCase {
         controller.focusTextInput()
         XCTAssertFalse(flight.isFlying)
         XCTAssertGreaterThan(flight.flightGeneration, genBeforeFocus)
+        XCTAssertFalse(controller.isPanelHiddenForTesting)
+        XCTAssertTrue(controller.isBackingPanelVisibleForTesting)
+        XCTAssertFalse(controller.panelIgnoresMouseEventsForTesting)
         XCTAssertEqual(controller.panelAlphaValueForTesting, 1.0, accuracy: 1e-4)
         XCTAssertTrue(flight.isDisplayLinkPausedForTesting)
         XCTAssertFalse(controller.flightCarrierPanelForTesting.isVisible)
@@ -627,10 +665,156 @@ final class BlossomFlightAndFlexTests: XCTestCase {
 
         controller.show()
         XCTAssertTrue(controller.isPanelVisible)
+        XCTAssertTrue(controller.isBackingPanelVisibleForTesting)
+        XCTAssertFalse(controller.panelIgnoresMouseEventsForTesting)
         XCTAssertEqual(controller.panelAlphaValueForTesting, 1.0, accuracy: 1e-4, "Reduce Motion must reveal panel instantaneously")
         XCTAssertFalse(flight.isFlying, "Reduce Motion must skip .fromDock flight animation")
         XCTAssertTrue(flight.isDisplayLinkPausedForTesting)
 
+        controller.hide()
+    }
+
+    func testCapsuleDeformedContourShapeBendsLocallyWithoutDistortingContent() {
+        let bleed: CGFloat = 18
+        for capsuleSize in [CGSize(width: 248, height: 44), CGSize(width: 384, height: 76)] {
+            let canvas = CGRect(
+                x: 0,
+                y: 0,
+                width: capsuleSize.width + bleed * 2,
+                height: capsuleSize.height + bleed * 2
+            )
+
+            let restShape = BlossomFlexContourShape(capsuleSize: capsuleSize, cornerRadius: 22, flex: .zero)
+            let restBounds = restShape.path(in: canvas).boundingRect
+            XCTAssertEqual(restBounds.width, capsuleSize.width, accuracy: 0.5)
+            XCTAssertEqual(restBounds.height, capsuleSize.height, accuracy: 0.5)
+            XCTAssertEqual(restBounds.midX, canvas.midX, accuracy: 0.5)
+            XCTAssertEqual(restBounds.midY, canvas.midY, accuracy: 0.5)
+
+            // Right-top shoulder pull stretches right & top edge locally while preserving strict positive winding.
+            let pull = BlossomFlexState(pullPoint: SIMD2(1, 0.5), pullDisplacement: SIMD2(1, 0.4))
+            let flexedShape = BlossomFlexContourShape(capsuleSize: capsuleSize, cornerRadius: 22, flex: pull)
+            let flexedBounds = flexedShape.path(in: canvas).boundingRect
+            let rightExpansion = flexedBounds.maxX - restBounds.maxX
+            let leftShift = abs(flexedBounds.minX - restBounds.minX)
+            XCTAssertGreaterThan(rightExpansion, 8.0, "Pulled right shoulder must visibly deform outward for \(capsuleSize)")
+            XCTAssertGreaterThan(rightExpansion, leftShift * 1.5, "Deformation must remain localized to the pulled shoulder")
+            XCTAssertLessThan(flexedBounds.minY, restBounds.minY - 1.5, "Upward pull must bend top shoulder upward in SwiftUI coords")
+
+            // Verify strict counterclockwise positive winding for every adjacent contour vertex pair.
+            let pts = BlossomContour.flexedRoundedRectPoints(size: capsuleSize, cornerRadius: 22, flex: pull)
+            for i in pts.indices {
+                let a = pts[i]
+                let b = pts[(i + 1) % pts.count]
+                XCTAssertGreaterThan(a.x * b.y - a.y * b.x, 0, "Capsule contour winding must stay strictly positive at vertex \(i)")
+            }
+
+            // Continuity guard on multi-line composing capsule: tiny flex must stay close to resting bounds (no corner jump).
+            let tinyPull = BlossomFlexState(pullPoint: SIMD2(1, 0), pullDisplacement: SIMD2(0.002, 0))
+            let tinyBounds = BlossomFlexContourShape(capsuleSize: capsuleSize, cornerRadius: 22, flex: tinyPull)
+                .path(in: canvas)
+                .boundingRect
+            XCTAssertEqual(tinyBounds.width, restBounds.width, accuracy: 0.5)
+            XCTAssertEqual(tinyBounds.height, restBounds.height, accuracy: 0.5)
+        }
+    }
+
+    @MainActor
+    func testReleaseFocusNeverResurrectsHiddenPanelDuringHideOrFlight() throws {
+        _ = NSApplication.shared
+        let suiteName = "skydive.releasefocus.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let state = AppState(userDefaults: defaults)
+        let controller = ComposerPanelController(state: state)
+        controller.reduceMotionProvider = { false }
+        let flight = controller.flightControllerForTesting
+
+        controller.focusTextInput()
+        XCTAssertTrue(controller.isBackingPanelVisibleForTesting)
+        XCTAssertTrue(state.isTextComposing)
+
+        // Hide while composing -> launches .toDock flight and orders out backing panel.
+        controller.hide()
+        XCTAssertFalse(controller.isPanelVisible)
+        XCTAssertFalse(controller.isBackingPanelVisibleForTesting)
+        XCTAssertTrue(flight.isFlying)
+        XCTAssertEqual(flight.activeDirection, .toDock)
+
+        // Late ASR Final calling releaseFocusAndRestoreExternalApp() mid-hide-flight must NEVER resurrect panel!
+        controller.releaseFocusAndRestoreExternalApp()
+        XCTAssertFalse(controller.isBackingPanelVisibleForTesting, "releaseFocusAndRestoreExternalApp must not resurrect panel during .toDock flight")
+        XCTAssertFalse(controller.isPanelVisible)
+
+        // After .toDock completes and panel is hidden at rest, calling releaseFocus must still keep it hidden.
+        _ = flight.stepFlightForTesting(elapsed: 0.4)
+        XCTAssertFalse(flight.isFlying)
+        controller.releaseFocusAndRestoreExternalApp()
+        XCTAssertFalse(controller.isBackingPanelVisibleForTesting, "releaseFocusAndRestoreExternalApp must not resurrect hidden panel")
+        XCTAssertFalse(controller.isPanelVisible)
+
+        // During .fromDock reveal flight, releaseFocus must not prematurely order the backing panel front.
+        controller.show()
+        XCTAssertTrue(controller.isAwaitingRevealFlightForTesting)
+        XCTAssertFalse(controller.isBackingPanelVisibleForTesting)
+        controller.releaseFocusAndRestoreExternalApp()
+        XCTAssertFalse(controller.isBackingPanelVisibleForTesting, "releaseFocus must not prematurely show panel mid-reveal flight")
+
+        flight.cancel()
+        controller.hide()
+    }
+
+    @MainActor
+    func testRevealFlightTimeoutSafetyNetRestoresPanelAndTearsDownCarrierWhenDisplayLinkStalls() async throws {
+        _ = NSApplication.shared
+        let suiteName = "skydive.timeout.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let state = AppState(userDefaults: defaults)
+        let controller = ComposerPanelController(state: state)
+        let flight = controller.flightControllerForTesting
+        flight.disableDisplayLinkForTesting = true
+        flight.flightDurationOverrideForTesting = 0.05
+        flight.safetyTimeoutMarginSeconds = 0.04
+
+        // Cold show then instant hide so next show() triggers animated .fromDock reveal.
+        controller.reduceMotionProvider = { true }
+        controller.show()
+        controller.hide()
+        XCTAssertFalse(controller.isPanelVisible)
+
+        // Trigger reveal with DisplayLink disabled (simulating a stalled display clock across screen switch).
+        controller.reduceMotionProvider = { false }
+        controller.show()
+        XCTAssertTrue(controller.isPanelVisible)
+        XCTAssertTrue(controller.isAwaitingRevealFlightForTesting)
+        XCTAssertTrue(controller.isPanelHiddenForTesting)
+        XCTAssertFalse(controller.isBackingPanelVisibleForTesting)
+        XCTAssertTrue(controller.panelIgnoresMouseEventsForTesting)
+        XCTAssertEqual(controller.panelAlphaValueForTesting, 0.0, accuracy: 1e-4)
+        XCTAssertTrue(flight.isFlying)
+
+        // Wait for generation-scoped timeout fallback (~90ms) to recover automatically without any DisplayLink ticks.
+        var recovered = false
+        for _ in 0..<40 {
+            if !flight.isFlying && controller.isBackingPanelVisibleForTesting {
+                recovered = true
+                break
+            }
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+        XCTAssertTrue(recovered, "Generation-scoped reveal timeout must recover even if DisplayLink never ticks")
+        XCTAssertFalse(controller.isAwaitingRevealFlightForTesting)
+        XCTAssertFalse(controller.isPanelHiddenForTesting)
+        XCTAssertTrue(controller.isBackingPanelVisibleForTesting)
+        XCTAssertFalse(controller.panelIgnoresMouseEventsForTesting)
+        XCTAssertEqual(controller.panelAlphaValueForTesting, 1.0, accuracy: 1e-4)
+        XCTAssertFalse(controller.flightCarrierPanelForTesting.isVisible)
+        XCTAssertTrue(flight.isDisplayLinkPausedForTesting)
+
+        controller.reduceMotionProvider = { true }
         controller.hide()
     }
 

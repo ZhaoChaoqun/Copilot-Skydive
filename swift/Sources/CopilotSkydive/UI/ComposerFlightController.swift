@@ -61,6 +61,7 @@ public struct ComposerFlightTrajectory: Equatable, Sendable {
     public let dockEdge: DockEdge
     public let startCenter: CGPoint
     public let endCenter: CGPoint
+    public let startVelocity: CGVector
     public let startBlossomProgress: CGFloat
     public let endBlossomProgress: CGFloat
     public let startScale: CGFloat
@@ -72,6 +73,7 @@ public struct ComposerFlightTrajectory: Equatable, Sendable {
         dockEdge: DockEdge,
         startCenter: CGPoint,
         endCenter: CGPoint,
+        startVelocity: CGVector = .zero,
         startBlossomProgress: CGFloat,
         endBlossomProgress: CGFloat,
         startScale: CGFloat? = nil,
@@ -82,6 +84,9 @@ public struct ComposerFlightTrajectory: Equatable, Sendable {
         self.dockEdge = dockEdge
         self.startCenter = startCenter
         self.endCenter = endCenter
+        let safeVx = startVelocity.dx.isFinite ? startVelocity.dx : 0
+        let safeVy = startVelocity.dy.isFinite ? startVelocity.dy : 0
+        self.startVelocity = CGVector(dx: safeVx, dy: safeVy)
         self.startBlossomProgress = min(1, max(0, startBlossomProgress))
         self.endBlossomProgress = min(1, max(0, endBlossomProgress))
         self.startScale = startScale ?? ((direction == .toDock) ? 1.0 : 0.44)
@@ -146,6 +151,7 @@ public struct ComposerFlightTrajectory: Equatable, Sendable {
         screenFrame: CGRect,
         visibleFrame: CGRect,
         startCenterOverride: CGPoint? = nil,
+        startVelocityOverride: CGVector? = nil,
         startBlossomProgress: CGFloat? = nil,
         endBlossomProgress: CGFloat? = nil,
         startScaleOverride: CGFloat? = nil,
@@ -168,6 +174,22 @@ public struct ComposerFlightTrajectory: Equatable, Sendable {
             effectiveDuration = duration
         }
 
+        // Preserve first-order velocity on mid-flight reversal, bounded gently to prevent screen overshoot.
+        let boundedVelocity: CGVector
+        if let v0 = startVelocityOverride {
+            let chordDist = max(120.0, Double(hypot(targetEnd.x - actualStart.x, targetEnd.y - actualStart.y)))
+            let maxSpeed = min(8000.0, (chordDist * 1.6) / effectiveDuration)
+            let speed = hypot(Double(v0.dx), Double(v0.dy))
+            if speed > maxSpeed && speed > 1e-6 {
+                let s = maxSpeed / speed
+                boundedVelocity = CGVector(dx: Double(v0.dx) * s, dy: Double(v0.dy) * s)
+            } else {
+                boundedVelocity = v0
+            }
+        } else {
+            boundedVelocity = .zero
+        }
+
         let resolvedStartBlossom: CGFloat
         let resolvedEndBlossom: CGFloat
         switch direction {
@@ -184,6 +206,7 @@ public struct ComposerFlightTrajectory: Equatable, Sendable {
             dockEdge: edge,
             startCenter: actualStart,
             endCenter: targetEnd,
+            startVelocity: boundedVelocity,
             startBlossomProgress: resolvedStartBlossom,
             endBlossomProgress: resolvedEndBlossom,
             startScale: startScaleOverride,
@@ -192,24 +215,35 @@ public struct ComposerFlightTrajectory: Equatable, Sendable {
         )
     }
 
-    /// Evaluates smooth quintic flight position, velocity, blossom morph, opacity, and Metal UV shutter vector.
+    /// Evaluates smooth quintic Hermite flight position, velocity, blossom morph, opacity, and Metal UV shutter vector.
+    /// Preserves exact first-order launch velocity (`P'(0) = startVelocity`) for seamless mid-air reversals
+    /// while guaranteeing zero-velocity, zero-jerk arrival (`P'(1) = 0, P''(1) = 0`).
     public func sample(at elapsed: Double, carrierSize: CGSize) -> ComposerFlightSample {
         let u = min(1.0, max(0.0, elapsed / duration))
         let isComplete = elapsed >= duration
 
-        // Quintic smootherstep: zero-jerk launch & landing (`ds/du == 0` at 0 and 1),
-        // crisp mid-flight peak (`ds/du = 1.875` at u = 0.5) driving luminous directional shutter streaks.
+        // Quintic smootherstep + Hermite launch tangent h(u) = u * (1 - u)^3:
+        // h(0) = 0, h(1) = 0, h'(0) = 1, h'(1) = 0, h''(1) = 0.
+        let oneMinusU = 1.0 - u
         let s = u * u * u * (10.0 - 15.0 * u + 6.0 * u * u)
-        let dsdu = 30.0 * u * u * (1.0 - u) * (1.0 - u)
+        let dsdu = 30.0 * u * u * oneMinusU * oneMinusU
+        let h = u * oneMinusU * oneMinusU * oneMinusU
+        let dhdu = oneMinusU * oneMinusU * (1.0 - 4.0 * u)
 
         let dx = Double(endCenter.x - startCenter.x)
         let dy = Double(endCenter.y - startCenter.y)
+        let m0x = Double(startVelocity.dx) * duration
+        let m0y = Double(startVelocity.dy) * duration
+
         let center = CGPoint(
-            x: Double(startCenter.x) + dx * s,
-            y: Double(startCenter.y) + dy * s
+            x: Double(startCenter.x) + dx * s + m0x * h,
+            y: Double(startCenter.y) + dy * s + m0y * h
         )
-        let speedScale = dsdu / duration
-        let velocity = CGVector(dx: dx * speedScale, dy: dy * speedScale)
+        let invDuration = 1.0 / duration
+        let velocity = CGVector(
+            dx: (dx * dsdu + m0x * dhdu) * invDuration,
+            dy: (dy * dsdu + m0y * dhdu) * invDuration
+        )
 
         let blossomProgress: CGFloat
         let scale: CGFloat
@@ -390,16 +424,22 @@ public final class ComposerFlightController {
     private let canvasView: FlightMetalCanvasView
     private var displayLink: CADisplayLink?
     private var displayLinkProxy: FlightDisplayLinkProxy?
+    private var safetyTimeoutTask: Task<Void, Never>?
     private var activeFlight: ActiveFlight?
     private var acoustics = BlossomAcousticEngine()
     private(set) public var flightGeneration: UInt64 = 0
 
+    internal var safetyTimeoutMarginSeconds: Double = 0.15
+    internal var flightDurationOverrideForTesting: Double? = nil
+    internal var disableDisplayLinkForTesting: Bool = false
     internal var flightCarrierPanelForTesting: NSPanel { panel }
     internal var isDisplayLinkPausedForTesting: Bool { displayLink?.isPaused ?? true }
     internal var drawnFrameCountForTesting: UInt64 { canvasView.drawnFrameCount }
+    private(set) internal var displayLinkCreationCountForTesting: UInt64 = 0
     public var isFlying: Bool { activeFlight != nil }
     public var activeDirection: ComposerFlightDirection? { activeFlight?.trajectory.direction }
     public var activeFlightCenter: CGPoint? { activeFlight?.currentSample.center }
+    public var activeFlightVelocity: CGVector? { activeFlight?.currentSample.velocity }
 
     public init() {
         let initialSize = CGSize(width: 220, height: 220)
@@ -432,6 +472,7 @@ public final class ComposerFlightController {
     }
 
     deinit {
+        safetyTimeoutTask?.cancel()
         displayLink?.invalidate()
         let panelRef = panel
         if Thread.isMainThread {
@@ -490,6 +531,8 @@ public final class ComposerFlightController {
     /// Cancels any active flight immediately, hiding the carrier panel and pausing DisplayLink to 0 FPS.
     public func cancel() {
         flightGeneration &+= 1
+        safetyTimeoutTask?.cancel()
+        safetyTimeoutTask = nil
         activeFlight = nil
         teardownCarrier()
     }
@@ -514,7 +557,7 @@ public final class ComposerFlightController {
         let screenFrame = targetScreen?.frame ?? CGRect(x: 0, y: 0, width: 1512, height: 982)
         let visibleFrame = targetScreen?.visibleFrame ?? CGRect(x: 0, y: 70, width: 1512, height: 874)
 
-        // Seamless mid-flight reversal: if a previous flight is in progress, reverse from its live kinematics.
+        // Seamless mid-flight reversal: preserve live position, first-order velocity, scale, and opacity.
         let liveSample = activeFlight?.currentSample
 
         flightGeneration &+= 1
@@ -526,10 +569,12 @@ public final class ComposerFlightController {
             screenFrame: screenFrame,
             visibleFrame: visibleFrame,
             startCenterOverride: liveSample?.center,
+            startVelocityOverride: liveSample?.velocity,
             startBlossomProgress: liveSample?.blossomProgress ?? ((direction == .toDock) ? surfaceState.blossomProgress : 1.0),
             endBlossomProgress: (direction == .toDock) ? 1.0 : surfaceState.blossomProgress,
             startScaleOverride: liveSample?.scale,
-            startOpacityOverride: liveSample?.opacity
+            startOpacityOverride: liveSample?.opacity,
+            duration: flightDurationOverrideForTesting ?? ComposerFlightTrajectory.defaultDuration
         )
 
         let carrierSize = ComposerFlightTrajectory.carrierSize(
@@ -554,11 +599,14 @@ public final class ComposerFlightController {
         )
         activeFlight = flight
 
+        // Position & order carrier on the destination display BEFORE reading backingScaleFactor,
+        // rendering the first frame, and creating a fresh screen-bound CADisplayLink.
         positionCarrier(center: initialSample.center, size: carrierSize)
         applyOverlaySharingType(to: panel)
-        renderSample(initialSample, for: flight)
         panel.orderFrontRegardless()
+        renderSample(initialSample, for: flight)
         startDisplayLink()
+        scheduleSafetyTimeout(for: flight)
     }
 
     fileprivate func handleDisplayLinkTick(_ sender: CADisplayLink) {
@@ -581,19 +629,39 @@ public final class ComposerFlightController {
         activeFlight = updated
 
         if sample.isComplete {
-            let completion = flight.onComplete
-            let completedGeneration = flight.generation
-            activeFlight = nil
-            teardownCarrier()
-            if flightGeneration == completedGeneration {
-                completion?()
-            }
+            completeActiveFlight(updated)
             return sample
         }
 
         positionCarrier(center: sample.center, size: flight.carrierSize)
         renderSample(sample, for: updated)
         return sample
+    }
+
+    private func completeActiveFlight(_ flight: ActiveFlight) {
+        guard activeFlight?.generation == flight.generation else { return }
+        let completion = flight.onComplete
+        let completedGeneration = flight.generation
+        safetyTimeoutTask?.cancel()
+        safetyTimeoutTask = nil
+        activeFlight = nil
+        teardownCarrier()
+        if flightGeneration == completedGeneration {
+            completion?()
+        }
+    }
+
+    private func scheduleSafetyTimeout(for flight: ActiveFlight) {
+        safetyTimeoutTask?.cancel()
+        let timeoutSeconds = max(0.01, flight.trajectory.duration + safetyTimeoutMarginSeconds)
+        let timeoutNs = UInt64(timeoutSeconds * 1_000_000_000)
+        let generation = flight.generation
+        safetyTimeoutTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: timeoutNs)
+            guard let self, !Task.isCancelled else { return }
+            guard let current = self.activeFlight, current.generation == generation else { return }
+            self.completeActiveFlight(current)
+        }
     }
 
     private func positionCarrier(center: CGPoint, size: CGSize) {
@@ -626,18 +694,25 @@ public final class ComposerFlightController {
     }
 
     private func startDisplayLink() {
-        if displayLink == nil {
-            let proxy = FlightDisplayLinkProxy(owner: self)
-            let link = canvasView.displayLink(
-                target: proxy,
-                selector: #selector(FlightDisplayLinkProxy.tick(_:))
-            )
-            link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
-            link.add(to: .main, forMode: .common)
-            displayLinkProxy = proxy
-            displayLink = link
-        }
-        displayLink?.isPaused = false
+        // Always invalidate any prior DisplayLink before creating a fresh screen-bound clock
+        // so cross-display mid-flight reversals pick up the destination display's VSync rate.
+        displayLink?.isPaused = true
+        displayLink?.invalidate()
+        displayLink = nil
+        displayLinkProxy = nil
+
+        guard !disableDisplayLinkForTesting else { return }
+        let proxy = FlightDisplayLinkProxy(owner: self)
+        let link = canvasView.displayLink(
+            target: proxy,
+            selector: #selector(FlightDisplayLinkProxy.tick(_:))
+        )
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
+        link.add(to: .main, forMode: .common)
+        displayLinkProxy = proxy
+        displayLink = link
+        displayLinkCreationCountForTesting &+= 1
+        link.isPaused = false
     }
 
     private func teardownCarrier() {

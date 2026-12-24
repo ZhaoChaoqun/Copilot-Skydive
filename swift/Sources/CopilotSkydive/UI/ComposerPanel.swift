@@ -332,20 +332,17 @@ public enum ActiveDisplayResolver {
 }
 
 /// Dedicated leaf observable isolating high-frequency drag/pull shoulder flex updates strictly
-/// to `MeteredBlossomSurfaceView` and the capsule elastic shell modifier (zero top-level `AppState` fanout).
+/// to `MeteredBlossomSurfaceView` and `ElasticCapsuleGlassBackdrop` (zero top-level `AppState` fanout).
 @MainActor
 internal final class HUDFlexCoordinator: ObservableObject {
     @Published private(set) var targetFlex: BlossomFlexState = .zero
-    @Published private(set) var isFlexWakeActive: Bool = false
 
     private var smoothedVelocity: SIMD2<Double> = .zero
     private var idleRelaxTask: Task<Void, Never>?
-    private var wakeSettleTask: Task<Void, Never>?
 
     private static let velocityScale: Double = 1150.0
     private static let smoothingAlpha: Double = 0.42
     private static let idleRelaxDelayNs: UInt64 = 90_000_000
-    private static let recoilSettleDelayNs: UInt64 = 480_000_000
 
     func updatePullOffset(
         _ offset: CGVector,
@@ -358,8 +355,6 @@ internal final class HUDFlexCoordinator: ObservableObject {
         }
         idleRelaxTask?.cancel()
         idleRelaxTask = nil
-        wakeSettleTask?.cancel()
-        wakeSettleTask = nil
 
         let rawX = tanh(Double(offset.dx) / 18.0) * 0.28
         let rawY = tanh(Double(offset.dy) / 18.0) * 0.28
@@ -369,9 +364,6 @@ internal final class HUDFlexCoordinator: ObservableObject {
         )
         if targetFlex != next {
             targetFlex = next
-        }
-        if !next.isZero && !isFlexWakeActive {
-            isFlexWakeActive = true
         }
     }
 
@@ -395,14 +387,8 @@ internal final class HUDFlexCoordinator: ObservableObject {
             pullPoint: pullPoint,
             pullDisplacement: SIMD2(dispX, dispY)
         )
-
-        wakeSettleTask?.cancel()
-        wakeSettleTask = nil
         if targetFlex != next {
             targetFlex = next
-        }
-        if !isFlexWakeActive {
-            isFlexWakeActive = true
         }
         scheduleIdleRelax()
     }
@@ -411,27 +397,20 @@ internal final class HUDFlexCoordinator: ObservableObject {
         idleRelaxTask?.cancel()
         idleRelaxTask = nil
         smoothedVelocity = .zero
-        if reduceMotion {
-            reset()
-            return
-        }
         if targetFlex != .zero {
             targetFlex = .zero
         }
-        scheduleWakeSettle()
+        if reduceMotion {
+            reset()
+        }
     }
 
     func reset() {
         idleRelaxTask?.cancel()
         idleRelaxTask = nil
-        wakeSettleTask?.cancel()
-        wakeSettleTask = nil
         smoothedVelocity = .zero
         if targetFlex != .zero {
             targetFlex = .zero
-        }
-        if isFlexWakeActive {
-            isFlexWakeActive = false
         }
     }
 
@@ -443,18 +422,6 @@ internal final class HUDFlexCoordinator: ObservableObject {
             self.smoothedVelocity = .zero
             if self.targetFlex != .zero {
                 self.targetFlex = .zero
-            }
-            self.scheduleWakeSettle()
-        }
-    }
-
-    private func scheduleWakeSettle() {
-        wakeSettleTask?.cancel()
-        wakeSettleTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: Self.recoilSettleDelayNs)
-            guard let self, !Task.isCancelled else { return }
-            if self.targetFlex.isZero && self.isFlexWakeActive {
-                self.isFlexWakeActive = false
             }
         }
     }
@@ -793,6 +760,10 @@ public final class ComposerPanelController {
     internal var flightControllerForTesting: ComposerFlightController { flightController }
     internal var flexCoordinatorForTesting: HUDFlexCoordinator { flexCoordinator }
     internal var panelAlphaValueForTesting: CGFloat { panel.alphaValue }
+    internal var panelIgnoresMouseEventsForTesting: Bool { panel.ignoresMouseEvents }
+    internal var isPanelHiddenForTesting: Bool { focusCoordinator.isPanelHidden }
+    internal var isBackingPanelVisibleForTesting: Bool { panel.isVisible }
+    internal var isAwaitingRevealFlightForTesting: Bool { isAwaitingRevealFlight }
 
     internal func hitTestStatusControlsForTesting(localPoint: CGPoint) -> NSView? {
         statusControlsHostingView.hitTest(localPoint)
@@ -1018,11 +989,10 @@ public final class ComposerPanelController {
     }
 
     public func show() {
-        let wasHidden = !panel.isVisible
+        let wasHidden = !panel.isVisible && !isAwaitingRevealFlight
         let wasFlyingToDock = (flightController.activeDirection == .toDock)
         let reduceMotion = reduceMotionProvider()
 
-        focusCoordinator.isPanelHidden = false
         repositionToActiveScreenIfNeeded(animated: false)
         applyOverlaySharingType(to: panel)
 
@@ -1031,11 +1001,16 @@ public final class ComposerPanelController {
             && (wasFlyingToDock || (wasHidden && hasHiddenAtLeastOnce))
 
         if shouldAnimateReveal {
+            // Keep main panel hidden & non-interactive while carrier flies from Dock so it never
+            // runs a second parallel Metal DisplayLink or intercepts clicks over transparent bounds.
             isAwaitingRevealFlight = true
+            focusCoordinator.isPanelHidden = true
+            findBlossomHostView(in: hostingView)?.stop()
             panel.allowsKeyFocus = false
+            panel.ignoresMouseEvents = true
             panel.alphaValue = 0.0
-            panel.orderFrontRegardless()
-            syncComposerScreenRect(for: panel.frame, visible: true)
+            panel.orderOut(nil)
+            syncComposerScreenRect(for: panel.frame, visible: false)
 
             let targetCenter = Self.visibleContentCenter(for: panel.frame)
             let targetScreen = panel.screen ?? ActiveDisplayResolver.currentActiveScreen()
@@ -1046,18 +1021,23 @@ public final class ComposerPanelController {
                 surfaceState: flightState,
                 reduceMotion: false
             ) { [weak self] in
-                guard let self else { return }
+                guard let self, self.isAwaitingRevealFlight else { return }
                 self.isAwaitingRevealFlight = false
-                guard self.panel.isVisible else { return }
+                self.focusCoordinator.isPanelHidden = false
                 self.panel.alphaValue = 1.0
-                self.syncStatusPillPanels(composerFrame: self.panel.frame, composerVisible: true)
+                self.panel.ignoresMouseEvents = false
+                applyOverlaySharingType(to: self.panel)
+                self.panel.orderFrontRegardless()
+                self.syncComposerScreenRect(for: self.panel.frame, visible: true)
             }
             return
         }
 
         flightController.cancel()
         isAwaitingRevealFlight = false
+        focusCoordinator.isPanelHidden = false
         panel.alphaValue = 1.0
+        panel.ignoresMouseEvents = false
         if state.isTextComposing {
             panel.allowsKeyFocus = true
             panel.makeKeyAndOrderFront(nil)
@@ -1068,7 +1048,7 @@ public final class ComposerPanelController {
         syncComposerScreenRect(for: panel.frame, visible: true)
     }
 
-    public var isPanelVisible: Bool { panel.isVisible }
+    public var isPanelVisible: Bool { panel.isVisible || isAwaitingRevealFlight }
 
     public func hide() {
         let wasVisible = panel.isVisible
@@ -1096,6 +1076,7 @@ public final class ComposerPanelController {
         }
         findBlossomHostView(in: hostingView)?.stop()
         panel.alphaValue = 1.0
+        panel.ignoresMouseEvents = false
         panel.orderOut(nil)
         syncComposerScreenRect(for: panel.frame, visible: false)
 
@@ -1112,7 +1093,7 @@ public final class ComposerPanelController {
     }
 
     public func toggleVisibility() {
-        if panel.isVisible {
+        if isPanelVisible {
             hide()
         } else {
             show()
@@ -1127,6 +1108,7 @@ public final class ComposerPanelController {
         focusCoordinator.isPanelHidden = false
         hoverCoordinator.reset()
         panel.alphaValue = 1.0
+        panel.ignoresMouseEvents = false
         state.isExpanded = true
         state.isTextComposing = true
         if state.phase == .idle {
@@ -1210,7 +1192,9 @@ public final class ComposerPanelController {
             panel.resignKey()
         }
         panel.allowsKeyFocus = false
-        panel.orderFrontRegardless()
+        if !focusCoordinator.isPanelHidden && panel.isVisible && flightController.activeDirection != .toDock {
+            panel.orderFrontRegardless()
+        }
         ExternalAppTracker.shared.reactivateLastExternalApp()
     }
 
@@ -2216,6 +2200,7 @@ private struct ComposerRootView: View {
         .onDisappear {
             reverseMorphSettleTask?.cancel()
             reverseMorphSettleTask = nil
+            flexCoordinator.reset()
         }
     }
 
@@ -2280,34 +2265,29 @@ private struct ComposerRootView: View {
                 value: isBlossom
             )
 
-            // 2. Visible primary interactive shell (`surfaceWidth x surfaceHeight`) with Liquid Glass capsule
-            //    backdrop and top-left corner close button anchored tightly to the visible shell corner.
+            // 2. Visible primary interactive shell (`surfaceWidth x surfaceHeight`) with real localized
+            //    deforming Liquid Glass capsule backdrop (`BlossomFlexContourShape`) behind crisp,
+            //    undistorted foreground text & controls, plus top-left corner close button.
             ZStack(alignment: .topLeading) {
                 ZStack {
-                    Color.clear
-                        .frame(width: surfaceWidth, height: surfaceHeight)
-                        .skydiveLiquidGlass(
-                            cornerRadius: 22,
-                            interactive: true,
-                            focusRing: mode == .composing
-                        )
-                        .opacity(isBlossom ? 0.0 : 1.0)
-                        .allowsHitTesting(false)
-                        .animation(
-                            reduceMotion ? .easeOut(duration: 0.12) : .easeInOut(duration: 0.22),
-                            value: isBlossom
-                        )
+                    ElasticCapsuleGlassBackdrop(
+                        flexCoordinator: flexCoordinator,
+                        capsuleSize: CGSize(width: surfaceWidth, height: surfaceHeight),
+                        cornerRadius: 22,
+                        focusRing: mode == .composing,
+                        enabled: !isBlossom && !reduceMotion
+                    )
+                    .opacity(isBlossom ? 0.0 : 1.0)
+                    .allowsHitTesting(false)
+                    .animation(
+                        reduceMotion ? .easeOut(duration: 0.12) : .easeInOut(duration: 0.22),
+                        value: isBlossom
+                    )
 
                     foregroundContent(palette: palette)
                         .frame(width: surfaceWidth, height: surfaceHeight)
                 }
                 .frame(width: surfaceWidth, height: surfaceHeight)
-                .modifier(
-                    FlexCapsuleShellModifier(
-                        flexCoordinator: flexCoordinator,
-                        enabled: !isBlossom && !reduceMotion
-                    )
-                )
                 .scaleEffect((!reduceMotion && mode == .idleCapsule && isCapsulePressed) ? 0.975 : 1.0)
                 .animation(
                     reduceMotion ? nil : .spring(response: 0.18, dampingFraction: 0.68),
@@ -2708,31 +2688,152 @@ private struct BlossomStatusControlsRootView: View {
     }
 }
 
-/// Leaf modifier projecting subtle elastic glass shoulder flex onto the Liquid Glass capsule shell
-/// during Idle / Composing drags without invalidating `ComposerRootView` or top-level `AppState`.
-private struct FlexCapsuleShellModifier: ViewModifier {
+/// SwiftUI `Shape` driven directly by `BlossomContour.flexedRoundedRectPoints(...)` so the
+/// Liquid Glass capsule backdrop, optical veil, specular rim, and focus ring stretch and bend
+/// locally along the pulled shoulder while foreground text and buttons stay 100% crisp and undistorted.
+public struct BlossomFlexContourShape: Shape, Animatable {
+    public var capsuleSize: CGSize
+    public var cornerRadius: CGFloat
+    public var pullPoint: SIMD2<Double>
+    public var pullDisplacement: SIMD2<Double>
+
+    public init(
+        capsuleSize: CGSize,
+        cornerRadius: CGFloat = 22,
+        flex: BlossomFlexState = .zero
+    ) {
+        self.capsuleSize = capsuleSize
+        self.cornerRadius = cornerRadius
+        self.pullPoint = flex.pullPoint
+        self.pullDisplacement = flex.pullDisplacement
+    }
+
+    public var flex: BlossomFlexState {
+        BlossomFlexState(pullPoint: pullPoint, pullDisplacement: pullDisplacement)
+    }
+
+    public var animatableData: AnimatablePair<Double, Double> {
+        get { AnimatablePair(pullDisplacement.x, pullDisplacement.y) }
+        set { pullDisplacement = SIMD2(newValue.first, newValue.second) }
+    }
+
+    public func path(in rect: CGRect) -> Path {
+        let targetSize = CGSize(
+            width: max(1, capsuleSize.width),
+            height: max(1, capsuleSize.height)
+        )
+        let activeFlex = flex
+        if activeFlex.isZero {
+            let centered = CGRect(
+                x: rect.midX - targetSize.width * 0.5,
+                y: rect.midY - targetSize.height * 0.5,
+                width: targetSize.width,
+                height: targetSize.height
+            )
+            let r = min(cornerRadius, min(targetSize.width, targetSize.height) * 0.5)
+            return Path(roundedRect: centered, cornerRadius: r, style: .continuous)
+        }
+
+        let points = BlossomContour.flexedRoundedRectPoints(
+            size: targetSize,
+            cornerRadius: cornerRadius,
+            flex: activeFlex
+        )
+        var path = Path()
+        guard let first = points.first else { return path }
+        path.move(to: CGPoint(x: rect.midX + CGFloat(first.x), y: rect.midY - CGFloat(first.y)))
+        for pt in points.dropFirst() {
+            path.addLine(to: CGPoint(x: rect.midX + CGFloat(pt.x), y: rect.midY - CGFloat(pt.y)))
+        }
+        path.closeSubpath()
+        return path
+    }
+}
+
+/// Leaf view rendering the adaptive Liquid Glass capsule backdrop clipped & stroked by
+/// `BlossomFlexContourShape` inside transparent bleed headroom, so only the glass shoulder
+/// deforms locally during Idle / Composing drags without scaling or distorting text or buttons.
+private struct ElasticCapsuleGlassBackdrop: View {
+    @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var flexCoordinator: HUDFlexCoordinator
+    let capsuleSize: CGSize
+    let cornerRadius: CGFloat
+    let focusRing: Bool
     let enabled: Bool
 
-    func body(content: Content) -> some View {
-        let flex = enabled ? flexCoordinator.targetFlex : .zero
-        let d = flex.pullDisplacement
-        let p = flex.pullPoint
-        let scaleX: CGFloat = enabled ? (1.0 + CGFloat(abs(d.x)) * 0.032 - CGFloat(abs(d.y)) * 0.012) : 1.0
-        let scaleY: CGFloat = enabled ? (1.0 + CGFloat(abs(d.y)) * 0.048 - CGFloat(abs(d.x)) * 0.010) : 1.0
-        let offsetX: CGFloat = enabled ? CGFloat(d.x) * 3.5 : 0.0
-        let offsetY: CGFloat = enabled ? CGFloat(-d.y) * 3.5 : 0.0
-        let anchor = UnitPoint(
-            x: 0.5 - CGFloat(p.x) * 0.25,
-            y: 0.5 + CGFloat(p.y) * 0.25
-        )
-        content
-            .scaleEffect(x: scaleX, y: scaleY, anchor: anchor)
-            .offset(x: offsetX, y: offsetY)
-            .animation(
-                enabled ? .spring(response: 0.24, dampingFraction: 0.58) : nil,
-                value: flex
+    @State private var releaseAnchor: SIMD2<Double> = .zero
+
+    private static let bleedPadding: CGFloat = 18
+
+    var body: some View {
+        let palette = GlassPalette(colorScheme)
+        let rawFlex = enabled ? flexCoordinator.targetFlex : .zero
+        let effectiveFlex = enabled
+            ? BlossomFlexState(
+                pullPoint: rawFlex.isZero ? releaseAnchor : rawFlex.pullPoint,
+                pullDisplacement: rawFlex.pullDisplacement
             )
+            : .zero
+        let shape = BlossomFlexContourShape(
+            capsuleSize: capsuleSize,
+            cornerRadius: cornerRadius,
+            flex: effectiveFlex
+        )
+        let veilColors: [Color] = palette.isDark
+            ? [
+                Color(red: 0.10, green: 0.12, blue: 0.16).opacity(0.28),
+                Color(red: 0.07, green: 0.09, blue: 0.13).opacity(0.34)
+            ]
+            : [
+                Color.white.opacity(0.58),
+                Color(red: 0.96, green: 0.97, blue: 0.99).opacity(0.46)
+            ]
+        let paddedWidth = capsuleSize.width + Self.bleedPadding * 2
+        let paddedHeight = capsuleSize.height + Self.bleedPadding * 2
+
+        ZStack {
+            LiquidGlassBackground(
+                cornerRadius: cornerRadius,
+                tintColor: nil,
+                clearStyle: false,
+                interactive: true
+            )
+            .clipShape(shape)
+
+            shape
+                .fill(
+                    LinearGradient(
+                        colors: veilColors,
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                )
+
+            shape
+                .stroke(
+                    LinearGradient(
+                        colors: focusRing
+                            ? [palette.focusRing, palette.focusRing]
+                            : [palette.rimTopLeading, palette.rimMid, Color.clear, palette.rimBottomTrailing],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    lineWidth: focusRing ? 2.1 : 0.95
+                )
+        }
+        .frame(width: paddedWidth, height: paddedHeight)
+        .frame(width: capsuleSize.width, height: capsuleSize.height, alignment: .center)
+        .shadow(color: palette.contactShadowColor, radius: 3.5, x: 0, y: 1.5)
+        .shadow(color: palette.ambientShadowColor, radius: 16, x: 0, y: 7)
+        .animation(
+            enabled ? .spring(response: 0.28, dampingFraction: 0.56) : nil,
+            value: effectiveFlex.pullDisplacement
+        )
+        .onChange(of: flexCoordinator.targetFlex) { _, next in
+            if !next.isZero {
+                releaseAnchor = next.pullPoint
+            }
+        }
     }
 }
 
@@ -2754,21 +2855,25 @@ private struct MeteredBlossomSurfaceView: View {
     let isDarkAppearance: Bool
 
     var body: some View {
-        let effectiveCapsuleDormant = isCapsuleDormant && !flexCoordinator.isFlexWakeActive
+        // Only feed Metal flex when the Metal Blossom surface is actually visible (`mode.isBlossomMode`);
+        // settled capsules stay strictly dormant (0 FPS) and deform via `ElasticCapsuleGlassBackdrop`.
+        let metalFlex = (mode.isBlossomMode && !reduceMotion && !isPanelHidden)
+            ? flexCoordinator.targetFlex
+            : .zero
         let surfaceState = ComposerBlossomStateBuilder.resolve(
             mode: mode,
             isMuted: isMuted,
             isHovering: isHovering,
             isPressed: isPressed,
             isVoiceDormant: isVoiceDormant,
-            isCapsuleDormant: effectiveCapsuleDormant,
+            isCapsuleDormant: isCapsuleDormant,
             isPanelHidden: isPanelHidden,
             capsuleSize: capsuleSize,
             blossomDiameter: blossomDiameter,
             voiceLevel: audioMeter.audioRMS,
             reduceMotion: reduceMotion,
             isDarkAppearance: isDarkAppearance,
-            flex: reduceMotion ? .zero : flexCoordinator.targetFlex
+            flex: metalFlex
         )
         BlossomSurfaceView(state: surfaceState)
     }
@@ -2797,6 +2902,7 @@ private struct HUDDraggableTapArea<Content: View>: View {
     let onTap: () -> Void
     @ViewBuilder let content: () -> Content
 
+    @GestureState private var isGestureActive: Bool = false
     @State private var dragStartMouse: CGPoint? = nil
     @State private var lastDragMouse: CGPoint? = nil
     @State private var lastEventTime: CFTimeInterval? = nil
@@ -2812,10 +2918,27 @@ private struct HUDDraggableTapArea<Content: View>: View {
         return SIMD2(nx, ny)
     }
 
+    private func resetDragTrackingAndFlex() {
+        let hadActiveTracking = (dragStartMouse != nil || didExceedDragThreshold)
+        dragStartMouse = nil
+        lastDragMouse = nil
+        lastEventTime = nil
+        dragStartOrigin = nil
+        grabPullPoint = .zero
+        didExceedDragThreshold = false
+        onPressChanged?(false)
+        if hadActiveTracking {
+            dragBridge.onFlexCancel?()
+        }
+    }
+
     var body: some View {
         content()
             .gesture(
                 DragGesture(minimumDistance: 0)
+                    .updating($isGestureActive) { _, active, _ in
+                        active = true
+                    }
                     .onChanged { value in
                         let screenMouse = NSEvent.mouseLocation
                         let now = CACurrentMediaTime()
@@ -2866,5 +2989,13 @@ private struct HUDDraggableTapArea<Content: View>: View {
                         }
                     }
             )
+            .onChange(of: isGestureActive) { wasActive, nowActive in
+                if wasActive && !nowActive {
+                    resetDragTrackingAndFlex()
+                }
+            }
+            .onDisappear {
+                resetDragTrackingAndFlex()
+            }
     }
 }

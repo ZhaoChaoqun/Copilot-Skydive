@@ -233,6 +233,24 @@ struct BlossomContour: Equatable {
         let valley = 0.5 + 0.5 * cos(6 * angle)
         let base = stadium * (1 - Self.cleftDepth * bloom * valley * (0.46 + 0.54 * valley))
 
+        return Self.applyShoulderFlex(
+            to: base,
+            nominalHalfExtents: nominalHalfExtents,
+            radius: radius,
+            fallbackUnitDirection: SIMD2(cos(angle), sin(angle)),
+            flex: flex
+        )
+    }
+
+    /// Pure localized elastic glass shoulder deformation shared by both the Metal polar mesh
+    /// and the SwiftUI capsule glass backdrop shape (single geometric source of truth).
+    static func applyShoulderFlex(
+        to base: SIMD2<Double>,
+        nominalHalfExtents nominal: SIMD2<Double>,
+        radius: Double,
+        fallbackUnitDirection: SIMD2<Double> = SIMD2(1, 0),
+        flex: BlossomFlexState
+    ) -> SIMD2<Double> {
         guard !flex.isZero else { return base }
 
         let rawDisp = flex.pullDisplacement
@@ -242,10 +260,9 @@ struct BlossomContour: Equatable {
         let dHat = rawDisp / rawLen
 
         // Normalized surface coordinates in [-1, 1]^2 for smooth localized shoulder weighting.
-        let nominal = nominalHalfExtents
         let u = SIMD2(base.x / max(nominal.x, 1e-6), base.y / max(nominal.y, 1e-6))
         let uLen = simd_length(u)
-        let uHat = uLen > 1e-6 ? u / uLen : SIMD2(cos(angle), sin(angle))
+        let uHat = uLen > 1e-6 ? u / uLen : fallbackUnitDirection
         let dirAlign = max(-1.0, min(1.0, simd_dot(uHat, dHat)))
 
         // Smooth C-infinity directional activation and Gaussian shoulder locality.
@@ -265,6 +282,56 @@ struct BlossomContour: Equatable {
         // is strictly preserved across all aspect ratios, morph stages, and extreme (±1, ±1) pulls.
         let bendOffset = dHat * (mag * radius * 0.16 * smoothFront * anchorFocus)
         return base * radialScale + bendOffset
+    }
+
+    /// Generates `segments` counterclockwise perimeter points (origin at center, `+y` up) for a capsule
+    /// or multi-line rounded-rectangle shell deformed by `applyShoulderFlex`.
+    static func flexedRoundedRectPoints(
+        size: CGSize,
+        cornerRadius: CGFloat,
+        flex: BlossomFlexState,
+        segments: Int = BlossomContour.segments
+    ) -> [SIMD2<Double>] {
+        let halfW = max(1.0, Double(size.width) * 0.5)
+        let halfH = max(1.0, Double(size.height) * 0.5)
+        let r = min(max(1.0, Double(cornerRadius)), min(halfW, halfH))
+        let hx = max(0.0, halfW - r)
+        let hy = max(0.0, halfH - r)
+        let arc = r * .pi * 0.5
+        let quarter = max(1e-6, hy + arc + hx)
+        let nominal = SIMD2(halfW, halfH)
+        let n = max(16, segments)
+
+        return (0..<n).map { idx in
+            let turn = 4.0 * Double(idx) / Double(n)
+            let q = turn - 4.0 * floor(turn / 4.0)
+            let f = 1.0 - abs(1.0 - q.truncatingRemainder(dividingBy: 2.0))
+            let s = f * quarter
+            let px: Double
+            let py: Double
+            if s <= hy {
+                px = halfW
+                py = s
+            } else if s <= hy + arc {
+                let a = (s - hy) / r
+                px = hx + r * cos(a)
+                py = hy + r * sin(a)
+            } else {
+                px = max(0.0, hx - (s - hy - arc))
+                py = halfH
+            }
+            let signedX = px * ((q > 1.0 && q < 3.0) ? -1.0 : 1.0)
+            let signedY = py * (q > 2.0 ? -1.0 : 1.0)
+            let base = SIMD2(signedX, signedY)
+            return applyShoulderFlex(
+                to: base,
+                nominalHalfExtents: nominal,
+                radius: r,
+                fallbackUnitDirection: SIMD2(cos(2.0 * .pi * Double(idx) / Double(n)),
+                                             sin(2.0 * .pi * Double(idx) / Double(n))),
+                flex: flex
+            )
+        }
     }
 
     /// xy: boundary, zw: tangent. 240 float4s fit in Metal's 4 KiB inline buffer.
@@ -468,11 +535,12 @@ final class BlossomMetalRenderer {
         var params: SIMD4<Float> // shutter.x, shutter.y, opacity, unused
     }
 
+    @discardableResult
     func encode(
         into buffer: MTLCommandBuffer, texture: MTLTexture, size: CGSize,
         state: BlossomSurfaceState, acoustics: BlossomAcousticEngine, press: Double,
-        mood: BlossomMoodWeights? = nil
-    ) {
+        mood: BlossomMoodWeights? = nil, opacity: Float = 1.0
+    ) -> Bool {
         let shape = BlossomContour(state: state)
         if shape != contour {
             outline = shape.outline()
@@ -483,6 +551,7 @@ final class BlossomMetalRenderer {
         // The two oscillators share a period of 4π. Reduce in double precision
         // before uploading, so long sessions don't quantize small phase steps.
         let phase = acoustics.integratedPhase.truncatingRemainder(dividingBy: 4 * .pi)
+        let clampedOpacity = max(0, min(1, opacity))
         var uniforms = Uniforms(
             viewport: .init(Float(size.width), Float(size.height), Float(shape.radius), Float(shape.spine)),
             sound: .init(Float(acoustics.outerRimEnergy), Float(acoustics.specularEnergy),
@@ -492,14 +561,14 @@ final class BlossomMetalRenderer {
             interaction: .init(Float(press), state.isHovering ? 1 : 0,
                                state.reduceMotion ? 1 : 0, shape.vertical ? 1 : 0),
             bounds: .init(Float(cachedBounds.x), Float(cachedBounds.y),
-                          Float(shape.flex.magnitude), 0)
+                          Float(shape.flex.magnitude), clampedOpacity)
         )
         let pass = MTLRenderPassDescriptor()
         pass.colorAttachments[0].texture = texture
         pass.colorAttachments[0].loadAction = .clear
         pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0)
         pass.colorAttachments[0].storeAction = .store
-        guard let encoder = buffer.makeRenderCommandEncoder(descriptor: pass) else { return }
+        guard let encoder = buffer.makeRenderCommandEncoder(descriptor: pass) else { return false }
         encoder.setRenderPipelineState(pipeline)
         encoder.setVertexBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 0)
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 0)
@@ -510,6 +579,7 @@ final class BlossomMetalRenderer {
             indexBuffer: indices, indexBufferOffset: 0
         )
         encoder.endEncoding()
+        return true
     }
 
     /// Runs the clean-room 21-tap centered tapered directional motion blur shutter pass (`dockShutter`)
@@ -538,7 +608,8 @@ final class BlossomMetalRenderer {
     }
 
     /// Renders Blossom into a reusable offscreen texture and applies the 21-tap `dockShutter` blur pass.
-    /// Bypasses the offscreen pass with zero overhead whenever `shutter == (0, 0)` and `opacity >= 1`.
+    /// Bypasses the offscreen pass with zero overhead whenever `shutter == (0, 0)`, preserves `opacity`
+    /// even if offscreen allocation fails, and skips pass 2 if pass 1 fails to encode.
     func encodeWithShutter(
         into buffer: MTLCommandBuffer,
         texture: MTLTexture,
@@ -551,24 +622,29 @@ final class BlossomMetalRenderer {
         opacity: Float = 1.0
     ) {
         let clampedOpacity = max(0, min(1, opacity))
-        if simd_length_squared(shutter) < 1e-10 && clampedOpacity >= 0.9999 {
+        if simd_length_squared(shutter) < 1e-10 {
             encode(
                 into: buffer, texture: texture, size: size,
-                state: state, acoustics: acoustics, press: press, mood: mood
+                state: state, acoustics: acoustics, press: press, mood: mood,
+                opacity: clampedOpacity
             )
             return
         }
         guard let scratch = reusableOffscreenTexture(matching: texture) else {
             encode(
                 into: buffer, texture: texture, size: size,
-                state: state, acoustics: acoustics, press: press, mood: mood
+                state: state, acoustics: acoustics, press: press, mood: mood,
+                opacity: clampedOpacity
             )
             return
         }
-        encode(
+        guard encode(
             into: buffer, texture: scratch, size: size,
-            state: state, acoustics: acoustics, press: press, mood: mood
-        )
+            state: state, acoustics: acoustics, press: press, mood: mood,
+            opacity: 1.0
+        ) else {
+            return
+        }
         encodeShutterPass(
             into: buffer, source: scratch, destination: texture,
             shutter: shutter, opacity: clampedOpacity
@@ -656,7 +732,7 @@ final class BlossomMetalRenderer {
         float4 sound;         // rim, caustic, pigment, phase
         float4 style;         // listening, working, muted, dark
         float4 interaction;   // press, hover, reduced motion, vertical
-        float4 bounds;        // maxHalfWidth, maxHalfHeight, flexMagnitude, unused
+        float4 bounds;        // maxHalfWidth, maxHalfHeight, flexMagnitude, opacity
     };
 
     struct Surface {
@@ -779,7 +855,7 @@ final class BlossomMetalRenderer {
         color += reduced * (.11*energy.x*frost + .10*energy.y*key*r + .09*energy.z*silk);
         color += .065*u.interaction.y - .085*u.interaction.x;
         float baseAlpha = mix(.88 + .04*dark, .96 + .025*dark, 1.0 - idle);
-        float alpha = coverage * mix(baseAlpha, 1.0, frost);
+        float alpha = coverage * mix(baseAlpha, 1.0, frost) * saturate(u.bounds.w);
         return float4(saturate(color) * alpha, alpha);
     }
     """
