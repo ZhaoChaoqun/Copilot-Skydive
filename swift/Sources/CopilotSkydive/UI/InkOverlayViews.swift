@@ -37,10 +37,21 @@ internal struct InkOverlayCanvasView: View {
                 )
             }
 
-            ForEach(state.clickRipples) { ripple in
+            let classicRipples = state.clickRipples.filter { $0.style == .classic }
+            let auroraRipples = state.clickRipples.filter { $0.style == .aurora || $0.style == .spark }
+
+            ForEach(classicRipples) { ripple in
                 let localPt = geometry.localPoint(fromCG: ripple.screenPoint)
                 ClickRippleView()
                     .position(x: localPt.x, y: localPt.y)
+            }
+
+            if !auroraRipples.isEmpty {
+                AuroraClickEffectOverlayView(
+                    ripples: auroraRipples,
+                    geometry: geometry,
+                    canvasSize: canvasSize
+                )
             }
 
             let platterLocalRects = state.visibleDesktopPlatters.map { geometry.localRect(fromCG: $0.screenRect) }

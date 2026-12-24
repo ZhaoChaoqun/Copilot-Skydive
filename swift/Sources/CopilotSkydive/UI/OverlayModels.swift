@@ -18,15 +18,76 @@ public struct ScreenHighlight: Identifiable, Equatable, Sendable {
     }
 }
 
+public enum ClickEffectStyle: String, CaseIterable, Codable, Equatable, Sendable {
+    case aurora
+    case spark
+    case classic
+    case off
+
+    public static let userDefaultsKey = "CopilotSkydive.ClickEffectStyle"
+
+    public var menuTitle: String {
+        switch self {
+        case .aurora: return "极光冲击波（Aurora）"
+        case .spark: return "星火冲击波（Spark）"
+        case .classic: return "简约涟漪（Classic）"
+        case .off: return "关闭"
+        }
+    }
+
+    public var defaultDuration: TimeInterval {
+        switch self {
+        case .aurora, .spark: return 1.05
+        case .classic: return 0.85
+        case .off: return 0.0
+        }
+    }
+
+    public static func loadSaved(defaults: UserDefaults = .standard) -> ClickEffectStyle {
+        guard let raw = defaults.string(forKey: userDefaultsKey),
+              let style = ClickEffectStyle(rawValue: raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) else {
+            return .aurora
+        }
+        return style
+    }
+
+    public func save(defaults: UserDefaults = .standard) {
+        defaults.set(rawValue, forKey: Self.userDefaultsKey)
+    }
+}
+
 public struct ClickRipple: Identifiable, Equatable, Sendable {
     public let id: UUID
+    /// Global top-left screen coordinates (CoreGraphics coordinate system).
     public var screenPoint: CGPoint
+    /// Global CG top-left bounds of the clicked external app window (`nil` falls back to display bounds).
+    public var targetWindowRect: CGRect?
+    /// Whether the backdrop around `screenPoint` is dark (switches calibrated Aurora/Spark light/dark palettes).
+    public var isDarkBackdrop: Bool
+    public var style: ClickEffectStyle
     public let createdAt: Date
+    public var duration: TimeInterval
 
-    public init(id: UUID = UUID(), screenPoint: CGPoint, createdAt: Date = Date()) {
+    public init(
+        id: UUID = UUID(),
+        screenPoint: CGPoint,
+        targetWindowRect: CGRect? = nil,
+        isDarkBackdrop: Bool = false,
+        style: ClickEffectStyle = .aurora,
+        createdAt: Date = Date(),
+        duration: TimeInterval? = nil
+    ) {
         self.id = id
         self.screenPoint = screenPoint
+        self.targetWindowRect = targetWindowRect
+        self.isDarkBackdrop = isDarkBackdrop
+        self.style = style
         self.createdAt = createdAt
+        if let explicit = duration, explicit.isFinite {
+            self.duration = max(0.0, explicit)
+        } else {
+            self.duration = style.defaultDuration
+        }
     }
 }
 

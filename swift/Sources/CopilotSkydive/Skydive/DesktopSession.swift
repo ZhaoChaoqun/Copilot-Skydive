@@ -603,7 +603,17 @@ public final class DesktopSession {
                 self.lastPointerScreenPoint = point
                 self.state.agentCursorVisible = true
                 self.state.agentCursorTarget = point
-                self.state.triggerClickRipple(at: point)
+                guard self.state.clickEffectStyle != .off else {
+                    self.state.triggerClickRipple(at: point)
+                    return
+                }
+                let windowRect = self.resolveClickTargetWindowRect(at: point)
+                let isDark = self.resolveClickIsDarkBackdrop(at: point)
+                self.state.triggerClickRipple(
+                    at: point,
+                    targetWindowRect: windowRect,
+                    isDarkBackdrop: isDark
+                )
             }
         }
 
@@ -719,6 +729,39 @@ public final class DesktopSession {
         }
 
         commandExecutor.delegates = delegates
+    }
+
+    internal func resolveClickTargetWindowRect(at point: CGPoint) -> CGRect? {
+        if commandExecutor.settings.postEvents,
+           env.clickAction == nil,
+           let liveRect = ClickEffectWindowResolver.resolveLiveTargetWindowRect(at: point) {
+            return liveRect
+        }
+        if let frameWindow = latestFrame?.windowFrame,
+           frameWindow.width >= ClickEffectWindowResolver.minWindowSize.width,
+           frameWindow.height >= ClickEffectWindowResolver.minWindowSize.height,
+           frameWindow.contains(point) {
+            return frameWindow
+        }
+        return nil
+    }
+
+    internal func resolveClickIsDarkBackdrop(at point: CGPoint) -> Bool {
+        if let backdrop = latestBackdropImage {
+            let space = commandExecutor.coordinateSpace
+            let picPoint = CoordinateResolver.cgPointToFramePixel(point, in: space)
+            let safeW = max(1.0, space.frameWidth)
+            let safeH = max(1.0, space.frameHeight)
+            let nx = min(1.0, max(0.0, (Double(picPoint.x) / safeW) - 0.04))
+            let ny = min(1.0, max(0.0, (Double(picPoint.y) / safeH) - 0.02))
+            if let luma = BackdropContrastResolver.sampleRelativeLuminance(
+                in: backdrop,
+                normalizedAnchor: CGPoint(x: nx, y: ny)
+            ) {
+                return luma < BackdropContrastResolver.darkBackdropThreshold
+            }
+        }
+        return NSApp?.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
     }
 
     // MARK: - Public Lifecycle & Interaction API
