@@ -226,6 +226,7 @@ public enum SkydiveSystemPrompt {
             Default save folder: \(config.defaultSaveFolder)
 
             \(formatGuidance)
+            - At normal speed, when switching apps or tabs, prefer ending the same batch with `sleep 800` so the new view can settle before the next screenshot.
             """,
 
             """

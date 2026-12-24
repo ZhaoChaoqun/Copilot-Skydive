@@ -41,7 +41,7 @@ open ~/Applications/"Copilot Skydive.app"
 Copilot Skydive runs a streamlined **`responses-direct` + 31-command protocol** pipeline:
 
 - **Voice capture & acoustic endpointing**: capture-only `AudioCaptureEngine` + `AzureTranscriptionClient` (`azure-streaming-asr` over Voice Live v1, auto-language detection by default, with 60s idle `.dormant` WebSocket teardown) paired with on-device **Silero VAD** (`SileroVADDetector`) and **Smart-Turn v3.2 CoreML** (`SmartTurnDetector`).
-- **Vision & reasoning**: `ResponsesClient` (`gpt-4.1` over Azure `/openai/v1/responses` SSE with `store: true` + `previous_response_id` delta chaining, 24→8 batch screenshot watermark compaction, aborted-turn tail rollback, `1056px` default capture width via `SKYDIVE_CAPTURE_MAX_WIDTH`, and `SKYDIVE_IMAGE_DETAIL` / `SKYDIVE_RESPONSES_REASONING_EFFORT` controls).
+- **Vision & reasoning**: `ResponsesClient` (`gpt-4.1` over Azure `/openai/v1/responses` SSE with `store: true` + `previous_response_id` delta chaining, 12→4 batch screenshot compaction, aborted-turn tail rollback, `1056px` default capture width via `SKYDIVE_CAPTURE_MAX_WIDTH`, and `SKYDIVE_IMAGE_DETAIL` / `SKYDIVE_RESPONSES_REASONING_EFFORT` controls).
 - **Command execution**: `DesktopCommandSyntax` (`ReplyStreamParser`) parses the canonical **31-command protocol** (pointer, keyboard, timing, AX inspection, vector/ink/platter/canvas annotations, and session control) incrementally during streaming, dispatching through `CommandExecutor` + `DesktopSession` with motion-stabilized ScreenCaptureKit capture, `RapidPressBurstWatchdog`, and red crosshair calibration (enabled by default via `SKYDIVE_POINTER_MARKER=1`; set `0` to disable).
 
 Key runtime environment variables (see `.env.example` for the full list):
@@ -49,6 +49,10 @@ Key runtime environment variables (see `.env.example` for the full list):
 - `AZURE_OPENAI_ENDPOINT` / `AZURE_OPENAI_API_KEY`: Azure OpenAI endpoint and optional API key (falls back to Entra ID via `az login` when blank).
 - `SKYDIVE_RESPONSES_MODEL`: `/openai/v1/responses` model name (default `gpt-4.1`).
 - `SKYDIVE_RESPONSES_REASONING_EFFORT`: base reasoning effort (`none|low|medium|high`, default `none`).
+- `SKYDIVE_RESPONSES_MAX_OUTPUT_TOKENS`: sets `max_output_tokens` for each Responses reasoning request (default `1024`, clamped to `16..16384`).
+- `SKYDIVE_RESPONSES_IMAGE_WATERMARK_THRESHOLD` / `SKYDIVE_RESPONSES_IMAGE_WATERMARK_RETAIN`: at 12 screenshots, keep the newest 4 by default. A positive `SKYDIVE_RESPONSES_MAX_SCREENSHOTS` selects a sliding window instead. At a completed user-turn boundary, 6 or more images compact to the last 2. Compaction retains the prompt cache key but starts a new server chain because the historical input changed.
+- `SKYDIVE_SPECULATIVE_PARTIAL_ASR`: speculation pauses for 35 seconds after two consecutive text mismatches and is skipped with 8 or more retained images. A sleep-only continuation can send `[Screen unchanged after sleep]` instead of a redundant screenshot.
+- HTTP 429 or SSE `rate_limit_exceeded` pauses speculation, KV warmup and memory consolidation for 35–120 seconds (clamped from `Retry-After` when requested by the service). A foreground request may retry once before any output, with jitter; server delays above 10 seconds are not retried interactively. Failed inputs are rolled back without invalidating a healthy committed prefix.
 - `SKYDIVE_CAPTURE_MAX_WIDTH` / `SKYDIVE_IMAGE_DETAIL`: consistent per-session capture width (`640..1600`, default `1056`) and vision detail (`auto|low|high`, default `auto`).
 - `SKYDIVE_TRANSCRIPTION_MODEL` / `SKYDIVE_STT_LANG` / `SKYDIVE_TRANSCRIPTION_VAD`: streaming STT model, optional language override (unset = auto-detect), and endpointing mode (`client_energy|server_vad|azure_semantic_vad|manual`).
 - `SKYDIVE_POINTER_MARKER`: annotates post-click/drag screenshots with a red crosshair for coordinate calibration (defaults to `1`, enabled by default; set `0` to disable).

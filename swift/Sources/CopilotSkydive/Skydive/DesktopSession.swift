@@ -229,7 +229,7 @@ public final class DesktopSession {
     internal var spotlightWindowSnapshotProvider: (@Sendable () -> SpotlightWindowSnapshot?)?
     /// Clock provider for deterministic testing of voice-fragment coalescing expiry windows.
     internal var nowProvider: () -> CFAbsoluteTime = { CFAbsoluteTimeGetCurrent() }
-    /// Monotonic uptime clock provider (seconds) for `turn.ttf_*` latency telemetry milestones.
+    /// Monotonic uptime clock (seconds) for latency milestones and speculative cooldowns.
     internal var monotonicNowProvider: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
 
     internal let config: EnvConfig
@@ -257,6 +257,7 @@ public final class DesktopSession {
     public internal(set) var lastOutboundAnnotatedJPEG: Data?
 
     internal var latestFrame: CapturedFrame?
+    private var lastSentScreen: (epoch: UInt64, snapshot: SleepScreenSnapshot)?
     internal var latestBackdropImage: CGImage?
     internal var resolvedInkTextContrastByID: [UUID: (color: String?, backgroundColor: String?)] = [:]
     internal var inkTextAttachedPIDByID: [UUID: pid_t] = [:]
@@ -363,6 +364,8 @@ public final class DesktopSession {
     }
 
     private var pendingSpeculativeTurn: PendingSpeculativeTurn?
+    internal private(set) var speculativeMismatchStreak = 0
+    internal private(set) var speculativeMismatchCooldownUntil: TimeInterval?
     private var speculativePromotionTask: Task<Void, Never>?
     private var speculativePromotionTaskID: UInt64 = 0
     private var isPromotingSpeculative = false
@@ -656,6 +659,13 @@ public final class DesktopSession {
             resolvedVFS = VFSMemoryStore()
         }
         self.vfsMemory = resolvedVFS
+        let resolvedRealtime = realtime ?? Self.makeDefaultTransport(
+            config: config,
+            auth: auth,
+            telemetry: telemetry,
+            vfsMemory: resolvedVFS
+        )
+        self.realtime = resolvedRealtime
         if let providedConsolidator = memoryConsolidator {
             self.memoryConsolidator = providedConsolidator
         } else {
@@ -666,15 +676,10 @@ public final class DesktopSession {
                 config: config,
                 auth: auth,
                 telemetry: telemetry,
-                enabled: defaultEnabled
+                enabled: defaultEnabled,
+                rateLimitGate: resolvedRealtime.rateLimitGate
             )
         }
-        self.realtime = realtime ?? Self.makeDefaultTransport(
-            config: config,
-            auth: auth,
-            telemetry: telemetry,
-            vfsMemory: resolvedVFS
-        )
         self.env = environment
         self.audio = audio ?? AudioCaptureEngine()
         if let providedCuePlayer = voiceCuePlayer {
@@ -1595,6 +1600,7 @@ public final class DesktopSession {
         resetCancelledUtteranceTracking()
         activePromotedSpeculativeID = nil
         discardPendingSpeculative(reason: nil)
+        resetSpeculativeMismatchBackoff()
         cancelSpeculativePromotionInFlight()
         lastSpeechStoppedAt = nil
         transcriptBuffer = ""
@@ -1834,6 +1840,7 @@ public final class DesktopSession {
             state.phase = .thinking
             state.statusText = "思考中…"
 
+            lastSentScreen = SleepScreenSnapshot(frame).map { (epoch, $0) }
             let images: [ScreenImageAttachment]
             if let jpeg = frame?.jpegData, !jpeg.isEmpty {
                 images = [ScreenImageAttachment(jpegData: jpeg)]
@@ -1935,6 +1942,33 @@ public final class DesktopSession {
         deferredPostPromoteEvents.removeAll()
     }
 
+    private func resetSpeculativeMismatchBackoff() {
+        speculativeMismatchStreak = 0
+        speculativeMismatchCooldownUntil = nil
+    }
+
+    private func recordSpeculativeMiss(reason: String) {
+        if reason == "text_mismatch" {
+            speculativeMismatchStreak += 1
+            if speculativeMismatchStreak >= 2 {
+                speculativeMismatchCooldownUntil = monotonicNowProvider() + ResponsesRateLimitGate.cooldownSeconds
+            }
+        } else {
+            speculativeMismatchStreak = 0
+        }
+        telemetry.logEvent("speculative.outcome", fields: ["hit": false, "reason": reason])
+    }
+
+    private func shouldSkipSpeculation() -> Bool {
+        if let until = speculativeMismatchCooldownUntil, monotonicNowProvider() >= until {
+            resetSpeculativeMismatchBackoff()
+        }
+        let localReason: String? = speculativeMismatchCooldownUntil == nil ? nil : "text_mismatch_cooldown"
+        guard let reason = realtime.speculativeSkipReason ?? localReason else { return false }
+        telemetry.logEvent("speculative.skipped", fields: ["reason": reason])
+        return true
+    }
+
     private func discardPendingSpeculative(reason: String?) {
         guard let pending = pendingSpeculativeTurn else { return }
         pendingSpeculativeTurn = nil
@@ -1949,10 +1983,7 @@ public final class DesktopSession {
         }
         if let reason {
             if case .skipped = pending.launchState { return }
-            telemetry.logEvent("speculative.outcome", fields: [
-                "hit": false,
-                "reason": reason,
-            ])
+            recordSpeculativeMiss(reason: reason)
         }
     }
 
@@ -2001,6 +2032,7 @@ public final class DesktopSession {
             }
             discardPendingSpeculative(reason: "text_mismatch")
         }
+        guard !shouldSkipSpeculation() else { return }
 
         let token = UUID()
         let snapshotEpoch = turnEpoch
@@ -2117,6 +2149,10 @@ public final class DesktopSession {
             }
         }
 
+        guard !shouldSkipSpeculation() else {
+            pendingSpeculativeTurn = nil
+            return
+        }
         let peekedDisplay = peekDisplayChangeNotice()
         let peekedMemory = peekMemoryUpdateNotices()
         let peekedInterrupted = peekInterruptedActionSummary()
@@ -2306,20 +2342,14 @@ public final class DesktopSession {
         case .active(let id):
             handleID = id
         case .failed(let failReason):
-            telemetry.logEvent("speculative.outcome", fields: [
-                "hit": false,
-                "reason": failReason,
-            ])
+            recordSpeculativeMiss(reason: failReason)
             submitPrompt(finalPrompt, source: "voice", speechOnset: fallbackOnset)
             return
         case .skipped:
             submitPrompt(finalPrompt, source: "voice", speechOnset: fallbackOnset)
             return
         case .launching:
-            telemetry.logEvent("speculative.outcome", fields: [
-                "hit": false,
-                "reason": "speculative_failed",
-            ])
+            recordSpeculativeMiss(reason: "speculative_failed")
             submitPrompt(finalPrompt, source: "voice", speechOnset: fallbackOnset)
             return
         }
@@ -2341,13 +2371,11 @@ public final class DesktopSession {
         case .failed(let failReason):
             isReplayingPromotedSpeculative = false
             deferredPostPromoteEvents.removeAll()
-            telemetry.logEvent("speculative.outcome", fields: [
-                "hit": false,
-                "reason": failReason,
-            ])
+            recordSpeculativeMiss(reason: failReason)
             submitPrompt(finalPrompt, source: "voice", speechOnset: fallbackOnset)
 
         case .promoted(let snapshot):
+            resetSpeculativeMismatchBackoff()
             adoptPromotedSpeculativeTurn(
                 resolved: resolved,
                 snapshot: snapshot,
@@ -2408,6 +2436,7 @@ public final class DesktopSession {
         activeTurnAppliedAnyVFSPatch = false
 
         // Apply the speculative frame to live session state ONLY upon confirmed promotion.
+        lastSentScreen = SleepScreenSnapshot(resolved.frame).map { (epoch, $0) }
         if let frame = resolved.frame {
             setLatestFrame(frame)
             updateCoordinateSpace(from: frame)
@@ -3704,9 +3733,9 @@ public final class DesktopSession {
                 let combined = existing.isEmpty ? notice : "\(existing)\n\n\(notice)"
                 self.latestAssistantReply = combined
                 self.publishProseNarrationWithBackdropContrast(combined, isStreaming: false)
-                self.completeActiveTurn(statusOverride: "已连续执行 \(self.completedModelTurns) 轮并暂停")
+                await self.completeActiveTurn(epoch: epoch, statusOverride: "已连续执行 \(self.completedModelTurns) 轮并暂停")
             } else {
-                self.completeActiveTurn()
+                await self.completeActiveTurn(epoch: epoch)
             }
         }
     }
@@ -3766,6 +3795,7 @@ public final class DesktopSession {
             if let frame {
                 updateCoordinateSpace(from: frame)
                 await syncTransportPictureGeometryIfNeeded(from: frame)
+                guard !Task.isCancelled, epoch == turnEpoch else { return }
                 lastFrameMonotonicSeconds = ProcessInfo.processInfo.systemUptime
                 let outboundJPEG = annotateOutboundJPEGIfNeeded(
                     for: frame,
@@ -3777,11 +3807,32 @@ public final class DesktopSession {
             }
         }
 
-        let header = buildTier2TurnHeader(
+        let screen = latestFrame.flatMap { frame in
+            attachments.last?.jpegData == frame.jpegData ? SleepScreenSnapshot(frame) : nil
+        }
+        let canOmitScreenshot = !replyState.executedCommands.isEmpty
+            && replyState.executedCommands.allSatisfy { $0 == .sleep }
+            && replyState.patchSummaries.isEmpty
+            && replyState.errorDiagnostics.isEmpty
+            && !replyState.abortedBatchOnError
+            && attachments.count == 1
+            && peekDisplayChangeNotice().notice == nil
+        var header = buildTier2TurnHeader(
             confirmedCommands: replyState.confirmedSummaries,
             errorDiagnostics: replyState.errorDiagnostics,
             inputSource: currentTurnInputSource
         )
+        if canOmitScreenshot, let previous = lastSentScreen, previous.epoch == epoch,
+           let screen, let mad = previous.snapshot.unchangedMaxBlockMAD(screen) {
+            header += "\n[Screen unchanged after sleep]"
+            attachments.removeAll()
+            telemetry.logEvent("continuation.sleep_screenshot_deduped", fields: [
+                "sleep_commands": replyState.executedCommands.count,
+                "max_block_mad": (mad * 100.0).rounded() / 100.0
+            ])
+        } else {
+            lastSentScreen = screen.map { (epoch, $0) }
+        }
 
         replyState.reset(preserveSpotlightVerification: true)
         let continuationGen = realtime.reserveResponseGeneration()
@@ -3804,7 +3855,11 @@ public final class DesktopSession {
         }
     }
 
-    private func completeActiveTurn(statusOverride: String? = nil) {
+    private func completeActiveTurn(epoch: UInt64, statusOverride: String? = nil) async {
+        if hasActiveTurn {
+            await realtime.compactAfterCompletedTurn()
+            guard !Task.isCancelled, epoch == turnEpoch else { return }
+        }
         hasActiveTurn = false
         responseInFlight = false
         activePromotedSpeculativeID = nil
@@ -3874,7 +3929,7 @@ public final class DesktopSession {
 
     private static func isRetryableConsolidationSkipReason(_ skipReason: String?) -> Bool {
         guard let skipReason else { return false }
-        if skipReason == "cooldown" || skipReason == "in_flight" || skipReason == "error" || skipReason == "http_429" {
+        if skipReason == "cooldown" || skipReason == "rate_limit_cooldown" || skipReason == "in_flight" || skipReason == "error" || skipReason == "http_429" {
             return true
         }
         return skipReason.hasPrefix("http_5")
@@ -3905,7 +3960,7 @@ public final class DesktopSession {
                 self.memoryConsolidationTask = nil
 
                 if result.skipped && Self.isRetryableConsolidationSkipReason(result.skipReason) {
-                    let isCooldownOrInFlight = (result.skipReason == "cooldown" || result.skipReason == "in_flight")
+                    let isCooldownOrInFlight = (result.skipReason == "cooldown" || result.skipReason == "rate_limit_cooldown" || result.skipReason == "in_flight")
                     if isCooldownOrInFlight || self.consolidationRetryCount < Self.maxConsolidationRetries {
                         if !isCooldownOrInFlight {
                             self.consolidationRetryCount += 1
