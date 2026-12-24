@@ -990,6 +990,8 @@ public actor TerraResponsesClient: RealtimeTransport {
     private let nowProvider: @Sendable () -> CFAbsoluteTime
 
     private var conversationWindow: TerraConversationWindow
+    private let managesSystemPrompt: Bool
+    private let userCustomInstructions: String?
     private var frozenMemorySnapshot: String?
     private let memorySnapshotLoader: (@Sendable () -> String?)?
     private var lastSyncedPictureWidth: Int?
@@ -1028,6 +1030,7 @@ public actor TerraResponsesClient: RealtimeTransport {
         endpointURL: URL? = nil,
         model: String? = nil,
         instructions: String? = nil,
+        userCustomInstructions: String? = nil,
         reasoningEffort: TerraReasoningEffort = .none,
         maxRetainedScreenshots: Int? = nil,
         imageWatermarkThreshold: Int? = nil,
@@ -1090,6 +1093,8 @@ public actor TerraResponsesClient: RealtimeTransport {
             resolvedSnapshot = nil
             resolvedLoader = nil
         }
+        self.managesSystemPrompt = (instructions == nil)
+        self.userCustomInstructions = userCustomInstructions
         self.frozenMemorySnapshot = resolvedSnapshot
         self.memorySnapshotLoader = resolvedLoader
 
@@ -1097,7 +1102,10 @@ public actor TerraResponsesClient: RealtimeTransport {
         let resolvedWatermarkThreshold = imageWatermarkThreshold ?? config.terraImageWatermarkThreshold
         let resolvedWatermarkRetainCount = imageWatermarkRetainCount ?? config.terraImageWatermarkRetainCount
         let initialInstructions = instructions ?? SkydiveSystemPrompt.buildSessionPrompt(
-            config: SkydiveSystemPrompt.SessionConfiguration(memorySnapshot: resolvedSnapshot)
+            config: SkydiveSystemPrompt.SessionConfiguration(
+                userCustomInstructions: userCustomInstructions,
+                memorySnapshot: resolvedSnapshot
+            )
         )
         self.conversationWindow = TerraConversationWindow(
             instructions: initialInstructions,
@@ -1230,8 +1238,8 @@ public actor TerraResponsesClient: RealtimeTransport {
         pictureWidth: Int,
         pictureHeight: Int,
         displayPointsPerPixel: Double,
-        cursorSpeedPreset: CursorSpeedPreset = CursorSpeedPreset.loadSaved()
-    ) -> Int? {
+        cursorSpeedPreset: CursorSpeedPreset
+    ) async -> Int? {
         lastSyncedPictureWidth = pictureWidth
         lastSyncedPictureHeight = pictureHeight
         lastSyncedPointsPerPixel = displayPointsPerPixel
@@ -1242,6 +1250,7 @@ public actor TerraResponsesClient: RealtimeTransport {
                 displayPointsPerPixel: displayPointsPerPixel,
                 pictureWidth: pictureWidth,
                 pictureHeight: pictureHeight,
+                userCustomInstructions: userCustomInstructions,
                 memorySnapshot: frozenMemorySnapshot
             )
         )
@@ -1249,28 +1258,36 @@ public actor TerraResponsesClient: RealtimeTransport {
         return updated.count
     }
 
-    public func resetConversation(rotateCacheKey: Bool = false) {
+    public func resetConversation(rotateCacheKey: Bool) async {
+        resetConversationState(rotateCacheKey: rotateCacheKey, refreshManagedPrompt: managesSystemPrompt)
+    }
+
+    internal func resetConversationPreservingInstructions(rotateCacheKey: Bool) {
+        resetConversationState(rotateCacheKey: rotateCacheKey, refreshManagedPrompt: false)
+    }
+
+    private func resetConversationState(rotateCacheKey: Bool, refreshManagedPrompt: Bool) {
         conversationWindow.resetConversation(rotateCacheKey: rotateCacheKey)
         committedItemCount = 0
         inFlightResponseAppendedIndices.removeAll()
         resetServerChain()
-        if let loader = memorySnapshotLoader {
-            let refreshed = loader()
-            if refreshed != frozenMemorySnapshot {
-                frozenMemorySnapshot = refreshed
-                let width = lastSyncedPictureWidth ?? config.captureMaxWidth
-                let height = lastSyncedPictureHeight ?? Int((Double(width) * 9.0 / 16.0).rounded())
-                let updated = SkydiveSystemPrompt.buildSessionPrompt(
-                    config: SkydiveSystemPrompt.SessionConfiguration(
-                        cursorSpeedPreset: lastSyncedCursorSpeedPreset,
-                        displayPointsPerPixel: lastSyncedPointsPerPixel ?? 1.0,
-                        pictureWidth: width,
-                        pictureHeight: height,
-                        memorySnapshot: refreshed
-                    )
+        guard refreshManagedPrompt, let loader = memorySnapshotLoader else { return }
+        let refreshed = loader()
+        if refreshed != frozenMemorySnapshot {
+            frozenMemorySnapshot = refreshed
+            let width = lastSyncedPictureWidth ?? config.captureMaxWidth
+            let height = lastSyncedPictureHeight ?? Int((Double(width) * 9.0 / 16.0).rounded())
+            let updated = SkydiveSystemPrompt.buildSessionPrompt(
+                config: SkydiveSystemPrompt.SessionConfiguration(
+                    cursorSpeedPreset: lastSyncedCursorSpeedPreset,
+                    displayPointsPerPixel: lastSyncedPointsPerPixel ?? 1.0,
+                    pictureWidth: width,
+                    pictureHeight: height,
+                    userCustomInstructions: userCustomInstructions,
+                    memorySnapshot: refreshed
                 )
-                conversationWindow.setInstructions(updated)
-            }
+            )
+            conversationWindow.setInstructions(updated)
         }
     }
 

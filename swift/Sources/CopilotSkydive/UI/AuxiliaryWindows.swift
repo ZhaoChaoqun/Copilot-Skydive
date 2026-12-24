@@ -8,6 +8,14 @@ public enum NotesWindowTab: String, CaseIterable, Hashable, Sendable {
     case history = "会话历史"
 }
 
+@MainActor
+private final class WeakNotesControllerBox {
+    weak var controller: NotesWindowController?
+    init(_ controller: NotesWindowController) {
+        self.controller = controller
+    }
+}
+
 /// Transparent history + persistent long-term memory manager backing `main.swift`'s `NotesWindowController`.
 @MainActor
 public final class NotesWindowController {
@@ -46,7 +54,13 @@ public final class NotesWindowController {
         win.title = "历史记录与记忆"
         win.level = .floating
         win.isReleasedWhenClosed = false
-        let hosting = NSHostingView(rootView: NotesWindowView(state: state, controller: self))
+        let hosting = NSHostingView(
+            rootView: NotesWindowView(
+                state: state,
+                controllerBox: WeakNotesControllerBox(self),
+                storageDirectoryPath: storageDirectoryPath
+            )
+        )
         hosting.sizingOptions = []
         hosting.autoresizingMask = [.width, .height]
         win.contentView = hosting
@@ -84,6 +98,20 @@ public final class NotesWindowController {
         await vfsMemory.read(file)
     }
 
+    public func readRawContentWithGeneration(for file: VFSVirtualFile) async -> (content: String, generation: UInt64) {
+        let snapshot = await vfsMemory.snapshotForConsolidation()
+        switch file {
+        case .memory:
+            return (snapshot.memory, snapshot.generation)
+        case .preferences:
+            return (snapshot.preferences, snapshot.generation)
+        case .notes:
+            let content = await vfsMemory.read(.notes)
+            let gen = await vfsMemory.currentGeneration()
+            return (content, gen)
+        }
+    }
+
     @discardableResult
     public func addMemoryEntry(_ rawText: String, to file: VFSVirtualFile) async -> [String] {
         let cleaned = VFSMemoryStore.normalizeBulletEntry(rawText)
@@ -117,22 +145,50 @@ public final class NotesWindowController {
         }
     }
 
-    public func saveRawContent(_ content: String, to file: VFSVirtualFile) async {
-        let beforeEntries = await vfsMemory.readEntries(from: file)
+    @discardableResult
+    public func deleteMemoryEntry(matching entry: String, in file: VFSVirtualFile) async -> String? {
         do {
-            try await vfsMemory.write(file, content: content)
+            let removed = try await vfsMemory.deleteEntry(matching: entry, in: file)
             await refreshMemoryFromDisk()
-            let afterEntries = await vfsMemory.readEntries(from: file)
+            if let removed {
+                state.onMemoryStoreMutated?(["- Removed from \(file.filename): \(removed)"])
+            }
+            return removed
+        } catch {
+            state.lastError = error.localizedDescription
+            return nil
+        }
+    }
+
+    /// Saves raw Markdown content to `file`. When `expectedGeneration` is supplied and the file's store
+    /// generation changed concurrently, aborts without overwriting and returns `false` after refreshing UI state.
+    @discardableResult
+    public func saveRawContent(
+        _ content: String,
+        to file: VFSVirtualFile,
+        expectedGeneration: UInt64? = nil
+    ) async -> Bool {
+        do {
+            let outcome = try await vfsMemory.transform(file, expectedGeneration: expectedGeneration) { _ in content }
+            await refreshMemoryFromDisk()
+            guard outcome.applied else {
+                return false
+            }
+            let beforeEntries = VFSMemoryStore.parseEntries(from: outcome.before)
+            let afterEntries = VFSMemoryStore.parseEntries(from: outcome.after)
             let notices = Self.diffNotices(file: file, before: beforeEntries, after: afterEntries)
             if !notices.isEmpty {
                 state.onMemoryStoreMutated?(notices)
             }
+            return true
         } catch {
             state.lastError = error.localizedDescription
+            return false
         }
     }
 
     public func clearAllMemory() async {
+        state.onMemoryCleared?()
         let hadMemory = !(await vfsMemory.readEntries(from: .memory)).isEmpty
         let hadPrefs = !(await vfsMemory.readEntries(from: .preferences)).isEmpty
         do {
@@ -175,7 +231,8 @@ public final class NotesWindowController {
 
 private struct NotesWindowView: View {
     @ObservedObject var state: AppState
-    let controller: NotesWindowController
+    let controllerBox: WeakNotesControllerBox
+    let storageDirectoryPath: String
 
     @State private var selectedTab: NotesWindowTab = .memory
     @State private var newMemoryInput: String = ""
@@ -184,6 +241,10 @@ private struct NotesWindowView: View {
     @State private var isEditingPreferencesRaw: Bool = false
     @State private var memoryRawDraft: String = ""
     @State private var preferencesRawDraft: String = ""
+    @State private var memoryRawBaseGeneration: UInt64? = nil
+    @State private var preferencesRawBaseGeneration: UInt64? = nil
+    @State private var memoryRawConflictMessage: String? = nil
+    @State private var preferencesRawConflictMessage: String? = nil
     @State private var showClearAllConfirm: Bool = false
 
     var body: some View {
@@ -226,7 +287,7 @@ private struct NotesWindowView: View {
         }
         .frame(minWidth: 460, minHeight: 380)
         .task {
-            await controller.refreshMemoryFromDisk()
+            await controllerBox.controller?.refreshMemoryFromDisk()
         }
         .confirmationDialog(
             "确定要清空全部长期记忆和偏好设置吗？",
@@ -235,9 +296,17 @@ private struct NotesWindowView: View {
         ) {
             Button("清空全部记忆", role: .destructive) {
                 Task {
-                    await controller.clearAllMemory()
-                    if isEditingMemoryRaw { memoryRawDraft = "" }
-                    if isEditingPreferencesRaw { preferencesRawDraft = "" }
+                    await controllerBox.controller?.clearAllMemory()
+                    if isEditingMemoryRaw {
+                        memoryRawDraft = ""
+                        memoryRawBaseGeneration = await controllerBox.controller?.readRawContentWithGeneration(for: .memory).generation
+                        memoryRawConflictMessage = nil
+                    }
+                    if isEditingPreferencesRaw {
+                        preferencesRawDraft = ""
+                        preferencesRawBaseGeneration = await controllerBox.controller?.readRawContentWithGeneration(for: .preferences).generation
+                        preferencesRawConflictMessage = nil
+                    }
                 }
             }
             Button("取消", role: .cancel) {}
@@ -256,6 +325,8 @@ private struct NotesWindowView: View {
                         inputText: $newMemoryInput,
                         isEditingRaw: $isEditingMemoryRaw,
                         rawDraft: $memoryRawDraft,
+                        rawBaseGeneration: $memoryRawBaseGeneration,
+                        rawConflictMessage: $memoryRawConflictMessage,
                         file: .memory
                     )
 
@@ -267,6 +338,8 @@ private struct NotesWindowView: View {
                         inputText: $newPreferenceInput,
                         isEditingRaw: $isEditingPreferencesRaw,
                         rawDraft: $preferencesRawDraft,
+                        rawBaseGeneration: $preferencesRawBaseGeneration,
+                        rawConflictMessage: $preferencesRawConflictMessage,
                         file: .preferences
                     )
                 }
@@ -276,30 +349,37 @@ private struct NotesWindowView: View {
             Divider()
 
             HStack(spacing: 8) {
-                Text(controller.storageDirectoryPath)
+                Text(storageDirectoryPath)
                     .font(.caption2.monospaced())
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .truncationMode(.middle)
-                    .help(controller.storageDirectoryPath)
+                    .help(storageDirectoryPath)
 
                 Spacer()
 
                 Button("刷新") {
                     Task {
+                        guard let controller = controllerBox.controller else { return }
                         await controller.refreshMemoryFromDisk()
                         if isEditingMemoryRaw {
-                            memoryRawDraft = await controller.readRawContent(for: .memory)
+                            let loaded = await controller.readRawContentWithGeneration(for: .memory)
+                            memoryRawDraft = loaded.content
+                            memoryRawBaseGeneration = loaded.generation
+                            memoryRawConflictMessage = nil
                         }
                         if isEditingPreferencesRaw {
-                            preferencesRawDraft = await controller.readRawContent(for: .preferences)
+                            let loaded = await controller.readRawContentWithGeneration(for: .preferences)
+                            preferencesRawDraft = loaded.content
+                            preferencesRawBaseGeneration = loaded.generation
+                            preferencesRawConflictMessage = nil
                         }
                     }
                 }
                 .controlSize(.small)
 
                 Button("在 Finder 中打开") {
-                    controller.revealStorageInFinder()
+                    controllerBox.controller?.revealStorageInFinder()
                 }
                 .controlSize(.small)
 
@@ -323,6 +403,8 @@ private struct NotesWindowView: View {
         inputText: Binding<String>,
         isEditingRaw: Binding<Bool>,
         rawDraft: Binding<String>,
+        rawBaseGeneration: Binding<UInt64?>,
+        rawConflictMessage: Binding<String?>,
         file: VFSVirtualFile
     ) -> some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -336,9 +418,14 @@ private struct NotesWindowView: View {
                 Button(isEditingRaw.wrappedValue ? "返回列表" : "编辑原文") {
                     if isEditingRaw.wrappedValue {
                         isEditingRaw.wrappedValue = false
+                        rawConflictMessage.wrappedValue = nil
                     } else {
                         Task {
-                            rawDraft.wrappedValue = await controller.readRawContent(for: file)
+                            guard let controller = controllerBox.controller else { return }
+                            let loaded = await controller.readRawContentWithGeneration(for: file)
+                            rawDraft.wrappedValue = loaded.content
+                            rawBaseGeneration.wrappedValue = loaded.generation
+                            rawConflictMessage.wrappedValue = nil
                             isEditingRaw.wrappedValue = true
                         }
                     }
@@ -347,6 +434,11 @@ private struct NotesWindowView: View {
             }
 
             if isEditingRaw.wrappedValue {
+                if let conflict = rawConflictMessage.wrappedValue {
+                    Text(conflict)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
                 TextEditor(text: rawDraft)
                     .font(.system(.callout, design: .monospaced))
                     .frame(minHeight: 110, maxHeight: 180)
@@ -358,13 +450,24 @@ private struct NotesWindowView: View {
                     Spacer()
                     Button("取消") {
                         isEditingRaw.wrappedValue = false
+                        rawConflictMessage.wrappedValue = nil
                     }
                     .controlSize(.small)
                     Button("保存") {
                         let draft = rawDraft.wrappedValue
+                        let expectedGen = rawBaseGeneration.wrappedValue
                         Task {
-                            await controller.saveRawContent(draft, to: file)
-                            isEditingRaw.wrappedValue = false
+                            guard let controller = controllerBox.controller else { return }
+                            let saved = await controller.saveRawContent(draft, to: file, expectedGeneration: expectedGen)
+                            if saved {
+                                rawConflictMessage.wrappedValue = nil
+                                isEditingRaw.wrappedValue = false
+                            } else {
+                                let latest = await controller.readRawContentWithGeneration(for: file)
+                                rawDraft.wrappedValue = latest.content
+                                rawBaseGeneration.wrappedValue = latest.generation
+                                rawConflictMessage.wrappedValue = "磁盘内容已在后台更新，已为你刷新最新内容，请确认后再次保存。"
+                            }
                         }
                     }
                     .buttonStyle(.borderedProminent)
@@ -378,7 +481,7 @@ private struct NotesWindowView: View {
                         .padding(.vertical, 4)
                 } else {
                     VStack(alignment: .leading, spacing: 6) {
-                        ForEach(Array(entries.enumerated()), id: \.offset) { idx, entry in
+                        ForEach(Array(entries.enumerated()), id: \.element) { idx, entry in
                             HStack(alignment: .top, spacing: 8) {
                                 Text("•")
                                     .foregroundStyle(.secondary)
@@ -388,7 +491,7 @@ private struct NotesWindowView: View {
                                     .frame(maxWidth: .infinity, alignment: .leading)
                                 Button {
                                     Task {
-                                        _ = await controller.deleteMemoryEntry(at: idx, in: file)
+                                        _ = await controllerBox.controller?.deleteMemoryEntry(matching: entry, in: file)
                                     }
                                 } label: {
                                     Image(systemName: "xmark.circle.fill")
@@ -412,14 +515,14 @@ private struct NotesWindowView: View {
                             let candidate = inputText.wrappedValue
                             inputText.wrappedValue = ""
                             Task {
-                                _ = await controller.addMemoryEntry(candidate, to: file)
+                                _ = await controllerBox.controller?.addMemoryEntry(candidate, to: file)
                             }
                         }
                     Button("添加") {
                         let candidate = inputText.wrappedValue
                         inputText.wrappedValue = ""
                         Task {
-                            _ = await controller.addMemoryEntry(candidate, to: file)
+                            _ = await controllerBox.controller?.addMemoryEntry(candidate, to: file)
                         }
                     }
                     .disabled(inputText.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)

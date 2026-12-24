@@ -197,6 +197,7 @@ public final class AppState: ObservableObject {
     public var onGlassPlatterDismissed: ((_ platterID: String, _ removedLabelIDs: [String]) -> Void)?
     public var onGlassPlatterMoved: ((_ platterID: String, _ newScreenRect: CGRect, _ movedLabels: [(id: String, x: Double, y: Double)]) -> Void)?
     public var onMemoryStoreMutated: ((_ notices: [String]) -> Void)?
+    public var onMemoryCleared: (() -> Void)?
     public var onOpenNotes: (() -> Void)?
     public var onOpenPermissions: (() -> Void)?
     public var onQuit: (() -> Void)?

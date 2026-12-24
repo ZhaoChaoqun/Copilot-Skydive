@@ -23,6 +23,7 @@ public struct MemoryTrajectoryRecord: Sendable, Equatable {
     public let frontmostApps: [String]
     public let executedCommands: [MemoryExecutedCommand]
     public let interrupted: Bool
+    public let appliedLongTermMemoryPatch: Bool
     public let timestamp: Date
 
     public init(
@@ -30,12 +31,14 @@ public struct MemoryTrajectoryRecord: Sendable, Equatable {
         frontmostApps: [String] = [],
         executedCommands: [MemoryExecutedCommand] = [],
         interrupted: Bool = false,
+        appliedLongTermMemoryPatch: Bool = false,
         timestamp: Date = Date()
     ) {
         self.userPrompt = userPrompt
         self.frontmostApps = frontmostApps
         self.executedCommands = executedCommands
         self.interrupted = interrupted
+        self.appliedLongTermMemoryPatch = appliedLongTermMemoryPatch
         self.timestamp = timestamp
     }
 }
@@ -196,8 +199,9 @@ public enum MemoryConsolidationTrigger {
     }
 
     /// Trigger 2: Explicit bilingual (EN/ZH) user memory / preference / correction intent cues.
+    /// Skips records where the model already applied an inline `*** Begin Patch` to `memory.md` / `preferences.md`.
     public static func matchesExplicitUserCue(_ records: [MemoryTrajectoryRecord]) -> Bool {
-        for record in records {
+        for record in records where !record.appliedLongTermMemoryPatch {
             let prompt = record.userPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !prompt.isEmpty else { continue }
             for cue in chineseCueSubstrings where prompt.contains(cue) {
@@ -217,7 +221,8 @@ public enum MemoryConsolidationTrigger {
     }
 
     /// Trigger 1: General app-agnostic fallback / retry correction pattern:
-    /// (a) `text A` -> clear/retarget (`press cmd+a`/`backspace`/`click`/`hotkey`) -> different `text B` -> successful interaction;
+    /// (a) `text A` -> explicit clear/retarget (`press cmd+a`/`backspace`/`delete`/`esc`/`cmd+f`/`cmd+k`/`cmd+l` or `hotkey`)
+    ///     -> different `text B` -> successful interaction;
     /// (b) failed command (`ok == false`) followed later by a successful substantive recovery action.
     public static func matchesFallbackRetryPattern(_ records: [MemoryTrajectoryRecord]) -> Bool {
         let commands = records.flatMap(\.executedCommands)
@@ -254,7 +259,7 @@ public enum MemoryConsolidationTrigger {
                     sawClearOrRetarget = false
                 }
             } else if lastTextPayload != nil && !sawReplacedText {
-                if tool == "click" || tool == "hotkey"
+                if tool == "hotkey"
                     || (tool == "press" && isClearOrRetargetPress(cmd.rawLine)) {
                     sawClearOrRetarget = true
                 }
@@ -275,13 +280,13 @@ public enum MemoryConsolidationTrigger {
         return false
     }
 
-    /// Trigger 3: Substantive multi-step workflow wrap-up (excluding rapid keyboard bursts,
+    /// Trigger 3: Session-ending substantive multi-step workflow wrap-up (excluding rapid keyboard bursts,
     /// single-step no-ops, and empty / small-talk turns).
     public static func matchesSubstantiveWrapUp(
         _ records: [MemoryTrajectoryRecord],
         isSessionEnding: Bool
     ) -> Bool {
-        _ = isSessionEnding
+        guard isSessionEnding else { return false }
         let hasPrompt = records.contains { !$0.userPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         guard hasPrompt else { return false }
         let hasCompletedRecord = records.contains { !$0.interrupted }
@@ -382,7 +387,7 @@ public actor MemoryConsolidator {
     private let telemetry: TelemetryLogger
     private let explicitEndpointURL: URL?
     private let model: String
-    private let enabled: Bool
+    public nonisolated let isEnabled: Bool
     private let cooldownSeconds: TimeInterval
     private let maxEntriesPerFile: Int
     private let headersProviderOverride: (@Sendable () async throws -> [String: String])?
@@ -413,7 +418,7 @@ public actor MemoryConsolidator {
         self.explicitEndpointURL = endpointURL
         let trimmedModel = model?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.model = (trimmedModel?.isEmpty == false) ? trimmedModel! : config.terraModel
-        self.enabled = enabled
+        self.isEnabled = enabled
         self.cooldownSeconds = max(0, cooldownSeconds)
         self.maxEntriesPerFile = max(1, maxEntriesPerFile)
         self.headersProviderOverride = headersProviderOverride
@@ -437,7 +442,7 @@ public actor MemoryConsolidator {
         records: [MemoryTrajectoryRecord],
         reason: MemoryConsolidationReason
     ) async -> MemoryConsolidationResult {
-        guard enabled else {
+        guard isEnabled else {
             return logAndReturn(MemoryConsolidationResult(reason: reason, skipped: true, skipReason: "disabled"))
         }
         guard !records.isEmpty else {
@@ -458,13 +463,12 @@ public actor MemoryConsolidator {
         isConsolidating = true
         defer { isConsolidating = false }
 
-        let existingMemory = await store.read(.memory)
-        let existingPreferences = await store.read(.preferences)
+        let snapshot = await store.snapshotForConsolidation()
 
         do {
             let request = try await buildPlainTextRequest(
-                existingMemory: existingMemory,
-                existingPreferences: existingPreferences,
+                existingMemory: snapshot.memory,
+                existingPreferences: snapshot.preferences,
                 records: records,
                 reason: reason
             )
@@ -481,31 +485,33 @@ public actor MemoryConsolidator {
                 return logAndReturn(MemoryConsolidationResult(reason: reason, skipped: true, skipReason: "empty_patch"))
             }
 
-            let removedMemory = try await store.removeEntries(matching: patch.memoryRemove, in: .memory)
-            let removedPreferences = try await store.removeEntries(matching: patch.preferencesRemove, in: .preferences)
-
             let sanitizedMemoryAdd = patch.memoryAdd.compactMap(Self.sanitizeCandidate)
             let sanitizedPreferencesAdd = patch.preferencesAdd.compactMap(Self.sanitizeCandidate)
 
-            let addedMemory = try await store.upsertEntries(
-                sanitizedMemoryAdd,
-                in: .memory,
-                maxEntries: maxEntriesPerFile
+            let applied = try await store.applyConsolidationIfGenerationMatches(
+                expectedGeneration: snapshot.generation,
+                memoryRemove: patch.memoryRemove,
+                memoryAdd: sanitizedMemoryAdd,
+                preferencesRemove: patch.preferencesRemove,
+                preferencesAdd: sanitizedPreferencesAdd,
+                maxEntriesPerFile: maxEntriesPerFile
             )
-            let addedPreferences = try await store.upsertEntries(
-                sanitizedPreferencesAdd,
-                in: .preferences,
-                maxEntries: maxEntriesPerFile
-            )
+            guard applied.applied else {
+                return logAndReturn(MemoryConsolidationResult(reason: reason, skipped: true, skipReason: "stale_generation"))
+            }
 
+            let mutated = !applied.addedMemory.isEmpty
+                || !applied.removedMemory.isEmpty
+                || !applied.addedPreferences.isEmpty
+                || !applied.removedPreferences.isEmpty
             let result = MemoryConsolidationResult(
                 reason: reason,
-                addedMemory: addedMemory,
-                removedMemory: removedMemory,
-                addedPreferences: addedPreferences,
-                removedPreferences: removedPreferences,
-                skipped: !(!addedMemory.isEmpty || !removedMemory.isEmpty || !addedPreferences.isEmpty || !removedPreferences.isEmpty),
-                skipReason: (!addedMemory.isEmpty || !removedMemory.isEmpty || !addedPreferences.isEmpty || !removedPreferences.isEmpty) ? nil : "filtered_or_duplicate"
+                addedMemory: applied.addedMemory,
+                removedMemory: applied.removedMemory,
+                addedPreferences: applied.addedPreferences,
+                removedPreferences: applied.removedPreferences,
+                skipped: !mutated,
+                skipReason: mutated ? nil : "filtered_or_duplicate"
             )
             return logAndReturn(result)
         } catch {
@@ -686,34 +692,50 @@ public actor MemoryConsolidator {
 
     // MARK: - Defense-in-Depth Privacy & Hygiene Blacklist
 
-    private nonisolated static let secretMarkers: [String] = [
-        "sk-", "ghp_", "gho_", "github_pat_", "akia", "aiza",
-        "xoxb-", "xoxp-", "bearer ", "-----begin "
-    ]
-
     private nonisolated static let trivialOneOffMessages: Set<String> = [
         "下午好", "晚上好", "早上好", "早安", "晚安", "你好", "您好", "谢谢", "好的", "收到", "嗯", "好的谢谢",
         "ok", "okay", "hi", "hello", "hey", "thanks", "thank you",
         "good morning", "good afternoon", "good evening", "good night", "bye"
     ]
 
-    private nonisolated static let blacklistRegexPatterns: [String] = [
-        // Key-value secrets, passwords, tokens, OTP codes
-        "(?i)\\b(password|passwd|pwd|secret|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|private[_-]?key|otp|verification\\s*code)\\b\\s*[:=]",
-        "(密码|验证码|口令|密钥)\\s*[:：=]?\\s*[A-Za-z0-9_\\-]{4,}",
-        "(?i)\\b(otp|verification\\s*code|passcode)\\b.*\\b\\d{4,8}\\b",
-        // Temporary screen pixel coordinates & geometry
-        "(?i)\\b(move|click|drag|scroll)\\s+\\d{1,4}\\s*,\\s*\\d{1,4}\\b",
-        "(?i)\\b[xy]\\s*[:=]\\s*\\d{1,4}\\b.*\\b[xy]\\s*[:=]\\s*\\d{1,4}\\b",
-        "\\(\\s*\\d{2,4}\\s*,\\s*\\d{2,4}\\s*\\)",
-        "(?i)\\b\\d{2,4}\\s*x\\s*\\d{2,4}\\s*px\\b",
-        "(像素|坐标)[^\\n]{0,16}\\d{2,4}",
-        // Transient scores / counters
-        "(?i)\\b(high\\s*score|best\\s*score|current\\s*score|score\\s*[:=]\\s*\\d+)\\b",
-        "(最高分|当前得分|得分)\\s*[:：]?\\s*\\d+"
+    private nonisolated static let secretQueryParamNames: Set<String> = [
+        "token", "access_token", "refresh_token", "id_token", "auth_token", "auth",
+        "key", "apikey", "api_key", "api-key", "secret", "sig", "signature",
+        "password", "passwd", "pwd", "passcode", "session", "sas", "code"
     ]
 
-    /// Deterministic local privacy & hygiene filter rejecting secrets, OTPs, pixel coordinates,
+    private nonisolated static let compiledBlacklistRegexes: [NSRegularExpression] = {
+        let patterns: [String] = [
+            // Anchored provider secrets & credentials (avoids false positives on words like task-based, disk-space, Slovakia)
+            "(?<![A-Za-z0-9])sk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{16,}",
+            "(?<![A-Za-z0-9])(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}",
+            "(?<![A-Za-z0-9])github_pat_[A-Za-z0-9_]{20,}",
+            "(?<![A-Za-z0-9])AKIA[0-9A-Z]{16}(?![A-Za-z0-9])",
+            "(?<![A-Za-z0-9])AIza[0-9A-Za-z_-]{20,}",
+            "(?<![A-Za-z0-9])xox[baprs]-[A-Za-z0-9-]{10,}",
+            "(?i)(?<![A-Za-z0-9])bearer\\s+[A-Za-z0-9._~+/=-]{12,}",
+            "(?i)-----begin\\s+[a-z0-9 ]+-----",
+            // 3-segment JWT tokens
+            "(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{6,}\\.[A-Za-z0-9_-]{6,}\\.[A-Za-z0-9_-]{6,}",
+            // Key-value & natural-language secrets, passwords, tokens, OTP codes (EN & ZH)
+            "(?i)\\b(password|passwd|pwd|passcode|pin\\s*code|secret|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|private[_-]?key|otp|verification\\s*code)\\b\\s*(?:[:=]|is\\b|are\\b)\\s*\\S+",
+            "(密码|验证码|口令|密钥)\\s*(?:[:：=]|是|为|是：|为：)?\\s*[A-Za-z0-9_\\-!@#$%^&*]{4,}",
+            "(?i)\\b(otp|verification\\s*code|passcode)\\b.*\\b\\d{4,8}\\b",
+            // Temporary screen pixel coordinates & geometry
+            "(?i)\\b(move|click|drag|scroll)\\s+(?:to\\s+|at\\s+)?\\d{1,4}\\s*,\\s*\\d{1,4}\\b",
+            "(?i)\\bat\\s+\\d{2,4}\\s*,\\s*\\d{2,4}\\b",
+            "(?i)\\b[xy]\\s*[:=]\\s*\\d{1,4}\\b.*\\b[xy]\\s*[:=]\\s*\\d{1,4}\\b",
+            "\\(\\s*\\d{2,4}\\s*,\\s*\\d{2,4}\\s*\\)",
+            "(?i)\\b\\d{2,4}\\s*x\\s*\\d{2,4}\\s*px\\b",
+            "(像素|坐标)[^\\n]{0,16}\\d{2,4}",
+            // Transient scores / counters
+            "(?i)\\b(high\\s*score|best\\s*score|current\\s*score|score\\s*[:=]\\s*\\d+)\\b",
+            "(最高分|当前得分|得分)\\s*[:：]?\\s*\\d+"
+        ]
+        return patterns.compactMap { try? NSRegularExpression(pattern: $0) }
+    }()
+
+    /// Deterministic local privacy & hygiene filter rejecting secrets, JWTs, OTPs, pixel coordinates,
     /// transient scores, and one-off greeting/message bodies before disk persistence.
     public nonisolated static func sanitizeCandidate(_ raw: String) -> String? {
         let cleaned = VFSMemoryStore.normalizeBulletEntry(raw)
@@ -725,33 +747,98 @@ public actor MemoryConsolidator {
             return nil
         }
 
-        for marker in secretMarkers where lower.contains(marker) {
-            return nil
-        }
-
-        // Reject high-entropy token-like blobs (>= 32 contiguous alphanumerics containing both letters & digits),
-        // while allowing ordinary URLs / file paths.
-        if !lower.contains("http://") && !lower.contains("https://") && !lower.contains("/") {
-            for token in cleaned.split(whereSeparator: { $0.isWhitespace }) {
-                let s = String(token).trimmingCharacters(in: CharacterSet(charactersIn: "\"'`,.;:()[]{}"))
-                if s.count >= 32,
-                   s.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_" || $0 == "-") }),
-                   s.contains(where: \.isLetter),
-                   s.contains(where: \.isNumber) {
-                    return nil
-                }
-            }
-        }
-
         let range = NSRange(cleaned.startIndex..., in: cleaned)
-        for pattern in blacklistRegexPatterns {
-            if let regex = try? NSRegularExpression(pattern: pattern),
-               regex.firstMatch(in: cleaned, options: [], range: range) != nil {
+        for regex in compiledBlacklistRegexes {
+            if regex.firstMatch(in: cleaned, options: [], range: range) != nil {
                 return nil
             }
         }
 
+        if containsSuspiciousTokenOrSecretQueryParam(in: cleaned) {
+            return nil
+        }
+
         return cleaned
+    }
+
+    private nonisolated static func containsSuspiciousTokenOrSecretQueryParam(in text: String) -> Bool {
+        let trimSet = CharacterSet(charactersIn: "\"'`,.;:()[]{}<>")
+        for rawToken in text.split(whereSeparator: { $0.isWhitespace }) {
+            let token = String(rawToken).trimmingCharacters(in: trimSet)
+            guard !token.isEmpty else { continue }
+            let lowerToken = token.lowercased()
+
+            if lowerToken.hasPrefix("http://") || lowerToken.hasPrefix("https://") {
+                if let components = URLComponents(string: token) {
+                    if let queryItems = components.queryItems {
+                        for item in queryItems {
+                            let name = item.name.lowercased()
+                            let value = item.value ?? ""
+                            if secretQueryParamNames.contains(name) && value.count >= 8 {
+                                return true
+                            }
+                            if isHighEntropyTokenBlob(value) {
+                                return true
+                            }
+                        }
+                    }
+                    if let fragment = components.fragment, !fragment.isEmpty {
+                        for pair in fragment.split(separator: "&") {
+                            let parts = pair.split(separator: "=", maxSplits: 1).map(String.init)
+                            if parts.count == 2 {
+                                if secretQueryParamNames.contains(parts[0].lowercased()) && parts[1].count >= 8 {
+                                    return true
+                                }
+                                if isHighEntropyTokenBlob(parts[1]) {
+                                    return true
+                                }
+                            } else if isHighEntropyTokenBlob(String(pair)) {
+                                return true
+                            }
+                        }
+                    }
+                    for segment in components.path.split(separator: "/") {
+                        if isHighEntropyTokenBlob(String(segment)) {
+                            return true
+                        }
+                    }
+                }
+                continue
+            }
+
+            if token.contains("/") {
+                for segment in token.split(separator: "/") {
+                    let cleanSeg = String(segment).trimmingCharacters(in: trimSet)
+                    if isHighEntropyTokenBlob(cleanSeg) {
+                        return true
+                    }
+                }
+                continue
+            }
+
+            for piece in token.split(separator: "=") {
+                let cleanPiece = String(piece).trimmingCharacters(in: trimSet)
+                if isHighEntropyTokenBlob(cleanPiece) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private nonisolated static func isHighEntropyTokenBlob(_ value: String) -> Bool {
+        guard value.count >= 32,
+              value.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_" || $0 == "-") }),
+              value.contains(where: \.isLetter),
+              value.contains(where: \.isNumber) else {
+            return false
+        }
+        if value.contains("-") {
+            let maxRun = value.split(separator: "-").map(\.count).max() ?? 0
+            let digitCount = value.filter(\.isNumber).count
+            return maxRun >= 20 || digitCount >= 6
+        }
+        return true
     }
 
     private func logAndReturn(_ result: MemoryConsolidationResult) -> MemoryConsolidationResult {

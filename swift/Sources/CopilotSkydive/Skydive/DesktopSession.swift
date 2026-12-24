@@ -253,7 +253,11 @@ public final class DesktopSession {
     private var activeTurnUserPrompt: String = ""
     private var activeTurnFrontmostApps: [String] = []
     private var activeTurnExecutedMemoryCommands: [MemoryExecutedCommand] = []
+    private var activeTurnAppliedLongTermMemoryPatch = false
     private var memoryConsolidationTask: Task<Void, Never>?
+    private var memoryConsolidationTaskID: UInt64 = 0
+    private var consolidationRetryCount: Int = 0
+    private nonisolated static let maxConsolidationRetries: Int = 3
     private var pendingVFSPatchTasks: [UUID: Task<Void, Never>] = [:]
     internal var lastObservedDisplayTopology: [DisplayTopologyEntry]?
     private var cursorSpeedCancellable: AnyCancellable?
@@ -600,6 +604,19 @@ public final class DesktopSession {
         state.onMemoryStoreMutated = { [weak self] notices in
             self?.queueMemoryUpdateNotices(notices)
         }
+        state.onMemoryCleared = { [weak self] in
+            self?.cancelMemoryConsolidation(clearBufferedTrajectories: true)
+        }
+    }
+
+    internal func cancelMemoryConsolidation(clearBufferedTrajectories: Bool) {
+        memoryConsolidationTaskID &+= 1
+        memoryConsolidationTask?.cancel()
+        memoryConsolidationTask = nil
+        consolidationRetryCount = 0
+        if clearBufferedTrajectories {
+            unconsolidatedTrajectories.removeAll()
+        }
     }
 
     /// Queues concise single-line notices for the very next Tier-2 turn header (append-only, 0% Tier-1 cache bust).
@@ -927,7 +944,7 @@ public final class DesktopSession {
         }
     }
 
-    public func stopVoiceSession() {
+    public func stopVoiceSession(triggerConsolidation: Bool = true) {
         _ = voiceForwardingGate.disableAndAdvance()
         audio.stop()
         audioMeterDispatchGate.reset()
@@ -943,12 +960,16 @@ public final class DesktopSession {
             await transport.stopVoiceTranscription()
         }
         clearDesktopInkTexts()
-        if !hasActiveTurn {
+        if hasActiveTurn {
+            recordActiveTurnTrajectoryIfNonEmpty(interrupted: true)
+        } else {
             state.phase = .idle
             state.statusText = "就绪 · \(config.voiceHotkeyDisplayLabel) 唤醒"
         }
         telemetry.logEvent("voice_session_stopped", fields: [:])
-        scheduleMemoryConsolidationIfNeeded(isSessionEnding: true)
+        if triggerConsolidation {
+            scheduleMemoryConsolidationIfNeeded(isSessionEnding: true)
+        }
     }
 
     public func prewarmAuth() async {
@@ -1042,6 +1063,7 @@ public final class DesktopSession {
         activeTurnUserPrompt = trimmed
         activeTurnFrontmostApps = targetApp.name.isEmpty ? [] : [targetApp.name]
         activeTurnExecutedMemoryCommands.removeAll()
+        activeTurnAppliedLongTermMemoryPatch = false
 
         telemetry.newTurn(source: source, prompt: trimmed, frontmostApp: targetApp.name)
         telemetry.logUserInput(source: source, text: trimmed, isFinal: true)
@@ -1099,12 +1121,11 @@ public final class DesktopSession {
         lastInterruptedActionSummary = nil
         currentTurnInputSource = nil
         pendingMemoryUpdateNotices.removeAll()
-        unconsolidatedTrajectories.removeAll()
         activeTurnUserPrompt = ""
         activeTurnFrontmostApps.removeAll()
         activeTurnExecutedMemoryCommands.removeAll()
-        memoryConsolidationTask?.cancel()
-        memoryConsolidationTask = nil
+        activeTurnAppliedLongTermMemoryPatch = false
+        cancelMemoryConsolidation(clearBufferedTrajectories: true)
         lastCapturedGeometry = nil
         lastFullScreenGeometry = nil
         await realtime.resetConversation(rotateCacheKey: false)
@@ -1113,9 +1134,8 @@ public final class DesktopSession {
 
     public func shutdown() {
         interrupt()
-        stopVoiceSession()
-        memoryConsolidationTask?.cancel()
-        memoryConsolidationTask = nil
+        stopVoiceSession(triggerConsolidation: false)
+        cancelMemoryConsolidation(clearBufferedTrajectories: false)
         let transport = realtime
         Task { await transport.disconnect() }
     }
@@ -1182,6 +1202,9 @@ public final class DesktopSession {
     @discardableResult
     private func interruptActiveTurnSilently() -> Bool {
         let wasActive = hasActiveTurn
+        if wasActive {
+            recordActiveTurnTrajectoryIfNonEmpty(interrupted: true)
+        }
         let invalidatedPrewarmedFrame = handleInterruptedExternalActionsIfNeeded()
         activeTurnTask?.cancel()
         activeTurnTask = nil
@@ -1573,6 +1596,9 @@ public final class DesktopSession {
                 await self.refreshMemoryStateFromStore()
                 self.telemetry.logEvent("vfs_patch_applied", fields: ["summary": summary.description])
                 guard epoch == self.turnEpoch else { return }
+                if summary.mutatedLongTermMemory {
+                    self.activeTurnAppliedLongTermMemoryPatch = true
+                }
                 self.replyState.patchSummaries.append(summary.description)
                 self.replyState.confirmedSummaries.append(summary.description)
             } catch {
@@ -2192,7 +2218,8 @@ public final class DesktopSession {
             userPrompt: prompt,
             frontmostApps: activeTurnFrontmostApps,
             executedCommands: activeTurnExecutedMemoryCommands,
-            interrupted: interrupted
+            interrupted: interrupted,
+            appliedLongTermMemoryPatch: activeTurnAppliedLongTermMemoryPatch
         )
         unconsolidatedTrajectories.append(record)
         if unconsolidatedTrajectories.count > 12 {
@@ -2201,10 +2228,20 @@ public final class DesktopSession {
         activeTurnUserPrompt = ""
         activeTurnFrontmostApps.removeAll()
         activeTurnExecutedMemoryCommands.removeAll()
+        activeTurnAppliedLongTermMemoryPatch = false
+    }
+
+    private static func isRetryableConsolidationSkipReason(_ skipReason: String?) -> Bool {
+        guard let skipReason else { return false }
+        if skipReason == "cooldown" || skipReason == "in_flight" || skipReason == "error" || skipReason == "http_429" {
+            return true
+        }
+        return skipReason.hasPrefix("http_5")
     }
 
     @discardableResult
     internal func scheduleMemoryConsolidationIfNeeded(isSessionEnding: Bool) -> Task<Void, Never>? {
+        guard memoryConsolidator.isEnabled else { return nil }
         guard !unconsolidatedTrajectories.isEmpty else { return nil }
         guard let reason = MemoryConsolidationTrigger.evaluate(
             records: unconsolidatedTrajectories,
@@ -2217,19 +2254,32 @@ public final class DesktopSession {
         }
         let batch = unconsolidatedTrajectories
         unconsolidatedTrajectories.removeAll()
+        memoryConsolidationTaskID &+= 1
+        let taskID = memoryConsolidationTaskID
         let consolidator = memoryConsolidator
         let task = Task(priority: .utility) { [weak self] in
             let result = await consolidator.consolidate(records: batch, reason: reason)
             await MainActor.run { [weak self] in
-                guard let self else { return }
+                guard let self, self.memoryConsolidationTaskID == taskID, !Task.isCancelled else { return }
                 self.memoryConsolidationTask = nil
-                if result.skipped && (result.skipReason == "cooldown" || result.skipReason == "in_flight") {
-                    self.unconsolidatedTrajectories.insert(contentsOf: batch, at: 0)
-                    if self.unconsolidatedTrajectories.count > 12 {
-                        self.unconsolidatedTrajectories = Array(self.unconsolidatedTrajectories.suffix(12))
+
+                if result.skipped && Self.isRetryableConsolidationSkipReason(result.skipReason) {
+                    let isCooldownOrInFlight = (result.skipReason == "cooldown" || result.skipReason == "in_flight")
+                    if isCooldownOrInFlight || self.consolidationRetryCount < Self.maxConsolidationRetries {
+                        if !isCooldownOrInFlight {
+                            self.consolidationRetryCount += 1
+                        }
+                        self.unconsolidatedTrajectories.insert(contentsOf: batch, at: 0)
+                        if self.unconsolidatedTrajectories.count > 12 {
+                            self.unconsolidatedTrajectories = Array(self.unconsolidatedTrajectories.suffix(12))
+                        }
+                    } else {
+                        self.consolidationRetryCount = 0
                     }
                     return
                 }
+
+                self.consolidationRetryCount = 0
                 if result.didMutate {
                     self.queueMemoryUpdateNotices(result.noticeLines)
                     Task { @MainActor [weak self] in
@@ -2237,7 +2287,7 @@ public final class DesktopSession {
                     }
                 }
                 if !self.unconsolidatedTrajectories.isEmpty,
-                   !(result.skipped && (result.skipReason == "error" || result.skipReason == "disabled")) {
+                   !(result.skipped && result.skipReason == "disabled") {
                     self.scheduleMemoryConsolidationIfNeeded(isSessionEnding: false)
                 }
             }
@@ -2247,6 +2297,9 @@ public final class DesktopSession {
     }
 
     private func failActiveTurn(_ message: String) {
+        if hasActiveTurn {
+            recordActiveTurnTrajectoryIfNonEmpty(interrupted: true)
+        }
         hasActiveTurn = false
         responseInFlight = false
         activeTurnExecutedExternalAction = false

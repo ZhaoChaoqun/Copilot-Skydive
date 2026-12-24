@@ -20,6 +20,7 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
     private let config: EnvConfig
     private let telemetry: TelemetryLogger
     private let baseReasoningEffort: TerraReasoningEffort
+    private let userCustomInstructions: String?
     private var frozenMemorySnapshot: String?
     private let memorySnapshotLoader: (@Sendable () -> String?)?
     private var lastSyncedPictureWidth: Int?
@@ -91,6 +92,7 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
         telemetry: TelemetryLogger = .shared,
         vfsMemory: VFSMemoryStore? = nil,
         memorySnapshot: String? = nil,
+        userCustomInstructions: String? = nil,
         transcriptionClient: (any AzureTranscriptionTransport)? = nil,
         responsesClient: TerraResponsesClient? = nil
     ) {
@@ -98,6 +100,7 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
         self.config = config
         self.telemetry = telemetry
         self.baseReasoningEffort = config.terraReasoningEffort
+        self.userCustomInstructions = userCustomInstructions
 
         let resolvedLoader: (@Sendable () -> String?)?
         let resolvedSnapshot: String?
@@ -147,15 +150,16 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
                 model: config.terraModel,
                 instructions: Self.makeSystemInstructions(
                     config: config,
+                    userCustomInstructions: userCustomInstructions,
                     memorySnapshot: resolvedSnapshot
                 ),
+                userCustomInstructions: userCustomInstructions,
                 reasoningEffort: config.terraReasoningEffort,
                 maxRetainedScreenshots: config.terraMaxRetainedScreenshots,
                 imageWatermarkThreshold: config.terraImageWatermarkThreshold,
                 imageWatermarkRetainCount: config.terraImageWatermarkRetainCount,
                 defaultImageDetail: config.terraImageDetail,
                 telemetry: telemetry,
-                vfsMemory: vfsMemory,
                 memorySnapshot: resolvedSnapshot
             )
         }
@@ -172,6 +176,7 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
         pictureWidth: Int? = nil,
         pictureHeight: Int? = nil,
         displayPointsPerPixel: Double = 1.0,
+        userCustomInstructions: String? = nil,
         memorySnapshot: String? = nil
     ) -> String {
         let resolvedWidth = max(320, pictureWidth ?? config.captureMaxWidth)
@@ -184,13 +189,16 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
                 customParts.append("Current frontmost app: \(appName).")
             }
         }
+        if let extra = userCustomInstructions?.trimmingCharacters(in: .whitespacesAndNewlines), !extra.isEmpty {
+            customParts.append(extra)
+        }
         return SkydiveSystemPrompt.buildSessionPrompt(
             config: SkydiveSystemPrompt.SessionConfiguration(
                 cursorSpeedPreset: cursorSpeedPreset,
                 displayPointsPerPixel: displayPointsPerPixel,
                 pictureWidth: resolvedWidth,
                 pictureHeight: resolvedHeight,
-                userCustomInstructions: customParts.isEmpty ? nil : customParts.joined(separator: " "),
+                userCustomInstructions: customParts.isEmpty ? nil : customParts.joined(separator: "\n"),
                 memorySnapshot: memorySnapshot
             )
         )
@@ -203,7 +211,7 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
         pictureWidth: Int,
         pictureHeight: Int,
         displayPointsPerPixel: Double,
-        cursorSpeedPreset: CursorSpeedPreset = CursorSpeedPreset.loadSaved()
+        cursorSpeedPreset: CursorSpeedPreset
     ) async -> Int? {
         lastSyncedPictureWidth = pictureWidth
         lastSyncedPictureHeight = pictureHeight
@@ -215,6 +223,7 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
             pictureWidth: pictureWidth,
             pictureHeight: pictureHeight,
             displayPointsPerPixel: displayPointsPerPixel,
+            userCustomInstructions: userCustomInstructions,
             memorySnapshot: frozenMemorySnapshot
         )
         await responsesClient.setInstructions(updated)
@@ -441,11 +450,11 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
         }
     }
 
-    public func resetConversation(rotateCacheKey: Bool = false) async {
+    public func resetConversation(rotateCacheKey: Bool) async {
         partialTranscriptBuffer = ""
         await responsesClient.setReasoningEffort(baseReasoningEffort)
-        await responsesClient.resetConversation(rotateCacheKey: rotateCacheKey)
         if let loader = memorySnapshotLoader {
+            await responsesClient.resetConversationPreservingInstructions(rotateCacheKey: rotateCacheKey)
             let refreshed = loader()
             frozenMemorySnapshot = refreshed
             let updated = Self.makeSystemInstructions(
@@ -454,9 +463,12 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
                 pictureWidth: lastSyncedPictureWidth,
                 pictureHeight: lastSyncedPictureHeight,
                 displayPointsPerPixel: lastSyncedPointsPerPixel ?? 1.0,
+                userCustomInstructions: userCustomInstructions,
                 memorySnapshot: refreshed
             )
             await responsesClient.setInstructions(updated)
+        } else {
+            await responsesClient.resetConversation(rotateCacheKey: rotateCacheKey)
         }
     }
 

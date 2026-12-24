@@ -90,6 +90,7 @@ public actor VFSMemoryStore {
 
     public nonisolated let rootDirectory: URL
     public nonisolated let legacyFallbackDirectory: URL?
+    private var mutationGeneration: UInt64 = 0
 
     public init(rootDirectory: URL? = nil, legacyFallbackDirectory: URL? = nil) {
         let resolvedRoot = (rootDirectory ?? Self.defaultRootDirectory).standardizedFileURL
@@ -101,6 +102,77 @@ public actor VFSMemoryStore {
         } else {
             self.legacyFallbackDirectory = nil
         }
+    }
+
+    /// Monotonic counter incremented on every persisted mutation; guards against stale async writes.
+    public func currentGeneration() -> UInt64 {
+        mutationGeneration
+    }
+
+    /// Atomically reads `memory.md`, `preferences.md`, and the current `mutationGeneration` in one actor turn.
+    public func snapshotForConsolidation() -> (memory: String, preferences: String, generation: UInt64) {
+        (read(.memory), read(.preferences), mutationGeneration)
+    }
+
+    /// Atomically reads, transforms, and persists `file` inside the actor.
+    /// When `expectedGeneration` is non-nil and mismatches `mutationGeneration`, aborts without writing.
+    @discardableResult
+    public func transform(
+        _ file: VFSVirtualFile,
+        expectedGeneration: UInt64? = nil,
+        _ body: @Sendable (String) throws -> String
+    ) throws -> (applied: Bool, before: String, after: String, generation: UInt64) {
+        let before = read(file)
+        if let expectedGeneration, expectedGeneration != mutationGeneration {
+            return (false, before, before, mutationGeneration)
+        }
+        let after = try body(before)
+        if after != before {
+            try write(file, content: after)
+        }
+        return (true, before, after, mutationGeneration)
+    }
+
+    public struct ConsolidationApplyResult: Equatable, Sendable {
+        public let applied: Bool
+        public let addedMemory: [String]
+        public let removedMemory: [String]
+        public let addedPreferences: [String]
+        public let removedPreferences: [String]
+        public let generation: UInt64
+    }
+
+    /// Atomically applies background consolidation deltas only if `mutationGeneration` still equals `expectedGeneration`.
+    public func applyConsolidationIfGenerationMatches(
+        expectedGeneration: UInt64,
+        memoryRemove: [String],
+        memoryAdd: [String],
+        preferencesRemove: [String],
+        preferencesAdd: [String],
+        maxEntriesPerFile: Int = VFSMemoryStore.defaultMaxEntriesPerFile
+    ) throws -> ConsolidationApplyResult {
+        guard mutationGeneration == expectedGeneration else {
+            return ConsolidationApplyResult(
+                applied: false,
+                addedMemory: [],
+                removedMemory: [],
+                addedPreferences: [],
+                removedPreferences: [],
+                generation: mutationGeneration
+            )
+        }
+        let removedMemory = try removeEntries(matching: memoryRemove, in: .memory)
+        let removedPreferences = try removeEntries(matching: preferencesRemove, in: .preferences)
+        let addedMemory = try upsertEntries(memoryAdd, in: .memory, maxEntries: maxEntriesPerFile)
+        let addedPreferences = try upsertEntries(preferencesAdd, in: .preferences, maxEntries: maxEntriesPerFile)
+        return ConsolidationApplyResult(
+            applied: true,
+            addedMemory: addedMemory,
+            removedMemory: removedMemory,
+            addedPreferences: addedPreferences,
+            removedPreferences: removedPreferences,
+            generation: mutationGeneration
+        )
     }
 
     public func read(_ file: VFSVirtualFile) -> String {
@@ -225,7 +297,24 @@ public actor VFSMemoryStore {
         return removed
     }
 
-    /// Removes entries matching normalized keys (or substantial substring match) from `file`.
+    /// Deletes the first entry matching `entry` by exact normalized key and persists atomically.
+    @discardableResult
+    public func deleteEntry(matching entry: String, in file: VFSVirtualFile) throws -> String? {
+        let targetKey = Self.normalizedComparisonKey(entry)
+        guard !targetKey.isEmpty else { return nil }
+        let existingRaw = read(file)
+        var entries = Self.parseEntries(from: existingRaw)
+        guard let idx = entries.firstIndex(where: { Self.normalizedComparisonKey($0) == targetKey }) else {
+            return nil
+        }
+        let removed = entries.remove(at: idx)
+        let formatted = Self.formatEntries(entries, preservingHeadingsFrom: existingRaw)
+        try write(file, content: formatted)
+        return removed
+    }
+
+    /// Removes entries matching normalized keys (exact match first; conservative substring fallback
+    /// only when both strings have length >= 8 and the shorter covers at least 50% of the longer).
     /// Returns the actually removed entry texts.
     @discardableResult
     public func removeEntries(matching queries: [String], in file: VFSVirtualFile) throws -> [String] {
@@ -246,7 +335,11 @@ public actor VFSMemoryStore {
                 if key == query {
                     return true
                 }
-                return query.count >= 8 && (key.contains(query) || query.contains(key))
+                guard query.count >= 8, key.count >= 8 else { return false }
+                guard key.contains(query) || query.contains(key) else { return false }
+                let shorter = min(query.count, key.count)
+                let longer = max(query.count, key.count)
+                return shorter * 2 >= longer
             }
             if matched {
                 removed.append(entry)
@@ -526,5 +619,6 @@ public actor VFSMemoryStore {
             throw VFSError.ioFailure(file: file, message: "Atomic rename failed: \(String(cString: strerror(errno)))")
         }
         renamed = true
+        mutationGeneration &+= 1
     }
 }
