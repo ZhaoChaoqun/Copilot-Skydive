@@ -190,6 +190,7 @@ public struct NarrationCapsuleAppearance: Equatable, Sendable {
 private final class NarrationCapsuleViewModel: ObservableObject {
     @Published var text: String = ""
     @Published var isVisible: Bool = false
+    @Published var isStreaming: Bool = false
     @Published var generation: UInt64 = 0
     @Published var activeExitKind: NarrationExitKind? = nil
     @Published var activeExitStartTime: TimeInterval? = nil
@@ -205,6 +206,11 @@ private final class NarrationCapsuleViewModel: ObservableObject {
         let nextText = machine.visibleText ?? ""
         if text != nextText { text = nextText }
         if isVisible != machine.isVisible { isVisible = machine.isVisible }
+        let nextStreaming: Bool = {
+            if case .streaming = machine.phase { return true }
+            return false
+        }()
+        if isStreaming != nextStreaming { isStreaming = nextStreaming }
         if generation != machine.generation { generation = machine.generation }
 
         let nextKind = machine.activeExit?.kind
@@ -280,6 +286,7 @@ private struct NarrationCapsuleRootView: View {
                         horizontalPadding: NarrationCapsuleLayout.horizontalPadding,
                         verticalPadding: NarrationCapsuleLayout.verticalPadding,
                         multilineAlignment: .center,
+                        isStreaming: model.isStreaming,
                         wipeExitStartTime: wipeExitStartTime,
                         timing: model.policy.inkTiming
                     )

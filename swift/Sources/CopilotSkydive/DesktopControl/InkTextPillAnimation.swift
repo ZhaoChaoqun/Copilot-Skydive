@@ -89,6 +89,66 @@ public struct InkTextPillTiming: Equatable, Sendable {
     }
 
     /// Evaluates the exact animation snapshot at `elapsed` seconds since pill appearance.
+    /// When `isStreaming == true`, the pill overlaps the 265ms entrance choreography with incoming SSE
+    /// generation and holds smoothly inside `.streaming` (with the trailing white dot alive) until
+    /// finalized (`isStreaming == false`), never detaching the metaball prematurely mid-line.
+    public func evaluate(
+        elapsed rawElapsed: Double,
+        characterCount rawCount: Int,
+        isStreaming: Bool
+    ) -> InkTextPillFrameState {
+        let t = max(0.0, rawElapsed)
+        if !isStreaming {
+            return evaluate(elapsed: t, characterCount: rawCount)
+        }
+        if t < miniPillEnd {
+            return evaluate(elapsed: t, characterCount: max(1, rawCount))
+        }
+        if rawCount <= 0 {
+            return InkTextPillFrameState(
+                phase: .streaming,
+                isAnimating: true,
+                revealedCharProgress: 0,
+                revealedCharCount: 0,
+                ringAppearOpacity: 1,
+                ringAppearBlur: 0,
+                ringScale: 1,
+                ringInnerWhiteRatio: 0,
+                pillMorphProgress: 1,
+                textOpacity: 0,
+                metaballDetachProgress: 0,
+                trailingWhiteDotRatio: 1,
+                detachedDotVisible: true,
+                detachedDotOpacity: 1,
+                detachedDotScale: 1,
+                detachedDotBlur: 0
+            )
+        }
+        let tStreamEnd = streamEnd(characterCount: rawCount)
+        if t >= tStreamEnd {
+            return InkTextPillFrameState(
+                phase: .streaming,
+                isAnimating: true,
+                revealedCharProgress: Double(rawCount),
+                revealedCharCount: rawCount,
+                ringAppearOpacity: 1,
+                ringAppearBlur: 0,
+                ringScale: 1,
+                ringInnerWhiteRatio: 0,
+                pillMorphProgress: 1,
+                textOpacity: 1,
+                metaballDetachProgress: 0,
+                trailingWhiteDotRatio: 1,
+                detachedDotVisible: true,
+                detachedDotOpacity: 1,
+                detachedDotScale: 1,
+                detachedDotBlur: 0
+            )
+        }
+        return evaluate(elapsed: t, characterCount: rawCount)
+    }
+
+    /// Evaluates the exact animation snapshot at `elapsed` seconds since pill appearance.
     public func evaluate(elapsed rawElapsed: Double, characterCount rawCount: Int) -> InkTextPillFrameState {
         let count = max(1, rawCount)
         let t = max(0.0, rawElapsed)
@@ -272,6 +332,26 @@ public struct InkTextPillTiming: Equatable, Sendable {
     public func evaluateWipeExit(elapsed rawElapsed: Double) -> CGFloat {
         let p = clamp01(rawElapsed / wipeExitDuration)
         return CGFloat(easeInOutQuad(p))
+    }
+
+    /// Evaluates a clean fade-out snapshot when a streaming `ink text1` pill is cancelled/erased
+    /// before finalization (especially while still inside its `<265ms` entrance choreography),
+    /// preserving the frozen entrance/streaming frame without snapping to `.settled` or flashing full text.
+    public func evaluateStreamingCancelExit(
+        exitElapsed rawExitElapsed: Double,
+        streamElapsedAtCancel: Double,
+        characterCount rawCount: Int
+    ) -> (frame: InkTextPillFrameState, opacity: Double, scale: CGFloat) {
+        let p = clamp01(rawExitElapsed / wipeExitDuration)
+        let eased = easeOutQuad(p)
+        let opacity = max(0.0, 1.0 - eased)
+        let scale = CGFloat(1.0 - 0.12 * eased)
+        let frozenFrame = evaluate(
+            elapsed: max(0.0, streamElapsedAtCancel),
+            characterCount: rawCount,
+            isStreaming: true
+        )
+        return (frame: frozenFrame, opacity: opacity, scale: scale)
     }
 
     private func clamp01(_ x: Double) -> Double {
@@ -709,12 +789,28 @@ internal struct InkTextPrefixMetrics: Equatable {
 }
 
 /// Snapshot of a recently removed floating label so `InkOverlayCanvasView` can play
-/// the exact 67ms left-to-right clip-mask wipe exit while `AppState.floatingLabels` updates synchronously.
+/// the exact 67ms left-to-right clip-mask wipe exit (or clean fade-out for early-cancelled streaming pills)
+/// while `AppState.floatingLabels` updates synchronously.
 internal struct ExitingFloatingLabel: Identifiable, Equatable {
     let id: String
     let label: FloatingLabel
     let exitStartTime: TimeInterval
     let wipeDuration: Double
+    let streamElapsedAtCancel: Double?
+
+    init(
+        id: String,
+        label: FloatingLabel,
+        exitStartTime: TimeInterval,
+        wipeDuration: Double,
+        streamElapsedAtCancel: Double? = nil
+    ) {
+        self.id = id
+        self.label = label
+        self.exitStartTime = exitStartTime
+        self.wipeDuration = wipeDuration
+        self.streamElapsedAtCancel = streamElapsedAtCancel
+    }
 }
 
 /// Left-to-right clip-mask wipe modifier matching original ChatGPT Skydive's crisp ~67ms clear sweep.
@@ -789,7 +885,9 @@ internal struct InkTextPillAnimatedView: View {
     let horizontalPadding: CGFloat
     let verticalPadding: CGFloat
     let multilineAlignment: TextAlignment
+    let isStreaming: Bool
     let wipeExitStartTime: TimeInterval?
+    let streamElapsedAtCancel: Double?
     let timing: InkTextPillTiming
 
     @State private var animationStartTime: TimeInterval?
@@ -810,7 +908,9 @@ internal struct InkTextPillAnimatedView: View {
         horizontalPadding: CGFloat,
         verticalPadding: CGFloat,
         multilineAlignment: TextAlignment,
+        isStreaming: Bool = false,
         wipeExitStartTime: TimeInterval? = nil,
+        streamElapsedAtCancel: Double? = nil,
         timing: InkTextPillTiming = .default
     ) {
         self.text = text
@@ -826,7 +926,9 @@ internal struct InkTextPillAnimatedView: View {
         self.horizontalPadding = horizontalPadding
         self.verticalPadding = verticalPadding
         self.multilineAlignment = multilineAlignment
+        self.isStreaming = isStreaming
         self.wipeExitStartTime = wipeExitStartTime
+        self.streamElapsedAtCancel = streamElapsedAtCancel
         self.timing = timing
         _metrics = State(initialValue: InkTextPrefixMetrics.measure(
             text: text,
@@ -841,13 +943,15 @@ internal struct InkTextPillAnimatedView: View {
         if wipeExitStartTime != nil {
             return true
         }
-        return animationStartTime != nil && !hasSettled
+        return animationStartTime != nil && (!hasSettled || isStreaming)
     }
 
     var body: some View {
-        // Settled layout blueprint: keeps NSHostingView.fittingSize & hit-testing bounds 100% stable at fit-content width
+        // Settled layout blueprint: keeps NSHostingView.fittingSize & hit-testing bounds 100% stable at fit-content width.
+        // Uses a single-space placeholder while empty during colon-triggered streaming entrance so single-line height stays valid.
+        let blueprintText = text.isEmpty ? " " : text
         let settledContent = FitContentMaxWidthLayout(maxWidth: maxTextWidth) {
-            SFSymbolRichText.renderText(text)
+            SFSymbolRichText.renderText(blueprintText)
                 .font(font)
                 .foregroundStyle(textColor)
                 .lineLimit(nil)
@@ -859,20 +963,49 @@ internal struct InkTextPillAnimatedView: View {
 
         TimelineView(.animation(paused: !shouldRunTimeline)) { timeline in
             let now = timeline.date.timeIntervalSinceReferenceDate
-            let charCount = max(1, metrics.characters.count)
+            let actualCharCount = metrics.characters.count
+            let charCount = max(1, actualCharCount)
+            let streamingCancelExit: (frame: InkTextPillFrameState, opacity: Double, scale: CGFloat)? = {
+                guard let exitStart = wipeExitStartTime else { return nil }
+                let mountedElapsed = animationStartTime.map { max(0.0, exitStart - $0) }
+                let cancelElapsed: Double?
+                if let explicit = streamElapsedAtCancel {
+                    cancelElapsed = explicit
+                } else if isStreaming {
+                    cancelElapsed = mountedElapsed ?? 0.0
+                } else if let mountedElapsed, mountedElapsed < timing.miniPillEnd {
+                    cancelElapsed = mountedElapsed
+                } else {
+                    cancelElapsed = nil
+                }
+                guard let cancelElapsed else { return nil }
+                return timing.evaluateStreamingCancelExit(
+                    exitElapsed: max(0.0, now - exitStart),
+                    streamElapsedAtCancel: cancelElapsed,
+                    characterCount: actualCharCount
+                )
+            }()
+
             let frameState: InkTextPillFrameState = {
+                if let cancelExit = streamingCancelExit {
+                    return cancelExit.frame
+                }
                 if wipeExitStartTime != nil {
                     return .settled(characterCount: charCount)
                 }
-                guard let start = animationStartTime, !hasSettled else {
+                guard let start = animationStartTime, (!hasSettled || isStreaming) else {
                     return .settled(characterCount: charCount)
                 }
                 let elapsed = max(0.0, now - start)
-                return timing.evaluate(elapsed: elapsed, characterCount: charCount)
+                return timing.evaluate(
+                    elapsed: elapsed,
+                    characterCount: actualCharCount,
+                    isStreaming: isStreaming
+                )
             }()
 
             let wipeProgress: CGFloat = {
-                guard let exitStart = wipeExitStartTime else { return 0.0 }
+                guard streamingCancelExit == nil, let exitStart = wipeExitStartTime else { return 0.0 }
                 return timing.evaluateWipeExit(elapsed: max(0.0, now - exitStart))
             }()
 
@@ -944,7 +1077,11 @@ internal struct InkTextPillAnimatedView: View {
                         }
                         .frame(width: totalCanvasW, height: totalCanvasH, alignment: .topLeading)
 
-                        if wipeExitStartTime != nil {
+                        if let cancelExit = streamingCancelExit {
+                            animatedVisual
+                                .scaleEffect(cancelExit.scale, anchor: .leading)
+                                .opacity(cancelExit.opacity)
+                        } else if wipeExitStartTime != nil {
                             animatedVisual
                                 .mask(LeftToRightWipeMask(progress: wipeProgress))
                         } else {
@@ -953,7 +1090,7 @@ internal struct InkTextPillAnimatedView: View {
                     }
                 }
                 .onChange(of: frameState.phase) { _, newPhase in
-                    if newPhase == .settled && wipeExitStartTime == nil {
+                    if newPhase == .settled && wipeExitStartTime == nil && !isStreaming {
                         hasSettled = true
                     }
                 }
@@ -976,16 +1113,51 @@ internal struct InkTextPillAnimatedView: View {
             guard wipeExitStartTime == nil else { return }
             let now = Date().timeIntervalSinceReferenceDate
             hasSettled = false
-            if newText.hasPrefix(oldText) && newText.count > oldText.count {
-                // Smooth incremental append: continue streaming directly from previous progress
-                let newStreamDur = timing.streamDuration(characterCount: updatedMetrics.characters.count)
-                let prevRatio = Double(oldText.count) / Double(max(1, updatedMetrics.characters.count))
-                let resumeOffset = timing.miniPillEnd + prevRatio * newStreamDur
-                animationStartTime = now - resumeOffset
-            } else {
-                // Fresh text replacement on an already-mounted pill: skip entrance ring and stream smoothly
-                animationStartTime = now - timing.miniPillEnd
+            if let start = animationStartTime {
+                let elapsed = max(0.0, now - start)
+                if elapsed < timing.miniPillEnd {
+                    // Overlap incoming SSE deltas seamlessly with the in-flight 265ms entrance animation
+                    // without restarting or snapping the ring-to-pill morph.
+                    return
+                }
+                if newText.hasPrefix(oldText) && newText.count > oldText.count {
+                    // C0-continuous incremental append: resume directly from the currently revealed glyph count.
+                    let oldCount = oldText.count
+                    let prevRevealed: Double
+                    if oldCount == 0 {
+                        prevRevealed = 0.0
+                    } else {
+                        let prevFrame = timing.evaluate(
+                            elapsed: elapsed,
+                            characterCount: oldCount,
+                            isStreaming: isStreaming
+                        )
+                        prevRevealed = min(Double(oldCount), prevFrame.revealedCharProgress)
+                    }
+                    let newCount = max(1, updatedMetrics.characters.count)
+                    let newStreamDur = timing.streamDuration(characterCount: newCount)
+                    let prevRatio = prevRevealed / Double(newCount)
+                    let resumeOffset = timing.miniPillEnd + prevRatio * newStreamDur
+                    animationStartTime = now - resumeOffset
+                    return
+                }
             }
+            // Fresh text replacement on an already-mounted pill: skip entrance ring and stream smoothly
+            animationStartTime = now - timing.miniPillEnd
+        }
+        .onChange(of: isStreaming) { wasStreaming, nowStreaming in
+            guard wasStreaming && !nowStreaming, wipeExitStartTime == nil, let start = animationStartTime else {
+                return
+            }
+            let now = Date().timeIntervalSinceReferenceDate
+            let elapsed = max(0.0, now - start)
+            let charCount = max(1, metrics.characters.count)
+            let streamEnd = timing.streamEnd(characterCount: charCount)
+            // If we held at the end of `.streaming` waiting for `\n`, begin metaball detachment cleanly now.
+            if elapsed > streamEnd {
+                animationStartTime = now - streamEnd
+            }
+            hasSettled = false
         }
     }
 

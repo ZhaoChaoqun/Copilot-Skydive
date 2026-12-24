@@ -1120,20 +1120,10 @@ public enum DesktopCommandSyntax {
         }
     }
 
-    private static func parseInkText1(
-        rest: String,
-        rawLine: String,
+    private static func parseInkText1Header(
+        _ header: String,
         pictureBounds: PictureBounds?
-    ) throws -> SkydiveAppEvent.Command {
-        guard let colonIdx = rest.firstIndex(of: ":") else {
-            throw DesktopControlError.invalidText1Syntax
-        }
-        let header = String(rest[..<colonIdx]).trimmingCharacters(in: .whitespaces)
-        let textPayload = String(rest[rest.index(after: colonIdx)...])
-        guard !textPayload.isEmpty else {
-            throw DesktopControlError.invalidText1Syntax
-        }
-
+    ) throws -> (color: String?, size: Double?, point: SkydiveAppEvent.Point) {
         let tokens = header.split(whereSeparator: { $0.isWhitespace }).map(String.init)
         var color: String? = nil
         var size: Double? = nil
@@ -1158,13 +1148,30 @@ public enum DesktopCommandSyntax {
         if let bounds = pictureBounds, !bounds.contains(x: points[0].x, y: points[0].y) {
             throw DesktopControlError.absoluteCoordinatesOutOfPicture
         }
+        return (color: color, size: size, point: points[0])
+    }
 
+    private static func parseInkText1(
+        rest: String,
+        rawLine: String,
+        pictureBounds: PictureBounds?
+    ) throws -> SkydiveAppEvent.Command {
+        guard let colonIdx = rest.firstIndex(of: ":") else {
+            throw DesktopControlError.invalidText1Syntax
+        }
+        let header = String(rest[..<colonIdx]).trimmingCharacters(in: .whitespaces)
+        let textPayload = String(rest[rest.index(after: colonIdx)...])
+        guard !textPayload.isEmpty else {
+            throw DesktopControlError.invalidText1Syntax
+        }
+
+        let parsedHeader = try parseInkText1Header(header, pictureBounds: pictureBounds)
         let ink = SkydiveAppEvent.Ink(
             tool: .text1,
             gesture: .text,
-            color: color,
-            size: size,
-            points: points,
+            color: parsedHeader.color,
+            size: parsedHeader.size,
+            points: [parsedHeader.point],
             text: textPayload
         )
         return SkydiveAppEvent.Command(kind: .ink, rawLine: rawLine, ink: ink)
@@ -1784,6 +1791,277 @@ public enum DesktopCommandSyntax {
         }
     }
 
+    // MARK: - Incremental Partial-Line Classification (`ink text1` & Prose Streaming)
+
+    /// Validated partial `ink text1` (or direct `text1`) preview available as soon as the header
+    /// colon `:` arrives, allowing the pill entrance animation and text glyphs to stream before `\n`.
+    public struct PartialInkText1Preview: Equatable, Sendable {
+        public let color: String?
+        public let size: Double?
+        public let point: SkydiveAppEvent.Point
+        public let text: String
+
+        public init(color: String?, size: Double?, point: SkydiveAppEvent.Point, text: String) {
+            self.color = color
+            self.size = size
+            self.point = point
+            self.text = text
+        }
+    }
+
+    public enum PartialLinePreview: Equatable, Sendable {
+        case none
+        case inkText1(PartialInkText1Preview)
+        case prose(String)
+    }
+
+    /// All canonical 31-command verbs, `clear` alias, and 11 direct ink tool verbs (lowercase).
+    public static let canonicalCommandFirstTokens: Set<String> = [
+        "move", "click", "scroll", "angle", "press", "hold", "release", "text", "hotkey", "sleep",
+        "confirm", "confirm.cancel", "inspect", "stop", "hangup",
+        "box", "rect", "fill", "line", "circle", "arc", "polyline", "platter", "label",
+        "clear", "annotations.clear",
+        "canvas", "canvas.list",
+        "ink",
+        "pen", "pen2", "pen3", "pen4", "pen5", "pen6", "pen7", "bg", "eraser", "selection", "text1",
+        "task.activate", "task.dismiss", "task.finish"
+    ]
+
+    /// All tokens that must never stream as plain prose (canonical commands + direct ink + retired legacy verbs).
+    public static let allNonProseFirstTokens: Set<String> =
+        canonicalCommandFirstTokens.union(retiredLegacyVerbs)
+
+    /// Parses a partial line for a valid `ink text1 [COLOR] [SIZE] X,Y:[TEXT]` or
+    /// `text1 [COLOR] [SIZE] X,Y:[TEXT]` header through `:`.
+    /// Returns `nil` for malformed headers, out-of-bounds/relative points, missing colon, or ANY non-`text1` command.
+    public static func parsePartialInkText1(
+        _ rawPartialLine: String,
+        pictureBounds: PictureBounds? = nil
+    ) -> PartialInkText1Preview? {
+        guard !rawPartialLine.contains("\n"), !rawPartialLine.contains("\r") else { return nil }
+        let leadingTrimmed = dropLeadingWhitespace(rawPartialLine)
+        guard !leadingTrimmed.isEmpty else { return nil }
+
+        let (head, rest) = splitFirstTokenPreservingTrailing(leadingTrimmed)
+        let lowerHead = head.lowercased()
+
+        let text1Rest: String
+        if lowerHead == "ink" {
+            let (toolTok, afterTool) = splitFirstTokenPreservingTrailing(rest)
+            guard toolTok.lowercased() == "text1" else { return nil }
+            text1Rest = afterTool
+        } else if lowerHead == "text1" {
+            text1Rest = rest
+        } else {
+            return nil
+        }
+
+        guard let colonIdx = text1Rest.firstIndex(of: ":") else { return nil }
+        let header = String(text1Rest[..<colonIdx]).trimmingCharacters(in: .whitespaces)
+        let textPayload = String(text1Rest[text1Rest.index(after: colonIdx)...])
+
+        guard let parsed = try? parseInkText1Header(header, pictureBounds: pictureBounds) else {
+            return nil
+        }
+        return PartialInkText1Preview(
+            color: parsed.color,
+            size: parsed.size,
+            point: parsed.point,
+            text: textPayload
+        )
+    }
+
+    /// Classifies an incomplete (pre-newline) SSE line for safe visual streaming:
+    /// - `.inkText1(...)`: ONLY when a complete validated `ink text1` / `text1` header through `:` is present.
+    /// - `.prose(...)`: ONLY when definitively plain narration prose (starts with CJK, or first whitespace-delimited
+    ///   ASCII token is verified not to be any command verb, compact prefix, dotted namespace, fence, JSON, or `***`),
+    ///   with conservative holdback on any trailing lowercase inline command suffix or unclosed-quote segment.
+    /// - `.none`: ambiguous ASCII prefixes, any non-`text1` command, patch blocks, code fences, or empty buffers.
+    public static func classifyPartialLine(
+        _ rawPartialLine: String,
+        pictureBounds: PictureBounds? = nil,
+        insidePatch: Bool = false,
+        insideCodeFence: Bool = false
+    ) -> PartialLinePreview {
+        guard !insidePatch, !insideCodeFence else { return .none }
+        guard !rawPartialLine.contains("\n"), !rawPartialLine.contains("\r") else { return .none }
+
+        let leadingTrimmed = dropLeadingWhitespace(rawPartialLine)
+        let trimmed = rawPartialLine.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty else { return .none }
+
+        if let inkPreview = parsePartialInkText1(leadingTrimmed, pictureBounds: pictureBounds) {
+            return .inkText1(inkPreview)
+        }
+
+        guard let firstChar = trimmed.first else { return .none }
+
+        // Reject lines that could become `*** Begin Patch`, code fences, inline-backtick commands,
+        // single-line JSON `appAction`, or bullet/numbered decorated command lines.
+        if firstChar == "*" || firstChar == "`" || firstChar == "{" || firstChar == "-" || firstChar == "•" {
+            return .none
+        }
+        if firstChar.isASCII && firstChar.isNumber {
+            return .none
+        }
+
+        let isDefinitiveProseStart: Bool
+        if isCJKOrFullwidthCharacter(firstChar) {
+            isDefinitiveProseStart = true
+        } else {
+            // Buffer incomplete first ASCII token (e.g. "sl", "ink", "mo", "Opening", "foo") until
+            // whitespace disambiguates it from command verbs, compact forms, and dotted namespaces.
+            guard trimmed.contains(where: { $0.isWhitespace }) else {
+                return .none
+            }
+            let (head, _) = splitFirstToken(trimmed)
+            let lowerHead = head.lowercased()
+            if allNonProseFirstTokens.contains(lowerHead) {
+                return .none
+            }
+            if isCompactCommandPrefixToken(lowerHead) {
+                return .none
+            }
+            if looksLikeDottedCommandNamespace(lowerHead) {
+                return .none
+            }
+            if lowerHead.hasPrefix("***") || lowerHead.hasPrefix("```") {
+                return .none
+            }
+            isDefinitiveProseStart = true
+        }
+
+        guard isDefinitiveProseStart else { return .none }
+
+        let safeProse = stripTrailingAmbiguousInlineCommand(
+            trimmed,
+            pictureBounds: pictureBounds
+        )
+        guard !safeProse.isEmpty else { return .none }
+        return .prose(safeProse)
+    }
+
+    private static func isCompactCommandPrefixToken(_ lowerToken: String) -> Bool {
+        if lowerToken.hasPrefix("move"), lowerToken.count > 4 {
+            let next = lowerToken[lowerToken.index(lowerToken.startIndex, offsetBy: 4)]
+            if next.isNumber || next == "+" || next == "-" { return true }
+        }
+        if lowerToken.hasPrefix("scroll"), lowerToken.count > 6 {
+            let next = lowerToken[lowerToken.index(lowerToken.startIndex, offsetBy: 6)]
+            if next.isNumber || next == "+" || next == "-" { return true }
+        }
+        if lowerToken.hasPrefix("sleep"), lowerToken.count > 5 {
+            let next = lowerToken[lowerToken.index(lowerToken.startIndex, offsetBy: 5)]
+            if next.isNumber || next == "+" || next == "-" || next == "." { return true }
+        }
+        return false
+    }
+
+    private static func looksLikeDottedCommandNamespace(_ lowerToken: String) -> Bool {
+        lowerToken.contains(".")
+            && lowerToken.first?.isLetter == true
+            && lowerToken.last?.isLetter == true
+            && lowerToken.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "." || $0 == "_" })
+    }
+
+    /// Holds back any trailing lowercase ASCII command prefix or unclosed-quote segment concatenated
+    /// after sentence punctuation or CJK whitespace (e.g. `"我先打开应用。hot"` or
+    /// `"我先打开应用。canvas open title \"Note. move 100,200"` -> `"我先打开应用。"`) so inline commands
+    /// never flash inside the bottom narration pill before `\n` splits them.
+    private static func stripTrailingAmbiguousInlineCommand(
+        _ trimmed: String,
+        pictureBounds: PictureBounds?
+    ) -> String {
+        _ = pictureBounds
+        var inDoubleQuote = false
+        var unclosedQuoteStart: String.Index? = nil
+        var idx = trimmed.startIndex
+        while idx < trimmed.endIndex {
+            let ch = trimmed[idx]
+            let nextIdx = trimmed.index(after: idx)
+
+            if ch == "\"" {
+                inDoubleQuote.toggle()
+                unclosedQuoteStart = inDoubleQuote ? idx : nil
+                idx = nextIdx
+                continue
+            }
+
+            if !inDoubleQuote {
+                let prefixEnd: String.Index?
+                if cjkSentenceEndingPunctuation.contains(ch)
+                    || cjkClausePunctuation.contains(ch)
+                    || asciiSentenceTerminatorPunctuation.contains(ch)
+                    || asciiClausePunctuation.contains(ch) {
+                    prefixEnd = nextIdx
+                } else if ch.isWhitespace,
+                          idx > trimmed.startIndex,
+                          isCJKOrFullwidthCharacter(trimmed[trimmed.index(before: idx)]) {
+                    prefixEnd = idx
+                } else {
+                    prefixEnd = nil
+                }
+
+                if let prefixEnd {
+                    var suffixStart = prefixEnd
+                    while suffixStart < trimmed.endIndex && trimmed[suffixStart].isWhitespace {
+                        suffixStart = trimmed.index(after: suffixStart)
+                    }
+                    if suffixStart < trimmed.endIndex {
+                        let suffix = String(trimmed[suffixStart...])
+                        if looksLikeTrailingInlineCommandPrefix(suffix) {
+                            return String(trimmed[..<prefixEnd]).trimmingCharacters(in: .whitespaces)
+                        }
+                    }
+                }
+            }
+            idx = nextIdx
+        }
+
+        // If the trailing segment has an unclosed quote (`"` count is odd), hold/buffer from the
+        // opening quote so partial quoted command payloads never leak into narration preview.
+        if inDoubleQuote, let quoteStart = unclosedQuoteStart {
+            return String(trimmed[..<quoteStart]).trimmingCharacters(in: .whitespaces)
+        }
+        return trimmed
+    }
+
+    private static func looksLikeTrailingInlineCommandPrefix(_ suffix: String) -> Bool {
+        let (head, rest) = splitFirstToken(suffix)
+        guard let firstScalar = head.unicodeScalars.first,
+              firstScalar.isASCII,
+              firstScalar.value >= 97 && firstScalar.value <= 122 else {
+            return false
+        }
+        guard !head.unicodeScalars.contains(where: { $0.isASCII && $0.value >= 65 && $0.value <= 90 }) else {
+            return false
+        }
+        if isCompactCommandPrefixToken(head) {
+            return true
+        }
+        if rest.isEmpty {
+            return canonicalCommandFirstTokens.contains(where: { $0.hasPrefix(head) })
+        }
+        return canonicalCommandFirstTokens.contains(head)
+    }
+
+    private static func dropLeadingWhitespace(_ str: String) -> String {
+        var idx = str.startIndex
+        while idx < str.endIndex, str[idx].isWhitespace {
+            idx = str.index(after: idx)
+        }
+        return String(str[idx...])
+    }
+
+    private static func splitFirstTokenPreservingTrailing(_ str: String) -> (String, String) {
+        if let idx = str.firstIndex(where: { $0.isWhitespace }) {
+            let head = String(str[..<idx])
+            let rest = dropLeadingWhitespace(String(str[idx...]))
+            return (head, rest)
+        }
+        return (str, "")
+    }
+
     // MARK: - Streaming Reply Parser (`ReplyStreamParser`)
 
     public enum StreamItem: Equatable, Sendable {
@@ -1807,6 +2085,19 @@ public enum DesktopCommandSyntax {
 
         public init(pictureBounds: PictureBounds? = nil) {
             self.pictureBounds = pictureBounds
+        }
+
+        /// Exposes the current unfinalized partial line buffer (pre-newline).
+        public var partialLine: String { lineBuffer }
+
+        /// Classifies the current incomplete line buffer for safe visual streaming (`ink text1` or prose).
+        public func currentPartialPreview() -> PartialLinePreview {
+            DesktopCommandSyntax.classifyPartialLine(
+                lineBuffer,
+                pictureBounds: pictureBounds,
+                insidePatch: insidePatch,
+                insideCodeFence: insideCodeFence
+            )
         }
 
         public mutating func feed(_ delta: String) -> [StreamItem] {
