@@ -334,6 +334,26 @@ public struct InkTextPillTiming: Equatable, Sendable {
         return CGFloat(easeInOutQuad(p))
     }
 
+    /// Evaluates a clean fade-out snapshot when a streaming `ink text1` pill is cancelled/erased
+    /// before finalization (especially while still inside its `<265ms` entrance choreography),
+    /// preserving the frozen entrance/streaming frame without snapping to `.settled` or flashing full text.
+    public func evaluateStreamingCancelExit(
+        exitElapsed rawExitElapsed: Double,
+        streamElapsedAtCancel: Double,
+        characterCount rawCount: Int
+    ) -> (frame: InkTextPillFrameState, opacity: Double, scale: CGFloat) {
+        let p = clamp01(rawExitElapsed / wipeExitDuration)
+        let eased = easeOutQuad(p)
+        let opacity = max(0.0, 1.0 - eased)
+        let scale = CGFloat(1.0 - 0.12 * eased)
+        let frozenFrame = evaluate(
+            elapsed: max(0.0, streamElapsedAtCancel),
+            characterCount: rawCount,
+            isStreaming: true
+        )
+        return (frame: frozenFrame, opacity: opacity, scale: scale)
+    }
+
     private func clamp01(_ x: Double) -> Double {
         min(1.0, max(0.0, x))
     }
@@ -769,12 +789,28 @@ internal struct InkTextPrefixMetrics: Equatable {
 }
 
 /// Snapshot of a recently removed floating label so `InkOverlayCanvasView` can play
-/// the exact 67ms left-to-right clip-mask wipe exit while `AppState.floatingLabels` updates synchronously.
+/// the exact 67ms left-to-right clip-mask wipe exit (or clean fade-out for early-cancelled streaming pills)
+/// while `AppState.floatingLabels` updates synchronously.
 internal struct ExitingFloatingLabel: Identifiable, Equatable {
     let id: String
     let label: FloatingLabel
     let exitStartTime: TimeInterval
     let wipeDuration: Double
+    let streamElapsedAtCancel: Double?
+
+    init(
+        id: String,
+        label: FloatingLabel,
+        exitStartTime: TimeInterval,
+        wipeDuration: Double,
+        streamElapsedAtCancel: Double? = nil
+    ) {
+        self.id = id
+        self.label = label
+        self.exitStartTime = exitStartTime
+        self.wipeDuration = wipeDuration
+        self.streamElapsedAtCancel = streamElapsedAtCancel
+    }
 }
 
 /// Left-to-right clip-mask wipe modifier matching original ChatGPT Skydive's crisp ~67ms clear sweep.
@@ -851,6 +887,7 @@ internal struct InkTextPillAnimatedView: View {
     let multilineAlignment: TextAlignment
     let isStreaming: Bool
     let wipeExitStartTime: TimeInterval?
+    let streamElapsedAtCancel: Double?
     let timing: InkTextPillTiming
 
     @State private var animationStartTime: TimeInterval?
@@ -873,6 +910,7 @@ internal struct InkTextPillAnimatedView: View {
         multilineAlignment: TextAlignment,
         isStreaming: Bool = false,
         wipeExitStartTime: TimeInterval? = nil,
+        streamElapsedAtCancel: Double? = nil,
         timing: InkTextPillTiming = .default
     ) {
         self.text = text
@@ -890,6 +928,7 @@ internal struct InkTextPillAnimatedView: View {
         self.multilineAlignment = multilineAlignment
         self.isStreaming = isStreaming
         self.wipeExitStartTime = wipeExitStartTime
+        self.streamElapsedAtCancel = streamElapsedAtCancel
         self.timing = timing
         _metrics = State(initialValue: InkTextPrefixMetrics.measure(
             text: text,
@@ -926,7 +965,31 @@ internal struct InkTextPillAnimatedView: View {
             let now = timeline.date.timeIntervalSinceReferenceDate
             let actualCharCount = metrics.characters.count
             let charCount = max(1, actualCharCount)
+            let streamingCancelExit: (frame: InkTextPillFrameState, opacity: Double, scale: CGFloat)? = {
+                guard let exitStart = wipeExitStartTime else { return nil }
+                let mountedElapsed = animationStartTime.map { max(0.0, exitStart - $0) }
+                let cancelElapsed: Double?
+                if let explicit = streamElapsedAtCancel {
+                    cancelElapsed = explicit
+                } else if isStreaming {
+                    cancelElapsed = mountedElapsed ?? 0.0
+                } else if let mountedElapsed, mountedElapsed < timing.miniPillEnd {
+                    cancelElapsed = mountedElapsed
+                } else {
+                    cancelElapsed = nil
+                }
+                guard let cancelElapsed else { return nil }
+                return timing.evaluateStreamingCancelExit(
+                    exitElapsed: max(0.0, now - exitStart),
+                    streamElapsedAtCancel: cancelElapsed,
+                    characterCount: actualCharCount
+                )
+            }()
+
             let frameState: InkTextPillFrameState = {
+                if let cancelExit = streamingCancelExit {
+                    return cancelExit.frame
+                }
                 if wipeExitStartTime != nil {
                     return .settled(characterCount: charCount)
                 }
@@ -942,7 +1005,7 @@ internal struct InkTextPillAnimatedView: View {
             }()
 
             let wipeProgress: CGFloat = {
-                guard let exitStart = wipeExitStartTime else { return 0.0 }
+                guard streamingCancelExit == nil, let exitStart = wipeExitStartTime else { return 0.0 }
                 return timing.evaluateWipeExit(elapsed: max(0.0, now - exitStart))
             }()
 
@@ -1014,7 +1077,11 @@ internal struct InkTextPillAnimatedView: View {
                         }
                         .frame(width: totalCanvasW, height: totalCanvasH, alignment: .topLeading)
 
-                        if wipeExitStartTime != nil {
+                        if let cancelExit = streamingCancelExit {
+                            animatedVisual
+                                .scaleEffect(cancelExit.scale, anchor: .leading)
+                                .opacity(cancelExit.opacity)
+                        } else if wipeExitStartTime != nil {
                             animatedVisual
                                 .mask(LeftToRightWipeMask(progress: wipeProgress))
                         } else {

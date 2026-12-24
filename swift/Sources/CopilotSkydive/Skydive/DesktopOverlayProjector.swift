@@ -16,6 +16,7 @@ extension DesktopSession {
                 if let active = self.replyState.activeStreamingInkText,
                    "ink_text_\(active.id.uuidString.prefix(8).lowercased())" == labelID.lowercased() {
                     self.replyState.activeStreamingInkText = nil
+                    self.replyState.dismissedStreamingText1 = true
                 }
             } else {
                 _ = self.drawingOverlay.removeDrawing(id: labelID)
@@ -80,9 +81,14 @@ extension DesktopSession {
             }
         ) {
             Task { @MainActor [weak self] in
-                self?.resolvedInkTextContrastByID.removeValue(forKey: dismissedInkText.id)
-                self?.inkTextAttachedPIDByID.removeValue(forKey: dismissedInkText.id)
-                self?.syncInkLayerToAppState()
+                guard let self else { return }
+                self.resolvedInkTextContrastByID.removeValue(forKey: dismissedInkText.id)
+                self.inkTextAttachedPIDByID.removeValue(forKey: dismissedInkText.id)
+                if self.replyState.activeStreamingInkText?.id == dismissedInkText.id {
+                    self.replyState.activeStreamingInkText = nil
+                    self.replyState.dismissedStreamingText1 = true
+                }
+                self.syncInkLayerToAppState()
             }
             return true
         }
@@ -114,6 +120,8 @@ extension DesktopSession {
             if clearedDesktopInk {
                 self?.resolvedInkTextContrastByID.removeAll()
                 self?.inkTextAttachedPIDByID.removeAll()
+                self?.replyState.activeStreamingInkText = nil
+                self?.replyState.dismissedStreamingText1 = false
             }
             self?.syncDrawingOverlayToAppState()
         }
@@ -132,14 +140,21 @@ extension DesktopSession {
         let canvasFrames = canvasWindows.listCanvases().map(\.frame)
         let streamingID = consumeFinalizingStreamingInkTextID()
         let summary: String
-        if ink.tool == .text1, let streamingID {
-            summary = try inkLayer.finalizeStreamingText1(
-                id: streamingID,
-                command: ink,
-                canvasFrames: canvasFrames
-            )
-        } else {
-            summary = try inkLayer.execute(ink, canvasFrames: canvasFrames)
+        do {
+            if ink.tool == .text1, let streamingID {
+                summary = try inkLayer.finalizeStreamingText1(
+                    id: streamingID,
+                    command: ink,
+                    canvasFrames: canvasFrames
+                )
+            } else {
+                summary = try inkLayer.execute(ink, canvasFrames: canvasFrames)
+            }
+        } catch {
+            Task { @MainActor [weak self] in
+                self?.syncInkLayerToAppState()
+            }
+            throw error
         }
         Task { @MainActor [weak self] in
             self?.syncInkLayerToAppState()

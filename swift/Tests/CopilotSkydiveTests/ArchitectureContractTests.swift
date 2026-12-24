@@ -180,11 +180,13 @@ final class ArchitectureContractTests: XCTestCase {
         let canvasController = DesktopCanvasPanelController(state: state)
         let narrationController = NarrationCapsulePanelController(state: state)
         let cursorController = AgentCursorPanelController(state: state)
+        let composerController = ComposerPanelController(state: state)
 
         let nonInputPanels: [(name: String, panel: NSPanel)] = [
             ("DesktopCanvas.InkOverlayPanel", canvasController.inkOverlayPanelForTesting),
             ("NarrationCapsule.MainPanel", narrationController.mainPanelForTesting),
             ("AgentCursor.Panel", cursorController.panelForTesting),
+            ("Composer.TranscriptFeedbackPanel", composerController.transcriptFeedbackPanelForTesting),
         ]
 
         for entry in nonInputPanels {

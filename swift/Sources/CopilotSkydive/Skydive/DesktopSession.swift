@@ -222,6 +222,8 @@ public final class DesktopSession {
     internal var spotlightWindowSnapshotProvider: (@Sendable () -> SpotlightWindowSnapshot?)?
     /// Clock provider for deterministic testing of voice-fragment coalescing expiry windows.
     internal var nowProvider: () -> CFAbsoluteTime = { CFAbsoluteTimeGetCurrent() }
+    /// Monotonic uptime clock provider (seconds) for `turn.ttf_*` latency telemetry milestones.
+    internal var monotonicNowProvider: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
 
     internal let config: EnvConfig
     private let auth: AuthProvider
@@ -303,12 +305,14 @@ public final class DesktopSession {
         }
     }
 
-    private var activeTurnLatencyOrigin: CFAbsoluteTime? = nil
-    private var lastSpeechStoppedAt: CFAbsoluteTime? = nil
+    private var activeTurnLatencyOrigin: TimeInterval? = nil
+    private var lastSpeechStoppedAt: TimeInterval? = nil
     private var activeTurnLastMilestoneMs: Double = 0.0
     private var activeTurnLoggedTTFAcknowledge = false
     private var activeTurnLoggedTTFMeaningful = false
     private var activeTurnLoggedTTFAction = false
+    private var awaitingVoiceUtteranceFinal = false
+    private var discardCancelledVoiceUtterance = false
 
     internal nonisolated let epochCoordinator = TurnEpochCoordinator()
     internal var turnEpoch: UInt64 { epochCoordinator.currentEpoch }
@@ -430,9 +434,9 @@ public final class DesktopSession {
         var loggedFirstCommandDispatch = false
         var rawAssistantText = ""
         var activeStreamingInkText: ActiveStreamingInkText? = nil
+        var dismissedStreamingText1 = false
         var streamedPartialProse: String? = nil
         var executingCommandKind: SkydiveAppEvent.Command.Kind? = nil
-        var executingInkTool: SkydiveAppEvent.Ink.Tool? = nil
 
         mutating func reset(preserveSpotlightVerification: Bool = false) {
             let bounds = parser.pictureBounds
@@ -469,9 +473,9 @@ public final class DesktopSession {
             loggedFirstCommandDispatch = false
             rawAssistantText = ""
             activeStreamingInkText = nil
+            dismissedStreamingText1 = false
             streamedPartialProse = nil
             executingCommandKind = nil
-            executingInkTool = nil
         }
     }
 
@@ -983,10 +987,27 @@ public final class DesktopSession {
         }
     }
 
+    private func clearPendingVoiceTranscriptionHUD(cancelAwaitingFinal: Bool) {
+        transcriptBuffer = ""
+        lastSpeechStoppedAt = nil
+        state.transcriptFeedback.clear()
+        if cancelAwaitingFinal && awaitingVoiceUtteranceFinal {
+            discardCancelledVoiceUtterance = true
+            awaitingVoiceUtteranceFinal = false
+            speechOnsetTask?.cancel()
+            speechOnsetTask = nil
+            speechOnsetSnapshot = nil
+            prewarmedFrame = nil
+        }
+    }
+
     public func toggleMute() {
         guard state.isVoiceActive else { return }
         state.isMuted.toggle()
         audio.setMuted(state.isMuted)
+        if state.isMuted && !hasActiveTurn {
+            clearPendingVoiceTranscriptionHUD(cancelAwaitingFinal: true)
+        }
         state.phase = state.isMuted ? .muted : .listening
         state.statusText = state.isMuted ? "已静音" : "正在聆听…"
     }
@@ -994,6 +1015,8 @@ public final class DesktopSession {
     public func startVoiceSession() {
         guard !state.isVoiceActive else { return }
         let generation = voiceForwardingGate.beginStart()
+        awaitingVoiceUtteranceFinal = false
+        discardCancelledVoiceUtterance = false
         state.lastError = nil
         state.isTextComposing = false
         state.onReleaseFocus?()
@@ -1074,6 +1097,7 @@ public final class DesktopSession {
         unactedVoiceBuffer.clear()
         activeTurnRawVoicePrompt = nil
         activeTurnStartedAt = nil
+        clearPendingVoiceTranscriptionHUD(cancelAwaitingFinal: !hasActiveTurn)
         if hasActiveTurn {
             recordActiveTurnTrajectoryIfNonEmpty(interrupted: true)
         } else {
@@ -1111,11 +1135,11 @@ public final class DesktopSession {
         finalizeResponseTask = nil
         pendingCommands.removeAll()
         replyState.activeStreamingInkText = nil
+        replyState.dismissedStreamingText1 = false
         replyState.streamedPartialProse = nil
         cancelAllStreamingInkTexts()
         resetTurnLatencyMilestones()
-        lastSpeechStoppedAt = nil
-        transcriptBuffer = ""
+        clearPendingVoiceTranscriptionHUD(cancelAwaitingFinal: !wasActive)
         _ = commandExecutor.releaseAllHeldInputs()
         _ = appSession.cancelPendingReview()
         PhysicalInputMonitor.shared.reset()
@@ -1218,6 +1242,8 @@ public final class DesktopSession {
         state.currentTurnHasFormalVisualAnswer = false
         state.requestNarrationInterrupt(source == "voice" ? .newVoiceTurn : .newTask)
         clearDesktopInkTexts()
+        awaitingVoiceUtteranceFinal = false
+        discardCancelledVoiceUtterance = false
         state.liveTranscript = trimmed
         transcriptBuffer = ""
         state.transcriptFeedback.showAcknowledged(trimmed, source: source)
@@ -1230,7 +1256,7 @@ public final class DesktopSession {
         turnCommandIndex = 0
         latestAssistantReply = ""
         replyState.reset()
-        resetTurnLatencyMilestones(origin: now)
+        resetTurnLatencyMilestones(origin: monotonicNowProvider())
         PhysicalInputMonitor.shared.reset()
         let allowDock = ActionGate.targetsSystemChrome(effectivePrompt)
         dockPolicyLock.withLock { allowSystemChromeClicksForTurn = allowDock }
@@ -1308,6 +1334,10 @@ public final class DesktopSession {
         unactedVoiceBuffer.clear()
         activeTurnRawVoicePrompt = nil
         activeTurnStartedAt = nil
+        awaitingVoiceUtteranceFinal = false
+        discardCancelledVoiceUtterance = false
+        lastSpeechStoppedAt = nil
+        transcriptBuffer = ""
         pendingMemoryUpdateNotices.removeAll()
         activeTurnUserPrompt = ""
         activeTurnFrontmostApps.removeAll()
@@ -1413,6 +1443,7 @@ public final class DesktopSession {
         finalizeResponseTask = nil
         pendingCommands.removeAll()
         replyState.activeStreamingInkText = nil
+        replyState.dismissedStreamingText1 = false
         replyState.streamedPartialProse = nil
         cancelAllStreamingInkTexts()
         _ = commandExecutor.releaseAllHeldInputs()
@@ -1564,12 +1595,15 @@ public final class DesktopSession {
             if hasActiveTurn {
                 failActiveTurn("Disconnected: \(reason)")
             } else {
+                clearPendingVoiceTranscriptionHUD(cancelAwaitingFinal: true)
                 state.phase = .idle
                 state.statusText = "就绪 · \(config.voiceHotkeyDisplayLabel) 唤醒"
             }
 
         case .speechStarted:
+            discardCancelledVoiceUtterance = false
             guard !hasActiveTurn else { return }
+            awaitingVoiceUtteranceFinal = true
             lastSpeechStoppedAt = nil
             transcriptBuffer = ""
             state.transcriptFeedback.clear()
@@ -1597,7 +1631,9 @@ public final class DesktopSession {
 
         case .speechStopped:
             if !hasActiveTurn {
-                lastSpeechStoppedAt = nowProvider()
+                awaitingVoiceUtteranceFinal = true
+                discardCancelledVoiceUtterance = false
+                lastSpeechStoppedAt = monotonicNowProvider()
                 state.phase = .thinking
                 state.statusText = "转写中…"
                 state.transcriptFeedback.showTranscribing(partialText: transcriptBuffer)
@@ -1605,6 +1641,30 @@ public final class DesktopSession {
 
         case .userTranscript(let text, let isFinal, let utteranceMetrics):
             if isFinal {
+                if discardCancelledVoiceUtterance {
+                    discardCancelledVoiceUtterance = false
+                    awaitingVoiceUtteranceFinal = false
+                    speechOnsetTask?.cancel()
+                    speechOnsetTask = nil
+                    speechOnsetSnapshot = nil
+                    prewarmedFrame = nil
+                    transcriptBuffer = ""
+                    lastSpeechStoppedAt = nil
+                    telemetry.logEvent("voice.cancelled_transcript_discarded", fields: [
+                        "raw_length": text.count,
+                        "had_active_turn": hasActiveTurn,
+                    ])
+                    if !hasActiveTurn {
+                        state.liveTranscript = ""
+                        state.transcriptFeedback.clear()
+                        state.phase = state.isVoiceActive ? (state.isMuted ? .muted : .listening) : .idle
+                        state.statusText = state.isVoiceActive
+                            ? (state.isMuted ? "已静音" : "正在聆听…")
+                            : "就绪 · \(config.voiceHotkeyDisplayLabel) 唤醒"
+                    }
+                    return
+                }
+                awaitingVoiceUtteranceFinal = false
                 let finalPrompt = text.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !finalPrompt.isEmpty {
                     if hasActiveTurn {
@@ -1658,7 +1718,8 @@ public final class DesktopSession {
                     }
                 }
             } else {
-                guard !hasActiveTurn else { return }
+                guard !discardCancelledVoiceUtterance, !hasActiveTurn else { return }
+                awaitingVoiceUtteranceFinal = true
                 transcriptBuffer = text
                 state.liveTranscript = text
                 state.transcriptFeedback.showListeningPartial(text)
@@ -1680,7 +1741,7 @@ public final class DesktopSession {
             cancelAllStreamingInkTexts()
             replyState.reset(preserveSpotlightVerification: true)
             if !hasActiveTurn {
-                resetTurnLatencyMilestones(origin: nowProvider())
+                resetTurnLatencyMilestones(origin: monotonicNowProvider())
             }
             if let sentAt = turnPromptSentAt {
                 lastRoundTripSeconds = max(0, CFAbsoluteTimeGetCurrent() - sentAt)
@@ -1745,19 +1806,13 @@ public final class DesktopSession {
     private func canStreamInkText1PreviewNow() -> Bool {
         guard !replyState.abortedBatchOnError else { return false }
         if let kind = replyState.executingCommandKind {
-            if kind == .annotationsClear || kind == .canvas || Self.observationRequiringCommands.contains(kind) {
-                return false
-            }
-            if kind == .ink && replyState.executingInkTool != .text1 {
+            if kind == .ink || kind == .annotationsClear || kind == .canvas || Self.observationRequiringCommands.contains(kind) {
                 return false
             }
         }
         for pending in pendingCommands {
             let kind = pending.command.kind
-            if kind == .annotationsClear || kind == .canvas || Self.observationRequiringCommands.contains(kind) {
-                return false
-            }
-            if kind == .ink && pending.command.ink?.tool != .text1 {
+            if kind == .ink || kind == .annotationsClear || kind == .canvas || Self.observationRequiringCommands.contains(kind) {
                 return false
             }
         }
@@ -1771,7 +1826,7 @@ public final class DesktopSession {
             return
 
         case .inkText1(let preview):
-            guard canStreamInkText1PreviewNow() else { return }
+            guard !replyState.dismissedStreamingText1, canStreamInkText1PreviewNow() else { return }
             let streamingID: UUID
             if let existing = replyState.activeStreamingInkText {
                 streamingID = existing.id
@@ -1811,7 +1866,7 @@ public final class DesktopSession {
         }
     }
 
-    private func resetTurnLatencyMilestones(origin: CFAbsoluteTime? = nil) {
+    private func resetTurnLatencyMilestones(origin: TimeInterval? = nil) {
         activeTurnLatencyOrigin = origin
         activeTurnLastMilestoneMs = 0.0
         activeTurnLoggedTTFAcknowledge = false
@@ -1820,8 +1875,8 @@ public final class DesktopSession {
     }
 
     private func monotonicTurnElapsedMs() -> Double {
-        let now = nowProvider()
-        let origin = activeTurnLatencyOrigin ?? activeTurnStartedAt ?? turnPromptSentAt ?? now
+        let now = monotonicNowProvider()
+        let origin = activeTurnLatencyOrigin ?? now
         if activeTurnLatencyOrigin == nil {
             activeTurnLatencyOrigin = origin
         }
@@ -1840,7 +1895,7 @@ public final class DesktopSession {
             "source": source,
         ]
         if source == "voice", let stoppedAt = lastSpeechStoppedAt {
-            let sinceStopMs = max(0.0, (nowProvider() - stoppedAt) * 1000.0)
+            let sinceStopMs = max(0.0, (monotonicNowProvider() - stoppedAt) * 1000.0)
             if sinceStopMs < 30_000.0 {
                 fields["ms_since_speech_stop"] = (sinceStopMs * 10.0).rounded() / 10.0
             }
@@ -1876,16 +1931,24 @@ public final class DesktopSession {
         for item in items {
             switch item {
             case .proseLine(let line):
+                replyState.dismissedStreamingText1 = false
                 cancelActiveStreamingInkTextPreviewIfAny()
                 handleProseOrPatchLine(line)
 
             case .patchBlock(let block):
+                replyState.dismissedStreamingText1 = false
                 cancelActiveStreamingInkTextPreviewIfAny()
                 replyState.streamedPartialProse = nil
                 applyVFSPatchBlock(block)
 
             case .command(let cmd):
                 replyState.streamedPartialProse = nil
+                let wasDismissedStreamingText1 = replyState.dismissedStreamingText1
+                replyState.dismissedStreamingText1 = false
+                if wasDismissedStreamingText1 && cmd.kind == .ink && cmd.ink?.tool == .text1 {
+                    cancelActiveStreamingInkTextPreviewIfAny()
+                    continue
+                }
                 let rawLine = cmd.rawLine ?? cmd.kind.rawValue
                 var matchedStreamingID: UUID? = nil
                 if !replyState.abortedBatchOnError,
@@ -1909,6 +1972,7 @@ public final class DesktopSession {
                 enqueueParsedCommand(cmd, rawLine: rawLine, streamingInkTextID: matchedStreamingID)
 
             case .error(let rawLine, let err):
+                replyState.dismissedStreamingText1 = false
                 cancelActiveStreamingInkTextPreviewIfAny()
                 replyState.streamedPartialProse = nil
                 let hint = SkydiveSystemPrompt.errorUsageHint(for: err)
@@ -2031,7 +2095,6 @@ public final class DesktopSession {
     private func drainPendingCommands(epoch: UInt64, runnerID: UInt64) async {
         defer {
             replyState.executingCommandKind = nil
-            replyState.executingInkTool = nil
             if commandRunnerTaskID == runnerID {
                 commandRunnerTask = nil
             }
@@ -2049,6 +2112,7 @@ public final class DesktopSession {
                 )
                 pendingCommands.removeAll()
                 replyState.activeStreamingInkText = nil
+                replyState.dismissedStreamingText1 = false
                 cancelAllStreamingInkTexts()
                 return
             }
@@ -2057,7 +2121,6 @@ public final class DesktopSession {
             let rawLine = next.rawLine
             let streamingInkTextID = next.streamingInkTextID
             replyState.executingCommandKind = cmd.kind
-            replyState.executingInkTool = cmd.ink?.tool
 
             // Decoupled lightweight inter-command transition pacing (zero screenshot overhead).
             if let prevCmd = replyState.lastExecutedCommand {
@@ -2127,7 +2190,6 @@ public final class DesktopSession {
                     activeTurnExecutedExternalAction = true
                     activeTurnExternalActionDescriptions.append(Self.compactExternalActionDescription(for: cmd))
                     recordedExternalActionIndex = activeTurnExternalActionDescriptions.count - 1
-                    emitTurnTTFActionIfNeeded(tool: cmd.kind.rawValue)
                 }
                 let completed = try await executeSingleCommand(cmd, streamingInkTextID: streamingInkTextID)
                 guard !Task.isCancelled, epoch == turnEpoch else { return }
@@ -2135,6 +2197,7 @@ public final class DesktopSession {
                     syncInkLayerToAppState()
                 }
                 if isExternalOSAction {
+                    emitTurnTTFActionIfNeeded(tool: cmd.kind.rawValue)
                     unactedVoiceBuffer.clear()
                 }
                 if isSpotlightHotkey {
@@ -2295,6 +2358,7 @@ public final class DesktopSession {
                 // keystrokes/clicks don't run blindly against an unexpected/failed UI state.
                 replyState.abortedBatchOnError = true
                 replyState.activeStreamingInkText = nil
+                replyState.dismissedStreamingText1 = false
                 cancelAllStreamingInkTexts()
                 if !pendingCommands.isEmpty {
                     let skippedCount = pendingCommands.count
@@ -2305,6 +2369,13 @@ public final class DesktopSession {
                 }
                 return
             }
+        }
+
+        // Queue drained cleanly: clear executing barrier so any partial `ink text1` line held behind
+        // an earlier `.ink` command begins streaming immediately in strict FIFO order.
+        replyState.executingCommandKind = nil
+        if !Task.isCancelled, epoch == turnEpoch, responseInFlight, !replyState.abortedBatchOnError {
+            updatePartialLineStreamingPreview()
         }
     }
 
@@ -2622,6 +2693,7 @@ public final class DesktopSession {
         replyState.awaitingSpotlightVerification = false
         replyState.preHotkeySpotlightSnapshot = nil
         replyState.activeStreamingInkText = nil
+        replyState.dismissedStreamingText1 = false
         replyState.streamedPartialProse = nil
         cancelAllStreamingInkTexts()
         resetTurnLatencyMilestones()
@@ -2753,10 +2825,13 @@ public final class DesktopSession {
         finalizeResponseTask = nil
         pendingCommands.removeAll()
         replyState.activeStreamingInkText = nil
+        replyState.dismissedStreamingText1 = false
         replyState.streamedPartialProse = nil
         cancelAllStreamingInkTexts()
         resetTurnLatencyMilestones()
-        lastSpeechStoppedAt = nil
+        clearPendingVoiceTranscriptionHUD(cancelAwaitingFinal: false)
+        awaitingVoiceUtteranceFinal = false
+        discardCancelledVoiceUtterance = false
         hasActiveTurn = false
         responseInFlight = false
         activeTurnExecutedExternalAction = false
@@ -2768,7 +2843,6 @@ public final class DesktopSession {
         replyState.awaitingSpotlightVerification = false
         replyState.preHotkeySpotlightSnapshot = nil
         state.isStreamingAnswer = false
-        state.transcriptFeedback.clear()
         _ = commandExecutor.releaseAllHeldInputs()
         state.agentCursorVisible = false
         state.lastError = message

@@ -359,6 +359,7 @@ public final class ComposerPanelController {
     private var isProgrammaticFrameChange = false
     private var programmaticAnimationCount = 0
     private var frameTransitionGeneration: UInt64 = 0
+    private var lastTargetPanelFrame: NSRect?
     private var reconcileTask: Task<Void, Never>?
 
     private struct DraftLayoutBucket: Equatable {
@@ -811,7 +812,6 @@ public final class ComposerPanelController {
             } else {
                 self.reconcileHostingViewFrameIfNeeded()
             }
-            self.syncTranscriptFeedbackPanel()
         }
     }
 
@@ -908,7 +908,7 @@ public final class ComposerPanelController {
         let hasError = !(state.lastError ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let shouldShow = isComposerShown
             && state.transcriptFeedback.isVisible
-            && mode != .composing
+            && (mode == .listeningOrb || mode == .workingOrb)
             && !hasError
 
         guard shouldShow else {
@@ -918,7 +918,8 @@ public final class ComposerPanelController {
             return
         }
 
-        let baseFrame = composerFrame ?? panel.frame
+        let baseFrame = composerFrame
+            ?? (programmaticAnimationCount > 0 ? (lastTargetPanelFrame ?? panel.frame) : panel.frame)
         let visible = (panel.screen ?? ActiveDisplayResolver.currentActiveScreen())?.visibleFrame
         let targetFrame = Self.transcriptFeedbackFrame(
             forComposerPanelFrame: baseFrame,
@@ -1039,6 +1040,7 @@ public final class ComposerPanelController {
             abs(current.width - targetFrame.width) < 0.5 &&
             abs(current.height - targetFrame.height) < 0.5 {
             reconcileHostingViewFrameIfNeeded()
+            syncTranscriptFeedbackPanel(composerFrame: targetFrame, composerVisible: panel.isVisible)
             return
         }
 
@@ -1068,6 +1070,7 @@ public final class ComposerPanelController {
     private func applyPanelFrame(_ targetFrame: NSRect, animated: Bool) {
         frameTransitionGeneration &+= 1
         let generation = frameTransitionGeneration
+        lastTargetPanelFrame = targetFrame
 
         if animated && panel.isVisible {
             programmaticAnimationCount += 1
@@ -1083,6 +1086,10 @@ public final class ComposerPanelController {
                     guard self.frameTransitionGeneration == generation else { return }
                     self.syncHostingViewFrame(to: self.panel.frame.size)
                     self.panel.invalidateShadow()
+                    self.syncTranscriptFeedbackPanel(
+                        composerFrame: self.panel.frame,
+                        composerVisible: self.panel.isVisible
+                    )
                 }
             })
             isProgrammaticFrameChange = false

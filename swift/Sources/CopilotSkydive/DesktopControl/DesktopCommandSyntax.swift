@@ -1839,7 +1839,7 @@ public enum DesktopCommandSyntax {
         pictureBounds: PictureBounds? = nil
     ) -> PartialInkText1Preview? {
         guard !rawPartialLine.contains("\n"), !rawPartialLine.contains("\r") else { return nil }
-        let leadingTrimmed = dropLeadingHorizontalWhitespace(rawPartialLine)
+        let leadingTrimmed = dropLeadingWhitespace(rawPartialLine)
         guard !leadingTrimmed.isEmpty else { return nil }
 
         let (head, rest) = splitFirstTokenPreservingTrailing(leadingTrimmed)
@@ -1875,24 +1875,26 @@ public enum DesktopCommandSyntax {
     /// - `.inkText1(...)`: ONLY when a complete validated `ink text1` / `text1` header through `:` is present.
     /// - `.prose(...)`: ONLY when definitively plain narration prose (starts with CJK, or first whitespace-delimited
     ///   ASCII token is verified not to be any command verb, compact prefix, dotted namespace, fence, JSON, or `***`),
-    ///   with conservative holdback on any trailing lowercase inline command suffix.
-    /// - `.none`: ambiguous ASCII prefixes, any non-`text1` command, patch blocks, or empty buffers.
+    ///   with conservative holdback on any trailing lowercase inline command suffix or unclosed-quote segment.
+    /// - `.none`: ambiguous ASCII prefixes, any non-`text1` command, patch blocks, code fences, or empty buffers.
     public static func classifyPartialLine(
         _ rawPartialLine: String,
         pictureBounds: PictureBounds? = nil,
-        insidePatch: Bool = false
+        insidePatch: Bool = false,
+        insideCodeFence: Bool = false
     ) -> PartialLinePreview {
-        guard !insidePatch else { return .none }
+        guard !insidePatch, !insideCodeFence else { return .none }
         guard !rawPartialLine.contains("\n"), !rawPartialLine.contains("\r") else { return .none }
 
-        let leadingTrimmed = dropLeadingHorizontalWhitespace(rawPartialLine)
-        guard !leadingTrimmed.isEmpty else { return .none }
+        let leadingTrimmed = dropLeadingWhitespace(rawPartialLine)
+        let trimmed = rawPartialLine.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty else { return .none }
 
         if let inkPreview = parsePartialInkText1(leadingTrimmed, pictureBounds: pictureBounds) {
             return .inkText1(inkPreview)
         }
 
-        guard let firstChar = leadingTrimmed.first else { return .none }
+        guard let firstChar = trimmed.first else { return .none }
 
         // Reject lines that could become `*** Begin Patch`, code fences, inline-backtick commands,
         // single-line JSON `appAction`, or bullet/numbered decorated command lines.
@@ -1909,10 +1911,10 @@ public enum DesktopCommandSyntax {
         } else {
             // Buffer incomplete first ASCII token (e.g. "sl", "ink", "mo", "Opening", "foo") until
             // whitespace disambiguates it from command verbs, compact forms, and dotted namespaces.
-            guard leadingTrimmed.contains(where: { $0.isWhitespace }) else {
+            guard trimmed.contains(where: { $0.isWhitespace }) else {
                 return .none
             }
-            let (head, _) = splitFirstToken(leadingTrimmed)
+            let (head, _) = splitFirstToken(trimmed)
             let lowerHead = head.lowercased()
             if allNonProseFirstTokens.contains(lowerHead) {
                 return .none
@@ -1932,7 +1934,7 @@ public enum DesktopCommandSyntax {
         guard isDefinitiveProseStart else { return .none }
 
         let safeProse = stripTrailingAmbiguousInlineCommand(
-            leadingTrimmed.trimmingCharacters(in: .whitespaces),
+            trimmed,
             pictureBounds: pictureBounds
         )
         guard !safeProse.isEmpty else { return .none }
@@ -1962,49 +1964,64 @@ public enum DesktopCommandSyntax {
             && lowerToken.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "." || $0 == "_" })
     }
 
-    /// Holds back any trailing lowercase ASCII command prefix concatenated after sentence punctuation
-    /// or CJK whitespace (e.g. `"我先打开应用。hot"` -> `"我先打开应用。"`) so inline commands never
-    /// flash inside the bottom narration pill before `\n` splits them.
+    /// Holds back any trailing lowercase ASCII command prefix or unclosed-quote segment concatenated
+    /// after sentence punctuation or CJK whitespace (e.g. `"我先打开应用。hot"` or
+    /// `"我先打开应用。canvas open title \"Note. move 100,200"` -> `"我先打开应用。"`) so inline commands
+    /// never flash inside the bottom narration pill before `\n` splits them.
     private static func stripTrailingAmbiguousInlineCommand(
         _ trimmed: String,
         pictureBounds: PictureBounds?
     ) -> String {
-        if let split = splitInlineProseAndCommand(trimmed, pictureBounds: pictureBounds) {
-            return split.prose
-        }
-
+        _ = pictureBounds
+        var inDoubleQuote = false
+        var unclosedQuoteStart: String.Index? = nil
         var idx = trimmed.startIndex
         while idx < trimmed.endIndex {
             let ch = trimmed[idx]
             let nextIdx = trimmed.index(after: idx)
-            let prefixEnd: String.Index?
 
-            if cjkSentenceEndingPunctuation.contains(ch)
-                || cjkClausePunctuation.contains(ch)
-                || asciiSentenceTerminatorPunctuation.contains(ch)
-                || asciiClausePunctuation.contains(ch) {
-                prefixEnd = nextIdx
-            } else if ch.isWhitespace,
-                      idx > trimmed.startIndex,
-                      isCJKOrFullwidthCharacter(trimmed[trimmed.index(before: idx)]) {
-                prefixEnd = idx
-            } else {
-                prefixEnd = nil
+            if ch == "\"" {
+                inDoubleQuote.toggle()
+                unclosedQuoteStart = inDoubleQuote ? idx : nil
+                idx = nextIdx
+                continue
             }
 
-            if let prefixEnd {
-                var suffixStart = prefixEnd
-                while suffixStart < trimmed.endIndex && trimmed[suffixStart].isWhitespace {
-                    suffixStart = trimmed.index(after: suffixStart)
+            if !inDoubleQuote {
+                let prefixEnd: String.Index?
+                if cjkSentenceEndingPunctuation.contains(ch)
+                    || cjkClausePunctuation.contains(ch)
+                    || asciiSentenceTerminatorPunctuation.contains(ch)
+                    || asciiClausePunctuation.contains(ch) {
+                    prefixEnd = nextIdx
+                } else if ch.isWhitespace,
+                          idx > trimmed.startIndex,
+                          isCJKOrFullwidthCharacter(trimmed[trimmed.index(before: idx)]) {
+                    prefixEnd = idx
+                } else {
+                    prefixEnd = nil
                 }
-                if suffixStart < trimmed.endIndex {
-                    let suffix = String(trimmed[suffixStart...])
-                    if looksLikeTrailingInlineCommandPrefix(suffix) {
-                        return String(trimmed[..<prefixEnd]).trimmingCharacters(in: .whitespaces)
+
+                if let prefixEnd {
+                    var suffixStart = prefixEnd
+                    while suffixStart < trimmed.endIndex && trimmed[suffixStart].isWhitespace {
+                        suffixStart = trimmed.index(after: suffixStart)
+                    }
+                    if suffixStart < trimmed.endIndex {
+                        let suffix = String(trimmed[suffixStart...])
+                        if looksLikeTrailingInlineCommandPrefix(suffix) {
+                            return String(trimmed[..<prefixEnd]).trimmingCharacters(in: .whitespaces)
+                        }
                     }
                 }
             }
             idx = nextIdx
+        }
+
+        // If the trailing segment has an unclosed quote (`"` count is odd), hold/buffer from the
+        // opening quote so partial quoted command payloads never leak into narration preview.
+        if inDoubleQuote, let quoteStart = unclosedQuoteStart {
+            return String(trimmed[..<quoteStart]).trimmingCharacters(in: .whitespaces)
         }
         return trimmed
     }
@@ -2028,9 +2045,9 @@ public enum DesktopCommandSyntax {
         return canonicalCommandFirstTokens.contains(head)
     }
 
-    private static func dropLeadingHorizontalWhitespace(_ str: String) -> String {
+    private static func dropLeadingWhitespace(_ str: String) -> String {
         var idx = str.startIndex
-        while idx < str.endIndex, str[idx] == " " || str[idx] == "\t" {
+        while idx < str.endIndex, str[idx].isWhitespace {
             idx = str.index(after: idx)
         }
         return String(str[idx...])
@@ -2039,7 +2056,7 @@ public enum DesktopCommandSyntax {
     private static func splitFirstTokenPreservingTrailing(_ str: String) -> (String, String) {
         if let idx = str.firstIndex(where: { $0.isWhitespace }) {
             let head = String(str[..<idx])
-            let rest = dropLeadingHorizontalWhitespace(String(str[idx...]))
+            let rest = dropLeadingWhitespace(String(str[idx...]))
             return (head, rest)
         }
         return (str, "")
@@ -2078,7 +2095,8 @@ public enum DesktopCommandSyntax {
             DesktopCommandSyntax.classifyPartialLine(
                 lineBuffer,
                 pictureBounds: pictureBounds,
-                insidePatch: insidePatch
+                insidePatch: insidePatch,
+                insideCodeFence: insideCodeFence
             )
         }
 

@@ -457,8 +457,8 @@ final class TTFT3StreamingAndHUDTests: XCTestCase {
             telemetry: telemetry,
             environment: env
         )
-        var simulatedNow: CFAbsoluteTime = 1000.0
-        session.nowProvider = { simulatedNow }
+        var simulatedNow: TimeInterval = 1000.0
+        session.monotonicNowProvider = { simulatedNow }
 
         // Turn 1: Voice turn with partial transcript -> speechStopped -> final transcript -> streaming prose -> external move action.
         session.dispatchEventForTesting(.speechStarted)
@@ -692,5 +692,408 @@ final class TTFT3StreamingAndHUDTests: XCTestCase {
         XCTAssertEqual(state.activeCapturedDisplayID, display1ID)
         XCTAssertTrue(state.floatingLabels.isEmpty, "Dismissed streamed ink text1 must never resurrect across display round-trip")
         XCTAssertTrue(session.inkLayer.texts(forDisplay: display1ID).isEmpty)
+    }
+
+    // MARK: - 6. Review P1 Regression Tests
+
+    @MainActor
+    func testStopVoiceToggleMuteDisconnectAndASRErrorClearTranscriptFeedbackAndHideInIdleCapsule() async throws {
+        _ = NSApplication.shared
+        let (state, cleanup) = try makeIsolatedState()
+        defer { cleanup() }
+
+        let controller = ComposerPanelController(state: state)
+        defer { controller.hide() }
+
+        let frame = try makeSolidFrame()
+        let session = DesktopSession(
+            state: state,
+            realtime: TTFT3MockRealtimeTransport(),
+            telemetry: TelemetryLogger(enabledOverride: false),
+            environment: DesktopEnvironment(
+                captureFrame: { _ in frame },
+                micPermission: { true },
+                audioStart: {}
+            )
+        )
+
+        // 1. stopVoiceSession clears stale transcriptFeedback and returns to .idleCapsule (feedback panel hidden).
+        state.isVoiceActive = true
+        state.phase = .listening
+        session.dispatchEventForTesting(.speechStarted)
+        session.dispatchEventForTesting(.userTranscript("打开音乐", isFinal: false))
+        session.dispatchEventForTesting(.speechStopped)
+        XCTAssertEqual(state.transcriptFeedback.phase, .transcribing)
+        XCTAssertEqual(state.phase, .thinking)
+
+        session.stopVoiceSession(triggerConsolidation: false)
+        XCTAssertEqual(state.phase, .idle)
+        XCTAssertEqual(SkydiveHUDMode.resolve(for: state), .idleCapsule)
+        XCTAssertEqual(state.transcriptFeedback.phase, .hidden)
+        XCTAssertEqual(state.transcriptFeedback.text, "")
+        XCTAssertFalse(controller.isTranscriptFeedbackVisibleForTesting)
+
+        // Even if transcriptFeedback were populated directly while in .idleCapsule, ComposerPanel must NEVER show it.
+        state.transcriptFeedback.showListeningPartial("不应出现在 idleCapsule")
+        controller.show()
+        await Task.yield()
+        XCTAssertEqual(SkydiveHUDMode.resolve(for: state), .idleCapsule)
+        XCTAssertFalse(
+            controller.isTranscriptFeedbackVisibleForTesting,
+            "TranscriptFeedbackFloatingPanel must NEVER display in .idleCapsule mode"
+        )
+        state.transcriptFeedback.clear()
+        controller.hide()
+
+        // 2. toggleMute (muting when !hasActiveTurn) clears transcriptFeedback cleanly.
+        state.isVoiceActive = true
+        state.isMuted = false
+        state.phase = .listening
+        session.dispatchEventForTesting(.speechStarted)
+        session.dispatchEventForTesting(.userTranscript("查天气", isFinal: false))
+        XCTAssertEqual(state.transcriptFeedback.phase, .listeningPartial)
+
+        session.toggleMute()
+        XCTAssertTrue(state.isMuted)
+        XCTAssertEqual(state.phase, .muted)
+        XCTAssertEqual(state.transcriptFeedback.phase, .hidden)
+        XCTAssertEqual(state.transcriptFeedback.text, "")
+
+        // 3. .disconnected (when !hasActiveTurn) clears transcriptFeedback cleanly.
+        state.isVoiceActive = true
+        state.isMuted = false
+        state.phase = .listening
+        session.dispatchEventForTesting(.speechStarted)
+        session.dispatchEventForTesting(.userTranscript("打开日历", isFinal: false))
+        session.dispatchEventForTesting(.speechStopped)
+        XCTAssertEqual(state.transcriptFeedback.phase, .transcribing)
+
+        session.dispatchEventForTesting(.disconnected(reason: "network drop"))
+        XCTAssertEqual(state.phase, .idle)
+        XCTAssertEqual(state.transcriptFeedback.phase, .hidden)
+        XCTAssertEqual(state.transcriptFeedback.text, "")
+
+        // 4. ASR error while in .transcribing (!hasActiveTurn) resets HUD cleanly back to .listening and clears transcriptFeedback.
+        state.isVoiceActive = true
+        state.isMuted = false
+        state.phase = .listening
+        session.dispatchEventForTesting(.speechStarted)
+        session.dispatchEventForTesting(.speechStopped)
+        XCTAssertEqual(state.phase, .thinking)
+        XCTAssertEqual(state.transcriptFeedback.phase, .transcribing)
+
+        session.dispatchEventForTesting(.error("STT timeout"))
+        XCTAssertEqual(state.phase, .listening, "ASR error while transcribing must recover phase back to .listening")
+        XCTAssertEqual(state.transcriptFeedback.phase, .hidden)
+        XCTAssertEqual(state.transcriptFeedback.text, "")
+    }
+
+    @MainActor
+    func testSameChunkTwoOverlappingInkText1LinesExecuteStrictlyFIFOWithoutLeapfrogOrRestart() async throws {
+        _ = NSApplication.shared
+        let (state, cleanup) = try makeIsolatedState()
+        defer { cleanup() }
+
+        let frame = try makeSolidFrame()
+        let session = DesktopSession(
+            state: state,
+            realtime: TTFT3MockRealtimeTransport(),
+            telemetry: TelemetryLogger(enabledOverride: false),
+            environment: DesktopEnvironment(captureFrame: { _ in frame })
+        )
+        _ = await session.captureLatestFrameForTesting(forceFresh: true, includeMultiDisplayStrip: false)
+
+        session.dispatchEventForTesting(.responseCreated)
+
+        // Single SSE chunk contains completed Line 1 + partial overlapping Line 2 at identical (400,200).
+        session.dispatchEventForTesting(
+            .assistantTextDelta("ink text1 white 24 400,200:第一行\nink text1 white 24 400,200:第二")
+        )
+
+        // Synchronously before Line 1 executes, Line 2 MUST NOT leapfrog ahead of queued `.ink` Line 1!
+        XCTAssertEqual(session.pendingCommandCount, 1, "Line 1 must be queued ahead of Line 2")
+        XCTAssertTrue(
+            state.floatingLabels.isEmpty,
+            "Overlapping Line 2 must wait behind queued `.ink` Line 1 instead of leapfrogging"
+        )
+
+        // Once Line 1 executes and drains the queue, Line 2 automatically starts streaming strictly after Line 1.
+        let line2StreamingStarted = await waitUntil {
+            !session.isCommandRunnerActive
+                && state.floatingLabels.count == 1
+                && state.floatingLabels[0].isStreaming == true
+                && state.floatingLabels[0].text == "第二"
+        }
+        XCTAssertTrue(line2StreamingStarted, "Line 2 should stream in strict FIFO order after Line 1 commits")
+        let line2ID = try XCTUnwrap(state.floatingLabels.first?.id)
+
+        // Completing Line 2 finalizes in place with exact same ID and zero duplicates.
+        session.dispatchEventForTesting(.assistantTextDelta("行完成\n"))
+        let line2Finalized = await waitUntil {
+            !session.isCommandRunnerActive
+                && state.floatingLabels.count == 1
+                && state.floatingLabels[0].isStreaming == false
+                && state.floatingLabels[0].text == "第二行完成"
+        }
+        XCTAssertTrue(line2Finalized)
+        XCTAssertEqual(state.floatingLabels.first?.id, line2ID)
+        XCTAssertEqual(session.inkLayer.texts.count, 1)
+    }
+
+    @MainActor
+    func testAbortedStreamingPreviewAtSameCoordinatesRestoresPriorFormalLabel() async throws {
+        _ = NSApplication.shared
+        let (state, cleanup) = try makeIsolatedState()
+        defer { cleanup() }
+
+        let frame = try makeSolidFrame()
+        let session = DesktopSession(
+            state: state,
+            realtime: TTFT3MockRealtimeTransport(),
+            telemetry: TelemetryLogger(enabledOverride: false),
+            environment: DesktopEnvironment(captureFrame: { _ in frame })
+        )
+        _ = await session.captureLatestFrameForTesting(forceFresh: true, includeMultiDisplayStrip: false)
+
+        // 1. Commit formal label A at (400, 200).
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("ink text1 white 24 400,200:正式标签A\n"))
+        let committedA = await waitUntil {
+            !session.isCommandRunnerActive
+                && state.floatingLabels.count == 1
+                && state.floatingLabels[0].isStreaming == false
+        }
+        XCTAssertTrue(committedA)
+        let labelAID = try XCTUnwrap(state.floatingLabels.first?.id)
+        let labelAUUID = try XCTUnwrap(session.inkLayer.texts.first?.id)
+
+        // 2. Start an overlapping streaming preview at the exact same (400, 200) -> visually replaces A while streaming.
+        session.dispatchEventForTesting(.assistantTextDelta("ink text1 white 24 400,200:临时流式"))
+        XCTAssertEqual(state.floatingLabels.count, 1)
+        XCTAssertEqual(state.floatingLabels.first?.text, "临时流式")
+        XCTAssertEqual(state.floatingLabels.first?.isStreaming, true)
+        XCTAssertNotEqual(state.floatingLabels.first?.id, labelAID)
+
+        // 3. Interrupt BEFORE newline -> streaming preview cancels and formal label A MUST be restored intact!
+        session.interrupt()
+        XCTAssertEqual(state.floatingLabels.count, 1, "Prior formal label A must be restored when streaming preview aborts")
+        XCTAssertEqual(state.floatingLabels.first?.id, labelAID)
+        XCTAssertEqual(state.floatingLabels.first?.text, "正式标签A")
+        XCTAssertEqual(state.floatingLabels.first?.isStreaming, false)
+        XCTAssertEqual(session.inkLayer.texts.count, 1)
+        XCTAssertEqual(session.inkLayer.texts.first?.id, labelAUUID)
+
+        // 4. Also verify syntax error on empty colon-only streaming preview restores formal label A cleanly.
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("ink text1 white 24 400,200:"))
+        XCTAssertEqual(state.floatingLabels.count, 1)
+        XCTAssertEqual(state.floatingLabels.first?.isStreaming, true)
+        session.dispatchEventForTesting(.assistantTextDelta("\n"))
+        XCTAssertEqual(state.floatingLabels.count, 1, "Failed empty preview must restore prior formal label A")
+        XCTAssertEqual(state.floatingLabels.first?.id, labelAID)
+        XCTAssertEqual(state.floatingLabels.first?.text, "正式标签A")
+        XCTAssertEqual(state.floatingLabels.first?.isStreaming, false)
+    }
+
+    @MainActor
+    func testCancellingWaitingForASRUtteranceDiscardsLateArrivingASRFinal() async throws {
+        _ = NSApplication.shared
+        let (state, cleanup) = try makeIsolatedState()
+        defer { cleanup() }
+
+        let frame = try makeSolidFrame()
+        let transport = TTFT3MockRealtimeTransport()
+        let session = DesktopSession(
+            state: state,
+            realtime: transport,
+            telemetry: TelemetryLogger(enabledOverride: false),
+            environment: DesktopEnvironment(captureFrame: { _ in frame })
+        )
+        state.isVoiceActive = true
+        state.phase = .listening
+
+        // 1. User speaks and stops -> HUD switches to workingOrb (`thinking` / `transcribing`), awaiting ASR final.
+        session.dispatchEventForTesting(.speechStarted)
+        session.dispatchEventForTesting(.userTranscript("帮我关掉", isFinal: false))
+        session.dispatchEventForTesting(.speechStopped)
+        XCTAssertEqual(state.phase, .thinking)
+        XCTAssertEqual(state.transcriptFeedback.phase, .transcribing)
+
+        // 2. User cancels working orb BEFORE ASR final arrives.
+        session.interrupt()
+        XCTAssertEqual(state.phase, .listening)
+        XCTAssertEqual(state.transcriptFeedback.phase, .hidden)
+
+        // 3. Late ASR partial & final arrive for the cancelled utterance -> MUST be discarded (zero turns submitted!).
+        session.dispatchEventForTesting(.userTranscript("帮我关掉窗口", isFinal: false))
+        XCTAssertEqual(state.transcriptFeedback.phase, .hidden)
+        session.dispatchEventForTesting(.userTranscript("帮我关掉窗口", isFinal: true))
+        try? await Task.sleep(nanoseconds: 40_000_000)
+
+        let sentAfterCancel = await transport.sentTexts.count
+        XCTAssertEqual(sentAfterCancel, 0, "Late ASR final from cancelled utterance must NEVER call submitPrompt()")
+        XCTAssertEqual(state.phase, .listening)
+        XCTAssertEqual(state.transcriptFeedback.phase, .hidden)
+
+        // 4. Subsequent brand-new voice utterance submits normally.
+        session.dispatchEventForTesting(.speechStarted)
+        session.dispatchEventForTesting(.speechStopped)
+        session.dispatchEventForTesting(.userTranscript("打开计算器", isFinal: true))
+        let sentNext = await waitUntil { await transport.sentTexts.count == 1 }
+        XCTAssertTrue(sentNext, "New voice utterance after cancelled one must submit normally")
+    }
+
+    func testFullwidthSpaceCodeFenceAndUnclosedQuoteInlineCommandNeverLeakIntoNarrationPreview() {
+        // 1. Fullwidth space U+3000 before commands, patch headers, JSON, or bullets must NOT leak as CJK prose.
+        let fullwidthCases = [
+            "\u{3000}*** Begin Patch",
+            "\u{3000}{\"command\":\"click\"}",
+            "\u{3000}- click",
+            "\u{3000}move 100,200",
+            "\u{3000}```swift",
+        ]
+        for line in fullwidthCases {
+            XCTAssertEqual(
+                DesktopCommandSyntax.classifyPartialLine(line, pictureBounds: pictureBounds),
+                .none,
+                "Fullwidth-prefixed line '\(line)' must NEVER leak into prose preview"
+            )
+        }
+
+        // Fullwidth space before valid `ink text1` still parses cleanly matching parseReplyLine.
+        if case .inkText1(let preview) = DesktopCommandSyntax.classifyPartialLine(
+            "\u{3000}ink text1 white 24 400,200:你好",
+            pictureBounds: pictureBounds
+        ) {
+            XCTAssertEqual(preview.text, "你好")
+        } else {
+            XCTFail("Expected fullwidth-space-indented ink text1 to parse cleanly")
+        }
+
+        // 2. Markdown code fence suppresses streaming prose preview while insideCodeFence is true.
+        var parser = DesktopCommandSyntax.ReplyStreamParser(pictureBounds: pictureBounds)
+        _ = parser.feed("```swift\n")
+        _ = parser.feed("正在打印调试日志")
+        XCTAssertEqual(
+            parser.currentPartialPreview(),
+            .none,
+            "Lines inside markdown code fence must not flash as narration preview"
+        )
+        _ = parser.feed("\n```\n正在恢复正常旁白")
+        XCTAssertEqual(
+            parser.currentPartialPreview(),
+            .prose("正在恢复正常旁白"),
+            "Prose after closing code fence should resume streaming normally"
+        )
+
+        // 3. Inline Chinese + command with unclosed quote (`"` count odd) must hold back command prefix.
+        XCTAssertEqual(
+            DesktopCommandSyntax.classifyPartialLine(
+                "我先打开。canvas open title \"My. move 100,200",
+                pictureBounds: pictureBounds
+            ),
+            .prose("我先打开。"),
+            "Unclosed-quote inline command must never leak 'canvas open title \"My.' into narration preview"
+        )
+        XCTAssertEqual(
+            DesktopCommandSyntax.classifyPartialLine(
+                "我先打开。\"move 100,200",
+                pictureBounds: pictureBounds
+            ),
+            .prose("我先打开。"),
+            "Unclosed quote after CJK punctuation must be held back from narration preview"
+        )
+        XCTAssertEqual(
+            DesktopCommandSyntax.classifyPartialLine(
+                "正在打开 \"App\"。canvas open title \"Note",
+                pictureBounds: pictureBounds
+            ),
+            .prose("正在打开 \"App\"。"),
+            "Closed earlier quote stays visible while trailing unclosed-quote command is held back"
+        )
+    }
+
+    @MainActor
+    func testDismissedStreamingInkText1DoesNotResurrectAndFailedExternalActionDoesNotEmitTTFAction() async throws {
+        _ = NSApplication.shared
+        let (state, cleanup) = try makeIsolatedState()
+        defer { cleanup() }
+
+        let tempFile = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ttft3-failed-action-\(UUID().uuidString).jsonl")
+        defer { try? FileManager.default.removeItem(at: tempFile) }
+
+        let telemetry = TelemetryLogger(
+            enabledOverride: true,
+            keepTextOverride: true,
+            saveScreenshotsOverride: false,
+            eventsFileURL: tempFile
+        )
+        let frame = try makeSolidFrame()
+        let session = DesktopSession(
+            state: state,
+            realtime: TTFT3MockRealtimeTransport(),
+            telemetry: telemetry,
+            environment: DesktopEnvironment(
+                captureFrame: { _ in frame },
+                pressKeysAction: { _, _ in false },
+                postActionSleep: { _ in }
+            )
+        )
+        _ = await session.captureLatestFrameForTesting(forceFresh: true, includeMultiDisplayStrip: false)
+
+        // 1. User manually closes (`×`) an active streaming `ink text1` pill -> must NOT resurrect on later deltas or `\n`.
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("ink text1 white 24 400,200:你好"))
+        XCTAssertEqual(state.floatingLabels.count, 1)
+        let dismissedID = try XCTUnwrap(state.floatingLabels.first?.id)
+
+        _ = state.removeFloatingLabel(id: dismissedID)
+        state.onFloatingLabelDismissed?(dismissedID)
+        XCTAssertTrue(state.floatingLabels.isEmpty)
+
+        // Subsequent deltas and newline on the SAME line must NOT resurrect a pill.
+        session.dispatchEventForTesting(.assistantTextDelta("，更多内容"))
+        XCTAssertTrue(state.floatingLabels.isEmpty, "Subsequent deltas on dismissed streaming line must not resurrect pill")
+        session.dispatchEventForTesting(.assistantTextDelta("结束\n"))
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        XCTAssertTrue(state.floatingLabels.isEmpty, "Newline finalization of dismissed streaming line must not resurrect pill")
+        XCTAssertTrue(session.inkLayer.texts.isEmpty)
+
+        // A brand-new `ink text1` line after `\n` MUST stream and commit normally.
+        session.dispatchEventForTesting(.assistantTextDelta("ink text1 white 24 500,300:新一行\n"))
+        let nextLineCommitted = await waitUntil {
+            !session.isCommandRunnerActive
+                && state.floatingLabels.count == 1
+                && state.floatingLabels[0].text == "新一行"
+                && state.floatingLabels[0].isStreaming == false
+        }
+        XCTAssertTrue(nextLineCommitted, "New ink text1 line after dismissed line must render normally")
+
+        // 2. Early-cancel streaming pill inside `<265ms` entrance fades cleanly without forcing `.settled` full-text flash.
+        let earlyExit = InkTextPillTiming.default.evaluateStreamingCancelExit(
+            exitElapsed: 0.0335,
+            streamElapsedAtCancel: 0.120,
+            characterCount: 10
+        )
+        XCTAssertEqual(earlyExit.frame.phase, .dotToRing)
+        XCTAssertEqual(earlyExit.frame.textOpacity, 0.0, accuracy: 0.001, "Early cancel must not flash unrevealed text")
+        XCTAssertEqual(earlyExit.frame.revealedCharCount, 0)
+        XCTAssertLessThan(earlyExit.opacity, 1.0)
+        XCTAssertGreaterThan(earlyExit.opacity, 0.0)
+
+        // 3. Failed external action (`press enter` returning false) must NOT emit `turn.ttf_action`.
+        session.interrupt()
+        session.submitTextPrompt("按回车")
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("press enter\n"))
+        let finishedFail = await waitUntil { !session.isCommandRunnerActive }
+        XCTAssertTrue(finishedFail)
+        telemetry.flush()
+
+        let records = try readTelemetryRecords(at: tempFile)
+        let actionEvents = records.filter { ($0["name"] as? String) == "turn.ttf_action" }
+        XCTAssertEqual(actionEvents.count, 0, "Failed external action must NOT emit turn.ttf_action")
     }
 }

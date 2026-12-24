@@ -212,6 +212,10 @@ public final class InkLayer: @unchecked Sendable {
     private let lock = NSLock()
     private var _activeDisplayID: CGDirectDisplayID = 0
     private var statesByDisplay: [CGDirectDisplayID: DisplayInkState] = [:]
+    /// Formal committed `ink text1` entries temporarily displaced by an overlapping in-flight streaming preview
+    /// on the same display, keyed by `displayID -> streamingPreviewUUID`. Restored if the preview is cancelled,
+    /// aborted, or fails before finalization; discarded once the streaming pill commits cleanly.
+    private var stashedTextsByStreamingID: [CGDirectDisplayID: [UUID: [InkText]]] = [:]
 
     /// Active display ID (`0` default for single-display / legacy callers).
     public var activeDisplayID: CGDirectDisplayID {
@@ -294,6 +298,7 @@ public final class InkLayer: @unchecked Sendable {
     public func clearDisplay(_ displayID: CGDirectDisplayID) {
         lock.withLock {
             _ = statesByDisplay.removeValue(forKey: displayID)
+            _ = stashedTextsByStreamingID.removeValue(forKey: displayID)
         }
     }
 
@@ -308,10 +313,25 @@ public final class InkLayer: @unchecked Sendable {
     ) -> [InkText] {
         lock.withLock {
             let targetDisplays: [CGDirectDisplayID] = allDisplays
-                ? Array(statesByDisplay.keys)
+                ? Array(Set(statesByDisplay.keys).union(stashedTextsByStreamingID.keys))
                 : [displayID ?? _activeDisplayID]
             var removed: [InkText] = []
             for targetDisplay in targetDisplays {
+                if var stashMap = stashedTextsByStreamingID[targetDisplay] {
+                    if let shouldKeep {
+                        for (streamID, stashed) in stashMap {
+                            let keptStashed = stashed.filter(shouldKeep)
+                            if keptStashed.isEmpty {
+                                stashMap.removeValue(forKey: streamID)
+                            } else {
+                                stashMap[streamID] = keptStashed
+                            }
+                        }
+                        stashedTextsByStreamingID[targetDisplay] = stashMap.isEmpty ? nil : stashMap
+                    } else {
+                        stashedTextsByStreamingID.removeValue(forKey: targetDisplay)
+                    }
+                }
                 guard var state = statesByDisplay[targetDisplay], !state.texts.isEmpty else {
                     continue
                 }
@@ -323,6 +343,7 @@ public final class InkLayer: @unchecked Sendable {
                     } else {
                         removed.append(entry)
                         removedOnDisplay = true
+                        stashedTextsByStreamingID[targetDisplay]?.removeValue(forKey: entry.id)
                     }
                 }
                 if removedOnDisplay {
@@ -422,7 +443,11 @@ public final class InkLayer: @unchecked Sendable {
                 guard var state = statesByDisplay[displayID] else { return false }
                 let before = state.texts.count
                 state.texts.removeAll { entry in
-                    "ink_text_\(entry.id.uuidString.prefix(8).lowercased())" == normalized
+                    let matched = "ink_text_\(entry.id.uuidString.prefix(8).lowercased())" == normalized
+                    if matched {
+                        stashedTextsByStreamingID[displayID]?.removeValue(forKey: entry.id)
+                    }
+                    return matched
                 }
                 guard state.texts.count != before else { return false }
                 statesByDisplay[displayID] = state
@@ -490,6 +515,7 @@ public final class InkLayer: @unchecked Sendable {
     public func reset() {
         lock.withLock {
             _ = statesByDisplay.removeValue(forKey: _activeDisplayID)
+            _ = stashedTextsByStreamingID.removeValue(forKey: _activeDisplayID)
         }
     }
 
@@ -497,6 +523,7 @@ public final class InkLayer: @unchecked Sendable {
     public func resetAll() {
         lock.withLock {
             statesByDisplay.removeAll()
+            stashedTextsByStreamingID.removeAll()
         }
     }
 
@@ -609,6 +636,8 @@ public final class InkLayer: @unchecked Sendable {
     /// Starts or incrementally updates a live-streaming `ink text1` overlay in place while preserving
     /// its canonical `UUID` so `DesktopOverlayProjector` and `InkTextPillAnimation` append smoothly
     /// without restarting the 265ms entrance animation or creating duplicates.
+    /// Any overlapping formal committed label is stashed rather than permanently deleted so aborting or
+    /// failing the preview before newline restores the prior formal label cleanly.
     @discardableResult
     public func beginOrUpdateStreamingText1(
         id: UUID,
@@ -636,11 +665,21 @@ public final class InkLayer: @unchecked Sendable {
             )
             let newBounds = entry.estimatedPictureBounds(in: pictureSize)
             let newCanvasIndex = canvasFrames.lastIndex { $0.contains(entry.anchor) }
+            var stashed = stashedTextsByStreamingID[displayID]?[id] ?? []
             state.texts.removeAll { existing in
                 guard existing.id != id else { return false }
                 let existingCanvasIndex = canvasFrames.lastIndex { $0.contains(existing.anchor) }
                 guard existingCanvasIndex == newCanvasIndex else { return false }
-                return existing.estimatedPictureBounds(in: pictureSize).intersects(newBounds)
+                guard existing.estimatedPictureBounds(in: pictureSize).intersects(newBounds) else {
+                    return false
+                }
+                if !existing.isStreaming && !stashed.contains(where: { $0.id == existing.id }) {
+                    stashed.append(existing)
+                }
+                return true
+            }
+            if !stashed.isEmpty {
+                stashedTextsByStreamingID[displayID, default: [:]][id] = stashed
             }
             if let idx = state.texts.firstIndex(where: { $0.id == id }) {
                 state.texts[idx] = entry
@@ -652,8 +691,28 @@ public final class InkLayer: @unchecked Sendable {
         }
     }
 
+    private func restoreStashedFormalTextsLocked(
+        forStreamingID id: UUID,
+        displayID: CGDirectDisplayID,
+        state: inout DisplayInkState
+    ) {
+        guard let stashed = stashedTextsByStreamingID[displayID]?.removeValue(forKey: id),
+              !stashed.isEmpty else {
+            return
+        }
+        if stashedTextsByStreamingID[displayID]?.isEmpty == true {
+            stashedTextsByStreamingID.removeValue(forKey: displayID)
+        }
+        for prior in stashed {
+            if !state.texts.contains(where: { $0.id == prior.id }) {
+                state.texts.append(prior)
+            }
+        }
+    }
+
     /// Finalizes a previously started streaming `ink text1` entry in place on newline/completion
     /// without allocating a second pill or losing its stable overlay identity.
+    /// If finalization throws, the streaming preview is removed and any stashed formal labels are restored.
     public func finalizeStreamingText1(
         id: UUID,
         command cmd: InkCommand,
@@ -668,14 +727,25 @@ public final class InkLayer: @unchecked Sendable {
         return try lock.withLock {
             let displayID = _activeDisplayID
             var state = statesByDisplay[displayID] ?? DisplayInkState()
-            let output = try handleText1(cmd, state: &state, canvasFrames: canvasFrames, existingID: id)
-            statesByDisplay[displayID] = state
-            return output
+            do {
+                let output = try handleText1(cmd, state: &state, canvasFrames: canvasFrames, existingID: id)
+                stashedTextsByStreamingID[displayID]?.removeValue(forKey: id)
+                if stashedTextsByStreamingID[displayID]?.isEmpty == true {
+                    stashedTextsByStreamingID.removeValue(forKey: displayID)
+                }
+                statesByDisplay[displayID] = state
+                return output
+            } catch {
+                state.texts.removeAll { $0.id == id && $0.isStreaming }
+                restoreStashedFormalTextsLocked(forStreamingID: id, displayID: displayID, state: &state)
+                statesByDisplay[displayID] = state
+                throw error
+            }
         }
     }
 
     /// Removes a specific unfinalized streaming `ink text1` preview (`isStreaming == true`)
-    /// without affecting already-finalized entries.
+    /// and restores any overlapping formal labels stashed when that preview began.
     @discardableResult
     public func cancelStreamingText1(id: UUID) -> Bool {
         lock.withLock {
@@ -683,7 +753,9 @@ public final class InkLayer: @unchecked Sendable {
                 guard var state = statesByDisplay[displayID] else { return false }
                 let before = state.texts.count
                 state.texts.removeAll { $0.id == id && $0.isStreaming }
-                guard state.texts.count != before else { return false }
+                let hadStash = stashedTextsByStreamingID[displayID]?[id] != nil
+                guard state.texts.count != before || hadStash else { return false }
+                restoreStashedFormalTextsLocked(forStreamingID: id, displayID: displayID, state: &state)
                 statesByDisplay[displayID] = state
                 return true
             }
@@ -700,7 +772,8 @@ public final class InkLayer: @unchecked Sendable {
         }
     }
 
-    /// Removes all unfinalized streaming `ink text1` previews across all displays, returning the removed entries.
+    /// Removes all unfinalized streaming `ink text1` previews across all displays, restoring any stashed
+    /// formal labels displaced by those previews, and returns the removed streaming entries.
     @discardableResult
     public func cancelAllStreamingTexts() -> [InkText] {
         lock.withLock {
@@ -711,6 +784,9 @@ public final class InkLayer: @unchecked Sendable {
                 guard !streaming.isEmpty else { continue }
                 removed.append(contentsOf: streaming)
                 state.texts.removeAll(where: \.isStreaming)
+                for entry in streaming {
+                    restoreStashedFormalTextsLocked(forStreamingID: entry.id, displayID: displayID, state: &state)
+                }
                 statesByDisplay[displayID] = state
             }
             return removed
