@@ -147,8 +147,9 @@ extension DesktopSession {
                 return nil
             }
             if let frames = screenFrames, !frames.isEmpty {
+                let center = CGPoint(x: bounds.midX, y: bounds.midY)
                 let isCentered = frames.contains { frame in
-                    abs(bounds.midX - frame.midX) <= Self.spotlightCampoCenterTolerancePt
+                    frame.contains(center) && abs(bounds.midX - frame.midX) <= Self.spotlightCampoCenterTolerancePt
                 }
                 guard isCentered else {
                     return nil
@@ -176,9 +177,10 @@ extension DesktopSession {
     }
 
     /// Snapshots all currently visible Spotlight search overlay window IDs from the live WindowServer.
+    /// Returns `nil` when `CGWindowListCopyWindowInfo` fails transiently (distinct from an empty snapshot).
     public nonisolated static func visibleSpotlightWindowSnapshotLive(
         screenFrames: [CGRect]? = nil
-    ) -> SpotlightWindowSnapshot {
+    ) -> SpotlightWindowSnapshot? {
         let spotlightPIDs = Set(
             NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.Spotlight")
                 .map(\.processIdentifier)
@@ -189,7 +191,7 @@ extension DesktopSession {
         )
         let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
         guard let windowList = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else {
-            return SpotlightWindowSnapshot()
+            return nil
         }
         let resolvedFrames = screenFrames ?? Self.currentDisplayFramesForSpotlight()
         var legacyIDs: Set<Int> = []
@@ -220,7 +222,7 @@ extension DesktopSession {
     public nonisolated static func isSpotlightOverlayVisibleLive(
         screenFrames: [CGRect]? = nil
     ) -> Bool {
-        visibleSpotlightWindowSnapshotLive(screenFrames: screenFrames).isVisible
+        visibleSpotlightWindowSnapshotLive(screenFrames: screenFrames)?.isVisible ?? false
     }
 
     /// Guard 2: evaluates post-hotkey Spotlight visibility against the pre-hotkey snapshot so a
@@ -282,24 +284,25 @@ extension DesktopSession {
             return false
         }
 
-        let snapshotCheck: @Sendable () -> SpotlightWindowSnapshot = spotlightWindowSnapshotProvider ?? {
+        let snapshotCheck: @Sendable () -> SpotlightWindowSnapshot? = spotlightWindowSnapshotProvider ?? {
             Self.visibleSpotlightWindowSnapshotLive()
         }
         var remainingPreCampoIDs = preHotkeySnapshot?.campoOverlayWindowIDs ?? []
         for attempt in 0...maxIntervals {
             guard !Task.isCancelled, epoch == turnEpoch else { return false }
-            let current = snapshotCheck()
-            // If a previously visible Campo window hid/closed during the hotkey transition,
-            // stop excluding its ID so a subsequent reappearance of the same CGWindowID counts as fresh.
-            remainingPreCampoIDs.formIntersection(current.campoOverlayWindowIDs)
-            let effectivePre = preHotkeySnapshot.map {
-                SpotlightWindowSnapshot(
-                    legacySpotlightWindowIDs: $0.legacySpotlightWindowIDs,
-                    campoOverlayWindowIDs: remainingPreCampoIDs
-                )
-            }
-            if Self.isSpotlightVisibleAfterHotkey(preSnapshot: effectivePre, postSnapshot: current) {
-                return true
+            if let current = snapshotCheck() {
+                // Only intersect when WindowServer returned a valid window list; a transient `nil`
+                // query failure must never wipe `remainingPreCampoIDs` and misclassify a pre-existing Siri window.
+                remainingPreCampoIDs.formIntersection(current.campoOverlayWindowIDs)
+                let effectivePre = preHotkeySnapshot.map {
+                    SpotlightWindowSnapshot(
+                        legacySpotlightWindowIDs: $0.legacySpotlightWindowIDs,
+                        campoOverlayWindowIDs: remainingPreCampoIDs
+                    )
+                }
+                if Self.isSpotlightVisibleAfterHotkey(preSnapshot: effectivePre, postSnapshot: current) {
+                    return true
+                }
             }
             if attempt < maxIntervals {
                 if let customSleep = env.postActionSleep {

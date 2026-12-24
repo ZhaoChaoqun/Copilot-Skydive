@@ -1368,7 +1368,7 @@ public enum DesktopCommandSyntax {
                 var seenColor = false
                 var seenSize = false
                 for tok in argTokens {
-                    if let pt = parsePoint(tok) {
+                    if !seenPoint, let pt = parsePoint(tok) {
                         seenPoint = true
                         pts.append(pt)
                     } else if !seenPoint, !seenColor, isValidColor(tok) {
@@ -1384,11 +1384,6 @@ public enum DesktopCommandSyntax {
                 if argTokens.count == 1 {
                     guard let pt = parsePoint(argTokens[0]) else { throw DesktopControlError.invalidUpSyntax }
                     pts.append(pt)
-                }
-            }
-            if let bounds = pictureBounds {
-                for pt in pts where pt.isAbsolute && !bounds.contains(x: pt.x, y: pt.y) {
-                    throw DesktopControlError.absoluteCoordinatesOutOfPicture
                 }
             }
             return SkydiveAppEvent.Command(
@@ -1594,8 +1589,23 @@ public enum DesktopCommandSyntax {
             return SkydiveAppEvent.Command(kind: .hotkey, hotkeyName: hk.rawValue)
 
         case .sleep:
-            let ms = doubleVal("milliseconds", "ms", "duration") ?? 0.0
-            guard ms >= 0.0 else { throw DesktopControlError.invalidDuration }
+            let durationKeys = ["milliseconds", "ms", "duration"]
+            let explicitDurationValue: Any? = durationKeys.compactMap { key -> Any? in
+                guard let raw = obj[key], !(raw is NSNull) else { return nil }
+                return raw
+            }.first
+            let ms: Double
+            if let rawDuration = explicitDurationValue {
+                if let nsNum = rawDuration as? NSNumber, CFGetTypeID(nsNum) == CFBooleanGetTypeID() {
+                    throw DesktopControlError.invalidDuration
+                }
+                guard let parsed = doubleVal("milliseconds", "ms", "duration"), parsed >= 0.0 else {
+                    throw DesktopControlError.invalidDuration
+                }
+                ms = parsed
+            } else {
+                ms = 0.0
+            }
             let hardSleep: Bool
             if let rawHard = obj["hard"] {
                 guard rawHard is Bool else {

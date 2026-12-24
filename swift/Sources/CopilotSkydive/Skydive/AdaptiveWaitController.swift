@@ -298,6 +298,7 @@ extension DesktopSession {
                 "effective_mode": effectiveHard ? "hard" : "soft",
                 "requested_ms": Int(requestedMs.rounded()),
                 "actual_ms": Int(actualMs.rounded()),
+                "saved_ms": max(0, Int((requestedMs - actualMs).rounded())),
                 "early_exited": earlyExited,
                 "exit_reason": exitReason.rawValue,
             ]

@@ -1206,6 +1206,118 @@ final class Issue27And29ReliabilityTests: XCTestCase {
         XCTAssertTrue(freshPassed)
     }
 
+    @MainActor
+    func testSpotlightStackedOffsetMultiDisplayGuardTransientNilPollAndCrossTurnPersistence() async throws {
+        // 1. Stacked horizontally-offset displays:
+        //    Top display:    (0, -1080, 1920, 1080) -> midX = 960
+        //    Bottom display: (480, 0, 1440, 900)    -> midX = 1200
+        //    A side Siri panel on the BOTTOM display at (700, 100, 500, 200) has center = (950, 200).
+        //    Its midX (950) is only 10pt from TOP display's midX (960), but its Y (200) lies on the
+        //    BOTTOM display where |950 - 1200| = 250 > 120 -> MUST be rejected!
+        let stackedFrames = [
+            CGRect(x: 0, y: -1080, width: 1920, height: 1080),
+            CGRect(x: 480, y: 0, width: 1440, height: 900),
+        ]
+        let campoPIDs: Set<pid_t> = [5678]
+        let bottomSideSiriPanel: [String: Any] = [
+            kCGWindowNumber as String: NSNumber(value: 3001),
+            kCGWindowOwnerName as String: "Siri",
+            kCGWindowOwnerPID as String: NSNumber(value: 5678),
+            kCGWindowAlpha as String: NSNumber(value: 1.0),
+            kCGWindowLayer as String: NSNumber(value: 23),
+            kCGWindowBounds as String: ["X": 700.0, "Y": 100.0, "Width": 500.0, "Height": 200.0],
+        ]
+        XCTAssertFalse(
+            DesktopSession.isSpotlightWindowEntry(
+                bottomSideSiriPanel,
+                campoPIDs: campoPIDs,
+                screenFrames: stackedFrames
+            ),
+            "Side Siri panel on bottom display must not match top display's midX"
+        )
+        // A genuinely centered Spotlight bar on the bottom display (midX = 1200 -> X = 880, W = 640) MUST match.
+        let bottomCenteredSpotlight: [String: Any] = [
+            kCGWindowNumber as String: NSNumber(value: 3002),
+            kCGWindowOwnerName as String: "Siri",
+            kCGWindowOwnerPID as String: NSNumber(value: 5678),
+            kCGWindowAlpha as String: NSNumber(value: 1.0),
+            kCGWindowLayer as String: NSNumber(value: 23),
+            kCGWindowBounds as String: ["X": 880.0, "Y": 180.0, "Width": 640.0, "Height": 57.0],
+        ]
+        XCTAssertTrue(
+            DesktopSession.isSpotlightWindowEntry(
+                bottomCenteredSpotlight,
+                campoPIDs: campoPIDs,
+                screenFrames: stackedFrames
+            )
+        )
+
+        // 2. Transient `nil` WindowServer query failure during polling MUST NOT wipe pre-hotkey [9001]
+        //    and cause a subsequent [9001] poll to falsely look like a newly opened Spotlight window.
+        let frame = try makeSolidFrame(tagByte: 180)
+        let transport = ReliabilityMockTransport()
+        let typedTexts = ReliabilityLockedBox<[String]>([])
+        let env = DesktopEnvironment(
+            captureFrame: { _ in frame },
+            frontmostApp: { ("iTerm2", "com.googlecode.iterm2", 101) },
+            textAction: { text in
+                typedTexts.mutate { $0.append(text) }
+                return (true, nil)
+            },
+            postActionSleep: { _ in },
+            symbolicShortcut: { name in (true, "Triggered \(name)") }
+        )
+        let session = DesktopSession(
+            state: AppState(),
+            config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"]),
+            realtime: transport,
+            telemetry: TelemetryLogger(enabledOverride: false),
+            actionGate: ActionGate(),
+            environment: env
+        )
+
+        let pollIndex = ReliabilityLockedBox(0)
+        session.spotlightWindowSnapshotProvider = {
+            var idx = 0
+            pollIndex.mutate {
+                $0 += 1
+                idx = $0
+            }
+            // Call 1 (pre-hotkey): pre-existing Siri [9001]
+            // Call 2 (poll 0): transient CGWindowListCopyWindowInfo nil failure
+            // Call 3+ (poll 1+): same pre-existing Siri [9001]
+            if idx == 2 { return nil }
+            return DesktopSession.SpotlightWindowSnapshot(campoOverlayWindowIDs: [9001])
+        }
+
+        session.submitTextPrompt("open notes")
+        let s1 = await waitUntil { await transport.sentTurns.count == 1 }
+        XCTAssertTrue(s1)
+
+        // 3. Also test cross-turn persistence: Turn 1 emits `hotkey spotlight\nsleep 100` (no `stop`),
+        //    then the continuation turn emits `text Notes\nstop`. Spotlight verification MUST survive
+        //    `sendContinuationTurn` and `.responseCreated` resets and still abort on pre-existing [9001]!
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("hotkey spotlight\nsleep 100\n"))
+        session.dispatchEventForTesting(.responseDone)
+
+        let s2 = await waitUntil { await transport.sentTurns.count == 2 }
+        XCTAssertTrue(s2)
+
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("text Notes\npress enter\n"))
+        session.dispatchEventForTesting(.responseDone)
+
+        let s3 = await waitUntil { await transport.sentTurns.count == 3 }
+        XCTAssertTrue(s3)
+        XCTAssertTrue(
+            typedTexts.value.isEmpty,
+            "Preserved pre-hotkey snapshot across continuation turn and transient nil poll must still reject pre-existing [9001]"
+        )
+        let abortTurn = await transport.sentTurns[2]
+        XCTAssertTrue(abortTurn.text.contains(DesktopSession.spotlightVerificationFailureDiagnostic))
+    }
+
     // MARK: - Issue #29: App-Agnostic Prompt Hardening
 
     func testSystemPromptGuardsCrossAppBatchingAndConfirmationDialogsAppAgnostically() {

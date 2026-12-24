@@ -1250,4 +1250,97 @@ final class Issue18FarFieldVoiceGuardTests: XCTestCase {
         session.interrupt()
         XCTAssertTrue(session.unactedVoiceBuffer.isEmpty)
     }
+
+    @MainActor
+    func testAdversarialVoiceCoalescingMemoryLeakGuardSleepOnlyCoalesceAndBargeInCancelUnification() async throws {
+        // 1. Narrowed `"don't"` / `"do not"`: coaching instructions are NOT cancels, while explicit
+        //    cancel phrases (`"不要执行"`, `"forget it"`, `"don't send"`, `"do not run"`) pass BOTH
+        //    the cancel classifier AND ActiveTurnBargeInGuard soft-voice RMS (0.020).
+        let guardPolicy = ActiveTurnBargeInGuard(minUtterancePeakRMS: 0.015, activeTurnMinPeakRMS: 0.024)
+        let softActiveUser = SpeechUtteranceMetrics(peakRMS: 0.020, meanRMS: 0.016, speechDurationMs: 220, frameCount: 6)
+
+        for coachingPhrase in ["don't go so fast", "do not go too fast", "don't rush", "不要太快"] {
+            XCTAssertFalse(
+                ActiveTurnBargeInGuard.isExplicitCancelOrStopUtterance(coachingPhrase),
+                "Coaching phrase '\(coachingPhrase)' must NOT be misclassified as cancel"
+            )
+        }
+        for explicitCancel in ["不要执行", "forget it", "oh, forget it", "don't send", "do not run", "don't click that"] {
+            XCTAssertTrue(
+                ActiveTurnBargeInGuard.isExplicitCancelOrStopUtterance(explicitCancel),
+                "Expected '\(explicitCancel)' to classify as explicit cancel"
+            )
+            XCTAssertEqual(
+                guardPolicy.evaluate(transcript: explicitCancel, utteranceMetrics: softActiveUser),
+                .allow(reason: "explicit_control_command"),
+                "Explicit cancel '\(explicitCancel)' at soft active-turn RMS 0.020 must pass ActiveTurnBargeInGuard"
+            )
+        }
+
+        // 2. Cancelled un-acted voice turn ("记住以后默认用英文" -> "算了") MUST NOT leak into unconsolidatedTrajectories.
+        let frame = try makeSyntheticFrame()
+        let transport = Issue18MockRealtimeTransport()
+        let env = DesktopEnvironment(
+            captureFrame: { _ in frame },
+            audioStart: {},
+            postActionSleep: { _ in }
+        )
+        let session = DesktopSession(
+            state: AppState(),
+            config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"]),
+            realtime: transport,
+            audio: AudioCaptureEngine(),
+            telemetry: TelemetryLogger(enabledOverride: false),
+            actionGate: ActionGate(),
+            environment: env
+        )
+
+        let nearField = SpeechUtteranceMetrics(peakRMS: 0.065, meanRMS: 0.050, speechDurationMs: 180, frameCount: 4)
+        session.dispatchEventForTesting(.userTranscript("记住以后默认用英文", isFinal: true, utteranceMetrics: nearField))
+        let sent1 = await waitUntil { await transport.sentTurns.count == 1 }
+        XCTAssertTrue(sent1)
+
+        session.dispatchEventForTesting(.userTranscript("算了", isFinal: true, utteranceMetrics: nearField))
+        let sent2 = await waitUntil { await transport.sentTurns.count == 2 }
+        XCTAssertTrue(sent2)
+        XCTAssertTrue(
+            session.unconsolidatedTrajectories.isEmpty,
+            "Cancelled un-acted voice turn must NEVER leak into unconsolidatedTrajectories / memory.md"
+        )
+
+        // Complete the cancel turn cleanly.
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("stop\n"))
+        session.dispatchEventForTesting(.responseDone)
+        let cancelCompleted = await waitUntil { !session.isCommandRunnerActive && session.state.phase == .idle }
+        XCTAssertTrue(cancelCompleted)
+
+        // 3. A voice turn that ran ONLY `sleep` (zero external actions, zero VFS patches) and gets
+        //    interrupted by a new voice turn MUST still coalesce instead of being swallowed.
+        session.dispatchEventForTesting(.userTranscript("慢一点", isFinal: true, utteranceMetrics: nearField))
+        let sent3 = await waitUntil { await transport.sentTurns.count == 3 }
+        XCTAssertTrue(sent3)
+
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("sleep 100\n"))
+        let sleepRan = await waitUntil { !session.isCommandRunnerActive }
+        XCTAssertTrue(sleepRan)
+
+        session.dispatchEventForTesting(.userTranscript("上右", isFinal: true, utteranceMetrics: nearField))
+        let sent4 = await waitUntil { await transport.sentTurns.count == 4 }
+        XCTAssertTrue(sent4)
+        let turn4 = await transport.sentTurns[3]
+        XCTAssertTrue(
+            turn4.contains("[Earlier unexecuted voice]: 慢一点\n[Latest voice]: 上右"),
+            "Sleep-only interrupted turn with zero external actions must still coalesce; got:\n\(turn4)"
+        )
+
+        // And soft-voice `"forget it"` interrupts and clears buffer.
+        session.dispatchEventForTesting(.userTranscript("forget it", isFinal: true, utteranceMetrics: softActiveUser))
+        let sent5 = await waitUntil { await transport.sentTurns.count == 5 }
+        XCTAssertTrue(sent5)
+        let turn5 = await transport.sentTurns[4]
+        XCTAssertFalse(turn5.contains("[Earlier unexecuted voice]"))
+        XCTAssertTrue(session.unactedVoiceBuffer.isEmpty)
+    }
 }

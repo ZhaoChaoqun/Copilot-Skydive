@@ -585,8 +585,10 @@ final class InkCanvasAndComposerFixesTests: XCTestCase {
         XCTAssertEqual(pen2Up.ink?.gesture, .up)
         XCTAssertEqual(pen2Up.ink?.points, [SkydiveAppEvent.Point(x: 800, y: 250)])
 
-        // 2. Invalid tokens, negative/zero size, attributes after points, duplicate attributes, and eraser color must fail.
+        // 2. Invalid tokens, multiple points, negative/zero size, attributes after points, duplicate attributes, and eraser color must fail.
         for badLine in [
+            "ink pen up 300,200 400,200",
+            "ink pen up blue 5 300,200 400,200",
             "ink pen up notacolor 800,250",
             "ink pen up blue -5 800,250",
             "ink pen up blue 0 800,250",
@@ -602,6 +604,43 @@ final class InkCanvasAndComposerFixesTests: XCTestCase {
                 XCTAssertEqual(error as? DesktopControlError, .invalidUpSyntax)
             }
         }
+
+        // Out-of-bounds `ink pen up` defers bounds check to execution layer so command batch aborts atomically
+        // rather than letting trailing commands execute with the pen stuck down.
+        let oobUp = try DesktopCommandSyntax.parseCommandLine("ink pen up 2000,20", pictureBounds: pictureBounds)
+        XCTAssertEqual(oobUp.ink?.gesture, .up)
+        XCTAssertEqual(oobUp.ink?.points, [SkydiveAppEvent.Point(x: 2000, y: 20)])
+
+        let pressedAfterOOB = SharedLockedBox<[String]>([])
+        let (oobState, cleanupOOB) = try makeIsolatedState()
+        defer { cleanupOOB() }
+        let oobFrame = try makeDisplayFrame()
+        let oobEnv = DesktopEnvironment(
+            captureFrame: { _ in oobFrame },
+            pressKeysAction: { key, _ in
+                pressedAfterOOB.mutate { $0.append(key) }
+                return true
+            },
+            postActionSleep: { _ in }
+        )
+        let oobSession = DesktopSession(
+            state: oobState,
+            config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"]),
+            telemetry: TelemetryLogger(enabledOverride: false),
+            environment: oobEnv
+        )
+        oobSession.commandExecutor.updateCoordinateSpace(DisplayCoordinateSpace(geometry: oobFrame.geometry))
+        oobSession.drawingOverlay.pictureSize = CGSize(width: 1280, height: 720)
+        oobSession.inkLayer.pictureSize = CGSize(width: 1280, height: 720)
+        oobSession.dispatchEventForTesting(.responseCreated)
+        oobSession.dispatchEventForTesting(.assistantTextDelta("ink pen down blue 5 500,250\nink pen up 2000,20\npress enter\nstop\n"))
+        oobSession.dispatchEventForTesting(.responseDone)
+        let oobDone = await waitUntil(timeoutSeconds: 2.0) { @MainActor in !oobSession.isCommandRunnerActive }
+        XCTAssertTrue(oobDone)
+        XCTAssertTrue(
+            pressedAfterOOB.value.isEmpty,
+            "Out-of-bounds ink pen up must abort batch at execution time so trailing 'press enter' never fires"
+        )
 
         // `ink bg up` remains strictly zero-argument.
         XCTAssertThrowsError(try DesktopCommandSyntax.parseCommandLine("ink bg up 800,250", pictureBounds: pictureBounds)) { error in

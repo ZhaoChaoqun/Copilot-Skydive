@@ -1259,6 +1259,18 @@ final class Protocol32AndSystemPromptTests: XCTestCase {
         XCTAssertThrowsError(try DesktopCommandSyntax.parseAppActionJSON(Data(#"{"command":"sleep","ms":1000,"hard":1}"#.utf8))) {
             XCTAssertEqual($0 as? DesktopControlError, .invalidSleepSyntax)
         }
+        for badDurationJSON in [
+            #"{"command":"sleep","ms":"1000"}"#,
+            #"{"command":"sleep","milliseconds":"bad"}"#,
+            #"{"command":"sleep","ms":true}"#
+        ] {
+            XCTAssertThrowsError(
+                try DesktopCommandSyntax.parseAppActionJSON(Data(badDurationJSON.utf8)),
+                "Expected invalidDuration for \(badDurationJSON)"
+            ) {
+                XCTAssertEqual($0 as? DesktopControlError, .invalidDuration)
+            }
+        }
 
         // System prompt documents `sleep 1000 hard` and anti-false-completion rule.
         for format in [SkydiveSystemPrompt.CommandFormat.reply, .appAction] {
@@ -1386,6 +1398,7 @@ final class Protocol32AndSystemPromptTests: XCTestCase {
         XCTAssertEqual(sleepEvents[0]["early_exited"] as? Bool, true)
         XCTAssertEqual(sleepEvents[0]["exit_reason"] as? String, "early_exit")
         XCTAssertLessThan(sleepEvents[0]["actual_ms"] as? Int ?? 1000, 850)
+        XCTAssertGreaterThan(sleepEvents[0]["saved_ms"] as? Int ?? 0, 150)
 
         // Event 1: hard 550ms full completion
         XCTAssertEqual(sleepEvents[1]["requested_mode"] as? String, "hard")
@@ -1394,6 +1407,7 @@ final class Protocol32AndSystemPromptTests: XCTestCase {
         XCTAssertEqual(sleepEvents[1]["early_exited"] as? Bool, false)
         XCTAssertEqual(sleepEvents[1]["exit_reason"] as? String, "completed")
         XCTAssertGreaterThanOrEqual(sleepEvents[1]["actual_ms"] as? Int ?? 0, 500)
+        XCTAssertGreaterThanOrEqual(sleepEvents[1]["saved_ms"] as? Int ?? -1, 0)
 
         // Event 2: soft 60ms -> effective_mode hard (< 500ms)
         XCTAssertEqual(sleepEvents[2]["requested_mode"] as? String, "soft")
@@ -1408,5 +1422,57 @@ final class Protocol32AndSystemPromptTests: XCTestCase {
         XCTAssertEqual(sleepEvents[3]["requested_ms"] as? Int, 2000)
         XCTAssertEqual(sleepEvents[3]["early_exited"] as? Bool, false)
         XCTAssertEqual(sleepEvents[3]["exit_reason"] as? String, "cancelled")
+    }
+
+    @MainActor
+    func testFailActiveTurnCancelsPendingCommandsAndBumpsEpochMidHardSleep() async throws {
+        let pressedKeys = SharedLockedBox<[String]>([])
+        let env = DesktopEnvironment(
+            captureFrame: { _ in nil },
+            pressKeysAction: { key, _ in
+                pressedKeys.mutate { $0.append(key) }
+                return true
+            }
+        )
+        let session = DesktopSession(
+            state: AppState(),
+            config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"]),
+            telemetry: TelemetryLogger(enabledOverride: false),
+            environment: env
+        )
+
+        let epochBefore = session.turnEpoch
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("sleep 2000 hard\npress enter\n"))
+
+        // Wait until the command runner has started executing `sleep 2000 hard`.
+        var runnerStarted = false
+        for _ in 0..<40 {
+            if session.isCommandRunnerActive {
+                runnerStarted = true
+                break
+            }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertTrue(runnerStarted)
+
+        let failAt = CFAbsoluteTimeGetCurrent()
+        session.dispatchEventForTesting(.error("Simulated response.failed mid-sleep"))
+
+        XCTAssertGreaterThan(session.turnEpoch, epochBefore, "failActiveTurn() must bump turnEpoch")
+        XCTAssertTrue(session.pendingCommands.isEmpty, "failActiveTurn() must clear queued pendingCommands")
+
+        var runnerStopped = false
+        for _ in 0..<40 {
+            if !session.isCommandRunnerActive {
+                runnerStopped = true
+                break
+            }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let wakeLatencyMs = (CFAbsoluteTimeGetCurrent() - failAt) * 1000.0
+        XCTAssertTrue(runnerStopped, "failActiveTurn() must cancel commandRunnerTask immediately")
+        XCTAssertLessThan(wakeLatencyMs, 200.0, "In-flight hard sleep must abort immediately on response.failed")
+        XCTAssertTrue(pressedKeys.value.isEmpty, "Queued 'press enter' after failed hard sleep must never fire")
     }
 }

@@ -120,55 +120,24 @@ public struct ActiveTurnBargeInGuard: Sendable, Equatable {
     ]
 
     private static let shortCancelFirstWordsEN: Set<String> = [
-        "stop", "cancel", "abort", "pause", "dont"
+        "stop", "cancel", "abort", "pause"
+    ]
+
+    private static let cancelNegatedActionVerbsEN: Set<String> = [
+        "send", "click", "do", "run", "type", "press", "submit", "post",
+        "delete", "touch", "move", "open", "execute", "continue"
     ]
 
     /// Returns `true` when `transcript` is an explicit stop/cancel/abort utterance so any pending
     /// un-acted voice fragments are discarded rather than executed after the user cancelled.
-    /// Does NOT match pacing/speed (`"慢一点"`, `"快点"`, `"faster"`, `"slower"`, `"不要太快"`)
-    /// or directional commands (`"上"`, `"下"`, `"up"`, `"down"`).
+    /// Does NOT match pacing/speed (`"慢一点"`, `"快点"`, `"faster"`, `"slower"`, `"不要太快"`,
+    /// `"don't go so fast"`) or directional commands (`"上"`, `"下"`, `"up"`, `"down"`).
     public static func isExplicitCancelOrStopUtterance(_ transcript: String) -> Bool {
         let segments = normalizedSegments(from: transcript)
         guard !segments.isEmpty else { return false }
-        let compact = segments.joined()
-        let spaceJoined = segments.joined(separator: " ")
-
-        if matchesCancelCore(compact: compact, spaceJoined: spaceJoined, segments: segments) {
-            return true
+        return matchesAfterStrippingInterjections(segments: segments) { compact, spaceJoined, curSegments in
+            matchesCancelCore(compact: compact, spaceJoined: spaceJoined, segments: curSegments)
         }
-
-        var curSegments = segments
-        var curCompact = compact
-        for _ in 0..<2 {
-            var stripped = false
-            if curSegments.count > 1, let first = curSegments.first, leadingInterjectionWordsEN.contains(first) {
-                curSegments.removeFirst()
-                curCompact = curSegments.joined()
-                stripped = true
-            } else {
-                for prefix in leadingInterjectionPrefixesZH where curCompact.hasPrefix(prefix) && curCompact.count > prefix.count {
-                    curCompact = String(curCompact.dropFirst(prefix.count))
-                    if let first = curSegments.first {
-                        if first == prefix && curSegments.count > 1 {
-                            curSegments.removeFirst()
-                        } else if first.hasPrefix(prefix) && first.count > prefix.count {
-                            curSegments[0] = String(first.dropFirst(prefix.count))
-                        }
-                    }
-                    stripped = true
-                    break
-                }
-            }
-            guard stripped else { break }
-            if matchesCancelCore(
-                compact: curCompact,
-                spaceJoined: curSegments.joined(separator: " "),
-                segments: curSegments
-            ) {
-                return true
-            }
-        }
-        return false
     }
 
     private static func matchesCancelCore(
@@ -191,9 +160,15 @@ public struct ActiveTurnBargeInGuard: Sendable, Equatable {
             if shortCancelFirstWordsEN.contains(first) {
                 return true
             }
+            if first == "dont", segments.count >= 2, cancelNegatedActionVerbsEN.contains(segments[1]) {
+                return true
+            }
             if segments.count >= 2 {
                 let pair = (segments[0], segments[1])
-                if pair == ("never", "mind") || pair == ("do", "not") || pair == ("forget", "it") {
+                if pair == ("never", "mind") || pair == ("forget", "it") {
+                    return true
+                }
+                if pair == ("do", "not"), segments.count >= 3, cancelNegatedActionVerbsEN.contains(segments[2]) {
                     return true
                 }
             }
@@ -209,7 +184,7 @@ public struct ActiveTurnBargeInGuard: Sendable, Equatable {
     ]
 
     private static let shortControlFirstWordsEN: Set<String> = [
-        "stop", "cancel", "abort", "pause", "wait", "dont"
+        "stop", "cancel", "abort", "pause", "wait"
     ]
 
     private static let leadingInterjectionPrefixesZH: [String] = [
@@ -256,18 +231,17 @@ public struct ActiveTurnBargeInGuard: Sendable, Equatable {
             .filter { !$0.isEmpty }
     }
 
-    private static func isExplicitControlCommand(
-        compact: String,
-        spaceJoined: String,
-        segments: [String]
+    private static func matchesAfterStrippingInterjections(
+        segments: [String],
+        matcher: (_ compact: String, _ spaceJoined: String, _ segments: [String]) -> Bool
     ) -> Bool {
-        if matchesControlCore(compact: compact, spaceJoined: spaceJoined, segments: segments) {
+        var curSegments = segments
+        var curCompact = segments.joined()
+        if matcher(curCompact, segments.joined(separator: " "), curSegments) {
             return true
         }
         // Strip up to two leading single filler/interjection prefixes (e.g. "先停一下", "oh, please stop")
         // while never stripping an utterance down to empty.
-        var curSegments = segments
-        var curCompact = compact
         for _ in 0..<2 {
             var stripped = false
             if curSegments.count > 1, let first = curSegments.first, leadingInterjectionWordsEN.contains(first) {
@@ -289,15 +263,23 @@ public struct ActiveTurnBargeInGuard: Sendable, Equatable {
                 }
             }
             guard stripped else { break }
-            if matchesControlCore(
-                compact: curCompact,
-                spaceJoined: curSegments.joined(separator: " "),
-                segments: curSegments
-            ) {
+            if matcher(curCompact, curSegments.joined(separator: " "), curSegments) {
                 return true
             }
         }
         return false
+    }
+
+    private static func isExplicitControlCommand(
+        compact: String,
+        spaceJoined: String,
+        segments: [String]
+    ) -> Bool {
+        _ = (compact, spaceJoined)
+        return matchesAfterStrippingInterjections(segments: segments) { curCompact, curSpaceJoined, curSegments in
+            matchesControlCore(compact: curCompact, spaceJoined: curSpaceJoined, segments: curSegments)
+                || matchesCancelCore(compact: curCompact, spaceJoined: curSpaceJoined, segments: curSegments)
+        }
     }
 
     private static func matchesControlCore(
