@@ -480,7 +480,7 @@ final class TerraDirectIntegrationTests: XCTestCase {
         await mockSTT.emit(.speechStarted)
         await mockSTT.emit(.intermediateHypothesis("你好"))
         await mockSTT.emit(.delta("世界"))
-        await mockSTT.emit(.speechStopped)
+        await mockSTT.emit(.speechStopped())
         await mockSTT.emit(.completed(itemID: "item-1", transcript: "你好世界"))
         await mockSTT.emit(.error(code: "stt_err", message: "boom"))
 
@@ -500,20 +500,20 @@ final class TerraDirectIntegrationTests: XCTestCase {
             XCTFail("Expected .connected first, got \(events[0])")
         }
         if case .speechStarted = events[1] {} else { XCTFail("Expected .speechStarted, got \(events[1])") }
-        if case .userTranscript(let text, let isFinal) = events[2] {
+        if case .userTranscript(let text, let isFinal, _) = events[2] {
             XCTAssertEqual(text, "你好")
             XCTAssertFalse(isFinal)
         } else {
             XCTFail("Expected non-final hypothesis, got \(events[2])")
         }
-        if case .userTranscript(let text, let isFinal) = events[3] {
+        if case .userTranscript(let text, let isFinal, _) = events[3] {
             XCTAssertEqual(text, "你好世界")
             XCTAssertFalse(isFinal)
         } else {
             XCTFail("Expected non-final delta, got \(events[3])")
         }
         if case .speechStopped = events[4] {} else { XCTFail("Expected .speechStopped, got \(events[4])") }
-        if case .userTranscript(let text, let isFinal) = events[5] {
+        if case .userTranscript(let text, let isFinal, _) = events[5] {
             XCTAssertEqual(text, "你好世界")
             XCTAssertTrue(isFinal)
         } else {
@@ -644,7 +644,7 @@ final class TerraDirectIntegrationTests: XCTestCase {
         XCTAssertEqual(preFinalRequestCount, 0, "Intermediate hypothesis must not call TerraResponsesClient")
 
         // 2. Speech stopped waits for final transcript (still 0 Terra HTTP calls)
-        await mockSTT.emit(.speechStopped)
+        await mockSTT.emit(.speechStopped())
         try await Task.sleep(nanoseconds: 50_000_000)
         let afterStopRequestCount = await recorder.requestCount()
         XCTAssertEqual(afterStopRequestCount, 0, "speechStopped on terra-direct must wait for final transcript")

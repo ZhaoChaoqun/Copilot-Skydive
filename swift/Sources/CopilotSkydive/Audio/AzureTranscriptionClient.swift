@@ -35,846 +35,6 @@ public enum AzureTranscriptionModel: String, CaseIterable, Codable, Sendable, Eq
     }
 }
 
-// MARK: - Turn Detection
-
-/// Turn detection strategy for standalone Azure Voice Live v1 transcription sessions.
-public enum AzureTurnDetectionMode: Sendable, Equatable {
-    /// Pure-Swift client-side energy VAD (`turn_detection: null` in `session.update`).
-    /// Automatically detects speech boundaries and sends `input_audio_buffer.commit` on utterance end.
-    case clientEnergyVAD
-
-    /// Server-side VAD configured in `session.audio.input.turn_detection`
-    /// (relies on `input_audio_buffer.speech_started` / `input_audio_buffer.speech_stopped`).
-    case serverVAD(type: String, silenceDurationMs: Int)
-
-    /// Manual turn control (`turn_detection: null` in `session.update`);
-    /// caller explicitly invokes `commitAudioBuffer()`.
-    case manualCommit
-
-    public var serverVADEnabled: Bool {
-        if case .serverVAD = self { return true }
-        return false
-    }
-}
-
-// MARK: - ClientEnergyVAD
-
-/// Pure-Swift, zero-dependency energy-based Voice Activity Detector for 24 kHz mono PCM16 frames.
-/// Uses sample counts (rather than wall-clock time) so timing is 100% deterministic in unit tests.
-public struct ClientEnergyVAD: Sendable {
-    public struct Configuration: Sendable, Equatable {
-        /// Audio sample rate in Hz (default 24000 for Voice Live PCM16).
-        public var sampleRate: Int
-
-        /// Speech start threshold as either normalized RMS amplitude in `(0, 1]`
-        /// (e.g. `0.018` ~= `-34.9 dBFS`) or negative dBFS (e.g. `-35.0`).
-        public var speechStartThreshold: Double
-
-        /// Optional lower threshold for continuing active speech (hysteresis).
-        /// Accepts either normalized RMS in `(0, 1]` or negative dBFS. Defaults to `speechStartThreshold`.
-        public var speechStopThreshold: Double?
-
-        /// Consecutive trailing silence duration (ms) required to end an utterance and commit.
-        public var silenceDurationMs: Int
-
-        /// Minimum accumulated speech duration (ms) required to emit a commit.
-        /// Brief bursts shorter than this threshold are discarded with `shouldClearBuffer`.
-        public var minSpeechMs: Int
-
-        /// Hard cap on a single turn's total duration (seconds) before forcing a commit.
-        public var maxTurnSeconds: Double
-
-        /// Number of idle silence chunks retained as pre-roll and flushed ahead of speech onset.
-        public var preRollChunks: Int
-
-        /// Number of consecutive qualified active frames required before declaring `didStartSpeech`
-        /// (default `2` = 80 ms at 40 ms/chunk, rejecting single-frame keyboard spikes).
-        public var minOnsetFrames: Int
-
-        /// Maximum crest factor (`peak / rms`) allowed for a frame to qualify as speech onset.
-        /// Crisp transient keyboard clicks (`> 4.5`) are rejected without clipping normal speech.
-        /// Set `<= 0` to disable crest-factor impulse suppression.
-        public var maxOnsetCrestFactor: Double
-
-        /// Multiplier applied to the slowly-tracked ambient noise floor RMS (`max(startRMS, noiseFloor * multiplier)`).
-        /// Set `<= 0` to disable dynamic noise-floor elevation.
-        public var noiseFloorMultiplier: Double
-
-        /// Trailing silence duration (ms) before the first Smart-Turn acoustic end-of-turn probe.
-        public var smartTurnProbeSilenceMs: Int
-
-        /// Re-probe interval (ms) while trailing silence continues after an incomplete prediction.
-        public var smartTurnRecheckIntervalMs: Int
-
-        /// Smart-Turn end-of-turn probability threshold in `[0, 1]` (commit when `>= threshold`).
-        public var smartTurnThreshold: Double
-
-        /// Hard silence cap (ms) forcing a commit when Smart-Turn keeps predicting incomplete.
-        public var smartTurnMaxSilenceMs: Int
-
-        /// Speech start probability threshold in `[0, 1]` when a neural `SpeechActivityDetector` (Silero VAD) is active.
-        public var sileroStartThreshold: Float
-
-        /// Speech continuation probability threshold in `[0, 1]` (hysteresis) when Silero VAD is active.
-        public var sileroStopThreshold: Float
-
-        /// Minimum accumulated speech duration (ms) required to commit when a neural speech detector is active.
-        /// Default `80` ms allows crisp single-syllable commands ("上/下/左/右", ~100–200 ms) to commit reliably
-        /// while neural classification filters out keyboard/mouse clicks.
-        public var neuralMinSpeechMs: Int
-
-        /// Consecutive positive neural frames required before declaring `didStartSpeech` (default `1` = 32–40 ms).
-        public var neuralMinOnsetFrames: Int
-
-        /// Default cheap linear RMS pre-gate threshold applied before invoking CoreML Silero VAD
-        /// while `!isSpeaking` and no onset streak is active. Near-zero room silence (`rms < 0.004`,
-        /// ~= `-48 dBFS`) safely bypasses CoreML inference without delaying normal speech onset.
-        public static let defaultSileroRMSPreGateThreshold: Double = 0.004
-
-        /// Normalized linear RMS pre-gate threshold in `[0, 1]` before running CoreML Silero VAD while idle.
-        /// Set `<= 0` to disable pre-gating and evaluate Silero unconditionally on every frame.
-        public var sileroRMSPreGateThreshold: Double
-
-        public static let `default` = Configuration()
-
-        public init(
-            sampleRate: Int = 24_000,
-            speechStartThreshold: Double = 0.018,
-            speechStopThreshold: Double? = 0.010,
-            silenceDurationMs: Int = 600,
-            minSpeechMs: Int = 120,
-            maxTurnSeconds: Double = 30.0,
-            preRollChunks: Int = 5,
-            minOnsetFrames: Int = 2,
-            maxOnsetCrestFactor: Double = 4.5,
-            noiseFloorMultiplier: Double = 2.5,
-            smartTurnProbeSilenceMs: Int = 340,
-            smartTurnRecheckIntervalMs: Int = 150,
-            smartTurnThreshold: Double = 0.50,
-            smartTurnMaxSilenceMs: Int = 1200,
-            sileroStartThreshold: Float = 0.50,
-            sileroStopThreshold: Float = 0.35,
-            neuralMinSpeechMs: Int = 80,
-            neuralMinOnsetFrames: Int = 1,
-            sileroRMSPreGateThreshold: Double = Configuration.defaultSileroRMSPreGateThreshold
-        ) {
-            self.sampleRate = max(1, sampleRate)
-            self.speechStartThreshold = speechStartThreshold
-            self.speechStopThreshold = speechStopThreshold
-            self.silenceDurationMs = max(0, silenceDurationMs)
-            self.minSpeechMs = max(0, minSpeechMs)
-            self.maxTurnSeconds = max(0.1, maxTurnSeconds)
-            self.preRollChunks = max(0, preRollChunks)
-            self.minOnsetFrames = max(1, minOnsetFrames)
-            self.maxOnsetCrestFactor = max(0.0, maxOnsetCrestFactor)
-            self.noiseFloorMultiplier = max(0.0, noiseFloorMultiplier)
-            let resolvedProbeSilenceMs = max(0, smartTurnProbeSilenceMs)
-            self.smartTurnProbeSilenceMs = resolvedProbeSilenceMs
-            self.smartTurnRecheckIntervalMs = max(1, smartTurnRecheckIntervalMs)
-            self.smartTurnThreshold = min(1.0, max(0.0, smartTurnThreshold))
-            self.smartTurnMaxSilenceMs = max(resolvedProbeSilenceMs, smartTurnMaxSilenceMs)
-            let clampedStart = min(1.0, max(0.0, sileroStartThreshold))
-            self.sileroStartThreshold = clampedStart
-            self.sileroStopThreshold = min(clampedStart, max(0.0, sileroStopThreshold))
-            self.neuralMinSpeechMs = max(0, neuralMinSpeechMs)
-            self.neuralMinOnsetFrames = max(1, neuralMinOnsetFrames)
-            self.sileroRMSPreGateThreshold = sileroRMSPreGateThreshold.isFinite
-                ? min(1.0, max(0.0, sileroRMSPreGateThreshold))
-                : 0.0
-        }
-
-        /// Normalized linear RMS start threshold in `[0, 1]`.
-        public var effectiveStartRMS: Double {
-            Self.resolveRMSThreshold(speechStartThreshold)
-        }
-
-        /// Normalized linear RMS continuation threshold in `[0, 1]`, clamped to never exceed `effectiveStartRMS`.
-        public var effectiveStopRMS: Double {
-            min(effectiveStartRMS, Self.resolveRMSThreshold(speechStopThreshold ?? speechStartThreshold))
-        }
-
-        private static func resolveRMSThreshold(_ value: Double) -> Double {
-            if value < 0 {
-                return ClientEnergyVAD.dBFSToNormalizedRMS(value)
-            }
-            return min(1.0, max(0.0, value))
-        }
-    }
-
-    public struct SmartTurnProbeResult: Sendable, Equatable {
-        public let probability: Double?
-        public let inferenceMs: Double
-        public let trailingSilenceMs: Double
-        public let decision: String
-
-        public init(
-            probability: Double?,
-            inferenceMs: Double,
-            trailingSilenceMs: Double,
-            decision: String
-        ) {
-            self.probability = probability
-            self.inferenceMs = inferenceMs
-            self.trailingSilenceMs = trailingSilenceMs
-            self.decision = decision
-        }
-    }
-
-    public struct Decision: Sendable, Equatable {
-        public let rms: Double
-        public let dBFS: Double
-        public let crestFactor: Double
-        public let isSpeechFrame: Bool
-        public let isSpeaking: Bool
-        public let didStartSpeech: Bool
-        public let didEndSpeech: Bool
-        public let shouldCommit: Bool
-        public let shouldClearBuffer: Bool
-        public let chunksToSend: [Data]
-        public let smartTurnProbe: SmartTurnProbeResult?
-        /// Actual measured speech endpointing latency in ms when `didEndSpeech == true`
-        /// (trailing silence + CoreML Smart-Turn inference time, or accumulated VAD silence).
-        public let endpointLatencyMs: Double?
-        /// Neural speech probability in `[0, 1]` when a `SpeechActivityDetector` (Silero VAD) evaluated this frame.
-        public let speechProbability: Float?
-        /// Accumulated speech duration (ms) that was discarded when `shouldClearBuffer == true`.
-        public let discardedSpeechMs: Double?
-        /// Effective minimum speech duration threshold (ms) applied when discarding a short burst.
-        public let minSpeechThresholdMs: Int?
-
-        public init(
-            rms: Double,
-            dBFS: Double,
-            crestFactor: Double = 0.0,
-            isSpeechFrame: Bool,
-            isSpeaking: Bool,
-            didStartSpeech: Bool,
-            didEndSpeech: Bool,
-            shouldCommit: Bool,
-            shouldClearBuffer: Bool,
-            chunksToSend: [Data],
-            smartTurnProbe: SmartTurnProbeResult? = nil,
-            endpointLatencyMs: Double? = nil,
-            speechProbability: Float? = nil,
-            discardedSpeechMs: Double? = nil,
-            minSpeechThresholdMs: Int? = nil
-        ) {
-            self.rms = rms
-            self.dBFS = dBFS
-            self.crestFactor = crestFactor
-            self.isSpeechFrame = isSpeechFrame
-            self.isSpeaking = isSpeaking
-            self.didStartSpeech = didStartSpeech
-            self.didEndSpeech = didEndSpeech
-            self.shouldCommit = shouldCommit
-            self.shouldClearBuffer = shouldClearBuffer
-            self.chunksToSend = chunksToSend
-            self.smartTurnProbe = smartTurnProbe
-            self.endpointLatencyMs = endpointLatencyMs
-            self.speechProbability = speechProbability
-            self.discardedSpeechMs = discardedSpeechMs
-            self.minSpeechThresholdMs = minSpeechThresholdMs
-        }
-    }
-
-    public let configuration: Configuration
-    public let predictor: (any AcousticTurnPredictor)?
-    public let speechDetector: (any SpeechActivityDetector)?
-    public private(set) var isSpeaking = false
-    public private(set) var speechDurationMs: Double = 0
-    public private(set) var trailingSilenceMs: Double = 0
-    public private(set) var turnDurationMs: Double = 0
-    public private(set) var noiseFloorRMS: Double = 0
-    /// Number of idle silent frames that safely bypassed CoreML `speechDetector.evaluate` via the cheap RMS pre-gate.
-    public private(set) var neuralPreGateBypassCount: Int = 0
-    /// Tracks whether `speechDetector` has accumulated streaming audio / LSTM state since its last `reset()`.
-    private var neuralDetectorDirty: Bool = false
-    private var preRollBuffer: [Data] = []
-    private var pendingOnsetChunks: [Data] = []
-    private var pendingOnsetDurationMs: Double = 0
-    private var turnAudioBuffer: TurnAudioRingBuffer
-    private var nextSmartTurnProbeSilenceMs: Double?
-
-    public var preRollCount: Int { preRollBuffer.count }
-    public var pendingOnsetCount: Int { pendingOnsetChunks.count }
-    public var turnBufferedSampleCount: Int { turnAudioBuffer.sampleCount }
-
-    /// Minimum accumulated speech duration (ms) applied to commit vs. clear decisions.
-    public var effectiveMinSpeechMs: Int {
-        speechDetector != nil ? configuration.neuralMinSpeechMs : configuration.minSpeechMs
-    }
-
-    /// Consecutive speech frames required to declare onset.
-    public var effectiveMinOnsetFrames: Int {
-        speechDetector != nil ? configuration.neuralMinOnsetFrames : configuration.minOnsetFrames
-    }
-
-    /// Current effective onset RMS threshold factoring in the slowly tracked ambient noise floor.
-    public var effectiveOnsetThreshold: Double {
-        let staticThreshold = configuration.effectiveStartRMS
-        guard configuration.noiseFloorMultiplier > 0 else { return staticThreshold }
-        return max(staticThreshold, noiseFloorRMS * configuration.noiseFloorMultiplier)
-    }
-
-    public init(
-        configuration: Configuration = .default,
-        predictor: (any AcousticTurnPredictor)? = nil,
-        speechDetector: (any SpeechActivityDetector)? = nil
-    ) {
-        self.configuration = configuration
-        self.predictor = predictor
-        self.speechDetector = speechDetector
-        self.turnAudioBuffer = TurnAudioRingBuffer(capacity: SmartTurnAudioResampler.maxInputSamples24k)
-    }
-
-    /// Converts dBFS (e.g. `-35.0`) to normalized RMS amplitude in `(0, 1]`.
-    public static func dBFSToNormalizedRMS(_ dBFS: Double) -> Double {
-        if dBFS >= 0 { return 1.0 }
-        return pow(10.0, dBFS / 20.0)
-    }
-
-    /// Converts normalized RMS amplitude in `[0, 1]` to dBFS (floored at `-120.0`).
-    public static func normalizedRMSToDBFS(_ rms: Double) -> Double {
-        guard rms > 0 else { return -120.0 }
-        return max(-120.0, 20.0 * log10(rms))
-    }
-
-    /// Computes normalized RMS, peak amplitude, crest factor (`peak / rms`), and dBFS for little-endian mono PCM16 data.
-    public static func computeEnergyMetrics(
-        pcm16Data: Data
-    ) -> (rms: Double, peak: Double, crestFactor: Double, dBFS: Double) {
-        let sampleCount = pcm16Data.count / 2
-        guard sampleCount > 0 else { return (0.0, 0.0, 0.0, -120.0) }
-
-        var sumSquares: Double = 0.0
-        var maxAbs: Double = 0.0
-        pcm16Data.withUnsafeBytes { rawBuffer in
-            guard let bytes = rawBuffer.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
-            for i in 0..<sampleCount {
-                let lo = UInt16(bytes[i * 2])
-                let hi = UInt16(bytes[i * 2 + 1]) << 8
-                let sample = Int16(bitPattern: lo | hi)
-                let normalized = Double(sample) / 32768.0
-                let absVal = abs(normalized)
-                if absVal > maxAbs {
-                    maxAbs = absVal
-                }
-                sumSquares += normalized * normalized
-            }
-        }
-
-        let rms = sqrt(sumSquares / Double(sampleCount))
-        let crestFactor = rms > 1e-9 ? (maxAbs / rms) : 0.0
-        return (rms, maxAbs, crestFactor, normalizedRMSToDBFS(rms))
-    }
-
-    /// Computes normalized RMS amplitude in `[0, 1]` and dBFS for little-endian mono PCM16 data.
-    public static func computeEnergy(pcm16Data: Data) -> (rms: Double, dBFS: Double) {
-        let metrics = computeEnergyMetrics(pcm16Data: pcm16Data)
-        return (metrics.rms, metrics.dBFS)
-    }
-
-    /// Pure pre-gate decision determining whether a 40ms PCM chunk should invoke CoreML `SpeechActivityDetector.evaluate`.
-    /// - Always returns `true` when already speaking (`isSpeaking == true`) or inside an active onset streak
-    ///   (`hasPendingOnset == true`) so quiet inter-word pauses and trailing-silence endpointing behave identically.
-    /// - When idle (`!isSpeaking && !hasPendingOnset`), skips CoreML inference when `rms < preGateThreshold`.
-    public static func shouldRunNeuralSpeechDetector(
-        rms: Double,
-        isSpeaking: Bool,
-        hasPendingOnset: Bool = false,
-        preGateThreshold: Double = Configuration.defaultSileroRMSPreGateThreshold
-    ) -> Bool {
-        if isSpeaking || hasPendingOnset {
-            return true
-        }
-        guard preGateThreshold > 0.0 else {
-            return true
-        }
-        return rms >= preGateThreshold
-    }
-
-    /// Processes one PCM16 chunk and returns VAD state transitions, audio chunks to stream,
-    /// and whether the client should commit or clear the server's input audio buffer.
-    public mutating func process(_ pcmData: Data) -> Decision {
-        let sampleCount = pcmData.count / 2
-        guard sampleCount > 0 else {
-            return Decision(
-                rms: 0.0,
-                dBFS: -120.0,
-                crestFactor: 0.0,
-                isSpeechFrame: false,
-                isSpeaking: isSpeaking,
-                didStartSpeech: false,
-                didEndSpeech: false,
-                shouldCommit: false,
-                shouldClearBuffer: false,
-                chunksToSend: []
-            )
-        }
-
-        let (rms, _, crestFactor, dBFS) = Self.computeEnergyMetrics(pcm16Data: pcmData)
-        let chunkDurationMs = (Double(sampleCount) / Double(configuration.sampleRate)) * 1000.0
-        let neuralEval: SpeechActivityEvaluation?
-        let bypassedByRMSPreGate: Bool
-        if let speechDetector {
-            if Self.shouldRunNeuralSpeechDetector(
-                rms: rms,
-                isSpeaking: isSpeaking,
-                hasPendingOnset: !pendingOnsetChunks.isEmpty,
-                preGateThreshold: configuration.sileroRMSPreGateThreshold
-            ) {
-                neuralDetectorDirty = true
-                neuralEval = speechDetector.evaluate(
-                    pcm24kMono: pcmData,
-                    startThreshold: configuration.sileroStartThreshold,
-                    stopThreshold: configuration.sileroStopThreshold,
-                    isCurrentlySpeaking: isSpeaking
-                )
-                bypassedByRMSPreGate = false
-            } else {
-                resetNeuralDetectorIfDirty()
-                neuralEval = nil
-                bypassedByRMSPreGate = true
-                neuralPreGateBypassCount += 1
-            }
-        } else {
-            neuralEval = nil
-            bypassedByRMSPreGate = false
-        }
-        let speechProbability: Float? = bypassedByRMSPreGate ? 0.0 : neuralEval?.probability
-        let activeMinSpeechMs = (neuralEval != nil || bypassedByRMSPreGate) ? configuration.neuralMinSpeechMs : configuration.minSpeechMs
-        let activeMinOnsetFrames = (neuralEval != nil || bypassedByRMSPreGate) ? configuration.neuralMinOnsetFrames : configuration.minOnsetFrames
-
-        var didStartSpeech = false
-        var didEndSpeech = false
-        var shouldCommit = false
-        var shouldClearBuffer = false
-        var discardedSpeechMs: Double? = nil
-        var minSpeechThresholdMs: Int? = nil
-        var chunksToSend: [Data] = []
-        var smartTurnProbe: SmartTurnProbeResult? = nil
-        let isSpeechFrame: Bool
-
-        if !isSpeaking {
-            let passesCrest = configuration.maxOnsetCrestFactor <= 0.0 || crestFactor <= configuration.maxOnsetCrestFactor
-            let isQualifiedOnsetFrame: Bool
-            if bypassedByRMSPreGate {
-                isQualifiedOnsetFrame = false
-            } else if let neuralEval {
-                isQualifiedOnsetFrame = neuralEval.isSpeech
-            } else {
-                let onsetThreshold = effectiveOnsetThreshold
-                let passesEnergy = rms >= onsetThreshold && rms > 0.0
-                isQualifiedOnsetFrame = passesEnergy && passesCrest
-            }
-            isSpeechFrame = isQualifiedOnsetFrame
-
-            if isQualifiedOnsetFrame {
-                pendingOnsetChunks.append(pcmData)
-                pendingOnsetDurationMs += chunkDurationMs
-
-                if pendingOnsetChunks.count < activeMinOnsetFrames {
-                    return Decision(
-                        rms: rms,
-                        dBFS: dBFS,
-                        crestFactor: crestFactor,
-                        isSpeechFrame: true,
-                        isSpeaking: false,
-                        didStartSpeech: false,
-                        didEndSpeech: false,
-                        shouldCommit: false,
-                        shouldClearBuffer: false,
-                        chunksToSend: [],
-                        speechProbability: speechProbability
-                    )
-                }
-
-                isSpeaking = true
-                didStartSpeech = true
-                speechDurationMs = pendingOnsetDurationMs
-                trailingSilenceMs = 0
-                turnDurationMs = pendingOnsetDurationMs
-                nextSmartTurnProbeSilenceMs = Double(configuration.smartTurnProbeSilenceMs)
-
-                chunksToSend.reserveCapacity(preRollBuffer.count + pendingOnsetChunks.count)
-                chunksToSend.append(contentsOf: preRollBuffer)
-                chunksToSend.append(contentsOf: pendingOnsetChunks)
-                if predictor != nil {
-                    turnAudioBuffer.reset()
-                    for preRollChunk in preRollBuffer {
-                        turnAudioBuffer.append(pcm16Data: preRollChunk)
-                    }
-                    for onsetChunk in pendingOnsetChunks {
-                        turnAudioBuffer.append(pcm16Data: onsetChunk)
-                    }
-                }
-                preRollBuffer.removeAll(keepingCapacity: true)
-                pendingOnsetChunks.removeAll(keepingCapacity: true)
-                pendingOnsetDurationMs = 0
-            } else {
-                // Transient impulse or sub-threshold frame: discard any tentative onset frames
-                // back into pre-roll so single-frame keyboard clicks never trigger `didStartSpeech`.
-                if !pendingOnsetChunks.isEmpty {
-                    for pending in pendingOnsetChunks {
-                        appendPreRoll(pending)
-                    }
-                    pendingOnsetChunks.removeAll(keepingCapacity: true)
-                    pendingOnsetDurationMs = 0
-                }
-                appendPreRoll(pcmData)
-                if passesCrest {
-                    updateNoiseFloor(with: rms)
-                }
-                return Decision(
-                    rms: rms,
-                    dBFS: dBFS,
-                    crestFactor: crestFactor,
-                    isSpeechFrame: false,
-                    isSpeaking: false,
-                    didStartSpeech: false,
-                    didEndSpeech: false,
-                    shouldCommit: false,
-                    shouldClearBuffer: false,
-                    chunksToSend: [],
-                    speechProbability: speechProbability
-                )
-            }
-        } else {
-            if let neuralEval {
-                isSpeechFrame = neuralEval.isSpeech
-            } else {
-                isSpeechFrame = rms >= configuration.effectiveStopRMS && rms > 0.0
-            }
-            turnDurationMs += chunkDurationMs
-            if isSpeechFrame {
-                speechDurationMs += chunkDurationMs
-                trailingSilenceMs = 0
-                nextSmartTurnProbeSilenceMs = Double(configuration.smartTurnProbeSilenceMs)
-            } else {
-                trailingSilenceMs += chunkDurationMs
-            }
-            chunksToSend.append(pcmData)
-            if predictor != nil {
-                turnAudioBuffer.append(pcm16Data: pcmData)
-            }
-        }
-
-        let epsilon = 1e-6
-        let maxTurnMs = configuration.maxTurnSeconds * 1000.0
-        let hitMaxTurnLimit = turnDurationMs + epsilon >= maxTurnMs
-        var measuredEndpointLatencyMs: Double? = nil
-
-        if let predictor {
-            if hitMaxTurnLimit {
-                didEndSpeech = true
-                measuredEndpointLatencyMs = trailingSilenceMs
-                if speechDurationMs >= Double(activeMinSpeechMs) {
-                    shouldCommit = true
-                } else {
-                    shouldClearBuffer = true
-                    discardedSpeechMs = speechDurationMs
-                    minSpeechThresholdMs = activeMinSpeechMs
-                    if !isSpeechFrame {
-                        chunksToSend.removeAll()
-                    }
-                }
-                resetActiveTurnState()
-            } else if !isSpeechFrame {
-                if speechDurationMs < Double(activeMinSpeechMs) {
-                    if trailingSilenceMs + epsilon >= Double(configuration.silenceDurationMs) {
-                        didEndSpeech = true
-                        measuredEndpointLatencyMs = trailingSilenceMs
-                        shouldClearBuffer = true
-                        discardedSpeechMs = speechDurationMs
-                        minSpeechThresholdMs = activeMinSpeechMs
-                        chunksToSend.removeAll()
-                        resetActiveTurnState()
-                    }
-                } else if trailingSilenceMs + epsilon >= Double(configuration.smartTurnMaxSilenceMs) {
-                    didEndSpeech = true
-                    shouldCommit = true
-                    measuredEndpointLatencyMs = trailingSilenceMs
-                    smartTurnProbe = SmartTurnProbeResult(
-                        probability: nil,
-                        inferenceMs: 0.0,
-                        trailingSilenceMs: trailingSilenceMs,
-                        decision: "max_silence_commit"
-                    )
-                    resetActiveTurnState()
-                } else {
-                    let probeTargetMs = nextSmartTurnProbeSilenceMs ?? Double(configuration.smartTurnProbeSilenceMs)
-                    if trailingSilenceMs + epsilon >= probeTargetMs {
-                        let turnAudio = turnAudioBuffer.snapshot()
-                        if let prediction = predictor.predictEndOfTurnWithTiming(pcm24kMono: turnAudio) {
-                            if prediction.probability >= configuration.smartTurnThreshold {
-                                didEndSpeech = true
-                                shouldCommit = true
-                                measuredEndpointLatencyMs = trailingSilenceMs + prediction.inferenceMs
-                                smartTurnProbe = SmartTurnProbeResult(
-                                    probability: prediction.probability,
-                                    inferenceMs: prediction.inferenceMs,
-                                    trailingSilenceMs: trailingSilenceMs,
-                                    decision: "commit"
-                                )
-                                resetActiveTurnState()
-                            } else {
-                                smartTurnProbe = SmartTurnProbeResult(
-                                    probability: prediction.probability,
-                                    inferenceMs: prediction.inferenceMs,
-                                    trailingSilenceMs: trailingSilenceMs,
-                                    decision: "hold"
-                                )
-                                nextSmartTurnProbeSilenceMs = trailingSilenceMs + Double(configuration.smartTurnRecheckIntervalMs)
-                            }
-                        } else {
-                            let hitFallbackSilence = trailingSilenceMs + epsilon >= Double(configuration.silenceDurationMs)
-                            smartTurnProbe = SmartTurnProbeResult(
-                                probability: nil,
-                                inferenceMs: 0.0,
-                                trailingSilenceMs: trailingSilenceMs,
-                                decision: hitFallbackSilence ? "fallback_commit" : "fallback_hold"
-                            )
-                            if hitFallbackSilence {
-                                didEndSpeech = true
-                                shouldCommit = true
-                                measuredEndpointLatencyMs = trailingSilenceMs
-                                resetActiveTurnState()
-                            } else {
-                                nextSmartTurnProbeSilenceMs = trailingSilenceMs + Double(configuration.smartTurnRecheckIntervalMs)
-                            }
-                        }
-                    }
-                }
-            }
-        } else {
-            let hitSilenceLimit = !isSpeechFrame && trailingSilenceMs >= Double(configuration.silenceDurationMs)
-            if hitSilenceLimit || hitMaxTurnLimit {
-                didEndSpeech = true
-                measuredEndpointLatencyMs = trailingSilenceMs
-                if speechDurationMs >= Double(activeMinSpeechMs) {
-                    shouldCommit = true
-                } else {
-                    shouldClearBuffer = true
-                    discardedSpeechMs = speechDurationMs
-                    minSpeechThresholdMs = activeMinSpeechMs
-                    // No need to transmit the trailing silent frame if the brief burst is being discarded.
-                    if !isSpeechFrame {
-                        chunksToSend.removeAll()
-                    }
-                }
-                resetActiveTurnState()
-            }
-        }
-
-        return Decision(
-            rms: rms,
-            dBFS: dBFS,
-            crestFactor: crestFactor,
-            isSpeechFrame: isSpeechFrame,
-            isSpeaking: isSpeaking,
-            didStartSpeech: didStartSpeech,
-            didEndSpeech: didEndSpeech,
-            shouldCommit: shouldCommit,
-            shouldClearBuffer: shouldClearBuffer,
-            chunksToSend: chunksToSend,
-            smartTurnProbe: smartTurnProbe,
-            endpointLatencyMs: measuredEndpointLatencyMs,
-            speechProbability: speechProbability,
-            discardedSpeechMs: discardedSpeechMs,
-            minSpeechThresholdMs: minSpeechThresholdMs
-        )
-    }
-
-    /// Forces any in-progress utterance to end (for example when the user mutes or stops recording).
-    public mutating func forceEndTurn() -> Decision {
-        guard isSpeaking else {
-            pendingOnsetChunks.removeAll(keepingCapacity: true)
-            pendingOnsetDurationMs = 0
-            return Decision(
-                rms: 0.0,
-                dBFS: -120.0,
-                crestFactor: 0.0,
-                isSpeechFrame: false,
-                isSpeaking: false,
-                didStartSpeech: false,
-                didEndSpeech: false,
-                shouldCommit: false,
-                shouldClearBuffer: false,
-                chunksToSend: []
-            )
-        }
-
-        let minThresholdMs = effectiveMinSpeechMs
-        let accumulatedSpeechMs = speechDurationMs
-        let commit = accumulatedSpeechMs >= Double(minThresholdMs)
-        let measuredMs = trailingSilenceMs
-        resetActiveTurnState()
-
-        return Decision(
-            rms: 0.0,
-            dBFS: -120.0,
-            crestFactor: 0.0,
-            isSpeechFrame: false,
-            isSpeaking: false,
-            didStartSpeech: false,
-            didEndSpeech: true,
-            shouldCommit: commit,
-            shouldClearBuffer: !commit,
-            chunksToSend: [],
-            endpointLatencyMs: measuredMs,
-            discardedSpeechMs: commit ? nil : accumulatedSpeechMs,
-            minSpeechThresholdMs: commit ? nil : minThresholdMs
-        )
-    }
-
-    /// Passive observer for `.serverVAD` (`azure_semantic_vad`) while the WebSocket is `.ready`:
-    /// keeps `preRollBuffer` warm and evaluates speech activity via Silero VAD (or energy fallback)
-    /// so the 60 s local idle dormancy timer resets during active speech without gating audio sent to Azure.
-    @discardableResult
-    public mutating func observeStandbyFrame(_ pcmData: Data) -> Bool {
-        let sampleCount = pcmData.count / 2
-        guard sampleCount > 0 else { return false }
-
-        appendPreRoll(pcmData)
-        let metrics = Self.computeEnergyMetrics(pcm16Data: pcmData)
-        let passesCrest = configuration.maxOnsetCrestFactor <= 0.0 || metrics.crestFactor <= configuration.maxOnsetCrestFactor
-
-        if let speechDetector {
-            if !Self.shouldRunNeuralSpeechDetector(
-                rms: metrics.rms,
-                isSpeaking: false,
-                hasPendingOnset: false,
-                preGateThreshold: configuration.sileroRMSPreGateThreshold
-            ) {
-                resetNeuralDetectorIfDirty()
-                neuralPreGateBypassCount += 1
-                if passesCrest {
-                    updateNoiseFloor(with: metrics.rms)
-                }
-                return false
-            }
-            neuralDetectorDirty = true
-            if let neuralEval = speechDetector.evaluate(
-                pcm24kMono: pcmData,
-                startThreshold: configuration.sileroStartThreshold,
-                stopThreshold: configuration.sileroStopThreshold,
-                isCurrentlySpeaking: false
-            ) {
-                return neuralEval.isSpeech
-            }
-        }
-
-        let isSpeech = metrics.rms >= effectiveOnsetThreshold && metrics.rms > 0.0 && passesCrest
-        if !isSpeech && passesCrest {
-            updateNoiseFloor(with: metrics.rms)
-        }
-        return isSpeech
-    }
-
-    /// Dormant wake-up gate for `.serverVAD` (`azure_semantic_vad`) mode:
-    /// evaluates the frame via Silero VAD CoreML (falling back to energy + crest factor).
-    /// - On silence / non-speech: rolls `pcmData` into `preRollBuffer` and returns `nil` (stay dormant).
-    /// - On speech onset: drains `preRollBuffer + [pcmData]` in chronological order for zero-clipping wake-up.
-    public mutating func evaluateDormantWakeFrame(_ pcmData: Data) -> [Data]? {
-        let sampleCount = pcmData.count / 2
-        guard sampleCount > 0 else { return nil }
-
-        let metrics = Self.computeEnergyMetrics(pcm16Data: pcmData)
-        let passesCrest = configuration.maxOnsetCrestFactor <= 0.0 || metrics.crestFactor <= configuration.maxOnsetCrestFactor
-
-        let isSpeech: Bool
-        if let speechDetector {
-            if !Self.shouldRunNeuralSpeechDetector(
-                rms: metrics.rms,
-                isSpeaking: false,
-                hasPendingOnset: false,
-                preGateThreshold: configuration.sileroRMSPreGateThreshold
-            ) {
-                resetNeuralDetectorIfDirty()
-                neuralPreGateBypassCount += 1
-                if passesCrest {
-                    updateNoiseFloor(with: metrics.rms)
-                }
-                appendPreRoll(pcmData)
-                return nil
-            }
-            neuralDetectorDirty = true
-            if let neuralEval = speechDetector.evaluate(
-                pcm24kMono: pcmData,
-                startThreshold: configuration.sileroStartThreshold,
-                stopThreshold: configuration.sileroStopThreshold,
-                isCurrentlySpeaking: false
-            ) {
-                isSpeech = neuralEval.isSpeech
-            } else {
-                isSpeech = metrics.rms >= effectiveOnsetThreshold && metrics.rms > 0.0 && passesCrest
-                if !isSpeech && passesCrest {
-                    updateNoiseFloor(with: metrics.rms)
-                }
-            }
-        } else {
-            isSpeech = metrics.rms >= effectiveOnsetThreshold && metrics.rms > 0.0 && passesCrest
-            if !isSpeech && passesCrest {
-                updateNoiseFloor(with: metrics.rms)
-            }
-        }
-
-        guard isSpeech else {
-            appendPreRoll(pcmData)
-            return nil
-        }
-
-        var wakeChunks: [Data] = []
-        wakeChunks.reserveCapacity(preRollBuffer.count + 1)
-        wakeChunks.append(contentsOf: preRollBuffer)
-        wakeChunks.append(pcmData)
-        preRollBuffer.removeAll(keepingCapacity: true)
-        return wakeChunks
-    }
-
-    /// Clears all speaking state, timers, turn audio buffer, noise floor, neural state, and pre-roll frames.
-    public mutating func reset() {
-        resetActiveTurnState()
-        noiseFloorRMS = 0
-        neuralPreGateBypassCount = 0
-        neuralDetectorDirty = false
-        preRollBuffer.removeAll(keepingCapacity: false)
-        speechDetector?.reset()
-    }
-
-    private mutating func resetNeuralDetectorIfDirty() {
-        guard neuralDetectorDirty else { return }
-        speechDetector?.reset()
-        neuralDetectorDirty = false
-    }
-
-    private mutating func resetActiveTurnState() {
-        isSpeaking = false
-        speechDurationMs = 0
-        trailingSilenceMs = 0
-        turnDurationMs = 0
-        pendingOnsetChunks.removeAll(keepingCapacity: true)
-        pendingOnsetDurationMs = 0
-        nextSmartTurnProbeSilenceMs = nil
-        turnAudioBuffer.reset()
-    }
-
-    private mutating func updateNoiseFloor(with rms: Double) {
-        let cap = max(configuration.effectiveStartRMS * 1.5, 0.04)
-        let sample = min(max(0.0, rms), cap)
-        let alpha = sample < noiseFloorRMS ? 0.25 : 0.06
-        noiseFloorRMS = noiseFloorRMS + (sample - noiseFloorRMS) * alpha
-    }
-
-    private mutating func appendPreRoll(_ chunk: Data) {
-        guard configuration.preRollChunks > 0 else { return }
-        preRollBuffer.append(chunk)
-        while preRollBuffer.count > configuration.preRollChunks {
-            preRollBuffer.removeFirst()
-        }
-    }
-}
-
 // MARK: - Configuration, Events & Errors
 
 /// Runtime configuration for `AzureTranscriptionClient`.
@@ -883,7 +43,7 @@ public struct AzureTranscriptionConfiguration: Sendable, Equatable {
     public var language: String?
     public var sampleRate: Int
     public var turnDetectionMode: AzureTurnDetectionMode
-    public var vadConfiguration: ClientEnergyVAD.Configuration
+    public var vadConfiguration: HybridVoiceActivityDetector.Configuration
     public var endpoint: String?
     public var customURL: String?
     public var apiVersion: String
@@ -901,7 +61,7 @@ public struct AzureTranscriptionConfiguration: Sendable, Equatable {
         language: String? = nil,
         sampleRate: Int = 24_000,
         turnDetectionMode: AzureTurnDetectionMode = .clientEnergyVAD,
-        vadConfiguration: ClientEnergyVAD.Configuration = .default,
+        vadConfiguration: HybridVoiceActivityDetector.Configuration = .default,
         endpoint: String? = nil,
         customURL: String? = nil,
         apiVersion: String = "v1",
@@ -927,7 +87,7 @@ public struct AzureTranscriptionConfiguration: Sendable, Equatable {
         language: String? = nil,
         sampleRate: Int = 24_000,
         turnDetectionMode: AzureTurnDetectionMode = .clientEnergyVAD,
-        vadConfiguration: ClientEnergyVAD.Configuration = .default,
+        vadConfiguration: HybridVoiceActivityDetector.Configuration = .default,
         endpoint: String? = nil,
         customURL: String? = nil,
         apiVersion: String = "v1",
@@ -953,10 +113,10 @@ public enum AzureTranscriptionEvent: Sendable, Equatable {
     case connected(model: String)
     case disconnected(reason: String)
     case speechStarted
-    case speechStopped
+    case speechStopped(endpointLatencyMs: Double? = nil, metrics: SpeechUtteranceMetrics? = nil)
     case intermediateHypothesis(String)
     case delta(String)
-    case completed(itemID: String, transcript: String)
+    case completed(itemID: String, transcript: String, metrics: SpeechUtteranceMetrics? = nil)
     case error(code: String?, message: String)
 }
 
@@ -996,7 +156,7 @@ public protocol AzureTranscriptionTransport: Sendable {
     func appendAudioPCM16(_ pcmData: Data) async
     func commitAudioBuffer() async throws
     func clearAudioBuffer() async throws
-    /// Pops the measured client-side endpointing latency (ms) associated with the most recent `.speechStopped` event, or `nil` when server-side VAD fired.
+    /// Returns and clears the measured client-side endpointing latency (ms) from the most recent `.speechStopped` event, or `nil` when server-side VAD fired.
     nonisolated func consumeLastEndpointLatencyMs() -> Double?
     /// Returns the runtime-active VAD telemetry tag (e.g. `"silero_vad"`, `"silero_vad+smart_turn"`,
     /// `"client_energy"`, `"client_energy+smart_turn"`, `"azure_semantic_vad"`, `"server_vad"`, `"manual"`),
@@ -1013,24 +173,22 @@ public extension AzureTranscriptionTransport {
     func setDormancyHandler(_ handler: @escaping @Sendable (Bool) -> Void) async {}
 }
 
-private final class EndpointLatencyQueue: @unchecked Sendable {
+private final class AtomicLastValueBox<T: Sendable>: @unchecked Sendable {
     private let lock = NSLock()
-    private var entries: [Double?] = []
+    private var stored: T?
 
-    func push(_ value: Double?) {
+    func store(_ value: T?) {
         lock.lock()
-        defer { lock.unlock() }
-        if entries.count >= 16 {
-            entries.removeFirst()
-        }
-        entries.append(value)
+        stored = value
+        lock.unlock()
     }
 
-    func pop() -> Double? {
+    func take() -> T? {
         lock.lock()
-        defer { lock.unlock() }
-        guard !entries.isEmpty else { return nil }
-        return entries.removeFirst()
+        let value = stored
+        stored = nil
+        lock.unlock()
+        return value
     }
 }
 
@@ -1053,8 +211,13 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         /// Already-VAD-processed audio (pre-roll + speech frames) queued during dormant wake-up;
         /// flushed directly via `sendAudioAppend` without running `vad.process` a second time.
         case rawAudio(Data)
-        case commit
+        case commit(metrics: SpeechUtteranceMetrics?)
         case clear
+    }
+
+    private struct PendingCommitEntry: Sendable {
+        let token: UUID
+        let metrics: SpeechUtteranceMetrics?
     }
 
     private static let defaultRealtimePath = "/voice-live/realtime"
@@ -1085,17 +248,19 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
     private var reconnectCount = 0
     private var pendingActions: [PendingAction] = []
     private var committedItemIDs: [String] = []
+    private var pendingCommitMetrics: [PendingCommitEntry] = []
+    private var committedItemMetrics: [String: SpeechUtteranceMetrics?] = [:]
     private var lastCommittedItemID: String?
     private var confirmedModel: String
     private var activeSessionID: String?
-    private var vad: ClientEnergyVAD
-    private let endpointLatencyQueue = EndpointLatencyQueue()
+    private var vad: HybridVoiceActivityDetector
+    private let lastEndpointLatencyMs = AtomicLastValueBox<Double>()
     private var eventHandler: (@Sendable (AzureTranscriptionEvent) -> Void)?
     private var dormancyHandler: (@Sendable (Bool) -> Void)?
     private var readyWaiters: [UUID: CheckedContinuation<Void, Error>] = [:]
 
     public nonisolated func consumeLastEndpointLatencyMs() -> Double? {
-        endpointLatencyQueue.pop()
+        lastEndpointLatencyMs.take()
     }
 
     public init(
@@ -1146,7 +311,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         }
         self.speechDetector = resolvedSpeechDetector
 
-        self.vad = ClientEnergyVAD(
+        self.vad = HybridVoiceActivityDetector(
             configuration: configuration.vadConfiguration,
             predictor: resolvedPredictor,
             speechDetector: resolvedSpeechDetector
@@ -1504,12 +669,13 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
     /// Updates session configuration; sends a fresh `session.update` immediately if already ready.
     public func updateSession(_ newConfiguration: AzureTranscriptionConfiguration) async throws {
         self.configuration = newConfiguration
-        self.vad = ClientEnergyVAD(
+        self.vad = HybridVoiceActivityDetector(
             configuration: newConfiguration.vadConfiguration,
             predictor: newConfiguration.turnDetectionMode.serverVADEnabled ? nil : turnPredictor,
             speechDetector: speechDetector
         )
         serverVADSpeechActive = false
+        clearCommitTrackingState()
         if handshakeState == .ready || handshakeState == .awaitingSessionUpdated {
             try await sendSessionUpdate()
         }
@@ -1554,31 +720,39 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         guard !explicitlyDisconnected else { throw AzureTranscriptionError.notConnected }
 
         if handshakeState == .ready && !isFlushingPending {
+            let stopInfo: (Double, SpeechUtteranceMetrics?)?
             if configuration.turnDetectionMode == .clientEnergyVAD && vad.isSpeaking {
                 let measuredMs = vad.trailingSilenceMs
+                let metrics = vad.currentUtteranceMetrics
                 vad.reset()
-                endpointLatencyQueue.push(measuredMs)
-                eventHandler?(.speechStopped)
+                stopInfo = (measuredMs, metrics)
+            } else {
+                stopInfo = nil
             }
-            try await sendJSON(["type": "input_audio_buffer.commit"])
+            try await sendCommit(metrics: stopInfo?.1)
+            if let (measuredMs, metrics) = stopInfo {
+                notifySpeechStopped(endpointLatencyMs: measuredMs, metrics: metrics)
+            }
             resetIdleDormancyTimer()
             return
         }
 
         if handshakeState == .dormant {
+            var commitMetrics: SpeechUtteranceMetrics? = nil
             if configuration.turnDetectionMode == .clientEnergyVAD && vad.isSpeaking {
                 let measuredMs = vad.trailingSilenceMs
+                let metrics = vad.currentUtteranceMetrics
                 vad.reset()
-                endpointLatencyQueue.push(measuredMs)
-                eventHandler?(.speechStopped)
+                commitMetrics = metrics
+                notifySpeechStopped(endpointLatencyMs: measuredMs, metrics: metrics)
             }
-            pendingActions.append(.commit)
+            pendingActions.append(.commit(metrics: commitMetrics))
             triggerDormantReconnectIfNeeded()
             return
         }
 
         if shouldBufferBeforeReady() {
-            pendingActions.append(.commit)
+            pendingActions.append(.commit(metrics: nil))
             return
         }
 
@@ -1608,23 +782,45 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         throw AzureTranscriptionError.notConnected
     }
 
-    /// Forces any active `.clientEnergyVAD` utterance to finish (committing if `minSpeechMs` was met,
-    /// or silently clearing the buffer otherwise without emitting `.speechStopped`).
+    /// Forces any active `.clientEnergyVAD` utterance to finish (committing if `minSpeechMs` and
+    /// `minUtterancePeakRMS` were met, or silently clearing the buffer otherwise without emitting `.speechStopped`).
     public func flushTurnIfSpeaking() async throws {
         guard configuration.turnDetectionMode == .clientEnergyVAD else { return }
         let decision = vad.forceEndTurn()
-        if decision.shouldCommit {
-            endpointLatencyQueue.push(decision.endpointLatencyMs)
-            eventHandler?(.speechStopped)
+
+        if handshakeState == .ready && !isFlushingPending {
+            if decision.shouldCommit {
+                try await sendCommit(metrics: decision.utteranceMetrics)
+                notifySpeechStopped(
+                    endpointLatencyMs: decision.endpointLatencyMs,
+                    metrics: decision.utteranceMetrics
+                )
+                resetIdleDormancyTimer()
+            } else if decision.shouldClearBuffer {
+                logDiscardedUtterance(decision, reason: "flush_turn")
+                try await sendJSON(["type": "input_audio_buffer.clear"])
+                resetIdleDormancyTimer()
+            }
+            return
         }
-        guard handshakeState == .ready else { return }
-        if decision.shouldCommit {
-            try await sendJSON(["type": "input_audio_buffer.commit"])
-            resetIdleDormancyTimer()
-        } else if decision.shouldClearBuffer {
-            logShortBurstDiscarded(decision, reason: "flush_turn")
-            try await sendJSON(["type": "input_audio_buffer.clear"])
-            resetIdleDormancyTimer()
+
+        if shouldBufferBeforeReady() {
+            if decision.shouldCommit {
+                notifySpeechStopped(
+                    endpointLatencyMs: decision.endpointLatencyMs,
+                    metrics: decision.utteranceMetrics
+                )
+                pendingActions.append(.commit(metrics: decision.utteranceMetrics))
+            } else if decision.shouldClearBuffer {
+                logDiscardedUtterance(decision, reason: "flush_turn")
+                pendingActions.append(.clear)
+            }
+            return
+        }
+
+        // Not ready and not buffering (e.g. disconnected/idle): never emit an orphan `.speechStopped`.
+        if decision.shouldClearBuffer {
+            logDiscardedUtterance(decision, reason: "flush_turn")
         }
     }
 
@@ -1687,8 +883,8 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
 
         case "input_audio_buffer.speech_stopped":
             serverVADSpeechActive = false
-            endpointLatencyQueue.push(nil)
-            eventHandler?(.speechStopped)
+            lastEndpointLatencyMs.store(nil)
+            eventHandler?(.speechStopped(endpointLatencyMs: nil, metrics: nil))
             resetIdleDormancyTimer()
 
         case "input_audio_buffer.committed":
@@ -1716,11 +912,11 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
 
         case "conversation.item.input_audio_transcription.completed":
             serverVADSpeechActive = false
-            let itemID = resolveCompletedItemID(from: json)
+            let (itemID, utteranceMetrics) = consumeCompletedItem(from: json)
             if let rawTranscript = json["transcript"] as? String {
                 let trimmed = rawTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !trimmed.isEmpty {
-                    eventHandler?(.completed(itemID: itemID, transcript: trimmed))
+                    eventHandler?(.completed(itemID: itemID, transcript: trimmed, metrics: utteranceMetrics))
                 }
             }
             if handshakeState == .ready && !vad.isSpeaking {
@@ -1730,6 +926,9 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         case "conversation.item.input_audio_transcription.failed":
             if let itemID = json["item_id"] as? String, !itemID.isEmpty {
                 removeCommittedItemID(itemID)
+                committedItemMetrics.removeValue(forKey: itemID)
+            } else if !pendingCommitMetrics.isEmpty {
+                pendingCommitMetrics.removeFirst()
             }
             let (code, message) = extractErrorInfo(from: json, fallbackMessage: "Transcription failed")
             eventHandler?(.error(code: code, message: message))
@@ -1739,6 +938,9 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
             if Self.isSessionIdleTimeoutError(code: code, message: message) {
                 enterDormantState(reason: code ?? "session_idle_timeout")
                 return
+            }
+            if Self.isCommitError(code: code, message: message), !pendingCommitMetrics.isEmpty {
+                pendingCommitMetrics.removeFirst()
             }
             eventHandler?(.error(code: code, message: message))
             if handshakeState != .ready {
@@ -1768,6 +970,19 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
             || lowerMsg.contains("inactivity timeout")
     }
 
+    /// Pure classifier for commit-related server errors (such as `input_audio_buffer_commit_empty`)
+    /// so the `pendingCommitMetrics` FIFO pops the failed commit and never shifts off-by-one.
+    public static func isCommitError(code: String?, message: String) -> Bool {
+        if let code = code?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           code.contains("commit") || code == "audio_too_short" {
+            return true
+        }
+        let lowerMsg = message.lowercased()
+        return lowerMsg.contains("commit")
+            || lowerMsg.contains("buffer too small")
+            || lowerMsg.contains("empty audio buffer")
+    }
+
     // MARK: - Dormancy & Reconnect Pipeline
 
     private func enterDormantState(reason: String) {
@@ -1786,8 +1001,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         isFlushingPending = false
         // Keep `vad` intact so `preRollBuffer` continues rolling across dormancy!
         pendingActions.removeAll()
-        committedItemIDs.removeAll()
-        lastCommittedItemID = nil
+        clearCommitTrackingState()
         activeSessionID = nil
         if !wasDormant {
             dormancyHandler?(true)
@@ -1882,13 +1096,15 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
             enqueuePendingRawAudio(chunk)
         }
         if decision.shouldCommit {
-            endpointLatencyQueue.push(decision.endpointLatencyMs)
-            eventHandler?(.speechStopped)
-            pendingActions.append(.commit)
+            notifySpeechStopped(
+                endpointLatencyMs: decision.endpointLatencyMs,
+                metrics: decision.utteranceMetrics
+            )
+            pendingActions.append(.commit(metrics: decision.utteranceMetrics))
         } else if decision.shouldClearBuffer {
-            // Silently clear discarded short noise without emitting `.speechStopped`,
-            // preventing AgentSession HUD from getting stuck in "转写中…".
-            logShortBurstDiscarded(decision, reason: "pending_handshake")
+            // Silently clear discarded short noise or far-field utterances without emitting
+            // `.speechStopped`, preventing AgentSession HUD from getting stuck in "转写中…".
+            logDiscardedUtterance(decision, reason: "pending_handshake")
             pendingActions.append(.clear)
         }
         return true
@@ -2006,6 +1222,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
 
         cancelIdleDormancyTimer()
         serverVADSpeechActive = false
+        clearCommitTrackingState()
         closeWebSocketOnly()
         handshakeState = .idle
         telemetry.logEvent("transcription.transient_drop", fields: [
@@ -2085,14 +1302,22 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                 await processReadyAudioChunk(chunk)
             case .rawAudio(let chunk):
                 await sendAudioAppend(chunk)
-            case .commit:
-                if configuration.turnDetectionMode == .clientEnergyVAD && vad.isSpeaking {
-                    let measuredMs = vad.trailingSilenceMs
+            case .commit(let queuedMetrics):
+                var metricsToSend = queuedMetrics
+                var stopLatencyToEmit: Double? = nil
+                if queuedMetrics == nil && configuration.turnDetectionMode == .clientEnergyVAD && vad.isSpeaking {
+                    stopLatencyToEmit = vad.trailingSilenceMs
+                    metricsToSend = vad.currentUtteranceMetrics
                     vad.reset()
-                    endpointLatencyQueue.push(measuredMs)
-                    eventHandler?(.speechStopped)
                 }
-                try? await sendJSON(["type": "input_audio_buffer.commit"])
+                do {
+                    try await sendCommit(metrics: metricsToSend)
+                    if let measuredMs = stopLatencyToEmit {
+                        notifySpeechStopped(endpointLatencyMs: measuredMs, metrics: metricsToSend)
+                    }
+                } catch {
+                    // Commit failed to transmit; rollback already cleared the FIFO slot.
+                }
             case .clear:
                 try? await sendJSON(["type": "input_audio_buffer.clear"])
             }
@@ -2116,15 +1341,21 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                 await sendAudioAppend(chunk)
             }
             if decision.shouldCommit {
-                endpointLatencyQueue.push(decision.endpointLatencyMs)
-                eventHandler?(.speechStopped)
-                try? await sendJSON(["type": "input_audio_buffer.commit"])
+                do {
+                    try await sendCommit(metrics: decision.utteranceMetrics)
+                    notifySpeechStopped(
+                        endpointLatencyMs: decision.endpointLatencyMs,
+                        metrics: decision.utteranceMetrics
+                    )
+                } catch {
+                    // Commit failed to transmit; FIFO slot rolled back and no orphan `.speechStopped` emitted.
+                }
                 resetIdleDormancyTimer()
             } else if decision.shouldClearBuffer {
-                // Short noise (< minSpeechMs): clear server buffer silently without emitting
-                // `.speechStopped`, because no `.completed` will arrive and emitting `.speechStopped`
-                // would permanently stall AgentSession HUD in "转写中…".
-                logShortBurstDiscarded(decision, reason: "ready")
+                // Short noise (< minSpeechMs) or far-field speech (< minUtterancePeakRMS):
+                // clear server buffer silently without emitting `.speechStopped`, because no
+                // `.completed` will arrive and emitting `.speechStopped` would stall HUD status.
+                logDiscardedUtterance(decision, reason: "ready")
                 try? await sendJSON(["type": "input_audio_buffer.clear"])
                 resetIdleDormancyTimer()
             } else if !vad.isSpeaking && idleDormancyTask == nil {
@@ -2148,7 +1379,81 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         }
     }
 
-    private func logShortBurstDiscarded(_ decision: ClientEnergyVAD.Decision, reason: String) {
+    /// Sends `input_audio_buffer.commit` and records `metrics` in `pendingCommitMetrics`
+    /// atomically with rollback if transmission throws, keeping FIFO alignment 1:1 with server commits.
+    private func sendCommit(metrics: SpeechUtteranceMetrics?) async throws {
+        let token = UUID()
+        pendingCommitMetrics.append(PendingCommitEntry(token: token, metrics: metrics))
+        while pendingCommitMetrics.count > Self.maxTrackedCommittedItemIDs {
+            pendingCommitMetrics.removeFirst()
+        }
+        do {
+            try await sendJSON(["type": "input_audio_buffer.commit"])
+        } catch {
+            if let idx = pendingCommitMetrics.lastIndex(where: { $0.token == token }) {
+                pendingCommitMetrics.remove(at: idx)
+            }
+            throw error
+        }
+    }
+
+    private func notifySpeechStopped(
+        endpointLatencyMs: Double?,
+        metrics: SpeechUtteranceMetrics?
+    ) {
+        lastEndpointLatencyMs.store(endpointLatencyMs)
+        if let metrics {
+            logUtteranceMetrics(metrics, endpointLatencyMs: endpointLatencyMs)
+        }
+        eventHandler?(.speechStopped(endpointLatencyMs: endpointLatencyMs, metrics: metrics))
+    }
+
+    private func clearCommitTrackingState() {
+        committedItemIDs.removeAll()
+        pendingCommitMetrics.removeAll()
+        committedItemMetrics.removeAll()
+        lastCommittedItemID = nil
+    }
+
+    private func logUtteranceMetrics(_ metrics: SpeechUtteranceMetrics, endpointLatencyMs: Double?) {
+        var fields: [String: Any] = [
+            "detector": vad.speechDetector?.name ?? "energy",
+            "peak_rms": (metrics.peakRMS * 10000.0).rounded() / 10000.0,
+            "mean_rms": (metrics.meanRMS * 10000.0).rounded() / 10000.0,
+            "duration_ms": (metrics.speechDurationMs * 10.0).rounded() / 10.0,
+            "frame_count": metrics.frameCount
+        ]
+        if let endpointLatencyMs {
+            fields["endpoint_latency_ms"] = (endpointLatencyMs * 10.0).rounded() / 10.0
+        }
+        telemetry.logEvent("vad.utterance_metrics", fields: fields)
+    }
+
+    private func logDiscardedUtterance(_ decision: HybridVoiceActivityDetector.Decision, reason: String) {
+        if decision.rejectedAsFarField {
+            logFarFieldRejected(decision, reason: reason)
+        } else {
+            logShortBurstDiscarded(decision, reason: reason)
+        }
+    }
+
+    private func logFarFieldRejected(_ decision: HybridVoiceActivityDetector.Decision, reason: String) {
+        let metrics = decision.utteranceMetrics
+        var fields: [String: Any] = [
+            "reason": reason,
+            "detector": vad.speechDetector?.name ?? "energy",
+            "min_peak_rms": (vad.configuration.minUtterancePeakRMS * 10000.0).rounded() / 10000.0
+        ]
+        if let metrics {
+            fields["peak_rms"] = (metrics.peakRMS * 10000.0).rounded() / 10000.0
+            fields["mean_rms"] = (metrics.meanRMS * 10000.0).rounded() / 10000.0
+            fields["duration_ms"] = (metrics.speechDurationMs * 10.0).rounded() / 10.0
+            fields["frame_count"] = metrics.frameCount
+        }
+        telemetry.logEvent("vad.far_field_rejected", fields: fields)
+    }
+
+    private func logShortBurstDiscarded(_ decision: HybridVoiceActivityDetector.Decision, reason: String) {
         var fields: [String: Any] = [
             "reason": reason,
             "detector": vad.speechDetector?.name ?? "energy",
@@ -2163,7 +1468,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         telemetry.logEvent("vad.short_burst_discarded", fields: fields)
     }
 
-    private func logSmartTurnProbe(_ probe: ClientEnergyVAD.SmartTurnProbeResult) {
+    private func logSmartTurnProbe(_ probe: HybridVoiceActivityDetector.SmartTurnProbeResult) {
         var fields: [String: Any] = [
             "infer_ms": (probe.inferenceMs * 100.0).rounded() / 100.0,
             "trailing_silence_ms": (probe.trailingSilenceMs * 10.0).rounded() / 10.0,
@@ -2241,8 +1546,8 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         wakingFromDormant = false
         isFlushingPending = false
         pendingActions.removeAll()
-        committedItemIDs.removeAll()
-        lastCommittedItemID = nil
+        clearCommitTrackingState()
+        lastEndpointLatencyMs.store(nil)
         activeSessionID = nil
         vad.reset()
         if wasDormant {
@@ -2259,8 +1564,13 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
     private func recordCommittedItemID(_ itemID: String) {
         lastCommittedItemID = itemID
         committedItemIDs.append(itemID)
+        if !pendingCommitMetrics.isEmpty {
+            let entry = pendingCommitMetrics.removeFirst()
+            committedItemMetrics[itemID] = entry.metrics
+        }
         while committedItemIDs.count > Self.maxTrackedCommittedItemIDs {
-            committedItemIDs.removeFirst()
+            let evicted = committedItemIDs.removeFirst()
+            committedItemMetrics.removeValue(forKey: evicted)
         }
     }
 
@@ -2270,15 +1580,24 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         }
     }
 
-    private func resolveCompletedItemID(from json: [String: Any]) -> String {
+    private func consumeCompletedItem(from json: [String: Any]) -> (itemID: String, metrics: SpeechUtteranceMetrics?) {
+        let itemID: String
         if let explicitID = json["item_id"] as? String, !explicitID.isEmpty {
             removeCommittedItemID(explicitID)
-            return explicitID
+            itemID = explicitID
+        } else if !committedItemIDs.isEmpty {
+            itemID = committedItemIDs.removeFirst()
+        } else {
+            itemID = lastCommittedItemID ?? ""
         }
-        if !committedItemIDs.isEmpty {
-            return committedItemIDs.removeFirst()
+
+        if !itemID.isEmpty, let bound = committedItemMetrics.removeValue(forKey: itemID) {
+            return (itemID, bound)
         }
-        return lastCommittedItemID ?? ""
+        if !pendingCommitMetrics.isEmpty {
+            return (itemID, pendingCommitMetrics.removeFirst().metrics)
+        }
+        return (itemID, nil)
     }
 
     private func extractConfirmedModel(from json: [String: Any]) -> String? {

@@ -19,7 +19,7 @@ public enum RealtimeEvent: Sendable {
     case disconnected(reason: String)
     case speechStarted
     case speechStopped
-    case userTranscript(String, isFinal: Bool)
+    case userTranscript(String, isFinal: Bool, utteranceMetrics: SpeechUtteranceMetrics? = nil)
     case responseCreated
     case assistantTextDelta(String)
     case assistantTextDone(String)
