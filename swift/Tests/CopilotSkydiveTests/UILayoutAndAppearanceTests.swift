@@ -427,156 +427,186 @@ final class UILayoutAndAppearanceTests: XCTestCase {
         XCTAssertEqual(controller.currentClickGlowOpacity, 0.0, accuracy: 0.001)
     }
 
-    func testSkydiveHUDModeHybridResolutionBundledAlphaPNGsAndMutedStyle() throws {
-        // State A: idleCapsule (voice off, not composing, no draft) — 0fps capsule, no orb TimelineView
+    func testSkydiveHUDModeBlossomResolutionZeroCrystalPNGsAndZeroFPSBuilder() throws {
+        // State A: idleCapsule (voice off, not composing) — 0 FPS capsule (`blossomProgress == 0.0`)
         XCTAssertEqual(
-            SkydiveHUDMode.resolve(phase: .idle, isVoiceActive: false, isTextComposing: false, hasDraft: false),
+            SkydiveHUDMode.resolve(phase: .idle, isVoiceActive: false, isTextComposing: false),
             .idleCapsule
         )
         XCTAssertEqual(
-            SkydiveHUDMode.resolve(phase: .muted, isVoiceActive: false, isTextComposing: false, hasDraft: false),
+            SkydiveHUDMode.resolve(phase: .muted, isVoiceActive: false, isTextComposing: false),
             .idleCapsule
         )
-        XCTAssertNil(SkydiveHUDMode.idleCapsule.orbState)
-        XCTAssertFalse(SkydiveHUDMode.idleCapsule.mountsOrbTimeline)
+        XCTAssertFalse(SkydiveHUDMode.idleCapsule.isBlossomMode)
+        XCTAssertEqual(SkydiveHUDMode.idleCapsule.blossomProgress, 0.0, accuracy: 1e-6)
 
-        // State B: composing (isTextComposing OR non-empty draft takes precedence over any phase) — 0fps capsule
+        // State B: composing (`isTextComposing` or `.composing` phase; preserved draft does NOT trap HUD in composing)
         XCTAssertEqual(
-            SkydiveHUDMode.resolve(phase: .idle, isVoiceActive: false, isTextComposing: true, hasDraft: false),
+            SkydiveHUDMode.resolve(phase: .idle, isVoiceActive: false, isTextComposing: true),
             .composing
         )
         XCTAssertEqual(
-            SkydiveHUDMode.resolve(phase: .listening, isVoiceActive: true, isTextComposing: true, hasDraft: false),
+            SkydiveHUDMode.resolve(phase: .listening, isVoiceActive: true, isTextComposing: true),
             .composing
         )
         XCTAssertEqual(
             SkydiveHUDMode.resolve(phase: .working, isVoiceActive: true, isTextComposing: false, hasDraft: true),
-            .composing
+            .workingBlossom,
+            "Preserved draft after Esc must NOT trap HUD in composing"
         )
-        XCTAssertNil(SkydiveHUDMode.composing.orbState)
-        XCTAssertFalse(SkydiveHUDMode.composing.mountsOrbTimeline)
+        XCTAssertFalse(SkydiveHUDMode.composing.isBlossomMode)
+        XCTAssertEqual(SkydiveHUDMode.composing.blossomProgress, 0.0, accuracy: 1e-6)
 
-        // State C: listeningOrb (voice active / listening / muted) -> B1 listening orb + distinct muted visual style
+        // State C: listeningBlossom (voice active / listening / muted) -> 6-petal Blossom (`blossomProgress == 1.0`)
         XCTAssertEqual(
-            SkydiveHUDMode.resolve(phase: .listening, isVoiceActive: true, isTextComposing: false, hasDraft: false),
-            .listeningOrb
-        )
-        XCTAssertEqual(
-            SkydiveHUDMode.resolve(phase: .muted, isVoiceActive: true, isTextComposing: false, hasDraft: false),
-            .listeningOrb
+            SkydiveHUDMode.resolve(phase: .listening, isVoiceActive: true, isTextComposing: false),
+            .listeningBlossom
         )
         XCTAssertEqual(
-            SkydiveHUDMode.resolve(phase: .idle, isVoiceActive: true, isTextComposing: false, hasDraft: false),
-            .listeningOrb
-        )
-        XCTAssertEqual(SkydiveHUDMode.listeningOrb.orbState, .listening)
-        XCTAssertTrue(SkydiveHUDMode.listeningOrb.mountsOrbTimeline)
-        XCTAssertFalse(SkydiveHUDMode.isMutedOrb(mode: .listeningOrb, phase: .listening, isMuted: false))
-        XCTAssertTrue(SkydiveHUDMode.isMutedOrb(mode: .listeningOrb, phase: .listening, isMuted: true))
-        XCTAssertTrue(SkydiveHUDMode.isMutedOrb(mode: .listeningOrb, phase: .muted, isMuted: false))
-
-        // State D: workingOrb (thinking / working / responding) -> B1 rotating ribbon crystal orb
-        XCTAssertEqual(
-            SkydiveHUDMode.resolve(phase: .thinking, isVoiceActive: false, isTextComposing: false, hasDraft: false),
-            .workingOrb
+            SkydiveHUDMode.resolve(phase: .muted, isVoiceActive: true, isTextComposing: false),
+            .listeningBlossom
         )
         XCTAssertEqual(
-            SkydiveHUDMode.resolve(phase: .working, isVoiceActive: true, isTextComposing: false, hasDraft: false),
-            .workingOrb
+            SkydiveHUDMode.resolve(phase: .idle, isVoiceActive: true, isTextComposing: false),
+            .listeningBlossom
+        )
+        XCTAssertTrue(SkydiveHUDMode.listeningBlossom.isBlossomMode)
+        XCTAssertEqual(SkydiveHUDMode.listeningBlossom.blossomProgress, 1.0, accuracy: 1e-6)
+        XCTAssertFalse(SkydiveHUDMode.isMutedBlossom(mode: .listeningBlossom, phase: .listening, isMuted: false))
+        XCTAssertTrue(SkydiveHUDMode.isMutedBlossom(mode: .listeningBlossom, phase: .listening, isMuted: true))
+        XCTAssertTrue(SkydiveHUDMode.isMutedBlossom(mode: .listeningBlossom, phase: .muted, isMuted: false))
+
+        // State D: workingBlossom (thinking / working / responding) -> 6-petal Working Blossom (`blossomProgress == 1.0`)
+        XCTAssertEqual(
+            SkydiveHUDMode.resolve(phase: .thinking, isVoiceActive: false, isTextComposing: false),
+            .workingBlossom
         )
         XCTAssertEqual(
-            SkydiveHUDMode.resolve(phase: .responding, isVoiceActive: true, isTextComposing: false, hasDraft: false),
-            .workingOrb
+            SkydiveHUDMode.resolve(phase: .working, isVoiceActive: true, isTextComposing: false),
+            .workingBlossom
         )
-        XCTAssertEqual(SkydiveHUDMode.workingOrb.orbState, .working)
-        XCTAssertTrue(SkydiveHUDMode.workingOrb.mountsOrbTimeline)
-        XCTAssertFalse(SkydiveHUDMode.isMutedOrb(mode: .workingOrb, phase: .working, isMuted: true))
-
-        // Distinct Muted visual differentiation vs Live Listening
-        let liveStyle = SkydiveOrbVisualStyle.resolve(for: .listening, isMuted: false)
-        let mutedStyle = SkydiveOrbVisualStyle.resolve(for: .listening, isMuted: true)
-        XCTAssertEqual(liveStyle.saturation, 1.0, accuracy: 0.001)
-        XCTAssertEqual(liveStyle.opacity, 1.0, accuracy: 0.001)
-        XCTAssertTrue(liveStyle.showsAcousticRipple)
-        XCTAssertFalse(liveStyle.showsMutedBadge)
-        XCTAssertTrue(liveStyle.reactsToAudioLevel)
-
-        XCTAssertLessThan(mutedStyle.saturation, 0.35, "Muted orb must be visibly desaturated")
-        XCTAssertLessThan(mutedStyle.opacity, 0.80, "Muted orb must be visibly dimmed")
-        XCTAssertFalse(mutedStyle.showsAcousticRipple, "Muted orb must suppress reactive acoustic ripple")
-        XCTAssertTrue(mutedStyle.showsMutedBadge, "Muted orb must display compact mic.slash.fill corner badge")
-        XCTAssertFalse(mutedStyle.reactsToAudioLevel, "Muted orb must not bounce on audio level")
-
-        // Lightweight EMA smoother converges without spawning implicit animations
-        let ema = SkydiveAudioLevelEMA(initial: 0.0, alpha: 0.25)
-        let s1 = ema.step(toward: 1.0)
-        XCTAssertEqual(s1, 0.25, accuracy: 0.001)
-        let s2 = ema.step(toward: 1.0)
-        XCTAssertGreaterThan(s2, s1)
-        XCTAssertLessThan(s2, 1.0)
-        XCTAssertEqual(ema.step(toward: -5.0), s2 * 0.75, accuracy: 0.001)
-        ema.reset()
-        XCTAssertEqual(ema.smoothed, 0.0, accuracy: 0.0001)
-
-        // Strict 2 bundled 512x512 8-bit RGBA PNG assets with transparent corners (cornerMaxAlpha == 0)
-        // and NO skydive_idle.png bundled
-        XCTAssertEqual(SkydiveOrbState.allCases, [.listening, .working])
-        XCTAssertEqual(SkydiveOrbState.listening.resourceName, "skydive_listening")
-        XCTAssertEqual(SkydiveOrbState.working.resourceName, "skydive_responding")
-        XCTAssertNil(
-            SkydiveOrbAssets.resolveResourceBundle().url(forResource: "skydive_idle", withExtension: "png"),
-            "skydive_idle.png must not be bundled in the hybrid Capsule + 2-state Orb HUD"
+        XCTAssertEqual(
+            SkydiveHUDMode.resolve(phase: .responding, isVoiceActive: true, isTextComposing: false),
+            .workingBlossom
         )
+        XCTAssertTrue(SkydiveHUDMode.workingBlossom.isBlossomMode)
+        XCTAssertEqual(SkydiveHUDMode.workingBlossom.blossomProgress, 1.0, accuracy: 1e-6)
+        XCTAssertFalse(SkydiveHUDMode.isMutedBlossom(mode: .workingBlossom, phase: .working, isMuted: true))
 
-        for orbState in SkydiveOrbState.allCases {
-            let url = try XCTUnwrap(
-                SkydiveOrbAssets.imageURL(for: orbState),
-                "Missing bundled PNG URL for \(orbState.resourceName)"
+        // ComposerBlossomStateBuilder guarantees TRUE 0 FPS in Idle, Composing, Muted, Silent/Noise-Floor, and ReduceMotion Working
+        let capsuleSize = CGSize(width: 248, height: 44)
+        let settledIdle = ComposerBlossomStateBuilder.resolve(
+            mode: .idleCapsule, isMuted: false, isHovering: false, isPressed: false,
+            isVoiceDormant: false, isCapsuleDormant: true, capsuleSize: capsuleSize,
+            voiceLevel: 0.4, reduceMotion: false, isDarkAppearance: false
+        )
+        XCTAssertEqual(settledIdle.blossomProgress, 0.0)
+        XCTAssertTrue(settledIdle.isDormant)
+        XCTAssertEqual(BlossomFrameCadence.resolve(state: settledIdle), .paused)
+
+        let settledComposing = ComposerBlossomStateBuilder.resolve(
+            mode: .composing, isMuted: false, isHovering: false, isPressed: false,
+            isVoiceDormant: false, isCapsuleDormant: true, capsuleSize: CGSize(width: 340, height: 62),
+            voiceLevel: 0.5, reduceMotion: false, isDarkAppearance: true
+        )
+        XCTAssertEqual(settledComposing.blossomProgress, 0.0)
+        XCTAssertTrue(settledComposing.isDormant)
+        XCTAssertEqual(BlossomFrameCadence.resolve(state: settledComposing), .paused)
+
+        // Reverse morph (Blossom -> Capsule) keeps isCapsuleDormant = false on frame 0 so 120fps morph plays cleanly
+        let morphingBack = ComposerBlossomStateBuilder.resolve(
+            mode: .idleCapsule, isMuted: false, isHovering: false, isPressed: false,
+            isVoiceDormant: false, isCapsuleDormant: false, capsuleSize: capsuleSize,
+            voiceLevel: 0.0, reduceMotion: false, isDarkAppearance: false
+        )
+        XCTAssertFalse(morphingBack.isDormant)
+        XCTAssertEqual(BlossomFrameCadence.resolve(state: morphingBack, isMorphing: true), .interactive)
+
+        // Under Reduce Motion, reverse morph snaps immediately to dormant 0 FPS
+        let reducedMorphBack = ComposerBlossomStateBuilder.resolve(
+            mode: .idleCapsule, isMuted: false, isHovering: false, isPressed: false,
+            isVoiceDormant: false, isCapsuleDormant: false, capsuleSize: capsuleSize,
+            voiceLevel: 0.0, reduceMotion: true, isDarkAppearance: false
+        )
+        XCTAssertTrue(reducedMorphBack.isDormant)
+        XCTAssertEqual(BlossomFrameCadence.resolve(state: reducedMorphBack, isMorphing: true), .paused)
+
+        // Silent listening at realistic hardware mic noise floor (0.002) and Muted listening both pause at 0 FPS
+        let silentNoiseListening = ComposerBlossomStateBuilder.resolve(
+            mode: .listeningBlossom, isMuted: false, isHovering: false, isPressed: false,
+            isVoiceDormant: false, isCapsuleDormant: false, capsuleSize: capsuleSize,
+            voiceLevel: 0.002, reduceMotion: false, isDarkAppearance: false
+        )
+        XCTAssertEqual(BlossomFrameCadence.resolve(state: silentNoiseListening), .paused)
+
+        let mutedListening = ComposerBlossomStateBuilder.resolve(
+            mode: .listeningBlossom, isMuted: true, isHovering: false, isPressed: false,
+            isVoiceDormant: false, isCapsuleDormant: false, capsuleSize: capsuleSize,
+            voiceLevel: 0.6, reduceMotion: false, isDarkAppearance: false
+        )
+        XCTAssertEqual(mutedListening.voiceLevel, 0.0)
+        XCTAssertEqual(BlossomFrameCadence.resolve(state: mutedListening), .paused)
+
+        // Far-field (0.012) & near-field (0.06) speech wake Listening cleanly
+        for speechRMS: Float in [0.008, 0.012, 0.06] {
+            let speaking = ComposerBlossomStateBuilder.resolve(
+                mode: .listeningBlossom, isMuted: false, isHovering: false, isPressed: false,
+                isVoiceDormant: false, isCapsuleDormant: false, capsuleSize: capsuleSize,
+                voiceLevel: speechRMS, reduceMotion: false, isDarkAppearance: false
             )
-            let data = try Data(contentsOf: url)
-            let rep = try XCTUnwrap(NSBitmapImageRep(data: data), "Failed to decode PNG bitmap for \(orbState.resourceName)")
-            XCTAssertEqual(rep.pixelsWide, 512)
-            XCTAssertEqual(rep.pixelsHigh, 512)
-            XCTAssertEqual(rep.bitsPerSample, 8)
-            XCTAssertTrue(rep.hasAlpha, "\(orbState.resourceName).png must have an alpha channel")
-
-            let corners = [(0, 0), (511, 0), (0, 511), (511, 511)]
-            var cornerMaxAlpha: CGFloat = 0
-            for (cx, cy) in corners {
-                let alpha = rep.colorAt(x: cx, y: cy)?.alphaComponent ?? 1.0
-                cornerMaxAlpha = max(cornerMaxAlpha, alpha)
-            }
-            XCTAssertEqual(cornerMaxAlpha, 0.0, accuracy: 0.001, "\(orbState.resourceName).png corners must be pure alpha (0)")
+            XCTAssertEqual(BlossomFrameCadence.resolve(state: speaking), .active)
         }
+
+        // Retired crystal orb PNGs must no longer exist in the repository
+        let swiftDir = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: swiftDir.appendingPathComponent("Sources/CopilotSkydive/Resources/skydive_listening.png").path)
+        )
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: swiftDir.appendingPathComponent("Sources/CopilotSkydive/Resources/skydive_responding.png").path)
+        )
     }
 
     @MainActor
-    func testSkydiveHUDHybridLayoutMetricsPadTopHaloSafetyAndErrorMicroPill() {
+    func testSkydiveHUDHybridLayoutMetricsPadTopSkirtSafetyMultiLineGrowthAndErrorMicroPill() {
         let m = ComposerPanelController.Metrics.self
 
-        // Capsule & 2-state B1 orb proportions
+        // Capsule & 6-petal Blossom proportions
         XCTAssertEqual(m.idleCapsuleWidth, 248)
         XCTAssertEqual(m.capsuleHeight, 44)
         XCTAssertEqual(m.orbCoreDiameter, 68)
         XCTAssertEqual(m.orbCloseDiameter, 18)
-        XCTAssertGreaterThanOrEqual(m.padTop, 24, "padTop must be >= 24pt so Listening + Hover + peak RMS halo never clips")
+        XCTAssertGreaterThanOrEqual(m.padTop, 24, "padTop must be >= 24pt so 68pt Blossom + 1.08 AA skirt + SubmittedInk drift never clip")
         XCTAssertEqual(m.padTop, m.padX)
         XCTAssertEqual(m.padTop, m.padBottom)
 
-        // Mathematical top-edge halo clearance check: padTop + orbCoreDiameter/2 > maxHaloRadius
+        // Mathematical AA skirt clearance check: padTop + diameter/2 > (diameter/2) * 1.08
         let topClearance = m.padTop + m.orbCoreDiameter * 0.5
-        let maxHaloRadius = SkydiveOrbVisualStyle.maxHaloRadius(forOrbDiameter: m.orbCoreDiameter)
-        XCTAssertGreaterThan(
-            topClearance,
-            maxHaloRadius,
-            "Orb top clearance (\(topClearance)pt) must exceed Listening+Hover+peak-RMS halo radius (\(maxHaloRadius)pt)"
-        )
+        let skirtRadius = (m.orbCoreDiameter * 0.5) * 1.08
+        XCTAssertGreaterThan(topClearance, skirtRadius)
 
-        // Dynamic composing widths: 308 -> 346 (>14 chars) -> 384 (>26 chars)
+        // Real glyph-measured GrowingComposerMetrics widths (308..384pt) and multi-line vertical growth (44pt -> 4 lines -> scroll)
         XCTAssertEqual(ComposerPanelController.composingWidth(for: ""), 308)
+        XCTAssertEqual(ComposerPanelController.composingHeight(for: ""), 44)
         XCTAssertEqual(ComposerPanelController.composingWidth(for: "Open Calendar"), 308)
-        XCTAssertEqual(ComposerPanelController.composingWidth(for: "Open Calendar & check"), 346)
-        XCTAssertEqual(ComposerPanelController.composingWidth(for: "Open Microsoft Teams and summarize Thursday schedule"), 384)
+        let midLineWidth = ComposerPanelController.composingWidth(for: "Open System Settings and check display layout")
+        XCTAssertGreaterThan(midLineWidth, 308)
+        XCTAssertLessThan(midLineWidth, 384)
+        let maxLine = "Open System Settings and check multi-display layout arrangement"
+        XCTAssertEqual(ComposerPanelController.composingWidth(for: maxLine), 384)
+        let twoLines = "第一行\n第二行"
+        let fourLines = "Line 1\nLine 2\nLine 3\nLine 4"
+        let sixLines = "Line 1\nLine 2\nLine 3\nLine 4\nLine 5\nLine 6"
+        let layout2 = ComposerPanelController.composingLayout(for: twoLines)
+        let layout4 = ComposerPanelController.composingLayout(for: fourLines)
+        let layout6 = ComposerPanelController.composingLayout(for: sixLines)
+        XCTAssertGreaterThan(layout2.height, 44)
+        XCTAssertGreaterThan(layout4.height, layout2.height)
+        XCTAssertEqual(layout6.height, layout4.height, "Height caps at 4 visible lines and switches to internal vertical scroll")
+        XCTAssertTrue(layout6.isScrollable)
 
         let state = AppState()
         state.phase = .idle
@@ -589,7 +619,9 @@ final class UILayoutAndAppearanceTests: XCTestCase {
         XCTAssertEqual(idleSize.width, m.idleCapsuleWidth + m.padX * 2, accuracy: 0.5)
         XCTAssertEqual(idleSize.height, m.capsuleHeight + m.padTop + m.padBottom, accuracy: 0.5)
 
-        // State B: composing = 308..384 x 44pt + padding (no legacy miniCloud underneath)
+        // State B: composing expands both horizontally (308..384pt) and vertically (up to 4 lines) synchronously
+        let controller = ComposerPanelController(state: state)
+        defer { controller.hide() }
         state.isTextComposing = true
         state.phase = .composing
         let composingIdleSize = ComposerPanelController.panelSize(for: state)
@@ -597,50 +629,44 @@ final class UILayoutAndAppearanceTests: XCTestCase {
         XCTAssertEqual(composingIdleSize.height, m.capsuleHeight + m.padTop + m.padBottom, accuracy: 0.5)
 
         state.isVoiceActive = true
-        state.composerText = "帮我打开 Teams 看一下今天下午的会议日程安排以及参会人"
-        let composingVoiceLongSize = ComposerPanelController.panelSize(for: state)
-        XCTAssertEqual(composingVoiceLongSize.width, m.composingMaxWidth + m.padX * 2, accuracy: 0.5)
-        XCTAssertEqual(composingVoiceLongSize.height, m.capsuleHeight + m.padTop + m.padBottom, accuracy: 0.5)
+        state.composerText = "请帮我检查今天下午的会议日程安排\n第二行补充说明\n第三行任务细节"
+        let expectedMultiLine = ComposerPanelController.composingLayout(for: state.composerText)
+        let composingMultiSize = ComposerPanelController.panelSize(for: state)
+        XCTAssertEqual(composingMultiSize.width, expectedMultiLine.width + m.padX * 2, accuracy: 0.5)
+        XCTAssertEqual(composingMultiSize.height, expectedMultiLine.height + m.padTop + m.padBottom, accuracy: 0.5)
+        // Synchronous panel expansion prevents multi-line clipping
+        XCTAssertEqual(controller.panelFrame.height, composingMultiSize.height, accuracy: 0.5)
 
-        // State C & D: Listening, Muted, and Working all share the exact fixed 68pt B1 orb geometry
-        // (NO legacy statusMicroPill and NO legacy transcriptMicroPill beneath the orb)
-        let expectedFixedOrbSize = CGSize(
+        // State C & D: Listening, Muted, and Working all share the exact fixed 68pt Blossom geometry
+        let expectedFixedBlossomSize = CGSize(
             width: m.orbCoreDiameter + m.padX * 2,
             height: m.orbCoreDiameter + m.padTop + m.padBottom
         )
         state.composerText = ""
         state.isTextComposing = false
         state.phase = .working
-        XCTAssertEqual(ComposerPanelController.panelSize(for: state), expectedFixedOrbSize)
+        XCTAssertEqual(ComposerPanelController.panelSize(for: state), expectedFixedBlossomSize)
 
         state.phase = .listening
         state.isMuted = false
         state.liveTranscript = "帮我整理当前网页的重点"
-        XCTAssertEqual(
-            ComposerPanelController.panelSize(for: state),
-            expectedFixedOrbSize,
-            "Legacy transcriptMicroPill must not expand the B1 orb panel"
-        )
+        XCTAssertEqual(ComposerPanelController.panelSize(for: state), expectedFixedBlossomSize)
 
         state.phase = .muted
         state.isMuted = true
-        XCTAssertEqual(
-            ComposerPanelController.panelSize(for: state),
-            expectedFixedOrbSize,
-            "Muted badge must sit inside safe panel bounds without changing orb panel geometry"
-        )
+        XCTAssertEqual(ComposerPanelController.panelSize(for: state), expectedFixedBlossomSize)
 
         // Temporary errorMicroPill is preserved when lastError is non-empty and snaps back cleanly when cleared
         state.lastError = "未获取到麦克风权限"
-        let errorOrbSize = ComposerPanelController.panelSize(for: state)
-        XCTAssertEqual(errorOrbSize.width, m.auxStripWidth + m.padX * 2, accuracy: 0.5)
+        let errorSize = ComposerPanelController.panelSize(for: state)
+        XCTAssertEqual(errorSize.width, m.auxStripWidth + m.padX * 2, accuracy: 0.5)
         XCTAssertEqual(
-            errorOrbSize.height,
+            errorSize.height,
             m.orbCoreDiameter + m.auxStripSpacing + m.auxStripHeight + m.padTop + m.padBottom,
             accuracy: 0.5
         )
         state.lastError = nil
-        XCTAssertEqual(ComposerPanelController.panelSize(for: state), expectedFixedOrbSize)
+        XCTAssertEqual(ComposerPanelController.panelSize(for: state), expectedFixedBlossomSize)
     }
 
     @MainActor
@@ -764,24 +790,24 @@ final class UILayoutAndAppearanceTests: XCTestCase {
         XCTAssertFalse(state.isVoiceActive)
         XCTAssertEqual(SkydiveHUDMode.resolve(for: state), .idleCapsule)
 
-        // 2) Clicking B1 Muted orb also stops voice cleanly and expands back to Idle capsule
+        // 2) Clicking Muted Blossom stops voice cleanly and reverses back to Idle capsule
         state.isVoiceActive = true
         state.isMuted = true
         state.phase = .muted
-        XCTAssertTrue(SkydiveHUDMode.isMutedOrb(for: state))
+        XCTAssertTrue(SkydiveHUDMode.isMutedBlossom(for: state))
         NativeHUDInteraction.handleOrbTap(state: state)
         XCTAssertEqual(voiceToggleCount, 2)
         XCTAssertFalse(state.isVoiceActive)
         XCTAssertEqual(SkydiveHUDMode.resolve(for: state), .idleCapsule)
 
-        // 3) Clicking B1 Working orb interrupts immediately: returns to Listening if voice active, else Idle capsule
+        // 3) Clicking Working Blossom interrupts immediately: returns to Listening if voice active, else Idle capsule
         state.isVoiceActive = true
         state.isMuted = false
         state.phase = .working
-        XCTAssertEqual(SkydiveHUDMode.resolve(for: state), .workingOrb)
+        XCTAssertEqual(SkydiveHUDMode.resolve(for: state), .workingBlossom)
         NativeHUDInteraction.handleOrbTap(state: state)
         XCTAssertEqual(interruptCount, 1)
-        XCTAssertEqual(SkydiveHUDMode.resolve(for: state), .listeningOrb)
+        XCTAssertEqual(SkydiveHUDMode.resolve(for: state), .listeningBlossom)
 
         state.isVoiceActive = false
         state.phase = .thinking
@@ -789,7 +815,7 @@ final class UILayoutAndAppearanceTests: XCTestCase {
         XCTAssertEqual(interruptCount, 2)
         XCTAssertEqual(SkydiveHUDMode.resolve(for: state), .idleCapsule)
 
-        // 4) ⌥K (focusTextInput) opens Composing capsule even while voice is active, becoming key ONLY when composing
+        // 4) ⌥K (focusTextInput) opens Composing capsule even while voice is active; Esc preserves draft!
         state.isVoiceActive = true
         state.phase = .listening
         controller.focusTextInput()
@@ -798,14 +824,18 @@ final class UILayoutAndAppearanceTests: XCTestCase {
         XCTAssertTrue(state.isTextComposing)
         XCTAssertTrue(controller.panelCanBecomeKey, "FloatingKeyPanel must become key while Composing")
         XCTAssertEqual(SkydiveHUDMode.resolve(for: state), .composing)
+        state.composerText = "未发送的草稿"
         controller.handleEscapeForTesting()
         XCTAssertFalse(state.isTextComposing)
         XCTAssertFalse(controller.panelCanBecomeKey, "Esc cancelling Composing must restore non-key state")
-        XCTAssertEqual(SkydiveHUDMode.resolve(for: state), .listeningOrb)
+        XCTAssertEqual(state.composerText, "未发送的草稿", "Esc must dismiss composing while preserving unsent draft")
+        XCTAssertEqual(SkydiveHUDMode.resolve(for: state), .listeningBlossom)
+        state.composerText = ""
 
-        // 5) ⌥K from Idle expands composing capsule (308pt), Enter submits + releases focus + morphs cleanly with zero anchor drift
+        // 5) ⌥K from Idle expands composing capsule (308pt), Enter triggers SubmittedInkSnapshot + releases focus by default
         state.isVoiceActive = false
         state.phase = .idle
+        XCTAssertFalse(state.keepFocusAfterSubmit, "keepFocusAfterSubmit must default to false so external app focus restores cleanly")
         controller.setHoveringForTesting(true)
         controller.focusTextInput()
         await Task.yield()
@@ -825,11 +855,12 @@ final class UILayoutAndAppearanceTests: XCTestCase {
         XCTAssertTrue(state.isTextComposing)
         XCTAssertTrue(submittedPrompts.isEmpty)
 
-        // Non-empty submit submits text, releases focus, and returns cleanly without anchor drift
+        // Non-empty submit triggers SubmittedInkSnapshot, releases focus, and returns cleanly without anchor drift
         let preSubmitMidX = controller.panelFrame.midX
         let preSubmitMaxY = controller.panelFrame.maxY
         state.composerText = "总结当前屏幕重点"
         XCTAssertTrue(NativeHUDInteraction.submitComposerText(state: state))
+        XCTAssertEqual(controller.latestSubmittedInkSnapshotForTesting?.text, "总结当前屏幕重点")
         await Task.yield()
         try? await Task.sleep(nanoseconds: 320_000_000)
         await Task.yield()
@@ -847,6 +878,19 @@ final class UILayoutAndAppearanceTests: XCTestCase {
         )
         XCTAssertEqual(controller.panelFrame.midX, preSubmitMidX, accuracy: 0.5)
         XCTAssertEqual(controller.panelFrame.maxY, preSubmitMaxY, accuracy: 0.5)
+
+        // 5b) keepFocusAfterSubmit = true retains composing focus across submit while still triggering SubmittedInkSnapshot
+        state.keepFocusAfterSubmit = true
+        defer { state.keepFocusAfterSubmit = false }
+        controller.focusTextInput()
+        let releaseCountBeforeKeepFocus = releaseFocusCount
+        state.composerText = "连续第二条指令"
+        XCTAssertTrue(NativeHUDInteraction.submitComposerText(state: state))
+        XCTAssertTrue(state.isTextComposing, "keepFocusAfterSubmit=true must keep composing open after submit")
+        XCTAssertEqual(releaseFocusCount, releaseCountBeforeKeepFocus, "keepFocusAfterSubmit=true must not release focus")
+        XCTAssertEqual(controller.latestSubmittedInkSnapshotForTesting?.text, "连续第二条指令")
+        XCTAssertEqual(submittedPrompts, ["总结当前屏幕重点", "连续第二条指令"])
+        controller.handleEscapeForTesting()
 
         // 6) Single Escape collapses text composing without interrupting active background work
         //    (background Working interrupt uses double-Esc via PhysicalInputMonitor, not panel cancelOperation)
@@ -931,114 +975,116 @@ final class UILayoutAndAppearanceTests: XCTestCase {
         XCTAssertEqual(appStateInvalidations, 0)
     }
 
-    func testSkydiveOrbRenderCadenceAcrossAllStateTransitions() {
-        // 1) Active `.working` always runs smooth 30fps regardless of mute/hover/audio/dormancy
-        for isMuted in [false, true] {
-            for isDormant in [false, true] {
-                let cadence = SkydiveOrbRenderCadence.resolve(
-                    orbState: .working,
-                    isMuted: isMuted,
-                    isHovered: false,
-                    audioLevel: 0.0,
-                    isDormant: isDormant
-                )
-                XCTAssertEqual(cadence, .fps(30.0))
-                XCTAssertFalse(cadence.isPaused)
-                XCTAssertEqual(cadence.minimumInterval ?? 0, 1.0 / 30.0, accuracy: 1e-6)
-            }
+    @MainActor
+    func testBlossomStatusPillPresentationControlsHitTestingAndUnmuteVsStop() async throws {
+        _ = NSApplication.shared
+        let suiteName = "skydive.statuspill.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let state = AppState(userDefaults: defaults)
+        let controller = ComposerPanelController(state: state)
+        defer { controller.hide() }
+
+        var unmuteCalls = 0
+        var stopVoiceCalls = 0
+        var interruptCalls = 0
+        state.onToggleMute = {
+            unmuteCalls += 1
+            state.isMuted.toggle()
+            state.phase = state.isMuted ? .muted : .listening
+        }
+        state.onToggleVoice = {
+            stopVoiceCalls += 1
+            state.isVoiceActive = false
+            state.isMuted = false
+            state.phase = .idle
+        }
+        state.onInterrupt = {
+            interruptCalls += 1
+            state.phase = state.isVoiceActive ? (state.isMuted ? .muted : .listening) : .idle
         }
 
-        // 2) Muted listening is ALWAYS paused (0 FPS) even if hovered or non-zero residual audio
-        XCTAssertEqual(
-            SkydiveOrbRenderCadence.resolve(orbState: .listening, isMuted: true, isHovered: false, audioLevel: 0.0, isDormant: false),
-            .paused
-        )
-        XCTAssertEqual(
-            SkydiveOrbRenderCadence.resolve(orbState: .listening, isMuted: true, isHovered: true, audioLevel: 0.5, isDormant: false),
-            .paused
-        )
-        XCTAssertTrue(SkydiveOrbRenderCadence.paused.isPaused)
-        XCTAssertNil(SkydiveOrbRenderCadence.paused.minimumInterval)
+        // 1. Idle & Composing hide both status pill panels completely.
+        controller.show()
+        await Task.yield()
+        XCTAssertEqual(controller.currentStatusPillPresentationForTesting.mode, .hidden)
+        XCTAssertFalse(controller.isStatusPillVisibleForTesting)
+        XCTAssertFalse(controller.isStatusControlsVisibleForTesting)
 
-        // 3) Live listening with speech energy (>= 0.015) or hover runs smooth 30fps (wakes instantly even if dormant)
-        XCTAssertEqual(
-            SkydiveOrbRenderCadence.resolve(orbState: .listening, isMuted: false, isHovered: false, audioLevel: 0.015, isDormant: false),
-            .fps(30.0)
-        )
-        XCTAssertEqual(
-            SkydiveOrbRenderCadence.resolve(orbState: .listening, isMuted: false, isHovered: false, audioLevel: 0.08, isDormant: true),
-            .fps(30.0)
-        )
-        XCTAssertEqual(
-            SkydiveOrbRenderCadence.resolve(orbState: .listening, isMuted: false, isHovered: true, audioLevel: 0.0, isDormant: true),
-            .fps(30.0)
-        )
+        // 2. Listening shows minimalist "Listening" + always-visible Stop circle (NEVER raw ASR text).
+        state.isVoiceActive = true
+        state.isMuted = false
+        state.phase = .listening
+        state.transcriptFeedback.showListeningPartial("不要把转写显示在花瓣下面")
+        await Task.yield()
+        let listeningPres = controller.currentStatusPillPresentationForTesting
+        XCTAssertEqual(listeningPres.mode, .listening)
+        XCTAssertEqual(listeningPres.label, "Listening")
+        XCTAssertTrue(listeningPres.showsStopButton)
+        XCTAssertFalse(listeningPres.showsUnmuteButton)
+        XCTAssertTrue(controller.isStatusPillVisibleForTesting)
+        XCTAssertTrue(controller.isStatusControlsVisibleForTesting)
 
-        // 4) Low ambient / tail decay energy (0.005 <= rms < 0.015) while active (non-dormant) runs gentle 8fps
-        let quietBreathing = SkydiveOrbRenderCadence.resolve(
-            orbState: .listening,
-            isMuted: false,
-            isHovered: false,
-            audioLevel: 0.010,
-            isDormant: false
+        // Controls panel hit-testing: ONLY the circular Stop button hits; corners/outside return nil.
+        let listeningMetrics = controller.currentStatusPillMetricsForTesting
+        XCTAssertEqual(
+            controller.statusControlsPanelForTesting.frame.size,
+            CGSize(width: BlossomStatusPillLayout.controlDiameter, height: BlossomStatusPillLayout.controlDiameter)
         )
-        XCTAssertEqual(quietBreathing, .fps(8.0))
-        XCTAssertEqual(quietBreathing.minimumInterval ?? 0, 1.0 / 8.0, accuracy: 1e-6)
+        let stopCenter = CGPoint(x: listeningMetrics.stopRectInControls.midX, y: listeningMetrics.stopRectInControls.midY)
+        XCTAssertTrue(BlossomStatusPillLayout.isPointInInteractiveControl(stopCenter, metrics: listeningMetrics))
+        XCTAssertNotNil(controller.hitTestStatusControlsForTesting(localPoint: stopCenter))
+        XCTAssertFalse(BlossomStatusPillLayout.isPointInInteractiveControl(CGPoint(x: 0.5, y: 0.5), metrics: listeningMetrics))
+        XCTAssertNil(controller.hitTestStatusControlsForTesting(localPoint: CGPoint(x: 0.5, y: 0.5)))
+        XCTAssertNil(controller.hitTestStatusControlsForTesting(localPoint: CGPoint(x: -10, y: 10)))
 
-        // 5) Silent listening (< 0.005) or dormant quiet listening (< 0.015) pauses at 0 FPS
-        XCTAssertEqual(
-            SkydiveOrbRenderCadence.resolve(orbState: .listening, isMuted: false, isHovered: false, audioLevel: 0.0, isDormant: false),
-            .paused
-        )
-        XCTAssertEqual(
-            SkydiveOrbRenderCadence.resolve(orbState: .listening, isMuted: false, isHovered: false, audioLevel: 0.0049, isDormant: false),
-            .paused
-        )
-        XCTAssertEqual(
-            SkydiveOrbRenderCadence.resolve(orbState: .listening, isMuted: false, isHovered: false, audioLevel: 0.010, isDormant: true),
-            .paused
-        )
-        XCTAssertEqual(
-            SkydiveOrbRenderCadence.resolve(orbState: .listening, isMuted: false, isHovered: false, audioLevel: .nan, isDormant: false),
-            .paused
-        )
+        // 3. Muted shows "Muted" + distinct Unmute AND Stop controls (inter-button gap passes through).
+        state.isMuted = true
+        state.phase = .muted
+        await Task.yield()
+        let mutedPres = controller.currentStatusPillPresentationForTesting
+        XCTAssertEqual(mutedPres.mode, .muted)
+        XCTAssertEqual(mutedPres.label, "Muted")
+        XCTAssertTrue(mutedPres.showsUnmuteButton)
+        XCTAssertTrue(mutedPres.showsStopButton)
 
-        // 6) Paused cadence unconditionally clears EMA smoother to 0.0 — even when dormant with
-        //    low ambient audio (0.005 <= targetAudio < 0.015) so the halo never freezes partially expanded.
-        let smoother = SkydiveAudioLevelEMA(initial: 0.45, alpha: 0.25)
-        let dormantPaused = SkydiveOrbRenderCadence.resolve(
-            orbState: .listening,
-            isMuted: false,
-            isHovered: false,
-            audioLevel: 0.010,
-            isDormant: true
-        )
-        XCTAssertEqual(dormantPaused, .paused)
-        let resolvedDormantRMS = SkydiveOrbRenderCadence.resolveSmoothedAudioLevel(
-            smoother: smoother,
-            targetAudio: 0.010,
-            reactsToAudioLevel: true,
-            cadence: dormantPaused
-        )
-        XCTAssertEqual(resolvedDormantRMS, 0.0, accuracy: 1e-6)
-        XCTAssertEqual(smoother.smoothed, 0.0, accuracy: 1e-6)
+        let mutedMetrics = controller.currentStatusPillMetricsForTesting
+        let unmuteRect = try XCTUnwrap(mutedMetrics.unmuteRectInControls)
+        let unmuteCenter = CGPoint(x: unmuteRect.midX, y: unmuteRect.midY)
+        let mutedStopCenter = CGPoint(x: mutedMetrics.stopRectInControls.midX, y: mutedMetrics.stopRectInControls.midY)
+        let interButtonGap = CGPoint(x: unmuteRect.maxX + BlossomStatusPillLayout.controlsSpacing * 0.5, y: unmuteRect.midY)
+        XCTAssertTrue(BlossomStatusPillLayout.isPointInInteractiveControl(unmuteCenter, metrics: mutedMetrics))
+        XCTAssertTrue(BlossomStatusPillLayout.isPointInInteractiveControl(mutedStopCenter, metrics: mutedMetrics))
+        XCTAssertFalse(BlossomStatusPillLayout.isPointInInteractiveControl(interButtonGap, metrics: mutedMetrics))
+        XCTAssertNil(controller.hitTestStatusControlsForTesting(localPoint: interButtonGap))
 
-        // Waking immediately on speech frame resumes EMA stepping cleanly from 0.0
-        let wokenCadence = SkydiveOrbRenderCadence.resolve(
-            orbState: .listening,
-            isMuted: false,
-            isHovered: false,
-            audioLevel: 0.40,
-            isDormant: true
-        )
-        XCTAssertEqual(wokenCadence, .fps(30.0))
-        let resolvedWokenRMS = SkydiveOrbRenderCadence.resolveSmoothedAudioLevel(
-            smoother: smoother,
-            targetAudio: 0.40,
-            reactsToAudioLevel: true,
-            cadence: wokenCadence
-        )
-        XCTAssertEqual(resolvedWokenRMS, 0.10, accuracy: 1e-6)
+        // Unmute unmutes cleanly without ending voice; Stop ends voice and reverses back to Idle capsule.
+        NativeHUDInteraction.handleUnmuteButtonTap(state: state)
+        XCTAssertEqual(unmuteCalls, 1)
+        XCTAssertEqual(stopVoiceCalls, 0)
+        XCTAssertTrue(state.isVoiceActive)
+        XCTAssertFalse(state.isMuted)
+
+        // 4. Working shows "Working" fallback when empty, or real concise task phrase from blossomStatus.
+        state.phase = .working
+        state.blossomStatus.clearTaskTitle()
+        await Task.yield()
+        XCTAssertEqual(controller.currentStatusPillPresentationForTesting.mode, .working)
+        XCTAssertEqual(controller.currentStatusPillPresentationForTesting.label, "Working")
+
+        state.blossomStatus.setProseTaskTitle("正在整理今天的待办事项\n第二行不显示")
+        await Task.yield()
+        XCTAssertEqual(controller.currentStatusPillPresentationForTesting.label, "正在整理今天的待办事项")
+
+        // Clicking Stop during text-only Working interrupts and smoothly returns to Idle capsule (0.0 blossomProgress).
+        state.isVoiceActive = false
+        NativeHUDInteraction.handleStopButtonTap(state: state)
+        await Task.yield()
+        XCTAssertEqual(interruptCalls, 1)
+        XCTAssertEqual(SkydiveHUDMode.resolve(for: state), .idleCapsule)
+        XCTAssertEqual(SkydiveHUDMode.resolve(for: state).blossomProgress, 0.0)
+        XCTAssertFalse(controller.isStatusPillVisibleForTesting)
+        XCTAssertFalse(controller.isStatusControlsVisibleForTesting)
     }
 
     @MainActor

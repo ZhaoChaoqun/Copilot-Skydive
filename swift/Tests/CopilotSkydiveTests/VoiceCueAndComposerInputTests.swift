@@ -891,4 +891,100 @@ final class VoiceCueAndComposerInputTests: XCTestCase {
         XCTAssertTrue(nanElapsed.isFinished)
         XCTAssertEqual(nanElapsed.opacity, 0.0, accuracy: 1e-9)
     }
+
+    // MARK: - 4. DesktopSession VoiceCue Lifecycle, Echo-Guard Suppression & Toggle Sync
+
+    private actor VoiceCueSessionMockTransport: RealtimeTransport {
+        private(set) var appendedChunks: [Data] = []
+        func setEventHandler(_ handler: @escaping @Sendable (RealtimeEvent) -> Void) async {}
+        func connect() async throws {}
+        func disconnect() async {}
+        func connected() async -> Bool { true }
+        func appendAudioPCM16(_ pcmData: Data) async { appendedChunks.append(pcmData) }
+        func sendUserText(_ text: String, attachedJPEG: Data?, triggerResponse: Bool) async throws {}
+        func sendScreenAttachment(_ jpeg: Data, caption: String) async throws {}
+        func createResponse() async throws {}
+        func cancelResponse() async {}
+    }
+
+    @MainActor
+    func testDesktopSessionVoiceCueLifecycleEchoGuardAndAppStateToggle() async throws {
+        let (defaults, cleanup) = try makeIsolatedDefaults()
+        defer { cleanup() }
+
+        let playedCues = LockedBox<[VoiceCueKind]>([])
+        let fakeClock = LockedBox<CFAbsoluteTime>(1000.0)
+        let cuePlayer = VoiceCueSoundPlayer(
+            config: EnvConfig(values: [:]),
+            userDefaults: defaults,
+            echoGuardPaddingSeconds: 0.120,
+            clock: { fakeClock.value },
+            playbackHandler: { cue, _ in
+                playedCues.mutate { $0.append(cue) }
+                return true
+            }
+        )
+
+        let state = AppState(userDefaults: defaults)
+        let transport = VoiceCueSessionMockTransport()
+        let session = DesktopSession(
+            state: state,
+            realtime: transport,
+            voiceCuePlayer: cuePlayer,
+            telemetry: TelemetryLogger(enabledOverride: false),
+            environment: DesktopEnvironment(
+                micPermission: { true },
+                audioStart: {}
+            )
+        )
+
+        // 1. startVoiceSession plays .startListening once connected & arms echo guard.
+        session.startVoiceSession()
+        let started = await waitUntil { state.isVoiceActive && state.statusText == "正在聆听…" }
+        XCTAssertTrue(started)
+        cuePlayer.waitForPendingPlayback()
+        XCTAssertEqual(playedCues.value, [.startListening])
+        XCTAssertTrue(session.shouldSuppressAudioForVoiceCueEcho(now: 1000.10))
+
+        // Inside echo guard window: audio PCM chunks & meter spikes from speaker reverb are suppressed.
+        session.audio.onPCMChunk?(Data([0x10, 0x20, 0x30, 0x40]))
+        session.audio.onAudioLevel?(0.45, 0.70)
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        let countDuringGuard = await transport.appendedChunks.count
+        XCTAssertEqual(countDuringGuard, 0, "PCM chunks during voice cue echo-guard window must be suppressed from VAD/ASR")
+        XCTAssertEqual(state.audioRMS, 0.0, accuracy: 1e-6, "Audio meter must ignore cue reverb during echo-guard window")
+
+        // After echo guard expires (+0.30s > 0.26s): PCM chunks and audio levels flow normally.
+        fakeClock.value = 1000.35
+        XCTAssertFalse(session.shouldSuppressAudioForVoiceCueEcho())
+        session.audio.onPCMChunk?(Data([0x01, 0x02, 0x03, 0x04]))
+        session.audio.onAudioLevel?(0.25, 0.40)
+        let forwarded = await waitUntil { await transport.appendedChunks.count == 1 && state.audioRMS > 0.2 }
+        XCTAssertTrue(forwarded)
+
+        // 2. interrupt() while busy plays .interrupt cue.
+        state.phase = .working
+        session.interrupt()
+        cuePlayer.waitForPendingPlayback()
+        XCTAssertEqual(playedCues.value, [.startListening, .interrupt])
+
+        // 3. stopVoiceSession() plays .stopListening once (redundant stop when idle does not replay).
+        session.stopVoiceSession(triggerConsolidation: false)
+        cuePlayer.waitForPendingPlayback()
+        XCTAssertEqual(playedCues.value, [.startListening, .interrupt, .stopListening])
+
+        session.stopVoiceSession(triggerConsolidation: false)
+        cuePlayer.waitForPendingPlayback()
+        XCTAssertEqual(playedCues.value, [.startListening, .interrupt, .stopListening])
+
+        // 4. Composer context menu toggle (`state.voiceCueSoundsEnabled`) syncs directly into session.voiceCuePlayer.
+        state.voiceCueSoundsEnabled = false
+        XCTAssertFalse(cuePlayer.isEnabled)
+        session.startVoiceSession()
+        let restarted = await waitUntil { state.isVoiceActive && state.statusText == "正在聆听…" }
+        XCTAssertTrue(restarted)
+        cuePlayer.waitForPendingPlayback()
+        XCTAssertEqual(playedCues.value, [.startListening, .interrupt, .stopListening], "Disabled voice cues must stay silent")
+        session.stopVoiceSession(triggerConsolidation: false)
+    }
 }

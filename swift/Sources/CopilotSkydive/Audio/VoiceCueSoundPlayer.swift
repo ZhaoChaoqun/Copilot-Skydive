@@ -339,6 +339,7 @@ private final class BackgroundSoundRetainer: NSObject, NSSoundDelegate, @uncheck
 
     /// Must be invoked exclusively on `queue`.
     func playOnQueue(wavData: Data, volume: Float) -> Bool {
+        activeSound?.delegate = nil
         activeSound?.stop()
         activeSound = nil
 
@@ -347,6 +348,7 @@ private final class BackgroundSoundRetainer: NSObject, NSSoundDelegate, @uncheck
         sound.delegate = self
         activeSound = sound
         guard sound.play() else {
+            sound.delegate = nil
             activeSound = nil
             return false
         }
@@ -355,6 +357,7 @@ private final class BackgroundSoundRetainer: NSObject, NSSoundDelegate, @uncheck
 
     /// Must be invoked exclusively on `queue`.
     func stopOnQueue() {
+        activeSound?.delegate = nil
         activeSound?.stop()
         activeSound = nil
     }
