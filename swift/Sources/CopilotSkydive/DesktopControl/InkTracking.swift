@@ -362,6 +362,52 @@ public final class InkLayer: @unchecked Sendable {
         }
     }
 
+    /// Removes any ink stroke matching a synced `DrawnShape` ID (`ink_<8-char-uuid-prefix>`) or full stroke UUID.
+    /// Searches the active display first, then falls back to other displays if no match exists on the active display.
+    @discardableResult
+    public func removeStroke(matchingSyncID syncID: String) -> Bool {
+        let normalized = syncID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !normalized.isEmpty, !normalized.hasPrefix("ink_text_") else { return false }
+        return lock.withLock {
+            func matches(_ stroke: InkStroke) -> Bool {
+                let uuidLower = stroke.id.uuidString.lowercased()
+                return "ink_\(uuidLower.prefix(8))" == normalized || uuidLower == normalized
+            }
+            func removeFromDisplay(_ displayID: CGDirectDisplayID) -> Bool {
+                guard var state = statesByDisplay[displayID] else { return false }
+                var removedUUIDs = Set<UUID>()
+                state.strokes.removeAll { stroke in
+                    if matches(stroke) {
+                        removedUUIDs.insert(stroke.id)
+                        return true
+                    }
+                    return false
+                }
+                if let active = state.activeStroke, matches(active) {
+                    removedUUIDs.insert(active.id)
+                    state.activeStroke = nil
+                    if state.activeTool != .bg && state.activeTool != .selection && state.activeTool != .eraser {
+                        state.activeTool = nil
+                    }
+                }
+                guard !removedUUIDs.isEmpty else { return false }
+                state.selection.selectedStrokeIDs.subtract(removedUUIDs)
+                statesByDisplay[displayID] = state
+                return true
+            }
+            if removeFromDisplay(_activeDisplayID) {
+                return true
+            }
+            var removedAny = false
+            for displayID in Array(statesByDisplay.keys) where displayID != _activeDisplayID {
+                if removeFromDisplay(displayID) {
+                    removedAny = true
+                }
+            }
+            return removedAny
+        }
+    }
+
     /// Removes any `ink text1` entry matching a synced `FloatingLabel` ID (`ink_text_<8-char-uuid-prefix>`).
     /// Searches the active display first, then falls back to other displays if no match exists on the active display.
     @discardableResult
