@@ -222,6 +222,7 @@ final class TerraResponsesClientTests: XCTestCase {
         XCTAssertEqual(payloadNone["instructions"] as? String, "STATIC_WIRE_SYSTEM_PROMPT")
         XCTAssertEqual(payloadNone["stream"] as? Bool, true)
         XCTAssertEqual(payloadNone["store"] as? Bool, true)
+        XCTAssertEqual(payloadNone["max_output_tokens"] as? Int, 1024)
         XCTAssertNil(payloadNone["previous_response_id"], "First turn must not send previous_response_id")
         XCTAssertEqual(payloadNone["prompt_cache_key"] as? String, "skydive-terra-sess42")
         let reasoningNone = try XCTUnwrap(payloadNone["reasoning"] as? [String: Any])
@@ -236,8 +237,25 @@ final class TerraResponsesClientTests: XCTestCase {
         let payloadLow = try await client.buildRequestPayload()
         let reasoningLow = try XCTUnwrap(payloadLow["reasoning"] as? [String: Any])
         XCTAssertEqual(reasoningLow["effort"] as? String, "low")
+        XCTAssertEqual(payloadLow["max_output_tokens"] as? Int, 1024)
         XCTAssertNil(payloadLow["tools"])
         XCTAssertNil(payloadLow["tool_choice"])
+
+        let limitKey = "SKYDIVE_TERRA_MAX_OUTPUT_TOKENS"
+        XCTAssertEqual(cfg.terraMaxOutputTokens, 1024)
+        XCTAssertEqual(EnvConfig(values: [limitKey: "1"]).terraMaxOutputTokens, 16)
+        XCTAssertEqual(EnvConfig(values: [limitKey: "99999"]).terraMaxOutputTokens, 16_384)
+        for invalid in ["", " ", "0", "-1", "1.5", "invalid", "\(Int.max)0"] {
+            XCTAssertEqual(EnvConfig(values: [limitKey: invalid]).terraMaxOutputTokens, 1024, "Invalid limit: \(invalid)")
+        }
+        let customCfg = EnvConfig(values: [limitKey: " 2048 "])
+        XCTAssertEqual(customCfg.terraMaxOutputTokens, 2048)
+        let customClient = TerraResponsesClient(
+            config: customCfg,
+            telemetry: TelemetryLogger(config: customCfg, enabledOverride: false)
+        )
+        let customPayload = try await customClient.buildRequestPayload()
+        XCTAssertEqual(customPayload["max_output_tokens"] as? Int, 2048)
 
         // Verify Entra Bearer header injection works cleanly
         let bearerClient = TerraResponsesClient(
