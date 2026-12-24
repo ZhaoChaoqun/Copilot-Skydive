@@ -879,23 +879,31 @@ public final class AppState: ObservableObject {
     }
 
     @discardableResult
-    public func closeFloatingCanvas(id rawID: String? = nil, notifyCanonical: Bool = true) -> Int {
-        let trimmed = rawID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
-        if trimmed.isEmpty || trimmed == "all" {
-            let boards = floatingCanvases
-            let count = boards.count
-            for board in boards {
-                clearCanvasContents(canvasID: board.id)
-            }
-            floatingCanvases.removeAll()
-            if notifyCanonical {
-                for board in boards {
-                    onFloatingCanvasClosed?(board.id)
-                }
-            }
-            return count
+    public func closeAllFloatingCanvases(notifyCanonical: Bool = true) -> Int {
+        let boards = floatingCanvases
+        let count = boards.count
+        for board in boards {
+            clearCanvasContents(canvasID: board.id)
         }
-        guard let idx = floatingCanvases.firstIndex(where: { $0.id == trimmed }) else { return 0 }
+        floatingCanvases.removeAll()
+        if notifyCanonical {
+            for board in boards {
+                onFloatingCanvasClosed?(board.id)
+            }
+        }
+        return count
+    }
+
+    @discardableResult
+    public func closeFloatingCanvas(id rawID: String? = nil, notifyCanonical: Bool = true) -> Int {
+        guard let rawID else {
+            return closeAllFloatingCanvases(notifyCanonical: notifyCanonical)
+        }
+        let trimmed = rawID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmed.isEmpty,
+              let idx = floatingCanvases.firstIndex(where: { $0.id == trimmed }) else {
+            return 0
+        }
         let removed = floatingCanvases.remove(at: idx)
         clearCanvasContents(canvasID: removed.id)
         if notifyCanonical {
@@ -958,7 +966,7 @@ public final class AppState: ObservableObject {
         clearShapes()
         clearFloatingLabels()
         clearGlassPlatters()
-        _ = closeFloatingCanvas(id: "all", notifyCanonical: false)
+        _ = closeAllFloatingCanvases(notifyCanonical: false)
         clearHighlights()
         clickRipples.removeAll()
         isPeekingDisplay = false

@@ -86,17 +86,62 @@ extension DesktopSession {
 
         state.onFloatingCanvasMoved = { [weak self] canvasID, newScreenRect in
             guard let self else { return }
-            let space = self.commandExecutor.coordinateSpace
-            let scaleX = CGFloat(max(1e-6, space.scaleX))
-            let scaleY = CGFloat(max(1e-6, space.scaleY))
-            let picOrigin = CoordinateResolver.cgPointToFramePixel(newScreenRect.origin, in: space)
+            let currentSpace = self.commandExecutor.coordinateSpace
+            let currentDisplayID = self.currentEffectiveDisplayID()
+            let center = CGPoint(x: newScreenRect.midX, y: newScreenRect.midY)
+
+            let candidateDisplays: [DisplayDescriptor] = {
+                if let customProvider = self.onlineDisplaysProvider {
+                    return customProvider()
+                }
+                if currentSpace.screenBounds.contains(center) {
+                    return []
+                }
+                return DisplayDescriptor.currentOnlineDisplays()
+            }()
+
+            let targetSpace: DisplayCoordinateSpace
+            let targetDisplayID: CGDirectDisplayID
+            if let matched = candidateDisplays.first(where: { $0.bounds.contains(center) }) {
+                targetDisplayID = matched.displayID
+                if matched.displayID == currentDisplayID
+                    || (abs(matched.bounds.minX - currentSpace.screenBounds.minX) < 1.0
+                        && abs(matched.bounds.minY - currentSpace.screenBounds.minY) < 1.0
+                        && abs(matched.bounds.width - currentSpace.screenBounds.width) < 1.0
+                        && abs(matched.bounds.height - currentSpace.screenBounds.height) < 1.0) {
+                    targetSpace = currentSpace
+                } else {
+                    let pixelSize = ScreenCaptureManager.computeCapturePixelSize(
+                        logicalWidth: Int(matched.bounds.width.rounded()),
+                        logicalHeight: Int(matched.bounds.height.rounded()),
+                        backingScale: matched.backingScaleFactor,
+                        targetMaxWidth: self.config.captureMaxWidth
+                    )
+                    targetSpace = DisplayCoordinateSpace(
+                        frameWidth: Double(max(1, pixelSize.width)),
+                        frameHeight: Double(max(1, pixelSize.height)),
+                        screenBounds: matched.bounds
+                    )
+                }
+            } else {
+                targetDisplayID = currentDisplayID
+                targetSpace = currentSpace
+            }
+
+            let scaleX = CGFloat(max(1e-6, targetSpace.scaleX))
+            let scaleY = CGFloat(max(1e-6, targetSpace.scaleY))
+            let picOrigin = CoordinateResolver.cgPointToFramePixel(newScreenRect.origin, in: targetSpace)
             let picRect = CGRect(
                 x: picOrigin.x,
                 y: picOrigin.y,
                 width: newScreenRect.width / scaleX,
                 height: newScreenRect.height / scaleY
             )
-            _ = self.canvasWindows.updateCanvasFrame(id: canvasID, frame: picRect)
+            _ = self.canvasWindows.updateCanvasFrame(
+                id: canvasID,
+                frame: picRect,
+                displayID: targetDisplayID != 0 ? targetDisplayID : nil
+            )
         }
     }
 

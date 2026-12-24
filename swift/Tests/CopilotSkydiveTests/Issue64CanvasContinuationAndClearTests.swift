@@ -1017,6 +1017,45 @@ final class Issue64CanvasContinuationAndClearTests: XCTestCase {
             try DesktopCommandSyntax.parseCommandLine("canvas.list", pictureBounds: pictureBounds)
         )
         XCTAssertFalse(listAfterClose.summary.contains("Board A"), "Closed canvas must disappear from canvas.list: \(listAfterClose.summary)")
+
+        // 4. Closing a canvas literally named `"all"` must close ONLY `"all"` and preserve other canvases.
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine(#"canvas open id all title "All Board" 100,100,400,320"#, pictureBounds: pictureBounds)
+        )
+        session.syncCanvasWindowsToAppState()
+        XCTAssertTrue(state.floatingCanvases.contains(where: { $0.id == "all" }))
+        XCTAssertTrue(state.floatingCanvases.contains(where: { $0.id == "b" }))
+
+        _ = state.closeFloatingCanvas(id: "all")
+        XCTAssertFalse(state.floatingCanvases.contains(where: { $0.id == "all" }))
+        XCTAssertFalse(session.canvasWindows.listCanvases().contains(where: { $0.id == "all" }))
+        XCTAssertTrue(state.floatingCanvases.contains(where: { $0.id == "b" }), "Closing canvas id 'all' must not close other canvases")
+        XCTAssertTrue(session.canvasWindows.listCanvases().contains(where: { $0.id == "b" }))
+
+        // 5. Dragging Canvas B across displays updates BOTH `displayID` and picture-space `frame` using destination display's coordinate space.
+        let display1 = DisplayDescriptor(
+            displayID: 401,
+            bounds: CGRect(x: 0, y: 0, width: 2560, height: 1440),
+            backingScaleFactor: 2.0,
+            isMain: true,
+            name: "Main"
+        )
+        let display2 = DisplayDescriptor(
+            displayID: 402,
+            bounds: CGRect(x: 2560, y: 0, width: 1056, height: 600),
+            backingScaleFactor: 1.0,
+            isMain: false,
+            name: "Secondary"
+        )
+        session.onlineDisplaysProvider = { [display1, display2] }
+        state.moveFloatingCanvas(id: "b", toScreenRect: CGRect(x: 2660, y: 120, width: 400, height: 300))
+
+        let movedB = try XCTUnwrap(session.canvasWindows.listCanvases().first(where: { $0.id == "b" }))
+        XCTAssertEqual(movedB.displayID, 402, "Cross-display drag must update canvas displayID to destination display")
+        XCTAssertEqual(movedB.frame.minX, 100, accuracy: 1.0, "Picture X must be relative to destination display origin (2660 - 2560 = 100)")
+        XCTAssertEqual(movedB.frame.minY, 120, accuracy: 1.0)
+        XCTAssertEqual(movedB.frame.width, 400, accuracy: 1.0)
+        XCTAssertEqual(movedB.frame.height, 300, accuracy: 1.0)
     }
 
     // MARK: - 10. P1-6: Safe Canvas Coordinate Validation & Non-Trapping Summary Formatting
