@@ -363,7 +363,8 @@ final class TerraKVCacheWarmupTests: XCTestCase {
         await probe.waitForStart(expectedCount: 2)
 
         try await client.sendUserText("打开备忘录", attachedJPEG: nil, triggerResponse: true)
-        await warmupTask.value
+        let cancelledOutcome = await warmupTask.value
+        XCTAssertEqual(cancelledOutcome, .cancelled)
 
         let cancelledWarmups = await probe.totalCancelled()
         XCTAssertEqual(cancelledWarmups, 1, "Real turn start must cancel in-flight warmup cleanly")
@@ -702,5 +703,331 @@ final class TerraKVCacheWarmupTests: XCTestCase {
 
         let cancelled = await waitUntil { await probe.totalCancelled() >= 1 }
         XCTAssertTrue(cancelled, "disconnect() must cancel any in-flight KV warmup task cleanly")
+    }
+
+    // MARK: - 7. Review P1: Auth-Await Reentrancy Guard & Post-Auth Prefix Accounting
+
+    func testKVWarmupBlockedDuringCreateResponseAuthAwaitAndRecordsPostAuthPrefix() async throws {
+        actor AuthPauseGate {
+            private var pauseNextCall = false
+            private var entered = false
+            private var enteredWaiter: CheckedContinuation<Void, Never>?
+            private var releaseWaiter: CheckedContinuation<Void, Never>?
+
+            func armPause() {
+                pauseNextCall = true
+                entered = false
+            }
+
+            func resolveHeaders() async -> [String: String] {
+                if pauseNextCall {
+                    pauseNextCall = false
+                    entered = true
+                    if let waiter = enteredWaiter {
+                        enteredWaiter = nil
+                        waiter.resume()
+                    }
+                    await withCheckedContinuation { cont in
+                        releaseWaiter = cont
+                    }
+                }
+                return ["api-key": "mock-key"]
+            }
+
+            func waitUntilEntered() async {
+                if entered { return }
+                await withCheckedContinuation { cont in
+                    enteredWaiter = cont
+                }
+            }
+
+            func release() {
+                if let waiter = releaseWaiter {
+                    releaseWaiter = nil
+                    waiter.resume()
+                }
+            }
+        }
+
+        actor HeadCounter {
+            private(set) var count = 0
+            func record() -> Int {
+                count += 1
+                return 405
+            }
+        }
+
+        let cfg = EnvConfig(values: [
+            "AZURE_OPENAI_ENDPOINT": "https://voice-live-tip-resource.openai.azure.com",
+            "AZURE_OPENAI_API_KEY": "mock-key"
+        ])
+        let authGate = AuthPauseGate()
+        let headCounter = HeadCounter()
+        let probe = WarmupRequestProbe()
+
+        let client = TerraResponsesClient(
+            config: cfg,
+            instructions: "PRE_AUTH_INSTRUCTIONS",
+            sessionID: "auth-reentrancy-01",
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+            headersProviderOverride: {
+                await authGate.resolveHeaders()
+            },
+            streamExecutorOverride: { _ in
+                self.makeRealTurnSSEResponse(responseID: "resp_post_auth")
+            },
+            prewarmHandlerOverride: { _ in
+                await headCounter.record()
+            },
+            kvWarmupExecutorOverride: { req in
+                try await probe.handle(req)
+            }
+        )
+
+        // Pause Turn 1 inside `await resolveAuthHeaders()` (`isPreparingResponse == true`, `activeStreamTask == nil`).
+        await authGate.armPause()
+        let turnTask = Task {
+            try await client.sendUserText("执行操作", attachedJPEG: nil, triggerResponse: true)
+        }
+        await authGate.waitUntilEntered()
+
+        // Concurrent KV warmup and HEAD connection prewarm must both be blocked by `isPreparingResponse`.
+        let duringAuthOutcome = await client.prewarmKVCache()
+        await client.prewarmConnection(maxIdleSeconds: 0)
+        XCTAssertEqual(duringAuthOutcome, .skippedActiveTurn)
+        let warmupCountDuringAuth = await probe.count()
+        let headCountDuringAuth = await headCounter.count
+        XCTAssertEqual(warmupCountDuringAuth, 0, "KV warmup must not fire during createResponse() auth await")
+        XCTAssertEqual(headCountDuringAuth, 0, "HEAD prewarm must not fire during createResponse() auth await")
+
+        // Mutate instructions while paused in auth await so the actual payload built post-auth uses the new prefix.
+        await client.setInstructions("POST_AUTH_INSTRUCTIONS")
+        await authGate.release()
+        try await turnTask.value
+
+        // Post-auth prefix actually sent over the wire must be marked as real-turn completed.
+        let postAuthOutcome = await client.prewarmKVCache()
+        XCTAssertEqual(postAuthOutcome, .skippedRealTurnCompleted)
+        let countAfterPostAuthCheck = await probe.count()
+        XCTAssertEqual(countAfterPostAuthCheck, 0)
+
+        // Pre-auth prefix was never sent over the wire, so switching back allows a warmup.
+        await client.setInstructions("PRE_AUTH_INSTRUCTIONS")
+        let preAuthOutcome = await client.prewarmKVCache()
+        XCTAssertEqual(preAuthOutcome, .warmed)
+        let finalWarmupCount = await probe.count()
+        XCTAssertEqual(finalWarmupCount, 1)
+    }
+
+    // MARK: - 8. Review P1: XCTest HEAD Guard & Post-Disconnect URLSession Non-Recreation
+
+    func testPrewarmConnectionSkipsLiveNetworkUnderXCTestAndNeverRecreatesBridgeAfterDisconnect() async throws {
+        actor CallCounter {
+            private(set) var count = 0
+            func increment() { count += 1 }
+        }
+
+        // 1. Under XCTest with NO prewarmHandlerOverride and NO streamExecutorOverride, prewarmConnection
+        //    must return BEFORE auth resolution and NEVER touch the network or create URLSession bridge.
+        let authCalls = CallCounter()
+        let unreachableCfg = EnvConfig(values: [
+            "AZURE_OPENAI_ENDPOINT": "https://nonexistent.invalid.openai.azure.com",
+            "AZURE_OPENAI_API_KEY": "mock-key"
+        ])
+        let guardedClient = TerraResponsesClient(
+            config: unreachableCfg,
+            instructions: "XCTEST_HEAD_GUARD",
+            telemetry: TelemetryLogger(config: unreachableCfg, enabledOverride: false),
+            headersProviderOverride: {
+                await authCalls.increment()
+                return ["api-key": "mock-key"]
+            }
+        )
+        await guardedClient.prewarmConnection(maxIdleSeconds: 0)
+        let authCount = await authCalls.count
+        let execCount = await guardedClient.prewarmExecutionCount()
+        let hasBridgeGuarded = await guardedClient.hasActiveStreamBridgeForTesting()
+        XCTAssertEqual(authCount, 0, "prewarmConnection under XCTest without override must skip before auth resolution")
+        XCTAssertEqual(execCount, 0)
+        XCTAssertFalse(hasBridgeGuarded, "prewarmConnection under XCTest must never allocate URLSession bridge")
+
+        // 2. Explicit disconnect() prevents subsequent prewarmConnection() / prewarmKVCache() from firing
+        //    or recreating streamBridge until reconnected.
+        let headCalls = CallCounter()
+        let probe = WarmupRequestProbe()
+        let cfg = EnvConfig(values: [
+            "AZURE_OPENAI_ENDPOINT": "https://voice-live-tip-resource.openai.azure.com",
+            "AZURE_OPENAI_API_KEY": "mock-key"
+        ])
+        let client = TerraResponsesClient(
+            config: cfg,
+            instructions: "DISCONNECT_GUARD",
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+            headersProviderOverride: { ["api-key": "mock-key"] },
+            prewarmHandlerOverride: { _ in
+                await headCalls.increment()
+                return 405
+            },
+            kvWarmupExecutorOverride: { req in
+                try await probe.handle(req)
+            }
+        )
+
+        try await client.connect()
+        let bridgeAfterConnect = await client.hasActiveStreamBridgeForTesting()
+        XCTAssertTrue(bridgeAfterConnect)
+
+        await client.disconnect()
+        let bridgeAfterDisconnect = await client.hasActiveStreamBridgeForTesting()
+        XCTAssertFalse(bridgeAfterDisconnect)
+
+        let disconnectedOutcome = await client.prewarmKVCache()
+        await client.prewarmConnection(maxIdleSeconds: 0)
+        XCTAssertEqual(disconnectedOutcome, .disconnected)
+        let headCountAfterDisconnect = await headCalls.count
+        let warmupCountAfterDisconnect = await probe.count()
+        let bridgeAfterBlockedPrewarms = await client.hasActiveStreamBridgeForTesting()
+        XCTAssertEqual(headCountAfterDisconnect, 0, "HEAD must not fire after explicit disconnect()")
+        XCTAssertEqual(warmupCountAfterDisconnect, 0, "KV warmup must not fire after explicit disconnect()")
+        XCTAssertFalse(bridgeAfterBlockedPrewarms, "disconnect() must prevent prewarm from recreating streamBridge")
+
+        // Re-connecting clears explicit disconnect state so warmup succeeds again.
+        try await client.connect()
+        let reconnectedOutcome = await client.prewarmKVCache()
+        XCTAssertEqual(reconnectedOutcome, .warmed)
+        let warmupCountAfterReconnect = await probe.count()
+        XCTAssertEqual(warmupCountAfterReconnect, 1)
+    }
+
+    // MARK: - 9. Review P1/P2: Outcome-Gated HEAD Fallback & Pre-Cancelled Task Guard
+
+    func testTransportPrewarmDoesNotFallThroughToHeadOnActiveTurnCancelledOrDisconnected() async throws {
+        actor HeadCounter {
+            private(set) var count = 0
+            func record() -> Int {
+                count += 1
+                return 405
+            }
+        }
+
+        actor TurnAuthGate {
+            private var shouldPause = false
+            private var entered = false
+            private var enteredWaiter: CheckedContinuation<Void, Never>?
+            private var releaseWaiter: CheckedContinuation<Void, Never>?
+
+            func arm() {
+                shouldPause = true
+                entered = false
+            }
+
+            func resolve() async -> [String: String] {
+                if shouldPause {
+                    shouldPause = false
+                    entered = true
+                    if let w = enteredWaiter {
+                        enteredWaiter = nil
+                        w.resume()
+                    }
+                    await withCheckedContinuation { cont in
+                        releaseWaiter = cont
+                    }
+                }
+                return ["api-key": "mock-key"]
+            }
+
+            func waitUntilEntered() async {
+                if entered { return }
+                await withCheckedContinuation { cont in
+                    enteredWaiter = cont
+                }
+            }
+
+            func release() {
+                if let w = releaseWaiter {
+                    releaseWaiter = nil
+                    w.resume()
+                }
+            }
+        }
+
+        let cfg = EnvConfig(values: [
+            "AZURE_OPENAI_ENDPOINT": "https://voice-live-tip-resource.openai.azure.com",
+            "AZURE_OPENAI_API_KEY": "mock-key"
+        ])
+        let headCounter = HeadCounter()
+        let authGate = TurnAuthGate()
+        let probe = WarmupRequestProbe()
+        let mockSTT = WarmupMockTranscriptionTransport()
+
+        let responses = TerraResponsesClient(
+            config: cfg,
+            instructions: "OUTCOME_GATE_V1",
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+            headersProviderOverride: {
+                await authGate.resolve()
+            },
+            streamExecutorOverride: { _ in
+                self.makeRealTurnSSEResponse(responseID: "resp_outcome_gate")
+            },
+            prewarmHandlerOverride: { _ in
+                await headCounter.record()
+            },
+            kvWarmupExecutorOverride: { req in
+                try await probe.handle(req)
+            }
+        )
+        let transport = TerraVoiceDirectTransport(
+            config: cfg,
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+            transcriptionClient: mockSTT,
+            responsesClient: responses
+        )
+
+        // 1. Pre-cancelled task at top of prewarmKVCache returns .cancelled with 0 HTTP calls.
+        let preCancelledTask = Task<TerraKVWarmupOutcome, Never> {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return await responses.prewarmKVCache()
+        }
+        let preCancelledOutcome = await preCancelledTask.value
+        XCTAssertEqual(preCancelledOutcome, .cancelled)
+        let preCancelledProbeCount = await probe.count()
+        XCTAssertEqual(preCancelledProbeCount, 0)
+
+        // 2. `.disconnected` must NOT fall through to HEAD.
+        await transport.disconnect()
+        await transport.prewarmResponsesConnection(maxIdleSeconds: 0)
+        var headCount = await headCounter.count
+        XCTAssertEqual(headCount, 0, "Disconnected KV warmup must not fall through to HEAD")
+
+        // 3. `.cancelled` (in-flight prewarmResponsesConnection cancelled by disconnect()) must NOT fall through to HEAD.
+        await probe.configure(delayNanoseconds: 500_000_000)
+        try await responses.connect()
+        let explicitPrewarm = Task {
+            await transport.prewarmResponsesConnection(maxIdleSeconds: 0)
+        }
+        await probe.waitForStart(expectedCount: 1)
+        await transport.disconnect()
+        await explicitPrewarm.value
+        headCount = await headCounter.count
+        XCTAssertEqual(headCount, 0, "Cancelled KV warmup must not fall through to HEAD")
+
+        // 4. `.skippedActiveTurn` must NOT fall through to HEAD.
+        await probe.configure(delayNanoseconds: 0)
+        try await transport.connect()
+        // Wait for connect()'s initial background warmup to complete before arming the Turn 1 auth gate.
+        let initialConnectWarmed = await waitUntil { await responses.kvWarmupExecutionCount() == 1 }
+        XCTAssertTrue(initialConnectWarmed)
+        await responses.setInstructions("OUTCOME_GATE_V2")
+        await authGate.arm()
+        let activeTurn = Task {
+            try await transport.sendUserText("检查状态", attachedJPEG: nil, triggerResponse: true)
+        }
+        await authGate.waitUntilEntered()
+        await transport.prewarmResponsesConnection(maxIdleSeconds: 0)
+        headCount = await headCounter.count
+        XCTAssertEqual(headCount, 0, "Active-turn skipped KV warmup must not fall through to HEAD")
+        await authGate.release()
+        try await activeTurn.value
     }
 }

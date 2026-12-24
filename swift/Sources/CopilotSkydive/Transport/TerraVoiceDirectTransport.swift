@@ -70,6 +70,7 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
     private var transcriptionConnectTask: Task<Void, Error>?
     private var backgroundPrewarmTask: Task<Void, Never>?
     private var backgroundPrewarmTaskID: UUID?
+    private var explicitPrewarmTasks: [UUID: Task<Void, Never>] = [:]
     private var pendingVoiceChunks: [Data] = []
     private var isDrainingPendingVoice = false
     private var partialTranscriptBuffer = ""
@@ -81,6 +82,9 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
         childEventPumpTask?.cancel()
         transcriptionConnectTask?.cancel()
         backgroundPrewarmTask?.cancel()
+        for task in explicitPrewarmTasks.values {
+            task.cancel()
+        }
     }
 
     private nonisolated static func normalizeMemorySnapshot(_ raw: String?) -> String? {
@@ -209,7 +213,14 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
         config: EnvConfig
     ) -> (width: Int, height: Int, displayPointsPerPixel: Double)? {
         guard !TelemetryLogger.isRunningUnderXCTest else { return nil }
-        let displayID = CGMainDisplayID()
+        var displayID: CGDirectDisplayID = CGMainDisplayID()
+        if let cursor = CGEvent(source: nil)?.location {
+            var count: UInt32 = 0
+            var pointedDisplay: CGDirectDisplayID = displayID
+            if CGGetDisplaysWithPoint(cursor, 1, &pointedDisplay, &count) == .success, count > 0 {
+                displayID = pointedDisplay
+            }
+        }
         let bounds = CGDisplayBounds(displayID)
         guard bounds.width >= 320, bounds.height >= 180 else { return nil }
         let mode = CGDisplayCopyDisplayMode(displayID)
@@ -338,16 +349,42 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
 
     /// Prewarms Tier-1 KV Cache (when enabled and not yet warmed/used) and the pooled TLS 1.3 + HTTP/2
     /// socket for `TerraResponsesClient` without touching voice STT.
+    /// Skips falling through to `HEAD` connection prewarm when KV warmup aborted due to an active turn,
+    /// cancellation, or explicit disconnect.
     public func prewarmResponsesConnection(maxIdleSeconds: TimeInterval = 45) async {
-        await responsesClient.prewarmKVCache()
-        await responsesClient.prewarmConnection(maxIdleSeconds: maxIdleSeconds)
+        let taskID = UUID()
+        let client = responsesClient
+        let task = Task<Void, Never> {
+            guard !Task.isCancelled else { return }
+            let outcome = await client.prewarmKVCache()
+            guard !Task.isCancelled, outcome.shouldAllowConnectionPrewarmFallback else { return }
+            await client.prewarmConnection(maxIdleSeconds: maxIdleSeconds)
+        }
+        explicitPrewarmTasks[taskID] = task
+        defer { explicitPrewarmTasks.removeValue(forKey: taskID) }
+        await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
     }
 
     /// Runs isolated 1-token Tier-1 KV Cache warmup directly on `responsesClient`.
+    @discardableResult
     public func prewarmKVCache(
         maxIdleSeconds: TimeInterval = TerraResponsesClient.defaultKVWarmupMaxIdleSeconds
-    ) async {
+    ) async -> TerraKVWarmupOutcome {
         await responsesClient.prewarmKVCache(maxIdleSeconds: maxIdleSeconds)
+    }
+
+    private func cancelAllPrewarmTasks() {
+        backgroundPrewarmTask?.cancel()
+        backgroundPrewarmTask = nil
+        backgroundPrewarmTaskID = nil
+        for task in explicitPrewarmTasks.values {
+            task.cancel()
+        }
+        explicitPrewarmTasks.removeAll()
     }
 
     private func scheduleBackgroundPrewarm(
@@ -369,8 +406,8 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
                 }
             }
             guard !Task.isCancelled else { return }
-            await client.prewarmKVCache()
-            guard !Task.isCancelled else { return }
+            let outcome = await client.prewarmKVCache()
+            guard !Task.isCancelled, outcome.shouldAllowConnectionPrewarmFallback else { return }
             if includeConnectionPrewarm {
                 await client.prewarmConnection(maxIdleSeconds: connectionMaxIdleSeconds)
             }
@@ -450,9 +487,7 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
         voiceConnectEpoch &+= 1
         transcriptionConnectTask?.cancel()
         transcriptionConnectTask = nil
-        backgroundPrewarmTask?.cancel()
-        backgroundPrewarmTask = nil
-        backgroundPrewarmTaskID = nil
+        cancelAllPrewarmTasks()
         pendingVoiceChunks.removeAll()
         partialTranscriptBuffer = ""
         lastSpeechStoppedMetrics = nil
@@ -519,6 +554,9 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
         attachedImages: [ScreenImageAttachment],
         triggerResponse: Bool = true
     ) async throws {
+        if triggerResponse {
+            cancelAllPrewarmTasks()
+        }
         if !isConnected {
             await ensureChildHandlersWired()
             try await responsesClient.connect()
@@ -541,6 +579,7 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
     }
 
     public func createResponse() async throws {
+        cancelAllPrewarmTasks()
         if !isConnected {
             await ensureChildHandlersWired()
             try await responsesClient.connect()

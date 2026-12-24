@@ -778,6 +778,34 @@ public typealias TerraStreamExecutor = @Sendable (URLRequest) async throws -> Te
 public typealias TerraPrewarmHandler = @Sendable (URLRequest) async throws -> Int
 public typealias TerraKVWarmupExecutor = @Sendable (URLRequest) async throws -> (data: Data, statusCode: Int)
 
+/// Explicit outcome of `TerraResponsesClient.prewarmKVCache(maxIdleSeconds:)` so callers can decide
+/// whether falling through to TCP/TLS `HEAD` connection prewarm is appropriate.
+public enum TerraKVWarmupOutcome: String, Sendable, Equatable {
+    case warmed
+    case skippedDisabled = "disabled"
+    case skippedXCTest = "xctest_disabled"
+    case skippedCooldown = "already_warm"
+    case skippedRealTurnCompleted = "real_turn_completed"
+    case skippedActiveTurn = "active_turn"
+    case coalescedInFlight = "in_flight"
+    case cancelled
+    case disconnected
+    case failed
+
+    /// Returns `false` when KV warmup already warmed the shared `URLSession` (`.warmed`) or aborted
+    /// because a real turn is active/preparing, the warmup was cancelled, or the client was explicitly
+    /// disconnected — in which case callers must NOT fall through to a `HEAD` connection prewarm.
+    public var shouldAllowConnectionPrewarmFallback: Bool {
+        switch self {
+        case .warmed, .skippedActiveTurn, .cancelled, .disconnected:
+            return false
+        case .skippedDisabled, .skippedXCTest, .skippedCooldown,
+             .skippedRealTurnCompleted, .coalescedInFlight, .failed:
+            return true
+        }
+    }
+}
+
 /// Bridges `URLSessionDataDelegate` callbacks into an `AsyncThrowingStream<Data, Error>`
 /// so TCP/HTTP2 SSE chunks stream immediately with clean task cancellation.
 private final class TerraURLSessionStreamBridge: NSObject, URLSessionDataDelegate, @unchecked Sendable {
@@ -1026,13 +1054,17 @@ public actor TerraResponsesClient: RealtimeTransport {
 
     private var eventHandler: (@Sendable (RealtimeEvent) -> Void)?
     private var isConnected = false
+    private var isExplicitlyDisconnected = false
+    private var isPreparingResponse = false
     private var streamBridge: TerraURLSessionStreamBridge?
     private var activeStreamTask: Task<Void, Error>?
     private var activeStreamGeneration: UInt64 = 0
     private var lastConnectionActivityAt: CFAbsoluteTime?
     private var prewarmTask: Task<Void, Never>?
+    private var prewarmGeneration: UInt64 = 0
+    private var prewarmWaiters: Set<UUID> = []
     private var prewarmRunCount: Int = 0
-    private var kvWarmupTask: Task<Void, Never>?
+    private var kvWarmupTask: Task<TerraKVWarmupOutcome, Never>?
     private var kvWarmupInFlightPrefix: KVWarmupPrefixKey?
     private var kvWarmupGeneration: UInt64 = 0
     private var kvWarmupWaiters: Set<UUID> = []
@@ -1322,6 +1354,7 @@ public actor TerraResponsesClient: RealtimeTransport {
     }
 
     private func resetConversationState(rotateCacheKey: Bool, refreshManagedPrompt: Bool) {
+        isExplicitlyDisconnected = false
         conversationWindow.resetConversation(rotateCacheKey: rotateCacheKey)
         committedItemCount = 0
         completedRealTurnInConversation = false
@@ -1376,7 +1409,15 @@ public actor TerraResponsesClient: RealtimeTransport {
     }
 
     internal func shouldAutoRewarmAfterInstructionChange() -> Bool {
-        !completedRealTurnInConversation && conversationWindow.items.isEmpty && activeStreamTask == nil
+        !isExplicitlyDisconnected
+            && !completedRealTurnInConversation
+            && conversationWindow.items.isEmpty
+            && !isPreparingResponse
+            && activeStreamTask == nil
+    }
+
+    internal func hasActiveStreamBridgeForTesting() -> Bool {
+        streamBridge != nil
     }
 
     public func hasCompletedRealTurnForCurrentPrefix() -> Bool {
@@ -1483,10 +1524,13 @@ public actor TerraResponsesClient: RealtimeTransport {
 
     private func buildURLRequestWithChain(
         forceFullWindow: Bool
-    ) async throws -> (request: URLRequest, previousResponseID: String?) {
+    ) async throws -> (request: URLRequest, previousResponseID: String?, prefixKey: KVWarmupPrefixKey) {
         let endpoint = try Self.resolveEndpointURL(config: config, explicitURL: explicitEndpointURL)
         let authHeaders = try await resolveAuthHeaders()
+        // Capture `prefixKey` synchronously alongside the serialized payload AFTER `resolveAuthHeaders()`
+        // so prefix accounting matches the exact instructions/cache key sent over the wire.
         let (payload, previousResponseID) = try buildRequestPayloadWithChain(forceFullWindow: forceFullWindow)
+        let prefixKey = currentKVWarmupPrefixKey()
         let body = try JSONSerialization.data(withJSONObject: payload, options: [])
 
         var request = URLRequest(url: endpoint)
@@ -1498,7 +1542,7 @@ public actor TerraResponsesClient: RealtimeTransport {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
         request.httpBody = body
-        return (request, previousResponseID)
+        return (request, previousResponseID, prefixKey)
     }
 
     private func resolveAuthHeaders() async throws -> [String: String] {
@@ -1529,6 +1573,7 @@ public actor TerraResponsesClient: RealtimeTransport {
     public func connect() async throws {
         _ = try Self.resolveEndpointURL(config: config, explicitURL: explicitEndpointURL)
         _ = try await resolveAuthHeaders()
+        isExplicitlyDisconnected = false
         if streamExecutorOverride == nil && streamBridge == nil {
             streamBridge = TerraURLSessionStreamBridge()
         }
@@ -1537,10 +1582,10 @@ public actor TerraResponsesClient: RealtimeTransport {
     }
 
     public func disconnect() async {
+        isExplicitlyDisconnected = true
         await cancelResponse()
         resetServerChain()
-        prewarmTask?.cancel()
-        prewarmTask = nil
+        cancelPrewarmConnection()
         cancelKVWarmup()
         lastConnectionActivityAt = nil
         streamBridge?.invalidate()
@@ -1679,34 +1724,46 @@ public actor TerraResponsesClient: RealtimeTransport {
     /// `URLSession`, `model`, `instructions`, `prompt_cache_key`, and `reasoning` as real user turns.
     ///
     /// - Deduplicates by `(instructionsHash, promptCacheKey, reasoningEffort)` within `maxIdleSeconds`.
-    /// - Skips automatically once a real turn completes with that prefix, during an active user turn,
-    ///   when `SKYDIVE_KV_WARMUP` is disabled, or under `XCTestCase` unless `kvWarmupExecutorOverride` is injected.
+    /// - Skips automatically once a real turn completes with that prefix, during an active/preparing user turn,
+    ///   after explicit `disconnect()`, when `SKYDIVE_KV_WARMUP` is disabled, or under `XCTestCase` unless
+    ///   `kvWarmupExecutorOverride` is injected.
     /// - Never mutates `conversationWindow`, `committedItemCount`, `lastServerResponseID`, or `usageTotals`,
     ///   and never emits events or throws on failure.
-    public func prewarmKVCache(maxIdleSeconds: TimeInterval = TerraResponsesClient.defaultKVWarmupMaxIdleSeconds) async {
+    @discardableResult
+    public func prewarmKVCache(
+        maxIdleSeconds: TimeInterval = TerraResponsesClient.defaultKVWarmupMaxIdleSeconds
+    ) async -> TerraKVWarmupOutcome {
+        guard !Task.isCancelled else {
+            logKVWarmupSkipped("cancelled")
+            return .cancelled
+        }
+        guard !isExplicitlyDisconnected else {
+            logKVWarmupSkipped("disconnected")
+            return .disconnected
+        }
         guard config.kvWarmupEnabled else {
             logKVWarmupSkipped("disabled")
-            return
+            return .skippedDisabled
         }
         if kvWarmupExecutorOverride == nil && (TelemetryLogger.isRunningUnderXCTest || streamExecutorOverride != nil) {
             logKVWarmupSkipped("xctest_disabled")
-            return
+            return .skippedXCTest
         }
-        if activeStreamTask != nil {
+        if isPreparingResponse || activeStreamTask != nil {
             logKVWarmupSkipped("active_turn")
-            return
+            return .skippedActiveTurn
         }
 
         let prefixKey = currentKVWarmupPrefixKey()
         if kvWarmupCompletedRealTurnPrefixes.contains(prefixKey) {
             logKVWarmupSkipped("real_turn_completed")
-            return
+            return .skippedRealTurnCompleted
         }
 
         let now = nowProvider()
         if let last = kvWarmupLastWarmedAt[prefixKey], maxIdleSeconds > 0, (now - last) < maxIdleSeconds {
             logKVWarmupSkipped("already_warm")
-            return
+            return .skippedCooldown
         }
 
         if let existing = kvWarmupTask, kvWarmupInFlightPrefix == prefixKey {
@@ -1714,15 +1771,16 @@ public actor TerraResponsesClient: RealtimeTransport {
             let waiterID = UUID()
             kvWarmupWaiters.insert(waiterID)
             logKVWarmupSkipped("in_flight")
-            await withTaskCancellationHandler {
-                await existing.value
+            let outcome = await withTaskCancellationHandler {
+                let result = await existing.value
                 self.removeKVWarmupWaiter(waiterID, generation: targetGeneration, cancelIfEmpty: false)
+                return result
             } onCancel: {
                 Task {
                     await self.removeKVWarmupWaiter(waiterID, generation: targetGeneration, cancelIfEmpty: true)
                 }
             }
-            return
+            return Task.isCancelled ? .cancelled : outcome
         }
 
         if kvWarmupTask != nil {
@@ -1735,30 +1793,40 @@ public actor TerraResponsesClient: RealtimeTransport {
         kvWarmupInFlightPrefix = prefixKey
         kvWarmupWaiters = [waiterID]
         let startedAt = nowProvider()
-        let task = Task<Void, Never> {
+        let task = Task<TerraKVWarmupOutcome, Never> {
             await self.performKVWarmup(prefixKey: prefixKey, generation: generation, startedAt: startedAt)
         }
         kvWarmupTask = task
 
-        await withTaskCancellationHandler {
-            await task.value
+        let outcome = await withTaskCancellationHandler {
+            let result = await task.value
             self.removeKVWarmupWaiter(waiterID, generation: generation, cancelIfEmpty: false)
+            return result
         } onCancel: {
             Task {
                 await self.removeKVWarmupWaiter(waiterID, generation: generation, cancelIfEmpty: true)
             }
         }
+        return Task.isCancelled ? .cancelled : outcome
     }
 
     private func performKVWarmup(
         prefixKey: KVWarmupPrefixKey,
         generation: UInt64,
         startedAt: CFAbsoluteTime
-    ) async {
+    ) async -> TerraKVWarmupOutcome {
         defer { clearKVWarmupTaskIfMatching(generation: generation) }
         guard !Task.isCancelled, kvWarmupGeneration == generation else {
             logKVWarmupSkipped("cancelled", startedAt: startedAt)
-            return
+            return .cancelled
+        }
+        if isExplicitlyDisconnected {
+            logKVWarmupSkipped("disconnected", startedAt: startedAt)
+            return .disconnected
+        }
+        if isPreparingResponse || activeStreamTask != nil {
+            logKVWarmupSkipped("active_turn", startedAt: startedAt)
+            return .skippedActiveTurn
         }
         do {
             let request = try await buildKVWarmupURLRequest()
@@ -1766,11 +1834,15 @@ public actor TerraResponsesClient: RealtimeTransport {
                   kvWarmupGeneration == generation,
                   currentKVWarmupPrefixKey() == prefixKey else {
                 logKVWarmupSkipped("cancelled", startedAt: startedAt)
-                return
+                return .cancelled
             }
-            if activeStreamTask != nil {
+            if isExplicitlyDisconnected {
+                logKVWarmupSkipped("disconnected", startedAt: startedAt)
+                return .disconnected
+            }
+            if isPreparingResponse || activeStreamTask != nil {
                 logKVWarmupSkipped("active_turn", startedAt: startedAt)
-                return
+                return .skippedActiveTurn
             }
 
             let responseData: Data
@@ -1788,7 +1860,11 @@ public actor TerraResponsesClient: RealtimeTransport {
 
             guard !Task.isCancelled, kvWarmupGeneration == generation else {
                 logKVWarmupSkipped("cancelled", startedAt: startedAt)
-                return
+                return .cancelled
+            }
+            if isExplicitlyDisconnected {
+                logKVWarmupSkipped("disconnected", startedAt: startedAt)
+                return .disconnected
             }
 
             let finishedAt = nowProvider()
@@ -1803,7 +1879,7 @@ public actor TerraResponsesClient: RealtimeTransport {
                     "output_tokens": 0,
                     "error": String(detail.prefix(200))
                 ])
-                return
+                return .failed
             }
 
             let parsedJSON = (try? JSONSerialization.jsonObject(with: responseData, options: [])) as? [String: Any]
@@ -1816,10 +1892,13 @@ public actor TerraResponsesClient: RealtimeTransport {
                 "cached_tokens": usage?.cachedTokens ?? 0,
                 "output_tokens": usage?.outputTokens ?? 0
             ])
+            return .warmed
         } catch is CancellationError {
             logKVWarmupSkipped("cancelled", startedAt: startedAt)
+            return .cancelled
         } catch let urlError as URLError where urlError.code == .cancelled {
             logKVWarmupSkipped("cancelled", startedAt: startedAt)
+            return .cancelled
         } catch {
             let finishedAt = nowProvider()
             let elapsedMs = max(0, Int(((finishedAt - startedAt) * 1000.0).rounded()))
@@ -1831,29 +1910,81 @@ public actor TerraResponsesClient: RealtimeTransport {
                 "output_tokens": 0,
                 "error": String(error.localizedDescription.prefix(200))
             ])
+            return .failed
+        }
+    }
+
+    private func cancelPrewarmConnection() {
+        prewarmGeneration &+= 1
+        prewarmTask?.cancel()
+        prewarmTask = nil
+        prewarmWaiters.removeAll()
+    }
+
+    private func clearPrewarmTaskIfMatching(generation: UInt64) {
+        guard prewarmGeneration == generation else { return }
+        prewarmTask = nil
+        prewarmWaiters.removeAll()
+    }
+
+    private func removePrewarmWaiter(_ waiterID: UUID, generation: UInt64, cancelIfEmpty: Bool) {
+        guard prewarmGeneration == generation else { return }
+        prewarmWaiters.remove(waiterID)
+        if cancelIfEmpty && prewarmWaiters.isEmpty {
+            cancelPrewarmConnection()
         }
     }
 
     /// Prewarms AAD/API auth headers and the pooled HTTP/2 + TLS 1.3 connection on the exact same
     /// `URLSession` instance and `responsesURL` used for streaming `POST /openai/v1/responses`.
     /// Deduplicates concurrent calls, skips when connection activity happened within `maxIdleSeconds`,
-    /// and never throws or blocks turns.
+    /// skips during active/preparing turns, after explicit `disconnect()`, or under `XCTestCase` without
+    /// `prewarmHandlerOverride`, and never throws or blocks turns.
     public func prewarmConnection(maxIdleSeconds: TimeInterval = 45) async {
+        guard !Task.isCancelled else { return }
+        guard !isExplicitlyDisconnected, !isPreparingResponse, activeStreamTask == nil else {
+            return
+        }
+        if prewarmHandlerOverride == nil && (TelemetryLogger.isRunningUnderXCTest || streamExecutorOverride != nil) {
+            return
+        }
+
         let now = nowProvider()
         if let last = lastConnectionActivityAt, maxIdleSeconds > 0, (now - last) < maxIdleSeconds {
             return
         }
         if let existing = prewarmTask {
-            await existing.value
+            let targetGeneration = prewarmGeneration
+            let waiterID = UUID()
+            prewarmWaiters.insert(waiterID)
+            await withTaskCancellationHandler {
+                await existing.value
+                self.removePrewarmWaiter(waiterID, generation: targetGeneration, cancelIfEmpty: false)
+            } onCancel: {
+                Task {
+                    await self.removePrewarmWaiter(waiterID, generation: targetGeneration, cancelIfEmpty: true)
+                }
+            }
             return
         }
 
+        prewarmGeneration &+= 1
+        let generation = prewarmGeneration
+        let waiterID = UUID()
+        prewarmWaiters = [waiterID]
         let startedAt = nowProvider()
         let task = Task<Void, Never> {
-            await self.performPrewarm(startedAt: startedAt)
+            await self.performPrewarm(generation: generation, startedAt: startedAt)
         }
         prewarmTask = task
-        await task.value
+        await withTaskCancellationHandler {
+            await task.value
+            self.removePrewarmWaiter(waiterID, generation: generation, cancelIfEmpty: false)
+        } onCancel: {
+            Task {
+                await self.removePrewarmWaiter(waiterID, generation: generation, cancelIfEmpty: true)
+            }
+        }
     }
 
     private func ensureStreamBridge() -> TerraURLSessionStreamBridge {
@@ -1865,11 +1996,25 @@ public actor TerraResponsesClient: RealtimeTransport {
         return bridge
     }
 
-    private func performPrewarm(startedAt: CFAbsoluteTime) async {
-        defer { prewarmTask = nil }
+    private func performPrewarm(generation: UInt64, startedAt: CFAbsoluteTime) async {
+        defer { clearPrewarmTaskIfMatching(generation: generation) }
+        guard !Task.isCancelled,
+              prewarmGeneration == generation,
+              !isExplicitlyDisconnected,
+              !isPreparingResponse,
+              activeStreamTask == nil else {
+            return
+        }
         do {
             let endpoint = try Self.resolveEndpointURL(config: config, explicitURL: explicitEndpointURL)
             let authHeaders = try await resolveAuthHeaders()
+            guard !Task.isCancelled,
+                  prewarmGeneration == generation,
+                  !isExplicitlyDisconnected,
+                  !isPreparingResponse,
+                  activeStreamTask == nil else {
+                return
+            }
 
             var request = URLRequest(url: endpoint)
             request.httpMethod = "HEAD"
@@ -1881,13 +2026,15 @@ public actor TerraResponsesClient: RealtimeTransport {
             let statusCode: Int
             if let override = prewarmHandlerOverride {
                 statusCode = try await override(request)
-            } else if streamExecutorOverride != nil {
-                // Streaming is mocked in tests without a prewarm override: avoid live network traffic
-                // and avoid consuming scripted SSE stream responses.
-                statusCode = 0
             } else {
                 let bridge = ensureStreamBridge()
                 statusCode = try await bridge.prewarm(request)
+            }
+
+            guard !Task.isCancelled,
+                  prewarmGeneration == generation,
+                  !isExplicitlyDisconnected else {
+                return
             }
 
             let finishedAt = nowProvider()
@@ -1899,6 +2046,10 @@ public actor TerraResponsesClient: RealtimeTransport {
                 "duration_ms": durationMs,
                 "host": endpoint.host ?? ""
             ])
+        } catch is CancellationError {
+            return
+        } catch let urlError as URLError where urlError.code == .cancelled {
+            return
         } catch {
             // Never throw or block turns on prewarm failure; keep lastConnectionActivityAt unchanged
             // so a future idle trigger can retry once network/auth recovers.
@@ -1953,7 +2104,8 @@ public actor TerraResponsesClient: RealtimeTransport {
     }
 
     public func sendUserText(_ text: String, attachedJPEG: Data? = nil, triggerResponse: Bool = true) async throws {
-        if triggerResponse && (activeStreamTask != nil || !inFlightResponseAppendedIndices.isEmpty) {
+        isExplicitlyDisconnected = false
+        if triggerResponse && (isPreparingResponse || activeStreamTask != nil || !inFlightResponseAppendedIndices.isEmpty) {
             await cancelResponse()
         }
         let prunedBefore = conversationWindow.prunedScreenshotCount
@@ -1979,7 +2131,8 @@ public actor TerraResponsesClient: RealtimeTransport {
         attachedImages: [ScreenImageAttachment],
         triggerResponse: Bool = true
     ) async throws {
-        if triggerResponse && (activeStreamTask != nil || !inFlightResponseAppendedIndices.isEmpty) {
+        isExplicitlyDisconnected = false
+        if triggerResponse && (isPreparingResponse || activeStreamTask != nil || !inFlightResponseAppendedIndices.isEmpty) {
             await cancelResponse()
         }
         let prunedBefore = conversationWindow.prunedScreenshotCount
@@ -2001,6 +2154,7 @@ public actor TerraResponsesClient: RealtimeTransport {
     }
 
     public func sendScreenAttachment(_ jpeg: Data, caption: String) async throws {
+        isExplicitlyDisconnected = false
         let prunedBefore = conversationWindow.prunedScreenshotCount
         let prunedItemsBefore = conversationWindow.prunedItemCount
         let uncommittedBefore = max(0, conversationWindow.items.count - committedItemCount)
@@ -2017,6 +2171,7 @@ public actor TerraResponsesClient: RealtimeTransport {
     }
 
     public func sendScreenAttachment(_ jpeg: Data, caption: String, detail: TerraImageDetail) async throws {
+        isExplicitlyDisconnected = false
         let prunedBefore = conversationWindow.prunedScreenshotCount
         let prunedItemsBefore = conversationWindow.prunedItemCount
         let uncommittedBefore = max(0, conversationWindow.items.count - committedItemCount)
@@ -2033,7 +2188,8 @@ public actor TerraResponsesClient: RealtimeTransport {
     }
 
     public func sendScreenAttachment(_ jpeg: Data, caption: String, triggerResponse: Bool) async throws {
-        if triggerResponse && (activeStreamTask != nil || !inFlightResponseAppendedIndices.isEmpty) {
+        isExplicitlyDisconnected = false
+        if triggerResponse && (isPreparingResponse || activeStreamTask != nil || !inFlightResponseAppendedIndices.isEmpty) {
             await cancelResponse()
         }
         let prunedBefore = conversationWindow.prunedScreenshotCount
@@ -2056,16 +2212,24 @@ public actor TerraResponsesClient: RealtimeTransport {
 
     public func cancelResponse() async {
         activeStreamGeneration &+= 1
+        isPreparingResponse = false
         activeStreamTask?.cancel()
         activeStreamTask = nil
         rollbackInFlightResponseItems()
     }
 
     public func createResponse() async throws {
+        isExplicitlyDisconnected = false
         cancelKVWarmup()
+        cancelPrewarmConnection()
         await cancelResponse()
         let generation = activeStreamGeneration
-        let turnPrefixKey = currentKVWarmupPrefixKey()
+        isPreparingResponse = true
+        defer {
+            if activeStreamGeneration == generation {
+                isPreparingResponse = false
+            }
+        }
         let turnStart = max(committedItemCount, syncedItemCount)
         if turnStart < conversationWindow.items.count {
             inFlightResponseAppendedIndices = Array(turnStart..<conversationWindow.items.count)
@@ -2075,10 +2239,12 @@ public actor TerraResponsesClient: RealtimeTransport {
 
         let request: URLRequest
         let previousResponseID: String?
+        let turnPrefixKey: KVWarmupPrefixKey
         do {
             let built = try await buildURLRequestWithChain(forceFullWindow: false)
             request = built.request
             previousResponseID = built.previousResponseID
+            turnPrefixKey = built.prefixKey
         } catch is CancellationError {
             if activeStreamGeneration == generation {
                 rollbackInFlightResponseItems()
@@ -2103,6 +2269,8 @@ public actor TerraResponsesClient: RealtimeTransport {
             return
         }
 
+        cancelKVWarmup()
+        cancelPrewarmConnection()
         let executor = resolveStreamExecutor()
 
         let task = Task<Void, Error> {
@@ -2118,6 +2286,9 @@ public actor TerraResponsesClient: RealtimeTransport {
             )
         }
         activeStreamTask = task
+        if activeStreamGeneration == generation {
+            isPreparingResponse = false
+        }
         defer { clearActiveTaskIfMatching(generation: generation) }
 
         do {
@@ -2253,7 +2424,7 @@ public actor TerraResponsesClient: RealtimeTransport {
                     "after_retained": conversationWindow.retainedScreenshotCount,
                     "detail": String(detail.prefix(200))
                 ])
-                let (recoveryRequest, _) = try await buildURLRequestWithChain(forceFullWindow: true)
+                let (recoveryRequest, _, recoveryPrefixKey) = try await buildURLRequestWithChain(forceFullWindow: true)
                 guard !Task.isCancelled, activeStreamGeneration == generation else {
                     if activeStreamGeneration == generation {
                         rollbackInFlightResponseItems()
@@ -2263,7 +2434,7 @@ public actor TerraResponsesClient: RealtimeTransport {
                 try await runStreamingRequest(
                     request: recoveryRequest,
                     usedPreviousResponseID: nil,
-                    turnPrefixKey: turnPrefixKey,
+                    turnPrefixKey: recoveryPrefixKey,
                     allowPreviousResponseIDFallback: false,
                     allowImageLimitRecovery: false,
                     allowTransientRetry: allowTransientRetry,
@@ -2285,7 +2456,7 @@ public actor TerraResponsesClient: RealtimeTransport {
                     "previous_response_id": prevID,
                     "detail": String(detail.prefix(200))
                 ])
-                let (fallbackRequest, _) = try await buildURLRequestWithChain(forceFullWindow: true)
+                let (fallbackRequest, _, fallbackPrefixKey) = try await buildURLRequestWithChain(forceFullWindow: true)
                 guard !Task.isCancelled, activeStreamGeneration == generation else {
                     if activeStreamGeneration == generation {
                         rollbackInFlightResponseItems()
@@ -2295,7 +2466,7 @@ public actor TerraResponsesClient: RealtimeTransport {
                 try await runStreamingRequest(
                     request: fallbackRequest,
                     usedPreviousResponseID: nil,
-                    turnPrefixKey: turnPrefixKey,
+                    turnPrefixKey: fallbackPrefixKey,
                     allowPreviousResponseIDFallback: false,
                     allowImageLimitRecovery: allowImageLimitRecovery,
                     allowTransientRetry: allowTransientRetry,
