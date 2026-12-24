@@ -37,7 +37,8 @@ internal struct GlassPlatterPanelView: View {
                         cornerRadius: radius,
                         tint: nsTint,
                         clearStyle: false,
-                        interactive: true
+                        interactive: true,
+                        includeShadow: false
                     )
                 if let darkVeilColor {
                     RoundedRectangle(cornerRadius: radius, style: .continuous)
@@ -87,6 +88,8 @@ internal struct GlassPlatterPanelView: View {
 // MARK: - 2. Standalone Translucent Liquid Glass Floating Whiteboard (`canvas`)
 
 internal struct FloatingCanvasWindowView: View {
+    internal static let cornerRadius: CGFloat = 20
+
     @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var state: AppState
     let canvasID: String
@@ -110,10 +113,11 @@ internal struct FloatingCanvasWindowView: View {
             Color.clear
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .skydiveLiquidGlass(
-                    cornerRadius: 20,
+                    cornerRadius: Self.cornerRadius,
                     tint: nil,
                     clearStyle: true,
-                    interactive: true
+                    interactive: true,
+                    includeShadow: false
                 )
 
             // Isolated board drawings & labels
