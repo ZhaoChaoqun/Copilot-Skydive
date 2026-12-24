@@ -73,7 +73,9 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
     private var explicitPrewarmTasks: [UUID: Task<Void, Never>] = [:]
     private var pendingVoiceChunks: [Data] = []
     private var isDrainingPendingVoice = false
-    private var partialTranscriptBuffer = ""
+    private var partialTranscriptBuffer = StreamingPartialTranscriptBuffer()
+    private var activePartialItemID: String?
+    private var isVoiceSpeechActive = false
     private var lastSpeechStoppedMetrics: SpeechUtteranceMetrics?
     private let lastEndpointLatencySlot = AtomicLatencySlot()
 
@@ -474,7 +476,7 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
         transcriptionConnectTask?.cancel()
         transcriptionConnectTask = nil
         pendingVoiceChunks.removeAll()
-        partialTranscriptBuffer = ""
+        resetPartialTranscriptState(clearSpeechActive: true)
         lastSpeechStoppedMetrics = nil
         lastEndpointLatencySlot.clear()
         await transcriptionClient.disconnect()
@@ -489,7 +491,7 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
         transcriptionConnectTask = nil
         cancelAllPrewarmTasks()
         pendingVoiceChunks.removeAll()
-        partialTranscriptBuffer = ""
+        resetPartialTranscriptState(clearSpeechActive: true)
         lastSpeechStoppedMetrics = nil
         lastEndpointLatencySlot.clear()
         await transcriptionClient.disconnect()
@@ -540,6 +542,7 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
 
     public func clearAudioBuffer() async throws {
         pendingVoiceChunks.removeAll()
+        resetPartialTranscriptState(clearSpeechActive: true)
         guard isTranscriptionConnected else { return }
         try await transcriptionClient.clearAudioBuffer()
     }
@@ -608,7 +611,7 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
     }
 
     public func resetConversation(rotateCacheKey: Bool) async {
-        partialTranscriptBuffer = ""
+        resetPartialTranscriptState(clearSpeechActive: true)
         await responsesClient.setReasoningEffort(baseReasoningEffort)
         if let loader = memorySnapshotLoader {
             await responsesClient.resetConversationPreservingInstructions(rotateCacheKey: rotateCacheKey)
@@ -631,6 +634,31 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
 
     public func currentFrozenMemorySnapshot() -> String? {
         frozenMemorySnapshot
+    }
+
+    internal func currentPartialTranscriptBuffer() -> StreamingPartialTranscriptBuffer {
+        partialTranscriptBuffer
+    }
+
+    private func resetPartialTranscriptState(clearSpeechActive: Bool = false) {
+        partialTranscriptBuffer.reset()
+        activePartialItemID = nil
+        if clearSpeechActive {
+            isVoiceSpeechActive = false
+        }
+    }
+
+    /// Guards against an interleaved older utterance's late `.completed`/`.error` wiping a newer
+    /// utterance's in-progress `partialTranscriptBuffer`.
+    private func shouldResetPartialBuffer(forFinishedItemID finishedItemID: String?) -> Bool {
+        let normalizedFinished = (finishedItemID?.isEmpty == false) ? finishedItemID : nil
+        if let activeID = activePartialItemID {
+            guard let finishedID = normalizedFinished else {
+                return !isVoiceSpeechActive
+            }
+            return finishedID == activeID
+        }
+        return !isVoiceSpeechActive
     }
 
     // MARK: - Event Bridging
@@ -691,6 +719,7 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
             transcriptionConnectTask?.cancel()
             transcriptionConnectTask = nil
             pendingVoiceChunks.removeAll()
+            resetPartialTranscriptState(clearSpeechActive: true)
             lastSpeechStoppedMetrics = nil
             lastEndpointLatencySlot.clear()
             if wasVoiceConnected && isConnected {
@@ -699,7 +728,8 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
             }
 
         case .speechStarted:
-            partialTranscriptBuffer = ""
+            isVoiceSpeechActive = true
+            resetPartialTranscriptState()
             // Re-warm KV Cache (if idle > 240s before Turn 1) and pooled HTTP/2 socket silently while speaking.
             scheduleBackgroundPrewarm(
                 includeConnectionPrewarm: true,
@@ -709,20 +739,29 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
             eventHandler?(.speechStarted)
 
         case .speechStopped(let endpointLatencyMs, let metrics):
+            isVoiceSpeechActive = false
             lastEndpointLatencySlot.store(endpointLatencyMs)
             lastSpeechStoppedMetrics = metrics
             eventHandler?(.speechStopped)
 
-        case .intermediateHypothesis(let text):
-            partialTranscriptBuffer = text
-            eventHandler?(.userTranscript(text, isFinal: false))
+        case .intermediateHypothesis(let text, let itemID):
+            if let itemID, !itemID.isEmpty {
+                activePartialItemID = itemID
+            }
+            let combined = partialTranscriptBuffer.applyIntermediate(text)
+            eventHandler?(.userTranscript(combined, isFinal: false))
 
-        case .delta(let text):
-            partialTranscriptBuffer += text
-            eventHandler?(.userTranscript(partialTranscriptBuffer, isFinal: false))
+        case .delta(let text, let itemID):
+            if let itemID, !itemID.isEmpty {
+                activePartialItemID = itemID
+            }
+            let combined = partialTranscriptBuffer.applyDelta(text)
+            eventHandler?(.userTranscript(combined, isFinal: false))
 
-        case .completed(_, let transcript, let metrics):
-            partialTranscriptBuffer = ""
+        case .completed(let itemID, let transcript, let metrics):
+            if shouldResetPartialBuffer(forFinishedItemID: itemID) {
+                resetPartialTranscriptState()
+            }
             let resolvedMetrics: SpeechUtteranceMetrics?
             if let metrics {
                 resolvedMetrics = metrics
@@ -732,7 +771,10 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
             }
             eventHandler?(.userTranscript(transcript, isFinal: true, utteranceMetrics: resolvedMetrics))
 
-        case .error(let code, let message):
+        case .error(let code, let message, let itemID):
+            if shouldResetPartialBuffer(forFinishedItemID: itemID) {
+                resetPartialTranscriptState()
+            }
             lastSpeechStoppedMetrics = nil
             let detail: String
             if let code, !code.isEmpty {

@@ -478,8 +478,8 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
         await composite.appendAudioPCM16(pcm)
 
         await mockSTT.emit(.speechStarted)
-        await mockSTT.emit(.intermediateHypothesis("你好"))
-        await mockSTT.emit(.delta("世界"))
+        await mockSTT.emit(.delta("你好"))
+        await mockSTT.emit(.intermediateHypothesis("世界"))
         await mockSTT.emit(.speechStopped())
         await mockSTT.emit(.completed(itemID: "item-1", transcript: "你好世界"))
         await mockSTT.emit(.error(code: "stt_err", message: "boom"))
@@ -504,13 +504,13 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
             XCTAssertEqual(text, "你好")
             XCTAssertFalse(isFinal)
         } else {
-            XCTFail("Expected non-final hypothesis, got \(events[2])")
+            XCTFail("Expected non-final delta, got \(events[2])")
         }
         if case .userTranscript(let text, let isFinal, _) = events[3] {
             XCTAssertEqual(text, "你好世界")
             XCTAssertFalse(isFinal)
         } else {
-            XCTFail("Expected non-final delta, got \(events[3])")
+            XCTFail("Expected non-final hypothesis appended after confirmed prefix, got \(events[3])")
         }
         if case .speechStopped = events[4] {} else { XCTFail("Expected .speechStopped, got \(events[4])") }
         if case .userTranscript(let text, let isFinal, _) = events[5] {
@@ -525,6 +525,272 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
         } else {
             XCTFail("Expected .error, got \(events[6])")
         }
+    }
+
+    func testResponsesVoiceDirectTransportTwoBufferWireIntegrationAndResets() async throws {
+        let cfg = EnvConfig(values: [
+            "SKYDIVE_BACKEND": "responses-direct",
+            "AZURE_OPENAI_ENDPOINT": "https://demo-responses.cognitiveservices.azure.com",
+            "AZURE_OPENAI_API_KEY": "test-key"
+        ])
+        let sttClient = AzureTranscriptionClient(
+            config: cfg,
+            configuration: AzureTranscriptionConfiguration(
+                model: .streamingASR,
+                turnDetectionMode: .manualCommit
+            ),
+            outboundSenderOverride: { _ in },
+            turnPredictor: nil,
+            useDefaultTurnPredictor: false,
+            speechDetector: nil,
+            useDefaultSpeechDetector: false
+        )
+        let recorder = ScriptedResponsesRequestRecorder(sseScripts: [])
+        let responses = ResponsesClient(
+            config: cfg,
+            model: cfg.responsesModel,
+            instructions: ResponsesVoiceDirectTransport.makeSystemInstructions(config: cfg),
+            reasoningEffort: cfg.responsesReasoningEffort,
+            maxRetainedScreenshots: cfg.responsesMaxRetainedScreenshots,
+            headersProviderOverride: { ["api-key": "test-key"] },
+            streamExecutorOverride: { req in await recorder.handle(req) }
+        )
+        let composite = ResponsesVoiceDirectTransport(
+            config: cfg,
+            transcriptionClient: sttClient,
+            responsesClient: responses
+        )
+
+        struct TranscriptRecord: Equatable {
+            let text: String
+            let isFinal: Bool
+        }
+        let recordsBox = ThreadSafeBox<[TranscriptRecord]>([])
+        let errorCountBox = ThreadSafeBox<Int>(0)
+        let allReceivedExp = expectation(description: "All partial, completed, and failed events received")
+        await composite.setEventHandler { event in
+            switch event {
+            case .userTranscript(let text, let isFinal, _):
+                let count = recordsBox.withLock { list -> Int in
+                    list.append(TranscriptRecord(text: text, isFinal: isFinal))
+                    return list.count
+                }
+                if count == 12 && errorCountBox.get() == 1 {
+                    allReceivedExp.fulfill()
+                }
+            case .error:
+                let errCount = errorCountBox.withLock { c -> Int in
+                    c += 1
+                    return c
+                }
+                if recordsBox.get().count == 12 && errCount == 1 {
+                    allReceivedExp.fulfill()
+                }
+            default:
+                break
+            }
+        }
+
+        try await composite.connect()
+        try await sttClient.connect()
+        await sttClient.handleServerEventJSON(#"{"type":"session.created"}"#)
+        await sttClient.handleServerEventJSON(#"{"type":"session.updated"}"#)
+
+        // 1. Exact Voice Live v1 server-wire `intermediate` (NO `transcript` key) + `.completed` reset
+        await sttClient.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.intermediate","item_id":"item_1","intermediate":"打开日历"}"#)
+        await sttClient.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"item_1","transcript":"打开日历"}"#)
+
+        // 2. delta("打开") + intermediate("日历") -> "打开日历", then intermediate("") -> "打开", then `.completed` reset
+        await sttClient.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.delta","item_id":"item_2","delta":"打开"}"#)
+        await sttClient.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.intermediate","item_id":"item_2","intermediate":"日历"}"#)
+        await sttClient.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.intermediate","item_id":"item_2","intermediate":""}"#)
+        await sttClient.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"item_2","transcript":"打开"}"#)
+
+        // 3. delta("open") + intermediate(" safari") -> intermediate(" settings") -> delta(" now"), then `.failed` reset
+        await sttClient.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.delta","item_id":"item_3","delta":"open"}"#)
+        await sttClient.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.intermediate","item_id":"item_3","intermediate":" safari"}"#)
+        await sttClient.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.intermediate","item_id":"item_3","intermediate":" settings"}"#)
+        await sttClient.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.delta","item_id":"item_3","delta":" now"}"#)
+        await sttClient.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.failed","item_id":"item_3","error":{"code":"transcription_failed","message":"boom"}}"#)
+
+        // 4. Subsequent turn after `.failed` MUST start with a clean buffer (no leaked "open now"!)
+        await sttClient.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.intermediate","item_id":"item_4","intermediate":"fresh"}"#)
+        await sttClient.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"item_4","transcript":"fresh"}"#)
+
+        await fulfillment(of: [allReceivedExp], timeout: 3.0)
+
+        XCTAssertEqual(recordsBox.get(), [
+            TranscriptRecord(text: "打开日历", isFinal: false),
+            TranscriptRecord(text: "打开日历", isFinal: true),
+            TranscriptRecord(text: "打开", isFinal: false),
+            TranscriptRecord(text: "打开日历", isFinal: false),
+            TranscriptRecord(text: "打开", isFinal: false),
+            TranscriptRecord(text: "打开", isFinal: true),
+            TranscriptRecord(text: "open", isFinal: false),
+            TranscriptRecord(text: "open safari", isFinal: false),
+            TranscriptRecord(text: "open settings", isFinal: false),
+            TranscriptRecord(text: "open now", isFinal: false),
+            TranscriptRecord(text: "fresh", isFinal: false),
+            TranscriptRecord(text: "fresh", isFinal: true)
+        ])
+
+        let bufferAfterCompleted = await composite.currentPartialTranscriptBuffer()
+        XCTAssertTrue(bufferAfterCompleted.isEmpty)
+
+        // Verify resetConversation, stopVoiceTranscription, and disconnect all reset both buffers
+        let resetExp1 = expectation(description: "Populated before resetConversation")
+        let resetExp2 = expectation(description: "Populated before stopVoiceTranscription")
+        let resetExp3 = expectation(description: "Populated before disconnect")
+        await composite.setEventHandler { event in
+            if case .userTranscript(let text, false, _) = event {
+                if text == "a b" { resetExp1.fulfill() }
+                if text == "c d" { resetExp2.fulfill() }
+                if text == "e f" { resetExp3.fulfill() }
+            }
+        }
+
+        await sttClient.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.delta","item_id":"item_r1","delta":"a"}"#)
+        await sttClient.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.intermediate","item_id":"item_r1","intermediate":" b"}"#)
+        await fulfillment(of: [resetExp1], timeout: 3.0)
+        await composite.resetConversation(rotateCacheKey: false)
+        let afterResetConv = await composite.currentPartialTranscriptBuffer()
+        XCTAssertTrue(afterResetConv.isEmpty)
+
+        await sttClient.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.delta","item_id":"item_r2","delta":"c"}"#)
+        await sttClient.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.intermediate","item_id":"item_r2","intermediate":" d"}"#)
+        await fulfillment(of: [resetExp2], timeout: 3.0)
+        await composite.stopVoiceTranscription()
+        let afterStopVoice = await composite.currentPartialTranscriptBuffer()
+        XCTAssertTrue(afterStopVoice.isEmpty)
+
+        try await sttClient.connect()
+        await sttClient.handleServerEventJSON(#"{"type":"session.created"}"#)
+        await sttClient.handleServerEventJSON(#"{"type":"session.updated"}"#)
+        await sttClient.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.delta","item_id":"item_r3","delta":"e"}"#)
+        await sttClient.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.intermediate","item_id":"item_r3","intermediate":" f"}"#)
+        await fulfillment(of: [resetExp3], timeout: 3.0)
+        await composite.disconnect()
+        let afterDisconnect = await composite.currentPartialTranscriptBuffer()
+        XCTAssertTrue(afterDisconnect.isEmpty)
+    }
+
+    func testInterleavedUtteranceCompletedOrFailedNeverWipesActiveUtterancePartialBuffer() async throws {
+        let cfg = EnvConfig(values: [
+            "SKYDIVE_BACKEND": "responses-direct",
+            "AZURE_OPENAI_ENDPOINT": "https://demo-responses.cognitiveservices.azure.com",
+            "AZURE_OPENAI_API_KEY": "test-key"
+        ])
+        let sttClient = AzureTranscriptionClient(
+            config: cfg,
+            configuration: AzureTranscriptionConfiguration(
+                model: .streamingASR,
+                turnDetectionMode: .serverVAD(type: "server_vad", silenceDurationMs: 200)
+            ),
+            outboundSenderOverride: { _ in },
+            turnPredictor: nil,
+            useDefaultTurnPredictor: false,
+            speechDetector: nil,
+            useDefaultSpeechDetector: false
+        )
+        let recorder = ScriptedResponsesRequestRecorder(sseScripts: [])
+        let responses = ResponsesClient(
+            config: cfg,
+            model: cfg.responsesModel,
+            instructions: ResponsesVoiceDirectTransport.makeSystemInstructions(config: cfg),
+            reasoningEffort: cfg.responsesReasoningEffort,
+            maxRetainedScreenshots: cfg.responsesMaxRetainedScreenshots,
+            headersProviderOverride: { ["api-key": "test-key"] },
+            streamExecutorOverride: { req in await recorder.handle(req) }
+        )
+        let composite = ResponsesVoiceDirectTransport(
+            config: cfg,
+            transcriptionClient: sttClient,
+            responsesClient: responses
+        )
+
+        struct TranscriptRecord: Equatable {
+            let text: String
+            let isFinal: Bool
+        }
+        let recordsBox = ThreadSafeBox<[TranscriptRecord]>([])
+        let errorCountBox = ThreadSafeBox<Int>(0)
+        let doneExp = expectation(description: "Interleaved utterances A, B, and C delivered cleanly")
+        await composite.setEventHandler { event in
+            switch event {
+            case .userTranscript(let text, let isFinal, _):
+                let count = recordsBox.withLock { list -> Int in
+                    list.append(TranscriptRecord(text: text, isFinal: isFinal))
+                    return list.count
+                }
+                if count == 8 && errorCountBox.get() == 1 {
+                    doneExp.fulfill()
+                }
+            case .error:
+                let errCount = errorCountBox.withLock { c -> Int in
+                    c += 1
+                    return c
+                }
+                if recordsBox.get().count == 8 && errCount == 1 {
+                    doneExp.fulfill()
+                }
+            default:
+                break
+            }
+        }
+
+        try await composite.connect()
+        try await sttClient.connect()
+        await sttClient.handleServerEventJSON(#"{"type":"session.created"}"#)
+        await sttClient.handleServerEventJSON(#"{"type":"session.updated"}"#)
+
+        // Utterance A speaks & commits, before its `.completed` arrives
+        await sttClient.handleServerEventJSON(#"{"type":"input_audio_buffer.speech_started"}"#)
+        await sttClient.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.delta","item_id":"item_A","delta":"first"}"#)
+        await sttClient.handleServerEventJSON(#"{"type":"input_audio_buffer.speech_stopped"}"#)
+        await sttClient.handleServerEventJSON(#"{"type":"input_audio_buffer.committed","item_id":"item_A"}"#)
+
+        // Utterance B starts speaking and receives delta("open")
+        await sttClient.handleServerEventJSON(#"{"type":"input_audio_buffer.speech_started"}"#)
+        await sttClient.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.delta","item_id":"item_B","delta":"open"}"#)
+
+        // Late `.completed` for Utterance A arrives while B is active -> MUST NOT wipe B's confirmedPrefix!
+        await sttClient.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"item_A","transcript":"First."}"#)
+
+        // Utterance B receives intermediate(" Safari") -> combined MUST be "open Safari"!
+        await sttClient.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.intermediate","item_id":"item_B","intermediate":" Safari"}"#)
+        await sttClient.handleServerEventJSON(#"{"type":"input_audio_buffer.speech_stopped"}"#)
+        await sttClient.handleServerEventJSON(#"{"type":"input_audio_buffer.committed","item_id":"item_B"}"#)
+        await sttClient.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"item_B","transcript":"Open Safari."}"#)
+
+        // Also verify late `.failed` for Utterance B2 never wipes Utterance C's active partial buffer (even if C has stopped too)
+        await sttClient.handleServerEventJSON(#"{"type":"input_audio_buffer.speech_started"}"#)
+        await sttClient.handleServerEventJSON(#"{"type":"input_audio_buffer.speech_stopped"}"#)
+        await sttClient.handleServerEventJSON(#"{"type":"input_audio_buffer.committed","item_id":"item_B2"}"#)
+
+        await sttClient.handleServerEventJSON(#"{"type":"input_audio_buffer.speech_started"}"#)
+        await sttClient.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.delta","item_id":"item_C","delta":"打开"}"#)
+        await sttClient.handleServerEventJSON(#"{"type":"input_audio_buffer.speech_stopped"}"#)
+        await sttClient.handleServerEventJSON(#"{"type":"input_audio_buffer.committed","item_id":"item_C"}"#)
+
+        // Late `.failed` for item_B2 arrives while item_C is pending completion -> MUST preserve item_C's "打开"!
+        await sttClient.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.failed","item_id":"item_B2","error":{"code":"transcription_failed","message":"late fail"}}"#)
+        await sttClient.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.intermediate","item_id":"item_C","intermediate":"日历"}"#)
+        await sttClient.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"item_C","transcript":"打开日历"}"#)
+
+        await fulfillment(of: [doneExp], timeout: 3.0)
+
+        XCTAssertEqual(recordsBox.get(), [
+            TranscriptRecord(text: "first", isFinal: false),
+            TranscriptRecord(text: "open", isFinal: false),
+            TranscriptRecord(text: "First.", isFinal: true),
+            TranscriptRecord(text: "open Safari", isFinal: false),
+            TranscriptRecord(text: "Open Safari.", isFinal: true),
+            TranscriptRecord(text: "打开", isFinal: false),
+            TranscriptRecord(text: "打开日历", isFinal: false),
+            TranscriptRecord(text: "打开日历", isFinal: true)
+        ])
+        let finalBuffer = await composite.currentPartialTranscriptBuffer()
+        XCTAssertTrue(finalBuffer.isEmpty)
     }
 
     // MARK: - 4. Full Offline Pipeline: Hypothesis -> Completed -> Wire Click + Crosshair + Telemetry
