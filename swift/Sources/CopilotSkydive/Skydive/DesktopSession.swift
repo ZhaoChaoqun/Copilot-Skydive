@@ -321,7 +321,7 @@ public final class DesktopSession {
     private var activeTurnLoggedTTFAction = false
     private var awaitingVoiceUtteranceFinal = false
     private var voiceUtteranceActive = false
-    public nonisolated static let defaultSpeechStoppedFinalTimeoutSeconds: TimeInterval = 6.0
+    public nonisolated static let defaultSpeechStoppedFinalTimeoutSeconds: TimeInterval = 5.0
     internal var speechStoppedFinalTimeoutSeconds: TimeInterval = DesktopSession.defaultSpeechStoppedFinalTimeoutSeconds
     private var speechStoppedWatchdogTask: Task<Void, Never>?
     private var speechStoppedWatchdogGeneration: UInt64 = 0
@@ -1470,6 +1470,7 @@ public final class DesktopSession {
         state.agentCursorVisible = false
         state.agentCursorAngleDegrees = 0.0
         state.isStreamingAnswer = false
+        state.lastError = nil
         state.transcriptFeedback.clear()
         state.blossomStatus.clearTaskTitle()
         state.requestNarrationInterrupt(.escapeInterrupt)
@@ -2627,7 +2628,7 @@ public final class DesktopSession {
                  .responseDone,
                  .responseIncomplete,
                  .error:
-                guard gen == activeResponseGeneration else { return }
+                guard hasActiveTurn, gen == activeResponseGeneration else { return }
             case .connected,
                  .disconnected,
                  .speechStarted,
@@ -2681,7 +2682,7 @@ public final class DesktopSession {
 
         case .speechStarted:
             discardPendingSpeculative(reason: "cancelled")
-            guard !hasActiveTurn, !isPromotingSpeculative else { return }
+            guard !hasActiveTurn, !isPromotingSpeculative, !state.isMuted else { return }
             cancelSpeechStoppedWatchdog()
             if let prevID = activeUtteranceID, !prevID.isEmpty {
                 recordStoppedOrSupersededUtteranceID(prevID)
@@ -2726,7 +2727,9 @@ public final class DesktopSession {
                     activeUtteranceID = stoppedItemID
                 }
                 lastSpeechStoppedAt = monotonicNowProvider()
-                state.phase = .thinking
+                // Stay visually in `.listening` (cyan) until an actual non-empty final transcript
+                // launches a turn (`submitPrompt` / `adoptPromotedSpeculativeTurn`), preventing
+                // cyan -> purple -> cyan flicker on coughs, key clicks, or empty ASR completions.
                 state.statusText = "转写中…"
                 state.transcriptFeedback.showTranscribing(partialText: transcriptBuffer)
                 armSpeechStoppedWatchdog()
@@ -2948,8 +2951,10 @@ public final class DesktopSession {
                 lastRoundTripSeconds = max(0, CFAbsoluteTimeGetCurrent() - sentAt)
             }
             telemetry.logWSEvent(direction: "in", eventType: "response.created")
-            state.phase = .responding
-            state.statusText = "响应中…"
+            if hasActiveTurn {
+                state.phase = .responding
+                state.statusText = "响应中…"
+            }
 
         case .assistantTextDelta(let delta):
             guard !delta.isEmpty else { return }
@@ -2992,10 +2997,49 @@ public final class DesktopSession {
             finalizeCurrentResponse(incomplete: true)
 
         case .error(let message):
-            activePromotedSpeculativeID = nil
             telemetry.logWSEvent(direction: "in", eventType: "error", fields: ["message": message])
+            if RealtimeEvent.isTranscriptionErrorMessage(message) {
+                handleTranscriptionError(message)
+                return
+            }
+            activePromotedSpeculativeID = nil
             failActiveTurn(message)
         }
+    }
+
+    private func handleTranscriptionError(_ message: String) {
+        cancelSpeechStoppedWatchdog()
+        if hasActiveTurn {
+            // A background ASR error must never tear down or abort an active LLM/desktop command turn.
+            awaitingVoiceUtteranceFinal = false
+            voiceUtteranceActive = false
+            activeUtteranceID = nil
+            transcriptBuffer = ""
+            lastSpeechStoppedAt = nil
+            state.transcriptFeedback.clear()
+            telemetry.logEvent("voice.transcription_error_ignored", fields: [
+                "message": message,
+                "has_active_turn": true,
+            ])
+            return
+        }
+        if RealtimeEvent.isTranscriptionConnectErrorMessage(message) {
+            failActiveTurn(message)
+            return
+        }
+        discardPendingSpeculative(reason: "cancelled")
+        cancelSpeculativePromotionInFlight()
+        invalidateSpeechOnsetForFreshFallback()
+        clearPendingVoiceTranscriptionHUD(cancelAwaitingFinal: false)
+        awaitingVoiceUtteranceFinal = false
+        voiceUtteranceActive = false
+        activeUtteranceID = nil
+        state.blossomStatus.clearTaskTitle()
+        state.phase = state.isVoiceActive ? (state.isMuted ? .muted : .listening) : .idle
+        state.statusText = state.isVoiceActive
+            ? (state.isMuted ? "已静音" : "正在聆听…")
+            : "就绪 · \(config.voiceHotkeyDisplayLabel) 唤醒"
+        telemetry.logError(message, context: "transcription")
     }
 
     private func consumeAssistantDelta(_ delta: String) {
@@ -3941,6 +3985,7 @@ public final class DesktopSession {
         hasActiveTurn = false
         responseInFlight = false
         activePromotedSpeculativeID = nil
+        activeResponseGeneration = realtime.reserveResponseGeneration()
         activeTurnExecutedExternalAction = false
         activeTurnExternalActionDescriptions.removeAll()
         unactedVoiceBuffer.clear()

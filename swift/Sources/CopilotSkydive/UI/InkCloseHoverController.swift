@@ -184,6 +184,8 @@ internal final class InkCloseHoverController {
     private var localMouseMonitor: Any? = nil
     private var hideTask: Task<Void, Never>? = nil
 
+    internal var panelForTesting: NSPanel { panel }
+
     internal init(state: AppState, geometry: CanvasGeometryModel, level: NSWindow.Level) {
         self.state = state
         self.geometry = geometry
@@ -232,6 +234,12 @@ internal final class InkCloseHoverController {
         }
         if let monitor = localMouseMonitor {
             NSEvent.removeMonitor(monitor)
+        }
+        let panelRef = panel
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                panelRef.orderOut(nil)
+            }
         }
     }
 

@@ -1213,7 +1213,7 @@ final class UILayoutAndAppearanceTests: XCTestCase {
         let controller = ComposerPanelController(state: state)
         defer { controller.hide() }
 
-        // All 4 Composer panels carry `.stationary` and stay at `.normal` level under XCTest.
+        // All 4 Composer panels carry `.stationary` and stay hidden below desktop wallpaper under XCTest.
         for panel in [
             controller.composerPanelForTesting,
             controller.statusPillPanelForTesting,
@@ -1221,7 +1221,8 @@ final class UILayoutAndAppearanceTests: XCTestCase {
             controller.flightCarrierPanelForTesting,
         ] {
             XCTAssertTrue(panel.collectionBehavior.contains(.stationary))
-            XCTAssertEqual(panel.level, .normal)
+            XCTAssertEqual(panel.level, xctestHiddenOverlayWindowLevel)
+            XCTAssertTrue(panel.isExcludedFromWindowsMenu)
         }
 
         controller.show()
@@ -1264,17 +1265,33 @@ final class UILayoutAndAppearanceTests: XCTestCase {
         state.blossomStatus.beginResponseTurn()
         XCTAssertEqual(controller.currentStatusPillPresentationForTesting.label, "Working")
 
+        // Hide -> flyFromDock reveal while voice is active: Status Pill stays hidden in flight
+        // and snaps immediately visible on landing with zero frame lag.
+        controller.reduceMotionProvider = { false }
+        state.phase = .listening
+        controller.hide()
+        XCTAssertFalse(controller.isStatusPillVisibleForTesting)
+        controller.show()
+        XCTAssertTrue(controller.isAwaitingRevealFlightForTesting)
+        XCTAssertFalse(controller.isStatusPillVisibleForTesting)
+        _ = controller.flightControllerForTesting.stepFlightForTesting(elapsed: 0.4)
+        XCTAssertFalse(controller.isAwaitingRevealFlightForTesting)
+        XCTAssertTrue(controller.isStatusPillVisibleForTesting)
+        XCTAssertTrue(controller.isStatusControlsVisibleForTesting)
+        XCTAssertEqual(controller.currentStatusPillPresentationForTesting.mode, .listening)
+
         state.isVoiceActive = false
         state.phase = .idle
         XCTAssertEqual(controller.currentStatusPillPresentationForTesting.mode, .hidden)
         XCTAssertFalse(controller.isStatusPillVisibleForTesting)
         XCTAssertFalse(controller.isStatusControlsVisibleForTesting)
 
-        // Under XCTest, focusTextInput() must NEVER float above user apps or activate NSApp.
+        // Under XCTest, focusTextInput() must stay hidden below desktop wallpaper and never activate NSApp.
         controller.focusTextInput()
         XCTAssertTrue(state.isTextComposing)
         XCTAssertTrue(controller.panelCanBecomeKey)
         XCTAssertTrue(controller.isBackingPanelVisibleForTesting)
-        XCTAssertEqual(controller.composerPanelForTesting.level, .normal)
+        XCTAssertEqual(controller.composerPanelForTesting.level, xctestHiddenOverlayWindowLevel)
+        XCTAssertTrue(controller.composerPanelForTesting.isExcludedFromWindowsMenu)
     }
 }

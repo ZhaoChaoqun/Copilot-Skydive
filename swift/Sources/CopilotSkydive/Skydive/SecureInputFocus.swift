@@ -183,6 +183,9 @@ public final class ExternalAppTracker: @unchecked Sendable {
 
     @discardableResult
     public func reactivateLastExternalApp() -> Bool {
+        if NSClassFromString("XCTestCase") != nil {
+            return false
+        }
         let target: AppIdentity?
         if let saved = lastExternalApp(),
            let running = NSRunningApplication(processIdentifier: saved.pid),

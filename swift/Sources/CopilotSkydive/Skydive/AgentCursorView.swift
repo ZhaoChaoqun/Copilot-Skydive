@@ -198,6 +198,15 @@ public final class AgentCursorPanelController {
         bindState()
     }
 
+    deinit {
+        let panelRef = panel
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                panelRef.orderOut(nil)
+            }
+        }
+    }
+
     @MainActor
     public func show() {
         isVisible = true

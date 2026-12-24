@@ -558,7 +558,7 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
             pendingVoiceChunks.removeAll()
             let detail = error.localizedDescription
             telemetry.logError(detail, context: "TerraVoiceDirectTransport.connectVoice")
-            emitEvent(.error("Transcription connect error: \(detail)"))
+            emitEvent(.error("\(RealtimeEvent.transcriptionConnectErrorPrefix) \(detail)"))
             return
         }
         await drainPendingVoiceChunks()
@@ -940,7 +940,7 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
                 detail = message
             }
             telemetry.logError(detail, context: "AzureTranscriptionClient")
-            emitEvent(.error("Transcription error: \(detail)"))
+            emitEvent(.error("\(RealtimeEvent.transcriptionErrorPrefix) \(detail)"))
         }
     }
 

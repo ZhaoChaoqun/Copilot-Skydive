@@ -395,6 +395,7 @@ public final class NarrationCapsulePanelController {
     internal var mainPanelForTesting: NSPanel { panel }
     internal var panelIgnoresMouseEventsForTesting: Bool { panel.ignoresMouseEvents }
     internal var closeButtonPanelFrameForTesting: CGRect { closeButtonPanel.frame }
+    internal var closeButtonPanelForTesting: NSPanel { closeButtonPanel }
     internal var closeButtonPanelIgnoresMouseEventsForTesting: Bool { closeButtonPanel.ignoresMouseEvents }
     internal var isCloseButtonVisibleForTesting: Bool { closeButtonPanel.isVisible }
     internal var isHoverMonitorActiveForTesting: Bool { globalMouseMonitor != nil || localMouseMonitor != nil }
@@ -490,6 +491,14 @@ public final class NarrationCapsulePanelController {
         }
         if let monitor = localMouseMonitor {
             NSEvent.removeMonitor(monitor)
+        }
+        let mainPanelRef = panel
+        let closePanelRef = closeButtonPanel
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                mainPanelRef.orderOut(nil)
+                closePanelRef.orderOut(nil)
+            }
         }
     }
 

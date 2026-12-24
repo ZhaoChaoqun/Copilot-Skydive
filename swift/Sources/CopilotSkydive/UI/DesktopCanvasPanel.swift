@@ -80,6 +80,7 @@ public final class DesktopCanvasPanelController {
     internal var currentPanelFrameForTesting: CGRect { geometry.panelFrame }
     internal var inkOverlayFrameForTesting: CGRect { inkOverlayPanel.frame }
     internal var inkOverlayPanelForTesting: NSPanel { inkOverlayPanel }
+    internal var inkClosePanelForTesting: NSPanel { inkCloseController.panelForTesting }
 
     internal func floatingCanvasPanelForTesting(id: String) -> NSPanel? {
         canvasPanels[id]?.panel
@@ -147,6 +148,16 @@ public final class DesktopCanvasPanelController {
         }
         for token in canvasMoveObservers.values {
             NotificationCenter.default.removeObserver(token)
+        }
+        let inkPanelRef = inkOverlayPanel
+        let platterRefs = Array(platterPanels.values)
+        let canvasRefs = canvasPanels.values.map(\.panel)
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                inkPanelRef.orderOut(nil)
+                for p in platterRefs { p.orderOut(nil) }
+                for p in canvasRefs { p.orderOut(nil) }
+            }
         }
     }
 

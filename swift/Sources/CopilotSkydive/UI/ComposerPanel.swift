@@ -998,6 +998,21 @@ public final class ComposerPanelController {
         centerAtTop()
     }
 
+    deinit {
+        reconcileTask?.cancel()
+        transitionEnvelopeTask?.cancel()
+        let mainPanelRef = panel
+        let statusPanelRef = statusPillPanel
+        let controlsPanelRef = statusControlsPanel
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                controlsPanelRef.orderOut(nil)
+                statusPanelRef.orderOut(nil)
+                mainPanelRef.orderOut(nil)
+            }
+        }
+    }
+
     public func show() {
         let wasHidden = !panel.isVisible && !isAwaitingRevealFlight
         let wasFlyingToDock = (flightController.activeDirection == .toDock)

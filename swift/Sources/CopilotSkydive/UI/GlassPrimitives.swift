@@ -692,29 +692,39 @@ public var isRunningUnderXCTest: Bool {
     NSClassFromString("XCTestCase") != nil
 }
 
+/// Non-intrusive window level placed below the macOS desktop wallpaper so `XCTest` runs render
+/// zero pixels onto the user's live desktop while preserving real `NSPanel` visibility, geometry,
+/// `alphaValue`, and `hitTest` contracts.
+public var xctestHiddenOverlayWindowLevel: NSWindow.Level {
+    NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopWindow)) - 1)
+}
+
 /// Resolves the AppKit window level for an overlay panel.
-/// Under `XCTest`, floating/statusBar/screenSaver overlays drop to `.normal` so background
-/// `swift test` runs never render floating panels on top of the user's live desktop apps.
+/// Under `XCTest`, floating/statusBar/screenSaver overlays drop below the macOS desktop wallpaper
+/// so background `swift test` runs render zero pixels on top of the user's live desktop or apps.
 public func resolveOverlayWindowLevel(
     _ productionLevel: NSWindow.Level,
     underXCTest: Bool = isRunningUnderXCTest
 ) -> NSWindow.Level {
-    underXCTest ? .normal : productionLevel
+    underXCTest ? xctestHiddenOverlayWindowLevel : productionLevel
 }
 
 /// Orders an overlay panel visible while keeping `XCTest` runs non-intrusive:
 /// - Production: calls `orderFrontRegardless()`.
-/// - XCTest: enforces `.normal` level and calls `orderBack(nil)` so `isVisible` and
-///   layout/hit-test assertions remain intact without overlaying user apps or stealing focus.
+/// - XCTest: enforces `xctestHiddenOverlayWindowLevel`, excludes from Windows menu, and calls
+///   `orderBack(nil)` so `isVisible` and layout/hit-test assertions remain intact with zero pixels
+///   rendered over the user's desktop or apps.
 @MainActor
 public func orderOverlayPanelFront(
     _ panel: NSWindow,
     underXCTest: Bool = isRunningUnderXCTest
 ) {
     if underXCTest {
-        if panel.level != .normal {
-            panel.level = .normal
+        let hiddenLevel = xctestHiddenOverlayWindowLevel
+        if panel.level != hiddenLevel {
+            panel.level = hiddenLevel
         }
+        panel.isExcludedFromWindowsMenu = true
         panel.orderBack(nil)
     } else {
         panel.orderFrontRegardless()
@@ -722,10 +732,10 @@ public func orderOverlayPanelFront(
 }
 
 /// Orders a key-capable panel visible for inline keyboard composition while keeping `XCTest`
-/// runs strictly non-activating and behind user apps:
+/// runs strictly non-activating and hidden behind desktop wallpaper:
 /// - Production: activates the app when `activateApp == true` and calls `makeKeyAndOrderFront(nil)`.
-/// - XCTest: never calls `NSApp.activate(ignoringOtherApps: true)`, enforces `.normal` level,
-///   and calls `orderBack(nil)`.
+/// - XCTest: never calls `NSApp.activate(ignoringOtherApps: true)`, enforces
+///   `xctestHiddenOverlayWindowLevel`, excludes from Windows menu, and calls `orderBack(nil)`.
 @MainActor
 public func orderOverlayPanelKeyOrBack(
     _ panel: NSWindow,
@@ -733,9 +743,11 @@ public func orderOverlayPanelKeyOrBack(
     underXCTest: Bool = isRunningUnderXCTest
 ) {
     if underXCTest {
-        if panel.level != .normal {
-            panel.level = .normal
+        let hiddenLevel = xctestHiddenOverlayWindowLevel
+        if panel.level != hiddenLevel {
+            panel.level = hiddenLevel
         }
+        panel.isExcludedFromWindowsMenu = true
         panel.orderBack(nil)
     } else {
         if activateApp {
@@ -751,6 +763,9 @@ public func orderOverlayPanelKeyOrBack(
 @MainActor
 public func applyOverlaySharingType(to window: NSWindow, config: EnvConfig = .shared) {
     window.sharingType = config.overlayCapturable ? .readOnly : .none
+    if isRunningUnderXCTest {
+        window.isExcludedFromWindowsMenu = true
+    }
 }
 
 /// Converts CoreGraphics global top-left screen coordinates to AppKit bottom-left coordinates on the active display.

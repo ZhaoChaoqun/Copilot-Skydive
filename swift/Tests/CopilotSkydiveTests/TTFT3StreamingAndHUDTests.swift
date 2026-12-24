@@ -613,25 +613,28 @@ final class TTFT3StreamingAndHUDTests: XCTestCase {
         XCTAssertEqual(controller.currentStatusPillPresentationForTesting.label, "Listening")
         XCTAssertTrue(controller.currentStatusPillPresentationForTesting.showsStopButton)
 
-        // `.speechStopped` switches Blossom to `.thinking` (workingBlossom), keeps internal transcriptFeedback intact,
-        // and displays minimalist "Working" + Stop on the under-blossom pill (zero raw ASR text).
+        // `.speechStopped` stays visually in `.listening` (calm cyan, avoiding cyan->purple->cyan flicker on
+        // coughs/empty ASR), keeps internal transcriptFeedback in `.transcribing`, and switches to `.thinking`/Working
+        // ONLY when an actual turn starts on final transcript (`submitPrompt` / `adoptPromotedSpeculativeTurn`).
         session.dispatchEventForTesting(.speechStopped)
-        await Task.yield()
-        XCTAssertEqual(state.phase, .thinking)
-        XCTAssertEqual(SkydiveHUDMode.resolve(for: state), .workingBlossom)
+        XCTAssertEqual(state.phase, .listening)
+        XCTAssertEqual(SkydiveHUDMode.resolve(for: state), .listeningBlossom)
         XCTAssertEqual(state.statusText, "转写中…")
         XCTAssertEqual(state.transcriptFeedback.phase, .transcribing)
         XCTAssertEqual(state.transcriptFeedback.text, "帮我打开系统设置")
         XCTAssertEqual(ComposerPanelController.panelSize(for: state), orbSizeBefore)
-        XCTAssertEqual(controller.currentStatusPillPresentationForTesting.mode, .working)
-        XCTAssertEqual(controller.currentStatusPillPresentationForTesting.label, "Working")
+        XCTAssertEqual(controller.currentStatusPillPresentationForTesting.mode, .listening)
+        XCTAssertEqual(controller.currentStatusPillPresentationForTesting.label, "Listening")
 
-        // Final transcript locks in immediate internal `<200ms` acknowledgement without showing raw ASR on status pill.
+        // Final transcript starts the actual turn -> Blossom transitions cleanly to `.thinking` (Working)
+        // and locks in immediate internal `<200ms` acknowledgement without showing raw ASR on status pill.
         session.dispatchEventForTesting(.userTranscript("帮我打开系统设置", isFinal: true))
-        await Task.yield()
+        XCTAssertEqual(state.phase, .thinking)
+        XCTAssertEqual(SkydiveHUDMode.resolve(for: state), .workingBlossom)
         XCTAssertEqual(state.transcriptFeedback.phase, .acknowledged)
         XCTAssertEqual(state.transcriptFeedback.text, "帮我打开系统设置")
         XCTAssertEqual(state.transcriptFeedback.source, "voice")
+        XCTAssertEqual(controller.currentStatusPillPresentationForTesting.mode, .working)
         XCTAssertEqual(controller.currentStatusPillPresentationForTesting.label, "Working")
 
         // Real model prose narration streams EXCLUSIVELY to the bottom narration capsule — it MUST NOT
@@ -664,15 +667,16 @@ final class TTFT3StreamingAndHUDTests: XCTestCase {
         XCTAssertEqual(state.blossomStatus.taskTitle, "", "beginResponseTurn() must clear stale taskTitle from prior step")
         XCTAssertEqual(controller.currentStatusPillPresentationForTesting.label, "Working")
 
-        // Fresh speech turn with NO partial transcript must NOT flash stale Turn 1 transcript on `.speechStopped`.
+        // Fresh speech turn with NO partial transcript must NOT flash stale Turn 1 transcript on `.speechStopped`
+        // and stays visually in calm `.listening` until a real final transcript starts a turn.
         session.interrupt()
         session.dispatchEventForTesting(.speechStarted)
         session.dispatchEventForTesting(.speechStopped)
-        await Task.yield()
+        XCTAssertEqual(state.phase, .listening)
         XCTAssertEqual(state.transcriptFeedback.phase, .transcribing)
         XCTAssertEqual(state.transcriptFeedback.text, "转写中…")
         XCTAssertEqual(state.blossomStatus.taskTitle, "")
-        XCTAssertEqual(controller.currentStatusPillPresentationForTesting.label, "Working")
+        XCTAssertEqual(controller.currentStatusPillPresentationForTesting.label, "Listening")
 
         // Companion status pill centers cleanly beneath the Blossom, and interactive controls sit tightly inside its trailing edge.
         let visibleFrame = CGRect(x: 0, y: 40, width: 1512, height: 900)
@@ -776,7 +780,7 @@ final class TTFT3StreamingAndHUDTests: XCTestCase {
         session.dispatchEventForTesting(.userTranscript("打开音乐", isFinal: false))
         session.dispatchEventForTesting(.speechStopped)
         XCTAssertEqual(state.transcriptFeedback.phase, .transcribing)
-        XCTAssertEqual(state.phase, .thinking)
+        XCTAssertEqual(state.phase, .listening)
 
         session.stopVoiceSession(triggerConsolidation: false)
         XCTAssertEqual(state.phase, .idle)
@@ -830,17 +834,18 @@ final class TTFT3StreamingAndHUDTests: XCTestCase {
         XCTAssertEqual(state.transcriptFeedback.phase, .hidden)
         XCTAssertEqual(state.transcriptFeedback.text, "")
 
-        // 4. ASR error while in .transcribing (!hasActiveTurn) resets HUD cleanly back to .listening and clears transcriptFeedback.
+        // 4. ASR error while in .transcribing (!hasActiveTurn) keeps HUD cleanly in .listening and clears transcriptFeedback.
         state.isVoiceActive = true
         state.isMuted = false
         state.phase = .listening
         session.dispatchEventForTesting(.speechStarted)
         session.dispatchEventForTesting(.speechStopped)
-        XCTAssertEqual(state.phase, .thinking)
+        XCTAssertEqual(state.phase, .listening)
         XCTAssertEqual(state.transcriptFeedback.phase, .transcribing)
 
-        session.dispatchEventForTesting(.error("STT timeout"))
-        XCTAssertEqual(state.phase, .listening, "ASR error while transcribing must recover phase back to .listening")
+        session.dispatchEventForTesting(.error("Transcription error: [timeout] STT timeout"))
+        XCTAssertEqual(state.phase, .listening, "ASR error while transcribing must stay cleanly in .listening")
+        XCTAssertNil(state.lastError, "Non-fatal per-utterance transcription error must not hide Stop pill via lastError")
         XCTAssertEqual(state.transcriptFeedback.phase, .hidden)
         XCTAssertEqual(state.transcriptFeedback.text, "")
     }
@@ -969,11 +974,11 @@ final class TTFT3StreamingAndHUDTests: XCTestCase {
         state.isVoiceActive = true
         state.phase = .listening
 
-        // 1. User speaks and stops -> HUD switches to workingOrb (`thinking` / `transcribing`), awaiting ASR final.
+        // 1. User speaks and stops -> Blossom stays visually in `.listening` while internal feedback is `.transcribing`.
         session.dispatchEventForTesting(.speechStarted)
         session.dispatchEventForTesting(.userTranscript("帮我关掉", isFinal: false))
         session.dispatchEventForTesting(.speechStopped)
-        XCTAssertEqual(state.phase, .thinking)
+        XCTAssertEqual(state.phase, .listening)
         XCTAssertEqual(state.transcriptFeedback.phase, .transcribing)
 
         // 2. User cancels working orb BEFORE ASR final arrives.
@@ -1247,21 +1252,26 @@ final class TTFT3StreamingAndHUDTests: XCTestCase {
         )
         session.speechStoppedFinalTimeoutSeconds = 0.06
 
-        // 1. Orphaned `.speechStopped` with no final transcript recovers cleanly to `.listening` after timeout.
+        // 1. Orphaned `.speechStopped` keeps Blossom visually in `.listening` (no cyan->purple flicker)
+        //    and watchdog clears awaiting state, onset snapshot, and transcriptFeedback cleanly after timeout.
         state.isVoiceActive = true
         state.isMuted = false
         state.phase = .listening
         session.dispatchEventForTesting(.speechStarted)
         session.dispatchEventForTesting(.userTranscript("模糊噪声", isFinal: false))
         session.dispatchEventForTesting(.speechStopped)
-        XCTAssertEqual(state.phase, .thinking)
+        XCTAssertEqual(state.phase, .listening, "speechStopped must stay visually in .listening to prevent cyan->purple flicker")
+        XCTAssertEqual(state.transcriptFeedback.phase, .transcribing)
         XCTAssertTrue(session.isSpeechStoppedWatchdogArmedForTesting)
 
         let recovered = await waitUntil(timeoutSeconds: 1.0) {
-            state.phase == .listening && !session.isSpeechStoppedWatchdogArmedForTesting
+            state.phase == .listening
+                && state.transcriptFeedback.phase == .hidden
+                && !session.isSpeechStoppedWatchdogArmedForTesting
         }
-        XCTAssertTrue(recovered, "Watchdog must recover orphaned speechStopped -> .thinking back to .listening")
-        XCTAssertEqual(state.transcriptFeedback.phase, .hidden)
+        XCTAssertTrue(recovered, "Watchdog must clear orphaned speechStopped state cleanly")
+        XCTAssertNil(session.speechOnsetSnapshot, "Watchdog must clear stale speechOnsetSnapshot")
+        XCTAssertEqual(state.statusText, "正在聆听…")
 
         // Subsequent real anonymous utterance must NOT be wrongly swallowed after watchdog recovery.
         session.dispatchEventForTesting(.speechStarted)
@@ -1352,5 +1362,67 @@ final class TTFT3StreamingAndHUDTests: XCTestCase {
         state.lastError = "任务异常"
         session.stopAll(triggerConsolidation: false)
         XCTAssertNil(state.lastError, "stopAll must clear stale lastError")
+
+        // 4. `interrupt` clears stale `lastError` so Stop button stays accessible after interrupting.
+        state.isVoiceActive = true
+        state.phase = .working
+        state.lastError = "旧错误残留"
+        session.interrupt()
+        XCTAssertNil(state.lastError, "interrupt must clear stale lastError")
+        XCTAssertEqual(controller.currentStatusPillPresentationForTesting.mode, .listening)
+        XCTAssertTrue(controller.isStatusPillVisibleForTesting)
+    }
+
+    @MainActor
+    func testSpeechStartedRespectsMutedStrayResponseCreatedGuardsIdleAndBackgroundASRErrorPreservesActiveTurn() async throws {
+        _ = NSApplication.shared
+        let (state, cleanup) = try makeIsolatedState()
+        defer { cleanup() }
+
+        let frame = try makeSolidFrame()
+        let transport = TTFT3MockRealtimeTransport()
+        let movedBox = TTFT3LockedBox(0)
+        let session = DesktopSession(
+            state: state,
+            realtime: transport,
+            telemetry: TelemetryLogger(enabledOverride: false),
+            environment: DesktopEnvironment(
+                captureFrame: { _ in frame },
+                moveAction: { _ in movedBox.value += 1 },
+                postActionSleep: { _ in }
+            )
+        )
+
+        // 1. Late `.speechStarted` while muted must NEVER flip `.muted` back to `.listening`.
+        state.isVoiceActive = true
+        state.isMuted = true
+        state.phase = .muted
+        session.dispatchEventForTesting(.speechStarted)
+        XCTAssertEqual(state.phase, .muted, "speechStarted while muted must preserve .muted phase")
+
+        // 2. Stray `.responseCreated` while idle (`!hasActiveTurn`) must NEVER strand Idle in `.responding`.
+        state.isVoiceActive = false
+        state.isMuted = false
+        state.phase = .idle
+        session.dispatchEventForTesting(.responseCreated)
+        XCTAssertEqual(state.phase, .idle, "Stray responseCreated when !hasActiveTurn must not strand Idle in .responding")
+
+        // 3. Background ASR transcription error arriving during an active working turn must NOT call
+        //    `failActiveTurn()`, set `state.lastError`, or abort pending desktop commands!
+        session.submitTextPrompt("移动鼠标")
+        let sent = await waitUntil { await transport.sentTexts.count == 1 }
+        XCTAssertTrue(sent)
+        session.dispatchEventForTesting(.responseCreated)
+        XCTAssertEqual(state.phase, .responding)
+
+        session.dispatchEventForTesting(.error("Transcription error: [item_empty] buffer too short"))
+        session.dispatchEventForTesting(.error("Transcription connect error: transient socket drop"))
+        XCTAssertEqual(state.phase, .responding, "Background ASR error must never kill an active LLM turn")
+        XCTAssertNil(state.lastError, "Background ASR error during active turn must not surface lastError or hide Stop pill")
+
+        // Active turn's command queue still executes cleanly afterward.
+        session.dispatchEventForTesting(.assistantTextDelta("move 400,200\n"))
+        let executedMove = await waitUntil { movedBox.value == 1 && !session.isCommandRunnerActive }
+        XCTAssertTrue(executedMove, "Active command queue must keep executing unaffected by background ASR errors")
     }
 }
