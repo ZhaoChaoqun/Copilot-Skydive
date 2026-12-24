@@ -1854,9 +1854,11 @@ public final class DesktopSession {
             }
 
         case .speechStarted:
-            state.requestNarrationInterrupt(.newVoiceTurn)
-            state.phase = .listening
-            state.statusText = "正在聆听…"
+            if !hasActiveTurn {
+                state.requestNarrationInterrupt(.newVoiceTurn)
+                state.phase = .listening
+                state.statusText = "正在聆听…"
+            }
             let front = currentFrontmostIdentity()
             speechOnsetSnapshot = SpeechOnsetSnapshot(
                 onsetAppPID: front.pid,
@@ -1877,14 +1879,43 @@ public final class DesktopSession {
             }
 
         case .speechStopped:
-            state.statusText = "转写中…"
+            if !hasActiveTurn {
+                state.statusText = "转写中…"
+            }
 
-        case .userTranscript(let text, let isFinal):
-            transcriptBuffer = text
-            state.liveTranscript = text
+        case .userTranscript(let text, let isFinal, let utteranceMetrics):
             if isFinal {
                 let finalPrompt = text.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !finalPrompt.isEmpty {
+                    if hasActiveTurn {
+                        let bargeInGuard = ActiveTurnBargeInGuard(
+                            minUtterancePeakRMS: config.vadMinUtterancePeakRMS,
+                            activeTurnMinPeakRMS: config.vadActiveTurnMinPeakRMS
+                        )
+                        let decision = bargeInGuard.evaluate(
+                            transcript: finalPrompt,
+                            utteranceMetrics: utteranceMetrics
+                        )
+                        if case .ignore(let reason) = decision {
+                            var fields: [String: Any] = [
+                                "reason": reason,
+                                "text_preview": String(finalPrompt.prefix(80)),
+                            ]
+                            if let metrics = utteranceMetrics {
+                                fields["peak_rms"] = (metrics.peakRMS * 10000.0).rounded() / 10000.0
+                                fields["mean_rms"] = (metrics.meanRMS * 10000.0).rounded() / 10000.0
+                                fields["duration_ms"] = (metrics.speechDurationMs * 10.0).rounded() / 10.0
+                            }
+                            telemetry.logEvent("voice.barge_in_ignored", fields: fields)
+                            speechOnsetTask?.cancel()
+                            speechOnsetTask = nil
+                            speechOnsetSnapshot = nil
+                            prewarmedFrame = nil
+                            return
+                        }
+                    }
+                    transcriptBuffer = text
+                    state.liveTranscript = text
                     let onset = speechOnsetSnapshot
                     submitPrompt(finalPrompt, source: "voice", speechOnset: onset)
                 } else {
@@ -1900,8 +1931,8 @@ public final class DesktopSession {
                     speechOnsetSnapshot = nil
                     prewarmedFrame = nil
                     transcriptBuffer = ""
-                    state.liveTranscript = ""
                     if !hasActiveTurn {
+                        state.liveTranscript = ""
                         state.phase = state.isVoiceActive ? (state.isMuted ? .muted : .listening) : .idle
                         state.statusText = state.isVoiceActive
                             ? (state.isMuted ? "已静音" : "正在聆听…")
@@ -1909,6 +1940,10 @@ public final class DesktopSession {
                     }
                 }
             } else {
+                if !hasActiveTurn {
+                    transcriptBuffer = text
+                    state.liveTranscript = text
+                }
                 let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !trimmed.isEmpty && prewarmedFrame == nil && speechOnsetTask == nil {
                     let onsetCaptureStartedAt = CFAbsoluteTimeGetCurrent()

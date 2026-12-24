@@ -508,7 +508,7 @@ final class AzureTranscriptionClientTests: XCTestCase {
             .intermediateHypothesis("打开 Microsoft Teams"),
             .delta("Open"),
             .delta(" Safari"),
-            .speechStopped,
+            .speechStopped(),
             .completed(itemID: "item_001", transcript: "打开 Microsoft Teams"),
             .completed(itemID: "item_002", transcript: "Open Safari"),
             .error(code: "audio_too_short", message: "Buffer too short"),
@@ -545,7 +545,7 @@ final class AzureTranscriptionClientTests: XCTestCase {
             preRollChunks: 2,
             minOnsetFrames: 1
         )
-        var vad = ClientEnergyVAD(configuration: vadConfig)
+        let vad = ClientEnergyVAD(configuration: vadConfig)
 
         let s1 = makeTaggedSilenceChunk(tag: 1)
         let s2 = makeTaggedSilenceChunk(tag: 2)
@@ -594,7 +594,7 @@ final class AzureTranscriptionClientTests: XCTestCase {
     }
 
     func testClientEnergyVADRejectsShortClickBelowMinSpeechMs() {
-        var vad = ClientEnergyVAD(configuration: .init(
+        let vad = ClientEnergyVAD(configuration: .init(
             sampleRate: 24_000,
             speechStartThreshold: 0.05,
             silenceDurationMs: 200,
@@ -662,7 +662,7 @@ final class AzureTranscriptionClientTests: XCTestCase {
     }
 
     func testKeyboardImpulseFilteredByCrestFactorAndConsecutiveFramesWhileSpeechTriggersCleanly() {
-        var vad = ClientEnergyVAD(configuration: .default)
+        let vad = ClientEnergyVAD(configuration: .default)
         XCTAssertEqual(vad.configuration.minOnsetFrames, 2)
         XCTAssertEqual(vad.configuration.maxOnsetCrestFactor, 4.5, accuracy: 1e-6)
 
@@ -717,7 +717,7 @@ final class AzureTranscriptionClientTests: XCTestCase {
     }
 
     func testDynamicNoiseFloorElevatesOnsetThresholdUnderSteadyAmbientHum() {
-        var vad = ClientEnergyVAD(configuration: .default)
+        let vad = ClientEnergyVAD(configuration: .default)
         // 60 frames (2.4s) of steady 0.015 RMS background fan hum (< static 0.018)
         let fanHum = makePCM16Chunk(durationMs: 40, amplitude: 0.015)
         for _ in 0..<60 {
@@ -784,7 +784,7 @@ final class AzureTranscriptionClientTests: XCTestCase {
         XCTAssertFalse(types.contains("input_audio_buffer.commit"), "Short noise must NOT commit")
         XCTAssertEqual(collector.events.filter { $0 == .speechStarted }.count, 1)
         XCTAssertEqual(
-            collector.events.filter { $0 == .speechStopped }.count,
+            collector.events.filter { if case .speechStopped = $0 { return true }; return false }.count,
             0,
             "shouldClearBuffer must NEVER emit .speechStopped (otherwise AgentSession HUD stalls permanently in '转写中…')"
         )
@@ -794,11 +794,11 @@ final class AzureTranscriptionClientTests: XCTestCase {
         await client.appendAudioPCM16(shortNoise)
         await client.appendAudioPCM16(shortNoise) // 80ms < 250ms
         try await client.flushTurnIfSpeaking()
-        XCTAssertEqual(collector.events.filter { $0 == .speechStopped }.count, 0)
+        XCTAssertEqual(collector.events.filter { if case .speechStopped = $0 { return true }; return false }.count, 0)
     }
 
     func testClientEnergyVADForcesCommitAtMaxTurnSeconds() {
-        var vad = ClientEnergyVAD(configuration: .init(
+        let vad = ClientEnergyVAD(configuration: .init(
             sampleRate: 24_000,
             speechStartThreshold: 0.05,
             silenceDurationMs: 600,
@@ -884,13 +884,26 @@ final class AzureTranscriptionClientTests: XCTestCase {
         await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.intermediate","transcript":"打开日历"}"#)
         await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.completed","transcript":"打开日历查看明天会议"}"#)
 
-        XCTAssertEqual(collector.events, [
-            .connected(model: "mai-transcribe-2-streaming"),
-            .speechStarted,
-            .speechStopped,
-            .intermediateHypothesis("打开日历"),
-            .completed(itemID: "item_vad_1", transcript: "打开日历查看明天会议")
-        ])
+        XCTAssertEqual(collector.events.count, 5)
+        XCTAssertEqual(collector.events[0], .connected(model: "mai-transcribe-2-streaming"))
+        XCTAssertEqual(collector.events[1], .speechStarted)
+        if case .speechStopped(let latencyMs, let metrics) = collector.events[2] {
+            XCTAssertEqual(try XCTUnwrap(latencyMs), 200.0, accuracy: 0.5)
+            let m = try XCTUnwrap(metrics)
+            XCTAssertEqual(m.frameCount, 2)
+            XCTAssertEqual(m.speechDurationMs, 200.0, accuracy: 0.5)
+            XCTAssertGreaterThan(m.peakRMS, 0.20)
+        } else {
+            XCTFail("Expected .speechStopped with latency & metrics, got \(collector.events[2])")
+        }
+        XCTAssertEqual(collector.events[3], .intermediateHypothesis("打开日历"))
+        if case .completed(let itemID, let transcript, let metrics) = collector.events[4] {
+            XCTAssertEqual(itemID, "item_vad_1")
+            XCTAssertEqual(transcript, "打开日历查看明天会议")
+            XCTAssertNotNil(metrics)
+        } else {
+            XCTFail("Expected .completed, got \(collector.events[4])")
+        }
     }
 
     func testServerVADModeStreamsAllFramesDirectlyWithoutClientCommit() async throws {
@@ -932,7 +945,7 @@ final class AzureTranscriptionClientTests: XCTestCase {
         XCTAssertEqual(collector.events, [
             .connected(model: "azure-speech-streaming"),
             .speechStarted,
-            .speechStopped
+            .speechStopped()
         ])
     }
 
@@ -970,11 +983,15 @@ final class AzureTranscriptionClientTests: XCTestCase {
             "input_audio_buffer.append",
             "input_audio_buffer.commit"
         ])
-        XCTAssertEqual(collector.events, [
-            .connected(model: "mai-transcribe-2-streaming"),
-            .speechStarted,
-            .speechStopped
-        ])
+        XCTAssertEqual(collector.events.count, 3)
+        XCTAssertEqual(collector.events[0], .connected(model: "mai-transcribe-2-streaming"))
+        XCTAssertEqual(collector.events[1], .speechStarted)
+        if case .speechStopped(let latencyMs, let metrics) = collector.events[2] {
+            XCTAssertEqual(try XCTUnwrap(latencyMs), 0.0, accuracy: 0.5)
+            XCTAssertEqual(try XCTUnwrap(metrics).frameCount, 2)
+        } else {
+            XCTFail("Expected .speechStopped, got \(collector.events[2])")
+        }
     }
 
     func testBufferedSpeechPriorToSessionUpdatedFlushesThroughClientEnergyVAD() async throws {
@@ -1030,11 +1047,15 @@ final class AzureTranscriptionClientTests: XCTestCase {
             "input_audio_buffer.append", // silence 2
             "input_audio_buffer.commit"
         ])
-        XCTAssertEqual(collector.events, [
-            .connected(model: "mai-transcribe-2-streaming"),
-            .speechStarted,
-            .speechStopped
-        ])
+        XCTAssertEqual(collector.events.count, 3)
+        XCTAssertEqual(collector.events[0], .connected(model: "mai-transcribe-2-streaming"))
+        XCTAssertEqual(collector.events[1], .speechStarted)
+        if case .speechStopped(let latencyMs, let metrics) = collector.events[2] {
+            XCTAssertEqual(try XCTUnwrap(latencyMs), 200.0, accuracy: 0.5)
+            XCTAssertEqual(try XCTUnwrap(metrics).frameCount, 2)
+        } else {
+            XCTFail("Expected .speechStopped, got \(collector.events[2])")
+        }
     }
 
     func testUpdateSessionAfterReadySendsUpdatedPayloadWithoutDuplicateConnectedEvent() async throws {
@@ -1111,7 +1132,7 @@ final class AzureTranscriptionClientTests: XCTestCase {
                 AcousticTurnPrediction(probability: 0.92, inferenceMs: 18.5)
             }
         }
-        var smartVAD = ClientEnergyVAD(
+        let smartVAD = ClientEnergyVAD(
             configuration: .init(
                 sampleRate: 24_000,
                 speechStartThreshold: 0.05,
@@ -1328,7 +1349,7 @@ final class AzureTranscriptionClientTests: XCTestCase {
 
         // Verify .speechStarted and .speechStopped each fired exactly once (no double-VAD during flush).
         XCTAssertEqual(collector.events.filter { $0 == .speechStarted }.count, 1)
-        XCTAssertEqual(collector.events.filter { $0 == .speechStopped }.count, 1)
+        XCTAssertEqual(collector.events.filter { if case .speechStopped = $0 { return true }; return false }.count, 1)
         XCTAssertFalse(collector.events.contains {
             if case .error = $0 { return true }
             if case .disconnected = $0 { return true }

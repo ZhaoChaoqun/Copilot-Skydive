@@ -21,6 +21,36 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
     private let telemetry: TelemetryLogger
     private let baseReasoningEffort: TerraReasoningEffort
 
+    private final class AtomicLatencySlot: @unchecked Sendable {
+        enum State {
+            case empty
+            case value(Double?)
+        }
+
+        private let lock = NSLock()
+        private var state: State = .empty
+
+        func store(_ value: Double?) {
+            lock.lock()
+            state = .value(value)
+            lock.unlock()
+        }
+
+        func take() -> State {
+            lock.lock()
+            let current = state
+            state = .empty
+            lock.unlock()
+            return current
+        }
+
+        func clear() {
+            lock.lock()
+            state = .empty
+            lock.unlock()
+        }
+    }
+
     private var eventHandler: (@Sendable (RealtimeEvent) -> Void)?
     private var childHandlersWired = false
     private var childEventContinuation: AsyncStream<ChildEvent>.Continuation?
@@ -33,6 +63,8 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
     private var pendingVoiceChunks: [Data] = []
     private var isDrainingPendingVoice = false
     private var partialTranscriptBuffer = ""
+    private var lastSpeechStoppedMetrics: SpeechUtteranceMetrics?
+    private let lastEndpointLatencySlot = AtomicLatencySlot()
 
     deinit {
         childEventContinuation?.finish()
@@ -136,12 +168,14 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
 
     /// Constructs `AzureTranscriptionConfiguration` from `EnvConfig`.
     public static func makeTranscriptionConfiguration(config: EnvConfig) -> AzureTranscriptionConfiguration {
-        AzureTranscriptionConfiguration(
+        var vadConfig = HybridVoiceActivityDetector.Configuration.default
+        vadConfig.minUtterancePeakRMS = config.vadMinUtterancePeakRMS
+        return AzureTranscriptionConfiguration(
             rawModel: config.transcriptionModel,
             language: config.transcriptionLanguage,
             sampleRate: 24_000,
             turnDetectionMode: config.transcriptionTurnDetectionMode,
-            vadConfiguration: .default,
+            vadConfiguration: vadConfig,
             idleDormancySeconds: config.transcriptionIdleDormancySeconds
         )
     }
@@ -225,6 +259,8 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
         transcriptionConnectTask = nil
         pendingVoiceChunks.removeAll()
         partialTranscriptBuffer = ""
+        lastSpeechStoppedMetrics = nil
+        lastEndpointLatencySlot.clear()
         await transcriptionClient.disconnect()
     }
 
@@ -237,6 +273,8 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
         transcriptionConnectTask = nil
         pendingVoiceChunks.removeAll()
         partialTranscriptBuffer = ""
+        lastSpeechStoppedMetrics = nil
+        lastEndpointLatencySlot.clear()
         await transcriptionClient.disconnect()
         await responsesClient.disconnect()
     }
@@ -340,7 +378,13 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
     }
 
     public nonisolated func consumeLastEndpointLatencyMs() -> Double? {
-        transcriptionClient.consumeLastEndpointLatencyMs()
+        switch lastEndpointLatencySlot.take() {
+        case .value(let measured):
+            _ = transcriptionClient.consumeLastEndpointLatencyMs()
+            return measured
+        case .empty:
+            return transcriptionClient.consumeLastEndpointLatencyMs()
+        }
     }
 
     public func resetConversation(rotateCacheKey: Bool = false) async {
@@ -421,7 +465,9 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
             }
             eventHandler?(.speechStarted)
 
-        case .speechStopped:
+        case .speechStopped(let endpointLatencyMs, let metrics):
+            lastEndpointLatencySlot.store(endpointLatencyMs)
+            lastSpeechStoppedMetrics = metrics
             eventHandler?(.speechStopped)
 
         case .intermediateHypothesis(let text):
@@ -432,9 +478,11 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
             partialTranscriptBuffer += text
             eventHandler?(.userTranscript(partialTranscriptBuffer, isFinal: false))
 
-        case .completed(_, let transcript):
+        case .completed(_, let transcript, let metrics):
             partialTranscriptBuffer = ""
-            eventHandler?(.userTranscript(transcript, isFinal: true))
+            let resolvedMetrics = metrics ?? lastSpeechStoppedMetrics
+            lastSpeechStoppedMetrics = nil
+            eventHandler?(.userTranscript(transcript, isFinal: true, utteranceMetrics: resolvedMetrics))
 
         case .error(let code, let message):
             let detail: String

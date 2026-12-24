@@ -1,0 +1,1033 @@
+import Foundation
+
+// MARK: - Turn Detection
+
+/// Turn detection strategy for standalone Azure Voice Live v1 transcription sessions.
+public enum AzureTurnDetectionMode: Sendable, Equatable {
+    /// Pure-Swift client-side hybrid VAD (`turn_detection: null` in `session.update`).
+    /// Automatically detects speech boundaries and sends `input_audio_buffer.commit` on utterance end.
+    case clientEnergyVAD
+
+    /// Server-side VAD configured in `session.audio.input.turn_detection`
+    /// (relies on `input_audio_buffer.speech_started` / `input_audio_buffer.speech_stopped`).
+    case serverVAD(type: String, silenceDurationMs: Int)
+
+    /// Manual turn control (`turn_detection: null` in `session.update`);
+    /// caller explicitly invokes `commitAudioBuffer()`.
+    case manualCommit
+
+    public var serverVADEnabled: Bool {
+        if case .serverVAD = self { return true }
+        return false
+    }
+}
+
+// MARK: - Utterance Acoustic Metrics
+
+/// Acoustic energy and duration summary computed across the speech frames of a single
+/// local-VAD utterance (excluding pre-roll and trailing silence).
+public struct SpeechUtteranceMetrics: Equatable, Sendable {
+    public let peakRMS: Double
+    public let meanRMS: Double
+    public let speechDurationMs: Double
+    public let frameCount: Int
+
+    public init(
+        peakRMS: Double,
+        meanRMS: Double,
+        speechDurationMs: Double,
+        frameCount: Int
+    ) {
+        self.peakRMS = peakRMS
+        self.meanRMS = meanRMS
+        self.speechDurationMs = speechDurationMs
+        self.frameCount = frameCount
+    }
+}
+
+// MARK: - HybridVoiceActivityDetector
+
+/// 3-stage local Voice Activity & End-of-Utterance detector for 24 kHz mono PCM16 frames:
+/// 1. Cheap linear RMS pre-gate + energy/crest-factor fallback (`sileroRMSPreGateThreshold`, `noiseFloorRMS`)
+/// 2. Optional CoreML Silero VAD frame speech classifier (`SpeechActivityDetector`)
+/// 3. Optional CoreML Smart-Turn v3.2 semantic end-of-turn predictor (`AcousticTurnPredictor`)
+///    + near-field utterance peak RMS gate (`minUtterancePeakRMS`) to reject far-field office speech
+///    before committing to ASR.
+///
+/// Uses sample counts (rather than wall-clock time) so timing is 100% deterministic in unit tests.
+public final class HybridVoiceActivityDetector: @unchecked Sendable {
+    public struct Configuration: Sendable, Equatable {
+        /// Audio sample rate in Hz (default 24000 for Voice Live PCM16).
+        public var sampleRate: Int
+
+        /// Speech start threshold as either normalized RMS amplitude in `(0, 1]`
+        /// (e.g. `0.018` ~= `-34.9 dBFS`) or negative dBFS (e.g. `-35.0`).
+        public var speechStartThreshold: Double
+
+        /// Optional lower threshold for continuing active speech (hysteresis).
+        /// Accepts either normalized RMS in `(0, 1]` or negative dBFS. Defaults to `speechStartThreshold`.
+        public var speechStopThreshold: Double?
+
+        /// Consecutive trailing silence duration (ms) required to end an utterance and commit.
+        public var silenceDurationMs: Int
+
+        /// Minimum accumulated speech duration (ms) required to emit a commit.
+        /// Brief bursts shorter than this threshold are discarded with `shouldClearBuffer`.
+        public var minSpeechMs: Int
+
+        /// Hard cap on a single turn's total duration (seconds) before forcing a commit.
+        public var maxTurnSeconds: Double
+
+        /// Number of idle silence chunks retained as pre-roll and flushed ahead of speech onset.
+        public var preRollChunks: Int
+
+        /// Number of consecutive qualified active frames required before declaring `didStartSpeech`
+        /// (default `2` = 80 ms at 40 ms/chunk, rejecting single-frame keyboard spikes).
+        public var minOnsetFrames: Int
+
+        /// Maximum crest factor (`peak / rms`) allowed for a frame to qualify as speech onset.
+        /// Crisp transient keyboard clicks (`> 4.5`) are rejected without clipping normal speech.
+        /// Set `<= 0` to disable crest-factor impulse suppression.
+        public var maxOnsetCrestFactor: Double
+
+        /// Multiplier applied to the slowly-tracked ambient noise floor RMS (`max(startRMS, noiseFloor * multiplier)`).
+        /// Set `<= 0` to disable dynamic noise-floor elevation.
+        public var noiseFloorMultiplier: Double
+
+        /// Trailing silence duration (ms) before the first Smart-Turn acoustic end-of-turn probe.
+        public var smartTurnProbeSilenceMs: Int
+
+        /// Re-probe interval (ms) while trailing silence continues after an incomplete prediction.
+        public var smartTurnRecheckIntervalMs: Int
+
+        /// Smart-Turn end-of-turn probability threshold in `[0, 1]` (commit when `>= threshold`).
+        public var smartTurnThreshold: Double
+
+        /// Hard silence cap (ms) forcing a commit when Smart-Turn keeps predicting incomplete.
+        public var smartTurnMaxSilenceMs: Int
+
+        /// Speech start probability threshold in `[0, 1]` when a neural `SpeechActivityDetector` (Silero VAD) is active.
+        public var sileroStartThreshold: Float
+
+        /// Speech continuation probability threshold in `[0, 1]` (hysteresis) when Silero VAD is active.
+        public var sileroStopThreshold: Float
+
+        /// Minimum accumulated speech duration (ms) required to commit when a neural speech detector is active.
+        /// Default `80` ms allows crisp single-syllable commands ("上/下/左/右", ~100–200 ms) to commit reliably
+        /// while neural classification filters out keyboard/mouse clicks.
+        public var neuralMinSpeechMs: Int
+
+        /// Consecutive positive neural frames required before declaring `didStartSpeech` (default `1` = 32–40 ms).
+        public var neuralMinOnsetFrames: Int
+
+        /// Default cheap linear RMS pre-gate threshold applied before invoking CoreML Silero VAD
+        /// while `!isSpeaking` and no onset streak is active. Near-zero room silence (`rms < 0.004`,
+        /// ~= `-48 dBFS`) safely bypasses CoreML inference without delaying normal speech onset.
+        public static let defaultSileroRMSPreGateThreshold: Double = 0.004
+
+        /// Default minimum utterance peak linear RMS required for a completed local-VAD utterance
+        /// to commit to ASR (`0.015`, well above Mac mic floor `~0.002` and far-field coworker speech,
+        /// well below near-field laptop mic speech `0.04–0.25`). Set `0` to disable.
+        public static let defaultMinUtterancePeakRMS: Double = EnvConfig.defaultVADMinUtterancePeakRMS
+
+        /// Normalized linear RMS pre-gate threshold in `[0, 1]` before running CoreML Silero VAD while idle.
+        /// Set `<= 0` to disable pre-gating and evaluate Silero unconditionally on every frame.
+        public var sileroRMSPreGateThreshold: Double
+
+        /// Minimum utterance peak linear RMS in `[0, 0.5]` required to commit a completed utterance to ASR.
+        /// Utterances whose speech-frame peak RMS stays strictly below this floor are rejected before commit
+        /// (`shouldClearBuffer = true`, `rejectedAsFarField = true`). Set `<= 0` to disable.
+        public var minUtterancePeakRMS: Double
+
+        public static let `default` = Configuration()
+
+        public init(
+            sampleRate: Int = 24_000,
+            speechStartThreshold: Double = 0.018,
+            speechStopThreshold: Double? = 0.010,
+            silenceDurationMs: Int = 600,
+            minSpeechMs: Int = 120,
+            maxTurnSeconds: Double = 30.0,
+            preRollChunks: Int = 5,
+            minOnsetFrames: Int = 2,
+            maxOnsetCrestFactor: Double = 4.5,
+            noiseFloorMultiplier: Double = 2.5,
+            smartTurnProbeSilenceMs: Int = 340,
+            smartTurnRecheckIntervalMs: Int = 150,
+            smartTurnThreshold: Double = 0.50,
+            smartTurnMaxSilenceMs: Int = 1200,
+            sileroStartThreshold: Float = 0.50,
+            sileroStopThreshold: Float = 0.35,
+            neuralMinSpeechMs: Int = 80,
+            neuralMinOnsetFrames: Int = 1,
+            sileroRMSPreGateThreshold: Double = Configuration.defaultSileroRMSPreGateThreshold,
+            minUtterancePeakRMS: Double = Configuration.defaultMinUtterancePeakRMS
+        ) {
+            self.sampleRate = max(1, sampleRate)
+            self.speechStartThreshold = speechStartThreshold
+            self.speechStopThreshold = speechStopThreshold
+            self.silenceDurationMs = max(0, silenceDurationMs)
+            self.minSpeechMs = max(0, minSpeechMs)
+            self.maxTurnSeconds = max(0.1, maxTurnSeconds)
+            self.preRollChunks = max(0, preRollChunks)
+            self.minOnsetFrames = max(1, minOnsetFrames)
+            self.maxOnsetCrestFactor = max(0.0, maxOnsetCrestFactor)
+            self.noiseFloorMultiplier = max(0.0, noiseFloorMultiplier)
+            let resolvedProbeSilenceMs = max(0, smartTurnProbeSilenceMs)
+            self.smartTurnProbeSilenceMs = resolvedProbeSilenceMs
+            self.smartTurnRecheckIntervalMs = max(1, smartTurnRecheckIntervalMs)
+            self.smartTurnThreshold = min(1.0, max(0.0, smartTurnThreshold))
+            self.smartTurnMaxSilenceMs = max(resolvedProbeSilenceMs, smartTurnMaxSilenceMs)
+            let clampedStart = min(1.0, max(0.0, sileroStartThreshold))
+            self.sileroStartThreshold = clampedStart
+            self.sileroStopThreshold = min(clampedStart, max(0.0, sileroStopThreshold))
+            self.neuralMinSpeechMs = max(0, neuralMinSpeechMs)
+            self.neuralMinOnsetFrames = max(1, neuralMinOnsetFrames)
+            self.sileroRMSPreGateThreshold = sileroRMSPreGateThreshold.isFinite
+                ? min(1.0, max(0.0, sileroRMSPreGateThreshold))
+                : 0.0
+            self.minUtterancePeakRMS = minUtterancePeakRMS.isFinite
+                ? min(EnvConfig.maxVADPeakRMSThreshold, max(0.0, minUtterancePeakRMS))
+                : 0.0
+        }
+
+        /// Normalized linear RMS start threshold in `[0, 1]`.
+        public var effectiveStartRMS: Double {
+            Self.resolveRMSThreshold(speechStartThreshold)
+        }
+
+        /// Normalized linear RMS continuation threshold in `[0, 1]`, clamped to never exceed `effectiveStartRMS`.
+        public var effectiveStopRMS: Double {
+            min(effectiveStartRMS, Self.resolveRMSThreshold(speechStopThreshold ?? speechStartThreshold))
+        }
+
+        private static func resolveRMSThreshold(_ value: Double) -> Double {
+            if value < 0 {
+                return HybridVoiceActivityDetector.dBFSToNormalizedRMS(value)
+            }
+            return min(1.0, max(0.0, value))
+        }
+    }
+
+    public struct SmartTurnProbeResult: Sendable, Equatable {
+        public let probability: Double?
+        public let inferenceMs: Double
+        public let trailingSilenceMs: Double
+        public let decision: String
+
+        public init(
+            probability: Double?,
+            inferenceMs: Double,
+            trailingSilenceMs: Double,
+            decision: String
+        ) {
+            self.probability = probability
+            self.inferenceMs = inferenceMs
+            self.trailingSilenceMs = trailingSilenceMs
+            self.decision = decision
+        }
+    }
+
+    public struct Decision: Sendable, Equatable {
+        public let rms: Double
+        public let dBFS: Double
+        public let crestFactor: Double
+        public let isSpeechFrame: Bool
+        public let isSpeaking: Bool
+        public let didStartSpeech: Bool
+        public let didEndSpeech: Bool
+        public let shouldCommit: Bool
+        public let shouldClearBuffer: Bool
+        public let chunksToSend: [Data]
+        public let smartTurnProbe: SmartTurnProbeResult?
+        /// Actual measured speech endpointing latency in ms when `didEndSpeech == true`
+        /// (trailing silence + CoreML Smart-Turn inference time, or accumulated VAD silence).
+        public let endpointLatencyMs: Double?
+        /// Neural speech probability in `[0, 1]` when a `SpeechActivityDetector` (Silero VAD) evaluated this frame.
+        public let speechProbability: Float?
+        /// Accumulated speech duration (ms) that was discarded when `shouldClearBuffer == true` for a short burst.
+        public let discardedSpeechMs: Double?
+        /// Effective minimum speech duration threshold (ms) applied when discarding a short burst.
+        public let minSpeechThresholdMs: Int?
+        /// Acoustic energy & duration metrics accumulated across speech frames when `didEndSpeech == true`.
+        public let utteranceMetrics: SpeechUtteranceMetrics?
+        /// `true` when a completed utterance met `minSpeechMs` but was rejected before commit because
+        /// `utteranceMetrics.peakRMS < configuration.minUtterancePeakRMS`.
+        public let rejectedAsFarField: Bool
+
+        public init(
+            rms: Double,
+            dBFS: Double,
+            crestFactor: Double = 0.0,
+            isSpeechFrame: Bool,
+            isSpeaking: Bool,
+            didStartSpeech: Bool,
+            didEndSpeech: Bool,
+            shouldCommit: Bool,
+            shouldClearBuffer: Bool,
+            chunksToSend: [Data],
+            smartTurnProbe: SmartTurnProbeResult? = nil,
+            endpointLatencyMs: Double? = nil,
+            speechProbability: Float? = nil,
+            discardedSpeechMs: Double? = nil,
+            minSpeechThresholdMs: Int? = nil,
+            utteranceMetrics: SpeechUtteranceMetrics? = nil,
+            rejectedAsFarField: Bool = false
+        ) {
+            self.rms = rms
+            self.dBFS = dBFS
+            self.crestFactor = crestFactor
+            self.isSpeechFrame = isSpeechFrame
+            self.isSpeaking = isSpeaking
+            self.didStartSpeech = didStartSpeech
+            self.didEndSpeech = didEndSpeech
+            self.shouldCommit = shouldCommit
+            self.shouldClearBuffer = shouldClearBuffer
+            self.chunksToSend = chunksToSend
+            self.smartTurnProbe = smartTurnProbe
+            self.endpointLatencyMs = endpointLatencyMs
+            self.speechProbability = speechProbability
+            self.discardedSpeechMs = discardedSpeechMs
+            self.minSpeechThresholdMs = minSpeechThresholdMs
+            self.utteranceMetrics = utteranceMetrics
+            self.rejectedAsFarField = rejectedAsFarField
+        }
+    }
+
+    public let configuration: Configuration
+    public let predictor: (any AcousticTurnPredictor)?
+    public let speechDetector: (any SpeechActivityDetector)?
+
+    private let lock = NSLock()
+    private var _isSpeaking = false
+    private var _speechDurationMs: Double = 0
+    private var _trailingSilenceMs: Double = 0
+    private var _turnDurationMs: Double = 0
+    private var _noiseFloorRMS: Double = 0
+    private var _neuralPreGateBypassCount: Int = 0
+    /// Tracks whether `speechDetector` has accumulated streaming audio / LSTM state since its last `reset()`.
+    private var neuralDetectorDirty: Bool = false
+    private var preRollBuffer: [Data] = []
+    private var pendingOnsetChunks: [Data] = []
+    private var pendingOnsetFrameRMS: [Double] = []
+    private var pendingOnsetDurationMs: Double = 0
+    private var utterancePeakRMS: Double = 0
+    private var utteranceRMSSum: Double = 0
+    private var utteranceSpeechFrameCount: Int = 0
+    private var turnAudioBuffer: TurnAudioRingBuffer
+    private var nextSmartTurnProbeSilenceMs: Double?
+
+    public var isSpeaking: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _isSpeaking
+    }
+
+    public var speechDurationMs: Double {
+        lock.lock()
+        defer { lock.unlock() }
+        return _speechDurationMs
+    }
+
+    public var trailingSilenceMs: Double {
+        lock.lock()
+        defer { lock.unlock() }
+        return _trailingSilenceMs
+    }
+
+    public var turnDurationMs: Double {
+        lock.lock()
+        defer { lock.unlock() }
+        return _turnDurationMs
+    }
+
+    public var noiseFloorRMS: Double {
+        lock.lock()
+        defer { lock.unlock() }
+        return _noiseFloorRMS
+    }
+
+    /// Number of idle silent frames that safely bypassed CoreML `speechDetector.evaluate` via the cheap RMS pre-gate.
+    public var neuralPreGateBypassCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return _neuralPreGateBypassCount
+    }
+
+    public var preRollCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return preRollBuffer.count
+    }
+
+    public var pendingOnsetCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return pendingOnsetChunks.count
+    }
+
+    public var turnBufferedSampleCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return turnAudioBuffer.sampleCount
+    }
+
+    /// Snapshot of speech-frame acoustic metrics for an in-progress utterance, or `nil` when idle.
+    public var currentUtteranceMetrics: SpeechUtteranceMetrics? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard _isSpeaking else { return nil }
+        return buildUtteranceMetricsLocked()
+    }
+
+    /// Minimum accumulated speech duration (ms) applied to commit vs. clear decisions.
+    public var effectiveMinSpeechMs: Int {
+        speechDetector != nil ? configuration.neuralMinSpeechMs : configuration.minSpeechMs
+    }
+
+    /// Consecutive speech frames required to declare onset.
+    public var effectiveMinOnsetFrames: Int {
+        speechDetector != nil ? configuration.neuralMinOnsetFrames : configuration.minOnsetFrames
+    }
+
+    /// Current effective onset RMS threshold factoring in the slowly tracked ambient noise floor.
+    public var effectiveOnsetThreshold: Double {
+        lock.lock()
+        defer { lock.unlock() }
+        return effectiveOnsetThresholdLocked()
+    }
+
+    public init(
+        configuration: Configuration = .default,
+        predictor: (any AcousticTurnPredictor)? = nil,
+        speechDetector: (any SpeechActivityDetector)? = nil
+    ) {
+        self.configuration = configuration
+        self.predictor = predictor
+        self.speechDetector = speechDetector
+        self.turnAudioBuffer = TurnAudioRingBuffer(capacity: SmartTurnAudioResampler.maxInputSamples24k)
+    }
+
+    /// Converts dBFS (e.g. `-35.0`) to normalized RMS amplitude in `(0, 1]`.
+    public static func dBFSToNormalizedRMS(_ dBFS: Double) -> Double {
+        if dBFS >= 0 { return 1.0 }
+        return pow(10.0, dBFS / 20.0)
+    }
+
+    /// Converts normalized RMS amplitude in `[0, 1]` to dBFS (floored at `-120.0`).
+    public static func normalizedRMSToDBFS(_ rms: Double) -> Double {
+        guard rms > 0 else { return -120.0 }
+        return max(-120.0, 20.0 * log10(rms))
+    }
+
+    /// Computes normalized RMS, peak amplitude, crest factor (`peak / rms`), and dBFS for little-endian mono PCM16 data.
+    public static func computeEnergyMetrics(
+        pcm16Data: Data
+    ) -> (rms: Double, peak: Double, crestFactor: Double, dBFS: Double) {
+        let sampleCount = pcm16Data.count / 2
+        guard sampleCount > 0 else { return (0.0, 0.0, 0.0, -120.0) }
+
+        var sumSquares: Double = 0.0
+        var maxAbs: Double = 0.0
+        pcm16Data.withUnsafeBytes { rawBuffer in
+            guard let bytes = rawBuffer.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            for i in 0..<sampleCount {
+                let lo = UInt16(bytes[i * 2])
+                let hi = UInt16(bytes[i * 2 + 1]) << 8
+                let sample = Int16(bitPattern: lo | hi)
+                let normalized = Double(sample) / 32768.0
+                let absVal = abs(normalized)
+                if absVal > maxAbs {
+                    maxAbs = absVal
+                }
+                sumSquares += normalized * normalized
+            }
+        }
+
+        let rms = sqrt(sumSquares / Double(sampleCount))
+        let crestFactor = rms > 1e-9 ? (maxAbs / rms) : 0.0
+        return (rms, maxAbs, crestFactor, normalizedRMSToDBFS(rms))
+    }
+
+    /// Computes normalized RMS amplitude in `[0, 1]` and dBFS for little-endian mono PCM16 data.
+    public static func computeEnergy(pcm16Data: Data) -> (rms: Double, dBFS: Double) {
+        let metrics = computeEnergyMetrics(pcm16Data: pcm16Data)
+        return (metrics.rms, metrics.dBFS)
+    }
+
+    /// Pure pre-gate decision determining whether a 40ms PCM chunk should invoke CoreML `SpeechActivityDetector.evaluate`.
+    /// - Always returns `true` when already speaking (`isSpeaking == true`) or inside an active onset streak
+    ///   (`hasPendingOnset == true`) so quiet inter-word pauses and trailing-silence endpointing behave identically.
+    /// - When idle (`!isSpeaking && !hasPendingOnset`), skips CoreML inference when `rms < preGateThreshold`.
+    public static func shouldRunNeuralSpeechDetector(
+        rms: Double,
+        isSpeaking: Bool,
+        hasPendingOnset: Bool = false,
+        preGateThreshold: Double = Configuration.defaultSileroRMSPreGateThreshold
+    ) -> Bool {
+        if isSpeaking || hasPendingOnset {
+            return true
+        }
+        guard preGateThreshold > 0.0 else {
+            return true
+        }
+        return rms >= preGateThreshold
+    }
+
+    /// Processes one PCM16 chunk and returns VAD state transitions, audio chunks to stream,
+    /// utterance acoustic metrics, and whether the client should commit or clear the server's input audio buffer.
+    public func process(_ pcmData: Data) -> Decision {
+        lock.lock()
+        defer { lock.unlock() }
+
+        let sampleCount = pcmData.count / 2
+        guard sampleCount > 0 else {
+            return Decision(
+                rms: 0.0,
+                dBFS: -120.0,
+                crestFactor: 0.0,
+                isSpeechFrame: false,
+                isSpeaking: _isSpeaking,
+                didStartSpeech: false,
+                didEndSpeech: false,
+                shouldCommit: false,
+                shouldClearBuffer: false,
+                chunksToSend: []
+            )
+        }
+
+        let (rms, _, crestFactor, dBFS) = Self.computeEnergyMetrics(pcm16Data: pcmData)
+        let chunkDurationMs = (Double(sampleCount) / Double(configuration.sampleRate)) * 1000.0
+        let neuralEval: SpeechActivityEvaluation?
+        let bypassedByRMSPreGate: Bool
+        if let speechDetector {
+            if Self.shouldRunNeuralSpeechDetector(
+                rms: rms,
+                isSpeaking: _isSpeaking,
+                hasPendingOnset: !pendingOnsetChunks.isEmpty,
+                preGateThreshold: configuration.sileroRMSPreGateThreshold
+            ) {
+                neuralDetectorDirty = true
+                neuralEval = speechDetector.evaluate(
+                    pcm24kMono: pcmData,
+                    startThreshold: configuration.sileroStartThreshold,
+                    stopThreshold: configuration.sileroStopThreshold,
+                    isCurrentlySpeaking: _isSpeaking
+                )
+                bypassedByRMSPreGate = false
+            } else {
+                resetNeuralDetectorIfDirtyLocked()
+                neuralEval = nil
+                bypassedByRMSPreGate = true
+                _neuralPreGateBypassCount += 1
+            }
+        } else {
+            neuralEval = nil
+            bypassedByRMSPreGate = false
+        }
+        let speechProbability: Float? = bypassedByRMSPreGate ? 0.0 : neuralEval?.probability
+        let activeMinSpeechMs = (neuralEval != nil || bypassedByRMSPreGate) ? configuration.neuralMinSpeechMs : configuration.minSpeechMs
+        let activeMinOnsetFrames = (neuralEval != nil || bypassedByRMSPreGate) ? configuration.neuralMinOnsetFrames : configuration.minOnsetFrames
+
+        var didStartSpeech = false
+        var didEndSpeech = false
+        var shouldCommit = false
+        var shouldClearBuffer = false
+        var rejectedAsFarField = false
+        var discardedSpeechMs: Double? = nil
+        var minSpeechThresholdMs: Int? = nil
+        var utteranceMetrics: SpeechUtteranceMetrics? = nil
+        var chunksToSend: [Data] = []
+        var smartTurnProbe: SmartTurnProbeResult? = nil
+        let isSpeechFrame: Bool
+
+        if !_isSpeaking {
+            let passesCrest = configuration.maxOnsetCrestFactor <= 0.0 || crestFactor <= configuration.maxOnsetCrestFactor
+            let isQualifiedOnsetFrame: Bool
+            if bypassedByRMSPreGate {
+                isQualifiedOnsetFrame = false
+            } else if let neuralEval {
+                isQualifiedOnsetFrame = neuralEval.isSpeech
+            } else {
+                let onsetThreshold = effectiveOnsetThresholdLocked()
+                let passesEnergy = rms >= onsetThreshold && rms > 0.0
+                isQualifiedOnsetFrame = passesEnergy && passesCrest
+            }
+            isSpeechFrame = isQualifiedOnsetFrame
+
+            if isQualifiedOnsetFrame {
+                pendingOnsetChunks.append(pcmData)
+                pendingOnsetFrameRMS.append(rms)
+                pendingOnsetDurationMs += chunkDurationMs
+
+                if pendingOnsetChunks.count < activeMinOnsetFrames {
+                    return Decision(
+                        rms: rms,
+                        dBFS: dBFS,
+                        crestFactor: crestFactor,
+                        isSpeechFrame: true,
+                        isSpeaking: false,
+                        didStartSpeech: false,
+                        didEndSpeech: false,
+                        shouldCommit: false,
+                        shouldClearBuffer: false,
+                        chunksToSend: [],
+                        speechProbability: speechProbability
+                    )
+                }
+
+                _isSpeaking = true
+                didStartSpeech = true
+                _speechDurationMs = pendingOnsetDurationMs
+                _trailingSilenceMs = 0
+                _turnDurationMs = pendingOnsetDurationMs
+                utterancePeakRMS = pendingOnsetFrameRMS.max() ?? 0.0
+                utteranceRMSSum = pendingOnsetFrameRMS.reduce(0.0, +)
+                utteranceSpeechFrameCount = pendingOnsetFrameRMS.count
+                nextSmartTurnProbeSilenceMs = Double(configuration.smartTurnProbeSilenceMs)
+
+                chunksToSend.reserveCapacity(preRollBuffer.count + pendingOnsetChunks.count)
+                chunksToSend.append(contentsOf: preRollBuffer)
+                chunksToSend.append(contentsOf: pendingOnsetChunks)
+                if predictor != nil {
+                    turnAudioBuffer.reset()
+                    for preRollChunk in preRollBuffer {
+                        turnAudioBuffer.append(pcm16Data: preRollChunk)
+                    }
+                    for onsetChunk in pendingOnsetChunks {
+                        turnAudioBuffer.append(pcm16Data: onsetChunk)
+                    }
+                }
+                preRollBuffer.removeAll(keepingCapacity: true)
+                pendingOnsetChunks.removeAll(keepingCapacity: true)
+                pendingOnsetFrameRMS.removeAll(keepingCapacity: true)
+                pendingOnsetDurationMs = 0
+            } else {
+                // Transient impulse or sub-threshold frame: discard any tentative onset frames
+                // back into pre-roll so single-frame keyboard clicks never trigger `didStartSpeech`.
+                if !pendingOnsetChunks.isEmpty {
+                    for pending in pendingOnsetChunks {
+                        appendPreRollLocked(pending)
+                    }
+                    pendingOnsetChunks.removeAll(keepingCapacity: true)
+                    pendingOnsetFrameRMS.removeAll(keepingCapacity: true)
+                    pendingOnsetDurationMs = 0
+                }
+                appendPreRollLocked(pcmData)
+                if passesCrest {
+                    updateNoiseFloorLocked(with: rms)
+                }
+                return Decision(
+                    rms: rms,
+                    dBFS: dBFS,
+                    crestFactor: crestFactor,
+                    isSpeechFrame: false,
+                    isSpeaking: false,
+                    didStartSpeech: false,
+                    didEndSpeech: false,
+                    shouldCommit: false,
+                    shouldClearBuffer: false,
+                    chunksToSend: [],
+                    speechProbability: speechProbability
+                )
+            }
+        } else {
+            if let neuralEval {
+                isSpeechFrame = neuralEval.isSpeech
+            } else {
+                isSpeechFrame = rms >= configuration.effectiveStopRMS && rms > 0.0
+            }
+            _turnDurationMs += chunkDurationMs
+            if isSpeechFrame {
+                _speechDurationMs += chunkDurationMs
+                _trailingSilenceMs = 0
+                utterancePeakRMS = max(utterancePeakRMS, rms)
+                utteranceRMSSum += rms
+                utteranceSpeechFrameCount += 1
+                nextSmartTurnProbeSilenceMs = Double(configuration.smartTurnProbeSilenceMs)
+            } else {
+                _trailingSilenceMs += chunkDurationMs
+            }
+            chunksToSend.append(pcmData)
+            if predictor != nil {
+                turnAudioBuffer.append(pcm16Data: pcmData)
+            }
+        }
+
+        let epsilon = 1e-6
+        let maxTurnMs = configuration.maxTurnSeconds * 1000.0
+        let hitMaxTurnLimit = _turnDurationMs + epsilon >= maxTurnMs
+        var measuredEndpointLatencyMs: Double? = nil
+
+        func finalizeEndingUtterance(endpointLatency: Double) {
+            let metrics = buildUtteranceMetricsLocked()
+            utteranceMetrics = metrics
+            didEndSpeech = true
+            measuredEndpointLatencyMs = endpointLatency
+            if _speechDurationMs < Double(activeMinSpeechMs) {
+                shouldClearBuffer = true
+                discardedSpeechMs = _speechDurationMs
+                minSpeechThresholdMs = activeMinSpeechMs
+                if !isSpeechFrame {
+                    chunksToSend.removeAll()
+                }
+            } else if configuration.minUtterancePeakRMS > 0.0 && metrics.peakRMS < configuration.minUtterancePeakRMS {
+                shouldCommit = false
+                shouldClearBuffer = true
+                rejectedAsFarField = true
+                if !isSpeechFrame {
+                    chunksToSend.removeAll()
+                }
+            } else {
+                shouldCommit = true
+            }
+            resetActiveTurnStateLocked()
+        }
+
+        if let predictor {
+            if hitMaxTurnLimit {
+                finalizeEndingUtterance(endpointLatency: _trailingSilenceMs)
+            } else if !isSpeechFrame {
+                if _speechDurationMs < Double(activeMinSpeechMs) {
+                    if _trailingSilenceMs + epsilon >= Double(configuration.silenceDurationMs) {
+                        finalizeEndingUtterance(endpointLatency: _trailingSilenceMs)
+                    }
+                } else if _trailingSilenceMs + epsilon >= Double(configuration.smartTurnMaxSilenceMs) {
+                    smartTurnProbe = SmartTurnProbeResult(
+                        probability: nil,
+                        inferenceMs: 0.0,
+                        trailingSilenceMs: _trailingSilenceMs,
+                        decision: "max_silence_commit"
+                    )
+                    finalizeEndingUtterance(endpointLatency: _trailingSilenceMs)
+                } else {
+                    let probeTargetMs = nextSmartTurnProbeSilenceMs ?? Double(configuration.smartTurnProbeSilenceMs)
+                    if _trailingSilenceMs + epsilon >= probeTargetMs {
+                        let turnAudio = turnAudioBuffer.snapshot()
+                        if let prediction = predictor.predictEndOfTurnWithTiming(pcm24kMono: turnAudio) {
+                            if prediction.probability >= configuration.smartTurnThreshold {
+                                smartTurnProbe = SmartTurnProbeResult(
+                                    probability: prediction.probability,
+                                    inferenceMs: prediction.inferenceMs,
+                                    trailingSilenceMs: _trailingSilenceMs,
+                                    decision: "commit"
+                                )
+                                finalizeEndingUtterance(endpointLatency: _trailingSilenceMs + prediction.inferenceMs)
+                            } else {
+                                smartTurnProbe = SmartTurnProbeResult(
+                                    probability: prediction.probability,
+                                    inferenceMs: prediction.inferenceMs,
+                                    trailingSilenceMs: _trailingSilenceMs,
+                                    decision: "hold"
+                                )
+                                nextSmartTurnProbeSilenceMs = _trailingSilenceMs + Double(configuration.smartTurnRecheckIntervalMs)
+                            }
+                        } else {
+                            let hitFallbackSilence = _trailingSilenceMs + epsilon >= Double(configuration.silenceDurationMs)
+                            smartTurnProbe = SmartTurnProbeResult(
+                                probability: nil,
+                                inferenceMs: 0.0,
+                                trailingSilenceMs: _trailingSilenceMs,
+                                decision: hitFallbackSilence ? "fallback_commit" : "fallback_hold"
+                            )
+                            if hitFallbackSilence {
+                                finalizeEndingUtterance(endpointLatency: _trailingSilenceMs)
+                            } else {
+                                nextSmartTurnProbeSilenceMs = _trailingSilenceMs + Double(configuration.smartTurnRecheckIntervalMs)
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            let hitSilenceLimit = !isSpeechFrame && _trailingSilenceMs >= Double(configuration.silenceDurationMs)
+            if hitSilenceLimit || hitMaxTurnLimit {
+                finalizeEndingUtterance(endpointLatency: _trailingSilenceMs)
+            }
+        }
+
+        return Decision(
+            rms: rms,
+            dBFS: dBFS,
+            crestFactor: crestFactor,
+            isSpeechFrame: isSpeechFrame,
+            isSpeaking: _isSpeaking,
+            didStartSpeech: didStartSpeech,
+            didEndSpeech: didEndSpeech,
+            shouldCommit: shouldCommit,
+            shouldClearBuffer: shouldClearBuffer,
+            chunksToSend: chunksToSend,
+            smartTurnProbe: smartTurnProbe,
+            endpointLatencyMs: measuredEndpointLatencyMs,
+            speechProbability: speechProbability,
+            discardedSpeechMs: discardedSpeechMs,
+            minSpeechThresholdMs: minSpeechThresholdMs,
+            utteranceMetrics: utteranceMetrics,
+            rejectedAsFarField: rejectedAsFarField
+        )
+    }
+
+    /// Forces any in-progress utterance to end (for example when the user mutes or stops recording).
+    public func forceEndTurn() -> Decision {
+        lock.lock()
+        defer { lock.unlock() }
+
+        guard _isSpeaking else {
+            pendingOnsetChunks.removeAll(keepingCapacity: true)
+            pendingOnsetFrameRMS.removeAll(keepingCapacity: true)
+            pendingOnsetDurationMs = 0
+            return Decision(
+                rms: 0.0,
+                dBFS: -120.0,
+                crestFactor: 0.0,
+                isSpeechFrame: false,
+                isSpeaking: false,
+                didStartSpeech: false,
+                didEndSpeech: false,
+                shouldCommit: false,
+                shouldClearBuffer: false,
+                chunksToSend: []
+            )
+        }
+
+        let minThresholdMs = effectiveMinSpeechMs
+        let accumulatedSpeechMs = _speechDurationMs
+        let metrics = buildUtteranceMetricsLocked()
+        let measuredMs = _trailingSilenceMs
+        resetActiveTurnStateLocked()
+
+        if accumulatedSpeechMs < Double(minThresholdMs) {
+            return Decision(
+                rms: 0.0,
+                dBFS: -120.0,
+                crestFactor: 0.0,
+                isSpeechFrame: false,
+                isSpeaking: false,
+                didStartSpeech: false,
+                didEndSpeech: true,
+                shouldCommit: false,
+                shouldClearBuffer: true,
+                chunksToSend: [],
+                endpointLatencyMs: measuredMs,
+                discardedSpeechMs: accumulatedSpeechMs,
+                minSpeechThresholdMs: minThresholdMs,
+                utteranceMetrics: metrics,
+                rejectedAsFarField: false
+            )
+        }
+
+        if configuration.minUtterancePeakRMS > 0.0 && metrics.peakRMS < configuration.minUtterancePeakRMS {
+            return Decision(
+                rms: 0.0,
+                dBFS: -120.0,
+                crestFactor: 0.0,
+                isSpeechFrame: false,
+                isSpeaking: false,
+                didStartSpeech: false,
+                didEndSpeech: true,
+                shouldCommit: false,
+                shouldClearBuffer: true,
+                chunksToSend: [],
+                endpointLatencyMs: measuredMs,
+                utteranceMetrics: metrics,
+                rejectedAsFarField: true
+            )
+        }
+
+        return Decision(
+            rms: 0.0,
+            dBFS: -120.0,
+            crestFactor: 0.0,
+            isSpeechFrame: false,
+            isSpeaking: false,
+            didStartSpeech: false,
+            didEndSpeech: true,
+            shouldCommit: true,
+            shouldClearBuffer: false,
+            chunksToSend: [],
+            endpointLatencyMs: measuredMs,
+            utteranceMetrics: metrics,
+            rejectedAsFarField: false
+        )
+    }
+
+    /// Passive observer for `.serverVAD` (`azure_semantic_vad`) while the WebSocket is `.ready`:
+    /// keeps `preRollBuffer` warm and evaluates speech activity via Silero VAD (or energy fallback)
+    /// so the 60 s local idle dormancy timer resets during active speech without gating audio sent to Azure.
+    @discardableResult
+    public func observeStandbyFrame(_ pcmData: Data) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+
+        let sampleCount = pcmData.count / 2
+        guard sampleCount > 0 else { return false }
+
+        appendPreRollLocked(pcmData)
+        let metrics = Self.computeEnergyMetrics(pcm16Data: pcmData)
+        let passesCrest = configuration.maxOnsetCrestFactor <= 0.0 || metrics.crestFactor <= configuration.maxOnsetCrestFactor
+
+        if let speechDetector {
+            if !Self.shouldRunNeuralSpeechDetector(
+                rms: metrics.rms,
+                isSpeaking: false,
+                hasPendingOnset: false,
+                preGateThreshold: configuration.sileroRMSPreGateThreshold
+            ) {
+                resetNeuralDetectorIfDirtyLocked()
+                _neuralPreGateBypassCount += 1
+                if passesCrest {
+                    updateNoiseFloorLocked(with: metrics.rms)
+                }
+                return false
+            }
+            neuralDetectorDirty = true
+            if let neuralEval = speechDetector.evaluate(
+                pcm24kMono: pcmData,
+                startThreshold: configuration.sileroStartThreshold,
+                stopThreshold: configuration.sileroStopThreshold,
+                isCurrentlySpeaking: false
+            ) {
+                return neuralEval.isSpeech
+            }
+        }
+
+        let isSpeech = metrics.rms >= effectiveOnsetThresholdLocked() && metrics.rms > 0.0 && passesCrest
+        if !isSpeech && passesCrest {
+            updateNoiseFloorLocked(with: metrics.rms)
+        }
+        return isSpeech
+    }
+
+    /// Dormant wake-up gate for `.serverVAD` (`azure_semantic_vad`) mode:
+    /// evaluates the frame via Silero VAD CoreML (falling back to energy + crest factor).
+    /// - On silence / non-speech: rolls `pcmData` into `preRollBuffer` and returns `nil` (stay dormant).
+    /// - On speech onset: drains `preRollBuffer + [pcmData]` in chronological order for zero-clipping wake-up.
+    public func evaluateDormantWakeFrame(_ pcmData: Data) -> [Data]? {
+        lock.lock()
+        defer { lock.unlock() }
+
+        let sampleCount = pcmData.count / 2
+        guard sampleCount > 0 else { return nil }
+
+        let metrics = Self.computeEnergyMetrics(pcm16Data: pcmData)
+        let passesCrest = configuration.maxOnsetCrestFactor <= 0.0 || metrics.crestFactor <= configuration.maxOnsetCrestFactor
+
+        let isSpeech: Bool
+        if let speechDetector {
+            if !Self.shouldRunNeuralSpeechDetector(
+                rms: metrics.rms,
+                isSpeaking: false,
+                hasPendingOnset: false,
+                preGateThreshold: configuration.sileroRMSPreGateThreshold
+            ) {
+                resetNeuralDetectorIfDirtyLocked()
+                _neuralPreGateBypassCount += 1
+                if passesCrest {
+                    updateNoiseFloorLocked(with: metrics.rms)
+                }
+                appendPreRollLocked(pcmData)
+                return nil
+            }
+            neuralDetectorDirty = true
+            if let neuralEval = speechDetector.evaluate(
+                pcm24kMono: pcmData,
+                startThreshold: configuration.sileroStartThreshold,
+                stopThreshold: configuration.sileroStopThreshold,
+                isCurrentlySpeaking: false
+            ) {
+                isSpeech = neuralEval.isSpeech
+            } else {
+                isSpeech = metrics.rms >= effectiveOnsetThresholdLocked() && metrics.rms > 0.0 && passesCrest
+                if !isSpeech && passesCrest {
+                    updateNoiseFloorLocked(with: metrics.rms)
+                }
+            }
+        } else {
+            isSpeech = metrics.rms >= effectiveOnsetThresholdLocked() && metrics.rms > 0.0 && passesCrest
+            if !isSpeech && passesCrest {
+                updateNoiseFloorLocked(with: metrics.rms)
+            }
+        }
+
+        guard isSpeech else {
+            appendPreRollLocked(pcmData)
+            return nil
+        }
+
+        var wakeChunks: [Data] = []
+        wakeChunks.reserveCapacity(preRollBuffer.count + 1)
+        wakeChunks.append(contentsOf: preRollBuffer)
+        wakeChunks.append(pcmData)
+        preRollBuffer.removeAll(keepingCapacity: true)
+        return wakeChunks
+    }
+
+    /// Clears all speaking state, timers, turn audio buffer, noise floor, neural state, and pre-roll frames.
+    public func reset() {
+        lock.lock()
+        defer { lock.unlock() }
+        resetActiveTurnStateLocked()
+        _noiseFloorRMS = 0
+        _neuralPreGateBypassCount = 0
+        neuralDetectorDirty = false
+        preRollBuffer.removeAll(keepingCapacity: false)
+        speechDetector?.reset()
+    }
+
+    private func effectiveOnsetThresholdLocked() -> Double {
+        let staticThreshold = configuration.effectiveStartRMS
+        guard configuration.noiseFloorMultiplier > 0 else { return staticThreshold }
+        return max(staticThreshold, _noiseFloorRMS * configuration.noiseFloorMultiplier)
+    }
+
+    private func buildUtteranceMetricsLocked() -> SpeechUtteranceMetrics {
+        let meanRMS = utteranceSpeechFrameCount > 0
+            ? (utteranceRMSSum / Double(utteranceSpeechFrameCount))
+            : 0.0
+        return SpeechUtteranceMetrics(
+            peakRMS: utterancePeakRMS,
+            meanRMS: meanRMS,
+            speechDurationMs: _speechDurationMs,
+            frameCount: utteranceSpeechFrameCount
+        )
+    }
+
+    private func resetNeuralDetectorIfDirtyLocked() {
+        guard neuralDetectorDirty else { return }
+        speechDetector?.reset()
+        neuralDetectorDirty = false
+    }
+
+    private func resetActiveTurnStateLocked() {
+        _isSpeaking = false
+        _speechDurationMs = 0
+        _trailingSilenceMs = 0
+        _turnDurationMs = 0
+        utterancePeakRMS = 0
+        utteranceRMSSum = 0
+        utteranceSpeechFrameCount = 0
+        pendingOnsetChunks.removeAll(keepingCapacity: true)
+        pendingOnsetFrameRMS.removeAll(keepingCapacity: true)
+        pendingOnsetDurationMs = 0
+        nextSmartTurnProbeSilenceMs = nil
+        turnAudioBuffer.reset()
+    }
+
+    private func updateNoiseFloorLocked(with rms: Double) {
+        let cap = max(configuration.effectiveStartRMS * 1.5, 0.04)
+        let sample = min(max(0.0, rms), cap)
+        let alpha = sample < _noiseFloorRMS ? 0.25 : 0.06
+        _noiseFloorRMS = _noiseFloorRMS + (sample - _noiseFloorRMS) * alpha
+    }
+
+    private func appendPreRollLocked(_ chunk: Data) {
+        guard configuration.preRollChunks > 0 else { return }
+        preRollBuffer.append(chunk)
+        while preRollBuffer.count > configuration.preRollChunks {
+            preRollBuffer.removeFirst()
+        }
+    }
+}
+
+/// Source-compatible alias preserving all existing `ClientEnergyVAD` callers and tests.
+public typealias ClientEnergyVAD = HybridVoiceActivityDetector
