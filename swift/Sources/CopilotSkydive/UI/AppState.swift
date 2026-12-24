@@ -31,22 +31,6 @@ public enum AgentPhase: String, Sendable {
     case muted
 }
 
-public struct PinnedCard: Identifiable, Equatable, Sendable {
-    public let id: UUID
-    public var title: String
-    public var body: String
-    public var badge: String
-    public let createdAt: Date
-
-    public init(id: UUID = UUID(), title: String, body: String, badge: String = "INSIGHT", createdAt: Date = Date()) {
-        self.id = id
-        self.title = title
-        self.body = body
-        self.badge = badge
-        self.createdAt = createdAt
-    }
-}
-
 public struct ScreenHighlight: Identifiable, Equatable, Sendable {
     public let id: UUID
     /// Global top-left screen coordinates (CoreGraphics coordinate system).
@@ -804,335 +788,6 @@ public struct ShapeStaggerScheduler: Sendable {
     }
 }
 
-/// Transient visual marquee state rendered around a shape group during `scale_shapes` / `move_shapes`.
-public struct ShapeTransformMarquee: Identifiable, Equatable, Sendable {
-    public let id: UUID
-    public let oldBounds: CGRect
-    public let newBounds: CGRect
-    public let factor: CGFloat
-    /// When non-nil, only shapes whose `id` is in this set animate with the transform; `nil` applies to all shapes.
-    public let targetShapeIDs: Set<UUID>?
-    public let createdAt: Date
-
-    public init(
-        id: UUID = UUID(),
-        oldBounds: CGRect,
-        newBounds: CGRect,
-        factor: CGFloat,
-        targetShapeIDs: Set<UUID>? = nil,
-        createdAt: Date = Date()
-    ) {
-        self.id = id
-        self.oldBounds = oldBounds
-        self.newBounds = newBounds
-        self.factor = factor
-        self.targetShapeIDs = targetShapeIDs
-        self.createdAt = createdAt
-    }
-}
-
-/// Output of a pure group-scaling transformation over drawn canvas shapes.
-public struct ShapeScaleResult: Equatable, Sendable {
-    public let shapes: [DrawnShape]
-    public let oldBounds: CGRect
-    public let newBounds: CGRect
-    public let requestedFactor: Double
-    public let appliedFactor: CGFloat
-
-    public init(
-        shapes: [DrawnShape],
-        oldBounds: CGRect,
-        newBounds: CGRect,
-        requestedFactor: Double,
-        appliedFactor: CGFloat
-    ) {
-        self.shapes = shapes
-        self.oldBounds = oldBounds
-        self.newBounds = newBounds
-        self.requestedFactor = requestedFactor
-        self.appliedFactor = appliedFactor
-    }
-}
-
-/// Scales and optionally translates all currently drawn canvas shapes uniformly around their combined center,
-/// clamping geometry cleanly within `[0.02, 0.98]` of the active display bounds.
-public enum ShapeGroupScaler {
-    public static let minFactor: Double = 0.25
-    public static let maxFactor: Double = 4.0
-    public static let safeInsetFraction: Double = 0.02
-
-    public static func scale(
-        shapes: [DrawnShape],
-        factor rawFactor: Double,
-        dx: Double = 0.0,
-        dy: Double = 0.0,
-        geometry: DisplayGeometry
-    ) -> ShapeScaleResult? {
-        guard !shapes.isEmpty else { return nil }
-        let clampedFactor = min(maxFactor, max(minFactor, rawFactor))
-
-        var oldBounds = shapes[0].screenBounds
-        for shape in shapes.dropFirst() {
-            oldBounds = oldBounds.union(shape.screenBounds)
-        }
-
-        let screenW = max(1.0, geometry.screenWidth)
-        let screenH = max(1.0, geometry.screenHeight)
-        let safeMinX = geometry.originX + safeInsetFraction * screenW
-        let safeMaxX = geometry.originX + (1.0 - safeInsetFraction) * screenW
-        let safeMinY = geometry.originY + safeInsetFraction * screenH
-        let safeMaxY = geometry.originY + (1.0 - safeInsetFraction) * screenH
-        let safeWidth = max(16.0, safeMaxX - safeMinX)
-        let safeHeight = max(16.0, safeMaxY - safeMinY)
-
-        // Cap effective scale so the scaled group still fits inside the safe screen box without squashing proportions.
-        // Preserve exact 1.0 factor for pure translations so existing geometry/lineWidth never distort.
-        let isPureTranslation = abs(clampedFactor - 1.0) < 1e-9
-        var effectiveFactor = clampedFactor
-        if !isPureTranslation {
-            if oldBounds.width > 1.0 && Double(oldBounds.width) * effectiveFactor > safeWidth {
-                effectiveFactor = min(effectiveFactor, safeWidth / Double(oldBounds.width))
-            }
-            if oldBounds.height > 1.0 && Double(oldBounds.height) * effectiveFactor > safeHeight {
-                effectiveFactor = min(effectiveFactor, safeHeight / Double(oldBounds.height))
-            }
-            effectiveFactor = max(minFactor, effectiveFactor)
-        }
-
-        let rawShiftX = abs(dx) <= 1.5 ? dx * screenW : dx
-        let rawShiftY = abs(dy) <= 1.5 ? dy * screenH : dy
-
-        let oldCenter = CGPoint(x: oldBounds.midX, y: oldBounds.midY)
-        let scaledHalfW = Double(oldBounds.width) * effectiveFactor * 0.5
-        let scaledHalfH = Double(oldBounds.height) * effectiveFactor * 0.5
-        let targetCenterX = min(
-            max(Double(oldCenter.x) + rawShiftX, safeMinX + scaledHalfW),
-            safeMaxX - scaledHalfW
-        )
-        let targetCenterY = min(
-            max(Double(oldCenter.y) + rawShiftY, safeMinY + scaledHalfH),
-            safeMaxY - scaledHalfH
-        )
-        let targetCenter = CGPoint(x: targetCenterX, y: targetCenterY)
-        let f = CGFloat(effectiveFactor)
-
-        func transformPoint(_ pt: CGPoint) -> CGPoint {
-            let nx = Double(targetCenter.x + (pt.x - oldCenter.x) * f)
-            let ny = Double(targetCenter.y + (pt.y - oldCenter.y) * f)
-            return CGPoint(
-                x: min(safeMaxX, max(safeMinX, nx)),
-                y: min(safeMaxY, max(safeMinY, ny))
-            )
-        }
-
-        let lineWidthScale: CGFloat = isPureTranslation ? 1.0 : CGFloat(min(1.8, max(0.65, sqrt(effectiveFactor))))
-        let scaledShapes: [DrawnShape] = shapes.map { shape in
-            let newLineWidth = isPureTranslation ? shape.lineWidth : min(24.0, max(1.5, shape.lineWidth * lineWidthScale))
-            switch shape.kind {
-            case .circle:
-                let origCenter = shape.center ?? CGPoint(x: shape.screenBounds.midX, y: shape.screenBounds.midY)
-                let origRadius = shape.radius ?? (shape.screenBounds.width * 0.5)
-                let proposedRadius = max(6.0, origRadius * f)
-                let maxSafeRadius = CGFloat(min(safeWidth, safeHeight) * 0.5)
-                let newRadius = isPureTranslation ? origRadius : min(maxSafeRadius, proposedRadius)
-                let rawCenter = CGPoint(
-                    x: targetCenter.x + (origCenter.x - oldCenter.x) * f,
-                    y: targetCenter.y + (origCenter.y - oldCenter.y) * f
-                )
-                let clampedCenter = CGPoint(
-                    x: min(safeMaxX - Double(newRadius), max(safeMinX + Double(newRadius), Double(rawCenter.x))),
-                    y: min(safeMaxY - Double(newRadius), max(safeMinY + Double(newRadius), Double(rawCenter.y)))
-                )
-                let bounds = CGRect(
-                    x: clampedCenter.x - newRadius,
-                    y: clampedCenter.y - newRadius,
-                    width: newRadius * 2.0,
-                    height: newRadius * 2.0
-                )
-                return DrawnShape(
-                    id: shape.id,
-                    kind: .circle,
-                    color: shape.color,
-                    fillColor: shape.fillColor,
-                    hasStroke: shape.hasStroke,
-                    lineWidth: newLineWidth,
-                    fillOpacity: shape.fillOpacity,
-                    center: clampedCenter,
-                    radius: newRadius,
-                    rect: bounds,
-                    label: shape.label,
-                    group: shape.group,
-                    shapeID: shape.shapeID,
-                    canvasID: shape.canvasID,
-                    attachedAppPID: shape.attachedAppPID,
-                    durationSeconds: shape.durationSeconds,
-                    animationDelay: 0.0,
-                    createdAt: shape.createdAt,
-                    displayID: shape.displayID
-                )
-
-            case .arc:
-                let origCenter = shape.center ?? CGPoint(x: shape.screenBounds.midX, y: shape.screenBounds.midY)
-                let origRadius = shape.radius ?? max(12.0, shape.screenBounds.width * 0.5)
-                let proposedRadius = max(6.0, origRadius * f)
-                let maxSafeRadius = CGFloat(min(safeWidth, safeHeight) * 0.5)
-                let newRadius = isPureTranslation ? origRadius : min(maxSafeRadius, proposedRadius)
-                let newCenter = transformPoint(origCenter)
-                let bounds = CGRect(
-                    x: newCenter.x - newRadius,
-                    y: newCenter.y - newRadius,
-                    width: newRadius * 2.0,
-                    height: newRadius * 2.0
-                )
-                return DrawnShape(
-                    id: shape.id,
-                    kind: .arc,
-                    color: shape.color,
-                    fillColor: shape.fillColor,
-                    hasStroke: shape.hasStroke,
-                    lineWidth: newLineWidth,
-                    fillOpacity: 0.0,
-                    center: newCenter,
-                    radius: newRadius,
-                    rect: bounds,
-                    startAngle: shape.startAngle,
-                    endAngle: shape.endAngle,
-                    label: shape.label,
-                    group: shape.group,
-                    shapeID: shape.shapeID,
-                    canvasID: shape.canvasID,
-                    attachedAppPID: shape.attachedAppPID,
-                    durationSeconds: shape.durationSeconds,
-                    animationDelay: 0.0,
-                    createdAt: shape.createdAt,
-                    displayID: shape.displayID
-                )
-
-            case .rect:
-                let r = shape.rect ?? shape.screenBounds
-                let p1 = transformPoint(CGPoint(x: r.minX, y: r.minY))
-                let p2 = transformPoint(CGPoint(x: r.maxX, y: r.maxY))
-                let newRect = CGRect(
-                    x: min(p1.x, p2.x),
-                    y: min(p1.y, p2.y),
-                    width: max(8.0, abs(p2.x - p1.x)),
-                    height: max(8.0, abs(p2.y - p1.y))
-                )
-                return DrawnShape(
-                    id: shape.id,
-                    kind: .rect,
-                    color: shape.color,
-                    fillColor: shape.fillColor,
-                    hasStroke: shape.hasStroke,
-                    lineWidth: newLineWidth,
-                    fillOpacity: shape.fillOpacity,
-                    center: CGPoint(x: newRect.midX, y: newRect.midY),
-                    rect: newRect,
-                    label: shape.label,
-                    group: shape.group,
-                    shapeID: shape.shapeID,
-                    canvasID: shape.canvasID,
-                    attachedAppPID: shape.attachedAppPID,
-                    durationSeconds: shape.durationSeconds,
-                    animationDelay: 0.0,
-                    createdAt: shape.createdAt,
-                    displayID: shape.displayID
-                )
-
-            case .line, .arrow:
-                let s = transformPoint(shape.startPoint ?? shape.screenBounds.origin)
-                let e = transformPoint(shape.endPoint ?? CGPoint(x: shape.screenBounds.maxX, y: shape.screenBounds.maxY))
-                let bounds = CGRect(
-                    x: min(s.x, e.x),
-                    y: min(s.y, e.y),
-                    width: max(2.0, abs(e.x - s.x)),
-                    height: max(2.0, abs(e.y - s.y))
-                )
-                return DrawnShape(
-                    id: shape.id,
-                    kind: shape.kind,
-                    color: shape.color,
-                    fillColor: shape.fillColor,
-                    hasStroke: shape.hasStroke,
-                    lineWidth: newLineWidth,
-                    fillOpacity: shape.fillOpacity,
-                    center: CGPoint(x: (s.x + e.x) * 0.5, y: (s.y + e.y) * 0.5),
-                    rect: bounds,
-                    startPoint: s,
-                    endPoint: e,
-                    label: shape.label,
-                    group: shape.group,
-                    shapeID: shape.shapeID,
-                    canvasID: shape.canvasID,
-                    attachedAppPID: shape.attachedAppPID,
-                    durationSeconds: shape.durationSeconds,
-                    animationDelay: 0.0,
-                    createdAt: shape.createdAt,
-                    displayID: shape.displayID
-                )
-
-            case .polyline, .pen:
-                let transformed = (shape.points ?? []).map(transformPoint)
-                let first = transformed.first ?? targetCenter
-                var minX = first.x
-                var maxX = first.x
-                var minY = first.y
-                var maxY = first.y
-                for pt in transformed.dropFirst() {
-                    minX = min(minX, pt.x)
-                    maxX = max(maxX, pt.x)
-                    minY = min(minY, pt.y)
-                    maxY = max(maxY, pt.y)
-                }
-                let bounds = CGRect(
-                    x: minX,
-                    y: minY,
-                    width: max(2.0, maxX - minX),
-                    height: max(2.0, maxY - minY)
-                )
-                return DrawnShape(
-                    id: shape.id,
-                    kind: shape.kind,
-                    color: shape.color,
-                    fillColor: shape.fillColor,
-                    hasStroke: shape.hasStroke,
-                    lineWidth: newLineWidth,
-                    fillOpacity: shape.fillOpacity,
-                    center: CGPoint(x: bounds.midX, y: bounds.midY),
-                    rect: bounds,
-                    startPoint: transformed.first,
-                    endPoint: transformed.last,
-                    points: transformed,
-                    closed: shape.closed,
-                    smooth: shape.smooth,
-                    label: shape.label,
-                    group: shape.group,
-                    shapeID: shape.shapeID,
-                    canvasID: shape.canvasID,
-                    attachedAppPID: shape.attachedAppPID,
-                    durationSeconds: shape.durationSeconds,
-                    animationDelay: 0.0,
-                    createdAt: shape.createdAt,
-                    displayID: shape.displayID
-                )
-            }
-        }
-
-        var newBounds = scaledShapes[0].screenBounds
-        for shape in scaledShapes.dropFirst() {
-            newBounds = newBounds.union(shape.screenBounds)
-        }
-
-        return ShapeScaleResult(
-            shapes: scaledShapes,
-            oldBounds: oldBounds,
-            newBounds: newBounds,
-            requestedFactor: clampedFactor,
-            appliedFactor: f
-        )
-    }
-}
-
 /// Pure style resolver for the floating answer pill (`say` style flags and `style_answer` command).
 public enum AnswerStyleResolver {
     public static let defaultFontSize: CGFloat = 15.0
@@ -1295,378 +950,6 @@ public enum AnswerStyleResolver {
     }
 }
 
-public enum ShapeCoordinateSpace: String, Sendable {
-    case normalized
-    case image
-    case screen
-}
-
-/// Resolves `draw_shape` tool arguments into a CoreGraphics-coordinate `DrawnShape`
-/// delegating display-space projection to `DisplayCoordinateSpace` (`CoordinateResolver`).
-public enum ShapeGeometryResolver {
-    public static func resolve(
-        args: [String: Any],
-        geometry: DisplayGeometry
-    ) -> Result<DrawnShape, ShapeResolutionError> {
-        guard let rawKind = (args["shape"] as? String) ?? (args["kind"] as? String),
-              let kind = DrawnShapeKind.parse(rawKind) else {
-            return .failure(.invalidShapeKind((args["shape"] as? String) ?? (args["kind"] as? String) ?? ""))
-        }
-
-        let rawKindLower = rawKind.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let strokeColorStr = (args["stroke_color"] as? String) ?? (args["stroke"] as? String)
-        let fillColorStr = args["fill_color"] as? String
-        let baseColorStr = strokeColorStr ?? (args["color"] as? String) ?? fillColorStr
-        let color = DrawnShapeColor.parse(baseColorStr)
-        let fillColor: DrawnShapeColor? = fillColorStr.flatMap { raw -> DrawnShapeColor? in
-            let t = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            guard !t.isEmpty, t != "none", t != "off", t != "clear" else { return nil }
-            return DrawnShapeColor.parse(raw)
-        }
-        let defaultPenWidth: Double = {
-            switch rawKindLower {
-            case "pen2": return 2.0
-            case "pen3": return 3.0
-            case "pen4": return 4.5
-            case "pen5": return 6.0
-            case "pen6": return 8.0
-            case "pen7": return 11.0
-            case "pen", "ink", "stroke", "freehand": return 4.5
-            default: return 4.0
-            }
-        }()
-        let lineWidth = CGFloat(min(28.0, max(1.0, number(args["line_width"]) ?? defaultPenWidth)))
-        let hasStroke: Bool = {
-            if let explicit = args["has_stroke"] as? Bool { return explicit }
-            if rawKindLower == "fill" && strokeColorStr == nil { return false }
-            return true
-        }()
-        let closedFlag = (args["closed"] as? Bool) ?? (rawKindLower == "polygon" || rawKindLower == "多边形")
-        let smoothFlag = (args["smooth"] as? Bool) ?? (rawKindLower != "polygon" && rawKindLower != "多边形")
-        let defaultFill: Double = {
-            if rawKindLower == "fill" { return 0.30 }
-            if fillColor != nil { return 0.24 }
-            if kind == .circle || kind == .rect || (kind == .polyline && closedFlag) {
-                return ((args["fill"] as? Bool) == false) ? 0.0 : 0.10
-            }
-            return 0.0
-        }()
-        let fillOpacity = min(0.95, max(0.0, number(args["fill_opacity"]) ?? defaultFill))
-        let label = ((args["label"] as? String) ?? (args["caption"] as? String) ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let groupArg = (args["group"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let group = (groupArg?.isEmpty == false) ? groupArg : nil
-        let shapeIDArg = ((args["shape_id"] as? String) ?? (args["id"] as? String))?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let shapeID = (shapeIDArg?.isEmpty == false) ? shapeIDArg : nil
-        let canvasArg = ((args["canvas"] as? String) ?? (args["canvas_id"] as? String))?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let canvasID = (canvasArg?.isEmpty == false) ? canvasArg : nil
-        let attachedPID: pid_t? = (args["attached_app_pid"] as? NSNumber).map { pid_t($0.int32Value) }
-        let duration = number(args["duration"]).flatMap { $0 > 0 ? min(600.0, $0) : nil }
-
-        let x = number(args["x"]) ?? number(args["center_x"]) ?? number(args["cx"])
-        let y = number(args["y"]) ?? number(args["center_y"]) ?? number(args["cy"])
-        let radiusArg = number(args["radius"]) ?? number(args["r"])
-        let widthArg = number(args["width"]) ?? number(args["w"])
-        let heightArg = number(args["height"]) ?? number(args["h"])
-        let x1 = number(args["x1"]) ?? number(args["from_x"]) ?? number(args["start_x"])
-        let y1 = number(args["y1"]) ?? number(args["from_y"]) ?? number(args["start_y"])
-        let x2 = number(args["x2"]) ?? number(args["to_x"]) ?? number(args["end_x"])
-        let y2 = number(args["y2"]) ?? number(args["to_y"]) ?? number(args["end_y"])
-        let startAngleArg = number(args["start_angle"]) ?? number(args["start"])
-        let endAngleArg = number(args["end_angle"]) ?? number(args["end"])
-        let rawPoints = parseRawPoints(args["points"])
-
-        let allNumeric = [x, y, radiusArg, widthArg, heightArg, x1, y1, x2, y2].compactMap { $0 }
-            + rawPoints.flatMap { [$0.x, $0.y] }
-        let coordSpace = DisplayCoordinateSpace(geometry: geometry)
-        let space = resolveCoordinateSpace(
-            explicit: args["coordinate_space"] as? String,
-            values: allNumeric,
-            hasImageGeometry: geometry.imageWidth > 0 && geometry.imageHeight > 0
-        )
-
-        let screenW = max(1.0, geometry.screenWidth)
-        let screenH = max(1.0, geometry.screenHeight)
-        let minDim = min(screenW, screenH)
-
-        func mapPoint(_ px: Double, _ py: Double) -> CGPoint {
-            switch space {
-            case .normalized:
-                return CoordinateResolver.resolve(CoordinateSpec(x: .normalized(px), y: .normalized(py)), in: coordSpace)
-            case .image:
-                return CoordinateResolver.resolve(CoordinateSpec(x: .pixel(px), y: .pixel(py)), in: coordSpace)
-            case .screen:
-                return CGPoint(x: px, y: py)
-            }
-        }
-
-        func mapSize(_ w: Double, _ h: Double) -> CGSize {
-            switch space {
-            case .normalized: return CGSize(width: w * screenW, height: h * screenH)
-            case .image: return CGSize(width: w * coordSpace.scaleX, height: h * coordSpace.scaleY)
-            case .screen: return CGSize(width: w, height: h)
-            }
-        }
-
-        func mapRadius(_ r: Double) -> CGFloat {
-            let raw: Double = switch space {
-            case .normalized: r * minDim
-            case .image: r * ((coordSpace.scaleX + coordSpace.scaleY) * 0.5)
-            case .screen: r
-            }
-            return CGFloat(min(minDim * 0.48, max(8.0, raw)))
-        }
-
-        let anchor = positionAnchor(args["position"] as? String)
-        let defaultCenter = CoordinateResolver.resolve(CoordinateSpec(x: .normalized(anchor.x), y: .normalized(anchor.y)), in: coordSpace)
-
-        switch kind {
-        case .circle:
-            let center = (x != nil && y != nil) ? mapPoint(x!, y!) : defaultCenter
-            let radius = radiusArg.map(mapRadius) ?? widthArg.map { mapRadius($0 * 0.5) } ?? CGFloat(minDim * 0.16)
-            let bounds = CGRect(x: center.x - radius, y: center.y - radius, width: radius * 2.0, height: radius * 2.0)
-            return .success(DrawnShape(
-                kind: .circle, color: color, fillColor: fillColor, hasStroke: hasStroke,
-                lineWidth: lineWidth, fillOpacity: fillOpacity,
-                center: center, radius: radius, rect: bounds, label: label,
-                group: group, shapeID: shapeID, canvasID: canvasID, attachedAppPID: attachedPID,
-                durationSeconds: duration
-            ))
-
-        case .arc:
-            let center = (x != nil && y != nil) ? mapPoint(x!, y!) : defaultCenter
-            let radius = radiusArg.map(mapRadius) ?? widthArg.map { mapRadius($0 * 0.5) } ?? CGFloat(minDim * 0.14)
-            let startDeg = startAngleArg ?? 0.0
-            let endDeg = endAngleArg ?? 180.0
-            let bounds = CGRect(x: center.x - radius, y: center.y - radius, width: radius * 2.0, height: radius * 2.0)
-            return .success(DrawnShape(
-                kind: .arc, color: color, fillColor: nil, hasStroke: true,
-                lineWidth: lineWidth, fillOpacity: 0.0,
-                center: center, radius: radius, rect: bounds,
-                startAngle: startDeg, endAngle: endDeg,
-                label: label, group: group, shapeID: shapeID, canvasID: canvasID, attachedAppPID: attachedPID,
-                durationSeconds: duration
-            ))
-
-        case .rect:
-            let rect: CGRect
-            if let sx1 = x1, let sy1 = y1, let sx2 = x2, let sy2 = y2 {
-                let p1 = mapPoint(sx1, sy1)
-                let p2 = mapPoint(sx2, sy2)
-                rect = CGRect(x: min(p1.x, p2.x), y: min(p1.y, p2.y), width: max(12.0, abs(p2.x - p1.x)), height: max(12.0, abs(p2.y - p1.y)))
-            } else {
-                let rawSize = (widthArg != nil && heightArg != nil) ? mapSize(widthArg!, heightArg!) : CGSize(width: screenW * 0.30, height: screenH * 0.24)
-                let size = CGSize(width: max(12.0, rawSize.width), height: max(12.0, rawSize.height))
-                if let cx = number(args["center_x"]), let cy = number(args["center_y"]) {
-                    let c = mapPoint(cx, cy)
-                    rect = CGRect(x: c.x - size.width * 0.5, y: c.y - size.height * 0.5, width: size.width, height: size.height)
-                } else if let rx = number(args["x"]), let ry = number(args["y"]) {
-                    rect = CGRect(origin: mapPoint(rx, ry), size: size)
-                } else {
-                    rect = CGRect(x: defaultCenter.x - size.width * 0.5, y: defaultCenter.y - size.height * 0.5, width: size.width, height: size.height)
-                }
-            }
-            return .success(DrawnShape(
-                kind: .rect, color: color, fillColor: fillColor, hasStroke: hasStroke,
-                lineWidth: lineWidth, fillOpacity: fillOpacity,
-                center: CGPoint(x: rect.midX, y: rect.midY), rect: rect, label: label,
-                group: group, shapeID: shapeID, canvasID: canvasID, attachedAppPID: attachedPID,
-                durationSeconds: duration
-            ))
-
-        case .line, .arrow:
-            let start = (x1 != nil && y1 != nil && x2 != nil && y2 != nil) ? mapPoint(x1!, y1!) : CGPoint(x: defaultCenter.x - screenW * 0.14, y: defaultCenter.y)
-            let end = (x1 != nil && y1 != nil && x2 != nil && y2 != nil) ? mapPoint(x2!, y2!) : CGPoint(x: defaultCenter.x + screenW * 0.14, y: defaultCenter.y)
-            let bounds = CGRect(x: min(start.x, end.x), y: min(start.y, end.y), width: max(2.0, abs(end.x - start.x)), height: max(2.0, abs(end.y - start.y)))
-            return .success(DrawnShape(
-                kind: kind, color: color, fillColor: nil, hasStroke: true,
-                lineWidth: lineWidth, fillOpacity: 0.0,
-                center: CGPoint(x: (start.x + end.x) * 0.5, y: (start.y + end.y) * 0.5),
-                rect: bounds, startPoint: start, endPoint: end, label: label,
-                group: group, shapeID: shapeID, canvasID: canvasID, attachedAppPID: attachedPID,
-                durationSeconds: duration
-            ))
-
-        case .polyline, .pen:
-            guard rawPoints.count >= 2 else { return .failure(.invalidPolylinePoints) }
-            let mapped = rawPoints.map { mapPoint($0.x, $0.y) }
-            let xs = mapped.map(\.x), ys = mapped.map(\.y)
-            let bounds = CGRect(
-                x: xs.min() ?? 0, y: ys.min() ?? 0,
-                width: max(2.0, (xs.max() ?? 0) - (xs.min() ?? 0)),
-                height: max(2.0, (ys.max() ?? 0) - (ys.min() ?? 0))
-            )
-            let effectiveFill = (kind == .pen) ? (fillColor != nil ? fillOpacity : (closedFlag ? (number(args["fill_opacity"]) ?? 0.0) : 0.0)) : (closedFlag ? fillOpacity : 0.0)
-            return .success(DrawnShape(
-                kind: kind, color: color, fillColor: fillColor, hasStroke: hasStroke,
-                lineWidth: lineWidth, fillOpacity: effectiveFill,
-                center: CGPoint(x: bounds.midX, y: bounds.midY), rect: bounds,
-                startPoint: mapped.first, endPoint: mapped.last, points: mapped,
-                closed: closedFlag, smooth: kind == .pen ? true : smoothFlag, label: label,
-                group: group, shapeID: shapeID, canvasID: canvasID, attachedAppPID: attachedPID,
-                durationSeconds: duration
-            ))
-        }
-    }
-
-    public static func parseRawPoints(_ raw: Any?) -> [(x: Double, y: Double)] {
-        if let str = raw as? String {
-            // Supports both `;`/`|`-separated pairs ("100,200;150,180") and whitespace-separated pairs ("100,200 150,180").
-            let segments = str.split(whereSeparator: { $0 == ";" || $0 == "|" || $0 == " " || $0 == "\t" || $0 == "\n" || $0 == "\r" })
-            return segments.compactMap { seg in
-                let parts = seg.trimmingCharacters(in: CharacterSet(charactersIn: "()[] \t\n\r")).split(separator: ",")
-                guard parts.count == 2,
-                      let x = Double(parts[0].trimmingCharacters(in: .whitespaces)),
-                      let y = Double(parts[1].trimmingCharacters(in: .whitespaces)),
-                      x.isFinite, y.isFinite else { return nil }
-                return (x, y)
-            }
-        }
-        if let arr = raw as? [Any] {
-            return arr.compactMap { item in
-                if let pair = item as? [Any], pair.count >= 2, let x = number(pair[0]), let y = number(pair[1]), x.isFinite, y.isFinite {
-                    return (x, y)
-                }
-                if let dict = item as? [String: Any], let x = number(dict["x"]), let y = number(dict["y"]), x.isFinite, y.isFinite {
-                    return (x, y)
-                }
-                return nil
-            }
-        }
-        return []
-    }
-
-    public static func mapScreenPoints(rawPoints: [(x: Double, y: Double)], geometry: DisplayGeometry) -> [CGPoint] {
-        let allValues = rawPoints.flatMap { [$0.x, $0.y] }
-        let coordSpace = DisplayCoordinateSpace(geometry: geometry)
-        let space = resolveCoordinateSpace(
-            explicit: nil,
-            values: allValues,
-            hasImageGeometry: geometry.imageWidth > 0 && geometry.imageHeight > 0
-        )
-        return rawPoints.map { pt in
-            switch space {
-            case .normalized:
-                return CoordinateResolver.resolve(CoordinateSpec(x: .normalized(pt.x), y: .normalized(pt.y)), in: coordSpace)
-            case .image:
-                return CoordinateResolver.resolve(CoordinateSpec(x: .pixel(pt.x), y: .pixel(pt.y)), in: coordSpace)
-            case .screen:
-                return CGPoint(x: pt.x, y: pt.y)
-            }
-        }
-    }
-
-    private static func resolveCoordinateSpace(explicit: String?, values: [Double], hasImageGeometry: Bool) -> ShapeCoordinateSpace {
-        switch explicit?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-        case "normalized", "fraction", "relative": return .normalized
-        case "screen", "cg", "points": return .screen
-        case "image", "pixel", "pixels": return .image
-        default: break
-        }
-        if values.isEmpty || values.allSatisfy({ $0 >= 0.0 && $0 <= 1.0 }) { return .normalized }
-        return hasImageGeometry ? .image : .screen
-    }
-
-    private static func positionAnchor(_ raw: String?) -> CGPoint {
-        switch raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-        case "top-left", "top_left", "topleft", "左上": return CGPoint(x: 0.25, y: 0.25)
-        case "top-right", "top_right", "topright", "右上": return CGPoint(x: 0.75, y: 0.25)
-        case "bottom-left", "bottom_left", "bottomleft", "左下": return CGPoint(x: 0.25, y: 0.75)
-        case "bottom-right", "bottom_right", "bottomright", "右下": return CGPoint(x: 0.75, y: 0.75)
-        case "top", "top-center", "顶部": return CGPoint(x: 0.5, y: 0.25)
-        case "bottom", "bottom-center", "底部": return CGPoint(x: 0.5, y: 0.75)
-        case "left", "左侧": return CGPoint(x: 0.25, y: 0.5)
-        case "right", "右侧": return CGPoint(x: 0.75, y: 0.5)
-        default: return CGPoint(x: 0.5, y: 0.5)
-        }
-    }
-
-    private static func number(_ raw: Any?) -> Double? {
-        if let n = raw as? NSNumber { return n.doubleValue }
-        if let s = raw as? String { return Double(s.trimmingCharacters(in: .whitespacesAndNewlines)) }
-        return nil
-    }
-}
-
-public enum ShapeResolutionError: LocalizedError, Equatable {
-    case invalidShapeKind(String)
-    case invalidPolylinePoints
-
-    public var errorDescription: String? {
-        switch self {
-        case .invalidShapeKind(let raw):
-            return "不支持的图形类型：\(raw.isEmpty ? "(empty)" : raw)，请使用 pen / circle / rect / arc / arrow / line / polyline"
-        case .invalidPolylinePoints:
-            return "pen / polyline 至少需要 2 个坐标点（如 400,300 450,260 520,300）"
-        }
-    }
-}
-
-/// Pure geometry helpers for eraser hit-testing and ink cluster bounds.
-public enum InkGeometry {
-    /// Shortest Euclidean distance between point `p` and line segment `(a, b)`.
-    public static func pointToSegmentDistance(_ p: CGPoint, _ a: CGPoint, _ b: CGPoint) -> CGFloat {
-        let vx = b.x - a.x
-        let vy = b.y - a.y
-        let lenSq = vx * vx + vy * vy
-        guard lenSq > 1e-6 else {
-            return hypot(p.x - a.x, p.y - a.y)
-        }
-        let t = max(0, min(1, ((p.x - a.x) * vx + (p.y - a.y) * vy) / lenSq))
-        let projX = a.x + t * vx
-        let projY = a.y + t * vy
-        return hypot(p.x - projX, p.y - projY)
-    }
-
-    private static func orientation(_ a: CGPoint, _ b: CGPoint, _ c: CGPoint) -> CGFloat {
-        (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
-    }
-
-    private static func segmentsIntersect(_ a1: CGPoint, _ a2: CGPoint, _ b1: CGPoint, _ b2: CGPoint) -> Bool {
-        let o1 = orientation(a1, a2, b1)
-        let o2 = orientation(a1, a2, b2)
-        let o3 = orientation(b1, b2, a1)
-        let o4 = orientation(b1, b2, a2)
-        return (o1 * o2 < 0) && (o3 * o4 < 0)
-    }
-
-    /// Shortest Euclidean distance between two line segments `(a1, a2)` and `(b1, b2)`.
-    public static func segmentToSegmentDistance(_ a1: CGPoint, _ a2: CGPoint, _ b1: CGPoint, _ b2: CGPoint) -> CGFloat {
-        if segmentsIntersect(a1, a2, b1, b2) { return 0 }
-        return min(
-            min(pointToSegmentDistance(a1, b1, b2), pointToSegmentDistance(a2, b1, b2)),
-            min(pointToSegmentDistance(b1, a1, a2), pointToSegmentDistance(b2, a1, a2))
-        )
-    }
-
-    /// Returns `true` when polyline `strokePoints` comes within `threshold` of `eraserPoints`.
-    public static func polylinesIntersect(
-        strokePoints: [CGPoint],
-        eraserPoints: [CGPoint],
-        threshold: CGFloat
-    ) -> Bool {
-        guard !strokePoints.isEmpty, !eraserPoints.isEmpty else { return false }
-        let safeThreshold = max(1.0, threshold)
-        if strokePoints.count == 1 && eraserPoints.count == 1 {
-            return hypot(strokePoints[0].x - eraserPoints[0].x, strokePoints[0].y - eraserPoints[0].y) <= safeThreshold
-        }
-        let sCount = max(1, strokePoints.count - 1)
-        let eCount = max(1, eraserPoints.count - 1)
-        for i in 0..<sCount {
-            let s1 = strokePoints[i]
-            let s2 = strokePoints.count > 1 ? strokePoints[i + 1] : s1
-            for j in 0..<eCount {
-                let e1 = eraserPoints[j]
-                let e2 = eraserPoints.count > 1 ? eraserPoints[j + 1] : e1
-                if segmentToSegmentDistance(s1, s2, e1, e2) <= safeThreshold {
-                    return true
-                }
-            }
-        }
-        return false
-    }
-}
-
 public struct ConversationNote: Identifiable, Equatable, Sendable {
     public let id: UUID
     public let timestamp: Date
@@ -1788,11 +1071,10 @@ public final class AppState: ObservableObject {
     @Published public var isDemoMode: Bool = false
 
     @Published public var voiceHotkeyLabel: String = EnvConfig.shared.voiceHotkeyDisplayLabel
-    @Published public var statusText: String = "就绪 · \(EnvConfig.shared.voiceHotkeyDisplayLabel) 唤醒"
-    @Published public var backendLabel: String = "Voice Live"
+    public var statusText: String = "就绪 · \(EnvConfig.shared.voiceHotkeyDisplayLabel) 唤醒"
+    public var backendLabel: String = "Voice Live"
     @Published public var composerText: String = ""
-    @Published public var liveTranscript: String = ""
-    @Published public var lastUserPrompt: String = ""
+    public var liveTranscript: String = ""
     @Published public var streamingAnswer: String = ""
     @Published public var isStreamingAnswer: Bool = false
     /// True when the current `streamingAnswer` came from natural-language prose narration
@@ -1853,27 +1135,22 @@ public final class AppState: ObservableObject {
     }
 
     // Desktop Canvas overlays & window-attachment lifecycle (`windowAtAttachment`)
-    @Published public var pinnedCards: [PinnedCard] = []
     @Published public var highlights: [ScreenHighlight] = []
     @Published public var clickRipples: [ClickRipple] = []
     @Published public var drawnShapes: [DrawnShape] = []
     @Published public var floatingLabels: [FloatingLabel] = []
     @Published public var glassPlatters: [GlassPlatter] = []
     @Published public var floatingCanvases: [FloatingCanvasWindow] = []
-    @Published public var inkBackgroundOn: Bool = false
-    @Published public var inkBackgroundColor: DrawnShapeColor? = nil
+    public var inkBackgroundOn: Bool = false
+    public var inkBackgroundColor: DrawnShapeColor? = nil
     /// Target floating canvas ID when `ink bg on [COLOR]` was invoked while a canvas is active (`nil` = desktop overlay);
     /// tracks per-label `ink text1` pill state (never renders a fullscreen or full-canvas blackout backdrop).
-    @Published public var inkBackgroundCanvasID: String? = nil
-    @Published public var activeShapeMarquee: ShapeTransformMarquee? = nil
+    public var inkBackgroundCanvasID: String? = nil
     /// PID of the currently active external macOS application (drives `windowAtAttachment` auto-hide/restore).
     @Published public var activeExternalAppPID: pid_t? = nil
 
     private var shapeExpiryTasks: [UUID: Task<Void, Never>] = [:]
     private var shapeStaggerScheduler = ShapeStaggerScheduler()
-    private var marqueeDismissTask: Task<Void, Never>? = nil
-    private var copiedShapesClipboard: [DrawnShape] = []
-    private var copyPasteSeq: Int = 0
     private var autoLabelSeq: Int = 0
     private var autoPlatterSeq: Int = 0
     private var autoCanvasSeq: Int = 0
@@ -1912,7 +1189,6 @@ public final class AppState: ObservableObject {
     @Published public var agentCursorTarget: CGPoint = CGPoint(x: 640, y: 400)
     @Published public var agentCursorAngleDegrees: Double = 0.0
     @Published public var agentCursorClickPulse: UInt64 = 0
-    @Published public var agentActionLabel: String? = nil
     @Published public var cursorSpeedPreset: CursorSpeedPreset = CursorSpeedPreset.loadSaved()
 
     // Notes & Permissions
@@ -1965,22 +1241,6 @@ public final class AppState: ObservableObject {
 
     public func refreshPermissions() {
         permissions = Permissions.current()
-    }
-
-    public func pinCard(title: String, body: String, badge: String = "INSIGHT") {
-        let card = PinnedCard(title: title, body: body, badge: badge)
-        if pinnedCards.count >= 4 {
-            pinnedCards.removeFirst()
-        }
-        pinnedCards.append(card)
-    }
-
-    public func removeCard(id: UUID) {
-        pinnedCards.removeAll { $0.id == id }
-    }
-
-    public func clearCards() {
-        pinnedCards.removeAll()
     }
 
     public func addHighlight(screenRect: CGRect, caption: String) {
@@ -2110,162 +1370,6 @@ public final class AppState: ObservableObject {
         }
     }
 
-    /// Erases existing `.pen` strokes intersecting `eraserPoints` within `width` (or `.polyline` strokes if freehand).
-    /// Returns the number of erased strokes.
-    @discardableResult
-    public func erasePenStrokes(
-        alongPath eraserPoints: [CGPoint],
-        width: CGFloat = 24.0,
-        canvasID: String? = nil
-    ) -> Int {
-        guard !eraserPoints.isEmpty else { return 0 }
-        let normalizedCanvas = canvasID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let safeWidth = max(4.0, width)
-        var toRemove = Set<UUID>()
-
-        for shape in drawnShapes {
-            guard shape.kind == .pen else { continue }
-            guard (shape.canvasID?.lowercased() ?? "") == (normalizedCanvas ?? "") else { continue }
-            guard let pts = shape.points, !pts.isEmpty else { continue }
-            let threshold = (safeWidth + shape.lineWidth) * 0.5
-            if InkGeometry.polylinesIntersect(strokePoints: pts, eraserPoints: eraserPoints, threshold: threshold) {
-                toRemove.insert(shape.id)
-            }
-        }
-        removeShapes(ids: toRemove)
-        return toRemove.count
-    }
-
-    /// Copies shapes matching `groupOrID` (or all visible shapes on `canvasID` when nil) into the shape clipboard.
-    @discardableResult
-    public func copyShapes(matching groupOrID: String? = nil, canvasID: String? = nil) -> Int {
-        let normalizedCanvas = canvasID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let pool = drawnShapes.filter {
-            ($0.canvasID?.lowercased() ?? "") == (normalizedCanvas ?? "")
-        }
-        let matched: [DrawnShape]
-        if let raw = groupOrID?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
-            matched = pool.filter { $0.matchesIdentifier(raw) }
-        } else {
-            matched = pool
-        }
-        guard !matched.isEmpty else { return 0 }
-        copiedShapesClipboard = matched
-        return matched.count
-    }
-
-    /// Pastes previously copied shapes centered at `targetPoint` (or offset `(+36, +36)` when `targetPoint == nil`),
-    /// assigning fresh UUIDs and a new group name, briefly showing the dashed selection marquee.
-    @discardableResult
-    public func pasteShapes(
-        at targetPoint: CGPoint? = nil,
-        targetGroup: String? = nil,
-        canvasID: String? = nil,
-        displayGeometry: DisplayGeometry? = nil,
-        attachedAppPID: pid_t? = nil
-    ) -> [DrawnShape] {
-        guard !copiedShapesClipboard.isEmpty else { return [] }
-        copyPasteSeq += 1
-        let geometry = displayGeometry ?? Self.fallbackDisplayGeometry()
-
-        var oldBounds = copiedShapesClipboard[0].screenBounds
-        for shape in copiedShapesClipboard.dropFirst() {
-            oldBounds = oldBounds.union(shape.screenBounds)
-        }
-        let dx: Double
-        let dy: Double
-        if let pt = targetPoint {
-            dx = Double(pt.x - oldBounds.midX)
-            dy = Double(pt.y - oldBounds.midY)
-        } else {
-            dx = 36.0
-            dy = 36.0
-        }
-
-        guard let transformed = ShapeGroupScaler.scale(
-            shapes: copiedShapesClipboard,
-            factor: 1.0,
-            dx: dx,
-            dy: dy,
-            geometry: geometry
-        ) else {
-            return []
-        }
-
-        let explicitGroup = targetGroup?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let baseGroupName = copiedShapesClipboard.first?.group ?? "selection"
-        let resolvedGroup = (explicitGroup?.isEmpty == false) ? explicitGroup : "\(baseGroupName)_copy\(copyPasteSeq)"
-        let resolvedCanvas = canvasID?.trimmingCharacters(in: .whitespacesAndNewlines)
-
-        var pasted: [DrawnShape] = []
-        pasted.reserveCapacity(transformed.shapes.count)
-        for item in transformed.shapes {
-            let newCopy = DrawnShape(
-                id: UUID(),
-                kind: item.kind,
-                color: item.color,
-                fillColor: item.fillColor,
-                hasStroke: item.hasStroke,
-                lineWidth: item.lineWidth,
-                fillOpacity: item.fillOpacity,
-                center: item.center,
-                radius: item.radius,
-                rect: item.rect,
-                startPoint: item.startPoint,
-                endPoint: item.endPoint,
-                points: item.points,
-                startAngle: item.startAngle,
-                endAngle: item.endAngle,
-                closed: item.closed,
-                smooth: item.smooth,
-                label: item.label,
-                group: resolvedGroup,
-                shapeID: nil,
-                canvasID: (resolvedCanvas?.isEmpty == false) ? resolvedCanvas : item.canvasID,
-                attachedAppPID: attachedAppPID ?? item.attachedAppPID,
-                durationSeconds: item.durationSeconds,
-                animationDelay: 0.0,
-                createdAt: Date(),
-                displayID: item.displayID
-            )
-            addShape(newCopy)
-            pasted.append(newCopy)
-        }
-
-        let affectedIDs = Set(pasted.map(\.id))
-        showSelectionMarquee(
-            oldBounds: transformed.oldBounds,
-            newBounds: transformed.newBounds,
-            factor: 1.0,
-            targetShapeIDs: affectedIDs
-        )
-        return pasted
-    }
-
-    private func showSelectionMarquee(
-        oldBounds: CGRect,
-        newBounds: CGRect,
-        factor: CGFloat,
-        targetShapeIDs: Set<UUID>
-    ) {
-        let marquee = ShapeTransformMarquee(
-            oldBounds: oldBounds,
-            newBounds: newBounds,
-            factor: factor,
-            targetShapeIDs: targetShapeIDs
-        )
-        activeShapeMarquee = marquee
-        marqueeDismissTask?.cancel()
-        let marqueeID = marquee.id
-        marqueeDismissTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 450_000_000)
-            guard !Task.isCancelled else { return }
-            if self?.activeShapeMarquee?.id == marqueeID {
-                self?.activeShapeMarquee = nil
-            }
-        }
-    }
-
     /// B9: Upserts a live-streaming polyline shape by stable `id` so tokens grow the stroke smoothly in place.
     public func upsertStreamingShape(id: UUID, shape: DrawnShape) {
         let anchored = shape.withID(id, animationDelay: 0.0)
@@ -2339,88 +1443,6 @@ public final class AppState: ObservableObject {
         let clampedX = min(0.98, max(0.02, resolvedX.isFinite ? resolvedX : 0.5))
         let clampedY = min(0.96, max(0.02, resolvedY.isFinite ? resolvedY : 0.25))
         return (clampedX, clampedY)
-    }
-
-    private static func fallbackDisplayGeometry() -> DisplayGeometry {
-        let cgBounds = CGDisplayBounds(CGMainDisplayID())
-        let bounds = (cgBounds.width > 0 && cgBounds.height > 0)
-            ? cgBounds
-            : CGRect(origin: .zero, size: defaultLabelReferenceSize)
-        return DisplayGeometry(
-            displayID: CGMainDisplayID(),
-            originX: Double(bounds.origin.x),
-            originY: Double(bounds.origin.y),
-            screenWidth: Double(bounds.width),
-            screenHeight: Double(bounds.height),
-            imageWidth: Int(bounds.width),
-            imageHeight: Int(bounds.height)
-        )
-    }
-
-    private func matchingShapeIndices(for groupOrID: String?) -> [Int] {
-        guard let raw = groupOrID?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
-            return Array(drawnShapes.indices)
-        }
-        return drawnShapes.indices.filter { drawnShapes[$0].matchesIdentifier(raw) }
-    }
-
-    /// Translates shapes matching `group` (or `shapeID`), or all shapes when `group == nil`,
-    /// animating only the affected subset and returning the number of moved shapes.
-    @discardableResult
-    public func moveShapes(
-        dx: CGFloat,
-        dy: CGFloat,
-        group: String? = nil,
-        displayGeometry: DisplayGeometry? = nil
-    ) -> Int {
-        guard let result = scaleShapes(
-            factor: 1.0,
-            dx: Double(dx),
-            dy: Double(dy),
-            group: group,
-            displayGeometry: displayGeometry
-        ) else {
-            return 0
-        }
-        return result.shapes.count
-    }
-
-    @discardableResult
-    public func scaleShapes(
-        factor: Double,
-        dx: Double = 0.0,
-        dy: Double = 0.0,
-        group: String? = nil,
-        displayGeometry: DisplayGeometry? = nil
-    ) -> ShapeScaleResult? {
-        let indices = matchingShapeIndices(for: group)
-        guard !indices.isEmpty else { return nil }
-        let targetShapes = indices.map { drawnShapes[$0] }
-        let geometry = displayGeometry ?? Self.fallbackDisplayGeometry()
-        guard let result = ShapeGroupScaler.scale(
-            shapes: targetShapes,
-            factor: factor,
-            dx: dx,
-            dy: dy,
-            geometry: geometry
-        ) else {
-            return nil
-        }
-
-        var updated = drawnShapes
-        for (offset, shapeIdx) in indices.enumerated() {
-            updated[shapeIdx] = result.shapes[offset]
-        }
-        drawnShapes = updated
-
-        let affectedIDs = Set(result.shapes.map(\.id))
-        showSelectionMarquee(
-            oldBounds: result.oldBounds,
-            newBounds: result.newBounds,
-            factor: result.appliedFactor,
-            targetShapeIDs: affectedIDs
-        )
-        return result
     }
 
     public static let maxFloatingLabels = 48
@@ -2809,9 +1831,6 @@ public final class AppState: ObservableObject {
             drawnShapes = remaining
             if drawnShapes.isEmpty {
                 shapeStaggerScheduler.reset()
-                marqueeDismissTask?.cancel()
-                marqueeDismissTask = nil
-                activeShapeMarquee = nil
             }
         }
         return removedCount
@@ -2824,9 +1843,6 @@ public final class AppState: ObservableObject {
         }
         shapeExpiryTasks.removeAll()
         shapeStaggerScheduler.reset()
-        marqueeDismissTask?.cancel()
-        marqueeDismissTask = nil
-        activeShapeMarquee = nil
         drawnShapes.removeAll()
     }
 
@@ -2839,25 +1855,22 @@ public final class AppState: ObservableObject {
         inkBackgroundCanvasID = nil
     }
 
-    /// Resets transient canvas overlays, cards, drawn shapes, labels, platters, canvases, and answer state between automated eval cases.
+    /// Resets transient canvas overlays, drawn shapes, labels, platters, canvases, and answer state between automated eval cases.
     public func resetCanvasAndTransientUI() {
         clearShapes()
         clearFloatingLabels()
         clearGlassPlatters()
         _ = closeFloatingCanvas(id: "all")
         clearHighlights()
-        clearCards()
         clickRipples.removeAll()
         isPeekingDisplay = false
         agentCursorVisible = false
-        agentActionLabel = nil
         streamingAnswer = ""
         isStreamingAnswer = false
         streamingAnswerIsProse = false
         narrationUsesLightPill = false
         currentTurnHasFormalVisualAnswer = false
         requestNarrationInterrupt(.clearCommand)
-        lastUserPrompt = ""
         liveTranscript = ""
         composerText = ""
         lastError = nil
@@ -2909,7 +1922,6 @@ public final class AppState: ObservableObject {
             audioRMS = 0.42
             audioPeak = 0.65
             statusText = "点击 日历 · 下午日程"
-            lastUserPrompt = "帮我整理今天下午的会议并重点标出需要准备材料的那场"
             let demoReply = "已为你扫描今日日历与待办事项：\n1. 14:00 架构评审会（需提前 10 分钟打开设计文档）\n2. 16:30 Copilot Skydive 原生版验收"
             streamingAnswer = demoReply
             let platterRect = CGRect(
@@ -2934,18 +1946,6 @@ public final class AppState: ObservableObject {
                 backing: .off,
                 anchorTopLeft: true
             )
-            pinnedCards = [
-                PinnedCard(
-                    title: "今日关键日程",
-                    body: "• 14:00 架构评审会 (Teams)\n• 16:30 原生 Swift 版验收\n• 18:00 合并发布分支",
-                    badge: "SCHEDULE"
-                ),
-                PinnedCard(
-                    title: "准备清单",
-                    body: "✓ 120fps Metal 液态球着色器\n✓ 原生 Liquid Glass 玻璃胶囊\n→ 实机截图对比验收",
-                    badge: "ACTION"
-                )
-            ]
             highlights = [
                 ScreenHighlight(
                     screenRect: CGRect(x: screen.width * 0.14, y: screen.height * 0.28, width: 290, height: 110),
@@ -2954,7 +1954,6 @@ public final class AppState: ObservableObject {
             ]
             agentCursorVisible = true
             agentCursorTarget = CGPoint(x: screen.width * 0.14 + 145, y: screen.height * 0.28 + 55)
-            agentActionLabel = "查看会议详情"
             triggerClickRipple(at: agentCursorTarget)
         }
     }

@@ -218,38 +218,6 @@ public final class ExternalAppTracker: @unchecked Sendable {
     }
 }
 
-/// Guards mutating keyboard/click actions against accidental self-focus drift.
-public enum SyntheticAppFocusEnforcer {
-    public static let defaultReactivationSettleUs: UInt32 = 25_000
-
-    @discardableResult
-    public static func ensureExternalAppFocusedAsync(
-        isSelfFrontmost: @Sendable () async -> Bool = {
-            await MainActor.run {
-                guard let front = NSWorkspace.shared.frontmostApplication else { return false }
-                return ExternalAppTracker.shared.isSelfApp(
-                    pid: front.processIdentifier,
-                    bundleID: front.bundleIdentifier,
-                    name: front.localizedName
-                )
-            }
-        },
-        reactivateExternalApp: @Sendable () async -> Bool = {
-            await MainActor.run {
-                ExternalAppTracker.shared.reactivateLastExternalApp()
-            }
-        },
-        settleUs: UInt32 = SyntheticAppFocusEnforcer.defaultReactivationSettleUs
-    ) async -> Bool {
-        guard await isSelfFrontmost() else { return false }
-        let reactivated = await reactivateExternalApp()
-        if reactivated && settleUs > 0 {
-            try? await Task.sleep(nanoseconds: UInt64(settleUs) * 1_000)
-        }
-        return reactivated
-    }
-}
-
 /// Secure Input detection & external app focus guard aligned with original Skydive (`SecureInputFocus`).
 public enum SecureInputFocus {
     public static func isSecureInputActive() -> Bool {

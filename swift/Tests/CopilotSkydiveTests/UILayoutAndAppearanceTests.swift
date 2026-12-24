@@ -1040,4 +1040,27 @@ final class UILayoutAndAppearanceTests: XCTestCase {
         )
         XCTAssertEqual(resolvedWokenRMS, 0.10, accuracy: 1e-6)
     }
+
+    @MainActor
+    func testDemotedNonUIPropertiesDoNotFireAppStateObjectWillChange() {
+        let state = AppState()
+        var invalidations = 0
+        var cancellables = Set<AnyCancellable>()
+        state.objectWillChange
+            .sink { invalidations += 1 }
+            .store(in: &cancellables)
+
+        state.statusText = "转写中…"
+        state.liveTranscript = "帮我点一下右上角按钮"
+        state.backendLabel = "Terra Direct (gpt-6.1-terra)"
+        state.inkBackgroundOn = true
+        state.inkBackgroundColor = DrawnShapeColor.parse("white")
+        state.inkBackgroundCanvasID = "sketch"
+
+        XCTAssertEqual(
+            invalidations,
+            0,
+            "Non-UI properties (statusText, liveTranscript, backendLabel, inkBackground*) must not trigger AppState.objectWillChange"
+        )
+    }
 }
