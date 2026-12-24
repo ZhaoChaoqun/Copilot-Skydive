@@ -4,6 +4,143 @@ import QuartzCore
 import SwiftUI
 import simd
 
+/// Interactive elastic glass shoulder pull state in normalized surface coordinates (`[-1, 1]`).
+public struct BlossomFlexState: Equatable, Sendable {
+    public static let zero = BlossomFlexState()
+
+    /// Grab / pull anchor in normalized surface coordinates (`+x` right, `+y` up).
+    public var pullPoint: SIMD2<Double>
+    /// Normalized elastic shoulder pull vector (`+x` right, `+y` up), each component clamped to `[-1, 1]`.
+    public var pullDisplacement: SIMD2<Double>
+
+    public init(
+        pullPoint: SIMD2<Double> = .zero,
+        pullDisplacement: SIMD2<Double> = .zero
+    ) {
+        self.pullPoint = Self.clampedUnitBox(pullPoint)
+        self.pullDisplacement = Self.clampedUnitBox(pullDisplacement)
+    }
+
+    public var isZero: Bool {
+        pullDisplacement.x == 0 && pullDisplacement.y == 0
+    }
+
+    public var magnitude: Double {
+        simd_length(pullDisplacement)
+    }
+
+    private static func clampedUnitBox(_ v: SIMD2<Double>) -> SIMD2<Double> {
+        guard v.x.isFinite, v.y.isFinite else { return .zero }
+        return SIMD2(min(1, max(-1, v.x)), min(1, max(-1, v.y)))
+    }
+}
+
+/// Frame-rate-independent analytic spring for elastic glass shoulder stretch and underdamped recoil.
+/// Tracks active drags briskly, holds the release shoulder anchor during elastic recoil (`PillBounce`),
+/// and snaps cleanly to `.zero` at rest so the DisplayLink returns strictly to 0 FPS.
+public struct BlossomFlexSpring: Equatable, Sendable {
+    private static let activeTrackingDecay = 28.0
+    private static let releaseRecoilDecay = 19.0
+    private static let releaseRecoilFrequency = 26.0
+    private static let positionSnapEpsilon = 0.0005
+    private static let velocitySnapEpsilon = 0.01
+
+    public private(set) var pullPoint: SIMD2<Double>
+    public private(set) var displacement: SIMD2<Double>
+    public private(set) var velocity: SIMD2<Double>
+
+    public init(state: BlossomFlexState = .zero) {
+        self.pullPoint = state.isZero ? .zero : state.pullPoint
+        self.displacement = state.pullDisplacement
+        self.velocity = .zero
+    }
+
+    public var state: BlossomFlexState {
+        BlossomFlexState(pullPoint: pullPoint, pullDisplacement: displacement)
+    }
+
+    public var isAtRest: Bool {
+        displacement == .zero && velocity == .zero
+    }
+
+    public func isActive(targeting target: BlossomFlexState) -> Bool {
+        if displacement != target.pullDisplacement || velocity != .zero {
+            return true
+        }
+        return !target.isZero && pullPoint != target.pullPoint
+    }
+
+    public mutating func reset() {
+        pullPoint = .zero
+        displacement = .zero
+        velocity = .zero
+    }
+
+    public mutating func applyImpulse(_ velocityDelta: SIMD2<Double>, at anchor: SIMD2<Double>) {
+        guard velocityDelta.x.isFinite, velocityDelta.y.isFinite else { return }
+        let clampedAnchor = BlossomFlexState(pullPoint: anchor, pullDisplacement: .zero).pullPoint
+        pullPoint = clampedAnchor
+        velocity += SIMD2(
+            min(8.0, max(-8.0, velocityDelta.x)),
+            min(8.0, max(-8.0, velocityDelta.y))
+        )
+    }
+
+    public mutating func advance(to target: BlossomFlexState, dt: Double) {
+        guard dt.isFinite, dt > 0 else { return }
+
+        if target.isZero {
+            // Elastic release recoil: keep the release shoulder anchor while displacement bounces back.
+            Self.stepAxis(
+                value: &displacement.x, velocity: &velocity.x, target: 0, dt: dt,
+                decay: Self.releaseRecoilDecay, frequency: Self.releaseRecoilFrequency
+            )
+            Self.stepAxis(
+                value: &displacement.y, velocity: &velocity.y, target: 0, dt: dt,
+                decay: Self.releaseRecoilDecay, frequency: Self.releaseRecoilFrequency
+            )
+            if simd_length(displacement) < Self.positionSnapEpsilon
+                && simd_length(velocity) < Self.velocitySnapEpsilon
+            {
+                reset()
+            }
+        } else {
+            // Active pull: track pointer velocity with crisp critically-damped response.
+            let anchorAlpha = -expm1(-dt * Self.activeTrackingDecay)
+            pullPoint += (target.pullPoint - pullPoint) * anchorAlpha
+            if simd_distance(pullPoint, target.pullPoint) < Self.positionSnapEpsilon {
+                pullPoint = target.pullPoint
+            }
+            Self.stepAxis(
+                value: &displacement.x, velocity: &velocity.x, target: target.pullDisplacement.x, dt: dt,
+                decay: Self.activeTrackingDecay, frequency: 0
+            )
+            Self.stepAxis(
+                value: &displacement.y, velocity: &velocity.y, target: target.pullDisplacement.y, dt: dt,
+                decay: Self.activeTrackingDecay, frequency: 0
+            )
+            if simd_distance(displacement, target.pullDisplacement) < Self.positionSnapEpsilon
+                && simd_length(velocity) < Self.velocitySnapEpsilon
+            {
+                displacement = target.pullDisplacement
+                velocity = .zero
+            }
+        }
+    }
+
+    private static func stepAxis(
+        value: inout Double, velocity: inout Double, target: Double,
+        dt: Double, decay: Double, frequency: Double
+    ) {
+        let offset = value - target
+        let c = cos(frequency * dt)
+        let s = frequency == 0 ? dt : sin(frequency * dt) / frequency
+        let fade = exp(-decay * dt)
+        value = target + fade * (offset * c + (velocity + decay * offset) * s)
+        velocity = fade * (velocity * c - (decay * velocity + (decay * decay + frequency * frequency) * offset) * s)
+    }
+}
+
 /// Sizes are in points. The surface is centered in the proposed view bounds.
 public struct BlossomSurfaceState: Equatable, Sendable {
     public var blossomProgress: CGFloat
@@ -18,13 +155,14 @@ public struct BlossomSurfaceState: Equatable, Sendable {
     public var isDormant: Bool
     public var reduceMotion: Bool
     public var isDarkAppearance: Bool
+    public var flex: BlossomFlexState
 
     public init(
         blossomProgress: CGFloat = 0, capsuleSize: CGSize = CGSize(width: 280, height: 48),
         blossomDiameter: CGFloat = 64, voiceLevel: Float = 0, isVoiceActive: Bool = false,
         isWorking: Bool = false, isMuted: Bool = false, isHovering: Bool = false,
         isPressed: Bool = false, isDormant: Bool = false, reduceMotion: Bool = false,
-        isDarkAppearance: Bool = false
+        isDarkAppearance: Bool = false, flex: BlossomFlexState = .zero
     ) {
         self.blossomProgress = blossomProgress
         self.capsuleSize = capsuleSize
@@ -38,6 +176,7 @@ public struct BlossomSurfaceState: Equatable, Sendable {
         self.isDormant = isDormant
         self.reduceMotion = reduceMotion
         self.isDarkAppearance = isDarkAppearance
+        self.flex = reduceMotion ? .zero : flex
     }
 
     fileprivate var targetEnergy: Double {
@@ -57,6 +196,7 @@ struct BlossomContour: Equatable {
     let spine: Double
     let bloom: Double
     let vertical: Bool
+    let flex: BlossomFlexState
 
     init(state: BlossomSurfaceState) {
         let p = min(1, max(0, Double(state.blossomProgress)))
@@ -68,10 +208,15 @@ struct BlossomContour: Equatable {
         spine = 0.5 * abs(w - h) * (1 - t)
         // Limit the indentation on a long straight rail to a fraction of its height.
         bloom = t * radius / (radius + spine)
+        flex = state.reduceMotion ? .zero : state.flex
     }
 
-    /// Uniform arclength on the underlying stadium. The first quarter traverses
-    /// a circular end and then half a rail; mirror it for the remaining three.
+    var nominalHalfExtents: SIMD2<Double> {
+        SIMD2(vertical ? radius : radius + spine, vertical ? radius + spine : radius)
+    }
+
+    /// Uniform arclength on the underlying stadium, modulated by the 6-petal rosette
+    /// and an optional C-infinity localized elastic glass shoulder stretch.
     func point(at angle: Double) -> SIMD2<Double> {
         let turn = angle * (2 / .pi) - (vertical ? 1 : 0)
         let q = turn - 4 * floor(turn / 4)
@@ -86,7 +231,107 @@ struct BlossomContour: Equatable {
         // Pixel-calibrated 6-petal rosette (~0.84 valley/crown ratio), with one petal pointing up.
         // Positive radial scaling preserves the stadium's strict angular order.
         let valley = 0.5 + 0.5 * cos(6 * angle)
-        return stadium * (1 - Self.cleftDepth * bloom * valley * (0.46 + 0.54 * valley))
+        let base = stadium * (1 - Self.cleftDepth * bloom * valley * (0.46 + 0.54 * valley))
+
+        return Self.applyShoulderFlex(
+            to: base,
+            nominalHalfExtents: nominalHalfExtents,
+            radius: radius,
+            fallbackUnitDirection: SIMD2(cos(angle), sin(angle)),
+            flex: flex
+        )
+    }
+
+    /// Pure localized elastic glass shoulder deformation shared by both the Metal polar mesh
+    /// and the SwiftUI capsule glass backdrop shape (single geometric source of truth).
+    static func applyShoulderFlex(
+        to base: SIMD2<Double>,
+        nominalHalfExtents nominal: SIMD2<Double>,
+        radius: Double,
+        fallbackUnitDirection: SIMD2<Double> = SIMD2(1, 0),
+        flex: BlossomFlexState
+    ) -> SIMD2<Double> {
+        guard !flex.isZero else { return base }
+
+        let rawDisp = flex.pullDisplacement
+        let rawLen = simd_length(rawDisp)
+        guard rawLen > 1e-6 else { return base }
+        let mag = min(1.0, rawLen)
+        let dHat = rawDisp / rawLen
+
+        // Normalized surface coordinates in [-1, 1]^2 for smooth localized shoulder weighting.
+        let u = SIMD2(base.x / max(nominal.x, 1e-6), base.y / max(nominal.y, 1e-6))
+        let uLen = simd_length(u)
+        let uHat = uLen > 1e-6 ? u / uLen : fallbackUnitDirection
+        let dirAlign = max(-1.0, min(1.0, simd_dot(uHat, dHat)))
+
+        // Smooth C-infinity directional activation and Gaussian shoulder locality.
+        let smoothFront = pow(0.5 + 0.5 * dirAlign, 1.8)
+        let smoothBack = pow(0.5 - 0.5 * dirAlign, 1.8)
+        let anchorFocus: Double
+        if simd_length_squared(flex.pullPoint) > 1e-8 {
+            let distSq = simd_length_squared(u - flex.pullPoint)
+            anchorFocus = 0.35 + 0.65 * exp(-0.95 * distSq)
+        } else {
+            anchorFocus = 0.80
+        }
+
+        // Positive radial stretch on pulled shoulder + soft opposite-side volume conservation.
+        let radialScale = 1.0 + mag * (0.14 * smoothFront * anchorFocus - 0.05 * smoothBack * (0.6 + 0.4 * anchorFocus))
+        // Bounded directional shoulder lean scaled to `radius` so star-shaped winding (`det > 0`)
+        // is strictly preserved across all aspect ratios, morph stages, and extreme (±1, ±1) pulls.
+        let bendOffset = dHat * (mag * radius * 0.16 * smoothFront * anchorFocus)
+        return base * radialScale + bendOffset
+    }
+
+    /// Generates `segments` counterclockwise perimeter points (origin at center, `+y` up) for a capsule
+    /// or multi-line rounded-rectangle shell deformed by `applyShoulderFlex`.
+    static func flexedRoundedRectPoints(
+        size: CGSize,
+        cornerRadius: CGFloat,
+        flex: BlossomFlexState,
+        segments: Int = BlossomContour.segments
+    ) -> [SIMD2<Double>] {
+        let halfW = max(1.0, Double(size.width) * 0.5)
+        let halfH = max(1.0, Double(size.height) * 0.5)
+        let r = min(max(1.0, Double(cornerRadius)), min(halfW, halfH))
+        let hx = max(0.0, halfW - r)
+        let hy = max(0.0, halfH - r)
+        let arc = r * .pi * 0.5
+        let quarter = max(1e-6, hy + arc + hx)
+        let nominal = SIMD2(halfW, halfH)
+        let n = max(16, segments)
+
+        return (0..<n).map { idx in
+            let turn = 4.0 * Double(idx) / Double(n)
+            let q = turn - 4.0 * floor(turn / 4.0)
+            let f = 1.0 - abs(1.0 - q.truncatingRemainder(dividingBy: 2.0))
+            let s = f * quarter
+            let px: Double
+            let py: Double
+            if s <= hy {
+                px = halfW
+                py = s
+            } else if s <= hy + arc {
+                let a = (s - hy) / r
+                px = hx + r * cos(a)
+                py = hy + r * sin(a)
+            } else {
+                px = max(0.0, hx - (s - hy - arc))
+                py = halfH
+            }
+            let signedX = px * ((q > 1.0 && q < 3.0) ? -1.0 : 1.0)
+            let signedY = py * (q > 2.0 ? -1.0 : 1.0)
+            let base = SIMD2(signedX, signedY)
+            return applyShoulderFlex(
+                to: base,
+                nominalHalfExtents: nominal,
+                radius: r,
+                fallbackUnitDirection: SIMD2(cos(2.0 * .pi * Double(idx) / Double(n)),
+                                             sin(2.0 * .pi * Double(idx) / Double(n))),
+                flex: flex
+            )
+        }
     }
 
     /// xy: boundary, zw: tangent. 240 float4s fit in Metal's 4 KiB inline buffer.
@@ -99,10 +344,26 @@ struct BlossomContour: Equatable {
         }
     }
 
+    /// Exact bounding half-extents guaranteed to enclose both the nominal geometry and any active
+    /// elastic shoulder flex so `fitScale` keeps the outer `r = 1.08` AA skirt 100% unclipped.
+    func boundingHalfExtents(for cachedOutline: [SIMD4<Float>]? = nil) -> SIMD2<Double> {
+        let nominal = nominalHalfExtents
+        guard !flex.isZero else { return nominal }
+        let samples = cachedOutline ?? outline()
+        var maxX = nominal.x
+        var maxY = nominal.y
+        for v in samples {
+            maxX = max(maxX, Double(abs(v.x)))
+            maxY = max(maxY, Double(abs(v.y)))
+        }
+        return SIMD2(maxX, maxY)
+    }
+
     /// Uniform scale factor ensuring the outer `r = 1.08` AA skirt fits inside `viewport` without clipping.
     func fitScale(in viewport: CGSize) -> CGFloat {
-        let halfW = CGFloat(vertical ? radius : radius + spine)
-        let halfH = CGFloat(vertical ? radius + spine : radius)
+        let extents = boundingHalfExtents()
+        let halfW = CGFloat(extents.x)
+        let halfH = CGFloat(extents.y)
         let skirt = CGFloat(Self.rings.last ?? 1.08)
         let sx = (0.5 * viewport.width) / max(halfW * skirt, 1)
         let sy = (0.5 * viewport.height) / max(halfH * skirt, 1)
@@ -171,10 +432,11 @@ enum BlossomFrameCadence {
 
     static func resolve(
         state: BlossomSurfaceState, acoustics: BlossomAcousticEngine = .init(),
-        isMorphing: Bool = false, springActive: Bool = false, moodTransitioning: Bool = false
+        isMorphing: Bool = false, springActive: Bool = false, moodTransitioning: Bool = false,
+        flexActive: Bool = false
     ) -> Self {
         if state.isDormant { return .paused }
-        if !state.reduceMotion && (isMorphing || springActive) { return .interactive }
+        if !state.reduceMotion && (isMorphing || springActive || flexActive) { return .interactive }
         if !state.reduceMotion && moodTransitioning { return .active }
         if state.isMuted { return .paused }
         let target = state.targetEnergy
@@ -205,12 +467,16 @@ enum BlossomFrameCadence {
 final class BlossomMetalRenderer {
     private struct PipelineKey: Hashable { let registryID: UInt64; let pixelFormat: UInt }
     private static var pipelineCache: [PipelineKey: MTLRenderPipelineState] = [:]
+    private static var shutterPipelineCache: [PipelineKey: MTLRenderPipelineState] = [:]
 
     let queue: MTLCommandQueue
     let pipeline: MTLRenderPipelineState
+    let shutterPipeline: MTLRenderPipelineState
     private let indices: MTLBuffer
     private var contour: BlossomContour?
     private var outline: [SIMD4<Float>] = []
+    private var cachedBounds: SIMD2<Double> = .zero
+    private var offscreenTexture: MTLTexture?
 
     static func cachedPipeline(
         for device: MTLDevice, pixelFormat: MTLPixelFormat = .bgra8Unorm
@@ -227,13 +493,33 @@ final class BlossomMetalRenderer {
         return compiled
     }
 
+    static func cachedShutterPipeline(
+        for device: MTLDevice, pixelFormat: MTLPixelFormat = .bgra8Unorm
+    ) throws -> MTLRenderPipelineState {
+        let key = PipelineKey(registryID: device.registryID, pixelFormat: pixelFormat.rawValue)
+        if let cached = shutterPipelineCache[key] { return cached }
+        let library = try device.makeLibrary(source: shutterShaderSource, options: nil)
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexFunction = library.makeFunction(name: "dockShutterVertex")
+        descriptor.fragmentFunction = library.makeFunction(name: "dockShutterFragment")
+        descriptor.colorAttachments[0].pixelFormat = pixelFormat
+        let compiled = try device.makeRenderPipelineState(descriptor: descriptor)
+        shutterPipelineCache[key] = compiled
+        return compiled
+    }
+
     init?(device: MTLDevice, pixelFormat: MTLPixelFormat = .bgra8Unorm) throws {
         pipeline = try Self.cachedPipeline(for: device, pixelFormat: pixelFormat)
+        shutterPipeline = try Self.cachedShutterPipeline(for: device, pixelFormat: pixelFormat)
         guard let queue = device.makeCommandQueue(), let indices = device.makeBuffer(
             bytes: BlossomContour.indices, length: BlossomContour.indices.count * MemoryLayout<UInt16>.stride
         ) else { return nil }
         self.queue = queue
         self.indices = indices
+    }
+
+    func releaseOffscreenResources() {
+        offscreenTexture = nil
     }
 
     // Identical 16-byte lanes in Swift and MSL. No platform-sized scalars or bools.
@@ -242,22 +528,30 @@ final class BlossomMetalRenderer {
         var sound: SIMD4<Float>
         var style: SIMD4<Float>
         var interaction: SIMD4<Float>
+        var bounds: SIMD4<Float>
     }
 
+    private struct ShutterUniforms {
+        var params: SIMD4<Float> // shutter.x, shutter.y, opacity, unused
+    }
+
+    @discardableResult
     func encode(
         into buffer: MTLCommandBuffer, texture: MTLTexture, size: CGSize,
         state: BlossomSurfaceState, acoustics: BlossomAcousticEngine, press: Double,
-        mood: BlossomMoodWeights? = nil
-    ) {
+        mood: BlossomMoodWeights? = nil, opacity: Float = 1.0
+    ) -> Bool {
         let shape = BlossomContour(state: state)
         if shape != contour {
             outline = shape.outline()
+            cachedBounds = shape.boundingHalfExtents(for: outline)
             contour = shape
         }
         let resolvedMood = mood ?? BlossomMoodWeights(state: state)
         // The two oscillators share a period of 4π. Reduce in double precision
         // before uploading, so long sessions don't quantize small phase steps.
         let phase = acoustics.integratedPhase.truncatingRemainder(dividingBy: 4 * .pi)
+        let clampedOpacity = max(0, min(1, opacity))
         var uniforms = Uniforms(
             viewport: .init(Float(size.width), Float(size.height), Float(shape.radius), Float(shape.spine)),
             sound: .init(Float(acoustics.outerRimEnergy), Float(acoustics.specularEnergy),
@@ -265,14 +559,16 @@ final class BlossomMetalRenderer {
             style: .init(Float(resolvedMood.listening), Float(resolvedMood.working),
                          Float(resolvedMood.muted), state.isDarkAppearance ? 1 : 0),
             interaction: .init(Float(press), state.isHovering ? 1 : 0,
-                               state.reduceMotion ? 1 : 0, shape.vertical ? 1 : 0)
+                               state.reduceMotion ? 1 : 0, shape.vertical ? 1 : 0),
+            bounds: .init(Float(cachedBounds.x), Float(cachedBounds.y),
+                          Float(shape.flex.magnitude), clampedOpacity)
         )
         let pass = MTLRenderPassDescriptor()
         pass.colorAttachments[0].texture = texture
         pass.colorAttachments[0].loadAction = .clear
         pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0)
         pass.colorAttachments[0].storeAction = .store
-        guard let encoder = buffer.makeRenderCommandEncoder(descriptor: pass) else { return }
+        guard let encoder = buffer.makeRenderCommandEncoder(descriptor: pass) else { return false }
         encoder.setRenderPipelineState(pipeline)
         encoder.setVertexBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 0)
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 0)
@@ -283,7 +579,149 @@ final class BlossomMetalRenderer {
             indexBuffer: indices, indexBufferOffset: 0
         )
         encoder.endEncoding()
+        return true
     }
+
+    /// Runs the clean-room 21-tap centered tapered directional motion blur shutter pass (`dockShutter`)
+    /// from `source` into `destination`, blending 12.5% crisp center highlight (`mix(blurred, center, 0.125)`).
+    func encodeShutterPass(
+        into buffer: MTLCommandBuffer,
+        source: MTLTexture,
+        destination: MTLTexture,
+        shutter: SIMD2<Float>,
+        opacity: Float = 1.0
+    ) {
+        var uniforms = ShutterUniforms(
+            params: .init(shutter.x, shutter.y, max(0, min(1, opacity)), 0)
+        )
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = destination
+        pass.colorAttachments[0].loadAction = .clear
+        pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0)
+        pass.colorAttachments[0].storeAction = .store
+        guard let encoder = buffer.makeRenderCommandEncoder(descriptor: pass) else { return }
+        encoder.setRenderPipelineState(shutterPipeline)
+        encoder.setFragmentTexture(source, index: 0)
+        encoder.setFragmentBytes(&uniforms, length: MemoryLayout<ShutterUniforms>.stride, index: 0)
+        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        encoder.endEncoding()
+    }
+
+    /// Renders Blossom into a reusable offscreen texture and applies the 21-tap `dockShutter` blur pass.
+    /// Bypasses the offscreen pass with zero overhead whenever `shutter == (0, 0)`, preserves `opacity`
+    /// even if offscreen allocation fails, and skips pass 2 if pass 1 fails to encode.
+    func encodeWithShutter(
+        into buffer: MTLCommandBuffer,
+        texture: MTLTexture,
+        size: CGSize,
+        state: BlossomSurfaceState,
+        acoustics: BlossomAcousticEngine,
+        press: Double,
+        mood: BlossomMoodWeights? = nil,
+        shutter: SIMD2<Float>,
+        opacity: Float = 1.0
+    ) {
+        let clampedOpacity = max(0, min(1, opacity))
+        if simd_length_squared(shutter) < 1e-10 {
+            encode(
+                into: buffer, texture: texture, size: size,
+                state: state, acoustics: acoustics, press: press, mood: mood,
+                opacity: clampedOpacity
+            )
+            return
+        }
+        guard let scratch = reusableOffscreenTexture(matching: texture) else {
+            encode(
+                into: buffer, texture: texture, size: size,
+                state: state, acoustics: acoustics, press: press, mood: mood,
+                opacity: clampedOpacity
+            )
+            return
+        }
+        guard encode(
+            into: buffer, texture: scratch, size: size,
+            state: state, acoustics: acoustics, press: press, mood: mood,
+            opacity: 1.0
+        ) else {
+            return
+        }
+        encodeShutterPass(
+            into: buffer, source: scratch, destination: texture,
+            shutter: shutter, opacity: clampedOpacity
+        )
+    }
+
+    private func reusableOffscreenTexture(matching target: MTLTexture) -> MTLTexture? {
+        if let existing = offscreenTexture,
+           existing.width == target.width,
+           existing.height == target.height,
+           existing.pixelFormat == target.pixelFormat
+        {
+            return existing
+        }
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: target.pixelFormat,
+            width: target.width,
+            height: target.height,
+            mipmapped: false
+        )
+        descriptor.storageMode = .private
+        descriptor.usage = [.renderTarget, .shaderRead]
+        let created = queue.device.makeTexture(descriptor: descriptor)
+        offscreenTexture = created
+        return created
+    }
+
+    static let shutterShaderSource = """
+    #include <metal_stdlib>
+    using namespace metal;
+
+    struct ShutterUniforms {
+        float4 params; // shutter.x, shutter.y, opacity, unused
+    };
+
+    struct ShutterOut {
+        float4 position [[position]];
+        float2 uv;
+    };
+
+    vertex ShutterOut dockShutterVertex(uint id [[vertex_id]]) {
+        float2 pos = float2((id == 1) ? 3.0 : -1.0, (id == 2) ? 3.0 : -1.0);
+        float2 uv = float2(0.5 * pos.x + 0.5, 0.5 - 0.5 * pos.y);
+        return { float4(pos, 0.0, 1.0), uv };
+    }
+
+    fragment float4 dockShutterFragment(
+        ShutterOut in [[stage_in]],
+        texture2d<float> source [[texture(0)]],
+        constant ShutterUniforms& u [[buffer(0)]]
+    ) {
+        constexpr sampler s(coord::normalized, address::clamp_to_zero, filter::linear);
+        float4 center = source.sample(s, in.uv);
+        float2 shutter = u.params.xy;
+        float opacity = u.params.z;
+
+        // Zero-cost stationary bypass: return exact center sample without extra taps.
+        if (dot(shutter, shutter) < 1e-10) {
+            return center * opacity;
+        }
+
+        // Clean-room 21-tap centered tapered directional motion blur along live velocity shutter vector.
+        constexpr int halfTaps = 10;
+        float4 accum = float4(0.0);
+        float totalWeight = 0.0;
+        for (int i = -halfTaps; i <= halfTaps; ++i) {
+            float t = float(i) / float(halfTaps);
+            float w = 0.15 + 0.85 * (0.5 + 0.5 * cos(t * 3.14159265));
+            accum += source.sample(s, in.uv + shutter * t) * w;
+            totalWeight += w;
+        }
+        float4 blurred = accum / totalWeight;
+        // Blend 12.5% crisp center sample so internal crystal highlight stays luminous while streaking.
+        float4 outColor = mix(blurred, center, 0.125);
+        return outColor * opacity;
+    }
+    """
 
     static let shaderSource = """
     #include <metal_stdlib>
@@ -294,6 +732,7 @@ final class BlossomMetalRenderer {
         float4 sound;         // rim, caustic, pigment, phase
         float4 style;         // listening, working, muted, dark
         float4 interaction;   // press, hover, reduced motion, vertical
+        float4 bounds;        // maxHalfWidth, maxHalfHeight, flexMagnitude, opacity
     };
 
     struct Surface {
@@ -318,9 +757,8 @@ final class BlossomMetalRenderer {
         float x5 = x*x*x*x*x;
         float dz = -u.viewport.z * (.52*x + .21*x5 * rsqrt(max(.0009, 1.0 - x*x5)));
         float3 normal = normalize(cross(float3(ray.xy, dz), float3(ray.zw, 0.0)));
-        // Fit the outer r=1.08 AA skirt cleanly inside compact bounds (e.g. 68x68).
-        float2 axis = mix(float2(1.0, 0.0), float2(0.0, 1.0), u.interaction.w);
-        float2 skirtHalf = max((u.viewport.z + axis * u.viewport.w) * 1.08, float2(1.0));
+        // Fit the outer r=1.08 AA skirt (including elastic shoulder flex bounds) cleanly without clipping.
+        float2 skirtHalf = max(u.bounds.xy * 1.08, float2(1.0));
         float fitScale = min(1.0, min((0.5 * u.viewport.x) / skirtHalf.x, (0.5 * u.viewport.y) / skirtHalf.y));
         float scale = fitScale * (1.0 - .055 * u.interaction.x * (1.0 - u.interaction.z));
         float support = dot(ray.xy, normalize(float2(ray.w, -ray.z)));
@@ -417,7 +855,7 @@ final class BlossomMetalRenderer {
         color += reduced * (.11*energy.x*frost + .10*energy.y*key*r + .09*energy.z*silk);
         color += .065*u.interaction.y - .085*u.interaction.x;
         float baseAlpha = mix(.88 + .04*dark, .96 + .025*dark, 1.0 - idle);
-        float alpha = coverage * mix(baseAlpha, 1.0, frost);
+        float alpha = coverage * mix(baseAlpha, 1.0, frost) * saturate(u.bounds.w);
         return float4(saturate(color) * alpha, alpha);
     }
     """
@@ -451,18 +889,24 @@ struct BlossomMotion {
     private(set) var mood: BlossomMoodWeights
     private var morph: BlossomSpring
     private var pressure: BlossomSpring
+    private(set) var flexSpring: BlossomFlexSpring
     var press: Double { pressure.value }
+    var flex: BlossomFlexState { target.reduceMotion ? .zero : flexSpring.state }
 
     init(_ state: BlossomSurfaceState) {
-        target = state
-        mood = BlossomMoodWeights(state: state)
-        morph = .init(value: state.blossomProgress)
-        pressure = .init(value: state.isPressed ? 1 : 0)
+        var sanitized = state
+        if sanitized.reduceMotion { sanitized.flex = .zero }
+        target = sanitized
+        mood = BlossomMoodWeights(state: sanitized)
+        morph = .init(value: sanitized.blossomProgress)
+        pressure = .init(value: sanitized.isPressed ? 1 : 0)
+        flexSpring = BlossomFlexSpring(state: (sanitized.reduceMotion || sanitized.isDormant) ? .zero : sanitized.flex)
     }
 
     var presentation: BlossomSurfaceState {
         var frame = target
         frame.blossomProgress = morph.value
+        frame.flex = target.reduceMotion ? .zero : flexSpring.state
         return frame
     }
 
@@ -471,24 +915,33 @@ struct BlossomMotion {
             state: target, acoustics: acoustics,
             isMorphing: morph.value != target.blossomProgress || morph.velocity != 0,
             springActive: press != (target.isPressed ? 1 : 0) || pressure.velocity != 0,
-            moodTransitioning: mood.maxDelta(from: BlossomMoodWeights(state: target)) > 0
+            moodTransitioning: mood.maxDelta(from: BlossomMoodWeights(state: target)) > 0,
+            flexActive: !target.reduceMotion && flexSpring.isActive(targeting: target.flex)
         )
     }
 
     mutating func setTarget(_ state: BlossomSurfaceState) {
-        target = state
-        if state.reduceMotion || state.isDormant {
-            morph = .init(value: state.blossomProgress)
-            pressure = .init(value: state.isPressed ? 1 : 0)
-            mood = BlossomMoodWeights(state: state)
+        var sanitized = state
+        if sanitized.reduceMotion { sanitized.flex = .zero }
+        target = sanitized
+        if sanitized.reduceMotion || sanitized.isDormant {
+            morph = .init(value: sanitized.blossomProgress)
+            pressure = .init(value: sanitized.isPressed ? 1 : 0)
+            mood = BlossomMoodWeights(state: sanitized)
+            flexSpring.reset()
         }
-        if state.isMuted || state.isDormant { advance(by: 0) }
+        if sanitized.isMuted || sanitized.isDormant { advance(by: 0) }
     }
 
     mutating func advance(by dt: Double) {
         morph.advance(to: target.blossomProgress, dt: dt, decay: 26)
         pressure.advance(to: target.isPressed ? 1 : 0, dt: dt, decay: 23, frequency: 27)
         mood.advance(to: BlossomMoodWeights(state: target), dt: dt)
+        if target.reduceMotion || target.isDormant {
+            flexSpring.reset()
+        } else {
+            flexSpring.advance(to: target.flex, dt: dt)
+        }
         acoustics.step(
             dt: dt, voiceLevel: target.voiceLevel, isVoiceActive: target.isVoiceActive,
             isWorking: target.isWorking, isMuted: target.isMuted, isDormant: target.isDormant,
