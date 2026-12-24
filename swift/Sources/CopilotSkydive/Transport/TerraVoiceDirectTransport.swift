@@ -649,8 +649,34 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
         await responsesClient.promoteSpeculativeResponse(id: id)
     }
 
+    public func matchesSyncedPictureGeometry(
+        pictureWidth: Int,
+        pictureHeight: Int,
+        displayPointsPerPixel: Double,
+        cursorSpeedPreset: CursorSpeedPreset
+    ) async -> Bool {
+        if let syncedW = lastSyncedPictureWidth,
+           let syncedH = lastSyncedPictureHeight,
+           let syncedPPP = lastSyncedPointsPerPixel {
+            return syncedW == pictureWidth
+                && syncedH == pictureHeight
+                && abs(syncedPPP - displayPointsPerPixel) < 0.01
+                && lastSyncedCursorSpeedPreset == cursorSpeedPreset
+        }
+        return await responsesClient.matchesSyncedPictureGeometry(
+            pictureWidth: pictureWidth,
+            pictureHeight: pictureHeight,
+            displayPointsPerPixel: displayPointsPerPixel,
+            cursorSpeedPreset: cursorSpeedPreset
+        )
+    }
+
     public func discardSpeculativeResponse(id: UUID) async {
         await responsesClient.discardSpeculativeResponse(id: id)
+    }
+
+    public func cancelPromotedSpeculativeResponse(id: UUID) async {
+        await responsesClient.cancelPromotedSpeculativeResponse(id: id)
     }
 
     // MARK: - Introspection & Control
@@ -674,6 +700,10 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
 
     public nonisolated func lastSpeechStoppedUtteranceMetrics() -> SpeechUtteranceMetrics? {
         lastSpeechStoppedMetricsSlot.peek()
+    }
+
+    public nonisolated func lastSpeechStoppedItemID() -> String? {
+        transcriptionClient.lastSpeechStoppedItemID()
     }
 
     public func resetConversation(rotateCacheKey: Bool) async {
@@ -818,20 +848,20 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
                 activePartialItemID = itemID
             }
             let combined = partialTranscriptBuffer.applyIntermediate(text)
-            eventHandler?(.userTranscript(combined, isFinal: false))
+            eventHandler?(.userTranscript(combined, isFinal: false, itemID: itemID ?? activePartialItemID))
 
         case .delta(let text, let itemID):
             if let itemID, !itemID.isEmpty {
                 activePartialItemID = itemID
             }
             let combined = partialTranscriptBuffer.applyDelta(text)
-            eventHandler?(.userTranscript(combined, isFinal: false))
+            eventHandler?(.userTranscript(combined, isFinal: false, itemID: itemID ?? activePartialItemID))
 
         case .stablePartial(let text, let itemID, let metrics):
             if let itemID, !itemID.isEmpty {
                 activePartialItemID = itemID
             }
-            eventHandler?(.stablePartialTranscript(text, utteranceMetrics: metrics))
+            eventHandler?(.stablePartialTranscript(text, utteranceMetrics: metrics, itemID: itemID ?? activePartialItemID))
 
         case .completed(let itemID, let transcript, let metrics):
             if shouldResetPartialBuffer(forFinishedItemID: itemID) {
@@ -845,7 +875,13 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
                 lastSpeechStoppedMetrics = nil
             }
             lastSpeechStoppedMetricsSlot.clear()
-            eventHandler?(.userTranscript(transcript, isFinal: true, utteranceMetrics: resolvedMetrics))
+            let resolvedUtteranceID = transcriptionClient.resolveUtteranceID(forCompletedItemID: itemID)
+            eventHandler?(.userTranscript(
+                transcript,
+                isFinal: true,
+                utteranceMetrics: resolvedMetrics,
+                itemID: resolvedUtteranceID
+            ))
 
         case .error(let code, let message, let itemID):
             if shouldResetPartialBuffer(forFinishedItemID: itemID) {

@@ -58,8 +58,8 @@ public enum RealtimeEvent: Sendable {
     case disconnected(reason: String)
     case speechStarted
     case speechStopped
-    case stablePartialTranscript(String, utteranceMetrics: SpeechUtteranceMetrics? = nil)
-    case userTranscript(String, isFinal: Bool, utteranceMetrics: SpeechUtteranceMetrics? = nil)
+    case stablePartialTranscript(String, utteranceMetrics: SpeechUtteranceMetrics? = nil, itemID: String? = nil)
+    case userTranscript(String, isFinal: Bool, utteranceMetrics: SpeechUtteranceMetrics? = nil, itemID: String? = nil)
     case responseCreated
     case assistantTextDelta(String)
     case assistantTextDone(String)
@@ -85,8 +85,18 @@ public protocol RealtimeTransport: Sendable {
     nonisolated func consumeLastEndpointLatencyMs() -> Double?
     /// Peeks the acoustic utterance metrics associated with the most recent `.speechStopped` event, if available.
     nonisolated func lastSpeechStoppedUtteranceMetrics() -> SpeechUtteranceMetrics?
+    /// Peeks the utterance/item identifier associated with the most recent `.speechStopped` event, if available.
+    nonisolated func lastSpeechStoppedItemID() -> String?
     /// Whether this transport supports isolated speculative responses (`startSpeculativeResponse` / `promoteSpeculativeResponse` / `discardSpeculativeResponse`).
     nonisolated var supportsSpeculativeResponses: Bool { get }
+    /// Pure read-only check whether the transport's currently synced Tier-1 picture geometry already matches
+    /// the given frame geometry, so speculative launches never mutate live instructions or reset the server chain.
+    func matchesSyncedPictureGeometry(
+        pictureWidth: Int,
+        pictureHeight: Int,
+        displayPointsPerPixel: Double,
+        cursorSpeedPreset: CursorSpeedPreset
+    ) async -> Bool
     /// Launches an isolated speculative response from an immutable snapshot of the current conversation
     /// without mutating formal conversation history or emitting formal events.
     func startSpeculativeResponse(_ text: String, attachedJPEG: Data?) async -> UUID?
@@ -96,6 +106,9 @@ public protocol RealtimeTransport: Sendable {
     func promoteSpeculativeResponse(id: UUID) async -> SpeculativePromotionResult
     /// Cancels and discards an unpromoted speculative response, leaving formal conversation state untouched.
     func discardSpeculativeResponse(id: UUID) async
+    /// Cancels a previously promoted speculative response ONLY if it is still the active stream (by `id`),
+    /// guaranteeing late cancellation cleanup from a superseded turn never cancels a newer Turn B.
+    func cancelPromotedSpeculativeResponse(id: UUID) async
     /// Registers an optional lightweight callback notified when voice transcription enters or exits silent `.dormant` mode.
     func setDormancyHandler(_ handler: @escaping @Sendable (Bool) -> Void) async
     /// Immediately disconnects the voice transcription WebSocket (if active) without disconnecting
@@ -122,7 +135,17 @@ public extension RealtimeTransport {
 
     nonisolated func consumeLastEndpointLatencyMs() -> Double? { nil }
     nonisolated func lastSpeechStoppedUtteranceMetrics() -> SpeechUtteranceMetrics? { nil }
+    nonisolated func lastSpeechStoppedItemID() -> String? { nil }
     nonisolated var supportsSpeculativeResponses: Bool { false }
+
+    func matchesSyncedPictureGeometry(
+        pictureWidth: Int,
+        pictureHeight: Int,
+        displayPointsPerPixel: Double,
+        cursorSpeedPreset: CursorSpeedPreset
+    ) async -> Bool {
+        true
+    }
 
     func startSpeculativeResponse(_ text: String, attachedJPEG: Data?) async -> UUID? {
         let images = attachedJPEG.flatMap { $0.isEmpty ? nil : [ScreenImageAttachment(jpegData: $0)] } ?? []
@@ -138,6 +161,7 @@ public extension RealtimeTransport {
     }
 
     func discardSpeculativeResponse(id: UUID) async {}
+    func cancelPromotedSpeculativeResponse(id: UUID) async {}
     func setDormancyHandler(_ handler: @escaping @Sendable (Bool) -> Void) async {}
     func stopVoiceTranscription() async {}
     func resetConversation(rotateCacheKey: Bool) async {}
