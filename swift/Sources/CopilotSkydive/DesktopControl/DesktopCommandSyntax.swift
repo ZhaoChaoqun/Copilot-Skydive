@@ -2132,6 +2132,28 @@ public enum DesktopCommandSyntax {
             return emitted
         }
 
+        /// Discards any unfinalized partial line or unterminated patch block when a response ends
+        /// with `response.incomplete` so truncated half-line commands (e.g. `click right` cut off as `click`)
+        /// are never flushed and executed. Returns the trimmed discarded fragment if non-empty.
+        @discardableResult
+        public mutating func discardIncompleteTrailingBuffer() -> String? {
+            let discardedLine = lineBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
+            let discardedPatch = insidePatch
+                ? patchLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+                : ""
+            lineBuffer = ""
+            insidePatch = false
+            patchLines = []
+            insideCodeFence = false
+            if !discardedLine.isEmpty && !discardedPatch.isEmpty {
+                return "\(discardedPatch)\n\(discardedLine)"
+            }
+            if !discardedLine.isEmpty {
+                return discardedLine
+            }
+            return discardedPatch.isEmpty ? nil : discardedPatch
+        }
+
         private mutating func processCompletedLine(_ rawLine: String) -> [StreamItem] {
             let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
 

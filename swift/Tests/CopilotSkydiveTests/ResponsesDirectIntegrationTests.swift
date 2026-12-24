@@ -500,20 +500,20 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
             XCTFail("Expected .connected first, got \(events[0])")
         }
         if case .speechStarted = events[1] {} else { XCTFail("Expected .speechStarted, got \(events[1])") }
-        if case .userTranscript(let text, let isFinal, _) = events[2] {
+        if case .userTranscript(let text, let isFinal, _, _) = events[2] {
             XCTAssertEqual(text, "你好")
             XCTAssertFalse(isFinal)
         } else {
             XCTFail("Expected non-final delta, got \(events[2])")
         }
-        if case .userTranscript(let text, let isFinal, _) = events[3] {
+        if case .userTranscript(let text, let isFinal, _, _) = events[3] {
             XCTAssertEqual(text, "你好世界")
             XCTAssertFalse(isFinal)
         } else {
             XCTFail("Expected non-final hypothesis appended after confirmed prefix, got \(events[3])")
         }
         if case .speechStopped = events[4] {} else { XCTFail("Expected .speechStopped, got \(events[4])") }
-        if case .userTranscript(let text, let isFinal, _) = events[5] {
+        if case .userTranscript(let text, let isFinal, _, _) = events[5] {
             XCTAssertEqual(text, "你好世界")
             XCTAssertTrue(isFinal)
         } else {
@@ -570,7 +570,7 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
         let allReceivedExp = expectation(description: "All partial, completed, and failed events received")
         await composite.setEventHandler { event in
             switch event {
-            case .userTranscript(let text, let isFinal, _):
+            case .userTranscript(let text, let isFinal, _, _):
                 let count = recordsBox.withLock { list -> Int in
                     list.append(TranscriptRecord(text: text, isFinal: isFinal))
                     return list.count
@@ -642,7 +642,7 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
         let resetExp2 = expectation(description: "Populated before stopVoiceTranscription")
         let resetExp3 = expectation(description: "Populated before disconnect")
         await composite.setEventHandler { event in
-            if case .userTranscript(let text, false, _) = event {
+            if case .userTranscript(let text, false, _, _) = event {
                 if text == "a b" { resetExp1.fulfill() }
                 if text == "c d" { resetExp2.fulfill() }
                 if text == "e f" { resetExp3.fulfill() }
@@ -717,7 +717,7 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
         let doneExp = expectation(description: "Interleaved utterances A, B, and C delivered cleanly")
         await composite.setEventHandler { event in
             switch event {
-            case .userTranscript(let text, let isFinal, _):
+            case .userTranscript(let text, let isFinal, _, _):
                 let count = recordsBox.withLock { list -> Int in
                     list.append(TranscriptRecord(text: text, isFinal: isFinal))
                     return list.count

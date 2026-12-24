@@ -607,6 +607,25 @@ public struct EnvConfig: Sendable {
         bool("SKYDIVE_KV_WARMUP", default: true)
     }
 
+    /// Enables isolated Partial ASR speculative inference with a Final verification gate
+    /// (`SKYDIVE_SPECULATIVE_PARTIAL_ASR`, default `true`; `"0"` / `"false"` / `"off"` disables cleanly).
+    public var speculativePartialASREnabled: Bool {
+        guard let raw = self["SKYDIVE_SPECULATIVE_PARTIAL_ASR"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased(),
+              !raw.isEmpty else {
+            return true
+        }
+        switch raw {
+        case "0", "false", "off", "no", "disabled":
+            return false
+        case "1", "true", "yes", "on", "enabled":
+            return true
+        default:
+            return true
+        }
+    }
+
     /// Consistent per-session screenshot capture width (`SKYDIVE_CAPTURE_MAX_WIDTH`, default `1056`,
     /// clamped to `640...1600`). Keeping this constant across turns avoids mid-session `setInstructions`
     /// churn that would invalidate Azure Prompt Cache.

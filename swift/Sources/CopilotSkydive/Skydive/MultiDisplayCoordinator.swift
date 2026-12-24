@@ -446,6 +446,10 @@ public final class MultiDisplayCoordinator: @unchecked Sendable {
         }
     }
 
+    public func peekPendingRecoveryNotice() -> String? {
+        lock.withLock { _pendingRecoveryNotice }
+    }
+
     // MARK: - Hot-Plug Display Reconciliation
 
     public func reconcileOnlineDisplays(

@@ -751,7 +751,7 @@ final class Issue18FarFieldVoiceGuardTests: XCTestCase {
         let gotFinal = expectation(description: "Received final userTranscript with metrics")
         await transport.setEventHandler { event in
             bridgedBox.append(event)
-            if case .userTranscript(_, let isFinal, _) = event, isFinal {
+            if case .userTranscript(_, let isFinal, _, _) = event, isFinal {
                 gotFinal.fulfill()
             }
         }
@@ -762,7 +762,7 @@ final class Issue18FarFieldVoiceGuardTests: XCTestCase {
         await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"u1","transcript":"上"}"#)
         await fulfillment(of: [gotFinal], timeout: 2.0)
 
-        guard case .userTranscript(let text, let isFinal, let metrics) = bridgedBox.last else {
+        guard case .userTranscript(let text, let isFinal, let metrics, _) = bridgedBox.last else {
             return XCTFail("Expected .userTranscript event")
         }
         XCTAssertEqual(text, "上")
@@ -1050,7 +1050,7 @@ final class Issue18FarFieldVoiceGuardTests: XCTestCase {
         let twoFinals = expectation(description: "Received both U1 and U2 final transcripts")
         twoFinals.expectedFulfillmentCount = 2
         await transport.setEventHandler { event in
-            if case .userTranscript(let text, let isFinal, let metrics) = event, isFinal {
+            if case .userTranscript(let text, let isFinal, let metrics, _) = event, isFinal {
                 recorder.append(text, metrics)
                 twoFinals.fulfill()
             }
@@ -1083,7 +1083,7 @@ final class Issue18FarFieldVoiceGuardTests: XCTestCase {
         // Error clears `lastSpeechStoppedMetrics` so stale metrics never leak into a later nil-metrics completion.
         let postErrorFinal = expectation(description: "Received post-error completion")
         await transport.setEventHandler { event in
-            if case .userTranscript(let text, let isFinal, let metrics) = event, isFinal {
+            if case .userTranscript(let text, let isFinal, let metrics, _) = event, isFinal {
                 recorder.append(text, metrics)
                 postErrorFinal.fulfill()
             }

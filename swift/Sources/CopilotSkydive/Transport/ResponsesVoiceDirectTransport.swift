@@ -12,7 +12,7 @@ import Foundation
 public actor ResponsesVoiceDirectTransport: RealtimeTransport {
     private enum ChildEvent: Sendable {
         case transcription(AzureTranscriptionEvent)
-        case responses(RealtimeEvent)
+        case responses(RealtimeEvent, UInt64?)
     }
 
     public let transcriptionClient: any AzureTranscriptionTransport
@@ -59,7 +59,30 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
         }
     }
 
-    private var eventHandler: (@Sendable (RealtimeEvent) -> Void)?
+    private final class AtomicMetricsSlot: @unchecked Sendable {
+        private let lock = NSLock()
+        private var stored: SpeechUtteranceMetrics?
+
+        func store(_ value: SpeechUtteranceMetrics?) {
+            lock.lock()
+            stored = value
+            lock.unlock()
+        }
+
+        func peek() -> SpeechUtteranceMetrics? {
+            lock.lock()
+            defer { lock.unlock() }
+            return stored
+        }
+
+        func clear() {
+            lock.lock()
+            stored = nil
+            lock.unlock()
+        }
+    }
+
+    private var versionedEventHandler: (@Sendable (RealtimeEvent, UInt64?) -> Void)?
     private var childHandlersWired = false
     private var childEventContinuation: AsyncStream<ChildEvent>.Continuation?
     private var childEventPumpTask: Task<Void, Never>?
@@ -78,6 +101,7 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
     private var isVoiceSpeechActive = false
     private var lastSpeechStoppedMetrics: SpeechUtteranceMetrics?
     private let lastEndpointLatencySlot = AtomicLatencySlot()
+    private let lastSpeechStoppedMetricsSlot = AtomicMetricsSlot()
 
     deinit {
         childEventContinuation?.finish()
@@ -326,8 +350,21 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
     // MARK: - RealtimeTransport Conformance
 
     public func setEventHandler(_ handler: @escaping @Sendable (RealtimeEvent) -> Void) async {
-        self.eventHandler = handler
+        self.versionedEventHandler = { event, _ in handler(event) }
         await ensureChildHandlersWired()
+    }
+
+    public func setVersionedEventHandler(_ handler: @escaping @Sendable (RealtimeEvent, UInt64?) -> Void) async {
+        self.versionedEventHandler = handler
+        await ensureChildHandlersWired()
+    }
+
+    public nonisolated func reserveResponseGeneration() -> UInt64? {
+        responsesClient.reserveResponseGeneration()
+    }
+
+    private func emitEvent(_ event: RealtimeEvent, responseGeneration: UInt64? = nil) {
+        versionedEventHandler?(event, responseGeneration)
     }
 
     public func setDormancyHandler(_ handler: @escaping @Sendable (Bool) -> Void) async {
@@ -346,7 +383,7 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
             connectionMaxIdleSeconds: 45,
             forceRestart: false
         )
-        eventHandler?(.connected(backend: "Responses Direct (\(config.responsesModel))"))
+        emitEvent(.connected(backend: "Responses Direct (\(config.responsesModel))"))
     }
 
     /// Prewarms Tier-1 KV Cache (when enabled and not yet warmed/used) and the pooled TLS 1.3 + HTTP/2
@@ -478,7 +515,9 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
         pendingVoiceChunks.removeAll()
         resetPartialTranscriptState(clearSpeechActive: true)
         lastSpeechStoppedMetrics = nil
+        lastSpeechStoppedMetricsSlot.clear()
         lastEndpointLatencySlot.clear()
+        await responsesClient.discardAllUnpromotedSpeculativeResponses()
         await transcriptionClient.disconnect()
     }
 
@@ -493,6 +532,7 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
         pendingVoiceChunks.removeAll()
         resetPartialTranscriptState(clearSpeechActive: true)
         lastSpeechStoppedMetrics = nil
+        lastSpeechStoppedMetricsSlot.clear()
         lastEndpointLatencySlot.clear()
         await transcriptionClient.disconnect()
         await responsesClient.disconnect()
@@ -518,7 +558,7 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
             pendingVoiceChunks.removeAll()
             let detail = error.localizedDescription
             telemetry.logError(detail, context: "ResponsesVoiceDirectTransport.connectVoice")
-            eventHandler?(.error("Transcription connect error: \(detail)"))
+            emitEvent(.error("Transcription connect error: \(detail)"))
             return
         }
         await drainPendingVoiceChunks()
@@ -557,6 +597,20 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
         attachedImages: [ScreenImageAttachment],
         triggerResponse: Bool = true
     ) async throws {
+        try await sendUserText(
+            text,
+            attachedImages: attachedImages,
+            triggerResponse: triggerResponse,
+            responseGeneration: nil
+        )
+    }
+
+    public func sendUserText(
+        _ text: String,
+        attachedImages: [ScreenImageAttachment],
+        triggerResponse: Bool = true,
+        responseGeneration: UInt64?
+    ) async throws {
         if triggerResponse {
             cancelAllPrewarmTasks()
         }
@@ -565,7 +619,12 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
             try await responsesClient.connect()
             isConnected = true
         }
-        try await responsesClient.sendUserText(text, attachedImages: attachedImages, triggerResponse: triggerResponse)
+        try await responsesClient.sendUserText(
+            text,
+            attachedImages: attachedImages,
+            triggerResponse: triggerResponse,
+            responseGeneration: responseGeneration
+        )
     }
 
     public func sendScreenAttachment(_ jpeg: Data, caption: String) async throws {
@@ -591,6 +650,67 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
         try await responsesClient.createResponse()
     }
 
+    public nonisolated var supportsSpeculativeResponses: Bool { true }
+
+    public func startSpeculativeResponse(
+        _ text: String,
+        attachedJPEG: Data? = nil
+    ) async -> UUID? {
+        let images = attachedJPEG.flatMap { $0.isEmpty ? nil : [ScreenImageAttachment(jpegData: $0)] } ?? []
+        return await startSpeculativeResponse(text, attachedImages: images)
+    }
+
+    public func startSpeculativeResponse(
+        _ text: String,
+        attachedImages: [ScreenImageAttachment]
+    ) async -> UUID? {
+        cancelAllPrewarmTasks()
+        if !isConnected {
+            await ensureChildHandlersWired()
+            do {
+                try await responsesClient.connect()
+                isConnected = true
+            } catch {
+                return nil
+            }
+        }
+        return await responsesClient.startSpeculativeResponse(text, attachedImages: attachedImages)
+    }
+
+    public func promoteSpeculativeResponse(id: UUID) async -> SpeculativePromotionResult {
+        await responsesClient.promoteSpeculativeResponse(id: id)
+    }
+
+    public func matchesSyncedPictureGeometry(
+        pictureWidth: Int,
+        pictureHeight: Int,
+        displayPointsPerPixel: Double,
+        cursorSpeedPreset: CursorSpeedPreset
+    ) async -> Bool {
+        if let syncedW = lastSyncedPictureWidth,
+           let syncedH = lastSyncedPictureHeight,
+           let syncedPPP = lastSyncedPointsPerPixel {
+            return syncedW == pictureWidth
+                && syncedH == pictureHeight
+                && abs(syncedPPP - displayPointsPerPixel) < 0.01
+                && lastSyncedCursorSpeedPreset == cursorSpeedPreset
+        }
+        return await responsesClient.matchesSyncedPictureGeometry(
+            pictureWidth: pictureWidth,
+            pictureHeight: pictureHeight,
+            displayPointsPerPixel: displayPointsPerPixel,
+            cursorSpeedPreset: cursorSpeedPreset
+        )
+    }
+
+    public func discardSpeculativeResponse(id: UUID) async {
+        await responsesClient.discardSpeculativeResponse(id: id)
+    }
+
+    public func cancelPromotedSpeculativeResponse(id: UUID) async {
+        await responsesClient.cancelPromotedSpeculativeResponse(id: id)
+    }
+
     // MARK: - Introspection & Control
 
     public func currentReasoningEffort() async -> ResponsesReasoningEffort {
@@ -608,6 +728,14 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
         case .empty:
             return transcriptionClient.consumeLastEndpointLatencyMs()
         }
+    }
+
+    public nonisolated func lastSpeechStoppedUtteranceMetrics() -> SpeechUtteranceMetrics? {
+        lastSpeechStoppedMetricsSlot.peek()
+    }
+
+    public nonisolated func lastSpeechStoppedItemID() -> String? {
+        transcriptionClient.lastSpeechStoppedItemID()
     }
 
     public func resetConversation(rotateCacheKey: Bool) async {
@@ -680,8 +808,8 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
                 switch childEvent {
                 case .transcription(let event):
                     await self.handleTranscriptionEvent(event)
-                case .responses(let event):
-                    await self.handleResponsesEvent(event)
+                case .responses(let event, let generation):
+                    await self.handleResponsesEvent(event, responseGeneration: generation)
                 }
             }
         }
@@ -689,8 +817,8 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
         await transcriptionClient.setEventHandler { event in
             continuation.yield(.transcription(event))
         }
-        await responsesClient.setEventHandler { event in
-            continuation.yield(.responses(event))
+        await responsesClient.setVersionedEventHandler { event, generation in
+            continuation.yield(.responses(event, generation))
         }
     }
 
@@ -721,42 +849,51 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
             pendingVoiceChunks.removeAll()
             resetPartialTranscriptState(clearSpeechActive: true)
             lastSpeechStoppedMetrics = nil
+            lastSpeechStoppedMetricsSlot.clear()
             lastEndpointLatencySlot.clear()
             if wasVoiceConnected && isConnected {
                 isConnected = false
-                eventHandler?(.disconnected(reason: "transcription: \(reason)"))
+                emitEvent(.disconnected(reason: "transcription: \(reason)"))
             }
 
         case .speechStarted:
             isVoiceSpeechActive = true
             resetPartialTranscriptState()
+            lastSpeechStoppedMetricsSlot.clear()
             // Re-warm KV Cache (if idle > 240s before Turn 1) and pooled HTTP/2 socket silently while speaking.
             scheduleBackgroundPrewarm(
                 includeConnectionPrewarm: true,
                 connectionMaxIdleSeconds: 45,
                 forceRestart: false
             )
-            eventHandler?(.speechStarted)
+            emitEvent(.speechStarted)
 
         case .speechStopped(let endpointLatencyMs, let metrics):
             isVoiceSpeechActive = false
             lastEndpointLatencySlot.store(endpointLatencyMs)
             lastSpeechStoppedMetrics = metrics
-            eventHandler?(.speechStopped)
+            lastSpeechStoppedMetricsSlot.store(metrics)
+            emitEvent(.speechStopped)
 
         case .intermediateHypothesis(let text, let itemID):
             if let itemID, !itemID.isEmpty {
                 activePartialItemID = itemID
             }
             let combined = partialTranscriptBuffer.applyIntermediate(text)
-            eventHandler?(.userTranscript(combined, isFinal: false))
+            emitEvent(.userTranscript(combined, isFinal: false, itemID: itemID ?? activePartialItemID))
 
         case .delta(let text, let itemID):
             if let itemID, !itemID.isEmpty {
                 activePartialItemID = itemID
             }
             let combined = partialTranscriptBuffer.applyDelta(text)
-            eventHandler?(.userTranscript(combined, isFinal: false))
+            emitEvent(.userTranscript(combined, isFinal: false, itemID: itemID ?? activePartialItemID))
+
+        case .stablePartial(let text, let itemID, let metrics):
+            if let itemID, !itemID.isEmpty {
+                activePartialItemID = itemID
+            }
+            emitEvent(.stablePartialTranscript(text, utteranceMetrics: metrics, itemID: itemID ?? activePartialItemID))
 
         case .completed(let itemID, let transcript, let metrics):
             if shouldResetPartialBuffer(forFinishedItemID: itemID) {
@@ -769,13 +906,21 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
                 resolvedMetrics = lastSpeechStoppedMetrics
                 lastSpeechStoppedMetrics = nil
             }
-            eventHandler?(.userTranscript(transcript, isFinal: true, utteranceMetrics: resolvedMetrics))
+            lastSpeechStoppedMetricsSlot.clear()
+            let resolvedUtteranceID = transcriptionClient.resolveUtteranceID(forCompletedItemID: itemID)
+            emitEvent(.userTranscript(
+                transcript,
+                isFinal: true,
+                utteranceMetrics: resolvedMetrics,
+                itemID: resolvedUtteranceID
+            ))
 
         case .error(let code, let message, let itemID):
             if shouldResetPartialBuffer(forFinishedItemID: itemID) {
                 resetPartialTranscriptState()
             }
             lastSpeechStoppedMetrics = nil
+            lastSpeechStoppedMetricsSlot.clear()
             let detail: String
             if let code, !code.isEmpty {
                 detail = "[\(code)] \(message)"
@@ -783,11 +928,11 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
                 detail = message
             }
             telemetry.logError(detail, context: "AzureTranscriptionClient")
-            eventHandler?(.error("Transcription error: \(detail)"))
+            emitEvent(.error("Transcription error: \(detail)"))
         }
     }
 
-    private func handleResponsesEvent(_ event: RealtimeEvent) {
+    private func handleResponsesEvent(_ event: RealtimeEvent, responseGeneration: UInt64?) {
         switch event {
         case .connected:
             // Composite `connect()` emits the single unified `.connected` event.
@@ -796,22 +941,26 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
         case .disconnected(let reason):
             if isConnected {
                 isConnected = false
-                eventHandler?(.disconnected(reason: reason))
+                emitEvent(.disconnected(reason: reason))
             }
 
         case .error(let message):
-            eventHandler?(.error(message))
+            emitEvent(.error(message), responseGeneration: responseGeneration)
 
         case .responseDone:
-            eventHandler?(.responseDone)
+            emitEvent(.responseDone, responseGeneration: responseGeneration)
+
+        case .responseIncomplete:
+            emitEvent(.responseIncomplete, responseGeneration: responseGeneration)
 
         case .speechStarted,
              .speechStopped,
+             .stablePartialTranscript,
              .userTranscript,
              .responseCreated,
              .assistantTextDelta,
              .assistantTextDone:
-            eventHandler?(event)
+            emitEvent(event, responseGeneration: responseGeneration)
         }
     }
 }

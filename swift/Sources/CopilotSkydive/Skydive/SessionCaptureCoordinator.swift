@@ -1055,6 +1055,27 @@ extension DesktopSession {
         return notices.joined(separator: " ")
     }
 
+    internal func peekDisplayChangeNotice() -> (notice: String?, pendingCount: Int, includedRecovery: Bool) {
+        var notices = pendingDisplayNotices
+        let pendingCount = notices.count
+        var includedRecovery = false
+        if let recovery = multiDisplayCoordinator.peekPendingRecoveryNotice(), !recovery.isEmpty {
+            notices.append(recovery)
+            includedRecovery = true
+        }
+        guard !notices.isEmpty else { return (nil, 0, false) }
+        return (notices.joined(separator: " "), pendingCount, includedRecovery)
+    }
+
+    internal func consumePeekedDisplayChangeNotice(pendingCount: Int, includedRecovery: Bool) {
+        if pendingCount > 0 {
+            pendingDisplayNotices.removeFirst(min(pendingCount, pendingDisplayNotices.count))
+        }
+        if includedRecovery {
+            _ = multiDisplayCoordinator.consumePendingRecoveryNotice()
+        }
+    }
+
     internal func setLatestFrame(_ frame: CapturedFrame?, backdropImage: CGImage? = nil) {
         latestFrame = frame
         latestBackdropImage = backdropImage ?? frame?.backdropCGImage ?? frame?.cgImage

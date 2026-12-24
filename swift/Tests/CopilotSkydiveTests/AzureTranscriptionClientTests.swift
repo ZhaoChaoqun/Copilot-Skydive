@@ -493,7 +493,8 @@ final class AzureTranscriptionClientTests: XCTestCase {
         await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.completed","transcript":"  打开 Microsoft Teams \n"}"#)
         await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"item_002","transcript":"Open Safari"}"#)
 
-        // Whitespace-only completed transcript should not emit an empty completed event.
+        // Whitespace-only completed transcript emits an empty `.completed` signal so downstream
+        // HUD state reliably recovers from `.transcribing` / "转写中…" back to `.listening`.
         await client.handleServerEventJSON(#"{"type":"input_audio_buffer.committed","item_id":"item_003"}"#)
         await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.completed","transcript":"   "}"#)
 
@@ -511,6 +512,7 @@ final class AzureTranscriptionClientTests: XCTestCase {
             .speechStopped(),
             .completed(itemID: "item_001", transcript: "打开 Microsoft Teams"),
             .completed(itemID: "item_002", transcript: "Open Safari"),
+            .completed(itemID: "item_003", transcript: ""),
             .error(code: "audio_too_short", message: "Buffer too short", itemID: "item_004"),
             .error(code: "rate_limit_exceeded", message: "Too many requests"),
             .error(code: nil, message: "Generic failure without code")
