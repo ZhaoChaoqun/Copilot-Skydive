@@ -1219,9 +1219,7 @@ public final class ComposerPanelController {
         if !focusCoordinator.isPanelHidden && panel.isVisible && flightController.activeDirection != .toDock {
             orderOverlayPanelFront(panel)
         }
-        if !isRunningUnderXCTest {
-            ExternalAppTracker.shared.reactivateLastExternalApp()
-        }
+        ExternalAppTracker.shared.reactivateLastExternalApp()
     }
 
     /// Exact CoreText/NSLayoutManager layout for State B (`composing`), scaling width across `308...384pt`
@@ -1722,9 +1720,29 @@ public final class ComposerPanelController {
             return
         }
 
-        let baseFrame = composerFrame
-            ?? (programmaticAnimationCount > 0 ? (lastTargetPanelFrame ?? panel.frame) : panel.frame)
         let visible = (panel.screen ?? ActiveDisplayResolver.currentActiveScreen())?.visibleFrame
+        let baseFrame: NSRect
+        if let explicit = composerFrame {
+            baseFrame = explicit
+        } else if programmaticAnimationCount > 0 {
+            baseFrame = lastTargetPanelFrame ?? panel.frame
+        } else if hasPositionedOnce && focusCoordinator.activeTransitionEnvelope == nil, let snap = stateSnapshot {
+            let targetSize = Self.panelSize(
+                phase: snap.phase,
+                isVoiceActive: snap.isVoiceActive,
+                isTextComposing: snap.isTextComposing,
+                composingWidth: Self.composingWidth(for: state.composerText),
+                composingHeight: Self.composingHeight(for: state.composerText),
+                hasError: snap.hasError
+            )
+            baseFrame = Self.computeAnchoredFrame(
+                anchorTopCenter: anchorTopCenter,
+                size: targetSize,
+                visibleFrame: visible
+            )
+        } else {
+            baseFrame = panel.frame
+        }
         let pillFrame = BlossomStatusPillLayout.pillPanelFrame(
             forComposerPanelFrame: baseFrame,
             visibleFrame: visible

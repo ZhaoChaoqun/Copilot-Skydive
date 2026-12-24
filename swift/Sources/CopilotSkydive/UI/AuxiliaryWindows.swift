@@ -52,8 +52,11 @@ public final class NotesWindowController {
         )
         win.appearance = nil
         win.title = "历史记录与记忆"
-        win.level = .floating
+        win.level = resolveOverlayWindowLevel(.floating)
         win.isReleasedWhenClosed = false
+        if isRunningUnderXCTest {
+            win.isExcludedFromWindowsMenu = true
+        }
         let hosting = NSHostingView(
             rootView: NotesWindowView(
                 state: state,
@@ -79,6 +82,15 @@ public final class NotesWindowController {
     }
 
     public func close() { window?.close() }
+
+    deinit {
+        let winRef = window
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                winRef?.orderOut(nil)
+            }
+        }
+    }
 
     // MARK: - Persistent Memory Operations (Atomic VFS + Live Tier-2 Notification)
 
@@ -583,8 +595,11 @@ public final class PermissionsWindowController {
         )
         win.appearance = nil
         win.title = "系统权限检查"
-        win.level = .floating
+        win.level = resolveOverlayWindowLevel(.floating)
         win.isReleasedWhenClosed = false
+        if isRunningUnderXCTest {
+            win.isExcludedFromWindowsMenu = true
+        }
         let hosting = NSHostingView(rootView: PermissionsWindowView(state: state))
         hosting.sizingOptions = []
         hosting.autoresizingMask = [.width, .height]
@@ -602,6 +617,15 @@ public final class PermissionsWindowController {
     }
 
     public func close() { window?.close() }
+
+    deinit {
+        let winRef = window
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                winRef?.orderOut(nil)
+            }
+        }
+    }
 }
 
 private struct PermissionsWindowView: View {

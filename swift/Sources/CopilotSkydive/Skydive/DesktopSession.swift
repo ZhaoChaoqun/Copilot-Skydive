@@ -1189,6 +1189,8 @@ public final class DesktopSession {
         }
         if let timedOutID = activeUtteranceID, !timedOutID.isEmpty {
             recordCancelledUtteranceID(timedOutID)
+        } else {
+            pendingAnonymousCancelledFinalCount += 1
         }
         awaitingVoiceUtteranceFinal = false
         activeUtteranceID = nil
@@ -2682,7 +2684,7 @@ public final class DesktopSession {
 
         case .speechStarted:
             discardPendingSpeculative(reason: "cancelled")
-            guard !hasActiveTurn, !isPromotingSpeculative, !state.isMuted else { return }
+            guard !hasActiveTurn, !isPromotingSpeculative, state.isVoiceActive, !state.isMuted else { return }
             cancelSpeechStoppedWatchdog()
             if let prevID = activeUtteranceID, !prevID.isEmpty {
                 recordStoppedOrSupersededUtteranceID(prevID)
@@ -2718,6 +2720,7 @@ public final class DesktopSession {
 
         case .speechStopped:
             voiceUtteranceActive = false
+            guard state.isVoiceActive, !state.isMuted else { return }
             if !hasActiveTurn && !isPromotingSpeculative {
                 awaitingVoiceUtteranceFinal = true
                 if let stoppedItemID = realtime.lastSpeechStoppedItemID(),
@@ -2744,7 +2747,7 @@ public final class DesktopSession {
             }
 
         case .stablePartialTranscript(let text, let utteranceMetrics, let itemID):
-            guard !hasActiveTurn, !isPromotingSpeculative else { return }
+            guard !hasActiveTurn, !isPromotingSpeculative, state.isVoiceActive, !state.isMuted else { return }
             if let itemID, !itemID.isEmpty {
                 if cancelledUtteranceIDs.contains(itemID) || stoppedOrSupersededUtteranceIDs.contains(itemID) {
                     return
@@ -3009,6 +3012,21 @@ public final class DesktopSession {
 
     private func handleTranscriptionError(_ message: String) {
         cancelSpeechStoppedWatchdog()
+        if RealtimeEvent.isTranscriptionConnectErrorMessage(message) {
+            // Stop broken voice capture cleanly (preserving any active LLM/desktop command turn)
+            // so subsequent PCM chunks do not trigger a per-frame reconnect storm.
+            let activeTurnRunning = hasActiveTurn
+            if state.isVoiceActive || isVoiceLiveActive {
+                stopVoiceSession(triggerConsolidation: false, playCue: false)
+            }
+            if activeTurnRunning {
+                state.lastError = message
+                telemetry.logError(message, context: "transcription_connect")
+            } else {
+                failActiveTurn(message)
+            }
+            return
+        }
         if hasActiveTurn {
             // A background ASR error must never tear down or abort an active LLM/desktop command turn.
             awaitingVoiceUtteranceFinal = false
@@ -3021,10 +3039,6 @@ public final class DesktopSession {
                 "message": message,
                 "has_active_turn": true,
             ])
-            return
-        }
-        if RealtimeEvent.isTranscriptionConnectErrorMessage(message) {
-            failActiveTurn(message)
             return
         }
         discardPendingSpeculative(reason: "cancelled")

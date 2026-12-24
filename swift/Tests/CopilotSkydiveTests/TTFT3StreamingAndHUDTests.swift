@@ -461,6 +461,8 @@ final class TTFT3StreamingAndHUDTests: XCTestCase {
         session.monotonicNowProvider = { simulatedNow }
 
         // Turn 1: Voice turn with partial transcript -> speechStopped -> final transcript -> streaming prose -> external move action.
+        state.isVoiceActive = true
+        state.phase = .listening
         session.dispatchEventForTesting(.speechStarted)
         simulatedNow += 0.100
         session.dispatchEventForTesting(.userTranscript("打开", isFinal: false))
@@ -1272,14 +1274,26 @@ final class TTFT3StreamingAndHUDTests: XCTestCase {
         XCTAssertTrue(recovered, "Watchdog must clear orphaned speechStopped state cleanly")
         XCTAssertNil(session.speechOnsetSnapshot, "Watchdog must clear stale speechOnsetSnapshot")
         XCTAssertEqual(state.statusText, "正在聆听…")
+        XCTAssertEqual(
+            session.pendingCancelledFinalCountForTesting,
+            1,
+            "Anonymous watchdog timeout must increment pendingAnonymousCancelledFinalCount"
+        )
 
-        // Subsequent real anonymous utterance must NOT be wrongly swallowed after watchdog recovery.
+        // Late anonymous final arriving after the 5s timeout must be discarded (never executes a stale turn).
+        session.dispatchEventForTesting(.userTranscript("超时后的脏终稿", isFinal: true))
+        try await Task.sleep(nanoseconds: 40_000_000)
+        let sentAfterStaleFinal = await transport.sentTexts.count
+        XCTAssertEqual(sentAfterStaleFinal, 0, "Stale anonymous final after watchdog timeout must be discarded")
+        XCTAssertEqual(session.pendingCancelledFinalCountForTesting, 0)
+
+        // Subsequent real utterance submits normally.
         session.dispatchEventForTesting(.speechStarted)
         session.dispatchEventForTesting(.speechStopped)
         session.dispatchEventForTesting(.userTranscript("帮我截屏", isFinal: true))
         XCTAssertFalse(session.isSpeechStoppedWatchdogArmedForTesting, "Final transcript must cancel watchdog")
         let submittedAfterRecovery = await waitUntil { await transport.sentTexts.count == 1 }
-        XCTAssertTrue(submittedAfterRecovery, "Next anonymous final utterance after watchdog recovery must submit normally")
+        XCTAssertTrue(submittedAfterRecovery, "Next final utterance after watchdog recovery must submit normally")
 
         // Verify waiting past the watchdog timeout never disturbs the active turn started by that final transcript.
         try await Task.sleep(nanoseconds: 100_000_000)
@@ -1336,14 +1350,17 @@ final class TTFT3StreamingAndHUDTests: XCTestCase {
             )
         )
 
-        // 1. Stale `lastError` hides Status/Stop pill; `.speechStarted` clears it and restores pill immediately.
+        // 1. Even with stale `lastError`, Status/Stop pill remains visible (anchored below errorMicroPill);
+        //    `.speechStarted` clears stale `lastError` cleanly.
         state.isVoiceActive = true
         state.isMuted = false
         state.phase = .listening
         controller.show()
         state.lastError = "上次请求超时"
-        XCTAssertEqual(controller.currentStatusPillPresentationForTesting.mode, .hidden)
-        XCTAssertFalse(controller.isStatusPillVisibleForTesting)
+        XCTAssertEqual(controller.currentStatusPillPresentationForTesting.mode, .listening)
+        XCTAssertTrue(controller.currentStatusPillPresentationForTesting.showsStopButton)
+        XCTAssertTrue(controller.isStatusPillVisibleForTesting)
+        XCTAssertTrue(controller.isStatusControlsVisibleForTesting)
 
         session.dispatchEventForTesting(.speechStarted)
         XCTAssertNil(state.lastError, "speechStarted must clear stale lastError")
@@ -1393,22 +1410,39 @@ final class TTFT3StreamingAndHUDTests: XCTestCase {
             )
         )
 
-        // 1. Late `.speechStarted` while muted must NEVER flip `.muted` back to `.listening`.
+        // 1. Late `.speechStarted`, `.speechStopped`, and `.stablePartialTranscript` while muted or voice-off
+        //    must NEVER flip phase, arm the watchdog, or alter HUD feedback.
         state.isVoiceActive = true
         state.isMuted = true
         state.phase = .muted
+        state.statusText = "已静音"
         session.dispatchEventForTesting(.speechStarted)
-        XCTAssertEqual(state.phase, .muted, "speechStarted while muted must preserve .muted phase")
+        session.dispatchEventForTesting(.stablePartialTranscript("打开日历"))
+        session.dispatchEventForTesting(.speechStopped)
+        XCTAssertEqual(state.phase, .muted, "speech events while muted must preserve .muted phase")
+        XCTAssertEqual(state.statusText, "已静音")
+        XCTAssertFalse(session.isSpeechStoppedWatchdogArmedForTesting, "speechStopped while muted must never arm watchdog")
 
-        // 2. Stray `.responseCreated` while idle (`!hasActiveTurn`) must NEVER strand Idle in `.responding`.
         state.isVoiceActive = false
         state.isMuted = false
         state.phase = .idle
+        state.statusText = "就绪"
+        session.dispatchEventForTesting(.speechStarted)
+        session.dispatchEventForTesting(.stablePartialTranscript("打开日历"))
+        session.dispatchEventForTesting(.speechStopped)
+        XCTAssertEqual(state.phase, .idle, "speech events while voice inactive must preserve .idle phase")
+        XCTAssertEqual(state.statusText, "就绪")
+        XCTAssertFalse(session.isSpeechStoppedWatchdogArmedForTesting, "speechStopped while voice inactive must never arm watchdog")
+
+        // 2. Stray `.responseCreated` while idle (`!hasActiveTurn`) must NEVER strand Idle in `.responding`.
         session.dispatchEventForTesting(.responseCreated)
         XCTAssertEqual(state.phase, .idle, "Stray responseCreated when !hasActiveTurn must not strand Idle in .responding")
 
-        // 3. Background ASR transcription error arriving during an active working turn must NOT call
-        //    `failActiveTurn()`, set `state.lastError`, or abort pending desktop commands!
+        // 3. Background ASR errors arriving during an active working turn:
+        //    - Non-fatal `Transcription error:` leaves voice & active turn running with nil lastError.
+        //    - Fatal `Transcription connect error:` stops broken voice capture (preventing reconnect storms)
+        //      and surfaces `lastError` WITHOUT tearing down the active turn or aborting pending commands!
+        state.isVoiceActive = true
         session.submitTextPrompt("移动鼠标")
         let sent = await waitUntil { await transport.sentTexts.count == 1 }
         XCTAssertTrue(sent)
@@ -1416,9 +1450,14 @@ final class TTFT3StreamingAndHUDTests: XCTestCase {
         XCTAssertEqual(state.phase, .responding)
 
         session.dispatchEventForTesting(.error("Transcription error: [item_empty] buffer too short"))
-        session.dispatchEventForTesting(.error("Transcription connect error: transient socket drop"))
+        XCTAssertTrue(state.isVoiceActive, "Non-fatal per-utterance ASR error should keep voice active")
         XCTAssertEqual(state.phase, .responding, "Background ASR error must never kill an active LLM turn")
-        XCTAssertNil(state.lastError, "Background ASR error during active turn must not surface lastError or hide Stop pill")
+        XCTAssertNil(state.lastError, "Non-fatal per-utterance ASR error during active turn must not surface lastError")
+
+        session.dispatchEventForTesting(.error("Transcription connect error: transient socket drop"))
+        XCTAssertFalse(state.isVoiceActive, "Transcription connect error must stop broken voice capture to prevent reconnect storm")
+        XCTAssertEqual(state.phase, .responding, "Transcription connect error must not abort an active LLM turn")
+        XCTAssertEqual(state.lastError, "Transcription connect error: transient socket drop")
 
         // Active turn's command queue still executes cleanly afterward.
         session.dispatchEventForTesting(.assistantTextDelta("move 400,200\n"))

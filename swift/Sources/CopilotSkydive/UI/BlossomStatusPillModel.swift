@@ -47,16 +47,9 @@ public struct BlossomStatusPillPresentation: Equatable, Sendable {
         hasError: Bool,
         hotkeyLabel: String = EnvConfig.shared.voiceHotkeyDisplayLabel
     ) -> BlossomStatusPillPresentation {
-        guard !hasError else {
-            return BlossomStatusPillPresentation(
-                mode: .hidden,
-                label: "",
-                showsUnmuteButton: false,
-                showsStopButton: false,
-                unmuteHelpText: nil,
-                stopHelpText: ""
-            )
-        }
+        // Keep Stop (and Unmute when Muted) accessible even when `hasError == true`:
+        // ComposerPanel expands downward for `errorMicroPill`, so the Status Pill anchors cleanly 8pt below it.
+        _ = hasError
 
         switch hudMode {
         case .idleCapsule, .composing:

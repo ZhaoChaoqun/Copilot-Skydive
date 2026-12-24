@@ -180,6 +180,8 @@ final class UILayoutAndAppearanceTests: XCTestCase {
             permissionsWindow.appearance?.name,
             "PermissionsWindow must follow adaptive system Light/Dark appearance over LiquidGlassBackground"
         )
+        XCTAssertEqual(permissionsWindow.level, xctestHiddenOverlayWindowLevel)
+        XCTAssertTrue(permissionsWindow.isExcludedFromWindowsMenu)
         XCTAssertEqual(permissionsController.hostingViewSizingOptions, [])
         permissionsController.close()
 
@@ -189,6 +191,8 @@ final class UILayoutAndAppearanceTests: XCTestCase {
             notesWindow.appearance?.name,
             "NotesWindow must follow adaptive system Light/Dark appearance over LiquidGlassBackground"
         )
+        XCTAssertEqual(notesWindow.level, xctestHiddenOverlayWindowLevel)
+        XCTAssertTrue(notesWindow.isExcludedFromWindowsMenu)
         XCTAssertEqual(notesController.hostingViewSizingOptions, [])
         notesController.close()
     }
@@ -1250,17 +1254,36 @@ final class UILayoutAndAppearanceTests: XCTestCase {
         let clickCmd = SkydiveAppEvent.Command(kind: .click, button: .left)
         state.blossomStatus.setCommandTaskTitle(for: clickCmd)
         XCTAssertEqual(controller.currentStatusPillPresentationForTesting.label, "Clicking")
+        let pillFrameBeforeError = controller.statusPillPanelForTesting.frame
 
+        // Even when `lastError` is non-empty, Status + Stop stays visible and shifts synchronously below
+        // `errorMicroPill` (zero overlap); clearing `lastError` snaps it right back with zero 1-frame jump.
         state.lastError = "Network error"
-        XCTAssertEqual(controller.currentStatusPillPresentationForTesting.mode, .hidden)
-        XCTAssertFalse(controller.isStatusPillVisibleForTesting)
-        XCTAssertFalse(controller.isStatusControlsVisibleForTesting)
+        XCTAssertEqual(controller.currentStatusPillPresentationForTesting.mode, .working)
+        XCTAssertEqual(controller.currentStatusPillPresentationForTesting.label, "Clicking")
+        XCTAssertTrue(controller.currentStatusPillPresentationForTesting.showsStopButton)
+        XCTAssertTrue(controller.isStatusPillVisibleForTesting)
+        XCTAssertTrue(controller.isStatusControlsVisibleForTesting)
+        let pillFrameDuringError = controller.statusPillPanelForTesting.frame
+        let expectedErrorDrop = ComposerPanelController.Metrics.auxStripSpacing + ComposerPanelController.Metrics.auxStripHeight
+        XCTAssertEqual(
+            pillFrameBeforeError.minY - pillFrameDuringError.minY,
+            expectedErrorDrop,
+            accuracy: 1.0,
+            "Status Pill must shift synchronously beneath errorMicroPill with zero overlap"
+        )
 
         state.lastError = nil
         XCTAssertEqual(controller.currentStatusPillPresentationForTesting.mode, .working)
         XCTAssertEqual(controller.currentStatusPillPresentationForTesting.label, "Clicking")
         XCTAssertTrue(controller.isStatusPillVisibleForTesting)
         XCTAssertTrue(controller.isStatusControlsVisibleForTesting)
+        XCTAssertEqual(
+            controller.statusPillPanelForTesting.frame.minY,
+            pillFrameBeforeError.minY,
+            accuracy: 1.0,
+            "Clearing lastError must snap Status Pill back synchronously with zero 34pt 1-frame lag"
+        )
 
         state.blossomStatus.beginResponseTurn()
         XCTAssertEqual(controller.currentStatusPillPresentationForTesting.label, "Working")
