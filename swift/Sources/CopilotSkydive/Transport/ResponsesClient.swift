@@ -1179,6 +1179,25 @@ public actor ResponsesClient: RealtimeTransport {
         resetServerChain()
     }
 
+    @discardableResult
+    public func syncPictureGeometry(
+        pictureWidth: Int,
+        pictureHeight: Int,
+        displayPointsPerPixel: Double,
+        cursorSpeedPreset: CursorSpeedPreset = CursorSpeedPreset.loadSaved()
+    ) -> Int? {
+        let updated = SkydiveSystemPrompt.buildSessionPrompt(
+            config: SkydiveSystemPrompt.SessionConfiguration(
+                cursorSpeedPreset: cursorSpeedPreset,
+                displayPointsPerPixel: displayPointsPerPixel,
+                pictureWidth: pictureWidth,
+                pictureHeight: pictureHeight
+            )
+        )
+        setInstructions(updated)
+        return updated.count
+    }
+
     public func resetConversation(rotateCacheKey: Bool = false) {
         conversationWindow.resetConversation(rotateCacheKey: rotateCacheKey)
         committedItemCount = 0

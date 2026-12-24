@@ -1,0 +1,577 @@
+import AppKit
+import CoreGraphics
+import Foundation
+
+// MARK: - Turn Epoch Coordinator
+
+/// Thread-safe turn-epoch coordinator allowing off-MainActor sleeps (`performAdaptiveSleep`,
+/// inter-command settle sleeps, post-action settle sleeps) to observe `turnEpoch` and wake
+/// immediately whenever the epoch advances.
+internal final class TurnEpochCoordinator: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _epoch: UInt64 = 0
+    private var nextWaiterID: UInt64 = 0
+    private var waiters: [UInt64: @Sendable () -> Void] = [:]
+
+    var currentEpoch: UInt64 {
+        lock.withLock { _epoch }
+    }
+
+    @discardableResult
+    func advance() -> UInt64 {
+        let (newEpoch, callbacks): (UInt64, [@Sendable () -> Void]) = lock.withLock {
+            _epoch &+= 1
+            let cbs = Array(waiters.values)
+            waiters.removeAll()
+            return (_epoch, cbs)
+        }
+        for cancel in callbacks {
+            cancel()
+        }
+        return newEpoch
+    }
+
+    func registerCancelHandler(
+        expectedEpoch: UInt64,
+        onCancel: @escaping @Sendable () -> Void
+    ) -> UInt64? {
+        lock.withLock {
+            guard _epoch == expectedEpoch else { return nil }
+            nextWaiterID &+= 1
+            let id = nextWaiterID
+            waiters[id] = onCancel
+            return id
+        }
+    }
+
+    func unregisterCancelHandler(_ id: UInt64) {
+        lock.withLock {
+            _ = waiters.removeValue(forKey: id)
+        }
+    }
+}
+
+// MARK: - Inter-Command Pacing, Early-Exit Sleep & Post-Action Motion Stabilization
+
+extension DesktopSession {
+
+    public nonisolated static let fastPostActionSettleNs: UInt64 = 100_000_000
+    public nonisolated static let uiTriggerTransitionSettleNs: UInt64 = 80_000_000
+    public nonisolated static let keyboardPacingSettleNs: UInt64 = 30_000_000
+    public nonisolated static let windowTransitionSettleNs: UInt64 = 280_000_000
+
+    /// Lightweight pure-sleep transition pacing between consecutive commands within the same open-loop batch,
+    /// completely decoupled from screen capture:
+    /// - Explicit `sleep`/`wait` or pointer chaining (`move -> click/hold`, `hold -> move`, `move -> release`): `0 ms`.
+    /// - Consecutive rapid unmodified `press` commands (`up`/`down`/`left`/`right`/letters/digits/space, no modifiers
+    ///   held, excluding UI-boundary keys `return`/`tab`/`escape`): `0 ms` here because `DesktopInput.executePress`
+    ///   already applies a single clean ~25 ms/key cadence (preventing double-sleeping).
+    /// - UI triggers (`click` / `hotkey`) followed by another action: `80 ms` so Spotlight, menus, and text inputs
+    ///   finish acquiring focus before keystrokes arrive.
+    /// - Other consecutive keyboard commands (modified hotkeys `cmd+...`/`ctrl+...`, `return`/`tab`/`escape`,
+    ///   `press <-> text`, `text <-> text`): `30 ms` to preserve safe pacing.
+    public nonisolated static func interCommandSettleNs(
+        previous: SkydiveAppEvent.Command,
+        next: SkydiveAppEvent.Command,
+        activeModifierFlags: CGEventFlags = []
+    ) -> UInt64 {
+        if next.kind == .sleep || next.kind == .wait {
+            return 0
+        }
+        if previous.kind == .move && (next.kind == .click || next.kind == .hold || next.kind == .release) {
+            return 0
+        }
+        if previous.kind == .hold && next.kind == .move {
+            return 0
+        }
+        if previous.kind == .click || previous.kind == .hotkey {
+            return uiTriggerTransitionSettleNs
+        }
+        if DesktopInput.isRapidUnmodifiedPress(previous, activeModifierFlags: activeModifierFlags)
+            && DesktopInput.isRapidUnmodifiedPress(next, activeModifierFlags: activeModifierFlags) {
+            return 0
+        }
+        if (previous.kind == .press || previous.kind == .text)
+            && (next.kind == .press || next.kind == .text) {
+            return keyboardPacingSettleNs
+        }
+        return 0
+    }
+
+    /// Returns `true` ONLY when every observation-requiring command executed in the batch is a
+    /// rapid unmodified `press` command (excluding modified shortcuts like `cmd+t`/`cmd+tab`,
+    /// UI-boundary keys `return`/`tab`/`escape`, `text`, pointer, hotkey, and wait commands),
+    /// qualifying for SCStream 32×20 motion-stabilized early capture instead of a blind 100ms wait.
+    public nonisolated static func isRapidKeyboardContinuation(
+        executedCommands: [SkydiveAppEvent.Command],
+        activeModifierFlags: CGEventFlags = []
+    ) -> Bool {
+        let observed = executedCommands.filter { observationRequiringCommands.contains($0.kind) }
+        guard !observed.isEmpty else { return false }
+        return observed.allSatisfy {
+            DesktopInput.isRapidUnmodifiedPress($0, activeModifierFlags: activeModifierFlags)
+        }
+    }
+
+    /// 100% generic, app-agnostic early-exit detector for long `sleep` waits (`>= 500ms`).
+    /// Uses only two universal OS/visual signals — frontmost application PID transitions and
+    /// 32x20 grayscale luma thumbnail MAD from the live 15 fps `SCStream` buffer — with zero
+    /// per-app special cases:
+    /// - Static / standard apps: exits as soon as a foreground PID switch or macro visual jump
+    ///   (`baselineMAD >= 8.0`) is followed by 2 consecutive quiet frames (`interFrameMAD <= 2.2`).
+    /// - Continuous-motion apps (live camera preview, video players, animations): once an OS
+    ///   foreground app switch or macro visual jump has occurred and inter-frame deltas remain in
+    ///   a bounded steady-motion band (not a full-window layout flash) for 3–4 consecutive polls
+    ///   after a brief grace period, exits early instead of blocking for the full sleep duration.
+    public struct EarlyExitWaitDetector: Sendable {
+        public static let activationThresholdMs: Double = 500.0
+        public static let pollIntervalMs: Double = 100.0
+        public static let minFloorMs: Double = 200.0
+        public static let macroJumpThreshold: Double = 8.0
+        public static let settleThreshold: Double = 2.2
+        public static let steadyMotionCeiling: Double = 18.0
+        public static let noSwitchSteadyMotionCeiling: Double = 14.0
+
+        private let baselinePID: pid_t?
+        private let baselineThumb: [UInt8]?
+        private var previousThumb: [UInt8]?
+        private var appSwitchElapsedMs: Double?
+        private var macroJumpElapsedMs: Double?
+        private var consecutiveQuietFrames: Int = 0
+        private var consecutiveSteadyFrames: Int = 0
+
+        public init(baselinePID: pid_t?, baselineThumb: [UInt8]?) {
+            self.baselinePID = baselinePID
+            self.baselineThumb = baselineThumb
+            self.previousThumb = baselineThumb
+        }
+
+        public mutating func observe(
+            elapsedMs: Double,
+            currentPID: pid_t?,
+            currentThumb: [UInt8]?
+        ) -> Bool {
+            if let basePID = baselinePID, let curPID = currentPID, curPID != basePID, appSwitchElapsedMs == nil {
+                appSwitchElapsedMs = elapsedMs
+            }
+
+            var interFrameMAD: Double? = nil
+            if let cur = currentThumb {
+                if let base = baselineThumb, macroJumpElapsedMs == nil {
+                    let baseMAD = ScreenCaptureManager.thumbnailMAD(cur, base)
+                    if baseMAD >= Self.macroJumpThreshold {
+                        macroJumpElapsedMs = elapsedMs
+                    }
+                }
+                if let prev = previousThumb {
+                    let delta = ScreenCaptureManager.thumbnailMAD(cur, prev)
+                    interFrameMAD = delta
+                    if delta <= Self.settleThreshold {
+                        consecutiveQuietFrames += 1
+                    } else {
+                        consecutiveQuietFrames = 0
+                    }
+                    if delta <= Self.steadyMotionCeiling {
+                        consecutiveSteadyFrames += 1
+                    } else {
+                        consecutiveSteadyFrames = 0
+                    }
+                }
+                previousThumb = cur
+            }
+
+            guard elapsedMs >= Self.minFloorMs else { return false }
+
+            let hasMacroEvent = (appSwitchElapsedMs != nil || macroJumpElapsedMs != nil)
+            guard hasMacroEvent else { return false }
+
+            // Path 1: Static / standard UI settled after transition (2 consecutive quiet frames).
+            if consecutiveQuietFrames >= 2 {
+                return true
+            }
+
+            // Path 2: Foreground app switched + live/continuous-motion surface (e.g. camera, video, animation)
+            // where pixels keep changing smoothly after the new window is up.
+            if let switchAt = appSwitchElapsedMs {
+                let sinceSwitch = elapsedMs - switchAt
+                if sinceSwitch >= 400.0 && (macroJumpElapsedMs != nil || sinceSwitch >= 600.0) {
+                    if currentThumb == nil || consecutiveSteadyFrames >= 3 {
+                        return true
+                    }
+                }
+            }
+
+            // Path 3: Same-app macro visual jump (e.g. in-app video/modal/tab transition) followed by
+            // sustained bounded motion for >= 400ms.
+            if let jumpAt = macroJumpElapsedMs,
+               elapsedMs - jumpAt >= 400.0,
+               let delta = interFrameMAD,
+               delta <= Self.noSwitchSteadyMotionCeiling,
+               consecutiveSteadyFrames >= 4 {
+                return true
+            }
+
+            return false
+        }
+    }
+
+    // MARK: - Epoch-Aware & Adaptive Sleep Primitives
+
+    @discardableResult
+    internal func bumpTurnEpoch() -> UInt64 {
+        epochCoordinator.advance()
+    }
+
+    /// Epoch-aware sleep primitive backed by `Task.sleep`: wakes immediately (< 5ms) when either
+    /// the enclosing Swift `Task` is cancelled OR `coordinator` advances past `expectedEpoch`.
+    /// Returns `true` if the full duration elapsed without cancellation/epoch change, `false` otherwise.
+    internal nonisolated static func sleepCheckingEpoch(
+        nanoseconds: UInt64,
+        expectedEpoch: UInt64,
+        coordinator: TurnEpochCoordinator
+    ) async -> Bool {
+        guard nanoseconds > 0 else {
+            return !Task.isCancelled && coordinator.currentEpoch == expectedEpoch
+        }
+        guard !Task.isCancelled, coordinator.currentEpoch == expectedEpoch else {
+            return false
+        }
+
+        let sleepTask = Task {
+            try await Task.sleep(nanoseconds: nanoseconds)
+        }
+        guard let token = coordinator.registerCancelHandler(expectedEpoch: expectedEpoch, onCancel: {
+            sleepTask.cancel()
+        }) else {
+            sleepTask.cancel()
+            return false
+        }
+
+        return await withTaskCancellationHandler {
+            defer { coordinator.unregisterCancelHandler(token) }
+            do {
+                try await sleepTask.value
+                return !Task.isCancelled && coordinator.currentEpoch == expectedEpoch
+            } catch {
+                return false
+            }
+        } onCancel: {
+            sleepTask.cancel()
+            coordinator.unregisterCancelHandler(token)
+        }
+    }
+
+    /// Adaptive app-agnostic sleep used by `CommandExecutor` for `sleep` / `wait` commands:
+    /// - Sleeps verbatim for micro-waits (`< 500ms`) so quick animations/focus settle completely.
+    /// - For longer waits (`>= 500ms`), polls `EarlyExitWaitDetector` every 100ms using only
+    ///   frontmost PID + live `SCStream` 32x20 luma thumbnails so finished transitions return early
+    ///   while never exceeding the requested sleep budget.
+    /// - Observes both `Task.isCancelled` and `turnEpoch` via `TurnEpochCoordinator` so any
+    ///   interrupt or new turn wakes the sleep immediately without leaking across turns.
+    internal nonisolated static func performAdaptiveSleep(
+        nanoseconds: UInt64,
+        expectedEpoch: UInt64,
+        coordinator: TurnEpochCoordinator
+    ) async {
+        let isAborted: () -> Bool = {
+            Task.isCancelled || coordinator.currentEpoch != expectedEpoch
+        }
+        guard !isAborted() else { return }
+
+        let requestedMs = Double(nanoseconds) / 1_000_000.0
+        guard requestedMs >= EarlyExitWaitDetector.activationThresholdMs else {
+            if nanoseconds > 0 {
+                _ = await sleepCheckingEpoch(
+                    nanoseconds: nanoseconds,
+                    expectedEpoch: expectedEpoch,
+                    coordinator: coordinator
+                )
+            }
+            return
+        }
+
+        let start = CFAbsoluteTimeGetCurrent()
+        let basePID = await MainActor.run {
+            NSWorkspace.shared.frontmostApplication?.processIdentifier
+        }
+        guard !isAborted() else { return }
+        let baseThumb = ScreenCaptureManager.shared.latestStreamThumbnail()
+        var detector = EarlyExitWaitDetector(baselinePID: basePID, baselineThumb: baseThumb)
+        let pollNs = UInt64(EarlyExitWaitDetector.pollIntervalMs * 1_000_000.0)
+
+        while !isAborted() {
+            let elapsedMs = (CFAbsoluteTimeGetCurrent() - start) * 1000.0
+            let remainingMs = requestedMs - elapsedMs
+            if remainingMs <= 1.0 {
+                break
+            }
+            let stepNs = min(pollNs, UInt64(remainingMs * 1_000_000.0))
+            let completedStep = await sleepCheckingEpoch(
+                nanoseconds: stepNs,
+                expectedEpoch: expectedEpoch,
+                coordinator: coordinator
+            )
+            guard completedStep, !isAborted() else { break }
+
+            let nowElapsedMs = (CFAbsoluteTimeGetCurrent() - start) * 1000.0
+            if nowElapsedMs >= requestedMs {
+                break
+            }
+            let curPID = await MainActor.run {
+                NSWorkspace.shared.frontmostApplication?.processIdentifier
+            }
+            guard !isAborted() else { break }
+            let curThumb = ScreenCaptureManager.shared.latestStreamThumbnail()
+            if detector.observe(elapsedMs: nowElapsedMs, currentPID: curPID, currentThumb: curThumb) {
+                break
+            }
+        }
+    }
+
+    // MARK: - Batch Pacing & Post-Action Settle
+
+    /// Applies lightweight inter-command transition pacing when needed.
+    /// Returns `true` if the epoch is still active and execution should continue, `false` if cancelled.
+    internal func waitInterCommandSettleIfNeeded(
+        previous: SkydiveAppEvent.Command,
+        next: SkydiveAppEvent.Command,
+        lastExecutedAt: CFAbsoluteTime?,
+        epoch: UInt64
+    ) async -> Bool {
+        let requiredNs = Self.interCommandSettleNs(
+            previous: previous,
+            next: next,
+            activeModifierFlags: commandExecutor.state.activeModifierFlags
+        )
+        guard requiredNs > 0 else { return true }
+        let elapsedNs: UInt64
+        if let prevAt = lastExecutedAt {
+            let deltaSec = max(0, CFAbsoluteTimeGetCurrent() - prevAt)
+            elapsedNs = UInt64(min(Double(UInt64.max), deltaSec * 1_000_000_000.0))
+        } else {
+            elapsedNs = 0
+        }
+        if elapsedNs < requiredNs {
+            let remainingNs = requiredNs - elapsedNs
+            if let customSleep = env.postActionSleep {
+                await customSleep(remainingNs)
+            } else {
+                _ = await Self.sleepCheckingEpoch(
+                    nanoseconds: remainingNs,
+                    expectedEpoch: epoch,
+                    coordinator: epochCoordinator
+                )
+            }
+            guard !Task.isCancelled, epoch == turnEpoch else { return false }
+        }
+        return true
+    }
+
+    internal func performPostActionSettleBeforeContinuation(epoch: UInt64) async {
+        let isRapidKeyboard = Self.isRapidKeyboardContinuation(
+            executedCommands: replyState.executedCommandEntries,
+            activeModifierFlags: commandExecutor.state.activeModifierFlags
+        )
+        if isRapidKeyboard {
+            let hasTestOverrideWithoutStreamHook = (env.streamThumbnail == nil) && (
+                env.captureFrame != nil
+                || env.captureFrameWithWidth != nil
+                || env.postActionSleep != nil
+            )
+            if !hasTestOverrideWithoutStreamHook {
+                let coordinator = self.epochCoordinator
+                let sleepFn: @Sendable (UInt64) async -> Bool
+                if let customSleep = env.postActionSleep {
+                    sleepFn = { ns in
+                        await customSleep(ns)
+                        return !Task.isCancelled && coordinator.currentEpoch == epoch
+                    }
+                } else {
+                    sleepFn = { ns in
+                        await Self.sleepCheckingEpoch(
+                            nanoseconds: ns,
+                            expectedEpoch: epoch,
+                            coordinator: coordinator
+                        )
+                    }
+                }
+
+                let outcome: ScreenCaptureManager.MotionStabilizationOutcome
+                if let injectedThumb = env.streamThumbnail {
+                    outcome = await ScreenCaptureManager.waitForMotionStabilization(
+                        baselineThumb: nil,
+                        sampleThumbnail: injectedThumb,
+                        nowMs: nil,
+                        isCancelled: {
+                            Task.isCancelled || coordinator.currentEpoch != epoch
+                        },
+                        sleepNs: sleepFn
+                    )
+                } else {
+                    outcome = await ScreenCaptureManager.shared.waitForMotionStabilization(
+                        targetDisplayID: currentTargetDisplayIDForStream(),
+                        baselineThumb: replyState.batchBaselineThumb,
+                        isCancelled: {
+                            Task.isCancelled || coordinator.currentEpoch != epoch
+                        },
+                        sleepNs: sleepFn
+                    )
+                }
+
+                if outcome.reason != .unavailable {
+                    telemetry.logEvent(
+                        "capture.motion_stabilized_settle",
+                        fields: [
+                            "reason": outcome.reason.rawValue,
+                            "elapsed_ms": Int(outcome.elapsedMs.rounded()),
+                            "polls": outcome.polls,
+                            "saw_motion": outcome.sawMotion,
+                        ]
+                    )
+                    return
+                }
+            }
+        }
+
+        let settleNs = Self.fastPostActionSettleNs
+        if let customSleep = env.postActionSleep {
+            await customSleep(settleNs)
+        } else {
+            _ = await Self.sleepCheckingEpoch(
+                nanoseconds: settleNs,
+                expectedEpoch: epoch,
+                coordinator: epochCoordinator
+            )
+        }
+    }
+
+    // MARK: - Rapid Press Micro-Batch Watchdog Pacing
+
+    /// Evaluates pre-step watchdog guards for rapid consecutive unmodified `press` bursts (>= 3 steps)
+    /// and refreshes the live SCStream baseline thumbnail. Returns `true` to execute the step, or
+    /// `false` if the burst was aborted.
+    internal func prepareRapidPressBurstPreStep(
+        isRapidPressStep: Bool,
+        activeModFlags: CGEventFlags,
+        frontBeforePID: pid_t
+    ) -> Bool {
+        if isRapidPressStep {
+            if replyState.consecutiveRapidPressCount == 0 {
+                replyState.rapidPressRunInitialPID = frontBeforePID
+                // Capture initial baseline reading on step 1 for live SCStream (zero side effect on
+                // injected test sequences for < 3-step batches).
+                replyState.rapidPressRunInitialReading = (env.streamThumbnail == nil)
+                    ? currentWatchdogThumbnailReading()
+                    : nil
+            }
+            let queuedAhead = RapidPressBurstWatchdog.countLeadingRapidUnmodifiedPresses(
+                in: pendingCommands.map(\.command),
+                activeModifierFlags: activeModFlags
+            )
+            let projectedBurstLength = replyState.consecutiveRapidPressCount + 1 + queuedAhead
+            if replyState.rapidPressBurstWatchdog.isActive {
+                if let preAbort = replyState.rapidPressBurstWatchdog.checkPreStepAbort(
+                    currentPID: frontBeforePID,
+                    queuedPressCountIncludingCurrent: 1 + queuedAhead
+                ) {
+                    abortRapidPressBurst(preAbort, includesCurrentUnfiredCommand: true)
+                    return false
+                }
+            } else if projectedBurstLength >= RapidPressBurstWatchdog.minimumBurstLength {
+                let initialPID = replyState.rapidPressRunInitialPID != 0
+                    ? replyState.rapidPressRunInitialPID
+                    : frontBeforePID
+                replyState.rapidPressBurstWatchdog.beginIfNeeded(
+                    initialPID: initialPID,
+                    initialReading: replyState.rapidPressRunInitialReading ?? currentWatchdogThumbnailReading(),
+                    priorExecutedSteps: replyState.consecutiveRapidPressCount
+                )
+                if replyState.consecutiveRapidPressCount > 0,
+                   initialPID > 0,
+                   frontBeforePID > 0,
+                   frontBeforePID != initialPID {
+                    let decision = RapidPressBurstWatchdog.AbortDecision(
+                        reason: .foregroundAppChanged,
+                        abortedCount: 1 + queuedAhead,
+                        executedInBurst: replyState.consecutiveRapidPressCount,
+                        diagnostic: RapidPressBurstWatchdog.diagnosticMessage(
+                            reason: .foregroundAppChanged,
+                            abortedCount: 1 + queuedAhead
+                        )
+                    )
+                    abortRapidPressBurst(decision, includesCurrentUnfiredCommand: true)
+                    return false
+                }
+            }
+        } else {
+            replyState.rapidPressBurstWatchdog.reset()
+            replyState.consecutiveRapidPressCount = 0
+            replyState.rapidPressRunInitialPID = 0
+            replyState.rapidPressRunInitialReading = nil
+        }
+
+        // Refresh pre-command live SCStream baseline before each rapid unmodified `press` so
+        // motion-stabilized early capture compares against the immediately preceding step rather
+        // than a stale step-1 baseline from earlier in a multi-key burst.
+        if isRapidPressStep,
+           env.streamThumbnail == nil,
+           env.captureFrame == nil,
+           env.captureFrameWithWidth == nil,
+           env.postActionSleep == nil {
+            replyState.batchBaselineThumb = ScreenCaptureManager.shared.latestStreamThumbnail(
+                for: currentTargetDisplayIDForStream()
+            )
+        }
+
+        return true
+    }
+
+    /// Evaluates post-step micro-batch watchdog checks (Tier 1 PID change + Tier 2 2-consecutive-no-ops).
+    /// Returns `true` to continue draining, or `false` if the burst was aborted.
+    internal func recordRapidPressBurstPostStep(
+        isRapidPressStep: Bool,
+        frontAfterPID: pid_t,
+        stepStartedAt: CFAbsoluteTime
+    ) -> Bool {
+        guard isRapidPressStep else { return true }
+        replyState.consecutiveRapidPressCount += 1
+        guard replyState.rapidPressBurstWatchdog.isActive else { return true }
+        let remainingRapidPress = RapidPressBurstWatchdog.countLeadingRapidUnmodifiedPresses(
+            in: pendingCommands.map(\.command),
+            activeModifierFlags: commandExecutor.state.activeModifierFlags
+        )
+        if let abortDecision = replyState.rapidPressBurstWatchdog.recordExecutedStep(
+            currentPID: frontAfterPID,
+            reading: currentWatchdogThumbnailReading(),
+            stepStartedAt: stepStartedAt,
+            remainingQueuedPressCount: remainingRapidPress
+        ) {
+            abortRapidPressBurst(abortDecision)
+            return false
+        }
+        return true
+    }
+
+    internal func abortRapidPressBurst(
+        _ decision: RapidPressBurstWatchdog.AbortDecision,
+        includesCurrentUnfiredCommand: Bool = false
+    ) {
+        let droppedPending = pendingCommands.count + (includesCurrentUnfiredCommand ? 1 : 0)
+        let effectiveAbortedCount = max(decision.abortedCount, droppedPending)
+        let diagnostic = RapidPressBurstWatchdog.diagnosticMessage(
+            reason: decision.reason,
+            abortedCount: effectiveAbortedCount
+        )
+        replyState.abortedBatchOnError = true
+        replyState.errorDiagnostics.append(diagnostic)
+        telemetry.logEvent(
+            "rapid_press_burst.aborted",
+            fields: [
+                "reason": decision.reason.rawValue,
+                "aborted_steps": effectiveAbortedCount,
+                "executed_steps": decision.executedInBurst,
+            ]
+        )
+        pendingCommands.removeAll()
+    }
+}

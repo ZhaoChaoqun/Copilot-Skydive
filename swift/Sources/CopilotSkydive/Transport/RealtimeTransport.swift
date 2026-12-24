@@ -47,6 +47,17 @@ public protocol RealtimeTransport: Sendable {
     /// Immediately disconnects the voice transcription WebSocket (if active) without disconnecting
     /// or resetting the Responses reasoning transport or conversation history.
     func stopVoiceTranscription() async
+    /// Resets conversation history and server response chain state (optional; no-op for stateless mocks).
+    func resetConversation(rotateCacheKey: Bool) async
+    /// Synchronizes Tier-1 system instructions with actual captured frame geometry.
+    /// Returns the updated system prompt character count, or `nil` when not supported by the transport.
+    @discardableResult
+    func syncPictureGeometry(
+        pictureWidth: Int,
+        pictureHeight: Int,
+        displayPointsPerPixel: Double,
+        cursorSpeedPreset: CursorSpeedPreset
+    ) async -> Int?
 }
 
 /// Default implementations so single-image transport mocks keep compiling cleanly.
@@ -58,4 +69,19 @@ public extension RealtimeTransport {
     nonisolated func consumeLastEndpointLatencyMs() -> Double? { nil }
     func setDormancyHandler(_ handler: @escaping @Sendable (Bool) -> Void) async {}
     func stopVoiceTranscription() async {}
+    func resetConversation(rotateCacheKey: Bool) async {}
+
+    func resetConversation() async {
+        await resetConversation(rotateCacheKey: false)
+    }
+
+    @discardableResult
+    func syncPictureGeometry(
+        pictureWidth: Int,
+        pictureHeight: Int,
+        displayPointsPerPixel: Double,
+        cursorSpeedPreset: CursorSpeedPreset
+    ) async -> Int? {
+        nil
+    }
 }

@@ -154,7 +154,7 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
         pictureHeight: Int,
         displayPointsPerPixel: Double,
         cursorSpeedPreset: CursorSpeedPreset = CursorSpeedPreset.loadSaved()
-    ) async -> Int {
+    ) async -> Int? {
         let updated = Self.makeSystemInstructions(
             config: config,
             cursorSpeedPreset: cursorSpeedPreset,
