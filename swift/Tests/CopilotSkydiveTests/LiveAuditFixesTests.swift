@@ -291,14 +291,14 @@ final class LiveAuditFixesTests: XCTestCase {
         XCTAssertEqual(win.screenRect.height, 120, accuracy: 0.1)
     }
 
-    // MARK: - 2. Batch-End `sleep`/`wait` Fresh Capture & Generic Early-Exit Detector
+    // MARK: - 2. Batch-End `sleep` Fresh Capture & Generic Early-Exit Detector
 
     func testShouldSkipIntermediateCaptureSkipsPreSleepFrame() throws {
         let pressCmd = try DesktopCommandSyntax.parseCommandLine("press enter")
         let sleepCmd = try DesktopCommandSyntax.parseCommandLine("sleep 1200")
-        let waitCmd = try DesktopCommandSyntax.parseCommandLine("wait 100.0")
+        let hardSleepCmd = try DesktopCommandSyntax.parseCommandLine("sleep 1000 hard")
         XCTAssertTrue(DesktopSession.shouldSkipIntermediateCapture(current: pressCmd, next: sleepCmd))
-        XCTAssertTrue(DesktopSession.shouldSkipIntermediateCapture(current: pressCmd, next: waitCmd))
+        XCTAssertTrue(DesktopSession.shouldSkipIntermediateCapture(current: pressCmd, next: hardSleepCmd))
         XCTAssertFalse(DesktopSession.shouldSkipIntermediateCapture(current: sleepCmd, next: nil))
     }
 

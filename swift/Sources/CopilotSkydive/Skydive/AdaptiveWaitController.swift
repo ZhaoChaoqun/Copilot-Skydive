@@ -62,7 +62,7 @@ extension DesktopSession {
 
     /// Lightweight pure-sleep transition pacing between consecutive commands within the same open-loop batch,
     /// completely decoupled from screen capture:
-    /// - Explicit `sleep`/`wait` or pointer chaining (`move -> click/hold`, `hold -> move`, `move -> release`): `0 ms`.
+    /// - Explicit `sleep` or pointer chaining (`move -> click/hold`, `hold -> move`, `move -> release`): `0 ms`.
     /// - Consecutive rapid unmodified `press` commands (`up`/`down`/`left`/`right`/letters/digits/space, no modifiers
     ///   held, excluding UI-boundary keys `return`/`tab`/`escape`): `0 ms` here because `DesktopInput.executePress`
     ///   already applies a single clean ~25 ms/key cadence (preventing double-sleeping).
@@ -75,7 +75,7 @@ extension DesktopSession {
         next: SkydiveAppEvent.Command,
         activeModifierFlags: CGEventFlags = []
     ) -> UInt64 {
-        if next.kind == .sleep || next.kind == .wait {
+        if next.kind == .sleep {
             return 0
         }
         if previous.kind == .move && (next.kind == .click || next.kind == .hold || next.kind == .release) {
@@ -261,44 +261,133 @@ extension DesktopSession {
         }
     }
 
-    /// Adaptive app-agnostic sleep used by `CommandExecutor` for `sleep` / `wait` commands:
-    /// - Sleeps verbatim for micro-waits (`< 500ms`) so quick animations/focus settle completely.
-    /// - For longer waits (`>= 500ms`), polls `EarlyExitWaitDetector` every 100ms using only
+    /// Outcome returned by `performAdaptiveSleep` for deterministic testing and `sleep.executed` telemetry.
+    public struct SleepExecutionOutcome: Equatable, Sendable {
+        public enum ExitReason: String, Sendable {
+            case completed
+            case earlyExit = "early_exit"
+            case cancelled
+        }
+
+        public let requestedMs: Double
+        public let actualMs: Double
+        public let requestedHard: Bool
+        public let effectiveHard: Bool
+        public let earlyExited: Bool
+        public let exitReason: ExitReason
+
+        public init(
+            requestedMs: Double,
+            actualMs: Double,
+            requestedHard: Bool,
+            effectiveHard: Bool,
+            earlyExited: Bool,
+            exitReason: ExitReason
+        ) {
+            self.requestedMs = requestedMs
+            self.actualMs = actualMs
+            self.requestedHard = requestedHard
+            self.effectiveHard = effectiveHard
+            self.earlyExited = earlyExited
+            self.exitReason = exitReason
+        }
+
+        public var telemetryFields: [String: Any] {
+            [
+                "requested_mode": requestedHard ? "hard" : "soft",
+                "effective_mode": effectiveHard ? "hard" : "soft",
+                "requested_ms": Int(requestedMs.rounded()),
+                "actual_ms": Int(actualMs.rounded()),
+                "saved_ms": max(0, Int((requestedMs - actualMs).rounded())),
+                "early_exited": earlyExited,
+                "exit_reason": exitReason.rawValue,
+            ]
+        }
+    }
+
+    /// Adaptive app-agnostic sleep used by `CommandExecutor` for `sleep` commands:
+    /// - When `hard == true` OR duration `< 500ms`, runs strict literal sleep (`sleepCheckingEpoch`,
+    ///   `<5ms` interruptible on `turnEpoch`/cancellation) and NEVER invokes `EarlyExitWaitDetector`.
+    /// - When `hard == false` AND duration `>= 500ms`, polls `EarlyExitWaitDetector` every 100ms using only
     ///   frontmost PID + live `SCStream` 32x20 luma thumbnails so finished transitions return early
     ///   while never exceeding the requested sleep budget.
     /// - Observes both `Task.isCancelled` and `turnEpoch` via `TurnEpochCoordinator` so any
     ///   interrupt or new turn wakes the sleep immediately without leaking across turns.
+    @discardableResult
     internal nonisolated static func performAdaptiveSleep(
         nanoseconds: UInt64,
+        hard: Bool = false,
         expectedEpoch: UInt64,
-        coordinator: TurnEpochCoordinator
-    ) async {
+        coordinator: TurnEpochCoordinator,
+        frontmostPIDProvider: (@Sendable () async -> pid_t?)? = nil,
+        streamThumbnailProvider: (@Sendable () -> [UInt8]?)? = nil
+    ) async -> SleepExecutionOutcome {
+        let requestedMs = Double(nanoseconds) / 1_000_000.0
+        let effectiveHard = hard || requestedMs < EarlyExitWaitDetector.activationThresholdMs
         let isAborted: () -> Bool = {
             Task.isCancelled || coordinator.currentEpoch != expectedEpoch
         }
-        guard !isAborted() else { return }
+        guard !isAborted() else {
+            return SleepExecutionOutcome(
+                requestedMs: requestedMs,
+                actualMs: 0.0,
+                requestedHard: hard,
+                effectiveHard: effectiveHard,
+                earlyExited: false,
+                exitReason: .cancelled
+            )
+        }
 
-        let requestedMs = Double(nanoseconds) / 1_000_000.0
-        guard requestedMs >= EarlyExitWaitDetector.activationThresholdMs else {
+        let start = CFAbsoluteTimeGetCurrent()
+        if effectiveHard {
+            let completed: Bool
             if nanoseconds > 0 {
-                _ = await sleepCheckingEpoch(
+                completed = await sleepCheckingEpoch(
                     nanoseconds: nanoseconds,
                     expectedEpoch: expectedEpoch,
                     coordinator: coordinator
                 )
+            } else {
+                completed = !isAborted()
             }
-            return
+            let actualMs = max(0.0, (CFAbsoluteTimeGetCurrent() - start) * 1000.0)
+            return SleepExecutionOutcome(
+                requestedMs: requestedMs,
+                actualMs: actualMs,
+                requestedHard: hard,
+                effectiveHard: true,
+                earlyExited: false,
+                exitReason: (completed && !isAborted()) ? .completed : .cancelled
+            )
         }
 
-        let start = CFAbsoluteTimeGetCurrent()
-        let basePID = await MainActor.run {
-            NSWorkspace.shared.frontmostApplication?.processIdentifier
+        let resolvePID: @Sendable () async -> pid_t? = frontmostPIDProvider ?? {
+            await MainActor.run {
+                NSWorkspace.shared.frontmostApplication?.processIdentifier
+            }
         }
-        guard !isAborted() else { return }
-        let baseThumb = ScreenCaptureManager.shared.latestStreamThumbnail()
+        let resolveThumb: @Sendable () -> [UInt8]? = streamThumbnailProvider ?? {
+            ScreenCaptureManager.shared.latestStreamThumbnail()
+        }
+
+        let basePID = await resolvePID()
+        guard !isAborted() else {
+            let actualMs = max(0.0, (CFAbsoluteTimeGetCurrent() - start) * 1000.0)
+            return SleepExecutionOutcome(
+                requestedMs: requestedMs,
+                actualMs: actualMs,
+                requestedHard: hard,
+                effectiveHard: false,
+                earlyExited: false,
+                exitReason: .cancelled
+            )
+        }
+        let baseThumb = resolveThumb()
         var detector = EarlyExitWaitDetector(baselinePID: basePID, baselineThumb: baseThumb)
         let pollNs = UInt64(EarlyExitWaitDetector.pollIntervalMs * 1_000_000.0)
 
+        var earlyExited = false
+        var cancelled = false
         while !isAborted() {
             let elapsedMs = (CFAbsoluteTimeGetCurrent() - start) * 1000.0
             let remainingMs = requestedMs - elapsedMs
@@ -311,21 +400,41 @@ extension DesktopSession {
                 expectedEpoch: expectedEpoch,
                 coordinator: coordinator
             )
-            guard completedStep, !isAborted() else { break }
+            if !completedStep || isAborted() {
+                cancelled = true
+                break
+            }
 
             let nowElapsedMs = (CFAbsoluteTimeGetCurrent() - start) * 1000.0
             if nowElapsedMs >= requestedMs {
                 break
             }
-            let curPID = await MainActor.run {
-                NSWorkspace.shared.frontmostApplication?.processIdentifier
+            let curPID = await resolvePID()
+            if isAborted() {
+                cancelled = true
+                break
             }
-            guard !isAborted() else { break }
-            let curThumb = ScreenCaptureManager.shared.latestStreamThumbnail()
+            let curThumb = resolveThumb()
             if detector.observe(elapsedMs: nowElapsedMs, currentPID: curPID, currentThumb: curThumb) {
+                earlyExited = true
                 break
             }
         }
+        if isAborted() && !earlyExited {
+            cancelled = true
+        }
+        let actualMs = max(0.0, (CFAbsoluteTimeGetCurrent() - start) * 1000.0)
+        let exitReason: SleepExecutionOutcome.ExitReason = earlyExited
+            ? .earlyExit
+            : (cancelled ? .cancelled : .completed)
+        return SleepExecutionOutcome(
+            requestedMs: requestedMs,
+            actualMs: actualMs,
+            requestedHard: hard,
+            effectiveHard: false,
+            earlyExited: earlyExited,
+            exitReason: exitReason
+        )
     }
 
     // MARK: - Batch Pacing & Post-Action Settle

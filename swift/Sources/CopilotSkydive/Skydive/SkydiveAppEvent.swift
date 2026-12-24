@@ -1,10 +1,10 @@
 import CoreGraphics
 import Foundation
 
-/// Canonical event and 32-command model aligned 1:1 with original ChatGPT Skydive (`SkydiveAppEvent`).
+/// Canonical event and 31-command model aligned with Skydive (`SkydiveAppEvent`).
 public enum SkydiveAppEvent {
 
-    // MARK: - Command & 32 Primitive Kinds
+    // MARK: - Command & 31 Primitive Kinds
 
     public struct Command: Equatable, Codable, Sendable {
         public enum Kind: String, CaseIterable, Codable, Hashable, Sendable {
@@ -21,9 +21,8 @@ public enum SkydiveAppEvent {
             case text = "text"
             case hotkey = "hotkey"
 
-            // Timing / Review / Control (7)
+            // Timing / Review / Control (6)
             case sleep = "sleep"
-            case wait = "wait"
             case confirm = "confirm"
             case confirmCancel = "confirm.cancel"
             case inspect = "inspect"
@@ -97,7 +96,7 @@ public enum SkydiveAppEvent {
         public let text: String?
         public let hotkeyName: String?
         public let durationMs: Double?
-        public let waitTimestamp: Double?
+        public let hardSleep: Bool
         public let ink: Ink?
         public let canvasOperation: CanvasOperation?
         public let taskID: String?
@@ -120,7 +119,7 @@ public enum SkydiveAppEvent {
             text: String? = nil,
             hotkeyName: String? = nil,
             durationMs: Double? = nil,
-            waitTimestamp: Double? = nil,
+            hardSleep: Bool = false,
             ink: Ink? = nil,
             canvasOperation: CanvasOperation? = nil,
             taskID: String? = nil
@@ -142,7 +141,7 @@ public enum SkydiveAppEvent {
             self.text = text
             self.hotkeyName = hotkeyName
             self.durationMs = durationMs
-            self.waitTimestamp = waitTimestamp
+            self.hardSleep = hardSleep
             self.ink = ink
             self.canvasOperation = canvasOperation
             self.taskID = taskID
@@ -167,7 +166,7 @@ public enum SkydiveAppEvent {
                 text: text,
                 hotkeyName: hotkeyName,
                 durationMs: durationMs,
-                waitTimestamp: waitTimestamp,
+                hardSleep: hardSleep,
                 ink: ink,
                 canvasOperation: canvasOperation,
                 taskID: taskID

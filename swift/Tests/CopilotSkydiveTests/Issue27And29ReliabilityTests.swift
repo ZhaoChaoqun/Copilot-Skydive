@@ -992,6 +992,371 @@ final class Issue27And29ReliabilityTests: XCTestCase {
         XCTAssertFalse(DesktopSession.isSpotlightWindowEntry(terminalWindow, spotlightPIDs: spotlightPIDs))
     }
 
+    func testSpotlightMacOS273CampoWindowEntryAndGeometryAntiFalsePositiveGuards() {
+        let screenFrames = [CGRect(x: 0, y: 0, width: 1440, height: 900)] // midX = 720
+        let campoPIDs: Set<pid_t> = [5678]
+        let spotlightPIDs: Set<pid_t> = [4321]
+
+        // macOS 27.3 `com.apple.campo` Spotlight search bar: Layer 23, 640×57 centered (x=400 -> midX=720), alpha=1.
+        let openCampoSpotlight: [String: Any] = [
+            kCGWindowNumber as String: NSNumber(value: 1042),
+            kCGWindowOwnerName as String: "Siri",
+            kCGWindowOwnerPID as String: NSNumber(value: 5678),
+            kCGWindowAlpha as String: NSNumber(value: 1.0),
+            kCGWindowLayer as String: NSNumber(value: 23),
+            kCGWindowBounds as String: ["X": 400.0, "Y": 180.0, "Width": 640.0, "Height": 57.0],
+        ]
+        // Closed macOS 27.3 Spotlight bar (`alpha = 0`).
+        let closedCampoSpotlight: [String: Any] = [
+            kCGWindowNumber as String: NSNumber(value: 1042),
+            kCGWindowOwnerName as String: "Siri",
+            kCGWindowOwnerPID as String: NSNumber(value: 5678),
+            kCGWindowAlpha as String: NSNumber(value: 0.0),
+            kCGWindowLayer as String: NSNumber(value: 23),
+            kCGWindowBounds as String: ["X": 400.0, "Y": 180.0, "Width": 640.0, "Height": 57.0],
+        ]
+        // Top-right regular Siri popover (narrow width 320, off-center x=1150).
+        let topRightSiriPopover: [String: Any] = [
+            kCGWindowNumber as String: NSNumber(value: 2001),
+            kCGWindowOwnerName as String: "Siri",
+            kCGWindowOwnerPID as String: NSNumber(value: 5678),
+            kCGWindowAlpha as String: NSNumber(value: 1.0),
+            kCGWindowLayer as String: NSNumber(value: 23),
+            kCGWindowBounds as String: ["X": 1150.0, "Y": 40.0, "Width": 320.0, "Height": 180.0],
+        ]
+        // Wide off-center Siri panel (width 520 >= 480, but midX=1160 is 440pt away from screen midX=720).
+        let wideOffCenterSiriPanel: [String: Any] = [
+            kCGWindowNumber as String: NSNumber(value: 2002),
+            kCGWindowOwnerName as String: "Siri AI",
+            kCGWindowOwnerPID as String: NSNumber(value: 5678),
+            kCGWindowAlpha as String: NSNumber(value: 1.0),
+            kCGWindowLayer as String: NSNumber(value: 23),
+            kCGWindowBounds as String: ["X": 900.0, "Y": 60.0, "Width": 520.0, "Height": 200.0],
+        ]
+        // Low-layer helper window from `com.apple.campo` (`layer < 20`).
+        let lowLayerCampoWindow: [String: Any] = [
+            kCGWindowNumber as String: NSNumber(value: 2003),
+            kCGWindowOwnerName as String: "Siri",
+            kCGWindowOwnerPID as String: NSNumber(value: 5678),
+            kCGWindowAlpha as String: NSNumber(value: 1.0),
+            kCGWindowLayer as String: NSNumber(value: 10),
+            kCGWindowBounds as String: ["X": 400.0, "Y": 180.0, "Width": 640.0, "Height": 57.0],
+        ]
+        // Legacy `com.apple.Spotlight` overlay still matches when both PIDs are present.
+        let legacySpotlight: [String: Any] = [
+            kCGWindowNumber as String: NSNumber(value: 88),
+            kCGWindowOwnerName as String: "聚焦",
+            kCGWindowOwnerPID as String: NSNumber(value: 4321),
+            kCGWindowAlpha as String: NSNumber(value: 1.0),
+            kCGWindowLayer as String: NSNumber(value: 20),
+            kCGWindowBounds as String: ["X": 380.0, "Y": 190.0, "Width": 680.0, "Height": 56.0],
+        ]
+
+        XCTAssertTrue(
+            DesktopSession.isSpotlightWindowEntry(
+                openCampoSpotlight,
+                spotlightPIDs: spotlightPIDs,
+                campoPIDs: campoPIDs,
+                screenFrames: screenFrames
+            )
+        )
+        // Owner-name fallback ("Siri") works when no PID sets are provided.
+        XCTAssertTrue(
+            DesktopSession.isSpotlightWindowEntry(
+                openCampoSpotlight,
+                screenFrames: screenFrames
+            )
+        )
+        XCTAssertFalse(
+            DesktopSession.isSpotlightWindowEntry(
+                closedCampoSpotlight,
+                spotlightPIDs: spotlightPIDs,
+                campoPIDs: campoPIDs,
+                screenFrames: screenFrames
+            ),
+            "Closed macOS 27.3 Spotlight bar (alpha=0) must be rejected"
+        )
+        XCTAssertFalse(
+            DesktopSession.isSpotlightWindowEntry(
+                topRightSiriPopover,
+                spotlightPIDs: spotlightPIDs,
+                campoPIDs: campoPIDs,
+                screenFrames: screenFrames
+            ),
+            "Top-right regular Siri popover (width=320, x=1150) must be rejected"
+        )
+        XCTAssertFalse(
+            DesktopSession.isSpotlightWindowEntry(
+                wideOffCenterSiriPanel,
+                spotlightPIDs: spotlightPIDs,
+                campoPIDs: campoPIDs,
+                screenFrames: screenFrames
+            ),
+            "Wide off-center Siri panel beyond 120pt horizontal tolerance must be rejected"
+        )
+        XCTAssertFalse(
+            DesktopSession.isSpotlightWindowEntry(
+                lowLayerCampoWindow,
+                spotlightPIDs: spotlightPIDs,
+                campoPIDs: campoPIDs,
+                screenFrames: screenFrames
+            ),
+            "com.apple.campo window with layer < 20 must be rejected"
+        )
+        XCTAssertTrue(
+            DesktopSession.isSpotlightWindowEntry(
+                legacySpotlight,
+                spotlightPIDs: spotlightPIDs,
+                campoPIDs: campoPIDs,
+                screenFrames: screenFrames
+            ),
+            "Legacy com.apple.Spotlight must still match cleanly alongside com.apple.campo"
+        )
+    }
+
+    @MainActor
+    func testSpotlightPreHotkeySnapshotGuardHandlesFreshCampoPreExistingSiriAndAlreadyOpenLegacy() async throws {
+        // Pure Guard 2 truth table.
+        XCTAssertTrue(
+            DesktopSession.isSpotlightVisibleAfterHotkey(
+                preSnapshot: DesktopSession.SpotlightWindowSnapshot(),
+                postSnapshot: DesktopSession.SpotlightWindowSnapshot(campoOverlayWindowIDs: [1042])
+            ),
+            "Fresh macOS 27.3 Spotlight open (wasVisible=false -> isVisible=true) must pass"
+        )
+        XCTAssertFalse(
+            DesktopSession.isSpotlightVisibleAfterHotkey(
+                preSnapshot: DesktopSession.SpotlightWindowSnapshot(campoOverlayWindowIDs: [9001]),
+                postSnapshot: DesktopSession.SpotlightWindowSnapshot(campoOverlayWindowIDs: [9001])
+            ),
+            "Pre-existing unrelated Siri window with no new centered Spotlight window must be rejected"
+        )
+        XCTAssertTrue(
+            DesktopSession.isSpotlightVisibleAfterHotkey(
+                preSnapshot: DesktopSession.SpotlightWindowSnapshot(campoOverlayWindowIDs: [9001]),
+                postSnapshot: DesktopSession.SpotlightWindowSnapshot(campoOverlayWindowIDs: [9001, 1042])
+            ),
+            "New centered Spotlight window appearing alongside a pre-existing Siri window must pass"
+        )
+        XCTAssertTrue(
+            DesktopSession.isSpotlightVisibleAfterHotkey(
+                preSnapshot: DesktopSession.SpotlightWindowSnapshot(legacySpotlightWindowIDs: [88]),
+                postSnapshot: DesktopSession.SpotlightWindowSnapshot(legacySpotlightWindowIDs: [88])
+            ),
+            "Already-open legacy Spotlight must proceed cleanly without false aborts"
+        )
+        XCTAssertFalse(
+            DesktopSession.isSpotlightVisibleAfterHotkey(
+                preSnapshot: nil,
+                postSnapshot: DesktopSession.SpotlightWindowSnapshot(campoOverlayWindowIDs: [1042])
+            ),
+            "Missing pre-hotkey snapshot (nil) must fail closed for com.apple.campo windows"
+        )
+        XCTAssertTrue(
+            DesktopSession.isSpotlightVisibleAfterHotkey(
+                preSnapshot: nil,
+                postSnapshot: DesktopSession.SpotlightWindowSnapshot(legacySpotlightWindowIDs: [88])
+            ),
+            "Legacy com.apple.Spotlight still succeeds even if pre-hotkey snapshot was nil"
+        )
+
+        // End-to-end DesktopSession check: pre-existing unrelated Siri window [9001] aborts trailing typing.
+        let frame = try makeSolidFrame(tagByte: 180)
+        let transport = ReliabilityMockTransport()
+        let typedTexts = ReliabilityLockedBox<[String]>([])
+        let env = DesktopEnvironment(
+            captureFrame: { _ in frame },
+            frontmostApp: { ("iTerm2", "com.googlecode.iterm2", 101) },
+            textAction: { text in
+                typedTexts.mutate { $0.append(text) }
+                return (true, nil)
+            },
+            postActionSleep: { _ in },
+            symbolicShortcut: { name in (true, "Triggered \(name)") }
+        )
+        let session = DesktopSession(
+            state: AppState(),
+            config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"]),
+            realtime: transport,
+            telemetry: TelemetryLogger(enabledOverride: false),
+            actionGate: ActionGate(),
+            environment: env
+        )
+        session.spotlightWindowSnapshotProvider = {
+            DesktopSession.SpotlightWindowSnapshot(campoOverlayWindowIDs: [9001])
+        }
+
+        session.submitTextPrompt("open notes")
+        let initialSent = await waitUntil { await transport.sentTurns.count == 1 }
+        XCTAssertTrue(initialSent)
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("hotkey spotlight\ntext Notes\npress enter\n"))
+        session.dispatchEventForTesting(.responseDone)
+
+        let abortedContinuation = await waitUntil { await transport.sentTurns.count == 2 }
+        XCTAssertTrue(abortedContinuation)
+        XCTAssertTrue(typedTexts.value.isEmpty, "Pre-existing unrelated Siri window must abort trailing text")
+        let continuation = await transport.sentTurns[1]
+        XCTAssertTrue(continuation.text.contains(DesktopSession.spotlightVerificationFailureDiagnostic))
+
+        // Now verify fresh `campo` open ([] pre-hotkey -> [1042] post-hotkey) proceeds cleanly!
+        let snapshotCalls = ReliabilityLockedBox(0)
+        session.spotlightWindowSnapshotProvider = {
+            var idx = 0
+            snapshotCalls.mutate {
+                $0 += 1
+                idx = $0
+            }
+            // Call 1 is the pre-hotkey snapshot (closed); Call 2+ is post-hotkey (Spotlight opened as 1042).
+            return idx == 1
+                ? DesktopSession.SpotlightWindowSnapshot()
+                : DesktopSession.SpotlightWindowSnapshot(campoOverlayWindowIDs: [1042])
+        }
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("hotkey spotlight\ntext Notes\nstop\n"))
+        session.dispatchEventForTesting(.responseDone)
+
+        let freshPassed = await waitUntil { !session.isCommandRunnerActive && typedTexts.value == ["Notes"] }
+        XCTAssertTrue(freshPassed)
+    }
+
+    @MainActor
+    func testSpotlightStackedOffsetMultiDisplayGuardTransientNilPollAndCrossTurnPersistence() async throws {
+        // 1. Stacked horizontally-offset displays:
+        //    Top display:    (0, -1080, 1920, 1080) -> midX = 960
+        //    Bottom display: (480, 0, 1440, 900)    -> midX = 1200
+        //    A side Siri panel on the BOTTOM display at (700, 100, 500, 200) has center = (950, 200).
+        //    Its midX (950) is only 10pt from TOP display's midX (960), but its Y (200) lies on the
+        //    BOTTOM display where |950 - 1200| = 250 > 120 -> MUST be rejected!
+        let stackedFrames = [
+            CGRect(x: 0, y: -1080, width: 1920, height: 1080),
+            CGRect(x: 480, y: 0, width: 1440, height: 900),
+        ]
+        let campoPIDs: Set<pid_t> = [5678]
+        let bottomSideSiriPanel: [String: Any] = [
+            kCGWindowNumber as String: NSNumber(value: 3001),
+            kCGWindowOwnerName as String: "Siri",
+            kCGWindowOwnerPID as String: NSNumber(value: 5678),
+            kCGWindowAlpha as String: NSNumber(value: 1.0),
+            kCGWindowLayer as String: NSNumber(value: 23),
+            kCGWindowBounds as String: ["X": 700.0, "Y": 100.0, "Width": 500.0, "Height": 200.0],
+        ]
+        XCTAssertFalse(
+            DesktopSession.isSpotlightWindowEntry(
+                bottomSideSiriPanel,
+                campoPIDs: campoPIDs,
+                screenFrames: stackedFrames
+            ),
+            "Side Siri panel on bottom display must not match top display's midX"
+        )
+        // A genuinely centered Spotlight bar on the bottom display (midX = 1200 -> X = 880, W = 640) MUST match.
+        let bottomCenteredSpotlight: [String: Any] = [
+            kCGWindowNumber as String: NSNumber(value: 3002),
+            kCGWindowOwnerName as String: "Siri",
+            kCGWindowOwnerPID as String: NSNumber(value: 5678),
+            kCGWindowAlpha as String: NSNumber(value: 1.0),
+            kCGWindowLayer as String: NSNumber(value: 23),
+            kCGWindowBounds as String: ["X": 880.0, "Y": 180.0, "Width": 640.0, "Height": 57.0],
+        ]
+        XCTAssertTrue(
+            DesktopSession.isSpotlightWindowEntry(
+                bottomCenteredSpotlight,
+                campoPIDs: campoPIDs,
+                screenFrames: stackedFrames
+            )
+        )
+
+        // 2. Transient `nil` WindowServer query failure during polling MUST NOT wipe pre-hotkey [9001]
+        //    and cause a subsequent [9001] poll to falsely look like a newly opened Spotlight window.
+        let frame = try makeSolidFrame(tagByte: 180)
+        let transport = ReliabilityMockTransport()
+        let typedTexts = ReliabilityLockedBox<[String]>([])
+        let env = DesktopEnvironment(
+            captureFrame: { _ in frame },
+            frontmostApp: { ("iTerm2", "com.googlecode.iterm2", 101) },
+            textAction: { text in
+                typedTexts.mutate { $0.append(text) }
+                return (true, nil)
+            },
+            postActionSleep: { _ in },
+            symbolicShortcut: { name in (true, "Triggered \(name)") }
+        )
+        let session = DesktopSession(
+            state: AppState(),
+            config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"]),
+            realtime: transport,
+            telemetry: TelemetryLogger(enabledOverride: false),
+            actionGate: ActionGate(),
+            environment: env
+        )
+
+        let pollIndex = ReliabilityLockedBox(0)
+        session.spotlightWindowSnapshotProvider = {
+            var idx = 0
+            pollIndex.mutate {
+                $0 += 1
+                idx = $0
+            }
+            // Call 1 (pre-hotkey): pre-existing Siri [9001]
+            // Call 2 (poll 0): transient CGWindowListCopyWindowInfo nil failure
+            // Call 3+ (poll 1+): same pre-existing Siri [9001]
+            if idx == 2 { return nil }
+            return DesktopSession.SpotlightWindowSnapshot(campoOverlayWindowIDs: [9001])
+        }
+
+        session.submitTextPrompt("open notes")
+        let s1 = await waitUntil { await transport.sentTurns.count == 1 }
+        XCTAssertTrue(s1)
+
+        // 3. Also test cross-turn persistence: Turn 1 emits `hotkey spotlight\nsleep 100` (no `stop`),
+        //    then the continuation turn emits `text Notes\nstop`. Spotlight verification MUST survive
+        //    `sendContinuationTurn` and `.responseCreated` resets and still abort on pre-existing [9001]!
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("hotkey spotlight\nsleep 100\n"))
+        session.dispatchEventForTesting(.responseDone)
+
+        let s2 = await waitUntil { await transport.sentTurns.count == 2 }
+        XCTAssertTrue(s2)
+
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("text Notes\npress enter\n"))
+        session.dispatchEventForTesting(.responseDone)
+
+        let s3 = await waitUntil { await transport.sentTurns.count == 3 }
+        XCTAssertTrue(s3)
+        XCTAssertTrue(
+            typedTexts.value.isEmpty,
+            "Preserved pre-hotkey snapshot across continuation turn and transient nil poll must still reject pre-existing [9001]"
+        )
+        let abortTurn = await transport.sentTurns[2]
+        XCTAssertTrue(abortTurn.text.contains(DesktopSession.spotlightVerificationFailureDiagnostic))
+
+        // 4. End-to-end fail-closed check when the pre-hotkey WindowServer query itself returns `nil`:
+        //    even if subsequent polls see a centered Campo window [1042], verification must fail closed
+        //    and abort trailing text because pre-existing Siri windows cannot be distinguished.
+        let nilPreCalls = ReliabilityLockedBox(0)
+        session.spotlightWindowSnapshotProvider = {
+            var idx = 0
+            nilPreCalls.mutate {
+                $0 += 1
+                idx = $0
+            }
+            return idx == 1 ? nil : DesktopSession.SpotlightWindowSnapshot(campoOverlayWindowIDs: [1042])
+        }
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("hotkey spotlight\ntext Notes\n"))
+        session.dispatchEventForTesting(.responseDone)
+
+        let s4 = await waitUntil { await transport.sentTurns.count == 4 }
+        XCTAssertTrue(s4)
+        XCTAssertTrue(
+            typedTexts.value.isEmpty,
+            "When pre-hotkey snapshot fails (nil), Campo verification must fail closed and abort trailing text"
+        )
+        let nilPreAbortTurn = await transport.sentTurns[3]
+        XCTAssertTrue(nilPreAbortTurn.text.contains(DesktopSession.spotlightVerificationFailureDiagnostic))
+    }
+
     // MARK: - Issue #29: App-Agnostic Prompt Hardening
 
     func testSystemPromptGuardsCrossAppBatchingAndConfirmationDialogsAppAgnostically() {

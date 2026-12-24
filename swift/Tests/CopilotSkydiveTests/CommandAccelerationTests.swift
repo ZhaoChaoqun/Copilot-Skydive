@@ -11,14 +11,14 @@ final class CommandAccelerationTests: XCTestCase {
 
     func testLegacyAndDeprecatedCopilotExtensionVerbsPurged() {
         let supportedNames = Set(SkydiveAppEvent.Command.Kind.allCases.map(\.rawValue))
-        XCTAssertEqual(supportedNames.count, 32)
+        XCTAssertEqual(supportedNames.count, 31)
 
         for purged in [
             "run_actions", "menu_action", "manage_windows", "read_text", "inspect_ui",
-            "open_app", "open_url", "say", "done", "drag", "recall_screen", "zoom",
+            "open_app", "open_url", "say", "done", "drag", "wait", "recall_screen", "zoom",
             "type_text", "draw_shape", "clear_shapes"
         ] {
-            XCTAssertFalse(supportedNames.contains(purged), "Purged verb '\(purged)' must not be in canonical 32 commands")
+            XCTAssertFalse(supportedNames.contains(purged), "Purged verb '\(purged)' must not be in canonical 31 commands")
         }
 
         let prompt = SkydiveSystemPrompt.buildSessionPrompt()

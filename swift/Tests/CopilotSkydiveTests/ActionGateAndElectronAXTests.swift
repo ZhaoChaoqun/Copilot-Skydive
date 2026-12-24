@@ -278,7 +278,7 @@ final class ActionGateAndElectronAXTests: XCTestCase {
         let prompt = SkydiveSystemPrompt.buildSessionPrompt()
         XCTAssertFalse(prompt.contains("Cmd+4"), "Must not hardcode Teams Cmd+4 in system prompt")
         XCTAssertFalse(prompt.contains("[Active App Shortcuts"), "Must not inject hardcoded shortcut table in system prompt")
-        XCTAssertTrue(prompt.contains("32-command desktop protocol"))
+        XCTAssertTrue(prompt.contains("31-command desktop protocol"))
         XCTAssertTrue(prompt.contains("Drawing sizes use picture pixels"))
         XCTAssertTrue(prompt.contains("Default save folder"))
 
@@ -304,7 +304,7 @@ final class ActionGateAndElectronAXTests: XCTestCase {
         )
         XCTAssertFalse(instructions.contains("[Active App Shortcuts"))
         XCTAssertFalse(instructions.contains("Cmd+K"))
-        XCTAssertTrue(instructions.contains("32-command desktop protocol"))
+        XCTAssertTrue(instructions.contains("31-command desktop protocol"))
     }
 
     // MARK: - Top 3.2: 1600px high-detail capture resolution

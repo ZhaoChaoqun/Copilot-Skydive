@@ -2,13 +2,12 @@ import AppKit
 import CoreGraphics
 import Foundation
 
-/// Dual-format parser and validator for original ChatGPT Skydive's 32-command DSL:
+/// Dual-format parser and validator for Skydive's 31-command DSL:
 /// 1. Line-based `reply` format (streaming and batch)
 /// 2. Structured `appAction` JSON (`skydive_v1`) format
 public enum DesktopCommandSyntax {
 
     public static let maxTextUTF16Length = 4096
-    public static let maxWaitTimestampSeconds: Double = 1_000_000_000.0
     public static let allowedDrawingIDCharacters = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyz0123456789_-")
     public static let allowedTaskIDCharacters = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
 
@@ -24,7 +23,7 @@ public enum DesktopCommandSyntax {
         "white", "black", "gray", "grey", "clear"
     ]
 
-    /// Legacy Copilot-only verbs explicitly retired in favor of the pure 32-command Skydive DSL.
+    /// Legacy Copilot-only verbs explicitly retired in favor of the pure 31-command Skydive DSL.
     public static let retiredLegacyVerbs: Set<String> = [
         "say", "done", "drag", "open_app", "open_url", "recall_screen", "focus_window",
         "list_windows", "zoom", "clipboard", "copy_file_to_clipboard",
@@ -98,7 +97,7 @@ public enum DesktopCommandSyntax {
             }
         }
 
-        // Dispatch exact 32-command line syntax + direct ink tool verbs.
+        // Dispatch exact 31-command line syntax + direct ink tool verbs.
         do {
             switch lowerHead {
             case "move":
@@ -121,8 +120,6 @@ public enum DesktopCommandSyntax {
                 return .command(try parseHotkey(rest: rest, rawLine: trimmed))
             case "sleep":
                 return .command(try parseSleep(rest: rest, rawLine: trimmed))
-            case "wait":
-                return .command(try parseWait(rest: rest, rawLine: trimmed))
             case "confirm":
                 return .command(try parseConfirm(rest: rest, rawLine: trimmed, pictureBounds: pictureBounds))
             case "confirm.cancel":
@@ -376,7 +373,7 @@ public enum DesktopCommandSyntax {
                 || parseCSVNumbers(firstArg, expectedCount: 4) != nil
             return isExplicitCanvasSyntax ? cmd : nil
 
-        case .move, .scroll, .angle, .hotkey, .wait, .confirm, .confirmCancel,
+        case .move, .scroll, .angle, .hotkey, .confirm, .confirmCancel,
              .box, .rect, .fill, .line, .circle, .arc, .polyline, .platter, .label,
              .canvasList, .ink, .taskActivate, .taskDismiss, .taskFinish:
             return cmd
@@ -629,29 +626,27 @@ public enum DesktopCommandSyntax {
     // MARK: - Timing, Confirm & Task Parsers
 
     private static func parseSleep(rest: String, rawLine: String) throws -> SkydiveAppEvent.Command {
-        let trimmed = rest.trimmingCharacters(in: .whitespaces)
-        if trimmed.isEmpty {
-            return SkydiveAppEvent.Command(kind: .sleep, rawLine: rawLine, durationMs: 0.0)
+        let tokens = rest.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        if tokens.isEmpty {
+            return SkydiveAppEvent.Command(kind: .sleep, rawLine: rawLine, durationMs: 0.0, hardSleep: false)
         }
-        guard !trimmed.contains(where: { $0.isWhitespace }) else {
+        guard tokens.count <= 2 else {
             throw DesktopControlError.invalidSleepSyntax
         }
-        guard let ms = parseFiniteDouble(trimmed), ms >= 0.0 else {
+        if tokens.count == 1 && tokens[0].lowercased() == "hard" {
+            throw DesktopControlError.invalidSleepSyntax
+        }
+        var hardSleep = false
+        if tokens.count == 2 {
+            guard tokens[1].lowercased() == "hard" else {
+                throw DesktopControlError.invalidSleepSyntax
+            }
+            hardSleep = true
+        }
+        guard let ms = parseFiniteDouble(tokens[0]), ms >= 0.0 else {
             throw DesktopControlError.invalidDuration
         }
-        return SkydiveAppEvent.Command(kind: .sleep, rawLine: rawLine, durationMs: ms)
-    }
-
-    private static func parseWait(rest: String, rawLine: String) throws -> SkydiveAppEvent.Command {
-        let trimmed = rest.trimmingCharacters(in: .whitespaces)
-        guard !trimmed.isEmpty, !trimmed.contains(where: { $0.isWhitespace }),
-              let ts = parseFiniteDouble(trimmed), ts >= 0.0 else {
-            throw DesktopControlError.invalidWaitTimestamp
-        }
-        if ts > maxWaitTimestampSeconds {
-            throw DesktopControlError.waitTimestampTooLarge
-        }
-        return SkydiveAppEvent.Command(kind: .wait, rawLine: rawLine, waitTimestamp: ts)
+        return SkydiveAppEvent.Command(kind: .sleep, rawLine: rawLine, durationMs: ms, hardSleep: hardSleep)
     }
 
     private static func parseConfirm(
@@ -1366,11 +1361,30 @@ public enum DesktopCommandSyntax {
         case "move":
             gesture = .move; startIndex = 1
         case "up":
-            guard tokens.count <= 2 else { throw DesktopControlError.invalidUpSyntax }
+            let argTokens = Array(tokens.dropFirst())
             var pts: [SkydiveAppEvent.Point] = []
-            if tokens.count == 2 {
-                guard let pt = parsePoint(tokens[1]) else { throw DesktopControlError.invalidUpSyntax }
-                pts.append(pt)
+            if tool.isPen {
+                var seenPoint = false
+                var seenColor = false
+                var seenSize = false
+                for tok in argTokens {
+                    if !seenPoint, let pt = parsePoint(tok) {
+                        seenPoint = true
+                        pts.append(pt)
+                    } else if !seenPoint, !seenColor, isValidColor(tok) {
+                        seenColor = true
+                    } else if !seenPoint, !seenSize, let sz = parseFiniteDouble(tok), sz > 0.0 {
+                        seenSize = true
+                    } else {
+                        throw DesktopControlError.invalidUpSyntax
+                    }
+                }
+            } else {
+                guard argTokens.count <= 1 else { throw DesktopControlError.invalidUpSyntax }
+                if argTokens.count == 1 {
+                    guard let pt = parsePoint(argTokens[0]) else { throw DesktopControlError.invalidUpSyntax }
+                    pts.append(pt)
+                }
             }
             return SkydiveAppEvent.Command(
                 kind: .ink,
@@ -1575,16 +1589,36 @@ public enum DesktopCommandSyntax {
             return SkydiveAppEvent.Command(kind: .hotkey, hotkeyName: hk.rawValue)
 
         case .sleep:
-            let ms = doubleVal("milliseconds", "ms", "duration") ?? 0.0
-            guard ms >= 0.0 else { throw DesktopControlError.invalidDuration }
-            return SkydiveAppEvent.Command(kind: .sleep, durationMs: ms)
-
-        case .wait:
-            guard let ts = doubleVal("timestamp", "monotonic_s", "seconds"), ts >= 0.0 else {
-                throw DesktopControlError.invalidWaitTimestamp
+            let durationKeys = ["milliseconds", "ms", "duration"]
+            let explicitDurationValue: Any? = durationKeys.compactMap { key -> Any? in
+                guard let raw = obj[key], !(raw is NSNull) else { return nil }
+                return raw
+            }.first
+            let ms: Double
+            if let rawDuration = explicitDurationValue {
+                if let nsNum = rawDuration as? NSNumber, CFGetTypeID(nsNum) == CFBooleanGetTypeID() {
+                    throw DesktopControlError.invalidDuration
+                }
+                guard let parsed = doubleVal("milliseconds", "ms", "duration"), parsed >= 0.0 else {
+                    throw DesktopControlError.invalidDuration
+                }
+                ms = parsed
+            } else {
+                ms = 0.0
             }
-            if ts > maxWaitTimestampSeconds { throw DesktopControlError.waitTimestampTooLarge }
-            return SkydiveAppEvent.Command(kind: .wait, waitTimestamp: ts)
+            let hardSleep: Bool
+            if let rawHard = obj["hard"] {
+                guard rawHard is Bool else {
+                    throw DesktopControlError.invalidSleepSyntax
+                }
+                if let nsNum = rawHard as? NSNumber, CFGetTypeID(nsNum) != CFBooleanGetTypeID() {
+                    throw DesktopControlError.invalidSleepSyntax
+                }
+                hardSleep = (rawHard as? Bool) ?? false
+            } else {
+                hardSleep = false
+            }
+            return SkydiveAppEvent.Command(kind: .sleep, durationMs: ms, hardSleep: hardSleep)
 
         case .confirm:
             guard let ms = doubleVal("milliseconds", "ms", "duration"), ms > 0.0 else {
@@ -1760,7 +1794,7 @@ public enum DesktopCommandSyntax {
     }
 
     /// Incremental streaming parser for `reply` format responses supporting:
-    /// - Line-by-line 32-command dispatch as tokens arrive
+    /// - Line-by-line 31-command dispatch as tokens arrive
     /// - Natural language prose lines (replacing legacy `say`)
     /// - Multi-line `*** Begin Patch` ... `*** End Patch` VFS edit blocks
     /// - Code fence stripping (``` blocks)
