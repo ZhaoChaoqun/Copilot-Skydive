@@ -551,26 +551,37 @@ final class TTFT3StreamingAndHUDTests: XCTestCase {
         let controller = ComposerPanelController(state: state)
         defer { controller.hide() }
 
-        // Contract 1: Companion transcript HUD panel must be permanently click-through & non-activating.
-        let feedbackPanel = controller.transcriptFeedbackPanelForTesting
+        // Contract 1: Companion minimalist status pill panel must be permanently click-through & non-activating,
+        // while the tight Stop/Unmute controls panel accepts clicks ONLY inside its circular buttons.
+        let statusPanel = controller.statusPillPanelForTesting
+        let controlsPanel = controller.statusControlsPanelForTesting
         let expectedSharing: NSWindow.SharingType = EnvConfig.shared.overlayCapturable ? .readOnly : .none
-        XCTAssertTrue(feedbackPanel.ignoresMouseEvents)
-        XCTAssertTrue(feedbackPanel.styleMask.contains(.nonactivatingPanel))
-        XCTAssertTrue(feedbackPanel.styleMask.contains(.borderless))
-        XCTAssertFalse(feedbackPanel.canBecomeKey)
-        XCTAssertFalse(feedbackPanel.canBecomeMain)
-        XCTAssertFalse(feedbackPanel.isOpaque)
-        XCTAssertFalse(feedbackPanel.hidesOnDeactivate)
-        XCTAssertEqual(feedbackPanel.sharingType, expectedSharing)
+        XCTAssertTrue(statusPanel.ignoresMouseEvents)
+        XCTAssertTrue(statusPanel.styleMask.contains(.nonactivatingPanel))
+        XCTAssertTrue(statusPanel.styleMask.contains(.borderless))
+        XCTAssertFalse(statusPanel.canBecomeKey)
+        XCTAssertFalse(statusPanel.canBecomeMain)
+        XCTAssertFalse(statusPanel.isOpaque)
+        XCTAssertFalse(statusPanel.hidesOnDeactivate)
+        XCTAssertEqual(statusPanel.sharingType, expectedSharing)
 
-        // Contract 5: Updating leaf `transcriptFeedback` must emit ZERO top-level `AppState.objectWillChange` broadcasts.
+        XCTAssertFalse(controlsPanel.ignoresMouseEvents)
+        XCTAssertTrue(controlsPanel.styleMask.contains(.nonactivatingPanel))
+        XCTAssertFalse(controlsPanel.canBecomeKey)
+        XCTAssertFalse(controlsPanel.canBecomeMain)
+        XCTAssertEqual(controlsPanel.sharingType, expectedSharing)
+
+        // Contract 5: Updating leaf `transcriptFeedback` & `blossomStatus` must emit ZERO top-level `AppState.objectWillChange`.
         var appStateInvalidations = 0
         var leafInvalidations = 0
+        var statusLeafInvalidations = 0
         let appCancellable = state.objectWillChange.sink { _ in appStateInvalidations += 1 }
         let leafCancellable = state.transcriptFeedback.objectWillChange.sink { _ in leafInvalidations += 1 }
+        let statusCancellable = state.blossomStatus.objectWillChange.sink { _ in statusLeafInvalidations += 1 }
         defer {
             appCancellable.cancel()
             leafCancellable.cancel()
+            statusCancellable.cancel()
         }
 
         let frame = try makeSolidFrame()
@@ -582,62 +593,83 @@ final class TTFT3StreamingAndHUDTests: XCTestCase {
         )
         state.isVoiceActive = true
         state.phase = .listening
+        controller.show()
+        await Task.yield()
         appStateInvalidations = 0
         leafInvalidations = 0
+        statusLeafInvalidations = 0
 
         let orbSizeBefore = ComposerPanelController.panelSize(for: state)
 
-        // Partial voice transcript updates leaf model immediately with zero AppState invalidations & zero orb resize.
+        // Partial voice transcript updates internal leaf model with zero AppState invalidations & zero Blossom resize,
+        // while the visible under-blossom status pill stays cleanly on "Listening" (NEVER flashing raw ASR text).
         session.dispatchEventForTesting(.userTranscript("帮我打开系统设置", isFinal: false))
         XCTAssertEqual(state.transcriptFeedback.phase, .listeningPartial)
         XCTAssertEqual(state.transcriptFeedback.text, "帮我打开系统设置")
         XCTAssertEqual(appStateInvalidations, 0, "Live partial transcripts must never invalidate top-level AppState")
         XCTAssertEqual(leafInvalidations, 1)
         XCTAssertEqual(ComposerPanelController.panelSize(for: state), orbSizeBefore)
+        XCTAssertEqual(controller.currentStatusPillPresentationForTesting.mode, .listening)
+        XCTAssertEqual(controller.currentStatusPillPresentationForTesting.label, "Listening")
+        XCTAssertTrue(controller.currentStatusPillPresentationForTesting.showsStopButton)
 
-        // `.speechStopped` immediately switches orb to `.thinking` (workingOrb) and keeps live snippet visible.
+        // `.speechStopped` switches Blossom to `.thinking` (workingBlossom), keeps internal transcriptFeedback intact,
+        // and displays minimalist "Working" + Stop on the under-blossom pill (zero raw ASR text).
         session.dispatchEventForTesting(.speechStopped)
+        await Task.yield()
         XCTAssertEqual(state.phase, .thinking)
-        XCTAssertEqual(SkydiveHUDMode.resolve(for: state), .workingOrb)
+        XCTAssertEqual(SkydiveHUDMode.resolve(for: state), .workingBlossom)
         XCTAssertEqual(state.statusText, "转写中…")
         XCTAssertEqual(state.transcriptFeedback.phase, .transcribing)
         XCTAssertEqual(state.transcriptFeedback.text, "帮我打开系统设置")
         XCTAssertEqual(ComposerPanelController.panelSize(for: state), orbSizeBefore)
+        XCTAssertEqual(controller.currentStatusPillPresentationForTesting.mode, .working)
+        XCTAssertEqual(controller.currentStatusPillPresentationForTesting.label, "Working")
 
-        // Final transcript locks in immediate `<200ms` acknowledgement on HUD.
+        // Final transcript locks in immediate internal `<200ms` acknowledgement without showing raw ASR on status pill.
         session.dispatchEventForTesting(.userTranscript("帮我打开系统设置", isFinal: true))
+        await Task.yield()
         XCTAssertEqual(state.transcriptFeedback.phase, .acknowledged)
         XCTAssertEqual(state.transcriptFeedback.text, "帮我打开系统设置")
         XCTAssertEqual(state.transcriptFeedback.source, "voice")
+        XCTAssertEqual(controller.currentStatusPillPresentationForTesting.label, "Working")
 
-        // First visible assistant glyph clears the acknowledged user snippet cleanly.
+        // Real model prose narration updates the Working status pill with a concise real task phrase.
         session.dispatchEventForTesting(.responseCreated)
-        session.dispatchEventForTesting(.assistantTextDelta("正在打开"))
+        session.dispatchEventForTesting(.assistantTextDelta("正在打开设置"))
+        await Task.yield()
         XCTAssertEqual(state.transcriptFeedback.phase, .hidden)
+        XCTAssertEqual(state.blossomStatus.taskTitle, "正在打开设置")
+        XCTAssertGreaterThanOrEqual(statusLeafInvalidations, 1)
+        XCTAssertEqual(controller.currentStatusPillPresentationForTesting.mode, .working)
+        XCTAssertEqual(controller.currentStatusPillPresentationForTesting.label, "正在打开设置")
 
         // Fresh speech turn with NO partial transcript must NOT flash stale Turn 1 transcript on `.speechStopped`.
         session.interrupt()
         session.dispatchEventForTesting(.speechStarted)
         session.dispatchEventForTesting(.speechStopped)
+        await Task.yield()
         XCTAssertEqual(state.transcriptFeedback.phase, .transcribing)
         XCTAssertEqual(state.transcriptFeedback.text, "转写中…")
+        XCTAssertEqual(state.blossomStatus.taskTitle, "")
+        XCTAssertEqual(controller.currentStatusPillPresentationForTesting.label, "Working")
 
-        // Companion feedback panel centers cleanly beneath the orb with fixed non-jittering geometry.
+        // Companion status pill centers cleanly beneath the Blossom, and interactive controls sit tightly inside its trailing edge.
         let visibleFrame = CGRect(x: 0, y: 40, width: 1512, height: 900)
         let composerFrame = CGRect(x: 698, y: 810, width: 116, height: 116)
-        let pillFrame = ComposerPanelController.transcriptFeedbackFrame(
+        let pillFrame = BlossomStatusPillLayout.pillPanelFrame(
             forComposerPanelFrame: composerFrame,
             visibleFrame: visibleFrame
         )
         XCTAssertEqual(pillFrame.midX, composerFrame.midX, accuracy: 0.5)
-        let visibleOrbBottomY = composerFrame.minY + ComposerPanelController.Metrics.padBottom
-        let visiblePillTopY = pillFrame.maxY - ComposerPanelController.Metrics.transcriptPanelPadY
+        let visibleBlossomBottomY = composerFrame.minY + ComposerPanelController.Metrics.padBottom
+        let visiblePillTopY = pillFrame.maxY - BlossomStatusPillLayout.panelPadY
         XCTAssertEqual(
-            visibleOrbBottomY - visiblePillTopY,
-            ComposerPanelController.Metrics.transcriptGapBelowHUD,
+            visibleBlossomBottomY - visiblePillTopY,
+            BlossomStatusPillLayout.gapBelowBlossom,
             accuracy: 0.5
         )
-        XCTAssertEqual(pillFrame.size, ComposerPanelController.transcriptFeedbackPanelSize())
+        XCTAssertEqual(pillFrame.size, BlossomStatusPillLayout.pillPanelSize())
     }
 
     @MainActor
@@ -731,16 +763,21 @@ final class TTFT3StreamingAndHUDTests: XCTestCase {
         XCTAssertEqual(SkydiveHUDMode.resolve(for: state), .idleCapsule)
         XCTAssertEqual(state.transcriptFeedback.phase, .hidden)
         XCTAssertEqual(state.transcriptFeedback.text, "")
-        XCTAssertFalse(controller.isTranscriptFeedbackVisibleForTesting)
+        XCTAssertFalse(controller.isStatusPillVisibleForTesting)
+        XCTAssertFalse(controller.isStatusControlsVisibleForTesting)
 
-        // Even if transcriptFeedback were populated directly while in .idleCapsule, ComposerPanel must NEVER show it.
+        // Even if transcriptFeedback were populated directly while in .idleCapsule, ComposerPanel must NEVER show status pill.
         state.transcriptFeedback.showListeningPartial("不应出现在 idleCapsule")
         controller.show()
         await Task.yield()
         XCTAssertEqual(SkydiveHUDMode.resolve(for: state), .idleCapsule)
         XCTAssertFalse(
-            controller.isTranscriptFeedbackVisibleForTesting,
-            "TranscriptFeedbackFloatingPanel must NEVER display in .idleCapsule mode"
+            controller.isStatusPillVisibleForTesting,
+            "BlossomStatusPillFloatingPanel must NEVER display in .idleCapsule mode"
+        )
+        XCTAssertFalse(
+            controller.isStatusControlsVisibleForTesting,
+            "BlossomStatusControlsFloatingPanel must NEVER display in .idleCapsule mode"
         )
         state.transcriptFeedback.clear()
         controller.hide()

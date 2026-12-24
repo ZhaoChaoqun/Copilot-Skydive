@@ -47,6 +47,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         state.onInterrupt = { [weak self] in
             self?.session.interrupt()
         }
+        state.onStopAll = { [weak self] in
+            self?.session.stopAll()
+        }
         state.onSubmitText = { [weak self] text in
             self?.session.submitTextPrompt(text)
         }

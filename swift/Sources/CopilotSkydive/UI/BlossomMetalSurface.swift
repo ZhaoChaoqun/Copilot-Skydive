@@ -138,15 +138,17 @@ struct BlossomMoodWeights: Equatable, Sendable {
     var muted: Double
 
     init(state: BlossomSurfaceState) {
-        let isMuted = state.isMuted || state.isDormant
+        let isDormantIdle = state.isDormant && !state.isVoiceActive && !state.isWorking && !state.isMuted
+        let isMuted = state.isMuted || (state.isDormant && !isDormantIdle)
         muted = isMuted ? 1 : 0
-        working = (!isMuted && state.isWorking) ? 1 : 0
-        listening = (!isMuted && !state.isWorking && state.isVoiceActive) ? 1 : 0
+        working = (!isMuted && !state.isDormant && state.isWorking) ? 1 : 0
+        listening = (!isMuted && !state.isDormant && !state.isWorking && state.isVoiceActive) ? 1 : 0
     }
 
     mutating func advance(to target: Self, dt: Double) {
         guard dt.isFinite, dt > 0 else { return }
-        let decay = expm1(-dt / 0.140)
+        // tau = 0.040s with < 0.005 snap settles crisply in ~212ms (~13 frames at 60fps).
+        let decay = expm1(-dt / 0.040)
         Self.step(&listening, target.listening, decay)
         Self.step(&working, target.working, decay)
         Self.step(&muted, target.muted, decay)
@@ -158,7 +160,7 @@ struct BlossomMoodWeights: Equatable, Sendable {
 
     private static func step(_ value: inout Double, _ target: Double, _ decay: Double) {
         value += (value - target) * decay
-        if abs(value - target) < 0.001 { value = target }
+        if abs(value - target) < 0.005 { value = target }
     }
 }
 

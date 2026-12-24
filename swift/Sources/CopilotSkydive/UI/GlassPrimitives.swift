@@ -512,485 +512,55 @@ public struct SkydiveBluePointerArrowView: View {
     }
 }
 
-/// Strict 2-state visual identity for the Scheme B1 pure-alpha floating crystal orb
-/// (Idle and Composing use the Liquid Glass input capsule rather than an orb).
-public enum SkydiveOrbState: String, CaseIterable, Equatable, Sendable {
-    case listening
-    case working
+/// Crisp tactile press bounce button style used across Composer capsules, circular action buttons,
+/// and status pill controls. Degrades cleanly to subtle opacity feedback under Reduce Motion.
+public struct ComposerPressButtonStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    public var pressedScale: CGFloat
 
-    public var resourceName: String {
-        switch self {
-        case .listening:
-            return "skydive_listening"
-        case .working:
-            return "skydive_responding"
-        }
+    public init(pressedScale: CGFloat = 0.92) {
+        self.pressedScale = pressedScale
     }
 
-    public var resourceExtension: String { "png" }
-}
-
-/// Cached resource loader for the 2 Scheme B1 pure-alpha PNG crystal orb textures.
-/// Searches `Contents/Resources/CopilotSkydive_CopilotSkydive.bundle` first (for signed `.app` bundles)
-/// and falls back to SwiftPM's `Bundle.module` (for `swift test` / CLI runs).
-public enum SkydiveOrbAssets {
-    private static let bundleName = "CopilotSkydive_CopilotSkydive"
-
-    private static let cacheLock = NSLock()
-    private static var imageCache: [SkydiveOrbState: NSImage] = [:]
-
-    public static func resolveResourceBundle() -> Bundle {
-        if let appResBundleURL = Bundle.main.url(forResource: bundleName, withExtension: "bundle"),
-           let bundle = Bundle(url: appResBundleURL) {
-            return bundle
-        }
-        return Bundle.module
-    }
-
-    public static func imageURL(for orbState: SkydiveOrbState) -> URL? {
-        let bundle = resolveResourceBundle()
-        if let url = bundle.url(forResource: orbState.resourceName, withExtension: orbState.resourceExtension) {
-            return url
-        }
-        return Bundle.main.url(forResource: orbState.resourceName, withExtension: orbState.resourceExtension)
-    }
-
-    public static func image(for orbState: SkydiveOrbState) -> NSImage? {
-        cacheLock.lock()
-        if let cached = imageCache[orbState] {
-            cacheLock.unlock()
-            return cached
-        }
-        cacheLock.unlock()
-
-        guard let url = imageURL(for: orbState),
-              let loaded = NSImage(contentsOf: url) else {
-            return nil
-        }
-
-        cacheLock.lock()
-        imageCache[orbState] = loaded
-        cacheLock.unlock()
-        return loaded
+    public func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(reduceMotion ? 1.0 : (configuration.isPressed ? pressedScale : 1.0))
+            .opacity(configuration.isPressed ? (reduceMotion ? 0.78 : 0.92) : 1.0)
+            .animation(
+                reduceMotion
+                    ? .easeOut(duration: 0.10)
+                    : .spring(response: 0.18, dampingFraction: 0.68),
+                value: configuration.isPressed
+            )
     }
 }
 
-/// Hover overlay glyph & tooltip mapping for the 2-state B1 crystal orb (including Muted listening).
-public struct SkydiveOrbHoverPresentation: Equatable, Sendable {
+/// Hover tooltip mapping for the 6-petal Blossom surface across Listening, Muted, and Working states.
+public struct BlossomHoverPresentation: Equatable, Sendable {
     public let systemName: String
     public let helpText: String
 
     public static func resolve(
-        for orbState: SkydiveOrbState,
+        isWorking: Bool,
         isMuted: Bool = false,
         hotkeyLabel: String = EnvConfig.shared.voiceHotkeyDisplayLabel
-    ) -> SkydiveOrbHoverPresentation {
-        switch orbState {
-        case .listening:
-            if isMuted {
-                return SkydiveOrbHoverPresentation(
-                    systemName: "stop.fill",
-                    helpText: "语音已静音 · 点击停止语音 (\(hotkeyLabel))"
-                )
-            }
-            return SkydiveOrbHoverPresentation(
-                systemName: "stop.fill",
-                helpText: "点击停止语音 (\(hotkeyLabel))"
-            )
-        case .working:
-            return SkydiveOrbHoverPresentation(
+    ) -> BlossomHoverPresentation {
+        if isWorking {
+            return BlossomHoverPresentation(
                 systemName: "stop.fill",
                 helpText: "点击中断当前任务 (双击 Esc)"
             )
         }
-    }
-}
-
-/// Pure, testable visual specification for the B1 crystal orb across Listening, Muted, and Working states.
-public struct SkydiveOrbVisualStyle: Equatable, Sendable {
-    public let saturation: Double
-    public let opacity: Double
-    public let showsAcousticRipple: Bool
-    public let showsMutedBadge: Bool
-    public let reactsToAudioLevel: Bool
-
-    public static let haloDiameterRatio: CGFloat = 1.40
-    public static let maxListeningMotionScale: CGFloat = 1.085
-    public static let hoverInteractiveScale: CGFloat = 1.05
-
-    /// Maximum radial reach (from orb center) of the ambient halo under Listening + Hover + peak RMS (1.0).
-    public static func maxHaloRadius(forOrbDiameter orbDiameter: CGFloat) -> CGFloat {
-        (orbDiameter * haloDiameterRatio * 0.5) * maxListeningMotionScale * hoverInteractiveScale
-    }
-
-    public static func resolve(for orbState: SkydiveOrbState, isMuted: Bool) -> SkydiveOrbVisualStyle {
-        switch orbState {
-        case .listening:
-            if isMuted {
-                return SkydiveOrbVisualStyle(
-                    saturation: 0.18,
-                    opacity: 0.66,
-                    showsAcousticRipple: false,
-                    showsMutedBadge: true,
-                    reactsToAudioLevel: false
-                )
-            }
-            return SkydiveOrbVisualStyle(
-                saturation: 1.0,
-                opacity: 1.0,
-                showsAcousticRipple: true,
-                showsMutedBadge: false,
-                reactsToAudioLevel: true
-            )
-        case .working:
-            return SkydiveOrbVisualStyle(
-                saturation: 1.0,
-                opacity: 1.0,
-                showsAcousticRipple: false,
-                showsMutedBadge: false,
-                reactsToAudioLevel: false
+        if isMuted {
+            return BlossomHoverPresentation(
+                systemName: "stop.fill",
+                helpText: "语音已静音 · 点击停止语音 (\(hotkeyLabel))"
             )
         }
-    }
-}
-
-/// Lightweight exponential moving average (EMA) smoother for real-time mic RMS.
-/// Replaces 50Hz `onChange(of: audioLevel) { withAnimation(...) }` calls with an allocation-free step.
-public final class SkydiveAudioLevelEMA {
-    public private(set) var smoothed: Double
-    public let alpha: Double
-
-    public init(initial: Double = 0.0, alpha: Double = 0.25) {
-        self.smoothed = min(max(initial, 0.0), 1.0)
-        self.alpha = min(max(alpha, 0.01), 1.0)
-    }
-
-    @discardableResult
-    public func step(toward rawTarget: Float) -> Double {
-        let clamped = Double(min(max(rawTarget, 0.0), 1.0))
-        smoothed += (clamped - smoothed) * alpha
-        if abs(clamped - smoothed) < 0.001 {
-            smoothed = clamped
-        }
-        return smoothed
-    }
-
-    public func reset(to value: Double = 0.0) {
-        smoothed = min(max(value, 0.0), 1.0)
-    }
-}
-
-/// Pure, unit-testable `TimelineView` frame-rate scheduler for `SkydiveOrbView`.
-/// Keeps smooth 30fps animation during active `.working`, hover, and live speech energy,
-/// throttles low-level ambient tail decay to 8fps, and pauses completely (`0 FPS`) when
-/// muted, silent, or dormant — waking instantly on the first frame audio rises or work begins.
-public enum SkydiveOrbRenderCadence: Equatable, Sendable {
-    case paused
-    case fps(Double)
-
-    public static let activeFPS: Double = 30.0
-    public static let quietBreathingFPS: Double = 8.0
-    public static let liveSpeechAudioThreshold: Float = 0.015
-    public static let silencePauseAudioThreshold: Float = AudioMeterModel.silenceDeadbandThreshold
-
-    public var isPaused: Bool {
-        if case .paused = self { return true }
-        return false
-    }
-
-    public var minimumInterval: TimeInterval? {
-        switch self {
-        case .paused:
-            return nil
-        case .fps(let rate):
-            return 1.0 / max(1.0, rate)
-        }
-    }
-
-    public static func resolve(
-        orbState: SkydiveOrbState,
-        isMuted: Bool,
-        isHovered: Bool,
-        audioLevel: Float,
-        isDormant: Bool = false
-    ) -> SkydiveOrbRenderCadence {
-        switch orbState {
-        case .working:
-            return .fps(activeFPS)
-        case .listening:
-            if isMuted {
-                return .paused
-            }
-            let level = audioLevel.isFinite ? max(0.0, audioLevel) : 0.0
-            if isHovered || level >= liveSpeechAudioThreshold {
-                return .fps(activeFPS)
-            }
-            if isDormant || level < silencePauseAudioThreshold {
-                return .paused
-            }
-            return .fps(quietBreathingFPS)
-        }
-    }
-
-    /// Resolves the smoothed orb audio level for a timeline tick, unconditionally resetting the EMA
-    /// smoother to `0.0` whenever `reactsToAudioLevel == false` or `cadence.isPaused` so muted/silent/dormant
-    /// states never leave a frozen partial halo or acoustic ripple ring.
-    public static func resolveSmoothedAudioLevel(
-        smoother: SkydiveAudioLevelEMA,
-        targetAudio: Float,
-        reactsToAudioLevel: Bool,
-        cadence: SkydiveOrbRenderCadence
-    ) -> Double {
-        guard reactsToAudioLevel, !cadence.isPaused else {
-            smoother.reset(to: 0.0)
-            return 0.0
-        }
-        return smoother.step(toward: targetAudio)
-    }
-}
-
-/// Pure Alpha-Extracted 2-State Floating Crystal Orb (Scheme B1 — cross-platform RGBA PNGs, zero black frame/platter):
-/// - Mounts ONLY when in active orb mode (Listening / Muted / Working); Idle & Composing capsules run at 0fps.
-/// - Mounts the 2 alpha-extracted 512×512 RGBA PNG textures (`skydive_listening.png`, `skydive_responding.png`)
-///   simultaneously in a stacked ZStack for zero-glitch 0.30s crossfade + spring morph.
-/// - Listening: EMA-smoothed mic RMS pulse (`1.00 -> 1.085`) + translucent cyan-blue concentric acoustic ripple ring;
-///   pauses `TimelineView` (`0 FPS`) during silent/dormant idle and wakes immediately when audio rises.
-/// - Muted (`state == .listening && isMuted`): static (`0 FPS`), desaturated (`0.18`), gently dimmed (`0.66`), quiet
-///   halo with zero audio bounce, plus a compact `mic.slash.fill` badge at the bottom-right corner inside safe bounds.
-/// - Working: lifted 3D liquid-glass ribbon sculpture continuously rotating (`360° / ~9.5s` at 30fps) with soft
-///   blue-violet aura; rotation continues smoothly during fade-out without snapping back to 0°.
-/// - Hover: `1.05×` micro-lift + compact translucent center affordance glyph (`stop.fill`).
-public struct SkydiveOrbView: View {
-    public var state: SkydiveOrbState
-    public var isMuted: Bool
-    public var audioLevel: Float
-    public var isHovering: Bool
-    public var isPressed: Bool
-    public var isDormant: Bool
-    public var size: CGFloat
-
-    @State private var audioSmoother = SkydiveAudioLevelEMA(alpha: 0.25)
-
-    public init(
-        state: SkydiveOrbState,
-        isMuted: Bool = false,
-        audioLevel: Float = 0,
-        isHovering: Bool = false,
-        isPressed: Bool = false,
-        isDormant: Bool = false,
-        size: CGFloat = 68
-    ) {
-        self.state = state
-        self.isMuted = isMuted
-        self.audioLevel = audioLevel
-        self.isHovering = isHovering
-        self.isPressed = isPressed
-        self.isDormant = isDormant
-        self.size = size
-    }
-
-    private var visualStyle: SkydiveOrbVisualStyle {
-        SkydiveOrbVisualStyle.resolve(for: state, isMuted: isMuted)
-    }
-
-    private var haloColor: Color {
-        switch state {
-        case .listening:
-            return isMuted
-                ? Color(red: 0.56, green: 0.60, blue: 0.68)
-                : Color(red: 0.16, green: 0.78, blue: 1.00)
-        case .working:
-            return Color(red: 0.42, green: 0.50, blue: 1.00)
-        }
-    }
-
-    private var renderCadence: SkydiveOrbRenderCadence {
-        SkydiveOrbRenderCadence.resolve(
-            orbState: state,
-            isMuted: isMuted,
-            isHovered: isHovering,
-            audioLevel: audioLevel,
-            isDormant: isDormant
+        return BlossomHoverPresentation(
+            systemName: "stop.fill",
+            helpText: "点击停止语音 (\(hotkeyLabel))"
         )
-    }
-
-    public var body: some View {
-        let style = visualStyle
-        let cadence = renderCadence
-        let hoverPresentation = SkydiveOrbHoverPresentation.resolve(for: state, isMuted: isMuted)
-        let interactiveScale: CGFloat = isPressed ? 0.94 : (isHovering ? SkydiveOrbVisualStyle.hoverInteractiveScale : 1.0)
-        let mutedBadgeDiameter: CGFloat = max(18, round(size * 0.29))
-        let schedule = AnimationTimelineSchedule.animation(
-            minimumInterval: cadence.minimumInterval ?? (1.0 / SkydiveOrbRenderCadence.quietBreathingFPS),
-            paused: cadence.isPaused
-        )
-
-        TimelineView(schedule) { timeline in
-            let t = timeline.date.timeIntervalSinceReferenceDate
-            let targetAudio: Float = style.reactsToAudioLevel ? audioLevel : 0.0
-            let rms: Double = SkydiveOrbRenderCadence.resolveSmoothedAudioLevel(
-                smoother: audioSmoother,
-                targetAudio: targetAudio,
-                reactsToAudioLevel: style.reactsToAudioLevel,
-                cadence: cadence
-            )
-
-            // Listening (live active): gentle ambient breath + EMA-smoothed RMS pulse (1.00 -> 1.085)
-            // Listening (muted / paused silent / dormant): calm static 1.0 stillness (0 FPS)
-            // Working: subtle energized breath (0.985 <-> 1.015)
-            let stateMotionScale: CGFloat = {
-                switch state {
-                case .listening:
-                    if isMuted || cadence.isPaused {
-                        return 1.0
-                    }
-                    return CGFloat(1.0 + 0.010 * sin(t * 2.2) + min(0.075, rms * 0.085))
-                case .working:
-                    return CGFloat(1.0 + 0.015 * sin(t * 2.8))
-                }
-            }()
-
-            // Continuous ~9.5s/revolution rotation (38°/s); runs continuously so exiting Working
-            // crossfades smoothly without snapping back to 0°.
-            let ribbonRotationDegrees = (t * 38.0).truncatingRemainder(dividingBy: 360.0)
-            let workingPulse = 0.5 + 0.5 * sin(t * 2.4)
-
-            ZStack {
-                // 1. Soft state-tinted ambient light aura (no hard circle frame)
-                Circle()
-                    .fill(
-                        RadialGradient(
-                            colors: [
-                                haloColor.opacity(
-                                    state == .working
-                                        ? (0.26 + 0.08 * workingPulse)
-                                        : (isMuted ? 0.10 : (0.22 + rms * 0.18))
-                                ),
-                                haloColor.opacity(0.0)
-                            ],
-                            center: .center,
-                            startRadius: size * 0.18,
-                            endRadius: size * 0.70
-                        )
-                    )
-                    .frame(
-                        width: size * SkydiveOrbVisualStyle.haloDiameterRatio,
-                        height: size * SkydiveOrbVisualStyle.haloDiameterRatio
-                    )
-                    .allowsHitTesting(false)
-
-                // 2. Translucent cyan-blue acoustic ripple ring expanding with EMA-smoothed mic RMS
-                Circle()
-                    .stroke(
-                        LinearGradient(
-                            colors: [
-                                Color(red: 0.38, green: 0.90, blue: 1.00).opacity(0.66),
-                                Color(red: 0.52, green: 0.64, blue: 1.00).opacity(0.30)
-                            ],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        ),
-                        lineWidth: 1.2
-                    )
-                    .frame(width: size * 1.06, height: size * 1.06)
-                    .scaleEffect(1.0 + CGFloat(rms) * 0.16)
-                    .opacity(style.showsAcousticRipple ? (0.25 + rms * 0.55) : 0.0)
-                    .allowsHitTesting(false)
-
-                // 3. Stacked alpha-extracted 3D crystal PNG layers (zero black backdrop, zero border)
-                ZStack {
-                    // Layer A: Listening — crystal core + translucent glowing concentric ripples (desaturated/dimmed when muted)
-                    orbTextureLayer(for: .listening)
-                        .scaledToFit()
-                        .frame(width: size * 1.14, height: size * 1.14)
-                        .saturation(style.saturation)
-                        .scaleEffect(state == .listening ? CGFloat(1.0 + rms * 0.05) : 0.92)
-                        .opacity(state == .listening ? style.opacity : 0.0)
-
-                    // Layer B: Working — lifted 3D liquid-glass ribbon knot rotating smoothly at ~9.5s/rev
-                    orbTextureLayer(for: .working)
-                        .scaledToFit()
-                        .frame(width: size * 1.08, height: size * 1.08)
-                        .rotationEffect(.degrees(ribbonRotationDegrees))
-                        .scaleEffect(state == .working ? 1.0 : 0.90)
-                        .opacity(state == .working ? 1.0 : 0.0)
-                }
-                .shadow(color: Color.black.opacity(isMuted && state == .listening ? 0.12 : 0.18), radius: 5, x: 0, y: 3)
-                .shadow(
-                    color: (state == .working
-                        ? Color(red: 0.28, green: 0.44, blue: 0.98)
-                        : (isMuted
-                            ? Color(red: 0.46, green: 0.50, blue: 0.58)
-                            : Color(red: 0.22, green: 0.52, blue: 0.96))).opacity(isMuted && state == .listening ? 0.12 : 0.22),
-                    radius: 12,
-                    x: 0,
-                    y: 4
-                )
-
-                // 4. Compact translucent hover center affordance glyph (`stop.fill`)
-                ZStack {
-                    Circle()
-                        .fill(Color.black.opacity(0.24))
-                        .frame(width: size * 0.54, height: size * 0.54)
-                    Image(systemName: hoverPresentation.systemName)
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(Color.white.opacity(0.96))
-                        .shadow(color: Color.black.opacity(0.35), radius: 2, y: 1)
-                }
-                .opacity(isHovering ? 1.0 : 0.0)
-                .scaleEffect(isHovering ? 1.0 : 0.82)
-                .allowsHitTesting(false)
-            }
-            .frame(width: size, height: size)
-            .scaleEffect(stateMotionScale * interactiveScale)
-            .overlay(alignment: .bottomTrailing) {
-                if style.showsMutedBadge {
-                    ZStack {
-                        Circle()
-                            .fill(Color(red: 0.18, green: 0.19, blue: 0.23).opacity(0.92))
-                            .overlay(
-                                Circle()
-                                    .strokeBorder(Color.white.opacity(0.82), lineWidth: 1.0)
-                            )
-                            .shadow(color: Color.black.opacity(0.28), radius: 3, y: 1)
-                        Image(systemName: "mic.slash.fill")
-                            .font(.system(size: max(9, mutedBadgeDiameter * 0.48), weight: .semibold))
-                            .foregroundStyle(Color(red: 1.0, green: 0.48, blue: 0.42))
-                    }
-                    .frame(width: mutedBadgeDiameter, height: mutedBadgeDiameter)
-                    .offset(x: 2, y: 2)
-                    .allowsHitTesting(false)
-                    .transition(.scale(scale: 0.7).combined(with: .opacity))
-                }
-            }
-        }
-        .animation(.easeInOut(duration: 0.30), value: state)
-        .animation(.easeInOut(duration: 0.22), value: isMuted)
-        .animation(.spring(response: 0.22, dampingFraction: 0.76), value: isHovering)
-        .animation(.spring(response: 0.16, dampingFraction: 0.72), value: isPressed)
-    }
-
-    @ViewBuilder
-    private func orbTextureLayer(for orbState: SkydiveOrbState) -> some View {
-        if let nsImage = SkydiveOrbAssets.image(for: orbState) {
-            Image(nsImage: nsImage)
-                .resizable()
-                .interpolation(.high)
-        } else {
-            // Defensive procedural fallback if resources are unavailable in an unconventional test harness
-            Circle()
-                .fill(
-                    RadialGradient(
-                        colors: [
-                            haloColor.opacity(0.85),
-                            Color(red: 0.08, green: 0.12, blue: 0.22)
-                        ],
-                        center: UnitPoint(x: 0.35, y: 0.30),
-                        startRadius: 2,
-                        endRadius: size * 0.55
-                    )
-                )
-        }
     }
 }
 
@@ -1027,6 +597,7 @@ public struct SkydiveAudioDotsView: View {
 /// Solid high-contrast circular Stop button with rounded inner square (black/white in Light, white/black in Dark).
 public struct SkydiveStopCircleButton: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     public var diameter: CGFloat
     public var helpText: String
     public var action: () -> Void
@@ -1051,10 +622,10 @@ public struct SkydiveStopCircleButton: View {
                     .fill(palette.stopSquareFill)
                     .frame(width: sq, height: sq)
             }
-            .scaleEffect(hovering ? 1.07 : 1.0)
+            .scaleEffect(!reduceMotion && hovering ? 1.07 : 1.0)
             .contentShape(Circle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(ComposerPressButtonStyle(pressedScale: 0.90))
         .onHover { h in
             withAnimation(.easeOut(duration: 0.12)) { hovering = h }
         }
@@ -1065,6 +636,7 @@ public struct SkydiveStopCircleButton: View {
 /// Compact circular top-left '×' corner dismiss button.
 public struct SkydiveCornerCloseButton: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     public var diameter: CGFloat
     public var helpText: String
     public var onHoverChanged: ((Bool) -> Void)?
@@ -1103,10 +675,10 @@ public struct SkydiveCornerCloseButton: View {
                         )
                         .shadow(color: Color.black.opacity(0.14), radius: 3, y: 1)
                 )
-                .scaleEffect(hovering ? 1.08 : 1.0)
+                .scaleEffect(!reduceMotion && hovering ? 1.08 : 1.0)
                 .contentShape(Circle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(ComposerPressButtonStyle(pressedScale: 0.88))
         .onHover { h in
             withAnimation(.easeOut(duration: 0.12)) { hovering = h }
             onHoverChanged?(h)

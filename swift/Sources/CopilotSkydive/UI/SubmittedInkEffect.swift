@@ -7,11 +7,20 @@ public struct SubmittedInkSnapshot: Identifiable, Equatable, Sendable {
     public let id: UUID
     public let text: String
     public let submittedAt: Date
+    /// Optional composer capsule width captured at submission time so the ink dissolve renders at
+    /// full caption width even while the HUD morphs from Composing to the 68pt Blossom.
+    public let sourceWidth: CGFloat?
 
-    public init(id: UUID = UUID(), text: String, submittedAt: Date = Date()) {
+    public init(
+        id: UUID = UUID(),
+        text: String,
+        submittedAt: Date = Date(),
+        sourceWidth: CGFloat? = nil
+    ) {
         self.id = id
         self.text = text
         self.submittedAt = submittedAt
+        self.sourceWidth = sourceWidth
     }
 }
 

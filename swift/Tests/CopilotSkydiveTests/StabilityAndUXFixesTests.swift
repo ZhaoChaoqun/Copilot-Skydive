@@ -135,16 +135,16 @@ final class StabilityAndUXFixesTests: XCTestCase {
         XCTAssertTrue(releasedFocus)
         XCTAssertTrue(toggledVoice)
 
-        // 2-State B1 Crystal Orb hover tooltips (including Muted cue and double-Esc Working interrupt)
-        let listeningHover = SkydiveOrbHoverPresentation.resolve(for: .listening, isMuted: false)
+        // 6-Petal Blossom hover tooltips (including Muted cue and double-Esc Working interrupt)
+        let listeningHover = BlossomHoverPresentation.resolve(isWorking: false, isMuted: false)
         XCTAssertEqual(listeningHover.systemName, "stop.fill")
         XCTAssertTrue(listeningHover.helpText.contains("停止语音"))
 
-        let mutedHover = SkydiveOrbHoverPresentation.resolve(for: .listening, isMuted: true)
+        let mutedHover = BlossomHoverPresentation.resolve(isWorking: false, isMuted: true)
         XCTAssertEqual(mutedHover.systemName, "stop.fill")
         XCTAssertTrue(mutedHover.helpText.contains("静音"))
 
-        let workingHover = SkydiveOrbHoverPresentation.resolve(for: .working)
+        let workingHover = BlossomHoverPresentation.resolve(isWorking: true)
         XCTAssertEqual(workingHover.systemName, "stop.fill")
         XCTAssertTrue(
             workingHover.helpText.contains("(双击 Esc)"),

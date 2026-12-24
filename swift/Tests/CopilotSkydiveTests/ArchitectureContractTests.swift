@@ -186,7 +186,7 @@ final class ArchitectureContractTests: XCTestCase {
             ("DesktopCanvas.InkOverlayPanel", canvasController.inkOverlayPanelForTesting),
             ("NarrationCapsule.MainPanel", narrationController.mainPanelForTesting),
             ("AgentCursor.Panel", cursorController.panelForTesting),
-            ("Composer.TranscriptFeedbackPanel", composerController.transcriptFeedbackPanelForTesting),
+            ("Composer.StatusPillPanel", composerController.statusPillPanelForTesting),
         ]
 
         for entry in nonInputPanels {
@@ -212,6 +212,17 @@ final class ArchitectureContractTests: XCTestCase {
                 "\(entry.name) sharingType must match applyOverlaySharingType(to:) policy"
             )
         }
+
+        // Tight interactive Stop/Unmute controls panel must remain strictly non-activating & non-key.
+        let controlsPanel = composerController.statusControlsPanelForTesting
+        XCTAssertFalse(controlsPanel.ignoresMouseEvents, "Status controls panel must accept Stop/Unmute button clicks")
+        XCTAssertTrue(controlsPanel.styleMask.contains(.nonactivatingPanel))
+        XCTAssertTrue(controlsPanel.styleMask.contains(.borderless))
+        XCTAssertFalse(controlsPanel.canBecomeKey)
+        XCTAssertFalse(controlsPanel.canBecomeMain)
+        XCTAssertFalse(controlsPanel.isOpaque)
+        XCTAssertFalse(controlsPanel.hidesOnDeactivate)
+        XCTAssertEqual(controlsPanel.sharingType, expectedDefaultSharing)
 
         // Verify configureBasePanel enforces click-through + non-activating + sharing type on a fresh panel.
         let probePanel = InteractiveOverlayPanel(
