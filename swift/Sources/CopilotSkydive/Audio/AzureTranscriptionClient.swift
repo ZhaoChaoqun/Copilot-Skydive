@@ -192,6 +192,202 @@ private final class AtomicLastValueBox<T: Sendable>: @unchecked Sendable {
     }
 }
 
+// MARK: - Partial ASR Shadow Speculation Evaluation
+
+/// Monotonic timestamps and pre-commit partial ASR state captured for a single utterance
+/// to evaluate zero-cost Shadow Mode partial speculation when the final transcript arrives.
+public struct PartialASRShadowSnapshot: Sendable, Equatable {
+    /// Monotonic timestamp (seconds, e.g. `ProcessInfo.processInfo.systemUptime`) of the last voiced audio frame.
+    public let lastVoicedFrameAt: TimeInterval?
+
+    /// Monotonic timestamp when `input_audio_buffer.commit` was sent (or server VAD ended speech).
+    public let smartTurnCommitAt: TimeInterval?
+
+    /// Monotonic timestamp when the streaming partial transcript first remained unchanged for
+    /// `>= 160 ms` during trailing silence, or `nil` if no partial stabilized before commit.
+    public let firstStablePartialAt: TimeInterval?
+
+    /// Pre-commit / at-commit partial transcript candidate (preferring the first locked stabilized partial
+    /// when available, otherwise the latest partial received before or at commit).
+    public let partialTranscript: String?
+
+    /// `true` when a streaming partial stabilized during trailing silence and was subsequently revised
+    /// to different normalized text before commit (prevents survivor bias in speculation hit-rate telemetry).
+    public let stablePartialRevised: Bool
+
+    public init(
+        lastVoicedFrameAt: TimeInterval? = nil,
+        smartTurnCommitAt: TimeInterval? = nil,
+        firstStablePartialAt: TimeInterval? = nil,
+        partialTranscript: String? = nil,
+        stablePartialRevised: Bool = false
+    ) {
+        self.lastVoicedFrameAt = lastVoicedFrameAt
+        self.smartTurnCommitAt = smartTurnCommitAt
+        self.firstStablePartialAt = firstStablePartialAt
+        self.partialTranscript = partialTranscript
+        self.stablePartialRevised = stablePartialRevised
+    }
+
+    public func withCommitTimestamp(_ commitAt: TimeInterval) -> PartialASRShadowSnapshot {
+        PartialASRShadowSnapshot(
+            lastVoicedFrameAt: lastVoicedFrameAt,
+            smartTurnCommitAt: commitAt,
+            firstStablePartialAt: firstStablePartialAt,
+            partialTranscript: partialTranscript,
+            stablePartialRevised: stablePartialRevised
+        )
+    }
+}
+
+/// Deterministic Shadow Mode evaluation metrics emitted as `"voice.partial_shadow_eval"`
+/// when a `completed` final transcript arrives.
+public struct PartialASRShadowEvaluation: Sendable, Equatable {
+    public let commitToFinalMs: Double?
+    public let lastVoicedToFinalMs: Double?
+    public let hadStablePartial: Bool
+    public let stablePartialRevised: Bool
+    public let exactMatch: Bool
+    public let prefixMatch: Bool
+    public let speculativeLeadMs: Double
+
+    public init(
+        commitToFinalMs: Double?,
+        lastVoicedToFinalMs: Double?,
+        hadStablePartial: Bool,
+        stablePartialRevised: Bool = false,
+        exactMatch: Bool,
+        prefixMatch: Bool,
+        speculativeLeadMs: Double
+    ) {
+        self.commitToFinalMs = commitToFinalMs
+        self.lastVoicedToFinalMs = lastVoicedToFinalMs
+        self.hadStablePartial = hadStablePartial
+        self.stablePartialRevised = stablePartialRevised
+        self.exactMatch = exactMatch
+        self.prefixMatch = prefixMatch
+        self.speculativeLeadMs = speculativeLeadMs
+    }
+}
+
+/// Pure, deterministic text normalization and Shadow Mode evaluation helpers for Partial ASR speculation.
+public enum PartialASRShadowEvaluator {
+    /// Minimum unchanged duration (ms) during trailing silence required for a partial hypothesis to be considered stable.
+    public static let stablePartialMinDurationMs: Double = 160.0
+
+    /// Minimum normalized longest-common-prefix ratio (`commonPrefix / max(partial.count, final.count)`)
+    /// treated as a prefix match when `final` does not literally start with `partial`.
+    public static let prefixMatchMinRatio: Double = 0.80
+
+    private static let preservedMathAndCodeSymbols = CharacterSet(charactersIn: "+-$%#")
+    private static let separatorCharacters = CharacterSet.punctuationCharacters
+        .union(.whitespacesAndNewlines)
+        .subtracting(preservedMathAndCodeSymbols)
+
+    /// Normalizes transcripts for bilingual (EN/ZH) partial-vs-final matching:
+    /// lowercases, strips apostrophes and punctuation (while preserving math/code symbols `+`, `-`, `$`, `%`, `#`),
+    /// collapses whitespace, and joins space-delimited scripts with a single ASCII space while joining CJK cleanly.
+    public static func normalize(_ text: String) -> String {
+        let segments = text.lowercased()
+            .replacingOccurrences(of: "'", with: "")
+            .replacingOccurrences(of: "’", with: "")
+            .components(separatedBy: separatorCharacters)
+            .filter { !$0.isEmpty }
+        guard !segments.isEmpty else { return "" }
+
+        var result = segments[0]
+        for idx in 1..<segments.count {
+            let prev = segments[idx - 1]
+            let next = segments[idx]
+            if let prevLast = prev.unicodeScalars.last,
+               let nextFirst = next.unicodeScalars.first,
+               !isNoSpaceScriptScalar(prevLast),
+               !isNoSpaceScriptScalar(nextFirst) {
+                result.append(" ")
+            }
+            result.append(next)
+        }
+        return result
+    }
+
+    /// Evaluates match accuracy and monotonic stage latencies between a pre-commit/at-commit partial snapshot
+    /// and the authoritative `completed` final transcript.
+    public static func evaluate(
+        snapshot: PartialASRShadowSnapshot,
+        finalTranscript: String,
+        finalReceivedAt: TimeInterval
+    ) -> PartialASRShadowEvaluation {
+        let commitToFinalMs: Double? = snapshot.smartTurnCommitAt.map {
+            max(0.0, (finalReceivedAt - $0) * 1000.0)
+        }
+        let lastVoicedToFinalMs: Double? = snapshot.lastVoicedFrameAt.map {
+            max(0.0, (finalReceivedAt - $0) * 1000.0)
+        }
+
+        let normFinal = normalize(finalTranscript)
+        let normPartial = snapshot.partialTranscript.map(normalize) ?? ""
+        let hasNonEmptyPartial = !normPartial.isEmpty
+        let hadStablePartial = hasNonEmptyPartial && (snapshot.firstStablePartialAt != nil)
+        let stablePartialRevised = hadStablePartial && snapshot.stablePartialRevised
+
+        let exactMatch: Bool
+        let prefixMatch: Bool
+        if hasNonEmptyPartial && !normFinal.isEmpty {
+            exactMatch = (normPartial == normFinal)
+            if normFinal.hasPrefix(normPartial) {
+                prefixMatch = true
+            } else {
+                let partialChars = Array(normPartial)
+                let finalChars = Array(normFinal)
+                let minLen = min(partialChars.count, finalChars.count)
+                var commonPrefix = 0
+                while commonPrefix < minLen && partialChars[commonPrefix] == finalChars[commonPrefix] {
+                    commonPrefix += 1
+                }
+                let maxLen = max(partialChars.count, finalChars.count)
+                let ratio = maxLen > 0 ? (Double(commonPrefix) / Double(maxLen)) : 0.0
+                prefixMatch = ratio + 1e-9 >= prefixMatchMinRatio
+            }
+        } else {
+            exactMatch = false
+            prefixMatch = false
+        }
+
+        let speculativeLeadMs: Double
+        if hadStablePartial, let stableAt = snapshot.firstStablePartialAt {
+            speculativeLeadMs = max(0.0, (finalReceivedAt - stableAt) * 1000.0)
+        } else if hasNonEmptyPartial, let commitAt = snapshot.smartTurnCommitAt {
+            speculativeLeadMs = max(0.0, (finalReceivedAt - commitAt) * 1000.0)
+        } else {
+            speculativeLeadMs = 0.0
+        }
+
+        return PartialASRShadowEvaluation(
+            commitToFinalMs: commitToFinalMs,
+            lastVoicedToFinalMs: lastVoicedToFinalMs,
+            hadStablePartial: hadStablePartial,
+            stablePartialRevised: stablePartialRevised,
+            exactMatch: exactMatch,
+            prefixMatch: prefixMatch,
+            speculativeLeadMs: speculativeLeadMs
+        )
+    }
+
+    private static func isNoSpaceScriptScalar(_ scalar: Unicode.Scalar) -> Bool {
+        switch scalar.value {
+        case 0x3040...0x30FF,   // Hiragana & Katakana
+             0x3400...0x4DBF,   // CJK Unified Ideographs Extension A
+             0x4E00...0x9FFF,   // CJK Unified Ideographs
+             0xF900...0xFAFF,   // CJK Compatibility Ideographs
+             0xFF66...0xFF9F,   // Halfwidth Katakana
+             0x20000...0x2FA1F: // CJK Extensions B..F & Compatibility Supplement
+            return true
+        default:
+            return false
+        }
+    }
+}
+
 // MARK: - AzureTranscriptionClient
 
 /// Standalone Azure Voice Live v1 Realtime Transcription client (`intent=transcription`)
@@ -211,13 +407,123 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         /// Already-VAD-processed audio (pre-roll + speech frames) queued during dormant wake-up;
         /// flushed directly via `sendAudioAppend` without running `vad.process` a second time.
         case rawAudio(Data)
-        case commit(metrics: SpeechUtteranceMetrics?)
+        case commit(metrics: SpeechUtteranceMetrics?, shadowSnapshot: PartialASRShadowSnapshot?)
         case clear
+    }
+
+    private struct CommittedTurnContext: Sendable {
+        let metrics: SpeechUtteranceMetrics?
+        let shadowSnapshot: PartialASRShadowSnapshot?
     }
 
     private struct PendingCommitEntry: Sendable {
         let token: UUID
-        let metrics: SpeechUtteranceMetrics?
+        let context: CommittedTurnContext
+    }
+
+    private struct ActiveUtteranceShadowState: Sendable {
+        var lastVoicedFrameAt: TimeInterval?
+        var latestPartialText: String?
+        var lastPartialNormalized: String?
+        var lastPartialChangedAt: TimeInterval?
+        var firstStablePartialAt: TimeInterval?
+        var stablePartialText: String?
+        var stablePartialNormalized: String?
+        var stablePartialRevised: Bool = false
+        var partialBuffer: String = ""
+
+        var hasData: Bool {
+            lastVoicedFrameAt != nil || latestPartialText != nil
+        }
+
+        mutating func reset() {
+            lastVoicedFrameAt = nil
+            latestPartialText = nil
+            lastPartialNormalized = nil
+            lastPartialChangedAt = nil
+            firstStablePartialAt = nil
+            stablePartialText = nil
+            stablePartialNormalized = nil
+            stablePartialRevised = false
+            partialBuffer = ""
+        }
+
+        mutating func recordVoicedFrame(at now: TimeInterval) {
+            lastVoicedFrameAt = now
+            // Resuming speech invalidates any earlier mid-sentence pause stability.
+            firstStablePartialAt = nil
+            stablePartialText = nil
+            stablePartialNormalized = nil
+            stablePartialRevised = false
+        }
+
+        func wallSilenceMs(at now: TimeInterval) -> Double {
+            guard let voicedAt = lastVoicedFrameAt else { return 0.0 }
+            return max(0.0, (now - voicedAt) * 1000.0)
+        }
+
+        mutating func recordIntermediate(_ text: String, at now: TimeInterval, trailingSilenceMs: Double) {
+            partialBuffer = text
+            applyPartialText(text, at: now, trailingSilenceMs: trailingSilenceMs)
+        }
+
+        mutating func recordDelta(_ delta: String, at now: TimeInterval, trailingSilenceMs: Double) {
+            partialBuffer.append(delta)
+            let combined = partialBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !combined.isEmpty else { return }
+            applyPartialText(combined, at: now, trailingSilenceMs: trailingSilenceMs)
+        }
+
+        mutating func checkPartialStability(now: TimeInterval, trailingSilenceMs: Double) {
+            guard firstStablePartialAt == nil,
+                  let partial = latestPartialText,
+                  let normalized = lastPartialNormalized,
+                  !normalized.isEmpty,
+                  let changedAt = lastPartialChangedAt else {
+                return
+            }
+            let epsilonMs = 1e-6
+            let minDurationMs = PartialASRShadowEvaluator.stablePartialMinDurationMs
+            let unchangedMs = max(0.0, (now - changedAt) * 1000.0)
+            if trailingSilenceMs + epsilonMs >= minDurationMs && unchangedMs + epsilonMs >= minDurationMs {
+                firstStablePartialAt = now
+                stablePartialText = partial
+                stablePartialNormalized = normalized
+                stablePartialRevised = false
+            }
+        }
+
+        mutating func makePreCommitSnapshotAndReset() -> PartialASRShadowSnapshot {
+            let candidatePartial = stablePartialText ?? latestPartialText
+            let snapshot = PartialASRShadowSnapshot(
+                lastVoicedFrameAt: lastVoicedFrameAt,
+                smartTurnCommitAt: nil,
+                firstStablePartialAt: firstStablePartialAt,
+                partialTranscript: candidatePartial,
+                stablePartialRevised: stablePartialRevised
+            )
+            reset()
+            return snapshot
+        }
+
+        private mutating func applyPartialText(_ text: String, at now: TimeInterval, trailingSilenceMs: Double) {
+            let normalized = PartialASRShadowEvaluator.normalize(text)
+            guard !normalized.isEmpty else { return }
+            latestPartialText = text
+            if normalized != lastPartialNormalized {
+                lastPartialNormalized = normalized
+                lastPartialChangedAt = now
+                if firstStablePartialAt != nil {
+                    // Lock the first stable snapshot during continuous trailing silence so
+                    // Phase-2 speculation hit-rate telemetry has zero survivor bias.
+                    if normalized != stablePartialNormalized {
+                        stablePartialRevised = true
+                    }
+                }
+            } else {
+                checkPartialStability(now: now, trailingSilenceMs: trailingSilenceMs)
+            }
+        }
     }
 
     private static let defaultRealtimePath = "/voice-live/realtime"
@@ -233,6 +539,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
     private let speechDetector: (any SpeechActivityDetector)?
     private let telemetry: TelemetryLogger
     private let reconnectBackoffSeconds: [Double]
+    private let nowProvider: @Sendable () -> TimeInterval
 
     private var session: URLSession?
     private var task: URLSessionWebSocketTask?
@@ -248,8 +555,10 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
     private var reconnectCount = 0
     private var pendingActions: [PendingAction] = []
     private var committedItemIDs: [String] = []
-    private var pendingCommitMetrics: [PendingCommitEntry] = []
-    private var committedItemMetrics: [String: SpeechUtteranceMetrics?] = [:]
+    private var recentlyFinishedItemIDs: [String] = []
+    private var pendingCommitEntries: [PendingCommitEntry] = []
+    private var committedItemContexts: [String: CommittedTurnContext] = [:]
+    private var activeShadow = ActiveUtteranceShadowState()
     private var lastCommittedItemID: String?
     private var confirmedModel: String
     private var activeSessionID: String?
@@ -274,7 +583,8 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         speechDetector: (any SpeechActivityDetector)? = nil,
         useDefaultSpeechDetector: Bool? = nil,
         telemetry: TelemetryLogger = .shared,
-        reconnectBackoffSeconds: [Double] = AzureTranscriptionClient.defaultReconnectBackoffSeconds
+        reconnectBackoffSeconds: [Double] = AzureTranscriptionClient.defaultReconnectBackoffSeconds,
+        nowProvider: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     ) {
         self.config = config
         self.configuration = configuration
@@ -283,6 +593,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         self.outboundSenderOverride = outboundSenderOverride
         self.telemetry = telemetry
         self.reconnectBackoffSeconds = reconnectBackoffSeconds
+        self.nowProvider = nowProvider
         self.confirmedModel = configuration.model
 
         let resolvedPredictor: (any AcousticTurnPredictor)?
@@ -312,10 +623,26 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         self.speechDetector = resolvedSpeechDetector
 
         self.vad = HybridVoiceActivityDetector(
-            configuration: configuration.vadConfiguration,
+            configuration: Self.resolveVADConfiguration(configuration.vadConfiguration, envConfig: config),
             predictor: resolvedPredictor,
             speechDetector: resolvedSpeechDetector
         )
+    }
+
+    private static func resolveVADConfiguration(
+        _ base: HybridVoiceActivityDetector.Configuration,
+        envConfig: EnvConfig
+    ) -> HybridVoiceActivityDetector.Configuration {
+        var resolved = base
+        if resolved.earlySmartTurnMinSilenceMs == HybridVoiceActivityDetector.Configuration.defaultEarlySmartTurnMinSilenceMs,
+           let envEarlyMinMs = envConfig.smartTurnEarlyMinSilenceMsOverride {
+            resolved.earlySmartTurnMinSilenceMs = envEarlyMinMs
+        }
+        if resolved.earlySmartTurnThreshold == HybridVoiceActivityDetector.Configuration.defaultEarlySmartTurnThreshold,
+           let envEarlyThreshold = envConfig.smartTurnEarlyThresholdOverride {
+            resolved.earlySmartTurnThreshold = max(resolved.smartTurnThreshold, envEarlyThreshold)
+        }
+        return resolved
     }
 
     // MARK: - Pure Static Builders
@@ -520,6 +847,10 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         vad.speechDetector != nil
     }
 
+    public func currentVADConfiguration() -> HybridVoiceActivityDetector.Configuration {
+        vad.configuration
+    }
+
     /// Resolves the accurate runtime VAD telemetry tag from the active turn-detection mode and
     /// loaded local CoreML detectors, reserving `"client_energy"` strictly for the energy-only fallback path.
     public static func resolveVADTag(
@@ -670,7 +1001,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
     public func updateSession(_ newConfiguration: AzureTranscriptionConfiguration) async throws {
         self.configuration = newConfiguration
         self.vad = HybridVoiceActivityDetector(
-            configuration: newConfiguration.vadConfiguration,
+            configuration: Self.resolveVADConfiguration(newConfiguration.vadConfiguration, envConfig: config),
             predictor: newConfiguration.turnDetectionMode.serverVADEnabled ? nil : turnPredictor,
             speechDetector: speechDetector
         )
@@ -720,16 +1051,20 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         guard !explicitlyDisconnected else { throw AzureTranscriptionError.notConnected }
 
         if handshakeState == .ready && !isFlushingPending {
+            let now = nowProvider()
             let stopInfo: (Double, SpeechUtteranceMetrics?)?
             if configuration.turnDetectionMode == .clientEnergyVAD && vad.isSpeaking {
                 let measuredMs = vad.trailingSilenceMs
                 let metrics = vad.currentUtteranceMetrics
+                activeShadow.checkPartialStability(now: now, trailingSilenceMs: measuredMs)
                 vad.reset()
                 stopInfo = (measuredMs, metrics)
             } else {
+                activeShadow.checkPartialStability(now: now, trailingSilenceMs: activeShadow.wallSilenceMs(at: now))
                 stopInfo = nil
             }
-            try await sendCommit(metrics: stopInfo?.1)
+            let preCommitSnapshot = activeShadow.makePreCommitSnapshotAndReset()
+            try await sendCommit(metrics: stopInfo?.1, preCommitSnapshot: preCommitSnapshot)
             if let (measuredMs, metrics) = stopInfo {
                 notifySpeechStopped(endpointLatencyMs: measuredMs, metrics: metrics)
             }
@@ -738,21 +1073,26 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         }
 
         if handshakeState == .dormant {
+            let now = nowProvider()
             var commitMetrics: SpeechUtteranceMetrics? = nil
             if configuration.turnDetectionMode == .clientEnergyVAD && vad.isSpeaking {
                 let measuredMs = vad.trailingSilenceMs
                 let metrics = vad.currentUtteranceMetrics
+                activeShadow.checkPartialStability(now: now, trailingSilenceMs: measuredMs)
                 vad.reset()
                 commitMetrics = metrics
                 notifySpeechStopped(endpointLatencyMs: measuredMs, metrics: metrics)
+            } else {
+                activeShadow.checkPartialStability(now: now, trailingSilenceMs: activeShadow.wallSilenceMs(at: now))
             }
-            pendingActions.append(.commit(metrics: commitMetrics))
+            let preCommitSnapshot = activeShadow.makePreCommitSnapshotAndReset()
+            pendingActions.append(.commit(metrics: commitMetrics, shadowSnapshot: preCommitSnapshot))
             triggerDormantReconnectIfNeeded()
             return
         }
 
         if shouldBufferBeforeReady() {
-            pendingActions.append(.commit(metrics: nil))
+            pendingActions.append(.commit(metrics: nil, shadowSnapshot: nil))
             return
         }
 
@@ -762,6 +1102,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
     /// Clears any uncommitted audio on the server (`{"type": "input_audio_buffer.clear"}`) and resets local VAD.
     public func clearAudioBuffer() async throws {
         vad.reset()
+        activeShadow.reset()
         serverVADSpeechActive = false
         if handshakeState == .ready && !isFlushingPending {
             try await sendJSON(["type": "input_audio_buffer.clear"])
@@ -786,11 +1127,20 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
     /// `minUtterancePeakRMS` were met, or silently clearing the buffer otherwise without emitting `.speechStopped`).
     public func flushTurnIfSpeaking() async throws {
         guard configuration.turnDetectionMode == .clientEnergyVAD else { return }
+        let now = nowProvider()
+        let trailingBeforeForce = vad.trailingSilenceMs
         let decision = vad.forceEndTurn()
+
+        if decision.shouldCommit {
+            activeShadow.checkPartialStability(now: now, trailingSilenceMs: trailingBeforeForce)
+        } else if decision.shouldClearBuffer {
+            activeShadow.reset()
+        }
 
         if handshakeState == .ready && !isFlushingPending {
             if decision.shouldCommit {
-                try await sendCommit(metrics: decision.utteranceMetrics)
+                let preCommitSnapshot = activeShadow.makePreCommitSnapshotAndReset()
+                try await sendCommit(metrics: decision.utteranceMetrics, preCommitSnapshot: preCommitSnapshot)
                 notifySpeechStopped(
                     endpointLatencyMs: decision.endpointLatencyMs,
                     metrics: decision.utteranceMetrics
@@ -806,11 +1156,12 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
 
         if shouldBufferBeforeReady() {
             if decision.shouldCommit {
+                let preCommitSnapshot = activeShadow.makePreCommitSnapshotAndReset()
                 notifySpeechStopped(
                     endpointLatencyMs: decision.endpointLatencyMs,
                     metrics: decision.utteranceMetrics
                 )
-                pendingActions.append(.commit(metrics: decision.utteranceMetrics))
+                pendingActions.append(.commit(metrics: decision.utteranceMetrics, shadowSnapshot: preCommitSnapshot))
             } else if decision.shouldClearBuffer {
                 logDiscardedUtterance(decision, reason: "flush_turn")
                 pendingActions.append(.clear)
@@ -819,7 +1170,9 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         }
 
         // Not ready and not buffering (e.g. disconnected/idle): never emit an orphan `.speechStopped`.
-        if decision.shouldClearBuffer {
+        if decision.shouldCommit {
+            activeShadow.reset()
+        } else if decision.shouldClearBuffer {
             logDiscardedUtterance(decision, reason: "flush_turn")
         }
     }
@@ -878,12 +1231,23 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
 
         case "input_audio_buffer.speech_started":
             serverVADSpeechActive = true
+            activeShadow.reset()
+            activeShadow.recordVoicedFrame(at: nowProvider())
             cancelIdleDormancyTimer()
             eventHandler?(.speechStarted)
 
         case "input_audio_buffer.speech_stopped":
+            let now = nowProvider()
             serverVADSpeechActive = false
             lastEndpointLatencyMs.store(nil)
+            if configuration.turnDetectionMode != .clientEnergyVAD || activeShadow.hasData {
+                activeShadow.checkPartialStability(now: now, trailingSilenceMs: activeShadow.wallSilenceMs(at: now))
+                let snapshot = activeShadow.makePreCommitSnapshotAndReset().withCommitTimestamp(now)
+                enqueuePendingCommitEntry(
+                    token: UUID(),
+                    context: CommittedTurnContext(metrics: nil, shadowSnapshot: snapshot)
+                )
+            }
             eventHandler?(.speechStopped(endpointLatencyMs: nil, metrics: nil))
             resetIdleDormancyTimer()
 
@@ -900,6 +1264,15 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                 ?? (json["delta"] as? String)
                 ?? (json["text"] as? String)
             if let trimmed = rawText?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+                let itemID = (json["item_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                if isShadowTrackingActive && !isStaleCommittedItemID(itemID) {
+                    let now = nowProvider()
+                    activeShadow.recordIntermediate(
+                        trimmed,
+                        at: now,
+                        trailingSilenceMs: currentTrailingSilenceMsForShadow(at: now)
+                    )
+                }
                 eventHandler?(.intermediateHypothesis(trimmed))
             }
 
@@ -907,28 +1280,51 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
             let deltaText = (json["delta"] as? String)
                 ?? (json["transcript"] as? String)
             if let deltaText, !deltaText.isEmpty {
+                let itemID = (json["item_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                if isShadowTrackingActive && !isStaleCommittedItemID(itemID) {
+                    let now = nowProvider()
+                    activeShadow.recordDelta(
+                        deltaText,
+                        at: now,
+                        trailingSilenceMs: currentTrailingSilenceMsForShadow(at: now)
+                    )
+                }
                 eventHandler?(.delta(deltaText))
             }
 
         case "conversation.item.input_audio_transcription.completed":
-            serverVADSpeechActive = false
-            let (itemID, utteranceMetrics) = consumeCompletedItem(from: json)
+            let completedAt = nowProvider()
+            let (itemID, turnContext) = consumeCompletedItem(from: json)
+            if !itemID.isEmpty {
+                recordFinishedItemID(itemID)
+            }
             if let rawTranscript = json["transcript"] as? String {
                 let trimmed = rawTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !trimmed.isEmpty {
-                    eventHandler?(.completed(itemID: itemID, transcript: trimmed, metrics: utteranceMetrics))
+                    if let snapshot = turnContext?.shadowSnapshot {
+                        let shadowEval = PartialASRShadowEvaluator.evaluate(
+                            snapshot: snapshot,
+                            finalTranscript: trimmed,
+                            finalReceivedAt: completedAt
+                        )
+                        logPartialShadowEval(shadowEval)
+                    }
+                    eventHandler?(.completed(itemID: itemID, transcript: trimmed, metrics: turnContext?.metrics))
                 }
             }
-            if handshakeState == .ready && !vad.isSpeaking {
+            if handshakeState == .ready && !vad.isSpeaking && !serverVADSpeechActive {
                 resetIdleDormancyTimer()
             }
 
         case "conversation.item.input_audio_transcription.failed":
             if let itemID = json["item_id"] as? String, !itemID.isEmpty {
                 removeCommittedItemID(itemID)
-                committedItemMetrics.removeValue(forKey: itemID)
-            } else if !pendingCommitMetrics.isEmpty {
-                pendingCommitMetrics.removeFirst()
+                recordFinishedItemID(itemID)
+                if committedItemContexts.removeValue(forKey: itemID) == nil, !pendingCommitEntries.isEmpty {
+                    pendingCommitEntries.removeFirst()
+                }
+            } else if !pendingCommitEntries.isEmpty {
+                pendingCommitEntries.removeFirst()
             }
             let (code, message) = extractErrorInfo(from: json, fallbackMessage: "Transcription failed")
             eventHandler?(.error(code: code, message: message))
@@ -939,8 +1335,8 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                 enterDormantState(reason: code ?? "session_idle_timeout")
                 return
             }
-            if Self.isCommitError(code: code, message: message), !pendingCommitMetrics.isEmpty {
-                pendingCommitMetrics.removeFirst()
+            if Self.isCommitError(code: code, message: message), !pendingCommitEntries.isEmpty {
+                pendingCommitEntries.removeFirst()
             }
             eventHandler?(.error(code: code, message: message))
             if handshakeState != .ready {
@@ -1066,12 +1462,18 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
             guard let wakeChunks = vad.evaluateDormantWakeFrame(pcmData) else {
                 return
             }
+            activeShadow.reset()
+            activeShadow.recordVoicedFrame(at: nowProvider())
             for chunk in wakeChunks {
                 enqueuePendingRawAudio(chunk)
             }
             triggerDormantReconnectIfNeeded()
 
         case .manualCommit:
+            let now = nowProvider()
+            if HybridVoiceActivityDetector.computeEnergy(pcm16Data: pcmData).rms >= vad.configuration.effectiveStartRMS {
+                activeShadow.recordVoicedFrame(at: now)
+            }
             enqueuePendingRawAudio(pcmData)
             triggerDormantReconnectIfNeeded()
         }
@@ -1082,7 +1484,9 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
     /// Returns `true` if speech activity occurred (meaning wake-up reconnect is needed).
     @discardableResult
     private func processVADAndQueueRawActions(_ pcmData: Data) -> Bool {
+        let now = nowProvider()
         let decision = vad.process(pcmData)
+        updateShadowStateForClientVADDecision(decision, at: now)
         if let probe = decision.smartTurnProbe {
             logSmartTurnProbe(probe)
         }
@@ -1096,14 +1500,17 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
             enqueuePendingRawAudio(chunk)
         }
         if decision.shouldCommit {
+            let preCommitSnapshot = activeShadow.makePreCommitSnapshotAndReset()
             notifySpeechStopped(
                 endpointLatencyMs: decision.endpointLatencyMs,
-                metrics: decision.utteranceMetrics
+                metrics: decision.utteranceMetrics,
+                smartTurnProbe: decision.smartTurnProbe
             )
-            pendingActions.append(.commit(metrics: decision.utteranceMetrics))
+            pendingActions.append(.commit(metrics: decision.utteranceMetrics, shadowSnapshot: preCommitSnapshot))
         } else if decision.shouldClearBuffer {
             // Silently clear discarded short noise or far-field utterances without emitting
             // `.speechStopped`, preventing AgentSession HUD from getting stuck in "转写中…".
+            activeShadow.reset()
             logDiscardedUtterance(decision, reason: "pending_handshake")
             pendingActions.append(.clear)
         }
@@ -1302,16 +1709,23 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                 await processReadyAudioChunk(chunk)
             case .rawAudio(let chunk):
                 await sendAudioAppend(chunk)
-            case .commit(let queuedMetrics):
+            case .commit(let queuedMetrics, let queuedSnapshot):
+                let now = nowProvider()
                 var metricsToSend = queuedMetrics
+                var snapshotToSend = queuedSnapshot
                 var stopLatencyToEmit: Double? = nil
                 if queuedMetrics == nil && configuration.turnDetectionMode == .clientEnergyVAD && vad.isSpeaking {
                     stopLatencyToEmit = vad.trailingSilenceMs
                     metricsToSend = vad.currentUtteranceMetrics
+                    activeShadow.checkPartialStability(now: now, trailingSilenceMs: vad.trailingSilenceMs)
+                    snapshotToSend = activeShadow.makePreCommitSnapshotAndReset()
                     vad.reset()
+                } else if snapshotToSend == nil {
+                    activeShadow.checkPartialStability(now: now, trailingSilenceMs: activeShadow.wallSilenceMs(at: now))
+                    snapshotToSend = activeShadow.makePreCommitSnapshotAndReset()
                 }
                 do {
-                    try await sendCommit(metrics: metricsToSend)
+                    try await sendCommit(metrics: metricsToSend, preCommitSnapshot: snapshotToSend)
                     if let measuredMs = stopLatencyToEmit {
                         notifySpeechStopped(endpointLatencyMs: measuredMs, metrics: metricsToSend)
                     }
@@ -1325,9 +1739,20 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
     }
 
     private func processReadyAudioChunk(_ pcmData: Data) async {
+        let now = nowProvider()
         switch configuration.turnDetectionMode {
         case .clientEnergyVAD:
             let decision = vad.process(pcmData)
+            updateShadowStateForClientVADDecision(decision, at: now)
+            let preCommitSnapshot: PartialASRShadowSnapshot?
+            if decision.shouldCommit {
+                preCommitSnapshot = activeShadow.makePreCommitSnapshotAndReset()
+            } else {
+                if decision.shouldClearBuffer {
+                    activeShadow.reset()
+                }
+                preCommitSnapshot = nil
+            }
             if let probe = decision.smartTurnProbe {
                 logSmartTurnProbe(probe)
             }
@@ -1342,10 +1767,11 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
             }
             if decision.shouldCommit {
                 do {
-                    try await sendCommit(metrics: decision.utteranceMetrics)
+                    try await sendCommit(metrics: decision.utteranceMetrics, preCommitSnapshot: preCommitSnapshot)
                     notifySpeechStopped(
                         endpointLatencyMs: decision.endpointLatencyMs,
-                        metrics: decision.utteranceMetrics
+                        metrics: decision.utteranceMetrics,
+                        smartTurnProbe: decision.smartTurnProbe
                     )
                 } catch {
                     // Commit failed to transmit; FIFO slot rolled back and no orphan `.speechStopped` emitted.
@@ -1365,13 +1791,23 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         case .serverVAD:
             let standbySpeech = vad.observeStandbyFrame(pcmData)
             if standbySpeech {
+                activeShadow.recordVoicedFrame(at: now)
                 resetIdleDormancyTimer()
-            } else if !serverVADSpeechActive && idleDormancyTask == nil {
-                scheduleIdleDormancyTimerIfNeeded()
+            } else {
+                if serverVADSpeechActive {
+                    activeShadow.checkPartialStability(now: now, trailingSilenceMs: activeShadow.wallSilenceMs(at: now))
+                } else if idleDormancyTask == nil {
+                    scheduleIdleDormancyTimerIfNeeded()
+                }
             }
             await sendAudioAppend(pcmData)
 
         case .manualCommit:
+            if HybridVoiceActivityDetector.computeEnergy(pcm16Data: pcmData).rms >= vad.configuration.effectiveStartRMS {
+                activeShadow.recordVoicedFrame(at: now)
+            } else if activeShadow.lastVoicedFrameAt != nil {
+                activeShadow.checkPartialStability(now: now, trailingSilenceMs: activeShadow.wallSilenceMs(at: now))
+            }
             if idleDormancyTask == nil {
                 scheduleIdleDormancyTimerIfNeeded()
             }
@@ -1379,19 +1815,60 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         }
     }
 
-    /// Sends `input_audio_buffer.commit` and records `metrics` in `pendingCommitMetrics`
-    /// atomically with rollback if transmission throws, keeping FIFO alignment 1:1 with server commits.
-    private func sendCommit(metrics: SpeechUtteranceMetrics?) async throws {
-        let token = UUID()
-        pendingCommitMetrics.append(PendingCommitEntry(token: token, metrics: metrics))
-        while pendingCommitMetrics.count > Self.maxTrackedCommittedItemIDs {
-            pendingCommitMetrics.removeFirst()
+    private var isShadowTrackingActive: Bool {
+        vad.isSpeaking || serverVADSpeechActive || configuration.turnDetectionMode == .manualCommit
+    }
+
+    private func currentTrailingSilenceMsForShadow(at now: TimeInterval) -> Double {
+        if configuration.turnDetectionMode == .clientEnergyVAD && vad.isSpeaking {
+            return vad.trailingSilenceMs
         }
+        return activeShadow.wallSilenceMs(at: now)
+    }
+
+    private func updateShadowStateForClientVADDecision(
+        _ decision: HybridVoiceActivityDetector.Decision,
+        at now: TimeInterval
+    ) {
+        if decision.didStartSpeech {
+            activeShadow.reset()
+            activeShadow.recordVoicedFrame(at: now)
+        } else if decision.isSpeechFrame && vad.isSpeaking {
+            activeShadow.recordVoicedFrame(at: now)
+        } else if !decision.isSpeechFrame && (vad.isSpeaking || decision.didEndSpeech) {
+            let trailingSilenceMs = vad.isSpeaking
+                ? vad.trailingSilenceMs
+                : (decision.smartTurnProbe?.trailingSilenceMs ?? decision.endpointLatencyMs ?? activeShadow.wallSilenceMs(at: now))
+            activeShadow.checkPartialStability(now: now, trailingSilenceMs: trailingSilenceMs)
+        }
+    }
+
+    private func enqueuePendingCommitEntry(token: UUID, context: CommittedTurnContext) {
+        pendingCommitEntries.append(PendingCommitEntry(token: token, context: context))
+        while pendingCommitEntries.count > Self.maxTrackedCommittedItemIDs {
+            pendingCommitEntries.removeFirst()
+        }
+    }
+
+    /// Sends `input_audio_buffer.commit` and records `metrics` + shadow timing snapshot in `pendingCommitEntries`
+    /// atomically with rollback if transmission throws, keeping FIFO alignment 1:1 with server commits.
+    private func sendCommit(
+        metrics: SpeechUtteranceMetrics?,
+        preCommitSnapshot: PartialASRShadowSnapshot? = nil
+    ) async throws {
+        let token = UUID()
+        let commitAt = nowProvider()
+        let baseSnapshot = preCommitSnapshot ?? PartialASRShadowSnapshot()
+        let snapshot = baseSnapshot.withCommitTimestamp(commitAt)
+        enqueuePendingCommitEntry(
+            token: token,
+            context: CommittedTurnContext(metrics: metrics, shadowSnapshot: snapshot)
+        )
         do {
             try await sendJSON(["type": "input_audio_buffer.commit"])
         } catch {
-            if let idx = pendingCommitMetrics.lastIndex(where: { $0.token == token }) {
-                pendingCommitMetrics.remove(at: idx)
+            if let idx = pendingCommitEntries.lastIndex(where: { $0.token == token }) {
+                pendingCommitEntries.remove(at: idx)
             }
             throw error
         }
@@ -1399,34 +1876,79 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
 
     private func notifySpeechStopped(
         endpointLatencyMs: Double?,
-        metrics: SpeechUtteranceMetrics?
+        metrics: SpeechUtteranceMetrics?,
+        smartTurnProbe: HybridVoiceActivityDetector.SmartTurnProbeResult? = nil
     ) {
         lastEndpointLatencyMs.store(endpointLatencyMs)
         if let metrics {
-            logUtteranceMetrics(metrics, endpointLatencyMs: endpointLatencyMs)
+            logUtteranceMetrics(metrics, endpointLatencyMs: endpointLatencyMs, smartTurnProbe: smartTurnProbe)
         }
         eventHandler?(.speechStopped(endpointLatencyMs: endpointLatencyMs, metrics: metrics))
     }
 
     private func clearCommitTrackingState() {
         committedItemIDs.removeAll()
-        pendingCommitMetrics.removeAll()
-        committedItemMetrics.removeAll()
+        recentlyFinishedItemIDs.removeAll()
+        pendingCommitEntries.removeAll()
+        committedItemContexts.removeAll()
+        activeShadow.reset()
         lastCommittedItemID = nil
     }
 
-    private func logUtteranceMetrics(_ metrics: SpeechUtteranceMetrics, endpointLatencyMs: Double?) {
+    private func isStaleCommittedItemID(_ itemID: String?) -> Bool {
+        guard let itemID, !itemID.isEmpty else { return false }
+        return committedItemContexts[itemID] != nil
+            || committedItemIDs.contains(itemID)
+            || recentlyFinishedItemIDs.contains(itemID)
+    }
+
+    private func recordFinishedItemID(_ itemID: String) {
+        recentlyFinishedItemIDs.append(itemID)
+        while recentlyFinishedItemIDs.count > Self.maxTrackedCommittedItemIDs {
+            recentlyFinishedItemIDs.removeFirst()
+        }
+    }
+
+    private func logUtteranceMetrics(
+        _ metrics: SpeechUtteranceMetrics,
+        endpointLatencyMs: Double?,
+        smartTurnProbe: HybridVoiceActivityDetector.SmartTurnProbeResult?
+    ) {
         var fields: [String: Any] = [
             "detector": vad.speechDetector?.name ?? "energy",
             "peak_rms": (metrics.peakRMS * 10000.0).rounded() / 10000.0,
             "mean_rms": (metrics.meanRMS * 10000.0).rounded() / 10000.0,
             "duration_ms": (metrics.speechDurationMs * 10.0).rounded() / 10.0,
-            "frame_count": metrics.frameCount
+            "frame_count": metrics.frameCount,
+            "early_stepped_commit": smartTurnProbe?.earlySteppedCommit ?? false
         ]
         if let endpointLatencyMs {
             fields["endpoint_latency_ms"] = (endpointLatencyMs * 10.0).rounded() / 10.0
         }
+        if let trailingSilenceMs = smartTurnProbe?.trailingSilenceMs ?? endpointLatencyMs {
+            fields["trailing_silence_ms"] = (trailingSilenceMs * 10.0).rounded() / 10.0
+        }
+        if let probability = smartTurnProbe?.probability {
+            fields["smart_turn_prob"] = (probability * 10000.0).rounded() / 10000.0
+        }
         telemetry.logEvent("vad.utterance_metrics", fields: fields)
+    }
+
+    private func logPartialShadowEval(_ eval: PartialASRShadowEvaluation) {
+        var fields: [String: Any] = [
+            "had_stable_partial": eval.hadStablePartial,
+            "stable_partial_revised": eval.stablePartialRevised,
+            "exact_match": eval.exactMatch,
+            "prefix_match": eval.prefixMatch,
+            "speculative_lead_ms": (eval.speculativeLeadMs * 10.0).rounded() / 10.0
+        ]
+        if let commitToFinalMs = eval.commitToFinalMs {
+            fields["commit_to_final_ms"] = (commitToFinalMs * 10.0).rounded() / 10.0
+        }
+        if let lastVoicedToFinalMs = eval.lastVoicedToFinalMs {
+            fields["last_voiced_to_final_ms"] = (lastVoicedToFinalMs * 10.0).rounded() / 10.0
+        }
+        telemetry.logEvent("voice.partial_shadow_eval", fields: fields)
     }
 
     private func logDiscardedUtterance(_ decision: HybridVoiceActivityDetector.Decision, reason: String) {
@@ -1472,10 +1994,13 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         var fields: [String: Any] = [
             "infer_ms": (probe.inferenceMs * 100.0).rounded() / 100.0,
             "trailing_silence_ms": (probe.trailingSilenceMs * 10.0).rounded() / 10.0,
-            "decision": probe.decision
+            "decision": probe.decision,
+            "early_stepped_commit": probe.earlySteppedCommit
         ]
         if let probability = probe.probability {
-            fields["prob"] = (probability * 10000.0).rounded() / 10000.0
+            let roundedProb = (probability * 10000.0).rounded() / 10000.0
+            fields["prob"] = roundedProb
+            fields["smart_turn_prob"] = roundedProb
         }
         telemetry.logEvent("smart_turn.probe", fields: fields)
     }
@@ -1564,13 +2089,13 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
     private func recordCommittedItemID(_ itemID: String) {
         lastCommittedItemID = itemID
         committedItemIDs.append(itemID)
-        if !pendingCommitMetrics.isEmpty {
-            let entry = pendingCommitMetrics.removeFirst()
-            committedItemMetrics[itemID] = entry.metrics
+        if !pendingCommitEntries.isEmpty {
+            let entry = pendingCommitEntries.removeFirst()
+            committedItemContexts[itemID] = entry.context
         }
         while committedItemIDs.count > Self.maxTrackedCommittedItemIDs {
             let evicted = committedItemIDs.removeFirst()
-            committedItemMetrics.removeValue(forKey: evicted)
+            committedItemContexts.removeValue(forKey: evicted)
         }
     }
 
@@ -1580,7 +2105,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         }
     }
 
-    private func consumeCompletedItem(from json: [String: Any]) -> (itemID: String, metrics: SpeechUtteranceMetrics?) {
+    private func consumeCompletedItem(from json: [String: Any]) -> (itemID: String, context: CommittedTurnContext?) {
         let itemID: String
         if let explicitID = json["item_id"] as? String, !explicitID.isEmpty {
             removeCommittedItemID(explicitID)
@@ -1591,11 +2116,11 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
             itemID = lastCommittedItemID ?? ""
         }
 
-        if !itemID.isEmpty, let bound = committedItemMetrics.removeValue(forKey: itemID) {
+        if !itemID.isEmpty, let bound = committedItemContexts.removeValue(forKey: itemID) {
             return (itemID, bound)
         }
-        if !pendingCommitMetrics.isEmpty {
-            return (itemID, pendingCommitMetrics.removeFirst().metrics)
+        if !pendingCommitEntries.isEmpty {
+            return (itemID, pendingCommitEntries.removeFirst().context)
         }
         return (itemID, nil)
     }

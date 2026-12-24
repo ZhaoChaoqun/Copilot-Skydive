@@ -94,7 +94,7 @@ public final class HybridVoiceActivityDetector: @unchecked Sendable {
         /// Set `<= 0` to disable dynamic noise-floor elevation.
         public var noiseFloorMultiplier: Double
 
-        /// Trailing silence duration (ms) before the first Smart-Turn acoustic end-of-turn probe.
+        /// Trailing silence duration (ms) before the standard Smart-Turn acoustic end-of-turn probe.
         public var smartTurnProbeSilenceMs: Int
 
         /// Re-probe interval (ms) while trailing silence continues after an incomplete prediction.
@@ -102,6 +102,14 @@ public final class HybridVoiceActivityDetector: @unchecked Sendable {
 
         /// Smart-Turn end-of-turn probability threshold in `[0, 1]` (commit when `>= threshold`).
         public var smartTurnThreshold: Double
+
+        /// Minimum trailing silence duration (ms) before running a stepped high-confidence early
+        /// Smart-Turn probe (default `220` ms). Active only when `> 0` and `< smartTurnProbeSilenceMs`.
+        public var earlySmartTurnMinSilenceMs: Int
+
+        /// Stricter completion probability threshold in `[0, 1]` required to commit early during
+        /// `[earlySmartTurnMinSilenceMs, smartTurnProbeSilenceMs)` (default `0.92`).
+        public var earlySmartTurnThreshold: Double
 
         /// Hard silence cap (ms) forcing a commit when Smart-Turn keeps predicting incomplete.
         public var smartTurnMaxSilenceMs: Int
@@ -129,6 +137,9 @@ public final class HybridVoiceActivityDetector: @unchecked Sendable {
         /// to commit to ASR (`0.015`, well above Mac mic floor `~0.002` and far-field coworker speech,
         /// well below near-field laptop mic speech `0.04–0.25`). Set `0` to disable.
         public static let defaultMinUtterancePeakRMS: Double = EnvConfig.defaultVADMinUtterancePeakRMS
+
+        public static let defaultEarlySmartTurnMinSilenceMs: Int = EnvConfig.defaultSmartTurnEarlyMinSilenceMs
+        public static let defaultEarlySmartTurnThreshold: Double = EnvConfig.defaultSmartTurnEarlyThreshold
 
         /// Normalized linear RMS pre-gate threshold in `[0, 1]` before running CoreML Silero VAD while idle.
         /// Set `<= 0` to disable pre-gating and evaluate Silero unconditionally on every frame.
@@ -161,7 +172,9 @@ public final class HybridVoiceActivityDetector: @unchecked Sendable {
             neuralMinSpeechMs: Int = 80,
             neuralMinOnsetFrames: Int = 1,
             sileroRMSPreGateThreshold: Double = Configuration.defaultSileroRMSPreGateThreshold,
-            minUtterancePeakRMS: Double = Configuration.defaultMinUtterancePeakRMS
+            minUtterancePeakRMS: Double = Configuration.defaultMinUtterancePeakRMS,
+            earlySmartTurnMinSilenceMs: Int = Configuration.defaultEarlySmartTurnMinSilenceMs,
+            earlySmartTurnThreshold: Double = Configuration.defaultEarlySmartTurnThreshold
         ) {
             self.sampleRate = max(1, sampleRate)
             self.speechStartThreshold = speechStartThreshold
@@ -176,7 +189,12 @@ public final class HybridVoiceActivityDetector: @unchecked Sendable {
             let resolvedProbeSilenceMs = max(0, smartTurnProbeSilenceMs)
             self.smartTurnProbeSilenceMs = resolvedProbeSilenceMs
             self.smartTurnRecheckIntervalMs = max(1, smartTurnRecheckIntervalMs)
-            self.smartTurnThreshold = min(1.0, max(0.0, smartTurnThreshold))
+            let resolvedStandardThreshold = min(1.0, max(0.0, smartTurnThreshold))
+            self.smartTurnThreshold = resolvedStandardThreshold
+            self.earlySmartTurnMinSilenceMs = max(0, earlySmartTurnMinSilenceMs)
+            self.earlySmartTurnThreshold = earlySmartTurnThreshold.isFinite
+                ? min(1.0, max(resolvedStandardThreshold, earlySmartTurnThreshold))
+                : resolvedStandardThreshold
             self.smartTurnMaxSilenceMs = max(resolvedProbeSilenceMs, smartTurnMaxSilenceMs)
             let clampedStart = min(1.0, max(0.0, sileroStartThreshold))
             self.sileroStartThreshold = clampedStart
@@ -189,6 +207,17 @@ public final class HybridVoiceActivityDetector: @unchecked Sendable {
             self.minUtterancePeakRMS = minUtterancePeakRMS.isFinite
                 ? min(EnvConfig.maxVADPeakRMSThreshold, max(0.0, minUtterancePeakRMS))
                 : 0.0
+        }
+
+        /// Whether stepped early Smart-Turn probing is active (`0 < earlySmartTurnMinSilenceMs < smartTurnProbeSilenceMs`).
+        public var hasEarlySteppedProbe: Bool {
+            earlySmartTurnMinSilenceMs > 0 && earlySmartTurnMinSilenceMs < smartTurnProbeSilenceMs
+        }
+
+        /// Effective high-confidence threshold applied during the early stepped zone, never lower than `smartTurnThreshold`.
+        public var effectiveEarlySmartTurnThreshold: Double {
+            let clamped = earlySmartTurnThreshold.isFinite ? min(1.0, max(0.0, earlySmartTurnThreshold)) : smartTurnThreshold
+            return max(smartTurnThreshold, clamped)
         }
 
         /// Normalized linear RMS start threshold in `[0, 1]`.
@@ -214,17 +243,20 @@ public final class HybridVoiceActivityDetector: @unchecked Sendable {
         public let inferenceMs: Double
         public let trailingSilenceMs: Double
         public let decision: String
+        public let earlySteppedCommit: Bool
 
         public init(
             probability: Double?,
             inferenceMs: Double,
             trailingSilenceMs: Double,
-            decision: String
+            decision: String,
+            earlySteppedCommit: Bool = false
         ) {
             self.probability = probability
             self.inferenceMs = inferenceMs
             self.trailingSilenceMs = trailingSilenceMs
             self.decision = decision
+            self.earlySteppedCommit = earlySteppedCommit
         }
     }
 
@@ -595,7 +627,7 @@ public final class HybridVoiceActivityDetector: @unchecked Sendable {
                 utterancePeakRMS = pendingOnsetFrameRMS.max() ?? 0.0
                 utteranceRMSSum = pendingOnsetFrameRMS.reduce(0.0, +)
                 utteranceSpeechFrameCount = pendingOnsetFrameRMS.count
-                nextSmartTurnProbeSilenceMs = Double(configuration.smartTurnProbeSilenceMs)
+                nextSmartTurnProbeSilenceMs = initialSmartTurnProbeSilenceMsLocked()
 
                 chunksToSend.reserveCapacity(preRollBuffer.count + pendingOnsetChunks.count)
                 chunksToSend.append(contentsOf: preRollBuffer)
@@ -655,7 +687,7 @@ public final class HybridVoiceActivityDetector: @unchecked Sendable {
                 utterancePeakRMS = max(utterancePeakRMS, rms)
                 utteranceRMSSum += rms
                 utteranceSpeechFrameCount += 1
-                nextSmartTurnProbeSilenceMs = Double(configuration.smartTurnProbeSilenceMs)
+                nextSmartTurnProbeSilenceMs = initialSmartTurnProbeSilenceMsLocked()
             } else {
                 _trailingSilenceMs += chunkDurationMs
             }
@@ -700,47 +732,80 @@ public final class HybridVoiceActivityDetector: @unchecked Sendable {
                         finalizeEndingUtterance(endpointLatency: _trailingSilenceMs)
                     }
                 } else if _trailingSilenceMs + epsilon >= Double(configuration.smartTurnMaxSilenceMs) {
+                    let probeTrailingSilenceMs = _trailingSilenceMs
+                    finalizeEndingUtterance(endpointLatency: probeTrailingSilenceMs)
                     smartTurnProbe = SmartTurnProbeResult(
                         probability: nil,
                         inferenceMs: 0.0,
-                        trailingSilenceMs: _trailingSilenceMs,
-                        decision: "max_silence_commit"
+                        trailingSilenceMs: probeTrailingSilenceMs,
+                        decision: shouldCommit ? "max_silence_commit" : "far_field_rejected",
+                        earlySteppedCommit: false
                     )
-                    finalizeEndingUtterance(endpointLatency: _trailingSilenceMs)
                 } else {
-                    let probeTargetMs = nextSmartTurnProbeSilenceMs ?? Double(configuration.smartTurnProbeSilenceMs)
+                    let probeTargetMs = nextSmartTurnProbeSilenceMs ?? initialSmartTurnProbeSilenceMsLocked()
                     if _trailingSilenceMs + epsilon >= probeTargetMs {
-                        let turnAudio = turnAudioBuffer.snapshot()
-                        if let prediction = predictor.predictEndOfTurnWithTiming(pcm24kMono: turnAudio) {
-                            if prediction.probability >= configuration.smartTurnThreshold {
-                                smartTurnProbe = SmartTurnProbeResult(
-                                    probability: prediction.probability,
-                                    inferenceMs: prediction.inferenceMs,
-                                    trailingSilenceMs: _trailingSilenceMs,
-                                    decision: "commit"
-                                )
-                                finalizeEndingUtterance(endpointLatency: _trailingSilenceMs + prediction.inferenceMs)
-                            } else {
-                                smartTurnProbe = SmartTurnProbeResult(
-                                    probability: prediction.probability,
-                                    inferenceMs: prediction.inferenceMs,
-                                    trailingSilenceMs: _trailingSilenceMs,
-                                    decision: "hold"
-                                )
-                                nextSmartTurnProbeSilenceMs = _trailingSilenceMs + Double(configuration.smartTurnRecheckIntervalMs)
-                            }
+                        let probeTrailingSilenceMs = _trailingSilenceMs
+                        let isEarlySteppedZone = configuration.hasEarlySteppedProbe
+                            && (probeTrailingSilenceMs + epsilon < Double(configuration.smartTurnProbeSilenceMs))
+                        let passesNearFieldFloor = configuration.minUtterancePeakRMS <= 0.0
+                            || utterancePeakRMS >= configuration.minUtterancePeakRMS
+                        if isEarlySteppedZone && !passesNearFieldFloor {
+                            // Never early-commit or early-clear weak audio in the 220ms..<standard window;
+                            // defer to the standard Smart-Turn probe so a quiet start can continue louder.
+                            nextSmartTurnProbeSilenceMs = Double(configuration.smartTurnProbeSilenceMs)
                         } else {
-                            let hitFallbackSilence = _trailingSilenceMs + epsilon >= Double(configuration.silenceDurationMs)
-                            smartTurnProbe = SmartTurnProbeResult(
-                                probability: nil,
-                                inferenceMs: 0.0,
-                                trailingSilenceMs: _trailingSilenceMs,
-                                decision: hitFallbackSilence ? "fallback_commit" : "fallback_hold"
-                            )
-                            if hitFallbackSilence {
-                                finalizeEndingUtterance(endpointLatency: _trailingSilenceMs)
+                            let effectiveThreshold = isEarlySteppedZone
+                                ? configuration.effectiveEarlySmartTurnThreshold
+                                : configuration.smartTurnThreshold
+                            let turnAudio = turnAudioBuffer.snapshot()
+                            if let prediction = predictor.predictEndOfTurnWithTiming(pcm24kMono: turnAudio) {
+                                if prediction.probability >= effectiveThreshold {
+                                    finalizeEndingUtterance(endpointLatency: probeTrailingSilenceMs + prediction.inferenceMs)
+                                    smartTurnProbe = SmartTurnProbeResult(
+                                        probability: prediction.probability,
+                                        inferenceMs: prediction.inferenceMs,
+                                        trailingSilenceMs: probeTrailingSilenceMs,
+                                        decision: shouldCommit ? "commit" : "far_field_rejected",
+                                        earlySteppedCommit: isEarlySteppedZone && shouldCommit
+                                    )
+                                } else {
+                                    smartTurnProbe = SmartTurnProbeResult(
+                                        probability: prediction.probability,
+                                        inferenceMs: prediction.inferenceMs,
+                                        trailingSilenceMs: probeTrailingSilenceMs,
+                                        decision: "hold",
+                                        earlySteppedCommit: false
+                                    )
+                                    let recheckTarget = probeTrailingSilenceMs + Double(configuration.smartTurnRecheckIntervalMs)
+                                    nextSmartTurnProbeSilenceMs = isEarlySteppedZone
+                                        ? min(recheckTarget, Double(configuration.smartTurnProbeSilenceMs))
+                                        : recheckTarget
+                                }
                             } else {
-                                nextSmartTurnProbeSilenceMs = _trailingSilenceMs + Double(configuration.smartTurnRecheckIntervalMs)
+                                let hitFallbackSilence = !isEarlySteppedZone
+                                    && (probeTrailingSilenceMs + epsilon >= Double(configuration.silenceDurationMs))
+                                if hitFallbackSilence {
+                                    finalizeEndingUtterance(endpointLatency: probeTrailingSilenceMs)
+                                    smartTurnProbe = SmartTurnProbeResult(
+                                        probability: nil,
+                                        inferenceMs: 0.0,
+                                        trailingSilenceMs: probeTrailingSilenceMs,
+                                        decision: shouldCommit ? "fallback_commit" : "far_field_rejected",
+                                        earlySteppedCommit: false
+                                    )
+                                } else {
+                                    smartTurnProbe = SmartTurnProbeResult(
+                                        probability: nil,
+                                        inferenceMs: 0.0,
+                                        trailingSilenceMs: probeTrailingSilenceMs,
+                                        decision: "fallback_hold",
+                                        earlySteppedCommit: false
+                                    )
+                                    let recheckTarget = probeTrailingSilenceMs + Double(configuration.smartTurnRecheckIntervalMs)
+                                    nextSmartTurnProbeSilenceMs = isEarlySteppedZone
+                                        ? min(recheckTarget, Double(configuration.smartTurnProbeSilenceMs))
+                                        : recheckTarget
+                                }
                             }
                         }
                     }
@@ -992,6 +1057,13 @@ public final class HybridVoiceActivityDetector: @unchecked Sendable {
         neuralDetectorDirty = false
         preRollBuffer.removeAll(keepingCapacity: false)
         speechDetector?.reset()
+    }
+
+    private func initialSmartTurnProbeSilenceMsLocked() -> Double {
+        if configuration.hasEarlySteppedProbe {
+            return Double(configuration.earlySmartTurnMinSilenceMs)
+        }
+        return Double(configuration.smartTurnProbeSilenceMs)
     }
 
     private func effectiveOnsetThresholdLocked() -> Double {
