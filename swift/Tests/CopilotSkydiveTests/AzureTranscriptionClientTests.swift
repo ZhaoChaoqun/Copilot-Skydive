@@ -511,7 +511,7 @@ final class AzureTranscriptionClientTests: XCTestCase {
             .speechStopped(),
             .completed(itemID: "item_001", transcript: "打开 Microsoft Teams"),
             .completed(itemID: "item_002", transcript: "Open Safari"),
-            .error(code: "audio_too_short", message: "Buffer too short"),
+            .error(code: "audio_too_short", message: "Buffer too short", itemID: "item_004"),
             .error(code: "rate_limit_exceeded", message: "Too many requests"),
             .error(code: nil, message: "Generic failure without code")
         ])
@@ -573,12 +573,12 @@ final class AzureTranscriptionClientTests: XCTestCase {
         await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.intermediate","item_id":"item_2","intermediate":"   "}"#)
 
         XCTAssertEqual(collector.events, [
-            .intermediateHypothesis("打开日历"),
-            .intermediateHypothesis(""),
-            .delta("open"),
-            .intermediateHypothesis(" safari"),
-            .intermediateHypothesis(" settings"),
-            .intermediateHypothesis("")
+            .intermediateHypothesis("打开日历", itemID: "item_1"),
+            .intermediateHypothesis("", itemID: "item_1"),
+            .delta("open", itemID: "item_2"),
+            .intermediateHypothesis(" safari", itemID: "item_2"),
+            .intermediateHypothesis(" settings", itemID: "item_2"),
+            .intermediateHypothesis("", itemID: "item_2")
         ])
     }
 

@@ -114,10 +114,10 @@ public enum AzureTranscriptionEvent: Sendable, Equatable {
     case disconnected(reason: String)
     case speechStarted
     case speechStopped(endpointLatencyMs: Double? = nil, metrics: SpeechUtteranceMetrics? = nil)
-    case intermediateHypothesis(String)
-    case delta(String)
+    case intermediateHypothesis(String, itemID: String? = nil)
+    case delta(String, itemID: String? = nil)
     case completed(itemID: String, transcript: String, metrics: SpeechUtteranceMetrics? = nil)
-    case error(code: String?, message: String)
+    case error(code: String?, message: String, itemID: String? = nil)
 }
 
 /// Errors thrown by `AzureTranscriptionClient`.
@@ -1331,7 +1331,8 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                 parsedIntermediate = nil
             }
             if let intermediateText = parsedIntermediate {
-                let itemID = (json["item_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let rawItemID = (json["item_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let itemID = (rawItemID?.isEmpty == false) ? rawItemID : nil
                 if !shouldDropStalePartialEvent(itemID: itemID) {
                     if isShadowTrackingActive && !isStaleCommittedItemID(itemID) {
                         let now = nowProvider()
@@ -1341,7 +1342,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                             trailingSilenceMs: currentTrailingSilenceMsForShadow(at: now)
                         )
                     }
-                    eventHandler?(.intermediateHypothesis(intermediateText))
+                    eventHandler?(.intermediateHypothesis(intermediateText, itemID: itemID))
                 }
             }
 
@@ -1349,7 +1350,8 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
             let deltaText = (json["delta"] as? String)
                 ?? (json["transcript"] as? String)
             if let deltaText, !deltaText.isEmpty {
-                let itemID = (json["item_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let rawItemID = (json["item_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let itemID = (rawItemID?.isEmpty == false) ? rawItemID : nil
                 if !shouldDropStalePartialEvent(itemID: itemID) {
                     if isShadowTrackingActive && !isStaleCommittedItemID(itemID) {
                         let now = nowProvider()
@@ -1359,7 +1361,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                             trailingSilenceMs: currentTrailingSilenceMsForShadow(at: now)
                         )
                     }
-                    eventHandler?(.delta(deltaText))
+                    eventHandler?(.delta(deltaText, itemID: itemID))
                 }
             }
 
@@ -1392,7 +1394,9 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
 
         case "conversation.item.input_audio_transcription.failed":
             var consumedCommit = false
-            if let itemID = json["item_id"] as? String, !itemID.isEmpty {
+            let rawFailedItemID = (json["item_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let failedItemID = (rawFailedItemID?.isEmpty == false) ? rawFailedItemID : nil
+            if let itemID = failedItemID {
                 removeCommittedItemID(itemID)
                 recordFinishedItemID(itemID)
                 if committedItemContexts.removeValue(forKey: itemID) != nil {
@@ -1409,7 +1413,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                 activeShadow.reset()
             }
             let (code, message) = extractErrorInfo(from: json, fallbackMessage: "Transcription failed")
-            eventHandler?(.error(code: code, message: message))
+            eventHandler?(.error(code: code, message: message, itemID: failedItemID))
 
         case "error":
             let (code, message) = extractErrorInfo(from: json, fallbackMessage: "Azure transcription error")

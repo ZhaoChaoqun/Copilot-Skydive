@@ -1209,7 +1209,7 @@ final class SteppedSmartTurnAndPartialShadowTests: XCTestCase {
 
         // Verify emitted `.intermediateHypothesis` included "打开日历" and ""
         let intermediates = box.events.compactMap { event -> String? in
-            if case .intermediateHypothesis(let text) = event { return text }
+            if case .intermediateHypothesis(let text, _) = event { return text }
             return nil
         }
         XCTAssertEqual(intermediates, ["打开日历", "日历", "日历", "", "open saf", " safari", " settings", "noise", ""])
