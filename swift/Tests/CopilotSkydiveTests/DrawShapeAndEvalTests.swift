@@ -443,7 +443,7 @@ final class DrawShapeAndEvalTests: XCTestCase {
             )
         )
 
-        // Default VFSMemoryStore pointing at `~/.copilot-skydive/vfs` MUST be rejected.
+        // Default VFSMemoryStore pointing at production user VFS storage MUST be rejected.
         let prodVFS = VFSMemoryStore()
         XCTAssertThrowsError(
             try EvalRunner.assertIsolatedStorage(

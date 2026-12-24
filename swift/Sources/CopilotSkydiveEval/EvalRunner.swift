@@ -57,18 +57,23 @@ public final class EvalRunner {
         )
     }
 
-    /// Rejects live eval execution if the session's `VFSMemoryStore` points at `~/.copilot-skydive/vfs`.
+    /// Rejects live eval execution if the session's `VFSMemoryStore` points at production user VFS storage.
     public nonisolated static func assertIsolatedStorage(
         vfsMemory: VFSMemoryStore,
         config: EnvConfig = .shared
     ) throws {
         _ = config
         let vfsPath = vfsMemory.rootDirectory.resolvingSymlinksInPath().standardizedFileURL.path
-        let prodVFS = VFSMemoryStore.defaultRootDirectory.resolvingSymlinksInPath().standardizedFileURL.path
-        if vfsPath == prodVFS || vfsPath.hasPrefix(prodVFS + "/") {
-            throw EvalRunnerError.unisolatedProductionStorage(
-                detail: "VFSMemoryStore path '\(vfsPath)' targets production storage; pass EvalRunner.makeIsolatedStorage()."
-            )
+        let protectedRoots = [
+            VFSMemoryStore.defaultRootDirectory.resolvingSymlinksInPath().standardizedFileURL.path,
+            VFSMemoryStore.legacyRootDirectory.resolvingSymlinksInPath().standardizedFileURL.path
+        ]
+        for prodVFS in protectedRoots {
+            if vfsPath == prodVFS || vfsPath.hasPrefix(prodVFS + "/") {
+                throw EvalRunnerError.unisolatedProductionStorage(
+                    detail: "VFSMemoryStore path '\(vfsPath)' targets production storage; pass EvalRunner.makeIsolatedStorage()."
+                )
+            }
         }
     }
 
