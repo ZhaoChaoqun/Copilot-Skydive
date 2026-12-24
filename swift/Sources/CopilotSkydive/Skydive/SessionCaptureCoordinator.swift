@@ -366,6 +366,53 @@ extension DesktopSession {
 
     // MARK: - Batch Screenshot Selection & Multi-Display Strip Cadence
 
+    internal struct SleepScreenSnapshot {
+        let geometry: DisplayGeometry
+        let activeAppPID: pid_t?
+        let activeWindowID: CGWindowID?
+        let windowFrame: CGRect?
+        let thumbnail: [UInt8]
+
+        init?(_ frame: CapturedFrame?) {
+            guard let frame, !frame.jpegData.isEmpty, !frame.thumbnail.isEmpty,
+                  frame.geometry.displayID != kCGNullDirectDisplay,
+                  frame.geometry.imageWidth > 0, frame.geometry.imageHeight > 0,
+                  !frame.geometry.screenRect.isEmpty,
+                  frame.cgImage.height <= frame.geometry.imageHeight else { return nil }
+            geometry = frame.geometry
+            activeAppPID = frame.activeAppPID
+            activeWindowID = frame.activeWindowID
+            windowFrame = frame.windowFrame
+            thumbnail = frame.thumbnail
+        }
+
+        func unchangedMaxBlockMAD(_ other: Self) -> Double? {
+            guard geometry.displayID == other.geometry.displayID,
+                  geometry.screenRect == other.geometry.screenRect,
+                  geometry.backingScaleFactor == other.geometry.backingScaleFactor,
+                  geometry.imageWidth == other.geometry.imageWidth,
+                  geometry.imageHeight == other.geometry.imageHeight,
+                  activeAppPID == other.activeAppPID, activeWindowID == other.activeWindowID,
+                  windowFrame == other.windowFrame,
+                  thumbnail.count == other.thumbnail.count else { return nil }
+            let mad = ScreenCaptureManager.thumbnailMaxBlockMAD(thumbnail, other.thumbnail)
+            return mad < 2.0 ? mad : nil
+        }
+
+        func matches(_ other: Self) -> Bool {
+            unchangedMaxBlockMAD(other) != nil
+        }
+    }
+
+    internal nonisolated static func isScreenUnchangedAfterSleep(
+        previous: CapturedFrame?, current: CapturedFrame?
+    ) -> Bool {
+        guard let previous = SleepScreenSnapshot(previous), let current = SleepScreenSnapshot(current) else {
+            return false
+        }
+        return previous.matches(current)
+    }
+
     public struct BatchScreenshot: Sendable, Equatable {
         public let stepIndex: Int
         public let rawLine: String

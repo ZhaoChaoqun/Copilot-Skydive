@@ -107,6 +107,10 @@ public protocol RealtimeTransport: Sendable {
     nonisolated func lastSpeechStoppedItemID() -> String?
     /// Whether this transport supports isolated speculative responses (`startSpeculativeResponse` / `promoteSpeculativeResponse` / `discardSpeculativeResponse`).
     nonisolated var supportsSpeculativeResponses: Bool { get }
+    /// Current transport gate (rate-limit cooldown or retained image count), if speculation should be skipped.
+    nonisolated var speculativeSkipReason: String? { get }
+    /// Shared rate-limit gate owned by this transport, if any, so auxiliary services can share cooldown state.
+    nonisolated var rateLimitGate: TerraRateLimitGate? { get }
     /// Pure read-only check whether the transport's currently synced Tier-1 picture geometry already matches
     /// the given frame geometry, so speculative launches never mutate live instructions or reset the server chain.
     func matchesSyncedPictureGeometry(
@@ -132,6 +136,8 @@ public protocol RealtimeTransport: Sendable {
     /// Immediately disconnects the voice transcription WebSocket (if active) without disconnecting
     /// or resetting the Responses reasoning transport or conversation history.
     func stopVoiceTranscription() async
+    /// Compacts committed history at the end of a user turn, after all continuations.
+    func compactAfterCompletedTurn() async
     /// Resets conversation history and server response chain state (optional; no-op for stateless mocks).
     func resetConversation(rotateCacheKey: Bool) async
     /// Synchronizes Tier-1 system instructions with actual captured frame geometry.
@@ -173,6 +179,8 @@ public extension RealtimeTransport {
     nonisolated func lastSpeechStoppedUtteranceMetrics() -> SpeechUtteranceMetrics? { nil }
     nonisolated func lastSpeechStoppedItemID() -> String? { nil }
     nonisolated var supportsSpeculativeResponses: Bool { false }
+    nonisolated var speculativeSkipReason: String? { nil }
+    nonisolated var rateLimitGate: TerraRateLimitGate? { nil }
 
     func matchesSyncedPictureGeometry(
         pictureWidth: Int,
@@ -200,6 +208,7 @@ public extension RealtimeTransport {
     func cancelPromotedSpeculativeResponse(id: UUID) async {}
     func setDormancyHandler(_ handler: @escaping @Sendable (Bool) -> Void) async {}
     func stopVoiceTranscription() async {}
+    func compactAfterCompletedTurn() async {}
     func resetConversation(rotateCacheKey: Bool) async {}
 
     func resetConversation() async {

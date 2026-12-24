@@ -376,10 +376,15 @@ public struct EnvConfig: Sendable {
     public var terraReasoningEffort: TerraReasoningEffort {
         Self.parseTerraReasoningEffort(self["SKYDIVE_TERRA_REASONING_EFFORT"])
     }
-    /// Optional screenshot pruning cap for `TerraConversationWindow`.
-    /// Defaults to `nil` (append-only within a task) so mid-history screenshot deletion never invalidates
-    /// Azure Prompt Cache prefix matching. Set `SKYDIVE_TERRA_MAX_SCREENSHOTS` to a positive integer
-    /// (e.g. `4`) only if you explicitly want sliding-window pruning.
+    /// Maximum output tokens per Terra response (`SKYDIVE_TERRA_MAX_OUTPUT_TOKENS`, default `1024`, clamped to `16...16_384`).
+    public var terraMaxOutputTokens: Int {
+        guard let raw = self["SKYDIVE_TERRA_MAX_OUTPUT_TOKENS"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+              let limit = Int(raw), limit > 0 else {
+            return 1024
+        }
+        return min(16_384, max(16, limit))
+    }
+    /// Optional sliding-window cap. By default, screenshots are appended until the batch watermark is reached.
     public var terraMaxRetainedScreenshots: Int? {
         guard let raw = self["SKYDIVE_TERRA_MAX_SCREENSHOTS"]?.trimmingCharacters(in: .whitespacesAndNewlines),
               !raw.isEmpty else {
@@ -395,7 +400,7 @@ public struct EnvConfig: Sendable {
             return nil
         }
     }
-    /// Batch watermark threshold (`SKYDIVE_TERRA_IMAGE_WATERMARK_THRESHOLD`, default `24`) triggering
+    /// Batch watermark threshold (`SKYDIVE_TERRA_IMAGE_WATERMARK_THRESHOLD`, default `12`) triggering
     /// prompt-cache-friendly screenshot compaction when per-turn sliding pruning is disabled.
     public var terraImageWatermarkThreshold: Int {
         guard let raw = self["SKYDIVE_TERRA_IMAGE_WATERMARK_THRESHOLD"]?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -406,7 +411,7 @@ public struct EnvConfig: Sendable {
         return TerraConversationWindow.clampWatermarkThreshold(v)
     }
     /// Number of newest screenshots retained after a batch watermark compaction
-    /// (`SKYDIVE_TERRA_IMAGE_WATERMARK_RETAIN`, default `8`, clamped strictly below `terraImageWatermarkThreshold`).
+    /// (`SKYDIVE_TERRA_IMAGE_WATERMARK_RETAIN`, default `4`, clamped strictly below `terraImageWatermarkThreshold`).
     public var terraImageWatermarkRetainCount: Int {
         let threshold = terraImageWatermarkThreshold
         let requested: Int

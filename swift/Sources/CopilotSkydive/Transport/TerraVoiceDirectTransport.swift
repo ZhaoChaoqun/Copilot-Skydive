@@ -652,6 +652,14 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
 
     public nonisolated var supportsSpeculativeResponses: Bool { true }
 
+    public nonisolated var speculativeSkipReason: String? {
+        responsesClient.speculativeSkipReason
+    }
+
+    public nonisolated var rateLimitGate: TerraRateLimitGate? {
+        responsesClient.rateLimitGate
+    }
+
     public func startSpeculativeResponse(
         _ text: String,
         attachedJPEG: Data? = nil
@@ -736,6 +744,10 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
 
     public nonisolated func lastSpeechStoppedItemID() -> String? {
         transcriptionClient.lastSpeechStoppedItemID()
+    }
+
+    public func compactAfterCompletedTurn() async {
+        await responsesClient.compactAfterCompletedTurn()
     }
 
     public func resetConversation(rotateCacheKey: Bool) async {

@@ -392,6 +392,7 @@ public actor MemoryConsolidator {
     private let maxEntriesPerFile: Int
     private let headersProviderOverride: (@Sendable () async throws -> [String: String])?
     private let httpExecutor: MemoryConsolidatorHTTPExecutor
+    internal nonisolated let rateLimitGate: TerraRateLimitGate
     private let nowProvider: @Sendable () -> CFAbsoluteTime
 
     private var isConsolidating = false
@@ -409,6 +410,7 @@ public actor MemoryConsolidator {
         maxEntriesPerFile: Int = VFSMemoryStore.defaultMaxEntriesPerFile,
         headersProviderOverride: (@Sendable () async throws -> [String: String])? = nil,
         httpExecutor: MemoryConsolidatorHTTPExecutor? = nil,
+        rateLimitGate: TerraRateLimitGate? = nil,
         nowProvider: @escaping @Sendable () -> CFAbsoluteTime = { CFAbsoluteTimeGetCurrent() }
     ) {
         self.store = store
@@ -422,11 +424,15 @@ public actor MemoryConsolidator {
         self.cooldownSeconds = max(0, cooldownSeconds)
         self.maxEntriesPerFile = max(1, maxEntriesPerFile)
         self.headersProviderOverride = headersProviderOverride
-        self.httpExecutor = httpExecutor ?? Self.defaultHTTPExecutor
+        let resolvedGate = TerraRateLimitGate.resolveDefault(rateLimitGate)
+        self.rateLimitGate = resolvedGate
+        self.httpExecutor = httpExecutor ?? { request in
+            try await Self.executeHTTP(request, gate: resolvedGate)
+        }
         self.nowProvider = nowProvider
     }
 
-    private static let defaultHTTPExecutor: MemoryConsolidatorHTTPExecutor = { request in
+    private static func executeHTTP(_ request: URLRequest, gate: TerraRateLimitGate) async throws -> (Data, Int) {
         let sessionConfig = URLSessionConfiguration.ephemeral
         sessionConfig.timeoutIntervalForRequest = 20
         sessionConfig.timeoutIntervalForResource = 30
@@ -434,6 +440,10 @@ public actor MemoryConsolidator {
         defer { session.invalidateAndCancel() }
         let (data, response) = try await session.data(for: request)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        if status == 429 {
+            let hint = TerraRateLimitGate.retryAfter(response as? HTTPURLResponse, message: String(data: data, encoding: .utf8))
+            gate.arm(retryAfter: hint)
+        }
         return (data, status)
     }
 
@@ -447,6 +457,9 @@ public actor MemoryConsolidator {
         }
         guard !records.isEmpty else {
             return logAndReturn(MemoryConsolidationResult(reason: reason, skipped: true, skipReason: "empty_records"))
+        }
+        guard !rateLimitGate.isCoolingDown else {
+            return logAndReturn(MemoryConsolidationResult(reason: reason, skipped: true, skipReason: "rate_limit_cooldown"))
         }
         guard !isConsolidating else {
             return logAndReturn(MemoryConsolidationResult(reason: reason, skipped: true, skipReason: "in_flight"))
@@ -472,7 +485,13 @@ public actor MemoryConsolidator {
                 records: records,
                 reason: reason
             )
+            guard !rateLimitGate.isCoolingDown else {
+                return logAndReturn(MemoryConsolidationResult(reason: reason, skipped: true, skipReason: "rate_limit_cooldown"))
+            }
             let (data, statusCode) = try await httpExecutor(request)
+            if statusCode == 429 {
+                rateLimitGate.arm(retryAfter: TerraRateLimitGate.retryAfter(nil, message: String(data: data, encoding: .utf8)))
+            }
             guard (200..<300).contains(statusCode) else {
                 telemetry.logError("HTTP \(statusCode)", context: "MemoryConsolidator")
                 return logAndReturn(MemoryConsolidationResult(reason: reason, skipped: true, skipReason: "http_\(statusCode)"))

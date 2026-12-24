@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import os
 
 // MARK: - Reasoning Effort & Image Detail
 
@@ -139,15 +140,15 @@ public enum TerraConversationItem: Sendable, Equatable {
 /// Manages structured conversation turns for Azure `/openai/v1/responses` with append-only
 /// prefix immutability by default (`maxRetainedScreenshots == nil`) so Azure Prompt Cache
 /// prefix matching stays warm across turns, combined with Watermark Batch Pruning
-/// (`imageWatermarkThreshold = 24`, retaining `8`) to cap visual token growth and TTFT while
+/// (`imageWatermarkThreshold = 12`, retaining `4`) to cap visual token growth and TTFT while
 /// staying well below Azure's 50-image chain limit. Optional per-turn sliding pruning activates
 /// when an explicit positive `maxRetainedScreenshots` cap is configured.
 public struct TerraConversationWindow: Sendable, Equatable {
     public static let prunedScreenshotMarker = "[previous screenshot pruned]"
     public static let archivedScreenshotMarker = "[previous screenshot archived]"
     public static let defaultMaxRetainedScreenshots: Int? = nil
-    public static let imageWatermarkThreshold = 24
-    public static let imageWatermarkRetainCount = 8
+    public static let imageWatermarkThreshold = 12
+    public static let imageWatermarkRetainCount = 4
     public static let imageLimitRecoveryRetainCount = 12
     public static let minRetainedScreenshots = 1
     public static let maxAllowedRetainedScreenshots = 64
@@ -345,8 +346,8 @@ public struct TerraConversationWindow: Sendable, Equatable {
     /// Automatic screenshot pruning policy:
     /// - When an explicit `maxRetainedScreenshots` cap is configured, slides per-turn to that cap.
     /// - In default mode (`maxRetainedScreenshots == nil`), stays strictly append-only until the window
-    ///   reaches `imageWatermarkThreshold` (default `24` images), then batch-prunes the oldest images down to
-    ///   `imageWatermarkRetainCount` (default `8` images) so KV Prompt Cache only refreshes once every `16` images.
+    ///   reaches `imageWatermarkThreshold` (default `12` images), then batch-prunes the oldest images down to
+    ///   `imageWatermarkRetainCount` (default `4` images) so KV Prompt Cache only refreshes once every `8` images.
     @discardableResult
     private mutating func pruneExcessScreenshotsInPlace() -> Int {
         if let maxRetained = maxRetainedScreenshots {
@@ -452,6 +453,13 @@ public enum TerraParsedEvent: Sendable, Equatable {
     case responseIncomplete(usage: TerraResponseUsage?)
     case error(String)
     case streamDone
+
+    fileprivate var hasAssistantOutput: Bool {
+        switch self {
+        case .assistantTextDelta(let text), .assistantTextDone(let text): return !text.isEmpty
+        default: return false
+        }
+    }
 }
 
 /// Byte-accurate, zero-dependency incremental SSE parser for Azure `/openai/v1/responses`.
@@ -726,23 +734,13 @@ public struct TerraSSEParser: Sendable {
     }
 
     public static func extractErrorMessage(from json: [String: Any]) -> String? {
-        if let response = json["response"] as? [String: Any],
-           let err = response["error"] as? [String: Any] {
-            let msg = err["message"] as? String
-            let code = err["code"] as? String
-            if let msg, !msg.isEmpty {
-                return code.map { "[\($0)] \(msg)" } ?? msg
+        let nested = (json["response"] as? [String: Any])?["error"] as? [String: Any]
+        for error in [nested, json["error"] as? [String: Any], json].compactMap({ $0 }) {
+            let code = error["code"] as? String
+            if let message = error["message"] as? String, !message.isEmpty {
+                return code.map { "[\($0)] \(message)" } ?? message
             }
-        }
-        if let err = json["error"] as? [String: Any] {
-            let msg = err["message"] as? String
-            let code = err["code"] as? String
-            if let msg, !msg.isEmpty {
-                return code.map { "[\($0)] \(msg)" } ?? msg
-            }
-        }
-        if let msg = json["message"] as? String, !msg.isEmpty {
-            return msg
+            if let code, TerraRateLimitGate.isRateLimit(code) { return "[\(code)] Too many requests" }
         }
         return nil
     }
@@ -772,10 +770,12 @@ public struct TerraSSEParser: Sendable {
 public struct TerraHTTPStreamResponse: Sendable {
     public let statusCode: Int
     public let chunks: AsyncThrowingStream<Data, Error>
+    public let retryAfter: TimeInterval?
 
-    public init(statusCode: Int, chunks: AsyncThrowingStream<Data, Error>) {
+    public init(statusCode: Int, chunks: AsyncThrowingStream<Data, Error>, retryAfter: TimeInterval? = nil) {
         self.statusCode = statusCode
         self.chunks = chunks
+        self.retryAfter = retryAfter
     }
 }
 
@@ -790,6 +790,7 @@ public enum TerraKVWarmupOutcome: String, Sendable, Equatable {
     case skippedDisabled = "disabled"
     case skippedXCTest = "xctest_disabled"
     case skippedCooldown = "already_warm"
+    case rateLimited = "rate_limit_cooldown"
     case skippedRealTurnCompleted = "real_turn_completed"
     case skippedActiveTurn = "active_turn"
     case coalescedInFlight = "in_flight"
@@ -802,7 +803,7 @@ public enum TerraKVWarmupOutcome: String, Sendable, Equatable {
     /// disconnected — in which case callers must NOT fall through to a `HEAD` connection prewarm.
     public var shouldAllowConnectionPrewarmFallback: Bool {
         switch self {
-        case .warmed, .skippedActiveTurn, .cancelled, .disconnected:
+        case .warmed, .skippedActiveTurn, .cancelled, .disconnected, .rateLimited:
             return false
         case .skippedDisabled, .skippedXCTest, .skippedCooldown,
              .skippedRealTurnCompleted, .coalescedInFlight, .failed:
@@ -880,23 +881,14 @@ private final class TerraURLSessionStreamBridge: NSObject, URLSessionDataDelegat
         }
     }
 
-    func prewarm(_ request: URLRequest) async throws -> Int {
-        try Task.checkCancellation()
-        guard let session = currentSession() else {
-            throw URLError(.cancelled)
-        }
-        let (_, response) = try await session.data(for: request)
-        return (response as? HTTPURLResponse)?.statusCode ?? 0
-    }
-
-    func executeNonStreaming(_ request: URLRequest) async throws -> (data: Data, statusCode: Int) {
+    func executeNonStreaming(_ request: URLRequest) async throws -> (data: Data, statusCode: Int, retryAfter: TimeInterval?) {
         try Task.checkCancellation()
         guard let session = currentSession() else {
             throw URLError(.cancelled)
         }
         let (data, response) = try await session.data(for: request)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-        return (data, status)
+        return (data, status, TerraRateLimitGate.retryAfter(response as? HTTPURLResponse))
     }
 
     func invalidate() {
@@ -985,7 +977,11 @@ private final class TerraURLSessionStreamBridge: NSObject, URLSessionDataDelegat
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         let (cont, stream) = takeResponseContinuation(forTaskID: dataTask.taskIdentifier)
         if let cont, let stream {
-            cont.resume(returning: TerraHTTPStreamResponse(statusCode: status, chunks: stream))
+            cont.resume(returning: TerraHTTPStreamResponse(
+                statusCode: status,
+                chunks: stream,
+                retryAfter: TerraRateLimitGate.retryAfter(response as? HTTPURLResponse)
+            ))
         }
         completionHandler(.allow)
     }
@@ -1044,7 +1040,16 @@ public actor TerraResponsesClient: RealtimeTransport {
     private let kvWarmupExecutorOverride: TerraKVWarmupExecutor?
     private let nowProvider: @Sendable () -> CFAbsoluteTime
 
-    private var conversationWindow: TerraConversationWindow
+    private let _rateLimitGate: TerraRateLimitGate
+    public nonisolated var rateLimitGate: TerraRateLimitGate? { _rateLimitGate }
+    private let retrySleep: @Sendable (TimeInterval) async throws -> Void
+    private nonisolated let activeImageCount = OSAllocatedUnfairLock(initialState: 0)
+    private var conversationWindow: TerraConversationWindow {
+        didSet {
+            let count = conversationWindow.retainedScreenshotCount
+            activeImageCount.withLock { $0 = count }
+        }
+    }
     private let managesSystemPrompt: Bool
     private let userCustomInstructions: String?
     private var frozenMemorySnapshot: String?
@@ -1079,6 +1084,8 @@ public actor TerraResponsesClient: RealtimeTransport {
     private var activeStreamTask: Task<Void, Error>?
     private let generationCounter = AtomicGenerationCounter()
     private var activeStreamGeneration: UInt64 = 0
+    private var retriedRateLimitGeneration: UInt64?
+    private var rateLimitedGeneration: UInt64?
     private var lastConnectionActivityAt: CFAbsoluteTime?
     private var prewarmTask: Task<Void, Never>?
     private var prewarmGeneration: UInt64 = 0
@@ -1100,6 +1107,7 @@ public actor TerraResponsesClient: RealtimeTransport {
         var promotedGeneration: UInt64?
 
         var receivedResponseCreated: Bool = false
+        var emittedOutput = false
         var responseID: String?
         var bufferedDeltas: [String] = []
         var fullAssistantTextIfNoDeltas: String?
@@ -1131,6 +1139,7 @@ public actor TerraResponsesClient: RealtimeTransport {
     private var kvWarmupRunCount: Int = 0
     private var completedRealTurnInConversation = false
     private var lastServerResponseID: String?
+    private var prePrunePrefix: (window: TerraConversationWindow, responseID: String)?
     private var syncedItemCount: Int = 0
     private var committedItemCount: Int = 0
     private var syncedPrunedScreenshotCount: Int = 0
@@ -1181,6 +1190,10 @@ public actor TerraResponsesClient: RealtimeTransport {
         streamExecutorOverride: TerraStreamExecutor? = nil,
         prewarmHandlerOverride: TerraPrewarmHandler? = nil,
         kvWarmupExecutorOverride: TerraKVWarmupExecutor? = nil,
+        rateLimitGate: TerraRateLimitGate? = nil,
+        retrySleep: @escaping @Sendable (TimeInterval) async throws -> Void = { seconds in
+            try await Task.sleep(for: .seconds(seconds))
+        },
         nowProvider: @escaping @Sendable () -> CFAbsoluteTime = { CFAbsoluteTimeGetCurrent() }
     ) {
         self.config = config
@@ -1196,7 +1209,9 @@ public actor TerraResponsesClient: RealtimeTransport {
         }
         self.reasoningEffort = reasoningEffort
         self.defaultImageDetail = defaultImageDetail ?? config.terraImageDetail
-        self.maxOutputTokens = maxOutputTokens
+        self.maxOutputTokens = maxOutputTokens.flatMap { $0 > 0 ? $0 : nil } ?? config.terraMaxOutputTokens
+        self._rateLimitGate = TerraRateLimitGate.resolveDefault(rateLimitGate)
+        self.retrySleep = retrySleep
         self.telemetry = telemetry
         self.audioSink = audioSink
         self.headersProviderOverride = headersProviderOverride
@@ -1511,14 +1526,20 @@ public actor TerraResponsesClient: RealtimeTransport {
     }
 
     private func resetServerChain() {
+        prePrunePrefix = nil
         lastServerResponseID = nil
         syncedItemCount = 0
         syncedPrunedScreenshotCount = 0
         syncedPrunedItemCount = 0
     }
 
-    private func rollbackInFlightResponseItems() {
+    private func rollbackInFlightResponseItems(rateLimited: Bool = false) {
         guard !inFlightResponseAppendedIndices.isEmpty else { return }
+        let restorePrePrune = rateLimited || (rateLimitedGeneration == activeStreamGeneration)
+        defer {
+            prePrunePrefix = nil
+            if restorePrePrune { rateLimitedGeneration = nil }
+        }
         // Roll back only unsynced items belonging to the aborted in-flight turn (`indices >= syncedItemCount`,
         // including its unsynced user turn + uncached `input_image` and any partial assistant output)
         // while preserving `lastServerResponseID` and `syncedItemCount` so Azure Prompt Cache stays warm.
@@ -1534,6 +1555,14 @@ public actor TerraResponsesClient: RealtimeTransport {
         let removed = conversationWindow.removeItems(at: Array(rollbackIndices))
         inFlightResponseAppendedIndices.removeAll()
         if removed > 0 {
+            if restorePrePrune, let saved = prePrunePrefix {
+                conversationWindow = saved.window
+                lastServerResponseID = saved.responseID
+                syncedItemCount = saved.window.items.count
+                committedItemCount = syncedItemCount
+                syncedPrunedScreenshotCount = saved.window.prunedScreenshotCount
+                syncedPrunedItemCount = saved.window.prunedItemCount
+            }
             conversationStateVersion &+= 1
             committedItemCount = min(committedItemCount, conversationWindow.items.count)
             if syncedItemCount > conversationWindow.items.count {
@@ -1857,6 +1886,10 @@ public actor TerraResponsesClient: RealtimeTransport {
     public func prewarmKVCache(
         maxIdleSeconds: TimeInterval = TerraResponsesClient.defaultKVWarmupMaxIdleSeconds
     ) async -> TerraKVWarmupOutcome {
+        guard !_rateLimitGate.isCoolingDown else {
+            logKVWarmupSkipped(TerraKVWarmupOutcome.rateLimited.rawValue)
+            return .rateLimited
+        }
         guard !Task.isCancelled else {
             logKVWarmupSkipped("cancelled")
             return .cancelled
@@ -1969,8 +2002,13 @@ public actor TerraResponsesClient: RealtimeTransport {
                 return .skippedActiveTurn
             }
 
+            guard !_rateLimitGate.isCoolingDown else {
+                logKVWarmupSkipped(TerraKVWarmupOutcome.rateLimited.rawValue, startedAt: startedAt)
+                return .rateLimited
+            }
             let responseData: Data
             let statusCode: Int
+            var retryAfter: TimeInterval?
             if let override = kvWarmupExecutorOverride {
                 let result = try await override(request)
                 responseData = result.data
@@ -1980,6 +2018,11 @@ public actor TerraResponsesClient: RealtimeTransport {
                 let result = try await bridge.executeNonStreaming(request)
                 responseData = result.data
                 statusCode = result.statusCode
+                retryAfter = result.retryAfter
+            }
+            if statusCode == 429 {
+                let bodyHint = TerraRateLimitGate.retryAfter(nil, message: String(data: responseData, encoding: .utf8))
+                _rateLimitGate.arm(retryAfter: [retryAfter, bodyHint].compactMap { $0 }.max())
             }
 
             guard !Task.isCancelled, kvWarmupGeneration == generation else {
@@ -2065,7 +2108,7 @@ public actor TerraResponsesClient: RealtimeTransport {
     /// skips during active/preparing turns, after explicit `disconnect()`, or under `XCTestCase` without
     /// `prewarmHandlerOverride`, and never throws or blocks turns.
     public func prewarmConnection(maxIdleSeconds: TimeInterval = 45) async {
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, !_rateLimitGate.isCoolingDown else { return }
         guard !isExplicitlyDisconnected, !isPreparingResponse, activeStreamTask == nil else {
             return
         }
@@ -2147,13 +2190,17 @@ public actor TerraResponsesClient: RealtimeTransport {
                 request.setValue(value, forHTTPHeaderField: key)
             }
 
+            guard !_rateLimitGate.isCoolingDown else { return }
             let statusCode: Int
+            var retryAfter: TimeInterval?
             if let override = prewarmHandlerOverride {
                 statusCode = try await override(request)
             } else {
-                let bridge = ensureStreamBridge()
-                statusCode = try await bridge.prewarm(request)
+                let result = try await ensureStreamBridge().executeNonStreaming(request)
+                statusCode = result.statusCode
+                retryAfter = result.retryAfter
             }
+            if statusCode == 429 { _rateLimitGate.arm(retryAfter: retryAfter) }
 
             guard !Task.isCancelled,
                   prewarmGeneration == generation,
@@ -2195,17 +2242,23 @@ public actor TerraResponsesClient: RealtimeTransport {
         await sink(pcmData)
     }
 
-    private func syncChainAfterWindowAppend(
-        prunedScreenshotsBefore: Int,
-        prunedItemsBefore: Int,
-        uncommittedBeforeAppend: Int
-    ) {
-        let newlyPrunedScreenshots = conversationWindow.prunedScreenshotCount - prunedScreenshotsBefore
-        let newlyPrunedItems = conversationWindow.prunedItemCount - prunedItemsBefore
+    private func syncChainAfterWindowAppend(_ previous: TerraConversationWindow) {
+        let newlyPrunedScreenshots = conversationWindow.prunedScreenshotCount - previous.prunedScreenshotCount
+        let newlyPrunedItems = conversationWindow.prunedItemCount - previous.prunedItemCount
         guard newlyPrunedScreenshots > 0 || newlyPrunedItems > 0 else { return }
+        var saved = prePrunePrefix
+        if let responseID = lastServerResponseID, syncedItemCount == committedItemCount,
+           syncedItemCount <= previous.items.count {
+            var prefix = previous
+            if syncedItemCount < prefix.items.count {
+                _ = prefix.removeItems(at: Array(syncedItemCount..<prefix.items.count))
+            }
+            saved = (prefix, responseID)
+        }
         resetServerChain()
+        prePrunePrefix = saved
         if newlyPrunedItems > 0 {
-            let uncommittedAfter = uncommittedBeforeAppend + 1
+            let uncommittedAfter = max(0, previous.items.count - committedItemCount) + 1
             committedItemCount = max(0, conversationWindow.items.count - uncommittedAfter)
         }
         if newlyPrunedScreenshots > 0 {
@@ -2233,20 +2286,14 @@ public actor TerraResponsesClient: RealtimeTransport {
         if triggerResponse && (isPreparingResponse || activeStreamTask != nil || !inFlightResponseAppendedIndices.isEmpty) {
             await cancelResponse()
         }
-        let prunedBefore = conversationWindow.prunedScreenshotCount
-        let prunedItemsBefore = conversationWindow.prunedItemCount
-        let uncommittedBefore = max(0, conversationWindow.items.count - committedItemCount)
+        let previousWindow = conversationWindow
         conversationWindow.appendUserMessage(
             text: text,
             jpegData: attachedJPEG,
             imageDetail: defaultImageDetail
         )
         conversationStateVersion &+= 1
-        syncChainAfterWindowAppend(
-            prunedScreenshotsBefore: prunedBefore,
-            prunedItemsBefore: prunedItemsBefore,
-            uncommittedBeforeAppend: uncommittedBefore
-        )
+        syncChainAfterWindowAppend(previousWindow)
         if triggerResponse {
             try await createResponse()
         }
@@ -2276,20 +2323,14 @@ public actor TerraResponsesClient: RealtimeTransport {
         if triggerResponse && (isPreparingResponse || activeStreamTask != nil || !inFlightResponseAppendedIndices.isEmpty) {
             await cancelResponse()
         }
-        let prunedBefore = conversationWindow.prunedScreenshotCount
-        let prunedItemsBefore = conversationWindow.prunedItemCount
-        let uncommittedBefore = max(0, conversationWindow.items.count - committedItemCount)
+        let previousWindow = conversationWindow
         conversationWindow.appendUserMessage(
             text: text,
             images: attachedImages,
             imageDetail: defaultImageDetail
         )
         conversationStateVersion &+= 1
-        syncChainAfterWindowAppend(
-            prunedScreenshotsBefore: prunedBefore,
-            prunedItemsBefore: prunedItemsBefore,
-            uncommittedBeforeAppend: uncommittedBefore
-        )
+        syncChainAfterWindowAppend(previousWindow)
         if triggerResponse {
             try await createResponse(responseGeneration: responseGeneration)
         }
@@ -2298,39 +2339,27 @@ public actor TerraResponsesClient: RealtimeTransport {
     public func sendScreenAttachment(_ jpeg: Data, caption: String) async throws {
         isExplicitlyDisconnected = false
         discardAllUnpromotedSpeculativeResponses()
-        let prunedBefore = conversationWindow.prunedScreenshotCount
-        let prunedItemsBefore = conversationWindow.prunedItemCount
-        let uncommittedBefore = max(0, conversationWindow.items.count - committedItemCount)
+        let previousWindow = conversationWindow
         conversationWindow.appendScreenAttachment(
             jpegData: jpeg,
             caption: caption,
             detail: defaultImageDetail
         )
         conversationStateVersion &+= 1
-        syncChainAfterWindowAppend(
-            prunedScreenshotsBefore: prunedBefore,
-            prunedItemsBefore: prunedItemsBefore,
-            uncommittedBeforeAppend: uncommittedBefore
-        )
+        syncChainAfterWindowAppend(previousWindow)
     }
 
     public func sendScreenAttachment(_ jpeg: Data, caption: String, detail: TerraImageDetail) async throws {
         isExplicitlyDisconnected = false
         discardAllUnpromotedSpeculativeResponses()
-        let prunedBefore = conversationWindow.prunedScreenshotCount
-        let prunedItemsBefore = conversationWindow.prunedItemCount
-        let uncommittedBefore = max(0, conversationWindow.items.count - committedItemCount)
+        let previousWindow = conversationWindow
         conversationWindow.appendScreenAttachment(
             jpegData: jpeg,
             caption: caption,
             detail: detail
         )
         conversationStateVersion &+= 1
-        syncChainAfterWindowAppend(
-            prunedScreenshotsBefore: prunedBefore,
-            prunedItemsBefore: prunedItemsBefore,
-            uncommittedBeforeAppend: uncommittedBefore
-        )
+        syncChainAfterWindowAppend(previousWindow)
     }
 
     public func sendScreenAttachment(_ jpeg: Data, caption: String, triggerResponse: Bool) async throws {
@@ -2339,38 +2368,52 @@ public actor TerraResponsesClient: RealtimeTransport {
         if triggerResponse && (isPreparingResponse || activeStreamTask != nil || !inFlightResponseAppendedIndices.isEmpty) {
             await cancelResponse()
         }
-        let prunedBefore = conversationWindow.prunedScreenshotCount
-        let prunedItemsBefore = conversationWindow.prunedItemCount
-        let uncommittedBefore = max(0, conversationWindow.items.count - committedItemCount)
+        let previousWindow = conversationWindow
         conversationWindow.appendScreenAttachment(
             jpegData: jpeg,
             caption: caption,
             detail: defaultImageDetail
         )
         conversationStateVersion &+= 1
-        syncChainAfterWindowAppend(
-            prunedScreenshotsBefore: prunedBefore,
-            prunedItemsBefore: prunedItemsBefore,
-            uncommittedBeforeAppend: uncommittedBefore
-        )
+        syncChainAfterWindowAppend(previousWindow)
         if triggerResponse {
             try await createResponse()
         }
     }
 
     public func cancelResponse() async {
+        let wasRateLimited = (rateLimitedGeneration == activeStreamGeneration)
         activeStreamGeneration = generationCounter.next()
         isPreparingResponse = false
         activeStreamTask?.cancel()
         activeStreamTask = nil
         activePromotedSpeculativeID = nil
         discardAllUnpromotedSpeculativeResponses()
-        rollbackInFlightResponseItems()
+        rollbackInFlightResponseItems(rateLimited: wasRateLimited)
     }
 
     // MARK: - Isolated Partial ASR Speculative Responses
 
     public nonisolated var supportsSpeculativeResponses: Bool { true }
+
+    public nonisolated var speculativeSkipReason: String? {
+        if _rateLimitGate.isCoolingDown { return "rate_limit_cooldown" }
+        return activeImageCount.withLock { $0 >= 8 ? "image_budget" : nil }
+    }
+
+    public func compactAfterCompletedTurn() async {
+        guard !Task.isCancelled, !isPreparingResponse, activeStreamTask == nil,
+              activeSpeculativeEntry == nil, inFlightResponseAppendedIndices.isEmpty,
+              committedItemCount == conversationWindow.items.count,
+              conversationWindow.retainedScreenshotCount >= 6 else { return }
+        let removed = conversationWindow.pruneScreenshotsToRetain(2)
+        guard removed > 0 else { return }
+        conversationStateVersion &+= 1
+        resetServerChain()
+        telemetry.logEvent("terra.image_watermark_pruned", fields: [
+            "mode": "turn_end", "pruned_count": removed, "retained_count": 2
+        ])
+    }
 
     internal func hasPendingSpeculativeResponseForTesting() -> Bool {
         activeSpeculativeEntry != nil
@@ -2395,6 +2438,10 @@ public actor TerraResponsesClient: RealtimeTransport {
         _ text: String,
         attachedImages: [ScreenImageAttachment]
     ) async -> UUID? {
+        if let reason = speculativeSkipReason {
+            telemetry.logEvent("speculative.skipped", fields: ["reason": reason])
+            return nil
+        }
         guard !isExplicitlyDisconnected,
               !isPreparingResponse,
               activeStreamTask == nil else {
@@ -2484,20 +2531,14 @@ public actor TerraResponsesClient: RealtimeTransport {
         }
 
         // Commit the speculative user turn + screenshot(s) atomically into formal conversationWindow.
-        let prunedBefore = conversationWindow.prunedScreenshotCount
-        let prunedItemsBefore = conversationWindow.prunedItemCount
-        let uncommittedBefore = max(0, conversationWindow.items.count - committedItemCount)
+        let previousWindow = conversationWindow
         conversationWindow.appendUserMessage(
             text: entry.userText,
             images: entry.attachedImages,
             imageDetail: defaultImageDetail
         )
         conversationStateVersion &+= 1
-        syncChainAfterWindowAppend(
-            prunedScreenshotsBefore: prunedBefore,
-            prunedItemsBefore: prunedItemsBefore,
-            uncommittedBeforeAppend: uncommittedBefore
-        )
+        syncChainAfterWindowAppend(previousWindow)
 
         let promotedGeneration = generationCounter.next()
         let snapshot = SpeculativePromotionSnapshot(
@@ -2532,6 +2573,7 @@ public actor TerraResponsesClient: RealtimeTransport {
             completedRealTurnInConversation = true
             recordCompletedRealTurnPrefix(entry.turnPrefixKey)
             inFlightResponseAppendedIndices.removeAll()
+            prePrunePrefix = nil
             committedItemCount = conversationWindow.items.count
             if !entry.isIncomplete,
                !entry.sawError,
@@ -2613,6 +2655,33 @@ public actor TerraResponsesClient: RealtimeTransport {
         activeSpeculativeEntry = nil
     }
 
+    private func handleSpeculativeThrottle(
+        entry: SpeculativeEntry,
+        message: String,
+        response: TerraHTTPStreamResponse,
+        request: URLRequest,
+        executor: TerraStreamExecutor
+    ) async {
+        guard !entry.isDiscarded else { return }
+        guard let generation = entry.promotedGeneration else {
+            let bodyHint = TerraRateLimitGate.retryAfter(nil, message: message)
+            _rateLimitGate.arm(retryAfter: [response.retryAfter, bodyHint].compactMap { $0 }.max())
+            handleSpeculativeStreamFailure(entry: entry, message: message)
+            telemetry.logEvent("terra.rate_limited", fields: ["source": "speculative", "retry_delay_ms": 0])
+            return
+        }
+        do {
+            try await handleRateLimit(
+                message: message, response: response, request: request, turnPrefixKey: entry.turnPrefixKey,
+                generation: generation, executor: executor, emittedOutput: entry.emittedOutput
+            )
+        } catch {
+            if !Task.isCancelled && activeStreamTask != nil {
+                handleSpeculativeStreamFailure(entry: entry, message: error.localizedDescription)
+            }
+        }
+    }
+
     private func runSpeculativeStream(
         entry: SpeculativeEntry,
         requestBody: Data,
@@ -2629,6 +2698,11 @@ public actor TerraResponsesClient: RealtimeTransport {
             let endpoint = try Self.resolveEndpointURL(config: config, explicitURL: explicitEndpointURL)
             let authHeaders = try await resolveAuthHeaders()
             guard !entry.isDiscarded, !Task.isCancelled else { return }
+            if !entry.isPromoted, let reason = speculativeSkipReason {
+                telemetry.logEvent("speculative.skipped", fields: ["reason": reason])
+                entry.sawError = true
+                return
+            }
             if entry.isPromoted, let gen = entry.promotedGeneration, activeStreamGeneration != gen {
                 return
             }
@@ -2664,6 +2738,12 @@ public actor TerraResponsesClient: RealtimeTransport {
             return
         }
         lastConnectionActivityAt = nowProvider()
+        if streamResponse.statusCode == 429 {
+            if entry.isPromoted, let gen = entry.promotedGeneration, activeStreamGeneration == gen {
+                rateLimitedGeneration = gen
+            }
+            _rateLimitGate.arm(retryAfter: streamResponse.retryAfter)
+        }
 
         guard !entry.isDiscarded, !Task.isCancelled else { return }
         if entry.isPromoted, let gen = entry.promotedGeneration, activeStreamGeneration != gen {
@@ -2686,6 +2766,13 @@ public actor TerraResponsesClient: RealtimeTransport {
                 // Keep partial error body collected so far.
             }
             let detail = Self.formatHTTPErrorDetail(body: errorBody, statusCode: streamResponse.statusCode)
+            if streamResponse.statusCode == 429 || TerraRateLimitGate.isRateLimit(detail) {
+                await handleSpeculativeThrottle(
+                    entry: entry, message: "HTTP \(streamResponse.statusCode): \(detail)",
+                    response: streamResponse, request: request, executor: executor
+                )
+                return
+            }
             let err = TerraResponsesError.httpError(statusCode: streamResponse.statusCode, message: detail)
             handleSpeculativeStreamFailure(entry: entry, message: err.localizedDescription)
             return
@@ -2706,10 +2793,11 @@ public actor TerraResponsesClient: RealtimeTransport {
                 let events = parser.feed(chunk)
                 for event in events {
                     if entry.isDiscarded || Task.isCancelled { return }
+                    if event.hasAssistantOutput { entry.emittedOutput = true }
                     if entry.isPromoted {
                         guard let gen = entry.promotedGeneration, activeStreamGeneration == gen else { return }
                         if turnResponseID == nil { turnResponseID = entry.responseID }
-                        handleParsedEvent(
+                        try handleParsedEvent(
                             event,
                             parser: parser,
                             turnPrefixKey: entry.turnPrefixKey,
@@ -2720,7 +2808,7 @@ public actor TerraResponsesClient: RealtimeTransport {
                             turnSawError: &turnSawError
                         )
                     } else {
-                        bufferSpeculativeParsedEvent(event, parser: parser, entry: entry)
+                        try bufferSpeculativeParsedEvent(event, parser: parser, entry: entry)
                         if turnResponseID == nil { turnResponseID = entry.responseID }
                     }
                 }
@@ -2728,10 +2816,11 @@ public actor TerraResponsesClient: RealtimeTransport {
             if entry.isDiscarded || Task.isCancelled { return }
             for event in parser.finish() {
                 if entry.isDiscarded || Task.isCancelled { return }
+                if event.hasAssistantOutput { entry.emittedOutput = true }
                 if entry.isPromoted {
                     guard let gen = entry.promotedGeneration, activeStreamGeneration == gen else { return }
                     if turnResponseID == nil { turnResponseID = entry.responseID }
-                    handleParsedEvent(
+                    try handleParsedEvent(
                         event,
                         parser: parser,
                         turnPrefixKey: entry.turnPrefixKey,
@@ -2742,7 +2831,7 @@ public actor TerraResponsesClient: RealtimeTransport {
                         turnSawError: &turnSawError
                     )
                 } else {
-                    bufferSpeculativeParsedEvent(event, parser: parser, entry: entry)
+                    try bufferSpeculativeParsedEvent(event, parser: parser, entry: entry)
                     if turnResponseID == nil { turnResponseID = entry.responseID }
                 }
             }
@@ -2767,6 +2856,11 @@ public actor TerraResponsesClient: RealtimeTransport {
                 entry.isCompleted = true
             }
             lastConnectionActivityAt = nowProvider()
+        } catch let throttle as StreamRateLimit {
+            await handleSpeculativeThrottle(
+                entry: entry, message: throttle.message,
+                response: streamResponse, request: request, executor: executor
+            )
         } catch is CancellationError {
             return
         } catch let urlError as URLError where urlError.code == .cancelled {
@@ -2781,7 +2875,11 @@ public actor TerraResponsesClient: RealtimeTransport {
         _ event: TerraParsedEvent,
         parser: TerraSSEParser,
         entry: SpeculativeEntry
-    ) {
+    ) throws {
+        guard !entry.isCompleted else { return }
+        if case .error(let message) = event, TerraRateLimitGate.isRateLimit(message) {
+            throw StreamRateLimit(message: message)
+        }
         switch event {
         case .responseCreated(let responseID):
             entry.receivedResponseCreated = true
@@ -2961,6 +3059,68 @@ public actor TerraResponsesClient: RealtimeTransport {
         }
     }
 
+    private struct StreamRateLimit: Error {
+        let message: String
+    }
+
+    private func handleRateLimit(
+        message: String,
+        response: TerraHTTPStreamResponse,
+        request: URLRequest,
+        turnPrefixKey: KVWarmupPrefixKey,
+        generation: UInt64,
+        executor: TerraStreamExecutor,
+        emittedOutput: Bool
+    ) async throws {
+        guard generation == activeStreamGeneration else { return }
+        rateLimitedGeneration = generation
+        let bodyHint = TerraRateLimitGate.retryAfter(nil, message: message)
+        let hintedRetryAfter = [response.retryAfter, bodyHint].compactMap { $0 }.max()
+        _rateLimitGate.arm(retryAfter: hintedRetryAfter)
+        let retryAfter = hintedRetryAfter ?? 1
+        let canRetry = !emittedOutput && retriedRateLimitGeneration != generation
+            && retryAfter.isFinite && retryAfter >= 0 && retryAfter <= 10
+        let delay = canRetry ? max(0.5, retryAfter) + Double.random(in: 0.05...0.35) : 0
+        telemetry.logEvent("terra.rate_limited", fields: [
+            "source": response.statusCode == 429 ? "http" : "sse",
+            "cooldown_seconds": _rateLimitGate.remaining,
+            "retry_delay_ms": Int(delay * 1000),
+            "output_started": emittedOutput
+        ])
+        if canRetry && !Task.isCancelled {
+            retriedRateLimitGeneration = generation
+            let version = conversationStateVersion
+            do {
+                try await retrySleep(delay)
+            } catch {
+                if generation == activeStreamGeneration { rollbackInFlightResponseItems(rateLimited: true) }
+                throw error
+            }
+            guard generation == activeStreamGeneration else { return }
+            if !Task.isCancelled && version == conversationStateVersion {
+                try await runStreamingRequest(
+                    request: request,
+                    usedPreviousResponseID: lastServerResponseID,
+                    turnPrefixKey: turnPrefixKey,
+                    allowPreviousResponseIDFallback: false,
+                    allowImageLimitRecovery: false,
+                    allowTransientRetry: false,
+                    generation: generation,
+                    executor: executor
+                )
+                return
+            }
+        }
+        rollbackInFlightResponseItems(rateLimited: true)
+        guard !Task.isCancelled else { return }
+        activeStreamTask = nil
+        activePromotedSpeculativeID = nil
+        let http = response.statusCode == 429
+        telemetry.logError(message, context: http ? "TerraResponsesClient.http" : "TerraResponsesClient.sse")
+        emitEvent(.error(message), responseGeneration: generation)
+        if http { throw TerraResponsesError.httpError(statusCode: 429, message: message) }
+    }
+
     private func runStreamingRequest(
         request: URLRequest,
         usedPreviousResponseID: String?,
@@ -3014,6 +3174,10 @@ public actor TerraResponsesClient: RealtimeTransport {
             throw error
         }
         lastConnectionActivityAt = nowProvider()
+        if streamResponse.statusCode == 429 {
+            if activeStreamGeneration == generation { rateLimitedGeneration = generation }
+            _rateLimitGate.arm(retryAfter: streamResponse.retryAfter)
+        }
         guard !Task.isCancelled, activeStreamGeneration == generation else {
             if activeStreamGeneration == generation {
                 rollbackInFlightResponseItems()
@@ -3042,6 +3206,14 @@ public actor TerraResponsesClient: RealtimeTransport {
                 // Keep whatever partial error body we collected.
             }
             let detail = Self.formatHTTPErrorDetail(body: errorBody, statusCode: streamResponse.statusCode)
+            if streamResponse.statusCode == 429 || TerraRateLimitGate.isRateLimit(detail) {
+                try await handleRateLimit(
+                    message: "HTTP \(streamResponse.statusCode): \(detail)", response: streamResponse,
+                    request: request, turnPrefixKey: turnPrefixKey, generation: generation,
+                    executor: executor, emittedOutput: false
+                )
+                return
+            }
             if allowImageLimitRecovery,
                Self.isImageLimitError(statusCode: streamResponse.statusCode, detail: detail) {
                 let beforeRetained = conversationWindow.retainedScreenshotCount
@@ -3138,12 +3310,8 @@ public actor TerraResponsesClient: RealtimeTransport {
                         }
                         return
                     }
-                    if case .assistantTextDelta = event {
-                        emittedAnyDelta = true
-                    } else if case .assistantTextDone = event {
-                        emittedAnyDelta = true
-                    }
-                    handleParsedEvent(
+                    if event.hasAssistantOutput { emittedAnyDelta = true }
+                    try handleParsedEvent(
                         event,
                         parser: parser,
                         turnPrefixKey: turnPrefixKey,
@@ -3168,12 +3336,8 @@ public actor TerraResponsesClient: RealtimeTransport {
                     }
                     return
                 }
-                if case .assistantTextDelta = event {
-                    emittedAnyDelta = true
-                } else if case .assistantTextDone = event {
-                    emittedAnyDelta = true
-                }
-                handleParsedEvent(
+                if event.hasAssistantOutput { emittedAnyDelta = true }
+                try handleParsedEvent(
                     event,
                     parser: parser,
                     turnPrefixKey: turnPrefixKey,
@@ -3196,6 +3360,12 @@ public actor TerraResponsesClient: RealtimeTransport {
                 emitEvent(.error(msg), responseGeneration: generation)
             }
             lastConnectionActivityAt = nowProvider()
+        } catch let throttle as StreamRateLimit {
+            try await handleRateLimit(
+                message: throttle.message, response: streamResponse, request: request,
+                turnPrefixKey: turnPrefixKey, generation: generation, executor: executor,
+                emittedOutput: emittedAnyDelta
+            )
         } catch is CancellationError {
             if activeStreamGeneration == generation {
                 rollbackInFlightResponseItems()
@@ -3290,7 +3460,11 @@ public actor TerraResponsesClient: RealtimeTransport {
         turnCompletedCleanly: inout Bool,
         turnReceivedTerminalEvent: inout Bool,
         turnSawError: inout Bool
-    ) {
+    ) throws {
+        guard !turnReceivedTerminalEvent else { return }
+        if case .error(let message) = event, TerraRateLimitGate.isRateLimit(message) {
+            throw StreamRateLimit(message: message)
+        }
         switch event {
         case .responseCreated(let responseID):
             if let responseID, !responseID.isEmpty {
@@ -3377,6 +3551,8 @@ public actor TerraResponsesClient: RealtimeTransport {
         completedRealTurnInConversation = true
         recordCompletedRealTurnPrefix(turnPrefixKey)
         inFlightResponseAppendedIndices.removeAll()
+        prePrunePrefix = nil
+        rateLimitedGeneration = nil
         committedItemCount = conversationWindow.items.count
         let resolvedResponseID = turnResponseID ?? parser.lastResponseID
         if !incomplete,
