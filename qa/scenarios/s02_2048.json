@@ -1,0 +1,99 @@
+{
+  "id": "S02_2048",
+  "title": "2048 Granular -> Auto -> Speed-Up -> Barge-In Close",
+  "priority": "P0",
+  "suites": ["smoke", "full"],
+  "keynote_anchor": "02:30-03:15",
+  "step_timeout_sec": 30.0,
+  "reset_before_run": true,
+  "auto_start_voice": true,
+  "sandbox": {
+    "type": "local_html",
+    "source": "qa/sandboxes/2048/index.html",
+    "target_url": "file:///tmp/skydive-qa-sandbox/2048/index.html?seed=2048"
+  },
+  "steps": [
+    {
+      "id": "s02_granular_moves",
+      "description": "Click New Game and perform four deterministic directional key presses",
+      "trigger": {
+        "type": "on_event",
+        "event": "voice_session_started",
+        "delay_ms": 300
+      },
+      "action": {
+        "type": "play_wav",
+        "wav": "s02_01_granular.wav",
+        "transcript": "点新游戏，然后左、下、左、上",
+        "gain": 1.0,
+        "mirror_audio": false
+      }
+    },
+    {
+      "id": "s02_auto_play",
+      "description": "Hand off continuous autonomous play",
+      "trigger": {
+        "type": "after_turn_end_quiet",
+        "quiet_ms": 800
+      },
+      "action": {
+        "type": "play_wav",
+        "wav": "s02_02_autoplay.wav",
+        "transcript": "现在你自己接着玩",
+        "gain": 1.0,
+        "mirror_audio": false
+      }
+    },
+    {
+      "id": "s02_barge_in_speedup",
+      "description": "Mid-turn barge-in requesting maximum burst cadence after 4th press",
+      "trigger": {
+        "type": "barge_in_after",
+        "event": "tool.call",
+        "match": {"tool": "press"},
+        "occurrence": 4,
+        "offset_ms": 400
+      },
+      "action": {
+        "type": "play_wav",
+        "wav": "s02_03_speedup.wav",
+        "transcript": "再快一点，用最快速度玩！",
+        "gain": 1.0,
+        "mirror_audio": false
+      }
+    },
+    {
+      "id": "s02_barge_in_stop_close",
+      "description": "Mid-turn barge-in to stop playing and close the sandbox window",
+      "trigger": {
+        "type": "barge_in_after",
+        "event": "tool.call",
+        "match": {"tool": "press"},
+        "occurrence": 12,
+        "offset_ms": 600
+      },
+      "action": {
+        "type": "play_wav",
+        "wav": "s02_04_stop_close.wav",
+        "transcript": "停，把窗口关掉",
+        "gain": 1.0,
+        "mirror_audio": false
+      }
+    },
+    {
+      "id": "s02_verify_final",
+      "description": "Wait for stop/close turn completion and snapshot final UI state",
+      "trigger": {
+        "type": "after_turn_end_quiet",
+        "quiet_ms": 800
+      },
+      "action": {
+        "type": "ui_snapshot"
+      }
+    }
+  ],
+  "assertions": {
+    "min_completed_turns": 2,
+    "required_tools": ["press"]
+  }
+}

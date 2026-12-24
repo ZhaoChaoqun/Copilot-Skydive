@@ -6,3 +6,6 @@ build/
 swift/.build/
 .swiftpm/
 swift/.swiftpm/
+__pycache__/
+*.pyc
+

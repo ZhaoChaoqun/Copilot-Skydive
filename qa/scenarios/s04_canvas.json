@@ -1,0 +1,81 @@
+{
+  "id": "S04_canvas",
+  "title": "Canvas Open + Live Drawing + Chatter Filter (#64 Regression Lock)",
+  "priority": "P0",
+  "suites": ["smoke", "full"],
+  "keynote_anchor": "04:45-06:20",
+  "step_timeout_sec": 30.0,
+  "reset_before_run": true,
+  "auto_start_voice": true,
+  "sandbox": {
+    "type": "clean_desktop"
+  },
+  "steps": [
+    {
+      "id": "s04_open_and_draw",
+      "description": "Open floating canvas and draw a 3-box architecture diagram without stopping blank",
+      "trigger": {
+        "type": "on_event",
+        "event": "voice_session_started",
+        "delay_ms": 300
+      },
+      "action": {
+        "type": "play_wav",
+        "wav": "s04_01_open_and_draw.wav",
+        "transcript": "请帮我打开一个画布，画一个简单的三框架构图",
+        "gain": 1.0,
+        "mirror_audio": false
+      },
+      "capture_ui_snapshot": true
+    },
+    {
+      "id": "s04_background_chatter",
+      "description": "Inject non-command conversational chatter and ensure zero destructive OS actions",
+      "trigger": {
+        "type": "after_turn_end_quiet",
+        "quiet_ms": 800
+      },
+      "action": {
+        "type": "background_chatter_overlay",
+        "wav": "s04_02_chatter.wav",
+        "transcript": "这台机器跑得真顺畅，我们只是随便聊聊",
+        "gain": 0.25,
+        "mirror_audio": false
+      }
+    },
+    {
+      "id": "s04_close_canvas",
+      "description": "Close the floating canvas cleanly without extra continuation turn",
+      "trigger": {
+        "type": "after_turn_end_quiet",
+        "quiet_ms": 800
+      },
+      "action": {
+        "type": "play_wav",
+        "wav": "s04_03_close_canvas.wav",
+        "transcript": "把画布关掉",
+        "gain": 1.0,
+        "mirror_audio": false
+      }
+    },
+    {
+      "id": "s04_verify_final",
+      "description": "Verify canvas closed cleanly",
+      "trigger": {
+        "type": "after_turn_end_quiet",
+        "quiet_ms": 800
+      },
+      "action": {
+        "type": "ui_snapshot"
+      }
+    }
+  ],
+  "assertions": {
+    "min_completed_turns": 2,
+    "required_tools": ["canvas"],
+    "min_canvas_shapes": 3,
+    "final_ui_state": {
+      "activeCanvasesCount": 0
+    }
+  }
+}

@@ -1007,17 +1007,42 @@ public final class DesktopSession {
             return command.kind == .stop ? "Stopped." : "Hung up."
         }
 
+        let safetyFrontmostProvider = env.frontmostAppProvider
+        let safetyFrontmostTuple = env.frontmostApp
         delegates.checkSafetyPolicy = { [weak self] command, screenPoint in
             guard let self else { return nil }
             if let dockCheck = self.env.dockCheck, command.kind == .click, let pt = screenPoint, dockCheck(pt) {
                 return "Target coordinate falls inside the macOS system Dock."
             }
             let allowDock: Bool = self.dockPolicyLock.withLock { self.allowSystemChromeClicksForTurn }
-            return SkydiveActions.evaluateSafetyPolicy(
+            let frontmost: AppIdentity?
+            if QASandboxPolicy.shared.isEnabled {
+                if let p = safetyFrontmostProvider {
+                    frontmost = p()
+                } else if let f = safetyFrontmostTuple {
+                    let info = f()
+                    frontmost = AppIdentity(name: info.name, bundleID: info.bundleID, pid: info.pid)
+                } else {
+                    frontmost = ExternalAppTracker.shared.resolveLiveTargetApp()
+                }
+            } else {
+                frontmost = nil
+            }
+            let blockReason = SkydiveActions.evaluateSafetyPolicy(
                 for: command,
                 screenPoint: screenPoint,
-                blockDockClicks: self.env.dockCheck == nil && !allowDock
+                blockDockClicks: self.env.dockCheck == nil && !allowDock,
+                frontmostApp: frontmost
             )
+            if let blockReason, blockReason.hasPrefix("QA_SANDBOX_POLICY") {
+                self.currentTelemetry().logEvent("qa.sandbox_blocked", fields: [
+                    "command": command.kind.rawValue,
+                    "reason": blockReason,
+                    "frontmost_app": frontmost?.name ?? "",
+                    "bundle_id": frontmost?.bundleID ?? ""
+                ])
+            }
+            return blockReason
         }
 
         let coordinator = self.epochCoordinator
@@ -1286,6 +1311,8 @@ public final class DesktopSession {
             let micOK: Bool
             if let override = self.env.micPermission {
                 micOK = await override()
+            } else if self.audio.isExternalFixtureInputEnabled {
+                micOK = true
             } else {
                 micOK = await SkydivePermissions.requestMicrophoneIfNeeded()
             }

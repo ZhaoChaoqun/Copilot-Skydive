@@ -1,0 +1,99 @@
+{
+  "id": "S01_ink",
+  "title": "Ink & Live Steering",
+  "priority": "P0",
+  "suites": ["smoke", "full"],
+  "keynote_anchor": "02:00-02:30",
+  "step_timeout_sec": 25.0,
+  "reset_before_run": true,
+  "auto_start_voice": true,
+  "sandbox": {
+    "type": "clean_desktop"
+  },
+  "steps": [
+    {
+      "id": "s01_hear_me",
+      "description": "Ask if Copilot Skydive can hear voice input to produce initial ink text1",
+      "trigger": {
+        "type": "on_event",
+        "event": "voice_session_started",
+        "delay_ms": 300
+      },
+      "action": {
+        "type": "play_wav",
+        "wav": "s01_01_hear_me.wav",
+        "transcript": "你能听到我说话吗？",
+        "gain": 1.0,
+        "mirror_audio": false
+      },
+      "capture_ui_snapshot": true
+    },
+    {
+      "id": "s01_make_red",
+      "description": "Steer previous ink text color to red",
+      "trigger": {
+        "type": "after_turn_end_quiet",
+        "quiet_ms": 700
+      },
+      "action": {
+        "type": "play_wav",
+        "wav": "s01_02_make_red.wav",
+        "transcript": "把刚才的字改成红色",
+        "gain": 1.0,
+        "mirror_audio": false
+      },
+      "capture_ui_snapshot": true
+    },
+    {
+      "id": "s01_make_larger",
+      "description": "Increase ink text font size",
+      "trigger": {
+        "type": "after_turn_end_quiet",
+        "quiet_ms": 700
+      },
+      "action": {
+        "type": "play_wav",
+        "wav": "s01_03_make_larger.wav",
+        "transcript": "再放大一点",
+        "gain": 1.0,
+        "mirror_audio": false
+      },
+      "capture_ui_snapshot": true
+    },
+    {
+      "id": "s01_clear_ink",
+      "description": "Clear desktop ink cleanly",
+      "trigger": {
+        "type": "after_turn_end_quiet",
+        "quiet_ms": 700
+      },
+      "action": {
+        "type": "play_wav",
+        "wav": "s01_04_clear_ink.wav",
+        "transcript": "把字清掉吧",
+        "gain": 1.0,
+        "mirror_audio": false
+      }
+    },
+    {
+      "id": "s01_verify_final",
+      "description": "Wait for clear turn completion and capture final UI snapshot",
+      "trigger": {
+        "type": "after_turn_end_quiet",
+        "quiet_ms": 700
+      },
+      "action": {
+        "type": "ui_snapshot"
+      }
+    }
+  ],
+  "assertions": {
+    "min_completed_turns": 4,
+    "required_tools": ["ink"],
+    "final_ui_state": {
+      "desktopDrawingsCount": 0,
+      "floatingLabelsCount": 0,
+      "phase": "listening"
+    }
+  }
+}
