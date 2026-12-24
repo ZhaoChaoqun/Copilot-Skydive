@@ -1,6 +1,8 @@
 import AppKit
 import Combine
+import QuartzCore
 import SwiftUI
+import simd
 
 /// Borderless floating panel that can accept keyboard focus ONLY when inline text composing is active,
 /// remaining strictly non-activating and non-key across Idle, Listening, Muted, and Working states.
@@ -329,12 +331,144 @@ public enum ActiveDisplayResolver {
     }
 }
 
+/// Dedicated leaf observable isolating high-frequency drag/pull shoulder flex updates strictly
+/// to `MeteredBlossomSurfaceView` and the capsule elastic shell modifier (zero top-level `AppState` fanout).
+@MainActor
+internal final class HUDFlexCoordinator: ObservableObject {
+    @Published private(set) var targetFlex: BlossomFlexState = .zero
+    @Published private(set) var isFlexWakeActive: Bool = false
+
+    private var smoothedVelocity: SIMD2<Double> = .zero
+    private var idleRelaxTask: Task<Void, Never>?
+    private var wakeSettleTask: Task<Void, Never>?
+
+    private static let velocityScale: Double = 1150.0
+    private static let smoothingAlpha: Double = 0.42
+    private static let idleRelaxDelayNs: UInt64 = 90_000_000
+    private static let recoilSettleDelayNs: UInt64 = 480_000_000
+
+    func updatePullOffset(
+        _ offset: CGVector,
+        pullPoint: SIMD2<Double>,
+        reduceMotion: Bool
+    ) {
+        if reduceMotion {
+            reset()
+            return
+        }
+        idleRelaxTask?.cancel()
+        idleRelaxTask = nil
+        wakeSettleTask?.cancel()
+        wakeSettleTask = nil
+
+        let rawX = tanh(Double(offset.dx) / 18.0) * 0.28
+        let rawY = tanh(Double(offset.dy) / 18.0) * 0.28
+        let next = BlossomFlexState(
+            pullPoint: pullPoint,
+            pullDisplacement: SIMD2(rawX, rawY)
+        )
+        if targetFlex != next {
+            targetFlex = next
+        }
+        if !next.isZero && !isFlexWakeActive {
+            isFlexWakeActive = true
+        }
+    }
+
+    func updateDragVelocity(
+        delta: CGVector,
+        pullPoint: SIMD2<Double>,
+        dt: Double,
+        reduceMotion: Bool
+    ) {
+        if reduceMotion {
+            reset()
+            return
+        }
+        let clampedDt = min(0.05, max(1.0 / 240.0, dt.isFinite ? dt : (1.0 / 60.0)))
+        let inst = SIMD2(Double(delta.dx) / clampedDt, Double(delta.dy) / clampedDt)
+        smoothedVelocity += (inst - smoothedVelocity) * Self.smoothingAlpha
+
+        let dispX = tanh(smoothedVelocity.x / Self.velocityScale)
+        let dispY = tanh(smoothedVelocity.y / Self.velocityScale)
+        let next = BlossomFlexState(
+            pullPoint: pullPoint,
+            pullDisplacement: SIMD2(dispX, dispY)
+        )
+
+        wakeSettleTask?.cancel()
+        wakeSettleTask = nil
+        if targetFlex != next {
+            targetFlex = next
+        }
+        if !isFlexWakeActive {
+            isFlexWakeActive = true
+        }
+        scheduleIdleRelax()
+    }
+
+    func endDrag(reduceMotion: Bool) {
+        idleRelaxTask?.cancel()
+        idleRelaxTask = nil
+        smoothedVelocity = .zero
+        if reduceMotion {
+            reset()
+            return
+        }
+        if targetFlex != .zero {
+            targetFlex = .zero
+        }
+        scheduleWakeSettle()
+    }
+
+    func reset() {
+        idleRelaxTask?.cancel()
+        idleRelaxTask = nil
+        wakeSettleTask?.cancel()
+        wakeSettleTask = nil
+        smoothedVelocity = .zero
+        if targetFlex != .zero {
+            targetFlex = .zero
+        }
+        if isFlexWakeActive {
+            isFlexWakeActive = false
+        }
+    }
+
+    private func scheduleIdleRelax() {
+        idleRelaxTask?.cancel()
+        idleRelaxTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: Self.idleRelaxDelayNs)
+            guard let self, !Task.isCancelled else { return }
+            self.smoothedVelocity = .zero
+            if self.targetFlex != .zero {
+                self.targetFlex = .zero
+            }
+            self.scheduleWakeSettle()
+        }
+    }
+
+    private func scheduleWakeSettle() {
+        wakeSettleTask?.cancel()
+        wakeSettleTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: Self.recoilSettleDelayNs)
+            guard let self, !Task.isCancelled else { return }
+            if self.targetFlex.isZero && self.isFlexWakeActive {
+                self.isFlexWakeActive = false
+            }
+        }
+    }
+}
+
 /// Bridges drag gestures from SwiftUI into `ComposerPanelController` without retain cycles.
 @MainActor
 private final class HUDDragBridge {
     var originProvider: (() -> CGPoint)?
     var onDragOrigin: ((CGPoint) -> Void)?
+    var onPullOffset: ((CGVector, SIMD2<Double>) -> Void)?
+    var onDragFlex: ((CGVector, SIMD2<Double>, Double) -> Void)?
     var onDragEnd: (() -> Void)?
+    var onFlexCancel: (() -> Void)?
 }
 
 // MARK: - Unified Liquid Glass Capsule <-> 6-Petal Blossom HUD Mode
@@ -462,8 +596,10 @@ public enum ComposerBlossomStateBuilder {
         blossomDiameter: CGFloat = ComposerPanelController.Metrics.orbCoreDiameter,
         voiceLevel: Float,
         reduceMotion: Bool,
-        isDarkAppearance: Bool
+        isDarkAppearance: Bool,
+        flex: BlossomFlexState = .zero
     ) -> BlossomSurfaceState {
+        let effectiveFlex = (reduceMotion || isPanelHidden) ? .zero : flex
         if isPanelHidden {
             return BlossomSurfaceState(
                 blossomProgress: mode.blossomProgress,
@@ -477,7 +613,8 @@ public enum ComposerBlossomStateBuilder {
                 isPressed: false,
                 isDormant: true,
                 reduceMotion: reduceMotion,
-                isDarkAppearance: isDarkAppearance
+                isDarkAppearance: isDarkAppearance,
+                flex: .zero
             )
         }
         switch mode {
@@ -485,7 +622,7 @@ public enum ComposerBlossomStateBuilder {
             // Negative-latch `isCapsuleDormant`: starts `true` on cold idle launch (0 FPS from frame 0),
             // flips to `false` while in Blossom so frame 0 of `Blossom -> Capsule` runs smoothly at 120fps
             // with zero snap, then re-arms to `true` once settled (~280ms) to guarantee TRUE 0 FPS.
-            let dormant = reduceMotion || isCapsuleDormant
+            let dormant = reduceMotion || (isCapsuleDormant && effectiveFlex.isZero)
             return BlossomSurfaceState(
                 blossomProgress: 0.0,
                 capsuleSize: capsuleSize,
@@ -498,7 +635,8 @@ public enum ComposerBlossomStateBuilder {
                 isPressed: false,
                 isDormant: dormant,
                 reduceMotion: reduceMotion,
-                isDarkAppearance: isDarkAppearance
+                isDarkAppearance: isDarkAppearance,
+                flex: effectiveFlex
             )
 
         case .listeningBlossom:
@@ -519,7 +657,8 @@ public enum ComposerBlossomStateBuilder {
                 isPressed: isPressed,
                 isDormant: false,
                 reduceMotion: reduceMotion,
-                isDarkAppearance: isDarkAppearance
+                isDarkAppearance: isDarkAppearance,
+                flex: effectiveFlex
             )
 
         case .workingBlossom:
@@ -535,7 +674,8 @@ public enum ComposerBlossomStateBuilder {
                 isPressed: isPressed,
                 isDormant: false,
                 reduceMotion: reduceMotion,
-                isDarkAppearance: isDarkAppearance
+                isDarkAppearance: isDarkAppearance,
+                flex: effectiveFlex
             )
         }
     }
@@ -548,7 +688,9 @@ public final class ComposerPanelController {
     private let state: AppState
     private let focusCoordinator = ComposerFocusCoordinator()
     private let hoverCoordinator = HUDHoverCoordinator()
+    private let flexCoordinator = HUDFlexCoordinator()
     private let statusPillCoordinator = BlossomStatusPillCoordinator()
+    private let flightController = ComposerFlightController()
     private let dragBridge = HUDDragBridge()
     private let panel: FloatingKeyPanel
     private let hostingView: NSHostingView<ComposerRootView>
@@ -557,7 +699,11 @@ public final class ComposerPanelController {
     private let statusControlsHostingView: InteractiveControlHitTestHostingView<BlossomStatusControlsRootView>
     private var cancellables = Set<AnyCancellable>()
     private var hasPositionedOnce = false
+    private var hasHiddenAtLeastOnce = false
+    private var isAwaitingRevealFlight = false
     private var anchorTopCenter: NSPoint = .zero
+    private var lastObservedPanelOrigin: CGPoint?
+    private var lastObservedMoveTime: CFTimeInterval?
     private var isProgrammaticFrameChange = false
     private var programmaticAnimationCount = 0
     private var frameTransitionGeneration: UInt64 = 0
@@ -643,6 +789,10 @@ public final class ComposerPanelController {
     internal var isBlossomDisplayLinkPausedForTesting: Bool {
         findBlossomHostView(in: hostingView)?.isDisplayLinkPaused ?? true
     }
+    internal var flightCarrierPanelForTesting: NSPanel { flightController.flightCarrierPanelForTesting }
+    internal var flightControllerForTesting: ComposerFlightController { flightController }
+    internal var flexCoordinatorForTesting: HUDFlexCoordinator { flexCoordinator }
+    internal var panelAlphaValueForTesting: CGFloat { panel.alphaValue }
 
     internal func hitTestStatusControlsForTesting(localPoint: CGPoint) -> NSView? {
         statusControlsHostingView.hitTest(localPoint)
@@ -698,6 +848,7 @@ public final class ComposerPanelController {
             state: state,
             focusCoordinator: focusCoordinator,
             hoverCoordinator: hoverCoordinator,
+            flexCoordinator: flexCoordinator,
             dragBridge: dragBridge,
             onBeginComposing: { beginComposingBridge?() },
             onEscapeComposing: { escapeComposingBridge?() },
@@ -829,8 +980,31 @@ public final class ComposerPanelController {
         dragBridge.onDragOrigin = { [weak self] origin in
             self?.applyUserDragOrigin(origin)
         }
+        dragBridge.onPullOffset = { [weak self] offset, pullPoint in
+            guard let self else { return }
+            self.flexCoordinator.updatePullOffset(
+                offset,
+                pullPoint: pullPoint,
+                reduceMotion: self.reduceMotionProvider()
+            )
+        }
+        dragBridge.onDragFlex = { [weak self] delta, pullPoint, dt in
+            guard let self else { return }
+            self.flexCoordinator.updateDragVelocity(
+                delta: delta,
+                pullPoint: pullPoint,
+                dt: dt,
+                reduceMotion: self.reduceMotionProvider()
+            )
+        }
         dragBridge.onDragEnd = { [weak self] in
-            self?.finalizeUserDrag()
+            guard let self else { return }
+            self.flexCoordinator.endDrag(reduceMotion: self.reduceMotionProvider())
+            self.finalizeUserDrag()
+        }
+        dragBridge.onFlexCancel = { [weak self] in
+            guard let self else { return }
+            self.flexCoordinator.endDrag(reduceMotion: self.reduceMotionProvider())
         }
 
         panel.onEscape = { [weak self] in
@@ -844,9 +1018,46 @@ public final class ComposerPanelController {
     }
 
     public func show() {
+        let wasHidden = !panel.isVisible
+        let wasFlyingToDock = (flightController.activeDirection == .toDock)
+        let reduceMotion = reduceMotionProvider()
+
         focusCoordinator.isPanelHidden = false
         repositionToActiveScreenIfNeeded(animated: false)
         applyOverlaySharingType(to: panel)
+
+        let shouldAnimateReveal = !reduceMotion
+            && !state.isTextComposing
+            && (wasFlyingToDock || (wasHidden && hasHiddenAtLeastOnce))
+
+        if shouldAnimateReveal {
+            isAwaitingRevealFlight = true
+            panel.allowsKeyFocus = false
+            panel.alphaValue = 0.0
+            panel.orderFrontRegardless()
+            syncComposerScreenRect(for: panel.frame, visible: true)
+
+            let targetCenter = Self.visibleContentCenter(for: panel.frame)
+            let targetScreen = panel.screen ?? ActiveDisplayResolver.currentActiveScreen()
+            let flightState = currentFlightSurfaceState()
+            flightController.flyFromDock(
+                to: targetCenter,
+                screen: targetScreen,
+                surfaceState: flightState,
+                reduceMotion: false
+            ) { [weak self] in
+                guard let self else { return }
+                self.isAwaitingRevealFlight = false
+                guard self.panel.isVisible else { return }
+                self.panel.alphaValue = 1.0
+                self.syncStatusPillPanels(composerFrame: self.panel.frame, composerVisible: true)
+            }
+            return
+        }
+
+        flightController.cancel()
+        isAwaitingRevealFlight = false
+        panel.alphaValue = 1.0
         if state.isTextComposing {
             panel.allowsKeyFocus = true
             panel.makeKeyAndOrderFront(nil)
@@ -860,20 +1071,44 @@ public final class ComposerPanelController {
     public var isPanelVisible: Bool { panel.isVisible }
 
     public func hide() {
+        let wasVisible = panel.isVisible
+        let wasRevealing = isAwaitingRevealFlight
+        let startCenter = Self.visibleContentCenter(for: panel.frame)
+        let sourceScreen = panel.screen ?? ActiveDisplayResolver.currentActiveScreen()
+        let flightState = currentFlightSurfaceState()
+        let reduceMotion = reduceMotionProvider()
+
         transitionEnvelopeTask?.cancel()
         transitionEnvelopeTask = nil
         focusCoordinator.activeTransitionEnvelope = nil
         focusCoordinator.isPanelHidden = true
+        isAwaitingRevealFlight = false
+        hasHiddenAtLeastOnce = true
         hoverCoordinator.reset()
+        flexCoordinator.reset()
         liveComposingLayoutOverride = nil
+        lastObservedPanelOrigin = nil
+        lastObservedMoveTime = nil
         if state.isTextComposing {
             releaseFocusAndRestoreExternalApp()
         } else {
             panel.allowsKeyFocus = false
         }
         findBlossomHostView(in: hostingView)?.stop()
+        panel.alphaValue = 1.0
         panel.orderOut(nil)
         syncComposerScreenRect(for: panel.frame, visible: false)
+
+        if (wasVisible || wasRevealing) && !reduceMotion {
+            flightController.flyToDock(
+                from: startCenter,
+                screen: sourceScreen,
+                surfaceState: flightState,
+                reduceMotion: false
+            )
+        } else if reduceMotion || flightController.activeDirection != .toDock {
+            flightController.cancel()
+        }
     }
 
     public func toggleVisibility() {
@@ -887,8 +1122,11 @@ public final class ComposerPanelController {
     public func focusTextInput() {
         // Record the external frontmost app BEFORE activating CopilotSkydive for text input.
         ExternalAppTracker.shared.captureFrontmostIfExternal()
+        flightController.cancel()
+        isAwaitingRevealFlight = false
         focusCoordinator.isPanelHidden = false
         hoverCoordinator.reset()
+        panel.alphaValue = 1.0
         state.isExpanded = true
         state.isTextComposing = true
         if state.phase == .idle {
@@ -901,6 +1139,42 @@ public final class ComposerPanelController {
         panel.makeKeyAndOrderFront(nil)
         focusCoordinator.requestFocus()
         syncComposerScreenRect(for: panel.frame, visible: true)
+    }
+
+    private static func visibleContentCenter(for panelFrame: NSRect) -> CGPoint {
+        let contentW = max(1, panelFrame.width - Metrics.padX * 2)
+        let contentH = max(1, panelFrame.height - Metrics.padTop - Metrics.padBottom)
+        return CGPoint(
+            x: panelFrame.minX + Metrics.padX + contentW * 0.5,
+            y: panelFrame.minY + Metrics.padBottom + contentH * 0.5
+        )
+    }
+
+    private func currentFlightSurfaceState() -> BlossomSurfaceState {
+        let mode = SkydiveHUDMode.resolve(for: state)
+        let isMuted = SkydiveHUDMode.isMutedBlossom(mode: mode, phase: state.phase, isMuted: state.isMuted)
+        let isDark = panel.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let capsuleSize: CGSize
+        if mode == .composing {
+            let layout = liveComposingLayoutOverride ?? Self.composingLayout(for: state.composerText)
+            capsuleSize = CGSize(width: layout.width, height: layout.height)
+        } else {
+            capsuleSize = CGSize(width: Metrics.idleCapsuleWidth, height: Metrics.capsuleHeight)
+        }
+        return BlossomSurfaceState(
+            blossomProgress: mode.blossomProgress,
+            capsuleSize: capsuleSize,
+            blossomDiameter: Metrics.orbCoreDiameter,
+            voiceLevel: 0,
+            isVoiceActive: mode == .listeningBlossom,
+            isWorking: mode == .workingBlossom,
+            isMuted: isMuted,
+            isHovering: false,
+            isPressed: false,
+            isDormant: false,
+            reduceMotion: false,
+            isDarkAppearance: isDark
+        )
     }
 
     private func flushLiveComposerEditorText() -> String? {
@@ -1282,6 +1556,8 @@ public final class ComposerPanelController {
     }
 
     private func applyUserDragOrigin(_ origin: CGPoint) {
+        lastObservedPanelOrigin = nil
+        lastObservedMoveTime = nil
         isProgrammaticFrameChange = true
         panel.setFrameOrigin(origin)
         isProgrammaticFrameChange = false
@@ -1290,6 +1566,8 @@ public final class ComposerPanelController {
     }
 
     private func finalizeUserDrag() {
+        lastObservedPanelOrigin = nil
+        lastObservedMoveTime = nil
         anchorTopCenter = NSPoint(x: panel.frame.midX, y: panel.frame.maxY)
         let visible = (panel.screen ?? ActiveDisplayResolver.currentActiveScreen())?.visibleFrame
         let clamped = Self.computeAnchoredFrame(
@@ -1310,6 +1588,32 @@ public final class ComposerPanelController {
         guard hasPositionedOnce else { return }
         guard !isProgrammaticFrameChange && programmaticAnimationCount == 0 else { return }
         guard (NSEvent.pressedMouseButtons & 1) != 0 else { return }
+        let origin = panel.frame.origin
+        let now = CACurrentMediaTime()
+        if let prevOrigin = lastObservedPanelOrigin,
+           let prevTime = lastObservedMoveTime,
+           (now - prevTime) <= 0.15
+        {
+            let delta = CGVector(dx: origin.x - prevOrigin.x, dy: origin.y - prevOrigin.y)
+            let dt = now - prevTime
+            let mouse = NSEvent.mouseLocation
+            let contentW = max(1, panel.frame.width - Metrics.padX * 2)
+            let contentH = max(1, panel.frame.height - Metrics.padTop - Metrics.padBottom)
+            let localX = (mouse.x - (panel.frame.minX + Metrics.padX)) / contentW
+            let localY = (mouse.y - (panel.frame.minY + Metrics.padBottom)) / contentH
+            let pullPoint = SIMD2(
+                min(1.0, max(-1.0, Double(localX * 2.0 - 1.0))),
+                min(1.0, max(-1.0, Double(localY * 2.0 - 1.0)))
+            )
+            flexCoordinator.updateDragVelocity(
+                delta: delta,
+                pullPoint: pullPoint,
+                dt: dt,
+                reduceMotion: reduceMotionProvider()
+            )
+        }
+        lastObservedPanelOrigin = origin
+        lastObservedMoveTime = now
         anchorTopCenter = NSPoint(x: panel.frame.midX, y: panel.frame.maxY)
         syncComposerScreenRect(for: panel.frame, visible: panel.isVisible)
     }
@@ -1350,7 +1654,7 @@ public final class ComposerPanelController {
         statusPillCoordinator.update(presentation: presentation, metrics: metrics)
         statusControlsHostingView.currentMetrics = presentation.isVisible ? metrics : nil
 
-        guard isComposerShown && presentation.isVisible else {
+        guard isComposerShown && !isAwaitingRevealFlight && presentation.isVisible else {
             if statusControlsPanel.isVisible {
                 statusControlsPanel.orderOut(nil)
             }
@@ -1747,6 +2051,7 @@ private struct ComposerRootView: View {
     @ObservedObject var state: AppState
     @ObservedObject var focusCoordinator: ComposerFocusCoordinator
     @ObservedObject var hoverCoordinator: HUDHoverCoordinator
+    let flexCoordinator: HUDFlexCoordinator
     let dragBridge: HUDDragBridge
     let onBeginComposing: () -> Void
     let onEscapeComposing: () -> Void
@@ -1945,6 +2250,7 @@ private struct ComposerRootView: View {
             //    throughout forward & reverse morphs so `BlossomContour.fitScale` stays 1.0 (zero mini-pill compression).
             MeteredBlossomSurfaceView(
                 audioMeter: state.audioMeter,
+                flexCoordinator: flexCoordinator,
                 mode: mode,
                 isMuted: isMutedBlossom,
                 isHovering: hoverCoordinator.isHovering,
@@ -1996,6 +2302,12 @@ private struct ComposerRootView: View {
                         .frame(width: surfaceWidth, height: surfaceHeight)
                 }
                 .frame(width: surfaceWidth, height: surfaceHeight)
+                .modifier(
+                    FlexCapsuleShellModifier(
+                        flexCoordinator: flexCoordinator,
+                        enabled: !isBlossom && !reduceMotion
+                    )
+                )
                 .scaleEffect((!reduceMotion && mode == .idleCapsule && isCapsulePressed) ? 0.975 : 1.0)
                 .animation(
                     reduceMotion ? nil : .spring(response: 0.18, dampingFraction: 0.68),
@@ -2080,6 +2392,10 @@ private struct ComposerRootView: View {
         return HStack(spacing: 8) {
             HUDDraggableTapArea(
                 dragBridge: dragBridge,
+                surfaceSize: CGSize(
+                    width: max(1, ComposerPanelController.Metrics.idleCapsuleWidth - 64),
+                    height: ComposerPanelController.Metrics.capsuleHeight
+                ),
                 onDragStarted: {
                     isCapsulePressed = false
                     hoverCoordinator.reset()
@@ -2218,6 +2534,10 @@ private struct ComposerRootView: View {
         return ZStack(alignment: .bottomTrailing) {
             HUDDraggableTapArea(
                 dragBridge: dragBridge,
+                surfaceSize: CGSize(
+                    width: ComposerPanelController.Metrics.orbCoreDiameter,
+                    height: ComposerPanelController.Metrics.orbCoreDiameter
+                ),
                 onDragStarted: {
                     isBlossomPressed = false
                     hoverCoordinator.reset()
@@ -2388,10 +2708,39 @@ private struct BlossomStatusControlsRootView: View {
     }
 }
 
-/// Leaf observer isolating high-frequency `AudioMeterModel` updates strictly to `BlossomSurfaceView`
-/// so `ComposerRootView` and other `AppState` observers are never invalidated on mic level changes.
+/// Leaf modifier projecting subtle elastic glass shoulder flex onto the Liquid Glass capsule shell
+/// during Idle / Composing drags without invalidating `ComposerRootView` or top-level `AppState`.
+private struct FlexCapsuleShellModifier: ViewModifier {
+    @ObservedObject var flexCoordinator: HUDFlexCoordinator
+    let enabled: Bool
+
+    func body(content: Content) -> some View {
+        let flex = enabled ? flexCoordinator.targetFlex : .zero
+        let d = flex.pullDisplacement
+        let p = flex.pullPoint
+        let scaleX: CGFloat = enabled ? (1.0 + CGFloat(abs(d.x)) * 0.032 - CGFloat(abs(d.y)) * 0.012) : 1.0
+        let scaleY: CGFloat = enabled ? (1.0 + CGFloat(abs(d.y)) * 0.048 - CGFloat(abs(d.x)) * 0.010) : 1.0
+        let offsetX: CGFloat = enabled ? CGFloat(d.x) * 3.5 : 0.0
+        let offsetY: CGFloat = enabled ? CGFloat(-d.y) * 3.5 : 0.0
+        let anchor = UnitPoint(
+            x: 0.5 - CGFloat(p.x) * 0.25,
+            y: 0.5 + CGFloat(p.y) * 0.25
+        )
+        content
+            .scaleEffect(x: scaleX, y: scaleY, anchor: anchor)
+            .offset(x: offsetX, y: offsetY)
+            .animation(
+                enabled ? .spring(response: 0.24, dampingFraction: 0.58) : nil,
+                value: flex
+            )
+    }
+}
+
+/// Leaf observer isolating high-frequency `AudioMeterModel` and `HUDFlexCoordinator` updates strictly
+/// to `BlossomSurfaceView` so `ComposerRootView` and `AppState` observers are never invalidated.
 private struct MeteredBlossomSurfaceView: View {
     @ObservedObject var audioMeter: AudioMeterModel
+    @ObservedObject var flexCoordinator: HUDFlexCoordinator
     let mode: SkydiveHUDMode
     let isMuted: Bool
     let isHovering: Bool
@@ -2405,19 +2754,21 @@ private struct MeteredBlossomSurfaceView: View {
     let isDarkAppearance: Bool
 
     var body: some View {
+        let effectiveCapsuleDormant = isCapsuleDormant && !flexCoordinator.isFlexWakeActive
         let surfaceState = ComposerBlossomStateBuilder.resolve(
             mode: mode,
             isMuted: isMuted,
             isHovering: isHovering,
             isPressed: isPressed,
             isVoiceDormant: isVoiceDormant,
-            isCapsuleDormant: isCapsuleDormant,
+            isCapsuleDormant: effectiveCapsuleDormant,
             isPanelHidden: isPanelHidden,
             capsuleSize: capsuleSize,
             blossomDiameter: blossomDiameter,
             voiceLevel: audioMeter.audioRMS,
             reduceMotion: reduceMotion,
-            isDarkAppearance: isDarkAppearance
+            isDarkAppearance: isDarkAppearance,
+            flex: reduceMotion ? .zero : flexCoordinator.targetFlex
         )
         BlossomSurfaceView(state: surfaceState)
     }
@@ -2436,33 +2787,56 @@ private struct MeteredSkydiveAudioDotsView: View {
     }
 }
 
-/// Unified tap-vs-drag wrapper: clicks (<4pt travel) trigger `onTap` while drags smoothly reposition the floating panel.
+/// Unified tap-vs-drag wrapper: clicks (<4pt travel) trigger `onTap` while drags smoothly reposition
+/// the floating panel and feed damped pull anchor + velocity into `BlossomFlexState`.
 private struct HUDDraggableTapArea<Content: View>: View {
     let dragBridge: HUDDragBridge
+    let surfaceSize: CGSize
     let onDragStarted: () -> Void
     var onPressChanged: ((Bool) -> Void)? = nil
     let onTap: () -> Void
     @ViewBuilder let content: () -> Content
 
     @State private var dragStartMouse: CGPoint? = nil
+    @State private var lastDragMouse: CGPoint? = nil
+    @State private var lastEventTime: CFTimeInterval? = nil
     @State private var dragStartOrigin: CGPoint? = nil
+    @State private var grabPullPoint: SIMD2<Double> = .zero
     @State private var didExceedDragThreshold = false
+
+    private func normalizedPullPoint(for localPoint: CGPoint) -> SIMD2<Double> {
+        let w = max(1.0, Double(surfaceSize.width))
+        let h = max(1.0, Double(surfaceSize.height))
+        let nx = min(1.0, max(-1.0, (Double(localPoint.x) / w) * 2.0 - 1.0))
+        let ny = min(1.0, max(-1.0, 1.0 - (Double(localPoint.y) / h) * 2.0))
+        return SIMD2(nx, ny)
+    }
 
     var body: some View {
         content()
             .gesture(
                 DragGesture(minimumDistance: 0)
-                    .onChanged { _ in
+                    .onChanged { value in
                         let screenMouse = NSEvent.mouseLocation
+                        let now = CACurrentMediaTime()
                         if dragStartMouse == nil {
                             dragStartMouse = screenMouse
+                            lastDragMouse = screenMouse
+                            lastEventTime = now
                             dragStartOrigin = dragBridge.originProvider?()
+                            grabPullPoint = normalizedPullPoint(for: value.startLocation)
                             didExceedDragThreshold = false
                             onPressChanged?(true)
                         }
                         guard let startMouse = dragStartMouse, let startOrigin = dragStartOrigin else { return }
                         let dx = screenMouse.x - startMouse.x
                         let dy = screenMouse.y - startMouse.y
+                        let stepDx = screenMouse.x - (lastDragMouse?.x ?? screenMouse.x)
+                        let stepDy = screenMouse.y - (lastDragMouse?.y ?? screenMouse.y)
+                        let dt = now - (lastEventTime ?? now)
+                        lastDragMouse = screenMouse
+                        lastEventTime = now
+
                         if !didExceedDragThreshold && hypot(dx, dy) >= 4.0 {
                             didExceedDragThreshold = true
                             onPressChanged?(false)
@@ -2470,17 +2844,24 @@ private struct HUDDraggableTapArea<Content: View>: View {
                         }
                         if didExceedDragThreshold {
                             dragBridge.onDragOrigin?(CGPoint(x: startOrigin.x + dx, y: startOrigin.y + dy))
+                            dragBridge.onDragFlex?(CGVector(dx: stepDx, dy: stepDy), grabPullPoint, dt)
+                        } else if hypot(dx, dy) > 0.5 {
+                            dragBridge.onPullOffset?(CGVector(dx: dx, dy: dy), grabPullPoint)
                         }
                     }
                     .onEnded { _ in
                         let wasDrag = didExceedDragThreshold
                         dragStartMouse = nil
+                        lastDragMouse = nil
+                        lastEventTime = nil
                         dragStartOrigin = nil
+                        grabPullPoint = .zero
                         didExceedDragThreshold = false
                         onPressChanged?(false)
                         if wasDrag {
                             dragBridge.onDragEnd?()
                         } else {
+                            dragBridge.onFlexCancel?()
                             onTap()
                         }
                     }

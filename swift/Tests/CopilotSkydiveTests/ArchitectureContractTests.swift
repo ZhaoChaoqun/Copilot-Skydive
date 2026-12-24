@@ -187,6 +187,7 @@ final class ArchitectureContractTests: XCTestCase {
             ("NarrationCapsule.MainPanel", narrationController.mainPanelForTesting),
             ("AgentCursor.Panel", cursorController.panelForTesting),
             ("Composer.StatusPillPanel", composerController.statusPillPanelForTesting),
+            ("Composer.FlightCarrierPanel", composerController.flightCarrierPanelForTesting),
         ]
 
         for entry in nonInputPanels {
