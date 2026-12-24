@@ -192,6 +192,53 @@ private final class AtomicLastValueBox<T: Sendable>: @unchecked Sendable {
     }
 }
 
+// MARK: - Streaming Partial Transcript Two-Buffer Model
+
+/// Two-buffer streaming partial transcript accumulator matching Azure Voice Live v1 semantics:
+/// - `conversation.item.input_audio_transcription.delta` appends committed text to `confirmedPrefix`
+///   and clears the superseded `provisionalSuffix`.
+/// - `conversation.item.input_audio_transcription.intermediate` replaces `provisionalSuffix` after
+///   `confirmedPrefix`; an empty string (`""`) clears `provisionalSuffix` while retaining `confirmedPrefix`.
+/// - `completed`, transcription failure, and turn/session resets clear both buffers.
+public struct StreamingPartialTranscriptBuffer: Sendable, Equatable {
+    public private(set) var confirmedPrefix: String = ""
+    public private(set) var provisionalSuffix: String = ""
+
+    public init() {}
+
+    /// Combined live hypothesis (`confirmedPrefix + provisionalSuffix`).
+    public var combinedText: String {
+        confirmedPrefix + provisionalSuffix
+    }
+
+    public var isEmpty: Bool {
+        confirmedPrefix.isEmpty && provisionalSuffix.isEmpty
+    }
+
+    /// Appends committed incremental `delta` text to `confirmedPrefix` and clears the
+    /// superseded `provisionalSuffix` to prevent double-duplication.
+    @discardableResult
+    public mutating func applyDelta(_ delta: String) -> String {
+        confirmedPrefix.append(delta)
+        provisionalSuffix = ""
+        return combinedText
+    }
+
+    /// Replaces `provisionalSuffix` after `confirmedPrefix`.
+    /// Passing `""` clears `provisionalSuffix` while preserving `confirmedPrefix`.
+    @discardableResult
+    public mutating func applyIntermediate(_ intermediate: String) -> String {
+        provisionalSuffix = intermediate
+        return combinedText
+    }
+
+    /// Clears both `confirmedPrefix` and `provisionalSuffix`.
+    public mutating func reset() {
+        confirmedPrefix = ""
+        provisionalSuffix = ""
+    }
+}
+
 // MARK: - Partial ASR Shadow Speculation Evaluation
 
 /// Monotonic timestamps and pre-commit partial ASR state captured for a single utterance
@@ -430,10 +477,10 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         var stablePartialText: String?
         var stablePartialNormalized: String?
         var stablePartialRevised: Bool = false
-        var partialBuffer: String = ""
+        var partialBuffer = StreamingPartialTranscriptBuffer()
 
         var hasData: Bool {
-            lastVoicedFrameAt != nil || latestPartialText != nil
+            lastVoicedFrameAt != nil || latestPartialText != nil || !partialBuffer.isEmpty
         }
 
         mutating func reset() {
@@ -445,7 +492,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
             stablePartialText = nil
             stablePartialNormalized = nil
             stablePartialRevised = false
-            partialBuffer = ""
+            partialBuffer.reset()
         }
 
         mutating func recordVoicedFrame(at now: TimeInterval) {
@@ -463,14 +510,12 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         }
 
         mutating func recordIntermediate(_ text: String, at now: TimeInterval, trailingSilenceMs: Double) {
-            partialBuffer = text
-            applyPartialText(text, at: now, trailingSilenceMs: trailingSilenceMs)
+            let combined = partialBuffer.applyIntermediate(text)
+            applyPartialText(combined, at: now, trailingSilenceMs: trailingSilenceMs)
         }
 
         mutating func recordDelta(_ delta: String, at now: TimeInterval, trailingSilenceMs: Double) {
-            partialBuffer.append(delta)
-            let combined = partialBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !combined.isEmpty else { return }
+            let combined = partialBuffer.applyDelta(delta)
             applyPartialText(combined, at: now, trailingSilenceMs: trailingSilenceMs)
         }
 
@@ -507,9 +552,18 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         }
 
         private mutating func applyPartialText(_ text: String, at now: TimeInterval, trailingSilenceMs: Double) {
-            let normalized = PartialASRShadowEvaluator.normalize(text)
-            guard !normalized.isEmpty else { return }
-            latestPartialText = text
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let normalized = PartialASRShadowEvaluator.normalize(trimmed)
+            guard !normalized.isEmpty else {
+                latestPartialText = nil
+                lastPartialNormalized = nil
+                lastPartialChangedAt = nil
+                if firstStablePartialAt != nil {
+                    stablePartialRevised = true
+                }
+                return
+            }
+            latestPartialText = trimmed
             if normalized != lastPartialNormalized {
                 lastPartialNormalized = normalized
                 lastPartialChangedAt = now
@@ -1260,20 +1314,35 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
             break
 
         case "conversation.item.input_audio_transcription.intermediate":
-            let rawText = (json["transcript"] as? String)
+            let parsedIntermediate: String?
+            if let explicitIntermediate = json["intermediate"] as? String {
+                // Voice Live v1 wire field (`intermediate`): preserve non-empty text verbatim
+                // (including leading spaces such as " safari" after delta "open"), and preserve
+                // explicit "" (or whitespace-only) as "" so it clears the provisional suffix
+                // while retaining `confirmedPrefix`.
+                let isWhitespaceOnly = explicitIntermediate.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                parsedIntermediate = isWhitespaceOnly ? "" : explicitIntermediate
+            } else if let fallback = (json["transcript"] as? String)
                 ?? (json["delta"] as? String)
-                ?? (json["text"] as? String)
-            if let trimmed = rawText?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+                ?? (json["text"] as? String) {
+                let trimmed = fallback.trimmingCharacters(in: .whitespacesAndNewlines)
+                parsedIntermediate = trimmed.isEmpty ? nil : trimmed
+            } else {
+                parsedIntermediate = nil
+            }
+            if let intermediateText = parsedIntermediate {
                 let itemID = (json["item_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-                if isShadowTrackingActive && !isStaleCommittedItemID(itemID) {
-                    let now = nowProvider()
-                    activeShadow.recordIntermediate(
-                        trimmed,
-                        at: now,
-                        trailingSilenceMs: currentTrailingSilenceMsForShadow(at: now)
-                    )
+                if !shouldDropStalePartialEvent(itemID: itemID) {
+                    if isShadowTrackingActive && !isStaleCommittedItemID(itemID) {
+                        let now = nowProvider()
+                        activeShadow.recordIntermediate(
+                            intermediateText,
+                            at: now,
+                            trailingSilenceMs: currentTrailingSilenceMsForShadow(at: now)
+                        )
+                    }
+                    eventHandler?(.intermediateHypothesis(intermediateText))
                 }
-                eventHandler?(.intermediateHypothesis(trimmed))
             }
 
         case "conversation.item.input_audio_transcription.delta":
@@ -1281,15 +1350,17 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                 ?? (json["transcript"] as? String)
             if let deltaText, !deltaText.isEmpty {
                 let itemID = (json["item_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-                if isShadowTrackingActive && !isStaleCommittedItemID(itemID) {
-                    let now = nowProvider()
-                    activeShadow.recordDelta(
-                        deltaText,
-                        at: now,
-                        trailingSilenceMs: currentTrailingSilenceMsForShadow(at: now)
-                    )
+                if !shouldDropStalePartialEvent(itemID: itemID) {
+                    if isShadowTrackingActive && !isStaleCommittedItemID(itemID) {
+                        let now = nowProvider()
+                        activeShadow.recordDelta(
+                            deltaText,
+                            at: now,
+                            trailingSilenceMs: currentTrailingSilenceMsForShadow(at: now)
+                        )
+                    }
+                    eventHandler?(.delta(deltaText))
                 }
-                eventHandler?(.delta(deltaText))
             }
 
         case "conversation.item.input_audio_transcription.completed":
@@ -1297,6 +1368,9 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
             let (itemID, turnContext) = consumeCompletedItem(from: json)
             if !itemID.isEmpty {
                 recordFinishedItemID(itemID)
+            }
+            if turnContext == nil && !vad.isSpeaking && !serverVADSpeechActive {
+                activeShadow.reset()
             }
             if let rawTranscript = json["transcript"] as? String {
                 let trimmed = rawTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1317,14 +1391,22 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
             }
 
         case "conversation.item.input_audio_transcription.failed":
+            var consumedCommit = false
             if let itemID = json["item_id"] as? String, !itemID.isEmpty {
                 removeCommittedItemID(itemID)
                 recordFinishedItemID(itemID)
-                if committedItemContexts.removeValue(forKey: itemID) == nil, !pendingCommitEntries.isEmpty {
+                if committedItemContexts.removeValue(forKey: itemID) != nil {
+                    consumedCommit = true
+                } else if !pendingCommitEntries.isEmpty {
                     pendingCommitEntries.removeFirst()
+                    consumedCommit = true
                 }
             } else if !pendingCommitEntries.isEmpty {
                 pendingCommitEntries.removeFirst()
+                consumedCommit = true
+            }
+            if !consumedCommit && !vad.isSpeaking && !serverVADSpeechActive {
+                activeShadow.reset()
             }
             let (code, message) = extractErrorInfo(from: json, fallbackMessage: "Transcription failed")
             eventHandler?(.error(code: code, message: message))
@@ -1900,6 +1982,14 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         return committedItemContexts[itemID] != nil
             || committedItemIDs.contains(itemID)
             || recentlyFinishedItemIDs.contains(itemID)
+    }
+
+    private func shouldDropStalePartialEvent(itemID: String?) -> Bool {
+        guard let itemID, !itemID.isEmpty else { return false }
+        if recentlyFinishedItemIDs.contains(itemID) {
+            return true
+        }
+        return (vad.isSpeaking || serverVADSpeechActive) && isStaleCommittedItemID(itemID)
     }
 
     private func recordFinishedItemID(_ itemID: String) {

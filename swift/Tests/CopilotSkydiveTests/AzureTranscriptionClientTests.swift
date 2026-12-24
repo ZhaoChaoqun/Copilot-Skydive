@@ -517,6 +517,71 @@ final class AzureTranscriptionClientTests: XCTestCase {
         ])
     }
 
+    func testStreamingPartialTranscriptBufferTwoBufferTransitions() {
+        var buffer = StreamingPartialTranscriptBuffer()
+        XCTAssertTrue(buffer.isEmpty)
+        XCTAssertEqual(buffer.combinedText, "")
+
+        // delta("打开") + intermediate("日历") -> "打开日历"
+        XCTAssertEqual(buffer.applyDelta("打开"), "打开")
+        XCTAssertEqual(buffer.confirmedPrefix, "打开")
+        XCTAssertEqual(buffer.provisionalSuffix, "")
+        XCTAssertEqual(buffer.applyIntermediate("日历"), "打开日历")
+        XCTAssertEqual(buffer.confirmedPrefix, "打开")
+        XCTAssertEqual(buffer.provisionalSuffix, "日历")
+
+        // intermediate("") clears provisionalSuffix back to confirmedPrefix ("打开")
+        XCTAssertEqual(buffer.applyIntermediate(""), "打开")
+        XCTAssertEqual(buffer.confirmedPrefix, "打开")
+        XCTAssertEqual(buffer.provisionalSuffix, "")
+
+        // Reset and test English spacing + consecutive intermediate replacement
+        buffer.reset()
+        XCTAssertTrue(buffer.isEmpty)
+        XCTAssertEqual(buffer.applyDelta("open"), "open")
+        XCTAssertEqual(buffer.applyIntermediate(" safari"), "open safari")
+        XCTAssertEqual(buffer.applyIntermediate(" settings"), "open settings")
+        XCTAssertEqual(buffer.confirmedPrefix, "open")
+        XCTAssertEqual(buffer.provisionalSuffix, " settings")
+
+        // Next delta supersedes prior provisional suffix without double-duplicating
+        buffer.reset()
+        XCTAssertEqual(buffer.applyIntermediate("open saf"), "open saf")
+        XCTAssertEqual(buffer.applyDelta("open"), "open")
+        XCTAssertEqual(buffer.confirmedPrefix, "open")
+        XCTAssertEqual(buffer.provisionalSuffix, "")
+        XCTAssertEqual(buffer.applyIntermediate(" safari"), "open safari")
+    }
+
+    func testVoiceLiveV1IntermediateWireFieldParsingAndEmptyClear() async {
+        let collector = TranscriptionEventCollector()
+        let client = AzureTranscriptionClient(
+            config: EnvConfig(values: [:]),
+            outboundSenderOverride: { _ in }
+        )
+        await client.setEventHandler { collector.append($0) }
+
+        // Exact Voice Live v1 server wire JSON using `intermediate` (NO `transcript` key).
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.intermediate","item_id":"item_1","intermediate":"打开日历"}"#)
+        // Explicit empty `intermediate` MUST emit "" (never dropped and never falls back to `transcript`).
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.intermediate","item_id":"item_1","intermediate":"","transcript":"should_be_ignored"}"#)
+        // Leading spaces in `intermediate` after a delta MUST be preserved verbatim.
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.delta","item_id":"item_2","delta":"open"}"#)
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.intermediate","item_id":"item_2","intermediate":" safari"}"#)
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.intermediate","item_id":"item_2","intermediate":" settings"}"#)
+        // Whitespace-only `intermediate` normalizes to "" to clear provisional suffix cleanly.
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.intermediate","item_id":"item_2","intermediate":"   "}"#)
+
+        XCTAssertEqual(collector.events, [
+            .intermediateHypothesis("打开日历"),
+            .intermediateHypothesis(""),
+            .delta("open"),
+            .intermediateHypothesis(" safari"),
+            .intermediateHypothesis(" settings"),
+            .intermediateHypothesis("")
+        ])
+    }
+
     // MARK: - 6. ClientEnergyVAD Pure Logic & Client Integration
 
     func testClientEnergyVADEnergyAndThresholdMath() {
