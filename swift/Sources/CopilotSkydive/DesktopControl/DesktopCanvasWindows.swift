@@ -49,6 +49,17 @@ public final class DesktopCanvasWindows: @unchecked Sendable {
         }
     }
 
+    public static func formattedSummary(for canvas: Canvas) -> String {
+        let x1 = Int(canvas.frame.minX.rounded())
+        let y1 = Int(canvas.frame.minY.rounded())
+        let x2 = Int(canvas.frame.maxX.rounded())
+        let y2 = Int(canvas.frame.maxY.rounded())
+        let w = Int(canvas.frame.width.rounded())
+        let h = Int(canvas.frame.height.rounded())
+        let focusTag = canvas.isFocused ? " [focused]" : ""
+        return "\(canvas.id)\(focusTag) \"\(canvas.title)\" (\(x1),\(y1),\(x2),\(y2); \(w)x\(h))"
+    }
+
     /// Executes `canvas` or `canvas.list` commands (`create`, `open`, `focus`, `close`, `move`, `resize`, `list`).
     public func handle(command: SkydiveAppEvent.Command) throws -> String {
         if command.kind == .canvasList {
@@ -56,10 +67,7 @@ public final class DesktopCanvasWindows: @unchecked Sendable {
             if list.isEmpty {
                 return "No active canvases."
             }
-            let lines = list.map { c in
-                let focusTag = c.isFocused ? " [focused]" : ""
-                return "- \(c.id)\(focusTag) \"\(c.title)\" (\(Int(c.frame.origin.x)),\(Int(c.frame.origin.y)),\(Int(c.frame.width))x\(Int(c.frame.height)))"
-            }
+            let lines = list.map { "- \(Self.formattedSummary(for: $0))" }
             return (["Active canvases (\(list.count)):"] + lines).joined(separator: "\n")
         }
 
@@ -87,19 +95,19 @@ public final class DesktopCanvasWindows: @unchecked Sendable {
             guard let id = rawID, !id.isEmpty else {
                 throw DesktopControlError.targetWindowNotVisible
             }
-            let ok = lock.withLock { () -> Bool in
-                guard let existing = windowsByID[id] else { return false }
+            let focused: Canvas? = lock.withLock {
+                guard let existing = windowsByID[id] else { return nil }
                 bringToFrontLocked(id: id, canvas: existing.canvas)
-                return true
+                return windowsByID[id]?.canvas
             }
-            guard ok else { throw DesktopControlError.targetWindowNotVisible }
-            return "Focused canvas '\(id)'."
+            guard let focused else { throw DesktopControlError.targetWindowNotVisible }
+            return "Focused canvas \(Self.formattedSummary(for: focused))."
 
         case .clear:
             if let id = rawID, !id.isEmpty {
-                let exists = lock.withLock { windowsByID[id] != nil }
-                guard exists else { throw DesktopControlError.targetWindowNotVisible }
-                return "Cleared canvas '\(id)'."
+                let existing = lock.withLock { windowsByID[id]?.canvas }
+                guard let existing else { throw DesktopControlError.targetWindowNotVisible }
+                return "Cleared canvas \(Self.formattedSummary(for: existing))."
             }
             closeAll()
             return "Cleared all canvases."
@@ -110,22 +118,23 @@ public final class DesktopCanvasWindows: @unchecked Sendable {
             }
             let newTitle = (command.placement?.title ?? command.text)?
                 .trimmingCharacters(in: .whitespacesAndNewlines) ?? id
-            let updated = lock.withLock { () -> Bool in
-                guard let existing = windowsByID[id] else { return false }
+            let updated: Canvas? = lock.withLock {
+                guard let existing = windowsByID[id] else { return nil }
                 var canvas = existing.canvas
                 canvas.title = newTitle
                 windowsByID[id] = CanvasWindow(canvas: canvas, zOrder: existing.zOrder)
-                return true
+                return canvas
             }
-            guard updated else { throw DesktopControlError.targetWindowNotVisible }
-            return "Renamed canvas '\(id)' to '\(newTitle)'."
+            guard let updated else { throw DesktopControlError.targetWindowNotVisible }
+            return "Renamed canvas \(Self.formattedSummary(for: updated))."
 
         case .move, .resize, .open:
             // open / create / update / move / resize
-            let id = (rawID?.isEmpty == false) ? rawID! : "canvas_\(nextZOrder)"
             let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyz0123456789_-")
-            guard id.unicodeScalars.allSatisfy({ allowed.contains($0) }) else {
-                throw DesktopControlError.invalidCommandArgument("Canvas ID must match [a-z0-9_-].")
+            if let rawID, !rawID.isEmpty {
+                guard rawID.unicodeScalars.allSatisfy({ allowed.contains($0) }) else {
+                    throw DesktopControlError.invalidCommandArgument("Canvas ID must match [a-z0-9_-].")
+                }
             }
             let rect: CGRect = {
                 if let pl = command.placement,
@@ -149,13 +158,16 @@ public final class DesktopCanvasWindows: @unchecked Sendable {
             }()
             let rawTitle = (command.placement?.title ?? command.text)?
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            let title = (rawTitle?.isEmpty == false) ? rawTitle! : id
 
-            let canvas = Canvas(id: id, title: title, frame: rect, isFocused: true)
-            lock.withLock {
+            let opened: Canvas = lock.withLock {
+                let id = (rawID?.isEmpty == false) ? rawID! : "canvas_\(nextZOrder)"
+                let existingTitle = windowsByID[id]?.canvas.title
+                let title = (rawTitle?.isEmpty == false) ? rawTitle! : (existingTitle ?? id)
+                let canvas = Canvas(id: id, title: title, frame: rect, isFocused: true)
                 bringToFrontLocked(id: id, canvas: canvas)
+                return windowsByID[id]?.canvas ?? canvas
             }
-            return "Opened canvas '\(id)' (\(Int(rect.width))x\(Int(rect.height)))."
+            return "Opened canvas \(Self.formattedSummary(for: opened))."
         }
     }
 

@@ -507,6 +507,9 @@ public final class DesktopSession {
         var dismissedAnnotationInTurn = false
         var stoppedByControlCommand = false
         var hungUpByControlCommand = false
+        var hasTerminatedByControlCommand: Bool {
+            stoppedByControlCommand || hungUpByControlCommand
+        }
         var patchBufferLines: [String] = []
         var insidePatchBlock = false
         var patchSummaries: [String] = []
@@ -982,7 +985,7 @@ public final class DesktopSession {
         }
 
         delegates.onSessionControl = { [weak self] command in
-            Task { @MainActor [weak self] in
+            await MainActor.run { [weak self] in
                 guard let self else { return }
                 if command.kind == .stop {
                     self.replyState.stoppedByControlCommand = true
@@ -2934,15 +2937,15 @@ public final class DesktopSession {
     }
 
     private func canStreamInkText1PreviewNow() -> Bool {
-        guard !replyState.abortedBatchOnError else { return false }
+        guard !replyState.abortedBatchOnError, !replyState.hasTerminatedByControlCommand else { return false }
         if let kind = replyState.executingCommandKind {
-            if kind == .ink || kind == .annotationsClear || kind == .canvas || Self.observationRequiringCommands.contains(kind) {
+            if kind == .ink || kind == .annotationsClear || kind == .canvas || kind == .stop || kind == .hangup || Self.observationRequiringCommands.contains(kind) {
                 return false
             }
         }
         for pending in pendingCommands {
             let kind = pending.command.kind
-            if kind == .ink || kind == .annotationsClear || kind == .canvas || Self.observationRequiringCommands.contains(kind) {
+            if kind == .ink || kind == .annotationsClear || kind == .canvas || kind == .stop || kind == .hangup || Self.observationRequiringCommands.contains(kind) {
                 return false
             }
         }
@@ -2950,7 +2953,9 @@ public final class DesktopSession {
     }
 
     private func updatePartialLineStreamingPreview() {
-        guard !replyState.insidePatchBlock, !replyState.abortedBatchOnError else { return }
+        guard !replyState.insidePatchBlock,
+              !replyState.abortedBatchOnError,
+              !replyState.hasTerminatedByControlCommand else { return }
         switch replyState.parser.currentPartialPreview() {
         case .none:
             return
@@ -3061,17 +3066,27 @@ public final class DesktopSession {
         for item in items {
             switch item {
             case .proseLine(let line):
+                if replyState.hasTerminatedByControlCommand {
+                    continue
+                }
                 replyState.dismissedStreamingText1 = false
                 cancelActiveStreamingInkTextPreviewIfAny()
                 handleProseOrPatchLine(line)
 
             case .patchBlock(let block):
+                if replyState.hasTerminatedByControlCommand {
+                    continue
+                }
                 replyState.dismissedStreamingText1 = false
                 cancelActiveStreamingInkTextPreviewIfAny()
                 replyState.streamedPartialProse = nil
                 applyVFSPatchBlock(block)
 
             case .command(let cmd):
+                if replyState.hasTerminatedByControlCommand {
+                    cancelActiveStreamingInkTextPreviewIfAny()
+                    continue
+                }
                 replyState.streamedPartialProse = nil
                 let wasDismissedStreamingText1 = replyState.dismissedStreamingText1
                 replyState.dismissedStreamingText1 = false
@@ -3102,6 +3117,10 @@ public final class DesktopSession {
                 enqueueParsedCommand(cmd, rawLine: rawLine, streamingInkTextID: matchedStreamingID)
 
             case .error(let rawLine, let err):
+                if replyState.hasTerminatedByControlCommand {
+                    cancelActiveStreamingInkTextPreviewIfAny()
+                    continue
+                }
                 replyState.dismissedStreamingText1 = false
                 cancelActiveStreamingInkTextPreviewIfAny()
                 replyState.streamedPartialProse = nil
@@ -3205,8 +3224,9 @@ public final class DesktopSession {
         rawLine: String,
         streamingInkTextID: UUID? = nil
     ) {
-        // Fail-fast: ignore trailing streamed commands from the same response once an earlier command errored.
-        if replyState.abortedBatchOnError {
+        // Fail-fast: ignore trailing streamed commands from the same response once an earlier command errored
+        // or an explicit `.stop` / `.hangup` control command has already terminated the batch.
+        if replyState.abortedBatchOnError || replyState.hasTerminatedByControlCommand {
             if let streamingInkTextID {
                 cancelStreamingInkText1(id: streamingInkTextID)
             }
@@ -3233,6 +3253,10 @@ public final class DesktopSession {
 
         while !pendingCommands.isEmpty {
             guard !Task.isCancelled, epoch == turnEpoch else { return }
+            if replyState.hasTerminatedByControlCommand {
+                pendingCommands.removeAll()
+                return
+            }
             let next = pendingCommands.removeFirst()
 
             if replyState.batchExecutedCount >= maxCommandsPerBatch {
@@ -3327,6 +3351,9 @@ public final class DesktopSession {
                 guard !Task.isCancelled, epoch == turnEpoch else { return }
                 if cmd.kind == .ink {
                     syncInkLayerToAppState()
+                } else if cmd.kind == .canvas {
+                    syncCanvasWindowsToAppState()
+                    syncDrawingOverlayToAppState()
                 }
                 if isExternalOSAction {
                     emitTurnTTFActionIfNeeded(tool: cmd.kind.rawValue)
@@ -3423,7 +3450,15 @@ public final class DesktopSession {
                 )
 
                 if cmd.kind == .stop || cmd.kind == .hangup {
+                    if cmd.kind == .stop {
+                        replyState.stoppedByControlCommand = true
+                    } else {
+                        replyState.hungUpByControlCommand = true
+                    }
                     pendingCommands.removeAll()
+                    replyState.activeStreamingInkText = nil
+                    replyState.dismissedStreamingText1 = false
+                    cancelAllStreamingInkTexts()
                     return
                 }
 
@@ -3506,7 +3541,11 @@ public final class DesktopSession {
         // Queue drained cleanly: clear executing barrier so any partial `ink text1` line held behind
         // an earlier `.ink` command begins streaming immediately in strict FIFO order.
         replyState.executingCommandKind = nil
-        if !Task.isCancelled, epoch == turnEpoch, responseInFlight, !replyState.abortedBatchOnError {
+        if !Task.isCancelled,
+           epoch == turnEpoch,
+           responseInFlight,
+           !replyState.abortedBatchOnError,
+           !replyState.hasTerminatedByControlCommand {
             updatePartialLineStreamingPreview()
         }
     }
@@ -3741,24 +3780,131 @@ public final class DesktopSession {
     }
 
     private func shouldContinueAfterResponse() -> Bool {
-        if replyState.stoppedByControlCommand || replyState.hungUpByControlCommand {
+        Self.shouldContinueAfterResponse(
+            executedCommands: replyState.executedCommandEntries,
+            errorDiagnostics: replyState.errorDiagnostics,
+            visualReplyTexts: replyState.visualReplyTexts,
+            stoppedByControlCommand: replyState.stoppedByControlCommand,
+            hungUpByControlCommand: replyState.hungUpByControlCommand,
+            hasActiveTask: appSession.activeTask() != nil,
+            hasActiveInkTool: inkLayer.activeTool != nil
+        )
+    }
+
+    /// Pure continuation decision helper implementing the canonical post-response continuation contract:
+    /// 1. Explicit termination (`stop` / `hangup`) -> `false`.
+    /// 2. Error recovery (`!errorDiagnostics.isEmpty`) -> `true`.
+    /// 3. External OS action / observation (`observationRequiringCommands`) -> `true`.
+    /// 4. Pure prose reply (0 commands) -> `false`.
+    /// 5. `task.finish`: `true` if a next queued task is now active, else `false`.
+    /// 6. Non-terminal prep/state-setup (unclosed ink tools, `canvas` open/clear/focus/move/resize/rename,
+    ///    `annotations.clear`, `task.activate`, `task.dismiss`, `angle`, `confirm.cancel`) without `stop` -> `true`
+    ///    even when `proseLines` is non-empty; `canvas close`-only cleanup stays terminal (`false`).
+    /// 7. Terminal visual answer (`ink text1` or `label` / `platter + label`) with no trailing prep command -> `false`.
+    /// 8. Any remaining non-terminal drawing/canvas commands without `stop` -> `true`.
+    public nonisolated static func shouldContinueAfterResponse(
+        executedCommands: [SkydiveAppEvent.Command],
+        errorDiagnostics: [String],
+        visualReplyTexts: [String],
+        stoppedByControlCommand: Bool,
+        hungUpByControlCommand: Bool,
+        hasActiveTask: Bool,
+        hasActiveInkTool: Bool = false
+    ) -> Bool {
+        if stoppedByControlCommand || hungUpByControlCommand {
             return false
         }
-        if !replyState.errorDiagnostics.isEmpty {
+        if !errorDiagnostics.isEmpty {
             return true
         }
-        if replyState.executedCommands.contains(where: { Self.observationRequiringCommands.contains($0) }) {
+        if executedCommands.contains(where: { observationRequiringCommands.contains($0.kind) }) {
             return true
         }
-        if !replyState.visualReplyTexts.isEmpty {
+        if executedCommands.isEmpty {
             return false
         }
-        if !replyState.executedCommands.isEmpty
-            && replyState.proseLines.isEmpty
-            && !replyState.executedCommands.contains(.taskFinish) {
+        if executedCommands.contains(where: { $0.kind == .taskFinish }) {
+            return hasActiveTask
+        }
+        if hasActiveInkTool || hasUnclosedInkGesture(in: executedCommands) {
             return true
+        }
+        if executedCommands.allSatisfy({ $0.kind == .canvas && $0.canvasOperation == .close }) {
+            return false
+        }
+        if !visualReplyTexts.isEmpty {
+            let trailingCommands: ArraySlice<SkydiveAppEvent.Command>
+            if let lastVisualIdx = executedCommands.lastIndex(where: isTerminalVisualAnswerCommand) {
+                trailingCommands = executedCommands.dropFirst(lastVisualIdx + 1)
+            } else {
+                trailingCommands = executedCommands[...]
+            }
+            return trailingCommands.contains(where: isNonTerminalPrepCommand)
+        }
+        return true
+    }
+
+    private nonisolated static func isTerminalVisualAnswerCommand(_ command: SkydiveAppEvent.Command) -> Bool {
+        if command.kind == .label {
+            return !(command.text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        }
+        if command.kind == .ink, command.ink?.tool == .text1 {
+            return !(command.ink?.text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
         }
         return false
+    }
+
+    private nonisolated static func isNonTerminalPrepCommand(_ command: SkydiveAppEvent.Command) -> Bool {
+        switch command.kind {
+        case .canvas:
+            let op = command.canvasOperation ?? .open
+            switch op {
+            case .open, .clear, .focus, .move, .resize, .rename:
+                return true
+            case .close:
+                return false
+            }
+        case .annotationsClear, .taskActivate, .taskDismiss, .angle, .confirmCancel:
+            return true
+        case .ink:
+            guard let ink = command.ink else { return false }
+            switch ink.tool {
+            case .bg, .eraser, .selection:
+                return true
+            case .pen, .pen2, .pen3, .pen4, .pen5, .pen6, .pen7:
+                return ink.gesture == .down || ink.gesture == .hold || ink.gesture == .move
+            case .text1:
+                return false
+            }
+        default:
+            return false
+        }
+    }
+
+    private nonisolated static func hasUnclosedInkGesture(in commands: [SkydiveAppEvent.Command]) -> Bool {
+        var openTool: SkydiveAppEvent.Ink.Tool? = nil
+        for cmd in commands {
+            if cmd.kind == .annotationsClear && (cmd.placement?.canvasID?.isEmpty ?? true) {
+                openTool = nil
+                continue
+            }
+            guard cmd.kind == .ink, let ink = cmd.ink else { continue }
+            switch ink.gesture {
+            case .down, .hold:
+                openTool = ink.tool
+            case .move:
+                if ink.tool != .bg {
+                    openTool = ink.tool
+                }
+            case .up, .lift:
+                if openTool == ink.tool {
+                    openTool = nil
+                }
+            default:
+                break
+            }
+        }
+        return openTool != nil
     }
 
     private func sendContinuationTurn(epoch: UInt64) async {
@@ -4103,6 +4249,10 @@ public final class DesktopSession {
         let memoryUpdateNotices = consumePendingNotices
             ? consumeMemoryUpdateNotices()
             : peekMemoryUpdateNotices().notices
+        let activeCanvases = canvasWindows.listCanvases()
+        let activeCanvasesSummary: String? = activeCanvases.isEmpty
+            ? nil
+            : activeCanvases.map(DesktopCanvasWindows.formattedSummary(for:)).joined(separator: "; ")
 
         let turnState = SkydiveSystemPrompt.TurnState(
             dateString: dateFormatter.string(from: now),
@@ -4126,7 +4276,8 @@ public final class DesktopSession {
             multiDisplaySummary: multiDisplaySummary,
             inputSource: inputSource,
             interruptedActionsSummary: interruptedActionsSummary,
-            memoryUpdateNotices: memoryUpdateNotices
+            memoryUpdateNotices: memoryUpdateNotices,
+            activeCanvasesSummary: activeCanvasesSummary
         )
 
         var header = SkydiveSystemPrompt.buildTurnHeader(turnState)

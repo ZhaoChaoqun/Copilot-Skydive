@@ -95,6 +95,7 @@ public enum SkydiveSystemPrompt {
         public var inputSource: String?
         public let interruptedActionsSummary: String?
         public var memoryUpdateNotices: [String]
+        public let activeCanvasesSummary: String?
 
         public init(
             dateString: String,
@@ -118,7 +119,8 @@ public enum SkydiveSystemPrompt {
             multiDisplaySummary: String? = nil,
             inputSource: String? = nil,
             interruptedActionsSummary: String? = nil,
-            memoryUpdateNotices: [String] = []
+            memoryUpdateNotices: [String] = [],
+            activeCanvasesSummary: String? = nil
         ) {
             self.dateString = dateString
             self.timeString = timeString
@@ -142,6 +144,7 @@ public enum SkydiveSystemPrompt {
             self.inputSource = inputSource
             self.interruptedActionsSummary = interruptedActionsSummary
             self.memoryUpdateNotices = memoryUpdateNotices
+            self.activeCanvasesSummary = activeCanvasesSummary
         }
     }
 
@@ -383,6 +386,10 @@ public enum SkydiveSystemPrompt {
 
         if !state.confirmedCommands.isEmpty {
             lines.append("Confirmed commands: \(state.confirmedCommands.joined(separator: "; "))")
+        }
+
+        if let canvases = state.activeCanvasesSummary, !canvases.isEmpty {
+            lines.append("Active canvases (hidden from screenshot; draw inside bounds): \(canvases)")
         }
 
         if state.dismissedAnnotationNotice {

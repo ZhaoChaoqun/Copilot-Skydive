@@ -554,6 +554,15 @@ public final class DesktopDrawingOverlay: @unchecked Sendable {
         }
     }
 
+    public func clearAllCanvases() {
+        lock.withLock {
+            nodesByTarget = nodesByTarget.filter { target, _ in
+                if case .canvas = target { return false }
+                return true
+            }
+        }
+    }
+
     public func obstacles(for target: Target = .desktop) -> [AnnotationObstacle] {
         allDrawings(for: target).map { AnnotationObstacle(id: $0.id, rect: $0.boundingRect) }
     }
