@@ -887,11 +887,14 @@ public final class QAAudioFixtureBridge: @unchecked Sendable {
         public let playbackID: String
         public let startMonoNs: UInt64
         public let endMonoNs: UInt64
-        public let durationMs: Double
+        public let mediaDurationMs: Double
+        public let deliveryDurationMs: Double
         public let framesSent: Int
         public let deliveredFrames: Int
         public let lateFrames: Int
         public let droppedFrames: Int
+
+        public var durationMs: Double { mediaDurationMs }
     }
 
     private final class QueuedPlayback: @unchecked Sendable {
@@ -1133,7 +1136,6 @@ public final class QAAudioFixtureBridge: @unchecked Sendable {
 
         while true {
             let nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
-            var isLateTick = false
             if nowNs < nextDeadlineNs {
                 let sleepNs = nextDeadlineNs - nowNs
                 var ts = timespec(
@@ -1141,17 +1143,15 @@ public final class QAAudioFixtureBridge: @unchecked Sendable {
                     tv_nsec: Int(sleepNs % 1_000_000_000)
                 )
                 nanosleep(&ts, nil)
-            } else {
-                let overrunNs = nowNs - nextDeadlineNs
-                if overrunNs > lateToleranceNs {
-                    isLateTick = true
-                }
-                if overrunNs > intervalNs * 5 {
-                    nextDeadlineNs = nowNs
-                }
             }
 
+            // Measure actual post-sleep wakeup time against deadline so late OS wakeups accurately count as lateFrames.
             let tickMonoNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+            let overrunNs = tickMonoNs > nextDeadlineNs ? (tickMonoNs - nextDeadlineNs) : 0
+            let isLateTick = overrunNs > lateToleranceNs
+            if overrunNs > intervalNs * 5 {
+                nextDeadlineNs = tickMonoNs
+            }
 
             stateLock.lock()
             guard feederActive && !isStopping else {
@@ -1228,12 +1228,14 @@ public final class QAAudioFixtureBridge: @unchecked Sendable {
                 }
                 if isLastFrameOfPlayback {
                     let endMonoNs = max(postDeliveryMonoNs, playback.startMonoNs + 1)
-                    let durationMs = Double(endMonoNs - playback.startMonoNs) / 1_000_000.0
+                    let mediaDurationMs = Double(playback.frames.count) * 40.0
+                    let deliveryDurationMs = (Double(endMonoNs - playback.startMonoNs) / 1_000_000.0 * 100.0).rounded() / 100.0
                     playback.receipt = PlaybackReceipt(
                         playbackID: playback.playbackID,
                         startMonoNs: playback.startMonoNs,
                         endMonoNs: endMonoNs,
-                        durationMs: (durationMs * 100.0).rounded() / 100.0,
+                        mediaDurationMs: mediaDurationMs,
+                        deliveryDurationMs: deliveryDurationMs,
                         framesSent: playback.frames.count,
                         deliveredFrames: playback.deliveredFrames,
                         lateFrames: playback.lateFrames,
@@ -1539,7 +1541,9 @@ public final class QAAudioFixtureBridge: @unchecked Sendable {
             "playback_id": receipt.playbackID,
             "start_mono_ns": receipt.startMonoNs,
             "end_mono_ns": receipt.endMonoNs,
-            "duration_ms": receipt.durationMs,
+            "duration_ms": receipt.mediaDurationMs,
+            "media_duration_ms": receipt.mediaDurationMs,
+            "delivery_duration_ms": receipt.deliveryDurationMs,
             "frames_sent": receipt.framesSent,
             "delivered_frames": receipt.deliveredFrames,
             "late_frames": receipt.lateFrames,

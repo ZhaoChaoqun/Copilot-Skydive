@@ -553,7 +553,12 @@ final class QAAudioFixtureBridgeTests: XCTestCase {
         XCTAssertEqual(play["playback_id"] as? String, "pb-ok-1")
         let framesSent = try XCTUnwrap(play["frames_sent"] as? NSNumber).intValue
         let deliveredFrames = try XCTUnwrap(play["delivered_frames"] as? NSNumber).intValue
+        let mediaDurationMs = try XCTUnwrap(play["media_duration_ms"] as? NSNumber).doubleValue
+        let deliveryDurationMs = try XCTUnwrap(play["delivery_duration_ms"] as? NSNumber).doubleValue
         XCTAssertEqual(deliveredFrames, framesSent)
+        XCTAssertEqual(mediaDurationMs, Double(framesSent) * 40.0, accuracy: 0.01)
+        XCTAssertEqual((play["duration_ms"] as? NSNumber)?.doubleValue ?? 0, mediaDurationMs, accuracy: 0.01)
+        XCTAssertGreaterThan(deliveryDurationMs, 0.0)
         XCTAssertEqual((play["dropped_frames"] as? NSNumber)?.intValue, 0)
         XCTAssertNotNil(play["late_frames"])
 

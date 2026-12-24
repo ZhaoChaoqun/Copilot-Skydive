@@ -277,8 +277,8 @@ class TestQARunnerTriggers(unittest.TestCase):
                 def send(self, payload: Dict[str, Any], timeout_sec: Optional[float] = None) -> Dict[str, Any]:
                     resp = super().send(payload, timeout_sec=timeout_sec)
                     if payload.get("cmd") == "play_wav":
-                        # Turn 1 ended naturally at 900_000_000 BEFORE start_mono_ns=1_000_000_000!
-                        _append_event(log_pcm, {"sid": "b3", "name": "turn.end", "turn": 1, "status": "completed", "interrupted": False, "mono_ns": 900_000_000})
+                        # Turn 1 ended (even via interrupted/error) at 900_000_000 BEFORE start_mono_ns=1_000_000_000!
+                        _append_event(log_pcm, {"sid": "b3", "name": "turn.end", "turn": 1, "status": "interrupted", "interrupted": True, "mono_ns": 900_000_000})
                     return resp
 
             orch_pcm = ScenarioOrchestrator(
@@ -903,6 +903,41 @@ class TestL1Auditor(unittest.TestCase):
         bundle["ui_snapshots"][-1]["shapeCountsByKind"] = {"pen": 5, "circle": 1}
         report_coexist = L1Auditor().audit_bundle(**bundle)
         self.assertEqual(report_coexist.verdict, "PASS")
+
+    def test_l1_03_independent_vad_asr_l1_08_ttft_dedup_and_interrupted_turn_pruning(self) -> None:
+        # 1) L1-03: VAD present WITHOUT ASR model evidence -> MUST be INCONCLUSIVE (never PASS!)
+        no_asr = self._make_clean_bundle()
+        no_asr["events"] = [
+            {"name": "vad.utterance_metrics", "detector": "silero_vad_coreml", "smart_turn_prob": 0.92, "mono_ns": 1_300_000_000},
+            {"name": "turn.start", "turn": 1, "source": "voice", "mono_ns": 1_400_000_000},
+            {"name": "turn.ttf_acknowledge", "turn": 1, "ms_since_speech_stop": 120.0, "mono_ns": 1_520_000_000},
+            {"name": "tool.call", "turn": 1, "tool": "ink", "ok": True, "mono_ns": 1_800_000_000},
+            {"name": "turn.end", "turn": 1, "status": "completed", "interrupted": False, "mono_ns": 2_000_000_000},
+        ]
+        rep_no_asr = L1Auditor().audit_bundle(**no_asr)
+        self.assertEqual(rep_no_asr.verdict, "INCONCLUSIVE")
+        self.assertIn("L1-03", rep_no_asr.inconclusive_rule_ids())
+
+        # 2) L1-08: protocol.ab_timing(first_token) + assistant.first_token for same turn deduplicate to 1 sample;
+        #    interrupted turn ending with >=6 images does NOT fail turn-end compaction check!
+        dedup_bundle = self._make_clean_bundle()
+        dedup_bundle["events"] = [
+            {"name": "transcription.connected", "vad": "silero_vad+smart_turn", "model": "mai-transcribe-2-streaming", "mono_ns": 100},
+            {"name": "turn.start", "turn": 1, "source": "voice", "mono_ns": 1_000_000_000},
+            {"name": "turn.ttf_acknowledge", "turn": 1, "ms_since_speech_stop": 150.0, "mono_ns": 1_150_000_000},
+            {"name": "protocol.ab_timing", "turn": 1, "stage": "first_token", "first_token_ms": 600.0, "mono_ns": 1_600_000_000},
+            {"name": "assistant.first_token", "turn": 1, "preview": "ok", "mono_ns": 1_650_000_000},
+            {"name": "terra.usage", "turn": 1, "active_image_count": 8, "mono_ns": 1_700_000_000},
+            {"name": "turn.end", "turn": 1, "status": "interrupted", "interrupted": True, "mono_ns": 1_800_000_000},
+            {"name": "turn.start", "turn": 2, "source": "voice", "mono_ns": 2_000_000_000},
+            {"name": "terra.usage", "turn": 2, "active_image_count": 8, "mono_ns": 2_100_000_000},
+            {"name": "tool.call", "turn": 2, "tool": "ink", "ok": True, "mono_ns": 2_200_000_000},
+            {"name": "turn.end", "turn": 2, "status": "completed", "interrupted": False, "mono_ns": 2_300_000_000},
+        ]
+        rep_dedup = L1Auditor().audit_bundle(**dedup_bundle)
+        self.assertEqual(rep_dedup.verdict, "PASS", rep_dedup.to_dict())
+        self.assertEqual(rep_dedup.metrics.get("ttft_sample_count"), 1)
+        self.assertEqual(rep_dedup.metrics.get("ttft_p50_ms"), 600.0)
 
 
 if __name__ == "__main__":

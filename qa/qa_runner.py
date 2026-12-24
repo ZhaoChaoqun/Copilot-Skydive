@@ -369,6 +369,7 @@ class ScenarioOrchestrator:
         newly = self.tailer.poll()
         if self.tailer.truncation_generation != self._last_truncation_generation:
             self.cursor_idx = 0
+            self._last_barge_in_turn = None
             self._last_truncation_generation = self.tailer.truncation_generation
         return newly
 
@@ -447,6 +448,7 @@ class ScenarioOrchestrator:
             if self._last_truncation_generation != seen_trunc_gen:
                 seen_trunc_gen = self._last_truncation_generation
                 scan_idx = self.cursor_idx
+                matched_count = 0
             while scan_idx < len(self.tailer.events):
                 ev = self.tailer.events[scan_idx]
                 scan_idx += 1
@@ -480,6 +482,8 @@ class ScenarioOrchestrator:
             if self._last_truncation_generation != seen_trunc_gen:
                 seen_trunc_gen = self._last_truncation_generation
                 scan_idx = self.cursor_idx
+                last_turn_end_ev = None
+                quiet_started_at = None
             while scan_idx < len(self.tailer.events):
                 ev = self.tailer.events[scan_idx]
                 scan_idx += 1
@@ -545,6 +549,11 @@ class ScenarioOrchestrator:
             if self._last_truncation_generation != seen_trunc_gen:
                 seen_trunc_gen = self._last_truncation_generation
                 scan_idx = self.cursor_idx
+                per_turn_counts.clear()
+                target_ev = None
+                target_turn = None
+                offset_end = None
+                active_turn = None
             while scan_idx < len(self.tailer.events):
                 ev = self.tailer.events[scan_idx]
                 scan_idx += 1
@@ -695,7 +704,8 @@ class ScenarioOrchestrator:
         self._poll_and_sync()
 
     def _verify_barge_in_open_at_first_pcm(self, target_turn: Any, start_mono_ns: int) -> Optional[Dict[str, Any]]:
-        """Check whether `target_turn` had already completed naturally at or before `start_mono_ns`."""
+        """Check whether `target_turn` had already reached ANY terminal status
+        (`completed`, `interrupted`, or `error`) at or before `start_mono_ns`."""
         self._poll_and_sync()
         if target_turn is None or start_mono_ns <= 0:
             return None
@@ -703,8 +713,6 @@ class ScenarioOrchestrator:
             if ev.get("name") != "turn.end":
                 continue
             if ev.get("turn") != target_turn:
-                continue
-            if ev.get("interrupted") is True:
                 continue
             ev_mono = ev.get("mono_ns")
             if isinstance(ev_mono, (int, float)) and int(ev_mono) > 0 and int(ev_mono) <= start_mono_ns:
@@ -747,6 +755,8 @@ class ScenarioOrchestrator:
                     "start_mono_ns": resp.get("start_mono_ns", 0),
                     "end_mono_ns": resp.get("end_mono_ns", 0),
                     "duration_ms": resp.get("duration_ms", 0.0),
+                    "media_duration_ms": resp.get("media_duration_ms", resp.get("duration_ms", 0.0)),
+                    "delivery_duration_ms": resp.get("delivery_duration_ms", resp.get("duration_ms", 0.0)),
                     "frames_sent": resp.get("frames_sent", 0),
                     "delivered_frames": resp.get("delivered_frames", resp.get("frames_sent", 0)),
                     "late_frames": resp.get("late_frames", 0),

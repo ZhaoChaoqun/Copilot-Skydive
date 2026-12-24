@@ -566,6 +566,7 @@ class L1Auditor:
         findings: List[AuditFinding] = []
         observed_vads: List[str] = []
         observed_detectors: List[str] = []
+        observed_smart_turn = False
         observed_asrs: List[str] = []
         seen_commits: Dict[str, int] = {}
         duplicate_commits: List[str] = []
@@ -577,6 +578,8 @@ class L1Auditor:
                 vad_val = ev.get("vad") or ev.get("vad_mode") or ev.get("active_vad")
                 if isinstance(vad_val, str) and vad_val:
                     observed_vads.append(vad_val)
+                    if "smart_turn" in vad_val:
+                        observed_smart_turn = True
                 asr_val = ev.get("model") or ev.get("asr_model") or ev.get("transcription_model") or ev.get("active_asr")
                 if isinstance(asr_val, str) and asr_val:
                     observed_asrs.append(asr_val)
@@ -585,16 +588,22 @@ class L1Auditor:
                     val = ev.get(key)
                     if isinstance(val, str) and val:
                         observed_vads.append(val)
+                        if "smart_turn" in val:
+                            observed_smart_turn = True
                 for key in ("asr_model", "transcription_model", "active_asr"):
                     val = ev.get(key)
                     if isinstance(val, str) and val:
                         observed_asrs.append(val)
 
-            # Real Swift `vad.utterance_metrics` emits `detector: "silero_vad_coreml"`.
+            # Real Swift `vad.utterance_metrics` emits `detector: "silero_vad_coreml"` and optional `smart_turn_prob`.
             if name == "vad.utterance_metrics":
                 det = ev.get("detector")
                 if isinstance(det, str) and det:
                     observed_detectors.append(det)
+                if ev.get("smart_turn_prob") is not None:
+                    observed_smart_turn = True
+            elif name == "smart_turn.probe":
+                observed_smart_turn = True
 
             if name in ("audio.commit", "vad.utterance_metrics", "user.input"):
                 utt_id = ev.get("utterance_id")
@@ -606,16 +615,31 @@ class L1Auditor:
             if ev.get("duplicate_commit") is True:
                 duplicate_commits.append(str(ev.get("utterance_id") or "duplicate"))
 
+        has_vad_smart_turn = (
+            any(v == "silero_vad+smart_turn" for v in observed_vads)
+            or (any(d == "silero_vad_coreml" for d in observed_detectors) and observed_smart_turn)
+        )
         all_vad_tags = observed_vads + observed_detectors
-        if all_vad_tags and not any(v in ACCEPTED_VAD_TAGS for v in all_vad_tags):
+        if observed_vads and not any(v == "silero_vad+smart_turn" for v in observed_vads):
             findings.append(
                 AuditFinding(
                     rule_id="L1-03",
                     component="audio_vad",
                     severity="P0",
                     error_category="vad_mismatch",
-                    symptom=f"Active VAD mismatch: expected silero_vad+smart_turn or silero_vad_coreml, saw {sorted(set(all_vad_tags))}",
-                    details={"observed_vads": sorted(set(all_vad_tags))},
+                    symptom=f"Active VAD mismatch: expected silero_vad+smart_turn, saw {sorted(set(observed_vads))}",
+                    details={"observed_vads": sorted(set(observed_vads))},
+                )
+            )
+        elif observed_detectors and not any(d == "silero_vad_coreml" for d in observed_detectors):
+            findings.append(
+                AuditFinding(
+                    rule_id="L1-03",
+                    component="audio_vad",
+                    severity="P0",
+                    error_category="vad_mismatch",
+                    symptom=f"VAD detector mismatch: expected silero_vad_coreml, saw {sorted(set(observed_detectors))}",
+                    details={"observed_detectors": sorted(set(observed_detectors))},
                 )
             )
         if observed_asrs and not any(a in ACCEPTED_ASR_MODELS for a in observed_asrs):
@@ -682,16 +706,27 @@ class L1Auditor:
         if findings:
             return RuleResult("L1-03", "Audio & VAD Pipeline Authenticity", "FAIL", findings)
 
-        # Never silently PASS when WAV fixtures played yet no VAD/ASR pipeline telemetry was recorded.
-        if played_wav and not all_vad_tags and not observed_asrs:
-            inconclusive = AuditFinding(
-                rule_id="L1-03",
-                component="audio_vad",
-                severity="P1",
-                error_category="missing_vad_asr_evidence",
-                symptom="Missing transcription.connected / vad.utterance_metrics evidence for played WAV fixture",
-            )
-            return RuleResult("L1-03", "Audio & VAD Pipeline Authenticity", "INCONCLUSIVE", [inconclusive])
+        # Independently verify BOTH VAD+Smart-Turn AND ASR mandatory evidence when WAV fixtures ran.
+        if played_wav:
+            missing_parts: List[str] = []
+            if not has_vad_smart_turn:
+                missing_parts.append("vad+smart_turn")
+            if not observed_asrs:
+                missing_parts.append("asr_model")
+            if missing_parts:
+                inconclusive = AuditFinding(
+                    rule_id="L1-03",
+                    component="audio_vad",
+                    severity="P1",
+                    error_category="missing_vad_or_asr_evidence",
+                    symptom=f"Missing mandatory audio pipeline evidence ({', '.join(missing_parts)}) for played WAV fixture",
+                    details={
+                        "missing": missing_parts,
+                        "observed_vads": sorted(set(all_vad_tags)),
+                        "observed_asrs": sorted(set(observed_asrs)),
+                    },
+                )
+                return RuleResult("L1-03", "Audio & VAD Pipeline Authenticity", "INCONCLUSIVE", [inconclusive])
 
         return RuleResult("L1-03", "Audio & VAD Pipeline Authenticity", "PASS", [])
 
@@ -1094,6 +1129,10 @@ class L1Auditor:
         turn_end_prune_events: List[Dict[str, Any]] = []
         turn_order: List[Any] = []
         pruned_after_turn: set = set()
+        normally_completed_turns: set = set()
+        # Deduplicate TTFT per response key (preferring protocol.ab_timing over fallback assistant.first_token).
+        ttft_by_response: Dict[Any, Tuple[int, float]] = {}
+        anonymous_ttft_seq = 0
 
         for ev in events:
             name = str(ev.get("name") or "")
@@ -1104,6 +1143,10 @@ class L1Auditor:
                     turn_order.append(turn)
                 if isinstance(ev.get("mono_ns"), (int, float)) and int(ev["mono_ns"]) > 0:
                     turn_start_mono_by_turn[turn] = int(ev["mono_ns"])
+
+            elif name == "turn.end":
+                if turn is not None and ev.get("status") == "completed" and not bool(ev.get("interrupted", False)):
+                    normally_completed_turns.add(turn)
 
             elif name == "turn.ttf_acknowledge":
                 # Real Swift fields: `ms_since_speech_stop` (preferred for voice) and `ms_since_turn_start`.
@@ -1118,12 +1161,22 @@ class L1Auditor:
             elif name == "protocol.ab_timing" and ev.get("stage") == "first_token":
                 v = ev.get("first_token_ms")
                 if isinstance(v, (int, float)):
-                    ttft_ms_values.append(float(v))
+                    resp_key = (turn, ev.get("response_id")) if turn is not None else ("anon", anonymous_ttft_seq)
+                    if turn is None:
+                        anonymous_ttft_seq += 1
+                    # Priority 2 = explicit protocol.ab_timing (supersedes priority 1 fallback)
+                    prev = ttft_by_response.get(resp_key)
+                    if prev is None or prev[0] < 2:
+                        ttft_by_response[resp_key] = (2, float(v))
 
             elif name == "assistant.first_token":
+                resp_key = (turn, ev.get("response_id")) if turn is not None else ("anon", anonymous_ttft_seq)
+                if turn is None:
+                    anonymous_ttft_seq += 1
                 v = ev.get("ttft_ms") or ev.get("latency_ms")
+                measured: Optional[float] = None
                 if isinstance(v, (int, float)):
-                    ttft_ms_values.append(float(v))
+                    measured = float(v)
                 elif isinstance(ev.get("mono_ns"), (int, float)) and int(ev["mono_ns"]) > 0:
                     ev_mono = int(ev["mono_ns"])
                     prior_cues = [m for m in cue_end_monos if m <= ev_mono]
@@ -1131,7 +1184,9 @@ class L1Auditor:
                     if anchor and ev_mono >= anchor:
                         delta_ms = (ev_mono - anchor) / 1_000_000.0
                         if delta_ms < 60_000.0:
-                            ttft_ms_values.append(delta_ms)
+                            measured = delta_ms
+                if measured is not None and resp_key not in ttft_by_response:
+                    ttft_by_response[resp_key] = (1, measured)
 
             elif name == "terra.usage":
                 img_count = ev.get("active_image_count")
@@ -1148,6 +1203,8 @@ class L1Auditor:
                     turn_end_prune_events.append(ev)
                     if turn is not None:
                         pruned_after_turn.add(turn)
+
+        ttft_ms_values.extend(val for _, val in ttft_by_response.values())
 
         for sample in cue_log.get("latency_samples") or []:
             if isinstance(sample.get("t_ack_ms"), (int, float)):
@@ -1175,6 +1232,7 @@ class L1Auditor:
             p95 = _percentile(ttft_ms_values, 95.0)
             metrics["ttft_p50_ms"] = round(p50, 1)
             metrics["ttft_p95_ms"] = round(p95, 1)
+            metrics["ttft_sample_count"] = len(ttft_ms_values)
             if p50 >= 2500.0:
                 findings.append(
                     AuditFinding(
@@ -1241,9 +1299,12 @@ class L1Auditor:
                     )
                 )
 
+        # Require post-turn >=6->2 compaction ONLY after normally completed turns (not interrupted/error turns).
         for i in range(len(turn_order) - 1):
             t_prev = turn_order[i]
             t_next = turn_order[i + 1]
+            if t_prev not in normally_completed_turns:
+                continue
             prev_last = last_usage_by_turn.get(t_prev, 0)
             next_first = first_usage_by_turn.get(t_next)
             if prev_last >= 6 and t_prev not in pruned_after_turn and isinstance(next_first, int) and next_first > 3:
