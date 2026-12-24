@@ -1,0 +1,743 @@
+import Foundation
+import XCTest
+@testable import CopilotSkydive
+
+// MARK: - Deterministic Test Doubles
+
+private final class SteppedMockClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var current: TimeInterval
+
+    init(start: TimeInterval = 100.0) {
+        self.current = start
+    }
+
+    var now: TimeInterval {
+        lock.withLock { current }
+    }
+
+    func advance(ms: Double) {
+        lock.withLock { current += ms / 1000.0 }
+    }
+}
+
+private final class SteppedSequencePredictor: AcousticTurnPredictor, @unchecked Sendable {
+    private let lock = NSLock()
+    private var responses: [Double?]
+    private let fallback: Double?
+    private let inferenceMs: Double
+    private(set) var callCount = 0
+
+    init(responses: [Double?], fallback: Double? = nil, inferenceMs: Double = 8.0) {
+        self.responses = responses
+        self.fallback = fallback
+        self.inferenceMs = inferenceMs
+    }
+
+    func predictEndOfTurn(pcm24kMono: [Int16]) -> Double? {
+        predictEndOfTurnWithTiming(pcm24kMono: pcm24kMono)?.probability
+    }
+
+    func predictEndOfTurnWithTiming(pcm24kMono: [Int16]) -> AcousticTurnPrediction? {
+        lock.lock()
+        defer { lock.unlock() }
+        callCount += 1
+        let prob = responses.isEmpty ? fallback : responses.removeFirst()
+        guard let prob else { return nil }
+        return AcousticTurnPrediction(probability: prob, inferenceMs: inferenceMs)
+    }
+}
+
+private final class SteppedStubSpeechDetector: SpeechActivityDetector, @unchecked Sendable {
+    let name = "stub_silero_vad"
+    private let lock = NSLock()
+    private var probabilities: [Float?]
+
+    init(probabilities: [Float?]) {
+        self.probabilities = probabilities
+    }
+
+    func evaluate(
+        pcm24kMono: Data,
+        startThreshold: Float,
+        stopThreshold: Float,
+        isCurrentlySpeaking: Bool
+    ) -> SpeechActivityEvaluation? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !probabilities.isEmpty else {
+            return SpeechActivityEvaluation(probability: 0.0, isSpeech: false, inferenceMs: 0.2, detectorName: name)
+        }
+        guard let prob = probabilities.removeFirst() else { return nil }
+        let threshold = isCurrentlySpeaking ? stopThreshold : startThreshold
+        return SpeechActivityEvaluation(probability: prob, isSpeech: prob >= threshold, inferenceMs: 0.2, detectorName: name)
+    }
+
+    func reset() {}
+}
+
+private final class SteppedOutboundAndEventBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var payloads: [String] = []
+    private var recordedEvents: [AzureTranscriptionEvent] = []
+
+    func recordOutbound(_ raw: String) {
+        lock.withLock { payloads.append(raw) }
+    }
+
+    func recordEvent(_ event: AzureTranscriptionEvent) {
+        lock.withLock { recordedEvents.append(event) }
+    }
+
+    var outboundTypes: [String] {
+        lock.withLock {
+            payloads.compactMap { raw in
+                guard let data = raw.data(using: .utf8),
+                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let type = obj["type"] as? String else {
+                    return nil
+                }
+                return type
+            }
+        }
+    }
+
+    var events: [AzureTranscriptionEvent] {
+        lock.withLock { recordedEvents }
+    }
+}
+
+// MARK: - SteppedSmartTurnAndPartialShadowTests
+
+final class SteppedSmartTurnAndPartialShadowTests: XCTestCase {
+
+    // MARK: - Audio & Telemetry Helpers
+
+    /// Generates a deterministic 24 kHz mono PCM16 sine wave calibrated to `targetRMS` (`peak = rms * sqrt(2)`).
+    private func makeSinePCM16(durationMs: Int, sampleRate: Int = 24_000, targetRMS: Double) -> Data {
+        let sampleCount = (sampleRate * durationMs) / 1000
+        let peakAmplitude = min(1.0, max(0.0, targetRMS * sqrt(2.0)))
+        var data = Data(capacity: sampleCount * 2)
+        for i in 0..<sampleCount {
+            let phase = 2.0 * Double.pi * 300.0 * Double(i) / Double(sampleRate)
+            let value = peakAmplitude * sin(phase)
+            let sample = Int16(clamping: Int((value * 32768.0).rounded()))
+            var le = sample.littleEndian
+            withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+        }
+        return data
+    }
+
+    private func readTelemetryRecords(in directory: URL) throws -> [[String: Any]] {
+        let files = try FileManager.default.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: nil
+        ).filter { $0.pathExtension == "jsonl" }
+        var records: [[String: Any]] = []
+        for file in files {
+            let content = try String(contentsOf: file, encoding: .utf8)
+            for line in content.split(separator: "\n") where !line.isEmpty {
+                if let data = line.data(using: .utf8),
+                   let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                    records.append(obj)
+                }
+            }
+        }
+        return records
+    }
+
+    // MARK: - 1. Stepped Smart-Turn Early Endpointing (220ms vs Standard >= 360ms)
+
+    func testSteppedSmartTurnCommitsEarlyAtExact220msOnlyWhenProbMeets092() {
+        let predictor = SteppedSequencePredictor(responses: [0.92], inferenceMs: 7.5)
+        let cfg = HybridVoiceActivityDetector.Configuration(
+            sampleRate: 24_000,
+            speechStartThreshold: 0.02,
+            speechStopThreshold: 0.01,
+            silenceDurationMs: 600,
+            minSpeechMs: 120,
+            preRollChunks: 1,
+            minOnsetFrames: 2,
+            smartTurnProbeSilenceMs: 360,
+            smartTurnRecheckIntervalMs: 150,
+            smartTurnThreshold: 0.50,
+            smartTurnMaxSilenceMs: 1200,
+            minUtterancePeakRMS: 0.015,
+            earlySmartTurnMinSilenceMs: 220,
+            earlySmartTurnThreshold: 0.92
+        )
+        let vad = HybridVoiceActivityDetector(configuration: cfg, predictor: predictor)
+
+        let speech = makeSinePCM16(durationMs: 20, targetRMS: 0.06)
+        let floor = makeSinePCM16(durationMs: 20, targetRMS: 0.002)
+
+        // 160 ms of near-field speech (8 x 20 ms >= 120 ms minSpeechMs)
+        for _ in 0..<8 { _ = vad.process(speech) }
+        XCTAssertTrue(vad.isSpeaking)
+
+        // 20..200 ms (10 x 20 ms) trailing silence -> no early probe yet
+        for step in 1...10 {
+            let d = vad.process(floor)
+            XCTAssertFalse(d.shouldCommit, "Must not commit at \(step * 20) ms")
+            XCTAssertNil(d.smartTurnProbe)
+        }
+        XCTAssertEqual(predictor.callCount, 0)
+
+        // 220 ms (11th 20 ms frame) -> early probe runs and commits because prob 0.92 >= 0.92!
+        let commit = vad.process(floor)
+        XCTAssertEqual(predictor.callCount, 1)
+        XCTAssertTrue(commit.didEndSpeech)
+        XCTAssertTrue(commit.shouldCommit)
+        XCTAssertEqual(commit.smartTurnProbe?.decision, "commit")
+        XCTAssertEqual(commit.smartTurnProbe?.earlySteppedCommit, true)
+        XCTAssertEqual(commit.smartTurnProbe?.trailingSilenceMs ?? -1, 220.0, accuracy: 0.1)
+        XCTAssertEqual(commit.smartTurnProbe?.probability ?? -1, 0.92, accuracy: 1e-6)
+        XCTAssertEqual(commit.endpointLatencyMs ?? -1, 227.5, accuracy: 0.1)
+    }
+
+    func testSteppedSmartTurnDoesNotCommitAt220To320msWhenProbIs080AndCommitsAtStandard360ms() {
+        // 0.80 is above standard threshold (0.50) but strictly below early threshold (0.92).
+        let predictor = SteppedSequencePredictor(responses: [0.80, 0.80], inferenceMs: 6.0)
+        let cfg = HybridVoiceActivityDetector.Configuration(
+            sampleRate: 24_000,
+            speechStartThreshold: 0.02,
+            speechStopThreshold: 0.01,
+            silenceDurationMs: 600,
+            minSpeechMs: 120,
+            preRollChunks: 1,
+            minOnsetFrames: 2,
+            smartTurnProbeSilenceMs: 360,
+            smartTurnRecheckIntervalMs: 150,
+            smartTurnThreshold: 0.50,
+            smartTurnMaxSilenceMs: 1200,
+            minUtterancePeakRMS: 0.015,
+            earlySmartTurnMinSilenceMs: 220,
+            earlySmartTurnThreshold: 0.92
+        )
+        let vad = HybridVoiceActivityDetector(configuration: cfg, predictor: predictor)
+
+        let speech = makeSinePCM16(durationMs: 20, targetRMS: 0.06)
+        let floor = makeSinePCM16(durationMs: 20, targetRMS: 0.002)
+
+        for _ in 0..<8 { _ = vad.process(speech) } // 160 ms speech
+
+        // 20..340 ms (17 x 20 ms) -> early probe at 220 ms holds, never commits across 220..340 ms!
+        var sawEarlyHoldAt220 = false
+        for step in 1...17 {
+            let ms = step * 20
+            let d = vad.process(floor)
+            XCTAssertFalse(d.shouldCommit, "prob=0.80 must NOT commit early at \(ms) ms")
+            if ms == 220 {
+                sawEarlyHoldAt220 = (d.smartTurnProbe?.decision == "hold" && d.smartTurnProbe?.earlySteppedCommit == false)
+            }
+        }
+        XCTAssertTrue(sawEarlyHoldAt220, "Early probe at 220 ms should hold with earlySteppedCommit == false")
+        XCTAssertEqual(predictor.callCount, 1)
+
+        // 360 ms (18th 20 ms frame) -> standard Smart-Turn probe commits at 0.50 threshold with earlySteppedCommit == false!
+        let standardCommit = vad.process(floor)
+        XCTAssertEqual(predictor.callCount, 2)
+        XCTAssertTrue(standardCommit.shouldCommit)
+        XCTAssertEqual(standardCommit.smartTurnProbe?.decision, "commit")
+        XCTAssertEqual(standardCommit.smartTurnProbe?.earlySteppedCommit, false)
+        XCTAssertEqual(standardCommit.smartTurnProbe?.trailingSilenceMs ?? -1, 360.0, accuracy: 0.1)
+    }
+
+    func testDefault40msProductionCadenceCommitsEarlyAt240msOnHighConfidenceAndPreserves360msStandardFallback() {
+        let speech = makeSinePCM16(durationMs: 40, targetRMS: 0.06)
+        let floor = makeSinePCM16(durationMs: 40, targetRMS: 0.002)
+
+        // Case A: prob = 0.95 >= 0.92 commits early at 240 ms (6 x 40 ms) under default config.
+        let fastPredictor = SteppedSequencePredictor(responses: [0.95], inferenceMs: 9.0)
+        let fastVAD = HybridVoiceActivityDetector(configuration: .default, predictor: fastPredictor)
+        for _ in 0..<4 { _ = fastVAD.process(speech) } // 160 ms speech
+        for _ in 0..<5 { XCTAssertFalse(fastVAD.process(floor).shouldCommit) } // 200 ms
+        let earlyDecision = fastVAD.process(floor) // 240 ms
+        XCTAssertTrue(earlyDecision.shouldCommit)
+        XCTAssertEqual(earlyDecision.smartTurnProbe?.earlySteppedCommit, true)
+        XCTAssertEqual(earlyDecision.smartTurnProbe?.trailingSilenceMs ?? -1, 240.0, accuracy: 0.1)
+
+        // Case B: prob = 0.80 holds at 240 ms, does not commit at 280/320 ms, commits at 360 ms (9 x 40 ms) with standard threshold.
+        let standardPredictor = SteppedSequencePredictor(responses: [0.80, 0.80], inferenceMs: 9.0)
+        let standardVAD = HybridVoiceActivityDetector(configuration: .default, predictor: standardPredictor)
+        for _ in 0..<4 { _ = standardVAD.process(speech) }
+        for step in 1...8 {
+            let d = standardVAD.process(floor)
+            XCTAssertFalse(d.shouldCommit, "prob=0.80 must not commit at \(step * 40) ms")
+        }
+        let standardDecision = standardVAD.process(floor) // 360 ms
+        XCTAssertTrue(standardDecision.shouldCommit)
+        XCTAssertEqual(standardDecision.smartTurnProbe?.earlySteppedCommit, false)
+        XCTAssertEqual(standardDecision.smartTurnProbe?.trailingSilenceMs ?? -1, 360.0, accuracy: 0.1)
+
+        // Case C: Hesitant mid-sentence pause (0.25 at 240 ms, 0.30 at 360 ms, 0.72 at 520 ms) is NOT prematurely cut.
+        let hesitantPredictor = SteppedSequencePredictor(responses: [0.25, 0.30, 0.72], inferenceMs: 9.0)
+        let hesitantVAD = HybridVoiceActivityDetector(configuration: .default, predictor: hesitantPredictor)
+        for _ in 0..<4 { _ = hesitantVAD.process(speech) }
+        var hesitantCommitMs: Double?
+        for step in 1...15 {
+            let d = hesitantVAD.process(floor)
+            if d.shouldCommit {
+                hesitantCommitMs = Double(step * 40)
+                XCTAssertEqual(d.smartTurnProbe?.earlySteppedCommit, false)
+                break
+            }
+        }
+        XCTAssertEqual(hesitantCommitMs, 520.0)
+    }
+
+    func testSteppedEarlyProbeRespectsNearFieldRMSFloorMinSpeechAndActiveTurnBargeInGuard() {
+        // 1. Far-field speech (linear RMS = 0.012, above Mac mic floor 0.002 & neural onset floor 0.00975,
+        //    strictly below minUtterancePeakRMS = 0.015) MUST still be rejected even when Smart-Turn predicts 0.98 at 240 ms!
+        var probs: [Float?] = Array(repeating: 0.92, count: 4) // 160 ms speech (>= neuralMinSpeechMs 80 ms)
+        probs.append(contentsOf: Array(repeating: 0.04, count: 6)) // 240 ms silence
+        let silero = SteppedStubSpeechDetector(probabilities: probs)
+        let highConfPredictor = SteppedSequencePredictor(responses: [0.98], inferenceMs: 5.0)
+        let vad = HybridVoiceActivityDetector(
+            configuration: .default,
+            predictor: highConfPredictor,
+            speechDetector: silero
+        )
+
+        let farFieldSpeech = makeSinePCM16(durationMs: 40, targetRMS: 0.012)
+        let micFloor = makeSinePCM16(durationMs: 40, targetRMS: 0.002)
+
+        for _ in 0..<4 { _ = vad.process(farFieldSpeech) }
+        for _ in 0..<5 { XCTAssertFalse(vad.process(micFloor).didEndSpeech) }
+        let farFieldEnd = vad.process(micFloor) // 240 ms early probe hits 0.98 -> far-field gate rejects!
+        XCTAssertTrue(farFieldEnd.didEndSpeech)
+        XCTAssertFalse(farFieldEnd.shouldCommit, "Far-field speech must never commit even on high-confidence early probe")
+        XCTAssertTrue(farFieldEnd.shouldClearBuffer)
+        XCTAssertTrue(farFieldEnd.rejectedAsFarField)
+        XCTAssertEqual(farFieldEnd.smartTurnProbe?.earlySteppedCommit, false)
+
+        // 2. Short burst below minSpeechMs (120 ms) never invokes Smart-Turn at 220..240 ms.
+        let shortPredictor = SteppedSequencePredictor(responses: [0.99], inferenceMs: 5.0)
+        let shortVAD = HybridVoiceActivityDetector(configuration: .default, predictor: shortPredictor)
+        let nearFieldSpeech = makeSinePCM16(durationMs: 40, targetRMS: 0.06)
+        _ = shortVAD.process(nearFieldSpeech)
+        _ = shortVAD.process(nearFieldSpeech) // 80 ms (< 120 ms minSpeechMs)
+        for _ in 0..<15 { _ = shortVAD.process(micFloor) } // 600 ms silence
+        XCTAssertEqual(shortPredictor.callCount, 0, "Short speech below minSpeechMs must never run early Smart-Turn")
+
+        // 3. ActiveTurnBargeInGuard continues to block low-energy coworker speech while allowing near-field early-committed commands.
+        let nearFieldMetrics = SpeechUtteranceMetrics(peakRMS: 0.06, meanRMS: 0.05, speechDurationMs: 160, frameCount: 4)
+        let lowEnergyCoworkerMetrics = SpeechUtteranceMetrics(peakRMS: 0.018, meanRMS: 0.015, speechDurationMs: 400, frameCount: 10)
+        XCTAssertEqual(
+            ActiveTurnBargeInGuard.evaluate(transcript: "stop", utteranceMetrics: nearFieldMetrics),
+            .allow(reason: "explicit_control_command")
+        )
+        XCTAssertEqual(
+            ActiveTurnBargeInGuard.evaluate(transcript: "let us review the deployment schedule", utteranceMetrics: lowEnergyCoworkerMetrics),
+            .ignore(reason: "low_energy_during_active_turn")
+        )
+    }
+
+    func testEnvConfigEarlySmartTurnOverridesAndDisableFlag() async {
+        let defaultEnv = EnvConfig(values: [:])
+        XCTAssertEqual(defaultEnv.smartTurnEarlyMinSilenceMs, 220)
+        XCTAssertEqual(defaultEnv.smartTurnEarlyThreshold, 0.92, accuracy: 1e-9)
+        XCTAssertNil(defaultEnv.smartTurnEarlyMinSilenceMsOverride)
+        XCTAssertNil(defaultEnv.smartTurnEarlyThresholdOverride)
+
+        let customEnv = EnvConfig(values: [
+            "SKYDIVE_SMART_TURN_EARLY_MIN_SILENCE_MS": "260",
+            "SKYDIVE_SMART_TURN_EARLY_THRESHOLD": "0.95"
+        ])
+        XCTAssertEqual(customEnv.smartTurnEarlyMinSilenceMs, 260)
+        XCTAssertEqual(customEnv.smartTurnEarlyThreshold, 0.95, accuracy: 1e-9)
+
+        let clientWithEnv = AzureTranscriptionClient(
+            config: customEnv,
+            configuration: AzureTranscriptionConfiguration(turnDetectionMode: .clientEnergyVAD),
+            outboundSenderOverride: { _ in }
+        )
+        let resolvedCfg = await clientWithEnv.currentVADConfiguration()
+        XCTAssertEqual(resolvedCfg.earlySmartTurnMinSilenceMs, 260)
+        XCTAssertEqual(resolvedCfg.earlySmartTurnThreshold, 0.95, accuracy: 1e-9)
+
+        let disabledEnv = EnvConfig(values: [
+            "SKYDIVE_SMART_TURN_EARLY_MIN_SILENCE_MS": "off"
+        ])
+        XCTAssertEqual(disabledEnv.smartTurnEarlyMinSilenceMs, 0)
+        let disabledClient = AzureTranscriptionClient(
+            config: disabledEnv,
+            configuration: AzureTranscriptionConfiguration(turnDetectionMode: .clientEnergyVAD),
+            outboundSenderOverride: { _ in }
+        )
+        let disabledCfg = await disabledClient.currentVADConfiguration()
+        XCTAssertFalse(disabledCfg.hasEarlySteppedProbe)
+    }
+
+    // MARK: - 2. Pure Partial ASR Shadow Evaluation Tests
+
+    func testPartialASRShadowEvaluatorMatchingModifiedAndMissingCases() {
+        // 1. Normalization ignores case, extra whitespace, and ASCII/CJK trailing & mid-sentence punctuation.
+        XCTAssertEqual(PartialASRShadowEvaluator.normalize("  Open   Safari! "), "open safari")
+        XCTAssertEqual(PartialASRShadowEvaluator.normalize("Open Safari."), "open safari")
+        XCTAssertEqual(PartialASRShadowEvaluator.normalize("don't stop..."), "dont stop")
+        XCTAssertEqual(PartialASRShadowEvaluator.normalize("打开日历，查看明天会议。"), "打开日历查看明天会议")
+        XCTAssertEqual(PartialASRShadowEvaluator.normalize("打开日历查看明天会议"), "打开日历查看明天会议")
+
+        // 2. Stable matching partial: exact_match == true, prefix_match == true, speculative_lead_ms from firstStablePartialAt.
+        let matchingSnapshot = PartialASRShadowSnapshot(
+            lastVoicedFrameAt: 10.000,
+            smartTurnCommitAt: 10.220,
+            firstStablePartialAt: 10.160,
+            partialTranscript: "  open   Safari "
+        )
+        let matchingEval = PartialASRShadowEvaluator.evaluate(
+            snapshot: matchingSnapshot,
+            finalTranscript: "Open Safari.",
+            finalReceivedAt: 10.470
+        )
+        XCTAssertTrue(matchingEval.hadStablePartial)
+        XCTAssertTrue(matchingEval.exactMatch)
+        XCTAssertTrue(matchingEval.prefixMatch)
+        XCTAssertEqual(matchingEval.commitToFinalMs ?? -1, 250.0, accuracy: 0.01)
+        XCTAssertEqual(matchingEval.lastVoicedToFinalMs ?? -1, 470.0, accuracy: 0.01)
+        XCTAssertEqual(matchingEval.speculativeLeadMs, 310.0, accuracy: 0.01)
+
+        // 3. Final extends partial -> exact_match == false, prefix_match == true.
+        let extendedEval = PartialASRShadowEvaluator.evaluate(
+            snapshot: PartialASRShadowSnapshot(
+                lastVoicedFrameAt: 20.000,
+                smartTurnCommitAt: 20.240,
+                firstStablePartialAt: 20.160,
+                partialTranscript: "打开日历"
+            ),
+            finalTranscript: "打开日历，查看明天会议。",
+            finalReceivedAt: 20.500
+        )
+        XCTAssertTrue(extendedEval.hadStablePartial)
+        XCTAssertFalse(extendedEval.exactMatch)
+        XCTAssertTrue(extendedEval.prefixMatch)
+        XCTAssertEqual(extendedEval.speculativeLeadMs, 340.0, accuracy: 0.01)
+
+        // 4. >= 80% shared normalized prefix when final slightly edits the tail -> prefix_match == true.
+        let nearPrefixEval = PartialASRShadowEvaluator.evaluate(
+            snapshot: PartialASRShadowSnapshot(
+                lastVoicedFrameAt: 30.000,
+                smartTurnCommitAt: 30.240,
+                firstStablePartialAt: nil,
+                partialTranscript: "open safari browser"
+            ),
+            finalTranscript: "open safari browse",
+            finalReceivedAt: 30.490
+        )
+        XCTAssertFalse(nearPrefixEval.hadStablePartial)
+        XCTAssertFalse(nearPrefixEval.exactMatch)
+        XCTAssertTrue(nearPrefixEval.prefixMatch)
+        // Without a stable partial, speculative_lead_ms falls back to commitAt -> finalReceivedAt.
+        XCTAssertEqual(nearPrefixEval.speculativeLeadMs, 250.0, accuracy: 0.01)
+
+        // 5. Substantially modified partial (< 80% prefix) -> exact_match == false, prefix_match == false.
+        let modifiedEval = PartialASRShadowEvaluator.evaluate(
+            snapshot: PartialASRShadowSnapshot(
+                lastVoicedFrameAt: 40.000,
+                smartTurnCommitAt: 40.240,
+                firstStablePartialAt: 40.180,
+                partialTranscript: "open chrome"
+            ),
+            finalTranscript: "close finder",
+            finalReceivedAt: 40.540
+        )
+        XCTAssertTrue(modifiedEval.hadStablePartial)
+        XCTAssertFalse(modifiedEval.exactMatch)
+        XCTAssertFalse(modifiedEval.prefixMatch)
+        XCTAssertEqual(modifiedEval.commitToFinalMs ?? -1, 300.0, accuracy: 0.01)
+        XCTAssertEqual(modifiedEval.speculativeLeadMs, 360.0, accuracy: 0.01)
+
+        // 6. Missing partial -> had_stable_partial == false, exact_match == false, prefix_match == false, speculative_lead_ms == 0.
+        let missingEval = PartialASRShadowEvaluator.evaluate(
+            snapshot: PartialASRShadowSnapshot(
+                lastVoicedFrameAt: 50.000,
+                smartTurnCommitAt: 50.220,
+                firstStablePartialAt: nil,
+                partialTranscript: nil
+            ),
+            finalTranscript: "Open Safari.",
+            finalReceivedAt: 50.520
+        )
+        XCTAssertFalse(missingEval.hadStablePartial)
+        XCTAssertFalse(missingEval.exactMatch)
+        XCTAssertFalse(missingEval.prefixMatch)
+        XCTAssertEqual(missingEval.commitToFinalMs ?? -1, 300.0, accuracy: 0.01)
+        XCTAssertEqual(missingEval.lastVoicedToFinalMs ?? -1, 520.0, accuracy: 0.01)
+        XCTAssertEqual(missingEval.speculativeLeadMs, 0.0, accuracy: 0.01)
+    }
+
+    // MARK: - 3. End-to-End AzureTranscriptionClient Telemetry (Stepped Smart-Turn + Partial ASR Shadow)
+
+    func testAzureTranscriptionClientEmitsSteppedCommitAndPartialShadowTelemetryWithZeroExtraNetworkRequests() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("skydive-ttft1-shadow-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let envCfg = EnvConfig(values: [
+            "SKYDIVE_TELEMETRY": "1",
+            "SKYDIVE_TELEMETRY_DIR": tmpDir.path,
+            "AZURE_OPENAI_ENDPOINT": "https://res.cognitiveservices.azure.com"
+        ])
+        let telemetry = TelemetryLogger(config: envCfg, directory: tmpDir, enabledOverride: true)
+        let box = SteppedOutboundAndEventBox()
+        let clock = SteppedMockClock(start: 100.0)
+
+        // Turn 1: early stepped commit at 240 ms (prob=0.95) with stable matching partial (>= 160 ms unchanged).
+        // Turn 2: standard commit at 360 ms (prob=0.80 at 240 ms -> hold, prob=0.80 at 360 ms -> commit) with missing partial.
+        // Turn 3: early stepped commit at 240 ms (prob=0.96) with modified partial.
+        let predictor = SteppedSequencePredictor(responses: [0.95, 0.80, 0.80, 0.96], inferenceMs: 8.0)
+        let client = AzureTranscriptionClient(
+            config: envCfg,
+            configuration: AzureTranscriptionConfiguration(
+                model: .maiTranscribe2Streaming,
+                turnDetectionMode: .clientEnergyVAD,
+                vadConfiguration: .default
+            ),
+            outboundSenderOverride: { box.recordOutbound($0) },
+            turnPredictor: predictor,
+            useDefaultTurnPredictor: false,
+            speechDetector: nil,
+            useDefaultSpeechDetector: false,
+            telemetry: telemetry,
+            nowProvider: { clock.now }
+        )
+        await client.setEventHandler { box.recordEvent($0) }
+
+        try await client.connect()
+        await client.handleServerEventJSON(#"{"type":"session.created"}"#)
+        await client.handleServerEventJSON(#"{"type":"session.updated"}"#)
+
+        let speech40 = makeSinePCM16(durationMs: 40, targetRMS: 0.06)
+        let floor40 = makeSinePCM16(durationMs: 40, targetRMS: 0.002)
+
+        // --- Turn 1: Stable matching partial + early stepped commit at 240 ms ---
+        for _ in 0..<4 {
+            clock.advance(ms: 40)
+            await client.appendAudioPCM16(speech40)
+        }
+        // Last voiced frame at t = 100.160 s. Partial arrives right at t = 100.160 s.
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.intermediate","transcript":"  open Safari  "}"#)
+
+        // 6 x 40 ms trailing silence:
+        // - At 4th silence (t = 100.320, trailingSilence = 160 ms, unchanged = 160 ms) -> firstStablePartialAt = 100.320!
+        // - At 6th silence (t = 100.400, trailingSilence = 240 ms) -> early stepped commit (smartTurnCommitAt = 100.400)!
+        for _ in 0..<6 {
+            clock.advance(ms: 40)
+            await client.appendAudioPCM16(floor40)
+        }
+        await client.handleServerEventJSON(#"{"type":"input_audio_buffer.committed","item_id":"item_t1"}"#)
+        clock.advance(ms: 210) // t = 100.610 s
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"item_t1","transcript":"Open Safari."}"#)
+
+        // --- Turn 2: Missing partial + standard commit at 360 ms (holds at 240 ms on prob=0.80) ---
+        clock.advance(ms: 500)
+        for _ in 0..<4 {
+            clock.advance(ms: 40)
+            await client.appendAudioPCM16(speech40)
+        }
+        // Last voiced frame at t = 101.270 s. No partial arrives!
+        // 9 x 40 ms = 360 ms silence -> commit at t = 101.630 s.
+        for _ in 0..<9 {
+            clock.advance(ms: 40)
+            await client.appendAudioPCM16(floor40)
+        }
+        await client.handleServerEventJSON(#"{"type":"input_audio_buffer.committed","item_id":"item_t2"}"#)
+        clock.advance(ms: 180) // t = 101.810 s
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"item_t2","transcript":"打开设置"}"#)
+
+        // --- Turn 3: Modified late partial (< 160 ms unchanged before early commit) ---
+        clock.advance(ms: 500)
+        for _ in 0..<4 {
+            clock.advance(ms: 40)
+            await client.appendAudioPCM16(speech40)
+        }
+        // 3 silence frames (120 ms), then partial arrives late (only 120 ms before 240 ms commit -> not stable!)
+        for _ in 0..<3 {
+            clock.advance(ms: 40)
+            await client.appendAudioPCM16(floor40)
+        }
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.intermediate","transcript":"open chrome"}"#)
+        for _ in 0..<3 {
+            clock.advance(ms: 40)
+            await client.appendAudioPCM16(floor40)
+        }
+        await client.handleServerEventJSON(#"{"type":"input_audio_buffer.committed","item_id":"item_t3"}"#)
+        clock.advance(ms: 250)
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"item_t3","transcript":"Close Finder."}"#)
+
+        // Verify pure Shadow Mode: outbound WebSocket frames contain ONLY session.update, append, and 3 commits.
+        let outbound = box.outboundTypes
+        XCTAssertEqual(outbound.filter { $0 == "input_audio_buffer.commit" }.count, 3)
+        XCTAssertTrue(outbound.allSatisfy {
+            $0 == "session.update" || $0 == "input_audio_buffer.append" || $0 == "input_audio_buffer.commit"
+        })
+
+        // Inspect logged telemetry records
+        let records = try readTelemetryRecords(in: tmpDir)
+
+        // 1. Check `smart_turn.probe` telemetry fields
+        let probes = records.filter { ($0["name"] as? String) == "smart_turn.probe" }
+        XCTAssertEqual(probes.count, 4)
+        XCTAssertEqual(probes[0]["early_stepped_commit"] as? Bool, true)
+        XCTAssertEqual(try XCTUnwrap(probes[0]["smart_turn_prob"] as? Double), 0.95, accuracy: 1e-4)
+        XCTAssertEqual(try XCTUnwrap(probes[0]["trailing_silence_ms"] as? Double), 240.0, accuracy: 0.1)
+
+        XCTAssertEqual(probes[1]["decision"] as? String, "hold")
+        XCTAssertEqual(probes[1]["early_stepped_commit"] as? Bool, false)
+        XCTAssertEqual(try XCTUnwrap(probes[1]["smart_turn_prob"] as? Double), 0.80, accuracy: 1e-4)
+        XCTAssertEqual(try XCTUnwrap(probes[1]["trailing_silence_ms"] as? Double), 240.0, accuracy: 0.1)
+
+        XCTAssertEqual(probes[2]["decision"] as? String, "commit")
+        XCTAssertEqual(probes[2]["early_stepped_commit"] as? Bool, false)
+        XCTAssertEqual(try XCTUnwrap(probes[2]["trailing_silence_ms"] as? Double), 360.0, accuracy: 0.1)
+
+        // 2. Check `vad.utterance_metrics` turn-end telemetry fields
+        let turnMetrics = records.filter { ($0["name"] as? String) == "vad.utterance_metrics" }
+        XCTAssertEqual(turnMetrics.count, 3)
+        XCTAssertEqual(turnMetrics[0]["early_stepped_commit"] as? Bool, true)
+        XCTAssertEqual(try XCTUnwrap(turnMetrics[0]["smart_turn_prob"] as? Double), 0.95, accuracy: 1e-4)
+        XCTAssertEqual(try XCTUnwrap(turnMetrics[0]["trailing_silence_ms"] as? Double), 240.0, accuracy: 0.1)
+
+        XCTAssertEqual(turnMetrics[1]["early_stepped_commit"] as? Bool, false)
+        XCTAssertEqual(try XCTUnwrap(turnMetrics[1]["smart_turn_prob"] as? Double), 0.80, accuracy: 1e-4)
+        XCTAssertEqual(try XCTUnwrap(turnMetrics[1]["trailing_silence_ms"] as? Double), 360.0, accuracy: 0.1)
+
+        XCTAssertEqual(turnMetrics[2]["early_stepped_commit"] as? Bool, true)
+        XCTAssertEqual(try XCTUnwrap(turnMetrics[2]["smart_turn_prob"] as? Double), 0.96, accuracy: 1e-4)
+
+        // 3. Check `voice.partial_shadow_eval` telemetry across all 3 turns
+        let shadowEvals = records.filter { ($0["name"] as? String) == "voice.partial_shadow_eval" }
+        XCTAssertEqual(shadowEvals.count, 3)
+
+        // Turn 1: stable matching partial (firstStablePartialAt = 100.320, commit = 100.400, final = 100.610, lastVoiced = 100.160)
+        XCTAssertEqual(shadowEvals[0]["had_stable_partial"] as? Bool, true)
+        XCTAssertEqual(shadowEvals[0]["exact_match"] as? Bool, true)
+        XCTAssertEqual(shadowEvals[0]["prefix_match"] as? Bool, true)
+        XCTAssertEqual(try XCTUnwrap(shadowEvals[0]["commit_to_final_ms"] as? Double), 210.0, accuracy: 0.5)
+        XCTAssertEqual(try XCTUnwrap(shadowEvals[0]["last_voiced_to_final_ms"] as? Double), 450.0, accuracy: 0.5)
+        XCTAssertEqual(try XCTUnwrap(shadowEvals[0]["speculative_lead_ms"] as? Double), 290.0, accuracy: 0.5)
+
+        // Turn 2: missing partial (lastVoiced = 101.270, commit = 101.630, final = 101.810)
+        XCTAssertEqual(shadowEvals[1]["had_stable_partial"] as? Bool, false)
+        XCTAssertEqual(shadowEvals[1]["exact_match"] as? Bool, false)
+        XCTAssertEqual(shadowEvals[1]["prefix_match"] as? Bool, false)
+        XCTAssertEqual(try XCTUnwrap(shadowEvals[1]["commit_to_final_ms"] as? Double), 180.0, accuracy: 0.5)
+        XCTAssertEqual(try XCTUnwrap(shadowEvals[1]["last_voiced_to_final_ms"] as? Double), 540.0, accuracy: 0.5)
+        XCTAssertEqual(try XCTUnwrap(shadowEvals[1]["speculative_lead_ms"] as? Double), 0.0, accuracy: 0.5)
+
+        // Turn 3: late modified partial (not stable -> lead falls back to commit_to_final_ms = 250 ms)
+        XCTAssertEqual(shadowEvals[2]["had_stable_partial"] as? Bool, false)
+        XCTAssertEqual(shadowEvals[2]["exact_match"] as? Bool, false)
+        XCTAssertEqual(shadowEvals[2]["prefix_match"] as? Bool, false)
+        XCTAssertEqual(try XCTUnwrap(shadowEvals[2]["commit_to_final_ms"] as? Double), 250.0, accuracy: 0.5)
+        XCTAssertEqual(try XCTUnwrap(shadowEvals[2]["last_voiced_to_final_ms"] as? Double), 490.0, accuracy: 0.5)
+        XCTAssertEqual(try XCTUnwrap(shadowEvals[2]["speculative_lead_ms"] as? Double), 250.0, accuracy: 0.5)
+    }
+
+    func testSpeechResumptionClearsMidSentencePartialStabilityAndOverlappingTurnsStayIsolated() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("skydive-ttft1-overlap-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let envCfg = EnvConfig(values: [
+            "SKYDIVE_TELEMETRY": "1",
+            "SKYDIVE_TELEMETRY_DIR": tmpDir.path,
+            "AZURE_OPENAI_ENDPOINT": "https://res.cognitiveservices.azure.com"
+        ])
+        let telemetry = TelemetryLogger(config: envCfg, directory: tmpDir, enabledOverride: true)
+        let clock = SteppedMockClock(start: 200.0)
+
+        // Turn 1: mid-sentence pause -> early probe holds (0.20) -> resumes speaking -> finishes & commits early (0.95).
+        // Turn 2: starts & commits early (0.96) BEFORE Turn 1's `completed` arrives!
+        let predictor = SteppedSequencePredictor(responses: [0.20, 0.95, 0.96], inferenceMs: 5.0)
+        let client = AzureTranscriptionClient(
+            config: envCfg,
+            configuration: AzureTranscriptionConfiguration(
+                model: .maiTranscribe2Streaming,
+                turnDetectionMode: .clientEnergyVAD,
+                vadConfiguration: .default
+            ),
+            outboundSenderOverride: { _ in },
+            turnPredictor: predictor,
+            useDefaultTurnPredictor: false,
+            speechDetector: nil,
+            useDefaultSpeechDetector: false,
+            telemetry: telemetry,
+            nowProvider: { clock.now }
+        )
+
+        try await client.connect()
+        await client.handleServerEventJSON(#"{"type":"session.created"}"#)
+        await client.handleServerEventJSON(#"{"type":"session.updated"}"#)
+
+        let speech40 = makeSinePCM16(durationMs: 40, targetRMS: 0.06)
+        let floor40 = makeSinePCM16(durationMs: 40, targetRMS: 0.002)
+
+        // Turn 1 part 1: 160 ms speech + partial "open" + 240 ms pause (stabilizes at 160 ms, holds at 240 ms with prob 0.20)
+        for _ in 0..<4 {
+            clock.advance(ms: 40)
+            await client.appendAudioPCM16(speech40)
+        }
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.intermediate","transcript":"open"}"#)
+        for _ in 0..<6 {
+            clock.advance(ms: 40)
+            await client.appendAudioPCM16(floor40)
+        }
+
+        // User resumes speaking "safari" -> clears mid-sentence stability!
+        for _ in 0..<3 {
+            clock.advance(ms: 40)
+            await client.appendAudioPCM16(speech40)
+        }
+        // Final voiced frame of Turn 1 is at t = 200.520 s. Partial updates to "open safari".
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.intermediate","transcript":"open safari"}"#)
+        for _ in 0..<6 {
+            clock.advance(ms: 40)
+            await client.appendAudioPCM16(floor40)
+        }
+        // Turn 1 commits at t = 200.760 s (firstStablePartialAt = 200.680 s, NOT the stale mid-sentence 200.320 s!).
+        await client.handleServerEventJSON(#"{"type":"input_audio_buffer.committed","item_id":"item_u1"}"#)
+
+        // Turn 2 starts & commits BEFORE Turn 1 completes!
+        for _ in 0..<4 {
+            clock.advance(ms: 40)
+            await client.appendAudioPCM16(speech40)
+        }
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.intermediate","transcript":"打开日历"}"#)
+        for _ in 0..<6 {
+            clock.advance(ms: 40)
+            await client.appendAudioPCM16(floor40)
+        }
+        // Turn 2 commits at t = 201.160 s (firstStablePartialAt = 201.080 s).
+        await client.handleServerEventJSON(#"{"type":"input_audio_buffer.committed","item_id":"item_u2"}"#)
+
+        // Turn 1 completes at t = 201.260 s (commit_to_final = 500 ms, lead = 580 ms, exact_match = true).
+        clock.advance(ms: 100)
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"item_u1","transcript":"Open Safari."}"#)
+
+        // Turn 2 completes at t = 201.360 s (commit_to_final = 200 ms, lead = 280 ms, exact_match = true).
+        clock.advance(ms: 100)
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"item_u2","transcript":"打开日历。"}"#)
+
+        let records = try readTelemetryRecords(in: tmpDir)
+        let shadowEvals = records.filter { ($0["name"] as? String) == "voice.partial_shadow_eval" }
+        XCTAssertEqual(shadowEvals.count, 2)
+
+        // Turn 1 must use post-resumption timestamps (lead = 580 ms, NOT stale 940 ms from mid-sentence pause!)
+        XCTAssertEqual(shadowEvals[0]["had_stable_partial"] as? Bool, true)
+        XCTAssertEqual(shadowEvals[0]["exact_match"] as? Bool, true)
+        XCTAssertEqual(try XCTUnwrap(shadowEvals[0]["commit_to_final_ms"] as? Double), 500.0, accuracy: 0.5)
+        XCTAssertEqual(try XCTUnwrap(shadowEvals[0]["last_voiced_to_final_ms"] as? Double), 740.0, accuracy: 0.5)
+        XCTAssertEqual(try XCTUnwrap(shadowEvals[0]["speculative_lead_ms"] as? Double), 580.0, accuracy: 0.5)
+
+        // Turn 2 must match its own pre-commit snapshot independently
+        XCTAssertEqual(shadowEvals[1]["had_stable_partial"] as? Bool, true)
+        XCTAssertEqual(shadowEvals[1]["exact_match"] as? Bool, true)
+        XCTAssertEqual(try XCTUnwrap(shadowEvals[1]["commit_to_final_ms"] as? Double), 200.0, accuracy: 0.5)
+        XCTAssertEqual(try XCTUnwrap(shadowEvals[1]["last_voiced_to_final_ms"] as? Double), 440.0, accuracy: 0.5)
+        XCTAssertEqual(try XCTUnwrap(shadowEvals[1]["speculative_lead_ms"] as? Double), 280.0, accuracy: 0.5)
+    }
+}
