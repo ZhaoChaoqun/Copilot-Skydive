@@ -176,6 +176,7 @@ public final class AppState: ObservableObject {
     @Published public var agentCursorAngleDegrees: Double = 0.0
     @Published public var agentCursorClickPulse: UInt64 = 0
     @Published public var cursorSpeedPreset: CursorSpeedPreset = CursorSpeedPreset.loadSaved()
+    @Published public var clickEffectStyle: ClickEffectStyle = ClickEffectStyle.loadSaved()
 
     // Notes & Permissions
     @Published public var notes: [ConversationNote] = []
@@ -199,6 +200,7 @@ public final class AppState: ObservableObject {
 
     public init(
         cursorSpeedPreset: CursorSpeedPreset? = nil,
+        clickEffectStyle: ClickEffectStyle? = nil,
         userDefaults: UserDefaults = .standard
     ) {
         self.userDefaults = userDefaults
@@ -214,6 +216,7 @@ public final class AppState: ObservableObject {
         self._followsDisplays = Published(initialValue: savedFollows)
         self._singleDisplayMode = Published(initialValue: savedSingle)
         self._selectedDisplayID = Published(initialValue: savedSelectedID)
+        self._clickEffectStyle = Published(initialValue: clickEffectStyle ?? ClickEffectStyle.loadSaved(defaults: userDefaults))
         if let cursorSpeedPreset {
             self.cursorSpeedPreset = cursorSpeedPreset
         }
@@ -223,6 +226,13 @@ public final class AppState: ObservableObject {
         cursorSpeedPreset = preset
         if persist {
             preset.save()
+        }
+    }
+
+    public func setClickEffectStyle(_ style: ClickEffectStyle, persist: Bool = true) {
+        clickEffectStyle = style
+        if persist {
+            style.save(defaults: userDefaults)
         }
     }
 
@@ -242,12 +252,36 @@ public final class AppState: ObservableObject {
         highlights.removeAll()
     }
 
-    public func triggerClickRipple(at point: CGPoint) {
+    public static let maxConcurrentClickRipples = 4
+
+    public func triggerClickRipple(
+        at point: CGPoint,
+        targetWindowRect: CGRect? = nil,
+        isDarkBackdrop: Bool = false,
+        style overrideStyle: ClickEffectStyle? = nil
+    ) {
         agentCursorClickPulse &+= 1
-        let ripple = ClickRipple(screenPoint: point)
-        clickRipples.append(ripple)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) { [weak self] in
-            self?.clickRipples.removeAll { $0.id == ripple.id }
+        let effectiveStyle = overrideStyle ?? clickEffectStyle
+        guard effectiveStyle != .off else { return }
+
+        let duration = effectiveStyle.defaultDuration
+        let ripple = ClickRipple(
+            screenPoint: point,
+            targetWindowRect: targetWindowRect,
+            isDarkBackdrop: isDarkBackdrop,
+            style: effectiveStyle,
+            duration: duration
+        )
+        var updated = clickRipples
+        if updated.count >= Self.maxConcurrentClickRipples {
+            updated.removeFirst(updated.count - Self.maxConcurrentClickRipples + 1)
+        }
+        updated.append(ripple)
+        clickRipples = updated
+        let rippleID = ripple.id
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration + 0.08) { [weak self] in
+            guard let self, self.clickRipples.contains(where: { $0.id == rippleID }) else { return }
+            self.clickRipples.removeAll { $0.id == rippleID }
         }
     }
 

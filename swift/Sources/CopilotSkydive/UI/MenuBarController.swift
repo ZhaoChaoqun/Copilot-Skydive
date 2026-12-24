@@ -17,6 +17,9 @@ public final class MenuBarController: NSObject {
     private var voiceMenuItem: NSMenuItem?
     private var interruptMenuItem: NSMenuItem?
     private var cursorSpeedItems: [CursorSpeedPreset: NSMenuItem] = [:]
+    private var clickEffectSubmenu: NSMenu?
+    private var clickEffectItems: [ClickEffectStyle: NSMenuItem] = [:]
+    private var previewClickEffectMenuItem: NSMenuItem?
     private var displaySubmenu: NSMenu?
     private var followsDisplaysMenuItem: NSMenuItem?
     private var autoMultiDisplayMenuItem: NSMenuItem?
@@ -50,6 +53,17 @@ public final class MenuBarController: NSObject {
 
     @MainActor
     internal var displaySubmenuForTesting: NSMenu? { displaySubmenu }
+
+    @MainActor
+    public func clickEffectMenuState(for style: ClickEffectStyle) -> NSControl.StateValue? {
+        clickEffectItems[style]?.state
+    }
+
+    @MainActor
+    internal var clickEffectSubmenuForTesting: NSMenu? { clickEffectSubmenu }
+
+    @MainActor
+    internal var previewClickEffectMenuItemForTesting: NSMenuItem? { previewClickEffectMenuItem }
 
     // Global hotkeys (CGEventTap primary + Carbon fallback) & local AppKit Escape monitor
     private let voiceHotKeyID: UInt32 = 1
@@ -177,6 +191,35 @@ public final class MenuBarController: NSObject {
         speedRootItem.submenu = speedSubmenu
         menu.addItem(speedRootItem)
 
+        let clickEffectRootItem = NSMenuItem(title: "点击动效", action: nil, keyEquivalent: "")
+        let clickEffectMenu = NSMenu(title: "点击动效")
+        clickEffectMenu.autoenablesItems = false
+        for style in ClickEffectStyle.allCases {
+            let styleItem = NSMenuItem(
+                title: style.menuTitle,
+                action: #selector(handleSelectClickEffectStyle(_:)),
+                keyEquivalent: ""
+            )
+            styleItem.target = self
+            styleItem.representedObject = style.rawValue
+            styleItem.state = (state.clickEffectStyle == style) ? .on : .off
+            clickEffectItems[style] = styleItem
+            clickEffectMenu.addItem(styleItem)
+        }
+        clickEffectMenu.addItem(NSMenuItem.separator())
+        let previewItem = NSMenuItem(
+            title: "预览点击动效",
+            action: #selector(handlePreviewClickEffect),
+            keyEquivalent: ""
+        )
+        previewItem.target = self
+        previewItem.isEnabled = (state.clickEffectStyle != .off)
+        previewClickEffectMenuItem = previewItem
+        clickEffectMenu.addItem(previewItem)
+        clickEffectSubmenu = clickEffectMenu
+        clickEffectRootItem.submenu = clickEffectMenu
+        menu.addItem(clickEffectRootItem)
+
         let displayRootItem = NSMenuItem(title: "多屏显示", action: nil, keyEquivalent: "")
         let displayMenu = NSMenu(title: "多屏显示")
         displayMenu.autoenablesItems = false
@@ -241,6 +284,16 @@ public final class MenuBarController: NSObject {
                     for (key, item) in self.cursorSpeedItems {
                         item.state = (key == preset) ? .on : .off
                     }
+                }
+            }
+            .store(in: &cancellables)
+
+        state.$clickEffectStyle
+            .removeDuplicates()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] style in
+                MainActor.assumeIsolated {
+                    self?.updateClickEffectMenuCheckmarks(for: style)
                 }
             }
             .store(in: &cancellables)
@@ -523,6 +576,51 @@ public final class MenuBarController: NSObject {
         guard let raw = sender.representedObject as? String,
               let preset = CursorSpeedPreset(rawValue: raw) else { return }
         state.setCursorSpeedPreset(preset, persist: true)
+    }
+
+    @MainActor
+    private func updateClickEffectMenuCheckmarks(for style: ClickEffectStyle) {
+        for (key, item) in clickEffectItems {
+            item.state = (key == style) ? .on : .off
+        }
+        previewClickEffectMenuItem?.isEnabled = (style != .off)
+    }
+
+    @MainActor
+    @objc private func handleSelectClickEffectStyle(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let style = ClickEffectStyle(rawValue: raw) else { return }
+        state.setClickEffectStyle(style, persist: true)
+        updateClickEffectMenuCheckmarks(for: style)
+    }
+
+    @MainActor
+    @objc private func handlePreviewClickEffect() {
+        let center = activeDisplayCenterCG()
+        let isDark = NSApp?.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        state.triggerClickRipple(at: center, targetWindowRect: nil, isDarkBackdrop: isDark)
+    }
+
+    @MainActor
+    private func activeDisplayCenterCG() -> CGPoint {
+        if let screen = ActiveDisplayResolver.currentActiveScreen(),
+           let displayID = ActiveDisplayResolver.displayID(for: screen) {
+            let bounds = CGDisplayBounds(displayID)
+            if bounds.width > 0, bounds.height > 0 {
+                return CGPoint(x: bounds.midX, y: bounds.midY)
+            }
+        }
+        if state.activeCapturedDisplayID != 0 {
+            let bounds = CGDisplayBounds(state.activeCapturedDisplayID)
+            if bounds.width > 0, bounds.height > 0 {
+                return CGPoint(x: bounds.midX, y: bounds.midY)
+            }
+        }
+        let mainBounds = CGDisplayBounds(CGMainDisplayID())
+        if mainBounds.width > 0, mainBounds.height > 0 {
+            return CGPoint(x: mainBounds.midX, y: mainBounds.midY)
+        }
+        return CGPoint(x: 756, y: 491)
     }
 
     @MainActor
