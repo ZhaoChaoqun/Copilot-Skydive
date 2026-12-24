@@ -64,13 +64,14 @@
     },
     {
       "id": "s02_barge_in_stop_close",
-      "description": "Mid-turn barge-in to stop playing and close the sandbox window",
+      "description": "Mid-turn barge-in scoped to the new speed-up turn to stop playing and close the sandbox window",
       "trigger": {
         "type": "barge_in_after",
         "event": "tool.call",
         "match": {"tool": "press"},
         "occurrence": 12,
-        "offset_ms": 600
+        "offset_ms": 600,
+        "wait_for_new_turn": true
       },
       "action": {
         "type": "play_wav",

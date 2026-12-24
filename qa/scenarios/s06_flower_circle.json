@@ -74,7 +74,10 @@
   "assertions": {
     "min_completed_turns": 3,
     "final_ui_state": {
-      "desktopDrawingsCount": {"$gt": 0}
+      "desktopDrawingsCount": {"$gte": 2},
+      "shapeCountsByKind.pen": {"$gte": 1},
+      "shapeCountsByKind.circle": {"$gte": 1},
+      "floatingLabelsCount": {"$gte": 1}
     }
   }
 }

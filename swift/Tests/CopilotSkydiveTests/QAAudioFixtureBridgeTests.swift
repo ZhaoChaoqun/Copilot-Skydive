@@ -419,6 +419,163 @@ final class QAAudioFixtureBridgeTests: XCTestCase {
         // Normal prose (e.g. S03 mock mail haiku) is permitted
         let haikuText = SkydiveAppEvent.Command(kind: .text, text: "Skydive glides swiftly across the desktop.")
         XCTAssertNil(enabledPolicy.evaluate(command: haikuText, frontmostApp: chromeApp))
+
+        // Grok-1: Background visible banned window at click `screenPoint` is blocked even when Chrome is frontmost
+        let pointAwarePolicy = QASandboxPolicy(
+            enabled: true,
+            windowOwnerAtPointProvider: { pt in
+                pt.x > 500 ? mailApp : chromeApp
+            },
+            spotlightVisibleProvider: { false }
+        )
+        XCTAssertNil(pointAwarePolicy.evaluate(command: clickCmd, frontmostApp: chromeApp, screenPoint: CGPoint(x: 200, y: 200)))
+        let bgBlock = pointAwarePolicy.evaluate(command: clickCmd, frontmostApp: chromeApp, screenPoint: CGPoint(x: 800, y: 200))
+        XCTAssertNotNil(bgBlock, "Clicking visible Mail window under cursor must be blocked even if Chrome is frontmost")
+        XCTAssertTrue(bgBlock?.contains("QA_SANDBOX_POLICY") == true)
+
+        // Grok-1: Typing banned app names into Spotlight (com.apple.campo / Spotlight) is blocked
+        let spotlightPolicy = QASandboxPolicy(
+            enabled: true,
+            windowOwnerAtPointProvider: { _ in nil },
+            spotlightVisibleProvider: { true }
+        )
+        let spotlightApp = AppIdentity(name: "Siri", bundleID: "com.apple.campo", pid: 201)
+        let mailQuery = SkydiveAppEvent.Command(kind: .text, text: "Mail")
+        let slackQuery = SkydiveAppEvent.Command(kind: .text, text: "Slack")
+        let textEditQuery = SkydiveAppEvent.Command(kind: .text, text: "TextEdit")
+        XCTAssertNotNil(spotlightPolicy.evaluate(command: mailQuery, frontmostApp: spotlightApp))
+        XCTAssertNotNil(spotlightPolicy.evaluate(command: slackQuery, frontmostApp: chromeApp))
+        XCTAssertNil(spotlightPolicy.evaluate(command: textEditQuery, frontmostApp: spotlightApp))
+        // Typing "Mail" in Chrome when Spotlight is NOT visible stays allowed (no false positive on S03 compose)
+        XCTAssertNil(pointAwarePolicy.evaluate(command: mailQuery, frontmostApp: chromeApp))
+    }
+
+    func testQAVFSIsolationAndTelemetryLoggerSchemaFields() throws {
+        // P0-1: QA isolated VFS lives strictly inside /tmp/skydive-qa-sandbox/ and never touches production default root
+        let isolated = QAAudioFixtureConfiguration.makeIsolatedVFSDirectory(pid: 99999, runNonce: "abcd1234")
+        XCTAssertTrue(QASandboxPolicy.isPathInsideSandbox(isolated.path))
+        XCTAssertNotEqual(isolated, VFSMemoryStore.defaultRootDirectory)
+
+        // P0-2: TelemetryLogger stamps `mono_ns` on every event and `generation`/`composer_holds_key_focus`/`bundle_id` on `tool.call`
+        let logURL = URL(fileURLWithPath: "/tmp/sdqa-telemetry-\(UUID().uuidString.prefix(8)).jsonl")
+        defer { try? FileManager.default.removeItem(at: logURL) }
+        let logger = TelemetryLogger(enabledOverride: true, keepTextOverride: true, saveScreenshotsOverride: false, eventsFileURL: logURL)
+        logger.newTurn(source: "voice", prompt: "hello", frontmostApp: "Finder", generation: 7)
+        logger.logToolCall(
+            step: 1,
+            tool: "click",
+            ok: true,
+            durationMs: 12.5,
+            frontmostApp: "Finder",
+            generation: 7,
+            composerHoldsKeyFocus: false,
+            bundleID: "com.apple.finder"
+        )
+        logger.finishTurn(status: "completed", interrupted: false, generation: 7)
+        logger.flush()
+
+        let lines = try String(contentsOf: logURL, encoding: .utf8)
+            .split(separator: "\n")
+            .map { try XCTUnwrap(JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any]) }
+        XCTAssertEqual(lines.count, 3)
+        for record in lines {
+            let mono = (record["mono_ns"] as? NSNumber)?.uint64Value ?? 0
+            XCTAssertGreaterThan(mono, 0, "Every telemetry event must include monotonic uptime mono_ns")
+        }
+        let toolEvent = lines[1]
+        XCTAssertEqual(toolEvent["name"] as? String, "tool.call")
+        XCTAssertEqual((toolEvent["generation"] as? NSNumber)?.uint64Value, 7)
+        XCTAssertEqual(toolEvent["composer_holds_key_focus"] as? Bool, false)
+        XCTAssertEqual(toolEvent["bundle_id"] as? String, "com.apple.finder")
+    }
+
+    @MainActor
+    func testPlaybackDeliveryAccountingCancellationAndShapeBreakdownInUISnapshot() async throws {
+        let socketPath = makeTempSocketPath("acct")
+        let wavURL = URL(fileURLWithPath: "/tmp/sdqa-acct-\(UUID().uuidString.prefix(8)).wav")
+        defer { try? FileManager.default.removeItem(at: wavURL) }
+
+        let wavBytes = QAWAVFixtureLoader.encodeMonoPCM16WAV(
+            samples: makeSineSamples(sampleRate: 24_000, durationMs: 240, frequency: 440.0, amplitude: 0.4),
+            sampleRate: 24_000
+        )
+        try wavBytes.write(to: wavURL)
+
+        let audio = AudioCaptureEngine()
+        let state = AppState()
+        state.phase = .listening
+        state.isVoiceActive = true
+        // Populate desktop flower pen + enclosing circle + canvas "a" rect for P1-6 S06 verification
+        state.drawnShapes = [
+            DrawnShape(kind: .pen, color: .defaultCyan, points: [CGPoint(x: 100, y: 100), CGPoint(x: 120, y: 120)]),
+            DrawnShape(kind: .circle, color: .parse("blue"), center: CGPoint(x: 110, y: 110), radius: 50),
+            DrawnShape(kind: .rect, color: .defaultCyan, rect: CGRect(x: 10, y: 10, width: 40, height: 30), canvasID: "a")
+        ]
+        let composer = ComposerPanelController(state: state)
+
+        let bridge = QAAudioFixtureBridge(
+            configuration: QAAudioFixtureConfiguration(socketPath: socketPath, sandboxMode: true),
+            audioEngine: audio,
+            hooks: QAAudioFixtureHooks(
+                onStartVoice: { try? audio.start() },
+                onStopVoice: { audio.stop() },
+                onUISnapshot: { composer.qaUISnapshot() },
+                vfsIsolated: true
+            ),
+            sandboxPolicy: QASandboxPolicy(enabled: true),
+            frameIntervalNs: 10_000_000
+        )
+        try bridge.start()
+        defer { bridge.stop() }
+
+        // ping reports vfs_isolated == true
+        let ping = try await sendSocketCommand(socketPath: socketPath, payload: ["cmd": "ping"])
+        XCTAssertEqual(ping["vfs_isolated"] as? Bool, true)
+
+        // ui_snapshot reports shapeCountsByKind and shapeCountsByCanvas
+        let snap = try await sendSocketCommand(socketPath: socketPath, payload: ["cmd": "ui_snapshot"])
+        let byKind = try XCTUnwrap(snap["shapeCountsByKind"] as? [String: Int])
+        let byCanvas = try XCTUnwrap(snap["shapeCountsByCanvas"] as? [String: Int])
+        XCTAssertEqual(byKind["pen"], 1)
+        XCTAssertEqual(byKind["circle"], 1)
+        XCTAssertEqual(byKind["rect"], 1)
+        XCTAssertEqual(byCanvas["desktop"], 2)
+        XCTAssertEqual(byCanvas["a"], 1)
+
+        // Honest delivery accounting on normal play_wav
+        _ = try await sendSocketCommand(socketPath: socketPath, payload: ["cmd": "start_voice"])
+        let play = try await sendSocketCommand(socketPath: socketPath, payload: [
+            "cmd": "play_wav",
+            "path": wavURL.path,
+            "playback_id": "pb-ok-1"
+        ])
+        XCTAssertEqual(play["ok"] as? Bool, true)
+        XCTAssertEqual(play["playback_id"] as? String, "pb-ok-1")
+        let framesSent = try XCTUnwrap(play["frames_sent"] as? NSNumber).intValue
+        let deliveredFrames = try XCTUnwrap(play["delivered_frames"] as? NSNumber).intValue
+        XCTAssertEqual(deliveredFrames, framesSent)
+        XCTAssertEqual((play["dropped_frames"] as? NSNumber)?.intValue, 0)
+        XCTAssertNotNil(play["late_frames"])
+
+        // P1-3: Very short timeout_sec cancels playback cleanly by ID without hanging or bleeding into next playback
+        let timedOut = try await sendSocketCommand(socketPath: socketPath, payload: [
+            "cmd": "play_wav",
+            "path": wavURL.path,
+            "playback_id": "pb-timeout-1",
+            "timeout_sec": 0.015
+        ])
+        XCTAssertEqual(timedOut["ok"] as? Bool, false)
+        XCTAssertEqual(timedOut["error"] as? String, "play_wav_timeout")
+        XCTAssertEqual(timedOut["playback_id"] as? String, "pb-timeout-1")
+
+        // Next playback succeeds cleanly after cancelled timed-out playback
+        let nextPlay = try await sendSocketCommand(socketPath: socketPath, payload: [
+            "cmd": "play_wav",
+            "path": wavURL.path,
+            "playback_id": "pb-ok-2"
+        ])
+        XCTAssertEqual(nextPlay["ok"] as? Bool, true)
+        XCTAssertEqual(nextPlay["playback_id"] as? String, "pb-ok-2")
     }
 
     @MainActor

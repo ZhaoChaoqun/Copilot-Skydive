@@ -835,6 +835,14 @@ public final class ComposerPanelController {
 
         let isDisplayLinkPaused = findBlossomHostView(in: hostingView)?.isDisplayLinkPaused ?? true
 
+        var shapeCountsByKind: [String: Int] = [:]
+        var shapeCountsByCanvas: [String: Int] = [:]
+        for shape in state.drawnShapes {
+            shapeCountsByKind[shape.kind.rawValue, default: 0] += 1
+            let bucket = shape.canvasID ?? "desktop"
+            shapeCountsByCanvas[bucket, default: 0] += 1
+        }
+
         return QAUISnapshot(
             phase: state.phase.rawValue,
             isVoiceActive: state.isVoiceActive,
@@ -857,6 +865,8 @@ public final class ComposerPanelController {
             desktopDrawingsCount: state.drawnShapes.count,
             floatingLabelsCount: state.floatingLabels.count,
             activeCanvasesCount: state.floatingCanvases.count,
+            shapeCountsByKind: shapeCountsByKind,
+            shapeCountsByCanvas: shapeCountsByCanvas,
             isDisplayLinkPaused: isDisplayLinkPaused
         )
     }

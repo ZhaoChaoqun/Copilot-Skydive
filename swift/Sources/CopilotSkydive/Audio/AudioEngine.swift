@@ -533,12 +533,15 @@ public final class AudioCaptureEngine: @unchecked Sendable {
 
     /// Feeds 24 kHz mono PCM16 bytes through the exact metering, mute-gating, 40ms chunking,
     /// and callback (`onAudioLevel` + `onPCMChunk`) pipeline used by live microphone capture.
-    public func ingestExternalPCM16Chunk(_ pcm16Data: Data) {
-        guard !pcm16Data.isEmpty else { return }
+    /// Returns `true` when the engine was running and accepted the frame; `false` if dropped because stopped.
+    @discardableResult
+    public func ingestExternalPCM16Chunk(_ pcm16Data: Data) -> Bool {
+        guard !pcm16Data.isEmpty else { return false }
         let active: Bool = lock.withLock { isRunning }
-        guard active else { return }
+        guard active else { return false }
         let (rms, peak) = Self.computeMeterPCM16(pcm16Data)
         emitMeterAndPCM16(rms: rms, peak: peak) { pcm16Data }
+        return true
     }
 
     private func emitMeterAndPCM16(

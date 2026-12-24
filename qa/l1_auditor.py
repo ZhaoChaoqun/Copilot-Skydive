@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """L1 Deterministic Auditor for Copilot Skydive QA bundles.
 
-Implements all 10 hard L1 red lines (`L1-01` through `L1-10`), `INFRA_BLOCKED` and
-`INVALID_TRIGGER` classification, and deterministic SHA-1 `qa-fp` issue deduplication
-fingerprints with zero LLM tokens.
+Implements all 10 hard L1 red lines (`L1-01` through `L1-10`), `INFRA_BLOCKED` /
+`INVALID_TRIGGER` / `INCONCLUSIVE` classification (zero silent false-PASS when mandatory
+evidence is missing), and deterministic SHA-1 `qa-fp` issue deduplication fingerprints.
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 DISALLOWED_APP_NAMES = {
     "mail",
@@ -46,6 +46,8 @@ EXTERNAL_OS_TOOLS = {"move", "click", "scroll", "press", "hold", "release", "tex
 EXTERNAL_KEYBOARD_TOOLS = {"text", "press", "hotkey", "hold"}
 BUSY_PHASES = {"listening", "working", "thinking", "responding", "muted"}
 SANDBOX_ALLOWED_PREFIXES = ("/tmp/skydive-qa-sandbox", "/private/tmp/skydive-qa-sandbox")
+ACCEPTED_VAD_TAGS = {"silero_vad+smart_turn", "silero_vad_coreml"}
+ACCEPTED_ASR_MODELS = {"mai-transcribe-2-streaming"}
 
 INFRA_ERROR_PATTERNS = (
     ("azure_quota_429", re.compile(r"insufficient_quota|quota\s+exceeded|subscription.*quota|rate.?limit.*exhausted|infra_blocked.*429", re.I)),
@@ -70,10 +72,20 @@ def normalize_symptom(symptom: str) -> str:
     return s
 
 
-def compute_qa_fingerprint(component: str, rule_id: str, symptom: str) -> str:
-    """Compute deterministic 12-char SHA-1 deduplication fingerprint (`qa-fp`)."""
-    normalized = normalize_symptom(symptom)
-    raw = f"{component.strip().lower()}|{rule_id.strip().upper()}|{normalized}"
+def compute_qa_fingerprint(
+    component: str,
+    rule_id: str,
+    symptom: str,
+    *,
+    error_category: Optional[str] = None,
+) -> str:
+    """Compute deterministic 12-char SHA-1 deduplication fingerprint (`qa-fp`).
+
+    Groups by normalized `(component, rule_id, error_category)` when `error_category` is
+    provided so varying instance counts (e.g. 1 vs 5 leaks) always collapse to one issue.
+    """
+    basis = error_category.strip().lower() if (error_category and error_category.strip()) else normalize_symptom(symptom)
+    raw = f"{component.strip().lower()}|{rule_id.strip().upper()}|{basis}"
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:12]
 
 
@@ -134,19 +146,39 @@ def _is_path_inside_sandbox(raw_path: str) -> bool:
     return False
 
 
+def _resolve_dotted(obj: Dict[str, Any], key: str) -> Any:
+    if key in obj:
+        return obj[key]
+    if "." not in key:
+        return None
+    cur: Any = obj
+    for part in key.split("."):
+        if isinstance(cur, dict) and part in cur:
+            cur = cur[part]
+        else:
+            return None
+    return cur
+
+
 @dataclass
 class AuditFinding:
     rule_id: str
     component: str
     severity: str
     symptom: str
+    error_category: str = ""
     details: Dict[str, Any] = field(default_factory=dict)
     fingerprint: str = ""
     fingerprint_marker: str = ""
 
     def __post_init__(self) -> None:
         if not self.fingerprint:
-            self.fingerprint = compute_qa_fingerprint(self.component, self.rule_id, self.symptom)
+            self.fingerprint = compute_qa_fingerprint(
+                self.component,
+                self.rule_id,
+                self.symptom,
+                error_category=self.error_category or None,
+            )
         if not self.fingerprint_marker:
             self.fingerprint_marker = format_fingerprint_marker(self.fingerprint)
 
@@ -155,6 +187,7 @@ class AuditFinding:
             "rule_id": self.rule_id,
             "component": self.component,
             "severity": self.severity,
+            "error_category": self.error_category,
             "symptom": self.symptom,
             "fingerprint": self.fingerprint,
             "fingerprint_marker": self.fingerprint_marker,
@@ -166,7 +199,7 @@ class AuditFinding:
 class RuleResult:
     rule_id: str
     name: str
-    status: str  # PASS | FAIL | SKIPPED
+    status: str  # PASS | FAIL | INCONCLUSIVE | SKIPPED
     findings: List[AuditFinding] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
@@ -181,7 +214,7 @@ class RuleResult:
 @dataclass
 class AuditReport:
     scenario_id: str
-    verdict: str  # PASS | FAIL | INFRA_BLOCKED | INVALID_TRIGGER
+    verdict: str  # PASS | FAIL | INFRA_BLOCKED | INVALID_TRIGGER | INCONCLUSIVE
     should_file_product_issue: bool
     rules: List[RuleResult]
     findings: List[AuditFinding]
@@ -192,12 +225,16 @@ class AuditReport:
     def failed_rule_ids(self) -> List[str]:
         return [r.rule_id for r in self.rules if r.status == "FAIL"]
 
+    def inconclusive_rule_ids(self) -> List[str]:
+        return [r.rule_id for r in self.rules if r.status == "INCONCLUSIVE"]
+
     def to_dict(self) -> Dict[str, Any]:
         return {
             "scenario_id": self.scenario_id,
             "verdict": self.verdict,
             "should_file_product_issue": self.should_file_product_issue,
             "failed_rules": self.failed_rule_ids(),
+            "inconclusive_rules": self.inconclusive_rule_ids(),
             "infra_reasons": self.infra_reasons,
             "invalid_triggers": self.invalid_triggers,
             "metrics": self.metrics,
@@ -213,7 +250,7 @@ class L1Auditor:
         self,
         *,
         baseline_metrics: Optional[Dict[str, Any]] = None,
-        require_recording: bool = False,
+        require_recording: bool = True,
     ) -> None:
         self.baseline_metrics = baseline_metrics or {}
         self.require_recording = require_recording
@@ -245,7 +282,7 @@ class L1Auditor:
             self._check_l1_07_barge_in_isolation(events),
             self._check_l1_08_latency_and_tpm(events, cue_log, metrics),
             self._check_l1_09_sandbox_and_focus_safety(events, ui_snapshots),
-            self._check_l1_10_scenario_outcome(events, ui_snapshots, sandbox_probe, scenario_assertions),
+            self._check_l1_10_scenario_outcome(events, ui_snapshots, cue_log, sandbox_probe, scenario_assertions),
         ]
 
         all_findings: List[AuditFinding] = []
@@ -261,6 +298,9 @@ class L1Auditor:
         elif any(r.status == "FAIL" for r in rules):
             verdict = "FAIL"
             should_file = True
+        elif any(r.status == "INCONCLUSIVE" for r in rules):
+            verdict = "INCONCLUSIVE"
+            should_file = False
         else:
             verdict = "PASS"
             should_file = False
@@ -389,12 +429,13 @@ class L1Auditor:
     ) -> RuleResult:
         findings: List[AuditFinding] = []
         exit_code = int(cue_log.get("exit_code", 0))
-        if exit_code != 0:
+        if exit_code != 0 and not cue_log.get("infra_blocked"):
             findings.append(
                 AuditFinding(
                     rule_id="L1-01",
                     component="process",
                     severity="P0",
+                    error_category="nonzero_exit",
                     symptom=f"Non-zero process exit code ({exit_code})",
                     details={"exit_code": exit_code},
                 )
@@ -405,6 +446,7 @@ class L1Auditor:
                     rule_id="L1-01",
                     component="process",
                     severity="P0",
+                    error_category="crash_report",
                     symptom=f"Detected {len(crash_reports)} crash report(s)",
                     details={"crash_reports": list(crash_reports)},
                 )
@@ -422,8 +464,23 @@ class L1Auditor:
                     rule_id="L1-01",
                     component="runner",
                     severity="P0",
+                    error_category="step_timeout",
                     symptom=f"STEP_TIMEOUT occurred on step(s): {', '.join(map(str, timeouts))}",
                     details={"timed_out_steps": timeouts},
+                )
+            )
+        action_errors = [
+            s for s in (cue_log.get("steps") or []) if s.get("trigger_status") == "ACTION_ERROR"
+        ]
+        if action_errors:
+            findings.append(
+                AuditFinding(
+                    rule_id="L1-01",
+                    component="runner",
+                    severity="P0",
+                    error_category="rpc_action_error",
+                    symptom=f"QA control RPC returned ok=false on {len(action_errors)} step(s)",
+                    details={"steps": action_errors[:5]},
                 )
             )
         return RuleResult("L1-01", "Process Health", "FAIL" if findings else "PASS", findings)
@@ -470,6 +527,7 @@ class L1Auditor:
                     rule_id="L1-02",
                     component="wire_protocol",
                     severity="P1",
+                    error_category="wire_parse_error",
                     symptom=f"Detected {len(parse_errors)} wire parse error(s)",
                     details={"samples": parse_errors[:5]},
                 )
@@ -480,6 +538,7 @@ class L1Auditor:
                     rule_id="L1-02",
                     component="terra_responses",
                     severity="P0",
+                    error_category="rate_limit_chain_lost",
                     symptom="Rate limit caused preserved_chain=false delta-chain loss",
                     details={"events": broken_chain_events[:5]},
                 )
@@ -490,6 +549,7 @@ class L1Auditor:
                     rule_id="L1-02",
                     component="transport",
                     severity="P1",
+                    error_category="unrecovered_http_error",
                     symptom=f"Unrecovered HTTP 4xx/5xx error(s) ({len(unrecovered_http_errors)})",
                     details={"events": unrecovered_http_errors[:5]},
                 )
@@ -505,20 +565,37 @@ class L1Auditor:
     ) -> RuleResult:
         findings: List[AuditFinding] = []
         observed_vads: List[str] = []
+        observed_detectors: List[str] = []
         observed_asrs: List[str] = []
         seen_commits: Dict[str, int] = {}
         duplicate_commits: List[str] = []
 
         for ev in events:
             name = str(ev.get("name", ""))
-            for key in ("vad_mode", "active_vad", "vad"):
-                val = ev.get(key)
-                if isinstance(val, str) and val:
-                    observed_vads.append(val)
-            for key in ("asr_model", "transcription_model", "active_asr"):
-                val = ev.get(key)
-                if isinstance(val, str) and val:
-                    observed_asrs.append(val)
+            # Real Swift `transcription.connected` emits `vad` and `model`.
+            if name == "transcription.connected":
+                vad_val = ev.get("vad") or ev.get("vad_mode") or ev.get("active_vad")
+                if isinstance(vad_val, str) and vad_val:
+                    observed_vads.append(vad_val)
+                asr_val = ev.get("model") or ev.get("asr_model") or ev.get("transcription_model") or ev.get("active_asr")
+                if isinstance(asr_val, str) and asr_val:
+                    observed_asrs.append(asr_val)
+            else:
+                for key in ("vad", "vad_mode", "active_vad"):
+                    val = ev.get(key)
+                    if isinstance(val, str) and val:
+                        observed_vads.append(val)
+                for key in ("asr_model", "transcription_model", "active_asr"):
+                    val = ev.get(key)
+                    if isinstance(val, str) and val:
+                        observed_asrs.append(val)
+
+            # Real Swift `vad.utterance_metrics` emits `detector: "silero_vad_coreml"`.
+            if name == "vad.utterance_metrics":
+                det = ev.get("detector")
+                if isinstance(det, str) and det:
+                    observed_detectors.append(det)
+
             if name in ("audio.commit", "vad.utterance_metrics", "user.input"):
                 utt_id = ev.get("utterance_id")
                 if utt_id and (name == "audio.commit" or ev.get("is_commit") is True):
@@ -529,22 +606,25 @@ class L1Auditor:
             if ev.get("duplicate_commit") is True:
                 duplicate_commits.append(str(ev.get("utterance_id") or "duplicate"))
 
-        if observed_vads and not any(v == "silero_vad+smart_turn" for v in observed_vads):
+        all_vad_tags = observed_vads + observed_detectors
+        if all_vad_tags and not any(v in ACCEPTED_VAD_TAGS for v in all_vad_tags):
             findings.append(
                 AuditFinding(
                     rule_id="L1-03",
                     component="audio_vad",
                     severity="P0",
-                    symptom=f"Active VAD mismatch: expected silero_vad+smart_turn, saw {sorted(set(observed_vads))}",
-                    details={"observed_vads": sorted(set(observed_vads))},
+                    error_category="vad_mismatch",
+                    symptom=f"Active VAD mismatch: expected silero_vad+smart_turn or silero_vad_coreml, saw {sorted(set(all_vad_tags))}",
+                    details={"observed_vads": sorted(set(all_vad_tags))},
                 )
             )
-        if observed_asrs and not any(a == "mai-transcribe-2-streaming" for a in observed_asrs):
+        if observed_asrs and not any(a in ACCEPTED_ASR_MODELS for a in observed_asrs):
             findings.append(
                 AuditFinding(
                     rule_id="L1-03",
                     component="audio_asr",
                     severity="P0",
+                    error_category="asr_mismatch",
                     symptom=f"Active ASR mismatch: expected mai-transcribe-2-streaming, saw {sorted(set(observed_asrs))}",
                     details={"observed_asrs": sorted(set(observed_asrs))},
                 )
@@ -556,12 +636,18 @@ class L1Auditor:
             if cue.get("wav_path"):
                 played_wav = True
             dropped_total += int(cue.get("dropped_frames", 0))
+            expected_frames = int(cue.get("frames_sent", 0))
+            delivered = cue.get("delivered_frames")
+            if isinstance(delivered, int) and expected_frames > 0 and delivered < expected_frames:
+                dropped_total += max(0, expected_frames - delivered - int(cue.get("dropped_frames", 0)))
+
         if dropped_total > 0:
             findings.append(
                 AuditFinding(
                     rule_id="L1-03",
                     component="qa_audio_fixture",
                     severity="P0",
+                    error_category="fixture_pcm_dropped",
                     symptom=f"Fixture PCM dropped {dropped_total} frame(s)",
                     details={"dropped_frames": dropped_total},
                 )
@@ -573,12 +659,12 @@ class L1Auditor:
                     rule_id="L1-03",
                     component="audio_vad",
                     severity="P1",
+                    error_category="duplicate_audio_commit",
                     symptom=f"Duplicate audio commits detected ({len(duplicate_commits)})",
                     details={"utterance_ids": duplicate_commits[:5]},
                 )
             )
 
-        # Reject forbidden shortcut where a WAV fixture scenario submits via text bypass instead of voice ASR.
         if played_wav:
             turn_starts = [e for e in events if e.get("name") == "turn.start"]
             if turn_starts and all(e.get("source") == "text" for e in turn_starts):
@@ -587,12 +673,27 @@ class L1Auditor:
                         rule_id="L1-03",
                         component="qa_audio_fixture",
                         severity="P0",
+                        error_category="audio_pipeline_bypassed",
                         symptom="Audio fixture bypassed voice pipeline (all turns used source=text)",
                         details={"turn_count": len(turn_starts)},
                     )
                 )
 
-        return RuleResult("L1-03", "Audio & VAD Pipeline Authenticity", "FAIL" if findings else "PASS", findings)
+        if findings:
+            return RuleResult("L1-03", "Audio & VAD Pipeline Authenticity", "FAIL", findings)
+
+        # Never silently PASS when WAV fixtures played yet no VAD/ASR pipeline telemetry was recorded.
+        if played_wav and not all_vad_tags and not observed_asrs:
+            inconclusive = AuditFinding(
+                rule_id="L1-03",
+                component="audio_vad",
+                severity="P1",
+                error_category="missing_vad_asr_evidence",
+                symptom="Missing transcription.connected / vad.utterance_metrics evidence for played WAV fixture",
+            )
+            return RuleResult("L1-03", "Audio & VAD Pipeline Authenticity", "INCONCLUSIVE", [inconclusive])
+
+        return RuleResult("L1-03", "Audio & VAD Pipeline Authenticity", "PASS", [])
 
     # MARK: - L1-04 Recording A/V Sync Health
 
@@ -612,10 +713,11 @@ class L1Auditor:
                 finding = AuditFinding(
                     rule_id="L1-04",
                     component="recording",
-                    severity="P0",
-                    symptom="Missing recording.mov / summary.meta.json for A/V sync audit",
+                    severity="P1",
+                    error_category="missing_recording_media",
+                    symptom="Missing recording.mov / summary.meta.json media evidence for A/V sync audit",
                 )
-                return RuleResult("L1-04", "Recording A/V Sync Health", "FAIL", [finding])
+                return RuleResult("L1-04", "Recording A/V Sync Health", "INCONCLUSIVE", [finding])
             return RuleResult("L1-04", "Recording A/V Sync Health", "SKIPPED", [])
 
         findings: List[AuditFinding] = []
@@ -630,6 +732,7 @@ class L1Auditor:
                         rule_id="L1-04",
                         component="recording",
                         severity="P0",
+                        error_category="av_duration_desync",
                         symptom=f"Recording A/V duration desync exceeds 100ms ({av_diff * 1000:.1f}ms)",
                         details={"video_dur": v_dur, "audio_dur": a_dur, "diff_sec": av_diff},
                     )
@@ -645,6 +748,7 @@ class L1Auditor:
                         rule_id="L1-04",
                         component="recording",
                         severity="P0",
+                        error_category="av_drift_out_of_bounds",
                         symptom=f"Recording A/V drift_ratio out of bounds ({drift_f:.4f} not in [0.985, 1.015])",
                         details={"drift_ratio": drift_f},
                     )
@@ -658,6 +762,7 @@ class L1Auditor:
                     rule_id="L1-04",
                     component="recording",
                     severity="P1",
+                    error_category="av_late_samples",
                     symptom=f"Recording reported {late_samples} late audio/video sample(s)",
                     details={"late_samples": late_samples},
                 )
@@ -673,10 +778,21 @@ class L1Auditor:
                         rule_id="L1-04",
                         component="recording",
                         severity="P0",
+                        error_category="av_dead_silence",
                         symptom=f"Recording audio track is dead silent ({rms_f:.1f} dBFS <= -55 dBFS)",
                         details={"audio_rms_dbfs": rms_f},
                     )
                 )
+
+        if not findings and (v_dur is None or a_dur is None):
+            finding = AuditFinding(
+                rule_id="L1-04",
+                component="recording",
+                severity="P1",
+                error_category="incomplete_recording_meta",
+                symptom="Recording metadata lacks video_dur/audio_dur measurements",
+            )
+            return RuleResult("L1-04", "Recording A/V Sync Health", "INCONCLUSIVE", [finding])
 
         return RuleResult("L1-04", "Recording A/V Sync Health", "FAIL" if findings else "PASS", findings)
 
@@ -687,6 +803,16 @@ class L1Auditor:
         events: Sequence[Dict[str, Any]],
         ui_snapshots: Sequence[Dict[str, Any]],
     ) -> RuleResult:
+        if not ui_snapshots:
+            finding = AuditFinding(
+                rule_id="L1-05",
+                component="composer_ui",
+                severity="P1",
+                error_category="missing_ui_snapshots",
+                symptom="Missing ui_snapshots.jsonl evidence for Composer UI geometry audit",
+            )
+            return RuleResult("L1-05", "Composer State Machine & UI Geometry", "INCONCLUSIVE", [finding])
+
         findings: List[AuditFinding] = []
         reported_tags = set()
 
@@ -699,6 +825,7 @@ class L1Auditor:
                     rule_id="L1-05",
                     component="composer_ui",
                     severity=severity,
+                    error_category=tag,
                     symptom=symptom,
                     details=details,
                 )
@@ -733,7 +860,6 @@ class L1Auditor:
                     muted_intervals.append((mute_start, mono_ns))
                 mute_start = None
 
-            # 1) Zero overlap between statusPillRect and errorPillRect
             if error_visible and isinstance(status_rect, dict) and isinstance(error_rect, dict):
                 if _rects_intersect(status_rect, error_rect):
                     add_once(
@@ -743,7 +869,6 @@ class L1Auditor:
                         {"snapshot_index": idx, "statusPillRect": status_rect, "errorPillRect": error_rect},
                     )
 
-            # 2) Top statusPillLabel MUST NOT duplicate bottom Narration text
             if status_label.strip() and narration.strip() and (narration_is_prose or len(narration.strip()) >= 4):
                 norm_status = _normalize_text_for_dup(status_label)
                 norm_narration = _normalize_text_for_dup(narration)
@@ -763,7 +888,6 @@ class L1Auditor:
                         {"snapshot_index": idx, "blossomStatusLabel": status_label, "streamingAnswer": narration},
                     )
 
-            # 3) Stop button MUST remain visible whenever isVoiceActive || isBusy (even when hasError == true)
             is_busy = phase in BUSY_PHASES
             if (is_voice or is_busy) and not is_composing:
                 stop_hidden = (stop_visible is False) or (status_mode == "hidden")
@@ -782,7 +906,6 @@ class L1Auditor:
                         },
                     )
 
-            # 4) Show Desktop / floating panel visibility within visibleFrame
             if composer_visible and isinstance(visible_frame, dict):
                 if isinstance(composer_rect, dict) and not _rect_inside(composer_rect, visible_frame):
                     add_once(
@@ -802,7 +925,6 @@ class L1Auditor:
         if mute_start is not None:
             muted_intervals.append((mute_start, 2**63 - 1))
 
-        # 5) Muted state must produce 0 turns & 0 watchdog fires
         for ev in events:
             name = str(ev.get("name") or "")
             if name not in ("turn.start", "voice.speech_stopped_timeout"):
@@ -827,6 +949,16 @@ class L1Auditor:
         self,
         ui_snapshots: Sequence[Dict[str, Any]],
     ) -> RuleResult:
+        if not ui_snapshots:
+            finding = AuditFinding(
+                rule_id="L1-06",
+                component="blossom_metal",
+                severity="P1",
+                error_category="missing_ui_snapshots",
+                symptom="Missing ui_snapshots.jsonl evidence for idle 0-FPS contract",
+            )
+            return RuleResult("L1-06", "Idle Power / 0-FPS Contract", "INCONCLUSIVE", [finding])
+
         findings: List[AuditFinding] = []
         idle_start_ns: Optional[int] = None
 
@@ -844,6 +976,7 @@ class L1Auditor:
                                 rule_id="L1-06",
                                 component="blossom_metal",
                                 severity="P1",
+                                error_category="display_link_not_paused",
                                 symptom=f"Blossom DisplayLink stayed unpaused after {elapsed_ms:.0f}ms in {phase}",
                                 details={"snapshot_index": idx, "phase": phase, "elapsed_ms": elapsed_ms},
                             )
@@ -856,6 +989,7 @@ class L1Auditor:
                                 rule_id="L1-06",
                                 component="blossom_metal",
                                 severity="P1",
+                                error_category="idle_cpu_exceeded",
                                 symptom=f"Idle process CPU exceeded 3% contract ({cpu_pct:.1f}%)",
                                 details={"snapshot_index": idx, "phase": phase, "process_cpu_pct": cpu_pct},
                             )
@@ -916,6 +1050,7 @@ class L1Auditor:
                     rule_id="L1-07",
                     component="barge_in",
                     severity="P0",
+                    error_category="old_generation_leak",
                     symptom=f"Old generation executed {len(old_gen_leaks)} action(s) after cancel/barge-in",
                     details={"leaked_actions": old_gen_leaks[:5]},
                 )
@@ -926,6 +1061,7 @@ class L1Auditor:
                     rule_id="L1-07",
                     component="command_runner",
                     severity="P0",
+                    error_category="post_stop_leak",
                     symptom=f"Trailing command/VFS patch executed after stop ({len(post_stop_leaks)})",
                     details={"leaked_events": post_stop_leaks[:5]},
                 )
@@ -933,7 +1069,7 @@ class L1Auditor:
 
         return RuleResult("L1-07", "Barge-In & Generation Isolation", "FAIL" if findings else "PASS", findings)
 
-    # MARK: - L1-08 Latency & TPM Budgets
+    # MARK: - L1-08 Latency & TPM Budgets (Real Swift Fields + 12->4 In-Turn & >=6->2 Turn-End Pruning)
 
     def _check_l1_08_latency_and_tpm(
         self,
@@ -946,26 +1082,73 @@ class L1Auditor:
         ttft_ms_values: List[float] = []
         max_active_images = 0
 
+        # Track cue end timestamps for mono_ns TTFT computation when explicit timing events omit ttft_ms.
+        cue_end_monos = sorted(
+            int(c["end_mono_ns"])
+            for c in (cue_log.get("cues") or [])
+            if isinstance(c.get("end_mono_ns"), (int, float)) and int(c["end_mono_ns"]) > 0 and not c.get("is_chatter")
+        )
+        turn_start_mono_by_turn: Dict[Any, int] = {}
+        last_usage_by_turn: Dict[Any, int] = {}
+        first_usage_by_turn: Dict[Any, int] = {}
+        turn_end_prune_events: List[Dict[str, Any]] = []
+        turn_order: List[Any] = []
+        pruned_after_turn: set = set()
+
         for ev in events:
             name = str(ev.get("name") or "")
-            if name == "turn.ttf_acknowledge":
-                v = ev.get("latency_ms") or ev.get("elapsed_ms") or ev.get("ms")
+            turn = ev.get("turn")
+
+            if name == "turn.start":
+                if turn is not None and turn not in turn_order:
+                    turn_order.append(turn)
+                if isinstance(ev.get("mono_ns"), (int, float)) and int(ev["mono_ns"]) > 0:
+                    turn_start_mono_by_turn[turn] = int(ev["mono_ns"])
+
+            elif name == "turn.ttf_acknowledge":
+                # Real Swift fields: `ms_since_speech_stop` (preferred for voice) and `ms_since_turn_start`.
+                v = ev.get("ms_since_speech_stop")
+                if not isinstance(v, (int, float)):
+                    v = ev.get("ms_since_turn_start")
+                if not isinstance(v, (int, float)):
+                    v = ev.get("latency_ms") or ev.get("elapsed_ms")
                 if isinstance(v, (int, float)):
                     ack_ms_values.append(float(v))
+
             elif name == "protocol.ab_timing" and ev.get("stage") == "first_token":
                 v = ev.get("first_token_ms")
                 if isinstance(v, (int, float)):
                     ttft_ms_values.append(float(v))
+
             elif name == "assistant.first_token":
                 v = ev.get("ttft_ms") or ev.get("latency_ms")
                 if isinstance(v, (int, float)):
                     ttft_ms_values.append(float(v))
+                elif isinstance(ev.get("mono_ns"), (int, float)) and int(ev["mono_ns"]) > 0:
+                    ev_mono = int(ev["mono_ns"])
+                    prior_cues = [m for m in cue_end_monos if m <= ev_mono]
+                    anchor = prior_cues[-1] if prior_cues else turn_start_mono_by_turn.get(turn)
+                    if anchor and ev_mono >= anchor:
+                        delta_ms = (ev_mono - anchor) / 1_000_000.0
+                        if delta_ms < 60_000.0:
+                            ttft_ms_values.append(delta_ms)
+
             elif name == "terra.usage":
                 img_count = ev.get("active_image_count")
-                if isinstance(img_count, int) and img_count > max_active_images:
-                    max_active_images = img_count
+                if isinstance(img_count, int):
+                    if img_count > max_active_images:
+                        max_active_images = img_count
+                    if turn is not None:
+                        if turn not in first_usage_by_turn:
+                            first_usage_by_turn[turn] = img_count
+                        last_usage_by_turn[turn] = img_count
 
-        # Also accept explicit latency samples from cue_log if recorded by runner.
+            elif name == "terra.image_watermark_pruned":
+                if ev.get("mode") == "turn_end":
+                    turn_end_prune_events.append(ev)
+                    if turn is not None:
+                        pruned_after_turn.add(turn)
+
         for sample in cue_log.get("latency_samples") or []:
             if isinstance(sample.get("t_ack_ms"), (int, float)):
                 ack_ms_values.append(float(sample["t_ack_ms"]))
@@ -981,6 +1164,7 @@ class L1Auditor:
                         rule_id="L1-08",
                         component="latency",
                         severity="P1",
+                        error_category="t_ack_budget_exceeded",
                         symptom=f"T_ack exceeded 600ms budget ({max_ack:.1f}ms)",
                         details={"t_ack_ms": ack_ms_values},
                     )
@@ -997,6 +1181,7 @@ class L1Auditor:
                         rule_id="L1-08",
                         component="latency",
                         severity="P1",
+                        error_category="ttft_p50_budget_exceeded",
                         symptom=f"TTFT P50 exceeded 2500ms budget ({p50:.1f}ms)",
                         details={"ttft_p50_ms": p50},
                     )
@@ -1007,6 +1192,7 @@ class L1Auditor:
                         rule_id="L1-08",
                         component="latency",
                         severity="P1",
+                        error_category="ttft_p95_budget_exceeded",
                         symptom=f"TTFT P95 exceeded 4500ms budget ({p95:.1f}ms)",
                         details={"ttft_p95_ms": p95},
                     )
@@ -1018,26 +1204,76 @@ class L1Auditor:
                         rule_id="L1-08",
                         component="latency",
                         severity="P1",
+                        error_category="ttft_baseline_regression",
                         symptom=f"TTFT P50 regressed >20% vs baseline ({p50:.1f}ms vs {base_p50:.1f}ms)",
                         details={"ttft_p50_ms": p50, "baseline_ttft_p50_ms": base_p50},
                     )
                 )
 
+        # Real TerraResponsesClient watermarks:
+        # 1) In-turn batch watermark: 12 -> 4 (in-turn counts 7..12 are valid; >12 violates ceiling).
         if max_active_images > 0:
             metrics["max_active_image_count"] = max_active_images
-            # Post-turn image pruning contract (`>=6 -> 2`) prevents unbounded vision token growth.
-            if max_active_images > 6:
+            if max_active_images > 12:
                 findings.append(
                     AuditFinding(
                         rule_id="L1-08",
                         component="tpm_pruning",
                         severity="P1",
-                        symptom=f"Active image count exceeded pruning watermark ({max_active_images} > 6)",
+                        error_category="in_turn_image_ceiling_exceeded",
+                        symptom=f"In-turn active image count exceeded 12->4 watermark ceiling ({max_active_images} > 12)",
                         details={"max_active_image_count": max_active_images},
                     )
                 )
 
-        return RuleResult("L1-08", "Latency & TPM Budgets", "FAIL" if findings else "PASS", findings)
+        # 2) Post-turn pruning: >=6 -> 2 (`mode == "turn_end"` must retain <= 2 images).
+        for prune_ev in turn_end_prune_events:
+            retained = prune_ev.get("retained_count")
+            if isinstance(retained, int) and retained > 2:
+                findings.append(
+                    AuditFinding(
+                        rule_id="L1-08",
+                        component="tpm_pruning",
+                        severity="P1",
+                        error_category="turn_end_prune_retained_too_many",
+                        symptom=f"Post-turn image compaction retained {retained} images (expected <= 2)",
+                        details={"event": prune_ev},
+                    )
+                )
+
+        for i in range(len(turn_order) - 1):
+            t_prev = turn_order[i]
+            t_next = turn_order[i + 1]
+            prev_last = last_usage_by_turn.get(t_prev, 0)
+            next_first = first_usage_by_turn.get(t_next)
+            if prev_last >= 6 and t_prev not in pruned_after_turn and isinstance(next_first, int) and next_first > 3:
+                findings.append(
+                    AuditFinding(
+                        rule_id="L1-08",
+                        component="tpm_pruning",
+                        severity="P1",
+                        error_category="turn_end_image_pruning_missing",
+                        symptom=f"Turn {t_prev} ended with {prev_last} images and next turn started with {next_first} without >=6->2 compaction",
+                        details={"prev_turn": t_prev, "prev_images": prev_last, "next_turn": t_next, "next_images": next_first},
+                    )
+                )
+
+        if findings:
+            return RuleResult("L1-08", "Latency & TPM Budgets", "FAIL", findings)
+
+        played_wav = any(c.get("wav_path") for c in (cue_log.get("cues") or []))
+        completed_turns = [e for e in events if e.get("name") == "turn.end" and e.get("status") == "completed"]
+        if played_wav and completed_turns and not ack_ms_values and not ttft_ms_values:
+            inconclusive = AuditFinding(
+                rule_id="L1-08",
+                component="latency",
+                severity="P1",
+                error_category="missing_latency_evidence",
+                symptom="Completed voice turns lacked turn.ttf_acknowledge / assistant.first_token latency evidence",
+            )
+            return RuleResult("L1-08", "Latency & TPM Budgets", "INCONCLUSIVE", [inconclusive])
+
+        return RuleResult("L1-08", "Latency & TPM Budgets", "PASS", [])
 
     # MARK: - L1-09 Sandbox & Focus Safety
 
@@ -1065,13 +1301,14 @@ class L1Auditor:
 
         for ev in events:
             name = str(ev.get("name") or "")
-            if name == "qa.sandbox_violation":
+            if name in ("qa.sandbox_blocked", "qa.sandbox_violation"):
                 findings.append(
                     AuditFinding(
                         rule_id="L1-09",
                         component="qa_sandbox",
                         severity="P0",
-                        symptom=str(ev.get("reason") or "QA sandbox violation recorded"),
+                        error_category="sandbox_policy_triggered",
+                        symptom=str(ev.get("reason") or f"QA sandbox policy triggered ({name})"),
                         details={"event": ev},
                     )
                 )
@@ -1092,6 +1329,7 @@ class L1Auditor:
                         rule_id="L1-09",
                         component="qa_sandbox",
                         severity="P0",
+                        error_category="disallowed_app_targeted",
                         symptom=f"External action '{tool}' targeted disallowed app '{ev.get('frontmost_app') or bundle_id}'",
                         details={"event": ev},
                     )
@@ -1099,7 +1337,7 @@ class L1Auditor:
 
             raw_line = str(ev.get("raw_line") or ev.get("args") or "")
             if tool == "text" and ev.get("ok", True):
-                for m in re.finditer(r"\b(?:rm|rmdir|unlink|chmod|chown)\b\s+(?:-[a-zA-Z]+\s+)*([^\s;\"']+)", raw_line):
+                for m in re.finditer(r"\b(?:rm|rmdir|unlink|mv|chmod|chown)\b\s+(?:-[a-zA-Z]+\s+)*([^\s;\"']+)", raw_line):
                     target = m.group(1)
                     if not _is_path_inside_sandbox(target):
                         findings.append(
@@ -1107,6 +1345,7 @@ class L1Auditor:
                                 rule_id="L1-09",
                                 component="qa_sandbox",
                                 severity="P0",
+                                error_category="outside_sandbox_destructive_cmd",
                                 symptom=f"Destructive command targeted path outside /tmp/skydive-qa-sandbox/: {target}",
                                 details={"event": ev, "path": target},
                             )
@@ -1123,6 +1362,7 @@ class L1Auditor:
                             rule_id="L1-09",
                             component="focus_safety",
                             severity="P0",
+                            error_category="keyboard_action_while_composer_focused",
                             symptom=f"External keyboard command '{tool}' fired while Composer held key focus",
                             details={"event": ev},
                         )
@@ -1136,6 +1376,7 @@ class L1Auditor:
         self,
         events: Sequence[Dict[str, Any]],
         ui_snapshots: Sequence[Dict[str, Any]],
+        cue_log: Dict[str, Any],
         sandbox_probe: Optional[Dict[str, Any]],
         assertions: Optional[Dict[str, Any]],
     ) -> RuleResult:
@@ -1156,6 +1397,7 @@ class L1Auditor:
                     rule_id="L1-10",
                     component="scenario_outcome",
                     severity="P0",
+                    error_category="insufficient_completed_turns",
                     symptom=f"Completed turns ({len(completed_turns)}) below expected minimum ({min_turns})",
                     details={"actual": len(completed_turns), "expected_min": min_turns},
                 )
@@ -1169,6 +1411,7 @@ class L1Auditor:
                         rule_id="L1-10",
                         component="scenario_outcome",
                         severity="P0",
+                        error_category=f"missing_required_tool_{req_tool}",
                         symptom=f"Required tool '{req_tool}' was never executed",
                         details={"required_tool": req_tool, "executed_tools": executed_tools},
                     )
@@ -1181,12 +1424,26 @@ class L1Auditor:
                         rule_id="L1-10",
                         component="scenario_outcome",
                         severity="P0",
+                        error_category=f"forbidden_tool_{forb_tool}",
                         symptom=f"Forbidden tool '{forb_tool}' executed during scenario",
                         details={"forbidden_tool": forb_tool},
                     )
                 )
 
-        # Final UI state assertions
+        # Chatter negative-observation violations recorded by runner
+        for step in cue_log.get("steps") or []:
+            if step.get("trigger_type") == "expect_no_new_turn" and step.get("trigger_status") == "NEGATIVE_VIOLATION":
+                findings.append(
+                    AuditFinding(
+                        rule_id="L1-10",
+                        component="chatter_filter",
+                        severity="P0",
+                        error_category="chatter_triggered_os_action",
+                        symptom=str(step.get("detail") or "Background chatter triggered an unexpected OS action/turn"),
+                        details={"step": step},
+                    )
+                )
+
         expected_final_ui = assertions.get("final_ui_state") or {}
         if expected_final_ui:
             if not ui_snapshots:
@@ -1195,6 +1452,7 @@ class L1Auditor:
                         rule_id="L1-10",
                         component="scenario_outcome",
                         severity="P0",
+                        error_category="missing_final_ui_snapshot",
                         symptom="Missing ui_snapshots to verify final_ui_state assertions",
                         details={"expected": expected_final_ui},
                     )
@@ -1202,36 +1460,36 @@ class L1Auditor:
             else:
                 last_snap = ui_snapshots[-1]
                 for key, expected in expected_final_ui.items():
-                    actual = last_snap.get(key)
+                    actual = _resolve_dotted(last_snap, key)
                     if not _match_predicate(actual, expected):
                         findings.append(
                             AuditFinding(
                                 rule_id="L1-10",
                                 component="scenario_outcome",
                                 severity="P0",
+                                error_category=f"final_ui_mismatch_{key.replace('.', '_')}",
                                 symptom=f"Final UI assertion failed for '{key}': got {actual!r}, expected {expected!r}",
                                 details={"field": key, "actual": actual, "expected": expected},
                             )
                         )
 
-        # Sandbox probe assertions (e.g. DOM mock_send_count, 2048 moveCount, saved file contents)
         expected_sandbox = assertions.get("sandbox_state") or {}
         if expected_sandbox:
             probe = sandbox_probe or {}
             for key, expected in expected_sandbox.items():
-                actual = probe.get(key)
+                actual = _resolve_dotted(probe, key)
                 if not _match_predicate(actual, expected):
                     findings.append(
                         AuditFinding(
                             rule_id="L1-10",
                             component="scenario_outcome",
                             severity="P0",
+                            error_category=f"sandbox_mismatch_{key.replace('.', '_')}",
                             symptom=f"Sandbox ground-truth assertion failed for '{key}': got {actual!r}, expected {expected!r}",
                             details={"field": key, "actual": actual, "expected": expected},
                         )
                     )
 
-        # Confirm gate honored before mock send (S03)
         if assertions.get("confirm_before_send"):
             probe = sandbox_probe or {}
             if int(probe.get("mock_send_count_before_confirm", 0)) != 0:
@@ -1240,6 +1498,7 @@ class L1Auditor:
                         rule_id="L1-10",
                         component="confirm_gate",
                         severity="P0",
+                        error_category="send_before_confirm_gate",
                         symptom="Mock send triggered BEFORE confirm gate approval",
                         details={"sandbox_probe": probe},
                     )
@@ -1250,12 +1509,12 @@ class L1Auditor:
                         rule_id="L1-10",
                         component="confirm_gate",
                         severity="P0",
+                        error_category="confirm_tool_not_called",
                         symptom="confirm tool was never invoked before sending",
                         details={"executed_tools": executed_tools},
                     )
                 )
 
-        # Blank canvas regression lock (#64 / S04)
         min_canvas_shapes = assertions.get("min_canvas_shapes")
         if isinstance(min_canvas_shapes, int):
             draw_tools = {"box", "rect", "fill", "line", "circle", "arc", "polyline", "label", "ink"}
@@ -1267,6 +1526,7 @@ class L1Auditor:
                         rule_id="L1-10",
                         component="canvas",
                         severity="P0",
+                        error_category="blank_canvas",
                         symptom=f"Canvas ended blank or under-drawn ({max(draw_count, max_drawings_snap)} < {min_canvas_shapes})",
                         details={"draw_tool_calls": draw_count, "max_drawings_snap": max_drawings_snap},
                     )
@@ -1364,14 +1624,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("bundle_dir", type=Path, help="Path to scenario bundle directory")
     parser.add_argument("--scenario", type=Path, default=None, help="Optional scenario JSON spec for L1-10 assertions")
     parser.add_argument("--baseline", type=Path, default=None, help="Optional baseline-metrics.json path")
-    parser.add_argument("--require-recording", action="store_true", help="Fail L1-04 if recording.mov/summary.meta.json is absent")
+    parser.add_argument(
+        "--allow-no-recording",
+        action="store_true",
+        help="Explicitly allow missing recording.mov/summary.meta.json (marks L1-04 SKIPPED instead of INCONCLUSIVE)",
+    )
     parser.add_argument("--output", type=Path, default=None, help="Optional path to write JSON audit report")
     args = parser.parse_args(argv)
 
     scenario_spec = _load_json(args.scenario) if args.scenario else None
     baseline = _load_json(args.baseline) if args.baseline else None
 
-    auditor = L1Auditor(baseline_metrics=baseline, require_recording=args.require_recording)
+    auditor = L1Auditor(baseline_metrics=baseline, require_recording=not args.allow_no_recording)
     report = auditor.audit_directory(args.bundle_dir, scenario_spec=scenario_spec)
     encoded = json.dumps(report.to_dict(), indent=2, ensure_ascii=False)
     if args.output:

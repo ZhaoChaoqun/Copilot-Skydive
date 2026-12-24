@@ -99,7 +99,12 @@ public final class TelemetryLogger: @unchecked Sendable {
         }
     }
 
-    public func newTurn(source: String, prompt: String? = nil, frontmostApp: String? = nil) {
+    public func newTurn(
+        source: String,
+        prompt: String? = nil,
+        frontmostApp: String? = nil,
+        generation: UInt64? = nil
+    ) {
         let nextTurn: Int = lock.withLock {
             turn += 1
             turnStartTime = CFAbsoluteTimeGetCurrent()
@@ -108,15 +113,22 @@ public final class TelemetryLogger: @unchecked Sendable {
         var fields: [String: Any] = ["source": source, "turn": nextTurn]
         if let app = frontmostApp, !app.isEmpty { fields["frontmost_app"] = app }
         if let p = prompt, !p.isEmpty { fields["prompt"] = keepText ? String(p.prefix(400)) : "<redacted:\(p.count)>" }
+        if let generation { fields["generation"] = generation }
         logEvent("turn.start", fields: fields)
     }
 
-    public func finishTurn(status: String = "completed", interrupted: Bool = false, error: String? = nil) {
+    public func finishTurn(
+        status: String = "completed",
+        interrupted: Bool = false,
+        error: String? = nil,
+        generation: UInt64? = nil
+    ) {
         let elapsedMs: Double = lock.withLock {
             turnStartTime > 0 ? round((CFAbsoluteTimeGetCurrent() - turnStartTime) * 1000.0 * 10.0) / 10.0 : 0.0
         }
         var fields: [String: Any] = ["status": status, "interrupted": interrupted, "elapsed_ms": elapsedMs]
         if let error, !error.isEmpty { fields["error"] = String(error.prefix(300)) }
+        if let generation { fields["generation"] = generation }
         logEvent("turn.end", fields: fields)
     }
 
@@ -204,7 +216,10 @@ public final class TelemetryLogger: @unchecked Sendable {
         error: String? = nil,
         rawLine: String? = nil,
         argsJSON: String? = nil,
-        screenPoint: CGPoint? = nil
+        screenPoint: CGPoint? = nil,
+        generation: UInt64? = nil,
+        composerHoldsKeyFocus: Bool? = nil,
+        bundleID: String? = nil
     ) {
         var fields: [String: Any] = [
             "step": step,
@@ -213,6 +228,7 @@ public final class TelemetryLogger: @unchecked Sendable {
             "duration_ms": round(durationMs * 10.0) / 10.0
         ]
         if let frontmostApp, !frontmostApp.isEmpty { fields["frontmost_app"] = frontmostApp }
+        if let bundleID, !bundleID.isEmpty { fields["bundle_id"] = bundleID }
         if let screenChanged { fields["screen_changed"] = screenChanged }
         if let screenshot, !screenshot.isEmpty { fields["screenshot"] = screenshot }
         if let error, !error.isEmpty { fields["error"] = String(error.prefix(300)) }
@@ -226,6 +242,8 @@ public final class TelemetryLogger: @unchecked Sendable {
             fields["screen_x"] = round(Double(pt.x) * 10.0) / 10.0
             fields["screen_y"] = round(Double(pt.y) * 10.0) / 10.0
         }
+        if let generation { fields["generation"] = generation }
+        if let composerHoldsKeyFocus { fields["composer_holds_key_focus"] = composerHoldsKeyFocus }
         logEvent("tool.call", fields: fields)
     }
 
@@ -273,6 +291,9 @@ public final class TelemetryLogger: @unchecked Sendable {
         guard enabled else { return }
         var record = fields
         record["ts"] = ISO8601DateFormatter().string(from: Date())
+        if record["mono_ns"] == nil {
+            record["mono_ns"] = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+        }
         record["sid"] = sid
         record["turn"] = currentTurn
         record["name"] = name

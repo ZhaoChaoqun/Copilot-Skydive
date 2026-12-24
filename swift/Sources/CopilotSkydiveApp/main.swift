@@ -5,7 +5,9 @@ import Foundation
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private let state = AppState()
-    private let vfsMemory = VFSMemoryStore()
+    private let vfsMemory: VFSMemoryStore
+    private let isQAMode: Bool
+    private let qaIsolatedVFSDirectory: URL?
     private var transport: TerraVoiceDirectTransport!
     private var session: DesktopSession!
     private var composerPanel: ComposerPanelController!
@@ -28,6 +30,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         self.demoVariant = demoVariant
         self.qaFixtureConfig = qaFixtureConfig
         self.qaSandboxMode = qaSandboxMode
+        let qaActive = (qaFixtureConfig != nil) || qaSandboxMode
+        self.isQAMode = qaActive
+        if qaActive {
+            let isolatedDir = QAAudioFixtureConfiguration.makeIsolatedVFSDirectory()
+            try? FileManager.default.createDirectory(at: isolatedDir, withIntermediateDirectories: true)
+            self.qaIsolatedVFSDirectory = isolatedDir
+            self.vfsMemory = VFSMemoryStore(rootDirectory: isolatedDir)
+        } else {
+            self.qaIsolatedVFSDirectory = nil
+            self.vfsMemory = VFSMemoryStore()
+        }
         super.init()
     }
 
@@ -36,7 +49,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ExternalAppTracker.shared.startObserving()
 
         transport = TerraVoiceDirectTransport(config: .shared, telemetry: .shared, vfsMemory: vfsMemory)
-        session = DesktopSession(state: state, config: .shared, realtime: transport, vfsMemory: vfsMemory)
+        let qaConsolidator: MemoryConsolidator? = isQAMode
+            ? MemoryConsolidator(store: vfsMemory, config: .shared, telemetry: .shared, enabled: false)
+            : nil
+        session = DesktopSession(
+            state: state,
+            config: .shared,
+            realtime: transport,
+            vfsMemory: vfsMemory,
+            memoryConsolidator: qaConsolidator
+        )
         composerPanel = ComposerPanelController(state: state)
         canvasPanel = DesktopCanvasPanelController(state: state)
         agentCursorPanel = AgentCursorPanelController(state: state)
@@ -172,7 +194,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 },
                 sessionIDProvider: {
                     sessionTelemetry.sid
-                }
+                },
+                vfsIsolated: qaIsolatedVFSDirectory != nil
             )
             let bridge = QAAudioFixtureBridge(
                 configuration: qaConfig,

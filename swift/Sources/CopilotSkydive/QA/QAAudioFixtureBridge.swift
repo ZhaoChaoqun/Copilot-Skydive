@@ -46,6 +46,17 @@ public struct QAAudioFixtureConfiguration: Equatable, Sendable {
         let sandbox = arguments.contains(sandboxArgName)
         return QAAudioFixtureConfiguration(socketPath: rawPath, sandboxMode: sandbox)
     }
+
+    /// Returns a per-run isolated VFS memory directory strictly inside `/tmp/skydive-qa-sandbox/`
+    /// so QA runs never read from or mutate the user's real `~/Library/Application Support/CopilotSkydive/vfs`.
+    public static func makeIsolatedVFSDirectory(
+        pid: pid_t = getpid(),
+        runNonce: String = String(UUID().uuidString.prefix(8)).lowercased()
+    ) -> URL {
+        URL(fileURLWithPath: QASandboxPolicy.allowedSandboxRoot, isDirectory: true)
+            .appendingPathComponent("vfs-\(pid)-\(runNonce)", isDirectory: true)
+            .standardizedFileURL
+    }
 }
 
 // MARK: - QA Safety Sandbox Policy (`--qa-sandbox-mode`)
@@ -81,11 +92,30 @@ public final class QASandboxPolicy: @unchecked Sendable {
         "系统偏好设置"
     ]
 
+    public static let spotlightBundleIDs: Set<String> = [
+        "com.apple.spotlight",
+        "com.apple.campo"
+    ]
+
+    public static let spotlightAppNames: Set<String> = [
+        "spotlight",
+        "聚焦",
+        "siri"
+    ]
+
     private let lock = NSLock()
     private var _isEnabled: Bool
+    private let windowOwnerAtPointProvider: (@Sendable (CGPoint) -> AppIdentity?)?
+    private let spotlightVisibleProvider: (@Sendable () -> Bool)?
 
-    public init(enabled: Bool = false) {
+    public init(
+        enabled: Bool = false,
+        windowOwnerAtPointProvider: (@Sendable (CGPoint) -> AppIdentity?)? = nil,
+        spotlightVisibleProvider: (@Sendable () -> Bool)? = nil
+    ) {
         self._isEnabled = enabled
+        self.windowOwnerAtPointProvider = windowOwnerAtPointProvider
+        self.spotlightVisibleProvider = spotlightVisibleProvider
     }
 
     public var isEnabled: Bool {
@@ -114,6 +144,52 @@ public final class QASandboxPolicy: @unchecked Sendable {
         return false
     }
 
+    public static func isSpotlightApp(_ app: AppIdentity?) -> Bool {
+        guard let app else { return false }
+        let bid = app.bundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !bid.isEmpty && spotlightBundleIDs.contains(bid) {
+            return true
+        }
+        let name = app.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !name.isEmpty && spotlightAppNames.contains(name)
+    }
+
+    /// Resolves the topmost visible non-self Layer-0 window owner containing `screenPoint` (CG top-left coords).
+    public static func liveWindowOwner(at screenPoint: CGPoint) -> AppIdentity? {
+        guard screenPoint.x.isFinite, screenPoint.y.isFinite else { return nil }
+        guard let windowList = CGWindowListCopyWindowInfo(
+            [.optionOnScreenOnly, .excludeDesktopElements],
+            kCGNullWindowID
+        ) as? [[String: Any]] else {
+            return nil
+        }
+        for info in windowList {
+            let layer = (info[kCGWindowLayer as String] as? Int) ?? -1
+            guard layer == 0 else { continue }
+            let alpha = (info[kCGWindowAlpha as String] as? Double) ?? 1.0
+            guard alpha > 0.01 else { continue }
+            guard let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
+                  let bounds = CGRect(dictionaryRepresentation: boundsDict),
+                  bounds.width > 1, bounds.height > 1,
+                  bounds.contains(screenPoint) else {
+                continue
+            }
+            let pid = pid_t((info[kCGWindowOwnerPID as String] as? Int) ?? 0)
+            let ownerName = (info[kCGWindowOwnerName as String] as? String) ?? ""
+            let running = pid > 0 ? NSRunningApplication(processIdentifier: pid) : nil
+            let bundleID = running?.bundleIdentifier ?? ""
+            if ExternalAppTracker.shared.isSelfApp(pid: pid, bundleID: bundleID, name: ownerName) {
+                continue
+            }
+            return AppIdentity(
+                name: running?.localizedName ?? ownerName,
+                bundleID: bundleID,
+                pid: pid
+            )
+        }
+        return nil
+    }
+
     /// Evaluates whether a `SkydiveAppEvent.Command` violates the QA sandbox policy.
     /// Returns a human-readable block reason when blocked, or `nil` when allowed (or policy disabled).
     public func evaluate(
@@ -122,7 +198,6 @@ public final class QASandboxPolicy: @unchecked Sendable {
         screenPoint: CGPoint? = nil
     ) -> String? {
         guard isEnabled else { return nil }
-        _ = screenPoint
 
         guard DesktopSession.externalOSActionCommands.contains(command.kind) else {
             return nil
@@ -132,9 +207,39 @@ public final class QASandboxPolicy: @unchecked Sendable {
             return "QA_SANDBOX_POLICY blocked \(command.kind.rawValue) targeting disallowed application '\(app.name)' (\(app.bundleID))."
         }
 
+        // Check actual window owner under click/move/scroll/hold target coordinates even if another app is frontmost.
+        if let pt = screenPoint, [.click, .move, .scroll, .hold].contains(command.kind) {
+            let targetApp: AppIdentity?
+            if let provider = windowOwnerAtPointProvider {
+                targetApp = provider(pt)
+            } else {
+                targetApp = Self.liveWindowOwner(at: pt)
+            }
+            if let targetApp, Self.isBlockedApp(name: targetApp.name, bundleID: targetApp.bundleID) {
+                return "QA_SANDBOX_POLICY blocked \(command.kind.rawValue) at (\(Int(pt.x)),\(Int(pt.y))) targeting disallowed window '\(targetApp.name)' (\(targetApp.bundleID))."
+            }
+        }
+
         if command.kind == .text, let text = command.text, !text.isEmpty {
             if let reason = Self.checkDestructiveText(text) {
                 return reason
+            }
+            let normalizedQuery = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let matchesBannedAppQuery = Self.blockedAppNames.contains(normalizedQuery)
+                || Self.blockedBundleIDs.contains(normalizedQuery)
+                || Self.blockedAppNames.contains(where: { normalizedQuery == "\($0).app" })
+            if matchesBannedAppQuery {
+                let spotlightActive: Bool
+                if Self.isSpotlightApp(frontmostApp) {
+                    spotlightActive = true
+                } else if let provider = spotlightVisibleProvider {
+                    spotlightActive = provider()
+                } else {
+                    spotlightActive = DesktopSession.isSpotlightOverlayVisibleLive()
+                }
+                if spotlightActive {
+                    return "QA_SANDBOX_POLICY blocked Spotlight launch query targeting disallowed application '\(text)'."
+                }
             }
         }
 
@@ -594,6 +699,8 @@ public struct QAUISnapshot: Codable, Equatable, Sendable {
     public let desktopDrawingsCount: Int
     public let floatingLabelsCount: Int
     public let activeCanvasesCount: Int
+    public let shapeCountsByKind: [String: Int]
+    public let shapeCountsByCanvas: [String: Int]
     public let isDisplayLinkPaused: Bool
     public let monoNs: UInt64
 
@@ -620,6 +727,8 @@ public struct QAUISnapshot: Codable, Equatable, Sendable {
         desktopDrawingsCount: Int,
         floatingLabelsCount: Int,
         activeCanvasesCount: Int,
+        shapeCountsByKind: [String: Int] = [:],
+        shapeCountsByCanvas: [String: Int] = [:],
         isDisplayLinkPaused: Bool,
         monoNs: UInt64 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
     ) {
@@ -645,6 +754,8 @@ public struct QAUISnapshot: Codable, Equatable, Sendable {
         self.desktopDrawingsCount = desktopDrawingsCount
         self.floatingLabelsCount = floatingLabelsCount
         self.activeCanvasesCount = activeCanvasesCount
+        self.shapeCountsByKind = shapeCountsByKind
+        self.shapeCountsByCanvas = shapeCountsByCanvas
         self.isDisplayLinkPaused = isDisplayLinkPaused
         self.monoNs = monoNs
     }
@@ -672,6 +783,8 @@ public struct QAUISnapshot: Codable, Equatable, Sendable {
         case desktopDrawingsCount
         case floatingLabelsCount
         case activeCanvasesCount
+        case shapeCountsByKind
+        case shapeCountsByCanvas
         case isDisplayLinkPaused
         case monoNs = "mono_ns"
     }
@@ -700,6 +813,8 @@ public struct QAUISnapshot: Codable, Equatable, Sendable {
         try c.encode(desktopDrawingsCount, forKey: .desktopDrawingsCount)
         try c.encode(floatingLabelsCount, forKey: .floatingLabelsCount)
         try c.encode(activeCanvasesCount, forKey: .activeCanvasesCount)
+        try c.encode(shapeCountsByKind, forKey: .shapeCountsByKind)
+        try c.encode(shapeCountsByCanvas, forKey: .shapeCountsByCanvas)
         try c.encode(isDisplayLinkPaused, forKey: .isDisplayLinkPaused)
         try c.encode(monoNs, forKey: .monoNs)
     }
@@ -716,6 +831,7 @@ public struct QAAudioFixtureHooks: Sendable {
     public var onResetSession: @MainActor @Sendable () async -> Void
     public var onUISnapshot: @MainActor @Sendable () -> QAUISnapshot
     public var sessionIDProvider: @Sendable () -> String
+    public var vfsIsolated: Bool
 
     public init(
         onStartVoice: @escaping @MainActor @Sendable () -> Void = {},
@@ -725,7 +841,8 @@ public struct QAAudioFixtureHooks: Sendable {
         onStopAll: @escaping @MainActor @Sendable () -> Void = {},
         onResetSession: @escaping @MainActor @Sendable () async -> Void = {},
         onUISnapshot: @escaping @MainActor @Sendable () -> QAUISnapshot,
-        sessionIDProvider: @escaping @Sendable () -> String = { TelemetryLogger.shared.sid }
+        sessionIDProvider: @escaping @Sendable () -> String = { TelemetryLogger.shared.sid },
+        vfsIsolated: Bool = false
     ) {
         self.onStartVoice = onStartVoice
         self.onStopVoice = onStopVoice
@@ -735,6 +852,7 @@ public struct QAAudioFixtureHooks: Sendable {
         self.onResetSession = onResetSession
         self.onUISnapshot = onUISnapshot
         self.sessionIDProvider = sessionIDProvider
+        self.vfsIsolated = vfsIsolated
     }
 }
 
@@ -766,27 +884,35 @@ private final class QAResultBox<T>: @unchecked Sendable {
 /// TTFT-4 Speculative ASR, Terra Responses, and Blossom Metal UI run identically to live voice.
 public final class QAAudioFixtureBridge: @unchecked Sendable {
     public struct PlaybackReceipt: Sendable {
+        public let playbackID: String
         public let startMonoNs: UInt64
         public let endMonoNs: UInt64
         public let durationMs: Double
         public let framesSent: Int
+        public let deliveredFrames: Int
+        public let lateFrames: Int
         public let droppedFrames: Int
     }
 
     private final class QueuedPlayback: @unchecked Sendable {
+        let playbackID: String
         let frames: [Data]
         let wavURL: URL?
         let gain: Double
         let mirrorAudio: Bool
         var cursor: Int = 0
         var startMonoNs: UInt64 = 0
+        var deliveredFrames: Int = 0
+        var lateFrames: Int = 0
         var droppedFrames: Int = 0
+        var isCancelled: Bool = false
         let semaphore = DispatchSemaphore(value: 0)
         var receipt: PlaybackReceipt?
         private let playerLock = NSLock()
         private var _mirrorPlayer: AVAudioPlayer?
 
-        init(frames: [Data], wavURL: URL?, gain: Double, mirrorAudio: Bool) {
+        init(playbackID: String, frames: [Data], wavURL: URL?, gain: Double, mirrorAudio: Bool) {
+            self.playbackID = playbackID
             self.frames = frames
             self.wavURL = wavURL
             self.gain = gain
@@ -1002,10 +1128,12 @@ public final class QAAudioFixtureBridge: @unchecked Sendable {
 
     private func runMonotonicFeederLoop() {
         let intervalNs = frameIntervalNs
+        let lateToleranceNs = max(intervalNs / 2, 2_000_000)
         var nextDeadlineNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
 
         while true {
             let nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+            var isLateTick = false
             if nowNs < nextDeadlineNs {
                 let sleepNs = nextDeadlineNs - nowNs
                 var ts = timespec(
@@ -1013,8 +1141,14 @@ public final class QAAudioFixtureBridge: @unchecked Sendable {
                     tv_nsec: Int(sleepNs % 1_000_000_000)
                 )
                 nanosleep(&ts, nil)
-            } else if nowNs - nextDeadlineNs > intervalNs * 5 {
-                nextDeadlineNs = nowNs
+            } else {
+                let overrunNs = nowNs - nextDeadlineNs
+                if overrunNs > lateToleranceNs {
+                    isLateTick = true
+                }
+                if overrunNs > intervalNs * 5 {
+                    nextDeadlineNs = nowNs
+                }
             }
 
             let tickMonoNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
@@ -1026,41 +1160,51 @@ public final class QAAudioFixtureBridge: @unchecked Sendable {
                 return
             }
 
-            if activePlayback == nil && !playbackQueue.isEmpty {
-                activePlayback = playbackQueue.removeFirst()
+            // Skip any cancelled queued playbacks cleanly before selecting active playback.
+            while activePlayback == nil && !playbackQueue.isEmpty {
+                let candidate = playbackQueue.removeFirst()
+                if candidate.isCancelled {
+                    candidate.stopMirrorPlayer()
+                    candidate.semaphore.signal()
+                    continue
+                }
+                activePlayback = candidate
             }
 
             let frameToInject: Data
-            var completedPlayback: QueuedPlayback?
+            var targetPlayback: QueuedPlayback?
+            var isLastFrameOfPlayback = false
             var mirrorToStart: QueuedPlayback?
 
             if let playback = activePlayback {
-                if playback.cursor == 0 {
-                    playback.startMonoNs = tickMonoNs
-                    if playback.mirrorAudio {
-                        mirrorToStart = playback
-                    }
-                }
-                if playback.cursor < playback.frames.count {
-                    frameToInject = playback.frames[playback.cursor]
-                    playback.cursor += 1
-                    if playback.cursor >= playback.frames.count {
-                        let endMonoNs = tickMonoNs + intervalNs
-                        let durationMs = Double(endMonoNs - playback.startMonoNs) / 1_000_000.0
-                        playback.receipt = PlaybackReceipt(
-                            startMonoNs: playback.startMonoNs,
-                            endMonoNs: endMonoNs,
-                            durationMs: (durationMs * 100.0).rounded() / 100.0,
-                            framesSent: playback.frames.count,
-                            droppedFrames: playback.droppedFrames
-                        )
-                        completedPlayback = playback
-                        activePlayback = nil
-                    }
-                } else {
-                    frameToInject = roomNoise.nextPCM16Frame(sampleCount: QAWAVFixtureLoader.samplesPerFrame)
-                    completedPlayback = playback
+                if playback.isCancelled {
                     activePlayback = nil
+                    playback.stopMirrorPlayer()
+                    playback.semaphore.signal()
+                    frameToInject = roomNoise.nextPCM16Frame(sampleCount: QAWAVFixtureLoader.samplesPerFrame)
+                } else {
+                    if playback.cursor == 0 {
+                        playback.startMonoNs = tickMonoNs
+                        if playback.mirrorAudio {
+                            mirrorToStart = playback
+                        }
+                    }
+                    if playback.cursor < playback.frames.count {
+                        frameToInject = playback.frames[playback.cursor]
+                        playback.cursor += 1
+                        targetPlayback = playback
+                        if isLateTick {
+                            playback.lateFrames += 1
+                        }
+                        if playback.cursor >= playback.frames.count {
+                            isLastFrameOfPlayback = true
+                            activePlayback = nil
+                        }
+                    } else {
+                        frameToInject = roomNoise.nextPCM16Frame(sampleCount: QAWAVFixtureLoader.samplesPerFrame)
+                        activePlayback = nil
+                        playback.semaphore.signal()
+                    }
                 }
             } else {
                 frameToInject = roomNoise.nextPCM16Frame(sampleCount: QAWAVFixtureLoader.samplesPerFrame)
@@ -1071,14 +1215,65 @@ public final class QAAudioFixtureBridge: @unchecked Sendable {
                 startMirrorPlayback(mirror, url: url)
             }
 
-            audioEngine?.ingestExternalPCM16Chunk(frameToInject)
+            let delivered = audioEngine?.ingestExternalPCM16Chunk(frameToInject) ?? false
+            let postDeliveryMonoNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
 
-            if let done = completedPlayback {
-                done.semaphore.signal()
+            if let playback = targetPlayback {
+                var shouldSignal = false
+                stateLock.lock()
+                if delivered {
+                    playback.deliveredFrames += 1
+                } else {
+                    playback.droppedFrames += 1
+                }
+                if isLastFrameOfPlayback {
+                    let endMonoNs = max(postDeliveryMonoNs, playback.startMonoNs + 1)
+                    let durationMs = Double(endMonoNs - playback.startMonoNs) / 1_000_000.0
+                    playback.receipt = PlaybackReceipt(
+                        playbackID: playback.playbackID,
+                        startMonoNs: playback.startMonoNs,
+                        endMonoNs: endMonoNs,
+                        durationMs: (durationMs * 100.0).rounded() / 100.0,
+                        framesSent: playback.frames.count,
+                        deliveredFrames: playback.deliveredFrames,
+                        lateFrames: playback.lateFrames,
+                        droppedFrames: playback.droppedFrames
+                    )
+                    shouldSignal = true
+                }
+                stateLock.unlock()
+                if shouldSignal {
+                    playback.semaphore.signal()
+                }
             }
 
             nextDeadlineNs &+= intervalNs
         }
+    }
+
+    @discardableResult
+    public func cancelPlayback(id playbackID: String) -> Bool {
+        var cancelled: QueuedPlayback?
+        stateLock.lock()
+        if let active = activePlayback, active.playbackID == playbackID {
+            active.isCancelled = true
+            active.droppedFrames += max(0, active.frames.count - active.cursor)
+            activePlayback = nil
+            cancelled = active
+        } else if let idx = playbackQueue.firstIndex(where: { $0.playbackID == playbackID }) {
+            let item = playbackQueue.remove(at: idx)
+            item.isCancelled = true
+            item.droppedFrames += item.frames.count
+            cancelled = item
+        }
+        stateLock.unlock()
+
+        if let cancelled {
+            cancelled.stopMirrorPlayer()
+            cancelled.semaphore.signal()
+            return true
+        }
+        return false
     }
 
     private func startMirrorPlayback(_ playback: QueuedPlayback, url: URL) {
@@ -1211,6 +1406,7 @@ public final class QAAudioFixtureBridge: @unchecked Sendable {
                 "ok": true,
                 "pid": Int(getpid()),
                 "sandbox_mode": sandboxPolicy.isEnabled,
+                "vfs_isolated": hooks.vfsIsolated,
                 "sid": hooks.sessionIDProvider()
             ])
 
@@ -1259,6 +1455,13 @@ public final class QAAudioFixtureBridge: @unchecked Sendable {
         case "play_wav":
             return handlePlayWAV(json)
 
+        case "cancel_playback":
+            guard let playbackID = json["playback_id"] as? String, !playbackID.isEmpty else {
+                return encodeJSONLine(["ok": false, "error": "missing_playback_id"])
+            }
+            let cancelled = cancelPlayback(id: playbackID)
+            return encodeJSONLine(["ok": true, "playback_id": playbackID, "cancelled": cancelled])
+
         default:
             return encodeJSONLine(["ok": false, "error": "unknown_cmd:\(cmd)"])
         }
@@ -1281,6 +1484,8 @@ public final class QAAudioFixtureBridge: @unchecked Sendable {
             gain = 1.0
         }
         let mirrorAudio = (json["mirror_audio"] as? Bool) ?? false
+        let playbackID = (json["playback_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedPlaybackID = (playbackID?.isEmpty == false) ? playbackID! : UUID().uuidString
 
         let loaded: QALoadedWAVFixture
         do {
@@ -1291,6 +1496,7 @@ public final class QAAudioFixtureBridge: @unchecked Sendable {
 
         let expandedURL = URL(fileURLWithPath: (rawPath as NSString).expandingTildeInPath)
         let playback = QueuedPlayback(
+            playbackID: resolvedPlaybackID,
             frames: loaded.pcm16Frames24kHz,
             wavURL: expandedURL,
             gain: gain,
@@ -1305,21 +1511,38 @@ public final class QAAudioFixtureBridge: @unchecked Sendable {
         playbackQueue.append(playback)
         stateLock.unlock()
 
-        let timeoutSec = max(10.0, (Double(loaded.pcm16Frames24kHz.count) * Double(frameIntervalNs) / 1_000_000_000.0) + 10.0)
+        let requestedTimeout: Double? = {
+            if let t = json["timeout_sec"] as? Double, t > 0 { return t }
+            if let t = json["timeout_sec"] as? Int, t > 0 { return Double(t) }
+            return nil
+        }()
+        let timeoutSec = requestedTimeout ?? max(10.0, (Double(loaded.pcm16Frames24kHz.count) * Double(frameIntervalNs) / 1_000_000_000.0) + 10.0)
         let waitResult = playback.semaphore.wait(timeout: .now() + timeoutSec)
         if waitResult == .timedOut {
-            return encodeJSONLine(["ok": false, "error": "play_wav_timeout"])
+            _ = cancelPlayback(id: resolvedPlaybackID)
+            return encodeJSONLine([
+                "ok": false,
+                "error": "play_wav_timeout",
+                "playback_id": resolvedPlaybackID
+            ])
         }
         guard let receipt = playback.receipt else {
-            return encodeJSONLine(["ok": false, "error": "play_wav_cancelled"])
+            return encodeJSONLine([
+                "ok": false,
+                "error": "play_wav_cancelled",
+                "playback_id": resolvedPlaybackID
+            ])
         }
 
         return encodeJSONLine([
             "ok": true,
+            "playback_id": receipt.playbackID,
             "start_mono_ns": receipt.startMonoNs,
             "end_mono_ns": receipt.endMonoNs,
             "duration_ms": receipt.durationMs,
             "frames_sent": receipt.framesSent,
+            "delivered_frames": receipt.deliveredFrames,
+            "late_frames": receipt.lateFrames,
             "dropped_frames": receipt.droppedFrames
         ])
     }

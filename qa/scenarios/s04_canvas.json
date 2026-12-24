@@ -30,7 +30,7 @@
     },
     {
       "id": "s04_background_chatter",
-      "description": "Inject non-command conversational chatter and ensure zero destructive OS actions",
+      "description": "Inject non-command conversational chatter",
       "trigger": {
         "type": "after_turn_end_quiet",
         "quiet_ms": 800
@@ -44,11 +44,21 @@
       }
     },
     {
+      "id": "s04_observe_no_chatter_action",
+      "description": "Negative observation window confirming background chatter triggers zero destructive OS actions",
+      "trigger": {
+        "type": "expect_no_new_turn",
+        "window_ms": 1500
+      },
+      "action": {
+        "type": "ui_snapshot"
+      }
+    },
+    {
       "id": "s04_close_canvas",
       "description": "Close the floating canvas cleanly without extra continuation turn",
       "trigger": {
-        "type": "after_turn_end_quiet",
-        "quiet_ms": 800
+        "type": "immediate"
       },
       "action": {
         "type": "play_wav",

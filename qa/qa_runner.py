@@ -2,14 +2,14 @@
 """Event-driven QA Orchestrator for Copilot Skydive (`--qa-control-socket`).
 
 Drives declarative YAML/JSON scenarios over the opt-in Unix Domain Socket bridge while
-tailing `CopilotSkydive/telemetry/events-*.jsonl` (handling partial lines & `sid` filtering)
-using the 6 canonical triggers:
+tailing `CopilotSkydive/telemetry/events-*.jsonl` (binary UTF-8-safe buffering, truncation
+cursor reset, `sid` filtering, and bounded final drain) using the canonical triggers:
   1. `on_event`
   2. `after_turn_end_quiet`
-  3. `barge_in_after` (with strict `INVALID_TRIGGER` guard if target turn already ended)
+  3. `barge_in_after` (per-turn scoped + post-first-PCM `INVALID_TRIGGER` guard)
   4. `on_ui_state`
   5. `inject_ui_action`
-  6. `step_timeout_sec`
+  6. `step_timeout_sec` (plus `expect_no_new_turn` negative observation window)
 """
 
 from __future__ import annotations
@@ -17,18 +17,18 @@ from __future__ import annotations
 import argparse
 import datetime as _dt
 import json
-import os
 import socket
 import sys
 import time
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 try:
-    from qa.l1_auditor import L1Auditor, _match_predicate
+    from qa.l1_auditor import EXTERNAL_OS_TOOLS, L1Auditor, _match_predicate
 except ImportError:
-    from l1_auditor import L1Auditor, _match_predicate  # type: ignore
+    from l1_auditor import EXTERNAL_OS_TOOLS, L1Auditor, _match_predicate  # type: ignore
 
 
 DEFAULT_TELEMETRY_DIR = Path.home() / "Library" / "Application Support" / "CopilotSkydive" / "telemetry"
@@ -42,6 +42,7 @@ VALID_TRIGGER_TYPES = {
     "barge_in_after",
     "on_ui_state",
     "inject_ui_action",
+    "expect_no_new_turn",
     "immediate",
 }
 
@@ -122,23 +123,28 @@ class QAControlClient:
     def ui_snapshot(self) -> Dict[str, Any]:
         return self.send({"cmd": "ui_snapshot"})
 
+    def cancel_playback(self, playback_id: str) -> Dict[str, Any]:
+        return self.send({"cmd": "cancel_playback", "playback_id": playback_id}, timeout_sec=5.0)
+
     def play_wav(
         self,
         path: str,
         *,
         gain: float = 1.0,
         mirror_audio: bool = False,
+        playback_id: Optional[str] = None,
         timeout_sec: Optional[float] = None,
     ) -> Dict[str, Any]:
-        return self.send(
-            {
-                "cmd": "play_wav",
-                "path": path,
-                "gain": gain,
-                "mirror_audio": mirror_audio,
-            },
-            timeout_sec=timeout_sec,
-        )
+        req: Dict[str, Any] = {
+            "cmd": "play_wav",
+            "path": path,
+            "gain": gain,
+            "mirror_audio": mirror_audio,
+            "playback_id": playback_id or uuid.uuid4().hex,
+        }
+        if timeout_sec is not None and timeout_sec > 0:
+            req["timeout_sec"] = float(timeout_sec)
+        return self.send(req, timeout_sec=timeout_sec)
 
 
 def resolve_telemetry_file(
@@ -158,7 +164,8 @@ def resolve_telemetry_file(
 
 
 class TelemetryTailer:
-    """Incremental JSONL tailer handling partial line writes, log truncation, and `sid` filtering."""
+    """Binary UTF-8-safe incremental JSONL tailer handling partial multi-byte lines,
+    truncation cursor reset, and `sid` filtering."""
 
     def __init__(
         self,
@@ -170,8 +177,9 @@ class TelemetryTailer:
         self.file_path = file_path
         self.sid = sid
         self._offset: int = 0
-        self._partial: str = ""
+        self._partial_bytes: bytearray = bytearray()
         self.events: List[Dict[str, Any]] = []
+        self.truncation_generation: int = 0
         if start_at_end and file_path.exists():
             try:
                 self._offset = file_path.stat().st_size
@@ -179,7 +187,7 @@ class TelemetryTailer:
                 self._offset = 0
 
     def poll(self) -> List[Dict[str, Any]]:
-        """Read any newly appended complete JSONL lines without failing on partial writes."""
+        """Read newly appended bytes, splitting on `b'\\n'` before UTF-8 decoding."""
         if not self.file_path.exists():
             return []
         try:
@@ -188,32 +196,35 @@ class TelemetryTailer:
             return []
 
         if st_size < self._offset:
+            # File truncated/rotated: clear stale event history and bump generation so orchestrator resets cursor.
             self._offset = 0
-            self._partial = ""
+            self._partial_bytes.clear()
+            self.events.clear()
+            self.truncation_generation += 1
         if st_size == self._offset:
             return []
 
         try:
-            with self.file_path.open("r", encoding="utf-8", errors="replace") as fh:
+            with self.file_path.open("rb") as fh:
                 fh.seek(self._offset)
-                chunk = fh.read()
+                raw_chunk = fh.read()
                 self._offset = fh.tell()
         except OSError:
             return []
 
-        if not chunk:
+        if not raw_chunk:
             return []
 
-        combined = self._partial + chunk
-        lines = combined.splitlines(keepends=True)
-        self._partial = ""
+        self._partial_bytes.extend(raw_chunk)
         newly_parsed: List[Dict[str, Any]] = []
 
-        for raw_line in lines:
-            if not raw_line.endswith("\n"):
-                self._partial = raw_line
+        while True:
+            nl = self._partial_bytes.find(b"\n")
+            if nl == -1:
                 break
-            stripped = raw_line.strip()
+            line_bytes = bytes(self._partial_bytes[:nl])
+            del self._partial_bytes[: nl + 1]
+            stripped = line_bytes.decode("utf-8", errors="replace").strip()
             if not stripped:
                 continue
             try:
@@ -303,19 +314,23 @@ def _snapshot_matches(snapshot: Dict[str, Any], match: Dict[str, Any]) -> bool:
 class StepOutcome:
     step_id: str
     trigger_type: str
-    trigger_status: str  # TRIGGERED | INVALID_TRIGGER | STEP_TIMEOUT | ACTION_ERROR
+    trigger_status: str  # TRIGGERED | INVALID_TRIGGER | STEP_TIMEOUT | ACTION_ERROR | NEGATIVE_VIOLATION
     detail: str = ""
     action_result: Dict[str, Any] = field(default_factory=dict)
     matched_event: Optional[Dict[str, Any]] = None
+    barge_in_target_turn: Optional[Any] = None
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        out: Dict[str, Any] = {
             "step_id": self.step_id,
             "trigger_type": self.trigger_type,
             "trigger_status": self.trigger_status,
             "detail": self.detail,
             "action_result": self.action_result,
         }
+        if self.barge_in_target_turn is not None:
+            out["barge_in_target_turn"] = self.barge_in_target_turn
+        return out
 
 
 class ScenarioOrchestrator:
@@ -331,6 +346,8 @@ class ScenarioOrchestrator:
         clock: Callable[[], float] = time.monotonic,
         sleep_fn: Callable[[float], None] = time.sleep,
         poll_interval_sec: float = 0.02,
+        final_drain_quiet_ms: float = 200.0,
+        final_drain_max_ms: float = 600.0,
     ) -> None:
         self.client = client
         self.tailer = tailer
@@ -339,10 +356,21 @@ class ScenarioOrchestrator:
         self.clock = clock
         self.sleep_fn = sleep_fn
         self.poll_interval_sec = poll_interval_sec
+        self.final_drain_quiet_ms = final_drain_quiet_ms
+        self.final_drain_max_ms = final_drain_max_ms
         self.cursor_idx: int = 0
+        self._last_truncation_generation: int = tailer.truncation_generation
+        self._last_barge_in_turn: Optional[Any] = None
         self.ui_snapshots: List[Dict[str, Any]] = []
         self.cues: List[Dict[str, Any]] = []
         self.step_outcomes: List[StepOutcome] = []
+
+    def _poll_and_sync(self) -> List[Dict[str, Any]]:
+        newly = self.tailer.poll()
+        if self.tailer.truncation_generation != self._last_truncation_generation:
+            self.cursor_idx = 0
+            self._last_truncation_generation = self.tailer.truncation_generation
+        return newly
 
     def _capture_snapshot(self, step_id: str) -> Dict[str, Any]:
         snap = self.client.ui_snapshot()
@@ -359,10 +387,10 @@ class ScenarioOrchestrator:
         trigger: Dict[str, Any],
         timeout_sec: float,
     ) -> Tuple[str, str, Optional[Dict[str, Any]]]:
-        """Wait for one of the 6 canonical trigger primitives.
+        """Wait for one of the canonical trigger primitives.
 
         Returns `(status, detail, matched_event)` where `status` is one of:
-        `TRIGGERED`, `INVALID_TRIGGER`, `STEP_TIMEOUT`.
+        `TRIGGERED`, `INVALID_TRIGGER`, `STEP_TIMEOUT`, `NEGATIVE_VIOLATION`, `ACTION_ERROR`.
         """
         ttype = str(trigger.get("type", "immediate"))
         deadline = self.clock() + max(0.01, float(timeout_sec))
@@ -385,16 +413,20 @@ class ScenarioOrchestrator:
         if ttype == "on_ui_state":
             return self._wait_on_ui_state(step_id, trigger, deadline)
 
+        if ttype == "expect_no_new_turn":
+            return self._wait_expect_no_new_turn(trigger, deadline)
+
         return ("STEP_TIMEOUT", f"Unsupported trigger type: {ttype}", None)
 
     def _sleep_bounded(self, seconds: float, deadline: float) -> bool:
         target = min(deadline, self.clock() + max(0.0, seconds))
         while self.clock() < target:
-            self.tailer.poll()
+            self._poll_and_sync()
             remaining = target - self.clock()
             if remaining <= 0:
                 break
             self.sleep_fn(min(self.poll_interval_sec, remaining))
+        self._poll_and_sync()
         return self.clock() <= deadline
 
     def _wait_on_event(
@@ -408,9 +440,13 @@ class ScenarioOrchestrator:
         delay_ms = float(trigger.get("delay_ms", 0))
         matched_count = 0
         scan_idx = self.cursor_idx
+        seen_trunc_gen = self._last_truncation_generation
 
         while True:
-            self.tailer.poll()
+            self._poll_and_sync()
+            if self._last_truncation_generation != seen_trunc_gen:
+                seen_trunc_gen = self._last_truncation_generation
+                scan_idx = self.cursor_idx
             while scan_idx < len(self.tailer.events):
                 ev = self.tailer.events[scan_idx]
                 scan_idx += 1
@@ -435,11 +471,15 @@ class ScenarioOrchestrator:
         allow_interrupted = bool(trigger.get("allow_interrupted", False))
 
         scan_idx = self.cursor_idx
+        seen_trunc_gen = self._last_truncation_generation
         last_turn_end_ev: Optional[Dict[str, Any]] = None
         quiet_started_at: Optional[float] = None
 
         while True:
-            self.tailer.poll()
+            self._poll_and_sync()
+            if self._last_truncation_generation != seen_trunc_gen:
+                seen_trunc_gen = self._last_truncation_generation
+                scan_idx = self.cursor_idx
             while scan_idx < len(self.tailer.events):
                 ev = self.tailer.events[scan_idx]
                 scan_idx += 1
@@ -451,7 +491,6 @@ class ScenarioOrchestrator:
                         last_turn_end_ev = ev
                         quiet_started_at = self.clock()
                 elif quiet_started_at is not None and name in ("tool.call", "turn.start"):
-                    # New activity broke the quiet window; wait for the next turn.end.
                     last_turn_end_ev = None
                     quiet_started_at = None
 
@@ -472,49 +511,68 @@ class ScenarioOrchestrator:
         trigger: Dict[str, Any],
         deadline: float,
     ) -> Tuple[str, str, Optional[Dict[str, Any]]]:
-        """Wait for target event + offset_ms while guarding against already-finished turns.
+        """Per-turn scoped `barge_in_after` supporting consecutive barge-ins without false INVALID_TRIGGER.
 
-        If `turn.end` for the active turn arrives BEFORE injection, returns `INVALID_TRIGGER`
-        so the step is NEVER counted as a false PASS or false product bug.
+        - When `wait_for_new_turn` is True (or the previous step already barged into `_last_barge_in_turn`),
+          ignores the prior barged turn's `turn.end(interrupted=true)` and waits for the new target turn's
+          `turn.start` before counting per-turn occurrences.
+        - Counts `event` occurrences strictly inside `target_turn`.
+        - Returns `INVALID_TRIGGER` if `target_turn` ends naturally before injection.
         """
         event_name = str(trigger["event"])
         match = trigger.get("match") or {}
         occurrence = max(1, int(trigger.get("occurrence", 1)))
         offset_sec = float(trigger.get("offset_ms", 0)) / 1000.0
+        wait_for_new_turn = bool(trigger.get("wait_for_new_turn", self._last_barge_in_turn is not None))
 
         scan_idx = self.cursor_idx
-        matched_count = 0
+        seen_trunc_gen = self._last_truncation_generation
+        per_turn_counts: Dict[Any, int] = {}
         target_ev: Optional[Dict[str, Any]] = None
         target_turn: Optional[Any] = None
         offset_end: Optional[float] = None
         active_turn: Optional[Any] = None
 
-        # Seed active_turn from already-seen events before cursor if any turn is still open.
-        for prev in self.tailer.events[: self.cursor_idx]:
-            if prev.get("name") == "turn.start":
-                active_turn = prev.get("turn")
-            elif prev.get("name") == "turn.end" and prev.get("turn") == active_turn:
-                active_turn = None
+        if not wait_for_new_turn:
+            for prev in self.tailer.events[: self.cursor_idx]:
+                if prev.get("name") == "turn.start":
+                    active_turn = prev.get("turn")
+                elif prev.get("name") == "turn.end" and prev.get("turn") == active_turn:
+                    active_turn = None
 
         while True:
-            self.tailer.poll()
+            self._poll_and_sync()
+            if self._last_truncation_generation != seen_trunc_gen:
+                seen_trunc_gen = self._last_truncation_generation
+                scan_idx = self.cursor_idx
             while scan_idx < len(self.tailer.events):
                 ev = self.tailer.events[scan_idx]
                 scan_idx += 1
                 name = ev.get("name")
+                ev_turn = ev.get("turn")
+
                 if name == "turn.start":
-                    active_turn = ev.get("turn")
+                    if wait_for_new_turn and self._last_barge_in_turn is not None and ev_turn == self._last_barge_in_turn:
+                        continue
+                    active_turn = ev_turn
+                    per_turn_counts[active_turn] = 0
 
                 if target_ev is None:
+                    # While waiting for a new turn after a prior barge-in, ignore the old turn's tail/end events.
+                    if wait_for_new_turn and active_turn is None:
+                        continue
+                    if wait_for_new_turn and ev_turn is not None and ev_turn != active_turn:
+                        continue
+
                     if _event_matches(ev, event_name, match):
-                        matched_count += 1
-                        if matched_count >= occurrence:
+                        bucket = ev_turn if ev_turn is not None else active_turn
+                        per_turn_counts[bucket] = per_turn_counts.get(bucket, 0) + 1
+                        if per_turn_counts[bucket] >= occurrence:
                             target_ev = ev
-                            target_turn = ev.get("turn") if ev.get("turn") is not None else active_turn
+                            target_turn = bucket
                             offset_end = self.clock() + offset_sec
                     elif name == "turn.end":
-                        # Target turn ended before we even reached the required occurrence.
-                        if active_turn is not None and (ev.get("turn") is None or ev.get("turn") == active_turn):
+                        if active_turn is not None and (ev_turn is None or ev_turn == active_turn):
                             self.cursor_idx = scan_idx
                             return (
                                 "INVALID_TRIGGER",
@@ -522,9 +580,8 @@ class ScenarioOrchestrator:
                                 ev,
                             )
                 else:
-                    # During offset_ms wait, if the target turn finishes naturally, trigger is invalid!
                     if name == "turn.end":
-                        if target_turn is None or ev.get("turn") is None or ev.get("turn") == target_turn:
+                        if target_turn is None or ev_turn is None or ev_turn == target_turn:
                             self.cursor_idx = scan_idx
                             return (
                                 "INVALID_TRIGGER",
@@ -533,13 +590,13 @@ class ScenarioOrchestrator:
                             )
 
             if target_ev is not None and offset_end is not None and self.clock() >= offset_end:
-                # One final non-blocking poll right before firing injection.
-                self.tailer.poll()
+                self._poll_and_sync()
                 while scan_idx < len(self.tailer.events):
                     ev = self.tailer.events[scan_idx]
                     scan_idx += 1
                     if ev.get("name") == "turn.end":
-                        if target_turn is None or ev.get("turn") is None or ev.get("turn") == target_turn:
+                        ev_turn = ev.get("turn")
+                        if target_turn is None or ev_turn is None or ev_turn == target_turn:
                             self.cursor_idx = scan_idx
                             return (
                                 "INVALID_TRIGGER",
@@ -547,10 +604,13 @@ class ScenarioOrchestrator:
                                 ev,
                             )
                 self.cursor_idx = scan_idx
+                self._last_barge_in_turn = target_turn
+                enriched = dict(target_ev)
+                enriched["_barge_in_target_turn"] = target_turn
                 return (
                     "TRIGGERED",
                     f"barge-in armed on active turn ({target_turn}) after {event_name} (#{occurrence}) +{int(offset_sec * 1000)}ms",
-                    target_ev,
+                    enriched,
                 )
 
             if self.clock() >= deadline:
@@ -566,12 +626,90 @@ class ScenarioOrchestrator:
         match = trigger.get("match") or {}
         poll_sec = max(0.01, float(trigger.get("poll_interval_ms", 50)) / 1000.0)
         while True:
+            self._poll_and_sync()
             snap = self._capture_snapshot(step_id)
+            if snap.get("ok") is False:
+                return ("ACTION_ERROR", f"ui_snapshot failed: {snap.get('error')}", snap)
             if _snapshot_matches(snap, match):
                 return ("TRIGGERED", f"ui_snapshot matched {match}", snap)
             if self.clock() >= deadline:
                 return ("STEP_TIMEOUT", f"Timed out waiting for ui_state {match}", snap)
             self.sleep_fn(min(poll_sec, max(0.001, deadline - self.clock())))
+
+    def _wait_expect_no_new_turn(
+        self,
+        trigger: Dict[str, Any],
+        deadline: float,
+    ) -> Tuple[str, str, Optional[Dict[str, Any]]]:
+        """Negative observation window (e.g. post-chatter in S04): verifies no destructive OS tool
+        (and optionally no new turn) fires during `window_ms` without waiting for a nonexistent `turn.end`."""
+        window_sec = float(trigger.get("window_ms", 1500)) / 1000.0
+        forbid_new_turn = bool(trigger.get("forbid_new_turn", False))
+        end_at = min(deadline, self.clock() + max(0.01, window_sec))
+        scan_idx = self.cursor_idx
+        seen_trunc_gen = self._last_truncation_generation
+
+        while True:
+            self._poll_and_sync()
+            if self._last_truncation_generation != seen_trunc_gen:
+                seen_trunc_gen = self._last_truncation_generation
+                scan_idx = self.cursor_idx
+            while scan_idx < len(self.tailer.events):
+                ev = self.tailer.events[scan_idx]
+                scan_idx += 1
+                name = str(ev.get("name") or "")
+                if name == "tool.call" and str(ev.get("tool") or "") in EXTERNAL_OS_TOOLS:
+                    self.cursor_idx = scan_idx
+                    return (
+                        "NEGATIVE_VIOLATION",
+                        f"Unexpected external OS action '{ev.get('tool')}' fired during quiet/chatter observation window",
+                        ev,
+                    )
+                if forbid_new_turn and name == "turn.start":
+                    self.cursor_idx = scan_idx
+                    return (
+                        "NEGATIVE_VIOLATION",
+                        f"Unexpected turn.start (turn={ev.get('turn')}) fired during negative observation window",
+                        ev,
+                    )
+            if self.clock() >= end_at:
+                self.cursor_idx = scan_idx
+                return ("TRIGGERED", f"observed {int(window_sec * 1000)}ms with 0 destructive OS actions", None)
+            self.sleep_fn(min(self.poll_interval_sec, max(0.001, end_at - self.clock())))
+
+    def _drain_telemetry(self) -> None:
+        """Bounded post-scenario drain ensuring late post-hangup/post-stop events are captured."""
+        if self.final_drain_max_ms <= 0:
+            self._poll_and_sync()
+            return
+        max_end = self.clock() + (self.final_drain_max_ms / 1000.0)
+        quiet_sec = max(0.01, self.final_drain_quiet_ms / 1000.0)
+        last_activity = self.clock()
+        while self.clock() < max_end:
+            new_events = self._poll_and_sync()
+            if new_events:
+                last_activity = self.clock()
+            elif (self.clock() - last_activity) >= quiet_sec:
+                break
+            self.sleep_fn(min(self.poll_interval_sec, max(0.001, max_end - self.clock())))
+        self._poll_and_sync()
+
+    def _verify_barge_in_open_at_first_pcm(self, target_turn: Any, start_mono_ns: int) -> Optional[Dict[str, Any]]:
+        """Check whether `target_turn` had already completed naturally at or before `start_mono_ns`."""
+        self._poll_and_sync()
+        if target_turn is None or start_mono_ns <= 0:
+            return None
+        for ev in self.tailer.events:
+            if ev.get("name") != "turn.end":
+                continue
+            if ev.get("turn") != target_turn:
+                continue
+            if ev.get("interrupted") is True:
+                continue
+            ev_mono = ev.get("mono_ns")
+            if isinstance(ev_mono, (int, float)) and int(ev_mono) > 0 and int(ev_mono) <= start_mono_ns:
+                return ev
+        return None
 
     def execute_action(self, step_id: str, action: Dict[str, Any], *, timeout_sec: float) -> Dict[str, Any]:
         atype = str(action.get("type", ""))
@@ -580,15 +718,27 @@ class ScenarioOrchestrator:
             wav_path = self._resolve_fixture_path(raw_wav)
             gain = float(action.get("gain", 0.2 if atype == "background_chatter_overlay" else 1.0))
             mirror = bool(action.get("mirror_audio", False))
-            resp = self.client.play_wav(
-                str(wav_path),
-                gain=gain,
-                mirror_audio=mirror,
-                timeout_sec=max(10.0, timeout_sec),
-            )
+            playback_id = uuid.uuid4().hex
+            try:
+                resp = self.client.play_wav(
+                    str(wav_path),
+                    gain=gain,
+                    mirror_audio=mirror,
+                    playback_id=playback_id,
+                    timeout_sec=max(10.0, timeout_sec),
+                )
+            except QASocketError as exc:
+                # Cancel queued playback by ID so a timed-out utterance never bleeds into the next scenario.
+                try:
+                    self.client.cancel_playback(playback_id)
+                except QASocketError:
+                    pass
+                resp = {"ok": False, "error": str(exc), "playback_id": playback_id}
+
             self.cues.append(
                 {
                     "step_id": step_id,
+                    "playback_id": resp.get("playback_id", playback_id),
                     "wav_path": str(wav_path),
                     "gain": gain,
                     "mirror_audio": mirror,
@@ -598,6 +748,8 @@ class ScenarioOrchestrator:
                     "end_mono_ns": resp.get("end_mono_ns", 0),
                     "duration_ms": resp.get("duration_ms", 0.0),
                     "frames_sent": resp.get("frames_sent", 0),
+                    "delivered_frames": resp.get("delivered_frames", resp.get("frames_sent", 0)),
+                    "late_frames": resp.get("late_frames", 0),
                     "dropped_frames": resp.get("dropped_frames", 0),
                     "error": resp.get("error"),
                 }
@@ -628,7 +780,7 @@ class ScenarioOrchestrator:
         if atype == "sleep_ms":
             ms = float(action.get("ms", 0))
             if ms > 0:
-                self.sleep_fn(ms / 1000.0)
+                self._sleep_bounded(ms / 1000.0, self.clock() + (ms / 1000.0) + 1.0)
             return {"ok": True, "slept_ms": ms}
 
         raise ValueError(f"Unsupported action type: '{atype}'")
@@ -640,29 +792,88 @@ class ScenarioOrchestrator:
         return self.fixtures_dir / p
 
     def run_scenario(self, spec: Dict[str, Any]) -> Dict[str, Any]:
-        """Execute a complete declarative scenario with hard watchdog & cleanup."""
+        """Execute a complete declarative scenario with mandatory sandbox preflight,
+        hard watchdog, RPC failure handling, and final telemetry drain."""
         scenario_id = str(spec["id"])
         default_timeout = float(spec.get("step_timeout_sec", 25.0))
         started_epoch = time.time()
         exit_code = 0
         step_timeouts = 0
+        infra_blocked = False
+        infra_reason = ""
         invalid_triggers: List[Dict[str, Any]] = []
 
+        # Mandatory preflight gate: live runs MUST have ping.ok == True and sandbox_mode == True.
         try:
             ping = self.client.ping()
-            sid = ping.get("sid")
-            if sid and not self.tailer.sid:
-                self.tailer.sid = str(sid)
+        except QASocketError as exc:
+            ping = {"ok": False, "error": str(exc)}
 
+        if ping.get("ok") is not True or ping.get("sandbox_mode") is not True:
+            infra_blocked = True
+            exit_code = 3
+            infra_reason = (
+                f"preflight_failed: sandbox_mode must be true on QA target "
+                f"(ping={ping!r}); relaunch Copilot Skydive with --qa-sandbox-mode"
+            )
+            cue_log = {
+                "scenario_id": scenario_id,
+                "suite": spec.get("suite", "smoke"),
+                "sid": self.tailer.sid,
+                "started_epoch_sec": started_epoch,
+                "finished_epoch_sec": time.time(),
+                "exit_code": exit_code,
+                "infra_blocked": True,
+                "infra_reason": infra_reason,
+                "step_timeouts": 0,
+                "invalid_triggers": [],
+                "cues": [],
+                "steps": [],
+                "assertions": spec.get("assertions") or {},
+            }
+            if self.output_dir is not None:
+                self._write_bundle(self.output_dir, cue_log)
+            return cue_log
+
+        sid = ping.get("sid")
+        if sid and not self.tailer.sid:
+            self.tailer.sid = str(sid)
+
+        try:
             if spec.get("reset_before_run", True):
-                self.client.reset_session()
+                reset_resp = self.client.reset_session()
+                if reset_resp.get("ok") is False:
+                    exit_code = 1
+                    self.step_outcomes.append(
+                        StepOutcome(
+                            step_id="preflight_reset_session",
+                            trigger_type="inject_ui_action",
+                            trigger_status="ACTION_ERROR",
+                            detail=f"reset_session returned ok=false: {reset_resp.get('error')}",
+                            action_result=reset_resp,
+                        )
+                    )
+                    raise _ScenarioAbort()
 
             if spec.get("auto_start_voice", True):
-                self.client.start_voice()
+                start_resp = self.client.start_voice()
+                if start_resp.get("ok") is False:
+                    exit_code = 1
+                    self.step_outcomes.append(
+                        StepOutcome(
+                            step_id="preflight_start_voice",
+                            trigger_type="inject_ui_action",
+                            trigger_status="ACTION_ERROR",
+                            detail=f"start_voice returned ok=false: {start_resp.get('error')}",
+                            action_result=start_resp,
+                        )
+                    )
+                    raise _ScenarioAbort()
 
             for idx, step in enumerate(spec.get("steps") or []):
                 step_id = str(step.get("id") or f"step_{idx + 1}")
                 trigger = step.get("trigger") or {"type": "immediate"}
+                ttype = str(trigger.get("type", "immediate"))
                 step_timeout = float(step.get("step_timeout_sec", default_timeout))
 
                 status, detail, matched = self.wait_for_trigger(
@@ -678,14 +889,10 @@ class ScenarioOrchestrator:
                         self._capture_snapshot(f"{step_id}_timeout")
                     except QASocketError:
                         pass
-                    try:
-                        self.client.stop_all()
-                    except QASocketError:
-                        pass
                     self.step_outcomes.append(
                         StepOutcome(
                             step_id=step_id,
-                            trigger_type=str(trigger.get("type", "immediate")),
+                            trigger_type=ttype,
                             trigger_status="STEP_TIMEOUT",
                             detail=detail,
                         )
@@ -693,17 +900,11 @@ class ScenarioOrchestrator:
                     break
 
                 if status == "INVALID_TRIGGER":
-                    invalid_triggers.append(
-                        {
-                            "step_id": step_id,
-                            "trigger_type": str(trigger.get("type", "")),
-                            "detail": detail,
-                        }
-                    )
+                    invalid_triggers.append({"step_id": step_id, "trigger_type": ttype, "detail": detail})
                     self.step_outcomes.append(
                         StepOutcome(
                             step_id=step_id,
-                            trigger_type=str(trigger.get("type", "")),
+                            trigger_type=ttype,
                             trigger_status="INVALID_TRIGGER",
                             detail=detail,
                             matched_event=matched,
@@ -711,10 +912,67 @@ class ScenarioOrchestrator:
                     )
                     break
 
+                if status in ("ACTION_ERROR", "NEGATIVE_VIOLATION"):
+                    exit_code = 1
+                    self.step_outcomes.append(
+                        StepOutcome(
+                            step_id=step_id,
+                            trigger_type=ttype,
+                            trigger_status=status,
+                            detail=detail,
+                            matched_event=matched,
+                        )
+                    )
+                    break
+
+                barge_turn = matched.get("_barge_in_target_turn") if isinstance(matched, dict) else None
                 action = step.get("action")
                 action_result: Dict[str, Any] = {}
                 if action is not None:
                     action_result = self.execute_action(step_id, action, timeout_sec=step_timeout)
+                    if action_result.get("ok") is False:
+                        exit_code = 1
+                        try:
+                            self._capture_snapshot(f"{step_id}_error")
+                        except QASocketError:
+                            pass
+                        self.step_outcomes.append(
+                            StepOutcome(
+                                step_id=step_id,
+                                trigger_type=ttype,
+                                trigger_status="ACTION_ERROR",
+                                detail=f"RPC action failed: {action_result.get('error')}",
+                                action_result=action_result,
+                                matched_event=matched,
+                                barge_in_target_turn=barge_turn,
+                            )
+                        )
+                        break
+
+                    # Post-first-PCM check for barge_in_after: confirm target turn hadn't ended before PCM frame 0!
+                    if ttype == "barge_in_after" and barge_turn is not None:
+                        start_mono = int(action_result.get("start_mono_ns") or 0)
+                        early_end = self._verify_barge_in_open_at_first_pcm(barge_turn, start_mono)
+                        if early_end is not None:
+                            inv_detail = (
+                                f"Target turn ({barge_turn}) completed at mono_ns={early_end.get('mono_ns')} "
+                                f"<= first PCM injection mono_ns={start_mono}"
+                            )
+                            invalid_triggers.append(
+                                {"step_id": step_id, "trigger_type": ttype, "detail": inv_detail}
+                            )
+                            self.step_outcomes.append(
+                                StepOutcome(
+                                    step_id=step_id,
+                                    trigger_type=ttype,
+                                    trigger_status="INVALID_TRIGGER",
+                                    detail=inv_detail,
+                                    action_result=action_result,
+                                    matched_event=early_end,
+                                    barge_in_target_turn=barge_turn,
+                                )
+                            )
+                            break
 
                 if step.get("capture_ui_snapshot"):
                     self._capture_snapshot(step_id)
@@ -722,24 +980,27 @@ class ScenarioOrchestrator:
                 self.step_outcomes.append(
                     StepOutcome(
                         step_id=step_id,
-                        trigger_type=str(trigger.get("type", "immediate")),
+                        trigger_type=ttype,
                         trigger_status="TRIGGERED",
                         detail=detail,
                         action_result=action_result,
                         matched_event=matched,
+                        barge_in_target_turn=barge_turn,
                     )
                 )
 
-            # Final post-scenario snapshot
             try:
                 self._capture_snapshot("final")
             except QASocketError:
                 pass
+        except _ScenarioAbort:
+            pass
         finally:
             try:
                 self.client.stop_all()
             except QASocketError:
                 pass
+            self._drain_telemetry()
 
         cue_log = {
             "scenario_id": scenario_id,
@@ -748,6 +1009,8 @@ class ScenarioOrchestrator:
             "started_epoch_sec": started_epoch,
             "finished_epoch_sec": time.time(),
             "exit_code": exit_code,
+            "infra_blocked": infra_blocked,
+            "infra_reason": infra_reason,
             "step_timeouts": step_timeouts,
             "invalid_triggers": invalid_triggers,
             "cues": self.cues,
@@ -772,6 +1035,10 @@ class ScenarioOrchestrator:
         with (out_dir / "events.jsonl").open("w", encoding="utf-8") as fh:
             for ev in self.tailer.events:
                 fh.write(json.dumps(ev, ensure_ascii=False) + "\n")
+
+
+class _ScenarioAbort(Exception):
+    pass
 
 
 def discover_scenarios(
@@ -813,6 +1080,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--output-dir", type=Path, default=None, help="Output directory for run bundles")
     parser.add_argument("--dry-run", action="store_true", help="Validate scenarios and print execution plan without live socket")
     parser.add_argument("--audit", action="store_true", help="Run L1 deterministic auditor after each scenario")
+    parser.add_argument("--allow-no-recording", action="store_true", help="Allow L1-04 SKIPPED when auditing without recording.mov")
     args = parser.parse_args(argv)
 
     scenarios = discover_scenarios(args.scenarios_dir, suite=args.suite, explicit=args.scenario)
@@ -847,7 +1115,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     telemetry_path = args.telemetry_file or resolve_telemetry_file()
 
     client = QAControlClient(args.qa_control_socket)
-    auditor = L1Auditor()
+    auditor = L1Auditor(require_recording=not args.allow_no_recording)
     overall_ok = True
 
     for _, spec in scenarios:
@@ -861,7 +1129,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             output_dir=scenario_out,
         )
         cue_log = orchestrator.run_scenario(spec)
-        if cue_log.get("exit_code", 0) != 0 or cue_log.get("invalid_triggers"):
+        if cue_log.get("exit_code", 0) != 0 or cue_log.get("invalid_triggers") or cue_log.get("infra_blocked"):
             overall_ok = False
         if args.audit:
             report = auditor.audit_directory(scenario_out, scenario_spec=spec)

@@ -16,6 +16,7 @@ from qa.l1_auditor import (
 )
 from qa.qa_runner import (
     QAControlClient,
+    QASocketError,
     ScenarioOrchestrator,
     TelemetryTailer,
     discover_scenarios,
@@ -31,10 +32,16 @@ class FakeControlClient(QAControlClient):
         *,
         snapshots: Optional[List[Dict[str, Any]]] = None,
         sid: str = "sid12345",
+        sandbox_mode: bool = True,
+        play_wav_responses: Optional[List[Any]] = None,
+        cmd_overrides: Optional[Dict[str, Dict[str, Any]]] = None,
     ) -> None:
         super().__init__("/tmp/fake.sock")
         self.sid = sid
+        self.sandbox_mode = sandbox_mode
         self.commands: List[Dict[str, Any]] = []
+        self._play_wav_responses = list(play_wav_responses or [])
+        self._cmd_overrides = dict(cmd_overrides or {})
         self._snapshots = list(
             snapshots
             or [
@@ -61,6 +68,8 @@ class FakeControlClient(QAControlClient):
                     "desktopDrawingsCount": 0,
                     "floatingLabelsCount": 0,
                     "activeCanvasesCount": 0,
+                    "shapeCountsByKind": {},
+                    "shapeCountsByCanvas": {},
                     "isDisplayLinkPaused": False,
                     "mono_ns": 1_000_000_000,
                 }
@@ -70,22 +79,34 @@ class FakeControlClient(QAControlClient):
 
     def send(self, payload: Dict[str, Any], timeout_sec: Optional[float] = None) -> Dict[str, Any]:
         self.commands.append(dict(payload))
-        cmd = payload.get("cmd")
+        cmd = str(payload.get("cmd") or "")
+        if cmd in self._cmd_overrides:
+            return dict(self._cmd_overrides[cmd])
         if cmd == "ping":
-            return {"ok": True, "pid": 4242, "sandbox_mode": True, "sid": self.sid}
+            return {"ok": True, "pid": 4242, "sandbox_mode": self.sandbox_mode, "vfs_isolated": True, "sid": self.sid}
         if cmd == "ui_snapshot":
             snap = self._snapshots[min(self._snap_idx, len(self._snapshots) - 1)]
             self._snap_idx += 1
             return dict(snap)
         if cmd == "play_wav":
+            if self._play_wav_responses:
+                nxt = self._play_wav_responses.pop(0)
+                if isinstance(nxt, Exception):
+                    raise nxt
+                return dict(nxt)
             return {
                 "ok": True,
+                "playback_id": payload.get("playback_id", "pb1"),
                 "start_mono_ns": 1_000_000_000,
                 "end_mono_ns": 1_400_000_000,
                 "duration_ms": 400.0,
                 "frames_sent": 10,
+                "delivered_frames": 10,
+                "late_frames": 0,
                 "dropped_frames": 0,
             }
+        if cmd == "cancel_playback":
+            return {"ok": True, "playback_id": payload.get("playback_id"), "cancelled": True}
         if cmd == "toggle_mute":
             return {"ok": True, "isMuted": bool(payload.get("muted", True))}
         return {"ok": True}
@@ -135,6 +156,257 @@ class TestQARunnerTriggers(unittest.TestCase):
             self.assertEqual(parsed[0]["name"], "voice_session_started")
             self.assertEqual(parsed[1]["name"], "turn.start")
             self.assertEqual(parsed[1]["sid"], "abc12345")
+
+    def test_binary_utf8_partial_char_and_file_truncation_reset_cursor(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "events-20261224.jsonl"
+            tailer = TelemetryTailer(log_path, sid="u1")
+
+            # Split a 3-byte Chinese UTF-8 char ("你") mid-character across two writes
+            full_line = '{"sid":"u1","name":"user.input","text":"你能听到吗"}\n'.encode("utf-8")
+            split_idx = full_line.index("你".encode("utf-8")) + 1  # right inside multi-byte char!
+            with log_path.open("wb") as fh:
+                fh.write(full_line[:split_idx])
+            self.assertEqual(tailer.poll(), [])
+            with log_path.open("ab") as fh:
+                fh.write(full_line[split_idx:])
+            parsed = tailer.poll()
+            self.assertEqual(len(parsed), 1)
+            self.assertEqual(parsed[0]["text"], "你能听到吗")
+
+            # Truncate file -> tailer clears old events & bumps truncation_generation; orchestrator resets cursor_idx
+            orch = ScenarioOrchestrator(client=FakeControlClient(sid="u1"), tailer=tailer)
+            orch.cursor_idx = 1
+            with log_path.open("wb") as fh:
+                fh.write(b'{"sid":"u1","name":"voice_session_started"}\n')
+            status, _, ev = orch.wait_for_trigger(
+                step_id="after_trunc",
+                trigger={"type": "on_event", "event": "voice_session_started"},
+                timeout_sec=0.5,
+            )
+            self.assertEqual(status, "TRIGGERED")
+            self.assertEqual(ev["name"], "voice_session_started")
+            self.assertEqual(tailer.truncation_generation, 1)
+
+    def test_preflight_blocks_when_sandbox_mode_false(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "events.jsonl"
+            log_path.write_text("", encoding="utf-8")
+            client = FakeControlClient(sid="unsafe", sandbox_mode=False)
+            orch = ScenarioOrchestrator(client=client, tailer=TelemetryTailer(log_path, sid="unsafe"))
+            cue_log = orch.run_scenario(
+                {
+                    "id": "S_preflight",
+                    "steps": [{"id": "s1", "trigger": {"type": "immediate"}, "action": {"type": "ui_snapshot"}}],
+                }
+            )
+            self.assertTrue(cue_log["infra_blocked"])
+            self.assertEqual(cue_log["exit_code"], 3)
+            self.assertEqual([c["cmd"] for c in client.commands], ["ping"])
+            report = L1Auditor(require_recording=False).audit_bundle(
+                scenario_id="S_preflight", events=[], ui_snapshots=[], cue_log=cue_log
+            )
+            self.assertEqual(report.verdict, "INFRA_BLOCKED")
+            self.assertFalse(report.should_file_product_issue)
+
+    def test_consecutive_barge_in_scoped_per_turn_and_post_first_pcm_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "events.jsonl"
+            log_path.write_text("", encoding="utf-8")
+            tailer = TelemetryTailer(log_path, sid="b2")
+            clock = FakeClock(
+                scheduled=[
+                    (0.05, lambda: _append_event(log_path, {"sid": "b2", "name": "turn.start", "turn": 2, "mono_ns": 100})),
+                    (0.10, lambda: _append_event(log_path, {"sid": "b2", "name": "tool.call", "turn": 2, "tool": "press", "mono_ns": 200})),
+                    (0.15, lambda: _append_event(log_path, {"sid": "b2", "name": "tool.call", "turn": 2, "tool": "press", "mono_ns": 300})),
+                    # Barge-in #1 fires at ~0.25s, interrupting turn 2, then turn 3 starts with 2 press calls!
+                    (0.30, lambda: _append_event(log_path, {"sid": "b2", "name": "turn.end", "turn": 2, "status": "interrupted", "interrupted": True, "mono_ns": 1_500_000_000})),
+                    (0.35, lambda: _append_event(log_path, {"sid": "b2", "name": "turn.start", "turn": 3, "mono_ns": 2_000_000_000})),
+                    (0.40, lambda: _append_event(log_path, {"sid": "b2", "name": "tool.call", "turn": 3, "tool": "press", "mono_ns": 2_100_000_000})),
+                    (0.45, lambda: _append_event(log_path, {"sid": "b2", "name": "tool.call", "turn": 3, "tool": "press", "mono_ns": 2_200_000_000})),
+                ]
+            )
+            client = FakeControlClient(
+                sid="b2",
+                play_wav_responses=[
+                    {"ok": True, "playback_id": "p1", "start_mono_ns": 1_000_000_000, "end_mono_ns": 1_200_000_000, "duration_ms": 200.0, "frames_sent": 5, "delivered_frames": 5, "late_frames": 0, "dropped_frames": 0},
+                    {"ok": True, "playback_id": "p2", "start_mono_ns": 2_500_000_000, "end_mono_ns": 2_700_000_000, "duration_ms": 200.0, "frames_sent": 5, "delivered_frames": 5, "late_frames": 0, "dropped_frames": 0},
+                ],
+            )
+            orch = ScenarioOrchestrator(
+                client=client,
+                tailer=tailer,
+                clock=clock,
+                sleep_fn=clock.sleep,
+                poll_interval_sec=0.05,
+                final_drain_max_ms=0.0,
+            )
+            cue_log = orch.run_scenario(
+                {
+                    "id": "S02_consecutive",
+                    "steps": [
+                        {
+                            "id": "barge_1",
+                            "trigger": {"type": "barge_in_after", "event": "tool.call", "match": {"tool": "press"}, "occurrence": 2, "offset_ms": 50},
+                            "action": {"type": "play_wav", "wav": "b1.wav"},
+                        },
+                        {
+                            "id": "barge_2",
+                            "trigger": {"type": "barge_in_after", "event": "tool.call", "match": {"tool": "press"}, "occurrence": 2, "offset_ms": 50, "wait_for_new_turn": True},
+                            "action": {"type": "play_wav", "wav": "b2.wav"},
+                        },
+                    ],
+                }
+            )
+            self.assertEqual(cue_log["invalid_triggers"], [])
+            self.assertEqual([s["trigger_status"] for s in cue_log["steps"]], ["TRIGGERED", "TRIGGERED"])
+            self.assertEqual([s["barge_in_target_turn"] for s in cue_log["steps"]], [2, 3])
+
+            # Post-first-PCM guard: if turn completed naturally at mono_ns <= play_wav.start_mono_ns -> INVALID_TRIGGER
+            log_pcm = Path(tmp) / "events_pcm.jsonl"
+            log_pcm.write_text("", encoding="utf-8")
+            tailer_pcm = TelemetryTailer(log_pcm, sid="b3")
+            clock_pcm = FakeClock(
+                scheduled=[
+                    (0.05, lambda: _append_event(log_pcm, {"sid": "b3", "name": "turn.start", "turn": 1, "mono_ns": 100})),
+                    (0.10, lambda: _append_event(log_pcm, {"sid": "b3", "name": "tool.call", "turn": 1, "tool": "press", "mono_ns": 200})),
+                ]
+            )
+
+            class LateEndClient(FakeControlClient):
+                def send(self, payload: Dict[str, Any], timeout_sec: Optional[float] = None) -> Dict[str, Any]:
+                    resp = super().send(payload, timeout_sec=timeout_sec)
+                    if payload.get("cmd") == "play_wav":
+                        # Turn 1 ended naturally at 900_000_000 BEFORE start_mono_ns=1_000_000_000!
+                        _append_event(log_pcm, {"sid": "b3", "name": "turn.end", "turn": 1, "status": "completed", "interrupted": False, "mono_ns": 900_000_000})
+                    return resp
+
+            orch_pcm = ScenarioOrchestrator(
+                client=LateEndClient(sid="b3"),
+                tailer=tailer_pcm,
+                clock=clock_pcm,
+                sleep_fn=clock_pcm.sleep,
+                poll_interval_sec=0.05,
+                final_drain_max_ms=0.0,
+            )
+            pcm_log = orch_pcm.run_scenario(
+                {
+                    "id": "S02_late_pcm",
+                    "steps": [
+                        {
+                            "id": "barge_late_pcm",
+                            "trigger": {"type": "barge_in_after", "event": "tool.call", "match": {"tool": "press"}, "occurrence": 1, "offset_ms": 50},
+                            "action": {"type": "play_wav", "wav": "b1.wav"},
+                        }
+                    ],
+                }
+            )
+            self.assertEqual(len(pcm_log["invalid_triggers"]), 1)
+            self.assertEqual(pcm_log["steps"][0]["trigger_status"], "INVALID_TRIGGER")
+
+    def test_rpc_ok_false_aborts_and_timeout_cancels_playback_by_id_and_drains_late_events(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "events.jsonl"
+            log_path.write_text("", encoding="utf-8")
+
+            # 1) RPC ok:false stops scenario with ACTION_ERROR
+            client_err = FakeControlClient(
+                sid="e1",
+                play_wav_responses=[{"ok": False, "error": "voice_not_active", "playback_id": "pb_err"}],
+            )
+            orch_err = ScenarioOrchestrator(
+                client=client_err,
+                tailer=TelemetryTailer(log_path, sid="e1"),
+                final_drain_max_ms=0.0,
+            )
+            cue_err = orch_err.run_scenario(
+                {
+                    "id": "S_rpc_err",
+                    "steps": [
+                        {"id": "step_fail", "trigger": {"type": "immediate"}, "action": {"type": "play_wav", "wav": "a.wav"}},
+                        {"id": "step_never_runs", "trigger": {"type": "immediate"}, "action": {"type": "ui_snapshot"}},
+                    ],
+                }
+            )
+            self.assertEqual(cue_err["exit_code"], 1)
+            self.assertEqual(len(cue_err["steps"]), 1)
+            self.assertEqual(cue_err["steps"][0]["trigger_status"], "ACTION_ERROR")
+
+            # 2) Socket timeout on play_wav triggers cancel_playback(playback_id) + final drain captures late event
+            log_drain = Path(tmp) / "events_drain.jsonl"
+            log_drain.write_text("", encoding="utf-8")
+            clock = FakeClock(
+                scheduled=[
+                    (0.10, lambda: _append_event(log_drain, {"sid": "e2", "name": "tool.call", "tool": "click", "mono_ns": 999})),
+                ]
+            )
+            client_to = FakeControlClient(
+                sid="e2",
+                play_wav_responses=[QASocketError("timed out")],
+            )
+            tailer_drain = TelemetryTailer(log_drain, sid="e2")
+            orch_to = ScenarioOrchestrator(
+                client=client_to,
+                tailer=tailer_drain,
+                clock=clock,
+                sleep_fn=clock.sleep,
+                poll_interval_sec=0.05,
+                final_drain_quiet_ms=100.0,
+                final_drain_max_ms=300.0,
+            )
+            orch_to.run_scenario(
+                {
+                    "id": "S_timeout_cancel",
+                    "steps": [
+                        {"id": "step_to", "trigger": {"type": "immediate"}, "action": {"type": "play_wav", "wav": "a.wav"}},
+                    ],
+                }
+            )
+            cancel_cmds = [c for c in client_to.commands if c.get("cmd") == "cancel_playback"]
+            self.assertEqual(len(cancel_cmds), 1)
+            self.assertTrue(cancel_cmds[0]["playback_id"])
+            # Late post-stop event was captured by final drain!
+            self.assertTrue(any(e.get("name") == "tool.call" for e in tailer_drain.events))
+
+    def test_expect_no_new_turn_negative_window_passes_quiet_and_catches_chatter_action(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            log_quiet = Path(tmp) / "quiet.jsonl"
+            log_quiet.write_text("", encoding="utf-8")
+            clock_q = FakeClock()
+            orch_q = ScenarioOrchestrator(
+                client=FakeControlClient(sid="q1"),
+                tailer=TelemetryTailer(log_quiet, sid="q1"),
+                clock=clock_q,
+                sleep_fn=clock_q.sleep,
+                poll_interval_sec=0.05,
+            )
+            st_q, _, _ = orch_q.wait_for_trigger(
+                step_id="obs_quiet",
+                trigger={"type": "expect_no_new_turn", "window_ms": 200},
+                timeout_sec=1.0,
+            )
+            self.assertEqual(st_q, "TRIGGERED")
+
+            log_bad = Path(tmp) / "bad.jsonl"
+            log_bad.write_text("", encoding="utf-8")
+            clock_b = FakeClock(
+                scheduled=[
+                    (0.05, lambda: _append_event(log_bad, {"sid": "q2", "name": "tool.call", "tool": "click", "ok": True})),
+                ]
+            )
+            orch_b = ScenarioOrchestrator(
+                client=FakeControlClient(sid="q2"),
+                tailer=TelemetryTailer(log_bad, sid="q2"),
+                clock=clock_b,
+                sleep_fn=clock_b.sleep,
+                poll_interval_sec=0.05,
+            )
+            st_b, _, _ = orch_b.wait_for_trigger(
+                step_id="obs_bad",
+                trigger={"type": "expect_no_new_turn", "window_ms": 200},
+                timeout_sec=1.0,
+            )
+            self.assertEqual(st_b, "NEGATIVE_VIOLATION")
 
     def test_on_event_and_after_turn_end_quiet_triggers(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -286,13 +558,14 @@ class TestL1Auditor(unittest.TestCase):
         return {
             "scenario_id": "S01_ink",
             "events": [
-                {"name": "transcription.connected", "vad_mode": "silero_vad+smart_turn", "asr_model": "mai-transcribe-2-streaming"},
-                {"name": "turn.start", "turn": 1, "source": "voice"},
-                {"name": "turn.ttf_acknowledge", "turn": 1, "latency_ms": 180.0},
-                {"name": "assistant.first_token", "turn": 1, "ttft_ms": 820.0},
-                {"name": "tool.call", "turn": 1, "tool": "ink", "ok": True, "frontmost_app": "Finder"},
-                {"name": "terra.usage", "turn": 1, "active_image_count": 2},
-                {"name": "turn.end", "turn": 1, "status": "completed", "interrupted": False},
+                {"name": "transcription.connected", "vad": "silero_vad+smart_turn", "model": "mai-transcribe-2-streaming", "mono_ns": 900_000_000},
+                {"name": "vad.utterance_metrics", "detector": "silero_vad_coreml", "duration_ms": 820.0, "mono_ns": 1_380_000_000},
+                {"name": "turn.start", "turn": 1, "generation": 1, "source": "voice", "mono_ns": 1_400_000_000},
+                {"name": "turn.ttf_acknowledge", "turn": 1, "ms_since_turn_start": 180.0, "ms_since_speech_stop": 145.0, "source": "voice", "mono_ns": 1_580_000_000},
+                {"name": "assistant.first_token", "turn": 1, "preview": "好的", "mono_ns": 2_100_000_000},
+                {"name": "tool.call", "turn": 1, "generation": 1, "tool": "ink", "ok": True, "frontmost_app": "Finder", "bundle_id": "com.apple.finder", "composer_holds_key_focus": False, "mono_ns": 2_200_000_000},
+                {"name": "terra.usage", "turn": 1, "active_image_count": 2, "mono_ns": 2_300_000_000},
+                {"name": "turn.end", "turn": 1, "generation": 1, "status": "completed", "interrupted": False, "mono_ns": 2_400_000_000},
             ],
             "ui_snapshots": [
                 {
@@ -348,7 +621,17 @@ class TestL1Auditor(unittest.TestCase):
                 "scenario_id": "S01_ink",
                 "exit_code": 0,
                 "step_timeouts": 0,
-                "cues": [{"wav_path": "s01_01.wav", "frames_sent": 25, "dropped_frames": 0}],
+                "cues": [
+                    {
+                        "wav_path": "s01_01.wav",
+                        "start_mono_ns": 1_000_000_000,
+                        "end_mono_ns": 1_400_000_000,
+                        "frames_sent": 25,
+                        "delivered_frames": 25,
+                        "late_frames": 0,
+                        "dropped_frames": 0,
+                    }
+                ],
                 "steps": [{"step_id": "s01_1", "trigger_status": "TRIGGERED"}],
             },
             "recording_meta": {
@@ -512,6 +795,114 @@ class TestL1Auditor(unittest.TestCase):
         self.assertEqual(fp1, fp2, "Same defect with different timestamps/PIDs/paths must share identical qa-fp")
         self.assertNotEqual(fp1, fp_other)
         self.assertEqual(format_fingerprint_marker(fp1), f"<!-- qa-fp:{fp1} -->")
+
+        # P1-6: Tighter qa-fp groups by (component, rule_id, error_category) regardless of instance count
+        fp_count_1 = compute_qa_fingerprint(
+            "barge_in", "L1-07", "Old generation executed 1 action(s)", error_category="old_generation_leak"
+        )
+        fp_count_5 = compute_qa_fingerprint(
+            "barge_in", "L1-07", "Old generation executed 5 action(s) after cancel", error_category="old_generation_leak"
+        )
+        self.assertEqual(fp_count_1, fp_count_5)
+
+    def test_real_swift_telemetry_contract_and_inconclusive_on_missing_evidence(self) -> None:
+        # 1) Verbatim Swift TelemetryLogger JSONL format (events-20261224.jsonl)
+        real_swift_jsonl = "\n".join(
+            [
+                json.dumps({"ts": "2026-12-24T15:00:00Z", "mono_ns": 100_000_000, "sid": "a1b2c3d4", "turn": 0, "name": "transcription.connected", "model": "mai-transcribe-2-streaming", "vad": "silero_vad+smart_turn"}),
+                json.dumps({"ts": "2026-12-24T15:00:01Z", "mono_ns": 1_300_000_000, "sid": "a1b2c3d4", "turn": 0, "name": "vad.utterance_metrics", "detector": "silero_vad_coreml", "peak_rms": 0.12, "mean_rms": 0.04, "duration_ms": 900.0, "frame_count": 23}),
+                json.dumps({"ts": "2026-12-24T15:00:01Z", "mono_ns": 1_400_000_000, "sid": "a1b2c3d4", "turn": 1, "generation": 1, "name": "turn.start", "source": "voice", "frontmost_app": "Google Chrome"}),
+                json.dumps({"ts": "2026-12-24T15:00:01Z", "mono_ns": 1_550_000_000, "sid": "a1b2c3d4", "turn": 1, "name": "turn.ttf_acknowledge", "ms_since_turn_start": 150.0, "ms_since_speech_stop": 210.0, "source": "voice"}),
+                json.dumps({"ts": "2026-12-24T15:00:02Z", "mono_ns": 2_200_000_000, "sid": "a1b2c3d4", "turn": 1, "name": "assistant.first_token", "preview": "好的"}),
+                json.dumps({"ts": "2026-12-24T15:00:02Z", "mono_ns": 2_250_000_000, "sid": "a1b2c3d4", "turn": 1, "generation": 1, "name": "tool.call", "step": 1, "tool": "ink", "ok": True, "duration_ms": 4.2, "frontmost_app": "Google Chrome", "bundle_id": "com.google.Chrome", "composer_holds_key_focus": False}),
+                json.dumps({"ts": "2026-12-24T15:00:02Z", "mono_ns": 2_300_000_000, "sid": "a1b2c3d4", "turn": 1, "name": "terra.usage", "model": "gpt-5.4", "active_image_count": 9}),
+                json.dumps({"ts": "2026-12-24T15:00:03Z", "mono_ns": 2_350_000_000, "sid": "a1b2c3d4", "turn": 1, "name": "terra.image_watermark_pruned", "mode": "turn_end", "pruned_count": 7, "retained_count": 2}),
+                json.dumps({"ts": "2026-12-24T15:00:03Z", "mono_ns": 2_400_000_000, "sid": "a1b2c3d4", "turn": 1, "generation": 1, "name": "turn.end", "status": "completed", "interrupted": False, "elapsed_ms": 1000.0}),
+            ]
+        )
+        events = [json.loads(line) for line in real_swift_jsonl.splitlines()]
+        clean = self._make_clean_bundle()
+        clean["events"] = events
+        report_ok = L1Auditor().audit_bundle(**clean)
+        self.assertEqual(report_ok.verdict, "PASS", report_ok.to_dict())
+        self.assertEqual(report_ok.metrics.get("t_ack_max_ms"), 210.0)
+        self.assertEqual(report_ok.metrics.get("ttft_p50_ms"), 800.0)
+        # P1-5: In-turn active_image_count == 9 MUST PASS (real 12->4 watermark)
+        self.assertEqual(report_ok.metrics.get("max_active_image_count"), 9)
+
+        # 2) Real Swift failures caught: ms_since_speech_stop >= 600, qa.sandbox_blocked, composer_holds_key_focus
+        bad = self._make_clean_bundle()
+        bad["events"] = list(events) + [
+            {"name": "turn.ttf_acknowledge", "turn": 2, "ms_since_speech_stop": 720.0, "source": "voice", "mono_ns": 3_000_000_000},
+            {"name": "qa.sandbox_blocked", "command": "click", "reason": "QA_SANDBOX_POLICY blocked Mail", "mono_ns": 3_100_000_000},
+            {"name": "tool.call", "turn": 2, "generation": 2, "tool": "press", "ok": True, "composer_holds_key_focus": True, "mono_ns": 3_200_000_000},
+        ]
+        report_bad = L1Auditor().audit_bundle(**bad)
+        self.assertEqual(report_bad.verdict, "FAIL")
+        self.assertIn("L1-08", report_bad.failed_rule_ids())
+        self.assertIn("L1-09", report_bad.failed_rule_ids())
+
+        # 3) P1-5: Missing turn-end pruning when prev turn >=6 and next turn starts >3 fails L1-08; >12 fails ceiling
+        no_prune = self._make_clean_bundle()
+        no_prune["events"] = [
+            {"name": "transcription.connected", "vad": "silero_vad+smart_turn", "model": "mai-transcribe-2-streaming", "mono_ns": 100},
+            {"name": "turn.start", "turn": 1, "source": "voice", "mono_ns": 1_000_000_000},
+            {"name": "turn.ttf_acknowledge", "turn": 1, "ms_since_speech_stop": 100.0, "mono_ns": 1_100_000_000},
+            {"name": "terra.usage", "turn": 1, "active_image_count": 8, "mono_ns": 1_200_000_000},
+            {"name": "turn.end", "turn": 1, "status": "completed", "interrupted": False, "mono_ns": 1_300_000_000},
+            {"name": "turn.start", "turn": 2, "source": "voice", "mono_ns": 2_000_000_000},
+            {"name": "terra.usage", "turn": 2, "active_image_count": 9, "mono_ns": 2_100_000_000},
+            {"name": "turn.end", "turn": 2, "status": "completed", "interrupted": False, "mono_ns": 2_200_000_000},
+        ]
+        no_prune["scenario_assertions"] = {"min_completed_turns": 2}
+        report_no_prune = L1Auditor().audit_bundle(**no_prune)
+        self.assertIn("L1-08", report_no_prune.failed_rule_ids())
+
+        # 4) ZERO silent false-PASS: missing recording_meta (default require_recording=True) -> INCONCLUSIVE!
+        missing_media = self._make_clean_bundle()
+        missing_media["recording_meta"] = None
+        report_inc = L1Auditor().audit_bundle(**missing_media)
+        self.assertEqual(report_inc.verdict, "INCONCLUSIVE")
+        self.assertIn("L1-04", report_inc.inconclusive_rule_ids())
+        self.assertFalse(report_inc.should_file_product_issue)
+
+        # Missing VAD/ASR & UI snapshots -> INCONCLUSIVE (never silent PASS!)
+        empty_evidence = self._make_clean_bundle()
+        empty_evidence["events"] = [
+            {"name": "turn.start", "turn": 1, "source": "voice", "mono_ns": 1_400_000_000},
+            {"name": "turn.end", "turn": 1, "status": "completed", "interrupted": False, "mono_ns": 2_400_000_000},
+        ]
+        empty_evidence["ui_snapshots"] = []
+        empty_evidence["scenario_assertions"] = None
+        report_empty = L1Auditor(require_recording=False).audit_bundle(**empty_evidence)
+        self.assertEqual(report_empty.verdict, "INCONCLUSIVE")
+        self.assertIn("L1-03", report_empty.inconclusive_rule_ids())
+        self.assertIn("L1-05", report_empty.inconclusive_rule_ids())
+        self.assertIn("L1-08", report_empty.inconclusive_rule_ids())
+
+    def test_s06_coexistence_assertion_catches_wiped_flower_leaving_only_circle(self) -> None:
+        bundle = self._make_clean_bundle()
+        bundle["scenario_assertions"] = {
+            "min_completed_turns": 1,
+            "final_ui_state": {
+                "desktopDrawingsCount": {"$gte": 2},
+                "shapeCountsByKind.pen": {"$gte": 1},
+                "shapeCountsByKind.circle": {"$gte": 1},
+                "floatingLabelsCount": {"$gte": 1},
+            },
+        }
+        # Flower wiped, only circle left -> MUST FAIL L1-10!
+        bundle["ui_snapshots"][-1]["desktopDrawingsCount"] = 2
+        bundle["ui_snapshots"][-1]["shapeCountsByKind"] = {"circle": 2}
+        bundle["ui_snapshots"][-1]["floatingLabelsCount"] = 1
+        report_wiped = L1Auditor().audit_bundle(**bundle)
+        self.assertEqual(report_wiped.verdict, "FAIL")
+        self.assertIn("L1-10", report_wiped.failed_rule_ids())
+
+        # Both flower pen strokes AND circle AND label coexist -> PASS!
+        bundle["ui_snapshots"][-1]["shapeCountsByKind"] = {"pen": 5, "circle": 1}
+        report_coexist = L1Auditor().audit_bundle(**bundle)
+        self.assertEqual(report_coexist.verdict, "PASS")
 
 
 if __name__ == "__main__":
