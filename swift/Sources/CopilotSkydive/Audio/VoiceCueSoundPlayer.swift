@@ -326,33 +326,42 @@ public enum VoiceCueSynthesizer {
     }
 }
 
-// MARK: - Main-Actor NSSound Retainer (Zero Persistent AVAudioEngine)
+// MARK: - Background Serial NSSound Retainer (Zero MainActor Stall, Zero Persistent AVAudioEngine)
 
-@MainActor
-private final class OneShotSoundRetainer: NSObject, NSSoundDelegate {
+private final class BackgroundSoundRetainer: NSObject, NSSoundDelegate, @unchecked Sendable {
+    private let queue: DispatchQueue
     private var activeSound: NSSound?
 
-    func play(wavData: Data, volume: Float) {
+    init(queue: DispatchQueue) {
+        self.queue = queue
+        super.init()
+    }
+
+    /// Must be invoked exclusively on `queue`.
+    func playOnQueue(wavData: Data, volume: Float) -> Bool {
         activeSound?.stop()
         activeSound = nil
 
-        guard let sound = NSSound(data: wavData) else { return }
+        guard let sound = NSSound(data: wavData) else { return false }
         sound.volume = max(0.0, min(1.0, volume))
         sound.delegate = self
         activeSound = sound
-        if !sound.play() {
+        guard sound.play() else {
             activeSound = nil
+            return false
         }
+        return true
     }
 
-    func stop() {
+    /// Must be invoked exclusively on `queue`.
+    func stopOnQueue() {
         activeSound?.stop()
         activeSound = nil
     }
 
-    nonisolated func sound(_ sound: NSSound, didFinishPlaying flag: Bool) {
+    func sound(_ sound: NSSound, didFinishPlaying flag: Bool) {
         _ = flag
-        Task { @MainActor [weak self] in
+        queue.async { [weak self] in
             guard let self else { return }
             if self.activeSound === sound {
                 self.activeSound = nil
@@ -364,8 +373,8 @@ private final class OneShotSoundRetainer: NSObject, NSSoundDelegate {
 // MARK: - VoiceCueSoundPlayer
 
 /// Lightweight, non-blocking one-shot voice cue player backed by pre-synthesized in-memory WAV buffers
-/// and AppKit `NSSound(data:)`. Intentionally avoids `AVAudioEngine` output graphs so it never hijacks
-/// Bluetooth HFP routing or wastes CoreAudio wakeups when idle.
+/// and AppKit `NSSound(data:)` executed on a dedicated serial background `DispatchQueue` (never stalls
+/// `@MainActor` during Bluetooth A2DP→HFP route switches and never keeps an `AVAudioEngine` graph alive).
 public final class VoiceCueSoundPlayer: @unchecked Sendable {
     public static let envKey = "SKYDIVE_VOICE_CUES"
     public static let userDefaultsKey = "CopilotSkydive.VoiceCueSoundsEnabled"
@@ -377,18 +386,18 @@ public final class VoiceCueSoundPlayer: @unchecked Sendable {
     private let lock = NSLock()
     private let userDefaults: UserDefaults
     private let prebuiltWAVs: [VoiceCueKind: Data]
+    private let playbackQueue: DispatchQueue
+    private let retainer: BackgroundSoundRetainer
     private let playbackHandler: PlaybackHandler?
     private let clock: Clock
     private let echoGuardPaddingSeconds: TimeInterval?
     private let volume: Float
 
     private var _isEnabled: Bool
+    private var _playbackGeneration: UInt64 = 0
     private var _lastCuePlayedAt: CFAbsoluteTime?
     private var _lastCueKind: VoiceCueKind?
     private var _echoGuardUntil: CFAbsoluteTime?
-
-    @MainActor
-    private static let sharedRetainer = OneShotSoundRetainer()
 
     public init(
         config: EnvConfig = .shared,
@@ -396,12 +405,19 @@ public final class VoiceCueSoundPlayer: @unchecked Sendable {
         sampleRate: Int = VoiceCueSynthesizer.defaultSampleRate,
         volume: Float = 0.85,
         echoGuardPaddingSeconds: TimeInterval? = nil,
+        playbackQueue: DispatchQueue? = nil,
         clock: @escaping Clock = { CFAbsoluteTimeGetCurrent() },
         playbackHandler: PlaybackHandler? = nil
     ) {
+        let queue = playbackQueue ?? DispatchQueue(
+            label: "com.copilot.skydive.voicecue.playback",
+            qos: .userInitiated
+        )
         self.userDefaults = userDefaults
         self.volume = max(0.0, min(1.0, volume))
         self.echoGuardPaddingSeconds = echoGuardPaddingSeconds
+        self.playbackQueue = queue
+        self.retainer = BackgroundSoundRetainer(queue: queue)
         self.clock = clock
         self.playbackHandler = playbackHandler
         self._isEnabled = Self.resolveInitialEnabled(config: config, userDefaults: userDefaults)
@@ -433,20 +449,32 @@ public final class VoiceCueSoundPlayer: @unchecked Sendable {
         lock.withLock { _isEnabled }
     }
 
-    /// Enables or disables tactile voice cues and persists the preference to `UserDefaults`.
+    /// Enables or disables tactile voice cues, persists the preference to `UserDefaults`,
+    /// and invalidates any queued playback generation when disabling.
     public func setEnabled(_ enabled: Bool) {
-        lock.withLock {
+        let shouldStopActiveSound: Bool = lock.withLock {
             _isEnabled = enabled
+            if !enabled {
+                _playbackGeneration &+= 1
+                return true
+            }
+            return false
         }
         userDefaults.set(enabled, forKey: Self.userDefaultsKey)
+        if shouldStopActiveSound {
+            let soundRetainer = retainer
+            playbackQueue.async {
+                soundRetainer.stopOnQueue()
+            }
+        }
     }
 
-    /// Timestamp (`CFAbsoluteTime`) of the most recent played cue, or `nil` if none has played.
+    /// Timestamp (`CFAbsoluteTime`) of the most recent cue that actually started playback, or `nil`.
     public var lastCuePlayedAt: CFAbsoluteTime? {
         lock.withLock { _lastCuePlayedAt }
     }
 
-    /// Most recent played cue kind, or `nil` if none has played.
+    /// Most recent cue kind that actually started playback, or `nil`.
     public var lastCueKind: VoiceCueKind? {
         lock.withLock { _lastCueKind }
     }
@@ -461,39 +489,54 @@ public final class VoiceCueSoundPlayer: @unchecked Sendable {
         prebuiltWAVs[cue] ?? VoiceCueSynthesizer.synthesizeWAV(for: cue)
     }
 
-    /// Plays `cue` asynchronously without blocking the caller and arms the post-cue echo-guard window.
-    /// Returns `true` when playback was dispatched; returns `false` when cues are disabled.
+    /// Enqueues `cue` onto the dedicated serial background playback queue without blocking the caller
+    /// or `@MainActor`. Enforces strict latest-wins ordering via a monotonic `playbackGeneration`, and
+    /// arms the post-cue echo-guard window ONLY once playback actually starts and succeeds.
+    /// Returns `true` when playback was accepted for dispatch; returns `false` when cues are disabled.
     @discardableResult
     public func play(_ cue: VoiceCueKind, at timestamp: CFAbsoluteTime? = nil) -> Bool {
-        let now = timestamp ?? clock()
+        guard let generation: UInt64 = lock.withLock({
+            guard _isEnabled else { return nil }
+            _playbackGeneration &+= 1
+            return _playbackGeneration
+        }) else {
+            return false
+        }
+
         let wavData = self.wavData(for: cue)
-
-        let allowed: Bool = lock.withLock {
-            guard _isEnabled else { return false }
-            let newUntil = now + cue.echoGuardWindowSeconds(extraPadding: echoGuardPaddingSeconds)
-            if let prevStart = _lastCuePlayedAt,
-               let prevUntil = _echoGuardUntil,
-               now >= prevStart,
-               prevUntil > newUntil {
-                _echoGuardUntil = prevUntil
-            } else {
-                _echoGuardUntil = newUntil
-            }
-            _lastCuePlayedAt = now
-            _lastCueKind = cue
-            return true
-        }
-        guard allowed else { return false }
-
-        if let playbackHandler {
-            return playbackHandler(cue, wavData)
-        }
-
         let targetVolume = self.volume
-        Task { @MainActor in
-            Self.sharedRetainer.play(wavData: wavData, volume: targetVolume)
+        let customHandler = self.playbackHandler
+        let soundRetainer = self.retainer
+
+        playbackQueue.async { [weak self] in
+            guard let self else { return }
+            guard self.isGenerationCurrent(generation) else { return }
+
+            let didStart: Bool
+            if let customHandler {
+                didStart = customHandler(cue, wavData)
+            } else {
+                didStart = soundRetainer.playOnQueue(wavData: wavData, volume: targetVolume)
+            }
+
+            guard didStart else { return }
+
+            let startedAt = timestamp ?? self.clock()
+            let stillCurrent = self.armEchoGuardIfCurrent(
+                generation: generation,
+                cue: cue,
+                startedAt: startedAt
+            )
+            if !stillCurrent && customHandler == nil {
+                soundRetainer.stopOnQueue()
+            }
         }
         return true
+    }
+
+    /// Waits for all currently queued playback operations on the serial playback queue to finish.
+    internal func waitForPendingPlayback() {
+        playbackQueue.sync {}
     }
 
     /// Returns `true` while `now` falls inside `[lastCuePlayedAt, echoGuardUntil)` so local VAD
@@ -525,6 +568,36 @@ public final class VoiceCueSoundPlayer: @unchecked Sendable {
             _lastCuePlayedAt = nil
             _lastCueKind = nil
             _echoGuardUntil = nil
+        }
+    }
+
+    private func isGenerationCurrent(_ generation: UInt64) -> Bool {
+        lock.withLock {
+            _isEnabled && _playbackGeneration == generation
+        }
+    }
+
+    private func armEchoGuardIfCurrent(
+        generation: UInt64,
+        cue: VoiceCueKind,
+        startedAt: CFAbsoluteTime
+    ) -> Bool {
+        lock.withLock {
+            guard _isEnabled && _playbackGeneration == generation else {
+                return false
+            }
+            let newUntil = startedAt + cue.echoGuardWindowSeconds(extraPadding: echoGuardPaddingSeconds)
+            if let prevStart = _lastCuePlayedAt,
+               let prevUntil = _echoGuardUntil,
+               startedAt >= prevStart,
+               prevUntil > newUntil {
+                _echoGuardUntil = prevUntil
+            } else {
+                _echoGuardUntil = newUntil
+            }
+            _lastCuePlayedAt = startedAt
+            _lastCueKind = cue
+            return true
         }
     }
 }

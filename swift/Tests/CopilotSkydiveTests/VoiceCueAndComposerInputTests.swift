@@ -1,6 +1,7 @@
 import AppKit
 import Carbon
 import Foundation
+import SwiftUI
 import XCTest
 @testable import CopilotSkydive
 
@@ -160,16 +161,21 @@ final class VoiceCueAndComposerInputTests: XCTestCase {
         XCTAssertLessThan(interruptHz, stopFirstHz * 0.7, "interrupt tap must sit noticeably lower than stop chime")
     }
 
-    private final class LockedPlayedCues: @unchecked Sendable {
+    private final class LockedBox<Value>: @unchecked Sendable {
         private let lock = NSLock()
-        private var storage: [VoiceCueKind] = []
+        private var storage: Value
 
-        func append(_ cue: VoiceCueKind) {
-            lock.withLock { storage.append(cue) }
+        init(_ value: Value) {
+            self.storage = value
         }
 
-        var values: [VoiceCueKind] {
-            lock.withLock { storage }
+        var value: Value {
+            get { lock.withLock { storage } }
+            set { lock.withLock { storage = newValue } }
+        }
+
+        func mutate(_ transform: (inout Value) -> Void) {
+            lock.withLock { transform(&storage) }
         }
     }
 
@@ -177,10 +183,10 @@ final class VoiceCueAndComposerInputTests: XCTestCase {
         let (defaults, cleanup) = try makeIsolatedDefaults()
         defer { cleanup() }
 
-        let played = LockedPlayedCues()
+        let played = LockedBox<[VoiceCueKind]>([])
         let recorder: VoiceCueSoundPlayer.PlaybackHandler = { cue, wav in
             XCTAssertGreaterThan(wav.count, VoiceCueSynthesizer.wavHeaderSize)
-            played.append(cue)
+            played.mutate { $0.append(cue) }
             return true
         }
 
@@ -192,14 +198,16 @@ final class VoiceCueAndComposerInputTests: XCTestCase {
         )
         XCTAssertTrue(defaultPlayer.isEnabled)
         XCTAssertTrue(defaultPlayer.play(.startListening, at: 10.0))
-        XCTAssertEqual(played.values, [.startListening])
+        defaultPlayer.waitForPendingPlayback()
+        XCTAssertEqual(played.value, [.startListening])
 
         // Disabling via runtime toggle stops playback and persists to UserDefaults.
         defaultPlayer.setEnabled(false)
         XCTAssertFalse(defaultPlayer.isEnabled)
         XCTAssertEqual(defaults.object(forKey: VoiceCueSoundPlayer.userDefaultsKey) as? Bool, false)
         XCTAssertFalse(defaultPlayer.play(.stopListening, at: 20.0))
-        XCTAssertEqual(played.values, [.startListening])
+        defaultPlayer.waitForPendingPlayback()
+        XCTAssertEqual(played.value, [.startListening])
         XCTAssertEqual(defaultPlayer.lastCuePlayedAt, 10.0, "Disabled play() must not advance lastCuePlayedAt")
 
         // New player with empty EnvConfig honors persisted UserDefaults = false.
@@ -210,6 +218,7 @@ final class VoiceCueAndComposerInputTests: XCTestCase {
         )
         XCTAssertFalse(persistedOffPlayer.isEnabled)
         XCTAssertFalse(persistedOffPlayer.play(.interrupt, at: 30.0))
+        persistedOffPlayer.waitForPendingPlayback()
         XCTAssertNil(persistedOffPlayer.lastCuePlayedAt)
 
         // Explicit EnvConfig override takes precedence over UserDefaults.
@@ -227,7 +236,8 @@ final class VoiceCueAndComposerInputTests: XCTestCase {
         )
         XCTAssertTrue(envEnabledPlayer.isEnabled)
         XCTAssertTrue(envEnabledPlayer.play(.interrupt, at: 40.0))
-        XCTAssertEqual(played.values, [.startListening, .interrupt])
+        envEnabledPlayer.waitForPendingPlayback()
+        XCTAssertEqual(played.value, [.startListening, .interrupt])
     }
 
     func testVoiceCueEchoGuardSuppressionWindowBoundariesAndReset() throws {
@@ -247,6 +257,7 @@ final class VoiceCueAndComposerInputTests: XCTestCase {
 
         let t0: CFAbsoluteTime = 1_000.0
         XCTAssertTrue(player.play(.startListening, at: t0))
+        player.waitForPendingPlayback()
         let expectedWindow = VoiceCueKind.startListening.durationSeconds + 0.120 // 0.260s
         let expectedUntil = t0 + expectedWindow
 
@@ -269,6 +280,95 @@ final class VoiceCueAndComposerInputTests: XCTestCase {
         XCTAssertNil(player.lastCuePlayedAt)
         XCTAssertNil(player.echoGuardUntil)
         XCTAssertFalse(player.isWithinEchoGuardWindow(now: t0 + 0.050))
+    }
+
+    func testVoiceCueRunsOffMainEnforcesLatestWinsGenerationGuardAndSkipsEchoGuardOnFailureOrDisable() throws {
+        let (defaults, cleanup) = try makeIsolatedDefaults()
+        defer { cleanup() }
+
+        // 1. Strict latest-wins generation guard & off-main background queue execution.
+        let serialQueue = DispatchQueue(label: "test.voicecue.latestwins")
+        let gate = DispatchSemaphore(value: 0)
+        let played = LockedBox<[VoiceCueKind]>([])
+        let ranOnMainThread = LockedBox<Bool>(true)
+        let fakeClock = LockedBox<CFAbsoluteTime>(100.0)
+
+        let player = VoiceCueSoundPlayer(
+            config: EnvConfig(values: [:]),
+            userDefaults: defaults,
+            echoGuardPaddingSeconds: 0.120,
+            playbackQueue: serialQueue,
+            clock: { fakeClock.value },
+            playbackHandler: { cue, _ in
+                ranOnMainThread.value = Thread.isMainThread
+                played.mutate { $0.append(cue) }
+                // Advance simulated clock to model delayed Bluetooth HFP route switch before playback starts.
+                fakeClock.value = 100.450
+                return true
+            }
+        )
+
+        // Hold the serial queue so both play() calls queue before execution starts.
+        serialQueue.async {
+            gate.wait()
+        }
+        XCTAssertTrue(player.play(.startListening))
+        XCTAssertTrue(player.play(.stopListening))
+        // Echo guard must NOT arm before playback actually executes.
+        XCTAssertNil(player.lastCuePlayedAt)
+        XCTAssertFalse(player.isWithinEchoGuardWindow(now: 100.0))
+
+        gate.signal()
+        player.waitForPendingPlayback()
+
+        XCTAssertFalse(ranOnMainThread.value, "Playback must execute on background serial queue, never @MainActor")
+        XCTAssertEqual(played.value, [.stopListening], "Superseded .startListening must be skipped (latest-wins)")
+        XCTAssertEqual(player.lastCueKind, .stopListening)
+        XCTAssertEqual(player.lastCuePlayedAt ?? -1, 100.450, accuracy: 1e-9, "Echo guard must start when playback begins")
+        XCTAssertTrue(player.isWithinEchoGuardWindow(now: 100.550))
+
+        // 2. Disabling while a cue is still queued must cancel playback and leave echoGuard untouched.
+        let cancelQueue = DispatchQueue(label: "test.voicecue.disablecancel")
+        let cancelGate = DispatchSemaphore(value: 0)
+        let cancelledPlayed = LockedBox<[VoiceCueKind]>([])
+        let cancelPlayer = VoiceCueSoundPlayer(
+            config: EnvConfig(values: [:]),
+            userDefaults: defaults,
+            playbackQueue: cancelQueue,
+            playbackHandler: { cue, _ in
+                cancelledPlayed.mutate { $0.append(cue) }
+                return true
+            }
+        )
+        cancelQueue.async {
+            cancelGate.wait()
+        }
+        XCTAssertTrue(cancelPlayer.play(.startListening, at: 200.0))
+        cancelPlayer.setEnabled(false)
+        cancelGate.signal()
+        cancelPlayer.waitForPendingPlayback()
+
+        XCTAssertTrue(cancelledPlayed.value.isEmpty, "Queued cue must never play after setEnabled(false)")
+        XCTAssertNil(cancelPlayer.lastCuePlayedAt)
+        XCTAssertFalse(cancelPlayer.isWithinEchoGuardWindow(now: 200.0))
+
+        // 3. Failed playback must NEVER arm echoGuardUntil (even when enabled and playback is attempted).
+        let failingAttempted = LockedBox<Bool>(false)
+        let failingPlayer = VoiceCueSoundPlayer(
+            config: EnvConfig(values: [VoiceCueSoundPlayer.envKey: "1"]),
+            userDefaults: defaults,
+            playbackHandler: { _, _ in
+                failingAttempted.value = true
+                return false
+            }
+        )
+        XCTAssertTrue(failingPlayer.play(.interrupt, at: 500.0))
+        failingPlayer.waitForPendingPlayback()
+
+        XCTAssertTrue(failingAttempted.value, "Playback handler must have been invoked before returning failure")
+        XCTAssertNil(failingPlayer.lastCuePlayedAt, "Failed playback must not set lastCuePlayedAt")
+        XCTAssertNil(failingPlayer.echoGuardUntil, "Failed playback must not arm echoGuardUntil")
+        XCTAssertFalse(failingPlayer.isWithinEchoGuardWindow(now: 500.0))
     }
 
     // MARK: - 2. GrowingComposerMetrics & IME-Safe GrowingComposerTextView
@@ -578,6 +678,128 @@ final class VoiceCueAndComposerInputTests: XCTestCase {
         textView.keyDown(with: plainReturn)
         XCTAssertEqual(submitted, ["你好", "继续下一条"])
         XCTAssertEqual(releaseFocusCount, 1, "keepFocusAfterSubmit=true must retain focus for rapid typing")
+    }
+
+    @MainActor
+    func testGrowingComposerEditorFirstMountFocusTokenAppliesOnWindowAttach() {
+        _ = NSApplication.shared
+
+        var draft = ""
+        let editor = GrowingComposerEditor(
+            text: Binding(get: { draft }, set: { draft = $0 }),
+            focusRequestToken: 3,
+            onSubmit: { _ in }
+        )
+        let coordinator = editor.makeCoordinator()
+        XCTAssertEqual(
+            coordinator.lastHandledFocusToken,
+            0,
+            "Coordinator must initialize lastHandledFocusToken to 0 so initial focusRequestToken > 0 is never swallowed"
+        )
+
+        let textView = GrowingComposerTextView(frame: NSRect(x: 0, y: 0, width: 240, height: 44))
+        coordinator.textView = textView
+
+        // Before the view is attached to an NSWindow, focus request must be latched as pending.
+        coordinator.applyPendingFocusIfNeeded(token: editor.focusRequestToken)
+        XCTAssertEqual(coordinator.lastHandledFocusToken, 3)
+        XCTAssertTrue(textView.pendingFocusOnWindowAttach)
+
+        // Attaching to a window triggers viewDidMoveToWindow() and claims first responder cleanly.
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 420, height: 140),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView = textView
+        XCTAssertFalse(textView.pendingFocusOnWindowAttach)
+        XCTAssertTrue(window.firstResponder === textView, "First-mount focus token must focus editor on window attach")
+
+        // A zero initial token must NOT arm deferred focus.
+        let idleEditor = GrowingComposerEditor(
+            text: Binding(get: { draft }, set: { draft = $0 }),
+            focusRequestToken: 0,
+            onSubmit: { _ in }
+        )
+        let idleCoordinator = idleEditor.makeCoordinator()
+        let idleTextView = GrowingComposerTextView(frame: NSRect(x: 0, y: 0, width: 240, height: 44))
+        idleCoordinator.textView = idleTextView
+        idleCoordinator.applyPendingFocusIfNeeded(token: 0)
+        XCTAssertFalse(idleTextView.pendingFocusOnWindowAttach)
+    }
+
+    @MainActor
+    func testGrowingComposerEditorIMEMarkedTextHeightConstrainedProposalExternalClearAndUnmarkSync() {
+        _ = NSApplication.shared
+
+        var boundText = ""
+        let editor = GrowingComposerEditor(
+            text: Binding(get: { boundText }, set: { boundText = $0 }),
+            onSubmit: { _ in }
+        )
+        let coordinator = editor.makeCoordinator()
+        let scrollView = NSScrollView(frame: NSRect(x: 0, y: 0, width: 240, height: 44))
+        let textView = GrowingComposerTextView(frame: NSRect(x: 0, y: 0, width: 240, height: 44))
+        textView.font = GrowingComposerMetrics.defaultFont()
+        scrollView.documentView = textView
+        coordinator.scrollView = scrollView
+        coordinator.textView = textView
+        coordinator.bindCallbacks(on: textView)
+
+        // 1. Multi-line IME marked text while boundText is still empty must expand preferred height beyond 44pt.
+        let longMarkedCJK = "请帮我把今天下午的项目进度汇总整理成三点发到工作群里并顺便预约明天上午十点的复盘会议"
+        textView.setMarkedText(
+            longMarkedCJK,
+            selectedRange: NSRange(location: (longMarkedCJK as NSString).length, length: 0),
+            replacementRange: NSRange(location: NSNotFound, length: 0)
+        )
+        XCTAssertTrue(textView.hasMarkedText())
+        XCTAssertEqual(boundText, "", "Uncommitted marked text must not pollute binding before commit")
+
+        let markedSize = coordinator.preferredSize(for: ProposedViewSize(width: nil, height: nil))
+        XCTAssertGreaterThan(
+            markedSize.height,
+            44,
+            "sizeThatFits must measure live textView.string so multi-line IME marked text is never clipped at 44pt"
+        )
+
+        // 2. unmarkText() commit must sync committed text back to SwiftUI Binding even without textDidChange.
+        textView.unmarkText()
+        XCTAssertFalse(textView.hasMarkedText())
+        XCTAssertEqual(boundText, longMarkedCJK, "unmarkText() must sync committed IME text back to Binding")
+        XCTAssertEqual(coordinator.lastSyncedBindingText, longMarkedCJK)
+
+        // 3. Constrained proposal.width narrower than ideal width must report wrapped multi-line height.
+        boundText = "Hello world from Copilot Skydive"
+        coordinator.syncFromExternalBinding(boundText, textView: textView)
+        let unconstrained = coordinator.preferredSize(for: ProposedViewSize(width: nil, height: nil))
+        let narrowConstrained = coordinator.preferredSize(for: ProposedViewSize(width: 110, height: nil))
+        XCTAssertEqual(unconstrained.height, 44)
+        XCTAssertGreaterThan(
+            narrowConstrained.height,
+            44,
+            "sizeThatFits must respect constrained proposal.width so narrow containers grow vertically instead of clipping"
+        )
+
+        // 4. External programmatic clear while IME has marked text must discard zombie marked text.
+        textView.setMarkedText(
+            "nihao",
+            selectedRange: NSRange(location: 5, length: 0),
+            replacementRange: NSRange(location: NSNotFound, length: 0)
+        )
+        XCTAssertTrue(textView.hasMarkedText())
+
+        // Unrelated SwiftUI redraw with unchanged external binding must preserve active IME composition.
+        coordinator.syncFromExternalBinding(boundText, textView: textView)
+        XCTAssertTrue(textView.hasMarkedText(), "Unchanged external binding must not interrupt active IME")
+
+        // External clear changes binding from non-empty -> empty and must discard zombie marked text cleanly.
+        boundText = ""
+        coordinator.syncFromExternalBinding("", textView: textView)
+        XCTAssertFalse(textView.hasMarkedText(), "External clear must discard active IME marked text")
+        XCTAssertEqual(textView.string, "", "External clear must leave textView cleanly empty with no zombie marked text")
+        XCTAssertEqual(coordinator.lastSyncedBindingText, "")
     }
 
     // MARK: - 3. SubmittedInkEffect & SubmittedInkCurve

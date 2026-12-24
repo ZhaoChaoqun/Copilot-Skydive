@@ -71,11 +71,11 @@ public enum GrowingComposerMetrics {
         maxLines: Int = defaultMaxLines,
         chromeHorizontalInset: CGFloat = defaultChromeHorizontalInset
     ) -> GrowingComposerLayout {
-        let clampedMinWidth = max(80, minWidth)
+        let clampedMinWidth = max(40, minWidth)
         let clampedMaxWidth = max(clampedMinWidth, maxWidth)
         let clampedSingleLineHeight = max(24, singleLineHeight)
         let clampedMaxLines = max(1, maxLines)
-        let clampedChrome = max(0, min(chromeHorizontalInset, clampedMinWidth - 40))
+        let clampedChrome = max(0, min(chromeHorizontalInset, max(0, clampedMinWidth - 24)))
 
         let layoutManager = NSLayoutManager()
         let lineHeight = max(12, ceil(layoutManager.defaultLineHeight(for: font)))
@@ -264,12 +264,39 @@ public final class GrowingComposerTextView: NSTextView {
     public var onSubmitRequested: ((String) -> Void)?
     public var onEscapeRequested: (() -> Void)?
     public var onReleaseFocusRequested: (() -> Void)?
+    internal var onMarkedTextChanged: (() -> Void)?
+    internal var onUnmarkText: (() -> Void)?
 
     /// Guards against IMEs that clear `markedText` synchronously inside `interpretKeyEvents(_:)`
     /// and subsequently fire `doCommandBy(#selector(insertNewline:))` on the same `Return` keystroke.
     internal private(set) var isHandlingIMEMarkedKeyDown: Bool = false
+    internal private(set) var pendingFocusOnWindowAttach: Bool = false
 
     public override var acceptsFirstResponder: Bool { true }
+
+    internal func requestFocus() {
+        guard let window else {
+            pendingFocusOnWindowAttach = true
+            return
+        }
+        pendingFocusOnWindowAttach = false
+        if window.firstResponder !== self {
+            if !window.makeFirstResponder(self) {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, let window = self.window else { return }
+                    if window.firstResponder !== self {
+                        window.makeFirstResponder(self)
+                    }
+                }
+            }
+        }
+    }
+
+    public override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        guard window != nil, pendingFocusOnWindowAttach else { return }
+        requestFocus()
+    }
 
     public override func keyDown(with event: NSEvent) {
         let hadMarkedTextBeforeKeyDown = hasMarkedText()
@@ -314,11 +341,16 @@ public final class GrowingComposerTextView: NSTextView {
     public override func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
         super.setMarkedText(string, selectedRange: selectedRange, replacementRange: replacementRange)
         needsDisplay = true
+        onMarkedTextChanged?()
     }
 
     public override func unmarkText() {
+        let hadMarkedText = hasMarkedText()
         super.unmarkText()
         needsDisplay = true
+        if hadMarkedText {
+            onUnmarkText?()
+        }
     }
 
     public override func draw(_ dirtyRect: NSRect) {
@@ -345,10 +377,9 @@ public final class GrowingComposerTextView: NSTextView {
         onSubmitRequested?(trimmed)
 
         if keepFocusAfterSubmit {
-            if let window, window.firstResponder !== self {
-                window.makeFirstResponder(self)
-            }
+            requestFocus()
         } else {
+            pendingFocusOnWindowAttach = false
             if let window, window.firstResponder === self {
                 window.makeFirstResponder(nil)
             }
@@ -467,9 +498,11 @@ public struct GrowingComposerEditor: NSViewRepresentable {
         context.coordinator.scrollView = scrollView
         context.coordinator.clipView = clipView
         context.coordinator.textView = textView
+        context.coordinator.lastSyncedBindingText = text
         context.coordinator.bindCallbacks(on: textView)
         context.coordinator.applyAppearance(colorScheme: context.environment.colorScheme, to: textView)
         context.coordinator.recomputeLayout(for: text, notifyParent: true, deferNotification: true)
+        context.coordinator.applyPendingFocusIfNeeded(token: focusRequestToken)
 
         return scrollView
     }
@@ -483,28 +516,9 @@ public struct GrowingComposerEditor: NSViewRepresentable {
         textView.keepFocusAfterSubmit = keepFocusAfterSubmit
         context.coordinator.bindCallbacks(on: textView)
         context.coordinator.applyAppearance(colorScheme: context.environment.colorScheme, to: textView)
-
-        // Never overwrite `textView.string` while an IME composition session has active marked text.
-        if !textView.hasMarkedText(), textView.string != text {
-            let previousSelection = textView.selectedRange()
-            textView.string = text
-            let utf16Length = (text as NSString).length
-            let safeLocation = min(previousSelection.location, utf16Length)
-            textView.setSelectedRange(NSRange(location: safeLocation, length: 0))
-            textView.needsDisplay = true
-        }
-
+        context.coordinator.syncFromExternalBinding(text, textView: textView)
         context.coordinator.recomputeLayout(for: textView.string, notifyParent: true, deferNotification: true)
-
-        if focusRequestToken != context.coordinator.lastHandledFocusToken {
-            context.coordinator.lastHandledFocusToken = focusRequestToken
-            DispatchQueue.main.async { [weak textView] in
-                guard let textView, let window = textView.window else { return }
-                if window.firstResponder !== textView {
-                    window.makeFirstResponder(textView)
-                }
-            }
-        }
+        context.coordinator.applyPendingFocusIfNeeded(token: focusRequestToken)
     }
 
     public func sizeThatFits(
@@ -513,18 +527,7 @@ public struct GrowingComposerEditor: NSViewRepresentable {
         context: Context
     ) -> CGSize? {
         _ = nsView
-        let layout = GrowingComposerMetrics.computeLayout(
-            text: text,
-            font: font,
-            minWidth: minWidth,
-            maxWidth: maxWidth,
-            singleLineHeight: singleLineHeight,
-            maxLines: maxLines,
-            chromeHorizontalInset: chromeHorizontalInset
-        )
-        let preferredTextWidth = max(40, layout.width - chromeHorizontalInset)
-        let width = proposal.width ?? preferredTextWidth
-        return CGSize(width: width, height: layout.height)
+        return context.coordinator.preferredSize(for: proposal)
     }
 
     // MARK: - Coordinator
@@ -535,12 +538,15 @@ public struct GrowingComposerEditor: NSViewRepresentable {
         weak var scrollView: NSScrollView?
         weak var clipView: GrowingComposerClipView?
         weak var textView: GrowingComposerTextView?
-        var lastHandledFocusToken: UInt64 = 0
+        internal var lastHandledFocusToken: UInt64 = 0
+        internal var lastSyncedBindingText: String
         private var lastReportedLayout: GrowingComposerLayout?
+        private var isApplyingExternalTextUpdate: Bool = false
 
         init(parent: GrowingComposerEditor) {
             self.parent = parent
-            self.lastHandledFocusToken = parent.focusRequestToken
+            self.lastHandledFocusToken = 0
+            self.lastSyncedBindingText = parent.text
         }
 
         func bindCallbacks(on textView: GrowingComposerTextView) {
@@ -553,6 +559,109 @@ public struct GrowingComposerEditor: NSViewRepresentable {
             textView.onReleaseFocusRequested = { [weak self] in
                 self?.parent.onReleaseFocus?()
             }
+            textView.onMarkedTextChanged = { [weak self, weak textView] in
+                guard let self, let textView else { return }
+                self.handleMarkedTextChanged(textView)
+            }
+            textView.onUnmarkText = { [weak self, weak textView] in
+                guard let self, let textView else { return }
+                self.handleUnmarkText(textView)
+            }
+        }
+
+        internal func applyPendingFocusIfNeeded(token: UInt64) {
+            guard token != lastHandledFocusToken else { return }
+            lastHandledFocusToken = token
+            guard token > 0, let textView else { return }
+            textView.requestFocus()
+        }
+
+        internal func syncFromExternalBinding(_ externalText: String, textView: GrowingComposerTextView) {
+            let isExternalBindingChange = (externalText != lastSyncedBindingText)
+            if isExternalBindingChange {
+                isApplyingExternalTextUpdate = true
+                defer { isApplyingExternalTextUpdate = false }
+                if textView.hasMarkedText() {
+                    textView.inputContext?.discardMarkedText()
+                    textView.unmarkText()
+                }
+                if textView.string != externalText {
+                    let previousSelection = textView.selectedRange()
+                    textView.string = externalText
+                    let utf16Length = (externalText as NSString).length
+                    let safeLocation = min(previousSelection.location, utf16Length)
+                    textView.setSelectedRange(NSRange(location: safeLocation, length: 0))
+                    textView.needsDisplay = true
+                }
+                lastSyncedBindingText = externalText
+                return
+            }
+
+            // Do not disturb active IME composition when the external binding did not change.
+            if !textView.hasMarkedText(), textView.string != externalText {
+                isApplyingExternalTextUpdate = true
+                defer { isApplyingExternalTextUpdate = false }
+                let previousSelection = textView.selectedRange()
+                textView.string = externalText
+                let utf16Length = (externalText as NSString).length
+                let safeLocation = min(previousSelection.location, utf16Length)
+                textView.setSelectedRange(NSRange(location: safeLocation, length: 0))
+                textView.needsDisplay = true
+                lastSyncedBindingText = externalText
+            }
+        }
+
+        internal func preferredSize(for proposal: ProposedViewSize) -> CGSize {
+            let liveText = textView?.string ?? parent.text
+            let baseLayout = GrowingComposerMetrics.computeLayout(
+                text: liveText,
+                font: parent.font,
+                minWidth: parent.minWidth,
+                maxWidth: parent.maxWidth,
+                singleLineHeight: parent.singleLineHeight,
+                maxLines: parent.maxLines,
+                chromeHorizontalInset: parent.chromeHorizontalInset
+            )
+            let preferredTextWidth = max(40, baseLayout.width - parent.chromeHorizontalInset)
+
+            if let proposedWidth = proposal.width, proposedWidth.isFinite, proposedWidth > 0 {
+                let effectiveTextWidth = max(40, proposedWidth)
+                if effectiveTextWidth + 0.5 < preferredTextWidth {
+                    let constrainedLayout = GrowingComposerMetrics.computeLayout(
+                        text: liveText,
+                        font: parent.font,
+                        minWidth: effectiveTextWidth,
+                        maxWidth: effectiveTextWidth,
+                        singleLineHeight: parent.singleLineHeight,
+                        maxLines: parent.maxLines,
+                        chromeHorizontalInset: 0
+                    )
+                    return CGSize(width: proposedWidth, height: constrainedLayout.height)
+                }
+                return CGSize(width: proposedWidth, height: baseLayout.height)
+            }
+
+            return CGSize(width: preferredTextWidth, height: baseLayout.height)
+        }
+
+        internal func handleMarkedTextChanged(_ textView: GrowingComposerTextView) {
+            guard !isApplyingExternalTextUpdate else { return }
+            recomputeLayout(for: textView.string, notifyParent: true)
+            scrollView?.invalidateIntrinsicContentSize()
+        }
+
+        internal func handleUnmarkText(_ textView: GrowingComposerTextView) {
+            guard !isApplyingExternalTextUpdate else { return }
+            guard !textView.hasMarkedText() else { return }
+            let committedText = textView.string
+            if committedText != lastSyncedBindingText || parent.text != committedText {
+                lastSyncedBindingText = committedText
+                if parent.text != committedText {
+                    parent.text = committedText
+                }
+            }
+            recomputeLayout(for: committedText, notifyParent: true)
+            scrollView?.invalidateIntrinsicContentSize()
         }
 
         func applyAppearance(colorScheme: ColorScheme, to textView: GrowingComposerTextView) {
@@ -616,14 +725,19 @@ public struct GrowingComposerEditor: NSViewRepresentable {
         }
 
         public func textDidChange(_ notification: Notification) {
+            guard !isApplyingExternalTextUpdate else { return }
             guard let textView = notification.object as? GrowingComposerTextView else { return }
             let updatedText = textView.string
             textView.needsDisplay = true
 
-            if !textView.hasMarkedText(), parent.text != updatedText {
-                parent.text = updatedText
+            if !textView.hasMarkedText() {
+                lastSyncedBindingText = updatedText
+                if parent.text != updatedText {
+                    parent.text = updatedText
+                }
             }
             recomputeLayout(for: updatedText, notifyParent: true)
+            scrollView?.invalidateIntrinsicContentSize()
             textView.scrollRangeToVisible(textView.selectedRange())
         }
 
