@@ -20,8 +20,17 @@ public enum SkydiveActions {
     public static func evaluateSafetyPolicy(
         for command: SkydiveAppEvent.Command,
         screenPoint: CGPoint? = nil,
-        blockDockClicks: Bool = false
+        blockDockClicks: Bool = false,
+        frontmostApp: AppIdentity? = nil,
+        qaSandboxPolicy: QASandboxPolicy = .shared
     ) -> String? {
+        if let qaBlock = qaSandboxPolicy.evaluate(
+            command: command,
+            frontmostApp: frontmostApp,
+            screenPoint: screenPoint
+        ) {
+            return qaBlock
+        }
         if command.kind == .press, let key = command.keyToken {
             let tokens = key
                 .lowercased()

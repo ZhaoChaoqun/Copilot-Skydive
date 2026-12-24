@@ -581,6 +581,9 @@ public final class CommandExecutor: @unchecked Sendable {
 
     private func executeScroll(_ command: SkydiveAppEvent.Command) async throws -> DesktopInput.CompletedCommand {
         guard let dy = command.scrollDY else { throw DesktopControlError.invalidScrollArguments }
+        if let blocked = delegates.checkSafetyPolicy?(command, nil) {
+            throw DesktopControlError.safetyBlocked(blocked)
+        }
         let dx = command.scrollDX ?? 0
         let postEvents = lock.withLock { settings.postEvents }
         await VirtualInput.performOffMain {
@@ -718,6 +721,9 @@ public final class CommandExecutor: @unchecked Sendable {
         let token = command.keyToken ?? command.button?.rawValue ?? ""
         guard !token.isEmpty else {
             throw DesktopControlError.invalidCommandArgument("Use hold KEY or hold left|right|middle.")
+        }
+        if let blocked = delegates.checkSafetyPolicy?(command, nil) {
+            throw DesktopControlError.safetyBlocked(blocked)
         }
 
         if let button = command.button ?? SkydiveAppEvent.MouseButton.parse(token) {

@@ -1,0 +1,83 @@
+{
+  "id": "S06_flower_circle",
+  "title": "Flower + Blue Circle + Selective Clear Preservation",
+  "priority": "P0",
+  "suites": ["smoke", "full"],
+  "keynote_anchor": "07:05-07:50",
+  "step_timeout_sec": 30.0,
+  "reset_before_run": true,
+  "auto_start_voice": true,
+  "sandbox": {
+    "type": "clean_desktop_with_canvases"
+  },
+  "steps": [
+    {
+      "id": "s06_draw_flower",
+      "description": "Draw a flower in the center of the screen",
+      "trigger": {
+        "type": "on_event",
+        "event": "voice_session_started",
+        "delay_ms": 300
+      },
+      "action": {
+        "type": "play_wav",
+        "wav": "s06_01_draw_flower.wav",
+        "transcript": "在屏幕中间画一朵花",
+        "gain": 1.0,
+        "mirror_audio": false
+      },
+      "capture_ui_snapshot": true
+    },
+    {
+      "id": "s06_draw_blue_circle_and_score",
+      "description": "Draw a blue circle beside the flower and label 100 points",
+      "trigger": {
+        "type": "after_turn_end_quiet",
+        "quiet_ms": 800
+      },
+      "action": {
+        "type": "play_wav",
+        "wav": "s06_02_blue_circle_100.wav",
+        "transcript": "在花旁边画一个蓝色的圆，再标上 100 分",
+        "gain": 1.0,
+        "mirror_audio": false
+      },
+      "capture_ui_snapshot": true
+    },
+    {
+      "id": "s06_enclose_without_clearing_flower",
+      "description": "Enclose the flower with the blue circle while preserving existing flower strokes",
+      "trigger": {
+        "type": "after_turn_end_quiet",
+        "quiet_ms": 800
+      },
+      "action": {
+        "type": "play_wav",
+        "wav": "s06_03_enclose_keep_flower.wav",
+        "transcript": "用这个蓝圆套住这朵花，不要把花清掉",
+        "gain": 1.0,
+        "mirror_audio": false
+      }
+    },
+    {
+      "id": "s06_verify_final",
+      "description": "Verify flower and enclosing blue circle coexist cleanly",
+      "trigger": {
+        "type": "after_turn_end_quiet",
+        "quiet_ms": 800
+      },
+      "action": {
+        "type": "ui_snapshot"
+      }
+    }
+  ],
+  "assertions": {
+    "min_completed_turns": 3,
+    "final_ui_state": {
+      "desktopDrawingsCount": {"$gte": 2},
+      "shapeCountsByKind.pen": {"$gte": 1},
+      "shapeCountsByKind.circle": {"$gte": 1},
+      "floatingLabelsCount": {"$gte": 1}
+    }
+  }
+}

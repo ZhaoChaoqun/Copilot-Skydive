@@ -98,6 +98,10 @@ public final class AudioCaptureEngine: @unchecked Sendable {
     private var isMuted = false
     private var configChangeRecoveryCount = 0
 
+    // Opt-in QA fixture input driver (disabled with zero overhead in normal launches).
+    private var externalFixtureMode = false
+    private var onExternalCaptureStateChanged: ((Bool) -> Void)?
+
     private var pendingPCM = Data()
     private var lastMeterTime: CFAbsoluteTime = 0
     private var smoothedLevel: Float = 0
@@ -142,6 +146,37 @@ public final class AudioCaptureEngine: @unchecked Sendable {
         return isRunning
     }
 
+    public var isExternalFixtureInputEnabled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return externalFixtureMode
+    }
+
+    /// Attaches an opt-in QA audio fixture driver so `start()` / `stop()` drive the fixture feeder
+    /// without opening a physical CoreAudio microphone tap. Strictly unused in normal launches.
+    public func enableExternalFixtureInput(onStateChanged: @escaping (Bool) -> Void) {
+        lock.lock()
+        externalFixtureMode = true
+        onExternalCaptureStateChanged = onStateChanged
+        let alreadyRunning = isRunning
+        lock.unlock()
+        if alreadyRunning {
+            onStateChanged(true)
+        }
+    }
+
+    public func disableExternalFixtureInput() {
+        lock.lock()
+        let callback = onExternalCaptureStateChanged
+        let wasRunning = isRunning && externalFixtureMode
+        externalFixtureMode = false
+        onExternalCaptureStateChanged = nil
+        lock.unlock()
+        if wasRunning {
+            callback?(false)
+        }
+    }
+
     public func diagnostics() -> AudioCaptureDiagnostics {
         lock.lock()
         defer { lock.unlock() }
@@ -182,6 +217,14 @@ public final class AudioCaptureEngine: @unchecked Sendable {
         }
         engineEpoch &+= 1
         let epoch = engineEpoch
+        if externalFixtureMode {
+            pendingPCM.removeAll(keepingCapacity: false)
+            isRunning = true
+            let callback = onExternalCaptureStateChanged
+            lock.unlock()
+            callback?(true)
+            return
+        }
         lock.unlock()
 
         let engine = AVAudioEngine()
@@ -255,10 +298,15 @@ public final class AudioCaptureEngine: @unchecked Sendable {
         configObserver = nil
         let oldEngine = captureEngine
         captureEngine = nil
+        let wasExternalRunning = externalFixtureMode && isRunning
+        let externalCallback = onExternalCaptureStateChanged
         isRunning = false
         pendingPCM.removeAll(keepingCapacity: false)
         lock.unlock()
 
+        if wasExternalRunning {
+            externalCallback?(false)
+        }
         if let observer {
             NotificationCenter.default.removeObserver(observer)
         }
@@ -478,7 +526,29 @@ public final class AudioCaptureEngine: @unchecked Sendable {
         captureConverter: AudioCaptureConverter
     ) {
         let (rms, peak) = Self.computeMeter(buffer)
+        emitMeterAndPCM16(rms: rms, peak: peak) {
+            Self.convertCaptureBufferToPCM16(buffer, using: captureConverter)
+        }
+    }
 
+    /// Feeds 24 kHz mono PCM16 bytes through the exact metering, mute-gating, 40ms chunking,
+    /// and callback (`onAudioLevel` + `onPCMChunk`) pipeline used by live microphone capture.
+    /// Returns `true` when the engine was running and accepted the frame; `false` if dropped because stopped.
+    @discardableResult
+    public func ingestExternalPCM16Chunk(_ pcm16Data: Data) -> Bool {
+        guard !pcm16Data.isEmpty else { return false }
+        let active: Bool = lock.withLock { isRunning }
+        guard active else { return false }
+        let (rms, peak) = Self.computeMeterPCM16(pcm16Data)
+        emitMeterAndPCM16(rms: rms, peak: peak) { pcm16Data }
+        return true
+    }
+
+    private func emitMeterAndPCM16(
+        rms: Float,
+        peak: Float,
+        pcm16Provider: () -> Data?
+    ) {
         lock.lock()
         let muted = isMuted
         if muted {
@@ -507,8 +577,7 @@ public final class AudioCaptureEngine: @unchecked Sendable {
 
         if muted { return }
 
-        let frameData = Self.convertCaptureBufferToPCM16(buffer, using: captureConverter)
-        guard let frameData, !frameData.isEmpty else { return }
+        guard let frameData = pcm16Provider(), !frameData.isEmpty else { return }
 
         var readyChunks: [Data] = []
         lock.lock()
@@ -522,6 +591,24 @@ public final class AudioCaptureEngine: @unchecked Sendable {
         for chunk in readyChunks {
             onPCMChunk?(chunk)
         }
+    }
+
+    public static func computeMeterPCM16(_ pcm16Data: Data) -> (rms: Float, peak: Float) {
+        let sampleCount = pcm16Data.count / MemoryLayout<Int16>.size
+        guard sampleCount > 0 else { return (0, 0) }
+        var sumSq: Double = 0
+        var maxAbs: Float = 0
+        let scale: Float = 1.0 / 32768.0
+        pcm16Data.withUnsafeBytes { raw in
+            for i in 0..<sampleCount {
+                let s = raw.loadUnaligned(fromByteOffset: i * MemoryLayout<Int16>.size, as: Int16.self)
+                let v = Float(s) * scale
+                let a = abs(v)
+                if a > maxAbs { maxAbs = a }
+                sumSq += Double(v * v)
+            }
+        }
+        return (Float(sqrt(sumSq / Double(sampleCount))), maxAbs)
     }
 
     public static func computeMeter(_ buffer: AVAudioPCMBuffer) -> (rms: Float, peak: Float) {

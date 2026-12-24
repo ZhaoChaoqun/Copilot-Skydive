@@ -5,7 +5,9 @@ import Foundation
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private let state = AppState()
-    private let vfsMemory = VFSMemoryStore()
+    private let vfsMemory: VFSMemoryStore
+    private let isQAMode: Bool
+    private let qaIsolatedVFSDirectory: URL?
     private var transport: ResponsesVoiceDirectTransport!
     private var session: DesktopSession!
     private var composerPanel: ComposerPanelController!
@@ -14,11 +16,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var menuBar: MenuBarController!
     private var notesWindow: NotesWindowController!
     private var permissionsWindow: PermissionsWindowController!
+    private var qaFixtureBridge: QAAudioFixtureBridge?
 
     private var demoVariant: String?
+    private let qaFixtureConfig: QAAudioFixtureConfiguration?
+    private let qaSandboxMode: Bool
 
-    init(demoVariant: String?) {
+    init(
+        demoVariant: String?,
+        qaFixtureConfig: QAAudioFixtureConfiguration?,
+        qaSandboxMode: Bool
+    ) {
         self.demoVariant = demoVariant
+        self.qaFixtureConfig = qaFixtureConfig
+        self.qaSandboxMode = qaSandboxMode
+        let qaActive = (qaFixtureConfig != nil) || qaSandboxMode
+        self.isQAMode = qaActive
+        if qaActive {
+            let isolatedDir = QAAudioFixtureConfiguration.makeIsolatedVFSDirectory()
+            try? FileManager.default.createDirectory(at: isolatedDir, withIntermediateDirectories: true)
+            self.qaIsolatedVFSDirectory = isolatedDir
+            self.vfsMemory = VFSMemoryStore(rootDirectory: isolatedDir)
+        } else {
+            self.qaIsolatedVFSDirectory = nil
+            self.vfsMemory = VFSMemoryStore()
+        }
         super.init()
     }
 
@@ -27,7 +49,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ExternalAppTracker.shared.startObserving()
 
         transport = ResponsesVoiceDirectTransport(config: .shared, telemetry: .shared, vfsMemory: vfsMemory)
-        session = DesktopSession(state: state, config: .shared, realtime: transport, vfsMemory: vfsMemory)
+        let qaConsolidator: MemoryConsolidator? = isQAMode
+            ? MemoryConsolidator(store: vfsMemory, config: .shared, telemetry: .shared, enabled: false)
+            : nil
+        session = DesktopSession(
+            state: state,
+            config: .shared,
+            realtime: transport,
+            vfsMemory: vfsMemory,
+            memoryConsolidator: qaConsolidator
+        )
         composerPanel = ComposerPanelController(state: state)
         canvasPanel = DesktopCanvasPanelController(state: state)
         agentCursorPanel = AgentCursorPanelController(state: state)
@@ -75,6 +106,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.permissionsWindow.show()
         }
         state.onQuit = { [weak self] in
+            self?.qaFixtureBridge?.stop()
             self?.session.shutdown()
             NSApp.terminate(nil)
         }
@@ -97,6 +129,86 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         composerPanel.show()
         canvasPanel.show()
+
+        if qaSandboxMode || (qaFixtureConfig?.sandboxMode == true) {
+            QASandboxPolicy.shared.setEnabled(true)
+        }
+
+        if let qaConfig = qaFixtureConfig {
+            let sessionTelemetry = self.session.telemetry
+            let hooks = QAAudioFixtureHooks(
+                onStartVoice: { [weak self] in
+                    guard let self else { return }
+                    self.composerPanel.show()
+                    self.canvasPanel.alignToActiveScreen()
+                    self.session.startVoiceSession()
+                },
+                onStopVoice: { [weak self] in
+                    self?.session.stopVoiceSession()
+                },
+                onToggleMute: { [weak self] targetMuted in
+                    guard let self else { return false }
+                    if let targetMuted {
+                        if self.state.isMuted != targetMuted {
+                            self.session.toggleMute()
+                        }
+                    } else {
+                        self.session.toggleMute()
+                    }
+                    return self.state.isMuted
+                },
+                onInterrupt: { [weak self] in
+                    self?.session.interrupt()
+                },
+                onStopAll: { [weak self] in
+                    self?.session.stopAll()
+                },
+                onResetSession: { [weak self] in
+                    guard let self else { return }
+                    self.session.stopAll(triggerConsolidation: false, playCue: false)
+                    await self.session.resetForNextEvalCase()
+                },
+                onUISnapshot: { [weak self] in
+                    guard let self else {
+                        return QAUISnapshot(
+                            ok: false,
+                            phase: "idle",
+                            isVoiceActive: false,
+                            isMuted: false,
+                            isTextComposing: false,
+                            lastError: "composer_unavailable",
+                            blossomStatusMode: "hidden",
+                            blossomStatusLabel: "",
+                            streamingAnswer: "",
+                            streamingAnswerIsProse: false,
+                            composerRect: nil,
+                            statusPillRect: nil,
+                            errorPillVisible: false,
+                            desktopDrawingsCount: 0,
+                            floatingLabelsCount: 0,
+                            activeCanvasesCount: 0,
+                            isDisplayLinkPaused: true
+                        )
+                    }
+                    return self.composerPanel.qaUISnapshot()
+                },
+                sessionIDProvider: {
+                    sessionTelemetry.sid
+                },
+                vfsIsolated: qaIsolatedVFSDirectory != nil
+            )
+            let bridge = QAAudioFixtureBridge(
+                configuration: qaConfig,
+                audioEngine: session.audio,
+                hooks: hooks
+            )
+            do {
+                try bridge.start()
+                qaFixtureBridge = bridge
+            } catch {
+                TelemetryLogger.shared.logError("Failed to start QAAudioFixtureBridge: \(error.localizedDescription)", context: "qa_bridge")
+            }
+        }
 
         if let variant = demoVariant {
             state.applyDemoState(variant: variant)
@@ -138,6 +250,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        qaFixtureBridge?.stop()
         session?.shutdown()
     }
 }
@@ -157,10 +270,16 @@ private func parseDemoVariant(from args: [String]) -> String? {
 
 let args = CommandLine.arguments
 let demoVariant = parseDemoVariant(from: args)
+let qaFixtureConfig = QAAudioFixtureConfiguration.resolve(arguments: args)
+let qaSandboxMode = QASandboxPolicy.parseCLIEnabled(arguments: args)
 
 MainActor.assumeIsolated {
     let app = NSApplication.shared
-    let delegate = AppDelegate(demoVariant: demoVariant)
+    let delegate = AppDelegate(
+        demoVariant: demoVariant,
+        qaFixtureConfig: qaFixtureConfig,
+        qaSandboxMode: qaSandboxMode
+    )
     app.delegate = delegate
     app.run()
 }
