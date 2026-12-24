@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import CoreGraphics
 import Foundation
 import XCTest
@@ -212,6 +213,25 @@ final class AuroraClickEffectTests: XCTestCase {
         XCTAssertEqual(resolvedOther.cornerRadius, 0.0, accuracy: 1e-6)
     }
 
+    func testAuroraClickEffectMathCrossDisplayOriginGuard() {
+        let canvasSize = CGSize(width: 1512, height: 982)
+
+        // Points inside the active display (and within the 8pt edge margin) are allowed.
+        XCTAssertTrue(AuroraClickEffectMath.isOriginWithinCanvas(CGPoint(x: 756, y: 491), canvasSize: canvasSize))
+        XCTAssertTrue(AuroraClickEffectMath.isOriginWithinCanvas(CGPoint(x: 0, y: 0), canvasSize: canvasSize))
+        XCTAssertTrue(AuroraClickEffectMath.isOriginWithinCanvas(CGPoint(x: -7.5, y: 500), canvasSize: canvasSize))
+        XCTAssertTrue(AuroraClickEffectMath.isOriginWithinCanvas(CGPoint(x: 1519.5, y: 989.5), canvasSize: canvasSize))
+
+        // Points from another display (e.g., Display 1 ripple after activeCapturedDisplayID switches to Display 2)
+        // must be rejected so they never leak as a full-screen edge glow.
+        XCTAssertFalse(AuroraClickEffectMath.isOriginWithinCanvas(CGPoint(x: -400, y: 491), canvasSize: canvasSize))
+        XCTAssertFalse(AuroraClickEffectMath.isOriginWithinCanvas(CGPoint(x: 1900, y: 491), canvasSize: canvasSize))
+        XCTAssertFalse(AuroraClickEffectMath.isOriginWithinCanvas(CGPoint(x: 756, y: -20), canvasSize: canvasSize))
+        XCTAssertFalse(AuroraClickEffectMath.isOriginWithinCanvas(CGPoint(x: 756, y: 1020), canvasSize: canvasSize))
+        XCTAssertFalse(AuroraClickEffectMath.isOriginWithinCanvas(CGPoint(x: CGFloat.nan, y: 100), canvasSize: canvasSize))
+        XCTAssertFalse(AuroraClickEffectMath.isOriginWithinCanvas(CGPoint(x: 100, y: 100), canvasSize: .zero))
+    }
+
     // MARK: - 2. ClickEffectWindowResolver
 
     func testClickEffectWindowResolverSkipsInvalidLayersOwnPIDAndPicksFrontmostNormalWindow() {
@@ -326,6 +346,45 @@ final class AuroraClickEffectTests: XCTestCase {
     }
 
     @MainActor
+    func testClickRippleCappedSingleBroadcastAndAsyncExpiryReturnsToIdle() async throws {
+        let (state, _, cleanup) = try makeIsolatedState()
+        defer { cleanup() }
+
+        state.setClickEffectStyle(.classic, persist: false)
+        // Fill up to the concurrent cap (4).
+        for idx in 1...AppState.maxConcurrentClickRipples {
+            state.triggerClickRipple(at: CGPoint(x: CGFloat(idx * 100), y: 200), style: .classic)
+        }
+        XCTAssertEqual(state.clickRipples.count, AppState.maxConcurrentClickRipples)
+
+        // Triggering one more while capped must emit only 1 `$clickRipples` update (single assignment),
+        // not 2 (removeFirst + append).
+        var rippleEmissions = 0
+        let cancellable = state.$clickRipples
+            .dropFirst()
+            .sink { _ in
+                rippleEmissions += 1
+            }
+        defer { cancellable.cancel() }
+
+        state.triggerClickRipple(at: CGPoint(x: 500, y: 200), style: .classic)
+        XCTAssertEqual(state.clickRipples.count, AppState.maxConcurrentClickRipples)
+        XCTAssertEqual(rippleEmissions, 1, "Capped triggerClickRipple must mutate locally and assign once")
+
+        // After duration (0.85s) + 0.08s buffer, all ripples expire cleanly to empty (0% idle CPU invariant),
+        // and the already-evicted first ripple must not emit an extra redundant removal.
+        let expired = await waitUntil(timeoutSeconds: 2.0) {
+            await MainActor.run { state.clickRipples.isEmpty }
+        }
+        XCTAssertTrue(expired, "All click ripples must expire to empty after duration + 0.08s")
+        XCTAssertEqual(
+            rippleEmissions,
+            1 + AppState.maxConcurrentClickRipples,
+            "Only the 4 surviving ripples should emit removal updates; evicted ripple must not trigger redundant broadcast"
+        )
+    }
+
+    @MainActor
     func testDesktopSessionResolvesClickBackdropContrastAtPtScale2AndWindowFrameFallback() async throws {
         let (state, _, cleanup) = try makeIsolatedState()
         defer { cleanup() }
@@ -343,7 +402,8 @@ final class AuroraClickEffectTests: XCTestCase {
             state: state,
             realtime: ClickEffectStubRealtimeTransport(),
             telemetry: TelemetryLogger(enabledOverride: false),
-            environment: DesktopEnvironment(captureFrame: { _ in frame })
+            environment: DesktopEnvironment(captureFrame: { _ in frame }),
+            executorSettings: DesktopInput.Settings(postEvents: false)
         )
         _ = await session.captureLatestFrameForTesting(forceFresh: true, includeMultiDisplayStrip: false)
 
@@ -356,6 +416,37 @@ final class AuroraClickEffectTests: XCTestCase {
         let lightPt = CGPoint(x: 3612, y: 500)
         XCTAssertFalse(session.resolveClickIsDarkBackdrop(at: lightPt))
         XCTAssertNil(session.resolveClickTargetWindowRect(at: lightPt))
+
+        // Cross-display points outside `space.screenBounds` must NOT clamp onto this display's edges;
+        // both off-left (adjacent to dark half) and off-right (adjacent to bright half) must fall back to system appearance.
+        let expectedAppearanceDark = NSApp?.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        XCTAssertEqual(session.resolveClickIsDarkBackdrop(at: CGPoint(x: 400, y: 500)), expectedAppearanceDark)
+        XCTAssertEqual(session.resolveClickIsDarkBackdrop(at: CGPoint(x: 4500, y: 500)), expectedAppearanceDark)
+
+        // Live WindowServer lookup semantics:
+        // Enable `postEvents` with an injected lookup so tests never query the host WindowServer.
+        var liveSettings = session.commandExecutor.settings
+        liveSettings.postEvents = true
+        session.commandExecutor.updateSettings(liveSettings)
+
+        // 1. Authoritative empty-desktop miss (`.resolved(nil)`) must return `nil` rather than falling back to stale `windowRect`.
+        XCTAssertNil(
+            session.resolveClickTargetWindowRect(at: darkPt, liveWindowLookup: { _ in .resolved(nil) }),
+            "Authoritative empty-desktop hit from WindowServer must never resurrect stale latestFrame.windowFrame"
+        )
+
+        // 2. Authoritative live window hit returns the live rect directly.
+        let liveRect = CGRect(x: 1800, y: 200, width: 640, height: 480)
+        XCTAssertEqual(
+            session.resolveClickTargetWindowRect(at: darkPt, liveWindowLookup: { _ in .resolved(liveRect) }),
+            liveRect
+        )
+
+        // 3. Only when WindowServer is `.unavailable` does live mode fall back to `latestFrame.windowFrame`.
+        XCTAssertEqual(
+            session.resolveClickTargetWindowRect(at: darkPt, liveWindowLookup: { _ in .unavailable }),
+            windowRect
+        )
     }
 
     // MARK: - 4. MenuBarController Click-Effect Submenu Sync & Preview Action

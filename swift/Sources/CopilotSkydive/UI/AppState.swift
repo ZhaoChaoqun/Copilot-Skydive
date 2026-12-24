@@ -272,13 +272,16 @@ public final class AppState: ObservableObject {
             style: effectiveStyle,
             duration: duration
         )
-        if clickRipples.count >= Self.maxConcurrentClickRipples {
-            clickRipples.removeFirst(clickRipples.count - Self.maxConcurrentClickRipples + 1)
+        var updated = clickRipples
+        if updated.count >= Self.maxConcurrentClickRipples {
+            updated.removeFirst(updated.count - Self.maxConcurrentClickRipples + 1)
         }
-        clickRipples.append(ripple)
+        updated.append(ripple)
+        clickRipples = updated
         let rippleID = ripple.id
         DispatchQueue.main.asyncAfter(deadline: .now() + duration + 0.08) { [weak self] in
-            self?.clickRipples.removeAll { $0.id == rippleID }
+            guard let self, self.clickRipples.contains(where: { $0.id == rippleID }) else { return }
+            self.clickRipples.removeAll { $0.id == rippleID }
         }
     }
 

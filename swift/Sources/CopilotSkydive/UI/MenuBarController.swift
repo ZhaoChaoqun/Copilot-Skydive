@@ -603,15 +603,15 @@ public final class MenuBarController: NSObject {
 
     @MainActor
     private func activeDisplayCenterCG() -> CGPoint {
-        if state.activeCapturedDisplayID != 0 {
-            let bounds = CGDisplayBounds(state.activeCapturedDisplayID)
+        if let screen = ActiveDisplayResolver.currentActiveScreen(),
+           let displayID = ActiveDisplayResolver.displayID(for: screen) {
+            let bounds = CGDisplayBounds(displayID)
             if bounds.width > 0, bounds.height > 0 {
                 return CGPoint(x: bounds.midX, y: bounds.midY)
             }
         }
-        if let screen = ActiveDisplayResolver.currentActiveScreen(),
-           let displayID = ActiveDisplayResolver.displayID(for: screen) {
-            let bounds = CGDisplayBounds(displayID)
+        if state.activeCapturedDisplayID != 0 {
+            let bounds = CGDisplayBounds(state.activeCapturedDisplayID)
             if bounds.width > 0, bounds.height > 0 {
                 return CGPoint(x: bounds.midX, y: bounds.midY)
             }

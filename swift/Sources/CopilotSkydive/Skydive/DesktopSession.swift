@@ -731,11 +731,18 @@ public final class DesktopSession {
         commandExecutor.delegates = delegates
     }
 
-    internal func resolveClickTargetWindowRect(at point: CGPoint) -> CGRect? {
-        if commandExecutor.settings.postEvents,
-           env.clickAction == nil,
-           let liveRect = ClickEffectWindowResolver.resolveLiveTargetWindowRect(at: point) {
-            return liveRect
+    internal func resolveClickTargetWindowRect(
+        at point: CGPoint,
+        liveWindowLookup: ((CGPoint) -> ClickEffectWindowResolver.LiveLookupResult)? = nil
+    ) -> CGRect? {
+        if commandExecutor.settings.postEvents, env.clickAction == nil {
+            let lookup = liveWindowLookup ?? ClickEffectWindowResolver.resolveLiveTargetWindow(at:)
+            switch lookup(point) {
+            case .resolved(let liveRect):
+                return liveRect
+            case .unavailable:
+                break
+            }
         }
         if let frameWindow = latestFrame?.windowFrame,
            frameWindow.width >= ClickEffectWindowResolver.minWindowSize.width,
@@ -747,8 +754,9 @@ public final class DesktopSession {
     }
 
     internal func resolveClickIsDarkBackdrop(at point: CGPoint) -> Bool {
-        if let backdrop = latestBackdropImage {
-            let space = commandExecutor.coordinateSpace
+        let space = commandExecutor.coordinateSpace
+        if let backdrop = latestBackdropImage,
+           space.screenBounds.standardized.contains(point) {
             let picPoint = CoordinateResolver.cgPointToFramePixel(point, in: space)
             let safeW = max(1.0, space.frameWidth)
             let safeH = max(1.0, space.frameHeight)

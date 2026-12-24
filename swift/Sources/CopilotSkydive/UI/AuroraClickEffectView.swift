@@ -60,13 +60,31 @@ public enum ClickEffectWindowResolver {
         return CGRect(x: x, y: y, width: width, height: height)
     }
 
-    /// Queries the live WindowServer for the normal external app window under `cgPoint`.
-    public static func resolveLiveTargetWindowRect(at cgPoint: CGPoint) -> CGRect? {
+    public enum LiveLookupResult: Equatable, Sendable {
+        /// WindowServer returned an authoritative on-screen window list (`nil` means empty desktop/wallpaper).
+        case resolved(CGRect?)
+        /// WindowServer window list was unavailable.
+        case unavailable
+    }
+
+    /// Queries the live WindowServer for the normal external app window under `cgPoint`,
+    /// distinguishing an authoritative empty-desktop miss from WindowServer unavailability.
+    public static func resolveLiveTargetWindow(at cgPoint: CGPoint) -> LiveLookupResult {
         let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
         guard let windowList = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else {
+            return .unavailable
+        }
+        return .resolved(resolveWindowRect(at: cgPoint, windowList: windowList, ownPID: getpid()))
+    }
+
+    /// Queries the live WindowServer for the normal external app window under `cgPoint`.
+    public static func resolveLiveTargetWindowRect(at cgPoint: CGPoint) -> CGRect? {
+        switch resolveLiveTargetWindow(at: cgPoint) {
+        case .resolved(let rect):
+            return rect
+        case .unavailable:
             return nil
         }
-        return resolveWindowRect(at: cgPoint, windowList: windowList, ownPID: getpid())
     }
 }
 
@@ -118,6 +136,25 @@ public enum AuroraClickEffectMath {
     public struct ResolvedContainer: Equatable, Sendable {
         public let rect: CGRect
         public let cornerRadius: CGFloat
+    }
+
+    /// Returns `true` only when `localOrigin` lies within `canvasSize` (plus `margin` edge tolerance)
+    /// so a ripple originating on another display never leaks onto this display as a full-screen edge glow.
+    public static func isOriginWithinCanvas(
+        _ localOrigin: CGPoint,
+        canvasSize: CGSize,
+        margin: CGFloat = 8.0
+    ) -> Bool {
+        guard localOrigin.x.isFinite,
+              localOrigin.y.isFinite,
+              canvasSize.width.isFinite,
+              canvasSize.height.isFinite,
+              canvasSize.width > 0.0,
+              canvasSize.height > 0.0 else {
+            return false
+        }
+        let canvasBounds = CGRect(origin: .zero, size: canvasSize)
+        return canvasBounds.insetBy(dx: -margin, dy: -margin).contains(localOrigin)
     }
 
     /// Resolves the local clip container (`targetWindowLocalRect` clipped to the active canvas with
@@ -392,6 +429,9 @@ internal struct AuroraClickEffectOverlayView: View {
         canvasSize: CGSize
     ) {
         let localOrigin = geometry.localPoint(fromCG: ripple.screenPoint)
+        guard AuroraClickEffectMath.isOriginWithinCanvas(localOrigin, canvasSize: canvasSize) else {
+            return
+        }
         let targetLocalRect = ripple.targetWindowRect.map { geometry.localRect(fromCG: $0) }
         let container = AuroraClickEffectMath.resolveContainer(
             targetWindowLocalRect: targetLocalRect,
