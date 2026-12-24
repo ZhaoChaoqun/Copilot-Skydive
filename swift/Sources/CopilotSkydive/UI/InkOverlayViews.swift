@@ -8,6 +8,7 @@ internal struct InkOverlayCanvasView: View {
     @ObservedObject var geometry: CanvasGeometryModel
 
     @State private var exitingLabels: [ExitingFloatingLabel] = []
+    @State private var inkLabelAppearTimes: [String: TimeInterval] = [:]
 
     var body: some View {
         let canvasSize = geometry.panelFrame.size
@@ -60,7 +61,8 @@ internal struct InkOverlayCanvasView: View {
                     label: exiting.label,
                     canvasSize: canvasSize,
                     platterLocalRects: platterLocalRects,
-                    wipeExitStartTime: exiting.exitStartTime
+                    wipeExitStartTime: exiting.exitStartTime,
+                    streamElapsedAtCancel: exiting.streamElapsedAtCancel
                 )
             }
             ForEach(desktopLabels) { label in
@@ -81,19 +83,29 @@ internal struct InkOverlayCanvasView: View {
     }
 
     private func handleRemovedInkLabels(oldLabels: [FloatingLabel], newLabels: [FloatingLabel]) {
+        let now = Date().timeIntervalSinceReferenceDate
+        for label in newLabels where label.id.lowercased().hasPrefix("ink_text_") {
+            if inkLabelAppearTimes[label.id] == nil {
+                inkLabelAppearTimes[label.id] = now
+            }
+        }
         let liveIDs = Set(newLabels.map(\.id))
         let removedInk = oldLabels.filter { old in
             !liveIDs.contains(old.id) && old.id.lowercased().hasPrefix("ink_text_")
         }
         guard !removedInk.isEmpty else { return }
-        let now = Date().timeIntervalSinceReferenceDate
         let duration = InkTextPillTiming.default.wipeExitDuration
-        let newSnapshots = removedInk.map { label in
-            ExitingFloatingLabel(
+        let newSnapshots = removedInk.map { label -> ExitingFloatingLabel in
+            let firstSeen = inkLabelAppearTimes.removeValue(forKey: label.id)
+            let elapsedAtCancel: Double? = label.isStreaming
+                ? max(0.0, now - (firstSeen ?? now))
+                : nil
+            return ExitingFloatingLabel(
                 id: "\(label.id)_exit_\(UUID().uuidString.prefix(6))",
                 label: label,
                 exitStartTime: now,
-                wipeDuration: duration
+                wipeDuration: duration,
+                streamElapsedAtCancel: elapsedAtCancel
             )
         }
         exitingLabels.append(contentsOf: newSnapshots)
@@ -138,6 +150,7 @@ internal struct FloatingLabelBadgeView: View {
     var topInset: CGFloat = 0
     var platterLocalRects: [CGRect] = []
     var wipeExitStartTime: TimeInterval? = nil
+    var streamElapsedAtCancel: Double? = nil
 
     private var isInkText: Bool {
         label.id.lowercased().hasPrefix("ink_text_")
@@ -398,7 +411,9 @@ internal struct FloatingLabelBadgeView: View {
                         horizontalPadding: pillPadH,
                         verticalPadding: pad.vertical,
                         multilineAlignment: label.anchorTopLeft ? .leading : .center,
-                        wipeExitStartTime: wipeExitStartTime
+                        isStreaming: label.isStreaming,
+                        wipeExitStartTime: wipeExitStartTime,
+                        streamElapsedAtCancel: streamElapsedAtCancel
                     )
                 } else {
                     let pillColors = Self.resolvePillColors(
