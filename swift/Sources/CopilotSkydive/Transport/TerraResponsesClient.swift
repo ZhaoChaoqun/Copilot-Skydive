@@ -1681,7 +1681,7 @@ public actor TerraResponsesClient: RealtimeTransport {
         self.versionedEventHandler = { event, _ in handler(event) }
     }
 
-    public func setVersionedEventHandler(_ handler: @escaping @Sendable (RealtimeEvent, UInt64?) -> Void) {
+    public func setVersionedEventHandler(_ handler: @escaping @Sendable (RealtimeEvent, UInt64?) -> Void) async {
         self.versionedEventHandler = handler
     }
 

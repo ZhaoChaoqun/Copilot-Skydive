@@ -2392,4 +2392,159 @@ final class TTFT4SpeculativePartialASRTests: XCTestCase {
         XCTAssertEqual(outcomes[0]["hit"] as? Bool, false)
         XCTAssertEqual(outcomes[0]["reason"] as? String, "window_changed")
     }
+
+    func testRealtimeTransportExistentialDeliversNonNilResponseGenerationThroughTerraResponsesAndTerraVoiceDirect() async throws {
+        let cfg = makeTestEnvConfig()
+        let recorder = TTFT4StreamRecorder()
+
+        let responsesClient = TerraResponsesClient(
+            config: cfg,
+            model: "gpt-6.1-terra",
+            sessionID: "ttft4-gen-witness",
+            telemetry: TelemetryLogger(enabledOverride: false),
+            headersProviderOverride: { ["api-key": "test-key"] },
+            streamExecutorOverride: { req in
+                let handle = TTFT4ControlledStreamHandle()
+                var capturedCont: AsyncThrowingStream<Data, Error>.Continuation!
+                let stream = AsyncThrowingStream<Data, Error> { cont in capturedCont = cont }
+                capturedCont.onTermination = { _ in Task { await handle.markTerminated() } }
+                await handle.attach(capturedCont)
+                await recorder.record(request: req, handle: handle)
+                return TerraHTTPStreamResponse(statusCode: 200, chunks: stream)
+            }
+        )
+
+        // 1. Direct `TerraResponsesClient` erased to `any RealtimeTransport` existential MUST dispatch
+        // to the concrete `async` witness (never the default extension that drops generation to nil).
+        let directExistential: any RealtimeTransport = responsesClient
+        let directCaptured = TTFT4LockedBox<[(String, UInt64?)]>([])
+        await directExistential.setVersionedEventHandler { event, gen in
+            switch event {
+            case .responseCreated:
+                directCaptured.value.append(("created", gen))
+            case .assistantTextDelta:
+                directCaptured.value.append(("delta", gen))
+            case .responseDone:
+                directCaptured.value.append(("done", gen))
+            default:
+                break
+            }
+        }
+        let directGen = try XCTUnwrap(directExistential.reserveResponseGeneration())
+        let directTask = Task {
+            try await directExistential.sendUserText(
+                "direct gen check",
+                attachedImages: [],
+                triggerResponse: true,
+                responseGeneration: directGen
+            )
+        }
+        let directReqStarted = await waitUntil { await recorder.requestCount() == 1 }
+        XCTAssertTrue(directReqStarted)
+        let rawDirectHandle = await recorder.handle(at: 0)
+        let directHandle = try XCTUnwrap(rawDirectHandle)
+        await directHandle.yieldSSE(sseCompletedPayload(responseID: "resp_direct_gen", deltas: ["ok\n"]))
+        await directHandle.finish()
+        try await directTask.value
+
+        XCTAssertEqual(directCaptured.value.count, 3)
+        XCTAssertTrue(
+            directCaptured.value.allSatisfy { $0.1 == directGen },
+            "TerraResponsesClient via RealtimeTransport existential must tag every response event with exact non-nil directGen (\(directGen)), got \(directCaptured.value)"
+        )
+
+        // 2. Production `TerraVoiceDirectTransport` erased to `any RealtimeTransport` existential MUST preserve
+        // exact non-nil `responseGeneration` for BOTH formal turns and live post-promote speculative streams.
+        let sttClient = AzureTranscriptionClient(
+            config: cfg,
+            configuration: AzureTranscriptionConfiguration(
+                model: .maiTranscribe2Streaming,
+                turnDetectionMode: .manualCommit,
+                idleDormancySeconds: 0
+            ),
+            outboundSenderOverride: { _ in },
+            useDefaultTurnPredictor: false,
+            useDefaultSpeechDetector: false,
+            telemetry: TelemetryLogger(enabledOverride: false)
+        )
+        let composite = TerraVoiceDirectTransport(
+            config: cfg,
+            telemetry: TelemetryLogger(enabledOverride: false),
+            transcriptionClient: sttClient,
+            responsesClient: responsesClient
+        )
+        let compositeExistential: any RealtimeTransport = composite
+        let compositeCaptured = TTFT4LockedBox<[(String, UInt64?)]>([])
+        await compositeExistential.setVersionedEventHandler { event, gen in
+            switch event {
+            case .responseCreated:
+                compositeCaptured.value.append(("created", gen))
+            case .assistantTextDelta:
+                compositeCaptured.value.append(("delta", gen))
+            case .responseDone:
+                compositeCaptured.value.append(("done", gen))
+            default:
+                break
+            }
+        }
+        try await compositeExistential.connect()
+
+        // 2a. Formal turn via `TerraVoiceDirectTransport` existential.
+        let formalGen = try XCTUnwrap(compositeExistential.reserveResponseGeneration())
+        XCTAssertNotEqual(formalGen, directGen)
+        let formalTask = Task {
+            try await compositeExistential.sendUserText(
+                "composite formal gen check",
+                attachedImages: [],
+                triggerResponse: true,
+                responseGeneration: formalGen
+            )
+        }
+        let formalReqStarted = await waitUntil { await recorder.requestCount() == 2 }
+        XCTAssertTrue(formalReqStarted)
+        let rawFormalHandle = await recorder.handle(at: 1)
+        let formalHandle = try XCTUnwrap(rawFormalHandle)
+        await formalHandle.yieldSSE(sseCompletedPayload(responseID: "resp_comp_formal", deltas: ["hello\n"]))
+        await formalHandle.finish()
+        try await formalTask.value
+
+        let gotFormalEvents = await waitUntil { compositeCaptured.value.count == 3 }
+        XCTAssertTrue(gotFormalEvents)
+        XCTAssertTrue(
+            compositeCaptured.value.allSatisfy { $0.1 == formalGen },
+            "TerraVoiceDirectTransport formal turn must deliver exact non-nil formalGen (\(formalGen)), got \(compositeCaptured.value)"
+        )
+
+        // 2b. Live post-promote speculative stream via `TerraVoiceDirectTransport` existential.
+        compositeCaptured.value.removeAll()
+        let rawSpecID = await compositeExistential.startSpeculativeResponse("spec gen check", attachedImages: [])
+        let specID = try XCTUnwrap(rawSpecID)
+        let specReqStarted = await waitUntil { await recorder.requestCount() == 3 }
+        XCTAssertTrue(specReqStarted)
+        let rawSpecHandle = await recorder.handle(at: 2)
+        let specHandle = try XCTUnwrap(rawSpecHandle)
+        await specHandle.yieldSSE("event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_comp_spec\"}}\n\n")
+        try? await Task.sleep(nanoseconds: 30_000_000)
+
+        let promoteResult = await compositeExistential.promoteSpeculativeResponse(id: specID)
+        guard case .promoted(let snapshot) = promoteResult else {
+            return XCTFail("Expected speculative promotion to succeed")
+        }
+        let promotedGen = try XCTUnwrap(snapshot.responseGeneration)
+        XCTAssertGreaterThan(promotedGen, formalGen)
+
+        await specHandle.yieldSSE(
+            "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"live\\n\"}\n\n" +
+            "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_comp_spec\",\"status\":\"completed\"}}\n\n" +
+            "data: [DONE]\n\n"
+        )
+        await specHandle.finish()
+
+        let gotPromotedLiveEvents = await waitUntil { compositeCaptured.value.count == 2 }
+        XCTAssertTrue(gotPromotedLiveEvents)
+        XCTAssertTrue(
+            compositeCaptured.value.allSatisfy { $0.1 == promotedGen },
+            "Live post-promote events through TerraVoiceDirectTransport must carry exact non-nil promotedGen (\(promotedGen)), got \(compositeCaptured.value)"
+        )
+    }
 }
