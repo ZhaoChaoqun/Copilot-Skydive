@@ -1,8 +1,8 @@
 # Copilot Skydive
 
-A pure native Swift macOS 15+ voice-and-vision computer-use copilot: **streaming voice / text input → local Smart-Turn v3.2 CoreML acoustic endpointing → Azure `responses-direct` multimodal reasoning (`gpt-4.1` `/openai/v1/responses`) → `Skydive-Wire v1` line-streaming execution → CGEvent + Accessibility control → Liquid Glass overlay**.
+A pure native Swift macOS 15+ voice-and-vision computer-use copilot: **streaming voice / text input → local Silero VAD + Smart-Turn v3.2 CoreML acoustic endpointing → Azure `responses-direct` multimodal reasoning (`gpt-4.1` `/openai/v1/responses`) → canonical 32-command line-streaming execution → CGEvent + Accessibility control → Liquid Glass overlay**.
 
-Built as a single self-contained SwiftPM executable (`swift/`) with zero external Swift dependencies, zero Python runtime, and zero TTS playback (all responses render quietly on the floating Liquid Glass HUD platter).
+Built as a self-contained SwiftPM package (`swift/`) with zero external Swift dependencies and silent visual output (floating Liquid Glass narration capsule, desktop ink annotations, platters, and canvases — zero TTS playback).
 
 ## Requirements
 
@@ -21,8 +21,9 @@ Built as a single self-contained SwiftPM executable (`swift/`) with zero externa
 cp .env.example .env
 # Edit .env (leave AZURE_OPENAI_API_KEY empty to use Azure Entra ID via `az login`)
 
-# 2. (Optional) Download Smart-Turn v3.2 CoreML acoustic endpointing model (~8 MB)
+# 2. (Optional) Download local CoreML voice models (~8 MB Smart-Turn v3.2 + Silero VAD)
 ./scripts/fetch_smart_turn_model.sh
+./scripts/fetch_silero_vad_model.sh
 
 # 3. Build and sign the native macOS .app bundle (installs to ~/Applications/Copilot Skydive.app)
 ./scripts/build_swift_app.sh
@@ -33,21 +34,22 @@ open ~/Applications/"Copilot Skydive.app"
 
 - Press **`⌃⌥Space`** (configurable via `SKYDIVE_VOICE_HOTKEY`, powered by `CGEventTap` with Carbon fallback) from any app to toggle voice listening, or use the floating composer pill / menu bar icon to send text prompts.
 - Pass a custom path to `./scripts/build_swift_app.sh /path/to/CopilotSkydive.app` (with optional `SKYDIVE_SKIP_LSREGISTER=1`) to build without overwriting `~/Applications/Copilot Skydive.app`.
-- Icon packaging in `scripts/build_swift_app.sh` uses macOS-native `sips`, `iconutil`, and `xcrun actool` directly against `assets/brand_icon.png` and `assets/brand_mark.png`, and automatically bundles `~/.copilot-skydive/models/smart_turn.mlmodelc` when present.
+- Icon packaging in `scripts/build_swift_app.sh` uses macOS-native `sips`, `iconutil`, and `xcrun actool` directly against `assets/brand_icon.png` and `assets/brand_mark.png`, and automatically bundles cached `~/.copilot-skydive/models/smart_turn.mlmodelc` and `silero_vad.mlmodelc` when present.
 
 ## Pipeline & Configuration
 
-Copilot Skydive runs a single streamlined **`responses-direct` + `Skydive-Wire v1`** pipeline:
+Copilot Skydive runs a streamlined **`responses-direct` + 32-command protocol** pipeline:
 
-- **Voice capture & acoustic endpointing**: capture-only `AudioCaptureEngine` + `AzureTranscriptionClient` (`azure-streaming-asr` over Voice Live v1, auto-language detection by default) paired with local on-device **Smart-Turn v3.2 CoreML** (`SmartTurnDetector`) for natural pause vs. end-of-turn detection.
-- **Vision & reasoning**: `ResponsesClient` (`gpt-4.1` over Azure `/openai/v1/responses` SSE with `store: true` + `previous_response_id` delta chaining, two-tier `1024px/q65` default and `1600px/q82` escalation / ROI `zoom`, and dynamic reasoning effort via `SKYDIVE_RESPONSES_REASONING_EFFORT`).
-- **Command execution**: `Skydive-Wire v1` line-streaming DSL (`SkydiveWire`) dispatches commands line-by-line during token streaming and returns settled post-action screenshots with optional red crosshair self-calibration (`SKYDIVE_POINTER_MARKER=1`).
+- **Voice capture & acoustic endpointing**: capture-only `AudioCaptureEngine` + `AzureTranscriptionClient` (`azure-streaming-asr` over Voice Live v1, auto-language detection by default, with 60s idle `.dormant` WebSocket teardown) paired with on-device **Silero VAD** (`SileroVADDetector`) and **Smart-Turn v3.2 CoreML** (`SmartTurnDetector`).
+- **Vision & reasoning**: `ResponsesClient` (`gpt-4.1` over Azure `/openai/v1/responses` SSE with `store: true` + `previous_response_id` delta chaining, 24→8 batch screenshot watermark compaction, aborted-turn tail rollback, `1056px` default capture width via `SKYDIVE_CAPTURE_MAX_WIDTH`, and `SKYDIVE_IMAGE_DETAIL` / `SKYDIVE_RESPONSES_REASONING_EFFORT` controls).
+- **Command execution**: `DesktopCommandSyntax` (`ReplyStreamParser`) parses the canonical **32-command protocol** (pointer, keyboard, timing, AX inspection, vector/ink/platter/canvas annotations, and session control) incrementally during streaming, dispatching through `CommandExecutor` + `DesktopSession` with motion-stabilized ScreenCaptureKit capture, `RapidPressBurstWatchdog`, and optional red crosshair calibration (`SKYDIVE_POINTER_MARKER=1`).
 
 Key runtime environment variables (see `.env.example` for the full list):
 
 - `AZURE_OPENAI_ENDPOINT` / `AZURE_OPENAI_API_KEY`: Azure OpenAI endpoint and optional API key (falls back to Entra ID via `az login` when blank).
 - `SKYDIVE_RESPONSES_MODEL`: `/openai/v1/responses` model name (default `gpt-4.1`).
-- `SKYDIVE_RESPONSES_REASONING_EFFORT`: base reasoning effort (`none|low|medium|high`, default `none` with automatic escalation on retries).
+- `SKYDIVE_RESPONSES_REASONING_EFFORT`: base reasoning effort (`none|low|medium|high`, default `none`).
+- `SKYDIVE_CAPTURE_MAX_WIDTH` / `SKYDIVE_IMAGE_DETAIL`: consistent per-session capture width (`640..1600`, default `1056`) and vision detail (`auto|low|high`, default `auto`).
 - `SKYDIVE_TRANSCRIPTION_MODEL` / `SKYDIVE_STT_LANG` / `SKYDIVE_TRANSCRIPTION_VAD`: streaming STT model, optional language override (unset = auto-detect), and endpointing mode (`client_energy|server_vad|azure_semantic_vad|manual`).
 - `SKYDIVE_POINTER_MARKER=1`: annotates post-click/drag screenshots with a red crosshair for coordinate calibration.
 - `SKYDIVE_VOICE_HOTKEY=ctrl+opt+space`: global summon hotkey (`⌃⌥Space`).
@@ -56,23 +58,26 @@ Key runtime environment variables (see `.env.example` for the full list):
 
 ## Architecture (`swift/`)
 
-| Module (`swift/Sources/CopilotSkydive/`) | Responsibilities |
+| Module (`swift/Sources/`) | Responsibilities |
 |---|---|
-| `Agent/` | `AgentSession`, `ResponsesVoiceDirectTransport`, `ResponsesClient`, `RealtimeTransport`, `SkydiveWire` DSL parser/prompt, `TaskStateMachine`, `ToolSchemas`, `CoordinateResolver` |
-| `Audio/` | Capture-only `AudioCaptureEngine`, `AzureTranscriptionClient` (streaming STT), `SmartTurnDetector` (CoreML acoustic endpointing), `GlassChimes` |
-| `Capture/` & `Vision/` | Persistent ScreenCaptureKit stream (`ScreenCapture`), `PointerMarkerAnnotator`, `FrameMotionDetector`, `AdaptiveSettleTracker` |
-| `Grounding/` | Local Accessibility tree inspection (`AXInspector`) and element coordinate/landing summaries |
-| `Desktop/` | `DesktopActions` (CGEvent mouse/keyboard, Unicode input, focus restoration), `ActionGate` (forbidden-target & Secure Input safety fences), `Permissions` |
-| `UI/` | Native AppKit + SwiftUI Liquid Glass floating composer pill, click-through `DesktopCanvasPanel` (cards, highlights, drawn shapes), `AgentCursorPanel`, `GlobalHotKeyManager` (`CGEventTap` + Carbon fallback), `MenuBarController`, `BrandMarkView` |
-| `Storage/` & `Telemetry/` | Local SQLite3 task database (`TaskStore`), Markdown VFS memory (`VFSMemoryStore`), 6-clock JSONL telemetry (`TelemetryLogger`), automatic screen recording & HTML session replay (`SessionRecorder`, `SessionReportBuilder`) |
-| `Eval/` & `Config/` | Isolated in-process scenario evaluation runner/grader/judge (`EvalRunner`, `EvalGrader`, `EvalJudge`), `.env` loader (`EnvConfig`), Azure Entra / API key authentication (`AuthProvider`) |
+| `CopilotSkydive/Skydive/` | `DesktopSession`, `SkydiveAppSession`, `SkydiveAppEvent` (32 canonical commands), `SkydiveSystemPrompt`, `SkydiveActions` (`ActionGate`), `MultiDisplayCoordinator`, `RapidPressBurstWatchdog`, `PhysicalInputMonitor` (`DoubleEscapeDetector`), `SecureInputFocus` (`ExternalAppTracker`), `VirtualInput`, `SkydivePermissions`, `AgentCursorView` |
+| `CopilotSkydive/DesktopControl/` | `DesktopCommandSyntax` (`ReplyStreamParser`), `DesktopInput` (`CommandExecutor`), `DesktopText`, `DesktopAction` (`PointerController`), `ClickPacing`, `SymbolicHotKeys`, `DesktopDrawing`, `DesktopDrawingOverlay`, `DesktopCanvasWindows`, `InkTracking`, `InkMotion`, `InkTextPillAnimation`, `DrawingLabelLayer`, `NarrationCapsuleController`, `PointerHover`, `DesktopEnvironment`, `DesktopControlError` |
+| `CopilotSkydive/Capture/` | Persistent `ScreenCaptureKit` stream & motion-stabilized capture (`ScreenCapture`), `CoordinateResolver`, `MultiDisplayComposition`, `PointerMarkerAnnotator` |
+| `CopilotSkydive/Audio/` | Capture-only `AudioCaptureEngine`, `AzureTranscriptionClient` (streaming STT + hybrid VAD + idle dormancy), `SileroVADDetector`, `SmartTurnDetector` (CoreML acoustic endpointing) |
+| `CopilotSkydive/Transport/` | `RealtimeTransport`, `ResponsesVoiceDirectTransport`, `ResponsesClient` (`/openai/v1/responses` SSE delta chain & image watermark compaction) |
+| `CopilotSkydive/UI/` | Native AppKit + SwiftUI Liquid Glass floating composer pill (`ComposerPanel`), click-through `DesktopCanvasPanel` (ink shapes, labels, platters, floating canvases, hover-close), `NarrationCapsulePanel`, `AppState` & `AudioMeterModel`, `AuxiliaryWindows`, `GlassPrimitives`, `GlobalHotKeyManager` (`CGEventTap` + Carbon fallback), `MenuBarController` |
+| `CopilotSkydive/AccessibilitySupport/` | Local Accessibility tree inspection (`AccessibilityTreePresentation`, `UIElementTreeTransaction`) |
+| `CopilotSkydive/Memory/` | Markdown VFS memory store (`VFSMemoryStore`, `ApplyPatchProcessor`) |
+| `CopilotSkydive/Config/` | `.env` loader (`EnvConfig`), Azure Entra / API key authentication (`AuthProvider`), JSONL telemetry (`TelemetryLogger`) |
+| `CopilotSkydiveApp/` & `CopilotSkydiveEval/` | Native app entry point (`CopilotSkydive`) and isolated in-process evaluation runner/grader/judge (`CopilotSkydiveEval`) |
 
 ## Testing & Evaluations
 
-Run the Swift unit test suite with warnings-as-errors:
+Run the Swift build and unit test suite with warnings-as-errors:
 
 ```bash
-cd swift && swift build --build-tests -Xswiftc -warnings-as-errors && swift test -Xswiftc -warnings-as-errors
+swift build --package-path swift -Xswiftc -warnings-as-errors
+swift test --package-path swift -Xswiftc -warnings-as-errors
 ```
 
 Run the automated end-to-end scenario evaluation suite (`evals/core_cases.json`):
@@ -81,7 +86,7 @@ Run the automated end-to-end scenario evaluation suite (`evals/core_cases.json`)
 # Safe offline validation (no external API calls or app side effects)
 ./scripts/run_eval.sh --dry-run
 
-# Run all core scenarios or filter by case ID (uses isolated temp DB/VFS automatically)
+# Run all core scenarios or filter by case ID (uses isolated temp VFS automatically)
 ./scripts/run_eval.sh
 ./scripts/run_eval.sh --case screen-draw-red-circle --no-video
 ./scripts/run_eval.sh --build --case textedit-new-note --judge
@@ -91,17 +96,21 @@ Run the automated end-to-end scenario evaluation suite (`evals/core_cases.json`)
 
 ```text
 .
-├── .env.example                 # Backend and runtime environment template
-├── assets/                      # Master brand icon & UI mark PNGs
+├── .env.example                    # Backend and runtime environment template
+├── assets/                         # Master brand icon & UI mark PNGs
 ├── evals/
-│   └── core_cases.json          # Automated scenario evaluation suite
+│   └── core_cases.json             # Automated scenario evaluation suite
 ├── scripts/
-│   ├── build_swift_app.sh       # Pure macOS native Swift release build, icon/CoreML bundling & signing
-│   ├── fetch_smart_turn_model.sh # Download & compile Smart-Turn v3.2 CoreML model
-│   └── run_eval.sh              # Scenario evaluation runner wrapper
+│   ├── build_swift_app.sh          # Pure macOS native Swift release build, icon/CoreML bundling & signing
+│   ├── fetch_silero_vad_model.sh   # Download & compile Silero VAD CoreML model
+│   ├── fetch_smart_turn_model.sh   # Download & compile Smart-Turn v3.2 CoreML model
+│   └── run_eval.sh                 # Scenario evaluation runner wrapper
 └── swift/
-    ├── Package.swift            # SwiftPM manifest (macOS 15+, zero external deps)
-    ├── Sources/CopilotSkydive/
-    └── Tests/CopilotSkydiveTests/
+    ├── Package.swift               # SwiftPM manifest (macOS 15+, zero external deps)
+    ├── Sources/
+    │   ├── CopilotSkydive/         # Core library
+    │   ├── CopilotSkydiveApp/      # Native macOS .app executable
+    │   └── CopilotSkydiveEval/     # Scenario evaluation CLI
+    └── Tests/CopilotSkydiveTests/  # Unit & integration test suite
 ```
 

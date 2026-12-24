@@ -532,7 +532,6 @@ public final class DesktopSession {
 
     public let state: AppState
     public private(set) var telemetry: TelemetryLogger
-    public let screenHistory: ScreenHistoryArchive
     public let vfsMemory: VFSMemoryStore
     public let actionGate: ActionGate
     public let audio: AudioCaptureEngine
@@ -869,7 +868,6 @@ public final class DesktopSession {
         telemetry: TelemetryLogger = .shared,
         vfsMemory: VFSMemoryStore? = nil,
         actionGate: ActionGate = .shared,
-        screenHistory: ScreenHistoryArchive? = nil,
         environment: DesktopEnvironment = .live,
         maxToolSteps: Int? = nil,
         maxContinuationTurns: Int? = nil,
@@ -888,7 +886,6 @@ public final class DesktopSession {
         self.realtime = realtime ?? Self.makeDefaultTransport(config: config, auth: auth, telemetry: telemetry)
         self.telemetry = telemetry
         self.actionGate = actionGate
-        self.screenHistory = screenHistory ?? ScreenHistoryArchive()
         if let providedVFS = vfsMemory {
             self.vfsMemory = providedVFS
         } else if NSClassFromString("XCTestCase") != nil {

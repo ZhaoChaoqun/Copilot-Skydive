@@ -134,39 +134,4 @@ final class CommandAccelerationTests: XCTestCase {
         // move as final command does NOT skip capture
         XCTAssertFalse(DesktopSession.shouldSkipIntermediateCapture(current: moveCmd, next: nil))
     }
-
-    // MARK: 5. SyntheticAppFocusEnforcer Reactivation
-
-    func testSyntheticAppFocusEnforcerReactivatesExternalApp() async {
-        actor Counter {
-            var count = 0
-            func inc() { count += 1 }
-        }
-        // Case 1: External app already frontmost -> no reactivation needed
-        let counter = Counter()
-        let didReactivateExternal = await SyntheticAppFocusEnforcer.ensureExternalAppFocusedAsync(
-            isSelfFrontmost: { false },
-            reactivateExternalApp: {
-                await counter.inc()
-                return true
-            },
-            settleUs: 0
-        )
-        XCTAssertFalse(didReactivateExternal)
-        let countAfterExternal = await counter.count
-        XCTAssertEqual(countAfterExternal, 0)
-
-        // Case 2: CopilotSkydive itself is frontmost -> reactivates last external app
-        let didReactivateSelf = await SyntheticAppFocusEnforcer.ensureExternalAppFocusedAsync(
-            isSelfFrontmost: { true },
-            reactivateExternalApp: {
-                await counter.inc()
-                return true
-            },
-            settleUs: 0
-        )
-        XCTAssertTrue(didReactivateSelf)
-        let countAfterSelf = await counter.count
-        XCTAssertEqual(countAfterSelf, 1)
-    }
 }

@@ -1,40 +1,6 @@
 import CoreGraphics
 import Foundation
 
-/// Action categorization aligned with original ChatGPT Skydive (`DesktopActionKind` / `DesktopAction`).
-public enum DesktopActionKind: String, CaseIterable, Codable, Hashable, Sendable {
-    case pointerMove
-    case pointerClick
-    case pointerScroll
-    case pointerAngle
-    case keyPress
-    case inputHold
-    case inputRelease
-    case literalText
-    case symbolicHotkey
-    case timingSleep
-    case timingWait
-    case reviewConfirm
-    case reviewConfirmCancel
-    case accessibilityInspect
-    case annotationDraw
-    case annotationClear
-    case canvasManage
-    case inkGesture
-    case taskManage
-    case sessionControl
-}
-
-public struct DesktopAction: Equatable, Sendable {
-    public let kind: DesktopActionKind
-    public let command: SkydiveAppEvent.Command
-
-    public init(kind: DesktopActionKind, command: SkydiveAppEvent.Command) {
-        self.kind = kind
-        self.command = command
-    }
-}
-
 /// Pure timed interpolation plan computed for pointer moves (`CursorMovementPlan`).
 public struct CursorMovementPlan: Equatable, Sendable {
     public let isImmediate: Bool

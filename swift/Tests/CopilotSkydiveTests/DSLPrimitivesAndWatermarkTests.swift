@@ -453,17 +453,7 @@ final class DSLPrimitivesAndWatermarkTests: XCTestCase {
     // MARK: - 3. ScreenShape Group Move/Scale/Clear & Label Pixel/Normalized Compatibility
 
     @MainActor
-    func testScreenShapeGroupMoveScaleAndClearDoNotAffectOtherGroups() throws {
-        let geometry = DisplayGeometry(
-            displayID: 1,
-            originX: 0,
-            originY: 0,
-            screenWidth: 1280,
-            screenHeight: 720,
-            imageWidth: 1280,
-            imageHeight: 720
-        )
-
+    func testScreenShapeClearMatchingByGroupAndIDDoesNotAffectOtherGroups() {
         let flowerCenter = ScreenShape(
             kind: .circle,
             color: DrawnShapeColor.parse("yellow"),
@@ -501,33 +491,7 @@ final class DSLPrimitivesAndWatermarkTests: XCTestCase {
         state.addShape(flowerPetal)
         state.addShape(standaloneCircle)
 
-        // 1. Move only group "flower" by (+120, -40) pixels -> standaloneCircle must not move
-        let movedCount = state.moveShapes(dx: 120, dy: -40, group: "flower", displayGeometry: geometry)
-        XCTAssertEqual(movedCount, 2)
-        XCTAssertEqual(state.drawnShapes[0].center?.x ?? -1, 520, accuracy: 0.5)
-        XCTAssertEqual(state.drawnShapes[0].center?.y ?? -1, 320, accuracy: 0.5)
-        XCTAssertEqual(state.drawnShapes[0].radius ?? -1, 20, accuracy: 0.1)
-        XCTAssertEqual(state.drawnShapes[2].center?.x ?? -1, 920, accuracy: 1e-6, "Non-matching group must remain completely untouched")
-        XCTAssertEqual(state.drawnShapes[2].center?.y ?? -1, 360, accuracy: 1e-6)
-        XCTAssertEqual(state.activeShapeMarquee?.targetShapeIDs, Set([flowerCenter.id, flowerPetal.id]))
-
-        // 2. Scale only group "flower" by 2.0x around its OWN local centroid (520, 320) -> standaloneCircle untouched
-        let scaleFactor: CGFloat = 2.0
-        let scaled = try XCTUnwrap(state.scaleShapes(factor: scaleFactor, dx: 0, dy: 0, group: "flower", displayGeometry: geometry))
-        XCTAssertEqual(scaled.shapes.count, 2)
-        XCTAssertEqual(Double(scaled.appliedFactor), 2.0, accuracy: 1e-4)
-        XCTAssertEqual(Double(scaled.newBounds.midX), 520, accuracy: 1.0, "Group scale must anchor on group's own local centroid")
-        XCTAssertEqual(Double(scaled.newBounds.midY), 320, accuracy: 1.0)
-        XCTAssertEqual(state.drawnShapes[0].radius ?? -1, 40, accuracy: 0.5)
-        XCTAssertEqual(state.drawnShapes[0].group, "flower")
-        XCTAssertEqual(state.drawnShapes[0].shapeID, "flower_core")
-
-        // Verify standaloneCircle was completely untouched by scaling "flower"
-        XCTAssertEqual(state.drawnShapes[2].center?.x ?? -1, 920, accuracy: 1e-6)
-        XCTAssertEqual(state.drawnShapes[2].center?.y ?? -1, 360, accuracy: 1e-6)
-        XCTAssertEqual(state.drawnShapes[2].radius ?? -1, 50, accuracy: 1e-6)
-
-        // 3. Precise clearShapes(matching:) by group and by shapeID
+        // Precise clearShapes(matching:) by group and by shapeID
         XCTAssertEqual(state.clearShapes(matching: "nonexistent"), 0)
         XCTAssertEqual(state.clearShapes(matching: "flower"), 2)
         XCTAssertEqual(state.drawnShapes.count, 1)
@@ -745,11 +709,10 @@ final class DSLPrimitivesAndWatermarkTests: XCTestCase {
         }
     }
 
-    // MARK: - 5. Original ChatGPT Skydive Canvas: pen/eraser/arc/fill/platter/copy+paste/canvas/InkTracking/text1
+    // MARK: - 5. Original ChatGPT Skydive Canvas: pen/arc/fill/platter/canvas/InkTracking/text1
 
     @MainActor
-    func testFreehandPenStreamingCatmullRomEraserVectorArcFillAndCopyPaste() throws {
-        let geo = DisplayGeometry(displayID: 1, originX: 0, originY: 0, screenWidth: 1280, screenHeight: 720, imageWidth: 1280, imageHeight: 720)
+    func testFreehandPenCatmullRomAndCanonicalVectorCommands() throws {
         let bounds = DesktopCommandSyntax.PictureBounds(width: 1280, height: 720)
 
         // 1. Canonical 32-command `ink` (`pen`) + Catmull-Rom smooth cubic Bézier path
@@ -780,12 +743,6 @@ final class DSLPrimitivesAndWatermarkTests: XCTestCase {
         let pen5Cmd = try DesktopCommandSyntax.parseCommandLine("pen5 green 100,500 120,420 140,360", pictureBounds: bounds)
         XCTAssertEqual(pen5Cmd.kind, .ink)
         XCTAssertEqual(pen5Cmd.ink?.tool, .pen5)
-        let pen5Shape = DrawnShape(
-            kind: .pen,
-            color: DrawnShapeColor.parse("green"),
-            lineWidth: 6.0,
-            points: [CGPoint(x: 100, y: 500), CGPoint(x: 120, y: 420), CGPoint(x: 140, y: 360)]
-        )
 
         let arcCmd = try DesktopCommandSyntax.parseCommandLine("arc 640,360,90,0,180 orange width 4 id smile", pictureBounds: bounds)
         XCTAssertEqual(arcCmd.kind, .arc)
@@ -803,26 +760,6 @@ final class DSLPrimitivesAndWatermarkTests: XCTestCase {
         XCTAssertEqual(boxCmd.style?.strokeColor, "white")
         XCTAssertEqual(boxCmd.style?.fillColor, "blue")
         XCTAssertEqual(boxCmd.placement?.id, "cardbox")
-
-        // 3. Path-based `eraser` erases intersecting `.pen` stroke while leaving non-intersecting strokes intact
-        let state = AppState()
-        state.addShape(penShape)
-        state.addShape(pen5Shape)
-        XCTAssertEqual(state.drawnShapes.count, 2)
-
-        let erased = state.erasePenStrokes(alongPath: [CGPoint(x: 420, y: 270), CGPoint(x: 490, y: 270)], width: 30)
-        XCTAssertEqual(erased, 1, "Eraser path intersecting flower stroke must erase only that stroke")
-        XCTAssertEqual(state.drawnShapes.count, 1)
-        XCTAssertEqual(state.drawnShapes[0].color.name, "green")
-
-        // 4. `copy_shapes` & `paste_shapes` duplicates selection to new center & group
-        state.addShape(penShape)
-        XCTAssertEqual(state.copyShapes(matching: "flower"), 1)
-        let pasted = state.pasteShapes(at: CGPoint(x: 920, y: 300), targetGroup: "flower2", displayGeometry: geo)
-        XCTAssertEqual(pasted.count, 1)
-        XCTAssertEqual(pasted[0].group, "flower2")
-        XCTAssertEqual(pasted[0].screenBounds.midX, 920, accuracy: 2.0)
-        XCTAssertNotNil(state.activeShapeMarquee)
     }
 
     @MainActor

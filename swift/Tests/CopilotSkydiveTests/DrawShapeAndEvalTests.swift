@@ -50,75 +50,6 @@ final class DrawShapeAndEvalTests: XCTestCase {
         XCTAssertFalse(blue.matches(expected: "red"))
     }
 
-    func testShapeGeometryResolverHandlesNormalizedImageAndScreenCoordinates() throws {
-        let geo = DisplayGeometry(
-            displayID: 1,
-            originX: 100,
-            originY: 50,
-            screenWidth: 1600,
-            screenHeight: 1000,
-            imageWidth: 800,
-            imageHeight: 500
-        )
-
-        // Default center circle in red
-        let defaultCircle = try ShapeGeometryResolver.resolve(
-            args: ["shape": "circle", "color": "red", "label": "Center"],
-            geometry: geo
-        ).get()
-        XCTAssertEqual(defaultCircle.kind, .circle)
-        XCTAssertEqual(defaultCircle.color.name, "red")
-        XCTAssertEqual(defaultCircle.center?.x ?? -1, 900, accuracy: 0.5)
-        XCTAssertEqual(defaultCircle.center?.y ?? -1, 550, accuracy: 0.5)
-        XCTAssertEqual(defaultCircle.radius ?? -1, 160, accuracy: 0.5)
-        XCTAssertEqual(defaultCircle.label, "Center")
-
-        // Image pixel rect (explicit coordinate_space="image")
-        let imageRect = try ShapeGeometryResolver.resolve(
-            args: [
-                "shape": "rect",
-                "color": "#00FF00",
-                "coordinate_space": "image",
-                "x": 100,
-                "y": 50,
-                "width": 200,
-                "height": 100
-            ],
-            geometry: geo
-        ).get()
-        XCTAssertEqual(imageRect.kind, .rect)
-        XCTAssertEqual(imageRect.rect?.origin.x ?? -1, 300, accuracy: 0.5)
-        XCTAssertEqual(imageRect.rect?.origin.y ?? -1, 150, accuracy: 0.5)
-        XCTAssertEqual(imageRect.rect?.width ?? -1, 400, accuracy: 0.5)
-        XCTAssertEqual(imageRect.rect?.height ?? -1, 200, accuracy: 0.5)
-
-        // Normalized arrow
-        let arrow = try ShapeGeometryResolver.resolve(
-            args: [
-                "shape": "arrow",
-                "color": "cyan",
-                "x1": 0.25,
-                "y1": 0.20,
-                "x2": 0.75,
-                "y2": 0.80,
-                "line_width": 6
-            ],
-            geometry: geo
-        ).get()
-        XCTAssertEqual(arrow.kind, .arrow)
-        XCTAssertEqual(arrow.startPoint?.x ?? -1, 500, accuracy: 0.5)
-        XCTAssertEqual(arrow.startPoint?.y ?? -1, 250, accuracy: 0.5)
-        XCTAssertEqual(arrow.endPoint?.x ?? -1, 1300, accuracy: 0.5)
-        XCTAssertEqual(arrow.endPoint?.y ?? -1, 850, accuracy: 0.5)
-        XCTAssertEqual(arrow.lineWidth, 6, accuracy: 0.1)
-
-        // Unsupported shape kind should fail cleanly
-        let badShape = ShapeGeometryResolver.resolve(args: ["shape": "hexagon"], geometry: geo)
-        if case .success = badShape {
-            XCTFail("Unsupported shape kind should return an error")
-        }
-    }
-
     @MainActor
     func testCanvasGeometryModelAlignsCGPointsToLocalOverlay() {
         // Primary display 1600x1000, secondary panel offset at x=100, AppKit y=0, height=1000
@@ -199,7 +130,6 @@ final class DrawShapeAndEvalTests: XCTestCase {
         // Reset between cases clears canvas and disconnects transport
         await session.resetForNextEvalCase()
         XCTAssertTrue(state.drawnShapes.isEmpty)
-        XCTAssertTrue(state.pinnedCards.isEmpty)
         XCTAssertTrue(state.highlights.isEmpty)
         let disconnects = await transport.disconnectCount
         XCTAssertGreaterThanOrEqual(disconnects, 1)
@@ -496,49 +426,10 @@ final class DrawShapeAndEvalTests: XCTestCase {
     // MARK: - Polyline Shape & Eval Storage Isolation
 
     @MainActor
-    func testDrawShapePolylineResolutionAndShapeCap128() {
-        let geo = DisplayGeometry(
-            displayID: 1,
-            originX: 0,
-            originY: 0,
-            screenWidth: 1440,
-            screenHeight: 900,
-            imageWidth: 1440,
-            imageHeight: 900
-        )
+    func testPolylineKindParsingAndShapeCap128() {
         XCTAssertEqual(DrawnShapeKind.parse("polyline"), .polyline)
         XCTAssertEqual(DrawnShapeKind.parse("polygon"), .polyline)
-        let maxShapes = AppState.maxDrawnShapes
-        XCTAssertEqual(maxShapes, 128)
-
-        let res = ShapeGeometryResolver.resolve(
-            args: [
-                "shape": "polygon",
-                "points": "0.25,0.5;0.5,0.25;0.75,0.5",
-                "color": "pink",
-                "fill_opacity": 0.25,
-                "label": "花瓣"
-            ],
-            geometry: geo
-        )
-        guard case .success(let shape) = res else {
-            return XCTFail("Expected polyline resolution success, got \(res)")
-        }
-        XCTAssertEqual(shape.kind, .polyline)
-        XCTAssertTrue(shape.closed, "polygon alias should default closed=true")
-        XCTAssertEqual(shape.points?.count, 3)
-        XCTAssertEqual(shape.points?[0].x ?? 0, 360, accuracy: 0.5)
-        XCTAssertEqual(shape.points?[1].y ?? 0, 225, accuracy: 0.5)
-        XCTAssertEqual(shape.label, "花瓣")
-
-        // Reject single-point polyline
-        let bad = ShapeGeometryResolver.resolve(
-            args: ["shape": "polyline", "points": "0.5,0.5"],
-            geometry: geo
-        )
-        if case .success = bad {
-            XCTFail("Polyline with <2 points must fail")
-        }
+        XCTAssertEqual(AppState.maxDrawnShapes, 128)
     }
 
     func testEvalRunnerRejectsProductionStorageAndIsolatesLiveRuns() throws {

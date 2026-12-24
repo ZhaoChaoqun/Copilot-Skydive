@@ -3,7 +3,7 @@ import Foundation
 import XCTest
 @testable import CopilotSkydive
 
-final class Protocol33AndSystemPromptTests: XCTestCase {
+final class Protocol32AndSystemPromptTests: XCTestCase {
 
     // MARK: - Helpers
 
