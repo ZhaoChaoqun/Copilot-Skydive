@@ -207,20 +207,26 @@ public struct PartialASRShadowSnapshot: Sendable, Equatable {
     /// `>= 160 ms` during trailing silence, or `nil` if no partial stabilized before commit.
     public let firstStablePartialAt: TimeInterval?
 
-    /// Pre-commit / at-commit partial transcript candidate (preferring the stabilized partial when available,
-    /// otherwise the latest partial received before or at commit).
+    /// Pre-commit / at-commit partial transcript candidate (preferring the first locked stabilized partial
+    /// when available, otherwise the latest partial received before or at commit).
     public let partialTranscript: String?
+
+    /// `true` when a streaming partial stabilized during trailing silence and was subsequently revised
+    /// to different normalized text before commit (prevents survivor bias in speculation hit-rate telemetry).
+    public let stablePartialRevised: Bool
 
     public init(
         lastVoicedFrameAt: TimeInterval? = nil,
         smartTurnCommitAt: TimeInterval? = nil,
         firstStablePartialAt: TimeInterval? = nil,
-        partialTranscript: String? = nil
+        partialTranscript: String? = nil,
+        stablePartialRevised: Bool = false
     ) {
         self.lastVoicedFrameAt = lastVoicedFrameAt
         self.smartTurnCommitAt = smartTurnCommitAt
         self.firstStablePartialAt = firstStablePartialAt
         self.partialTranscript = partialTranscript
+        self.stablePartialRevised = stablePartialRevised
     }
 
     public func withCommitTimestamp(_ commitAt: TimeInterval) -> PartialASRShadowSnapshot {
@@ -228,7 +234,8 @@ public struct PartialASRShadowSnapshot: Sendable, Equatable {
             lastVoicedFrameAt: lastVoicedFrameAt,
             smartTurnCommitAt: commitAt,
             firstStablePartialAt: firstStablePartialAt,
-            partialTranscript: partialTranscript
+            partialTranscript: partialTranscript,
+            stablePartialRevised: stablePartialRevised
         )
     }
 }
@@ -239,6 +246,7 @@ public struct PartialASRShadowEvaluation: Sendable, Equatable {
     public let commitToFinalMs: Double?
     public let lastVoicedToFinalMs: Double?
     public let hadStablePartial: Bool
+    public let stablePartialRevised: Bool
     public let exactMatch: Bool
     public let prefixMatch: Bool
     public let speculativeLeadMs: Double
@@ -247,6 +255,7 @@ public struct PartialASRShadowEvaluation: Sendable, Equatable {
         commitToFinalMs: Double?,
         lastVoicedToFinalMs: Double?,
         hadStablePartial: Bool,
+        stablePartialRevised: Bool = false,
         exactMatch: Bool,
         prefixMatch: Bool,
         speculativeLeadMs: Double
@@ -254,6 +263,7 @@ public struct PartialASRShadowEvaluation: Sendable, Equatable {
         self.commitToFinalMs = commitToFinalMs
         self.lastVoicedToFinalMs = lastVoicedToFinalMs
         self.hadStablePartial = hadStablePartial
+        self.stablePartialRevised = stablePartialRevised
         self.exactMatch = exactMatch
         self.prefixMatch = prefixMatch
         self.speculativeLeadMs = speculativeLeadMs
@@ -269,13 +279,14 @@ public enum PartialASRShadowEvaluator {
     /// treated as a prefix match when `final` does not literally start with `partial`.
     public static let prefixMatchMinRatio: Double = 0.80
 
+    private static let preservedMathAndCodeSymbols = CharacterSet(charactersIn: "+-$%#")
     private static let separatorCharacters = CharacterSet.punctuationCharacters
-        .union(.symbols)
         .union(.whitespacesAndNewlines)
+        .subtracting(preservedMathAndCodeSymbols)
 
     /// Normalizes transcripts for bilingual (EN/ZH) partial-vs-final matching:
-    /// lowercases, strips apostrophes/punctuation/symbols, collapses whitespace, and joins
-    /// space-delimited scripts with a single ASCII space while joining CJK boundaries cleanly.
+    /// lowercases, strips apostrophes and punctuation (while preserving math/code symbols `+`, `-`, `$`, `%`, `#`),
+    /// collapses whitespace, and joins space-delimited scripts with a single ASCII space while joining CJK cleanly.
     public static func normalize(_ text: String) -> String {
         let segments = text.lowercased()
             .replacingOccurrences(of: "'", with: "")
@@ -317,6 +328,7 @@ public enum PartialASRShadowEvaluator {
         let normPartial = snapshot.partialTranscript.map(normalize) ?? ""
         let hasNonEmptyPartial = !normPartial.isEmpty
         let hadStablePartial = hasNonEmptyPartial && (snapshot.firstStablePartialAt != nil)
+        let stablePartialRevised = hadStablePartial && snapshot.stablePartialRevised
 
         let exactMatch: Bool
         let prefixMatch: Bool
@@ -354,6 +366,7 @@ public enum PartialASRShadowEvaluator {
             commitToFinalMs: commitToFinalMs,
             lastVoicedToFinalMs: lastVoicedToFinalMs,
             hadStablePartial: hadStablePartial,
+            stablePartialRevised: stablePartialRevised,
             exactMatch: exactMatch,
             prefixMatch: prefixMatch,
             speculativeLeadMs: speculativeLeadMs
@@ -415,7 +428,9 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         var lastPartialChangedAt: TimeInterval?
         var firstStablePartialAt: TimeInterval?
         var stablePartialText: String?
-        var deltaAccumulator: String = ""
+        var stablePartialNormalized: String?
+        var stablePartialRevised: Bool = false
+        var partialBuffer: String = ""
 
         var hasData: Bool {
             lastVoicedFrameAt != nil || latestPartialText != nil
@@ -428,7 +443,9 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
             lastPartialChangedAt = nil
             firstStablePartialAt = nil
             stablePartialText = nil
-            deltaAccumulator = ""
+            stablePartialNormalized = nil
+            stablePartialRevised = false
+            partialBuffer = ""
         }
 
         mutating func recordVoicedFrame(at now: TimeInterval) {
@@ -436,6 +453,8 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
             // Resuming speech invalidates any earlier mid-sentence pause stability.
             firstStablePartialAt = nil
             stablePartialText = nil
+            stablePartialNormalized = nil
+            stablePartialRevised = false
         }
 
         func wallSilenceMs(at now: TimeInterval) -> Double {
@@ -444,13 +463,13 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         }
 
         mutating func recordIntermediate(_ text: String, at now: TimeInterval, trailingSilenceMs: Double) {
-            deltaAccumulator = ""
+            partialBuffer = text
             applyPartialText(text, at: now, trailingSilenceMs: trailingSilenceMs)
         }
 
         mutating func recordDelta(_ delta: String, at now: TimeInterval, trailingSilenceMs: Double) {
-            deltaAccumulator.append(delta)
-            let combined = deltaAccumulator.trimmingCharacters(in: .whitespacesAndNewlines)
+            partialBuffer.append(delta)
+            let combined = partialBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !combined.isEmpty else { return }
             applyPartialText(combined, at: now, trailingSilenceMs: trailingSilenceMs)
         }
@@ -469,6 +488,8 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
             if trailingSilenceMs + epsilonMs >= minDurationMs && unchangedMs + epsilonMs >= minDurationMs {
                 firstStablePartialAt = now
                 stablePartialText = partial
+                stablePartialNormalized = normalized
+                stablePartialRevised = false
             }
         }
 
@@ -478,7 +499,8 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                 lastVoicedFrameAt: lastVoicedFrameAt,
                 smartTurnCommitAt: nil,
                 firstStablePartialAt: firstStablePartialAt,
-                partialTranscript: candidatePartial
+                partialTranscript: candidatePartial,
+                stablePartialRevised: stablePartialRevised
             )
             reset()
             return snapshot
@@ -491,8 +513,13 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
             if normalized != lastPartialNormalized {
                 lastPartialNormalized = normalized
                 lastPartialChangedAt = now
-                firstStablePartialAt = nil
-                stablePartialText = nil
+                if firstStablePartialAt != nil {
+                    // Lock the first stable snapshot during continuous trailing silence so
+                    // Phase-2 speculation hit-rate telemetry has zero survivor bias.
+                    if normalized != stablePartialNormalized {
+                        stablePartialRevised = true
+                    }
+                }
             } else {
                 checkPartialStability(now: now, trailingSilenceMs: trailingSilenceMs)
             }
@@ -528,6 +555,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
     private var reconnectCount = 0
     private var pendingActions: [PendingAction] = []
     private var committedItemIDs: [String] = []
+    private var recentlyFinishedItemIDs: [String] = []
     private var pendingCommitEntries: [PendingCommitEntry] = []
     private var committedItemContexts: [String: CommittedTurnContext] = [:]
     private var activeShadow = ActiveUtteranceShadowState()
@@ -1236,7 +1264,8 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                 ?? (json["delta"] as? String)
                 ?? (json["text"] as? String)
             if let trimmed = rawText?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
-                if isShadowTrackingActive {
+                let itemID = (json["item_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                if isShadowTrackingActive && !isStaleCommittedItemID(itemID) {
                     let now = nowProvider()
                     activeShadow.recordIntermediate(
                         trimmed,
@@ -1251,7 +1280,8 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
             let deltaText = (json["delta"] as? String)
                 ?? (json["transcript"] as? String)
             if let deltaText, !deltaText.isEmpty {
-                if isShadowTrackingActive {
+                let itemID = (json["item_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                if isShadowTrackingActive && !isStaleCommittedItemID(itemID) {
                     let now = nowProvider()
                     activeShadow.recordDelta(
                         deltaText,
@@ -1264,8 +1294,10 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
 
         case "conversation.item.input_audio_transcription.completed":
             let completedAt = nowProvider()
-            serverVADSpeechActive = false
             let (itemID, turnContext) = consumeCompletedItem(from: json)
+            if !itemID.isEmpty {
+                recordFinishedItemID(itemID)
+            }
             if let rawTranscript = json["transcript"] as? String {
                 let trimmed = rawTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !trimmed.isEmpty {
@@ -1280,14 +1312,17 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                     eventHandler?(.completed(itemID: itemID, transcript: trimmed, metrics: turnContext?.metrics))
                 }
             }
-            if handshakeState == .ready && !vad.isSpeaking {
+            if handshakeState == .ready && !vad.isSpeaking && !serverVADSpeechActive {
                 resetIdleDormancyTimer()
             }
 
         case "conversation.item.input_audio_transcription.failed":
             if let itemID = json["item_id"] as? String, !itemID.isEmpty {
                 removeCommittedItemID(itemID)
-                committedItemContexts.removeValue(forKey: itemID)
+                recordFinishedItemID(itemID)
+                if committedItemContexts.removeValue(forKey: itemID) == nil, !pendingCommitEntries.isEmpty {
+                    pendingCommitEntries.removeFirst()
+                }
             } else if !pendingCommitEntries.isEmpty {
                 pendingCommitEntries.removeFirst()
             }
@@ -1853,10 +1888,25 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
 
     private func clearCommitTrackingState() {
         committedItemIDs.removeAll()
+        recentlyFinishedItemIDs.removeAll()
         pendingCommitEntries.removeAll()
         committedItemContexts.removeAll()
         activeShadow.reset()
         lastCommittedItemID = nil
+    }
+
+    private func isStaleCommittedItemID(_ itemID: String?) -> Bool {
+        guard let itemID, !itemID.isEmpty else { return false }
+        return committedItemContexts[itemID] != nil
+            || committedItemIDs.contains(itemID)
+            || recentlyFinishedItemIDs.contains(itemID)
+    }
+
+    private func recordFinishedItemID(_ itemID: String) {
+        recentlyFinishedItemIDs.append(itemID)
+        while recentlyFinishedItemIDs.count > Self.maxTrackedCommittedItemIDs {
+            recentlyFinishedItemIDs.removeFirst()
+        }
     }
 
     private func logUtteranceMetrics(
@@ -1887,6 +1937,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
     private func logPartialShadowEval(_ eval: PartialASRShadowEvaluation) {
         var fields: [String: Any] = [
             "had_stable_partial": eval.hadStablePartial,
+            "stable_partial_revised": eval.stablePartialRevised,
             "exact_match": eval.exactMatch,
             "prefix_match": eval.prefixMatch,
             "speculative_lead_ms": (eval.speculativeLeadMs * 10.0).rounded() / 10.0

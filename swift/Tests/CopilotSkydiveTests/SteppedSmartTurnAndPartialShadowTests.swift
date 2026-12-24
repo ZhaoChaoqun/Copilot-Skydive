@@ -287,10 +287,11 @@ final class SteppedSmartTurnAndPartialShadowTests: XCTestCase {
     }
 
     func testSteppedEarlyProbeRespectsNearFieldRMSFloorMinSpeechAndActiveTurnBargeInGuard() {
-        // 1. Far-field speech (linear RMS = 0.012, above Mac mic floor 0.002 & neural onset floor 0.00975,
-        //    strictly below minUtterancePeakRMS = 0.015) MUST still be rejected even when Smart-Turn predicts 0.98 at 240 ms!
+        // 1. Far-field / weak start (linear RMS = 0.012, above Mac mic floor 0.002 & neural onset floor 0.00975,
+        //    strictly below minUtterancePeakRMS = 0.015) MUST NOT early-commit or early-clear at 220..320 ms!
+        //    It defers to the standard >= 360 ms Smart-Turn probe so a quiet start isn't prematurely dropped.
         var probs: [Float?] = Array(repeating: 0.92, count: 4) // 160 ms speech (>= neuralMinSpeechMs 80 ms)
-        probs.append(contentsOf: Array(repeating: 0.04, count: 6)) // 240 ms silence
+        probs.append(contentsOf: Array(repeating: 0.04, count: 9)) // 360 ms silence
         let silero = SteppedStubSpeechDetector(probabilities: probs)
         let highConfPredictor = SteppedSequencePredictor(responses: [0.98], inferenceMs: 5.0)
         let vad = HybridVoiceActivityDetector(
@@ -303,18 +304,53 @@ final class SteppedSmartTurnAndPartialShadowTests: XCTestCase {
         let micFloor = makeSinePCM16(durationMs: 40, targetRMS: 0.002)
 
         for _ in 0..<4 { _ = vad.process(farFieldSpeech) }
-        for _ in 0..<5 { XCTAssertFalse(vad.process(micFloor).didEndSpeech) }
-        let farFieldEnd = vad.process(micFloor) // 240 ms early probe hits 0.98 -> far-field gate rejects!
+        // 40..320 ms (8 frames): MUST NOT early-clear or early-commit weak audio!
+        for step in 1...8 {
+            let d = vad.process(micFloor)
+            XCTAssertFalse(d.didEndSpeech, "Weak audio must NOT end or early-clear at \(step * 40) ms")
+            XCTAssertFalse(d.shouldCommit)
+            XCTAssertFalse(d.shouldClearBuffer)
+            XCTAssertTrue(d.isSpeaking)
+        }
+        XCTAssertEqual(highConfPredictor.callCount, 0, "Early probe should not waste inference on sub-threshold RMS")
+
+        // 360 ms (9th frame): standard probe runs and rejects sustained far-field speech cleanly!
+        let farFieldEnd = vad.process(micFloor)
+        XCTAssertEqual(highConfPredictor.callCount, 1)
         XCTAssertTrue(farFieldEnd.didEndSpeech)
-        XCTAssertFalse(farFieldEnd.shouldCommit, "Far-field speech must never commit even on high-confidence early probe")
+        XCTAssertFalse(farFieldEnd.shouldCommit, "Far-field speech must never commit at standard probe")
         XCTAssertTrue(farFieldEnd.shouldClearBuffer)
         XCTAssertTrue(farFieldEnd.rejectedAsFarField)
         XCTAssertEqual(farFieldEnd.smartTurnProbe?.earlySteppedCommit, false)
 
+        // 1b. Quiet 160 ms start (0.012) -> 240 ms pause (NOT cleared!) -> user speaks louder (0.06) -> commits early cleanly!
+        var contProbs: [Float?] = Array(repeating: 0.90, count: 4) // 160 ms quiet start
+        contProbs.append(contentsOf: Array(repeating: 0.04, count: 6)) // 240 ms pause
+        contProbs.append(contentsOf: Array(repeating: 0.95, count: 4)) // 160 ms loud continuation
+        contProbs.append(contentsOf: Array(repeating: 0.04, count: 6)) // 240 ms final silence
+        let contSilero = SteppedStubSpeechDetector(probabilities: contProbs)
+        let contPredictor = SteppedSequencePredictor(responses: [0.96], inferenceMs: 5.0)
+        let contVAD = HybridVoiceActivityDetector(
+            configuration: .default,
+            predictor: contPredictor,
+            speechDetector: contSilero
+        )
+        let nearFieldSpeech = makeSinePCM16(durationMs: 40, targetRMS: 0.06)
+        for _ in 0..<4 { _ = contVAD.process(farFieldSpeech) }
+        for _ in 0..<6 {
+            let d = contVAD.process(micFloor)
+            XCTAssertTrue(d.isSpeaking, "Quiet start must remain active through 240 ms pause")
+            XCTAssertFalse(d.shouldClearBuffer)
+        }
+        for _ in 0..<4 { _ = contVAD.process(nearFieldSpeech) }
+        for _ in 0..<5 { XCTAssertFalse(contVAD.process(micFloor).shouldCommit) }
+        let loudCommit = contVAD.process(micFloor)
+        XCTAssertTrue(loudCommit.shouldCommit, "Utterance promoted to near-field RMS must commit early after continuation")
+        XCTAssertEqual(loudCommit.smartTurnProbe?.earlySteppedCommit, true)
+
         // 2. Short burst below minSpeechMs (120 ms) never invokes Smart-Turn at 220..240 ms.
         let shortPredictor = SteppedSequencePredictor(responses: [0.99], inferenceMs: 5.0)
         let shortVAD = HybridVoiceActivityDetector(configuration: .default, predictor: shortPredictor)
-        let nearFieldSpeech = makeSinePCM16(durationMs: 40, targetRMS: 0.06)
         _ = shortVAD.process(nearFieldSpeech)
         _ = shortVAD.process(nearFieldSpeech) // 80 ms (< 120 ms minSpeechMs)
         for _ in 0..<15 { _ = shortVAD.process(micFloor) } // 600 ms silence
@@ -372,12 +408,19 @@ final class SteppedSmartTurnAndPartialShadowTests: XCTestCase {
     // MARK: - 2. Pure Partial ASR Shadow Evaluation Tests
 
     func testPartialASRShadowEvaluatorMatchingModifiedAndMissingCases() {
-        // 1. Normalization ignores case, extra whitespace, and ASCII/CJK trailing & mid-sentence punctuation.
+        // 1. Normalization ignores case, extra whitespace, and ASCII/CJK punctuation while preserving math/code symbols (+, -, $, %, #).
         XCTAssertEqual(PartialASRShadowEvaluator.normalize("  Open   Safari! "), "open safari")
         XCTAssertEqual(PartialASRShadowEvaluator.normalize("Open Safari."), "open safari")
         XCTAssertEqual(PartialASRShadowEvaluator.normalize("don't stop..."), "dont stop")
         XCTAssertEqual(PartialASRShadowEvaluator.normalize("打开日历，查看明天会议。"), "打开日历查看明天会议")
         XCTAssertEqual(PartialASRShadowEvaluator.normalize("打开日历查看明天会议"), "打开日历查看明天会议")
+        XCTAssertNotEqual(PartialASRShadowEvaluator.normalize("-5"), PartialASRShadowEvaluator.normalize("5"))
+        XCTAssertNotEqual(PartialASRShadowEvaluator.normalize("C++"), PartialASRShadowEvaluator.normalize("C"))
+        XCTAssertNotEqual(PartialASRShadowEvaluator.normalize("C#"), PartialASRShadowEvaluator.normalize("C"))
+        XCTAssertNotEqual(PartialASRShadowEvaluator.normalize("$100"), PartialASRShadowEvaluator.normalize("100"))
+        XCTAssertNotEqual(PartialASRShadowEvaluator.normalize("50%"), PartialASRShadowEvaluator.normalize("50"))
+        XCTAssertEqual(PartialASRShadowEvaluator.normalize("C++."), PartialASRShadowEvaluator.normalize("c++"))
+        XCTAssertEqual(PartialASRShadowEvaluator.normalize("set volume to -5!"), PartialASRShadowEvaluator.normalize("set volume to -5"))
 
         // 2. Stable matching partial: exact_match == true, prefix_match == true, speculative_lead_ms from firstStablePartialAt.
         let matchingSnapshot = PartialASRShadowSnapshot(
@@ -739,5 +782,307 @@ final class SteppedSmartTurnAndPartialShadowTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(shadowEvals[1]["commit_to_final_ms"] as? Double), 200.0, accuracy: 0.5)
         XCTAssertEqual(try XCTUnwrap(shadowEvals[1]["last_voiced_to_final_ms"] as? Double), 440.0, accuracy: 0.5)
         XCTAssertEqual(try XCTUnwrap(shadowEvals[1]["speculative_lead_ms"] as? Double), 280.0, accuracy: 0.5)
+    }
+
+    func testStaleCommittedItemIDPartialNeverContaminatesNextUtteranceShadowState() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("skydive-ttft1-stale-id-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let envCfg = EnvConfig(values: [
+            "SKYDIVE_TELEMETRY": "1",
+            "SKYDIVE_TELEMETRY_DIR": tmpDir.path,
+            "AZURE_OPENAI_ENDPOINT": "https://res.cognitiveservices.azure.com"
+        ])
+        let telemetry = TelemetryLogger(config: envCfg, directory: tmpDir, enabledOverride: true)
+        let clock = SteppedMockClock(start: 300.0)
+        let predictor = SteppedSequencePredictor(responses: [0.95, 0.96], inferenceMs: 5.0)
+
+        let client = AzureTranscriptionClient(
+            config: envCfg,
+            configuration: AzureTranscriptionConfiguration(
+                model: .maiTranscribe2Streaming,
+                turnDetectionMode: .clientEnergyVAD,
+                vadConfiguration: .default
+            ),
+            outboundSenderOverride: { _ in },
+            turnPredictor: predictor,
+            useDefaultTurnPredictor: false,
+            speechDetector: nil,
+            useDefaultSpeechDetector: false,
+            telemetry: telemetry,
+            nowProvider: { clock.now }
+        )
+
+        try await client.connect()
+        await client.handleServerEventJSON(#"{"type":"session.created"}"#)
+        await client.handleServerEventJSON(#"{"type":"session.updated"}"#)
+
+        let speech40 = makeSinePCM16(durationMs: 40, targetRMS: 0.06)
+        let floor40 = makeSinePCM16(durationMs: 40, targetRMS: 0.002)
+
+        // Utterance 1 commits as item_1
+        for _ in 0..<4 {
+            clock.advance(ms: 40)
+            await client.appendAudioPCM16(speech40)
+        }
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.intermediate","item_id":"item_1","transcript":"first turn"}"#)
+        for _ in 0..<6 {
+            clock.advance(ms: 40)
+            await client.appendAudioPCM16(floor40)
+        }
+        await client.handleServerEventJSON(#"{"type":"input_audio_buffer.committed","item_id":"item_1"}"#)
+
+        // Utterance 2 starts speaking; receives its own intermediate + delta AND stale late intermediate/delta carrying item_1!
+        for _ in 0..<4 {
+            clock.advance(ms: 40)
+            await client.appendAudioPCM16(speech40)
+        }
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.intermediate","item_id":"item_2","transcript":"open"}"#)
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.delta","item_id":"item_2","delta":" safari"}"#)
+        // Late stale partials for committed item_1 must NOT pollute Utterance 2's activeShadow!
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.intermediate","item_id":"item_1","transcript":"stale first turn override"}"#)
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.delta","item_id":"item_1","delta":" corrupted"}"#)
+
+        for _ in 0..<6 {
+            clock.advance(ms: 40)
+            await client.appendAudioPCM16(floor40)
+        }
+        await client.handleServerEventJSON(#"{"type":"input_audio_buffer.committed","item_id":"item_2"}"#)
+
+        clock.advance(ms: 150)
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"item_1","transcript":"First turn."}"#)
+        clock.advance(ms: 50)
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"item_2","transcript":"Open Safari."}"#)
+
+        let records = try readTelemetryRecords(in: tmpDir)
+        let shadowEvals = records.filter { ($0["name"] as? String) == "voice.partial_shadow_eval" }
+        XCTAssertEqual(shadowEvals.count, 2)
+        // Utterance 2 preserved intermediate("open") + delta(" safari") and ignored stale item_1 events!
+        XCTAssertEqual(shadowEvals[1]["had_stable_partial"] as? Bool, true)
+        XCTAssertEqual(shadowEvals[1]["stable_partial_revised"] as? Bool, false)
+        XCTAssertEqual(shadowEvals[1]["exact_match"] as? Bool, true)
+        XCTAssertEqual(shadowEvals[1]["prefix_match"] as? Bool, true)
+    }
+
+    func testServerVADOverlappingCompletedDoesNotClearActiveSpeechOrTriggerDormancy() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("skydive-ttft1-servervad-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let envCfg = EnvConfig(values: [
+            "SKYDIVE_TELEMETRY": "1",
+            "SKYDIVE_TELEMETRY_DIR": tmpDir.path,
+            "AZURE_OPENAI_ENDPOINT": "https://res.cognitiveservices.azure.com"
+        ])
+        let telemetry = TelemetryLogger(config: envCfg, directory: tmpDir, enabledOverride: true)
+        let clock = SteppedMockClock(start: 400.0)
+
+        let client = AzureTranscriptionClient(
+            config: envCfg,
+            configuration: AzureTranscriptionConfiguration(
+                model: .azureSpeechStreaming,
+                turnDetectionMode: .serverVAD(type: "azure_semantic_vad", silenceDurationMs: 200),
+                idleDormancySeconds: 0.12
+            ),
+            outboundSenderOverride: { _ in },
+            turnPredictor: nil,
+            useDefaultTurnPredictor: false,
+            speechDetector: nil,
+            useDefaultSpeechDetector: false,
+            telemetry: telemetry,
+            nowProvider: { clock.now }
+        )
+
+        try await client.connect()
+        await client.handleServerEventJSON(#"{"type":"session.created"}"#)
+        await client.handleServerEventJSON(#"{"type":"session.updated"}"#)
+
+        // U1 speaks and stops
+        await client.handleServerEventJSON(#"{"type":"input_audio_buffer.speech_started"}"#)
+        clock.advance(ms: 100)
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.intermediate","transcript":"hello"}"#)
+        clock.advance(ms: 200)
+        await client.handleServerEventJSON(#"{"type":"input_audio_buffer.speech_stopped"}"#)
+        await client.handleServerEventJSON(#"{"type":"input_audio_buffer.committed","item_id":"srv_1"}"#)
+
+        // U2 begins speaking BEFORE U1's completed transcript arrives
+        clock.advance(ms: 40)
+        await client.handleServerEventJSON(#"{"type":"input_audio_buffer.speech_started"}"#)
+
+        // U1's completed arrives mid-U2: must NOT clear serverVADSpeechActive or arm idle dormancy!
+        clock.advance(ms: 40)
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"srv_1","transcript":"Hello."}"#)
+
+        // Wait longer than idleDormancySeconds (120 ms) while U2 is still active -> must remain .ready!
+        try await Task.sleep(nanoseconds: 180_000_000)
+        let stateDuringU2 = await client.currentHandshakeState()
+        XCTAssertEqual(stateDuringU2, .ready, "Overlapping U1 completed must not clear serverVADSpeechActive or enter dormancy during U2")
+
+        // U2 partial arrives AFTER U1 completed -> must still be tracked into U2's activeShadow!
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.intermediate","transcript":"open safari"}"#)
+        clock.advance(ms: 200)
+        await client.handleServerEventJSON(#"{"type":"input_audio_buffer.speech_stopped"}"#)
+        await client.handleServerEventJSON(#"{"type":"input_audio_buffer.committed","item_id":"srv_2"}"#)
+        clock.advance(ms: 160)
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"srv_2","transcript":"Open Safari."}"#)
+
+        let records = try readTelemetryRecords(in: tmpDir)
+        let shadowEvals = records.filter { ($0["name"] as? String) == "voice.partial_shadow_eval" }
+        XCTAssertEqual(shadowEvals.count, 2)
+        XCTAssertEqual(shadowEvals[1]["had_stable_partial"] as? Bool, true)
+        XCTAssertEqual(shadowEvals[1]["exact_match"] as? Bool, true)
+        XCTAssertEqual(try XCTUnwrap(shadowEvals[1]["commit_to_final_ms"] as? Double), 160.0, accuracy: 0.5)
+    }
+
+    func testLockedStablePartialRevisedBeforeCommitPreservesFirstSnapshotAndFlagsStablePartialRevised() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("skydive-ttft1-revised-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let envCfg = EnvConfig(values: [
+            "SKYDIVE_TELEMETRY": "1",
+            "SKYDIVE_TELEMETRY_DIR": tmpDir.path,
+            "AZURE_OPENAI_ENDPOINT": "https://res.cognitiveservices.azure.com"
+        ])
+        let telemetry = TelemetryLogger(config: envCfg, directory: tmpDir, enabledOverride: true)
+        let clock = SteppedMockClock(start: 500.0)
+        let predictor = SteppedSequencePredictor(responses: [0.95], inferenceMs: 6.0)
+
+        let client = AzureTranscriptionClient(
+            config: envCfg,
+            configuration: AzureTranscriptionConfiguration(
+                model: .maiTranscribe2Streaming,
+                turnDetectionMode: .clientEnergyVAD,
+                vadConfiguration: .default
+            ),
+            outboundSenderOverride: { _ in },
+            turnPredictor: predictor,
+            useDefaultTurnPredictor: false,
+            speechDetector: nil,
+            useDefaultSpeechDetector: false,
+            telemetry: telemetry,
+            nowProvider: { clock.now }
+        )
+
+        try await client.connect()
+        await client.handleServerEventJSON(#"{"type":"session.created"}"#)
+        await client.handleServerEventJSON(#"{"type":"session.updated"}"#)
+
+        let speech40 = makeSinePCM16(durationMs: 40, targetRMS: 0.06)
+        let floor40 = makeSinePCM16(durationMs: 40, targetRMS: 0.002)
+
+        for _ in 0..<4 {
+            clock.advance(ms: 40)
+            await client.appendAudioPCM16(speech40)
+        }
+        // Last voiced at t = 500.160. Partial "open chrome" arrives at t = 500.160.
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.intermediate","transcript":"open chrome"}"#)
+
+        // 4 x 40 ms = 160 ms silence -> locks firstStablePartialAt = 500.320, stablePartialText = "open chrome"!
+        for _ in 0..<4 {
+            clock.advance(ms: 40)
+            await client.appendAudioPCM16(floor40)
+        }
+
+        // At 200 ms silence (still before 240 ms early commit), ASR revises partial to "open safari"!
+        clock.advance(ms: 40)
+        await client.appendAudioPCM16(floor40)
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.intermediate","transcript":"open safari"}"#)
+
+        // 6th silence frame (240 ms, t = 500.400) -> early commit!
+        clock.advance(ms: 40)
+        await client.appendAudioPCM16(floor40)
+        await client.handleServerEventJSON(#"{"type":"input_audio_buffer.committed","item_id":"item_rev"}"#)
+
+        // Final "Open Safari." arrives at t = 500.620.
+        clock.advance(ms: 220)
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"item_rev","transcript":"Open Safari."}"#)
+
+        let records = try readTelemetryRecords(in: tmpDir)
+        let shadowEvals = records.filter { ($0["name"] as? String) == "voice.partial_shadow_eval" }
+        XCTAssertEqual(shadowEvals.count, 1)
+        // Must preserve locked snapshot ("open chrome" at 500.320) -> zero survivor bias!
+        XCTAssertEqual(shadowEvals[0]["had_stable_partial"] as? Bool, true)
+        XCTAssertEqual(shadowEvals[0]["stable_partial_revised"] as? Bool, true)
+        XCTAssertEqual(shadowEvals[0]["exact_match"] as? Bool, false, "Must evaluate against locked first stable partial ('open chrome'), not post-revision text")
+        XCTAssertEqual(try XCTUnwrap(shadowEvals[0]["commit_to_final_ms"] as? Double), 220.0, accuracy: 0.5)
+        XCTAssertEqual(try XCTUnwrap(shadowEvals[0]["speculative_lead_ms"] as? Double), 300.0, accuracy: 0.5)
+    }
+
+    func testFailedEventWithUnboundItemIDPreservesPendingCommitQueueAlignment() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("skydive-ttft1-failed-fifo-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let envCfg = EnvConfig(values: [
+            "SKYDIVE_TELEMETRY": "1",
+            "SKYDIVE_TELEMETRY_DIR": tmpDir.path,
+            "AZURE_OPENAI_ENDPOINT": "https://res.cognitiveservices.azure.com"
+        ])
+        let telemetry = TelemetryLogger(config: envCfg, directory: tmpDir, enabledOverride: true)
+        let clock = SteppedMockClock(start: 600.0)
+        let predictor = SteppedSequencePredictor(responses: [0.95, 0.96], inferenceMs: 5.0)
+
+        let client = AzureTranscriptionClient(
+            config: envCfg,
+            configuration: AzureTranscriptionConfiguration(
+                model: .maiTranscribe2Streaming,
+                turnDetectionMode: .clientEnergyVAD,
+                vadConfiguration: .default
+            ),
+            outboundSenderOverride: { _ in },
+            turnPredictor: predictor,
+            useDefaultTurnPredictor: false,
+            speechDetector: nil,
+            useDefaultSpeechDetector: false,
+            telemetry: telemetry,
+            nowProvider: { clock.now }
+        )
+
+        try await client.connect()
+        await client.handleServerEventJSON(#"{"type":"session.created"}"#)
+        await client.handleServerEventJSON(#"{"type":"session.updated"}"#)
+
+        let speech40 = makeSinePCM16(durationMs: 40, targetRMS: 0.06)
+        let floor40 = makeSinePCM16(durationMs: 40, targetRMS: 0.002)
+
+        // Turn 1 commits, then fails with an unbound item_id (no prior input_audio_buffer.committed)
+        for _ in 0..<4 {
+            clock.advance(ms: 40)
+            await client.appendAudioPCM16(speech40)
+        }
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.intermediate","transcript":"wrong turn"}"#)
+        for _ in 0..<6 {
+            clock.advance(ms: 40)
+            await client.appendAudioPCM16(floor40)
+        }
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.failed","item_id":"item_unbound_fail","error":{"code":"transcription_failed","message":"Failed"}}"#)
+
+        // Turn 2 commits normally and must bind to its OWN shadow snapshot (NOT Turn 1's)!
+        clock.advance(ms: 200)
+        for _ in 0..<4 {
+            clock.advance(ms: 40)
+            await client.appendAudioPCM16(speech40)
+        }
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.intermediate","transcript":"C++ -5"}"#)
+        for _ in 0..<6 {
+            clock.advance(ms: 40)
+            await client.appendAudioPCM16(floor40)
+        }
+        await client.handleServerEventJSON(#"{"type":"input_audio_buffer.committed","item_id":"item_good_2"}"#)
+        clock.advance(ms: 190)
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"item_good_2","transcript":"C++ -5."}"#)
+
+        let records = try readTelemetryRecords(in: tmpDir)
+        let shadowEvals = records.filter { ($0["name"] as? String) == "voice.partial_shadow_eval" }
+        XCTAssertEqual(shadowEvals.count, 1)
+        XCTAssertEqual(shadowEvals[0]["had_stable_partial"] as? Bool, true)
+        XCTAssertEqual(shadowEvals[0]["exact_match"] as? Bool, true)
+        XCTAssertEqual(try XCTUnwrap(shadowEvals[0]["commit_to_final_ms"] as? Double), 190.0, accuracy: 0.5)
     }
 }

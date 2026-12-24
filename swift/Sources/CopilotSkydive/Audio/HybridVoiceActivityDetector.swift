@@ -747,57 +747,65 @@ public final class HybridVoiceActivityDetector: @unchecked Sendable {
                         let probeTrailingSilenceMs = _trailingSilenceMs
                         let isEarlySteppedZone = configuration.hasEarlySteppedProbe
                             && (probeTrailingSilenceMs + epsilon < Double(configuration.smartTurnProbeSilenceMs))
-                        let effectiveThreshold = isEarlySteppedZone
-                            ? configuration.effectiveEarlySmartTurnThreshold
-                            : configuration.smartTurnThreshold
-                        let turnAudio = turnAudioBuffer.snapshot()
-                        if let prediction = predictor.predictEndOfTurnWithTiming(pcm24kMono: turnAudio) {
-                            if prediction.probability >= effectiveThreshold {
-                                finalizeEndingUtterance(endpointLatency: probeTrailingSilenceMs + prediction.inferenceMs)
-                                smartTurnProbe = SmartTurnProbeResult(
-                                    probability: prediction.probability,
-                                    inferenceMs: prediction.inferenceMs,
-                                    trailingSilenceMs: probeTrailingSilenceMs,
-                                    decision: shouldCommit ? "commit" : "far_field_rejected",
-                                    earlySteppedCommit: isEarlySteppedZone && shouldCommit
-                                )
-                            } else {
-                                smartTurnProbe = SmartTurnProbeResult(
-                                    probability: prediction.probability,
-                                    inferenceMs: prediction.inferenceMs,
-                                    trailingSilenceMs: probeTrailingSilenceMs,
-                                    decision: "hold",
-                                    earlySteppedCommit: false
-                                )
-                                let recheckTarget = probeTrailingSilenceMs + Double(configuration.smartTurnRecheckIntervalMs)
-                                nextSmartTurnProbeSilenceMs = isEarlySteppedZone
-                                    ? min(recheckTarget, Double(configuration.smartTurnProbeSilenceMs))
-                                    : recheckTarget
-                            }
+                        let passesNearFieldFloor = configuration.minUtterancePeakRMS <= 0.0
+                            || utterancePeakRMS >= configuration.minUtterancePeakRMS
+                        if isEarlySteppedZone && !passesNearFieldFloor {
+                            // Never early-commit or early-clear weak audio in the 220ms..<standard window;
+                            // defer to the standard Smart-Turn probe so a quiet start can continue louder.
+                            nextSmartTurnProbeSilenceMs = Double(configuration.smartTurnProbeSilenceMs)
                         } else {
-                            let hitFallbackSilence = !isEarlySteppedZone
-                                && (probeTrailingSilenceMs + epsilon >= Double(configuration.silenceDurationMs))
-                            if hitFallbackSilence {
-                                finalizeEndingUtterance(endpointLatency: probeTrailingSilenceMs)
-                                smartTurnProbe = SmartTurnProbeResult(
-                                    probability: nil,
-                                    inferenceMs: 0.0,
-                                    trailingSilenceMs: probeTrailingSilenceMs,
-                                    decision: shouldCommit ? "fallback_commit" : "far_field_rejected",
-                                    earlySteppedCommit: false
-                                )
+                            let effectiveThreshold = isEarlySteppedZone
+                                ? configuration.effectiveEarlySmartTurnThreshold
+                                : configuration.smartTurnThreshold
+                            let turnAudio = turnAudioBuffer.snapshot()
+                            if let prediction = predictor.predictEndOfTurnWithTiming(pcm24kMono: turnAudio) {
+                                if prediction.probability >= effectiveThreshold {
+                                    finalizeEndingUtterance(endpointLatency: probeTrailingSilenceMs + prediction.inferenceMs)
+                                    smartTurnProbe = SmartTurnProbeResult(
+                                        probability: prediction.probability,
+                                        inferenceMs: prediction.inferenceMs,
+                                        trailingSilenceMs: probeTrailingSilenceMs,
+                                        decision: shouldCommit ? "commit" : "far_field_rejected",
+                                        earlySteppedCommit: isEarlySteppedZone && shouldCommit
+                                    )
+                                } else {
+                                    smartTurnProbe = SmartTurnProbeResult(
+                                        probability: prediction.probability,
+                                        inferenceMs: prediction.inferenceMs,
+                                        trailingSilenceMs: probeTrailingSilenceMs,
+                                        decision: "hold",
+                                        earlySteppedCommit: false
+                                    )
+                                    let recheckTarget = probeTrailingSilenceMs + Double(configuration.smartTurnRecheckIntervalMs)
+                                    nextSmartTurnProbeSilenceMs = isEarlySteppedZone
+                                        ? min(recheckTarget, Double(configuration.smartTurnProbeSilenceMs))
+                                        : recheckTarget
+                                }
                             } else {
-                                smartTurnProbe = SmartTurnProbeResult(
-                                    probability: nil,
-                                    inferenceMs: 0.0,
-                                    trailingSilenceMs: probeTrailingSilenceMs,
-                                    decision: "fallback_hold",
-                                    earlySteppedCommit: false
-                                )
-                                let recheckTarget = probeTrailingSilenceMs + Double(configuration.smartTurnRecheckIntervalMs)
-                                nextSmartTurnProbeSilenceMs = isEarlySteppedZone
-                                    ? min(recheckTarget, Double(configuration.smartTurnProbeSilenceMs))
-                                    : recheckTarget
+                                let hitFallbackSilence = !isEarlySteppedZone
+                                    && (probeTrailingSilenceMs + epsilon >= Double(configuration.silenceDurationMs))
+                                if hitFallbackSilence {
+                                    finalizeEndingUtterance(endpointLatency: probeTrailingSilenceMs)
+                                    smartTurnProbe = SmartTurnProbeResult(
+                                        probability: nil,
+                                        inferenceMs: 0.0,
+                                        trailingSilenceMs: probeTrailingSilenceMs,
+                                        decision: shouldCommit ? "fallback_commit" : "far_field_rejected",
+                                        earlySteppedCommit: false
+                                    )
+                                } else {
+                                    smartTurnProbe = SmartTurnProbeResult(
+                                        probability: nil,
+                                        inferenceMs: 0.0,
+                                        trailingSilenceMs: probeTrailingSilenceMs,
+                                        decision: "fallback_hold",
+                                        earlySteppedCommit: false
+                                    )
+                                    let recheckTarget = probeTrailingSilenceMs + Double(configuration.smartTurnRecheckIntervalMs)
+                                    nextSmartTurnProbeSilenceMs = isEarlySteppedZone
+                                        ? min(recheckTarget, Double(configuration.smartTurnProbeSilenceMs))
+                                        : recheckTarget
+                                }
                             }
                         }
                     }
