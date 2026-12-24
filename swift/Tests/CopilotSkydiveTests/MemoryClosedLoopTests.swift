@@ -1002,12 +1002,36 @@ final class MemoryClosedLoopTests: XCTestCase {
         XCTAssertFalse(remainingAfterExact.contains("Arc"))
         XCTAssertTrue(remainingAfterExact.contains("Git"))
 
-        // Conservative >= 50% coverage substring match (>= 8 chars both sides) still works.
+        // Conservative >= 50% coverage substring match (>= 8 chars both sides) still works when candidate is unique.
         let removedConservative = try await store.removeEntries(
             matching: ["Microsoft Teams: mute mic before joining"],
             in: .memory
         )
         XCTAssertEqual(removedConservative, ["Microsoft Teams: mute mic before joining daily standup"])
+
+        // Exact match takes priority without also deleting longer entries containing the exact query.
+        _ = try await store.upsertEntries(
+            ["Project Alpha", "Project Alpha Beta"],
+            in: .memory
+        )
+        let removedProjectExact = try await store.removeEntries(matching: ["Project Alpha"], in: .memory)
+        XCTAssertEqual(removedProjectExact, ["Project Alpha"])
+        let remainingAfterProjectExact = await store.readEntries(from: .memory)
+        XCTAssertTrue(
+            remainingAfterProjectExact.contains("Project Alpha Beta"),
+            "Exact match on 'Project Alpha' must not also remove 'Project Alpha Beta'"
+        )
+
+        // Ambiguous substring fallback matching multiple candidates must delete neither.
+        _ = try await store.upsertEntries(["Project Alpha Gamma"], in: .memory)
+        let removedAmbiguous = try await store.removeEntries(matching: ["Project Alpha"], in: .memory)
+        XCTAssertTrue(
+            removedAmbiguous.isEmpty,
+            "Ambiguous substring query matching multiple entries must delete none"
+        )
+        let remainingAfterAmbiguous = await store.readEntries(from: .memory)
+        XCTAssertTrue(remainingAfterAmbiguous.contains("Project Alpha Beta"))
+        XCTAssertTrue(remainingAfterAmbiguous.contains("Project Alpha Gamma"))
     }
 
     func testSanitizeCandidateFixesFalsePositivesAndBlocksJWTNaturalPasswordsURLTokensAndAtCoords() async throws {
@@ -1196,5 +1220,29 @@ final class MemoryClosedLoopTests: XCTestCase {
         let spawnedTask = disabledSession.scheduleMemoryConsolidationIfNeeded(isSessionEnding: true)
         XCTAssertNil(spawnedTask)
         XCTAssertEqual(disabledSession.unconsolidatedTrajectories.count, 1)
+
+        // Verify onMemoryCleared cancels in-flight pendingVFSPatchTasks so inline patches cannot resurrect cleared memory.
+        let patchClearSession = DesktopSession(
+            state: state,
+            realtime: ScriptedMemoryTransport(),
+            telemetry: TelemetryLogger(enabledOverride: false),
+            vfsMemory: store,
+            memoryConsolidator: disabledConsolidator
+        )
+        let clearController = NotesWindowController(state: state, vfsMemory: store)
+        let pendingPatch = """
+        *** Begin Patch
+        *** Add File: memory.md
+        +- In-flight patch that must not resurrect after Clear All
+        *** End Patch
+        """
+        let patchTask = patchClearSession.applyVFSPatchBlockForTesting(pendingPatch)
+        await clearController.clearAllMemory()
+        await patchTask.value
+        let diskAfterPatchCancel = await store.readEntries(from: .memory)
+        XCTAssertTrue(
+            diskAfterPatchCancel.isEmpty,
+            "Clear All must cancel in-flight pendingVFSPatchTasks so deleted memory is never resurrected"
+        )
     }
 }

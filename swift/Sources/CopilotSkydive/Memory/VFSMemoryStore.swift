@@ -314,7 +314,8 @@ public actor VFSMemoryStore {
     }
 
     /// Removes entries matching normalized keys (exact match first; conservative substring fallback
-    /// only when both strings have length >= 8 and the shorter covers at least 50% of the longer).
+    /// only when exact match does not hit, both strings have length >= 8, the shorter covers at least 50%
+    /// of the longer, and the query matches a single unique candidate).
     /// Returns the actually removed entry texts.
     @discardableResult
     public func removeEntries(matching queries: [String], in file: VFSVirtualFile) throws -> [String] {
@@ -327,27 +328,37 @@ public actor VFSMemoryStore {
         let entries = Self.parseEntries(from: existingRaw)
         guard !entries.isEmpty else { return [] }
 
-        var remaining: [String] = []
-        var removed: [String] = []
-        for entry in entries {
-            let key = Self.normalizedComparisonKey(entry)
-            let matched = normalizedQueries.contains { query in
-                if key == query {
-                    return true
-                }
-                guard query.count >= 8, key.count >= 8 else { return false }
-                guard key.contains(query) || query.contains(key) else { return false }
+        let entryKeys = entries.map(Self.normalizedComparisonKey)
+        var indicesToRemove = Set<Int>()
+        for query in normalizedQueries {
+            let exactIndices = entryKeys.indices.filter { entryKeys[$0] == query }
+            if !exactIndices.isEmpty {
+                indicesToRemove.formUnion(exactIndices)
+                continue
+            }
+            guard query.count >= 8 else { continue }
+            let fallbackIndices = entryKeys.indices.filter { idx in
+                let key = entryKeys[idx]
+                guard key.count >= 8, key.contains(query) || query.contains(key) else { return false }
                 let shorter = min(query.count, key.count)
                 let longer = max(query.count, key.count)
                 return shorter * 2 >= longer
             }
-            if matched {
+            if fallbackIndices.count == 1, let uniqueIdx = fallbackIndices.first {
+                indicesToRemove.insert(uniqueIdx)
+            }
+        }
+        guard !indicesToRemove.isEmpty else { return [] }
+
+        var remaining: [String] = []
+        var removed: [String] = []
+        for (idx, entry) in entries.enumerated() {
+            if indicesToRemove.contains(idx) {
                 removed.append(entry)
             } else {
                 remaining.append(entry)
             }
         }
-        guard !removed.isEmpty else { return [] }
         let formatted = Self.formatEntries(remaining, preservingHeadingsFrom: existingRaw)
         try write(file, content: formatted)
         return removed

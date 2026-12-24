@@ -225,6 +225,7 @@ public enum ApplyPatchProcessor {
         var memoryNotices: [String] = []
 
         for op in ops {
+            try Task.checkCancellation()
             switch op {
             case .add(let path, let content):
                 if let vfsFile = longTermMemoryFile(path) {

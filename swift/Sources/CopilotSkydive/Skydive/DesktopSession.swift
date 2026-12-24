@@ -605,7 +605,12 @@ public final class DesktopSession {
             self?.queueMemoryUpdateNotices(notices)
         }
         state.onMemoryCleared = { [weak self] in
-            self?.cancelMemoryConsolidation(clearBufferedTrajectories: true)
+            guard let self else { return }
+            self.cancelMemoryConsolidation(clearBufferedTrajectories: true)
+            for task in self.pendingVFSPatchTasks.values {
+                task.cancel()
+            }
+            self.pendingVFSPatchTasks.removeAll()
         }
     }
 
@@ -1587,9 +1592,10 @@ public final class DesktopSession {
             defer {
                 self?.pendingVFSPatchTasks.removeValue(forKey: patchTaskID)
             }
+            guard !Task.isCancelled else { return }
             do {
                 let summary = try await ApplyPatchProcessor.apply(patchText, to: store)
-                guard let self else { return }
+                guard let self, !Task.isCancelled else { return }
                 if !summary.memoryNotices.isEmpty {
                     self.queueMemoryUpdateNotices(summary.memoryNotices)
                 }
@@ -1601,6 +1607,8 @@ public final class DesktopSession {
                 }
                 self.replyState.patchSummaries.append(summary.description)
                 self.replyState.confirmedSummaries.append(summary.description)
+            } catch is CancellationError {
+                return
             } catch {
                 guard let self else { return }
                 let msg = error.localizedDescription
