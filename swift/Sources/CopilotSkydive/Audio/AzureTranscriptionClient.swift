@@ -116,6 +116,7 @@ public enum AzureTranscriptionEvent: Sendable, Equatable {
     case speechStopped(endpointLatencyMs: Double? = nil, metrics: SpeechUtteranceMetrics? = nil)
     case intermediateHypothesis(String, itemID: String? = nil)
     case delta(String, itemID: String? = nil)
+    case stablePartial(String, itemID: String? = nil, metrics: SpeechUtteranceMetrics? = nil)
     case completed(itemID: String, transcript: String, metrics: SpeechUtteranceMetrics? = nil)
     case error(code: String?, message: String, itemID: String? = nil)
 }
@@ -471,6 +472,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
     private struct ActiveUtteranceShadowState: Sendable {
         var lastVoicedFrameAt: TimeInterval?
         var latestPartialText: String?
+        var latestItemID: String?
         var lastPartialNormalized: String?
         var lastPartialChangedAt: TimeInterval?
         var firstStablePartialAt: TimeInterval?
@@ -486,6 +488,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         mutating func reset() {
             lastVoicedFrameAt = nil
             latestPartialText = nil
+            latestItemID = nil
             lastPartialNormalized = nil
             lastPartialChangedAt = nil
             firstStablePartialAt = nil
@@ -509,23 +512,42 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
             return max(0.0, (now - voicedAt) * 1000.0)
         }
 
-        mutating func recordIntermediate(_ text: String, at now: TimeInterval, trailingSilenceMs: Double) {
+        @discardableResult
+        mutating func recordIntermediate(
+            _ text: String,
+            itemID: String? = nil,
+            at now: TimeInterval,
+            trailingSilenceMs: Double
+        ) -> String? {
+            if let itemID, !itemID.isEmpty {
+                latestItemID = itemID
+            }
             let combined = partialBuffer.applyIntermediate(text)
-            applyPartialText(combined, at: now, trailingSilenceMs: trailingSilenceMs)
+            return applyPartialText(combined, at: now, trailingSilenceMs: trailingSilenceMs)
         }
 
-        mutating func recordDelta(_ delta: String, at now: TimeInterval, trailingSilenceMs: Double) {
+        @discardableResult
+        mutating func recordDelta(
+            _ delta: String,
+            itemID: String? = nil,
+            at now: TimeInterval,
+            trailingSilenceMs: Double
+        ) -> String? {
+            if let itemID, !itemID.isEmpty {
+                latestItemID = itemID
+            }
             let combined = partialBuffer.applyDelta(delta)
-            applyPartialText(combined, at: now, trailingSilenceMs: trailingSilenceMs)
+            return applyPartialText(combined, at: now, trailingSilenceMs: trailingSilenceMs)
         }
 
-        mutating func checkPartialStability(now: TimeInterval, trailingSilenceMs: Double) {
+        @discardableResult
+        mutating func checkPartialStability(now: TimeInterval, trailingSilenceMs: Double) -> String? {
             guard firstStablePartialAt == nil,
                   let partial = latestPartialText,
                   let normalized = lastPartialNormalized,
                   !normalized.isEmpty,
                   let changedAt = lastPartialChangedAt else {
-                return
+                return nil
             }
             let epsilonMs = 1e-6
             let minDurationMs = PartialASRShadowEvaluator.stablePartialMinDurationMs
@@ -535,7 +557,9 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                 stablePartialText = partial
                 stablePartialNormalized = normalized
                 stablePartialRevised = false
+                return partial
             }
+            return nil
         }
 
         mutating func makePreCommitSnapshotAndReset() -> PartialASRShadowSnapshot {
@@ -551,7 +575,11 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
             return snapshot
         }
 
-        private mutating func applyPartialText(_ text: String, at now: TimeInterval, trailingSilenceMs: Double) {
+        private mutating func applyPartialText(
+            _ text: String,
+            at now: TimeInterval,
+            trailingSilenceMs: Double
+        ) -> String? {
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
             let normalized = PartialASRShadowEvaluator.normalize(trimmed)
             guard !normalized.isEmpty else {
@@ -561,7 +589,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                 if firstStablePartialAt != nil {
                     stablePartialRevised = true
                 }
-                return
+                return nil
             }
             latestPartialText = trimmed
             if normalized != lastPartialNormalized {
@@ -574,8 +602,9 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                         stablePartialRevised = true
                     }
                 }
+                return nil
             } else {
-                checkPartialStability(now: now, trailingSilenceMs: trailingSilenceMs)
+                return checkPartialStability(now: now, trailingSilenceMs: trailingSilenceMs)
             }
         }
     }
@@ -1334,15 +1363,20 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                 let rawItemID = (json["item_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
                 let itemID = (rawItemID?.isEmpty == false) ? rawItemID : nil
                 if !shouldDropStalePartialEvent(itemID: itemID) {
+                    var newlyStabilizedPartial: String? = nil
                     if isShadowTrackingActive && !isStaleCommittedItemID(itemID) {
                         let now = nowProvider()
-                        activeShadow.recordIntermediate(
+                        newlyStabilizedPartial = activeShadow.recordIntermediate(
                             intermediateText,
+                            itemID: itemID,
                             at: now,
                             trailingSilenceMs: currentTrailingSilenceMsForShadow(at: now)
                         )
                     }
                     eventHandler?(.intermediateHypothesis(intermediateText, itemID: itemID))
+                    if let stableText = newlyStabilizedPartial {
+                        emitStablePartialIfQualified(stableText, itemID: itemID ?? activeShadow.latestItemID)
+                    }
                 }
             }
 
@@ -1353,15 +1387,20 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                 let rawItemID = (json["item_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
                 let itemID = (rawItemID?.isEmpty == false) ? rawItemID : nil
                 if !shouldDropStalePartialEvent(itemID: itemID) {
+                    var newlyStabilizedPartial: String? = nil
                     if isShadowTrackingActive && !isStaleCommittedItemID(itemID) {
                         let now = nowProvider()
-                        activeShadow.recordDelta(
+                        newlyStabilizedPartial = activeShadow.recordDelta(
                             deltaText,
+                            itemID: itemID,
                             at: now,
                             trailingSilenceMs: currentTrailingSilenceMsForShadow(at: now)
                         )
                     }
                     eventHandler?(.delta(deltaText, itemID: itemID))
+                    if let stableText = newlyStabilizedPartial {
+                        emitStablePartialIfQualified(stableText, itemID: itemID ?? activeShadow.latestItemID)
+                    }
                 }
             }
 
@@ -1374,19 +1413,22 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
             if turnContext == nil && !vad.isSpeaking && !serverVADSpeechActive {
                 activeShadow.reset()
             }
-            if let rawTranscript = json["transcript"] as? String {
-                let trimmed = rawTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty {
-                    if let snapshot = turnContext?.shadowSnapshot {
-                        let shadowEval = PartialASRShadowEvaluator.evaluate(
-                            snapshot: snapshot,
-                            finalTranscript: trimmed,
-                            finalReceivedAt: completedAt
-                        )
-                        logPartialShadowEval(shadowEval)
-                    }
-                    eventHandler?(.completed(itemID: itemID, transcript: trimmed, metrics: turnContext?.metrics))
+            let rawTranscript = (json["transcript"] as? String) ?? ""
+            let trimmed = rawTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                if let snapshot = turnContext?.shadowSnapshot {
+                    let shadowEval = PartialASRShadowEvaluator.evaluate(
+                        snapshot: snapshot,
+                        finalTranscript: trimmed,
+                        finalReceivedAt: completedAt
+                    )
+                    logPartialShadowEval(shadowEval)
                 }
+                eventHandler?(.completed(itemID: itemID, transcript: trimmed, metrics: turnContext?.metrics))
+            } else {
+                // Emit an explicit empty `.completed` signal so downstream transports & DesktopSession
+                // reliably clear `.transcribing` / "转写中…" HUD and discard any pending speculation.
+                eventHandler?(.completed(itemID: itemID, transcript: "", metrics: turnContext?.metrics))
             }
             if handshakeState == .ready && !vad.isSpeaking && !serverVADSpeechActive {
                 resetIdleDormancyTimer()
@@ -1829,7 +1871,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         switch configuration.turnDetectionMode {
         case .clientEnergyVAD:
             let decision = vad.process(pcmData)
-            updateShadowStateForClientVADDecision(decision, at: now)
+            updateShadowStateForClientVADDecision(decision, at: now, notifyStablePartial: true)
             let preCommitSnapshot: PartialASRShadowSnapshot?
             if decision.shouldCommit {
                 preCommitSnapshot = activeShadow.makePreCommitSnapshotAndReset()
@@ -1881,7 +1923,12 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                 resetIdleDormancyTimer()
             } else {
                 if serverVADSpeechActive {
-                    activeShadow.checkPartialStability(now: now, trailingSilenceMs: activeShadow.wallSilenceMs(at: now))
+                    if let stableText = activeShadow.checkPartialStability(
+                        now: now,
+                        trailingSilenceMs: activeShadow.wallSilenceMs(at: now)
+                    ) {
+                        emitStablePartialIfQualified(stableText, itemID: activeShadow.latestItemID)
+                    }
                 } else if idleDormancyTask == nil {
                     scheduleIdleDormancyTimerIfNeeded()
                 }
@@ -1892,12 +1939,34 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
             if HybridVoiceActivityDetector.computeEnergy(pcm16Data: pcmData).rms >= vad.configuration.effectiveStartRMS {
                 activeShadow.recordVoicedFrame(at: now)
             } else if activeShadow.lastVoicedFrameAt != nil {
-                activeShadow.checkPartialStability(now: now, trailingSilenceMs: activeShadow.wallSilenceMs(at: now))
+                if let stableText = activeShadow.checkPartialStability(
+                    now: now,
+                    trailingSilenceMs: activeShadow.wallSilenceMs(at: now)
+                ) {
+                    emitStablePartialIfQualified(stableText, itemID: activeShadow.latestItemID)
+                }
             }
             if idleDormancyTask == nil {
                 scheduleIdleDormancyTimerIfNeeded()
             }
             await sendAudioAppend(pcmData)
+        }
+    }
+
+    private func emitStablePartialIfQualified(_ text: String, itemID: String?) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if configuration.turnDetectionMode == .clientEnergyVAD {
+            guard let metrics = vad.currentUtteranceMetrics else { return }
+            let minSpeechMs = Double(vad.configuration.minSpeechMs)
+            guard metrics.speechDurationMs + 1e-6 >= minSpeechMs else { return }
+            let minPeakRMS = vad.configuration.minUtterancePeakRMS
+            if minPeakRMS > 0.0 && metrics.peakRMS < minPeakRMS {
+                return
+            }
+            eventHandler?(.stablePartial(trimmed, itemID: itemID, metrics: metrics))
+        } else {
+            eventHandler?(.stablePartial(trimmed, itemID: itemID, metrics: nil))
         }
     }
 
@@ -1914,7 +1983,8 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
 
     private func updateShadowStateForClientVADDecision(
         _ decision: HybridVoiceActivityDetector.Decision,
-        at now: TimeInterval
+        at now: TimeInterval,
+        notifyStablePartial: Bool = false
     ) {
         if decision.didStartSpeech {
             activeShadow.reset()
@@ -1925,7 +1995,13 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
             let trailingSilenceMs = vad.isSpeaking
                 ? vad.trailingSilenceMs
                 : (decision.smartTurnProbe?.trailingSilenceMs ?? decision.endpointLatencyMs ?? activeShadow.wallSilenceMs(at: now))
-            activeShadow.checkPartialStability(now: now, trailingSilenceMs: trailingSilenceMs)
+            if let stableText = activeShadow.checkPartialStability(now: now, trailingSilenceMs: trailingSilenceMs),
+               notifyStablePartial,
+               vad.isSpeaking,
+               !decision.shouldCommit,
+               !decision.shouldClearBuffer {
+                emitStablePartialIfQualified(stableText, itemID: activeShadow.latestItemID)
+            }
         }
     }
 

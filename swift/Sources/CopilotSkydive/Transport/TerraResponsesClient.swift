@@ -449,6 +449,7 @@ public enum TerraParsedEvent: Sendable, Equatable {
     case assistantTextDelta(String)
     case assistantTextDone(String)
     case responseCompleted(usage: TerraResponseUsage?)
+    case responseIncomplete(usage: TerraResponseUsage?)
     case error(String)
     case streamDone
 }
@@ -623,7 +624,11 @@ public struct TerraSSEParser: Sendable {
             let usage = Self.parseUsage(from: json)
             if !emittedResponseCompleted {
                 emittedResponseCompleted = true
-                events.append(.responseCompleted(usage: usage))
+                if lastResponseWasIncomplete {
+                    events.append(.responseIncomplete(usage: usage))
+                } else {
+                    events.append(.responseCompleted(usage: usage))
+                }
             }
             return events
 
@@ -1067,6 +1072,44 @@ public actor TerraResponsesClient: RealtimeTransport {
     private var kvWarmupTask: Task<TerraKVWarmupOutcome, Never>?
     private var kvWarmupInFlightPrefix: KVWarmupPrefixKey?
     private var kvWarmupGeneration: UInt64 = 0
+    private final class SpeculativeEntry {
+        let id: UUID
+        let userText: String
+        let attachedImages: [ScreenImageAttachment]
+        let baseVersion: UInt64
+        let turnPrefixKey: KVWarmupPrefixKey
+        var task: Task<Void, Never>?
+
+        var isDiscarded: Bool = false
+        var isPromoted: Bool = false
+        var promotedGeneration: UInt64?
+
+        var receivedResponseCreated: Bool = false
+        var responseID: String?
+        var bufferedDeltas: [String] = []
+        var fullAssistantTextIfNoDeltas: String?
+        var finalAssistantTextForWindow: String?
+        var usage: TerraResponseUsage?
+        var isCompleted: Bool = false
+        var isIncomplete: Bool = false
+        var sawError: Bool = false
+        var errorMessage: String?
+
+        init(
+            id: UUID = UUID(),
+            userText: String,
+            attachedImages: [ScreenImageAttachment],
+            baseVersion: UInt64,
+            turnPrefixKey: KVWarmupPrefixKey
+        ) {
+            self.id = id
+            self.userText = userText
+            self.attachedImages = attachedImages
+            self.baseVersion = baseVersion
+            self.turnPrefixKey = turnPrefixKey
+        }
+    }
+
     private var kvWarmupWaiters: Set<UUID> = []
     private var kvWarmupLastWarmedAt: [KVWarmupPrefixKey: CFAbsoluteTime] = [:]
     private var kvWarmupCompletedRealTurnPrefixes: Set<KVWarmupPrefixKey> = []
@@ -1078,9 +1121,12 @@ public actor TerraResponsesClient: RealtimeTransport {
     private var syncedPrunedScreenshotCount: Int = 0
     private var syncedPrunedItemCount: Int = 0
     private var inFlightResponseAppendedIndices: [Int] = []
+    private var conversationStateVersion: UInt64 = 0
+    private var activeSpeculativeEntry: SpeculativeEntry?
 
     deinit {
         activeStreamTask?.cancel()
+        activeSpeculativeEntry?.task?.cancel()
         prewarmTask?.cancel()
         kvWarmupTask?.cancel()
     }
@@ -1291,7 +1337,10 @@ public actor TerraResponsesClient: RealtimeTransport {
     }
 
     public func setReasoningEffort(_ effort: TerraReasoningEffort) {
+        guard effort != reasoningEffort else { return }
         reasoningEffort = effort
+        conversationStateVersion &+= 1
+        discardAllUnpromotedSpeculativeResponses()
         if let inFlight = kvWarmupInFlightPrefix, inFlight != currentKVWarmupPrefixKey() {
             cancelKVWarmup()
         }
@@ -1313,6 +1362,8 @@ public actor TerraResponsesClient: RealtimeTransport {
     internal func setInstructionsCheckingChange(_ newInstructions: String) -> Bool {
         guard newInstructions != conversationWindow.instructions else { return false }
         conversationWindow.setInstructions(newInstructions)
+        conversationStateVersion &+= 1
+        discardAllUnpromotedSpeculativeResponses()
         resetServerChain()
         if let inFlight = kvWarmupInFlightPrefix, inFlight != currentKVWarmupPrefixKey() {
             cancelKVWarmup()
@@ -1355,7 +1406,9 @@ public actor TerraResponsesClient: RealtimeTransport {
 
     private func resetConversationState(rotateCacheKey: Bool, refreshManagedPrompt: Bool) {
         isExplicitlyDisconnected = false
+        discardAllUnpromotedSpeculativeResponses()
         conversationWindow.resetConversation(rotateCacheKey: rotateCacheKey)
+        conversationStateVersion &+= 1
         committedItemCount = 0
         completedRealTurnInConversation = false
         inFlightResponseAppendedIndices.removeAll()
@@ -1448,6 +1501,7 @@ public actor TerraResponsesClient: RealtimeTransport {
         let removed = conversationWindow.removeItems(at: Array(rollbackIndices))
         inFlightResponseAppendedIndices.removeAll()
         if removed > 0 {
+            conversationStateVersion &+= 1
             committedItemCount = min(committedItemCount, conversationWindow.items.count)
             if syncedItemCount > conversationWindow.items.count {
                 resetServerChain()
@@ -1474,9 +1528,33 @@ public actor TerraResponsesClient: RealtimeTransport {
     private func buildRequestPayloadWithChain(
         forceFullWindow: Bool
     ) throws -> (payload: [String: Any], previousResponseID: String?) {
-        let appendOnlyIntact = syncedItemCount <= conversationWindow.items.count
-            && syncedPrunedScreenshotCount == conversationWindow.prunedScreenshotCount
-            && syncedPrunedItemCount == conversationWindow.prunedItemCount
+        Self.buildRequestPayload(
+            window: conversationWindow,
+            model: model,
+            reasoningEffort: reasoningEffort,
+            maxOutputTokens: maxOutputTokens,
+            lastServerResponseID: lastServerResponseID,
+            syncedItemCount: syncedItemCount,
+            syncedPrunedScreenshotCount: syncedPrunedScreenshotCount,
+            syncedPrunedItemCount: syncedPrunedItemCount,
+            forceFullWindow: forceFullWindow
+        )
+    }
+
+    private static func buildRequestPayload(
+        window: TerraConversationWindow,
+        model: String,
+        reasoningEffort: TerraReasoningEffort,
+        maxOutputTokens: Int?,
+        lastServerResponseID: String?,
+        syncedItemCount: Int,
+        syncedPrunedScreenshotCount: Int,
+        syncedPrunedItemCount: Int,
+        forceFullWindow: Bool
+    ) -> (payload: [String: Any], previousResponseID: String?) {
+        let appendOnlyIntact = syncedItemCount <= window.items.count
+            && syncedPrunedScreenshotCount == window.prunedScreenshotCount
+            && syncedPrunedItemCount == window.prunedItemCount
         var usedPreviousResponseID: String?
         let serializedInput: [[String: Any]]
 
@@ -1484,24 +1562,24 @@ public actor TerraResponsesClient: RealtimeTransport {
            let prevID = lastServerResponseID,
            !prevID.isEmpty,
            appendOnlyIntact {
-            let delta = conversationWindow.serializedInput(fromItemIndex: syncedItemCount)
+            let delta = window.serializedInput(fromItemIndex: syncedItemCount)
             if !delta.isEmpty {
                 usedPreviousResponseID = prevID
                 serializedInput = delta
             } else {
-                serializedInput = conversationWindow.serializedInput()
+                serializedInput = window.serializedInput()
             }
         } else {
-            serializedInput = conversationWindow.serializedInput()
+            serializedInput = window.serializedInput()
         }
 
         var payload: [String: Any] = [
             "model": model,
-            "instructions": conversationWindow.instructions,
+            "instructions": window.instructions,
             "input": serializedInput,
             "stream": true,
             "store": true,
-            "prompt_cache_key": conversationWindow.promptCacheKey,
+            "prompt_cache_key": window.promptCacheKey,
             "reasoning": [
                 "effort": reasoningEffort.rawValue
             ]
@@ -1583,6 +1661,7 @@ public actor TerraResponsesClient: RealtimeTransport {
 
     public func disconnect() async {
         isExplicitlyDisconnected = true
+        discardAllUnpromotedSpeculativeResponses()
         await cancelResponse()
         resetServerChain()
         cancelPrewarmConnection()
@@ -2105,6 +2184,7 @@ public actor TerraResponsesClient: RealtimeTransport {
 
     public func sendUserText(_ text: String, attachedJPEG: Data? = nil, triggerResponse: Bool = true) async throws {
         isExplicitlyDisconnected = false
+        discardAllUnpromotedSpeculativeResponses()
         if triggerResponse && (isPreparingResponse || activeStreamTask != nil || !inFlightResponseAppendedIndices.isEmpty) {
             await cancelResponse()
         }
@@ -2116,6 +2196,7 @@ public actor TerraResponsesClient: RealtimeTransport {
             jpegData: attachedJPEG,
             imageDetail: defaultImageDetail
         )
+        conversationStateVersion &+= 1
         syncChainAfterWindowAppend(
             prunedScreenshotsBefore: prunedBefore,
             prunedItemsBefore: prunedItemsBefore,
@@ -2132,6 +2213,7 @@ public actor TerraResponsesClient: RealtimeTransport {
         triggerResponse: Bool = true
     ) async throws {
         isExplicitlyDisconnected = false
+        discardAllUnpromotedSpeculativeResponses()
         if triggerResponse && (isPreparingResponse || activeStreamTask != nil || !inFlightResponseAppendedIndices.isEmpty) {
             await cancelResponse()
         }
@@ -2143,6 +2225,7 @@ public actor TerraResponsesClient: RealtimeTransport {
             images: attachedImages,
             imageDetail: defaultImageDetail
         )
+        conversationStateVersion &+= 1
         syncChainAfterWindowAppend(
             prunedScreenshotsBefore: prunedBefore,
             prunedItemsBefore: prunedItemsBefore,
@@ -2155,6 +2238,7 @@ public actor TerraResponsesClient: RealtimeTransport {
 
     public func sendScreenAttachment(_ jpeg: Data, caption: String) async throws {
         isExplicitlyDisconnected = false
+        discardAllUnpromotedSpeculativeResponses()
         let prunedBefore = conversationWindow.prunedScreenshotCount
         let prunedItemsBefore = conversationWindow.prunedItemCount
         let uncommittedBefore = max(0, conversationWindow.items.count - committedItemCount)
@@ -2163,6 +2247,7 @@ public actor TerraResponsesClient: RealtimeTransport {
             caption: caption,
             detail: defaultImageDetail
         )
+        conversationStateVersion &+= 1
         syncChainAfterWindowAppend(
             prunedScreenshotsBefore: prunedBefore,
             prunedItemsBefore: prunedItemsBefore,
@@ -2172,6 +2257,7 @@ public actor TerraResponsesClient: RealtimeTransport {
 
     public func sendScreenAttachment(_ jpeg: Data, caption: String, detail: TerraImageDetail) async throws {
         isExplicitlyDisconnected = false
+        discardAllUnpromotedSpeculativeResponses()
         let prunedBefore = conversationWindow.prunedScreenshotCount
         let prunedItemsBefore = conversationWindow.prunedItemCount
         let uncommittedBefore = max(0, conversationWindow.items.count - committedItemCount)
@@ -2180,6 +2266,7 @@ public actor TerraResponsesClient: RealtimeTransport {
             caption: caption,
             detail: detail
         )
+        conversationStateVersion &+= 1
         syncChainAfterWindowAppend(
             prunedScreenshotsBefore: prunedBefore,
             prunedItemsBefore: prunedItemsBefore,
@@ -2189,6 +2276,7 @@ public actor TerraResponsesClient: RealtimeTransport {
 
     public func sendScreenAttachment(_ jpeg: Data, caption: String, triggerResponse: Bool) async throws {
         isExplicitlyDisconnected = false
+        discardAllUnpromotedSpeculativeResponses()
         if triggerResponse && (isPreparingResponse || activeStreamTask != nil || !inFlightResponseAppendedIndices.isEmpty) {
             await cancelResponse()
         }
@@ -2200,6 +2288,7 @@ public actor TerraResponsesClient: RealtimeTransport {
             caption: caption,
             detail: defaultImageDetail
         )
+        conversationStateVersion &+= 1
         syncChainAfterWindowAppend(
             prunedScreenshotsBefore: prunedBefore,
             prunedItemsBefore: prunedItemsBefore,
@@ -2215,7 +2304,460 @@ public actor TerraResponsesClient: RealtimeTransport {
         isPreparingResponse = false
         activeStreamTask?.cancel()
         activeStreamTask = nil
+        discardAllUnpromotedSpeculativeResponses()
         rollbackInFlightResponseItems()
+    }
+
+    // MARK: - Isolated Partial ASR Speculative Responses
+
+    public nonisolated var supportsSpeculativeResponses: Bool { true }
+
+    internal func hasPendingSpeculativeResponseForTesting() -> Bool {
+        activeSpeculativeEntry != nil
+    }
+
+    public func startSpeculativeResponse(
+        _ text: String,
+        attachedJPEG: Data? = nil
+    ) async -> UUID? {
+        let images = attachedJPEG.flatMap { $0.isEmpty ? nil : [ScreenImageAttachment(jpegData: $0)] } ?? []
+        return await startSpeculativeResponse(text, attachedImages: images)
+    }
+
+    /// Launches a 100% isolated speculative `/openai/v1/responses` SSE request built from an
+    /// immutable snapshot of `conversationWindow`, `lastServerResponseID`, and `instructions`,
+    /// sharing the same hot `URLSession` HTTP/2 socket.
+    ///
+    /// While unpromoted (`!entry.isPromoted`), this request NEVER mutates `conversationWindow`,
+    /// `lastServerResponseID`, `syncedItemCount`, `committedItemCount`, or `usageTotals`, and
+    /// NEVER emits any events to `eventHandler`.
+    public func startSpeculativeResponse(
+        _ text: String,
+        attachedImages: [ScreenImageAttachment]
+    ) async -> UUID? {
+        guard !isExplicitlyDisconnected,
+              !isPreparingResponse,
+              activeStreamTask == nil else {
+            return nil
+        }
+        discardAllUnpromotedSpeculativeResponses()
+        cancelKVWarmup()
+        cancelPrewarmConnection()
+
+        // Take a strictly immutable value-type snapshot of the formal conversation window.
+        var snapshotWindow = conversationWindow
+        let snapshotPrunedScreenshotsBefore = snapshotWindow.prunedScreenshotCount
+        let snapshotPrunedItemsBefore = snapshotWindow.prunedItemCount
+        snapshotWindow.appendUserMessage(
+            text: text,
+            images: attachedImages,
+            imageDetail: defaultImageDetail
+        )
+        let snapshotDidPrune =
+            snapshotWindow.prunedScreenshotCount > snapshotPrunedScreenshotsBefore
+            || snapshotWindow.prunedItemCount > snapshotPrunedItemsBefore
+        let snapshotLastServerResponseID = snapshotDidPrune ? nil : lastServerResponseID
+        let snapshotSyncedItemCount = snapshotDidPrune ? 0 : syncedItemCount
+        let snapshotSyncedPrunedScreenshots = snapshotDidPrune ? 0 : syncedPrunedScreenshotCount
+        let snapshotSyncedPrunedItems = snapshotDidPrune ? 0 : syncedPrunedItemCount
+
+        let (payload, _) = Self.buildRequestPayload(
+            window: snapshotWindow,
+            model: model,
+            reasoningEffort: reasoningEffort,
+            maxOutputTokens: maxOutputTokens,
+            lastServerResponseID: snapshotLastServerResponseID,
+            syncedItemCount: snapshotSyncedItemCount,
+            syncedPrunedScreenshotCount: snapshotSyncedPrunedScreenshots,
+            syncedPrunedItemCount: snapshotSyncedPrunedItems,
+            forceFullWindow: false
+        )
+        guard let body = try? JSONSerialization.data(withJSONObject: payload, options: []) else {
+            return nil
+        }
+
+        let entry = SpeculativeEntry(
+            userText: text,
+            attachedImages: attachedImages,
+            baseVersion: conversationStateVersion,
+            turnPrefixKey: currentKVWarmupPrefixKey()
+        )
+        activeSpeculativeEntry = entry
+        let executor = resolveStreamExecutor()
+        entry.task = Task<Void, Never> {
+            await self.runSpeculativeStream(
+                entry: entry,
+                requestBody: body,
+                executor: executor
+            )
+        }
+        return entry.id
+    }
+
+    /// Atomically commits an unpromoted speculative response into `conversationWindow` and
+    /// adopts its buffered/live stream into the formal active turn.
+    public func promoteSpeculativeResponse(id: UUID) async -> SpeculativePromotionResult {
+        guard let entry = activeSpeculativeEntry, entry.id == id else {
+            return .failed(reason: "speculative_failed")
+        }
+        guard !entry.isDiscarded, !entry.isPromoted else {
+            if activeSpeculativeEntry?.id == id {
+                activeSpeculativeEntry = nil
+            }
+            return .failed(reason: "cancelled")
+        }
+        if entry.sawError {
+            entry.isDiscarded = true
+            entry.task?.cancel()
+            activeSpeculativeEntry = nil
+            return .failed(reason: "speculative_failed")
+        }
+        guard entry.baseVersion == conversationStateVersion,
+              !isExplicitlyDisconnected,
+              !isPreparingResponse,
+              activeStreamTask == nil else {
+            entry.isDiscarded = true
+            entry.task?.cancel()
+            activeSpeculativeEntry = nil
+            return .failed(reason: "speculative_failed")
+        }
+
+        // Commit the speculative user turn + screenshot(s) atomically into formal conversationWindow.
+        let prunedBefore = conversationWindow.prunedScreenshotCount
+        let prunedItemsBefore = conversationWindow.prunedItemCount
+        let uncommittedBefore = max(0, conversationWindow.items.count - committedItemCount)
+        let turnStartIndex = max(committedItemCount, syncedItemCount)
+        conversationWindow.appendUserMessage(
+            text: entry.userText,
+            images: entry.attachedImages,
+            imageDetail: defaultImageDetail
+        )
+        conversationStateVersion &+= 1
+        syncChainAfterWindowAppend(
+            prunedScreenshotsBefore: prunedBefore,
+            prunedItemsBefore: prunedItemsBefore,
+            uncommittedBeforeAppend: uncommittedBefore
+        )
+
+        let snapshot = SpeculativePromotionSnapshot(
+            id: entry.id,
+            receivedResponseCreated: entry.receivedResponseCreated,
+            bufferedDeltas: entry.bufferedDeltas,
+            fullAssistantTextIfNoDeltas: entry.fullAssistantTextIfNoDeltas,
+            isCompleted: entry.isCompleted,
+            isIncomplete: entry.isIncomplete
+        )
+        entry.bufferedDeltas.removeAll()
+        entry.fullAssistantTextIfNoDeltas = nil
+
+        if entry.isCompleted {
+            if let assistantText = entry.finalAssistantTextForWindow, !assistantText.isEmpty {
+                conversationWindow.appendAssistantText(assistantText)
+                entry.finalAssistantTextForWindow = nil
+            }
+            if let usage = entry.usage {
+                usageTotals.record(usage)
+                telemetry.logTerraUsage(
+                    model: model,
+                    reasoningEffort: reasoningEffort.rawValue,
+                    inputTokens: usage.inputTokens,
+                    cachedTokens: usage.cachedTokens,
+                    outputTokens: usage.outputTokens,
+                    reasoningTokens: usage.reasoningTokens,
+                    activeImageCount: conversationWindow.retainedScreenshotCount
+                )
+            }
+            completedRealTurnInConversation = true
+            recordCompletedRealTurnPrefix(entry.turnPrefixKey)
+            inFlightResponseAppendedIndices.removeAll()
+            committedItemCount = conversationWindow.items.count
+            if !entry.isIncomplete,
+               !entry.sawError,
+               let rid = entry.responseID,
+               !rid.isEmpty {
+                lastServerResponseID = rid
+                syncedItemCount = conversationWindow.items.count
+                syncedPrunedScreenshotCount = conversationWindow.prunedScreenshotCount
+                syncedPrunedItemCount = conversationWindow.prunedItemCount
+            } else {
+                resetServerChain()
+            }
+            entry.isPromoted = true
+            activeSpeculativeEntry = nil
+            return .promoted(snapshot)
+        }
+
+        // Speculative stream is still in flight: adopt into formal active stream so subsequent
+        // SSE chunks stream live and cancelResponse() cancels + rolls back identically to a normal turn.
+        var appendedIndices: [Int] = []
+        let clampedStart = min(turnStartIndex, conversationWindow.items.count)
+        if clampedStart < conversationWindow.items.count {
+            appendedIndices.append(contentsOf: clampedStart..<conversationWindow.items.count)
+        }
+        if let assistantText = entry.finalAssistantTextForWindow, !assistantText.isEmpty {
+            let idx = conversationWindow.items.count
+            conversationWindow.appendAssistantText(assistantText)
+            if conversationWindow.items.count > idx {
+                appendedIndices.append(idx)
+            }
+            entry.finalAssistantTextForWindow = nil
+        }
+        inFlightResponseAppendedIndices = appendedIndices
+
+        activeStreamGeneration &+= 1
+        let generation = activeStreamGeneration
+        entry.isPromoted = true
+        entry.promotedGeneration = generation
+        let speculativeTask = entry.task
+        activeStreamTask = Task<Void, Error> {
+            await withTaskCancellationHandler {
+                await speculativeTask?.value
+            } onCancel: {
+                speculativeTask?.cancel()
+            }
+        }
+        activeSpeculativeEntry = nil
+        return .promoted(snapshot)
+    }
+
+    /// Cancels and removes an unpromoted speculative response (`URLSessionDataTask.cancel()` -> HTTP/2 `RST_STREAM`),
+    /// leaving formal `conversationWindow`, `lastServerResponseID`, `syncedItemCount`, `committedItemCount`,
+    /// and `usageTotals` 100% untouched.
+    public func discardSpeculativeResponse(id: UUID) async {
+        guard let entry = activeSpeculativeEntry, entry.id == id else { return }
+        entry.isDiscarded = true
+        entry.task?.cancel()
+        activeSpeculativeEntry = nil
+    }
+
+    internal func discardAllUnpromotedSpeculativeResponses() {
+        guard let entry = activeSpeculativeEntry else { return }
+        entry.isDiscarded = true
+        entry.task?.cancel()
+        activeSpeculativeEntry = nil
+    }
+
+    private func runSpeculativeStream(
+        entry: SpeculativeEntry,
+        requestBody: Data,
+        executor: TerraStreamExecutor
+    ) async {
+        defer {
+            if entry.isPromoted, let gen = entry.promotedGeneration {
+                clearActiveTaskIfMatching(generation: gen)
+            }
+        }
+
+        let request: URLRequest
+        do {
+            let endpoint = try Self.resolveEndpointURL(config: config, explicitURL: explicitEndpointURL)
+            let authHeaders = try await resolveAuthHeaders()
+            guard !entry.isDiscarded, !Task.isCancelled else { return }
+            if entry.isPromoted, let gen = entry.promotedGeneration, activeStreamGeneration != gen {
+                return
+            }
+            var req = URLRequest(url: endpoint)
+            req.httpMethod = "POST"
+            req.timeoutInterval = 60
+            for (key, value) in authHeaders {
+                req.setValue(value, forHTTPHeaderField: key)
+            }
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+            req.httpBody = requestBody
+            request = req
+        } catch is CancellationError {
+            return
+        } catch let urlError as URLError where urlError.code == .cancelled {
+            return
+        } catch {
+            handleSpeculativeStreamFailure(entry: entry, message: error.localizedDescription)
+            return
+        }
+
+        let streamResponse: TerraHTTPStreamResponse
+        do {
+            streamResponse = try await executor(request)
+        } catch is CancellationError {
+            return
+        } catch let urlError as URLError where urlError.code == .cancelled {
+            return
+        } catch {
+            if entry.isDiscarded || Task.isCancelled { return }
+            handleSpeculativeStreamFailure(entry: entry, message: error.localizedDescription)
+            return
+        }
+        lastConnectionActivityAt = nowProvider()
+
+        guard !entry.isDiscarded, !Task.isCancelled else { return }
+        if entry.isPromoted, let gen = entry.promotedGeneration, activeStreamGeneration != gen {
+            return
+        }
+
+        guard (200..<300).contains(streamResponse.statusCode) else {
+            var errorBody = Data()
+            let maxErrorBytes = 16 * 1024
+            do {
+                for try await chunk in streamResponse.chunks {
+                    if entry.isDiscarded || Task.isCancelled { return }
+                    let remaining = maxErrorBytes - errorBody.count
+                    if remaining > 0 {
+                        errorBody.append(chunk.prefix(remaining))
+                    }
+                    if errorBody.count >= maxErrorBytes { break }
+                }
+            } catch {
+                // Keep partial error body collected so far.
+            }
+            let detail = Self.formatHTTPErrorDetail(body: errorBody, statusCode: streamResponse.statusCode)
+            let err = TerraResponsesError.httpError(statusCode: streamResponse.statusCode, message: detail)
+            handleSpeculativeStreamFailure(entry: entry, message: err.localizedDescription)
+            return
+        }
+
+        var parser = TerraSSEParser()
+        var turnResponseID: String? = entry.responseID
+        var turnCompletedCleanly = false
+        var turnSawError = false
+
+        do {
+            for try await chunk in streamResponse.chunks {
+                if entry.isDiscarded || Task.isCancelled { return }
+                if entry.isPromoted, let gen = entry.promotedGeneration, activeStreamGeneration != gen {
+                    return
+                }
+                let events = parser.feed(chunk)
+                for event in events {
+                    if entry.isDiscarded || Task.isCancelled { return }
+                    if entry.isPromoted {
+                        guard let gen = entry.promotedGeneration, activeStreamGeneration == gen else { return }
+                        if turnResponseID == nil { turnResponseID = entry.responseID }
+                        handleParsedEvent(
+                            event,
+                            parser: parser,
+                            turnPrefixKey: entry.turnPrefixKey,
+                            turnResponseID: &turnResponseID,
+                            turnCompletedCleanly: &turnCompletedCleanly,
+                            turnSawError: &turnSawError
+                        )
+                    } else {
+                        bufferSpeculativeParsedEvent(event, parser: parser, entry: entry)
+                        if turnResponseID == nil { turnResponseID = entry.responseID }
+                    }
+                }
+            }
+            if entry.isDiscarded || Task.isCancelled { return }
+            for event in parser.finish() {
+                if entry.isDiscarded || Task.isCancelled { return }
+                if entry.isPromoted {
+                    guard let gen = entry.promotedGeneration, activeStreamGeneration == gen else { return }
+                    if turnResponseID == nil { turnResponseID = entry.responseID }
+                    handleParsedEvent(
+                        event,
+                        parser: parser,
+                        turnPrefixKey: entry.turnPrefixKey,
+                        turnResponseID: &turnResponseID,
+                        turnCompletedCleanly: &turnCompletedCleanly,
+                        turnSawError: &turnSawError
+                    )
+                } else {
+                    bufferSpeculativeParsedEvent(event, parser: parser, entry: entry)
+                    if turnResponseID == nil { turnResponseID = entry.responseID }
+                }
+            }
+
+            if entry.isPromoted {
+                if let gen = entry.promotedGeneration, activeStreamGeneration == gen, !turnCompletedCleanly {
+                    inFlightResponseAppendedIndices.removeAll()
+                    resetServerChain()
+                    activeStreamTask = nil
+                    if !turnSawError {
+                        let msg = "Promoted speculative stream ended before completion"
+                        telemetry.logError(msg, context: "TerraResponsesClient.speculative_promoted")
+                        eventHandler?(.error(msg))
+                    }
+                }
+            } else if !entry.isCompleted {
+                entry.sawError = true
+                entry.errorMessage = "Speculative stream ended before completion"
+                entry.isCompleted = true
+            }
+            lastConnectionActivityAt = nowProvider()
+        } catch is CancellationError {
+            return
+        } catch let urlError as URLError where urlError.code == .cancelled {
+            return
+        } catch {
+            if entry.isDiscarded || Task.isCancelled { return }
+            handleSpeculativeStreamFailure(entry: entry, message: error.localizedDescription)
+        }
+    }
+
+    private func bufferSpeculativeParsedEvent(
+        _ event: TerraParsedEvent,
+        parser: TerraSSEParser,
+        entry: SpeculativeEntry
+    ) {
+        switch event {
+        case .responseCreated(let responseID):
+            entry.receivedResponseCreated = true
+            if let responseID, !responseID.isEmpty {
+                entry.responseID = responseID
+            }
+
+        case .assistantTextDelta(let delta):
+            if !delta.isEmpty {
+                entry.bufferedDeltas.append(delta)
+            }
+
+        case .assistantTextDone(let fullText):
+            if entry.bufferedDeltas.isEmpty && !fullText.isEmpty {
+                entry.fullAssistantTextIfNoDeltas = fullText
+            }
+            if !fullText.isEmpty {
+                entry.finalAssistantTextForWindow = fullText
+            }
+
+        case .responseCompleted(let usage):
+            entry.usage = usage
+            if entry.responseID == nil, let rid = parser.lastResponseID, !rid.isEmpty {
+                entry.responseID = rid
+            }
+            entry.isIncomplete = parser.lastResponseWasIncomplete
+            entry.isCompleted = true
+
+        case .responseIncomplete(let usage):
+            entry.usage = usage
+            if entry.responseID == nil, let rid = parser.lastResponseID, !rid.isEmpty {
+                entry.responseID = rid
+            }
+            entry.isIncomplete = true
+            entry.isCompleted = true
+
+        case .error(let message):
+            entry.sawError = true
+            entry.errorMessage = message
+            entry.isCompleted = true
+
+        case .streamDone:
+            break
+        }
+    }
+
+    private func handleSpeculativeStreamFailure(entry: SpeculativeEntry, message: String) {
+        guard !entry.isDiscarded else { return }
+        if entry.isPromoted {
+            guard let gen = entry.promotedGeneration, activeStreamGeneration == gen else { return }
+            inFlightResponseAppendedIndices.removeAll()
+            resetServerChain()
+            activeStreamTask = nil
+            telemetry.logError(message, context: "TerraResponsesClient.speculative_promoted")
+            eventHandler?(.error(message))
+        } else {
+            entry.sawError = true
+            entry.errorMessage = message
+            entry.isCompleted = true
+        }
     }
 
     public func createResponse() async throws {
@@ -2665,50 +3207,85 @@ public actor TerraResponsesClient: RealtimeTransport {
             eventHandler?(.assistantTextDone(fullText))
 
         case .responseCompleted(let usage):
-            if let usage {
-                usageTotals.record(usage)
-                telemetry.logTerraUsage(
-                    model: model,
-                    reasoningEffort: reasoningEffort.rawValue,
-                    inputTokens: usage.inputTokens,
-                    cachedTokens: usage.cachedTokens,
-                    outputTokens: usage.outputTokens,
-                    reasoningTokens: usage.reasoningTokens,
-                    activeImageCount: conversationWindow.retainedScreenshotCount
-                )
-            }
-            completedRealTurnInConversation = true
-            recordCompletedRealTurnPrefix(turnPrefixKey)
-            inFlightResponseAppendedIndices.removeAll()
-            committedItemCount = conversationWindow.items.count
-            let resolvedResponseID = turnResponseID ?? parser.lastResponseID
-            if !parser.lastResponseWasIncomplete,
-               !turnSawError,
-               let rid = resolvedResponseID,
-               !rid.isEmpty {
-                // Assistant text from this turn was already recorded above, so advancing
-                // `syncedItemCount` here guarantees the next chained turn sends only strictly
-                // new user delta items.
-                lastServerResponseID = rid
-                syncedItemCount = conversationWindow.items.count
-                syncedPrunedScreenshotCount = conversationWindow.prunedScreenshotCount
-                syncedPrunedItemCount = conversationWindow.prunedItemCount
-                turnCompletedCleanly = true
-            } else {
-                resetServerChain()
-            }
-            eventHandler?(.responseDone)
+            finalizeResponseCompletion(
+                usage: usage,
+                incomplete: parser.lastResponseWasIncomplete,
+                parser: parser,
+                turnPrefixKey: turnPrefixKey,
+                turnResponseID: turnResponseID,
+                turnCompletedCleanly: &turnCompletedCleanly,
+                turnSawError: turnSawError
+            )
+
+        case .responseIncomplete(let usage):
+            finalizeResponseCompletion(
+                usage: usage,
+                incomplete: true,
+                parser: parser,
+                turnPrefixKey: turnPrefixKey,
+                turnResponseID: turnResponseID,
+                turnCompletedCleanly: &turnCompletedCleanly,
+                turnSawError: turnSawError
+            )
 
         case .error(let message):
             turnSawError = true
             inFlightResponseAppendedIndices.removeAll()
             resetServerChain()
+            activeStreamTask = nil
             telemetry.logError(message, context: "TerraResponsesClient.sse")
             eventHandler?(.error(message))
 
         case .streamDone:
             break
         }
+    }
+
+    private func finalizeResponseCompletion(
+        usage: TerraResponseUsage?,
+        incomplete: Bool,
+        parser: TerraSSEParser,
+        turnPrefixKey: KVWarmupPrefixKey,
+        turnResponseID: String?,
+        turnCompletedCleanly: inout Bool,
+        turnSawError: Bool
+    ) {
+        if let usage {
+            usageTotals.record(usage)
+            telemetry.logTerraUsage(
+                model: model,
+                reasoningEffort: reasoningEffort.rawValue,
+                inputTokens: usage.inputTokens,
+                cachedTokens: usage.cachedTokens,
+                outputTokens: usage.outputTokens,
+                reasoningTokens: usage.reasoningTokens,
+                activeImageCount: conversationWindow.retainedScreenshotCount
+            )
+        }
+        completedRealTurnInConversation = true
+        recordCompletedRealTurnPrefix(turnPrefixKey)
+        inFlightResponseAppendedIndices.removeAll()
+        committedItemCount = conversationWindow.items.count
+        let resolvedResponseID = turnResponseID ?? parser.lastResponseID
+        if !incomplete,
+           !turnSawError,
+           let rid = resolvedResponseID,
+           !rid.isEmpty {
+            // Assistant text from this turn was already recorded above, so advancing
+            // `syncedItemCount` here guarantees the next chained turn sends only strictly
+            // new user delta items.
+            lastServerResponseID = rid
+            syncedItemCount = conversationWindow.items.count
+            syncedPrunedScreenshotCount = conversationWindow.prunedScreenshotCount
+            syncedPrunedItemCount = conversationWindow.prunedItemCount
+            turnCompletedCleanly = true
+        } else {
+            resetServerChain()
+        }
+        // Release activeStreamTask before signaling `.responseDone`/`.responseIncomplete` so an immediate
+        // follow-up speculative turn never races with trailing `[DONE]` / EOF cleanup.
+        activeStreamTask = nil
+        eventHandler?(incomplete ? .responseIncomplete : .responseDone)
     }
 
     public static func isImageLimitError(statusCode: Int, detail: String) -> Bool {

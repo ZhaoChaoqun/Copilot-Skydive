@@ -59,6 +59,29 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
         }
     }
 
+    private final class AtomicMetricsSlot: @unchecked Sendable {
+        private let lock = NSLock()
+        private var stored: SpeechUtteranceMetrics?
+
+        func store(_ value: SpeechUtteranceMetrics?) {
+            lock.lock()
+            stored = value
+            lock.unlock()
+        }
+
+        func peek() -> SpeechUtteranceMetrics? {
+            lock.lock()
+            defer { lock.unlock() }
+            return stored
+        }
+
+        func clear() {
+            lock.lock()
+            stored = nil
+            lock.unlock()
+        }
+    }
+
     private var eventHandler: (@Sendable (RealtimeEvent) -> Void)?
     private var childHandlersWired = false
     private var childEventContinuation: AsyncStream<ChildEvent>.Continuation?
@@ -78,6 +101,7 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
     private var isVoiceSpeechActive = false
     private var lastSpeechStoppedMetrics: SpeechUtteranceMetrics?
     private let lastEndpointLatencySlot = AtomicLatencySlot()
+    private let lastSpeechStoppedMetricsSlot = AtomicMetricsSlot()
 
     deinit {
         childEventContinuation?.finish()
@@ -478,7 +502,9 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
         pendingVoiceChunks.removeAll()
         resetPartialTranscriptState(clearSpeechActive: true)
         lastSpeechStoppedMetrics = nil
+        lastSpeechStoppedMetricsSlot.clear()
         lastEndpointLatencySlot.clear()
+        await responsesClient.discardAllUnpromotedSpeculativeResponses()
         await transcriptionClient.disconnect()
     }
 
@@ -493,6 +519,7 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
         pendingVoiceChunks.removeAll()
         resetPartialTranscriptState(clearSpeechActive: true)
         lastSpeechStoppedMetrics = nil
+        lastSpeechStoppedMetricsSlot.clear()
         lastEndpointLatencySlot.clear()
         await transcriptionClient.disconnect()
         await responsesClient.disconnect()
@@ -591,6 +618,41 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
         try await responsesClient.createResponse()
     }
 
+    public nonisolated var supportsSpeculativeResponses: Bool { true }
+
+    public func startSpeculativeResponse(
+        _ text: String,
+        attachedJPEG: Data? = nil
+    ) async -> UUID? {
+        let images = attachedJPEG.flatMap { $0.isEmpty ? nil : [ScreenImageAttachment(jpegData: $0)] } ?? []
+        return await startSpeculativeResponse(text, attachedImages: images)
+    }
+
+    public func startSpeculativeResponse(
+        _ text: String,
+        attachedImages: [ScreenImageAttachment]
+    ) async -> UUID? {
+        cancelAllPrewarmTasks()
+        if !isConnected {
+            await ensureChildHandlersWired()
+            do {
+                try await responsesClient.connect()
+                isConnected = true
+            } catch {
+                return nil
+            }
+        }
+        return await responsesClient.startSpeculativeResponse(text, attachedImages: attachedImages)
+    }
+
+    public func promoteSpeculativeResponse(id: UUID) async -> SpeculativePromotionResult {
+        await responsesClient.promoteSpeculativeResponse(id: id)
+    }
+
+    public func discardSpeculativeResponse(id: UUID) async {
+        await responsesClient.discardSpeculativeResponse(id: id)
+    }
+
     // MARK: - Introspection & Control
 
     public func currentReasoningEffort() async -> TerraReasoningEffort {
@@ -608,6 +670,10 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
         case .empty:
             return transcriptionClient.consumeLastEndpointLatencyMs()
         }
+    }
+
+    public nonisolated func lastSpeechStoppedUtteranceMetrics() -> SpeechUtteranceMetrics? {
+        lastSpeechStoppedMetricsSlot.peek()
     }
 
     public func resetConversation(rotateCacheKey: Bool) async {
@@ -721,6 +787,7 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
             pendingVoiceChunks.removeAll()
             resetPartialTranscriptState(clearSpeechActive: true)
             lastSpeechStoppedMetrics = nil
+            lastSpeechStoppedMetricsSlot.clear()
             lastEndpointLatencySlot.clear()
             if wasVoiceConnected && isConnected {
                 isConnected = false
@@ -730,6 +797,7 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
         case .speechStarted:
             isVoiceSpeechActive = true
             resetPartialTranscriptState()
+            lastSpeechStoppedMetricsSlot.clear()
             // Re-warm KV Cache (if idle > 240s before Turn 1) and pooled HTTP/2 socket silently while speaking.
             scheduleBackgroundPrewarm(
                 includeConnectionPrewarm: true,
@@ -742,6 +810,7 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
             isVoiceSpeechActive = false
             lastEndpointLatencySlot.store(endpointLatencyMs)
             lastSpeechStoppedMetrics = metrics
+            lastSpeechStoppedMetricsSlot.store(metrics)
             eventHandler?(.speechStopped)
 
         case .intermediateHypothesis(let text, let itemID):
@@ -758,6 +827,12 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
             let combined = partialTranscriptBuffer.applyDelta(text)
             eventHandler?(.userTranscript(combined, isFinal: false))
 
+        case .stablePartial(let text, let itemID, let metrics):
+            if let itemID, !itemID.isEmpty {
+                activePartialItemID = itemID
+            }
+            eventHandler?(.stablePartialTranscript(text, utteranceMetrics: metrics))
+
         case .completed(let itemID, let transcript, let metrics):
             if shouldResetPartialBuffer(forFinishedItemID: itemID) {
                 resetPartialTranscriptState()
@@ -769,6 +844,7 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
                 resolvedMetrics = lastSpeechStoppedMetrics
                 lastSpeechStoppedMetrics = nil
             }
+            lastSpeechStoppedMetricsSlot.clear()
             eventHandler?(.userTranscript(transcript, isFinal: true, utteranceMetrics: resolvedMetrics))
 
         case .error(let code, let message, let itemID):
@@ -776,6 +852,7 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
                 resetPartialTranscriptState()
             }
             lastSpeechStoppedMetrics = nil
+            lastSpeechStoppedMetricsSlot.clear()
             let detail: String
             if let code, !code.isEmpty {
                 detail = "[\(code)] \(message)"
@@ -805,8 +882,12 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
         case .responseDone:
             eventHandler?(.responseDone)
 
+        case .responseIncomplete:
+            eventHandler?(.responseIncomplete)
+
         case .speechStarted,
              .speechStopped,
+             .stablePartialTranscript,
              .userTranscript,
              .responseCreated,
              .assistantTextDelta,

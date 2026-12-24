@@ -14,16 +14,57 @@ public struct ScreenImageAttachment: Sendable, Equatable {
     }
 }
 
+/// Buffered SSE snapshot handed off atomically when an isolated speculative response
+/// passes the Final Verification Gate and promotes into the active formal turn.
+public struct SpeculativePromotionSnapshot: Sendable, Equatable {
+    public let id: UUID
+    public let receivedResponseCreated: Bool
+    public let bufferedDeltas: [String]
+    public let fullAssistantTextIfNoDeltas: String?
+    public let isCompleted: Bool
+    public let isIncomplete: Bool
+
+    public init(
+        id: UUID,
+        receivedResponseCreated: Bool,
+        bufferedDeltas: [String],
+        fullAssistantTextIfNoDeltas: String? = nil,
+        isCompleted: Bool,
+        isIncomplete: Bool = false
+    ) {
+        self.id = id
+        self.receivedResponseCreated = receivedResponseCreated
+        self.bufferedDeltas = bufferedDeltas
+        self.fullAssistantTextIfNoDeltas = fullAssistantTextIfNoDeltas
+        self.isCompleted = isCompleted
+        self.isIncomplete = isIncomplete
+    }
+
+    public var bufferedCharCount: Int {
+        let deltaChars = bufferedDeltas.reduce(0) { $0 + $1.count }
+        if deltaChars > 0 { return deltaChars }
+        return fullAssistantTextIfNoDeltas?.count ?? 0
+    }
+}
+
+/// Result of attempting to promote an isolated speculative response into the formal turn.
+public enum SpeculativePromotionResult: Sendable, Equatable {
+    case promoted(SpeculativePromotionSnapshot)
+    case failed(reason: String)
+}
+
 public enum RealtimeEvent: Sendable {
     case connected(backend: String)
     case disconnected(reason: String)
     case speechStarted
     case speechStopped
+    case stablePartialTranscript(String, utteranceMetrics: SpeechUtteranceMetrics? = nil)
     case userTranscript(String, isFinal: Bool, utteranceMetrics: SpeechUtteranceMetrics? = nil)
     case responseCreated
     case assistantTextDelta(String)
     case assistantTextDone(String)
     case responseDone
+    case responseIncomplete
     case error(String)
 }
 
@@ -42,6 +83,19 @@ public protocol RealtimeTransport: Sendable {
     func cancelResponse() async
     /// Pops the real measured client-side endpointing latency (ms) associated with the most recent `.speechStopped` event, or `nil` when server-side VAD fired.
     nonisolated func consumeLastEndpointLatencyMs() -> Double?
+    /// Peeks the acoustic utterance metrics associated with the most recent `.speechStopped` event, if available.
+    nonisolated func lastSpeechStoppedUtteranceMetrics() -> SpeechUtteranceMetrics?
+    /// Whether this transport supports isolated speculative responses (`startSpeculativeResponse` / `promoteSpeculativeResponse` / `discardSpeculativeResponse`).
+    nonisolated var supportsSpeculativeResponses: Bool { get }
+    /// Launches an isolated speculative response from an immutable snapshot of the current conversation
+    /// without mutating formal conversation history or emitting formal events.
+    func startSpeculativeResponse(_ text: String, attachedJPEG: Data?) async -> UUID?
+    func startSpeculativeResponse(_ text: String, attachedImages: [ScreenImageAttachment]) async -> UUID?
+    /// Atomically commits an unpromoted speculative response into formal conversation state and
+    /// adopts its live stream / completion state.
+    func promoteSpeculativeResponse(id: UUID) async -> SpeculativePromotionResult
+    /// Cancels and discards an unpromoted speculative response, leaving formal conversation state untouched.
+    func discardSpeculativeResponse(id: UUID) async
     /// Registers an optional lightweight callback notified when voice transcription enters or exits silent `.dormant` mode.
     func setDormancyHandler(_ handler: @escaping @Sendable (Bool) -> Void) async
     /// Immediately disconnects the voice transcription WebSocket (if active) without disconnecting
@@ -67,6 +121,23 @@ public extension RealtimeTransport {
     }
 
     nonisolated func consumeLastEndpointLatencyMs() -> Double? { nil }
+    nonisolated func lastSpeechStoppedUtteranceMetrics() -> SpeechUtteranceMetrics? { nil }
+    nonisolated var supportsSpeculativeResponses: Bool { false }
+
+    func startSpeculativeResponse(_ text: String, attachedJPEG: Data?) async -> UUID? {
+        let images = attachedJPEG.flatMap { $0.isEmpty ? nil : [ScreenImageAttachment(jpegData: $0)] } ?? []
+        return await startSpeculativeResponse(text, attachedImages: images)
+    }
+
+    func startSpeculativeResponse(_ text: String, attachedImages: [ScreenImageAttachment]) async -> UUID? {
+        nil
+    }
+
+    func promoteSpeculativeResponse(id: UUID) async -> SpeculativePromotionResult {
+        .failed(reason: "unsupported")
+    }
+
+    func discardSpeculativeResponse(id: UUID) async {}
     func setDormancyHandler(_ handler: @escaping @Sendable (Bool) -> Void) async {}
     func stopVoiceTranscription() async {}
     func resetConversation(rotateCacheKey: Bool) async {}
