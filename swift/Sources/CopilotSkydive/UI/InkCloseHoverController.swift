@@ -184,6 +184,8 @@ internal final class InkCloseHoverController {
     private var localMouseMonitor: Any? = nil
     private var hideTask: Task<Void, Never>? = nil
 
+    internal var panelForTesting: NSPanel { panel }
+
     internal init(state: AppState, geometry: CanvasGeometryModel, level: NSWindow.Level) {
         self.state = state
         self.geometry = geometry
@@ -204,7 +206,7 @@ internal final class InkCloseHoverController {
             ignoresMouseEvents: false,
             movableByBackground: false
         )
-        closePanel.level = level
+        closePanel.level = resolveOverlayWindowLevel(level)
         self.panel = closePanel
 
         let closeHost = NSHostingView(
@@ -232,6 +234,12 @@ internal final class InkCloseHoverController {
         }
         if let monitor = localMouseMonitor {
             NSEvent.removeMonitor(monitor)
+        }
+        let panelRef = panel
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                panelRef.orderOut(nil)
+            }
         }
     }
 
@@ -365,7 +373,7 @@ internal final class InkCloseHoverController {
             if !panel.isVisible {
                 panel.alphaValue = 0.0
                 applyOverlaySharingType(to: panel)
-                panel.orderFrontRegardless()
+                orderOverlayPanelFront(panel)
                 NSAnimationContext.runAnimationGroup { ctx in
                     ctx.duration = 0.14
                     panel.animator().alphaValue = 1.0

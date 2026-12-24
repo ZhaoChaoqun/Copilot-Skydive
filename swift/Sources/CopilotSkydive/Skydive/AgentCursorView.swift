@@ -171,7 +171,7 @@ public final class AgentCursorPanelController {
             defer: false
         )
         panel.appearance = nil
-        panel.level = .screenSaver
+        panel.level = resolveOverlayWindowLevel(.screenSaver)
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = false
@@ -198,13 +198,22 @@ public final class AgentCursorPanelController {
         bindState()
     }
 
+    deinit {
+        let panelRef = panel
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                panelRef.orderOut(nil)
+            }
+        }
+    }
+
     @MainActor
     public func show() {
         isVisible = true
         let latestTarget = cgPointToAppKit(state.agentCursorTarget)
         currentTipPoint = latestTarget
         panel.setFrameOrigin(Self.panelOrigin(forAppKitTip: currentTipPoint))
-        panel.orderFrontRegardless()
+        orderOverlayPanelFront(panel)
         NSAnimationContext.runAnimationGroup { context in
             context.duration = 0.0
             panel.animator().alphaValue = 1.0

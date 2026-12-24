@@ -699,6 +699,15 @@ public final class ComposerPanelController {
         let hasError: Bool
     }
 
+    private struct StatusPillStateSnapshot: Equatable {
+        let phase: AgentPhase
+        let isVoiceActive: Bool
+        let isMuted: Bool
+        let isTextComposing: Bool
+        let hasError: Bool
+        let hotkeyLabel: String
+    }
+
     /// Unified Capsule <-> 6-Petal Blossom layout metrics with symmetric 24pt shadow/AA-skirt padding.
     public enum Metrics {
         public static let padX: CGFloat = 24
@@ -737,6 +746,7 @@ public final class ComposerPanelController {
     internal var panelAcceptsMouseMovedEvents: Bool { panel.acceptsMouseMovedEvents }
     internal var panelCanBecomeKey: Bool { panel.canBecomeKey }
     internal var isHoveringControls: Bool { hoverCoordinator.isHovering }
+    internal var composerPanelForTesting: NSPanel { panel }
     internal var statusPillPanelForTesting: NSPanel { statusPillPanel }
     internal var statusControlsPanelForTesting: NSPanel { statusControlsPanel }
     internal var isStatusPillVisibleForTesting: Bool { statusPillPanel.isVisible }
@@ -802,8 +812,8 @@ public final class ComposerPanelController {
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = false
-        panel.level = .floating
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        panel.level = resolveOverlayWindowLevel(.floating)
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
         panel.isMovableByWindowBackground = true
         panel.acceptsMouseMovedEvents = true
         panel.hidesOnDeactivate = false
@@ -852,8 +862,8 @@ public final class ComposerPanelController {
         statusPanel.isOpaque = false
         statusPanel.backgroundColor = .clear
         statusPanel.hasShadow = false
-        statusPanel.level = .floating
-        statusPanel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        statusPanel.level = resolveOverlayWindowLevel(.floating)
+        statusPanel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
         statusPanel.ignoresMouseEvents = true
         statusPanel.acceptsMouseMovedEvents = false
         statusPanel.isMovableByWindowBackground = false
@@ -885,8 +895,8 @@ public final class ComposerPanelController {
         controlsPanel.isOpaque = false
         controlsPanel.backgroundColor = .clear
         controlsPanel.hasShadow = false
-        controlsPanel.level = .floating
-        controlsPanel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        controlsPanel.level = resolveOverlayWindowLevel(.floating)
+        controlsPanel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
         controlsPanel.ignoresMouseEvents = false
         controlsPanel.acceptsMouseMovedEvents = true
         controlsPanel.isMovableByWindowBackground = false
@@ -988,6 +998,21 @@ public final class ComposerPanelController {
         centerAtTop()
     }
 
+    deinit {
+        reconcileTask?.cancel()
+        transitionEnvelopeTask?.cancel()
+        let mainPanelRef = panel
+        let statusPanelRef = statusPillPanel
+        let controlsPanelRef = statusControlsPanel
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                controlsPanelRef.orderOut(nil)
+                statusPanelRef.orderOut(nil)
+                mainPanelRef.orderOut(nil)
+            }
+        }
+    }
+
     public func show() {
         let wasHidden = !panel.isVisible && !isAwaitingRevealFlight
         let wasFlyingToDock = (flightController.activeDirection == .toDock)
@@ -1027,7 +1052,7 @@ public final class ComposerPanelController {
                 self.panel.alphaValue = 1.0
                 self.panel.ignoresMouseEvents = false
                 applyOverlaySharingType(to: self.panel)
-                self.panel.orderFrontRegardless()
+                orderOverlayPanelFront(self.panel)
                 self.syncComposerScreenRect(for: self.panel.frame, visible: true)
             }
             return
@@ -1040,10 +1065,10 @@ public final class ComposerPanelController {
         panel.ignoresMouseEvents = false
         if state.isTextComposing {
             panel.allowsKeyFocus = true
-            panel.makeKeyAndOrderFront(nil)
+            orderOverlayPanelKeyOrBack(panel, activateApp: false)
         } else {
             panel.allowsKeyFocus = false
-            panel.orderFrontRegardless()
+            orderOverlayPanelFront(panel)
         }
         syncComposerScreenRect(for: panel.frame, visible: true)
     }
@@ -1117,8 +1142,7 @@ public final class ComposerPanelController {
         repositionToActiveScreenIfNeeded(animated: true)
         applyOverlaySharingType(to: panel)
         panel.allowsKeyFocus = true
-        NSApp.activate(ignoringOtherApps: true)
-        panel.makeKeyAndOrderFront(nil)
+        orderOverlayPanelKeyOrBack(panel, activateApp: true)
         focusCoordinator.requestFocus()
         syncComposerScreenRect(for: panel.frame, visible: true)
     }
@@ -1193,7 +1217,7 @@ public final class ComposerPanelController {
         }
         panel.allowsKeyFocus = false
         if !focusCoordinator.isPanelHidden && panel.isVisible && flightController.activeDirection != .toDock {
-            panel.orderFrontRegardless()
+            orderOverlayPanelFront(panel)
         }
         ExternalAppTracker.shared.reactivateLastExternalApp()
     }
@@ -1334,7 +1358,8 @@ public final class ComposerPanelController {
             }
             .store(in: &cancellables)
 
-        // Sync minimalist status pill + Stop/Unmute controls whenever voice, mute, phase, hotkey, error, or task title changes.
+        // Sync minimalist status pill + Stop/Unmute controls synchronously on main thread
+        // (matching `handleLayoutSnapshotChange`) so Blossom mode and Status Pill never desync for even 1 frame.
         Publishers.CombineLatest4(
             state.$phase.removeDuplicates(),
             state.$isVoiceActive.removeDuplicates(),
@@ -1342,21 +1367,46 @@ public final class ComposerPanelController {
             state.$isTextComposing.removeDuplicates()
         )
         .combineLatest(
-            state.$lastError.removeDuplicates(),
+            state.$lastError
+                .map { !($0 ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                .removeDuplicates(),
             state.$voiceHotkeyLabel.removeDuplicates()
         )
+        .map { tuple, hasError, hotkeyLabel -> StatusPillStateSnapshot in
+            StatusPillStateSnapshot(
+                phase: tuple.0,
+                isVoiceActive: tuple.1,
+                isMuted: tuple.2,
+                isTextComposing: tuple.3,
+                hasError: hasError,
+                hotkeyLabel: hotkeyLabel
+            )
+        }
+        .removeDuplicates()
         .dropFirst()
-        .sink { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.syncStatusPillPanels()
+        .sink { [weak self] snapshot in
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    self?.syncStatusPillPanels(stateSnapshot: snapshot)
+                }
+            } else {
+                Task { @MainActor [weak self] in
+                    self?.syncStatusPillPanels(stateSnapshot: snapshot)
+                }
             }
         }
         .store(in: &cancellables)
 
-        state.blossomStatus.objectWillChange
-            .sink { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    self?.syncStatusPillPanels()
+        state.blossomStatus.taskTitleDidChange
+            .sink { [weak self] newTitle in
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated {
+                        self?.syncStatusPillPanels(taskTitleOverride: newTitle)
+                    }
+                } else {
+                    Task { @MainActor [weak self] in
+                        self?.syncStatusPillPanels(taskTitleOverride: newTitle)
+                    }
                 }
             }
             .store(in: &cancellables)
@@ -1458,6 +1508,14 @@ public final class ComposerPanelController {
         let activeInkWidth = focusCoordinator.submittedInkSnapshot?.sourceWidth
         let needsInkEnvelope = (activeInkWidth != nil && targetContentSize.width < (activeInkWidth ?? 0) - 0.5)
 
+        let statusSnapshot = StatusPillStateSnapshot(
+            phase: snapshot.phase,
+            isVoiceActive: snapshot.isVoiceActive,
+            isMuted: state.isMuted,
+            isTextComposing: snapshot.isTextComposing,
+            hasError: snapshot.hasError,
+            hotkeyLabel: state.voiceHotkeyLabel
+        )
         var didApplyEnvelopeSynchronously = false
         var didExpandSynchronously = false
 
@@ -1478,7 +1536,7 @@ public final class ComposerPanelController {
                 size: envelope.panelSize,
                 visibleFrame: visible
             )
-            applyPanelFrame(envelopeFrame, animated: false)
+            applyPanelFrame(envelopeFrame, animated: false, statusSnapshot: statusSnapshot)
             didApplyEnvelopeSynchronously = true
 
             transitionEnvelopeTask?.cancel()
@@ -1512,7 +1570,7 @@ public final class ComposerPanelController {
                         size: targetSize,
                         visibleFrame: visible
                     )
-                    applyPanelFrame(targetFrame, animated: false)
+                    applyPanelFrame(targetFrame, animated: false, statusSnapshot: statusSnapshot)
                     didExpandSynchronously = true
                 }
             }
@@ -1622,17 +1680,31 @@ public final class ComposerPanelController {
 
     private func syncStatusPillPanels(
         composerFrame: NSRect? = nil,
-        composerVisible: Bool? = nil
+        composerVisible: Bool? = nil,
+        stateSnapshot: StatusPillStateSnapshot? = nil,
+        taskTitleOverride: String? = nil
     ) {
         let isComposerShown = composerVisible ?? panel.isVisible
-        let mode = SkydiveHUDMode.resolve(for: state)
-        let hasError = !(state.lastError ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let phase = stateSnapshot?.phase ?? state.phase
+        let isVoiceActive = stateSnapshot?.isVoiceActive ?? state.isVoiceActive
+        let isMuted = stateSnapshot?.isMuted ?? state.isMuted
+        let isTextComposing = stateSnapshot?.isTextComposing ?? state.isTextComposing
+        let hasError = stateSnapshot?.hasError
+            ?? !(state.lastError ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hotkeyLabel = stateSnapshot?.hotkeyLabel ?? state.voiceHotkeyLabel
+        let taskTitle = taskTitleOverride ?? state.blossomStatus.taskTitle
+
+        let mode = SkydiveHUDMode.resolve(
+            phase: phase,
+            isVoiceActive: isVoiceActive,
+            isTextComposing: isTextComposing
+        )
         let presentation = BlossomStatusPillPresentation.resolve(
             hudMode: mode,
-            isMuted: SkydiveHUDMode.isMutedBlossom(mode: mode, phase: state.phase, isMuted: state.isMuted),
-            taskTitle: state.blossomStatus.taskTitle,
+            isMuted: SkydiveHUDMode.isMutedBlossom(mode: mode, phase: phase, isMuted: isMuted),
+            taskTitle: taskTitle,
             hasError: hasError,
-            hotkeyLabel: state.voiceHotkeyLabel
+            hotkeyLabel: hotkeyLabel
         )
         let metrics = BlossomStatusPillLayout.measure(for: presentation)
         statusPillCoordinator.update(presentation: presentation, metrics: metrics)
@@ -1648,9 +1720,29 @@ public final class ComposerPanelController {
             return
         }
 
-        let baseFrame = composerFrame
-            ?? (programmaticAnimationCount > 0 ? (lastTargetPanelFrame ?? panel.frame) : panel.frame)
         let visible = (panel.screen ?? ActiveDisplayResolver.currentActiveScreen())?.visibleFrame
+        let baseFrame: NSRect
+        if let explicit = composerFrame {
+            baseFrame = explicit
+        } else if programmaticAnimationCount > 0 {
+            baseFrame = lastTargetPanelFrame ?? panel.frame
+        } else if hasPositionedOnce && focusCoordinator.activeTransitionEnvelope == nil, let snap = stateSnapshot {
+            let targetSize = Self.panelSize(
+                phase: snap.phase,
+                isVoiceActive: snap.isVoiceActive,
+                isTextComposing: snap.isTextComposing,
+                composingWidth: Self.composingWidth(for: state.composerText),
+                composingHeight: Self.composingHeight(for: state.composerText),
+                hasError: snap.hasError
+            )
+            baseFrame = Self.computeAnchoredFrame(
+                anchorTopCenter: anchorTopCenter,
+                size: targetSize,
+                visibleFrame: visible
+            )
+        } else {
+            baseFrame = panel.frame
+        }
         let pillFrame = BlossomStatusPillLayout.pillPanelFrame(
             forComposerPanelFrame: baseFrame,
             visibleFrame: visible
@@ -1677,18 +1769,24 @@ public final class ComposerPanelController {
         applyOverlaySharingType(to: statusPillPanel)
         applyOverlaySharingType(to: statusControlsPanel)
         if !statusPillPanel.isVisible {
-            statusPillPanel.orderFrontRegardless()
+            orderOverlayPanelFront(statusPillPanel)
         }
         if !statusControlsPanel.isVisible {
-            statusControlsPanel.orderFrontRegardless()
+            orderOverlayPanelFront(statusControlsPanel)
         }
-        statusControlsPanel.order(.above, relativeTo: statusPillPanel.windowNumber)
+        if statusPillPanel.windowNumber > 0 {
+            statusControlsPanel.order(.above, relativeTo: statusPillPanel.windowNumber)
+        }
     }
 
-    private func syncComposerScreenRect(for frame: NSRect, visible: Bool) {
+    private func syncComposerScreenRect(
+        for frame: NSRect,
+        visible: Bool,
+        statusSnapshot: StatusPillStateSnapshot? = nil
+    ) {
         guard visible else {
             state.composerScreenRectCG = nil
-            syncStatusPillPanels(composerFrame: frame, composerVisible: false)
+            syncStatusPillPanels(composerFrame: frame, composerVisible: false, stateSnapshot: statusSnapshot)
             return
         }
         let primaryHeight = NSScreen.screens.first?.frame.height
@@ -1697,7 +1795,7 @@ public final class ComposerPanelController {
             panelFrame: frame,
             primaryScreenHeight: primaryHeight
         )
-        syncStatusPillPanels(composerFrame: frame, composerVisible: true)
+        syncStatusPillPanels(composerFrame: frame, composerVisible: true, stateSnapshot: statusSnapshot)
     }
 
     /// Single-press `Esc` while the Composing capsule is key dismisses composing while preserving any
@@ -1829,7 +1927,11 @@ public final class ComposerPanelController {
         }
     }
 
-    private func applyPanelFrame(_ targetFrame: NSRect, animated: Bool) {
+    private func applyPanelFrame(
+        _ targetFrame: NSRect,
+        animated: Bool,
+        statusSnapshot: StatusPillStateSnapshot? = nil
+    ) {
         frameTransitionGeneration &+= 1
         let generation = frameTransitionGeneration
         lastTargetPanelFrame = targetFrame
@@ -1870,7 +1972,7 @@ public final class ComposerPanelController {
             panel.invalidateShadow()
             isProgrammaticFrameChange = false
         }
-        syncComposerScreenRect(for: targetFrame, visible: panel.isVisible)
+        syncComposerScreenRect(for: targetFrame, visible: panel.isVisible, statusSnapshot: statusSnapshot)
     }
 }
 

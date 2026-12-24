@@ -233,7 +233,6 @@ extension DesktopSession {
             backdropImage: latestBackdropImage
         )
         state.publishProseNarration(text, isStreaming: isStreaming, usesLightPill: usesLightPill)
-        state.blossomStatus.setProseTaskTitle(text)
     }
 
     /// Builds a compact description of currently visible annotations & canvases.

@@ -395,6 +395,7 @@ public final class NarrationCapsulePanelController {
     internal var mainPanelForTesting: NSPanel { panel }
     internal var panelIgnoresMouseEventsForTesting: Bool { panel.ignoresMouseEvents }
     internal var closeButtonPanelFrameForTesting: CGRect { closeButtonPanel.frame }
+    internal var closeButtonPanelForTesting: NSPanel { closeButtonPanel }
     internal var closeButtonPanelIgnoresMouseEventsForTesting: Bool { closeButtonPanel.ignoresMouseEvents }
     internal var isCloseButtonVisibleForTesting: Bool { closeButtonPanel.isVisible }
     internal var isHoverMonitorActiveForTesting: Bool { globalMouseMonitor != nil || localMouseMonitor != nil }
@@ -436,7 +437,7 @@ public final class NarrationCapsulePanelController {
         )
         Self.configurePanel(
             panel,
-            level: NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue),
+            level: resolveOverlayWindowLevel(NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue)),
             ignoresMouseEvents: true
         )
         self.panel = panel
@@ -455,7 +456,7 @@ public final class NarrationCapsulePanelController {
         )
         Self.configurePanel(
             closePanel,
-            level: NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 1),
+            level: resolveOverlayWindowLevel(NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 1)),
             ignoresMouseEvents: false
         )
         self.closeButtonPanel = closePanel
@@ -490,6 +491,14 @@ public final class NarrationCapsulePanelController {
         }
         if let monitor = localMouseMonitor {
             NSEvent.removeMonitor(monitor)
+        }
+        let mainPanelRef = panel
+        let closePanelRef = closeButtonPanel
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                mainPanelRef.orderOut(nil)
+                closePanelRef.orderOut(nil)
+            }
         }
     }
 
@@ -759,7 +768,7 @@ public final class NarrationCapsulePanelController {
         if !closeButtonPanel.isVisible {
             closeButtonPanel.alphaValue = 0.0
             applyOverlaySharingType(to: closeButtonPanel)
-            closeButtonPanel.orderFrontRegardless()
+            orderOverlayPanelFront(closeButtonPanel)
             NSAnimationContext.runAnimationGroup { ctx in
                 ctx.duration = 0.12
                 closeButtonPanel.animator().alphaValue = 1.0
@@ -871,7 +880,7 @@ public final class NarrationCapsulePanelController {
             updatePanelFrame(animated: false)
             if !panel.isVisible {
                 applyOverlaySharingType(to: panel)
-                panel.orderFrontRegardless()
+                orderOverlayPanelFront(panel)
             }
             if closeButtonPanel.isVisible {
                 repositionCloseButtonPanel()
