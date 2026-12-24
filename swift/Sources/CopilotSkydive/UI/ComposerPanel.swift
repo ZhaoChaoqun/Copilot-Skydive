@@ -29,6 +29,14 @@ private final class FloatingKeyPanel: NSPanel {
     }
 }
 
+/// Permanently click-through, non-activating companion panel for immediate `<200ms` live voice
+/// transcript & turn acknowledgement feedback anchored beneath the Composer orb without altering
+/// the orb panel's fixed geometry.
+private final class TranscriptFeedbackFloatingPanel: NSPanel {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+}
+
 /// Bridges imperative focus triggers from AppKit (`ComposerPanelController`) into SwiftUI `@FocusState`.
 @MainActor
 private final class ComposerFocusCoordinator: ObservableObject {
@@ -344,6 +352,7 @@ public final class ComposerPanelController {
     private let dragBridge = HUDDragBridge()
     private let panel: FloatingKeyPanel
     private let hostingView: NSHostingView<ComposerRootView>
+    private let transcriptFeedbackPanel: TranscriptFeedbackFloatingPanel
     private var cancellables = Set<AnyCancellable>()
     private var hasPositionedOnce = false
     private var anchorTopCenter: NSPoint = .zero
@@ -393,6 +402,13 @@ public final class ComposerPanelController {
         // Corner dismiss button sizes
         public static let capsuleCloseDiameter: CGFloat = 20
         public static let orbCloseDiameter: CGFloat = 18
+
+        // Companion permanently click-through live transcript / acknowledge HUD pill (fixed frame = zero jitter)
+        public static let transcriptPillMaxWidth: CGFloat = 320
+        public static let transcriptPillHeight: CGFloat = 30
+        public static let transcriptPanelPadX: CGFloat = 16
+        public static let transcriptPanelPadY: CGFloat = 10
+        public static let transcriptGapBelowHUD: CGFloat = 6
     }
 
     internal var panelFrame: NSRect { panel.frame }
@@ -403,6 +419,8 @@ public final class ComposerPanelController {
     internal var panelAcceptsMouseMovedEvents: Bool { panel.acceptsMouseMovedEvents }
     internal var panelCanBecomeKey: Bool { panel.canBecomeKey }
     internal var isHoveringControls: Bool { hoverCoordinator.isHovering }
+    internal var transcriptFeedbackPanelForTesting: NSPanel { transcriptFeedbackPanel }
+    internal var isTranscriptFeedbackVisibleForTesting: Bool { transcriptFeedbackPanel.isVisible }
 
     internal func setHoveringForTesting(_ hovering: Bool) {
         hoverCoordinator.setHoveringImmediately(hovering)
@@ -458,6 +476,38 @@ public final class ComposerPanelController {
 
         self.panel = panel
         self.hostingView = hostingView
+
+        let feedbackSize = Self.transcriptFeedbackPanelSize()
+        let feedbackPanel = TranscriptFeedbackFloatingPanel(
+            contentRect: NSRect(origin: .zero, size: feedbackSize),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        feedbackPanel.appearance = nil
+        feedbackPanel.isOpaque = false
+        feedbackPanel.backgroundColor = .clear
+        feedbackPanel.hasShadow = false
+        feedbackPanel.level = .floating
+        feedbackPanel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        feedbackPanel.ignoresMouseEvents = true
+        feedbackPanel.acceptsMouseMovedEvents = false
+        feedbackPanel.isMovableByWindowBackground = false
+        feedbackPanel.hidesOnDeactivate = false
+        feedbackPanel.isReleasedWhenClosed = false
+        feedbackPanel.animationBehavior = .none
+        applyOverlaySharingType(to: feedbackPanel)
+
+        let feedbackHosting = NSHostingView(
+            rootView: TranscriptFeedbackPillRootView(model: state.transcriptFeedback)
+        )
+        feedbackHosting.sizingOptions = []
+        feedbackHosting.wantsLayer = true
+        feedbackHosting.layer?.backgroundColor = NSColor.clear.cgColor
+        feedbackHosting.frame = NSRect(origin: .zero, size: feedbackSize)
+        feedbackHosting.autoresizingMask = [.width, .height]
+        feedbackPanel.contentView = feedbackHosting
+        self.transcriptFeedbackPanel = feedbackPanel
 
         beginComposingBridge = { [weak self] in
             guard let self else { return }
@@ -699,6 +749,14 @@ public final class ComposerPanelController {
                 }
             }
             .store(in: &cancellables)
+
+        state.transcriptFeedback.objectWillChange
+            .sink { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.syncTranscriptFeedbackPanel()
+                }
+            }
+            .store(in: &cancellables)
     }
 
     private func handleLayoutSnapshotChange(_ snapshot: PanelLayoutSnapshot) {
@@ -753,6 +811,7 @@ public final class ComposerPanelController {
             } else {
                 self.reconcileHostingViewFrameIfNeeded()
             }
+            self.syncTranscriptFeedbackPanel()
         }
     }
 
@@ -807,9 +866,80 @@ public final class ComposerPanelController {
         return CGRect(x: appKitMinX, y: cgY, width: contentW, height: contentH)
     }
 
+    nonisolated public static func transcriptFeedbackPanelSize() -> CGSize {
+        CGSize(
+            width: Metrics.transcriptPillMaxWidth + Metrics.transcriptPanelPadX * 2,
+            height: Metrics.transcriptPillHeight + Metrics.transcriptPanelPadY * 2
+        )
+    }
+
+    /// Computes the fixed-size AppKit screen rect for the click-through companion transcript/acknowledge pill
+    /// centered cleanly beneath `composerPanelFrame` without resizing the main orb panel.
+    nonisolated public static func transcriptFeedbackFrame(
+        forComposerPanelFrame composerFrame: CGRect,
+        visibleFrame: CGRect?
+    ) -> CGRect {
+        let size = transcriptFeedbackPanelSize()
+        var originX = round(composerFrame.midX - size.width * 0.5)
+        // Align visible pill top `transcriptGapBelowHUD` pt beneath the visible orb/capsule bottom edge.
+        let visibleHUDBottomY = composerFrame.minY + Metrics.padBottom
+        var originY = round(visibleHUDBottomY - Metrics.transcriptGapBelowHUD - Metrics.transcriptPillHeight - Metrics.transcriptPanelPadY)
+
+        if let visible = visibleFrame {
+            let minX = visible.minX - Metrics.transcriptPanelPadX + 8
+            let maxX = visible.maxX - size.width + Metrics.transcriptPanelPadX - 8
+            if minX <= maxX {
+                originX = min(max(originX, minX), maxX)
+            }
+            let minY = visible.minY - Metrics.transcriptPanelPadY + 8
+            if originY < minY {
+                originY = minY
+            }
+        }
+        return CGRect(origin: CGPoint(x: originX, y: originY), size: size)
+    }
+
+    private func syncTranscriptFeedbackPanel(
+        composerFrame: NSRect? = nil,
+        composerVisible: Bool? = nil
+    ) {
+        let isComposerShown = composerVisible ?? panel.isVisible
+        let mode = SkydiveHUDMode.resolve(for: state)
+        let hasError = !(state.lastError ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let shouldShow = isComposerShown
+            && state.transcriptFeedback.isVisible
+            && mode != .composing
+            && !hasError
+
+        guard shouldShow else {
+            if transcriptFeedbackPanel.isVisible {
+                transcriptFeedbackPanel.orderOut(nil)
+            }
+            return
+        }
+
+        let baseFrame = composerFrame ?? panel.frame
+        let visible = (panel.screen ?? ActiveDisplayResolver.currentActiveScreen())?.visibleFrame
+        let targetFrame = Self.transcriptFeedbackFrame(
+            forComposerPanelFrame: baseFrame,
+            visibleFrame: visible
+        )
+        if abs(transcriptFeedbackPanel.frame.origin.x - targetFrame.origin.x) > 0.5
+            || abs(transcriptFeedbackPanel.frame.origin.y - targetFrame.origin.y) > 0.5
+            || abs(transcriptFeedbackPanel.frame.width - targetFrame.width) > 0.5
+            || abs(transcriptFeedbackPanel.frame.height - targetFrame.height) > 0.5 {
+            transcriptFeedbackPanel.setFrame(targetFrame, display: true)
+        }
+        applyOverlaySharingType(to: transcriptFeedbackPanel)
+        if !transcriptFeedbackPanel.isVisible {
+            transcriptFeedbackPanel.orderFrontRegardless()
+        }
+    }
+
     private func syncComposerScreenRect(for frame: NSRect, visible: Bool) {
         guard visible else {
             state.composerScreenRectCG = nil
+            syncTranscriptFeedbackPanel(composerFrame: frame, composerVisible: false)
             return
         }
         let primaryHeight = NSScreen.screens.first?.frame.height
@@ -818,6 +948,7 @@ public final class ComposerPanelController {
             panelFrame: frame,
             primaryScreenHeight: primaryHeight
         )
+        syncTranscriptFeedbackPanel(composerFrame: frame, composerVisible: true)
     }
 
     /// Single-press `Esc` while the Composing capsule is key cancels composing and restores external focus
@@ -1462,6 +1593,60 @@ private struct ComposerRootView: View {
         }
         .buttonStyle(.plain)
         .help("点击关闭提示")
+    }
+}
+
+/// Leaf observer rendering the crisp `<200ms` live voice transcript & turn acknowledgement pill
+/// inside `TranscriptFeedbackFloatingPanel`, completely isolated from top-level `AppState`.
+private struct TranscriptFeedbackPillRootView: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @ObservedObject var model: TranscriptHUDModel
+
+    var body: some View {
+        let palette = GlassPalette(colorScheme)
+        ZStack(alignment: .center) {
+            Color.clear
+            if model.isVisible {
+                HStack(spacing: 6) {
+                    statusGlyph(palette: palette)
+                    Text(model.text)
+                        .font(.system(size: 12.0, weight: .medium))
+                        .foregroundStyle(palette.primaryText)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+                .padding(.horizontal, 12)
+                .frame(height: ComposerPanelController.Metrics.transcriptPillHeight)
+                .frame(maxWidth: ComposerPanelController.Metrics.transcriptPillMaxWidth)
+                .skydiveLiquidGlass(cornerRadius: 15, clearStyle: false, interactive: false)
+                .transition(.opacity)
+            }
+        }
+        .padding(.horizontal, ComposerPanelController.Metrics.transcriptPanelPadX)
+        .padding(.vertical, ComposerPanelController.Metrics.transcriptPanelPadY)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+        .animation(.easeOut(duration: 0.14), value: model.isVisible)
+        .allowsHitTesting(false)
+    }
+
+    @ViewBuilder
+    private func statusGlyph(palette: GlassPalette) -> some View {
+        switch model.phase {
+        case .hidden:
+            EmptyView()
+        case .listeningPartial:
+            Image(systemName: "waveform")
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(palette.accentCyan)
+        case .transcribing:
+            Image(systemName: "ellipsis.bubble.fill")
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(palette.accentBlue)
+        case .acknowledged:
+            Image(systemName: "checkmark.circle.fill")
+                .font(.system(size: 11.0, weight: .semibold))
+                .foregroundStyle(palette.accentBlue)
+        }
     }
 }
 

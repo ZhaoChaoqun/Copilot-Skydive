@@ -398,6 +398,7 @@ internal struct FloatingLabelBadgeView: View {
                         horizontalPadding: pillPadH,
                         verticalPadding: pad.vertical,
                         multilineAlignment: label.anchorTopLeft ? .leading : .center,
+                        isStreaming: label.isStreaming,
                         wipeExitStartTime: wipeExitStartTime
                     )
                 } else {

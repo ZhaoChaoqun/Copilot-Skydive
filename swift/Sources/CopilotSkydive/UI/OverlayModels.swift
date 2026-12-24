@@ -281,6 +281,8 @@ public struct FloatingLabel: Identifiable, Equatable, Codable, Sendable {
     public var attachedAppPID: pid_t?
     /// Optional CoreGraphics display ID (`nil` = untagged / primary display).
     public var displayID: CGDirectDisplayID?
+    /// `true` while an incremental `ink text1` overlay is actively receiving SSE text deltas before newline finalization.
+    public var isStreaming: Bool
 
     public init(
         id: String,
@@ -297,7 +299,8 @@ public struct FloatingLabel: Identifiable, Equatable, Codable, Sendable {
         anchorTopLeft: Bool = false,
         canvasID: String? = nil,
         attachedAppPID: pid_t? = nil,
-        displayID: CGDirectDisplayID? = nil
+        displayID: CGDirectDisplayID? = nil,
+        isStreaming: Bool = false
     ) {
         self.id = id
         self.text = text
@@ -318,6 +321,34 @@ public struct FloatingLabel: Identifiable, Equatable, Codable, Sendable {
         self.canvasID = (trimmedCanvas?.isEmpty == false) ? trimmedCanvas : nil
         self.attachedAppPID = (attachedAppPID ?? 0) > 0 ? attachedAppPID : nil
         self.displayID = (displayID ?? 0) != 0 ? displayID : nil
+        self.isStreaming = isStreaming
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, text, x, y, color, fontSize, fontStyle, fontName, emphasized
+        case backing, backgroundColor, anchorTopLeft, canvasID, attachedAppPID, displayID, isStreaming
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            id: try c.decode(String.self, forKey: .id),
+            text: try c.decode(String.self, forKey: .text),
+            x: try c.decode(Double.self, forKey: .x),
+            y: try c.decode(Double.self, forKey: .y),
+            color: try c.decodeIfPresent(String.self, forKey: .color),
+            fontSize: try c.decodeIfPresent(CGFloat.self, forKey: .fontSize) ?? FloatingLabel.defaultFontSize,
+            fontStyle: try c.decodeIfPresent(LabelFontStyle.self, forKey: .fontStyle),
+            fontName: try c.decodeIfPresent(String.self, forKey: .fontName),
+            emphasized: try c.decodeIfPresent(Bool.self, forKey: .emphasized) ?? false,
+            backing: try c.decodeIfPresent(LabelBackingStyle.self, forKey: .backing) ?? .off,
+            backgroundColor: try c.decodeIfPresent(String.self, forKey: .backgroundColor),
+            anchorTopLeft: try c.decodeIfPresent(Bool.self, forKey: .anchorTopLeft) ?? false,
+            canvasID: try c.decodeIfPresent(String.self, forKey: .canvasID),
+            attachedAppPID: try c.decodeIfPresent(pid_t.self, forKey: .attachedAppPID),
+            displayID: try c.decodeIfPresent(CGDirectDisplayID.self, forKey: .displayID),
+            isStreaming: try c.decodeIfPresent(Bool.self, forKey: .isStreaming) ?? false
+        )
     }
 }
 

@@ -13,6 +13,10 @@ extension DesktopSession {
             guard let self else { return }
             if labelID.lowercased().hasPrefix("ink_text_") {
                 _ = self.inkLayer.removeText(matchingSyncID: labelID)
+                if let active = self.replyState.activeStreamingInkText,
+                   "ink_text_\(active.id.uuidString.prefix(8).lowercased())" == labelID.lowercased() {
+                    self.replyState.activeStreamingInkText = nil
+                }
             } else {
                 _ = self.drawingOverlay.removeDrawing(id: labelID)
             }
@@ -126,11 +130,62 @@ extension DesktopSession {
 
     internal nonisolated func handleInkCommand(_ ink: SkydiveAppEvent.Ink) throws -> String {
         let canvasFrames = canvasWindows.listCanvases().map(\.frame)
-        let summary = try inkLayer.execute(ink, canvasFrames: canvasFrames)
+        let streamingID = consumeFinalizingStreamingInkTextID()
+        let summary: String
+        if ink.tool == .text1, let streamingID {
+            summary = try inkLayer.finalizeStreamingText1(
+                id: streamingID,
+                command: ink,
+                canvasFrames: canvasFrames
+            )
+        } else {
+            summary = try inkLayer.execute(ink, canvasFrames: canvasFrames)
+        }
         Task { @MainActor [weak self] in
             self?.syncInkLayerToAppState()
         }
         return summary
+    }
+
+    @discardableResult
+    internal func projectStreamingInkText1(
+        id: UUID,
+        preview: DesktopCommandSyntax.PartialInkText1Preview
+    ) -> Bool {
+        let canvasFrames = canvasWindows.listCanvases().map(\.frame)
+        do {
+            _ = try inkLayer.beginOrUpdateStreamingText1(
+                id: id,
+                point: preview.point,
+                text: preview.text,
+                color: preview.color,
+                size: preview.size,
+                canvasFrames: canvasFrames
+            )
+            syncInkLayerToAppState()
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    internal func cancelStreamingInkText1(id: UUID) {
+        let removed = inkLayer.cancelStreamingText1(id: id)
+        resolvedInkTextContrastByID.removeValue(forKey: id)
+        inkTextAttachedPIDByID.removeValue(forKey: id)
+        if removed {
+            syncInkLayerToAppState()
+        }
+    }
+
+    internal func cancelAllStreamingInkTexts() {
+        let removed = inkLayer.cancelAllStreamingTexts()
+        guard !removed.isEmpty else { return }
+        for entry in removed {
+            resolvedInkTextContrastByID.removeValue(forKey: entry.id)
+            inkTextAttachedPIDByID.removeValue(forKey: entry.id)
+        }
+        syncInkLayerToAppState()
     }
 
     // MARK: - Canonical Overlay / Canvas / Ink -> AppState HUD Projection
@@ -572,7 +627,8 @@ extension DesktopSession {
                 anchorTopLeft: true,
                 canvasID: targetCanvas?.id,
                 attachedAppPID: resolvedAttachedPID,
-                displayID: (targetCanvas == nil && activeDisplayID != 0) ? activeDisplayID : nil
+                displayID: (targetCanvas == nil && activeDisplayID != 0) ? activeDisplayID : nil,
+                isStreaming: entry.isStreaming
             )
         }
     }

@@ -109,6 +109,10 @@ public final class AppState: ObservableObject {
     /// so 60Hz mic level updates never fire top-level `AppState.objectWillChange`.
     public let audioMeter = AudioMeterModel()
 
+    /// Dedicated lightweight leaf observable for immediate `<200ms` live transcript & turn
+    /// acknowledgement HUD feedback so rapid partial ASR updates never fire `AppState.objectWillChange`.
+    public let transcriptFeedback = TranscriptHUDModel()
+
     /// Backward-compatible accessors forwarding to `audioMeter` without invalidating top-level `AppState`.
     public var audioRMS: Float {
         get { audioMeter.audioRMS }
@@ -489,7 +493,8 @@ public final class AppState: ObservableObject {
         canvasID: String? = nil,
         attachedAppPID: pid_t? = nil,
         referenceSize: CGSize? = nil,
-        displayID: CGDirectDisplayID? = nil
+        displayID: CGDirectDisplayID? = nil,
+        isStreaming: Bool? = nil
     ) -> FloatingLabel? {
         let trimmedRawID = rawID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
         let normalizedID: String
@@ -551,9 +556,14 @@ public final class AppState: ObservableObject {
 
         if let idx = floatingLabels.firstIndex(where: { $0.id == normalizedID }) {
             var existing = floatingLabels[idx]
+            if let isStreaming {
+                existing.isStreaming = isStreaming
+            }
             if let text {
                 let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty { existing.text = trimmed }
+                if !trimmed.isEmpty || existing.isStreaming {
+                    existing.text = trimmed
+                }
             }
             if let normalizedX { existing.x = normalizedX }
             if let normalizedY { existing.y = normalizedY }
@@ -581,8 +591,16 @@ public final class AppState: ObservableObject {
         }
 
         let trimmedText = text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let resolvedText = trimmedText.isEmpty ? trimmedRawID : trimmedText
-        guard !resolvedText.isEmpty else { return nil }
+        let resolvedIsStreaming = isStreaming ?? false
+        let resolvedText: String
+        if resolvedIsStreaming {
+            // Live streaming `ink text1` starts on colon `:` before the first glyph arrives;
+            // keep empty string so the pill plays its entrance animation instead of flashing raw IDs.
+            resolvedText = trimmedText
+        } else {
+            resolvedText = trimmedText.isEmpty ? trimmedRawID : trimmedText
+            guard !resolvedText.isEmpty else { return nil }
+        }
 
         if floatingLabels.count >= Self.maxFloatingLabels {
             floatingLabels.removeFirst()
@@ -602,7 +620,8 @@ public final class AppState: ObservableObject {
             anchorTopLeft: anchorTopLeft ?? false,
             canvasID: resolvedCanvas,
             attachedAppPID: attachedAppPID,
-            displayID: displayID
+            displayID: displayID,
+            isStreaming: resolvedIsStreaming
         )
         floatingLabels.append(created)
         return created
@@ -897,6 +916,7 @@ public final class AppState: ObservableObject {
         currentTurnHasFormalVisualAnswer = false
         requestNarrationInterrupt(.clearCommand)
         liveTranscript = ""
+        transcriptFeedback.clear()
         composerText = ""
         lastError = nil
         isTextComposing = false

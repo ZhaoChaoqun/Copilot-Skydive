@@ -47,6 +47,7 @@ public struct InkText: Equatable, Identifiable, Sendable {
     public var backgroundEnabled: Bool
     public var backgroundColor: String?
     public var explicitBackground: Bool
+    public var isStreaming: Bool
 
     public init(
         id: UUID = UUID(),
@@ -56,7 +57,8 @@ public struct InkText: Equatable, Identifiable, Sendable {
         fontSize: CGFloat? = nil,
         backgroundEnabled: Bool = true,
         backgroundColor: String? = nil,
-        explicitBackground: Bool = false
+        explicitBackground: Bool = false,
+        isStreaming: Bool = false
     ) {
         self.id = id
         self.anchor = anchor
@@ -66,6 +68,7 @@ public struct InkText: Equatable, Identifiable, Sendable {
         self.backgroundEnabled = backgroundEnabled
         self.backgroundColor = backgroundColor
         self.explicitBackground = explicitBackground
+        self.isStreaming = isStreaming
     }
 
     /// Estimates the picture-coordinate bounding box of this top-left anchored `ink text1` pill
@@ -587,10 +590,138 @@ public final class InkLayer: @unchecked Sendable {
         }
     }
 
+    private func resolveText1Background(
+        color: String?,
+        state: DisplayInkState
+    ) -> (enabled: Bool, color: String?, explicit: Bool) {
+        let defaultPillColor = AnswerStyleResolver.backingTone(for: color) == .lightHighContrast
+            ? "white"
+            : "black"
+        if state.background.isOn {
+            return (true, state.background.color ?? defaultPillColor, state.background.color != nil)
+        } else if state.bgExplicitlyOff {
+            return (false, nil, false)
+        } else {
+            return (true, defaultPillColor, false)
+        }
+    }
+
+    /// Starts or incrementally updates a live-streaming `ink text1` overlay in place while preserving
+    /// its canonical `UUID` so `DesktopOverlayProjector` and `InkTextPillAnimation` append smoothly
+    /// without restarting the 265ms entrance animation or creating duplicates.
+    @discardableResult
+    public func beginOrUpdateStreamingText1(
+        id: UUID,
+        point: SkydiveAppEvent.Point,
+        text: String,
+        color: String?,
+        size: Double?,
+        canvasFrames: [CGRect] = []
+    ) throws -> InkText {
+        return try lock.withLock {
+            let displayID = _activeDisplayID
+            var state = statesByDisplay[displayID] ?? DisplayInkState()
+            let anchor = try validatePoint(point)
+            let bg = resolveText1Background(color: color, state: state)
+            let entry = InkText(
+                id: id,
+                anchor: anchor,
+                text: text,
+                color: color,
+                fontSize: size.map { CGFloat($0) },
+                backgroundEnabled: bg.enabled,
+                backgroundColor: bg.color,
+                explicitBackground: bg.explicit,
+                isStreaming: true
+            )
+            let newBounds = entry.estimatedPictureBounds(in: pictureSize)
+            let newCanvasIndex = canvasFrames.lastIndex { $0.contains(entry.anchor) }
+            state.texts.removeAll { existing in
+                guard existing.id != id else { return false }
+                let existingCanvasIndex = canvasFrames.lastIndex { $0.contains(existing.anchor) }
+                guard existingCanvasIndex == newCanvasIndex else { return false }
+                return existing.estimatedPictureBounds(in: pictureSize).intersects(newBounds)
+            }
+            if let idx = state.texts.firstIndex(where: { $0.id == id }) {
+                state.texts[idx] = entry
+            } else {
+                state.texts.append(entry)
+            }
+            statesByDisplay[displayID] = state
+            return entry
+        }
+    }
+
+    /// Finalizes a previously started streaming `ink text1` entry in place on newline/completion
+    /// without allocating a second pill or losing its stable overlay identity.
+    public func finalizeStreamingText1(
+        id: UUID,
+        command cmd: InkCommand,
+        canvasFrames: [CGRect] = []
+    ) throws -> String {
+        guard cmd.tool == .text1 else {
+            return try execute(cmd, canvasFrames: canvasFrames)
+        }
+        if let speed = cmd.speed {
+            _ = try InkPlayback.validateSpeed(speed)
+        }
+        return try lock.withLock {
+            let displayID = _activeDisplayID
+            var state = statesByDisplay[displayID] ?? DisplayInkState()
+            let output = try handleText1(cmd, state: &state, canvasFrames: canvasFrames, existingID: id)
+            statesByDisplay[displayID] = state
+            return output
+        }
+    }
+
+    /// Removes a specific unfinalized streaming `ink text1` preview (`isStreaming == true`)
+    /// without affecting already-finalized entries.
+    @discardableResult
+    public func cancelStreamingText1(id: UUID) -> Bool {
+        lock.withLock {
+            func removeFromDisplay(_ displayID: CGDirectDisplayID) -> Bool {
+                guard var state = statesByDisplay[displayID] else { return false }
+                let before = state.texts.count
+                state.texts.removeAll { $0.id == id && $0.isStreaming }
+                guard state.texts.count != before else { return false }
+                statesByDisplay[displayID] = state
+                return true
+            }
+            if removeFromDisplay(_activeDisplayID) {
+                return true
+            }
+            var removedAny = false
+            for displayID in Array(statesByDisplay.keys) where displayID != _activeDisplayID {
+                if removeFromDisplay(displayID) {
+                    removedAny = true
+                }
+            }
+            return removedAny
+        }
+    }
+
+    /// Removes all unfinalized streaming `ink text1` previews across all displays, returning the removed entries.
+    @discardableResult
+    public func cancelAllStreamingTexts() -> [InkText] {
+        lock.withLock {
+            var removed: [InkText] = []
+            for displayID in Array(statesByDisplay.keys) {
+                guard var state = statesByDisplay[displayID], !state.texts.isEmpty else { continue }
+                let streaming = state.texts.filter(\.isStreaming)
+                guard !streaming.isEmpty else { continue }
+                removed.append(contentsOf: streaming)
+                state.texts.removeAll(where: \.isStreaming)
+                statesByDisplay[displayID] = state
+            }
+            return removed
+        }
+    }
+
     private func handleText1(
         _ cmd: InkCommand,
         state: inout DisplayInkState,
-        canvasFrames: [CGRect] = []
+        canvasFrames: [CGRect] = [],
+        existingID: UUID? = nil
     ) throws -> String {
         guard let txt = cmd.text, !txt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw DesktopControlError.invalidText1Syntax
@@ -604,42 +735,32 @@ public final class InkLayer: @unchecked Sendable {
         } else {
             anchor = CGPoint(x: pictureSize.width * 0.5, y: pictureSize.height * 0.85)
         }
-        let defaultPillColor = AnswerStyleResolver.backingTone(for: cmd.color) == .lightHighContrast
-            ? "white"
-            : "black"
-        let backgroundEnabled: Bool
-        let backgroundColor: String?
-        let explicitBackground: Bool
-        if state.background.isOn {
-            backgroundEnabled = true
-            backgroundColor = state.background.color ?? defaultPillColor
-            explicitBackground = (state.background.color != nil)
-        } else if state.bgExplicitlyOff {
-            backgroundEnabled = false
-            backgroundColor = nil
-            explicitBackground = false
-        } else {
-            backgroundEnabled = true
-            backgroundColor = defaultPillColor
-            explicitBackground = false
-        }
+        let bg = resolveText1Background(color: cmd.color, state: state)
+        let resolvedID = existingID ?? UUID()
         let entry = InkText(
+            id: resolvedID,
             anchor: anchor,
             text: txt,
             color: cmd.color,
             fontSize: cmd.size.map { CGFloat($0) },
-            backgroundEnabled: backgroundEnabled,
-            backgroundColor: backgroundColor,
-            explicitBackground: explicitBackground
+            backgroundEnabled: bg.enabled,
+            backgroundColor: bg.color,
+            explicitBackground: bg.explicit,
+            isStreaming: false
         )
         let newBounds = entry.estimatedPictureBounds(in: pictureSize)
         let newCanvasIndex = canvasFrames.lastIndex { $0.contains(entry.anchor) }
         state.texts.removeAll { existing in
+            guard existing.id != resolvedID else { return false }
             let existingCanvasIndex = canvasFrames.lastIndex { $0.contains(existing.anchor) }
             guard existingCanvasIndex == newCanvasIndex else { return false }
             return existing.estimatedPictureBounds(in: pictureSize).intersects(newBounds)
         }
-        state.texts.append(entry)
+        if let existingIdx = state.texts.firstIndex(where: { $0.id == resolvedID }) {
+            state.texts[existingIdx] = entry
+        } else {
+            state.texts.append(entry)
+        }
         return "Rendered text1: \(txt)"
     }
 
