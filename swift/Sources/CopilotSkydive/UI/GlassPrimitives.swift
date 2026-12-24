@@ -190,6 +190,8 @@ public struct LiquidGlassBackground: NSViewRepresentable {
             let glass = NSGlassEffectView()
             // Nil appearance lets NSGlassEffectView track macOS Light/Dark system appearance natively.
             glass.appearance = nil
+            glass.wantsLayer = true
+            glass.layer?.cornerCurve = .continuous
             glass.cornerRadius = cornerRadius
             glass.tintColor = tintColor
             glass.style = clearStyle ? .clear : .regular
@@ -205,6 +207,7 @@ public struct LiquidGlassBackground: NSViewRepresentable {
             v.state = .active
             v.wantsLayer = true
             v.layer?.cornerRadius = cornerRadius
+            v.layer?.cornerCurve = .continuous
             v.layer?.masksToBounds = true
             return v
         }
@@ -213,6 +216,8 @@ public struct LiquidGlassBackground: NSViewRepresentable {
     public func updateNSView(_ nsView: NSView, context: Context) {
         if #available(macOS 26.0, *), let glass = nsView as? NSGlassEffectView {
             glass.appearance = nil
+            glass.wantsLayer = true
+            glass.layer?.cornerCurve = .continuous
             glass.cornerRadius = cornerRadius
             glass.tintColor = tintColor
             glass.style = clearStyle ? .clear : .regular
@@ -221,7 +226,10 @@ public struct LiquidGlassBackground: NSViewRepresentable {
             }
         } else if let v = nsView as? NSVisualEffectView {
             v.appearance = nil
+            v.wantsLayer = true
             v.layer?.cornerRadius = cornerRadius
+            v.layer?.cornerCurve = .continuous
+            v.layer?.masksToBounds = true
         }
     }
 }
@@ -303,14 +311,16 @@ public extension View {
         tint: NSColor? = nil,
         clearStyle: Bool = false,
         interactive: Bool = true,
-        focusRing: Bool = false
+        focusRing: Bool = false,
+        includeShadow: Bool = true
     ) -> some View {
         modifier(SkydiveLiquidGlassModifier(
             cornerRadius: cornerRadius,
             tint: tint,
             clearStyle: clearStyle,
             interactive: interactive,
-            focusRing: focusRing
+            focusRing: focusRing,
+            includeShadow: includeShadow
         ))
     }
 }
@@ -324,7 +334,25 @@ public struct SkydiveLiquidGlassModifier: ViewModifier {
     public var clearStyle: Bool
     public var interactive: Bool
     public var focusRing: Bool
+    public var includeShadow: Bool
 
+    public init(
+        cornerRadius: CGFloat = 22,
+        tint: NSColor? = nil,
+        clearStyle: Bool = false,
+        interactive: Bool = true,
+        focusRing: Bool = false,
+        includeShadow: Bool = true
+    ) {
+        self.cornerRadius = cornerRadius
+        self.tint = tint
+        self.clearStyle = clearStyle
+        self.interactive = interactive
+        self.focusRing = focusRing
+        self.includeShadow = includeShadow
+    }
+
+    @ViewBuilder
     public func body(content: Content) -> some View {
         let palette = GlassPalette(colorScheme)
         let veilColors: [Color] = palette.isDark
@@ -337,7 +365,7 @@ public struct SkydiveLiquidGlassModifier: ViewModifier {
                 Color(red: 0.96, green: 0.97, blue: 0.99).opacity(0.46)
             ]
 
-        content
+        let surface = content
             .background(
                 ZStack {
                     LiquidGlassBackground(
@@ -370,8 +398,14 @@ public struct SkydiveLiquidGlassModifier: ViewModifier {
                         lineWidth: focusRing ? 2.1 : 0.95
                     )
             )
-            .shadow(color: palette.contactShadowColor, radius: 3.5, x: 0, y: 1.5)
-            .shadow(color: palette.ambientShadowColor, radius: 16, x: 0, y: 7)
+
+        if includeShadow {
+            surface
+                .shadow(color: palette.contactShadowColor, radius: 3.5, x: 0, y: 1.5)
+                .shadow(color: palette.ambientShadowColor, radius: 16, x: 0, y: 7)
+        } else {
+            surface
+        }
     }
 }
 

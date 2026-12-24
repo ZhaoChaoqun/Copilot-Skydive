@@ -536,20 +536,41 @@ public final class InkLayer: @unchecked Sendable {
             state.bgExplicitlyOff = true
             return "Ink background turned off."
         case .move:
-            guard cmd.color == nil, cmd.size == nil, let pt = cmd.points.first else {
+            guard cmd.color == nil, cmd.size == nil, !cmd.points.isEmpty else {
                 throw DesktopControlError.invalidBgMove
             }
-            let cg = try validatePoint(pt)
-            state.bgPositionedPoint = cg
-            state.platterCursor = InkPlatterCursor(position: cg, activeTool: .bg)
-            return "Ink bg moved to (\(Int(cg.x)),\(Int(cg.y)))."
-        case .down:
-            guard let start = state.bgPositionedPoint ?? (cmd.points.first.flatMap { try? validatePoint($0) }) else {
-                throw DesktopControlError.positionBgBeforeDown
+            let base = state.activeStroke?.points.last ?? state.bgPositionedPoint ?? state.platterCursor.position
+            let cgPoints = try resolvePoints(cmd.points, startingFrom: base)
+            let last = cgPoints.last!
+            if state.activeTool == .bg, var stroke = state.activeStroke {
+                stroke.points.append(contentsOf: cgPoints)
+                state.activeStroke = stroke
             }
+            state.bgPositionedPoint = last
+            state.platterCursor = InkPlatterCursor(position: last, activeTool: .bg)
+            return "Ink bg moved to (\(Int(last.x)),\(Int(last.y)))."
+        case .down:
+            let points: [CGPoint]
+            if cmd.points.isEmpty {
+                guard let start = state.bgPositionedPoint else {
+                    throw DesktopControlError.positionBgBeforeDown
+                }
+                points = [start]
+            } else if cmd.points[0].isAbsolute {
+                points = try resolvePoints(cmd.points, startingFrom: nil)
+            } else {
+                guard let base = state.bgPositionedPoint else {
+                    throw DesktopControlError.positionBgBeforeDown
+                }
+                points = [base] + (try resolvePoints(cmd.points, startingFrom: base))
+            }
+            let first = points[0]
+            let last = points.last!
             state.activeTool = .bg
-            state.activeStroke = InkStroke(tool: .bg, points: [start], color: cmd.color, lineWidth: CGFloat(cmd.size ?? 18.0))
-            return "Ink bg down at (\(Int(start.x)),\(Int(start.y)))."
+            state.activeStroke = InkStroke(tool: .bg, points: points, color: cmd.color, lineWidth: CGFloat(cmd.size ?? 18.0))
+            state.bgPositionedPoint = last
+            state.platterCursor = InkPlatterCursor(position: last, activeTool: .bg)
+            return "Ink bg down at (\(Int(first.x)),\(Int(first.y)))."
         case .up:
             guard cmd.points.isEmpty else {
                 throw DesktopControlError.bgUpTakesNoArguments
@@ -626,10 +647,10 @@ public final class InkLayer: @unchecked Sendable {
         switch cmd.gesture {
         case .stroke:
             guard !cmd.points.isEmpty else { throw DesktopControlError.supplyAtLeastOneDrawingPoint }
-            guard let first = cmd.points.first, first.isAbsolute else {
+            guard cmd.points[0].isAbsolute else {
                 throw DesktopControlError.startWithAbsolutePoint
             }
-            let cgPoints = try cmd.points.map { try validatePoint($0) }
+            let cgPoints = try resolvePoints(cmd.points, startingFrom: nil)
             let width = CGFloat(cmd.size ?? Double(penWidth(for: cmd.tool)))
             let stroke = InkStroke(tool: cmd.tool, points: cgPoints, color: cmd.color, lineWidth: width)
             state.strokes.append(stroke)
@@ -642,24 +663,26 @@ public final class InkLayer: @unchecked Sendable {
             guard state.activeTool == nil else {
                 throw DesktopControlError.invalidCommandArgument("Another ink tool is already down.")
             }
-            guard let pt = cmd.points.first else { throw DesktopControlError.supplyAtLeastOneDrawingPoint }
-            guard pt.isAbsolute else { throw DesktopControlError.startWithAbsolutePoint }
-            let cg = try validatePoint(pt)
+            guard !cmd.points.isEmpty else { throw DesktopControlError.supplyAtLeastOneDrawingPoint }
+            guard cmd.points[0].isAbsolute else { throw DesktopControlError.startWithAbsolutePoint }
+            let cgPoints = try resolvePoints(cmd.points, startingFrom: nil)
+            let first = cgPoints[0]
+            let last = cgPoints.last!
             let width = CGFloat(cmd.size ?? Double(penWidth(for: cmd.tool)))
             state.activeTool = cmd.tool
-            state.activeStroke = InkStroke(tool: cmd.tool, points: [cg], color: cmd.color, lineWidth: width)
-            state.platterCursor = InkPlatterCursor(position: cg, activeTool: cmd.tool)
-            return "Ink \(cmd.tool.rawValue) down at (\(Int(cg.x)),\(Int(cg.y)))."
+            state.activeStroke = InkStroke(tool: cmd.tool, points: cgPoints, color: cmd.color, lineWidth: width)
+            state.platterCursor = InkPlatterCursor(position: last, activeTool: cmd.tool)
+            return "Ink \(cmd.tool.rawValue) down at (\(Int(first.x)),\(Int(first.y)))\(cgPoints.count > 1 ? " (\(cgPoints.count) pts)" : "")."
 
         case .move:
             guard state.activeTool == cmd.tool, var stroke = state.activeStroke else {
                 throw DesktopControlError.supplyAtLeastOneDrawingPoint
             }
             guard !cmd.points.isEmpty else { throw DesktopControlError.supplyAtLeastOneDrawingPoint }
-            for pt in cmd.points {
-                let cg = try validatePoint(pt)
-                stroke.points.append(cg)
-                state.platterCursor = InkPlatterCursor(position: cg, activeTool: cmd.tool)
+            let cgPoints = try resolvePoints(cmd.points, startingFrom: stroke.points.last ?? state.platterCursor.position)
+            stroke.points.append(contentsOf: cgPoints)
+            if let last = cgPoints.last {
+                state.platterCursor = InkPlatterCursor(position: last, activeTool: cmd.tool)
             }
             state.activeStroke = stroke
             return "Ink \(cmd.tool.rawValue) moved (\(stroke.points.count) pts)."
@@ -668,10 +691,12 @@ public final class InkLayer: @unchecked Sendable {
             guard state.activeTool == cmd.tool, var stroke = state.activeStroke else {
                 throw DesktopControlError.invalidUpSyntax
             }
-            if let pt = cmd.points.first {
-                let cg = try validatePoint(pt)
-                stroke.points.append(cg)
-                state.platterCursor = InkPlatterCursor(position: cg, activeTool: nil)
+            if !cmd.points.isEmpty {
+                let cgPoints = try resolvePoints(cmd.points, startingFrom: stroke.points.last ?? state.platterCursor.position)
+                stroke.points.append(contentsOf: cgPoints)
+                if let last = cgPoints.last {
+                    state.platterCursor = InkPlatterCursor(position: last, activeTool: nil)
+                }
             } else {
                 state.platterCursor.activeTool = nil
             }
@@ -689,11 +714,14 @@ public final class InkLayer: @unchecked Sendable {
         switch cmd.gesture {
         case .stroke:
             guard !cmd.points.isEmpty else { throw DesktopControlError.supplyAtLeastOneDrawingPoint }
+            guard cmd.points[0].isAbsolute else { throw DesktopControlError.startWithAbsolutePoint }
+            let cgPoints = try resolvePoints(cmd.points, startingFrom: nil)
             var totalErased = 0
-            for pt in cmd.points {
-                let cg = try validatePoint(pt)
+            for cg in cgPoints {
                 totalErased += eraseNear(cg, in: &state.strokes)
-                state.platterCursor = InkPlatterCursor(position: cg, activeTool: nil)
+            }
+            if let last = cgPoints.last {
+                state.platterCursor = InkPlatterCursor(position: last, activeTool: nil)
             }
             return "Eraser removed \(totalErased) stroke(s)."
 
@@ -701,30 +729,44 @@ public final class InkLayer: @unchecked Sendable {
             guard state.activeTool == nil else {
                 throw DesktopControlError.invalidCommandArgument("Another ink tool is already down.")
             }
-            guard let pt = cmd.points.first else { throw DesktopControlError.supplyAtLeastOneDrawingPoint }
-            let cg = try validatePoint(pt)
+            guard !cmd.points.isEmpty else { throw DesktopControlError.supplyAtLeastOneDrawingPoint }
+            guard cmd.points[0].isAbsolute else { throw DesktopControlError.startWithAbsolutePoint }
+            let cgPoints = try resolvePoints(cmd.points, startingFrom: nil)
+            let first = cgPoints[0]
+            let last = cgPoints.last!
+            var erased = 0
+            for cg in cgPoints {
+                erased += eraseNear(cg, in: &state.strokes)
+            }
             state.activeTool = .eraser
-            state.platterCursor = InkPlatterCursor(position: cg, activeTool: .eraser)
-            let erased = eraseNear(cg, in: &state.strokes)
-            return "Eraser down at (\(Int(cg.x)),\(Int(cg.y))), removed \(erased) stroke(s)."
+            state.platterCursor = InkPlatterCursor(position: last, activeTool: .eraser)
+            return "Eraser down at (\(Int(first.x)),\(Int(first.y))), removed \(erased) stroke(s)."
 
         case .move:
             guard state.activeTool == .eraser else {
                 throw DesktopControlError.invalidCommandArgument("Eraser is not down.")
             }
-            guard let pt = cmd.points.first else { throw DesktopControlError.supplyAtLeastOneDrawingPoint }
-            let cg = try validatePoint(pt)
-            state.platterCursor = InkPlatterCursor(position: cg, activeTool: .eraser)
-            let erased = eraseNear(cg, in: &state.strokes)
-            return "Eraser moved to (\(Int(cg.x)),\(Int(cg.y))), removed \(erased) stroke(s)."
+            guard !cmd.points.isEmpty else { throw DesktopControlError.supplyAtLeastOneDrawingPoint }
+            let cgPoints = try resolvePoints(cmd.points, startingFrom: state.platterCursor.position)
+            let last = cgPoints.last!
+            var erased = 0
+            for cg in cgPoints {
+                erased += eraseNear(cg, in: &state.strokes)
+            }
+            state.platterCursor = InkPlatterCursor(position: last, activeTool: .eraser)
+            return "Eraser moved to (\(Int(last.x)),\(Int(last.y))), removed \(erased) stroke(s)."
 
         case .up, .lift:
             guard state.activeTool == .eraser else { throw DesktopControlError.invalidUpSyntax }
             var erased = 0
-            if let pt = cmd.points.first {
-                let cg = try validatePoint(pt)
-                erased = eraseNear(cg, in: &state.strokes)
-                state.platterCursor = InkPlatterCursor(position: cg, activeTool: nil)
+            if !cmd.points.isEmpty {
+                let cgPoints = try resolvePoints(cmd.points, startingFrom: state.platterCursor.position)
+                for cg in cgPoints {
+                    erased += eraseNear(cg, in: &state.strokes)
+                }
+                if let last = cgPoints.last {
+                    state.platterCursor = InkPlatterCursor(position: last, activeTool: nil)
+                }
             } else {
                 state.platterCursor.activeTool = nil
             }
@@ -745,29 +787,39 @@ public final class InkLayer: @unchecked Sendable {
             guard state.activeTool == nil else {
                 throw DesktopControlError.liftSelectionFirst
             }
-            guard let pt = cmd.points.first else { throw DesktopControlError.supplyAtLeastOneDrawingPoint }
-            let cg = try validatePoint(pt)
+            guard !cmd.points.isEmpty else { throw DesktopControlError.supplyAtLeastOneDrawingPoint }
+            guard cmd.points[0].isAbsolute else { throw DesktopControlError.startWithAbsolutePoint }
+            let cgPoints = try resolvePoints(cmd.points, startingFrom: nil)
+            let first = cgPoints[0]
+            let last = cgPoints.last!
             state.activeTool = .selection
-            state.selectionStartPoint = cg
-            state.selection.selectionRect = CGRect(origin: cg, size: .zero)
-            state.platterCursor = InkPlatterCursor(position: cg, activeTool: .selection)
-            return "Selection started at (\(Int(cg.x)),\(Int(cg.y)))."
+            state.selectionStartPoint = first
+            state.selection.selectionRect = rectFrom(first, last)
+            state.platterCursor = InkPlatterCursor(position: last, activeTool: .selection)
+            return "Selection started at (\(Int(first.x)),\(Int(first.y)))."
 
         case .move:
             guard state.activeTool == .selection, let start = state.selectionStartPoint else {
                 throw DesktopControlError.supplyAtLeastOneDrawingPoint
             }
-            guard let pt = cmd.points.first else { throw DesktopControlError.supplyAtLeastOneDrawingPoint }
-            let cg = try validatePoint(pt)
-            state.selection.selectionRect = rectFrom(start, cg)
-            state.platterCursor = InkPlatterCursor(position: cg, activeTool: .selection)
+            guard !cmd.points.isEmpty else { throw DesktopControlError.supplyAtLeastOneDrawingPoint }
+            let cgPoints = try resolvePoints(cmd.points, startingFrom: state.platterCursor.position)
+            let last = cgPoints.last!
+            state.selection.selectionRect = rectFrom(start, last)
+            state.platterCursor = InkPlatterCursor(position: last, activeTool: .selection)
             return "Selection resized."
 
         case .up, .lift:
             guard state.activeTool == .selection, let start = state.selectionStartPoint else {
                 throw DesktopControlError.invalidUpSyntax
             }
-            let end = try cmd.points.first.map { try validatePoint($0) } ?? state.platterCursor.position
+            let end: CGPoint
+            if !cmd.points.isEmpty {
+                let cgPoints = try resolvePoints(cmd.points, startingFrom: state.platterCursor.position)
+                end = cgPoints.last!
+            } else {
+                end = state.platterCursor.position
+            }
             let rect = rectFrom(start, end)
             state.selection.selectionRect = rect
             state.selection.selectedStrokeIDs = Set(state.strokes.filter { $0.boundingRect.intersects(rect) }.map(\.id))
@@ -839,6 +891,36 @@ public final class InkLayer: @unchecked Sendable {
 
     private func rectFrom(_ a: CGPoint, _ b: CGPoint) -> CGRect {
         CGRect(x: min(a.x, b.x), y: min(a.y, b.y), width: abs(b.x - a.x), height: abs(b.y - a.y))
+    }
+
+    private func resolvePoints(
+        _ points: [SkydiveAppEvent.Point],
+        startingFrom initialBase: CGPoint?
+    ) throws -> [CGPoint] {
+        var resolved: [CGPoint] = []
+        resolved.reserveCapacity(points.count)
+        var currentBase = initialBase
+        for pt in points {
+            let cg = try resolvePoint(pt, relativeTo: currentBase)
+            resolved.append(cg)
+            currentBase = cg
+        }
+        return resolved
+    }
+
+    private func resolvePoint(_ pt: SkydiveAppEvent.Point, relativeTo base: CGPoint?) throws -> CGPoint {
+        if pt.isAbsolute {
+            return try validatePoint(pt)
+        }
+        guard let base else {
+            throw DesktopControlError.startWithAbsolutePoint
+        }
+        guard pt.x.isFinite, pt.y.isFinite else {
+            throw DesktopControlError.absoluteCoordinatesOutOfPicture
+        }
+        let rx = pt.relativeX ? Double(base.x) + pt.x : pt.x
+        let ry = pt.relativeY ? Double(base.y) + pt.y : pt.y
+        return try validatePoint(SkydiveAppEvent.Point(x: rx, y: ry))
     }
 
     private func validatePoint(_ pt: SkydiveAppEvent.Point) throws -> CGPoint {
