@@ -1032,7 +1032,17 @@ final class Issue64CanvasContinuationAndClearTests: XCTestCase {
         XCTAssertTrue(state.floatingCanvases.contains(where: { $0.id == "b" }), "Closing canvas id 'all' must not close other canvases")
         XCTAssertTrue(session.canvasWindows.listCanvases().contains(where: { $0.id == "b" }))
 
-        // 5. Dragging Canvas B across displays updates BOTH `displayID` and picture-space `frame` using destination display's coordinate space.
+        // 5. Dragging Canvas B across displays updates BOTH `displayID` and picture-space `frame`,
+        //    and migrates Canvas B's ink strokes & `ink text1` to the destination display & remapped frame.
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("ink pen yellow 5 720,175 820,250", pictureBounds: pictureBounds)
+        )
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("ink text1 yellow 18 720,175:Moved Ink", pictureBounds: pictureBounds)
+        )
+        XCTAssertEqual(session.inkLayer.strokes(forDisplay: 401).filter { $0.targetCanvasID == "b" }.count, 1)
+        XCTAssertEqual(session.inkLayer.texts(forDisplay: 401).filter { $0.targetCanvasID == "b" }.count, 1)
+
         let display1 = DisplayDescriptor(
             displayID: 401,
             bounds: CGRect(x: 0, y: 0, width: 2560, height: 1440),
@@ -1056,6 +1066,25 @@ final class Issue64CanvasContinuationAndClearTests: XCTestCase {
         XCTAssertEqual(movedB.frame.minY, 120, accuracy: 1.0)
         XCTAssertEqual(movedB.frame.width, 400, accuracy: 1.0)
         XCTAssertEqual(movedB.frame.height, 300, accuracy: 1.0)
+
+        // Verify Canvas B's ink strokes & `ink text1` migrated from Display 401 to Display 402 with remapped coordinates.
+        XCTAssertTrue(session.inkLayer.strokes(forDisplay: 401).filter { $0.targetCanvasID == "b" }.isEmpty)
+        XCTAssertTrue(session.inkLayer.texts(forDisplay: 401).filter { $0.targetCanvasID == "b" }.isEmpty)
+        let migratedStroke = try XCTUnwrap(session.inkLayer.strokes(forDisplay: 402).first(where: { $0.targetCanvasID == "b" }))
+        let migratedText = try XCTUnwrap(session.inkLayer.texts(forDisplay: 402).first(where: { $0.targetCanvasID == "b" }))
+        // Original Canvas B was (620,100,400x300) and point (720,175) was at (+100,+75) -> in new frame (100,120,400x300) -> (200,195).
+        XCTAssertEqual(migratedStroke.points[0].x, 200, accuracy: 1.0)
+        XCTAssertEqual(migratedStroke.points[0].y, 195, accuracy: 1.0)
+        XCTAssertEqual(migratedText.anchor.x, 200, accuracy: 1.0)
+        XCTAssertEqual(migratedText.anchor.y, 195, accuracy: 1.0)
+
+        // Switching active display to Display 402 projects the migrated ink attached to Canvas B.
+        session.drawingOverlay.setActiveDisplay(402)
+        session.inkLayer.setActiveDisplay(402)
+        session.canvasWindows.setActiveDisplay(402)
+        session.syncDrawingOverlayToAppStateForTesting()
+        XCTAssertEqual(state.shapes(forCanvas: "b").filter { $0.kind == .pen }.count, 1)
+        XCTAssertEqual(state.labels(forCanvas: "b").filter { $0.text == "Moved Ink" }.count, 1)
     }
 
     // MARK: - 10. P1-6: Safe Canvas Coordinate Validation & Non-Trapping Summary Formatting

@@ -117,23 +117,24 @@ public final class DesktopCanvasWindows: @unchecked Sendable {
         id rawID: String,
         frame: CGRect,
         displayID: CGDirectDisplayID? = nil
-    ) -> Bool {
+    ) -> Canvas? {
         let id = rawID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !id.isEmpty,
               frame.origin.x.isFinite, frame.origin.y.isFinite,
               frame.width.isFinite, frame.height.isFinite,
               frame.width > 0, frame.height > 0 else {
-            return false
+            return nil
         }
         return lock.withLock {
-            guard let existing = windowsByID[id] else { return false }
-            var canvas = existing.canvas
+            guard let existing = windowsByID[id] else { return nil }
+            let previous = existing.canvas
+            var canvas = previous
             canvas.frame = frame
             if let displayID, displayID != 0 {
                 canvas.displayID = displayID
             }
             windowsByID[id] = CanvasWindow(canvas: canvas, zOrder: existing.zOrder)
-            return true
+            return previous
         }
     }
 

@@ -591,6 +591,87 @@ public final class InkLayer: @unchecked Sendable {
         }
     }
 
+    /// Migrates all ink strokes and `ink text1` entries bound to `canvasID` from `oldFrame` to `newFrame`,
+    /// moving them to `targetDisplayID` when dragged across displays so canvas ink stays attached.
+    public func migrateCanvasInk(
+        canvasID rawID: String,
+        fromFrame oldFrame: CGRect,
+        toFrame newFrame: CGRect,
+        toDisplayID targetDisplayID: CGDirectDisplayID
+    ) {
+        let key = rawID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !key.isEmpty,
+              oldFrame.width > 0, oldFrame.height > 0,
+              newFrame.width > 0, newFrame.height > 0 else {
+            return
+        }
+        func remap(_ point: CGPoint) -> CGPoint {
+            let nx = (point.x - oldFrame.minX) / oldFrame.width
+            let ny = (point.y - oldFrame.minY) / oldFrame.height
+            return CGPoint(
+                x: newFrame.minX + nx * newFrame.width,
+                y: newFrame.minY + ny * newFrame.height
+            )
+        }
+        lock.withLock {
+            var movedStrokes: [InkStroke] = []
+            var movedTexts: [InkText] = []
+            for sourceDisplayID in Array(statesByDisplay.keys) {
+                guard var state = statesByDisplay[sourceDisplayID] else { continue }
+                let movingAcrossDisplays = (targetDisplayID != 0 && sourceDisplayID != targetDisplayID)
+                var mutated = false
+                var removedStrokeIDs = Set<UUID>()
+
+                if movingAcrossDisplays {
+                    var keptStrokes: [InkStroke] = []
+                    for var stroke in state.strokes {
+                        if stroke.targetCanvasID?.lowercased() == key {
+                            stroke.points = stroke.points.map(remap)
+                            movedStrokes.append(stroke)
+                            removedStrokeIDs.insert(stroke.id)
+                            mutated = true
+                        } else {
+                            keptStrokes.append(stroke)
+                        }
+                    }
+                    state.strokes = keptStrokes
+                    if !removedStrokeIDs.isEmpty {
+                        state.selection.selectedStrokeIDs.subtract(removedStrokeIDs)
+                    }
+                    var keptTexts: [InkText] = []
+                    for var text in state.texts {
+                        if text.targetCanvasID?.lowercased() == key {
+                            text.anchor = remap(text.anchor)
+                            movedTexts.append(text)
+                            mutated = true
+                        } else {
+                            keptTexts.append(text)
+                        }
+                    }
+                    state.texts = keptTexts
+                } else {
+                    for i in state.strokes.indices where state.strokes[i].targetCanvasID?.lowercased() == key {
+                        state.strokes[i].points = state.strokes[i].points.map(remap)
+                        mutated = true
+                    }
+                    for i in state.texts.indices where state.texts[i].targetCanvasID?.lowercased() == key {
+                        state.texts[i].anchor = remap(state.texts[i].anchor)
+                        mutated = true
+                    }
+                }
+                if mutated {
+                    statesByDisplay[sourceDisplayID] = state
+                }
+            }
+            if !movedStrokes.isEmpty || !movedTexts.isEmpty {
+                var dest = statesByDisplay[targetDisplayID] ?? DisplayInkState()
+                dest.strokes.append(contentsOf: movedStrokes)
+                dest.texts.append(contentsOf: movedTexts)
+                statesByDisplay[targetDisplayID] = dest
+            }
+        }
+    }
+
     /// Cancels any dangling unclosed interactive ink tool gesture (`pen`/`bg`/`eraser`/`selection` down)
     /// across all displays without disturbing already-committed strokes, texts, or background settings.
     public func cancelActiveTools() {

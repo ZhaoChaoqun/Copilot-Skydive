@@ -137,11 +137,18 @@ extension DesktopSession {
                 width: newScreenRect.width / scaleX,
                 height: newScreenRect.height / scaleY
             )
-            _ = self.canvasWindows.updateCanvasFrame(
+            if let previousCanvas = self.canvasWindows.updateCanvasFrame(
                 id: canvasID,
                 frame: picRect,
                 displayID: targetDisplayID != 0 ? targetDisplayID : nil
-            )
+            ) {
+                self.inkLayer.migrateCanvasInk(
+                    canvasID: canvasID,
+                    fromFrame: previousCanvas.frame,
+                    toFrame: picRect,
+                    toDisplayID: targetDisplayID
+                )
+            }
         }
     }
 
