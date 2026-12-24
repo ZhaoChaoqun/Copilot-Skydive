@@ -139,7 +139,7 @@ public final class DesktopSession {
     /// Direct external OS keyboard commands that require Composer focus to be released beforehand
     /// so injected keystrokes never type back into Copilot Skydive's own input box.
     public nonisolated static let externalOSKeyboardCommands: Set<SkydiveAppEvent.Command.Kind> = [
-        .text, .press, .hotkey
+        .text, .press, .hotkey, .hold
     ]
 
     private nonisolated static func compactExternalActionDescription(for command: SkydiveAppEvent.Command) -> String {
@@ -3491,7 +3491,7 @@ public final class DesktopSession {
         }
         let isExternalOSAction = Self.externalOSActionCommands.contains(command.kind)
         if Self.externalOSKeyboardCommands.contains(command.kind),
-           (state.isTextComposing || state.keepFocusAfterSubmit) {
+           (state.isTextComposing || (state.isComposerHoldingKeyboardFocus?() ?? false)) {
             state.onReleaseFocus?()
         }
         if isExternalOSAction {

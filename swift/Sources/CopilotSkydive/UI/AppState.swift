@@ -224,6 +224,7 @@ public final class AppState: ObservableObject {
     public var onVoiceCueSoundsEnabledChanged: ((Bool) -> Void)?
     public var onFocusText: (() -> Void)?
     public var onReleaseFocus: (() -> Void)?
+    public var isComposerHoldingKeyboardFocus: (() -> Bool)?
     public var onDismissOverlay: (() -> Void)?
     public var onFloatingLabelDismissed: ((String) -> Void)?
     public var onShapeGroupDismissed: ((Set<String>) -> Void)?

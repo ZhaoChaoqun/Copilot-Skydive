@@ -1168,5 +1168,52 @@ final class VoiceCueAndComposerInputTests: XCTestCase {
         )
         XCTAssertEqual(releaseEvents.value, ["releaseFocus", "hotkey:spotlight"])
         XCTAssertFalse(state.isTextComposing)
+
+        // 4. Keyboard `hold` releases focus when live focus predicate reports panel is key (even if isTextComposing is false).
+        releaseEvents.mutate { $0.removeAll() }
+        var simulatedPanelKey = true
+        state.isTextComposing = false
+        state.isComposerHoldingKeyboardFocus = { simulatedPanelKey }
+        state.onReleaseFocus = {
+            releaseEvents.mutate { $0.append("releaseFocus") }
+            state.isTextComposing = false
+            simulatedPanelKey = false
+        }
+        let holdSession = DesktopSession(
+            state: state,
+            realtime: VoiceCueSessionMockTransport(),
+            telemetry: TelemetryLogger(enabledOverride: false)
+        )
+        holdSession.executeCommandOverrideForTesting = { cmd in
+            releaseEvents.mutate { $0.append("hold:\(cmd.keyToken ?? "")") }
+            return DesktopInput.CompletedCommand(command: cmd, summary: "held")
+        }
+        _ = try await holdSession.executeSingleCommandForTesting(
+            SkydiveAppEvent.Command(kind: .hold, keyToken: "cmd")
+        )
+        XCTAssertEqual(releaseEvents.value, ["releaseFocus", "hold:cmd"])
+        XCTAssertFalse(simulatedPanelKey)
+
+        // 5. Multi-step sequence `hotkey spotlight -> text -> press enter` with keepFocusAfterSubmit=true
+        //    MUST release focus ONLY ONCE on step 1 and NEVER re-invoke onReleaseFocus on step 2 or 3
+        //    (otherwise Spotlight would lose focus before text/enter execute!).
+        releaseEvents.mutate { $0.removeAll() }
+        state.keepFocusAfterSubmit = true
+        state.isTextComposing = true
+        simulatedPanelKey = true
+        _ = try await session.executeSingleCommandForTesting(
+            SkydiveAppEvent.Command(kind: .hotkey, hotkeyName: "spotlight")
+        )
+        _ = try await session.executeSingleCommandForTesting(
+            SkydiveAppEvent.Command(kind: .text, text: "Calculator")
+        )
+        _ = try await session.executeSingleCommandForTesting(
+            SkydiveAppEvent.Command(kind: .press, keyToken: "return")
+        )
+        XCTAssertEqual(
+            releaseEvents.value,
+            ["releaseFocus", "hotkey:spotlight", "text:Calculator", "press:return"],
+            "onReleaseFocus must fire ONLY once while Composer holds focus, never stealing focus from Spotlight on steps 2 & 3"
+        )
     }
 }

@@ -819,6 +819,9 @@ public final class ComposerPanelController {
             focusCoordinator?.triggerSubmittedInk(snapshot)
             previousSubmittedInk?(snapshot)
         }
+        state.isComposerHoldingKeyboardFocus = { [weak panel] in
+            panel?.isKeyWindow ?? false
+        }
 
         dragBridge.originProvider = { [weak self] in
             self?.panel.frame.origin ?? .zero
