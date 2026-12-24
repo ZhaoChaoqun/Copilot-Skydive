@@ -473,6 +473,7 @@ extension DesktopSession {
         }
 
         guard let frame = rawFrame else {
+            lastMultiDisplayLayout = nil
             setLatestFrame(nil)
             return nil
         }
@@ -590,6 +591,8 @@ extension DesktopSession {
     /// 3. `drawingOverlay.setActiveDisplay` + `inkLayer.setActiveDisplay` + `syncDrawingOverlayToAppState()`
     ///    when the active display changed — guaranteeing the very first overlay projection after a display
     ///    switch uses the new display's geometry and backdrop contrast rather than the previous display's.
+    /// 4. `state.activeCapturedDisplayID = capturedDisplayID` last so synchronous `@Published` observers
+    ///    never observe the new display ID while `AppState` shapes/labels still belong to the old display.
     private func finalizeCapturedFrame(
         _ finalFrame: CapturedFrame,
         backdropImage: CGImage?,
@@ -600,7 +603,6 @@ extension DesktopSession {
         updateCoordinateSpace(from: finalFrame)
 
         if capturedDisplayID != 0 {
-            state.activeCapturedDisplayID = capturedDisplayID
             state.isPeekingDisplay = fenceAfter.isPeekingDisplay
 
             let displayChanged = (drawingOverlay.activeDisplayID != capturedDisplayID)
@@ -610,6 +612,7 @@ extension DesktopSession {
             if displayChanged {
                 syncDrawingOverlayToAppState()
             }
+            state.activeCapturedDisplayID = capturedDisplayID
         }
 
         return finalFrame
