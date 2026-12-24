@@ -834,15 +834,15 @@ final class SteppedSmartTurnAndPartialShadowTests: XCTestCase {
         }
         await client.handleServerEventJSON(#"{"type":"input_audio_buffer.committed","item_id":"item_1"}"#)
 
-        // Utterance 2 starts speaking; receives its own intermediate + delta AND stale late intermediate/delta carrying item_1!
+        // Utterance 2 starts speaking; receives its own delta + intermediate AND stale late intermediate/delta carrying item_1!
         for _ in 0..<4 {
             clock.advance(ms: 40)
             await client.appendAudioPCM16(speech40)
         }
-        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.intermediate","item_id":"item_2","transcript":"open"}"#)
-        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.delta","item_id":"item_2","delta":" safari"}"#)
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.delta","item_id":"item_2","delta":"open"}"#)
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.intermediate","item_id":"item_2","intermediate":" safari"}"#)
         // Late stale partials for committed item_1 must NOT pollute Utterance 2's activeShadow!
-        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.intermediate","item_id":"item_1","transcript":"stale first turn override"}"#)
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.intermediate","item_id":"item_1","intermediate":"stale first turn override"}"#)
         await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.delta","item_id":"item_1","delta":" corrupted"}"#)
 
         for _ in 0..<6 {
@@ -859,7 +859,7 @@ final class SteppedSmartTurnAndPartialShadowTests: XCTestCase {
         let records = try readTelemetryRecords(in: tmpDir)
         let shadowEvals = records.filter { ($0["name"] as? String) == "voice.partial_shadow_eval" }
         XCTAssertEqual(shadowEvals.count, 2)
-        // Utterance 2 preserved intermediate("open") + delta(" safari") and ignored stale item_1 events!
+        // Utterance 2 preserved delta("open") + intermediate(" safari") and ignored stale item_1 events!
         XCTAssertEqual(shadowEvals[1]["had_stable_partial"] as? Bool, true)
         XCTAssertEqual(shadowEvals[1]["stable_partial_revised"] as? Bool, false)
         XCTAssertEqual(shadowEvals[1]["exact_match"] as? Bool, true)
@@ -1084,5 +1084,164 @@ final class SteppedSmartTurnAndPartialShadowTests: XCTestCase {
         XCTAssertEqual(shadowEvals[0]["had_stable_partial"] as? Bool, true)
         XCTAssertEqual(shadowEvals[0]["exact_match"] as? Bool, true)
         XCTAssertEqual(try XCTUnwrap(shadowEvals[0]["commit_to_final_ms"] as? Double), 190.0, accuracy: 0.5)
+    }
+
+    func testVoiceLiveIntermediateWireFieldAndTwoBufferShadowTracker() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("skydive-voicelive-intermediate-shadow-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let envCfg = EnvConfig(values: [
+            "SKYDIVE_TELEMETRY": "1",
+            "SKYDIVE_TELEMETRY_DIR": tmpDir.path,
+            "AZURE_OPENAI_ENDPOINT": "https://res.cognitiveservices.azure.com"
+        ])
+        let telemetry = TelemetryLogger(config: envCfg, directory: tmpDir, enabledOverride: true)
+        let box = SteppedOutboundAndEventBox()
+        let clock = SteppedMockClock(start: 700.0)
+        let predictor = SteppedSequencePredictor(responses: [0.95, 0.95, 0.95, 0.95, 0.95], inferenceMs: 5.0)
+
+        let client = AzureTranscriptionClient(
+            config: envCfg,
+            configuration: AzureTranscriptionConfiguration(
+                model: .maiTranscribe2Streaming,
+                turnDetectionMode: .clientEnergyVAD,
+                vadConfiguration: .default
+            ),
+            outboundSenderOverride: { box.recordOutbound($0) },
+            turnPredictor: predictor,
+            useDefaultTurnPredictor: false,
+            speechDetector: nil,
+            useDefaultSpeechDetector: false,
+            telemetry: telemetry,
+            nowProvider: { clock.now }
+        )
+        await client.setEventHandler { box.recordEvent($0) }
+
+        try await client.connect()
+        await client.handleServerEventJSON(#"{"type":"session.created"}"#)
+        await client.handleServerEventJSON(#"{"type":"session.updated"}"#)
+
+        let speech40 = makeSinePCM16(durationMs: 40, targetRMS: 0.06)
+        let floor40 = makeSinePCM16(durationMs: 40, targetRMS: 0.002)
+
+        // Turn 1: Exact Voice Live v1 server-wire `intermediate` field (NO `transcript` key)
+        for _ in 0..<4 {
+            clock.advance(ms: 40)
+            await client.appendAudioPCM16(speech40)
+        }
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.intermediate","item_id":"item_1","intermediate":"打开日历"}"#)
+        for _ in 0..<6 {
+            clock.advance(ms: 40)
+            await client.appendAudioPCM16(floor40)
+        }
+        await client.handleServerEventJSON(#"{"type":"input_audio_buffer.committed","item_id":"item_1"}"#)
+        clock.advance(ms: 150)
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"item_1","transcript":"打开日历"}"#)
+
+        // Turn 2: delta("打开") + intermediate("日历") -> "打开日历"
+        clock.advance(ms: 200)
+        for _ in 0..<4 {
+            clock.advance(ms: 40)
+            await client.appendAudioPCM16(speech40)
+        }
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.delta","item_id":"item_2","delta":"打开"}"#)
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.intermediate","item_id":"item_2","intermediate":"日历"}"#)
+        for _ in 0..<6 {
+            clock.advance(ms: 40)
+            await client.appendAudioPCM16(floor40)
+        }
+        await client.handleServerEventJSON(#"{"type":"input_audio_buffer.committed","item_id":"item_2"}"#)
+        clock.advance(ms: 150)
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"item_2","transcript":"打开日历。"}"#)
+
+        // Turn 3: delta("打开") + intermediate("日历") + intermediate("") -> clears suffix back to "打开"
+        clock.advance(ms: 200)
+        for _ in 0..<4 {
+            clock.advance(ms: 40)
+            await client.appendAudioPCM16(speech40)
+        }
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.delta","item_id":"item_3","delta":"打开"}"#)
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.intermediate","item_id":"item_3","intermediate":"日历"}"#)
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.intermediate","item_id":"item_3","intermediate":""}"#)
+        for _ in 0..<6 {
+            clock.advance(ms: 40)
+            await client.appendAudioPCM16(floor40)
+        }
+        await client.handleServerEventJSON(#"{"type":"input_audio_buffer.committed","item_id":"item_3"}"#)
+        clock.advance(ms: 150)
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"item_3","transcript":"打开"}"#)
+
+        // Turn 4: intermediate("open saf") -> delta("open") -> intermediate(" safari") -> intermediate(" settings") => "open settings"
+        clock.advance(ms: 200)
+        for _ in 0..<4 {
+            clock.advance(ms: 40)
+            await client.appendAudioPCM16(speech40)
+        }
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.intermediate","item_id":"item_4","intermediate":"open saf"}"#)
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.delta","item_id":"item_4","delta":"open"}"#)
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.intermediate","item_id":"item_4","intermediate":" safari"}"#)
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.intermediate","item_id":"item_4","intermediate":" settings"}"#)
+        for _ in 0..<6 {
+            clock.advance(ms: 40)
+            await client.appendAudioPCM16(floor40)
+        }
+        await client.handleServerEventJSON(#"{"type":"input_audio_buffer.committed","item_id":"item_4"}"#)
+        clock.advance(ms: 150)
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"item_4","transcript":"Open settings."}"#)
+
+        // Turn 5: sole intermediate retracted via "" leaves no stale hypothesis
+        clock.advance(ms: 200)
+        for _ in 0..<4 {
+            clock.advance(ms: 40)
+            await client.appendAudioPCM16(speech40)
+        }
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.intermediate","item_id":"item_5","intermediate":"noise"}"#)
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.intermediate","item_id":"item_5","intermediate":""}"#)
+        for _ in 0..<6 {
+            clock.advance(ms: 40)
+            await client.appendAudioPCM16(floor40)
+        }
+        await client.handleServerEventJSON(#"{"type":"input_audio_buffer.committed","item_id":"item_5"}"#)
+        clock.advance(ms: 150)
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"item_5","transcript":"打开终端"}"#)
+
+        // Verify emitted `.intermediateHypothesis` included "打开日历" and ""
+        let intermediates = box.events.compactMap { event -> String? in
+            if case .intermediateHypothesis(let text, _) = event { return text }
+            return nil
+        }
+        XCTAssertEqual(intermediates, ["打开日历", "日历", "日历", "", "open saf", " safari", " settings", "noise", ""])
+
+        let records = try readTelemetryRecords(in: tmpDir)
+        let shadowEvals = records.filter { ($0["name"] as? String) == "voice.partial_shadow_eval" }
+        XCTAssertEqual(shadowEvals.count, 5)
+
+        // Turn 1: wire `intermediate: "打开日历"` matched final
+        XCTAssertEqual(shadowEvals[0]["had_stable_partial"] as? Bool, true)
+        XCTAssertEqual(shadowEvals[0]["exact_match"] as? Bool, true)
+        XCTAssertEqual(shadowEvals[0]["prefix_match"] as? Bool, true)
+
+        // Turn 2: delta("打开") + intermediate("日历") -> "打开日历"
+        XCTAssertEqual(shadowEvals[1]["had_stable_partial"] as? Bool, true)
+        XCTAssertEqual(shadowEvals[1]["exact_match"] as? Bool, true)
+        XCTAssertEqual(shadowEvals[1]["prefix_match"] as? Bool, true)
+
+        // Turn 3: delta("打开") + intermediate("日历") + intermediate("") -> "打开"
+        XCTAssertEqual(shadowEvals[2]["had_stable_partial"] as? Bool, true)
+        XCTAssertEqual(shadowEvals[2]["exact_match"] as? Bool, true)
+        XCTAssertEqual(shadowEvals[2]["prefix_match"] as? Bool, true)
+
+        // Turn 4: delta("open") + intermediate(" safari") -> intermediate(" settings") -> "open settings"
+        XCTAssertEqual(shadowEvals[3]["had_stable_partial"] as? Bool, true)
+        XCTAssertEqual(shadowEvals[3]["exact_match"] as? Bool, true)
+        XCTAssertEqual(shadowEvals[3]["prefix_match"] as? Bool, true)
+
+        // Turn 5: sole intermediate retracted via "" -> no partial at commit
+        XCTAssertEqual(shadowEvals[4]["had_stable_partial"] as? Bool, false)
+        XCTAssertEqual(shadowEvals[4]["exact_match"] as? Bool, false)
+        XCTAssertEqual(shadowEvals[4]["prefix_match"] as? Bool, false)
+        XCTAssertEqual(try XCTUnwrap(shadowEvals[4]["speculative_lead_ms"] as? Double), 0.0, accuracy: 0.01)
     }
 }
