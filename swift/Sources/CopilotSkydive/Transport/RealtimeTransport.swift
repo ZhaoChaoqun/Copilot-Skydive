@@ -23,6 +23,9 @@ public struct SpeculativePromotionSnapshot: Sendable, Equatable {
     public let fullAssistantTextIfNoDeltas: String?
     public let isCompleted: Bool
     public let isIncomplete: Bool
+    /// Monotonic response stream generation bound to this promoted stream on the transport,
+    /// allowing `DesktopSession` to drop late events from superseded turns deterministically.
+    public let responseGeneration: UInt64?
 
     public init(
         id: UUID,
@@ -30,7 +33,8 @@ public struct SpeculativePromotionSnapshot: Sendable, Equatable {
         bufferedDeltas: [String],
         fullAssistantTextIfNoDeltas: String? = nil,
         isCompleted: Bool,
-        isIncomplete: Bool = false
+        isIncomplete: Bool = false,
+        responseGeneration: UInt64? = nil
     ) {
         self.id = id
         self.receivedResponseCreated = receivedResponseCreated
@@ -38,6 +42,7 @@ public struct SpeculativePromotionSnapshot: Sendable, Equatable {
         self.fullAssistantTextIfNoDeltas = fullAssistantTextIfNoDeltas
         self.isCompleted = isCompleted
         self.isIncomplete = isIncomplete
+        self.responseGeneration = responseGeneration
     }
 
     public var bufferedCharCount: Int {
@@ -72,12 +77,25 @@ public enum RealtimeEvent: Sendable {
 /// `TerraResponsesClient` (direct Responses SSE client), mockable in unit tests.
 public protocol RealtimeTransport: Sendable {
     func setEventHandler(_ handler: @escaping @Sendable (RealtimeEvent) -> Void) async
+    /// Registers a generation-aware event handler receiving `(event, responseGeneration)`.
+    /// Response stream events from generation-tracked transports carry their exact monotonic
+    /// `responseGeneration` so `DesktopSession` can drop stale events from superseded turns deterministically.
+    func setVersionedEventHandler(_ handler: @escaping @Sendable (RealtimeEvent, UInt64?) -> Void) async
+    /// Synchronously allocates a fresh monotonic response stream generation token, or returns `nil`
+    /// for stateless/legacy mocks that do not tag response events with generations.
+    nonisolated func reserveResponseGeneration() -> UInt64?
     func connect() async throws
     func disconnect() async
     func connected() async -> Bool
     func appendAudioPCM16(_ pcmData: Data) async
     func sendUserText(_ text: String, attachedJPEG: Data?, triggerResponse: Bool) async throws
     func sendUserText(_ text: String, attachedImages: [ScreenImageAttachment], triggerResponse: Bool) async throws
+    func sendUserText(
+        _ text: String,
+        attachedImages: [ScreenImageAttachment],
+        triggerResponse: Bool,
+        responseGeneration: UInt64?
+    ) async throws
     func sendScreenAttachment(_ jpeg: Data, caption: String) async throws
     func createResponse() async throws
     func cancelResponse() async
@@ -129,8 +147,26 @@ public protocol RealtimeTransport: Sendable {
 
 /// Default implementations so single-image transport mocks keep compiling cleanly.
 public extension RealtimeTransport {
+    func setVersionedEventHandler(_ handler: @escaping @Sendable (RealtimeEvent, UInt64?) -> Void) async {
+        await setEventHandler { event in
+            handler(event, nil)
+        }
+    }
+
+    nonisolated func reserveResponseGeneration() -> UInt64? { nil }
+
     func sendUserText(_ text: String, attachedImages: [ScreenImageAttachment], triggerResponse: Bool) async throws {
         try await sendUserText(text, attachedJPEG: attachedImages.last?.jpegData, triggerResponse: triggerResponse)
+    }
+
+    func sendUserText(
+        _ text: String,
+        attachedImages: [ScreenImageAttachment],
+        triggerResponse: Bool,
+        responseGeneration: UInt64?
+    ) async throws {
+        _ = responseGeneration
+        try await sendUserText(text, attachedImages: attachedImages, triggerResponse: triggerResponse)
     }
 
     nonisolated func consumeLastEndpointLatencyMs() -> Double? { nil }

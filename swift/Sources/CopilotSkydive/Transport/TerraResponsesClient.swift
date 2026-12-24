@@ -1057,12 +1057,27 @@ public actor TerraResponsesClient: RealtimeTransport {
     private var usageTotals = TerraUsageTotals()
     private var audioSink: (@Sendable (Data) async -> Void)?
 
-    private var eventHandler: (@Sendable (RealtimeEvent) -> Void)?
+    private final class AtomicGenerationCounter: @unchecked Sendable {
+        private let lock = NSLock()
+        private var current: UInt64 = 0
+
+        func next() -> UInt64 {
+            lock.lock()
+            current &+= 1
+            if current == 0 { current = 1 }
+            let value = current
+            lock.unlock()
+            return value
+        }
+    }
+
+    private var versionedEventHandler: (@Sendable (RealtimeEvent, UInt64?) -> Void)?
     private var isConnected = false
     private var isExplicitlyDisconnected = false
     private var isPreparingResponse = false
     private var streamBridge: TerraURLSessionStreamBridge?
     private var activeStreamTask: Task<Void, Error>?
+    private let generationCounter = AtomicGenerationCounter()
     private var activeStreamGeneration: UInt64 = 0
     private var lastConnectionActivityAt: CFAbsoluteTime?
     private var prewarmTask: Task<Void, Never>?
@@ -1663,7 +1678,19 @@ public actor TerraResponsesClient: RealtimeTransport {
     // MARK: - RealtimeTransport Conformance
 
     public func setEventHandler(_ handler: @escaping @Sendable (RealtimeEvent) -> Void) {
-        self.eventHandler = handler
+        self.versionedEventHandler = { event, _ in handler(event) }
+    }
+
+    public func setVersionedEventHandler(_ handler: @escaping @Sendable (RealtimeEvent, UInt64?) -> Void) {
+        self.versionedEventHandler = handler
+    }
+
+    public nonisolated func reserveResponseGeneration() -> UInt64? {
+        generationCounter.next()
+    }
+
+    private func emitEvent(_ event: RealtimeEvent, responseGeneration: UInt64? = nil) {
+        versionedEventHandler?(event, responseGeneration)
     }
 
     public func connect() async throws {
@@ -1674,7 +1701,7 @@ public actor TerraResponsesClient: RealtimeTransport {
             streamBridge = TerraURLSessionStreamBridge()
         }
         isConnected = true
-        eventHandler?(.connected(backend: "Azure Terra (\(model))"))
+        emitEvent(.connected(backend: "Azure Terra (\(model))"))
     }
 
     public func disconnect() async {
@@ -2230,6 +2257,20 @@ public actor TerraResponsesClient: RealtimeTransport {
         attachedImages: [ScreenImageAttachment],
         triggerResponse: Bool = true
     ) async throws {
+        try await sendUserText(
+            text,
+            attachedImages: attachedImages,
+            triggerResponse: triggerResponse,
+            responseGeneration: nil
+        )
+    }
+
+    public func sendUserText(
+        _ text: String,
+        attachedImages: [ScreenImageAttachment],
+        triggerResponse: Bool = true,
+        responseGeneration: UInt64?
+    ) async throws {
         isExplicitlyDisconnected = false
         discardAllUnpromotedSpeculativeResponses()
         if triggerResponse && (isPreparingResponse || activeStreamTask != nil || !inFlightResponseAppendedIndices.isEmpty) {
@@ -2250,7 +2291,7 @@ public actor TerraResponsesClient: RealtimeTransport {
             uncommittedBeforeAppend: uncommittedBefore
         )
         if triggerResponse {
-            try await createResponse()
+            try await createResponse(responseGeneration: responseGeneration)
         }
     }
 
@@ -2318,7 +2359,7 @@ public actor TerraResponsesClient: RealtimeTransport {
     }
 
     public func cancelResponse() async {
-        activeStreamGeneration &+= 1
+        activeStreamGeneration = generationCounter.next()
         isPreparingResponse = false
         activeStreamTask?.cancel()
         activeStreamTask = nil
@@ -2458,13 +2499,15 @@ public actor TerraResponsesClient: RealtimeTransport {
             uncommittedBeforeAppend: uncommittedBefore
         )
 
+        let promotedGeneration = generationCounter.next()
         let snapshot = SpeculativePromotionSnapshot(
             id: entry.id,
             receivedResponseCreated: entry.receivedResponseCreated,
             bufferedDeltas: entry.bufferedDeltas,
             fullAssistantTextIfNoDeltas: entry.fullAssistantTextIfNoDeltas,
             isCompleted: entry.isCompleted,
-            isIncomplete: entry.isIncomplete
+            isIncomplete: entry.isIncomplete,
+            responseGeneration: promotedGeneration
         )
         entry.bufferedDeltas.removeAll()
         entry.fullAssistantTextIfNoDeltas = nil
@@ -2501,6 +2544,7 @@ public actor TerraResponsesClient: RealtimeTransport {
             } else {
                 resetServerChain()
             }
+            activeStreamGeneration = promotedGeneration
             entry.isPromoted = true
             activeSpeculativeEntry = nil
             return .promoted(snapshot)
@@ -2525,10 +2569,9 @@ public actor TerraResponsesClient: RealtimeTransport {
         }
         inFlightResponseAppendedIndices = appendedIndices
 
-        activeStreamGeneration &+= 1
-        let generation = activeStreamGeneration
+        activeStreamGeneration = promotedGeneration
         entry.isPromoted = true
-        entry.promotedGeneration = generation
+        entry.promotedGeneration = promotedGeneration
         activePromotedSpeculativeID = entry.id
         let speculativeTask = entry.task
         activeStreamTask = Task<Void, Error> {
@@ -2670,6 +2713,7 @@ public actor TerraResponsesClient: RealtimeTransport {
                             event,
                             parser: parser,
                             turnPrefixKey: entry.turnPrefixKey,
+                            generation: gen,
                             turnResponseID: &turnResponseID,
                             turnCompletedCleanly: &turnCompletedCleanly,
                             turnReceivedTerminalEvent: &turnReceivedTerminalEvent,
@@ -2691,6 +2735,7 @@ public actor TerraResponsesClient: RealtimeTransport {
                         event,
                         parser: parser,
                         turnPrefixKey: entry.turnPrefixKey,
+                        generation: gen,
                         turnResponseID: &turnResponseID,
                         turnCompletedCleanly: &turnCompletedCleanly,
                         turnReceivedTerminalEvent: &turnReceivedTerminalEvent,
@@ -2713,7 +2758,7 @@ public actor TerraResponsesClient: RealtimeTransport {
                         activePromotedSpeculativeID = nil
                         let msg = "Promoted speculative stream ended before completion"
                         telemetry.logError(msg, context: "TerraResponsesClient.speculative_promoted")
-                        eventHandler?(.error(msg))
+                        emitEvent(.error(msg), responseGeneration: gen)
                     }
                 }
             } else if !entry.isCompleted {
@@ -2792,7 +2837,7 @@ public actor TerraResponsesClient: RealtimeTransport {
             activeStreamTask = nil
             activePromotedSpeculativeID = nil
             telemetry.logError(message, context: "TerraResponsesClient.speculative_promoted")
-            eventHandler?(.error(message))
+            emitEvent(.error(message), responseGeneration: gen)
         } else {
             entry.sawError = true
             entry.errorMessage = message
@@ -2801,11 +2846,16 @@ public actor TerraResponsesClient: RealtimeTransport {
     }
 
     public func createResponse() async throws {
+        try await createResponse(responseGeneration: nil)
+    }
+
+    private func createResponse(responseGeneration: UInt64?) async throws {
         isExplicitlyDisconnected = false
         cancelKVWarmup()
         cancelPrewarmConnection()
         await cancelResponse()
-        let generation = activeStreamGeneration
+        let generation = responseGeneration ?? generationCounter.next()
+        activeStreamGeneration = generation
         isPreparingResponse = true
         defer {
             if activeStreamGeneration == generation {
@@ -3062,7 +3112,7 @@ public actor TerraResponsesClient: RealtimeTransport {
             resetServerChain()
             let err = TerraResponsesError.httpError(statusCode: streamResponse.statusCode, message: detail)
             telemetry.logError(err.localizedDescription, context: "TerraResponsesClient.http")
-            eventHandler?(.error(err.localizedDescription))
+            emitEvent(.error(err.localizedDescription), responseGeneration: generation)
             throw err
         }
 
@@ -3097,6 +3147,7 @@ public actor TerraResponsesClient: RealtimeTransport {
                         event,
                         parser: parser,
                         turnPrefixKey: turnPrefixKey,
+                        generation: generation,
                         turnResponseID: &turnResponseID,
                         turnCompletedCleanly: &turnCompletedCleanly,
                         turnReceivedTerminalEvent: &turnReceivedTerminalEvent,
@@ -3126,6 +3177,7 @@ public actor TerraResponsesClient: RealtimeTransport {
                     event,
                     parser: parser,
                     turnPrefixKey: turnPrefixKey,
+                    generation: generation,
                     turnResponseID: &turnResponseID,
                     turnCompletedCleanly: &turnCompletedCleanly,
                     turnReceivedTerminalEvent: &turnReceivedTerminalEvent,
@@ -3141,7 +3193,7 @@ public actor TerraResponsesClient: RealtimeTransport {
                 activePromotedSpeculativeID = nil
                 let msg = "Terra SSE stream ended before completion"
                 telemetry.logError(msg, context: "TerraResponsesClient.stream")
-                eventHandler?(.error(msg))
+                emitEvent(.error(msg), responseGeneration: generation)
             }
             lastConnectionActivityAt = nowProvider()
         } catch is CancellationError {
@@ -3182,7 +3234,7 @@ public actor TerraResponsesClient: RealtimeTransport {
             inFlightResponseAppendedIndices.removeAll()
             resetServerChain()
             telemetry.logError(error.localizedDescription, context: "TerraResponsesClient.stream")
-            eventHandler?(.error(error.localizedDescription))
+            emitEvent(.error(error.localizedDescription), responseGeneration: generation)
             throw error
         }
     }
@@ -3233,6 +3285,7 @@ public actor TerraResponsesClient: RealtimeTransport {
         _ event: TerraParsedEvent,
         parser: TerraSSEParser,
         turnPrefixKey: KVWarmupPrefixKey,
+        generation: UInt64,
         turnResponseID: inout String?,
         turnCompletedCleanly: inout Bool,
         turnReceivedTerminalEvent: inout Bool,
@@ -3243,10 +3296,10 @@ public actor TerraResponsesClient: RealtimeTransport {
             if let responseID, !responseID.isEmpty {
                 turnResponseID = responseID
             }
-            eventHandler?(.responseCreated)
+            emitEvent(.responseCreated, responseGeneration: generation)
 
         case .assistantTextDelta(let delta):
-            eventHandler?(.assistantTextDelta(delta))
+            emitEvent(.assistantTextDelta(delta), responseGeneration: generation)
 
         case .assistantTextDone(let fullText):
             if !fullText.isEmpty {
@@ -3256,7 +3309,7 @@ public actor TerraResponsesClient: RealtimeTransport {
                     inFlightResponseAppendedIndices.append(idx)
                 }
             }
-            eventHandler?(.assistantTextDone(fullText))
+            emitEvent(.assistantTextDone(fullText), responseGeneration: generation)
 
         case .responseCompleted(let usage):
             turnReceivedTerminalEvent = true
@@ -3265,6 +3318,7 @@ public actor TerraResponsesClient: RealtimeTransport {
                 incomplete: parser.lastResponseWasIncomplete,
                 parser: parser,
                 turnPrefixKey: turnPrefixKey,
+                generation: generation,
                 turnResponseID: turnResponseID,
                 turnCompletedCleanly: &turnCompletedCleanly,
                 turnSawError: turnSawError
@@ -3277,6 +3331,7 @@ public actor TerraResponsesClient: RealtimeTransport {
                 incomplete: true,
                 parser: parser,
                 turnPrefixKey: turnPrefixKey,
+                generation: generation,
                 turnResponseID: turnResponseID,
                 turnCompletedCleanly: &turnCompletedCleanly,
                 turnSawError: turnSawError
@@ -3290,7 +3345,7 @@ public actor TerraResponsesClient: RealtimeTransport {
             activeStreamTask = nil
             activePromotedSpeculativeID = nil
             telemetry.logError(message, context: "TerraResponsesClient.sse")
-            eventHandler?(.error(message))
+            emitEvent(.error(message), responseGeneration: generation)
 
         case .streamDone:
             break
@@ -3302,6 +3357,7 @@ public actor TerraResponsesClient: RealtimeTransport {
         incomplete: Bool,
         parser: TerraSSEParser,
         turnPrefixKey: KVWarmupPrefixKey,
+        generation: UInt64,
         turnResponseID: String?,
         turnCompletedCleanly: inout Bool,
         turnSawError: Bool
@@ -3342,7 +3398,7 @@ public actor TerraResponsesClient: RealtimeTransport {
         // follow-up speculative turn never races with trailing `[DONE]` / EOF cleanup.
         activeStreamTask = nil
         activePromotedSpeculativeID = nil
-        eventHandler?(incomplete ? .responseIncomplete : .responseDone)
+        emitEvent(incomplete ? .responseIncomplete : .responseDone, responseGeneration: generation)
     }
 
     public static func isImageLimitError(statusCode: Int, detail: String) -> Bool {

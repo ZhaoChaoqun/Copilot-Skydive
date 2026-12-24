@@ -1733,33 +1733,56 @@ final class TTFT4SpeculativePartialASRTests: XCTestCase {
         await specHandleB.yieldSSE("event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_old_a\"}}\n\n")
         try? await Task.sleep(nanoseconds: 30_000_000)
 
-        // Promote Turn A (still streaming).
+        // Promote Turn A (still streaming) and capture its exact bound responseGeneration `genA`.
         sessionB.dispatchEventForTesting(.userTranscript("旧任务", isFinal: true))
-        let promotedA = await waitUntil { stateB.phase == .responding }
+        let promotedA = await waitUntil { stateB.phase == .responding && sessionB.activeResponseGenerationForTesting != nil }
         XCTAssertTrue(promotedA)
+        let genA = try XCTUnwrap(sessionB.activeResponseGenerationForTesting)
 
         // Now Turn B barges in while waiting on a slow screenshot capture!
         delayNextCapture.value = true
         sessionB.submitTextPrompt("新任务")
-        // Inject stale Turn A events directly while Turn B is blocked on capture (`hasActiveTurn == true && !responseInFlight`).
-        sessionB.dispatchEventForTesting(.assistantTextDelta("click\n"))
-        sessionB.dispatchEventForTesting(.responseDone)
-        try? await Task.sleep(nanoseconds: 40_000_000)
-        XCTAssertEqual(clickedCountB.value, 0, "Stale Turn A delta arriving during Turn B capture must NEVER execute")
+        let genB = try XCTUnwrap(sessionB.activeResponseGenerationForTesting)
+        XCTAssertNotEqual(genA, genB)
+
+        // Inject queued stale Turn A events carrying `genA` during Turn B capture -> deterministically dropped!
+        sessionB.dispatchEventForTesting(.assistantTextDelta("click\n"), responseGeneration: genA)
+        sessionB.dispatchEventForTesting(.error("stale turn A error"), responseGeneration: genA)
+        sessionB.dispatchEventForTesting(.responseDone, responseGeneration: genA)
+        XCTAssertEqual(clickedCountB.value, 0, "Stale Turn A delta carrying genA must NEVER execute during Turn B")
+        XCTAssertNil(stateB.lastError, "Stale Turn A error carrying genA must NEVER fail Turn B")
         let oldCancelled = await specHandleB.waitForTermination()
         XCTAssertTrue(oldCancelled, "Superseded promoted Turn A stream must be cancelled immediately on Turn B barge-in")
 
-        // Release Turn B's capture and verify Turn B executes cleanly.
+        // Release Turn B's capture -> Turn B opens live streaming (`genB`)!
         await slowCaptureGate.markTerminated()
         let launchedTurnB = await waitUntil { await recorder.requestCount() == 2 }
         XCTAssertTrue(launchedTurnB)
         let rawTurnB = await recorder.handle(at: 1)
         let handleTurnB = try XCTUnwrap(rawTurnB)
-        await handleTurnB.yieldSSE(sseCompletedPayload(responseID: "resp_new_b", deltas: ["move 200,200\nstop\n"]))
+        await handleTurnB.yieldSSE("event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_new_b\"}}\n\n")
+        let turnBResponding = await waitUntil { stateB.phase == .responding }
+        XCTAssertTrue(turnBResponding)
+
+        // EVEN AFTER Turn B has ALREADY started streaming (`genB`), queued late Turn A events (`genA`)
+        // arriving out of an AsyncStream/MainActor queue MUST STILL be dropped deterministically (no Task.yield()!).
+        sessionB.dispatchEventForTesting(.assistantTextDelta("click\n"), responseGeneration: genA)
+        sessionB.dispatchEventForTesting(.error("late queued turn A error"), responseGeneration: genA)
+        sessionB.dispatchEventForTesting(.responseDone, responseGeneration: genA)
+        XCTAssertEqual(clickedCountB.value, 0, "Late queued Turn A delta arriving AFTER Turn B started must NEVER execute")
+        XCTAssertNil(stateB.lastError, "Late queued Turn A error arriving AFTER Turn B started must NEVER fail Turn B")
+
+        // Turn B's own `genB` events execute and finish cleanly!
+        await handleTurnB.yieldSSE(
+            "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"move 200,200\\nstop\\n\"}\n\n" +
+            "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_new_b\",\"status\":\"completed\"}}\n\n" +
+            "data: [DONE]\n\n"
+        )
         await handleTurnB.finish()
         let turnBFinished = await waitUntil { movedCount.value == 1 && stateB.phase == .listening }
         XCTAssertTrue(turnBFinished)
         XCTAssertEqual(clickedCountB.value, 0)
+        XCTAssertNil(stateB.lastError)
     }
 
     @MainActor
@@ -2204,5 +2227,169 @@ final class TTFT4SpeculativePartialASRTests: XCTestCase {
         try await eofTask.value
         let sawEOFError = await waitUntil { !errorCollector.value.isEmpty }
         XCTAssertTrue(sawEOFError, "Normal stream hitting EOF without terminal event must emit .error so UI never hangs")
+    }
+
+    // MARK: - 10. Round-2 Delta Review Regressions
+
+    @MainActor
+    func testLatePartialFromStoppedUtteranceANeverOverwritesActiveUtteranceIDForB() async throws {
+        _ = NSApplication.shared
+        let (state, cleanup) = try makeIsolatedState()
+        defer { cleanup() }
+
+        let frame = try makeSolidFrame()
+        let transport = TTFT4SimpleMockTransport()
+        let session = DesktopSession(
+            state: state,
+            realtime: transport,
+            telemetry: TelemetryLogger(enabledOverride: false),
+            environment: DesktopEnvironment(captureFrame: { _ in frame })
+        )
+        state.isVoiceActive = true
+        state.phase = .listening
+
+        // Subcase 1: Both A (`item_A`) and B (`item_B`) stopped speaking; late partial from A arrives BEFORE user cancels B.
+        session.dispatchEventForTesting(.speechStarted)
+        session.dispatchEventForTesting(.userTranscript("打开日历", isFinal: false, itemID: "item_A"))
+        session.dispatchEventForTesting(.speechStopped)
+
+        session.dispatchEventForTesting(.speechStarted)
+        session.dispatchEventForTesting(.userTranscript("删掉全部文件", isFinal: false, itemID: "item_B"))
+        session.dispatchEventForTesting(.speechStopped)
+        XCTAssertEqual(session.activeUtteranceIDForTesting, "item_B")
+
+        // Late partials from older stopped `item_A` MUST NOT overwrite `activeUtteranceID` (`item_B`) or B's HUD!
+        session.dispatchEventForTesting(.userTranscript("打开日历晚到", isFinal: false, itemID: "item_A"))
+        session.dispatchEventForTesting(.stablePartialTranscript("打开日历晚到", itemID: "item_A"))
+        XCTAssertEqual(session.activeUtteranceIDForTesting, "item_B", "Late partial from superseded item_A must NEVER overwrite item_B")
+        XCTAssertEqual(state.transcriptFeedback.text, "删掉全部文件")
+
+        // User cancels B -> MUST record `item_B` (NOT `item_A`)!
+        session.interrupt()
+        XCTAssertEqual(session.cancelledUtteranceIDsForTesting, Set(["item_B"]))
+
+        // A's Final arrives -> EXECUTES A!
+        session.dispatchEventForTesting(.userTranscript("打开日历", isFinal: true, itemID: "item_A"))
+        let sentA = await waitUntil { await transport.sentTexts.count == 1 }
+        XCTAssertTrue(sentA)
+        let textsAfterA = await transport.sentTexts
+        XCTAssertTrue(textsAfterA[0].contains("打开日历"))
+
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.responseDone)
+        let doneA = await waitUntil { state.phase == .listening }
+        XCTAssertTrue(doneA)
+
+        // Cancelled B's Final arrives -> DROPPED!
+        session.dispatchEventForTesting(.userTranscript("删掉全部文件", isFinal: true, itemID: "item_B"))
+        try? await Task.sleep(nanoseconds: 40_000_000)
+        let countAfterB = await transport.sentTexts.count
+        XCTAssertEqual(countAfterB, 1, "Cancelled item_B must NOT execute even after late item_A partial")
+
+        // Subcase 2: Even when A produced NO partial before stopping, once B stops with `item_B2`,
+        // a late partial from unknown `item_A2` MUST NOT overwrite locked `activeUtteranceID` (`item_B2`)!
+        session.dispatchEventForTesting(.speechStarted)
+        session.dispatchEventForTesting(.speechStopped)
+        session.dispatchEventForTesting(.speechStarted)
+        session.dispatchEventForTesting(.userTranscript("取消目标B2", isFinal: false, itemID: "item_B2"))
+        session.dispatchEventForTesting(.speechStopped)
+        XCTAssertEqual(session.activeUtteranceIDForTesting, "item_B2")
+
+        session.dispatchEventForTesting(.userTranscript("晚到A2", isFinal: false, itemID: "item_A2"))
+        XCTAssertEqual(session.activeUtteranceIDForTesting, "item_B2", "Locked stopped utterance B2 must ignore late partial from A2")
+    }
+
+    @MainActor
+    func testSimultaneousTextMismatchAndWindowSwitchForcesFreshFallbackCapture() async throws {
+        _ = NSApplication.shared
+        let (state, cleanup) = try makeIsolatedState()
+        defer { cleanup() }
+
+        let telemetryURL = makeTelemetryFile()
+        defer { try? FileManager.default.removeItem(at: telemetryURL) }
+
+        let cfg = makeTestEnvConfig()
+        let telemetry = TelemetryLogger(config: cfg, enabledOverride: true, eventsFileURL: telemetryURL)
+        let recorder = TTFT4StreamRecorder()
+        let frame = try makeSolidFrame(displayID: 401)
+        let captureCount = TTFT4LockedBox(0)
+        let windowIDBox = TTFT4LockedBox<CGWindowID?>(101)
+
+        let responsesClient = TerraResponsesClient(
+            config: cfg,
+            model: "gpt-6.1-terra",
+            sessionID: "ttft4-mismatch-plus-window",
+            telemetry: telemetry,
+            headersProviderOverride: { ["api-key": "test-key"] },
+            streamExecutorOverride: { req in
+                let handle = TTFT4ControlledStreamHandle()
+                var capturedCont: AsyncThrowingStream<Data, Error>.Continuation!
+                let stream = AsyncThrowingStream<Data, Error> { cont in capturedCont = cont }
+                capturedCont.onTermination = { _ in Task { await handle.markTerminated() } }
+                await handle.attach(capturedCont)
+                await recorder.record(request: req, handle: handle)
+                return TerraHTTPStreamResponse(statusCode: 200, chunks: stream)
+            }
+        )
+        let session = DesktopSession(
+            state: state,
+            config: cfg,
+            realtime: responsesClient,
+            telemetry: telemetry,
+            environment: DesktopEnvironment(
+                captureFrame: { _ in
+                    captureCount.value += 1
+                    return frame
+                },
+                frontmostAppProvider: { AppIdentity(name: "App", bundleID: "com.example.app", pid: 401) },
+                postActionSleep: { _ in }
+            )
+        )
+        session.activeDisplayIDProviderForTesting = { 401 }
+        session.frontmostWindowIDProviderForTesting = { _ in windowIDBox.value }
+        await session.wireRealtimeEventsForTesting()
+
+        state.isVoiceActive = true
+        state.phase = .listening
+
+        // 1. Speech starts (prewarms frame #1 under window 101) -> partial `"打开日历"` -> speechStopped launches speculative.
+        session.dispatchEventForTesting(.speechStarted)
+        let prewarmedDone = await waitUntil { captureCount.value >= 1 }
+        XCTAssertTrue(prewarmedDone)
+        session.dispatchEventForTesting(.userTranscript("打开日历", isFinal: false))
+        session.dispatchEventForTesting(.speechStopped)
+        let specLaunched = await waitUntil { await recorder.requestCount() == 1 }
+        XCTAssertTrue(specLaunched)
+        let rawSpec = await recorder.handle(at: 0)
+        let specHandle = try XCTUnwrap(rawSpec)
+        let capturesBeforeFinal = captureCount.value
+
+        // 2. Simultaneously switch window (101 -> 202) AND deliver mismatched Final `"打开备忘录"`!
+        windowIDBox.value = 202
+        session.dispatchEventForTesting(.userTranscript("打开备忘录", isFinal: true))
+
+        let specCancelled = await specHandle.waitForTermination()
+        XCTAssertTrue(specCancelled)
+        let fallbackLaunched = await waitUntil { await recorder.requestCount() == 2 }
+        XCTAssertTrue(fallbackLaunched)
+        XCTAssertGreaterThan(
+            captureCount.value,
+            capturesBeforeFinal,
+            "Simultaneous text mismatch + window switch must STILL invalidate stale speechOnset and capture a fresh frame"
+        )
+
+        let rawFb = await recorder.handle(at: 1)
+        let fbHandle = try XCTUnwrap(rawFb)
+        await fbHandle.yieldSSE(sseCompletedPayload(responseID: "resp_fresh_fb", deltas: ["ink text1 white 24 400,200:ok\n"]))
+        await fbHandle.finish()
+        let fbDone = await waitUntil { state.phase == .listening && !session.isCommandRunnerActive }
+        XCTAssertTrue(fbDone)
+
+        telemetry.flush()
+        let records = try readTelemetryRecords(at: telemetryURL)
+        let outcomes = records.filter { ($0["name"] as? String) == "speculative.outcome" }
+        XCTAssertEqual(outcomes.count, 1)
+        XCTAssertEqual(outcomes[0]["hit"] as? Bool, false)
+        XCTAssertEqual(outcomes[0]["reason"] as? String, "window_changed")
     }
 }

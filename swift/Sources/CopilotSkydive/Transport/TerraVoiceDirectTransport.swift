@@ -12,7 +12,7 @@ import Foundation
 public actor TerraVoiceDirectTransport: RealtimeTransport {
     private enum ChildEvent: Sendable {
         case transcription(AzureTranscriptionEvent)
-        case responses(RealtimeEvent)
+        case responses(RealtimeEvent, UInt64?)
     }
 
     public let transcriptionClient: any AzureTranscriptionTransport
@@ -82,7 +82,7 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
         }
     }
 
-    private var eventHandler: (@Sendable (RealtimeEvent) -> Void)?
+    private var versionedEventHandler: (@Sendable (RealtimeEvent, UInt64?) -> Void)?
     private var childHandlersWired = false
     private var childEventContinuation: AsyncStream<ChildEvent>.Continuation?
     private var childEventPumpTask: Task<Void, Never>?
@@ -350,8 +350,21 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
     // MARK: - RealtimeTransport Conformance
 
     public func setEventHandler(_ handler: @escaping @Sendable (RealtimeEvent) -> Void) async {
-        self.eventHandler = handler
+        self.versionedEventHandler = { event, _ in handler(event) }
         await ensureChildHandlersWired()
+    }
+
+    public func setVersionedEventHandler(_ handler: @escaping @Sendable (RealtimeEvent, UInt64?) -> Void) async {
+        self.versionedEventHandler = handler
+        await ensureChildHandlersWired()
+    }
+
+    public nonisolated func reserveResponseGeneration() -> UInt64? {
+        responsesClient.reserveResponseGeneration()
+    }
+
+    private func emitEvent(_ event: RealtimeEvent, responseGeneration: UInt64? = nil) {
+        versionedEventHandler?(event, responseGeneration)
     }
 
     public func setDormancyHandler(_ handler: @escaping @Sendable (Bool) -> Void) async {
@@ -370,7 +383,7 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
             connectionMaxIdleSeconds: 45,
             forceRestart: false
         )
-        eventHandler?(.connected(backend: "Terra Direct (\(config.terraModel))"))
+        emitEvent(.connected(backend: "Terra Direct (\(config.terraModel))"))
     }
 
     /// Prewarms Tier-1 KV Cache (when enabled and not yet warmed/used) and the pooled TLS 1.3 + HTTP/2
@@ -545,7 +558,7 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
             pendingVoiceChunks.removeAll()
             let detail = error.localizedDescription
             telemetry.logError(detail, context: "TerraVoiceDirectTransport.connectVoice")
-            eventHandler?(.error("Transcription connect error: \(detail)"))
+            emitEvent(.error("Transcription connect error: \(detail)"))
             return
         }
         await drainPendingVoiceChunks()
@@ -584,6 +597,20 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
         attachedImages: [ScreenImageAttachment],
         triggerResponse: Bool = true
     ) async throws {
+        try await sendUserText(
+            text,
+            attachedImages: attachedImages,
+            triggerResponse: triggerResponse,
+            responseGeneration: nil
+        )
+    }
+
+    public func sendUserText(
+        _ text: String,
+        attachedImages: [ScreenImageAttachment],
+        triggerResponse: Bool = true,
+        responseGeneration: UInt64?
+    ) async throws {
         if triggerResponse {
             cancelAllPrewarmTasks()
         }
@@ -592,7 +619,12 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
             try await responsesClient.connect()
             isConnected = true
         }
-        try await responsesClient.sendUserText(text, attachedImages: attachedImages, triggerResponse: triggerResponse)
+        try await responsesClient.sendUserText(
+            text,
+            attachedImages: attachedImages,
+            triggerResponse: triggerResponse,
+            responseGeneration: responseGeneration
+        )
     }
 
     public func sendScreenAttachment(_ jpeg: Data, caption: String) async throws {
@@ -776,8 +808,8 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
                 switch childEvent {
                 case .transcription(let event):
                     await self.handleTranscriptionEvent(event)
-                case .responses(let event):
-                    await self.handleResponsesEvent(event)
+                case .responses(let event, let generation):
+                    await self.handleResponsesEvent(event, responseGeneration: generation)
                 }
             }
         }
@@ -785,8 +817,8 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
         await transcriptionClient.setEventHandler { event in
             continuation.yield(.transcription(event))
         }
-        await responsesClient.setEventHandler { event in
-            continuation.yield(.responses(event))
+        await responsesClient.setVersionedEventHandler { event, generation in
+            continuation.yield(.responses(event, generation))
         }
     }
 
@@ -821,7 +853,7 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
             lastEndpointLatencySlot.clear()
             if wasVoiceConnected && isConnected {
                 isConnected = false
-                eventHandler?(.disconnected(reason: "transcription: \(reason)"))
+                emitEvent(.disconnected(reason: "transcription: \(reason)"))
             }
 
         case .speechStarted:
@@ -834,34 +866,34 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
                 connectionMaxIdleSeconds: 45,
                 forceRestart: false
             )
-            eventHandler?(.speechStarted)
+            emitEvent(.speechStarted)
 
         case .speechStopped(let endpointLatencyMs, let metrics):
             isVoiceSpeechActive = false
             lastEndpointLatencySlot.store(endpointLatencyMs)
             lastSpeechStoppedMetrics = metrics
             lastSpeechStoppedMetricsSlot.store(metrics)
-            eventHandler?(.speechStopped)
+            emitEvent(.speechStopped)
 
         case .intermediateHypothesis(let text, let itemID):
             if let itemID, !itemID.isEmpty {
                 activePartialItemID = itemID
             }
             let combined = partialTranscriptBuffer.applyIntermediate(text)
-            eventHandler?(.userTranscript(combined, isFinal: false, itemID: itemID ?? activePartialItemID))
+            emitEvent(.userTranscript(combined, isFinal: false, itemID: itemID ?? activePartialItemID))
 
         case .delta(let text, let itemID):
             if let itemID, !itemID.isEmpty {
                 activePartialItemID = itemID
             }
             let combined = partialTranscriptBuffer.applyDelta(text)
-            eventHandler?(.userTranscript(combined, isFinal: false, itemID: itemID ?? activePartialItemID))
+            emitEvent(.userTranscript(combined, isFinal: false, itemID: itemID ?? activePartialItemID))
 
         case .stablePartial(let text, let itemID, let metrics):
             if let itemID, !itemID.isEmpty {
                 activePartialItemID = itemID
             }
-            eventHandler?(.stablePartialTranscript(text, utteranceMetrics: metrics, itemID: itemID ?? activePartialItemID))
+            emitEvent(.stablePartialTranscript(text, utteranceMetrics: metrics, itemID: itemID ?? activePartialItemID))
 
         case .completed(let itemID, let transcript, let metrics):
             if shouldResetPartialBuffer(forFinishedItemID: itemID) {
@@ -876,7 +908,7 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
             }
             lastSpeechStoppedMetricsSlot.clear()
             let resolvedUtteranceID = transcriptionClient.resolveUtteranceID(forCompletedItemID: itemID)
-            eventHandler?(.userTranscript(
+            emitEvent(.userTranscript(
                 transcript,
                 isFinal: true,
                 utteranceMetrics: resolvedMetrics,
@@ -896,11 +928,11 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
                 detail = message
             }
             telemetry.logError(detail, context: "AzureTranscriptionClient")
-            eventHandler?(.error("Transcription error: \(detail)"))
+            emitEvent(.error("Transcription error: \(detail)"))
         }
     }
 
-    private func handleResponsesEvent(_ event: RealtimeEvent) {
+    private func handleResponsesEvent(_ event: RealtimeEvent, responseGeneration: UInt64?) {
         switch event {
         case .connected:
             // Composite `connect()` emits the single unified `.connected` event.
@@ -909,17 +941,17 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
         case .disconnected(let reason):
             if isConnected {
                 isConnected = false
-                eventHandler?(.disconnected(reason: reason))
+                emitEvent(.disconnected(reason: reason))
             }
 
         case .error(let message):
-            eventHandler?(.error(message))
+            emitEvent(.error(message), responseGeneration: responseGeneration)
 
         case .responseDone:
-            eventHandler?(.responseDone)
+            emitEvent(.responseDone, responseGeneration: responseGeneration)
 
         case .responseIncomplete:
-            eventHandler?(.responseIncomplete)
+            emitEvent(.responseIncomplete, responseGeneration: responseGeneration)
 
         case .speechStarted,
              .speechStopped,
@@ -928,7 +960,7 @@ public actor TerraVoiceDirectTransport: RealtimeTransport {
              .responseCreated,
              .assistantTextDelta,
              .assistantTextDone:
-            eventHandler?(event)
+            emitEvent(event, responseGeneration: responseGeneration)
         }
     }
 }
