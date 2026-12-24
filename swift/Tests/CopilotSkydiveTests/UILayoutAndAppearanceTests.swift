@@ -855,15 +855,18 @@ final class UILayoutAndAppearanceTests: XCTestCase {
         XCTAssertTrue(state.isTextComposing)
         XCTAssertTrue(submittedPrompts.isEmpty)
 
-        // Non-empty submit triggers SubmittedInkSnapshot, releases focus, and returns cleanly without anchor drift
+        // Non-empty submit triggers SubmittedInkSnapshot with full sourceWidth, releases focus, and returns cleanly without anchor drift
         let preSubmitMidX = controller.panelFrame.midX
         let preSubmitMaxY = controller.panelFrame.maxY
         state.composerText = "总结当前屏幕重点"
         XCTAssertTrue(NativeHUDInteraction.submitComposerText(state: state))
         XCTAssertEqual(controller.latestSubmittedInkSnapshotForTesting?.text, "总结当前屏幕重点")
-        await Task.yield()
-        try? await Task.sleep(nanoseconds: 320_000_000)
-        await Task.yield()
+        XCTAssertEqual(controller.latestSubmittedInkSnapshotForTesting?.sourceWidth ?? 0, 308, accuracy: 0.5)
+        let settledToIdle = await waitUntil(timeoutSeconds: 1.5) { @MainActor in
+            controller.activeTransitionEnvelopeForTesting == nil
+                && abs(controller.panelFrame.width - (ComposerPanelController.Metrics.idleCapsuleWidth + ComposerPanelController.Metrics.padX * 2)) < 0.5
+        }
+        XCTAssertTrue(settledToIdle)
         XCTAssertEqual(submittedPrompts, ["总结当前屏幕重点"])
         XCTAssertEqual(state.composerText, "")
         XCTAssertFalse(state.isTextComposing)
@@ -1076,15 +1079,104 @@ final class UILayoutAndAppearanceTests: XCTestCase {
         await Task.yield()
         XCTAssertEqual(controller.currentStatusPillPresentationForTesting.label, "正在整理今天的待办事项")
 
-        // Clicking Stop during text-only Working interrupts and smoothly returns to Idle capsule (0.0 blossomProgress).
-        state.isVoiceActive = false
+        // Clicking Stop during Working (even with voice active) stops all via unified stopAll path and returns to Idle capsule.
+        state.isVoiceActive = true
+        state.phase = .working
         NativeHUDInteraction.handleStopButtonTap(state: state)
         await Task.yield()
         XCTAssertEqual(interruptCalls, 1)
+        XCTAssertEqual(stopVoiceCalls, 1)
+        XCTAssertFalse(state.isVoiceActive)
         XCTAssertEqual(SkydiveHUDMode.resolve(for: state), .idleCapsule)
         XCTAssertEqual(SkydiveHUDMode.resolve(for: state).blossomProgress, 0.0)
         XCTAssertFalse(controller.isStatusPillVisibleForTesting)
         XCTAssertFalse(controller.isStatusControlsVisibleForTesting)
+    }
+
+    @MainActor
+    func testForwardAndReverseMorphTransitionEnvelopeSubmittedInkWidthReduceMotionAndHidePause() async throws {
+        _ = NSApplication.shared
+        let suiteName = "skydive.envelope.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let state = AppState(userDefaults: defaults)
+        let controller = ComposerPanelController(state: state)
+        controller.reduceMotionProvider = { false }
+        controller.show()
+        defer { controller.hide() }
+
+        let initialMidX = controller.panelFrame.midX
+        let initialMaxY = controller.panelFrame.maxY
+
+        // 1. Forward morph: Idle (248x44 -> 296x92) -> Listening Blossom (68x68 -> 116x116)
+        //    MUST lock per-axis max envelope (296x116) & Blossom viewport (272x92) so fitScale stays 1.0 (no 116pt shrink!).
+        state.isVoiceActive = true
+        state.phase = .listening
+        let forwardEnv = try XCTUnwrap(controller.activeTransitionEnvelopeForTesting)
+        XCTAssertEqual(forwardEnv.contentSize, CGSize(width: 248, height: 68))
+        XCTAssertEqual(forwardEnv.panelSize, CGSize(width: 296, height: 116))
+        XCTAssertEqual(forwardEnv.blossomViewportSize, CGSize(width: 272, height: 92))
+        XCTAssertEqual(controller.panelFrame.size, CGSize(width: 296, height: 116))
+        XCTAssertEqual(controller.panelFrame.midX, initialMidX, accuracy: 0.5)
+        XCTAssertEqual(controller.panelFrame.maxY, initialMaxY, accuracy: 0.5)
+
+        // Verify BlossomContour.fitScale stays 1.0 at BOTH p=0.0 and p=1.0 inside envelope.blossomViewportSize!
+        let p0Contour = BlossomContour(state: BlossomSurfaceState(blossomProgress: 0, capsuleSize: CGSize(width: 248, height: 44), blossomDiameter: 68))
+        let p1Contour = BlossomContour(state: BlossomSurfaceState(blossomProgress: 1, capsuleSize: CGSize(width: 248, height: 44), blossomDiameter: 68))
+        XCTAssertEqual(p0Contour.fitScale(in: forwardEnv.blossomViewportSize), 1.0, accuracy: 0.001)
+        XCTAssertEqual(p1Contour.fitScale(in: forwardEnv.blossomViewportSize), 1.0, accuracy: 0.001)
+
+        // After ~290ms morph window completes, panel settles cleanly to 116x116 with zero anchor drift.
+        let settledToBlossom = await waitUntil(timeoutSeconds: 1.5) { @MainActor in
+            controller.activeTransitionEnvelopeForTesting == nil
+                && abs(controller.panelFrame.width - 116) < 0.5
+                && abs(controller.panelFrame.height - 116) < 0.5
+        }
+        XCTAssertTrue(settledToBlossom)
+        XCTAssertEqual(controller.panelFrame.midX, initialMidX, accuracy: 0.5)
+        XCTAssertEqual(controller.panelFrame.maxY, initialMaxY, accuracy: 0.5)
+
+        // 2. Composing (384pt wide) -> Submit -> Working Blossom: captures sourceWidth=384 and holds envelope (432x116)
+        //    so SubmittedInkOverlay renders at full 384pt caption width instead of being crushed to 8pt!
+        state.isVoiceActive = false
+        state.phase = .idle
+        controller.focusTextInput()
+        let longPrompt = "Open System Settings and inspect display arrangement across monitors"
+        state.composerText = longPrompt
+        let expectedComposingWidth = ComposerPanelController.composingWidth(for: longPrompt)
+        XCTAssertEqual(expectedComposingWidth, 384)
+
+        state.onSubmitText = { _ in
+            state.phase = .thinking
+        }
+        XCTAssertTrue(NativeHUDInteraction.submitComposerText(state: state))
+        let snap = try XCTUnwrap(controller.latestSubmittedInkSnapshotForTesting)
+        XCTAssertEqual(snap.text, longPrompt)
+        XCTAssertEqual(snap.sourceWidth ?? 0, 384, accuracy: 0.5)
+        let submitEnv = try XCTUnwrap(controller.activeTransitionEnvelopeForTesting)
+        XCTAssertGreaterThanOrEqual(submitEnv.contentSize.width, 384)
+        XCTAssertGreaterThanOrEqual(submitEnv.contentSize.height, 68)
+        XCTAssertGreaterThanOrEqual(controller.panelFrame.width, 384 + ComposerPanelController.Metrics.padX * 2)
+
+        // Settles cleanly to 116x116 once ink dissolve & morph finish.
+        let settledAfterSubmit = await waitUntil(timeoutSeconds: 1.5) { @MainActor in
+            controller.activeTransitionEnvelopeForTesting == nil
+                && abs(controller.panelFrame.width - 116) < 0.5
+                && abs(controller.panelFrame.height - 116) < 0.5
+        }
+        XCTAssertTrue(settledAfterSubmit)
+
+        // 3. hide() explicitly pauses the Blossom CADisplayLink even while Working.
+        controller.hide()
+        XCTAssertTrue(controller.isBlossomDisplayLinkPausedForTesting, "hide() must pause Blossom DisplayLink immediately")
+
+        // 4. Reduce Motion skips transition envelope and snaps immediately to target size.
+        controller.reduceMotionProvider = { true }
+        controller.show()
+        state.phase = .idle
+        XCTAssertNil(controller.activeTransitionEnvelopeForTesting, "Reduce Motion must skip transition envelope")
+        XCTAssertEqual(controller.panelFrame.width, 296, accuracy: 0.5)
+        XCTAssertEqual(controller.panelFrame.height, 92, accuracy: 0.5)
     }
 
     @MainActor

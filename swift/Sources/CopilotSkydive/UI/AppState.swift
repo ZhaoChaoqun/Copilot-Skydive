@@ -218,6 +218,7 @@ public final class AppState: ObservableObject {
     public var onToggleVoice: (() -> Void)?
     public var onToggleMute: (() -> Void)?
     public var onInterrupt: (() -> Void)?
+    public var onStopAll: (() -> Void)?
     public var onSubmitText: ((String) -> Void)?
     public var onSubmittedInk: ((SubmittedInkSnapshot) -> Void)?
     public var onVoiceCueSoundsEnabledChanged: ((Bool) -> Void)?

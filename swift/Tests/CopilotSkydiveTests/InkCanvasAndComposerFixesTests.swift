@@ -514,21 +514,27 @@ final class InkCanvasAndComposerFixesTests: XCTestCase {
         state.phase = .idle
         await Task.yield()
 
-        // Immediately jump into .workingOrb (116x116) and back to .idleCapsule (296x92) while visible
+        // Immediately jump into .workingBlossom while visible -> per-axis Transition Envelope holds max(296,116) x max(92,116) = 296x116 (zero 116pt clip!)
         state.phase = .working
-        XCTAssertEqual(controller.panelFrame.width, 116, accuracy: 0.5)
+        XCTAssertEqual(controller.panelFrame.width, expectedIdleWidth, accuracy: 0.5)
         XCTAssertEqual(controller.panelFrame.height, 116, accuracy: 0.5)
+        XCTAssertNotNil(controller.activeTransitionEnvelopeForTesting)
 
+        // Immediately jump back to .idleCapsule while visible -> reverse Transition Envelope keeps width=296 synchronously & settles cleanly to 296x92
         state.phase = .idle
         XCTAssertEqual(controller.panelFrame.width, expectedIdleWidth, accuracy: 0.5)
-        XCTAssertEqual(controller.panelFrame.height, expectedIdleHeight, accuracy: 0.5)
+        XCTAssertEqual(controller.panelFrame.height, 116, accuracy: 0.5)
         XCTAssertEqual(controller.hostingViewFrame.width, expectedIdleWidth, accuracy: 0.5)
-        XCTAssertEqual(controller.hostingViewFrame.height, expectedIdleHeight, accuracy: 0.5)
         XCTAssertEqual(controller.panelFrame.midX, initialMidX, accuracy: 0.5)
         XCTAssertEqual(controller.panelFrame.maxY, initialMaxY, accuracy: 0.5)
 
-        // Wait past the 0.20s animation window to ensure no canceled shrink completion clobbers the expanded frame
-        try await Task.sleep(nanoseconds: 250_000_000)
+        // Wait past the 290ms Transition Envelope window -> settles cleanly to exact 296x92 with zero drift
+        let settled = await waitUntil(timeoutSeconds: 1.5) { @MainActor in
+            controller.activeTransitionEnvelopeForTesting == nil
+                && abs(controller.panelFrame.width - expectedIdleWidth) < 0.5
+                && abs(controller.panelFrame.height - expectedIdleHeight) < 0.5
+        }
+        XCTAssertTrue(settled)
         XCTAssertEqual(controller.panelFrame.width, expectedIdleWidth, accuracy: 0.5)
         XCTAssertEqual(controller.panelFrame.height, expectedIdleHeight, accuracy: 0.5)
         XCTAssertEqual(controller.hostingViewFrame.width, expectedIdleWidth, accuracy: 0.5)

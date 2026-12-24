@@ -32,7 +32,7 @@ public extension EnvConfig {
 
 /// Crisp tactile audio cues for voice interaction lifecycle boundaries.
 public enum VoiceCueKind: String, CaseIterable, Sendable {
-    /// ~140ms gentle rising crystalline two-tone chime signaling voice listening start.
+    /// ~80ms ultra-short gentle rising crystalline two-tone chime signaling voice listening start.
     case startListening
     /// ~150ms soft descending two-tone chime signaling normal voice listening stop.
     case stopListening
@@ -43,7 +43,7 @@ public enum VoiceCueKind: String, CaseIterable, Sendable {
     public var durationMs: Int {
         switch self {
         case .startListening:
-            return 140
+            return 80
         case .stopListening:
             return 150
         case .interrupt:
@@ -54,6 +54,19 @@ public enum VoiceCueKind: String, CaseIterable, Sendable {
     /// Nominal cue duration in seconds.
     public var durationSeconds: TimeInterval {
         Double(durationMs) / 1000.0
+    }
+
+    /// Brief visual audio-meter suppression window (seconds) keeping the Blossom audio meter calm
+    /// during the cue chime without ever dropping raw PCM16 uplink audio frames.
+    public var visualMeterGuardSeconds: TimeInterval {
+        switch self {
+        case .startListening:
+            return 0.090
+        case .interrupt:
+            return 0.120
+        case .stopListening:
+            return 0.160
+        }
     }
 
     /// Default acoustic tail margin added after the cue waveform finishes to prevent
@@ -93,28 +106,28 @@ public enum VoiceCueSynthesizer {
 
         switch cue {
         case .startListening:
-            // Rising crystalline two-tone chime (D5 587.33 Hz -> A5 880.0 Hz) with airy harmonics.
+            // Ultra-short (~80ms) gentle rising crystalline two-tone chime (D5 587.33 Hz -> A5 880.0 Hz).
             addChimeTone(
                 into: &floatSamples,
                 sampleRate: sampleRate,
                 startTime: 0.000,
-                duration: 0.082,
+                duration: 0.044,
                 fundamentalHz: 587.33,
-                harmonics: [(1.0, 1.0), (2.0, 0.28), (3.0, 0.09)],
-                attackSeconds: 0.006,
-                decayRate: 30.0,
-                gain: 0.24
+                harmonics: [(1.0, 1.0), (2.0, 0.24), (3.0, 0.07)],
+                attackSeconds: 0.004,
+                decayRate: 48.0,
+                gain: 0.17
             )
             addChimeTone(
                 into: &floatSamples,
                 sampleRate: sampleRate,
-                startTime: 0.052,
-                duration: 0.088,
+                startTime: 0.030,
+                duration: 0.050,
                 fundamentalHz: 880.00,
-                harmonics: [(1.0, 1.0), (2.0, 0.30), (3.0, 0.11)],
-                attackSeconds: 0.006,
-                decayRate: 28.0,
-                gain: 0.27
+                harmonics: [(1.0, 1.0), (2.0, 0.26), (3.0, 0.08)],
+                attackSeconds: 0.004,
+                decayRate: 44.0,
+                gain: 0.19
             )
 
         case .stopListening:
@@ -401,6 +414,8 @@ public final class VoiceCueSoundPlayer: @unchecked Sendable {
     private var _lastCuePlayedAt: CFAbsoluteTime?
     private var _lastCueKind: VoiceCueKind?
     private var _echoGuardUntil: CFAbsoluteTime?
+    private var _visualMeterGuardStartedAt: CFAbsoluteTime?
+    private var _visualMeterGuardUntil: CFAbsoluteTime?
 
     public init(
         config: EnvConfig = .shared,
@@ -459,6 +474,8 @@ public final class VoiceCueSoundPlayer: @unchecked Sendable {
             _isEnabled = enabled
             if !enabled {
                 _playbackGeneration &+= 1
+                _visualMeterGuardStartedAt = nil
+                _visualMeterGuardUntil = nil
                 return true
             }
             return false
@@ -493,18 +510,28 @@ public final class VoiceCueSoundPlayer: @unchecked Sendable {
     }
 
     /// Enqueues `cue` onto the dedicated serial background playback queue without blocking the caller
-    /// or `@MainActor`. Enforces strict latest-wins ordering via a monotonic `playbackGeneration`, and
-    /// arms the post-cue echo-guard window ONLY once playback actually starts and succeeds.
+    /// or `@MainActor`. Enforces strict latest-wins ordering via a monotonic `playbackGeneration`,
+    /// synchronously pre-arms the brief visual meter guard (rolling back cleanly if playback fails),
+    /// and arms the post-cue echo-guard window once playback actually starts and succeeds.
     /// Returns `true` when playback was accepted for dispatch; returns `false` when cues are disabled.
     @discardableResult
     public func play(_ cue: VoiceCueKind, at timestamp: CFAbsoluteTime? = nil) -> Bool {
-        guard let generation: UInt64 = lock.withLock({
+        let preArmNow = timestamp ?? clock()
+        let accepted: (generation: UInt64, prevMeterStart: CFAbsoluteTime?, prevMeterUntil: CFAbsoluteTime?)? = lock.withLock {
             guard _isEnabled else { return nil }
             _playbackGeneration &+= 1
-            return _playbackGeneration
-        }) else {
+            let prevStart = _visualMeterGuardStartedAt
+            let prevUntil = _visualMeterGuardUntil
+            _visualMeterGuardStartedAt = preArmNow
+            _visualMeterGuardUntil = preArmNow + cue.visualMeterGuardSeconds
+            return (_playbackGeneration, prevStart, prevUntil)
+        }
+        guard let accepted else {
             return false
         }
+        let generation = accepted.generation
+        let prevMeterStart = accepted.prevMeterStart
+        let prevMeterUntil = accepted.prevMeterUntil
 
         let wavData = self.wavData(for: cue)
         let targetVolume = self.volume
@@ -522,7 +549,14 @@ public final class VoiceCueSoundPlayer: @unchecked Sendable {
                 didStart = soundRetainer.playOnQueue(wavData: wavData, volume: targetVolume)
             }
 
-            guard didStart else { return }
+            guard didStart else {
+                self.rollbackVisualMeterGuardIfCurrent(
+                    generation: generation,
+                    previousStart: prevMeterStart,
+                    previousUntil: prevMeterUntil
+                )
+                return
+            }
 
             let startedAt = timestamp ?? self.clock()
             let stillCurrent = self.armEchoGuardIfCurrent(
@@ -540,6 +574,19 @@ public final class VoiceCueSoundPlayer: @unchecked Sendable {
     /// Waits for all currently queued playback operations on the serial playback queue to finish.
     internal func waitForPendingPlayback() {
         playbackQueue.sync {}
+    }
+
+    /// Returns `true` during the brief visual meter guard window (`~90ms` for `.startListening`)
+    /// so the Blossom audio meter renders `0` instead of bouncing on speaker chime audio, while
+    /// never dropping raw PCM16 frames sent to ASR/VAD.
+    public func isWithinVisualMeterGuardWindow(now: CFAbsoluteTime? = nil) -> Bool {
+        let t = now ?? clock()
+        return lock.withLock {
+            guard let started = _visualMeterGuardStartedAt, let until = _visualMeterGuardUntil else {
+                return false
+            }
+            return t >= started && t < until
+        }
     }
 
     /// Returns `true` while `now` falls inside `[lastCuePlayedAt, echoGuardUntil)` so local VAD
@@ -565,18 +612,32 @@ public final class VoiceCueSoundPlayer: @unchecked Sendable {
         }
     }
 
-    /// Clears recorded echo-guard timestamps.
+    /// Clears recorded echo-guard and visual-meter-guard timestamps.
     public func resetEchoGuard() {
         lock.withLock {
             _lastCuePlayedAt = nil
             _lastCueKind = nil
             _echoGuardUntil = nil
+            _visualMeterGuardStartedAt = nil
+            _visualMeterGuardUntil = nil
         }
     }
 
     private func isGenerationCurrent(_ generation: UInt64) -> Bool {
         lock.withLock {
             _isEnabled && _playbackGeneration == generation
+        }
+    }
+
+    private func rollbackVisualMeterGuardIfCurrent(
+        generation: UInt64,
+        previousStart: CFAbsoluteTime?,
+        previousUntil: CFAbsoluteTime?
+    ) {
+        lock.withLock {
+            guard _playbackGeneration == generation else { return }
+            _visualMeterGuardStartedAt = previousStart
+            _visualMeterGuardUntil = previousUntil
         }
     }
 
@@ -600,6 +661,8 @@ public final class VoiceCueSoundPlayer: @unchecked Sendable {
             }
             _lastCuePlayedAt = startedAt
             _lastCueKind = cue
+            _visualMeterGuardStartedAt = startedAt
+            _visualMeterGuardUntil = startedAt + cue.visualMeterGuardSeconds
             return true
         }
     }

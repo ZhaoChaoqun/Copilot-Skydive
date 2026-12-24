@@ -60,12 +60,15 @@ private final class InteractiveControlHitTestHostingView<Content: View>: NSHosti
     }
 }
 
-/// Bridges imperative focus triggers and one-shot submitted-text ink dissolve snapshots from
-/// AppKit (`ComposerPanelController`) into SwiftUI without polluting top-level `AppState`.
+/// Bridges imperative focus triggers, one-shot submitted-text ink dissolve snapshots,
+/// active transition envelopes, and hidden-panel dormancy from AppKit (`ComposerPanelController`)
+/// into SwiftUI without polluting top-level `AppState`.
 @MainActor
 private final class ComposerFocusCoordinator: ObservableObject {
     @Published var focusTick: UInt64 = 0
     @Published var submittedInkSnapshot: SubmittedInkSnapshot? = nil
+    @Published var activeTransitionEnvelope: ComposerTransitionEnvelope? = nil
+    @Published var isPanelHidden: Bool = false
     private(set) var lastFocusRequestAt: CFAbsoluteTime = 0
 
     func requestFocus() {
@@ -412,8 +415,40 @@ public enum SkydiveHUDMode: Equatable, Sendable {
     }
 }
 
+/// Symmetric per-axis maximum envelope locking both `NSPanel` and `BlossomSurfaceView` bounds
+/// across any Capsule (`248–384 × 44+`) <-> 6-Petal Blossom (`68 × 68`) transition (and during
+/// `SubmittedInkOverlay` dissolve) so neither axis shrinks early, `fitScale` stays `1.0`, and
+/// submitted ink text renders at full caption width instead of being crushed to `8pt`.
+public struct ComposerTransitionEnvelope: Equatable, Sendable {
+    public let contentSize: CGSize
+    public let panelSize: CGSize
+    public let blossomViewportSize: CGSize
+
+    public static func resolve(
+        from previousContentSize: CGSize,
+        to targetContentSize: CGSize,
+        padX: CGFloat = ComposerPanelController.Metrics.padX,
+        padTop: CGFloat = ComposerPanelController.Metrics.padTop,
+        padBottom: CGFloat = ComposerPanelController.Metrics.padBottom
+    ) -> ComposerTransitionEnvelope {
+        let envW = max(previousContentSize.width, targetContentSize.width)
+        let envH = max(previousContentSize.height, targetContentSize.height)
+        let content = CGSize(width: envW, height: envH)
+        let panel = CGSize(width: envW + padX * 2, height: envH + padTop + padBottom)
+        let blossomViewport = CGSize(
+            width: min(panel.width, envW + 24),
+            height: min(panel.height, envH + 24)
+        )
+        return ComposerTransitionEnvelope(
+            contentSize: content,
+            panelSize: panel,
+            blossomViewportSize: blossomViewport
+        )
+    }
+}
+
 /// Pure, unit-testable builder translating Composer HUD state into `BlossomSurfaceState`
-/// while strictly enforcing TRUE 0 FPS in Idle, Composing, Muted, and Silent settled states.
+/// while strictly enforcing TRUE 0 FPS in Idle, Composing, Muted, Silent, and Hidden states.
 public enum ComposerBlossomStateBuilder {
     public static func resolve(
         mode: SkydiveHUDMode,
@@ -422,17 +457,34 @@ public enum ComposerBlossomStateBuilder {
         isPressed: Bool,
         isVoiceDormant: Bool,
         isCapsuleDormant: Bool,
+        isPanelHidden: Bool = false,
         capsuleSize: CGSize,
         blossomDiameter: CGFloat = ComposerPanelController.Metrics.orbCoreDiameter,
         voiceLevel: Float,
         reduceMotion: Bool,
         isDarkAppearance: Bool
     ) -> BlossomSurfaceState {
+        if isPanelHidden {
+            return BlossomSurfaceState(
+                blossomProgress: mode.blossomProgress,
+                capsuleSize: capsuleSize,
+                blossomDiameter: blossomDiameter,
+                voiceLevel: 0.0,
+                isVoiceActive: false,
+                isWorking: false,
+                isMuted: false,
+                isHovering: false,
+                isPressed: false,
+                isDormant: true,
+                reduceMotion: reduceMotion,
+                isDarkAppearance: isDarkAppearance
+            )
+        }
         switch mode {
         case .idleCapsule, .composing:
             // Negative-latch `isCapsuleDormant`: starts `true` on cold idle launch (0 FPS from frame 0),
             // flips to `false` while in Blossom so frame 0 of `Blossom -> Capsule` runs smoothly at 120fps
-            // with zero snap, then re-arms to `true` once settled (~260ms) to guarantee TRUE 0 FPS.
+            // with zero snap, then re-arms to `true` once settled (~280ms) to guarantee TRUE 0 FPS.
             let dormant = reduceMotion || isCapsuleDormant
             return BlossomSurfaceState(
                 blossomProgress: 0.0,
@@ -510,8 +562,15 @@ public final class ComposerPanelController {
     private var programmaticAnimationCount = 0
     private var frameTransitionGeneration: UInt64 = 0
     private var lastTargetPanelFrame: NSRect?
+    private var lastLayoutMode: SkydiveHUDMode
+    private var lastTargetContentSize: CGSize
     private var liveComposingLayoutOverride: GrowingComposerLayout?
     private var reconcileTask: Task<Void, Never>?
+    private var transitionEnvelopeTask: Task<Void, Never>?
+    internal var reduceMotionProvider: () -> Bool = {
+        NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    }
+    internal static let transitionEnvelopeDurationNs: UInt64 = 290_000_000
 
     private struct DraftLayoutBucket: Equatable {
         let width: CGFloat
@@ -578,6 +637,12 @@ public final class ComposerPanelController {
     internal var latestSubmittedInkSnapshotForTesting: SubmittedInkSnapshot? {
         focusCoordinator.submittedInkSnapshot
     }
+    internal var activeTransitionEnvelopeForTesting: ComposerTransitionEnvelope? {
+        focusCoordinator.activeTransitionEnvelope
+    }
+    internal var isBlossomDisplayLinkPausedForTesting: Bool {
+        findBlossomHostView(in: hostingView)?.isDisplayLinkPaused ?? true
+    }
 
     internal func hitTestStatusControlsForTesting(localPoint: CGPoint) -> NSView? {
         statusControlsHostingView.hitTest(localPoint)
@@ -600,6 +665,11 @@ public final class ComposerPanelController {
         self.state = state
 
         let initialSize = Self.panelSize(for: state, isHovering: false)
+        self.lastLayoutMode = SkydiveHUDMode.resolve(for: state)
+        self.lastTargetContentSize = CGSize(
+            width: max(1, initialSize.width - Metrics.padX * 2),
+            height: max(1, initialSize.height - Metrics.padTop - Metrics.padBottom)
+        )
         let panel = FloatingKeyPanel(
             contentRect: NSRect(origin: .zero, size: initialSize),
             styleMask: [.borderless, .nonactivatingPanel],
@@ -623,6 +693,7 @@ public final class ComposerPanelController {
         var beginComposingBridge: (() -> Void)? = nil
         var escapeComposingBridge: (() -> Void)? = nil
         var liveLayoutBridge: ((GrowingComposerLayout) -> Void)? = nil
+        var flushLiveEditorBridge: (() -> String?)? = nil
         let rootView = ComposerRootView(
             state: state,
             focusCoordinator: focusCoordinator,
@@ -631,6 +702,7 @@ public final class ComposerPanelController {
             onBeginComposing: { beginComposingBridge?() },
             onEscapeComposing: { escapeComposingBridge?() },
             onLiveComposingLayoutChange: { liveLayoutBridge?($0) },
+            onFlushLiveEditorText: { flushLiveEditorBridge?() },
             padX: Metrics.padX,
             padTop: Metrics.padTop,
             padBottom: Metrics.padBottom
@@ -738,6 +810,9 @@ public final class ComposerPanelController {
         liveLayoutBridge = { [weak self] layout in
             self?.handleLiveComposingLayoutChange(layout)
         }
+        flushLiveEditorBridge = { [weak self] in
+            self?.flushLiveComposerEditorText()
+        }
 
         let previousSubmittedInk = state.onSubmittedInk
         state.onSubmittedInk = { [weak focusCoordinator] snapshot in
@@ -766,6 +841,7 @@ public final class ComposerPanelController {
     }
 
     public func show() {
+        focusCoordinator.isPanelHidden = false
         repositionToActiveScreenIfNeeded(animated: false)
         applyOverlaySharingType(to: panel)
         if state.isTextComposing {
@@ -781,6 +857,10 @@ public final class ComposerPanelController {
     public var isPanelVisible: Bool { panel.isVisible }
 
     public func hide() {
+        transitionEnvelopeTask?.cancel()
+        transitionEnvelopeTask = nil
+        focusCoordinator.activeTransitionEnvelope = nil
+        focusCoordinator.isPanelHidden = true
         hoverCoordinator.reset()
         liveComposingLayoutOverride = nil
         if state.isTextComposing {
@@ -788,6 +868,7 @@ public final class ComposerPanelController {
         } else {
             panel.allowsKeyFocus = false
         }
+        findBlossomHostView(in: hostingView)?.stop()
         panel.orderOut(nil)
         syncComposerScreenRect(for: panel.frame, visible: false)
     }
@@ -803,6 +884,7 @@ public final class ComposerPanelController {
     public func focusTextInput() {
         // Record the external frontmost app BEFORE activating CopilotSkydive for text input.
         ExternalAppTracker.shared.captureFrontmostIfExternal()
+        focusCoordinator.isPanelHidden = false
         hoverCoordinator.reset()
         state.isExpanded = true
         state.isTextComposing = true
@@ -816,6 +898,27 @@ public final class ComposerPanelController {
         panel.makeKeyAndOrderFront(nil)
         focusCoordinator.requestFocus()
         syncComposerScreenRect(for: panel.frame, visible: true)
+    }
+
+    private func flushLiveComposerEditorText() -> String? {
+        guard let textView = panel.firstResponder as? GrowingComposerTextView else {
+            return nil
+        }
+        if textView.hasMarkedText() {
+            textView.unmarkText()
+        }
+        return textView.string
+    }
+
+    private func findBlossomHostView(in root: NSView?) -> BlossomHostView? {
+        guard let root else { return nil }
+        if let host = root as? BlossomHostView { return host }
+        for subview in root.subviews {
+            if let found = findBlossomHostView(in: subview) {
+                return found
+            }
+        }
+        return nil
     }
 
     /// Drops Composer key focus cleanly while keeping the floating HUD visible, and reactivates
@@ -1066,6 +1169,11 @@ public final class ComposerPanelController {
             panel.allowsKeyFocus = false
         }
 
+        let newMode = SkydiveHUDMode.resolve(
+            phase: snapshot.phase,
+            isVoiceActive: snapshot.isVoiceActive,
+            isTextComposing: snapshot.isTextComposing
+        )
         let targetSize = Self.panelSize(
             phase: snapshot.phase,
             isVoiceActive: snapshot.isVoiceActive,
@@ -1074,21 +1182,78 @@ public final class ComposerPanelController {
             composingHeight: snapshot.composingHeight,
             hasError: snapshot.hasError
         )
+        let targetContentSize = CGSize(
+            width: max(1, targetSize.width - Metrics.padX * 2),
+            height: max(1, targetSize.height - Metrics.padTop - Metrics.padBottom)
+        )
 
+        let previousMode = lastLayoutMode
+        let previousContentSize = lastTargetContentSize
+        lastLayoutMode = newMode
+        lastTargetContentSize = targetContentSize
+
+        let reduceMotion = reduceMotionProvider()
+        let isBlossomTransition = (previousMode.isBlossomMode != newMode.isBlossomMode)
+        let activeInkWidth = focusCoordinator.submittedInkSnapshot?.sourceWidth
+        let needsInkEnvelope = (activeInkWidth != nil && targetContentSize.width < (activeInkWidth ?? 0) - 0.5)
+
+        var didApplyEnvelopeSynchronously = false
         var didExpandSynchronously = false
-        if hasPositionedOnce {
-            let current = panel.frame
-            let isExpanding = targetSize.width > current.width + 0.5
-                || targetSize.height > current.height + 0.5
-            if isExpanding {
-                let visible = (panel.screen ?? NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
-                let targetFrame = Self.computeAnchoredFrame(
-                    anchorTopCenter: anchorTopCenter,
-                    size: targetSize,
-                    visibleFrame: visible
-                )
-                applyPanelFrame(targetFrame, animated: false)
-                didExpandSynchronously = true
+
+        if hasPositionedOnce && panel.isVisible && !reduceMotion && (isBlossomTransition || needsInkEnvelope) {
+            let currentEnvelopeContent = focusCoordinator.activeTransitionEnvelope?.contentSize ?? .zero
+            let envelopePrevSize = CGSize(
+                width: max(previousContentSize.width, max(activeInkWidth ?? 0, currentEnvelopeContent.width)),
+                height: max(previousContentSize.height, currentEnvelopeContent.height)
+            )
+            let envelope = ComposerTransitionEnvelope.resolve(
+                from: envelopePrevSize,
+                to: targetContentSize
+            )
+            focusCoordinator.activeTransitionEnvelope = envelope
+            let visible = (panel.screen ?? NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
+            let envelopeFrame = Self.computeAnchoredFrame(
+                anchorTopCenter: anchorTopCenter,
+                size: envelope.panelSize,
+                visibleFrame: visible
+            )
+            applyPanelFrame(envelopeFrame, animated: false)
+            didApplyEnvelopeSynchronously = true
+
+            transitionEnvelopeTask?.cancel()
+            transitionEnvelopeTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: Self.transitionEnvelopeDurationNs)
+                guard let self, !Task.isCancelled else { return }
+                self.focusCoordinator.activeTransitionEnvelope = nil
+                self.resizePanelToFit(animated: false)
+            }
+        } else {
+            if let activeEnvelope = focusCoordinator.activeTransitionEnvelope {
+                let mustCancelEnvelope = reduceMotion
+                    || !panel.isVisible
+                    || newMode == .composing
+                    || targetContentSize.width > activeEnvelope.contentSize.width + 0.5
+                    || targetContentSize.height > activeEnvelope.contentSize.height + 0.5
+                if mustCancelEnvelope {
+                    transitionEnvelopeTask?.cancel()
+                    transitionEnvelopeTask = nil
+                    focusCoordinator.activeTransitionEnvelope = nil
+                }
+            }
+            if hasPositionedOnce && focusCoordinator.activeTransitionEnvelope == nil {
+                let current = panel.frame
+                let isExpanding = targetSize.width > current.width + 0.5
+                    || targetSize.height > current.height + 0.5
+                if isExpanding || reduceMotion {
+                    let visible = (panel.screen ?? NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
+                    let targetFrame = Self.computeAnchoredFrame(
+                        anchorTopCenter: anchorTopCenter,
+                        size: targetSize,
+                        visibleFrame: visible
+                    )
+                    applyPanelFrame(targetFrame, animated: false)
+                    didExpandSynchronously = true
+                }
             }
         }
 
@@ -1102,8 +1267,8 @@ public final class ComposerPanelController {
             } else {
                 self.panel.allowsKeyFocus = false
             }
-            self.resizePanelToFit(animated: true)
-            if didExpandSynchronously {
+            self.resizePanelToFit(animated: !didApplyEnvelopeSynchronously)
+            if didExpandSynchronously || didApplyEnvelopeSynchronously {
                 self.syncHostingViewFrame(to: self.panel.frame.size)
                 self.panel.invalidateShadow()
             } else {
@@ -1323,11 +1488,16 @@ public final class ComposerPanelController {
             return
         }
 
-        let newSize = Self.panelSize(
-            for: state,
-            isHovering: false,
-            composingLayoutOverride: state.isTextComposing ? liveComposingLayoutOverride : nil
-        )
+        let newSize: CGSize
+        if let envelope = focusCoordinator.activeTransitionEnvelope {
+            newSize = envelope.panelSize
+        } else {
+            newSize = Self.panelSize(
+                for: state,
+                isHovering: false,
+                composingLayoutOverride: state.isTextComposing ? liveComposingLayoutOverride : nil
+            )
+        }
         let visible = (panel.screen ?? NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
         let targetFrame = Self.computeAnchoredFrame(
             anchorTopCenter: anchorTopCenter,
@@ -1373,7 +1543,8 @@ public final class ComposerPanelController {
         let generation = frameTransitionGeneration
         lastTargetPanelFrame = targetFrame
 
-        if animated && panel.isVisible {
+        let shouldAnimate = animated && panel.isVisible && !reduceMotionProvider()
+        if shouldAnimate {
             programmaticAnimationCount += 1
             isProgrammaticFrameChange = true
             NSAnimationContext.runAnimationGroup({ ctx in
@@ -1496,13 +1667,21 @@ public enum NativeHUDInteraction {
         }
     }
 
-    /// Tapping the always-visible Stop circle interrupts active task when busy, or stops voice listening
-    /// and reverses the 6-petal Blossom (`1 -> 0`) smoothly back into the `Control computer` capsule.
+    /// Tapping the always-visible Stop circle stops EVERYTHING via the unified `onStopAll` path
+    /// (cancels any active task/commands even while muted, stops voice capture, plays at most one cue,
+    /// and reverses the 6-petal Blossom `1 -> 0` cleanly back into the `Control computer` capsule).
     @MainActor
     public static func handleStopButtonTap(state: AppState) {
-        if isBusyPhase(state.phase) {
+        if let onStopAll = state.onStopAll {
+            onStopAll()
+            return
+        }
+        let wasBusy = isBusyPhase(state.phase)
+        let wasVoiceActive = state.isVoiceActive || state.phase == .listening || state.phase == .muted
+        if wasBusy {
             state.onInterrupt?()
-        } else if state.isVoiceActive || state.phase == .listening || state.phase == .muted {
+        }
+        if wasVoiceActive || state.isVoiceActive {
             state.onToggleVoice?()
         }
     }
@@ -1515,15 +1694,17 @@ public enum NativeHUDInteraction {
         }
     }
 
-    /// Submits non-empty text from the multi-line composer, triggers `SubmittedInkSnapshot` dissolve,
-    /// and either retains focus (`keepFocusAfterSubmit == true`) or releases focus cleanly back to the
-    /// external macOS app (`keepFocusAfterSubmit == false`, default).
+    /// Submits non-empty text from the multi-line composer, captures full source capsule width for
+    /// `SubmittedInkSnapshot` dissolve, and either retains focus (`keepFocusAfterSubmit == true`)
+    /// or releases focus cleanly back to the external macOS app (`keepFocusAfterSubmit == false`, default).
     @MainActor
     @discardableResult
-    public static func submitComposerText(state: AppState) -> Bool {
-        let prompt = state.composerText.trimmingCharacters(in: .whitespacesAndNewlines)
+    public static func submitComposerText(state: AppState, overrideText: String? = nil) -> Bool {
+        let rawDraft = overrideText ?? state.composerText
+        let prompt = rawDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prompt.isEmpty else { return false }
-        let snapshot = SubmittedInkSnapshot(text: prompt)
+        let sourceWidth = ComposerPanelController.composingWidth(for: rawDraft)
+        let snapshot = SubmittedInkSnapshot(text: prompt, sourceWidth: sourceWidth)
         state.onSubmittedInk?(snapshot)
         state.composerText = ""
         if state.keepFocusAfterSubmit {
@@ -1567,6 +1748,7 @@ private struct ComposerRootView: View {
     let onBeginComposing: () -> Void
     let onEscapeComposing: () -> Void
     let onLiveComposingLayoutChange: (GrowingComposerLayout) -> Void
+    let onFlushLiveEditorText: () -> String?
     let padX: CGFloat
     let padTop: CGFloat
     let padBottom: CGFloat
@@ -1707,7 +1889,7 @@ private struct ComposerRootView: View {
                 if oldMode.isBlossomMode && !reduceMotion {
                     isCapsuleDormant = false
                     reverseMorphSettleTask = Task { @MainActor in
-                        try? await Task.sleep(nanoseconds: 260_000_000)
+                        try? await Task.sleep(nanoseconds: ComposerPanelController.transitionEnvelopeDurationNs)
                         guard !Task.isCancelled else { return }
                         isCapsuleDormant = true
                     }
@@ -1744,84 +1926,107 @@ private struct ComposerRootView: View {
             return isBlossom ? "隐藏悬浮花瓣" : "隐藏悬浮条"
         }()
 
-        return ZStack(alignment: .topLeading) {
-            ZStack {
-                // 1. Native Liquid Glass capsule surface for Idle & Composing (0 FPS), cross-fading smoothly
-                //    in lockstep with the Metal Blossom morph (`blossomProgress: 0.0 <-> 1.0`).
-                Color.clear
-                    .frame(width: surfaceWidth, height: surfaceHeight)
-                    .skydiveLiquidGlass(
-                        cornerRadius: 22,
-                        interactive: true,
-                        focusRing: mode == .composing
-                    )
-                    .opacity(isBlossom ? 0.0 : 1.0)
-                    .allowsHitTesting(false)
-                    .animation(
-                        reduceMotion ? .easeOut(duration: 0.12) : .easeInOut(duration: 0.22),
-                        value: isBlossom
-                    )
+        let envelope = focusCoordinator.activeTransitionEnvelope
+        let containerWidth = max(surfaceWidth, envelope?.contentSize.width ?? surfaceWidth)
+        let containerHeight = max(surfaceHeight, envelope?.contentSize.height ?? surfaceHeight)
+        let blossomViewportWidth = envelope?.blossomViewportSize.width
+            ?? max(surfaceWidth + 24, ComposerPanelController.Metrics.orbCoreDiameter + 20)
+        let blossomViewportHeight = envelope?.blossomViewportSize.height
+            ?? max(surfaceHeight + 24, ComposerPanelController.Metrics.orbCoreDiameter + 20)
+        let inkSnapshot = focusCoordinator.submittedInkSnapshot
+        let inkWidth = max(surfaceWidth, inkSnapshot?.sourceWidth ?? surfaceWidth)
+        let inkHeight = max(surfaceHeight, ComposerPanelController.Metrics.capsuleHeight)
 
-                // 2. Single persistent 6-Petal Metal Blossom surface continuously morphing between capsule
-                //    (blossomProgress = 0) and 6-petal rosette (blossomProgress = 1). Never torn down across
-                //    mode changes, supporting smooth mid-flight reversals and settling to TRUE 0 FPS when idle/muted/silent.
-                MeteredBlossomSurfaceView(
-                    audioMeter: state.audioMeter,
-                    mode: mode,
-                    isMuted: isMutedBlossom,
-                    isHovering: hoverCoordinator.isHovering,
-                    isPressed: isBlossomPressed,
-                    isVoiceDormant: state.isVoiceDormant,
-                    isCapsuleDormant: isCapsuleDormant,
-                    capsuleSize: activeCapsuleSize,
-                    blossomDiameter: ComposerPanelController.Metrics.orbCoreDiameter,
-                    reduceMotion: reduceMotion,
-                    isDarkAppearance: colorScheme == .dark
-                )
-                .frame(
-                    width: max(surfaceWidth + 24, ComposerPanelController.Metrics.orbCoreDiameter + 20),
-                    height: max(surfaceHeight + 24, ComposerPanelController.Metrics.orbCoreDiameter + 20)
-                )
-                .opacity(isBlossom ? 1.0 : 0.0)
-                .shadow(
-                    color: palette.ambientShadowColor.opacity(isBlossom ? 0.55 : 0.0),
-                    radius: 10,
-                    x: 0,
-                    y: 4
-                )
-                .allowsHitTesting(false)
+        return ZStack(alignment: .top) {
+            // 1. Single persistent 6-Petal Metal Blossom surface locked to `envelope.blossomViewportSize`
+            //    throughout forward & reverse morphs so `BlossomContour.fitScale` stays 1.0 (zero mini-pill compression).
+            MeteredBlossomSurfaceView(
+                audioMeter: state.audioMeter,
+                mode: mode,
+                isMuted: isMutedBlossom,
+                isHovering: hoverCoordinator.isHovering,
+                isPressed: isBlossomPressed,
+                isVoiceDormant: state.isVoiceDormant,
+                isCapsuleDormant: isCapsuleDormant,
+                isPanelHidden: focusCoordinator.isPanelHidden,
+                capsuleSize: activeCapsuleSize,
+                blossomDiameter: ComposerPanelController.Metrics.orbCoreDiameter,
+                reduceMotion: reduceMotion,
+                isDarkAppearance: colorScheme == .dark
+            )
+            .frame(width: blossomViewportWidth, height: blossomViewportHeight)
+            .frame(width: containerWidth, height: surfaceHeight, alignment: .center)
+            .opacity(isBlossom ? 1.0 : 0.0)
+            .shadow(
+                color: palette.ambientShadowColor.opacity(isBlossom ? 0.55 : 0.0),
+                radius: 10,
+                x: 0,
+                y: 4
+            )
+            .allowsHitTesting(false)
+            .animation(
+                reduceMotion
+                    ? .easeOut(duration: 0.12)
+                    : .easeInOut(duration: isBlossom ? 0.16 : 0.24),
+                value: isBlossom
+            )
+
+            // 2. Visible primary interactive shell (`surfaceWidth x surfaceHeight`) with Liquid Glass capsule
+            //    backdrop and top-left corner close button anchored tightly to the visible shell corner.
+            ZStack(alignment: .topLeading) {
+                ZStack {
+                    Color.clear
+                        .frame(width: surfaceWidth, height: surfaceHeight)
+                        .skydiveLiquidGlass(
+                            cornerRadius: 22,
+                            interactive: true,
+                            focusRing: mode == .composing
+                        )
+                        .opacity(isBlossom ? 0.0 : 1.0)
+                        .allowsHitTesting(false)
+                        .animation(
+                            reduceMotion ? .easeOut(duration: 0.12) : .easeInOut(duration: 0.22),
+                            value: isBlossom
+                        )
+
+                    foregroundContent(palette: palette)
+                        .frame(width: surfaceWidth, height: surfaceHeight)
+                }
+                .frame(width: surfaceWidth, height: surfaceHeight)
+                .scaleEffect((!reduceMotion && mode == .idleCapsule && isCapsulePressed) ? 0.975 : 1.0)
                 .animation(
-                    reduceMotion
-                        ? .easeOut(duration: 0.12)
-                        : .easeInOut(duration: isBlossom ? 0.16 : 0.24),
-                    value: isBlossom
+                    reduceMotion ? nil : .spring(response: 0.18, dampingFraction: 0.68),
+                    value: isCapsulePressed
                 )
 
-                // 3. Mode-specific interactive foreground controls strictly inside `surfaceWidth x surfaceHeight`.
-                foregroundContent(palette: palette)
-                    .frame(width: surfaceWidth, height: surfaceHeight)
-
-                // 4. Persistent one-shot submitted-text ink-dissolve overlay (280ms normal / 120ms Reduce Motion,
-                //    auto-unmounts back to 0 FPS; survives immediate `.composing -> .workingBlossom` transitions).
-                SubmittedInkOverlay(
-                    snapshot: focusCoordinator.submittedInkSnapshot,
-                    font: .system(size: 13.5, weight: .regular),
-                    lineLimit: ComposerPanelController.Metrics.composingMaxLines,
-                    alignment: .leading,
-                    onComplete: { completedID in
-                        focusCoordinator.clearSubmittedInk(id: completedID)
+                SkydiveCornerCloseButton(
+                    diameter: closeDiameter,
+                    helpText: closeHelpText,
+                    onHoverChanged: {
+                        if mode != .composing {
+                            hoverCoordinator.setSecondaryZone("close", hovering: $0)
+                        }
                     }
-                )
-                .padding(.leading, 18)
-                .padding(.trailing, 42)
-                .frame(width: surfaceWidth, height: surfaceHeight, alignment: .leading)
+                ) {
+                    hoverCoordinator.reset()
+                    if mode == .composing {
+                        if !trimmedDraft.isEmpty || state.isVoiceActive || isBusy {
+                            NativeHUDInteraction.dismissTextComposing(state: state, clearDraft: true)
+                        } else {
+                            NativeHUDInteraction.dismissTextComposing(state: state, clearDraft: true)
+                            CollapsedOrbStyle.handleCloseTap(state: state)
+                        }
+                    } else {
+                        CollapsedOrbStyle.handleCloseTap(state: state)
+                    }
+                }
+                .offset(x: isBlossom ? -5 : -6, y: isBlossom ? -3 : -6)
+                .opacity(showClose ? 1 : 0)
+                .scaleEffect(reduceMotion ? 1.0 : (showClose ? 1.0 : 0.82))
+                .allowsHitTesting(showClose)
+                .animation(.easeOut(duration: 0.14), value: showClose)
             }
             .frame(width: surfaceWidth, height: surfaceHeight)
-            .scaleEffect((!reduceMotion && mode == .idleCapsule && isCapsulePressed) ? 0.975 : 1.0)
-            .animation(
-                reduceMotion ? nil : .spring(response: 0.18, dampingFraction: 0.68),
-                value: isCapsulePressed
-            )
             .animation(
                 reduceMotion ? nil : .spring(response: 0.22, dampingFraction: 0.84),
                 value: surfaceWidth
@@ -1831,35 +2036,22 @@ private struct ComposerRootView: View {
                 value: surfaceHeight
             )
 
-            // 5. Top-left circular '×' close button (hover-revealed on Idle/Blossom, visible in Composing).
-            SkydiveCornerCloseButton(
-                diameter: closeDiameter,
-                helpText: closeHelpText,
-                onHoverChanged: {
-                    if mode != .composing {
-                        hoverCoordinator.setSecondaryZone("close", hovering: $0)
-                    }
+            // 3. Persistent one-shot submitted-text ink-dissolve overlay sized to full captured `sourceWidth`
+            //    (`308–384pt`) inside the transition envelope so text never squeezes to `8pt` on Blossom morph.
+            SubmittedInkOverlay(
+                snapshot: inkSnapshot,
+                font: .system(size: 13.5, weight: .regular),
+                lineLimit: ComposerPanelController.Metrics.composingMaxLines,
+                alignment: .leading,
+                onComplete: { completedID in
+                    focusCoordinator.clearSubmittedInk(id: completedID)
                 }
-            ) {
-                hoverCoordinator.reset()
-                if mode == .composing {
-                    if !trimmedDraft.isEmpty || state.isVoiceActive || isBusy {
-                        NativeHUDInteraction.dismissTextComposing(state: state, clearDraft: true)
-                    } else {
-                        NativeHUDInteraction.dismissTextComposing(state: state, clearDraft: true)
-                        CollapsedOrbStyle.handleCloseTap(state: state)
-                    }
-                } else {
-                    CollapsedOrbStyle.handleCloseTap(state: state)
-                }
-            }
-            .offset(x: isBlossom ? -5 : -6, y: isBlossom ? -3 : -6)
-            .opacity(showClose ? 1 : 0)
-            .scaleEffect(reduceMotion ? 1.0 : (showClose ? 1.0 : 0.82))
-            .allowsHitTesting(showClose)
-            .animation(.easeOut(duration: 0.14), value: showClose)
+            )
+            .padding(.leading, 18)
+            .padding(.trailing, 42)
+            .frame(width: inkWidth, height: inkHeight, alignment: .leading)
         }
-        .frame(width: surfaceWidth, height: surfaceHeight)
+        .frame(width: containerWidth, height: containerHeight, alignment: .top)
     }
 
     @ViewBuilder
@@ -1936,8 +2128,8 @@ private struct ComposerRootView: View {
                 chromeHorizontalInset: ComposerPanelController.Metrics.composingChromeHorizontalInset,
                 keepFocusAfterSubmit: state.keepFocusAfterSubmit,
                 focusRequestToken: focusCoordinator.focusTick,
-                onSubmit: { _ in
-                    submitComposerDraft()
+                onSubmit: { submitted in
+                    submitComposerDraft(overrideText: submitted)
                 },
                 onEscape: {
                     onEscapeComposing()
@@ -1953,7 +2145,7 @@ private struct ComposerRootView: View {
             HStack(spacing: 8) {
                 if !trimmedDraft.isEmpty {
                     Button {
-                        submitComposerDraft()
+                        submitComposerDraft(overrideText: onFlushLiveEditorText())
                     } label: {
                         Image(systemName: "arrow.up")
                             .font(.system(size: 12, weight: .bold))
@@ -1996,13 +2188,13 @@ private struct ComposerRootView: View {
         .padding(.trailing, 9)
     }
 
-    private func submitComposerDraft() {
+    private func submitComposerDraft(overrideText: String? = nil) {
         let didSubmit: Bool
         if reduceMotion {
-            didSubmit = NativeHUDInteraction.submitComposerText(state: state)
+            didSubmit = NativeHUDInteraction.submitComposerText(state: state, overrideText: overrideText)
         } else {
             didSubmit = withAnimation(.spring(response: 0.26, dampingFraction: 0.85)) {
-                NativeHUDInteraction.submitComposerText(state: state)
+                NativeHUDInteraction.submitComposerText(state: state, overrideText: overrideText)
             }
         }
         if didSubmit && state.keepFocusAfterSubmit {
@@ -2203,6 +2395,7 @@ private struct MeteredBlossomSurfaceView: View {
     let isPressed: Bool
     let isVoiceDormant: Bool
     let isCapsuleDormant: Bool
+    let isPanelHidden: Bool
     let capsuleSize: CGSize
     let blossomDiameter: CGFloat
     let reduceMotion: Bool
@@ -2216,6 +2409,7 @@ private struct MeteredBlossomSurfaceView: View {
             isPressed: isPressed,
             isVoiceDormant: isVoiceDormant,
             isCapsuleDormant: isCapsuleDormant,
+            isPanelHidden: isPanelHidden,
             capsuleSize: capsuleSize,
             blossomDiameter: blossomDiameter,
             voiceLevel: audioMeter.audioRMS,
