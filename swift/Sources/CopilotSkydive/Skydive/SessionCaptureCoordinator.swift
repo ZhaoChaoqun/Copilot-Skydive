@@ -229,6 +229,7 @@ extension DesktopSession {
     /// pre-existing unrelated `com.apple.campo` Siri window cannot trigger a false positive when
     /// `hotkey spotlight` failed to open a new centered Spotlight overlay, while normal fresh opens
     /// (`wasVisible == false -> isVisible == true`) and already-open legacy Spotlight pass cleanly.
+    /// Fails closed for `com.apple.campo` when `preSnapshot == nil` (pre-hotkey WindowServer query failed).
     public nonisolated static func isSpotlightVisibleAfterHotkey(
         preSnapshot: SpotlightWindowSnapshot?,
         postSnapshot: SpotlightWindowSnapshot
@@ -237,7 +238,7 @@ extension DesktopSession {
             return true
         }
         guard let preSnapshot else {
-            return !postSnapshot.campoOverlayWindowIDs.isEmpty
+            return false
         }
         return !postSnapshot.campoOverlayWindowIDs.subtracting(preSnapshot.campoOverlayWindowIDs).isEmpty
     }

@@ -1145,6 +1145,20 @@ final class Issue27And29ReliabilityTests: XCTestCase {
             ),
             "Already-open legacy Spotlight must proceed cleanly without false aborts"
         )
+        XCTAssertFalse(
+            DesktopSession.isSpotlightVisibleAfterHotkey(
+                preSnapshot: nil,
+                postSnapshot: DesktopSession.SpotlightWindowSnapshot(campoOverlayWindowIDs: [1042])
+            ),
+            "Missing pre-hotkey snapshot (nil) must fail closed for com.apple.campo windows"
+        )
+        XCTAssertTrue(
+            DesktopSession.isSpotlightVisibleAfterHotkey(
+                preSnapshot: nil,
+                postSnapshot: DesktopSession.SpotlightWindowSnapshot(legacySpotlightWindowIDs: [88])
+            ),
+            "Legacy com.apple.Spotlight still succeeds even if pre-hotkey snapshot was nil"
+        )
 
         // End-to-end DesktopSession check: pre-existing unrelated Siri window [9001] aborts trailing typing.
         let frame = try makeSolidFrame(tagByte: 180)
@@ -1316,6 +1330,31 @@ final class Issue27And29ReliabilityTests: XCTestCase {
         )
         let abortTurn = await transport.sentTurns[2]
         XCTAssertTrue(abortTurn.text.contains(DesktopSession.spotlightVerificationFailureDiagnostic))
+
+        // 4. End-to-end fail-closed check when the pre-hotkey WindowServer query itself returns `nil`:
+        //    even if subsequent polls see a centered Campo window [1042], verification must fail closed
+        //    and abort trailing text because pre-existing Siri windows cannot be distinguished.
+        let nilPreCalls = ReliabilityLockedBox(0)
+        session.spotlightWindowSnapshotProvider = {
+            var idx = 0
+            nilPreCalls.mutate {
+                $0 += 1
+                idx = $0
+            }
+            return idx == 1 ? nil : DesktopSession.SpotlightWindowSnapshot(campoOverlayWindowIDs: [1042])
+        }
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("hotkey spotlight\ntext Notes\n"))
+        session.dispatchEventForTesting(.responseDone)
+
+        let s4 = await waitUntil { await transport.sentTurns.count == 4 }
+        XCTAssertTrue(s4)
+        XCTAssertTrue(
+            typedTexts.value.isEmpty,
+            "When pre-hotkey snapshot fails (nil), Campo verification must fail closed and abort trailing text"
+        )
+        let nilPreAbortTurn = await transport.sentTurns[3]
+        XCTAssertTrue(nilPreAbortTurn.text.contains(DesktopSession.spotlightVerificationFailureDiagnostic))
     }
 
     // MARK: - Issue #29: App-Agnostic Prompt Hardening
