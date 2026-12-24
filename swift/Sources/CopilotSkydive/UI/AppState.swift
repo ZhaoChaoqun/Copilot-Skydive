@@ -178,8 +178,10 @@ public final class AppState: ObservableObject {
     @Published public var cursorSpeedPreset: CursorSpeedPreset = CursorSpeedPreset.loadSaved()
     @Published public var clickEffectStyle: ClickEffectStyle = ClickEffectStyle.loadSaved()
 
-    // Notes & Permissions
+    // Notes, Long-Term Memory & Permissions
     @Published public var notes: [ConversationNote] = []
+    @Published public var memoryEntries: [String] = []
+    @Published public var preferenceEntries: [String] = []
     @Published public var permissions: PermissionStatus = Permissions.current()
 
     // Action callbacks wired by AppController
@@ -194,6 +196,7 @@ public final class AppState: ObservableObject {
     public var onShapeGroupDismissed: ((Set<String>) -> Void)?
     public var onGlassPlatterDismissed: ((_ platterID: String, _ removedLabelIDs: [String]) -> Void)?
     public var onGlassPlatterMoved: ((_ platterID: String, _ newScreenRect: CGRect, _ movedLabels: [(id: String, x: Double, y: Double)]) -> Void)?
+    public var onMemoryStoreMutated: ((_ notices: [String]) -> Void)?
     public var onOpenNotes: (() -> Void)?
     public var onOpenPermissions: (() -> Void)?
     public var onQuit: (() -> Void)?

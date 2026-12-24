@@ -990,6 +990,12 @@ public actor TerraResponsesClient: RealtimeTransport {
     private let nowProvider: @Sendable () -> CFAbsoluteTime
 
     private var conversationWindow: TerraConversationWindow
+    private var frozenMemorySnapshot: String?
+    private let memorySnapshotLoader: (@Sendable () -> String?)?
+    private var lastSyncedPictureWidth: Int?
+    private var lastSyncedPictureHeight: Int?
+    private var lastSyncedPointsPerPixel: Double?
+    private var lastSyncedCursorSpeedPreset: CursorSpeedPreset = CursorSpeedPreset.loadSaved()
     private var reasoningEffort: TerraReasoningEffort
     private var usageTotals = TerraUsageTotals()
     private var audioSink: (@Sendable (Data) async -> Void)?
@@ -1009,6 +1015,13 @@ public actor TerraResponsesClient: RealtimeTransport {
     private var syncedPrunedItemCount: Int = 0
     private var inFlightResponseAppendedIndices: [Int] = []
 
+    private nonisolated static func normalizeMemorySnapshot(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+
     public init(
         config: EnvConfig = .shared,
         auth: AuthProvider? = nil,
@@ -1023,6 +1036,8 @@ public actor TerraResponsesClient: RealtimeTransport {
         maxOutputTokens: Int? = nil,
         sessionID: String? = nil,
         telemetry: TelemetryLogger = .shared,
+        vfsMemory: VFSMemoryStore? = nil,
+        memorySnapshot: String? = nil,
         audioSink: (@Sendable (Data) async -> Void)? = nil,
         headersProviderOverride: (@Sendable () async throws -> [String: String])? = nil,
         streamExecutorOverride: TerraStreamExecutor? = nil,
@@ -1050,11 +1065,42 @@ public actor TerraResponsesClient: RealtimeTransport {
         self.prewarmHandlerOverride = prewarmHandlerOverride
         self.nowProvider = nowProvider
 
+        let resolvedLoader: (@Sendable () -> String?)?
+        let resolvedSnapshot: String?
+        if let memorySnapshot {
+            resolvedSnapshot = Self.normalizeMemorySnapshot(memorySnapshot)
+            if let vfsMemory {
+                resolvedLoader = { Self.normalizeMemorySnapshot(vfsMemory.readLongTermMemorySnapshotSync()) }
+            } else {
+                resolvedLoader = nil
+            }
+        } else if let vfsMemory {
+            let loader: @Sendable () -> String? = {
+                Self.normalizeMemorySnapshot(vfsMemory.readLongTermMemorySnapshotSync())
+            }
+            resolvedSnapshot = loader()
+            resolvedLoader = loader
+        } else if NSClassFromString("XCTestCase") == nil {
+            let loader: @Sendable () -> String? = {
+                Self.normalizeMemorySnapshot(VFSMemoryStore.readLongTermMemorySnapshotSync())
+            }
+            resolvedSnapshot = loader()
+            resolvedLoader = loader
+        } else {
+            resolvedSnapshot = nil
+            resolvedLoader = nil
+        }
+        self.frozenMemorySnapshot = resolvedSnapshot
+        self.memorySnapshotLoader = resolvedLoader
+
         let retainedLimit = maxRetainedScreenshots ?? config.terraMaxRetainedScreenshots
         let resolvedWatermarkThreshold = imageWatermarkThreshold ?? config.terraImageWatermarkThreshold
         let resolvedWatermarkRetainCount = imageWatermarkRetainCount ?? config.terraImageWatermarkRetainCount
+        let initialInstructions = instructions ?? SkydiveSystemPrompt.buildSessionPrompt(
+            config: SkydiveSystemPrompt.SessionConfiguration(memorySnapshot: resolvedSnapshot)
+        )
         self.conversationWindow = TerraConversationWindow(
-            instructions: instructions ?? SkydiveSystemPrompt.buildSessionPrompt(),
+            instructions: initialInstructions,
             sessionID: sessionID,
             maxRetainedScreenshots: retainedLimit,
             imageWatermarkThreshold: resolvedWatermarkThreshold,
@@ -1186,12 +1232,17 @@ public actor TerraResponsesClient: RealtimeTransport {
         displayPointsPerPixel: Double,
         cursorSpeedPreset: CursorSpeedPreset = CursorSpeedPreset.loadSaved()
     ) -> Int? {
+        lastSyncedPictureWidth = pictureWidth
+        lastSyncedPictureHeight = pictureHeight
+        lastSyncedPointsPerPixel = displayPointsPerPixel
+        lastSyncedCursorSpeedPreset = cursorSpeedPreset
         let updated = SkydiveSystemPrompt.buildSessionPrompt(
             config: SkydiveSystemPrompt.SessionConfiguration(
                 cursorSpeedPreset: cursorSpeedPreset,
                 displayPointsPerPixel: displayPointsPerPixel,
                 pictureWidth: pictureWidth,
-                pictureHeight: pictureHeight
+                pictureHeight: pictureHeight,
+                memorySnapshot: frozenMemorySnapshot
             )
         )
         setInstructions(updated)
@@ -1203,6 +1254,28 @@ public actor TerraResponsesClient: RealtimeTransport {
         committedItemCount = 0
         inFlightResponseAppendedIndices.removeAll()
         resetServerChain()
+        if let loader = memorySnapshotLoader {
+            let refreshed = loader()
+            if refreshed != frozenMemorySnapshot {
+                frozenMemorySnapshot = refreshed
+                let width = lastSyncedPictureWidth ?? config.captureMaxWidth
+                let height = lastSyncedPictureHeight ?? Int((Double(width) * 9.0 / 16.0).rounded())
+                let updated = SkydiveSystemPrompt.buildSessionPrompt(
+                    config: SkydiveSystemPrompt.SessionConfiguration(
+                        cursorSpeedPreset: lastSyncedCursorSpeedPreset,
+                        displayPointsPerPixel: lastSyncedPointsPerPixel ?? 1.0,
+                        pictureWidth: width,
+                        pictureHeight: height,
+                        memorySnapshot: refreshed
+                    )
+                )
+                conversationWindow.setInstructions(updated)
+            }
+        }
+    }
+
+    public func currentFrozenMemorySnapshot() -> String? {
+        frozenMemorySnapshot
     }
 
     public func currentServerResponseID() -> String? {

@@ -230,7 +230,7 @@ public final class MenuBarController: NSObject {
         menu.addItem(displayRootItem)
 
         let notesItem = NSMenuItem(
-            title: "历史笔记与摘要",
+            title: "历史记录与长期记忆",
             action: #selector(handleOpenNotes),
             keyEquivalent: ""
         )
