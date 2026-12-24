@@ -254,13 +254,14 @@ final class Issue12PipelineFixesTests: XCTestCase {
             environment: env
         )
 
-        // Case 1: Voice inactive & stuck in .thinking / "转写中…" with in-flight speechOnsetTask.
-        state.isVoiceActive = false
+        // Case 1: Voice turns off while an in-flight speechOnsetTask / transcribing state is pending.
+        state.isVoiceActive = true
         state.isMuted = false
         session.dispatchEventForTesting(.speechStarted)
         state.phase = .thinking
         session.dispatchEventForTesting(.speechStopped)
         XCTAssertEqual(state.statusText, "转写中…")
+        state.isVoiceActive = false
 
         session.dispatchEventForTesting(.userTranscript("", isFinal: true))
         XCTAssertEqual(state.phase, .idle)

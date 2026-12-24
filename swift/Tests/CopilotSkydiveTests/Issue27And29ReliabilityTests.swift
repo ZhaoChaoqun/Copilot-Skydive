@@ -239,6 +239,7 @@ final class Issue27And29ReliabilityTests: XCTestCase {
         session.physicalCursorDisplayProvider = { primaryID }
 
         // 1. Speech onset prewarms the multi-display composite frame (1280×840) while preserving uncomposed 1280×720 backdrop.
+        state.isVoiceActive = true
         session.dispatchEventForTesting(.speechStarted)
         let prewarmedReady = await waitUntil { session.prewarmedFrame != nil }
         XCTAssertTrue(prewarmedReady)
@@ -456,6 +457,7 @@ final class Issue27And29ReliabilityTests: XCTestCase {
         XCTAssertGreaterThan(session.lastExternalActionAt, backdatedTimestamp)
 
         // Simulate speechStarted receiving a prewarmed frame captured strictly before `lastExternalActionAt`.
+        state.isVoiceActive = true
         session.dispatchEventForTesting(.speechStarted)
         let prewarmReady = await waitUntil { session.prewarmedFrame != nil }
         XCTAssertTrue(prewarmReady)
@@ -581,6 +583,7 @@ final class Issue27And29ReliabilityTests: XCTestCase {
         )
 
         // 1. Speech onset begins capturing BEFORE the external OS action.
+        state.isVoiceActive = true
         session.dispatchEventForTesting(.speechStarted)
         let entered = await waitUntil { firstCaptureEntered.value }
         XCTAssertTrue(entered)

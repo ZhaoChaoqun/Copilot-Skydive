@@ -1355,13 +1355,14 @@ final class TTFT4SpeculativePartialASRTests: XCTestCase {
         state.isVoiceActive = true
         state.phase = .listening
 
-        // 1. Speech starts, produces partial, stops -> HUD enters `.thinking` / "转写中…" / `.transcribing`.
+        // 1. Speech starts, produces partial, stops -> HUD stays visually in `.listening` (zero cyan->purple flicker)
+        //    while internal status enters "转写中…" / `.transcribing`.
         await sttClient.handleServerEventJSON(#"{"type":"input_audio_buffer.speech_started"}"#)
         await sttClient.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.intermediate","item_id":"item_blank","intermediate":"嗯"}"#)
         await sttClient.handleServerEventJSON(#"{"type":"input_audio_buffer.speech_stopped"}"#)
 
         let enteredTranscribing = await waitUntil {
-            state.phase == .thinking
+            state.phase == .listening
                 && state.statusText == "转写中…"
                 && state.transcriptFeedback.phase == .transcribing
         }

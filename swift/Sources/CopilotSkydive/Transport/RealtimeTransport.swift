@@ -71,6 +71,17 @@ public enum RealtimeEvent: Sendable {
     case responseDone
     case responseIncomplete
     case error(String)
+
+    public static let transcriptionErrorPrefix = "Transcription error:"
+    public static let transcriptionConnectErrorPrefix = "Transcription connect error:"
+
+    public static func isTranscriptionErrorMessage(_ message: String) -> Bool {
+        message.hasPrefix(transcriptionErrorPrefix) || message.hasPrefix(transcriptionConnectErrorPrefix)
+    }
+
+    public static func isTranscriptionConnectErrorMessage(_ message: String) -> Bool {
+        message.hasPrefix(transcriptionConnectErrorPrefix)
+    }
 }
 
 /// Abstract multimodal transport implemented by `ResponsesVoiceDirectTransport` (primary) and

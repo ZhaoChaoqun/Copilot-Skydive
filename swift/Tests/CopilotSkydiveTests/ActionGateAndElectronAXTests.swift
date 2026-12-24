@@ -245,6 +245,7 @@ final class ActionGateAndElectronAXTests: XCTestCase {
         )
 
         // Speech starts while user is focused on Microsoft Teams (pid 4201)
+        state.isVoiceActive = true
         session.dispatchEventForTesting(.speechStarted)
         try? await Task.sleep(nanoseconds: 80_000_000)
 

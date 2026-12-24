@@ -207,12 +207,63 @@ final class ArchitectureContractTests: XCTestCase {
             XCTAssertFalse(entry.panel.canBecomeMain, "\(entry.name) must never become main window")
             XCTAssertFalse(entry.panel.isOpaque, "\(entry.name) must be transparent")
             XCTAssertFalse(entry.panel.hidesOnDeactivate, "\(entry.name) must remain visible across app switches")
+            XCTAssertTrue(
+                entry.panel.collectionBehavior.contains(.stationary),
+                "\(entry.name) must include `.stationary` so Exposé / hotkey show_desktop never hides it off-screen"
+            )
+            XCTAssertEqual(
+                entry.panel.level,
+                xctestHiddenOverlayWindowLevel,
+                "\(entry.name) must drop below desktop wallpaper under XCTest so `swift test` renders zero pixels over live desktop"
+            )
+            XCTAssertTrue(
+                entry.panel.isExcludedFromWindowsMenu,
+                "\(entry.name) must be excluded from Windows menu under XCTest"
+            )
             XCTAssertEqual(
                 entry.panel.sharingType,
                 expectedDefaultSharing,
                 "\(entry.name) sharingType must match applyOverlaySharingType(to:) policy"
             )
         }
+
+        // All interactive floating overlay panels (4 Composer panels + Narration close + InkClose) must include
+        // `.stationary` (Show Desktop / Exposé immunity) and stay hidden below desktop wallpaper under XCTest.
+        let stationaryOverlayPanels: [(name: String, panel: NSPanel)] = [
+            ("Composer.MainPanel", composerController.composerPanelForTesting),
+            ("Composer.StatusPillPanel", composerController.statusPillPanelForTesting),
+            ("Composer.StatusControlsPanel", composerController.statusControlsPanelForTesting),
+            ("Composer.FlightCarrierPanel", composerController.flightCarrierPanelForTesting),
+            ("NarrationCapsule.CloseButtonPanel", narrationController.closeButtonPanelForTesting),
+            ("DesktopCanvas.InkClosePanel", canvasController.inkClosePanelForTesting),
+        ]
+        for entry in stationaryOverlayPanels {
+            XCTAssertTrue(
+                entry.panel.collectionBehavior.contains(.stationary),
+                "\(entry.name) must set `.stationary` so `hotkey show_desktop` / Exposé never banishes it off-screen"
+            )
+            XCTAssertTrue(entry.panel.collectionBehavior.contains(.canJoinAllSpaces))
+            XCTAssertTrue(entry.panel.collectionBehavior.contains(.fullScreenAuxiliary))
+            XCTAssertEqual(
+                entry.panel.level,
+                xctestHiddenOverlayWindowLevel,
+                "\(entry.name) must stay below desktop wallpaper under XCTest so tests render zero pixels over the live desktop"
+            )
+            XCTAssertTrue(entry.panel.isExcludedFromWindowsMenu)
+        }
+
+        // Verify production vs XCTest level resolution & focus-protection contracts explicitly.
+        XCTAssertTrue(isRunningUnderXCTest)
+        XCTAssertFalse(
+            ExternalAppTracker.shared.reactivateLastExternalApp(),
+            "reactivateLastExternalApp() must be a no-op under XCTest so tests never steal focus"
+        )
+        XCTAssertEqual(resolveOverlayWindowLevel(.floating, underXCTest: false), .floating)
+        XCTAssertEqual(resolveOverlayWindowLevel(.statusBar, underXCTest: false), .statusBar)
+        XCTAssertEqual(resolveOverlayWindowLevel(.screenSaver, underXCTest: false), .screenSaver)
+        XCTAssertEqual(resolveOverlayWindowLevel(.floating, underXCTest: true), xctestHiddenOverlayWindowLevel)
+        XCTAssertEqual(resolveOverlayWindowLevel(.statusBar, underXCTest: true), xctestHiddenOverlayWindowLevel)
+        XCTAssertEqual(resolveOverlayWindowLevel(.screenSaver, underXCTest: true), xctestHiddenOverlayWindowLevel)
 
         // Tight interactive Stop/Unmute controls panel must remain strictly non-activating & non-key.
         let controlsPanel = composerController.statusControlsPanelForTesting
