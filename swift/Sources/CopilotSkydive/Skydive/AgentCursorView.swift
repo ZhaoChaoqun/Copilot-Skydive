@@ -150,6 +150,7 @@ public final class AgentCursorPanelController {
     internal var panelAlphaValue: CGFloat { panel.alphaValue }
     internal var panelFrameSize: CGSize { panel.frame.size }
     internal var panelFrameOrigin: NSPoint { panel.frame.origin }
+    internal var panelForTesting: NSPanel { panel }
     internal var currentPressScale: CGFloat { motion.pressScale }
     internal var currentClickGlowOpacity: Double { motion.clickGlowOpacity }
 

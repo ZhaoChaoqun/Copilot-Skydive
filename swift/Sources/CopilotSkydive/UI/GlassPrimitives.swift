@@ -1085,8 +1085,8 @@ public struct SkydiveCornerCloseButton: View {
 /// by default while `ScreenCaptureManager` excludes our own PID internally via `SCContentFilter`.
 /// Set `SKYDIVE_OVERLAY_CAPTURABLE=0` to hide our windows from all screen capture.
 @MainActor
-public func applyOverlaySharingType(to window: NSWindow) {
-    window.sharingType = EnvConfig.shared.overlayCapturable ? .readOnly : .none
+public func applyOverlaySharingType(to window: NSWindow, config: EnvConfig = .shared) {
+    window.sharingType = config.overlayCapturable ? .readOnly : .none
 }
 
 /// Converts CoreGraphics global top-left screen coordinates to AppKit bottom-left coordinates on the active display.

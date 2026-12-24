@@ -79,6 +79,7 @@ public final class DesktopCanvasPanelController {
 
     internal var currentPanelFrameForTesting: CGRect { geometry.panelFrame }
     internal var inkOverlayFrameForTesting: CGRect { inkOverlayPanel.frame }
+    internal var inkOverlayPanelForTesting: NSPanel { inkOverlayPanel }
 
     internal func dismissInkCloseTargetForTesting(_ target: InkCloseTarget) {
         inkCloseController.dismiss(target)
