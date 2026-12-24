@@ -287,6 +287,8 @@ public final class DesktopSession {
     private var cursorSpeedCancellable: AnyCancellable?
     private var screenParametersCancellable: AnyCancellable?
 
+    private var pcmForwardingContinuation: AsyncStream<(UInt64, Data)>.Continuation?
+    private var pcmForwardingTask: Task<Void, Never>?
     private var activeTurnTask: Task<Void, Never>?
     private var activeTurnTaskID: UInt64 = 0
     internal private(set) var speechOnsetTask: Task<CapturedFrame?, Never>?
@@ -878,17 +880,24 @@ public final class DesktopSession {
             }
         }
         let forwardingGate = self.voiceForwardingGate
-        self.audio.onPCMChunk = { [weak self] data in
-            // Never drop raw PCM16 uplink frames during the brief cue chime window so immediate short
-            // utterances (e.g. "上" / "右") spoken right after opening mic are preserved intact.
-            guard let self, let generation = forwardingGate.activeGenerationIfEnabled() else {
-                return
-            }
-            let transport = self.realtime
-            Task {
-                guard forwardingGate.isEnabled(for: generation) else { return }
+        let transport = self.realtime
+        self.pcmForwardingContinuation?.finish()
+        self.pcmForwardingTask?.cancel()
+        let (pcmStream, pcmContinuation) = AsyncStream<(UInt64, Data)>.makeStream()
+        self.pcmForwardingContinuation = pcmContinuation
+        self.pcmForwardingTask = Task(priority: .userInitiated) {
+            for await (generation, data) in pcmStream {
+                guard !Task.isCancelled else { break }
+                guard forwardingGate.isEnabled(for: generation) else { continue }
                 await transport.appendAudioPCM16(data)
             }
+        }
+        self.audio.onPCMChunk = { data in
+            // Strict FIFO delivery: never spawn unordered per-chunk Tasks that can reorder 40ms frames.
+            guard let generation = forwardingGate.activeGenerationIfEnabled() else {
+                return
+            }
+            pcmContinuation.yield((generation, data))
         }
     }
 
@@ -1007,17 +1016,42 @@ public final class DesktopSession {
             return command.kind == .stop ? "Stopped." : "Hung up."
         }
 
+        let safetyFrontmostProvider = env.frontmostAppProvider
+        let safetyFrontmostTuple = env.frontmostApp
         delegates.checkSafetyPolicy = { [weak self] command, screenPoint in
             guard let self else { return nil }
             if let dockCheck = self.env.dockCheck, command.kind == .click, let pt = screenPoint, dockCheck(pt) {
                 return "Target coordinate falls inside the macOS system Dock."
             }
             let allowDock: Bool = self.dockPolicyLock.withLock { self.allowSystemChromeClicksForTurn }
-            return SkydiveActions.evaluateSafetyPolicy(
+            let frontmost: AppIdentity?
+            if QASandboxPolicy.shared.isEnabled {
+                if let p = safetyFrontmostProvider {
+                    frontmost = p()
+                } else if let f = safetyFrontmostTuple {
+                    let info = f()
+                    frontmost = AppIdentity(name: info.name, bundleID: info.bundleID, pid: info.pid)
+                } else {
+                    frontmost = ExternalAppTracker.shared.resolveLiveTargetApp()
+                }
+            } else {
+                frontmost = nil
+            }
+            let blockReason = SkydiveActions.evaluateSafetyPolicy(
                 for: command,
                 screenPoint: screenPoint,
-                blockDockClicks: self.env.dockCheck == nil && !allowDock
+                blockDockClicks: self.env.dockCheck == nil && !allowDock,
+                frontmostApp: frontmost
             )
+            if let blockReason, blockReason.hasPrefix("QA_SANDBOX_POLICY") {
+                self.currentTelemetry().logEvent("qa.sandbox_blocked", fields: [
+                    "command": command.kind.rawValue,
+                    "reason": blockReason,
+                    "frontmost_app": frontmost?.name ?? "",
+                    "bundle_id": frontmost?.bundleID ?? ""
+                ])
+            }
+            return blockReason
         }
 
         let coordinator = self.epochCoordinator
@@ -1286,6 +1320,8 @@ public final class DesktopSession {
             let micOK: Bool
             if let override = self.env.micPermission {
                 micOK = await override()
+            } else if self.audio.isExternalFixtureInputEnabled {
+                micOK = true
             } else {
                 micOK = await SkydivePermissions.requestMicrophoneIfNeeded()
             }
@@ -1452,6 +1488,7 @@ public final class DesktopSession {
         if wasActive {
             recordActiveTurnTrajectoryIfNonEmpty(interrupted: true)
         }
+        let interruptedGeneration = epochCoordinator.currentEpoch
         _ = handleInterruptedExternalActionsIfNeeded()
         bumpTurnEpoch()
         activeTurnTask?.cancel()
@@ -1489,7 +1526,7 @@ public final class DesktopSession {
         state.statusText = "已中断"
 
         if wasActive {
-            telemetry.finishTurn(status: "interrupted", interrupted: true)
+            telemetry.finishTurn(status: "interrupted", interrupted: true, generation: interruptedGeneration)
         }
 
         if activeTurnAwaitingCompletion {
@@ -1612,7 +1649,12 @@ public final class DesktopSession {
         activeTurnAppliedLongTermMemoryPatch = false
         activeTurnAppliedAnyVFSPatch = false
 
-        telemetry.newTurn(source: source, prompt: effectivePrompt, frontmostApp: targetApp.name)
+        telemetry.newTurn(
+            source: source,
+            prompt: effectivePrompt,
+            frontmostApp: targetApp.name,
+            generation: epochCoordinator.currentEpoch
+        )
         telemetry.logUserInput(source: source, text: trimmed, isFinal: true)
         emitTurnTTFAcknowledgeIfNeeded(source: source)
 
@@ -1702,6 +1744,10 @@ public final class DesktopSession {
 
     public func shutdown() {
         stopAll(triggerConsolidation: false, playCue: false)
+        pcmForwardingContinuation?.finish()
+        pcmForwardingContinuation = nil
+        pcmForwardingTask?.cancel()
+        pcmForwardingTask = nil
         cancelMemoryConsolidation(clearBufferedTrajectories: false)
         let transport = realtime
         Task { await transport.disconnect() }
@@ -1782,6 +1828,7 @@ public final class DesktopSession {
     @discardableResult
     private func interruptActiveTurnSilently(skipTrajectoryRecord: Bool = false) -> Bool {
         let wasActive = hasActiveTurn
+        let interruptedGeneration = epochCoordinator.currentEpoch
         if wasActive {
             if skipTrajectoryRecord {
                 activeTurnUserPrompt = ""
@@ -1814,7 +1861,7 @@ public final class DesktopSession {
         responseInFlight = false
         hasActiveTurn = false
         if wasActive {
-            telemetry.finishTurn(status: "interrupted", interrupted: true)
+            telemetry.finishTurn(status: "interrupted", interrupted: true, generation: interruptedGeneration)
         }
         return invalidatedPrewarmedFrame
     }
@@ -2548,7 +2595,12 @@ public final class DesktopSession {
         consumePeekedMemoryUpdateNotices(count: resolved.peekedMemoryNoticeCount)
         consumePeekedInterruptedActionSummary(matching: resolved.peekedInterruptedActionSummary)
 
-        telemetry.newTurn(source: "voice", prompt: finalPrompt, frontmostApp: resolved.targetApp.name)
+        telemetry.newTurn(
+            source: "voice",
+            prompt: finalPrompt,
+            frontmostApp: resolved.targetApp.name,
+            generation: epochCoordinator.currentEpoch
+        )
         telemetry.logUserInput(source: "voice", text: finalPrompt, isFinal: true)
         emitTurnTTFAcknowledgeIfNeeded(source: "voice")
 
@@ -3581,6 +3633,7 @@ public final class DesktopSession {
                 let loggedScreenPoint: CGPoint? = [.move, .click, .hold, .confirm].contains(cmd.kind)
                     ? lastPointerScreenPoint
                     : nil
+                let composerHasFocus = state.isTextComposing || (state.isComposerHoldingKeyboardFocus?() ?? false)
                 telemetry.logToolCall(
                     step: stepCount,
                     tool: cmd.kind.rawValue,
@@ -3591,7 +3644,10 @@ public final class DesktopSession {
                     screenshot: postScreenshotName,
                     rawLine: rawLine,
                     argsJSON: argsJSON,
-                    screenPoint: loggedScreenPoint
+                    screenPoint: loggedScreenPoint,
+                    generation: epochCoordinator.currentEpoch,
+                    composerHoldsKeyFocus: composerHasFocus,
+                    bundleID: frontAfter.bundleID
                 )
 
                 if cmd.kind == .stop || cmd.kind == .hangup {
@@ -3652,6 +3708,7 @@ public final class DesktopSession {
                 let loggedScreenPoint: CGPoint? = [.move, .click, .hold, .confirm].contains(cmd.kind)
                     ? lastPointerScreenPoint
                     : nil
+                let composerHasFocusErr = state.isTextComposing || (state.isComposerHoldingKeyboardFocus?() ?? false)
                 telemetry.logToolCall(
                     step: stepCount,
                     tool: cmd.kind.rawValue,
@@ -3663,7 +3720,10 @@ public final class DesktopSession {
                     error: hint,
                     rawLine: rawLine,
                     argsJSON: argsJSON,
-                    screenPoint: loggedScreenPoint
+                    screenPoint: loggedScreenPoint,
+                    generation: epochCoordinator.currentEpoch,
+                    composerHoldsKeyFocus: composerHasFocusErr,
+                    bundleID: frontAfter.bundleID
                 )
                 _ = frontBefore
                 // Fail-fast: abort remaining queued commands in this open-loop batch so subsequent
@@ -4191,7 +4251,11 @@ public final class DesktopSession {
         recordActiveTurnTrajectoryIfNonEmpty(interrupted: false)
         scheduleMemoryConsolidationIfNeeded(isSessionEnding: false)
 
-        telemetry.finishTurn(status: "completed", interrupted: false)
+        telemetry.finishTurn(
+            status: "completed",
+            interrupted: false,
+            generation: epochCoordinator.currentEpoch
+        )
 
         if activeTurnAwaitingCompletion {
             activeTurnAwaitingCompletion = false
@@ -4295,6 +4359,7 @@ public final class DesktopSession {
         if wasActive {
             recordActiveTurnTrajectoryIfNonEmpty(interrupted: true)
         }
+        let failedGeneration = epochCoordinator.currentEpoch
         bumpTurnEpoch()
         activeTurnTask?.cancel()
         activeTurnTask = nil
@@ -4337,7 +4402,7 @@ public final class DesktopSession {
         state.statusText = "出现错误"
 
         telemetry.logError(message, context: "turn")
-        telemetry.finishTurn(status: "error", interrupted: false, error: message)
+        telemetry.finishTurn(status: "error", interrupted: false, error: message, generation: failedGeneration)
 
         if activeTurnAwaitingCompletion {
             activeTurnAwaitingCompletion = false

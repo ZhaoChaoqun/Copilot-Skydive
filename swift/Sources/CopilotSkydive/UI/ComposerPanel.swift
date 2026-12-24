@@ -792,6 +792,85 @@ public final class ComposerPanelController {
         handleLiveComposingLayoutChange(layout)
     }
 
+    /// Captures a live `@MainActor` UI & geometry snapshot for the opt-in QA `ui_snapshot` RPC.
+    /// All rects (`composerRect`, `statusPillRect`, `errorPillRect`, `visibleFrame`) use
+    /// CoreGraphics top-left display coordinates for direct overlap and containment auditing.
+    public func qaUISnapshot() -> QAUISnapshot {
+        let primaryHeight = NSScreen.screens.first?.frame.height
+            ?? CGDisplayBounds(CGMainDisplayID()).height
+        let composerVisible = panel.isVisible && !focusCoordinator.isPanelHidden
+        let composerRectCG: CGRect? = composerVisible
+            ? Self.visibleContentRectCG(panelFrame: panel.frame, primaryScreenHeight: primaryHeight)
+            : nil
+
+        let trimmedError = (state.lastError ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let hudMode = SkydiveHUDMode.resolve(for: state)
+        let errorPillVisible = composerVisible && !trimmedError.isEmpty && hudMode != .composing
+        let errorPillRect: QARectSnapshot? = {
+            guard errorPillVisible, let comp = composerRectCG else { return nil }
+            let errW = min(comp.width, Metrics.auxStripWidth - 8)
+            let errH = Metrics.auxStripHeight
+            let errX = comp.midX - errW * 0.5
+            let errY = comp.maxY - errH
+            return QARectSnapshot(CGRect(x: errX, y: errY, width: errW, height: errH))
+        }()
+
+        let statusPresentation = statusPillCoordinator.presentation
+        let statusPillVisible = statusPillPanel.isVisible && statusPresentation.isVisible
+        let statusPillRect: QARectSnapshot? = {
+            guard statusPillVisible else { return nil }
+            let visibleAppKit = BlossomStatusPillLayout.visiblePillFrame(
+                in: statusPillPanel.frame,
+                metrics: statusPillCoordinator.metrics
+            )
+            return QARectSnapshot(ActionGate.appKitRectToCG(visibleAppKit, primaryScreenHeight: primaryHeight))
+        }()
+
+        let visibleFrameCG: QARectSnapshot? = {
+            guard let screen = panel.screen ?? ActiveDisplayResolver.currentActiveScreen() ?? NSScreen.screens.first else {
+                return nil
+            }
+            return QARectSnapshot(ActionGate.appKitRectToCG(screen.visibleFrame, primaryScreenHeight: primaryHeight))
+        }()
+
+        let isDisplayLinkPaused = findBlossomHostView(in: hostingView)?.isDisplayLinkPaused ?? true
+
+        var shapeCountsByKind: [String: Int] = [:]
+        var shapeCountsByCanvas: [String: Int] = [:]
+        for shape in state.drawnShapes {
+            shapeCountsByKind[shape.kind.rawValue, default: 0] += 1
+            let bucket = shape.canvasID ?? "desktop"
+            shapeCountsByCanvas[bucket, default: 0] += 1
+        }
+
+        return QAUISnapshot(
+            phase: state.phase.rawValue,
+            isVoiceActive: state.isVoiceActive,
+            isMuted: state.isMuted,
+            isTextComposing: state.isTextComposing,
+            lastError: state.lastError,
+            blossomStatusMode: statusPresentation.mode.rawValue,
+            blossomStatusLabel: statusPresentation.label,
+            streamingAnswer: state.streamingAnswer,
+            streamingAnswerIsProse: state.streamingAnswerIsProse,
+            composerRect: composerRectCG.map(QARectSnapshot.init),
+            statusPillRect: statusPillRect,
+            errorPillRect: errorPillRect,
+            errorPillVisible: errorPillVisible,
+            statusPillVisible: statusPillVisible,
+            statusStopButtonVisible: statusPresentation.showsStopButton && statusControlsPanel.isVisible,
+            composerVisible: composerVisible,
+            composerHoldsKeyFocus: panel.isKeyWindow && state.isTextComposing,
+            visibleFrame: visibleFrameCG,
+            desktopDrawingsCount: state.drawnShapes.count,
+            floatingLabelsCount: state.floatingLabels.count,
+            activeCanvasesCount: state.floatingCanvases.count,
+            shapeCountsByKind: shapeCountsByKind,
+            shapeCountsByCanvas: shapeCountsByCanvas,
+            isDisplayLinkPaused: isDisplayLinkPaused
+        )
+    }
+
     public init(state: AppState) {
         self.state = state
 

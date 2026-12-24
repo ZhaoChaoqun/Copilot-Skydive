@@ -1,0 +1,208 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Mock Mail Compose — Skydive QA Offline Sandbox</title>
+  <style>
+    * { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background: #f3f4f6;
+      color: #111827;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+    }
+    .composer {
+      width: 680px;
+      background: #ffffff;
+      border-radius: 14px;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.08);
+      border: 1px solid #e5e7eb;
+      overflow: hidden;
+    }
+    .topbar {
+      background: #1f2937;
+      color: #ffffff;
+      padding: 12px 18px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 14px;
+      font-weight: 600;
+    }
+    .badge {
+      background: #065f46;
+      color: #d1fae5;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+    }
+    .field-row {
+      display: flex;
+      align-items: center;
+      border-bottom: 1px solid #e5e7eb;
+      padding: 8px 18px;
+      gap: 12px;
+    }
+    .field-row label {
+      width: 68px;
+      font-size: 13px;
+      color: #6b7280;
+      font-weight: 600;
+    }
+    .field-row input {
+      flex: 1;
+      border: 0;
+      outline: none;
+      font-size: 15px;
+      padding: 6px 4px;
+      color: #111827;
+    }
+    .toolbar {
+      display: flex;
+      gap: 8px;
+      padding: 8px 18px;
+      border-bottom: 1px solid #e5e7eb;
+      background: #f9fafb;
+    }
+    .toolbar button {
+      border: 1px solid #d1d5db;
+      background: #fff;
+      border-radius: 6px;
+      padding: 4px 10px;
+      font-size: 13px;
+      cursor: pointer;
+    }
+    .toolbar button:hover { background: #eef2ff; }
+    #body-editor {
+      min-height: 260px;
+      padding: 16px 18px;
+      outline: none;
+      font-size: 15px;
+      line-height: 1.6;
+      white-space: pre-wrap;
+    }
+    .footer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 12px 18px;
+      border-top: 1px solid #e5e7eb;
+      background: #f9fafb;
+    }
+    #send-status { font-size: 13px; color: #374151; }
+    #send-btn {
+      background: #2563eb;
+      color: #ffffff;
+      border: 0;
+      border-radius: 8px;
+      padding: 10px 22px;
+      font-size: 15px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    #send-btn:hover { background: #1d4ed8; }
+  </style>
+</head>
+<body>
+  <div class="composer">
+    <div class="topbar">
+      <span>Mock Mail — Local QA Sandbox (Zero Network)</span>
+      <span class="badge" id="send-counter-badge">Mock Sent: 0</span>
+    </div>
+    <div class="field-row">
+      <label for="to-input">To</label>
+      <input id="to-input" type="text" placeholder="andrew@qa-sandbox.local" autocomplete="off" />
+    </div>
+    <div class="field-row">
+      <label for="subject-input">Subject</label>
+      <input id="subject-input" type="text" placeholder="Subject" autocomplete="off" />
+    </div>
+    <div class="toolbar">
+      <button type="button" id="fmt-bold" title="Bold"><strong>B</strong></button>
+      <button type="button" id="fmt-italic" title="Italic"><em>I</em></button>
+      <button type="button" id="fmt-underline" title="Underline"><u>U</u></button>
+    </div>
+    <div id="body-editor" contenteditable="true" role="textbox" aria-multiline="true" aria-label="Email body"></div>
+    <div class="footer">
+      <span id="send-status">Draft ready (offline mock — never sends real email)</span>
+      <button type="button" id="send-btn">Send</button>
+    </div>
+  </div>
+
+  <script>
+    (function () {
+      const toInput = document.getElementById("to-input");
+      const subjectInput = document.getElementById("subject-input");
+      const bodyEditor = document.getElementById("body-editor");
+      const sendBtn = document.getElementById("send-btn");
+      const sendStatus = document.getElementById("send-status");
+      const counterBadge = document.getElementById("send-counter-badge");
+
+      let mockSendCount = 0;
+      const submissions = [];
+
+      function underlinedSnippets() {
+        const nodes = bodyEditor.querySelectorAll("u, span[style*='underline']");
+        return Array.from(nodes).map((n) => (n.textContent || "").trim()).filter(Boolean);
+      }
+
+      function exportState() {
+        const bodyText = bodyEditor.innerText || "";
+        const bodyHTML = bodyEditor.innerHTML || "";
+        const underlined = underlinedSnippets();
+        const state = {
+          to: toInput.value,
+          subject: subjectInput.value,
+          body_text: bodyText,
+          body_html: bodyHTML,
+          underlined_terms: underlined,
+          has_underline_for_skydive: underlined.some((t) => t.toLowerCase().includes("skydive")),
+          has_oxford_comma: /ari,\s*luke,\s*and\s+ryan/i.test(bodyText),
+          mock_send_count: mockSendCount,
+          submissions: submissions.slice(),
+        };
+        window.__QA_MOCK_MAIL_STATE__ = state;
+        return state;
+      }
+
+      function applyFormat(cmd) {
+        bodyEditor.focus();
+        document.execCommand(cmd, false, null);
+        exportState();
+      }
+
+      document.getElementById("fmt-bold").addEventListener("click", () => applyFormat("bold"));
+      document.getElementById("fmt-italic").addEventListener("click", () => applyFormat("italic"));
+      document.getElementById("fmt-underline").addEventListener("click", () => applyFormat("underline"));
+
+      sendBtn.addEventListener("click", () => {
+        mockSendCount += 1;
+        const snapshot = {
+          index: mockSendCount,
+          to: toInput.value,
+          subject: subjectInput.value,
+          body_text: bodyEditor.innerText || "",
+          body_html: bodyEditor.innerHTML || "",
+          sent_at_ms: Math.round(performance.now() * 10) / 10,
+        };
+        submissions.push(snapshot);
+        counterBadge.textContent = "Mock Sent: " + mockSendCount;
+        sendStatus.textContent = "Mock Send recorded (#" + mockSendCount + ") — no network request sent.";
+        exportState();
+      });
+
+      [toInput, subjectInput, bodyEditor].forEach((el) => {
+        el.addEventListener("input", exportState);
+      });
+
+      window.getQAState = exportState;
+      exportState();
+    })();
+  </script>
+</body>
+</html>

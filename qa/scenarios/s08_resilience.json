@@ -1,0 +1,138 @@
+{
+  "id": "S08_resilience",
+  "title": "State Machine, Show Desktop, Mute, Error+Stop, Idle 0-FPS & A/V Sync",
+  "priority": "P0",
+  "suites": ["smoke", "full"],
+  "keynote_anchor": "#62/#63/#65",
+  "step_timeout_sec": 25.0,
+  "reset_before_run": true,
+  "auto_start_voice": true,
+  "sandbox": {
+    "type": "clean_desktop"
+  },
+  "steps": [
+    {
+      "id": "s08_show_desktop",
+      "description": "Trigger Show Desktop and verify floating HUD panels remain inside visibleFrame",
+      "trigger": {
+        "type": "on_event",
+        "event": "voice_session_started",
+        "delay_ms": 300
+      },
+      "action": {
+        "type": "play_wav",
+        "wav": "s08_01_show_desktop.wav",
+        "transcript": "显示桌面",
+        "gain": 1.0,
+        "mirror_audio": false
+      },
+      "capture_ui_snapshot": true
+    },
+    {
+      "id": "s08_mute_on",
+      "description": "Mute microphone after Show Desktop turn completes",
+      "trigger": {
+        "type": "after_turn_end_quiet",
+        "quiet_ms": 700
+      },
+      "action": {
+        "type": "inject_ui_action",
+        "cmd": "toggle_mute",
+        "muted": true
+      }
+    },
+    {
+      "id": "s08_speak_while_muted",
+      "description": "Inject 2s speech WAV while muted and confirm 0 turns and 0 watchdogs fire",
+      "trigger": {
+        "type": "on_ui_state",
+        "match": {"phase": "muted", "isMuted": true},
+        "poll_interval_ms": 50
+      },
+      "action": {
+        "type": "play_wav",
+        "wav": "s08_02_muted_speech.wav",
+        "transcript": "静音状态下说话不应该触发任何任务",
+        "gain": 1.0,
+        "mirror_audio": false
+      }
+    },
+    {
+      "id": "s08_check_muted_0fps",
+      "description": "Wait >500ms while muted and sample DisplayLink pause contract",
+      "trigger": {
+        "type": "immediate",
+        "delay_ms": 600
+      },
+      "action": {
+        "type": "ui_snapshot"
+      }
+    },
+    {
+      "id": "s08_mute_off",
+      "description": "Unmute microphone to resume live listening",
+      "trigger": {
+        "type": "immediate"
+      },
+      "action": {
+        "type": "inject_ui_action",
+        "cmd": "toggle_mute",
+        "muted": false
+      }
+    },
+    {
+      "id": "s08_short_hello",
+      "description": "Verify responsive turn after unmute",
+      "trigger": {
+        "type": "on_ui_state",
+        "match": {"isMuted": false, "isVoiceActive": true},
+        "poll_interval_ms": 50
+      },
+      "action": {
+        "type": "play_wav",
+        "wav": "s08_03_hello.wav",
+        "transcript": "你好",
+        "gain": 1.0,
+        "mirror_audio": false
+      },
+      "capture_ui_snapshot": true
+    },
+    {
+      "id": "s08_hangup",
+      "description": "End voice session cleanly via hangup utterance",
+      "trigger": {
+        "type": "after_turn_end_quiet",
+        "quiet_ms": 700
+      },
+      "action": {
+        "type": "play_wav",
+        "wav": "s08_04_hangup.wav",
+        "transcript": "挂断结束",
+        "gain": 1.0,
+        "mirror_audio": false
+      }
+    },
+    {
+      "id": "s08_verify_idle_0fps",
+      "description": "Wait for idle state >500ms and verify 0-FPS DisplayLink dormancy",
+      "trigger": {
+        "type": "on_ui_state",
+        "match": {"phase": "idle", "isVoiceActive": false},
+        "poll_interval_ms": 50
+      },
+      "action": {
+        "type": "sleep_ms",
+        "ms": 650
+      },
+      "capture_ui_snapshot": true
+    }
+  ],
+  "assertions": {
+    "min_completed_turns": 2,
+    "final_ui_state": {
+      "phase": "idle",
+      "isVoiceActive": false,
+      "isDisplayLinkPaused": true
+    }
+  }
+}
