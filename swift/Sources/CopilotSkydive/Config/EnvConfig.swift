@@ -601,6 +601,12 @@ public struct EnvConfig: Sendable {
         Self.parseTerraImageDetail(self["SKYDIVE_IMAGE_DETAIL"])
     }
 
+    /// Enables isolated 1-token Tier-1 KV Prompt Cache warmup on `/openai/v1/responses`
+    /// (`SKYDIVE_KV_WARMUP`, default `true`) to eliminate cold turn-1 TTFT latency penalty.
+    public var kvWarmupEnabled: Bool {
+        bool("SKYDIVE_KV_WARMUP", default: true)
+    }
+
     /// Consistent per-session screenshot capture width (`SKYDIVE_CAPTURE_MAX_WIDTH`, default `1056`,
     /// clamped to `640...1600`). Keeping this constant across turns avoids mid-session `setInstructions`
     /// churn that would invalidate Azure Prompt Cache.
