@@ -1,3 +1,5 @@
+> 🌐 Language: [English](./barge-in-and-sse-interruption-architecture.md) | [简体中文](./barge-in-and-sse-interruption-architecture.zh-CN.md)
+
 # Voice Barge-In, HTTP/2 SSE Cancellation, and Context Recovery Architecture
 
 > **Scope & Ground Truth**: This document explains how Copilot Skydive handles real-time voice interruption across its streaming ASR, HTTP/2 SSE multimodal reasoning, local desktop execution, and long-term memory pipelines. All file paths, symbols, constants, and control flows are verified against `main` (`03d81f1`).

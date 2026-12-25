@@ -1,3 +1,5 @@
+> 🌐 Language: [English](./cascaded-asr-llm-vs-voice-live-architecture.en.md) | [简体中文](./cascaded-asr-llm-vs-voice-live-architecture.md)
+
 # Copilot Skydive 语音与视觉编排架构选型：客户端自研 Cascaded（独立 ASR + 直连 Responses API）vs 一体化 Voice Live
 
 > **文档范围与事实基准**：本文沉淀五方工程圆桌（GitHub Copilot + Claude Code + OpenAI Codex + Gemini CLI + Grok CLI）对 Copilot Skydive 语音-视觉实时架构选型的深度共识，系统回答三个核心工程问题：**（1）为什么现阶段坚定采用客户端自研 Cascaded 而非一体化 Voice Live 会话管道；（2）若未来要迁回一体化 Voice Live，`voice-live-service` 与公开协议必须完成哪些 P0/P1/P2 改造；（3）何时迎来真正的战略拐点，以及迁回的量化验收门禁与三阶段灰度路线。**
