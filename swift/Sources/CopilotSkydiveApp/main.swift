@@ -61,7 +61,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         )
         composerPanel = ComposerPanelController(state: state)
         canvasPanel = DesktopCanvasPanelController(state: state)
-        agentCursorPanel = AgentCursorPanelController(state: state)
+        agentCursorPanel = AgentCursorPanelController(
+            state: state,
+            onPhysicalTakeover: { [weak self] in
+                self?.session.interrupt(playCue: false, physicalTakeover: true)
+            }
+        )
         notesWindow = NotesWindowController(state: state, vfsMemory: vfsMemory)
         permissionsWindow = PermissionsWindowController(state: state)
 
@@ -108,6 +113,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         state.onQuit = { [weak self] in
             self?.qaFixtureBridge?.stop()
             self?.session.shutdown()
+            self?.agentCursorPanel?.forceCleanupForTermination()
+            SystemCursorVisibilityGuard.shared.forceShowAll()
             NSApp.terminate(nil)
         }
 
@@ -252,6 +259,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         qaFixtureBridge?.stop()
         session?.shutdown()
+        agentCursorPanel?.forceCleanupForTermination()
+        SystemCursorVisibilityGuard.shared.forceShowAll()
     }
 }
 

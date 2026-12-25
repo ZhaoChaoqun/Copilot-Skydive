@@ -3,9 +3,179 @@ import CoreGraphics
 import Darwin
 import Foundation
 
+/// Thread-safe, balanced coordinator for hiding/showing the macOS hardware system cursor
+/// strictly while the floating virtual `AgentCursor` is visible.
+///
+/// Uses CoreGraphics `CGDisplayHideCursor` / `CGDisplayShowCursor` alongside optional
+/// background cursor control (`CGSSetConnectionProperty(..., "SetsCursorInBackground", kCFBooleanTrue)`)
+/// resolved via `dlopen`/`dlsym` with graceful fallback. Under `XCTest`, live CoreGraphics calls
+/// are strictly suppressed so unit tests never hide the host Mac's real cursor.
+public final class SystemCursorVisibilityGuard: @unchecked Sendable {
+    public struct Operations: Sendable {
+        public var enableBackgroundCursor: @Sendable () -> Bool
+        public var hideCursor: @Sendable () -> Void
+        public var showCursor: @Sendable () -> Void
+
+        public init(
+            enableBackgroundCursor: @escaping @Sendable () -> Bool = { true },
+            hideCursor: @escaping @Sendable () -> Void = {},
+            showCursor: @escaping @Sendable () -> Void = {}
+        ) {
+            self.enableBackgroundCursor = enableBackgroundCursor
+            self.hideCursor = hideCursor
+            self.showCursor = showCursor
+        }
+
+        public static let live = Operations(
+            enableBackgroundCursor: {
+                guard !SystemCursorVisibilityGuard.isXCTestEnvironment else { return false }
+                VirtualInput.disableLocalEventsSuppressionIfLive()
+                return SystemCursorVisibilityGuard.enableSetsCursorInBackgroundLive()
+            },
+            hideCursor: {
+                guard !SystemCursorVisibilityGuard.isXCTestEnvironment else { return }
+                VirtualInput.disableLocalEventsSuppressionIfLive()
+                CGDisplayHideCursor(CGMainDisplayID())
+            },
+            showCursor: {
+                guard !SystemCursorVisibilityGuard.isXCTestEnvironment else { return }
+                CGDisplayShowCursor(CGMainDisplayID())
+            }
+        )
+    }
+
+    public static let shared = SystemCursorVisibilityGuard()
+
+    /// True whenever executing inside an `XCTest` runner (`swift test` or Xcode).
+    public static var isXCTestEnvironment: Bool {
+        NSClassFromString("XCTestCase") != nil
+            || ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+    }
+
+    private typealias CGSMainConnectionIDFn = @convention(c) () -> Int32
+    private typealias CGSSetConnectionPropertyFn = @convention(c) (Int32, Int32, CFString, CFTypeRef) -> Int32
+
+    private struct BackgroundCursorSPI {
+        let mainConnectionID: CGSMainConnectionIDFn
+        let setConnectionProperty: CGSSetConnectionPropertyFn
+    }
+
+    private static let resolvedBackgroundCursorSPI: BackgroundCursorSPI? = {
+        let frameworkPaths = [
+            "/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics",
+            "/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices",
+            "/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight"
+        ]
+        for path in frameworkPaths {
+            guard let handle = dlopen(path, RTLD_LAZY) else { continue }
+            if let cidSym = dlsym(handle, "CGSMainConnectionID"),
+               let setSym = dlsym(handle, "CGSSetConnectionProperty") {
+                return BackgroundCursorSPI(
+                    mainConnectionID: unsafeBitCast(cidSym, to: CGSMainConnectionIDFn.self),
+                    setConnectionProperty: unsafeBitCast(setSym, to: CGSSetConnectionPropertyFn.self)
+                )
+            }
+        }
+        return nil
+    }()
+
+    @discardableResult
+    internal static func enableSetsCursorInBackgroundLive() -> Bool {
+        guard !isXCTestEnvironment else { return false }
+        guard let spi = resolvedBackgroundCursorSPI else { return false }
+        let cid = spi.mainConnectionID()
+        let status = spi.setConnectionProperty(
+            cid,
+            cid,
+            "SetsCursorInBackground" as CFString,
+            kCFBooleanTrue as CFTypeRef
+        )
+        return status == 0
+    }
+
+    private let lock = NSRecursiveLock()
+    private let operations: Operations
+    private let respectXCTestGuard: Bool
+    private var _hideDepth: Int = 0
+    private var _backgroundCursorConfigured: Bool = false
+    private var _backgroundCursorEnabled: Bool = false
+
+    public init() {
+        self.operations = .live
+        self.respectXCTestGuard = true
+    }
+
+    public init(operations: Operations, respectXCTestGuard: Bool = false) {
+        self.operations = operations
+        self.respectXCTestGuard = respectXCTestGuard
+    }
+
+    public var hideDepth: Int {
+        lock.withLock { _hideDepth }
+    }
+
+    public var isHidden: Bool {
+        lock.withLock { _hideDepth > 0 }
+    }
+
+    public var isBackgroundCursorEnabled: Bool {
+        lock.withLock { _backgroundCursorEnabled }
+    }
+
+    /// Increments `hideDepth` and invokes OS hide only on the `0 -> 1` transition.
+    @discardableResult
+    public func acquireHidden() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        let previous = _hideDepth
+        _hideDepth += 1
+        if previous == 0 {
+            if !respectXCTestGuard || !Self.isXCTestEnvironment {
+                if !_backgroundCursorConfigured {
+                    _backgroundCursorConfigured = true
+                    _backgroundCursorEnabled = operations.enableBackgroundCursor()
+                }
+                operations.hideCursor()
+            }
+        }
+        return _hideDepth
+    }
+
+    /// Decrements `hideDepth` (clamped at 0) and invokes OS show only on the `1 -> 0` transition.
+    @discardableResult
+    public func releaseHidden() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        guard _hideDepth > 0 else { return 0 }
+        _hideDepth -= 1
+        if _hideDepth == 0 {
+            if !respectXCTestGuard || !Self.isXCTestEnvironment {
+                operations.showCursor()
+            }
+        }
+        return _hideDepth
+    }
+
+    /// Collapses any active `hideDepth > 0` directly to `0` and invokes OS show once.
+    /// Strictly idempotent when already at `0`.
+    public func forceShowAll() {
+        lock.lock()
+        defer { lock.unlock() }
+        guard _hideDepth > 0 else { return }
+        _hideDepth = 0
+        if !respectXCTestGuard || !Self.isXCTestEnvironment {
+            operations.showCursor()
+        }
+    }
+}
+
 /// Low-level virtual input event posting layer (`CGEvent`, `CGWarpMouseCursorPosition`, `CoreDockSendNotification`)
 /// aligned with original Skydive (`VirtualInput`), supporting headless unit-test injection.
 public enum VirtualInput {
+    /// Marker stamped onto `.eventSourceUserData` for synthetic mouse events posted by `VirtualInput`
+    /// so `PhysicalInputMonitor` never mistakes agent pointer activity for physical user input.
+    public static let syntheticEventUserData: Int64 = 0x534B_5944_5649
+
     private static let inputQueue = DispatchQueue(
         label: "com.copilot.skydive.virtual-input",
         qos: .userInteractive
@@ -31,10 +201,52 @@ public enum VirtualInput {
         CGEvent(source: nil)?.location ?? .zero
     }
 
-    public static func warpAndMoveCursor(to point: CGPoint, flags: CGEventFlags = [], postEvents: Bool = true) {
+    /// Disables macOS's default 0.25s `CGWarpMouseCursorPosition` local-event suppression window
+    /// so physical user mouse movement is delivered immediately during interpolated agent moves.
+    /// Strictly a no-op under `XCTest` so unit tests never mutate host session event-source state.
+    internal static func disableLocalEventsSuppressionIfLive(
+        underXCTest: Bool = SystemCursorVisibilityGuard.isXCTestEnvironment
+    ) {
+        guard !underXCTest else { return }
+        if let source = CGEventSource(stateID: .combinedSessionState) {
+            source.localEventsSuppressionInterval = 0.0
+        }
+    }
+
+    /// Warps only the hardware cursor position without posting a synthetic `.mouseMoved` event.
+    /// Strictly a no-op under `XCTest` so tests never move the host Mac's real pointer.
+    public static func warpHardwareCursorPositionWithoutEvent(
+        to point: CGPoint,
+        underXCTest: Bool = SystemCursorVisibilityGuard.isXCTestEnvironment
+    ) {
+        guard !underXCTest else { return }
+        disableLocalEventsSuppressionIfLive(underXCTest: underXCTest)
+        CGWarpMouseCursorPosition(point)
+    }
+
+    /// Registers a programmatic warp with `physicalMonitor` and restores the hardware cursor to `point`
+    /// without emitting a synthetic `.mouseMoved` event (no-op on the real OS cursor under `XCTest`).
+    public static func restoreHardwareCursor(
+        to point: CGPoint,
+        physicalMonitor: PhysicalInputMonitor = .shared,
+        underXCTest: Bool = SystemCursorVisibilityGuard.isXCTestEnvironment
+    ) {
+        physicalMonitor.recordProgrammaticWarp(to: point)
+        warpHardwareCursorPositionWithoutEvent(to: point, underXCTest: underXCTest)
+    }
+
+    public static func warpAndMoveCursor(
+        to point: CGPoint,
+        flags: CGEventFlags = [],
+        postEvents: Bool = true,
+        physicalMonitor: PhysicalInputMonitor = .shared
+    ) {
         guard postEvents else { return }
+        disableLocalEventsSuppressionIfLive()
+        physicalMonitor.recordProgrammaticWarp(to: point)
         CGWarpMouseCursorPosition(point)
         if let move = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left) {
+            move.setIntegerValueField(.eventSourceUserData, value: syntheticEventUserData)
             if !flags.isEmpty { move.flags = flags }
             move.post(tap: .cghidEventTap)
         }
@@ -44,7 +256,8 @@ public enum VirtualInput {
         to point: CGPoint,
         button: SkydiveAppEvent.MouseButton,
         flags: CGEventFlags = [],
-        postEvents: Bool = true
+        postEvents: Bool = true,
+        physicalMonitor: PhysicalInputMonitor = .shared
     ) {
         guard postEvents else { return }
         let (dragType, cgBtn): (CGEventType, CGMouseButton) = {
@@ -54,8 +267,11 @@ public enum VirtualInput {
             case .middle: return (.otherMouseDragged, .center)
             }
         }()
+        disableLocalEventsSuppressionIfLive()
+        physicalMonitor.recordProgrammaticWarp(to: point)
         CGWarpMouseCursorPosition(point)
         if let ev = CGEvent(mouseEventSource: nil, mouseType: dragType, mouseCursorPosition: point, mouseButton: cgBtn) {
+            ev.setIntegerValueField(.eventSourceUserData, value: syntheticEventUserData)
             if !flags.isEmpty { ev.flags = flags }
             ev.post(tap: .cghidEventTap)
         }
@@ -83,6 +299,7 @@ public enum VirtualInput {
         guard let ev = CGEvent(mouseEventSource: nil, mouseType: eventType, mouseCursorPosition: point, mouseButton: cgBtn) else {
             throw DesktopControlError.cannotCreateMouseEvent
         }
+        ev.setIntegerValueField(.eventSourceUserData, value: syntheticEventUserData)
         ev.setIntegerValueField(.mouseEventClickState, value: Int64(clickState))
         if !flags.isEmpty { ev.flags = flags }
         ev.post(tap: .cghidEventTap)

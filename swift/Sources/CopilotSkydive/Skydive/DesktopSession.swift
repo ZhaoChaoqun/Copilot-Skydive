@@ -241,6 +241,15 @@ public final class DesktopSession {
     private nonisolated func currentTelemetry() -> TelemetryLogger {
         telemetryStorageLock.withLock { _telemetryStorage }
     }
+    private nonisolated let cursorEpochLock = NSLock()
+    private nonisolated(unsafe) var _cursorDismissEpoch: UInt64 = 0
+    private var isExecutingStandaloneCommandForTesting: Bool = false
+    private nonisolated func currentCursorDismissEpoch() -> UInt64 {
+        cursorEpochLock.withLock { _cursorDismissEpoch }
+    }
+    private func bumpCursorDismissEpoch() {
+        cursorEpochLock.withLock { _cursorDismissEpoch &+= 1 }
+    }
     /// Maximum LLM turns per user request (`0` = unlimited).
     private let maxContinuationTurns: Int
     /// Safety cap on atomic commands executed within a single LLM response batch.
@@ -913,25 +922,94 @@ public final class DesktopSession {
         }
     }
 
+    private func currentLiveCursorPoint() -> CGPoint {
+        if let provider = liveCursorProvider {
+            return provider()
+        }
+        return commandExecutor.settings.postEvents
+            ? VirtualInput.currentCursor()
+            : commandExecutor.state.cursorPosition
+    }
+
+    /// Captures `savedUserCursorPoint` and activates the floating virtual cursor BEFORE the first
+    /// hardware pointer warp of a turn executes so `UserCursorAnchorPanel` pins at the user's
+    /// pre-takeover coordinates and the system cursor hides with zero two-cursor overlap.
+    private func prepareAgentCursorTakeoverIfNeeded(preTakeoverPoint: CGPoint) {
+        guard !state.agentCursorVisible else { return }
+        state.savedUserCursorPoint = preTakeoverPoint
+        state.agentCursorDismissPhysicalTakeover = false
+        state.agentCursorTarget = preTakeoverPoint
+        state.agentCursorVisible = true
+    }
+
+    private func activateAgentCursorIfNeeded(target: CGPoint?) {
+        if !state.agentCursorVisible {
+            let preTakeover = currentLiveCursorPoint()
+            state.savedUserCursorPoint = preTakeover
+            state.agentCursorDismissPhysicalTakeover = false
+            state.agentCursorTarget = target ?? preTakeover
+            state.agentCursorVisible = true
+        } else if let target {
+            state.agentCursorTarget = target
+        }
+    }
+
+    private func dismissAgentCursor(physicalTakeover: Bool) {
+        bumpCursorDismissEpoch()
+        state.agentCursorDismissPhysicalTakeover = physicalTakeover
+        state.agentCursorVisible = false
+        state.agentCursorAngleDegrees = 0.0
+    }
+
     private func wireExecutorDelegates() {
         var delegates = CommandExecutor.Delegates()
 
+        delegates.onWillStartPointerActivity = { [weak self] preTakeoverPoint in
+            guard let self else { return }
+            let expectedEpoch = self.currentCursorDismissEpoch()
+            await MainActor.run { [weak self] in
+                guard let self,
+                      self.currentCursorDismissEpoch() == expectedEpoch,
+                      (self.hasActiveTurn || self.isExecutingStandaloneCommandForTesting),
+                      !Task.isCancelled,
+                      !PhysicalInputMonitor.shared.isInterrupted() else {
+                    return
+                }
+                let resolvedUserPoint = self.liveCursorProvider?() ?? preTakeoverPoint
+                self.prepareAgentCursorTakeoverIfNeeded(preTakeoverPoint: resolvedUserPoint)
+            }
+        }
+
         delegates.onCursorMoved = { [weak self] point in
+            guard let self else { return }
+            let expectedEpoch = self.currentCursorDismissEpoch()
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self,
+                      self.currentCursorDismissEpoch() == expectedEpoch,
+                      (self.hasActiveTurn || self.isExecutingStandaloneCommandForTesting),
+                      !Task.isCancelled,
+                      !PhysicalInputMonitor.shared.isInterrupted() else {
+                    return
+                }
                 self.lastPointerScreenPoint = point
-                self.state.agentCursorVisible = true
-                self.state.agentCursorTarget = point
+                self.activateAgentCursorIfNeeded(target: point)
                 self.pointerHover.updatePosition(point, overlay: self.drawingOverlay)
             }
         }
 
         delegates.onCursorClicked = { [weak self] point in
+            guard let self else { return }
+            let expectedEpoch = self.currentCursorDismissEpoch()
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self,
+                      self.currentCursorDismissEpoch() == expectedEpoch,
+                      (self.hasActiveTurn || self.isExecutingStandaloneCommandForTesting),
+                      !Task.isCancelled,
+                      !PhysicalInputMonitor.shared.isInterrupted() else {
+                    return
+                }
                 self.lastPointerScreenPoint = point
-                self.state.agentCursorVisible = true
-                self.state.agentCursorTarget = point
+                self.activateAgentCursorIfNeeded(target: point)
                 guard self.state.clickEffectStyle != .off else {
                     self.state.triggerClickRipple(at: point)
                     return
@@ -947,9 +1025,17 @@ public final class DesktopSession {
         }
 
         delegates.onCursorAngleChanged = { [weak self] degrees in
+            guard let self else { return }
+            let expectedEpoch = self.currentCursorDismissEpoch()
             Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.state.agentCursorVisible = true
+                guard let self,
+                      self.currentCursorDismissEpoch() == expectedEpoch,
+                      (self.hasActiveTurn || self.isExecutingStandaloneCommandForTesting),
+                      !Task.isCancelled,
+                      !PhysicalInputMonitor.shared.isInterrupted() else {
+                    return
+                }
+                self.activateAgentCursorIfNeeded(target: nil)
                 self.state.agentCursorAngleDegrees = degrees
                 self.pointerHover.updateAngle(degrees)
             }
@@ -993,10 +1079,17 @@ public final class DesktopSession {
         delegates.onConfirm = { [weak self] durationMs, point in
             guard let self else { return "Confirm unavailable." }
             let review = try self.appSession.startConfirmReview(durationMs: durationMs, screenPoint: point)
+            let expectedEpoch = self.currentCursorDismissEpoch()
             Task { @MainActor [weak self] in
-                self?.state.statusText = "等待确认 (\(Int(durationMs))ms)…"
-                self?.state.agentCursorVisible = true
-                self?.state.agentCursorTarget = point
+                guard let self,
+                      self.currentCursorDismissEpoch() == expectedEpoch,
+                      (self.hasActiveTurn || self.isExecutingStandaloneCommandForTesting),
+                      !Task.isCancelled,
+                      !PhysicalInputMonitor.shared.isInterrupted() else {
+                    return
+                }
+                self.state.statusText = "等待确认 (\(Int(durationMs))ms)…"
+                self.activateAgentCursorIfNeeded(target: point)
             }
             return "Started review countdown (\(Int(review.durationMs))ms) at (\(Int(point.x)),\(Int(point.y)))."
         }
@@ -1018,6 +1111,8 @@ public final class DesktopSession {
         delegates.onSessionControl = { [weak self] command in
             await MainActor.run { [weak self] in
                 guard let self else { return }
+                let physicalTakeover = PhysicalInputMonitor.shared.isInterrupted()
+                self.dismissAgentCursor(physicalTakeover: physicalTakeover)
                 if command.kind == .stop {
                     self.replyState.stoppedByControlCommand = true
                 } else if command.kind == .hangup {
@@ -1444,6 +1539,8 @@ public final class DesktopSession {
 
         if hadActiveTask || hadPendingVoiceWork {
             interrupt(playCue: false)
+        } else if state.agentCursorVisible {
+            dismissAgentCursor(physicalTakeover: PhysicalInputMonitor.shared.isInterrupted())
         }
         if wasVoiceActive {
             stopVoiceSession(triggerConsolidation: triggerConsolidation, playCue: false)
@@ -1471,8 +1568,9 @@ public final class DesktopSession {
         await auth.prewarm()
     }
 
-    public func interrupt(playCue: Bool = true) {
+    public func interrupt(playCue: Bool = true, physicalTakeover: Bool = false) {
         let wasActive = hasActiveTurn
+        let effectivePhysicalTakeover = physicalTakeover || PhysicalInputMonitor.shared.isInterrupted()
         let hadInterruptibleWork = wasActive
             || commandRunnerTask != nil
             || activeTurnTask != nil
@@ -1521,6 +1619,7 @@ public final class DesktopSession {
         clearPendingVoiceTranscriptionHUD(cancelAwaitingFinal: !wasActive)
         _ = commandExecutor.releaseAllHeldInputs()
         _ = appSession.cancelPendingReview()
+        dismissAgentCursor(physicalTakeover: effectivePhysicalTakeover)
         PhysicalInputMonitor.shared.reset()
         responseInFlight = false
         activeResponseGeneration = realtime.reserveResponseGeneration()
@@ -1529,8 +1628,6 @@ public final class DesktopSession {
         let transport = realtime
         Task { await transport.cancelResponse() }
 
-        state.agentCursorVisible = false
-        state.agentCursorAngleDegrees = 0.0
         state.isStreamingAnswer = false
         state.lastError = nil
         state.transcriptFeedback.clear()
@@ -1786,12 +1883,18 @@ public final class DesktopSession {
     /// Synchronously executes a single canonical `SkydiveAppEvent.Command` (convenience for tests & diagnostics).
     @discardableResult
     public func executeCommandForTesting(_ command: SkydiveAppEvent.Command) async throws -> DesktopInput.CompletedCommand {
-        try await commandExecutor.execute(command)
+        let previous = isExecutingStandaloneCommandForTesting
+        isExecutingStandaloneCommandForTesting = true
+        defer { isExecutingStandaloneCommandForTesting = previous }
+        return try await commandExecutor.execute(command)
     }
 
     @discardableResult
     internal func executeSingleCommandForTesting(_ command: SkydiveAppEvent.Command) async throws -> DesktopInput.CompletedCommand {
-        try await executeSingleCommand(command)
+        let previous = isExecutingStandaloneCommandForTesting
+        isExecutingStandaloneCommandForTesting = true
+        defer { isExecutingStandaloneCommandForTesting = previous }
+        return try await executeSingleCommand(command)
     }
 
     // MARK: - Turn Execution Pipeline
@@ -1869,6 +1972,7 @@ public final class DesktopSession {
         replyState.streamedPartialProse = nil
         cancelAllStreamingInkTexts()
         _ = commandExecutor.releaseAllHeldInputs()
+        dismissAgentCursor(physicalTakeover: PhysicalInputMonitor.shared.isInterrupted())
         if let oldPromotedID = activePromotedSpeculativeID {
             activePromotedSpeculativeID = nil
             let transport = realtime
@@ -3704,6 +3808,9 @@ public final class DesktopSession {
                 let durationMs = (CFAbsoluteTimeGetCurrent() - startTime) * 1000.0
                 let hint: String
                 if let controlError = error as? DesktopControlError {
+                    if case .userInputConflict = controlError {
+                        dismissAgentCursor(physicalTakeover: true)
+                    }
                     hint = SkydiveSystemPrompt.errorUsageHint(for: controlError)
                 } else {
                     hint = error.localizedDescription
@@ -3853,8 +3960,8 @@ public final class DesktopSession {
             } else {
                 screenPt = lastPointerScreenPoint ?? .zero
             }
+            prepareAgentCursorTakeoverIfNeeded(preTakeoverPoint: currentLiveCursorPoint())
             lastPointerScreenPoint = screenPt
-            state.agentCursorVisible = true
             state.agentCursorTarget = screenPt
             let explicitSpeed: Double? = {
                 if case .pointsPerSecond(let v) = effectiveCommand.moveSpeed { return v }
@@ -3883,8 +3990,8 @@ public final class DesktopSession {
             if let block = commandExecutor.delegates.checkSafetyPolicy?(effectiveCommand, screenPt) {
                 throw DesktopControlError.invalidCommandArgument(block)
             }
+            prepareAgentCursorTakeoverIfNeeded(preTakeoverPoint: currentLiveCursorPoint())
             lastPointerScreenPoint = screenPt
-            state.agentCursorVisible = true
             state.agentCursorTarget = screenPt
             let btn = (effectiveCommand.button ?? .left).rawValue
             let count = effectiveCommand.clickCount ?? 1
@@ -4343,7 +4450,7 @@ public final class DesktopSession {
         state.isStreamingAnswer = false
         state.transcriptFeedback.clear()
         state.blossomStatus.clearTaskTitle()
-        state.agentCursorVisible = false
+        dismissAgentCursor(physicalTakeover: PhysicalInputMonitor.shared.isInterrupted())
         state.phase = state.isVoiceActive ? (state.isMuted ? .muted : .listening) : .idle
         if let statusOverride {
             state.statusText = statusOverride
@@ -4509,7 +4616,7 @@ public final class DesktopSession {
         state.isStreamingAnswer = false
         state.blossomStatus.clearTaskTitle()
         _ = commandExecutor.releaseAllHeldInputs()
-        state.agentCursorVisible = false
+        dismissAgentCursor(physicalTakeover: PhysicalInputMonitor.shared.isInterrupted())
         state.lastError = message
         state.phase = state.isVoiceActive ? (state.isMuted ? .muted : .listening) : .idle
         state.statusText = "出现错误"
