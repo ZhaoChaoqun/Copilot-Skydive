@@ -243,6 +243,7 @@ public final class DesktopSession {
     }
     private nonisolated let cursorEpochLock = NSLock()
     private nonisolated(unsafe) var _cursorDismissEpoch: UInt64 = 0
+    private var isExecutingStandaloneCommandForTesting: Bool = false
     private nonisolated func currentCursorDismissEpoch() -> UInt64 {
         cursorEpochLock.withLock { _cursorDismissEpoch }
     }
@@ -958,8 +959,16 @@ public final class DesktopSession {
         var delegates = CommandExecutor.Delegates()
 
         delegates.onWillStartPointerActivity = { [weak self] preTakeoverPoint in
+            guard let self else { return }
+            let expectedEpoch = self.currentCursorDismissEpoch()
             await MainActor.run { [weak self] in
-                guard let self else { return }
+                guard let self,
+                      self.currentCursorDismissEpoch() == expectedEpoch,
+                      (self.hasActiveTurn || self.isExecutingStandaloneCommandForTesting),
+                      !Task.isCancelled,
+                      !PhysicalInputMonitor.shared.isInterrupted() else {
+                    return
+                }
                 let resolvedUserPoint = self.liveCursorProvider?() ?? preTakeoverPoint
                 self.prepareAgentCursorTakeoverIfNeeded(preTakeoverPoint: resolvedUserPoint)
             }
@@ -969,7 +978,13 @@ public final class DesktopSession {
             guard let self else { return }
             let expectedEpoch = self.currentCursorDismissEpoch()
             Task { @MainActor [weak self] in
-                guard let self, self.currentCursorDismissEpoch() == expectedEpoch else { return }
+                guard let self,
+                      self.currentCursorDismissEpoch() == expectedEpoch,
+                      (self.hasActiveTurn || self.isExecutingStandaloneCommandForTesting),
+                      !Task.isCancelled,
+                      !PhysicalInputMonitor.shared.isInterrupted() else {
+                    return
+                }
                 self.lastPointerScreenPoint = point
                 self.activateAgentCursorIfNeeded(target: point)
                 self.pointerHover.updatePosition(point, overlay: self.drawingOverlay)
@@ -980,7 +995,13 @@ public final class DesktopSession {
             guard let self else { return }
             let expectedEpoch = self.currentCursorDismissEpoch()
             Task { @MainActor [weak self] in
-                guard let self, self.currentCursorDismissEpoch() == expectedEpoch else { return }
+                guard let self,
+                      self.currentCursorDismissEpoch() == expectedEpoch,
+                      (self.hasActiveTurn || self.isExecutingStandaloneCommandForTesting),
+                      !Task.isCancelled,
+                      !PhysicalInputMonitor.shared.isInterrupted() else {
+                    return
+                }
                 self.lastPointerScreenPoint = point
                 self.activateAgentCursorIfNeeded(target: point)
                 guard self.state.clickEffectStyle != .off else {
@@ -1001,7 +1022,13 @@ public final class DesktopSession {
             guard let self else { return }
             let expectedEpoch = self.currentCursorDismissEpoch()
             Task { @MainActor [weak self] in
-                guard let self, self.currentCursorDismissEpoch() == expectedEpoch else { return }
+                guard let self,
+                      self.currentCursorDismissEpoch() == expectedEpoch,
+                      (self.hasActiveTurn || self.isExecutingStandaloneCommandForTesting),
+                      !Task.isCancelled,
+                      !PhysicalInputMonitor.shared.isInterrupted() else {
+                    return
+                }
                 self.activateAgentCursorIfNeeded(target: nil)
                 self.state.agentCursorAngleDegrees = degrees
                 self.pointerHover.updateAngle(degrees)
@@ -1048,7 +1075,13 @@ public final class DesktopSession {
             let review = try self.appSession.startConfirmReview(durationMs: durationMs, screenPoint: point)
             let expectedEpoch = self.currentCursorDismissEpoch()
             Task { @MainActor [weak self] in
-                guard let self, self.currentCursorDismissEpoch() == expectedEpoch else { return }
+                guard let self,
+                      self.currentCursorDismissEpoch() == expectedEpoch,
+                      (self.hasActiveTurn || self.isExecutingStandaloneCommandForTesting),
+                      !Task.isCancelled,
+                      !PhysicalInputMonitor.shared.isInterrupted() else {
+                    return
+                }
                 self.state.statusText = "等待确认 (\(Int(durationMs))ms)…"
                 self.activateAgentCursorIfNeeded(target: point)
             }
@@ -1842,12 +1875,18 @@ public final class DesktopSession {
     /// Synchronously executes a single canonical `SkydiveAppEvent.Command` (convenience for tests & diagnostics).
     @discardableResult
     public func executeCommandForTesting(_ command: SkydiveAppEvent.Command) async throws -> DesktopInput.CompletedCommand {
-        try await commandExecutor.execute(command)
+        let previous = isExecutingStandaloneCommandForTesting
+        isExecutingStandaloneCommandForTesting = true
+        defer { isExecutingStandaloneCommandForTesting = previous }
+        return try await commandExecutor.execute(command)
     }
 
     @discardableResult
     internal func executeSingleCommandForTesting(_ command: SkydiveAppEvent.Command) async throws -> DesktopInput.CompletedCommand {
-        try await executeSingleCommand(command)
+        let previous = isExecutingStandaloneCommandForTesting
+        isExecutingStandaloneCommandForTesting = true
+        defer { isExecutingStandaloneCommandForTesting = previous }
+        return try await executeSingleCommand(command)
     }
 
     // MARK: - Turn Execution Pipeline

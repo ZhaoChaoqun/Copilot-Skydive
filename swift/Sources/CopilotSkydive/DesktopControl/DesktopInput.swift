@@ -449,6 +449,12 @@ public final class CommandExecutor: @unchecked Sendable {
         }
 
         await delegates.onWillStartPointerActivity?(startPt)
+        if physicalMonitor.isInterrupted() || Task.isCancelled {
+            _ = releaseAllHeldInputs()
+            throw DesktopControlError.userInputConflict(
+                physicalMonitor.currentConflictReason ?? "用户触发紧急中断，已安全释放按住输入"
+            )
+        }
 
         let execResult = await VirtualInput.performOffMain { [self] () -> Result<(Int, Double, Bool), DesktopControlError> in
             do {
@@ -545,6 +551,12 @@ public final class CommandExecutor: @unchecked Sendable {
         }
 
         await delegates.onWillStartPointerActivity?(preTakeoverPoint)
+        if physicalMonitor.isInterrupted() || Task.isCancelled {
+            _ = releaseAllHeldInputs()
+            throw DesktopControlError.userInputConflict(
+                physicalMonitor.currentConflictReason ?? "用户触发紧急中断，已安全释放按住输入"
+            )
+        }
 
         let clickResult = await VirtualInput.performOffMain { [self] () -> Result<Void, DesktopControlError> in
             do {
@@ -756,6 +768,12 @@ public final class CommandExecutor: @unchecked Sendable {
             let flags = current.activeModifierFlags
 
             await delegates.onWillStartPointerActivity?(pt)
+            if physicalMonitor.isInterrupted() || Task.isCancelled {
+                _ = releaseAllHeldInputs()
+                throw DesktopControlError.userInputConflict(
+                    physicalMonitor.currentConflictReason ?? "用户触发紧急中断，已安全释放按住输入"
+                )
+            }
 
             let res = await VirtualInput.performOffMain { () -> Result<Void, DesktopControlError> in
                 do {

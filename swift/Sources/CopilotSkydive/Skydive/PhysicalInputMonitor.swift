@@ -90,6 +90,7 @@ public final class PhysicalInputMonitor: @unchecked Sendable {
     private var recentProgrammaticWarps: [ProgrammaticWarpRecord] = []
     private var lastProgrammaticWarp: ProgrammaticWarpRecord?
     private var baselineCursorPoint: CGPoint?
+    private var _accumulatedPhysicalMovePoints: CGFloat = 0.0
     private var _programmaticWarpCount: Int = 0
     private var onPhysicalTakeoverCallback: (@Sendable () -> Void)?
 
@@ -115,6 +116,12 @@ public final class PhysicalInputMonitor: @unchecked Sendable {
 
     public var programmaticWarpCount: Int {
         lock.withLock { _programmaticWarpCount }
+    }
+
+    /// Cumulative physical mouse movement distance (desktop points) accumulated across non-synthetic
+    /// relative-delta frames since the last `reset()`. Never cleared by `recordProgrammaticWarp(to:)`.
+    public var accumulatedPhysicalMovePoints: CGFloat {
+        lock.withLock { _accumulatedPhysicalMovePoints }
     }
 
     /// True when the active session was interrupted by physical user input (mouse takeover,
@@ -171,29 +178,45 @@ public final class PhysicalInputMonitor: @unchecked Sendable {
     }
 
     /// Evaluates an observed OS mouse move or click event while the agent cursor is active.
-    /// Returns `true` and records a physical user takeover conflict when the event represents
-    /// genuine physical user input; returns `false` for synthetic events, programmatic warps,
-    /// and sub-deadband micro-jitter.
+    ///
+    /// - Non-synthetic events with non-zero hardware movement deltas (`deltaX`, `deltaY`) accumulate
+    ///   travel into `accumulatedPhysicalMovePoints` across frames (never reset by interleaved
+    ///   `recordProgrammaticWarp` calls) and trigger takeover once cumulative travel reaches
+    ///   `physicalMoveDeadbandPoints`.
+    /// - Zero-delta coordinate events suppress OS warp echoes via `recentProgrammaticWarps` and
+    ///   evaluate displacement against `baselineCursorPoint`.
+    /// - Synthetic `VirtualInput` events (`isSyntheticEvent == true`) are always ignored.
     @discardableResult
     public func recordObservedMouseEvent(
         at point: CGPoint,
         isMouseButtonDown: Bool = false,
         timestamp: CFAbsoluteTime = CFAbsoluteTimeGetCurrent(),
-        isSyntheticEvent: Bool = false
+        isSyntheticEvent: Bool = false,
+        deltaX: CGFloat = 0.0,
+        deltaY: CGFloat = 0.0
     ) -> Bool {
         if isSyntheticEvent { return false }
         var callback: (@Sendable () -> Void)?
         lock.lock()
         if !isMouseButtonDown {
-            if matchesRecentProgrammaticWarpLocked(at: point, timestamp: timestamp) {
-                lock.unlock()
-                return false
-            }
-            if let baseline = baselineCursorPoint {
-                let dist = hypot(point.x - baseline.x, point.y - baseline.y)
-                if dist < physicalMoveDeadbandPoints {
+            let stepDelta = hypot(deltaX, deltaY)
+            if stepDelta.isFinite && stepDelta > 0.01 {
+                _accumulatedPhysicalMovePoints += stepDelta
+                if _accumulatedPhysicalMovePoints < physicalMoveDeadbandPoints {
                     lock.unlock()
                     return false
+                }
+            } else {
+                if matchesRecentProgrammaticWarpLocked(at: point, timestamp: timestamp) {
+                    lock.unlock()
+                    return false
+                }
+                if let baseline = baselineCursorPoint {
+                    let dist = hypot(point.x - baseline.x, point.y - baseline.y)
+                    if dist < physicalMoveDeadbandPoints {
+                        lock.unlock()
+                        return false
+                    }
                 }
             }
         }
@@ -226,6 +249,7 @@ public final class PhysicalInputMonitor: @unchecked Sendable {
         lock.withLock {
             conflictReason = nil
             physicalTakeover = false
+            _accumulatedPhysicalMovePoints = 0.0
             if clearWarpHistory {
                 recentProgrammaticWarps.removeAll()
                 lastProgrammaticWarp = nil

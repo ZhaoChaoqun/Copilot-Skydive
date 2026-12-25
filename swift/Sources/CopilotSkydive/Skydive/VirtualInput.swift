@@ -29,10 +29,12 @@ public final class SystemCursorVisibilityGuard: @unchecked Sendable {
         public static let live = Operations(
             enableBackgroundCursor: {
                 guard !SystemCursorVisibilityGuard.isXCTestEnvironment else { return false }
+                VirtualInput.disableLocalEventsSuppressionIfLive()
                 return SystemCursorVisibilityGuard.enableSetsCursorInBackgroundLive()
             },
             hideCursor: {
                 guard !SystemCursorVisibilityGuard.isXCTestEnvironment else { return }
+                VirtualInput.disableLocalEventsSuppressionIfLive()
                 CGDisplayHideCursor(CGMainDisplayID())
             },
             showCursor: {
@@ -199,6 +201,18 @@ public enum VirtualInput {
         CGEvent(source: nil)?.location ?? .zero
     }
 
+    /// Disables macOS's default 0.25s `CGWarpMouseCursorPosition` local-event suppression window
+    /// so physical user mouse movement is delivered immediately during interpolated agent moves.
+    /// Strictly a no-op under `XCTest` so unit tests never mutate host session event-source state.
+    internal static func disableLocalEventsSuppressionIfLive(
+        underXCTest: Bool = SystemCursorVisibilityGuard.isXCTestEnvironment
+    ) {
+        guard !underXCTest else { return }
+        if let source = CGEventSource(stateID: .combinedSessionState) {
+            source.localEventsSuppressionInterval = 0.0
+        }
+    }
+
     /// Warps only the hardware cursor position without posting a synthetic `.mouseMoved` event.
     /// Strictly a no-op under `XCTest` so tests never move the host Mac's real pointer.
     public static func warpHardwareCursorPositionWithoutEvent(
@@ -206,6 +220,7 @@ public enum VirtualInput {
         underXCTest: Bool = SystemCursorVisibilityGuard.isXCTestEnvironment
     ) {
         guard !underXCTest else { return }
+        disableLocalEventsSuppressionIfLive(underXCTest: underXCTest)
         CGWarpMouseCursorPosition(point)
     }
 
@@ -227,6 +242,7 @@ public enum VirtualInput {
         physicalMonitor: PhysicalInputMonitor = .shared
     ) {
         guard postEvents else { return }
+        disableLocalEventsSuppressionIfLive()
         physicalMonitor.recordProgrammaticWarp(to: point)
         CGWarpMouseCursorPosition(point)
         if let move = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left) {
@@ -251,6 +267,7 @@ public enum VirtualInput {
             case .middle: return (.otherMouseDragged, .center)
             }
         }()
+        disableLocalEventsSuppressionIfLive()
         physicalMonitor.recordProgrammaticWarp(to: point)
         CGWarpMouseCursorPosition(point)
         if let ev = CGEvent(mouseEventSource: nil, mouseType: dragType, mouseCursorPosition: point, mouseButton: cgBtn) {

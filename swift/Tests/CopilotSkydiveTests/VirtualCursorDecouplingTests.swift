@@ -3,6 +3,13 @@ import CoreGraphics
 import XCTest
 @testable import CopilotSkydive
 
+private final class LockedPointsBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _points: [CGPoint] = []
+    var points: [CGPoint] { lock.withLock { _points } }
+    func append(_ point: CGPoint) { lock.withLock { _points.append(point) } }
+}
+
 private final class CursorTestCounter: @unchecked Sendable {
     private let lock = NSLock()
     private var _enableCount = 0
@@ -555,5 +562,197 @@ final class VirtualCursorDecouplingTests: XCTestCase {
         state.savedUserCursorPoint = CGPoint(x: 123, y: 456)
         state.agentCursorDismissPhysicalTakeover = true
         XCTAssertEqual(broadcasts, 0)
+    }
+
+    // MARK: - 6. Round-1 Review Fixes: Stale Takeover Guard, Multi-Frame Delta Accumulation, Wake/Display Safety
+
+    @MainActor
+    func testStaleOnWillStartPointerActivityAfterPhysicalTakeoverOrTurnEndNeverReHidesCursor() async throws {
+        _ = NSApplication.shared
+        PhysicalInputMonitor.shared.reset(clearWarpHistory: true)
+        defer { PhysicalInputMonitor.shared.reset(clearWarpHistory: true) }
+
+        let state = AppState()
+        let counter = CursorTestCounter()
+        let guardCoord = SystemCursorVisibilityGuard(operations: counter.makeOperations())
+        let controller = AgentCursorPanelController(
+            state: state,
+            visibilityGuard: guardCoord,
+            physicalMonitor: .shared,
+            cursorLocationProvider: { CGPoint(x: 150, y: 250) },
+            warpHardwareCursor: { _ in }
+        )
+        let session = DesktopSession(
+            state: state,
+            realtime: CursorTestMockTransport(),
+            telemetry: TelemetryLogger(enabledOverride: false),
+            environment: .live
+        )
+
+        // 1. No active turn (turn already ended): stale onWillStartPointerActivity must NOT show/hide cursor.
+        await session.commandExecutor.delegates.onWillStartPointerActivity?(CGPoint(x: 150, y: 250))
+        XCTAssertFalse(state.agentCursorVisible)
+        XCTAssertFalse(controller.isPanelVisible)
+        XCTAssertEqual(guardCoord.hideDepth, 0)
+        XCTAssertEqual(counter.hideCount, 0)
+
+        // 2. Physical takeover occurring DURING onWillStartPointerActivity MainActor hop aborts CommandExecutor
+        //    before ANY move/click/hold step or hardware warp can fire.
+        let isolatedMonitor = PhysicalInputMonitor()
+        let emittedWaypoints = LockedPointsBox()
+        var delegates = CommandExecutor.Delegates()
+        delegates.onWillStartPointerActivity = { _ in
+            isolatedMonitor.recordPhysicalConflict("User moved physical mouse mid-hop")
+        }
+        delegates.onCursorMoved = { pt in
+            emittedWaypoints.append(pt)
+        }
+        let executor = CommandExecutor(
+            settings: DesktopInput.Settings(postEvents: false),
+            physicalMonitor: isolatedMonitor,
+            delegates: delegates
+        )
+        let bounds = DesktopCommandSyntax.PictureBounds(width: 1512, height: 982)
+        let moveCmd = try DesktopCommandSyntax.parseCommandLine("move 700,400", pictureBounds: bounds)
+        do {
+            _ = try await executor.execute(moveCmd)
+            XCTFail("Expected userInputConflict when physical takeover triggers during onWillStartPointerActivity")
+        } catch let err as DesktopControlError {
+            if case .userInputConflict = err {} else {
+                XCTFail("Expected .userInputConflict, got \(err)")
+            }
+        }
+        XCTAssertTrue(emittedWaypoints.points.isEmpty, "No move waypoints may fire after takeover during onWillStartPointerActivity")
+
+        // Same guard for click and mouse hold.
+        isolatedMonitor.reset(clearWarpHistory: true)
+        let clickCmd = try DesktopCommandSyntax.parseCommandLine("click left", pictureBounds: bounds)
+        do {
+            _ = try await executor.execute(clickCmd)
+            XCTFail("Expected userInputConflict on click after takeover during onWillStartPointerActivity")
+        } catch let err as DesktopControlError {
+            if case .userInputConflict = err {} else {
+                XCTFail("Expected .userInputConflict, got \(err)")
+            }
+        }
+        XCTAssertTrue(emittedWaypoints.points.isEmpty)
+
+        isolatedMonitor.reset(clearWarpHistory: true)
+        let holdCmd = try DesktopCommandSyntax.parseCommandLine("hold left", pictureBounds: bounds)
+        do {
+            _ = try await executor.execute(holdCmd)
+            XCTFail("Expected userInputConflict on mouse hold after takeover during onWillStartPointerActivity")
+        } catch let err as DesktopControlError {
+            if case .userInputConflict = err {} else {
+                XCTFail("Expected .userInputConflict, got \(err)")
+            }
+        }
+        XCTAssertTrue(executor.state.heldButtons.isEmpty)
+
+        // 3. Even if PhysicalInputMonitor.shared is interrupted while a turn is active, DesktopSession's
+        //    onWillStartPointerActivity must refuse to re-hide the cursor.
+        PhysicalInputMonitor.shared.recordPhysicalConflict("User took over")
+        await session.commandExecutor.delegates.onWillStartPointerActivity?(CGPoint(x: 300, y: 300))
+        XCTAssertFalse(state.agentCursorVisible)
+        XCTAssertEqual(guardCoord.hideDepth, 0)
+        XCTAssertEqual(counter.hideCount, 0)
+    }
+
+    func testMultiFrameSmallPhysicalDeltasInterleavedWithProgrammaticWarpsTriggerTakeover() {
+        let monitor = PhysicalInputMonitor()
+        var t: CFAbsoluteTime = 2000.0
+
+        // Simulate interpolated 8ms agent warps interleaved with 4pt physical mouse movement per frame
+        // (~500pt/s). recordProgrammaticWarp must NEVER reset accumulatedPhysicalMovePoints.
+        for frame in 1...4 {
+            let agentX = CGFloat(500 + frame * 15)
+            let agentPt = CGPoint(x: agentX, y: 400)
+            monitor.recordProgrammaticWarp(to: agentPt, timestamp: t)
+
+            // Zero-delta OS echo right on agentPt is ignored and does not accumulate physical travel.
+            XCTAssertFalse(
+                monitor.recordObservedMouseEvent(
+                    at: agentPt,
+                    timestamp: t + 0.001,
+                    isSyntheticEvent: false,
+                    deltaX: 0,
+                    deltaY: 0
+                )
+            )
+            // Synthetic event with arbitrary delta is also ignored.
+            XCTAssertFalse(
+                monitor.recordObservedMouseEvent(
+                    at: CGPoint(x: agentX + 50, y: 400),
+                    timestamp: t + 0.002,
+                    isSyntheticEvent: true,
+                    deltaX: 50,
+                    deltaY: 0
+                )
+            )
+
+            // Real 4pt physical user mouse move near agentPt.
+            let triggered = monitor.recordObservedMouseEvent(
+                at: CGPoint(x: agentX + 4, y: 400),
+                timestamp: t + 0.004,
+                isSyntheticEvent: false,
+                deltaX: 4,
+                deltaY: 0
+            )
+            if frame < 3 {
+                XCTAssertFalse(triggered, "Frame \(frame) cumulative \(frame * 4)pt < 12pt deadband")
+                XCTAssertEqual(monitor.accumulatedPhysicalMovePoints, CGFloat(frame * 4), accuracy: 0.01)
+                XCTAssertFalse(monitor.isInterrupted())
+            } else {
+                XCTAssertTrue(triggered, "Frame \(frame) cumulative \(frame * 4)pt >= 12pt must trigger physical takeover")
+                XCTAssertTrue(monitor.isInterrupted())
+                XCTAssertTrue(monitor.isPhysicalTakeover)
+                break
+            }
+            t += 0.008
+        }
+
+        // Only PhysicalInputMonitor.reset() clears accumulatedPhysicalMovePoints.
+        monitor.reset()
+        XCTAssertEqual(monitor.accumulatedPhysicalMovePoints, 0.0, accuracy: 0.001)
+        XCTAssertFalse(monitor.isInterrupted())
+    }
+
+    @MainActor
+    func testWakeAndDisconnectedDisplaySafelyReleaseHiddenSystemCursorWithoutWarpBack() {
+        _ = NSApplication.shared
+        let state = AppState()
+        let counter = CursorTestCounter()
+        let guardCoord = SystemCursorVisibilityGuard(operations: counter.makeOperations())
+        var restoredWarps: [CGPoint] = []
+
+        let controller = AgentCursorPanelController(
+            state: state,
+            visibilityGuard: guardCoord,
+            physicalMonitor: PhysicalInputMonitor(),
+            cursorLocationProvider: { CGPoint(x: 99_999, y: 99_999) },
+            warpHardwareCursor: { pt in restoredWarps.append(pt) }
+        )
+
+        // 1. System wake releases hidden cursor without warping back.
+        state.agentCursorVisible = true
+        XCTAssertEqual(guardCoord.hideDepth, 1)
+        controller.handleDidWakeNotification()
+        XCTAssertFalse(controller.isPanelVisible)
+        XCTAssertFalse(controller.isAnchorPanelVisible)
+        XCTAssertFalse(state.agentCursorVisible)
+        XCTAssertEqual(guardCoord.hideDepth, 0)
+        XCTAssertEqual(counter.showCount, 1)
+        XCTAssertTrue(restoredWarps.isEmpty)
+
+        // 2. Display topology change when anchor display is no longer online safely releases hidden cursor.
+        state.agentCursorVisible = true
+        XCTAssertEqual(guardCoord.hideDepth, 1)
+        controller.handleScreenParametersDidChange()
+        XCTAssertFalse(controller.isPanelVisible)
+        XCTAssertFalse(controller.isAnchorPanelVisible)
+        XCTAssertFalse(state.agentCursorVisible)
+        XCTAssertEqual(guardCoord.hideDepth, 0)
+        XCTAssertEqual(counter.showCount, 2)
+        XCTAssertTrue(restoredWarps.isEmpty)
     }
 }

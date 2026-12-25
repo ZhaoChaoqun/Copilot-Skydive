@@ -388,14 +388,14 @@ public final class AgentCursorPanelController {
     }
 
     deinit {
-        if hideLease.releaseIfHeld() {
-            visibilityGuard.releaseHidden()
-        }
+        let shouldReleaseHide = hideLease.releaseIfHeld()
+        let guardRef = visibilityGuard
         let tokens = monitorTokens.takeAll()
         let panelRef = panel
         let anchorPanelRef = anchorPanel
         if Thread.isMainThread {
             MainActor.assumeIsolated {
+                if shouldReleaseHide { guardRef.releaseHidden() }
                 if let g = tokens.global { NSEvent.removeMonitor(g) }
                 if let l = tokens.local { NSEvent.removeMonitor(l) }
                 anchorPanelRef.orderOut(nil)
@@ -403,6 +403,7 @@ public final class AgentCursorPanelController {
             }
         } else {
             DispatchQueue.main.async {
+                if shouldReleaseHide { guardRef.releaseHidden() }
                 if let g = tokens.global { NSEvent.removeMonitor(g) }
                 if let l = tokens.local { NSEvent.removeMonitor(l) }
                 anchorPanelRef.orderOut(nil)
@@ -540,15 +541,23 @@ public final class AgentCursorPanelController {
         ]
         let monitor = physicalMonitor
 
-        let globalToken = NSEvent.addGlobalMonitorForEvents(matching: mask) { [weak self] event in
+        let handleEvent: (NSEvent) -> Void = { [weak self] event in
             let cgEvent = event.cgEvent
             let isSynthetic = cgEvent?.getIntegerValueField(.eventSourceUserData) == VirtualInput.syntheticEventUserData
             let isButtonDown = (event.type == .leftMouseDown || event.type == .rightMouseDown || event.type == .otherMouseDown)
             let cgPoint = cgEvent?.location ?? VirtualInput.currentCursor()
+            let deltaX: CGFloat = event.deltaX != 0
+                ? event.deltaX
+                : CGFloat(cgEvent?.getDoubleValueField(.mouseEventDeltaX) ?? 0)
+            let deltaY: CGFloat = event.deltaY != 0
+                ? event.deltaY
+                : CGFloat(cgEvent?.getDoubleValueField(.mouseEventDeltaY) ?? 0)
             if monitor.recordObservedMouseEvent(
                 at: cgPoint,
                 isMouseButtonDown: isButtonDown,
-                isSyntheticEvent: isSynthetic
+                isSyntheticEvent: isSynthetic,
+                deltaX: deltaX,
+                deltaY: deltaY
             ) {
                 Task { @MainActor [weak self] in
                     self?.handlePhysicalTakeover()
@@ -556,20 +565,9 @@ public final class AgentCursorPanelController {
             }
         }
 
-        let localToken = NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self] event in
-            let cgEvent = event.cgEvent
-            let isSynthetic = cgEvent?.getIntegerValueField(.eventSourceUserData) == VirtualInput.syntheticEventUserData
-            let isButtonDown = (event.type == .leftMouseDown || event.type == .rightMouseDown || event.type == .otherMouseDown)
-            let cgPoint = cgEvent?.location ?? VirtualInput.currentCursor()
-            if monitor.recordObservedMouseEvent(
-                at: cgPoint,
-                isMouseButtonDown: isButtonDown,
-                isSyntheticEvent: isSynthetic
-            ) {
-                Task { @MainActor [weak self] in
-                    self?.handlePhysicalTakeover()
-                }
-            }
+        let globalToken = NSEvent.addGlobalMonitorForEvents(matching: mask, handler: handleEvent)
+        let localToken = NSEvent.addLocalMonitorForEvents(matching: mask) { event in
+            handleEvent(event)
             return event
         }
 
@@ -585,10 +583,71 @@ public final class AgentCursorPanelController {
         if let l = tokens.local { NSEvent.removeMonitor(l) }
     }
 
+    /// Safely releases hidden system cursor state when macOS wakes from sleep so the user is never
+    /// stranded with an invisible pointer after sleep/wake WindowServer resets.
+    @MainActor
+    internal func handleDidWakeNotification() {
+        guard isVisible || isAnchorVisible || hideLease.isHeld || visibilityGuard.isHidden else { return }
+        hide(physicalTakeover: true)
+        state.agentCursorDismissPhysicalTakeover = true
+        if state.agentCursorVisible {
+            state.agentCursorVisible = false
+        }
+        state.agentCursorDismissPhysicalTakeover = false
+        visibilityGuard.forceShowAll()
+    }
+
+    /// Re-synchronizes overlay origins when display topology changes while active, or safely releases
+    /// hidden cursor state if the anchor's display disconnected.
+    @MainActor
+    internal func handleScreenParametersDidChange() {
+        guard isVisible else {
+            if hideLease.releaseIfHeld() {
+                visibilityGuard.releaseHidden()
+            }
+            return
+        }
+
+        let agentAppKitTip = cgPointToAppKit(state.agentCursorTarget)
+        currentTipPoint = agentAppKitTip
+        panel.setFrameOrigin(Self.panelOrigin(forAppKitTip: agentAppKitTip))
+
+        if let anchorCGPoint = savedUserCursorPoint {
+            let anchorAppKitTip = cgPointToAppKit(anchorCGPoint)
+            let anchorOnOnlineScreen = NSScreen.screens.contains { $0.frame.contains(anchorAppKitTip) }
+            if anchorOnOnlineScreen {
+                anchorPanel.setFrameOrigin(Self.anchorPanelOrigin(forAppKitTip: anchorAppKitTip))
+            } else {
+                hide(physicalTakeover: true)
+                state.agentCursorDismissPhysicalTakeover = true
+                if state.agentCursorVisible {
+                    state.agentCursorVisible = false
+                }
+                state.agentCursorDismissPhysicalTakeover = false
+                visibilityGuard.forceShowAll()
+            }
+        }
+    }
+
     // MARK: - Combine Bindings
 
     @MainActor
     private func bindState() {
+        NSWorkspace.shared.notificationCenter
+            .publisher(for: NSWorkspace.didWakeNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.handleDidWakeNotification()
+            }
+            .store(in: &cancellables)
+
+        NotificationCenter.default
+            .publisher(for: NSApplication.didChangeScreenParametersNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.handleScreenParametersDidChange()
+            }
+            .store(in: &cancellables)
         state.$agentCursorTarget
             .sink { [weak self] cgTarget in
                 guard let self else { return }
