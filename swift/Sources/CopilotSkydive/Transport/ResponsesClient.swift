@@ -2560,6 +2560,7 @@ public actor ResponsesClient: RealtimeTransport {
             }
             if let usage = entry.usage {
                 usageTotals.record(usage)
+                let promotedTurn = telemetry.currentTurn + 1
                 telemetry.logResponsesUsage(
                     model: model,
                     reasoningEffort: reasoningEffort.rawValue,
@@ -2567,7 +2568,10 @@ public actor ResponsesClient: RealtimeTransport {
                     cachedTokens: usage.cachedTokens,
                     outputTokens: usage.outputTokens,
                     reasoningTokens: usage.reasoningTokens,
-                    activeImageCount: conversationWindow.retainedScreenshotCount
+                    activeImageCount: conversationWindow.retainedScreenshotCount,
+                    round: 1,
+                    callID: TelemetryLogger.formatCallID(turn: promotedTurn, round: 1),
+                    turnOverride: promotedTurn
                 )
             }
             completedRealTurnInConversation = true
