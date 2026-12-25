@@ -333,7 +333,11 @@ public final class DesktopSession {
     private var cancelledUtteranceOrder: [String] = []
     private var stoppedOrSupersededUtteranceIDs: Set<String> = []
     private var stoppedOrSupersededUtteranceOrder: [String] = []
+    private var preemptedUtteranceIDs: Set<String> = []
+    private var preemptedUtteranceOrder: [String] = []
     private var pendingAnonymousCancelledFinalCount = 0
+    private var pendingAnonymousPreemptedFinalCount = 0
+    private var hasDeferredPreemptedVoiceFragments = false
     private var memoryRevision: UInt64 = 0
     private var activePromotedSpeculativeID: UUID?
 
@@ -1199,6 +1203,93 @@ public final class DesktopSession {
         }
     }
 
+    private func recordPreemptedUtteranceID(_ id: String) {
+        guard !id.isEmpty else { return }
+        if preemptedUtteranceIDs.insert(id).inserted {
+            preemptedUtteranceOrder.append(id)
+            while preemptedUtteranceOrder.count > 64 {
+                let evicted = preemptedUtteranceOrder.removeFirst()
+                preemptedUtteranceIDs.remove(evicted)
+            }
+        }
+    }
+
+    private func clearPreemptedUtteranceTracking() {
+        preemptedUtteranceIDs.removeAll()
+        preemptedUtteranceOrder.removeAll()
+        pendingAnonymousPreemptedFinalCount = 0
+    }
+
+    private func clearDeferredPreemptedVoiceState(clearBuffer: Bool = false) {
+        hasDeferredPreemptedVoiceFragments = false
+        clearPreemptedUtteranceTracking()
+        if clearBuffer {
+            unactedVoiceBuffer.clear()
+        }
+    }
+
+    /// Returns `true` when an arriving `.userTranscript(isFinal: true)` belongs to an older committed
+    /// utterance A that was superseded by a newer utterance B (`voiceUtteranceActive || awaitingVoiceUtteranceFinal`).
+    /// - Identified utterances (`itemID != nil`) match deterministically by ID across both active speech and
+    ///   post-stop awaiting windows.
+    /// - Anonymous slots (`itemID == nil`, or an older A whose ID wasn't known before B started) only match
+    ///   while B is actively speaking (`voiceUtteranceActive == true`) so a missing/dropped anonymous A Final
+    ///   can never be confused with B's own Final after B stops.
+    private func consumePreemptedOlderUtteranceMatch(normalizedItemID: String?) -> Bool {
+        guard voiceUtteranceActive || awaitingVoiceUtteranceFinal else { return false }
+        if let id = normalizedItemID {
+            if preemptedUtteranceIDs.remove(id) != nil {
+                return true
+            }
+            if let currentID = activeUtteranceID, currentID != id {
+                if pendingAnonymousPreemptedFinalCount > 0 {
+                    pendingAnonymousPreemptedFinalCount -= 1
+                }
+                return true
+            }
+            if voiceUtteranceActive, pendingAnonymousPreemptedFinalCount > 0, activeUtteranceID == nil {
+                pendingAnonymousPreemptedFinalCount -= 1
+                return true
+            }
+            return false
+        } else if voiceUtteranceActive && pendingAnonymousPreemptedFinalCount > 0 {
+            pendingAnonymousPreemptedFinalCount -= 1
+            return true
+        }
+        return false
+    }
+
+    /// Safety net: if a newer utterance B ends up empty or times out after earlier fragment(s) A were
+    /// deferred into `unactedVoiceBuffer`, flush A immediately so real user speech is never swallowed.
+    @discardableResult
+    private func flushDeferredVoiceFragmentsIfNeeded(reason: String) -> Bool {
+        guard hasDeferredPreemptedVoiceFragments,
+              !hasActiveTurn,
+              !isPromotingSpeculative,
+              state.isVoiceActive,
+              !state.isMuted else {
+            return false
+        }
+        let now = nowProvider()
+        unactedVoiceBuffer.pruneExpired(now: now)
+        let totalBuffered = unactedVoiceBuffer.count
+        guard let latest = unactedVoiceBuffer.popLatest(now: now) else {
+            hasDeferredPreemptedVoiceFragments = false
+            return false
+        }
+        // Keep `hasDeferredPreemptedVoiceFragments` true if earlier entries remain so `submitPrompt`
+        // coalesces them ahead of `latest`; otherwise clear it so a single deferred fragment submits cleanly.
+        hasDeferredPreemptedVoiceFragments = !unactedVoiceBuffer.isEmpty
+        telemetry.logEvent("voice.deferred_fragments_flushed", fields: [
+            "reason": reason,
+            "fragment_count": totalBuffered,
+        ])
+        transcriptBuffer = latest
+        state.liveTranscript = latest
+        submitPrompt(latest, source: "voice", speechOnset: nil)
+        return true
+    }
+
     private func resetCancelledUtteranceTracking() {
         activeUtteranceID = nil
         cancelledUtteranceIDs.removeAll()
@@ -1206,6 +1297,7 @@ public final class DesktopSession {
         stoppedOrSupersededUtteranceIDs.removeAll()
         stoppedOrSupersededUtteranceOrder.removeAll()
         pendingAnonymousCancelledFinalCount = 0
+        clearDeferredPreemptedVoiceState(clearBuffer: false)
     }
 
     private func cancelSpeechStoppedWatchdog() {
@@ -1255,6 +1347,7 @@ public final class DesktopSession {
         telemetry.logEvent("voice.speech_stopped_timeout", fields: [
             "timeout_seconds": speechStoppedFinalTimeoutSeconds,
         ])
+        _ = flushDeferredVoiceFragmentsIfNeeded(reason: "newer_speech_stopped_timeout")
     }
 
     private func clearPendingVoiceTranscriptionHUD(cancelAwaitingFinal: Bool) {
@@ -1285,6 +1378,7 @@ public final class DesktopSession {
         if state.isMuted {
             discardPendingSpeculative(reason: "cancelled")
             cancelSpeculativePromotionInFlight()
+            clearDeferredPreemptedVoiceState(clearBuffer: !hasActiveTurn)
             if !hasActiveTurn {
                 clearPendingVoiceTranscriptionHUD(cancelAwaitingFinal: true)
             }
@@ -1402,7 +1496,7 @@ public final class DesktopSession {
             await transport.stopVoiceTranscription()
         }
         clearDesktopInkTexts()
-        unactedVoiceBuffer.clear()
+        clearDeferredPreemptedVoiceState(clearBuffer: true)
         activeTurnRawVoicePrompt = nil
         activeTurnStartedAt = nil
         clearPendingVoiceTranscriptionHUD(cancelAwaitingFinal: !hasActiveTurn)
@@ -1485,7 +1579,7 @@ public final class DesktopSession {
         discardPendingSpeculative(reason: "cancelled")
         cancelSpeculativePromotionInFlight()
         activePromotedSpeculativeID = nil
-        unactedVoiceBuffer.clear()
+        clearDeferredPreemptedVoiceState(clearBuffer: true)
         activeTurnRawVoicePrompt = nil
         activeTurnStartedAt = nil
         activeTurnAppliedAnyVFSPatch = false
@@ -1578,6 +1672,9 @@ public final class DesktopSession {
         )
         let epoch = bumpTurnEpoch()
 
+        let hadDeferredFragments = hasDeferredPreemptedVoiceFragments
+        clearDeferredPreemptedVoiceState(clearBuffer: false)
+
         let effectivePrompt: String
         if source == "voice" {
             if ActiveTurnBargeInGuard.isExplicitCancelOrStopUtterance(trimmed) {
@@ -1597,15 +1694,19 @@ public final class DesktopSession {
                         at: previousTurnStartedAt ?? now,
                         now: now
                     )
-                } else {
+                } else if !hadDeferredFragments {
                     unactedVoiceBuffer.clear()
                 }
                 let composed = unactedVoiceBuffer.composePrompt(latestVoice: trimmed, now: now)
                 effectivePrompt = composed.prompt
                 if composed.coalescedCount > 0 {
-                    telemetry.logEvent("voice.unacted_coalesced", fields: [
+                    var fields: [String: Any] = [
                         "fragment_count": composed.coalescedCount,
-                    ])
+                    ]
+                    if hadDeferredFragments {
+                        fields["deferred_before_submit"] = true
+                    }
+                    telemetry.logEvent("voice.unacted_coalesced", fields: fields)
                 }
             }
             activeTurnRawVoicePrompt = trimmed
@@ -1722,7 +1823,7 @@ public final class DesktopSession {
         activeTurnExternalActionDescriptions.removeAll()
         lastInterruptedActionSummary = nil
         currentTurnInputSource = nil
-        unactedVoiceBuffer.clear()
+        clearDeferredPreemptedVoiceState(clearBuffer: true)
         activeTurnRawVoicePrompt = nil
         activeTurnStartedAt = nil
         cancelSpeechStoppedWatchdog()
@@ -2143,6 +2244,14 @@ public final class DesktopSession {
             guard awaitingVoiceUtteranceFinal else { return }
         }
 
+        // When earlier fragment(s) from the same multi-clause utterance are already buffered for
+        // coalescing, skip speculating on the bare trailing partial (which lacks the leading clause
+        // and would guarantee a wasted request + false mismatch strike).
+        if hasDeferredPreemptedVoiceFragments && !unactedVoiceBuffer.isEmpty {
+            telemetry.logEvent("speculative.skipped", fields: ["reason": "deferred_voice_fragments"])
+            return
+        }
+
         // Skip speculation during unstable multi-display transitions so speculative capture never
         // races with display switches or triggers side-effecting `.release`.
         let fence = multiDisplayCoordinator.snapshot()
@@ -2533,7 +2642,7 @@ public final class DesktopSession {
         state.onReleaseFocus?()
         let epoch = bumpTurnEpoch()
 
-        unactedVoiceBuffer.clear()
+        clearDeferredPreemptedVoiceState(clearBuffer: true)
         activeTurnRawVoicePrompt = finalPrompt
         activeTurnStartedAt = now
         state.lastError = nil
@@ -2734,6 +2843,7 @@ public final class DesktopSession {
             cancelSpeculativePromotionInFlight()
             activePromotedSpeculativeID = nil
             resetCancelledUtteranceTracking()
+            clearDeferredPreemptedVoiceState(clearBuffer: true)
             voiceUtteranceActive = false
             awaitingVoiceUtteranceFinal = false
             if state.isVoiceActive || isVoiceLiveActive {
@@ -2755,9 +2865,15 @@ public final class DesktopSession {
         case .speechStarted:
             discardPendingSpeculative(reason: "cancelled")
             guard !hasActiveTurn, !isPromotingSpeculative, state.isVoiceActive, !state.isMuted else { return }
+            let preemptedAwaitingFinal = awaitingVoiceUtteranceFinal
             cancelSpeechStoppedWatchdog()
             if let prevID = activeUtteranceID, !prevID.isEmpty {
                 recordStoppedOrSupersededUtteranceID(prevID)
+                if preemptedAwaitingFinal {
+                    recordPreemptedUtteranceID(prevID)
+                }
+            } else if preemptedAwaitingFinal {
+                pendingAnonymousPreemptedFinalCount += 1
             }
             voiceUtteranceActive = true
             awaitingVoiceUtteranceFinal = false
@@ -2902,6 +3018,34 @@ public final class DesktopSession {
 
                 let finalPrompt = text.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !finalPrompt.isEmpty {
+                    let isPreemptedOlderUtterance =
+                        !hasActiveTurn
+                        && !isPromotingSpeculative
+                        && consumePreemptedOlderUtteranceMatch(normalizedItemID: normalizedItemID)
+                    if isPreemptedOlderUtterance {
+                        if ActiveTurnBargeInGuard.isExplicitCancelOrStopUtterance(finalPrompt) {
+                            let discardedBuffered = unactedVoiceBuffer.clearAndCount()
+                            hasDeferredPreemptedVoiceFragments = false
+                            if discardedBuffered > 0 {
+                                telemetry.logEvent("voice.unacted_discarded", fields: [
+                                    "reason": "explicit_cancel",
+                                    "discarded_count": discardedBuffered,
+                                ])
+                            }
+                        } else {
+                            let now = nowProvider()
+                            unactedVoiceBuffer.record(fragment: finalPrompt, at: now, now: now)
+                            hasDeferredPreemptedVoiceFragments = !unactedVoiceBuffer.isEmpty
+                            discardPendingSpeculative(reason: "cancelled")
+                            telemetry.logEvent("voice.fragment_deferred_while_speaking", fields: [
+                                "buffered_count": unactedVoiceBuffer.count,
+                                "voice_utterance_active": voiceUtteranceActive,
+                                "awaiting_newer_final": awaitingVoiceUtteranceFinal,
+                            ])
+                        }
+                        return
+                    }
+
                     let belongsToCurrentUtterance = (normalizedItemID == nil)
                         || (activeUtteranceID == nil)
                         || (activeUtteranceID == normalizedItemID)
@@ -2949,9 +3093,16 @@ public final class DesktopSession {
                     }
                 } else {
                     // Guard late empty `.completed` from an older utterance A so it never wipes a newer active B's HUD/speculation.
+                    let isPreemptedOlderEmpty =
+                        !hasActiveTurn
+                        && !isPromotingSpeculative
+                        && consumePreemptedOlderUtteranceMatch(normalizedItemID: normalizedItemID)
                     let belongsToActiveUtterance: Bool
-                    if let id = normalizedItemID {
-                        belongsToActiveUtterance = (activeUtteranceID == nil || activeUtteranceID == id)
+                    if isPreemptedOlderEmpty {
+                        belongsToActiveUtterance = false
+                    } else if let id = normalizedItemID {
+                        belongsToActiveUtterance = !voiceUtteranceActive
+                            && (activeUtteranceID == nil || activeUtteranceID == id)
                     } else {
                         belongsToActiveUtterance = !voiceUtteranceActive
                     }
@@ -2972,6 +3123,9 @@ public final class DesktopSession {
                     invalidateSpeechOnsetForFreshFallback()
                     transcriptBuffer = ""
                     lastSpeechStoppedAt = nil
+                    if !hasActiveTurn && flushDeferredVoiceFragmentsIfNeeded(reason: "empty_newer_final") {
+                        return
+                    }
                     if !hasActiveTurn {
                         state.liveTranscript = ""
                         state.transcriptFeedback.clear()
@@ -4454,7 +4608,7 @@ public final class DesktopSession {
         responseInFlight = false
         activeTurnExecutedExternalAction = false
         activeTurnExternalActionDescriptions.removeAll()
-        unactedVoiceBuffer.clear()
+        clearDeferredPreemptedVoiceState(clearBuffer: true)
         activeTurnRawVoicePrompt = nil
         activeTurnStartedAt = nil
         activeTurnAppliedAnyVFSPatch = false
