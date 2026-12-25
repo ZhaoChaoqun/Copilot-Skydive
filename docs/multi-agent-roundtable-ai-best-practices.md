@@ -1,3 +1,5 @@
+> 🌐 Language: [English](./multi-agent-roundtable-ai-best-practices.en.md) | [简体中文](./multi-agent-roundtable-ai-best-practices.md)
+
 # 多 Agent 圆桌与平行竞写工程最佳实践（Multi-Agent Roundtable & Parallel Bake-Off）
 
 > **文档范围与事实基准**：本文沉淀 Copilot Skydive 团队在真实高强度迭代中打磨出的 **多模型家族 AI 工程协作体系**——涵盖核心方法论、6 个带完整 PR/Commit 证据的实战战例、`bash + it2 CLI + 本地 JSONL/SQLite` 零抢焦点底座选型、算力充足时代的「隔离竞写（Parallel Bake-Off）+ 单写多审」双轨范式，以及四大标准化 Playbook 与反模式红线。

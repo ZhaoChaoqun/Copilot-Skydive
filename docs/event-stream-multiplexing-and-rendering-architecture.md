@@ -1,3 +1,5 @@
+> 🌐 Language: [English](./event-stream-multiplexing-and-rendering-architecture.en.md) | [简体中文](./event-stream-multiplexing-and-rendering-architecture.md)
+
 # 单流多路复用事件流、流式解析与四端解复用呈现架构（Event Stream Multiplexing & 4-Surface Rendering）
 
 > **文档范围与事实基准**：本文综合五方圆桌共识（Copilot + Claude + Codex + Gemini + Grok），系统阐述 Copilot Skydive 如何将 Azure Foundry `/openai/v1/responses` 的单路纯文本 `response.output_text.delta` SSE 字符流多路复用为 5 类语义负载，经由代际隔离、两级增量解析、FIFO 执行屏障与 8 级纯函数续轮仲裁，最终精准解复用至客户端四个独立视觉/听觉呈现面。

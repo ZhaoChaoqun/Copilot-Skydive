@@ -1,3 +1,5 @@
+> 🌐 Language: [English](./streaming-command-interpreter-architecture.en.md) | [简体中文](./streaming-command-interpreter-architecture.md)
+
 # 流式命令解析与边吐边执行引擎架构（Streaming Command Interpreter）
 
 > **文档范围与事实基准**：本文拆解 Copilot Skydive 最核心的实时执行引擎——**Streaming Command Interpreter**（流式行协议解析与边吐边执行引擎）。文中所有架构图、文件路径、Swift 类型/方法名、常量阈值、状态转移与遥测事件名均已基于 `main`（`c097ef9`）逐行核对。关于语音打断、HTTP/2 `RST_STREAM` 取消与上下文回滚的完整链路，请参阅姐妹篇 [`docs/barge-in-and-sse-interruption-architecture.md`](./barge-in-and-sse-interruption-architecture.md)。

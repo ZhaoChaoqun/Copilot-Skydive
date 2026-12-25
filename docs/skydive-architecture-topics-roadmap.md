@@ -1,3 +1,5 @@
+> 🌐 Language: [English](./skydive-architecture-topics-roadmap.en.md) | [简体中文](./skydive-architecture-topics-roadmap.md)
+
 # Copilot Skydive 深度架构专题路线图（五方圆桌共识）
 
 > **文档范围与事实基准**：本文沉淀五方异构工程圆桌（**GitHub Copilot + Claude Code + OpenAI Codex + Gemini CLI + Grok CLI**）对 Copilot Skydive 最具长期工程价值的深度架构专题盘点与优先级排序。目标不是罗列功能清单，而是系统规划一批能讲透 **「怎么实现（How） + 为什么必须这么做（Why） + 反例边界在哪（When Not）」** 的硬核技术文档。
