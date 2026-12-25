@@ -1529,4 +1529,36 @@ final class UILayoutAndAppearanceTests: XCTestCase {
         XCTAssertEqual(glassView.bounds.width, idleSize.width, accuracy: 1.0)
         XCTAssertEqual(glassView.bounds.height, idleSize.height, accuracy: 1.0)
     }
+
+    func testElasticCapsuleAndErrorPillShadowsFitStrictlyInsideComposerPanelPadding() {
+        // Issue #87: Every shadow cast inside `ComposerPanelController`'s bounded `FloatingKeyPanel`
+        // must keep even its conservative 3σ Gaussian tail strictly inside `Metrics.padX / padTop / padBottom`
+        // (24pt) so macOS WindowServer never knife-clips the shadow into a rectangular grey mask.
+        XCTAssertLessThan(
+            ElasticCapsuleGlassLayout.shadowHorizontalReach,
+            ComposerPanelController.Metrics.padX,
+            "Capsule 3σ horizontal shadow reach must fit strictly inside ComposerPanelController.Metrics.padX"
+        )
+        XCTAssertLessThan(
+            ElasticCapsuleGlassLayout.shadowTopReach,
+            ComposerPanelController.Metrics.padTop,
+            "Capsule 3σ top shadow reach must fit strictly inside ComposerPanelController.Metrics.padTop"
+        )
+        XCTAssertLessThan(
+            ElasticCapsuleGlassLayout.shadowBottomReach,
+            ComposerPanelController.Metrics.padBottom,
+            "Capsule 3σ bottom shadow reach must fit strictly inside ComposerPanelController.Metrics.padBottom"
+        )
+
+        XCTAssertLessThan(
+            ElasticCapsuleGlassLayout.errorPillShadowHorizontalReach,
+            ComposerPanelController.Metrics.padX,
+            "Error micro-pill 3σ horizontal shadow reach must fit strictly inside Metrics.padX"
+        )
+        XCTAssertLessThan(
+            ElasticCapsuleGlassLayout.errorPillShadowBottomReach,
+            ComposerPanelController.Metrics.padBottom,
+            "Error micro-pill 3σ bottom shadow reach must fit strictly inside Metrics.padBottom"
+        )
+    }
 }

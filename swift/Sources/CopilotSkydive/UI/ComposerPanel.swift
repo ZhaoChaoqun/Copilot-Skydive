@@ -2774,7 +2774,19 @@ private struct ComposerRootView: View {
             }
             .padding(.horizontal, 12)
             .frame(maxWidth: ComposerPanelController.Metrics.auxStripWidth - 8, minHeight: ComposerPanelController.Metrics.auxStripHeight)
-            .skydiveLiquidGlass(cornerRadius: 14, tint: NSColor.systemRed.withAlphaComponent(0.10), interactive: true)
+            .skydiveLiquidGlass(
+                cornerRadius: 14,
+                tint: NSColor.systemRed.withAlphaComponent(0.10),
+                interactive: true,
+                includeShadow: false,
+                lightweightNativeVeil: true
+            )
+            .shadow(
+                color: palette.contactShadowColor,
+                radius: ElasticCapsuleGlassLayout.errorPillShadowRadius,
+                x: 0,
+                y: ElasticCapsuleGlassLayout.errorPillShadowOffsetY
+            )
         }
         .buttonStyle(ComposerPressButtonStyle(pressedScale: 0.96))
         .help("点击关闭提示")
@@ -2962,6 +2974,43 @@ internal enum ElasticCapsuleGlassLayout {
     static let bleedPadding: CGFloat = 18
     static let capsuleGlassAccessibilityID = "skydive.composer.capsuleGlass"
 
+    /// Bounded elevation shadows sized so even their full 3σ Gaussian tails stay strictly inside
+    /// `ComposerPanelController.Metrics.padX / padTop / padBottom` (24pt), preventing any hard
+    /// rectangular shadow clip on light backgrounds while preserving native glass lift.
+    static let contactShadowRadius: CGFloat = 3.0
+    static let contactShadowOffsetY: CGFloat = 1.5
+    static let ambientShadowRadius: CGFloat = 5.5
+    static let ambientShadowOffsetY: CGFloat = 2.0
+
+    /// Tight contact shadow for the downward temporary error micro-pill inside the same 24pt-padded panel.
+    static let errorPillShadowRadius: CGFloat = 4.0
+    static let errorPillShadowOffsetY: CGFloat = 1.5
+
+    /// Conservative 3σ Gaussian shadow reach (in points) for the Idle/Composing glass capsule.
+    static var shadowHorizontalReach: CGFloat {
+        max(contactShadowRadius, ambientShadowRadius) * 3.0
+    }
+    static var shadowTopReach: CGFloat {
+        max(
+            max(0, contactShadowRadius * 3.0 - contactShadowOffsetY),
+            max(0, ambientShadowRadius * 3.0 - ambientShadowOffsetY)
+        )
+    }
+    static var shadowBottomReach: CGFloat {
+        max(
+            contactShadowRadius * 3.0 + contactShadowOffsetY,
+            ambientShadowRadius * 3.0 + ambientShadowOffsetY
+        )
+    }
+
+    /// Conservative 3σ Gaussian shadow reach (in points) for the temporary error micro-pill.
+    static var errorPillShadowHorizontalReach: CGFloat {
+        errorPillShadowRadius * 3.0
+    }
+    static var errorPillShadowBottomReach: CGFloat {
+        errorPillShadowRadius * 3.0 + errorPillShadowOffsetY
+    }
+
     /// Always constrains the backing AppKit `NSGlassEffectView` strictly to `capsuleSize` (never inflated
     /// by `+bleedPadding`) so its WindowServer backdrop never bleeds outside the capsule, never desyncs
     /// from SwiftUI spring animations, and never mutates private `layer.mask` state.
@@ -3032,6 +3081,18 @@ private struct ElasticCapsuleGlassBackdrop: View {
                 accessibilityIdentifier: ElasticCapsuleGlassLayout.capsuleGlassAccessibilityID
             )
             .frame(width: glassSize.width, height: glassSize.height)
+            .shadow(
+                color: palette.contactShadowColor,
+                radius: ElasticCapsuleGlassLayout.contactShadowRadius,
+                x: 0,
+                y: ElasticCapsuleGlassLayout.contactShadowOffsetY
+            )
+            .shadow(
+                color: palette.ambientShadowColor,
+                radius: ElasticCapsuleGlassLayout.ambientShadowRadius,
+                x: 0,
+                y: ElasticCapsuleGlassLayout.ambientShadowOffsetY
+            )
 
             ZStack {
                 shape
@@ -3058,8 +3119,6 @@ private struct ElasticCapsuleGlassBackdrop: View {
             .frame(width: overlaySize.width, height: overlaySize.height)
         }
         .frame(width: capsuleSize.width, height: capsuleSize.height, alignment: .center)
-        .shadow(color: palette.contactShadowColor, radius: 3.5, x: 0, y: 1.5)
-        .shadow(color: palette.ambientShadowColor, radius: 16, x: 0, y: 7)
         .animation(
             enabled ? .spring(response: 0.28, dampingFraction: 0.56) : nil,
             value: effectiveFlex.pullDisplacement
