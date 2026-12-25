@@ -165,27 +165,99 @@ public struct GlassPalette: Sendable {
     }
 }
 
+/// Native AppKit `CAShapeLayer` contour mask configuration applied directly to `LiquidGlassBackground`'s
+/// backing `NSView.layer?.mask` during elastic shoulder flex, because SwiftUI `.clipShape` does not clip
+/// AppKit `NSGlassEffectView`'s WindowServer backdrop layer.
+public struct LiquidGlassFlexMask: Equatable, Sendable {
+    public let capsuleSize: CGSize
+    public let cornerRadius: CGFloat
+    public let flex: BlossomFlexState
+    public let backingSize: CGSize
+
+    public init(
+        capsuleSize: CGSize,
+        cornerRadius: CGFloat,
+        flex: BlossomFlexState,
+        backingSize: CGSize
+    ) {
+        self.capsuleSize = capsuleSize
+        self.cornerRadius = cornerRadius
+        self.flex = flex
+        self.backingSize = backingSize
+    }
+
+    public func makeCGPath(in bounds: CGRect, isFlipped: Bool) -> CGPath {
+        let targetSize = CGSize(
+            width: max(1, capsuleSize.width),
+            height: max(1, capsuleSize.height)
+        )
+        let rect = bounds.isEmpty ? CGRect(origin: .zero, size: backingSize) : bounds
+        if flex.isZero {
+            let centered = CGRect(
+                x: rect.midX - targetSize.width * 0.5,
+                y: rect.midY - targetSize.height * 0.5,
+                width: targetSize.width,
+                height: targetSize.height
+            )
+            let r = min(cornerRadius, min(targetSize.width, targetSize.height) * 0.5)
+            return CGPath(roundedRect: centered, cornerWidth: r, cornerHeight: r, transform: nil)
+        }
+
+        let points = BlossomContour.flexedRoundedRectPoints(
+            size: targetSize,
+            cornerRadius: cornerRadius,
+            flex: flex
+        )
+        let path = CGMutablePath()
+        guard let first = points.first else { return path }
+        let ySign: CGFloat = isFlipped ? -1.0 : 1.0
+        path.move(to: CGPoint(x: rect.midX + CGFloat(first.x), y: rect.midY + ySign * CGFloat(first.y)))
+        for pt in points.dropFirst() {
+            path.addLine(to: CGPoint(x: rect.midX + CGFloat(pt.x), y: rect.midY + ySign * CGFloat(pt.y)))
+        }
+        path.closeSubpath()
+        return path
+    }
+}
+
 /// Native macOS 26/27 Liquid Glass surface (`NSGlassEffectView`) adapting automatically
 /// to the system Light/Dark appearance, with graceful `NSVisualEffectView` fallback on macOS 15.
 public struct LiquidGlassBackground: NSViewRepresentable {
+    public static var usesNativeLiquidGlass: Bool {
+        if #available(macOS 26.0, *) {
+            return true
+        }
+        return false
+    }
+
     public var cornerRadius: CGFloat
     public var tintColor: NSColor?
     public var clearStyle: Bool
     public var interactive: Bool
+    public var isHidden: Bool
+    public var flexMask: LiquidGlassFlexMask?
+    public var accessibilityIdentifier: String?
 
     public init(
         cornerRadius: CGFloat = 24,
         tintColor: NSColor? = nil,
         clearStyle: Bool = false,
-        interactive: Bool = true
+        interactive: Bool = true,
+        isHidden: Bool = false,
+        flexMask: LiquidGlassFlexMask? = nil,
+        accessibilityIdentifier: String? = nil
     ) {
         self.cornerRadius = cornerRadius
         self.tintColor = tintColor
         self.clearStyle = clearStyle
         self.interactive = interactive
+        self.isHidden = isHidden
+        self.flexMask = flexMask
+        self.accessibilityIdentifier = accessibilityIdentifier
     }
 
     public func makeNSView(context: Context) -> NSView {
+        let view: NSView
         if #available(macOS 26.0, *) {
             let glass = NSGlassEffectView()
             // Nil appearance lets NSGlassEffectView track macOS Light/Dark system appearance natively.
@@ -198,7 +270,7 @@ public struct LiquidGlassBackground: NSViewRepresentable {
             if #available(macOS 27.0, *) {
                 glass.effectIsInteractive = interactive
             }
-            return glass
+            view = glass
         } else {
             let v = NSVisualEffectView()
             v.appearance = nil
@@ -209,8 +281,10 @@ public struct LiquidGlassBackground: NSViewRepresentable {
             v.layer?.cornerRadius = cornerRadius
             v.layer?.cornerCurve = .continuous
             v.layer?.masksToBounds = true
-            return v
+            view = v
         }
+        applyVisibilityAndMask(to: view)
+        return view
     }
 
     public func updateNSView(_ nsView: NSView, context: Context) {
@@ -230,6 +304,32 @@ public struct LiquidGlassBackground: NSViewRepresentable {
             v.layer?.cornerRadius = cornerRadius
             v.layer?.cornerCurve = .continuous
             v.layer?.masksToBounds = true
+        }
+        applyVisibilityAndMask(to: nsView)
+    }
+
+    internal func applyVisibilityAndMask(to nsView: NSView) {
+        if let accessibilityIdentifier, nsView.accessibilityIdentifier() != accessibilityIdentifier {
+            nsView.setAccessibilityIdentifier(accessibilityIdentifier)
+        }
+        if nsView.isHidden != isHidden {
+            nsView.isHidden = isHidden
+        }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        if let flexMask, !flexMask.flex.isZero {
+            let shapeLayer = (nsView.layer?.mask as? CAShapeLayer) ?? CAShapeLayer()
+            let referenceRect = nsView.bounds.isEmpty
+                ? CGRect(origin: .zero, size: flexMask.backingSize)
+                : nsView.bounds
+            shapeLayer.frame = referenceRect
+            shapeLayer.path = flexMask.makeCGPath(in: referenceRect, isFlipped: nsView.isFlipped)
+            if nsView.layer?.mask !== shapeLayer {
+                nsView.layer?.mask = shapeLayer
+            }
+        } else if nsView.layer?.mask != nil {
+            nsView.layer?.mask = nil
         }
     }
 }
@@ -352,18 +452,42 @@ public struct SkydiveLiquidGlassModifier: ViewModifier {
         self.includeShadow = includeShadow
     }
 
+    /// Top/bottom optical veil opacities tuned separately for macOS 26+ native `NSGlassEffectView`
+    /// (which already renders system Liquid Glass frosting) vs macOS 15 `NSVisualEffectView` fallback.
+    public static func resolvedVeilOpacities(
+        isDark: Bool,
+        usesNativeLiquidGlass: Bool = LiquidGlassBackground.usesNativeLiquidGlass
+    ) -> (top: Double, bottom: Double) {
+        if usesNativeLiquidGlass {
+            return isDark ? (0.18, 0.24) : (0.22, 0.14)
+        }
+        return isDark ? (0.28, 0.34) : (0.58, 0.46)
+    }
+
+    public static func resolvedVeilColors(
+        isDark: Bool,
+        usesNativeLiquidGlass: Bool = LiquidGlassBackground.usesNativeLiquidGlass
+    ) -> [Color] {
+        let opacities = resolvedVeilOpacities(
+            isDark: isDark,
+            usesNativeLiquidGlass: usesNativeLiquidGlass
+        )
+        if isDark {
+            return [
+                Color(red: 0.10, green: 0.12, blue: 0.16).opacity(opacities.top),
+                Color(red: 0.07, green: 0.09, blue: 0.13).opacity(opacities.bottom)
+            ]
+        }
+        return [
+            Color.white.opacity(opacities.top),
+            Color(red: 0.96, green: 0.97, blue: 0.99).opacity(opacities.bottom)
+        ]
+    }
+
     @ViewBuilder
     public func body(content: Content) -> some View {
         let palette = GlassPalette(colorScheme)
-        let veilColors: [Color] = palette.isDark
-            ? [
-                Color(red: 0.10, green: 0.12, blue: 0.16).opacity(0.28),
-                Color(red: 0.07, green: 0.09, blue: 0.13).opacity(0.34)
-            ]
-            : [
-                Color.white.opacity(0.58),
-                Color(red: 0.96, green: 0.97, blue: 0.99).opacity(0.46)
-            ]
+        let veilColors = Self.resolvedVeilColors(isDark: palette.isDark)
 
         let surface = content
             .background(

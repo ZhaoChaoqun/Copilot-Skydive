@@ -1317,4 +1317,137 @@ final class UILayoutAndAppearanceTests: XCTestCase {
         XCTAssertEqual(controller.composerPanelForTesting.level, xctestHiddenOverlayWindowLevel)
         XCTAssertTrue(controller.composerPanelForTesting.isExcludedFromWindowsMenu)
     }
+
+    @MainActor
+    func testStatusPillShadowFitsInsidePanelPaddingAndNativeGlassVeilIsLightweight() {
+        // 1. Status pill shadow 2σ reach must sit strictly inside panelPadX / panelPadY (zero hard-clipped edges).
+        XCTAssertLessThanOrEqual(
+            BlossomStatusPillLayout.pillShadowHorizontalReach,
+            BlossomStatusPillLayout.panelPadX,
+            "Status pill horizontal shadow reach must fit inside panelPadX"
+        )
+        XCTAssertLessThanOrEqual(
+            BlossomStatusPillLayout.pillShadowTopReach,
+            BlossomStatusPillLayout.panelPadY,
+            "Status pill upward shadow reach must fit inside panelPadY"
+        )
+        XCTAssertLessThanOrEqual(
+            BlossomStatusPillLayout.pillShadowBottomReach,
+            BlossomStatusPillLayout.panelPadY,
+            "Status pill downward shadow reach must fit inside panelPadY without clipping"
+        )
+
+        // 2. macOS 26+ native NSGlassEffectView light-mode veil must stay lightweight (no 0.58 opaque milky double-frost),
+        //    while preserving full contrast on macOS 15 NSVisualEffectView fallback.
+        let nativeLight = SkydiveLiquidGlassModifier.resolvedVeilOpacities(isDark: false, usesNativeLiquidGlass: true)
+        let fallbackLight = SkydiveLiquidGlassModifier.resolvedVeilOpacities(isDark: false, usesNativeLiquidGlass: false)
+        XCTAssertLessThan(nativeLight.top, 0.30)
+        XCTAssertLessThan(nativeLight.bottom, 0.20)
+        XCTAssertGreaterThan(fallbackLight.top, nativeLight.top)
+        XCTAssertGreaterThan(fallbackLight.bottom, nativeLight.bottom)
+
+        let nativeDark = SkydiveLiquidGlassModifier.resolvedVeilOpacities(isDark: true, usesNativeLiquidGlass: true)
+        let fallbackDark = SkydiveLiquidGlassModifier.resolvedVeilOpacities(isDark: true, usesNativeLiquidGlass: false)
+        XCTAssertLessThan(nativeDark.top, fallbackDark.top)
+        XCTAssertLessThan(nativeDark.bottom, fallbackDark.bottom)
+    }
+
+    @MainActor
+    func testElasticCapsuleGlassBackdropAvoidsStaticBleedAndHidesNativeGlassInBlossomMode() async throws {
+        _ = NSApplication.shared
+        let idleSize = CGSize(
+            width: ComposerPanelController.Metrics.idleCapsuleWidth,
+            height: ComposerPanelController.Metrics.capsuleHeight
+        )
+
+        // 1. Pure geometry & visibility contract:
+        //    Static (`flex.isZero`) keeps NSGlassEffectView strictly at `capsuleSize` (no +18pt bleed);
+        //    Flexing expands by `bleedPadding * 2` and mounts a native CAShapeLayer mask.
+        XCTAssertEqual(
+            ElasticCapsuleGlassLayout.glassBackingSize(capsuleSize: idleSize, flex: .zero),
+            idleSize
+        )
+        let activeFlex = BlossomFlexState(
+            pullPoint: SIMD2(0.5, 0.2),
+            pullDisplacement: SIMD2(8.0, -4.0)
+        )
+        let flexedSize = ElasticCapsuleGlassLayout.glassBackingSize(capsuleSize: idleSize, flex: activeFlex)
+        XCTAssertEqual(flexedSize.width, idleSize.width + ElasticCapsuleGlassLayout.bleedPadding * 2, accuracy: 0.01)
+        XCTAssertEqual(flexedSize.height, idleSize.height + ElasticCapsuleGlassLayout.bleedPadding * 2, accuracy: 0.01)
+
+        XCTAssertFalse(ElasticCapsuleGlassLayout.shouldHideNativeGlass(isBlossom: false, isMorphTransitionActive: false))
+        XCTAssertFalse(ElasticCapsuleGlassLayout.shouldHideNativeGlass(isBlossom: true, isMorphTransitionActive: true))
+        XCTAssertTrue(ElasticCapsuleGlassLayout.shouldHideNativeGlass(isBlossom: true, isMorphTransitionActive: false))
+
+        // 2. Native NSView visibility + CAShapeLayer mask verification via LiquidGlassBackground.
+        let backingView = NSView(frame: CGRect(origin: .zero, size: flexedSize))
+        backingView.wantsLayer = true
+        let flexMask = LiquidGlassFlexMask(
+            capsuleSize: idleSize,
+            cornerRadius: 22,
+            flex: activeFlex,
+            backingSize: flexedSize
+        )
+        let flexingGlass = LiquidGlassBackground(
+            cornerRadius: 22,
+            isHidden: false,
+            flexMask: flexMask,
+            accessibilityIdentifier: ElasticCapsuleGlassLayout.capsuleGlassAccessibilityID
+        )
+        flexingGlass.applyVisibilityAndMask(to: backingView)
+        XCTAssertFalse(backingView.isHidden)
+        XCTAssertEqual(backingView.accessibilityIdentifier(), ElasticCapsuleGlassLayout.capsuleGlassAccessibilityID)
+        let shapeMask = try XCTUnwrap(backingView.layer?.mask as? CAShapeLayer)
+        XCTAssertNotNil(shapeMask.path)
+
+        let hiddenStaticGlass = LiquidGlassBackground(
+            cornerRadius: 22,
+            isHidden: true,
+            flexMask: nil,
+            accessibilityIdentifier: ElasticCapsuleGlassLayout.capsuleGlassAccessibilityID
+        )
+        hiddenStaticGlass.applyVisibilityAndMask(to: backingView)
+        XCTAssertTrue(backingView.isHidden)
+        XCTAssertNil(backingView.layer?.mask)
+
+        // 3. End-to-end live ComposerPanelController verification:
+        //    In static Idle mode, mounted glass view is visible and sized strictly to `idleSize` (no +36pt bleed).
+        //    Once settled in Blossom mode, mounted glass view sets `isHidden = true`.
+        let suiteName = "skydive.issue77.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let state = AppState(userDefaults: defaults)
+        let controller = ComposerPanelController(state: state)
+        controller.reduceMotionProvider = { true }
+        controller.show()
+        defer { controller.hide() }
+
+        let foundGlass = await waitUntil(timeoutSeconds: 1.5) { @MainActor in
+            controller.composerPanelForTesting.contentView?.layoutSubtreeIfNeeded()
+            return controller.capsuleGlassViewForTesting != nil
+        }
+        XCTAssertTrue(foundGlass, "Expected mounted capsule glass NSView inside ComposerPanel")
+        let glassView = try XCTUnwrap(controller.capsuleGlassViewForTesting)
+        XCTAssertFalse(glassView.isHidden, "Capsule glass must remain visible in Idle capsule mode")
+        XCTAssertEqual(glassView.bounds.width, idleSize.width, accuracy: 1.0)
+        XCTAssertEqual(glassView.bounds.height, idleSize.height, accuracy: 1.0)
+        XCTAssertNil(glassView.layer?.mask, "Static capsule glass must not carry a flex mask")
+
+        state.isVoiceActive = true
+        state.phase = .listening
+        let hiddenInBlossom = await waitUntil(timeoutSeconds: 1.5) { @MainActor in
+            controller.composerPanelForTesting.contentView?.layoutSubtreeIfNeeded()
+            return controller.capsuleGlassViewForTesting?.isHidden == true
+        }
+        XCTAssertTrue(hiddenInBlossom, "Underlying NSGlassEffectView must be explicitly hidden in Blossom mode")
+
+        state.isVoiceActive = false
+        state.phase = .idle
+        let restoredInIdle = await waitUntil(timeoutSeconds: 1.5) { @MainActor in
+            controller.composerPanelForTesting.contentView?.layoutSubtreeIfNeeded()
+            return controller.capsuleGlassViewForTesting?.isHidden == false
+        }
+        XCTAssertTrue(restoredInIdle, "Underlying NSGlassEffectView must unhide when returning to Idle capsule")
+    }
 }

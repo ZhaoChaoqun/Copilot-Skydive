@@ -766,6 +766,9 @@ public final class ComposerPanelController {
     internal var isBlossomDisplayLinkPausedForTesting: Bool {
         findBlossomHostView(in: hostingView)?.isDisplayLinkPaused ?? true
     }
+    internal var capsuleGlassViewForTesting: NSView? {
+        findView(withAccessibilityIdentifier: ElasticCapsuleGlassLayout.capsuleGlassAccessibilityID, in: hostingView)
+    }
     internal var flightCarrierPanelForTesting: NSPanel { flightController.flightCarrierPanelForTesting }
     internal var flightControllerForTesting: ComposerFlightController { flightController }
     internal var flexCoordinatorForTesting: HUDFlexCoordinator { flexCoordinator }
@@ -1277,6 +1280,17 @@ public final class ComposerPanelController {
         if let host = root as? BlossomHostView { return host }
         for subview in root.subviews {
             if let found = findBlossomHostView(in: subview) {
+                return found
+            }
+        }
+        return nil
+    }
+
+    private func findView(withAccessibilityIdentifier identifier: String, in root: NSView?) -> NSView? {
+        guard let root else { return nil }
+        if root.accessibilityIdentifier() == identifier { return root }
+        for subview in root.subviews {
+            if let found = findView(withAccessibilityIdentifier: identifier, in: subview) {
                 return found
             }
         }
@@ -2433,10 +2447,10 @@ private struct ComposerRootView: View {
             .frame(width: containerWidth, height: surfaceHeight, alignment: .center)
             .opacity(isBlossom ? 1.0 : 0.0)
             .shadow(
-                color: palette.ambientShadowColor.opacity(isBlossom ? 0.55 : 0.0),
-                radius: 10,
+                color: palette.contactShadowColor.opacity(isBlossom ? 0.65 : 0.0),
+                radius: 5,
                 x: 0,
-                y: 4
+                y: 2
             )
             .allowsHitTesting(false)
             .animation(
@@ -2456,7 +2470,11 @@ private struct ComposerRootView: View {
                         capsuleSize: CGSize(width: surfaceWidth, height: surfaceHeight),
                         cornerRadius: 22,
                         focusRing: mode == .composing,
-                        enabled: !isBlossom && !reduceMotion
+                        enabled: !isBlossom && !reduceMotion,
+                        isNativeGlassHidden: ElasticCapsuleGlassLayout.shouldHideNativeGlass(
+                            isBlossom: isBlossom,
+                            isMorphTransitionActive: envelope != nil
+                        )
                     )
                     .opacity(isBlossom ? 0.0 : 1.0)
                     .allowsHitTesting(false)
@@ -2799,7 +2817,14 @@ private struct BlossomStatusPillRootView: View {
                 .skydiveLiquidGlass(
                     cornerRadius: BlossomStatusPillLayout.pillHeight * 0.5,
                     clearStyle: false,
-                    interactive: false
+                    interactive: false,
+                    includeShadow: false
+                )
+                .shadow(
+                    color: palette.contactShadowColor,
+                    radius: BlossomStatusPillLayout.pillShadowRadius,
+                    x: 0,
+                    y: BlossomStatusPillLayout.pillShadowOffsetY
                 )
                 .transition(.opacity)
             }
@@ -2931,6 +2956,39 @@ public struct BlossomFlexContourShape: Shape, Animatable {
     }
 }
 
+/// Pure layout & visibility contract for `ElasticCapsuleGlassBackdrop`'s backing AppKit `NSGlassEffectView`.
+internal enum ElasticCapsuleGlassLayout {
+    static let bleedPadding: CGFloat = 18
+    static let capsuleGlassAccessibilityID = "skydive.composer.capsuleGlass"
+
+    /// Keeps `NSGlassEffectView` strictly sized to `capsuleSize` whenever static (`flex.isZero`),
+    /// avoiding an unclipped `+18pt` WindowServer backdrop halo around Idle / Composing capsules.
+    /// Only expands by `bleedPadding` while actively flexing (paired with a native `CAShapeLayer` mask).
+    static func glassBackingSize(
+        capsuleSize: CGSize,
+        flex: BlossomFlexState
+    ) -> CGSize {
+        let width = max(1, capsuleSize.width)
+        let height = max(1, capsuleSize.height)
+        guard !flex.isZero else {
+            return CGSize(width: width, height: height)
+        }
+        return CGSize(
+            width: width + bleedPadding * 2,
+            height: height + bleedPadding * 2
+        )
+    }
+
+    /// Explicitly hides the backing AppKit `NSGlassEffectView` once settled in Blossom mode
+    /// (SwiftUI `.opacity(0)` alone does not guarantee WindowServer backdrop teardown on macOS 26/27).
+    static func shouldHideNativeGlass(
+        isBlossom: Bool,
+        isMorphTransitionActive: Bool
+    ) -> Bool {
+        isBlossom && !isMorphTransitionActive
+    }
+}
+
 /// Leaf view rendering the adaptive Liquid Glass capsule backdrop clipped & stroked by
 /// `BlossomFlexContourShape` inside transparent bleed headroom, so only the glass shoulder
 /// deforms locally during Idle / Composing drags without scaling or distorting text or buttons.
@@ -2941,10 +2999,9 @@ private struct ElasticCapsuleGlassBackdrop: View {
     let cornerRadius: CGFloat
     let focusRing: Bool
     let enabled: Bool
+    let isNativeGlassHidden: Bool
 
     @State private var releaseAnchor: SIMD2<Double> = .zero
-
-    private static let bleedPadding: CGFloat = 18
 
     var body: some View {
         let palette = GlassPalette(colorScheme)
@@ -2955,29 +3012,35 @@ private struct ElasticCapsuleGlassBackdrop: View {
                 pullDisplacement: rawFlex.pullDisplacement
             )
             : .zero
+        let isFlexing = !effectiveFlex.isZero
         let shape = BlossomFlexContourShape(
             capsuleSize: capsuleSize,
             cornerRadius: cornerRadius,
             flex: effectiveFlex
         )
-        let veilColors: [Color] = palette.isDark
-            ? [
-                Color(red: 0.10, green: 0.12, blue: 0.16).opacity(0.28),
-                Color(red: 0.07, green: 0.09, blue: 0.13).opacity(0.34)
-            ]
-            : [
-                Color.white.opacity(0.58),
-                Color(red: 0.96, green: 0.97, blue: 0.99).opacity(0.46)
-            ]
-        let paddedWidth = capsuleSize.width + Self.bleedPadding * 2
-        let paddedHeight = capsuleSize.height + Self.bleedPadding * 2
+        let veilColors = SkydiveLiquidGlassModifier.resolvedVeilColors(isDark: palette.isDark)
+        let backingSize = ElasticCapsuleGlassLayout.glassBackingSize(
+            capsuleSize: capsuleSize,
+            flex: effectiveFlex
+        )
+        let flexMask: LiquidGlassFlexMask? = isFlexing
+            ? LiquidGlassFlexMask(
+                capsuleSize: capsuleSize,
+                cornerRadius: cornerRadius,
+                flex: effectiveFlex,
+                backingSize: backingSize
+            )
+            : nil
 
         ZStack {
             LiquidGlassBackground(
                 cornerRadius: cornerRadius,
                 tintColor: nil,
                 clearStyle: false,
-                interactive: true
+                interactive: true,
+                isHidden: isNativeGlassHidden,
+                flexMask: flexMask,
+                accessibilityIdentifier: ElasticCapsuleGlassLayout.capsuleGlassAccessibilityID
             )
             .clipShape(shape)
 
@@ -3002,7 +3065,7 @@ private struct ElasticCapsuleGlassBackdrop: View {
                     lineWidth: focusRing ? 2.1 : 0.95
                 )
         }
-        .frame(width: paddedWidth, height: paddedHeight)
+        .frame(width: backingSize.width, height: backingSize.height)
         .frame(width: capsuleSize.width, height: capsuleSize.height, alignment: .center)
         .shadow(color: palette.contactShadowColor, radius: 3.5, x: 0, y: 1.5)
         .shadow(color: palette.ambientShadowColor, radius: 16, x: 0, y: 7)
