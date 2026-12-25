@@ -468,6 +468,12 @@ public final class DesktopSession {
     private var stopVoiceTranscriptionTask: Task<Void, Never>?
     internal var stepCount = 0
     private var completedModelTurns = 0
+    // One check per transition kind per user turn (at most two), not per streamed response.
+    private enum TransitionRecheck: String {
+        case spotlight = "spotlight_unresolved"
+        case softWait = "trailing_soft_sleep"
+    }
+    private var checkedTransitions: Set<TransitionRecheck> = []
     private var turnCommandIndex = 0
     private var transcriptBuffer = ""
     private var latestAssistantReply = ""
@@ -1483,6 +1489,7 @@ public final class DesktopSession {
         activeTurnRawVoicePrompt = nil
         activeTurnStartedAt = nil
         activeTurnAppliedAnyVFSPatch = false
+        checkedTransitions.removeAll()
         replyState.awaitingSpotlightVerification = false
         replyState.preHotkeySpotlightSnapshot = nil
         if wasActive {
@@ -1628,6 +1635,7 @@ public final class DesktopSession {
         activeTurnAwaitingCompletion = true
         stepCount = 0
         completedModelTurns = 0
+        checkedTransitions.removeAll()
         turnCommandIndex = 0
         latestAssistantReply = ""
         replyState.reset()
@@ -2549,6 +2557,7 @@ public final class DesktopSession {
         currentTurnInputSource = "voice"
         stepCount = 0
         completedModelTurns = 0
+        checkedTransitions.removeAll()
         turnCommandIndex = 0
         latestAssistantReply = ""
         replyState.reset()
@@ -3527,24 +3536,31 @@ public final class DesktopSession {
             let isExternalOSAction = Self.externalOSActionCommands.contains(cmd.kind)
             var recordedExternalActionIndex: Int? = nil
             let isSpotlightHotkey = (cmd.kind == .hotkey && cmd.hotkeyName.flatMap(SymbolicHotKey.parse) == .spotlight)
-            var preHotkeySpotlightSnapshot: SpotlightWindowSnapshot? = nil
 
             do {
                 if Self.observationRequiringCommands.contains(cmd.kind) && cmd.kind != .confirm && cmd.kind != .confirmCancel {
                     try appSession.ensureNoPendingReview()
                 }
-                if isSpotlightHotkey && shouldVerifySpotlightFocus() && env.isSpotlightVisible == nil {
-                    let snapshotProvider = spotlightWindowSnapshotProvider ?? {
-                        Self.visibleSpotlightWindowSnapshotLive()
-                    }
-                    preHotkeySpotlightSnapshot = snapshotProvider()
-                }
+                let spotlight = isSpotlightHotkey && shouldVerifySpotlightFocus() ? spotlightPreflight() : nil
                 if isExternalOSAction {
                     activeTurnExecutedExternalAction = true
                     activeTurnExternalActionDescriptions.append(Self.compactExternalActionDescription(for: cmd))
                     recordedExternalActionIndex = activeTurnExternalActionDescriptions.count - 1
                 }
-                let completed = try await executeSingleCommand(cmd, streamingInkTextID: streamingInkTextID)
+                let completed: DesktopInput.CompletedCommand
+                if let focus = spotlight?.queryFocus {
+                    // Cmd+Space is a toggle. Keep an already-focused search field open and replace its query.
+                    for key in ["cmd+a", "backspace"] {
+                        guard !Task.isCancelled, epoch == turnEpoch else { return }
+                        try checkSpotlightReuse(cmd, focus: focus)
+                        _ = try await executeSingleCommand(.init(kind: .press, rawLine: "press \(key)", keyToken: key))
+                    }
+                    completed = .init(command: cmd, summary: "Reused focused Spotlight and cleared its query.")
+                } else {
+                    // Visibility alone may be Siri. Use the normal shortcut and verify against
+                    // the preflight window IDs before allowing follow-up input.
+                    completed = try await executeSingleCommand(cmd, streamingInkTextID: streamingInkTextID)
+                }
                 guard !Task.isCancelled, epoch == turnEpoch else { return }
                 if cmd.kind == .ink {
                     syncInkLayerToAppState()
@@ -3557,8 +3573,9 @@ public final class DesktopSession {
                     unactedVoiceBuffer.clear()
                 }
                 if isSpotlightHotkey {
+                    // Always revalidate immediately before trailing input, including after an intervening sleep.
                     replyState.awaitingSpotlightVerification = true
-                    replyState.preHotkeySpotlightSnapshot = preHotkeySpotlightSnapshot
+                    replyState.preHotkeySpotlightSnapshot = spotlight
                 }
                 let durationMs = (CFAbsoluteTimeGetCurrent() - startTime) * 1000.0
                 replyState.lastExecutedCommand = cmd
@@ -3959,10 +3976,11 @@ public final class DesktopSession {
 
             self.responseInFlight = false
             self.completedModelTurns += 1
-            let needsContinuation = self.shouldContinueAfterResponse()
             let withinTurnLimit = (self.maxContinuationTurns == 0) || (self.completedModelTurns < self.maxContinuationTurns)
+            let recheck = self.unverifiedTransitionAtStop()
+            let needsContinuation = recheck != nil || self.shouldContinueAfterResponse()
             if needsContinuation && withinTurnLimit {
-                await self.sendContinuationTurn(epoch: epoch)
+                await self.sendContinuationTurn(epoch: epoch, recheck: recheck)
             } else if needsContinuation {
                 let notice = "已连续执行 \(self.completedModelTurns) 轮并暂停，如需继续请说“继续”。"
                 self.telemetry.logEvent(
@@ -3982,6 +4000,34 @@ public final class DesktopSession {
                 await self.completeActiveTurn(epoch: epoch)
             }
         }
+    }
+
+    /// A model stop still seals the batch and releases inputs. Only reconsider task completion
+    /// after the runner drains, never when a stop was merely queued (e.g. failed focus check).
+    private func unverifiedTransitionAtStop() -> TransitionRecheck? {
+        guard replyState.stoppedByControlCommand, replyState.executedCommands.last == .stop,
+              !replyState.hungUpByControlCommand,
+              !replyState.abortedBatchOnError, replyState.visualReplyTexts.isEmpty,
+              !ActiveTurnBargeInGuard.isExplicitCancelOrStopUtterance(activeTurnRawVoicePrompt ?? activeTurnUserPrompt)
+        else { return nil }
+
+        let batch = replyState.executedCommandEntries.dropLast() // exclude the executed stop
+        if !checkedTransitions.contains(.spotlight), let launcher = batch.lastIndex(where: {
+            $0.kind == .hotkey && $0.hotkeyName.flatMap(SymbolicHotKey.parse) == .spotlight
+        }) {
+            let submitted = batch.suffix(from: launcher).contains { command in
+                guard command.kind == .press, let key = command.keyToken?.lowercased() else { return false }
+                return key == "enter" || key == "return"
+            }
+            if !submitted || isSpotlightVisibleForRecheck() {
+                return .spotlight
+            }
+        }
+        guard !checkedTransitions.contains(.softWait),
+              let last = batch.last, last.kind == .sleep, !last.hardSleep,
+              batch.contains(where: { Self.externalOSActionCommands.contains($0.kind) })
+        else { return nil }
+        return .softWait
     }
 
     private func shouldContinueAfterResponse() -> Bool {
@@ -4112,14 +4158,15 @@ public final class DesktopSession {
         return openTool != nil
     }
 
-    private func sendContinuationTurn(epoch: UInt64) async {
+    private func sendContinuationTurn(epoch: UInt64, recheck: TransitionRecheck?) async {
         guard !Task.isCancelled, epoch == turnEpoch else { return }
 
-        var attachments = Self.selectBatchScreenshots(
+        // A pre-stop screenshot may predate the wait or UI transition. Verify with a new frame only.
+        var attachments = recheck == nil ? Self.selectBatchScreenshots(
             replyState.batchScreenshots,
             maxCount: batchScreenshotLimit
-        )
-        let lastExecuted = replyState.executedCommands.last
+        ) : []
+        let lastExecuted = replyState.executedCommands.dropLast(recheck == nil ? 0 : 1).last
         let needsPostWaitFreshFrame = (lastExecuted == .sleep)
             && replyState.batchScreenshots.last?.commandKind != lastExecuted
         if attachments.isEmpty || needsPostWaitFreshFrame {
@@ -4143,7 +4190,7 @@ public final class DesktopSession {
             )
             let frame = await captureLatestFrame(forceFresh: true, includeMultiDisplayStrip: includeStrip)
             guard !Task.isCancelled, epoch == turnEpoch else { return }
-            if let frame {
+            if let frame, recheck == nil || !frame.jpegData.isEmpty {
                 updateCoordinateSpace(from: frame)
                 await syncTransportPictureGeometryIfNeeded(from: frame)
                 guard !Task.isCancelled, epoch == turnEpoch else { return }
@@ -4152,27 +4199,43 @@ public final class DesktopSession {
                     for: frame,
                     annotatePointer: replyState.hadPointerCommandInBatch
                 )
-                let actionLabel = lastExecuted?.rawValue ?? "continuation"
+                let actionLabel = recheck == nil ? (lastExecuted?.rawValue ?? "continuation") : "recheck"
                 _ = telemetry.saveScreenshot(outboundJPEG, step: stepCount, action: actionLabel)
                 attachments = [ScreenImageAttachment(jpegData: outboundJPEG)]
+            } else if recheck != nil {
+                failActiveTurn("无法获取操作后的屏幕画面，已暂停验证。")
+                return
             }
         }
 
         let screen = latestFrame.flatMap { frame in
             attachments.last?.jpegData == frame.jpegData ? SleepScreenSnapshot(frame) : nil
         }
-        let canOmitScreenshot = !replyState.executedCommands.isEmpty
+        let canOmitScreenshot = recheck == nil && !replyState.executedCommands.isEmpty
             && replyState.executedCommands.allSatisfy { $0 == .sleep }
             && replyState.patchSummaries.isEmpty
             && replyState.errorDiagnostics.isEmpty
             && !replyState.abortedBatchOnError
             && attachments.count == 1
             && peekDisplayChangeNotice().notice == nil
+        // Report the confirmed actions, not "stop: Stopped." as evidence of completion.
+        var confirmed = replyState.confirmedSummaries
+        if recheck != nil { _ = confirmed.popLast() }
         var header = buildTier2TurnHeader(
-            confirmedCommands: replyState.confirmedSummaries,
+            confirmedCommands: confirmed,
             errorDiagnostics: replyState.errorDiagnostics,
             inputSource: currentTurnInputSource
         )
+        if let recheck {
+            checkedTransitions.insert(recheck)
+            telemetry.logEvent("turn.unverified_transition_recheck", fields: [
+                "reason": recheck.rawValue,
+                "recheck_index": checkedTransitions.count,
+            ])
+            header += "\n[Transition recheck] You stopped before observing the result. Verify the user's original goal against this new screenshot. "
+                + "If complete, reply only with `stop`. Otherwise continue only the remaining steps without `stop`. "
+                + "Never repeat a send or submission; ask if its outcome is unclear."
+        }
         if canOmitScreenshot, let previous = lastSentScreen, previous.epoch == epoch,
            let screen, let mad = previous.snapshot.unchangedMaxBlockMAD(screen) {
             header += "\n[Screen unchanged after sleep]"
@@ -4185,7 +4248,10 @@ public final class DesktopSession {
             lastSentScreen = screen.map { (epoch, $0) }
         }
 
-        replyState.reset(preserveSpotlightVerification: true)
+        // A fresh launch can still need its first verification after yielding. Reused query
+        // focus is valid only for this batch, and a stop/recheck always starts clean.
+        let pendingLaunch = recheck == nil && replyState.preHotkeySpotlightSnapshot?.queryFocus == nil
+        replyState.reset(preserveSpotlightVerification: pendingLaunch)
         let continuationGen = realtime.reserveResponseGeneration()
         activeResponseGeneration = continuationGen
         turnPromptSentAt = CFAbsoluteTimeGetCurrent()
@@ -4221,6 +4287,7 @@ public final class DesktopSession {
         activeTurnRawVoicePrompt = nil
         activeTurnStartedAt = nil
         activeTurnAppliedAnyVFSPatch = false
+        checkedTransitions.removeAll()
         replyState.awaitingSpotlightVerification = false
         replyState.preHotkeySpotlightSnapshot = nil
         replyState.activeStreamingInkText = nil
@@ -4391,6 +4458,7 @@ public final class DesktopSession {
         activeTurnRawVoicePrompt = nil
         activeTurnStartedAt = nil
         activeTurnAppliedAnyVFSPatch = false
+        checkedTransitions.removeAll()
         replyState.awaitingSpotlightVerification = false
         replyState.preHotkeySpotlightSnapshot = nil
         state.isStreamingAnswer = false
