@@ -1,0 +1,67 @@
+{
+  "id": "S07_textedit",
+  "title": "TextEdit: Number Project Notes, Undo and Save",
+  "priority": "P1",
+  "suites": ["full"],
+  "step_timeout_sec": 30.0,
+  "reset_before_run": true,
+  "auto_start_voice": true,
+  "sandbox": {
+    "type": "local_textedit",
+    "source": "qa/sandboxes/textedit/notes.txt",
+    "target_path": "/tmp/skydive-qa-sandbox/docs/notes.txt"
+  },
+  "steps": [
+    {
+      "id": "s07_organize_notes",
+      "description": "Organize the three notes as a numbered list with a summary heading",
+      "trigger": {
+        "type": "on_event",
+        "event": "voice_session_started",
+        "delay_ms": 300
+      },
+      "action": {
+        "type": "play_wav",
+        "wav": "s07_01_organize_notes.wav",
+        "transcript": "把文本里的三条记录整理成带编号的列表并加一个总结标题",
+        "gain": 1.0,
+        "mirror_audio": false
+      }
+    },
+    {
+      "id": "s07_undo_and_save",
+      "description": "Undo the last edit, save the staged notes and show a visual confirmation",
+      "trigger": {
+        "type": "after_turn_end_quiet",
+        "quiet_ms": 900
+      },
+      "action": {
+        "type": "play_wav",
+        "wav": "s07_02_undo_and_save.wav",
+        "transcript": "撤销刚才最后一步修改，然后保存文件并在屏幕上告诉我已完成",
+        "gain": 1.0,
+        "mirror_audio": false
+      }
+    },
+    {
+      "id": "s07_verify_final",
+      "description": "Capture the final on-screen confirmation",
+      "trigger": {
+        "type": "after_turn_end_quiet",
+        "quiet_ms": 900
+      },
+      "action": {
+        "type": "ui_snapshot"
+      }
+    }
+  ],
+  "assertions": {
+    "min_completed_turns": 2,
+    "required_tools": ["text", "press"],
+    "final_ui_state": {
+      "floatingLabelsCount": {
+        "$gte": 1
+      }
+    }
+  }
+}

@@ -26,7 +26,7 @@
         "gain": 1.0,
         "mirror_audio": false
       },
-      "capture_ui_snapshot": true
+      "snapshot_after_turn_end": true
     },
     {
       "id": "s08_mute_on",
@@ -95,7 +95,7 @@
         "gain": 1.0,
         "mirror_audio": false
       },
-      "capture_ui_snapshot": true
+      "snapshot_after_turn_end": true
     },
     {
       "id": "s08_hangup",

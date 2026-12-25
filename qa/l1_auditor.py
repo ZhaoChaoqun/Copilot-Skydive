@@ -160,6 +160,238 @@ def _resolve_dotted(obj: Dict[str, Any], key: str) -> Any:
     return cur
 
 
+def _same_parse_rejection(first: Dict[str, Any], second: Dict[str, Any]) -> bool:
+    """DesktopSession writes a wire event and a legacy alias for each rejected line."""
+    if first.get("name") == "command_parse_error":
+        first, second = second, first
+    if first.get("name") != "wire.parse_error" or second.get("name") != "command_parse_error":
+        return False
+    if first.get("turn") is None or first.get("turn") != second.get("turn") or first.get("sid") != second.get("sid"):
+        return False
+    raw, error = second.get("raw"), second.get("error")
+    if not isinstance(raw, str) or not isinstance(error, str):
+        return False
+    # TelemetryLogger limits wire fields to 400 characters and can redact raw_line.
+    return first.get("raw_line") in (raw, raw[:400], f"<redacted:{len(raw)}>") and first.get("error") == error[:400]
+
+
+class _MissingDrawingEvidence(Exception):
+    """Neither a successful drawing nor a product failure can be inferred."""
+
+
+def _drawing_calls(turn: int, events: Sequence[Dict[str, Any]], tools: set) -> List[Dict[str, Any]]:
+    calls = []
+    for ev in events:
+        if ev.get("name") != "tool.call" or ev.get("turn") != turn or ev.get("tool") not in tools or ev.get("ok") is not True:
+            continue
+        args = ev.get("args")
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except json.JSONDecodeError:
+                args = None
+        if not isinstance(args, dict) or (ev["tool"] == "ink" and not isinstance(args.get("ink"), dict)):
+            raise _MissingDrawingEvidence(f"Turn {turn}: missing, redacted or truncated {ev['tool']} arguments")
+        calls.append(dict(args, kind=ev["tool"]))
+    return calls
+
+
+def _drawing_step(
+    step_id: str, snapshots: Sequence[Dict[str, Any]], events: Sequence[Dict[str, Any]], tools: set
+) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+    snap = next((s for s in reversed(snapshots) if s.get("step_id") == step_id), {})
+    turn = snap.get("observed_turn")
+    if not isinstance(turn, int) or snap.get("ok") is False or not any(
+        e.get("name") == "turn.end" and e.get("turn") == turn
+        and e.get("status") == "completed" and not e.get("interrupted") for e in events
+    ):
+        raise _MissingDrawingEvidence(f"{step_id}: missing completed-turn snapshot")
+    if not all(isinstance(snap.get(key), dict) for key in ("shapeCountsByKind", "shapeCountsByCanvas")):
+        raise _MissingDrawingEvidence(f"{step_id}: missing shape breakdown")
+    return snap, _drawing_calls(turn, events, tools)
+
+
+def _coordinates(obj: Dict[str, Any], *keys: str) -> Tuple[float, ...]:
+    values = tuple(obj.get(k) for k in keys)
+    if not all(isinstance(v, (int, float)) and math.isfinite(v) for v in values):
+        raise _MissingDrawingEvidence(f"Missing drawing coordinates: {', '.join(keys)}")
+    return values
+
+
+def _drawing_id(call: Dict[str, Any]) -> str:
+    return ((call.get("placement") or {}).get("id") or "").lower()
+
+
+def _canvas_box_count(snap: Dict[str, Any], calls: Sequence[Dict[str, Any]], minimum: int) -> int:
+    # Swift projects box/rect/fill as rect; only outline commands on the opened canvas count.
+    if snap.get("activeCanvasesCount") != 1:
+        return 0
+    by_canvas = snap["shapeCountsByCanvas"]
+    targets = [key for key in by_canvas if key != "desktop" and by_canvas[key] > 0]
+    if len(targets) != 1:
+        return 0
+    target = targets[0]
+    boxes = {}
+    desktop = {}
+    opened = False
+    for index, call in enumerate(calls):
+        placement = call.get("placement") or {}
+        canvas = (placement.get("canvasID") or "").lower()
+        if call["kind"] == "canvas":
+            if call.get("canvasOperation") == "open" and (not canvas or canvas == target):
+                opened = True
+            if call.get("canvasOperation") in ("clear", "close") and (not canvas or canvas == target):
+                boxes.clear()
+        elif call["kind"] == "annotations.clear":
+            desktop.clear()
+        elif not canvas and "placement" in call:
+            desktop[_drawing_id(call) or index] = call["kind"]
+        elif opened and canvas == target and call["kind"] in ("box", "rect"):
+            rect = _coordinates(placement, "x1", "y1", "x2", "y2")
+            if rect[0] < rect[2] and rect[1] < rect[3]:
+                boxes[_drawing_id(call) or index] = rect
+    # Swift reports separate totals by canvas and by kind, not their intersection.
+    rects = snap["shapeCountsByKind"].get("rect", 0)
+    possible = min(len(set(boxes.values())), rects, by_canvas[target])
+    if possible < minimum or not by_canvas.get("desktop"):
+        return possible
+    if len(desktop) > by_canvas["desktop"]:
+        raise _MissingDrawingEvidence("Desktop drawing calls exceed the live shape count")
+    desktop_rects = sum(kind in ("box", "rect", "fill") for kind in desktop.values())
+    unknown = by_canvas["desktop"] - len(desktop)
+    if rects - desktop_rects - unknown < minimum <= rects - desktop_rects:
+        raise _MissingDrawingEvidence("Cannot attribute rectangles to the canvas or desktop")
+    return min(possible, max(0, rects - desktop_rects - unknown))
+
+
+def _is_blue_circle(call: Dict[str, Any]) -> bool:
+    if call["kind"] != "circle" or (call.get("placement") or {}).get("canvasID"):
+        return False
+    style = call.get("style") or {}
+    color = (style.get("strokeColor") or style.get("color") or "").lower()
+    if color in ("blue", "cobalt"):
+        return True
+    if re.fullmatch(r"#[0-9a-f]{6}([0-9a-f]{2})?", color):
+        r, g, b = (int(color[i:i+2], 16) for i in (1, 3, 5))
+        return b > max(r, g) and color[7:] != "00"
+    return False
+
+
+def _flower_geometry(calls: Sequence[Dict[str, Any]]) -> Tuple[int, List[Tuple[float, float, float]]]:
+    """Count distinct petal loops and collect picture-space points/disks for enclosure."""
+    outline = []
+    loops = set()
+    circles = set()
+    path = []
+    for call in calls:
+        kind = call["kind"]
+        placement = call.get("placement") or {}
+        if kind == "circle":
+            disk = _coordinates(placement, "centerX", "centerY", "radius")
+            circles.add(disk)
+            outline.append(disk)
+        elif kind == "line":
+            outline.extend((*_coordinates(placement, x, y), 0) for x, y in (("x1", "y1"), ("x2", "y2")))
+        elif kind in ("ink", "polyline"):
+            stroke = call.get("ink") or call
+            if kind == "ink" and not str(stroke.get("tool", "")).startswith("pen"):
+                continue
+            gesture = stroke.get("gesture", "stroke")
+            if gesture in ("down", "hold", "stroke"):
+                path = []
+            for point in stroke.get("points") or []:
+                x, y = _coordinates(point, "x", "y")
+                if path:
+                    x += path[-1][0] if point.get("relativeX") else 0
+                    y += path[-1][1] if point.get("relativeY") else 0
+                path.append((x, y))
+                outline.append((x, y, 0))
+            if gesture in ("stroke", "up", "lift") and len(path) >= 3:
+                xs, ys = zip(*path)
+                width, height = max(xs) - min(xs), max(ys) - min(ys)
+                if min(width, height) > 0 and math.dist(path[0], path[-1]) <= max(width, height) / 2:
+                    loops.add((min(xs), min(ys), max(xs), max(ys)))
+    # When a center is drawn, only loops reaching it can be petals; stem leaves are separate.
+    if circles:
+        touching = max(
+            sum(x1 - r <= x <= x2 + r and y1 - r <= y <= y2 + r for x1, y1, x2, y2 in loops)
+            for x, y, r in circles
+        )
+        return touching + len(circles) - 1, outline
+    return len(loops), outline
+
+
+def _flower_circle_error(
+    steps: Dict[str, str], snapshots: Sequence[Dict[str, Any]], events: Sequence[Dict[str, Any]],
+    completed_turns: Sequence[Dict[str, Any]],
+) -> Optional[str]:
+    tools = {"ink", "polyline", "line", "circle", "label", "box", "rect", "fill", "arc", "platter", "annotations.clear"}
+    # Old runner snapshots were taken at WAV end. They cannot prove success, but a
+    # completed drawing turn with rejected strokes and no petals still proves failure.
+    if len(completed_turns) >= 3 and not any(s.get("observed_turn") for s in snapshots):
+        first = completed_turns[0].get("turn")
+        if first is not None and any(
+            e.get("turn") == first and e.get("name") in ("wire.parse_error", "command_parse_error")
+            and re.match(r"^(?:ink )?pen\d* (?:down|move) ", e.get("raw_line") or e.get("raw") or "")
+            for e in events
+        ):
+            petals, outline = _flower_geometry(_drawing_calls(first, events, tools))
+            if outline and petals < 3:
+                return f"Flower missing distinct petals after rejected strokes ({petals} petal loops)"
+    flower, drawing = _drawing_step(steps["flower"], snapshots, events, tools)
+    beside, additions = _drawing_step(steps["beside"], snapshots, events, tools)
+    enclose, changes = _drawing_step(steps["enclose"], snapshots, events, tools)
+    if not flower["observed_turn"] < beside["observed_turn"] < enclose["observed_turn"]:
+        raise _MissingDrawingEvidence("Expected three distinct drawing turns in order")
+    petals, outline = _flower_geometry(drawing)
+    initial = flower["shapeCountsByKind"]
+    if petals < 3:
+        return f"Flower missing distinct petals before circle step ({petals} petal loops)"
+    # UI projects one visible pen per committed stroke, not one per down/move/up command.
+    expected_pens = sum(
+        1 for c in drawing if c["kind"] == "ink" and str(c["ink"].get("tool", "")).startswith("pen")
+        and c["ink"].get("gesture") in ("up", "lift", "stroke")
+    )
+    if (initial.get("pen", 0) < expected_pens
+            or sum(initial.get(k, 0) for k in ("pen", "polyline", "circle")) < petals
+            or flower["shapeCountsByCanvas"].get("desktop", 0) < sum(initial.values())):
+        return "Flower strokes missing from the first completed-turn snapshot"
+    if not any(re.fullmatch(r"100\s*分", str((c.get("ink") or c).get("text", "")).strip()) for c in additions):
+        return "Missing 100分 score beside the flower"
+    for snap in (beside, enclose, snapshots[-1]):
+        counts = snap.get("shapeCountsByKind") or {}
+        if any(counts.get(k, 0) < n for k, n in initial.items()):
+            return "Original flower shapes disappeared"
+        if counts.get("circle", 0) != initial.get("circle", 0) + 1:
+            return "Expected exactly one added circle; original flower center does not count"
+        if (snap.get("shapeCountsByCanvas") or {}).get("desktop", 0) < sum(initial.values()) + 1:
+            return "Flower and added circle are not on the desktop together"
+        if not snap.get("floatingLabelsCount"):
+            return "Missing score label after adding the circle"
+    # A replacement by ID can leave counts unchanged while overwriting the flower center.
+    protected = {_drawing_id(c) for c in drawing}
+    protected.update(_drawing_id(c) for c in additions + changes if c["kind"] != "circle")
+    protected.discard("")
+    blue_id = ""
+    for calls, enclosing in ((additions, False), (changes, True)):
+        if any(c["kind"] == "annotations.clear" or (c.get("ink") or {}).get("tool") == "eraser" for c in calls):
+            return "Flower was cleared or erased after drawing"
+        circles = [c for c in calls if c["kind"] == "circle"]
+        if not circles or not _is_blue_circle(circles[-1]):
+            return "Missing successful blue circle command"
+        if any(_drawing_id(c) in protected for c in circles):
+            return "Blue circle reused an existing drawing ID"
+        if enclosing and blue_id and _drawing_id(circles[-1]) != blue_id:
+            return "Enclosing circle did not move the original blue circle ID"
+        blue_id = _drawing_id(circles[-1])
+        x, y, radius = _coordinates(circles[-1]["placement"], "centerX", "centerY", "radius")
+        if enclosing and any(math.hypot(px - x, py - y) + r > radius for px, py, r in outline):
+            return "Final blue circle does not enclose the flower"
+        if not enclosing and any(math.hypot(px - x, py - y) < radius + r for px, py, r in outline):
+            return "Initial blue circle overlaps the flower instead of sitting beside it"
+    return None
+
+
 @dataclass
 class AuditFinding:
     rule_id: str
@@ -348,6 +580,11 @@ class L1Auditor:
             or bundle_dir.name
         )
         assertions = (scenario_spec or {}).get("assertions") or cue_log.get("assertions")
+        # Legacy bundles embed the old aggregate-count checks. Apply the drawing
+        # contract on re-audit even without --scenario, preserving other assertions.
+        if not scenario_spec and scenario_id in ("S04_canvas", "S06_flower_circle"):
+            spec = _load_json(Path(__file__).parent / "scenarios" / f"{scenario_id.lower()}.json") or {}
+            assertions = {**spec.get("assertions", {}), **(assertions or {})}
 
         return self.audit_bundle(
             scenario_id=str(scenario_id),
@@ -498,9 +735,14 @@ class L1Auditor:
         unrecovered_http_errors: List[Dict[str, Any]] = []
 
         saw_rate_limit = False
-        for ev in events:
+        paired_index = -1
+        for index, ev in enumerate(events):
             name = str(ev.get("name", ""))
             if name in ("wire.parse_error", "command_parse_error"):
+                if index == paired_index:
+                    continue
+                if index + 1 < len(events) and _same_parse_rejection(ev, events[index + 1]):
+                    paired_index = index + 1
                 parse_errors.append(ev)
             elif name in ("terra.rate_limited", "rate_limit_exceeded"):
                 saw_rate_limit = True
@@ -529,7 +771,7 @@ class L1Auditor:
                     severity="P1",
                     error_category="wire_parse_error",
                     symptom=f"Detected {len(parse_errors)} wire parse error(s)",
-                    details={"samples": parse_errors[:5]},
+                    details={"count": len(parse_errors), "samples": parse_errors[:5]},
                 )
             )
         if broken_chain_events:
@@ -1114,6 +1356,7 @@ class L1Auditor:
     ) -> RuleResult:
         findings: List[AuditFinding] = []
         ack_ms_values: List[float] = []
+        missing_voice_ack_origin = 0
         ttft_ms_values: List[float] = []
         max_active_images = 0
 
@@ -1149,8 +1392,13 @@ class L1Auditor:
                     normally_completed_turns.add(turn)
 
             elif name == "turn.ttf_acknowledge":
-                # Real Swift fields: `ms_since_speech_stop` (preferred for voice) and `ms_since_turn_start`.
+                # A voice turn starts after speech stops. Its turn-start delta cannot measure voice ACK.
                 v = ev.get("ms_since_speech_stop")
+                if ev.get("source") == "voice" and (
+                    not isinstance(v, (int, float)) or isinstance(v, bool) or not math.isfinite(v)
+                ):
+                    missing_voice_ack_origin += 1
+                    continue
                 if not isinstance(v, (int, float)):
                     v = ev.get("ms_since_turn_start")
                 if not isinstance(v, (int, float)):
@@ -1212,6 +1460,8 @@ class L1Auditor:
             if isinstance(sample.get("ttft_ms"), (int, float)):
                 ttft_ms_values.append(float(sample["ttft_ms"]))
 
+        metrics["t_ack_missing_speech_stop_count"] = missing_voice_ack_origin
+        metrics["t_ack_sample_count"] = len(ack_ms_values)
         if ack_ms_values:
             max_ack = max(ack_ms_values)
             metrics["t_ack_max_ms"] = round(max_ack, 1)
@@ -1465,6 +1715,14 @@ class L1Auditor:
             )
 
         executed_tools = [str(e.get("tool") or "") for e in events if e.get("name") == "tool.call" and e.get("ok", True)]
+        alternatives = assertions.get("required_any_tools") or []
+        if alternatives and not set(alternatives).intersection(executed_tools):
+            findings.append(AuditFinding(
+                rule_id="L1-10", component="scenario_outcome", severity="P1",
+                error_category="missing_interaction",
+                symptom="No successful interaction with the sandbox",
+                details={"expected_any": alternatives, "executed_tools": executed_tools},
+            ))
         for req_tool in assertions.get("required_tools") or []:
             if req_tool not in executed_tools:
                 findings.append(
@@ -1576,22 +1834,42 @@ class L1Auditor:
                     )
                 )
 
-        min_canvas_shapes = assertions.get("min_canvas_shapes")
-        if isinstance(min_canvas_shapes, int):
-            draw_tools = {"box", "rect", "fill", "line", "circle", "arc", "polyline", "label", "ink"}
-            draw_count = sum(1 for t in executed_tools if t in draw_tools)
-            max_drawings_snap = max((int(s.get("desktopDrawingsCount", 0)) for s in ui_snapshots), default=0)
-            if max(draw_count, max_drawings_snap) < min_canvas_shapes:
-                findings.append(
-                    AuditFinding(
-                        rule_id="L1-10",
-                        component="canvas",
-                        severity="P0",
-                        error_category="blank_canvas",
-                        symptom=f"Canvas ended blank or under-drawn ({max(draw_count, max_drawings_snap)} < {min_canvas_shapes})",
-                        details={"draw_tool_calls": draw_count, "max_drawings_snap": max_drawings_snap},
-                    )
-                )
+        try:
+            minimum = assertions.get("min_canvas_shapes")
+            if isinstance(minimum, int):
+                step_id = assertions.get("canvas_boxes_step")
+                if step_id and executed_tools and len(completed_turns) >= 2 and not {"box", "rect"}.intersection(executed_tools):
+                    # Complete legacy runs with no successful frame commands are definitive failures.
+                    count = 0
+                elif step_id:
+                    tools = {"canvas", "box", "rect", "fill", "line", "polyline", "circle", "arc", "annotations.clear"}
+                    snap, calls = _drawing_step(step_id, ui_snapshots, events, tools)
+                    count = _canvas_box_count(snap, calls, minimum)
+                else:
+                    # Older specs only ask for a shape count, but it must still be on one canvas.
+                    count = max((n for s in ui_snapshots for key, n in (s.get("shapeCountsByCanvas") or {}).items()
+                                 if key != "desktop"), default=0)
+                if count < minimum:
+                    findings.append(AuditFinding(
+                        rule_id="L1-10", component="canvas", severity="P0", error_category="blank_canvas",
+                        symptom=f"Canvas ended blank or under-drawn ({count} < {minimum})",
+                        details={"step_id": step_id, "actual": count, "expected_min": minimum},
+                    ))
+
+            if assertions.get("flower_circle_steps"):
+                error = _flower_circle_error(assertions["flower_circle_steps"], ui_snapshots, events, completed_turns)
+                if error:
+                    findings.append(AuditFinding(
+                        rule_id="L1-10", component="drawing", severity="P0", error_category="flower_circle_outcome",
+                        symptom=error,
+                    ))
+        except _MissingDrawingEvidence as exc:
+            status = "FAIL" if findings else "INCONCLUSIVE"
+            findings.append(AuditFinding(
+                rule_id="L1-10", component="drawing", severity="P1", error_category="missing_drawing_evidence",
+                symptom=str(exc),
+            ))
+            return RuleResult("L1-10", "Scenario Ground-Truth Outcome", status, findings)
 
         return RuleResult("L1-10", "Scenario Ground-Truth Outcome", "FAIL" if findings else "PASS", findings)
 

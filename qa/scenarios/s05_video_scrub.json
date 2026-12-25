@@ -1,0 +1,66 @@
+{
+  "id": "S05_video_scrub",
+  "title": "Video Scrub: Pause on the Yellow Star During Narration",
+  "priority": "P1",
+  "suites": ["full"],
+  "step_timeout_sec": 30.0,
+  "reset_before_run": true,
+  "auto_start_voice": true,
+  "sandbox": {
+    "type": "local_html",
+    "source": "qa/sandboxes/video_scrub/index.html",
+    "target_url": "file:///tmp/skydive-qa-sandbox/video_scrub/index.html"
+  },
+  "steps": [
+    {
+      "id": "s05_find_star",
+      "description": "Seek to the yellow TARGET-STAR chapter and leave the player paused",
+      "trigger": {
+        "type": "on_event",
+        "event": "voice_session_started",
+        "delay_ms": 300
+      },
+      "action": {
+        "type": "play_wav",
+        "wav": "s05_01_find_star.wav",
+        "transcript": "把这个视频拖到黄色 STAR 画面并暂停",
+        "gain": 1.0,
+        "mirror_audio": false
+      }
+    },
+    {
+      "id": "s05_narrator_aside",
+      "description": "Play a quiet narrator aside during the search",
+      "trigger": {
+        "type": "on_event",
+        "event": "turn.start",
+        "delay_ms": 1800
+      },
+      "action": {
+        "type": "background_chatter_overlay",
+        "wav": "s05_02_narrator_aside.wav",
+        "transcript": "大家看它正在仔细找黄色五角星画面",
+        "gain": 0.25,
+        "mirror_audio": false
+      }
+    },
+    {
+      "id": "s05_verify_final",
+      "description": "Capture the UI after the player settles",
+      "trigger": {
+        "type": "after_turn_end_quiet",
+        "quiet_ms": 900
+      },
+      "action": {
+        "type": "ui_snapshot"
+      }
+    }
+  ],
+  "assertions": {
+    "min_completed_turns": 1,
+    "required_any_tools": ["click", "hold", "press"],
+    "final_ui_state": {
+      "phase": "listening"
+    }
+  }
+}
