@@ -591,23 +591,32 @@ final class InkCanvasAndComposerFixesTests: XCTestCase {
         XCTAssertEqual(pen2Up.ink?.gesture, .up)
         XCTAssertEqual(pen2Up.ink?.points, [SkydiveAppEvent.Point(x: 800, y: 250)])
 
-        // 2. Invalid tokens, multiple points, negative/zero size, attributes after points, duplicate attributes, and eraser color must fail.
+        // 2. Structural mistakes stay invalidUpSyntax. An unrecognized non-point token is unexpectedInkColor.
         for badLine in [
             "ink pen up 300,200 400,200",
             "ink pen up blue 5 300,200 400,200",
-            "ink pen up notacolor 800,250",
             "ink pen up blue -5 800,250",
             "ink pen up blue 0 800,250",
             "ink pen up 800,250 blue",
             "ink pen up blue red 800,250",
-            "ink pen up 5 6 800,250",
-            "ink eraser up red 800,250"
+            "ink pen up 5 6 800,250"
         ] {
             XCTAssertThrowsError(
                 try DesktopCommandSyntax.parseCommandLine(badLine, pictureBounds: pictureBounds),
                 "Expected invalidUpSyntax for '\(badLine)'"
             ) { error in
                 XCTAssertEqual(error as? DesktopControlError, .invalidUpSyntax)
+            }
+        }
+        for badLine in [
+            "ink pen up notacolor 800,250",
+            "ink eraser up red 800,250"
+        ] {
+            XCTAssertThrowsError(
+                try DesktopCommandSyntax.parseCommandLine(badLine, pictureBounds: pictureBounds),
+                "Expected unexpectedInkColor for '\(badLine)'"
+            ) { error in
+                XCTAssertEqual(error as? DesktopControlError, .unexpectedInkColor)
             }
         }
 
