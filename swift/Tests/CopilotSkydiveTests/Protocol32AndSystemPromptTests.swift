@@ -434,6 +434,55 @@ final class Protocol32AndSystemPromptTests: XCTestCase {
         }
     }
 
+    func testTier1TransitionsEndTheBatchWithoutEndingTheTask() throws {
+        for format in [SkydiveSystemPrompt.CommandFormat.reply, .appAction] {
+            let prompt = SkydiveSystemPrompt.buildSessionPrompt(config: .init(commandFormat: format))
+            let start = try XCTUnwrap(prompt.range(of: "## Examples\n"))
+            let guidance = prompt[..<start.lowerBound]
+            XCTAssertTrue(guidance.contains("waiting does not verify success"))
+            XCTAssertTrue(guidance.contains("try another appropriate route"))
+            XCTAssertTrue(guidance.contains("clears a non-empty query; a second closes Spotlight"))
+            switch format {
+            case .reply:
+                XCTAssertTrue(guidance.contains("NEVER pair trailing `sleep` with `stop`"))
+                XCTAssertTrue(guidance.contains("`sleep 800`"))
+                XCTAssertTrue(guidance.contains("one `press esc`"))
+                XCTAssertTrue(guidance.contains("use `hotkey spotlight` (opens or clears)"))
+            case .appAction:
+                XCTAssertTrue(guidance.contains(#"omit `{"command":"stop"}` until you see the result"#))
+                XCTAssertTrue(guidance.contains(#"`{"command":"sleep","milliseconds":800}`"#))
+                XCTAssertTrue(guidance.contains(#"`{"command":"press","key":"esc"}`"#))
+                XCTAssertTrue(guidance.contains(#"`{"command":"hotkey","name":"spotlight"}`"#))
+                for lineCommand in ["`sleep 800`", "`press esc`", "`hotkey spotlight`"] {
+                    XCTAssertFalse(guidance.contains(lineCommand))
+                }
+            }
+
+            let end = try XCTUnwrap(prompt.range(of: "\n\n## Cursor motion"))
+            let examples = String(prompt[start.upperBound..<end.lowerBound]).components(separatedBy: "\n\n")
+            if format == .appAction {
+                let batches = try examples.map { example in
+                    try example.split(separator: "\n").dropFirst().map { line in
+                        try DesktopCommandSyntax.parseAppActionJSON(Data(line.utf8), pictureBounds: defaultBounds)
+                    }
+                }
+                let transitions = batches.filter { $0.last?.kind == .sleep && $0.last?.durationMs == 800 }
+                XCTAssertEqual(transitions.compactMap { $0.dropLast().last?.kind }, [.press, .click, .text])
+                XCTAssertTrue(transitions.allSatisfy { !$0.contains(where: { $0.kind == .stop }) })
+                XCTAssertTrue(batches.contains { $0.map(\.kind) == [.press, .stop] })
+                continue
+            }
+            for transition in ["press enter", "click", "text SearchTerm"] {
+                XCTAssertTrue(
+                    examples.contains { $0.hasSuffix("\n\(transition)\nsleep 800") },
+                    "Missing open-ended \(transition) example for \(format.rawValue)"
+                )
+            }
+            XCTAssertFalse(examples.contains { $0.contains("\nsleep 800\nstop") })
+            XCTAssertTrue(examples.contains { $0.hasSuffix("\npress up\nstop") })
+        }
+    }
+
     // MARK: - 5. Tier 2 `SkydiveSystemPrompt.buildTurnHeader`
 
     func testTier2TurnHeaderFormattingAllFieldsAndEmptyHeldState() {
@@ -1279,7 +1328,11 @@ final class Protocol32AndSystemPromptTests: XCTestCase {
             )
             XCTAssertTrue(prompt.contains("Never claim a send, submit, or save action succeeded unless you actually executed that action"))
             XCTAssertTrue(prompt.contains("sleep MS hard"))
-            XCTAssertTrue(prompt.contains("sleep 1000 hard"))
+            if format == .reply {
+                XCTAssertTrue(prompt.contains("sleep 1000 hard"))
+            } else {
+                XCTAssertTrue(prompt.contains(#"{"command":"sleep","milliseconds":1000,"hard":true}"#))
+            }
         }
     }
 
