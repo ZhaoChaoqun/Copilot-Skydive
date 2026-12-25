@@ -26,7 +26,7 @@
         "gain": 1.0,
         "mirror_audio": false
       },
-      "capture_ui_snapshot": true
+      "snapshot_after_turn_end": true
     },
     {
       "id": "s04_background_chatter",
@@ -84,6 +84,7 @@
     "min_completed_turns": 2,
     "required_tools": ["canvas"],
     "min_canvas_shapes": 3,
+    "canvas_boxes_step": "s04_open_and_draw",
     "final_ui_state": {
       "activeCanvasesCount": 0
     }

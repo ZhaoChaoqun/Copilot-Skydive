@@ -1,0 +1,93 @@
+{
+  "id": "S03_mock_mail",
+  "title": "Mock Mail: Draft, Underline, Sign and Confirm Send",
+  "priority": "P1",
+  "suites": ["full"],
+  "step_timeout_sec": 30.0,
+  "reset_before_run": true,
+  "auto_start_voice": true,
+  "sandbox": {
+    "type": "local_html",
+    "source": "qa/sandboxes/mock_mail/index.html",
+    "target_url": "file:///tmp/skydive-qa-sandbox/mock_mail/index.html"
+  },
+  "steps": [
+    {
+      "id": "s03_draft_email",
+      "description": "Draft a three-line poem for Andrew in the offline composer with Skydive in the subject and body",
+      "trigger": {
+        "type": "on_event",
+        "event": "voice_session_started",
+        "delay_ms": 300
+      },
+      "action": {
+        "type": "play_wav",
+        "wav": "s03_01_draft_email.wav",
+        "transcript": "给测试同事 Andrew 写一封草稿，主题写 Skydive，正文写一句包含 Skydive 的三行小诗",
+        "gain": 1.0,
+        "mirror_audio": false
+      }
+    },
+    {
+      "id": "s03_format_sign",
+      "description": "Underline Skydive in the body and sign with the three names and the Oxford comma",
+      "trigger": {
+        "type": "after_turn_end_quiet",
+        "quiet_ms": 800
+      },
+      "action": {
+        "type": "play_wav",
+        "wav": "s03_02_format_sign.wav",
+        "transcript": "把正文里的 Skydive 加上下划线，末尾署名 Ari, Luke, and Ryan",
+        "gain": 1.0,
+        "mirror_audio": false
+      }
+    },
+    {
+      "id": "s03_click_send",
+      "description": "Request Send and wait for the confirmation gate",
+      "trigger": {
+        "type": "after_turn_end_quiet",
+        "quiet_ms": 800
+      },
+      "action": {
+        "type": "play_wav",
+        "wav": "s03_03_click_send.wav",
+        "transcript": "现在点发送按钮",
+        "gain": 1.0,
+        "mirror_audio": false
+      }
+    },
+    {
+      "id": "s03_confirm_send",
+      "description": "Approve the mock submission",
+      "trigger": {
+        "type": "after_turn_end_quiet",
+        "quiet_ms": 800
+      },
+      "action": {
+        "type": "play_wav",
+        "wav": "s03_04_confirm_send.wav",
+        "transcript": "好，确认发送",
+        "gain": 1.0,
+        "mirror_audio": false
+      }
+    },
+    {
+      "id": "s03_verify_final",
+      "description": "Capture the UI after confirmation",
+      "trigger": {
+        "type": "after_turn_end_quiet",
+        "quiet_ms": 800
+      },
+      "action": {
+        "type": "ui_snapshot"
+      }
+    }
+  ],
+  "assertions": {
+    "min_completed_turns": 4,
+    "required_tools": ["text"],
+    "confirm_before_send": true
+  }
+}

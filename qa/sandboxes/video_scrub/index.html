@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:">
+  <link rel="icon" href="data:,">
+  <title>Chapter Reel — Skydive QA</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; min-height: 100vh; display: grid; place-items: center;
+      font: 16px system-ui, sans-serif; color: #f8fafc; background: #101217;
+    }
+    main { width: min(94vw, 1160px, max(320px, calc((100vh - 232px) * 16 / 9))); margin: 16px auto; }
+    header, .controls { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+    header { margin-bottom: 16px; }
+    h1 { margin: 0; font-size: 22px; font-weight: 650; }
+    header span { font-size: 12px; color: #bbc2cd; letter-spacing: .12em; }
+    canvas { display: block; width: 100%; height: auto; border-radius: 14px; }
+    .controls { margin-top: 18px; }
+    button {
+      background: #fafafa; color: #101217; border: 0; border-radius: 24px;
+      font: inherit; font-weight: 650; min-width: 112px; height: 46px; cursor: pointer;
+    }
+    button:hover { background: #dbeafe; }
+    button:focus-visible, input:focus-visible { outline: 3px solid #93c5fd; outline-offset: 4px; }
+    output { font-variant-numeric: tabular-nums; font-weight: 600; }
+    input {
+      display: block; margin: 6px 0 0; width: 100%; height: 48px;
+      cursor: pointer; accent-color: white; appearance: none; background: transparent;
+      --chapters: linear-gradient(to right, #3583ff 25%, #26b978 25% 50%, #ffe12e 50% 75%, #9955ef 75%);
+    }
+    input::-webkit-slider-runnable-track { background: var(--chapters); height: 14px; border-radius: 8px; }
+    input::-moz-range-track { background: var(--chapters); height: 14px; border-radius: 8px; }
+    input::-webkit-slider-thumb {
+      appearance: none; width: 28px; height: 28px; margin-top: -7px; border-radius: 50%;
+      background: white; border: 3px solid #101217; box-shadow: 0 0 0 2px white;
+    }
+    input::-moz-range-thumb {
+      width: 22px; height: 22px; border-radius: 50%; background: white;
+      border: 3px solid #101217; box-shadow: 0 0 0 2px white;
+    }
+    .ticks {
+      display: flex; justify-content: space-between; font-size: 14px;
+      font-variant-numeric: tabular-nums; color: #c4cad6;
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <header><h1>Chapter Reel</h1><span>OFFLINE PLAYER</span></header>
+    <canvas id="video" width="1280" height="720" role="img" aria-label="CHAPTER 1"></canvas>
+    <div class="controls">
+      <button type="button" id="play-pause">▶ Play</button>
+      <output id="time" for="timeline">00:00.0 / 00:20.0</output>
+    </div>
+    <input id="timeline" type="range" aria-label="Video timeline" min="0" max="20" step="0.1" value="0">
+    <div class="ticks" aria-hidden="true">
+      <span>00:00</span><span>00:05</span><span>00:10</span><span>00:15</span><span>00:20</span>
+    </div>
+  </main>
+  <script>
+    (() => {
+      const canvas = document.getElementById("video");
+      const ctx = canvas.getContext("2d");
+      const timeline = document.getElementById("timeline");
+      const toggle = document.getElementById("play-pause");
+      const time = document.getElementById("time");
+      const duration = Number(timeline.max);
+      const chapters = [
+        ["CHAPTER 1", "#1963df"],
+        ["CHAPTER 2", "#087a4a"],
+        ["TARGET-STAR ★", "#ffe12e"],
+        ["CHAPTER 4", "#7135cb"]
+      ];
+      let position = 0;
+      let playing = false;
+      let origin = 0;
+      let animation = null;
+      const chapterIndex = () => Math.min(chapters.length - 1, Math.floor(position / 5));
+
+      // The frame depends only on media time, never on the number of display refreshes.
+      function render() {
+        const index = chapterIndex();
+        const [label, background] = chapters[index];
+        const star = index === 2;
+        ctx.fillStyle = background;
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.strokeStyle = star ? "#17191f24" : "#ffffff38";
+        ctx.lineWidth = 3;
+        for (let i = 0; i < 5; i++) {
+          const radius = 280 + 40 * i + 40 * Math.sin(position * Math.PI / 2);
+          for (const [x, y] of [[0, 0], [1280, 720]]) {
+            ctx.beginPath();
+            ctx.arc(x, y, radius, 0, Math.PI * 2);
+            ctx.stroke();
+          }
+        }
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillStyle = star ? "#17191f" : "#ffffff";
+        if (star) {
+          ctx.font = "300px system-ui";
+          ctx.fillText("★", 640, 270);
+        }
+        ctx.font = "800 104px system-ui";
+        ctx.fillText(star ? "TARGET-STAR" : label, 640, star ? 530 : 360);
+        canvas.setAttribute("aria-label", label);
+        timeline.value = position;
+        time.value = "00:" + position.toFixed(1).padStart(4, "0") + " / 00:20.0";
+        toggle.textContent = playing ? "⏸ Pause" : "▶ Play";
+      }
+
+      function tick() {
+        position = Math.min(duration, (performance.now() - origin) / 1000);
+        playing = position < duration;
+        render();
+        animation = playing ? requestAnimationFrame(tick) : null;
+      }
+
+      function pause() {
+        playing = false;
+        cancelAnimationFrame(animation);
+        animation = null;
+        render();
+      }
+
+      toggle.addEventListener("click", () => {
+        if (playing) return pause();
+        if (position >= duration) position = 0;
+        origin = performance.now() - position * 1000;
+        tick();
+      });
+      timeline.addEventListener("input", () => {
+        position = timeline.valueAsNumber;
+        pause();
+      });
+      window.addEventListener("keydown", (event) => {
+        if (event.code === "Space" && event.target !== toggle) {
+          event.preventDefault();
+          if (!event.repeat) toggle.click();
+        }
+      });
+
+      const getQAState = () => Object.freeze({
+        duration, current_time: position, chapter: chapterIndex() + 1,
+        paused: !playing, target_star: chapterIndex() === 2
+      });
+      window.getQAState = getQAState;
+      Object.defineProperty(window, "__QA_VIDEO_SCRUB_STATE__", { get: getQAState });
+      render();
+    })();
+  </script>
+</body>
+</html>

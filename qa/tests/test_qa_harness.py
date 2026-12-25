@@ -3,11 +3,14 @@
 
 from __future__ import annotations
 
+import io
 import json
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from unittest.mock import patch
 
 from qa.l1_auditor import (
     L1Auditor,
@@ -551,6 +554,193 @@ class TestQARunnerTriggers(unittest.TestCase):
         )
         rc = runner_main(["--dry-run", "--suite", "smoke", "--scenarios-dir", str(scenarios_dir)])
         self.assertEqual(rc, 0)
+
+    def test_full_plan_includes_all_eight_without_staging_or_opening(self) -> None:
+        out = io.StringIO()
+        with patch("qa.qa_runner.stage_sandbox") as stage, patch.object(QAControlClient, "ping") as ping:
+            with redirect_stdout(out):
+                rc = runner_main(["--dry-run", "--suite", "full", "--open-sandbox", "--cleanup-sandbox", "--mirror-audio"])
+            self.assertEqual(rc, 0)
+            stage.assert_not_called()
+            ping.assert_not_called()
+        plan = json.loads(out.getvalue())
+        self.assertEqual(plan["scenario_count"], 8)
+        self.assertTrue(plan["mirror_audio"])
+        self.assertEqual([s["id"] for s in plan["scenarios"]], [
+            "S01_ink", "S02_2048", "S03_mock_mail", "S04_canvas",
+            "S05_video_scrub", "S06_flower_circle", "S07_textedit", "S08_resilience",
+        ])
+        full_only = [s for s in plan["scenarios"] if s["priority"] == "P1"]
+        self.assertEqual([(s["sandbox"], s["steps"]) for s in full_only],
+                         [("local_html", 5), ("local_html", 3), ("local_textedit", 3)])
+
+    def test_mirror_audio_overrides_both_cue_types_and_records_effective_setting(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            spec = {"id": "S_record", "steps": [
+                {"id": "voice", "action": {"type": "play_wav", "wav": "a.wav", "mirror_audio": False}},
+                {"id": "aside", "action": {"type": "background_chatter_overlay", "wav": "b.wav", "gain": 0.25}},
+                {"id": "explicit", "action": {"type": "play_wav", "wav": "c.wav", "mirror_audio": True}},
+            ]}
+            scenario = root / "record.json"
+            scenario.write_text(json.dumps(spec), encoding="utf-8")
+            for flags, expected in [([], [False, False, True]), (["--mirror-audio"], [True] * 3)]:
+                client = FakeControlClient()
+                with patch("qa.qa_runner.QAControlClient", return_value=client):
+                    result = runner_main(["--scenario", str(scenario), "--qa-control-socket", "fake",
+                                          "--output-dir", tmp, "--telemetry-file", str(root / "log"), *flags])
+                self.assertEqual(result, 0)
+                played = [cmd for cmd in client.commands if cmd["cmd"] == "play_wav"]
+                self.assertEqual([cmd["mirror_audio"] for cmd in played], expected)
+                self.assertEqual([cmd["gain"] for cmd in played], [1, 0.25, 1])
+                log = json.loads((root / "S_record/qa_audio_cue_log.json").read_text())
+                self.assertEqual([c["mirror_audio"] for c in log["cues"]], expected)
+
+    def test_staging_is_after_sandbox_preflight_before_voice_and_cleanup_is_optional(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            notes = root / "docs/notes.txt"
+            spec = {
+                "id": "notes",
+                "sandbox": {"type": "local_textedit", "source": "qa/sandboxes/textedit/notes.txt"},
+                "steps": [{"id": "sample", "action": {"type": "ui_snapshot"}}],
+            }
+            for allowed in (False, True):
+                client = FakeControlClient(sandbox_mode=allowed)
+                orch = ScenarioOrchestrator(
+                    client=client, tailer=TelemetryTailer(root / "log"), sandbox_root=root,
+                    open_sandbox=True, cleanup_sandbox=True, final_drain_max_ms=0,
+                )
+
+                def opened(*args, **kwargs):
+                    self.assertTrue(notes.is_file())
+                    self.assertEqual([c["cmd"] for c in client.commands], ["ping", "reset_session"])
+
+                with patch("qa.sandbox.subprocess.run", side_effect=opened) as opener:
+                    result = orch.run_scenario(spec)
+                    self.assertEqual(result["infra_blocked"], not allowed)
+                    self.assertEqual(opener.call_count, int(allowed))
+                self.assertFalse(notes.exists())
+                self.assertEqual(any(c["cmd"] == "start_voice" for c in client.commands), allowed)
+
+    def test_opener_failure_does_not_start_voice_or_leave_staged_notes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            client = FakeControlClient()
+            orch = ScenarioOrchestrator(client=client, tailer=TelemetryTailer(root / "events"),
+                                        sandbox_root=root, open_sandbox=True, cleanup_sandbox=True,
+                                        final_drain_max_ms=0)
+            with patch("qa.sandbox.subprocess.run", side_effect=OSError("no opener")):
+                result = orch.run_scenario({"id": "notes", "steps": [], "sandbox": {
+                    "type": "local_textedit", "source": "qa/sandboxes/textedit/notes.txt"}})
+            self.assertTrue(result["infra_blocked"])
+            self.assertIn("no opener", result["infra_reason"])
+            self.assertNotIn("start_voice", [c["cmd"] for c in client.commands])
+            self.assertFalse((root / "docs/notes.txt").exists())
+
+    def test_snapshot_waits_for_this_actions_completion_without_consuming_next_trigger(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "events.jsonl"
+            _append_event(path, {"name": "turn.start", "turn": 8})
+            scheduled = [
+                (0.05, {"name": "turn.end", "turn": 8, "status": "completed"}),
+                (0.10, {"name": "turn.start", "turn": 9}),
+                (0.15, {"name": "turn.end", "turn": 9, "status": "interrupted", "interrupted": True}),
+                (0.20, {"name": "turn.start", "turn": 10}),
+                (0.30, {"name": "turn.end", "turn": 10, "status": "completed"}),
+            ]
+            clock = FakeClock([(at, lambda ev=ev: _append_event(path, ev)) for at, ev in scheduled])
+            client = FakeControlClient()
+            with patch.object(client, "ui_snapshot", side_effect=lambda: {"ok": True, "time": clock()}):
+                orch = ScenarioOrchestrator(client=client, tailer=TelemetryTailer(path), clock=clock,
+                                            sleep_fn=clock.sleep, final_drain_max_ms=0)
+                result = orch.run_scenario({"id": "deferred", "step_timeout_sec": 1, "steps": [
+                    {"id": "draw", "action": {"type": "play_wav", "wav": "draw.wav"},
+                     "snapshot_after_turn_end": True},
+                    {"id": "verify", "trigger": {"type": "after_turn_end_quiet", "quiet_ms": 200},
+                     "action": {"type": "ui_snapshot"}},
+                ]})
+            self.assertEqual(result["exit_code"], 0)
+            first, second = orch.ui_snapshots[:2]
+            self.assertEqual((first["step_id"], first["observed_turn"]), ("draw", 10))
+            self.assertGreaterEqual(first["time"], 0.30)
+            self.assertGreaterEqual(second["time"] - first["time"], 0.2 - 1e-6)
+
+    def test_narrator_after_completed_search_is_not_counted_as_overlap(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "events.jsonl"
+            clock = FakeClock([
+                (0.05, lambda: _append_event(path, {"name": "turn.start", "turn": 7, "mono_ns": 100})),
+                (0.10, lambda: _append_event(path, {"name": "turn.end", "turn": 7, "mono_ns": 200,
+                                                   "status": "completed"})),
+            ])
+            orch = ScenarioOrchestrator(client=FakeControlClient(), tailer=TelemetryTailer(path),
+                                        clock=clock, sleep_fn=clock.sleep, final_drain_max_ms=0)
+            result = orch.run_scenario({"id": "aside", "steps": [{
+                "id": "narrator", "trigger": {"type": "on_event", "event": "turn.start", "delay_ms": 1800},
+                "action": {"type": "background_chatter_overlay", "wav": "aside.wav"},
+            }]})
+            self.assertEqual(result["steps"][0]["trigger_status"], "INVALID_TRIGGER")
+            self.assertEqual(result["steps"][0]["barge_in_target_turn"], 7)
+
+    def test_post_turn_snapshot_failure_preserves_bundle(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "events.jsonl"
+            clock = FakeClock([
+                (0.05, lambda: _append_event(path, {"name": "turn.start", "turn": 1})),
+                (0.10, lambda: _append_event(path, {"name": "turn.end", "turn": 1, "status": "completed"})),
+            ])
+            client = FakeControlClient(snapshots=[{"ok": False, "error": "snapshot_encode_failed"}])
+            out = Path(tmp) / "result"
+            orch = ScenarioOrchestrator(client=client, tailer=TelemetryTailer(path), output_dir=out,
+                                        clock=clock, sleep_fn=clock.sleep, final_drain_max_ms=0)
+            result = orch.run_scenario({"id": "draw", "steps": [{
+                "id": "draw", "action": {"type": "play_wav", "wav": "draw.wav"},
+                "snapshot_after_turn_end": True,
+            }]})
+            self.assertTrue(result["infra_blocked"])
+            self.assertEqual(result["exit_code"], 3)
+            self.assertIn("snapshot_encode_failed", result["infra_reason"])
+            self.assertEqual(client.commands[-1]["cmd"], "stop_all")
+            self.assertTrue((out / "qa_audio_cue_log.json").is_file())
+
+    def test_barge_in_rebinds_only_unacted_coalesced_voice_fragments(self) -> None:
+        # Real speed-up cue: turn 10 was split by VAD, then coalesced into 11.
+        for end, prior_tool, marker, expected in [
+            ("interrupted", {"tool": "sleep"}, True, "TRIGGERED"),
+            ("interrupted", {"tool": "press", "ok": False}, True, "TRIGGERED"),
+            ("interrupted", {"tool": "click"}, True, "INVALID_TRIGGER"),
+            ("completed", {"tool": "sleep"}, True, "INVALID_TRIGGER"),
+            ("interrupted", {"tool": "sleep"}, False, "INVALID_TRIGGER"),
+        ]:
+            with self.subTest(end=end, prior_tool=prior_tool, marker=marker), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "events.jsonl"
+                events = [
+                    {"name": "turn.start", "turn": 10},
+                    {"name": "tool.call", "turn": 10, **prior_tool},
+                    {"name": "turn.end", "turn": 10, "status": end, "interrupted": end == "interrupted"},
+                    {"name": "responses.aborted_turn_rollback", "turn": 10},
+                ]
+                if marker:
+                    events.append({"name": "voice.unacted_coalesced", "turn": 10, "fragment_count": 1})
+                events += [
+                    {"name": "turn.start", "turn": 11, "source": "voice"},
+                    {"name": "tool.call", "turn": 11, "tool": "press", "step": 1},
+                    {"name": "tool.call", "turn": 11, "tool": "press", "step": 2},
+                ]
+                clock = FakeClock([(i * 0.03, lambda ev=ev: _append_event(path, ev))
+                                   for i, ev in enumerate(events, start=1)])
+                orch = ScenarioOrchestrator(client=FakeControlClient(), tailer=TelemetryTailer(path),
+                                            clock=clock, sleep_fn=clock.sleep)
+                status, _, ev = orch.wait_for_trigger(step_id="interrupt", trigger={
+                    "type": "barge_in_after", "wait_for_new_turn": True,
+                    "event": "tool.call", "occurrence": 2,
+                }, timeout_sec=1)
+                self.assertEqual(status, expected)
+                if status == "TRIGGERED":
+                    self.assertEqual((ev["_barge_in_target_turn"], ev["step"]), (11, 2))
+                else:
+                    self.assertEqual(ev["turn"], 10)
 
 
 class TestL1Auditor(unittest.TestCase):

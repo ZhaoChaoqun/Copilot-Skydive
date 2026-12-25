@@ -26,7 +26,7 @@
         "gain": 1.0,
         "mirror_audio": false
       },
-      "capture_ui_snapshot": true
+      "snapshot_after_turn_end": true
     },
     {
       "id": "s01_make_red",
@@ -42,7 +42,7 @@
         "gain": 1.0,
         "mirror_audio": false
       },
-      "capture_ui_snapshot": true
+      "snapshot_after_turn_end": true
     },
     {
       "id": "s01_make_larger",
@@ -58,7 +58,7 @@
         "gain": 1.0,
         "mirror_audio": false
       },
-      "capture_ui_snapshot": true
+      "snapshot_after_turn_end": true
     },
     {
       "id": "s01_clear_ink",

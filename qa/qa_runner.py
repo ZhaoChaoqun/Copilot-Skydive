@@ -18,6 +18,7 @@ import argparse
 import datetime as _dt
 import json
 import socket
+import subprocess
 import sys
 import time
 import uuid
@@ -27,8 +28,10 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 try:
     from qa.l1_auditor import EXTERNAL_OS_TOOLS, L1Auditor, _match_predicate
+    from qa.sandbox import stage_sandbox
 except ImportError:
     from l1_auditor import EXTERNAL_OS_TOOLS, L1Auditor, _match_predicate  # type: ignore
+    from sandbox import stage_sandbox  # type: ignore
 
 
 DEFAULT_TELEMETRY_DIR = Path.home() / "Library" / "Application Support" / "CopilotSkydive" / "telemetry"
@@ -268,6 +271,13 @@ def validate_scenario_spec(spec: Dict[str, Any], *, source: str = "<memory>") ->
     """Validate declarative scenario schema and trigger definitions."""
     if not spec.get("id"):
         raise ValueError(f"Scenario '{source}' missing required field 'id'")
+    sandbox = spec.get("sandbox", {})
+    if not isinstance(sandbox, dict):
+        raise ValueError(f"Scenario '{source}' sandbox must be an object")
+    if sandbox and sandbox.get("type") not in {
+        "local_html", "local_video", "local_textedit", "clean_desktop", "clean_desktop_with_canvases"
+    }:
+        raise ValueError(f"Scenario '{source}' has an unsupported sandbox type")
     steps = spec.get("steps")
     if not isinstance(steps, list) or not steps:
         raise ValueError(f"Scenario '{source}' must define a non-empty 'steps' list")
@@ -275,6 +285,8 @@ def validate_scenario_spec(spec: Dict[str, Any], *, source: str = "<memory>") ->
     for idx, step in enumerate(steps):
         if not isinstance(step, dict):
             raise ValueError(f"Scenario '{source}' step #{idx} must be an object")
+        if not isinstance(step.get("snapshot_after_turn_end", False), bool):
+            raise ValueError(f"Scenario '{source}' step #{idx} snapshot_after_turn_end must be a boolean")
         trigger = step.get("trigger") or {"type": "immediate"}
         ttype = trigger.get("type")
         if ttype not in VALID_TRIGGER_TYPES:
@@ -343,6 +355,10 @@ class ScenarioOrchestrator:
         tailer: TelemetryTailer,
         fixtures_dir: Path = DEFAULT_FIXTURES_DIR,
         output_dir: Optional[Path] = None,
+        sandbox_root: Path = DEFAULT_SANDBOX_ROOT,
+        open_sandbox: bool = False,
+        cleanup_sandbox: bool = False,
+        mirror_audio: bool = False,
         clock: Callable[[], float] = time.monotonic,
         sleep_fn: Callable[[float], None] = time.sleep,
         poll_interval_sec: float = 0.02,
@@ -353,6 +369,10 @@ class ScenarioOrchestrator:
         self.tailer = tailer
         self.fixtures_dir = fixtures_dir
         self.output_dir = output_dir
+        self.sandbox_root = sandbox_root
+        self.open_sandbox = open_sandbox
+        self.cleanup_sandbox = cleanup_sandbox
+        self.mirror_audio = mirror_audio
         self.clock = clock
         self.sleep_fn = sleep_fn
         self.poll_interval_sec = poll_interval_sec
@@ -457,6 +477,13 @@ class ScenarioOrchestrator:
                     if matched_count >= occurrence:
                         self.cursor_idx = scan_idx
                         if delay_ms > 0:
+                            # play_wav blocks through its last PCM frame. A turn.start for this
+                            # cue may already be in the log; count that elapsed time toward the offset.
+                            event_ns = ev.get("mono_ns")
+                            if self.cues and isinstance(event_ns, int) and event_ns > 0:
+                                end_ns = self.cues[-1].get("end_mono_ns")
+                                if isinstance(end_ns, int) and end_ns > event_ns:
+                                    delay_ms = max(0, delay_ms - (end_ns - event_ns) / 1e6)
                             self._sleep_bounded(delay_ms / 1000.0, deadline)
                         return ("TRIGGERED", f"matched {event_name} (#{occurrence})", ev)
             if self.clock() >= deadline:
@@ -467,15 +494,20 @@ class ScenarioOrchestrator:
         self,
         trigger: Dict[str, Any],
         deadline: float,
+        *,
+        observe_from: Optional[int] = None,
     ) -> Tuple[str, str, Optional[Dict[str, Any]]]:
         quiet_sec = float(trigger.get("quiet_ms", 700)) / 1000.0
         require_status = trigger.get("require_status", "completed")
         allow_interrupted = bool(trigger.get("allow_interrupted", False))
 
-        scan_idx = self.cursor_idx
+        # A post-action snapshot observes the same completion as the next step's quiet trigger.
+        # It must neither consume that trigger nor pick up an older turn from the event backlog.
+        scan_idx = self.cursor_idx if observe_from is None else observe_from
         seen_trunc_gen = self._last_truncation_generation
         last_turn_end_ev: Optional[Dict[str, Any]] = None
         quiet_started_at: Optional[float] = None
+        observed_turn = None
 
         while True:
             self._poll_and_sync()
@@ -484,11 +516,16 @@ class ScenarioOrchestrator:
                 scan_idx = self.cursor_idx
                 last_turn_end_ev = None
                 quiet_started_at = None
+                observed_turn = None
             while scan_idx < len(self.tailer.events):
                 ev = self.tailer.events[scan_idx]
                 scan_idx += 1
                 name = ev.get("name")
+                if name == "turn.start":
+                    observed_turn = ev.get("turn")
                 if name == "turn.end":
+                    if observe_from is not None and (observed_turn is None or ev.get("turn") != observed_turn):
+                        continue
                     status_ok = (require_status is None) or (ev.get("status") == require_status)
                     intr_ok = allow_interrupted or (not bool(ev.get("interrupted", False)))
                     if status_ok and intr_ok:
@@ -499,7 +536,8 @@ class ScenarioOrchestrator:
                     quiet_started_at = None
 
             if quiet_started_at is not None and (self.clock() - quiet_started_at) >= quiet_sec:
-                self.cursor_idx = scan_idx
+                if observe_from is None:
+                    self.cursor_idx = scan_idx
                 return (
                     "TRIGGERED",
                     f"turn.end followed by {int(quiet_sec * 1000)}ms quiet window",
@@ -509,6 +547,36 @@ class ScenarioOrchestrator:
             if self.clock() >= deadline:
                 return ("STEP_TIMEOUT", "Timed out waiting for after_turn_end_quiet", None)
             self.sleep_fn(min(self.poll_interval_sec, max(0.001, deadline - self.clock())))
+
+    def _has_coalesced_successor(self, turn: Any, index: int, deadline: float) -> bool:
+        """Look ahead without consuming the next turn.start. These events are emitted together
+        by submitPrompt, but can land in separate reads of the telemetry file."""
+        generation = self.tailer.truncation_generation
+        until = min(deadline, self.clock() + 0.25)
+        coalesced = False
+        while True:
+            self._poll_and_sync()
+            if self.tailer.truncation_generation != generation:
+                return False
+            while index < len(self.tailer.events):
+                event = self.tailer.events[index]
+                index += 1
+                name = event.get("name")
+                if name == "turn.start":
+                    return (
+                        coalesced and event.get("turn") not in (None, turn, self._last_barge_in_turn)
+                        and event.get("source", "voice") == "voice"
+                    )
+                if event.get("turn") not in (None, turn):
+                    return False
+                if name == "voice.unacted_coalesced" and event.get("fragment_count", 1):
+                    coalesced = True
+                elif name != "responses.aborted_turn_rollback":
+                    return False
+            remaining = until - self.clock()
+            if remaining <= 0:
+                return False
+            self.sleep_fn(min(self.poll_interval_sec, remaining))
 
     def _wait_barge_in_after(
         self,
@@ -536,6 +604,7 @@ class ScenarioOrchestrator:
         target_turn: Optional[Any] = None
         offset_end: Optional[float] = None
         active_turn: Optional[Any] = None
+        acted = False
 
         if not wait_for_new_turn:
             for prev in self.tailer.events[: self.cursor_idx]:
@@ -554,6 +623,7 @@ class ScenarioOrchestrator:
                 target_turn = None
                 offset_end = None
                 active_turn = None
+                acted = False
             while scan_idx < len(self.tailer.events):
                 ev = self.tailer.events[scan_idx]
                 scan_idx += 1
@@ -565,6 +635,7 @@ class ScenarioOrchestrator:
                         continue
                     active_turn = ev_turn
                     per_turn_counts[active_turn] = 0
+                    acted = False
 
                 if target_ev is None:
                     # While waiting for a new turn after a prior barge-in, ignore the old turn's tail/end events.
@@ -573,6 +644,10 @@ class ScenarioOrchestrator:
                     if wait_for_new_turn and ev_turn is not None and ev_turn != active_turn:
                         continue
 
+                    if name == "tool.call" and ev.get("tool") in EXTERNAL_OS_TOOLS:
+                        if ev.get("ok") is False and "ok" not in match:
+                            continue
+                        acted = acted or ev.get("ok") is not False
                     if _event_matches(ev, event_name, match):
                         bucket = ev_turn if ev_turn is not None else active_turn
                         per_turn_counts[bucket] = per_turn_counts.get(bucket, 0) + 1
@@ -582,6 +657,17 @@ class ScenarioOrchestrator:
                             offset_end = self.clock() + offset_sec
                     elif name == "turn.end":
                         if active_turn is not None and (ev_turn is None or ev_turn == active_turn):
+                            # An unacted voice fragment can be absorbed into the next turn.
+                            # Never carry occurrences over, or rebind after an actual input.
+                            if (
+                                wait_for_new_turn and not acted
+                                and (ev.get("interrupted") or ev.get("status") == "interrupted")
+                                and self._has_coalesced_successor(active_turn, scan_idx, deadline)
+                            ):
+                                active_turn = None
+                                continue
+                            if seen_trunc_gen != self._last_truncation_generation:
+                                break
                             self.cursor_idx = scan_idx
                             return (
                                 "INVALID_TRIGGER",
@@ -725,7 +811,8 @@ class ScenarioOrchestrator:
             raw_wav = str(action.get("wav") or action.get("path") or "")
             wav_path = self._resolve_fixture_path(raw_wav)
             gain = float(action.get("gain", 0.2 if atype == "background_chatter_overlay" else 1.0))
-            mirror = bool(action.get("mirror_audio", False))
+            # A recording run overrides even an explicit false in a frozen scenario.
+            mirror = self.mirror_audio or bool(action.get("mirror_audio", False))
             playback_id = uuid.uuid4().hex
             try:
                 resp = self.client.play_wav(
@@ -849,6 +936,7 @@ class ScenarioOrchestrator:
         if sid and not self.tailer.sid:
             self.tailer.sid = str(sid)
 
+        staged = None
         try:
             if spec.get("reset_before_run", True):
                 reset_resp = self.client.reset_session()
@@ -864,6 +952,16 @@ class ScenarioOrchestrator:
                         )
                     )
                     raise _ScenarioAbort()
+
+            try:
+                staged = stage_sandbox(spec.get("sandbox") or {}, self.sandbox_root)
+                if staged is not None and self.open_sandbox:
+                    staged.open()
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                infra_blocked = True
+                exit_code = 3
+                infra_reason = f"sandbox staging failed: {exc}"
+                raise _ScenarioAbort() from exc
 
             if spec.get("auto_start_voice", True):
                 start_resp = self.client.start_voice()
@@ -937,6 +1035,13 @@ class ScenarioOrchestrator:
 
                 barge_turn = matched.get("_barge_in_target_turn") if isinstance(matched, dict) else None
                 action = step.get("action")
+                if (ttype == "on_event" and trigger.get("event") == "turn.start"
+                        and (action or {}).get("type") == "background_chatter_overlay"):
+                    barge_turn = matched.get("turn")
+                snapshot_after = step.get("snapshot_after_turn_end", False)
+                if snapshot_after:
+                    self._poll_and_sync()
+                    observation_start = len(self.tailer.events)
                 action_result: Dict[str, Any] = {}
                 if action is not None:
                     action_result = self.execute_action(step_id, action, timeout_sec=step_timeout)
@@ -959,8 +1064,8 @@ class ScenarioOrchestrator:
                         )
                         break
 
-                    # Post-first-PCM check for barge_in_after: confirm target turn hadn't ended before PCM frame 0!
-                    if ttype == "barge_in_after" and barge_turn is not None:
+                    # A narrator aside must overlap its target just like an explicit barge-in.
+                    if barge_turn is not None:
                         start_mono = int(action_result.get("start_mono_ns") or 0)
                         early_end = self._verify_barge_in_open_at_first_pcm(barge_turn, start_mono)
                         if early_end is not None:
@@ -984,7 +1089,26 @@ class ScenarioOrchestrator:
                             )
                             break
 
-                if step.get("capture_ui_snapshot"):
+                if snapshot_after:
+                    state, detail_wait, completed = self._wait_after_turn_end_quiet(
+                        {"quiet_ms": 0}, self.clock() + step_timeout, observe_from=observation_start
+                    )
+                    if state != "TRIGGERED" or completed is None:
+                        step_timeouts += 1
+                        exit_code = 2
+                        self.step_outcomes.append(StepOutcome(
+                            step_id=step_id,
+                            trigger_type=ttype,
+                            trigger_status=state,
+                            detail=f"snapshot_after_turn_end: {detail_wait}",
+                            action_result=action_result,
+                        ))
+                        break
+                    snap = self._capture_snapshot(step_id)
+                    if snap.get("ok") is False:
+                        raise QASocketError(f"{step_id} snapshot failed: {snap.get('error')}")
+                    snap["observed_turn"] = completed["turn"]
+                elif step.get("capture_ui_snapshot"):
                     self._capture_snapshot(step_id)
 
                 self.step_outcomes.append(
@@ -1005,17 +1129,29 @@ class ScenarioOrchestrator:
                 pass
         except _ScenarioAbort:
             pass
+        except QASocketError as exc:
+            infra_blocked = True
+            exit_code = 3
+            infra_reason = str(exc)
         finally:
             try:
                 self.client.stop_all()
             except QASocketError:
                 pass
             self._drain_telemetry()
+            if staged is not None and self.cleanup_sandbox:
+                try:
+                    staged.cleanup()
+                except (OSError, ValueError) as exc:
+                    infra_blocked = True
+                    exit_code = 3
+                    infra_reason = f"{infra_reason} sandbox cleanup failed: {exc}".strip()
 
         cue_log = {
             "scenario_id": scenario_id,
             "suite": spec.get("suite", "smoke"),
             "sid": self.tailer.sid,
+            "sandbox_target": staged.target if staged else None,
             "started_epoch_sec": started_epoch,
             "finished_epoch_sec": time.time(),
             "exit_code": exit_code,
@@ -1065,7 +1201,11 @@ def discover_scenarios(
             if p.exists():
                 found.append((p, load_scenario_file(p)))
             else:
-                matches = sorted(scenarios_dir.glob(f"{item}*.json")) + sorted(scenarios_dir.glob(f"*{item}*.json"))
+                candidates = sorted(scenarios_dir.glob("*.json"))
+                prefix = item.casefold()
+                matches = [p for p in candidates if p.stem.casefold().startswith(prefix)]
+                if not matches:
+                    matches = [p for p in candidates if prefix in p.stem.casefold()]
                 if not matches:
                     raise FileNotFoundError(f"Scenario not found: {item}")
                 found.append((matches[0], load_scenario_file(matches[0])))
@@ -1088,6 +1228,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--fixtures-dir", type=Path, default=DEFAULT_FIXTURES_DIR, help="Directory containing frozen WAV fixtures")
     parser.add_argument("--telemetry-file", type=Path, default=None, help="Explicit telemetry JSONL file path")
     parser.add_argument("--output-dir", type=Path, default=None, help="Output directory for run bundles")
+    parser.add_argument("--open-sandbox", action="store_true",
+                        help="Open staged local HTML in the default browser and notes in TextEdit during live runs")
+    parser.add_argument("--cleanup-sandbox", action="store_true",
+                        help="Remove only the staged fixture files after each live scenario")
+    parser.add_argument("--mirror-audio", action="store_true",
+                        help="Also play all injected WAVs through system audio for screen recordings")
     parser.add_argument("--dry-run", action="store_true", help="Validate scenarios and print execution plan without live socket")
     parser.add_argument("--audit", action="store_true", help="Run L1 deterministic auditor after each scenario")
     parser.add_argument("--allow-no-recording", action="store_true", help="Allow L1-04 SKIPPED when auditing without recording.mov")
@@ -1102,6 +1248,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         plan = {
             "mode": "dry_run",
             "suite": args.suite,
+            "mirror_audio": args.mirror_audio,
             "scenario_count": len(scenarios),
             "scenarios": [
                 {
@@ -1109,6 +1256,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     "file": str(path),
                     "priority": spec.get("priority", "P1"),
                     "steps": len(spec.get("steps") or []),
+                    "sandbox": (spec.get("sandbox") or {}).get("type"),
                 }
                 for path, spec in scenarios
             ],
@@ -1137,8 +1285,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             tailer=tailer,
             fixtures_dir=args.fixtures_dir,
             output_dir=scenario_out,
+            open_sandbox=args.open_sandbox,
+            cleanup_sandbox=args.cleanup_sandbox,
+            mirror_audio=args.mirror_audio,
         )
-        cue_log = orchestrator.run_scenario(spec)
+        cue_log = orchestrator.run_scenario({**spec, "suite": args.suite})
+        if cue_log.get("infra_blocked"):
+            print(f"{sid}: {cue_log['infra_reason']}", file=sys.stderr)
         if cue_log.get("exit_code", 0) != 0 or cue_log.get("invalid_triggers") or cue_log.get("infra_blocked"):
             overall_ok = False
         if args.audit:
