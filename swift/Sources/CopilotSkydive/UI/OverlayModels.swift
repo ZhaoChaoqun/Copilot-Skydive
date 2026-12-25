@@ -466,73 +466,16 @@ public struct DrawnShapeColor: Equatable, Codable, Sendable {
     }
 
     public static func parse(_ raw: String?) -> DrawnShapeColor {
-        guard let raw else { return .defaultCyan }
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return .defaultCyan }
-        let lower = trimmed.lowercased()
-
-        if lower.hasPrefix("#"), let hex = parseHex(lower) {
-            return hex
-        }
-
-        switch lower {
-        case "red", "crimson", "scarlet", "红", "红色":
-            return DrawnShapeColor(name: "red", red: 1.0, green: 0.23, blue: 0.19)
-        case "blue", "cobalt", "蓝", "蓝色":
-            return DrawnShapeColor(name: "blue", red: 0.18, green: 0.56, blue: 1.0)
-        case "cyan", "aqua", "teal", "青", "青色", "天蓝":
-            return .defaultCyan
-        case "green", "emerald", "lime", "绿", "绿色":
-            return DrawnShapeColor(name: "green", red: 0.20, green: 0.86, blue: 0.45)
-        case "yellow", "gold", "amber", "黄", "黄色":
-            return DrawnShapeColor(name: "yellow", red: 1.0, green: 0.84, blue: 0.08)
-        case "orange", "橙", "橙色", "橘", "橘色":
-            return DrawnShapeColor(name: "orange", red: 1.0, green: 0.58, blue: 0.08)
-        case "purple", "violet", "indigo", "紫", "紫色":
-            return DrawnShapeColor(name: "purple", red: 0.69, green: 0.38, blue: 1.0)
-        case "pink", "rose", "粉", "粉色", "粉红":
-            return DrawnShapeColor(name: "pink", red: 1.0, green: 0.52, blue: 0.72)
-        case "magenta", "fuchsia", "洋红", "品红":
-            return DrawnShapeColor(name: "magenta", red: 0.90, green: 0.14, blue: 0.56)
-        case "white", "白", "白色":
-            return DrawnShapeColor(name: "white", red: 1.0, green: 1.0, blue: 1.0)
-        case "black", "黑", "黑色":
-            return DrawnShapeColor(name: "black", red: 0.08, green: 0.08, blue: 0.10)
-        case "gray", "grey", "灰", "灰色":
-            return DrawnShapeColor(name: "gray", red: 0.45, green: 0.47, blue: 0.52)
-        case "clear", "transparent":
-            return DrawnShapeColor(name: "clear", red: 0.0, green: 0.0, blue: 0.0, alpha: 0.0)
-        default:
+        guard let raw, let resolved = SkydiveNamedColors.resolve(raw) else {
             return .defaultCyan
         }
-    }
-
-    private static func parseHex(_ lowerHex: String) -> DrawnShapeColor? {
-        let digits = String(lowerHex.dropFirst())
-        guard digits.allSatisfy(\.isHexDigit) else { return nil }
-        switch digits.count {
-        case 3:
-            guard let v = UInt32(digits, radix: 16) else { return nil }
-            let r = Double((v >> 8) & 0xF) / 15.0
-            let g = Double((v >> 4) & 0xF) / 15.0
-            let b = Double(v & 0xF) / 15.0
-            return DrawnShapeColor(name: lowerHex, red: r, green: g, blue: b, alpha: 1.0)
-        case 6:
-            guard let v = UInt32(digits, radix: 16) else { return nil }
-            let r = Double((v >> 16) & 0xFF) / 255.0
-            let g = Double((v >> 8) & 0xFF) / 255.0
-            let b = Double(v & 0xFF) / 255.0
-            return DrawnShapeColor(name: lowerHex, red: r, green: g, blue: b, alpha: 1.0)
-        case 8:
-            guard let v = UInt32(digits, radix: 16) else { return nil }
-            let r = Double((v >> 24) & 0xFF) / 255.0
-            let g = Double((v >> 16) & 0xFF) / 255.0
-            let b = Double((v >> 8) & 0xFF) / 255.0
-            let a = Double(v & 0xFF) / 255.0
-            return DrawnShapeColor(name: lowerHex, red: r, green: g, blue: b, alpha: a)
-        default:
-            return nil
-        }
+        return DrawnShapeColor(
+            name: resolved.canonical,
+            red: resolved.red,
+            green: resolved.green,
+            blue: resolved.blue,
+            alpha: resolved.alpha
+        )
     }
 
     /// Returns true if this color matches an expected color name (English/Chinese) or hex value.
@@ -906,33 +849,11 @@ public enum AnswerStyleResolver {
         switch lower {
         case "default", "auto", "none", "reset", "默认":
             return (true, nil)
-        case "red", "crimson", "scarlet", "红", "红色":
-            return (true, "red")
-        case "orange", "橙", "橙色", "橘", "橘色":
-            return (true, "orange")
-        case "yellow", "gold", "黄", "黄色":
-            return (true, "yellow")
         case "amber", "琥珀", "琥珀色":
             return (true, "amber")
-        case "green", "emerald", "lime", "绿", "绿色":
-            return (true, "green")
-        case "cyan", "aqua", "teal", "青", "青色", "天蓝":
-            return (true, "cyan")
-        case "blue", "cobalt", "蓝", "蓝色":
-            return (true, "blue")
-        case "purple", "violet", "indigo", "紫", "紫色":
-            return (true, "purple")
-        case "pink", "rose", "粉", "粉色", "粉红":
-            return (true, "pink")
-        case "magenta", "fuchsia", "洋红", "品红":
-            return (true, "magenta")
-        case "white", "白", "白色":
-            return (true, "white")
-        case "black", "黑", "黑色":
-            return (true, "black")
         default:
-            if lower.hasPrefix("#"), parseHexComponents(lower) != nil {
-                return (true, lower)
+            if let resolved = SkydiveNamedColors.resolve(raw) {
+                return (true, resolved.canonical)
             }
             return (false, nil)
         }
@@ -946,8 +867,8 @@ public enum AnswerStyleResolver {
         case "black":
             return .lightHighContrast
         default:
-            if color.hasPrefix("#"), let rgb = parseHexComponents(color) {
-                let luma = 0.2126 * rgb.r + 0.7152 * rgb.g + 0.0722 * rgb.b
+            if let resolved = SkydiveNamedColors.resolve(color), resolved.alpha > 0.01 {
+                let luma = 0.2126 * resolved.red + 0.7152 * resolved.green + 0.0722 * resolved.blue
                 if luma >= 0.74 { return .darkHighContrast }
                 if luma <= 0.18 { return .lightHighContrast }
             }
@@ -959,9 +880,6 @@ public enum AnswerStyleResolver {
         _ = palette
         guard let color = canonicalColor?.lowercased() else {
             return Color.white.opacity(0.96)
-        }
-        if color.hasPrefix("#"), let rgb = parseHexComponents(color) {
-            return Color(red: rgb.r, green: rgb.g, blue: rgb.b, opacity: rgb.a)
         }
         switch color {
         case "red":    return Color(red: 1.00, green: 0.34, blue: 0.31)
@@ -976,40 +894,11 @@ public enum AnswerStyleResolver {
         case "magenta": return Color(red: 0.90, green: 0.14, blue: 0.56)
         case "white":  return Color.white
         case "black":  return Color(red: 0.06, green: 0.07, blue: 0.10)
-        default:       return Color.white.opacity(0.96)
-        }
-    }
-
-    private static func parseHexComponents(_ lowerHex: String) -> (r: Double, g: Double, b: Double, a: Double)? {
-        let digits = String(lowerHex.dropFirst())
-        guard digits.allSatisfy(\.isHexDigit) else { return nil }
-        switch digits.count {
-        case 3:
-            guard let v = UInt32(digits, radix: 16) else { return nil }
-            return (
-                Double((v >> 8) & 0xF) / 15.0,
-                Double((v >> 4) & 0xF) / 15.0,
-                Double(v & 0xF) / 15.0,
-                1.0
-            )
-        case 6:
-            guard let v = UInt32(digits, radix: 16) else { return nil }
-            return (
-                Double((v >> 16) & 0xFF) / 255.0,
-                Double((v >> 8) & 0xFF) / 255.0,
-                Double(v & 0xFF) / 255.0,
-                1.0
-            )
-        case 8:
-            guard let v = UInt32(digits, radix: 16) else { return nil }
-            return (
-                Double((v >> 24) & 0xFF) / 255.0,
-                Double((v >> 16) & 0xFF) / 255.0,
-                Double((v >> 8) & 0xFF) / 255.0,
-                Double(v & 0xFF) / 255.0
-            )
         default:
-            return nil
+            if let resolved = SkydiveNamedColors.resolve(color) {
+                return Color(red: resolved.red, green: resolved.green, blue: resolved.blue, opacity: resolved.alpha)
+            }
+            return Color.white.opacity(0.96)
         }
     }
 }

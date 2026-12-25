@@ -407,6 +407,9 @@ public final class DesktopSession {
     private var activeResponseGeneration: UInt64?
     private var activeTurnAwaitingCompletion = false
     private var hasActiveTurn = false
+    /// Voice events that arrive while a turn is finalizing, replayed once `hasActiveTurn` clears.
+    private var deferredVoicePartialDuringFinalize: String?
+    private var deferredSpeechStoppedDuringFinalize = false
     private final class VoiceForwardingGate: @unchecked Sendable {
         private let lock = NSLock()
         private var enabled = false
@@ -474,6 +477,8 @@ public final class DesktopSession {
         case softWait = "trailing_soft_sleep"
     }
     private var checkedTransitions: Set<TransitionRecheck> = []
+    /// Per-user-turn 1-shot budget allowing `stop` after parse/command errors to self-heal once.
+    private var stopErrorSelfHealUsedInTurn = false
     private var turnCommandIndex = 0
     private var transcriptBuffer = ""
     private var latestAssistantReply = ""
@@ -660,6 +665,10 @@ public final class DesktopSession {
     ) {
         self.state = state
         self.config = config
+        // Warm named-color lookup and the reply parser before the first SSE parse.
+        // A cold debug-build init on that path can land between response-id commit and command-runner start.
+        _ = SkydiveNamedColors.acceptedNames
+        _ = try? DesktopCommandSyntax.parseReplyLine("ink text1 white 24 10,10:warm")
         let resolvedMaxTurns = maxContinuationTurns ?? maxToolSteps ?? config.maxContinuationTurns
         self.maxContinuationTurns = max(0, resolvedMaxTurns)
         self.maxCommandsPerBatch = max(1, maxCommandsPerBatch ?? config.maxCommandsPerBatch)
@@ -1490,6 +1499,7 @@ public final class DesktopSession {
         activeTurnStartedAt = nil
         activeTurnAppliedAnyVFSPatch = false
         checkedTransitions.removeAll()
+        stopErrorSelfHealUsedInTurn = false
         replyState.awaitingSpotlightVerification = false
         replyState.preHotkeySpotlightSnapshot = nil
         if wasActive {
@@ -1518,6 +1528,8 @@ public final class DesktopSession {
         responseInFlight = false
         activeResponseGeneration = realtime.reserveResponseGeneration()
         hasActiveTurn = false
+        deferredVoicePartialDuringFinalize = nil
+        deferredSpeechStoppedDuringFinalize = false
 
         let transport = realtime
         Task { await transport.cancelResponse() }
@@ -1636,6 +1648,7 @@ public final class DesktopSession {
         stepCount = 0
         completedModelTurns = 0
         checkedTransitions.removeAll()
+        stopErrorSelfHealUsedInTurn = false
         turnCommandIndex = 0
         latestAssistantReply = ""
         replyState.reset()
@@ -1868,6 +1881,8 @@ public final class DesktopSession {
         }
         responseInFlight = false
         hasActiveTurn = false
+        deferredVoicePartialDuringFinalize = nil
+        deferredSpeechStoppedDuringFinalize = false
         if wasActive {
             telemetry.finishTurn(status: "interrupted", interrupted: true, generation: interruptedGeneration)
         }
@@ -2558,6 +2573,7 @@ public final class DesktopSession {
         stepCount = 0
         completedModelTurns = 0
         checkedTransitions.removeAll()
+        stopErrorSelfHealUsedInTurn = false
         turnCommandIndex = 0
         latestAssistantReply = ""
         replyState.reset()
@@ -2791,6 +2807,9 @@ public final class DesktopSession {
         case .speechStopped:
             voiceUtteranceActive = false
             guard state.isVoiceActive, !state.isMuted else { return }
+            if hasActiveTurn && finalizeResponseTask != nil {
+                deferredSpeechStoppedDuringFinalize = true
+            }
             if !hasActiveTurn && !isPromotingSpeculative {
                 awaitingVoiceUtteranceFinal = true
                 if let stoppedItemID = realtime.lastSpeechStoppedItemID(),
@@ -2982,6 +3001,9 @@ public final class DesktopSession {
                     }
                 }
             } else {
+                if hasActiveTurn && finalizeResponseTask != nil {
+                    deferredVoicePartialDuringFinalize = text
+                }
                 guard !hasActiveTurn, !isPromotingSpeculative else { return }
                 if let id = normalizedItemID {
                     if cancelledUtteranceIDs.contains(id) || stoppedOrSupersededUtteranceIDs.contains(id) {
@@ -3331,7 +3353,6 @@ public final class DesktopSession {
                 let diag = "Rejected line '\(rawLine)': \(hint)"
                 replyState.errorDiagnostics.append(diag)
                 telemetry.logWireParseError(rawLine: rawLine, error: hint)
-                telemetry.logEvent("command_parse_error", fields: ["raw": rawLine, "error": hint])
             }
         }
     }
@@ -3978,9 +3999,10 @@ public final class DesktopSession {
             self.completedModelTurns += 1
             let withinTurnLimit = (self.maxContinuationTurns == 0) || (self.completedModelTurns < self.maxContinuationTurns)
             let recheck = self.unverifiedTransitionAtStop()
-            let needsContinuation = recheck != nil || self.shouldContinueAfterResponse()
+            let stopErrorSelfHeal = (recheck == nil) && self.canSelfHealStopWithErrors()
+            let needsContinuation = recheck != nil || self.shouldContinueAfterResponse(allowStopErrorSelfHeal: stopErrorSelfHeal)
             if needsContinuation && withinTurnLimit {
-                await self.sendContinuationTurn(epoch: epoch, recheck: recheck)
+                await self.sendContinuationTurn(epoch: epoch, recheck: recheck, stopErrorSelfHeal: stopErrorSelfHeal)
             } else if needsContinuation {
                 let notice = "已连续执行 \(self.completedModelTurns) 轮并暂停，如需继续请说“继续”。"
                 self.telemetry.logEvent(
@@ -4030,7 +4052,15 @@ public final class DesktopSession {
         return .softWait
     }
 
-    private func shouldContinueAfterResponse() -> Bool {
+    private func canSelfHealStopWithErrors() -> Bool {
+        !stopErrorSelfHealUsedInTurn
+            && replyState.stoppedByControlCommand
+            && !replyState.hungUpByControlCommand
+            && !replyState.errorDiagnostics.isEmpty
+            && !ActiveTurnBargeInGuard.isExplicitCancelOrStopUtterance(activeTurnRawVoicePrompt ?? activeTurnUserPrompt)
+    }
+
+    private func shouldContinueAfterResponse(allowStopErrorSelfHeal: Bool = false) -> Bool {
         Self.shouldContinueAfterResponse(
             executedCommands: replyState.executedCommandEntries,
             errorDiagnostics: replyState.errorDiagnostics,
@@ -4038,12 +4068,14 @@ public final class DesktopSession {
             stoppedByControlCommand: replyState.stoppedByControlCommand,
             hungUpByControlCommand: replyState.hungUpByControlCommand,
             hasActiveTask: appSession.activeTask() != nil,
-            hasActiveInkTool: inkLayer.activeTool != nil
+            hasActiveInkTool: inkLayer.activeTool != nil,
+            allowStopErrorSelfHeal: allowStopErrorSelfHeal
         )
     }
 
     /// Pure continuation decision helper implementing the canonical post-response continuation contract:
-    /// 1. Explicit termination (`stop` / `hangup`) -> `false`.
+    /// 1. Explicit termination (`hangup` always -> `false`; `stop` -> `false`, except at most 1 bounded
+    ///    self-heal continuation per user turn when `allowStopErrorSelfHeal` is `true` and `!errorDiagnostics.isEmpty`).
     /// 2. Error recovery (`!errorDiagnostics.isEmpty`) -> `true`.
     /// 3. External OS action / observation (`observationRequiringCommands`) -> `true`.
     /// 4. Pure prose reply (0 commands) -> `false`.
@@ -4060,10 +4092,14 @@ public final class DesktopSession {
         stoppedByControlCommand: Bool,
         hungUpByControlCommand: Bool,
         hasActiveTask: Bool,
-        hasActiveInkTool: Bool = false
+        hasActiveInkTool: Bool = false,
+        allowStopErrorSelfHeal: Bool = false
     ) -> Bool {
-        if stoppedByControlCommand || hungUpByControlCommand {
+        if hungUpByControlCommand {
             return false
+        }
+        if stoppedByControlCommand {
+            return allowStopErrorSelfHeal && !errorDiagnostics.isEmpty
         }
         if !errorDiagnostics.isEmpty {
             return true
@@ -4158,15 +4194,20 @@ public final class DesktopSession {
         return openTool != nil
     }
 
-    private func sendContinuationTurn(epoch: UInt64, recheck: TransitionRecheck?) async {
+    private func sendContinuationTurn(
+        epoch: UInt64,
+        recheck: TransitionRecheck?,
+        stopErrorSelfHeal: Bool = false
+    ) async {
         guard !Task.isCancelled, epoch == turnEpoch else { return }
 
-        // A pre-stop screenshot may predate the wait or UI transition. Verify with a new frame only.
-        var attachments = recheck == nil ? Self.selectBatchScreenshots(
+        // A pre-stop screenshot may predate the wait, UI transition, or partial drawing before error self-heal.
+        var attachments = (recheck == nil && !stopErrorSelfHeal) ? Self.selectBatchScreenshots(
             replyState.batchScreenshots,
             maxCount: batchScreenshotLimit
         ) : []
-        let lastExecuted = replyState.executedCommands.dropLast(recheck == nil ? 0 : 1).last
+        let excludeTrailingStop = (recheck != nil || stopErrorSelfHeal) && replyState.executedCommands.last == .stop
+        let lastExecuted = replyState.executedCommands.dropLast(excludeTrailingStop ? 1 : 0).last
         let needsPostWaitFreshFrame = (lastExecuted == .sleep)
             && replyState.batchScreenshots.last?.commandKind != lastExecuted
         if attachments.isEmpty || needsPostWaitFreshFrame {
@@ -4199,7 +4240,14 @@ public final class DesktopSession {
                     for: frame,
                     annotatePointer: replyState.hadPointerCommandInBatch
                 )
-                let actionLabel = recheck == nil ? (lastExecuted?.rawValue ?? "continuation") : "recheck"
+                let actionLabel: String
+                if recheck != nil {
+                    actionLabel = "recheck"
+                } else if stopErrorSelfHeal {
+                    actionLabel = "self_heal"
+                } else {
+                    actionLabel = lastExecuted?.rawValue ?? "continuation"
+                }
                 _ = telemetry.saveScreenshot(outboundJPEG, step: stepCount, action: actionLabel)
                 attachments = [ScreenImageAttachment(jpegData: outboundJPEG)]
             } else if recheck != nil {
@@ -4211,7 +4259,7 @@ public final class DesktopSession {
         let screen = latestFrame.flatMap { frame in
             attachments.last?.jpegData == frame.jpegData ? SleepScreenSnapshot(frame) : nil
         }
-        let canOmitScreenshot = recheck == nil && !replyState.executedCommands.isEmpty
+        let canOmitScreenshot = recheck == nil && !stopErrorSelfHeal && !replyState.executedCommands.isEmpty
             && replyState.executedCommands.allSatisfy { $0 == .sleep }
             && replyState.patchSummaries.isEmpty
             && replyState.errorDiagnostics.isEmpty
@@ -4220,7 +4268,7 @@ public final class DesktopSession {
             && peekDisplayChangeNotice().notice == nil
         // Report the confirmed actions, not "stop: Stopped." as evidence of completion.
         var confirmed = replyState.confirmedSummaries
-        if recheck != nil { _ = confirmed.popLast() }
+        if excludeTrailingStop { _ = confirmed.popLast() }
         var header = buildTier2TurnHeader(
             confirmedCommands: confirmed,
             errorDiagnostics: replyState.errorDiagnostics,
@@ -4235,6 +4283,14 @@ public final class DesktopSession {
             header += "\n[Transition recheck] You stopped before observing the result. Verify the user's original goal against this new screenshot. "
                 + "If complete, reply only with `stop`. Otherwise continue only the remaining steps without `stop`. "
                 + "Never repeat a send or submission; ask if its outcome is unclear."
+        } else if stopErrorSelfHeal {
+            stopErrorSelfHealUsedInTurn = true
+            telemetry.logEvent("turn.stop_error_self_heal", fields: [
+                "error_count": replyState.errorDiagnostics.count,
+            ])
+            header += "\n[Self-heal after command errors] One or more commands failed before `stop`. "
+                + "Review the error diagnostics and current screen above, fix any missing or rejected commands, "
+                + "and finish with `stop` once complete."
         }
         if canOmitScreenshot, let previous = lastSentScreen, previous.epoch == epoch,
            let screen, let mad = previous.snapshot.unchangedMaxBlockMAD(screen) {
@@ -4250,7 +4306,7 @@ public final class DesktopSession {
 
         // A fresh launch can still need its first verification after yielding. Reused query
         // focus is valid only for this batch, and a stop/recheck always starts clean.
-        let pendingLaunch = recheck == nil && replyState.preHotkeySpotlightSnapshot?.queryFocus == nil
+        let pendingLaunch = recheck == nil && !stopErrorSelfHeal && replyState.preHotkeySpotlightSnapshot?.queryFocus == nil
         replyState.reset(preserveSpotlightVerification: pendingLaunch)
         let continuationGen = realtime.reserveResponseGeneration()
         activeResponseGeneration = continuationGen
@@ -4288,6 +4344,7 @@ public final class DesktopSession {
         activeTurnStartedAt = nil
         activeTurnAppliedAnyVFSPatch = false
         checkedTransitions.removeAll()
+        stopErrorSelfHealUsedInTurn = false
         replyState.awaitingSpotlightVerification = false
         replyState.preHotkeySpotlightSnapshot = nil
         replyState.activeStreamingInkText = nil
@@ -4328,6 +4385,35 @@ public final class DesktopSession {
             activeTurnAwaitingCompletion = false
             onTurnCompleted?(reply, nil)
         }
+        flushDeferredVoiceEventsAfterTurn()
+    }
+
+    /// Replays a partial/speech-stopped pair that arrived in the gap after the command runner
+    /// finished and before this turn cleared `hasActiveTurn`.
+    private func flushDeferredVoiceEventsAfterTurn() {
+        let partial = deferredVoicePartialDuringFinalize
+        let stopped = deferredSpeechStoppedDuringFinalize
+        deferredVoicePartialDuringFinalize = nil
+        deferredSpeechStoppedDuringFinalize = false
+        guard stopped || partial != nil else { return }
+        guard !hasActiveTurn, !isPromotingSpeculative, state.isVoiceActive, !state.isMuted else { return }
+        if let partial {
+            let trimmed = partial.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                transcriptBuffer = partial
+                state.liveTranscript = partial
+            }
+        }
+        guard stopped else { return }
+        awaitingVoiceUtteranceFinal = true
+        voiceUtteranceActive = false
+        let currentPartial = transcriptBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !currentPartial.isEmpty else { return }
+        maybeLaunchSpeculativeInference(
+            partialText: currentPartial,
+            utteranceMetrics: realtime.lastSpeechStoppedUtteranceMetrics(),
+            trigger: .speechStopped
+        )
     }
 
     private func recordActiveTurnTrajectoryIfNonEmpty(interrupted: Bool) {
@@ -4451,6 +4537,8 @@ public final class DesktopSession {
         activePromotedSpeculativeID = nil
         activeResponseGeneration = realtime.reserveResponseGeneration()
         hasActiveTurn = false
+        deferredVoicePartialDuringFinalize = nil
+        deferredSpeechStoppedDuringFinalize = false
         responseInFlight = false
         activeTurnExecutedExternalAction = false
         activeTurnExternalActionDescriptions.removeAll()
@@ -4459,6 +4547,7 @@ public final class DesktopSession {
         activeTurnStartedAt = nil
         activeTurnAppliedAnyVFSPatch = false
         checkedTransitions.removeAll()
+        stopErrorSelfHealUsedInTurn = false
         replyState.awaitingSpotlightVerification = false
         replyState.preHotkeySpotlightSnapshot = nil
         state.isStreamingAnswer = false

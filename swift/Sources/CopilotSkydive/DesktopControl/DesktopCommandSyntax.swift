@@ -11,17 +11,10 @@ public enum DesktopCommandSyntax {
     public static let allowedDrawingIDCharacters = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyz0123456789_-")
     public static let allowedTaskIDCharacters = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
 
-    public static let knownColorNames: Set<String> = [
-        "red", "crimson", "scarlet",
-        "blue", "cobalt",
-        "cyan", "aqua", "teal",
-        "green", "emerald", "lime",
-        "yellow", "gold", "amber",
-        "orange",
-        "purple", "violet", "indigo",
-        "pink", "magenta", "rose",
-        "white", "black", "gray", "grey", "clear"
-    ]
+    /// Normalized names accepted by `isValidColor` (148 W3C CSS named colors, theme aliases,
+    /// Chinese names, and `clear` / `transparent`). Hyphen and underscore forms are accepted
+    /// via `SkydiveNamedColors.normalize`, not by listing every spelling here.
+    public static let knownColorNames: Set<String> = SkydiveNamedColors.acceptedNames
 
     /// Legacy Copilot-only verbs explicitly retired in favor of the pure 31-command Skydive DSL.
     public static let retiredLegacyVerbs: Set<String> = [
@@ -1373,28 +1366,63 @@ public enum DesktopCommandSyntax {
             gesture = .move; startIndex = 1
         case "up":
             let argTokens = Array(tokens.dropFirst())
-            var pts: [SkydiveAppEvent.Point] = []
             if tool.isPen {
-                var seenPoint = false
-                var seenColor = false
-                var seenSize = false
+                // `ink pen up [COLOR] [SIZE] [@SPEED] [X,Y]` — attributes may appear in any
+                // order, but only before the optional endpoint. Bare `up` and `up X,Y` stay valid.
+                var color: String?
+                var size: Double?
+                var speed: Double?
+                var point: SkydiveAppEvent.Point?
                 for tok in argTokens {
-                    if !seenPoint, let pt = parsePoint(tok) {
-                        seenPoint = true
-                        pts.append(pt)
-                    } else if !seenPoint, !seenColor, isValidColor(tok) {
-                        seenColor = true
-                    } else if !seenPoint, !seenSize, let sz = parseFiniteDouble(tok), sz > 0.0 {
-                        seenSize = true
-                    } else {
+                    if point != nil {
                         throw DesktopControlError.invalidUpSyntax
                     }
+                    if tok.hasPrefix("@") {
+                        guard speed == nil else { throw DesktopControlError.invalidUpSyntax }
+                        speed = try parseInkSpeed(tok)
+                    } else if let pt = parsePoint(tok) {
+                        point = pt
+                    } else if let sz = parseFiniteDouble(tok) {
+                        guard size == nil, sz > 0.0 else { throw DesktopControlError.invalidUpSyntax }
+                        size = sz
+                    } else if isValidColor(tok) {
+                        guard color == nil else { throw DesktopControlError.invalidUpSyntax }
+                        color = tok
+                    } else {
+                        throw DesktopControlError.unexpectedInkColor
+                    }
                 }
-            } else {
-                guard argTokens.count <= 1 else { throw DesktopControlError.invalidUpSyntax }
-                if argTokens.count == 1 {
-                    guard let pt = parsePoint(argTokens[0]) else { throw DesktopControlError.invalidUpSyntax }
+                var pts: [SkydiveAppEvent.Point] = []
+                if let point {
+                    pts.append(point)
+                }
+                return SkydiveAppEvent.Command(
+                    kind: .ink,
+                    rawLine: rawLine,
+                    ink: SkydiveAppEvent.Ink(
+                        tool: tool,
+                        gesture: .up,
+                        color: color,
+                        size: size,
+                        speed: speed,
+                        points: pts
+                    )
+                )
+            }
+            var pts: [SkydiveAppEvent.Point] = []
+            if argTokens.count > 1 {
+                for tok in argTokens where parsePoint(tok) == nil && !tok.hasPrefix("@") && parseFiniteDouble(tok) == nil {
+                    throw DesktopControlError.unexpectedInkColor
+                }
+                throw DesktopControlError.invalidUpSyntax
+            }
+            if argTokens.count == 1 {
+                if let pt = parsePoint(argTokens[0]) {
                     pts.append(pt)
+                } else if argTokens[0].hasPrefix("@") || parseFiniteDouble(argTokens[0]) != nil {
+                    throw DesktopControlError.invalidUpSyntax
+                } else {
+                    throw DesktopControlError.unexpectedInkColor
                 }
             }
             return SkydiveAppEvent.Command(
@@ -2365,13 +2393,7 @@ public enum DesktopCommandSyntax {
     }
 
     public static func isValidColor(_ raw: String) -> Bool {
-        let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if knownColorNames.contains(lower) { return true }
-        if lower.hasPrefix("#") {
-            let hex = lower.dropFirst()
-            return (hex.count == 6 || hex.count == 8) && hex.allSatisfy(\.isHexDigit)
-        }
-        return false
+        SkydiveNamedColors.resolve(raw) != nil
     }
 
     public static func isValidFontName(_ raw: String) -> Bool {
