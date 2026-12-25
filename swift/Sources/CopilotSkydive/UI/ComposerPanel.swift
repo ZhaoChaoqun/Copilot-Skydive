@@ -3081,6 +3081,18 @@ private struct ElasticCapsuleGlassBackdrop: View {
                 accessibilityIdentifier: ElasticCapsuleGlassLayout.capsuleGlassAccessibilityID
             )
             .frame(width: glassSize.width, height: glassSize.height)
+            .shadow(
+                color: palette.contactShadowColor,
+                radius: ElasticCapsuleGlassLayout.contactShadowRadius,
+                x: 0,
+                y: ElasticCapsuleGlassLayout.contactShadowOffsetY
+            )
+            .shadow(
+                color: palette.ambientShadowColor,
+                radius: ElasticCapsuleGlassLayout.ambientShadowRadius,
+                x: 0,
+                y: ElasticCapsuleGlassLayout.ambientShadowOffsetY
+            )
 
             ZStack {
                 shape
@@ -3107,18 +3119,6 @@ private struct ElasticCapsuleGlassBackdrop: View {
             .frame(width: overlaySize.width, height: overlaySize.height)
         }
         .frame(width: capsuleSize.width, height: capsuleSize.height, alignment: .center)
-        .shadow(
-            color: palette.contactShadowColor,
-            radius: ElasticCapsuleGlassLayout.contactShadowRadius,
-            x: 0,
-            y: ElasticCapsuleGlassLayout.contactShadowOffsetY
-        )
-        .shadow(
-            color: palette.ambientShadowColor,
-            radius: ElasticCapsuleGlassLayout.ambientShadowRadius,
-            x: 0,
-            y: ElasticCapsuleGlassLayout.ambientShadowOffsetY
-        )
         .animation(
             enabled ? .spring(response: 0.28, dampingFraction: 0.56) : nil,
             value: effectiveFlex.pullDisplacement
