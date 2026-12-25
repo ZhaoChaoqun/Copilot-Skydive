@@ -165,61 +165,6 @@ public struct GlassPalette: Sendable {
     }
 }
 
-/// Native AppKit `CAShapeLayer` contour mask configuration applied directly to `LiquidGlassBackground`'s
-/// backing `NSView.layer?.mask` during elastic shoulder flex, because SwiftUI `.clipShape` does not clip
-/// AppKit `NSGlassEffectView`'s WindowServer backdrop layer.
-public struct LiquidGlassFlexMask: Equatable, Sendable {
-    public let capsuleSize: CGSize
-    public let cornerRadius: CGFloat
-    public let flex: BlossomFlexState
-    public let backingSize: CGSize
-
-    public init(
-        capsuleSize: CGSize,
-        cornerRadius: CGFloat,
-        flex: BlossomFlexState,
-        backingSize: CGSize
-    ) {
-        self.capsuleSize = capsuleSize
-        self.cornerRadius = cornerRadius
-        self.flex = flex
-        self.backingSize = backingSize
-    }
-
-    public func makeCGPath(in bounds: CGRect, isFlipped: Bool) -> CGPath {
-        let targetSize = CGSize(
-            width: max(1, capsuleSize.width),
-            height: max(1, capsuleSize.height)
-        )
-        let rect = bounds.isEmpty ? CGRect(origin: .zero, size: backingSize) : bounds
-        if flex.isZero {
-            let centered = CGRect(
-                x: rect.midX - targetSize.width * 0.5,
-                y: rect.midY - targetSize.height * 0.5,
-                width: targetSize.width,
-                height: targetSize.height
-            )
-            let r = min(cornerRadius, min(targetSize.width, targetSize.height) * 0.5)
-            return CGPath(roundedRect: centered, cornerWidth: r, cornerHeight: r, transform: nil)
-        }
-
-        let points = BlossomContour.flexedRoundedRectPoints(
-            size: targetSize,
-            cornerRadius: cornerRadius,
-            flex: flex
-        )
-        let path = CGMutablePath()
-        guard let first = points.first else { return path }
-        let ySign: CGFloat = isFlipped ? -1.0 : 1.0
-        path.move(to: CGPoint(x: rect.midX + CGFloat(first.x), y: rect.midY + ySign * CGFloat(first.y)))
-        for pt in points.dropFirst() {
-            path.addLine(to: CGPoint(x: rect.midX + CGFloat(pt.x), y: rect.midY + ySign * CGFloat(pt.y)))
-        }
-        path.closeSubpath()
-        return path
-    }
-}
-
 /// Native macOS 26/27 Liquid Glass surface (`NSGlassEffectView`) adapting automatically
 /// to the system Light/Dark appearance, with graceful `NSVisualEffectView` fallback on macOS 15.
 public struct LiquidGlassBackground: NSViewRepresentable {
@@ -235,7 +180,6 @@ public struct LiquidGlassBackground: NSViewRepresentable {
     public var clearStyle: Bool
     public var interactive: Bool
     public var isHidden: Bool
-    public var flexMask: LiquidGlassFlexMask?
     public var accessibilityIdentifier: String?
 
     public init(
@@ -244,7 +188,6 @@ public struct LiquidGlassBackground: NSViewRepresentable {
         clearStyle: Bool = false,
         interactive: Bool = true,
         isHidden: Bool = false,
-        flexMask: LiquidGlassFlexMask? = nil,
         accessibilityIdentifier: String? = nil
     ) {
         self.cornerRadius = cornerRadius
@@ -252,7 +195,6 @@ public struct LiquidGlassBackground: NSViewRepresentable {
         self.clearStyle = clearStyle
         self.interactive = interactive
         self.isHidden = isHidden
-        self.flexMask = flexMask
         self.accessibilityIdentifier = accessibilityIdentifier
     }
 
@@ -283,7 +225,7 @@ public struct LiquidGlassBackground: NSViewRepresentable {
             v.layer?.masksToBounds = true
             view = v
         }
-        applyVisibilityAndMask(to: view)
+        applyVisibility(to: view)
         return view
     }
 
@@ -305,31 +247,15 @@ public struct LiquidGlassBackground: NSViewRepresentable {
             v.layer?.cornerCurve = .continuous
             v.layer?.masksToBounds = true
         }
-        applyVisibilityAndMask(to: nsView)
+        applyVisibility(to: nsView)
     }
 
-    internal func applyVisibilityAndMask(to nsView: NSView) {
+    internal func applyVisibility(to nsView: NSView) {
         if let accessibilityIdentifier, nsView.accessibilityIdentifier() != accessibilityIdentifier {
             nsView.setAccessibilityIdentifier(accessibilityIdentifier)
         }
         if nsView.isHidden != isHidden {
             nsView.isHidden = isHidden
-        }
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        defer { CATransaction.commit() }
-        if let flexMask, !flexMask.flex.isZero {
-            let shapeLayer = (nsView.layer?.mask as? CAShapeLayer) ?? CAShapeLayer()
-            let referenceRect = nsView.bounds.isEmpty
-                ? CGRect(origin: .zero, size: flexMask.backingSize)
-                : nsView.bounds
-            shapeLayer.frame = referenceRect
-            shapeLayer.path = flexMask.makeCGPath(in: referenceRect, isFlipped: nsView.isFlipped)
-            if nsView.layer?.mask !== shapeLayer {
-                nsView.layer?.mask = shapeLayer
-            }
-        } else if nsView.layer?.mask != nil {
-            nsView.layer?.mask = nil
         }
     }
 }
@@ -412,7 +338,8 @@ public extension View {
         clearStyle: Bool = false,
         interactive: Bool = true,
         focusRing: Bool = false,
-        includeShadow: Bool = true
+        includeShadow: Bool = true,
+        lightweightNativeVeil: Bool = false
     ) -> some View {
         modifier(SkydiveLiquidGlassModifier(
             cornerRadius: cornerRadius,
@@ -420,7 +347,8 @@ public extension View {
             clearStyle: clearStyle,
             interactive: interactive,
             focusRing: focusRing,
-            includeShadow: includeShadow
+            includeShadow: includeShadow,
+            lightweightNativeVeil: lightweightNativeVeil
         ))
     }
 }
@@ -435,6 +363,7 @@ public struct SkydiveLiquidGlassModifier: ViewModifier {
     public var interactive: Bool
     public var focusRing: Bool
     public var includeShadow: Bool
+    public var lightweightNativeVeil: Bool
 
     public init(
         cornerRadius: CGFloat = 22,
@@ -442,7 +371,8 @@ public struct SkydiveLiquidGlassModifier: ViewModifier {
         clearStyle: Bool = false,
         interactive: Bool = true,
         focusRing: Bool = false,
-        includeShadow: Bool = true
+        includeShadow: Bool = true,
+        lightweightNativeVeil: Bool = false
     ) {
         self.cornerRadius = cornerRadius
         self.tint = tint
@@ -450,15 +380,18 @@ public struct SkydiveLiquidGlassModifier: ViewModifier {
         self.interactive = interactive
         self.focusRing = focusRing
         self.includeShadow = includeShadow
+        self.lightweightNativeVeil = lightweightNativeVeil
     }
 
-    /// Top/bottom optical veil opacities tuned separately for macOS 26+ native `NSGlassEffectView`
-    /// (which already renders system Liquid Glass frosting) vs macOS 15 `NSVisualEffectView` fallback.
+    /// Top/bottom optical veil opacities. Defaults preserve original high-contrast veil across
+    /// Canvas / Ink overlays; opt-in `lightweightNativeVeil` reduces redundant white frosting on
+    /// macOS 26+ native `NSGlassEffectView` while keeping full contrast on macOS 15 fallback.
     public static func resolvedVeilOpacities(
         isDark: Bool,
+        lightweightNativeVeil: Bool = false,
         usesNativeLiquidGlass: Bool = LiquidGlassBackground.usesNativeLiquidGlass
     ) -> (top: Double, bottom: Double) {
-        if usesNativeLiquidGlass {
+        if lightweightNativeVeil && usesNativeLiquidGlass {
             return isDark ? (0.18, 0.24) : (0.22, 0.14)
         }
         return isDark ? (0.28, 0.34) : (0.58, 0.46)
@@ -466,10 +399,12 @@ public struct SkydiveLiquidGlassModifier: ViewModifier {
 
     public static func resolvedVeilColors(
         isDark: Bool,
+        lightweightNativeVeil: Bool = false,
         usesNativeLiquidGlass: Bool = LiquidGlassBackground.usesNativeLiquidGlass
     ) -> [Color] {
         let opacities = resolvedVeilOpacities(
             isDark: isDark,
+            lightweightNativeVeil: lightweightNativeVeil,
             usesNativeLiquidGlass: usesNativeLiquidGlass
         )
         if isDark {
@@ -487,7 +422,10 @@ public struct SkydiveLiquidGlassModifier: ViewModifier {
     @ViewBuilder
     public func body(content: Content) -> some View {
         let palette = GlassPalette(colorScheme)
-        let veilColors = Self.resolvedVeilColors(isDark: palette.isDark)
+        let veilColors = Self.resolvedVeilColors(
+            isDark: palette.isDark,
+            lightweightNativeVeil: lightweightNativeVeil
+        )
 
         let surface = content
             .background(

@@ -2818,7 +2818,8 @@ private struct BlossomStatusPillRootView: View {
                     cornerRadius: BlossomStatusPillLayout.pillHeight * 0.5,
                     clearStyle: false,
                     interactive: false,
-                    includeShadow: false
+                    includeShadow: false,
+                    lightweightNativeVeil: true
                 )
                 .shadow(
                     color: palette.contactShadowColor,
@@ -2961,21 +2962,18 @@ internal enum ElasticCapsuleGlassLayout {
     static let bleedPadding: CGFloat = 18
     static let capsuleGlassAccessibilityID = "skydive.composer.capsuleGlass"
 
-    /// Keeps `NSGlassEffectView` strictly sized to `capsuleSize` whenever static (`flex.isZero`),
-    /// avoiding an unclipped `+18pt` WindowServer backdrop halo around Idle / Composing capsules.
-    /// Only expands by `bleedPadding` while actively flexing (paired with a native `CAShapeLayer` mask).
-    static func glassBackingSize(
-        capsuleSize: CGSize,
-        flex: BlossomFlexState
-    ) -> CGSize {
-        let width = max(1, capsuleSize.width)
-        let height = max(1, capsuleSize.height)
-        guard !flex.isZero else {
-            return CGSize(width: width, height: height)
-        }
-        return CGSize(
-            width: width + bleedPadding * 2,
-            height: height + bleedPadding * 2
+    /// Always constrains the backing AppKit `NSGlassEffectView` strictly to `capsuleSize` (never inflated
+    /// by `+bleedPadding`) so its WindowServer backdrop never bleeds outside the capsule, never desyncs
+    /// from SwiftUI spring animations, and never mutates private `layer.mask` state.
+    static func glassBackingSize(capsuleSize: CGSize) -> CGSize {
+        CGSize(width: max(1, capsuleSize.width), height: max(1, capsuleSize.height))
+    }
+
+    /// Headroom for the SwiftUI-drawn flexing optical veil & specular stroke during drag shoulder flex.
+    static func flexOverlaySize(capsuleSize: CGSize) -> CGSize {
+        CGSize(
+            width: max(1, capsuleSize.width) + bleedPadding * 2,
+            height: max(1, capsuleSize.height) + bleedPadding * 2
         )
     }
 
@@ -2989,9 +2987,9 @@ internal enum ElasticCapsuleGlassLayout {
     }
 }
 
-/// Leaf view rendering the adaptive Liquid Glass capsule backdrop clipped & stroked by
-/// `BlossomFlexContourShape` inside transparent bleed headroom, so only the glass shoulder
-/// deforms locally during Idle / Composing drags without scaling or distorting text or buttons.
+/// Leaf view rendering the adaptive Liquid Glass capsule backdrop with `NSGlassEffectView` strictly
+/// constrained to `capsuleSize`, while the SwiftUI optical veil, specular rim, and focus ring deform
+/// locally via `BlossomFlexContourShape` inside transparent bleed headroom during Idle / Composing drags.
 private struct ElasticCapsuleGlassBackdrop: View {
     @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var flexCoordinator: HUDFlexCoordinator
@@ -3012,25 +3010,17 @@ private struct ElasticCapsuleGlassBackdrop: View {
                 pullDisplacement: rawFlex.pullDisplacement
             )
             : .zero
-        let isFlexing = !effectiveFlex.isZero
         let shape = BlossomFlexContourShape(
             capsuleSize: capsuleSize,
             cornerRadius: cornerRadius,
             flex: effectiveFlex
         )
-        let veilColors = SkydiveLiquidGlassModifier.resolvedVeilColors(isDark: palette.isDark)
-        let backingSize = ElasticCapsuleGlassLayout.glassBackingSize(
-            capsuleSize: capsuleSize,
-            flex: effectiveFlex
+        let veilColors = SkydiveLiquidGlassModifier.resolvedVeilColors(
+            isDark: palette.isDark,
+            lightweightNativeVeil: true
         )
-        let flexMask: LiquidGlassFlexMask? = isFlexing
-            ? LiquidGlassFlexMask(
-                capsuleSize: capsuleSize,
-                cornerRadius: cornerRadius,
-                flex: effectiveFlex,
-                backingSize: backingSize
-            )
-            : nil
+        let glassSize = ElasticCapsuleGlassLayout.glassBackingSize(capsuleSize: capsuleSize)
+        let overlaySize = ElasticCapsuleGlassLayout.flexOverlaySize(capsuleSize: capsuleSize)
 
         ZStack {
             LiquidGlassBackground(
@@ -3039,33 +3029,34 @@ private struct ElasticCapsuleGlassBackdrop: View {
                 clearStyle: false,
                 interactive: true,
                 isHidden: isNativeGlassHidden,
-                flexMask: flexMask,
                 accessibilityIdentifier: ElasticCapsuleGlassLayout.capsuleGlassAccessibilityID
             )
-            .clipShape(shape)
+            .frame(width: glassSize.width, height: glassSize.height)
 
-            shape
-                .fill(
-                    LinearGradient(
-                        colors: veilColors,
-                        startPoint: .top,
-                        endPoint: .bottom
+            ZStack {
+                shape
+                    .fill(
+                        LinearGradient(
+                            colors: veilColors,
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
                     )
-                )
 
-            shape
-                .stroke(
-                    LinearGradient(
-                        colors: focusRing
-                            ? [palette.focusRing, palette.focusRing]
-                            : [palette.rimTopLeading, palette.rimMid, Color.clear, palette.rimBottomTrailing],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    ),
-                    lineWidth: focusRing ? 2.1 : 0.95
-                )
+                shape
+                    .stroke(
+                        LinearGradient(
+                            colors: focusRing
+                                ? [palette.focusRing, palette.focusRing]
+                                : [palette.rimTopLeading, palette.rimMid, Color.clear, palette.rimBottomTrailing],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ),
+                        lineWidth: focusRing ? 2.1 : 0.95
+                    )
+            }
+            .frame(width: overlaySize.width, height: overlaySize.height)
         }
-        .frame(width: backingSize.width, height: backingSize.height)
         .frame(width: capsuleSize.width, height: capsuleSize.height, alignment: .center)
         .shadow(color: palette.contactShadowColor, radius: 3.5, x: 0, y: 1.5)
         .shadow(color: palette.ambientShadowColor, radius: 16, x: 0, y: 7)
