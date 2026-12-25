@@ -262,6 +262,7 @@ public enum DesktopInput {
 /// 34 macOS Symbolic HotKeys, 4096 UTF-16 Unicode text injection, Secure Input checks, and safety policies.
 public final class CommandExecutor: @unchecked Sendable {
     public struct Delegates: Sendable {
+        public var onWillStartPointerActivity: (@Sendable (CGPoint) async -> Void)?
         public var onCursorMoved: (@Sendable (CGPoint) -> Void)?
         public var onCursorClicked: (@Sendable (CGPoint) -> Void)?
         public var onCursorAngleChanged: (@Sendable (Double) -> Void)?
@@ -447,6 +448,8 @@ public final class CommandExecutor: @unchecked Sendable {
             return (cur, _state.heldButtons.last?.button, _state.activeModifierFlags, settings.postEvents)
         }
 
+        await delegates.onWillStartPointerActivity?(startPt)
+
         let execResult = await VirtualInput.performOffMain { [self] () -> Result<(Int, Double, Bool), DesktopControlError> in
             do {
                 let res = try self.pointerController.executeMove(
@@ -458,9 +461,20 @@ public final class CommandExecutor: @unchecked Sendable {
                     shouldCancel: { self.physicalMonitor.isInterrupted() },
                     emitStep: { waypoint in
                         if let btn = heldButton {
-                            VirtualInput.postMouseDrag(to: waypoint, button: btn, flags: heldFlags, postEvents: postEvents)
+                            VirtualInput.postMouseDrag(
+                                to: waypoint,
+                                button: btn,
+                                flags: heldFlags,
+                                postEvents: postEvents,
+                                physicalMonitor: self.physicalMonitor
+                            )
                         } else {
-                            VirtualInput.warpAndMoveCursor(to: waypoint, flags: heldFlags, postEvents: postEvents)
+                            VirtualInput.warpAndMoveCursor(
+                                to: waypoint,
+                                flags: heldFlags,
+                                postEvents: postEvents,
+                                physicalMonitor: self.physicalMonitor
+                            )
                         }
                         self.lock.withLock {
                             self._state.cursorPosition = waypoint
@@ -525,14 +539,22 @@ public final class CommandExecutor: @unchecked Sendable {
             dismissed = delegates.onLeftClickDismissAnnotation?(screenPoint) ?? false
         }
 
-        let (pacing, flags, postEvents) = lock.withLock {
-            (settings.clickPacing, _state.activeModifierFlags, settings.postEvents)
+        let (pacing, flags, postEvents, preTakeoverPoint) = lock.withLock {
+            let cur = settings.postEvents ? VirtualInput.currentCursor() : _state.cursorPosition
+            return (settings.clickPacing, _state.activeModifierFlags, settings.postEvents, cur)
         }
+
+        await delegates.onWillStartPointerActivity?(preTakeoverPoint)
 
         let clickResult = await VirtualInput.performOffMain { [self] () -> Result<Void, DesktopControlError> in
             do {
                 if postEvents {
-                    VirtualInput.warpAndMoveCursor(to: screenPoint, flags: flags, postEvents: true)
+                    VirtualInput.warpAndMoveCursor(
+                        to: screenPoint,
+                        flags: flags,
+                        postEvents: true,
+                        physicalMonitor: self.physicalMonitor
+                    )
                     if pacing.preClickSettleUs > 0 { usleep(pacing.preClickSettleUs) }
                 }
                 self.lock.withLock { self._state.cursorPosition = screenPoint }
@@ -732,6 +754,8 @@ public final class CommandExecutor: @unchecked Sendable {
             let pt = settings.postEvents ? VirtualInput.currentCursor() : current.cursorPosition
             let postEvents = settings.postEvents
             let flags = current.activeModifierFlags
+
+            await delegates.onWillStartPointerActivity?(pt)
 
             let res = await VirtualInput.performOffMain { () -> Result<Void, DesktopControlError> in
                 do {

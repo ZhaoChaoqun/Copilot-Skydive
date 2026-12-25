@@ -186,6 +186,7 @@ final class ArchitectureContractTests: XCTestCase {
             ("DesktopCanvas.InkOverlayPanel", canvasController.inkOverlayPanelForTesting),
             ("NarrationCapsule.MainPanel", narrationController.mainPanelForTesting),
             ("AgentCursor.Panel", cursorController.panelForTesting),
+            ("AgentCursor.UserCursorAnchorPanel", cursorController.anchorPanelForTesting),
             ("Composer.StatusPillPanel", composerController.statusPillPanelForTesting),
             ("Composer.FlightCarrierPanel", composerController.flightCarrierPanelForTesting),
         ]

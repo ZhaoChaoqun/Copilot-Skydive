@@ -4,11 +4,134 @@ import CoreGraphics
 import QuartzCore
 import SwiftUI
 
-// MARK: - Non-Activating Click-Through Floating Panel
+// MARK: - Non-Activating Click-Through Floating Panels
 
 private final class AgentCursorPanel: NSPanel {
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
+}
+
+/// Non-activating, click-through static anchor panel pinned at the user's pre-takeover cursor location
+/// while the floating virtual agent cursor is active.
+public final class UserCursorAnchorPanel: NSPanel {
+    public override var canBecomeKey: Bool { false }
+    public override var canBecomeMain: Bool { false }
+}
+
+/// Thread-safe single-owner lease guarding a `SystemCursorVisibilityGuard` hide acquisition
+/// so `AgentCursorPanelController.deinit` can release cleanly from any thread.
+private final class CursorHideLease: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _isHeld: Bool = false
+
+    var isHeld: Bool {
+        lock.withLock { _isHeld }
+    }
+
+    func acquireIfNotHeld() -> Bool {
+        lock.withLock {
+            guard !_isHeld else { return false }
+            _isHeld = true
+            return true
+        }
+    }
+
+    func releaseIfHeld() -> Bool {
+        lock.withLock {
+            guard _isHeld else { return false }
+            _isHeld = false
+            return true
+        }
+    }
+}
+
+/// Thread-safe box holding active `NSEvent` monitor tokens so `deinit` can clean them up safely.
+private final class EventMonitorTokenBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var globalMonitor: Any?
+    private var localMonitor: Any?
+
+    func store(global: Any?, local: Any?) -> (oldGlobal: Any?, oldLocal: Any?) {
+        lock.withLock {
+            let old = (globalMonitor, localMonitor)
+            globalMonitor = global
+            localMonitor = local
+            return old
+        }
+    }
+
+    func takeAll() -> (global: Any?, local: Any?) {
+        lock.withLock {
+            let tokens = (globalMonitor, localMonitor)
+            globalMonitor = nil
+            localMonitor = nil
+            return tokens
+        }
+    }
+}
+
+// MARK: - Standard macOS Black-with-White-Outline User Cursor Anchor Shape
+
+/// Standard macOS pointer arrow silhouette with its tip vertex pinned precisely at `(0, 0)`
+/// so `UserCursorAnchorPanel` aligns subpixel-accurately with the user's pre-takeover hardware cursor.
+public struct StandardMacCursorArrowShape: Shape {
+    public init() {}
+
+    public func path(in rect: CGRect) -> Path {
+        let w = rect.width
+        let h = rect.height
+        var path = Path()
+        path.move(to: CGPoint(x: 0.0, y: 0.0))
+        path.addLine(to: CGPoint(x: 0.0, y: h * 0.785))
+        path.addLine(to: CGPoint(x: w * 0.275, y: h * 0.625))
+        path.addLine(to: CGPoint(x: w * 0.455, y: h * 0.960))
+        path.addLine(to: CGPoint(x: w * 0.625, y: h * 0.885))
+        path.addLine(to: CGPoint(x: w * 0.445, y: h * 0.560))
+        path.addLine(to: CGPoint(x: w * 0.865, y: h * 0.560))
+        path.closeSubpath()
+        return path
+    }
+}
+
+/// Lightweight static macOS black-with-white-outline pointer arrow rendered by `UserCursorAnchorPanel`.
+public struct UserCursorAnchorArrowView: View {
+    public var width: CGFloat
+    public var height: CGFloat
+
+    public init(width: CGFloat = 15, height: CGFloat = 22) {
+        self.width = width
+        self.height = height
+    }
+
+    public var body: some View {
+        ZStack {
+            StandardMacCursorArrowShape()
+                .stroke(
+                    Color.white,
+                    style: StrokeStyle(lineWidth: 2.6, lineCap: .round, lineJoin: .round)
+                )
+                .shadow(color: Color.black.opacity(0.32), radius: 1.8, x: 0, y: 1.0)
+
+            StandardMacCursorArrowShape()
+                .fill(Color.black)
+        }
+        .frame(width: width, height: height)
+    }
+}
+
+private struct UserCursorAnchorContentView: View {
+    let tipOffset: CGPoint
+    let panelSize: CGSize
+
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            UserCursorAnchorArrowView()
+                .padding(.leading, tipOffset.x)
+                .padding(.top, tipOffset.y)
+        }
+        .frame(width: panelSize.width, height: panelSize.height, alignment: .topLeading)
+        .background(Color.clear)
+    }
 }
 
 // MARK: - Cursor Frame & Motion (Original Skydive Alignment)
@@ -130,33 +253,68 @@ private struct AgentCursorContentView: View {
 
 // MARK: - Public AgentCursorPanelController
 
-/// Manages the floating, click-through agent cursor overlay with 0ms instant hotspot snap
-/// and same-frame click press-scale bounce feedback.
+/// Manages the floating, click-through agent cursor overlay with 0ms instant hotspot snap,
+/// same-frame click press-scale bounce feedback, balanced macOS hardware cursor hiding,
+/// and a static `UserCursorAnchorPanel` pinned at the user's pre-takeover cursor location.
 @MainActor
 public final class AgentCursorPanelController {
     internal static let panelSize = CGSize(width: 56, height: 64)
     private static let tipOffset = CGPoint(x: 14, y: 14)
 
+    internal static let anchorPanelSize = CGSize(width: 28, height: 40)
+    internal static let anchorTipOffset = CGPoint(x: 5, y: 5)
+
     private let state: AppState
     private let motion: AgentCursorMotionModel
     private let panel: NSPanel
+    private let anchorPanel: UserCursorAnchorPanel
+    private let visibilityGuard: SystemCursorVisibilityGuard
+    private let physicalMonitor: PhysicalInputMonitor
+    private let cursorLocationProvider: @MainActor () -> CGPoint
+    private let warpHardwareCursor: @MainActor (CGPoint) -> Void
+    private let onPhysicalTakeover: (@MainActor () -> Void)?
+    private let hideLease = CursorHideLease()
+    private let monitorTokens = EventMonitorTokenBox()
     private var cancellables: Set<AnyCancellable> = []
 
     private var isVisible: Bool = false
+    private var isAnchorVisible: Bool = false
     private var currentTipPoint: CGPoint
+    public private(set) var savedUserCursorPoint: CGPoint? = nil
 
     /// Reflects whether the floating agent cursor is currently visible (driven by `state.agentCursorVisible`).
     public var isPanelVisible: Bool { isVisible }
+    /// Reflects whether the static black user-cursor anchor overlay is currently visible.
+    public var isAnchorPanelVisible: Bool { isAnchorVisible }
     internal var panelAlphaValue: CGFloat { panel.alphaValue }
     internal var panelFrameSize: CGSize { panel.frame.size }
     internal var panelFrameOrigin: NSPoint { panel.frame.origin }
     internal var panelForTesting: NSPanel { panel }
+    internal var anchorPanelForTesting: NSPanel { anchorPanel }
+    internal var anchorPanelAlphaValue: CGFloat { anchorPanel.alphaValue }
+    internal var anchorPanelFrameSize: CGSize { anchorPanel.frame.size }
+    internal var anchorPanelFrameOrigin: NSPoint { anchorPanel.frame.origin }
     internal var currentPressScale: CGFloat { motion.pressScale }
     internal var currentClickGlowOpacity: Double { motion.clickGlowOpacity }
 
     @MainActor
-    public init(state: AppState) {
+    public init(
+        state: AppState,
+        visibilityGuard: SystemCursorVisibilityGuard = .shared,
+        physicalMonitor: PhysicalInputMonitor = .shared,
+        cursorLocationProvider: @escaping @MainActor () -> CGPoint = { VirtualInput.currentCursor() },
+        warpHardwareCursor: (@MainActor (CGPoint) -> Void)? = nil,
+        onPhysicalTakeover: (@MainActor () -> Void)? = nil
+    ) {
         self.state = state
+        self.visibilityGuard = visibilityGuard
+        self.physicalMonitor = physicalMonitor
+        self.cursorLocationProvider = cursorLocationProvider
+        self.warpHardwareCursor = warpHardwareCursor ?? { point in
+            VirtualInput.warpHardwareCursorPositionWithoutEvent(to: point)
+        }
+        self.onPhysicalTakeover = onPhysicalTakeover
+
         let motion = AgentCursorMotionModel()
         self.motion = motion
 
@@ -193,15 +351,61 @@ public final class AgentCursorPanelController {
         hostingView.wantsLayer = true
         hostingView.layer?.backgroundColor = NSColor.clear.cgColor
         panel.contentView = hostingView
-
         self.panel = panel
+
+        let anchorLevel = NSWindow.Level(rawValue: NSWindow.Level.screenSaver.rawValue - 1)
+        let anchorPanel = UserCursorAnchorPanel(
+            contentRect: NSRect(origin: Self.anchorPanelOrigin(forAppKitTip: initialTip), size: Self.anchorPanelSize),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        anchorPanel.appearance = nil
+        anchorPanel.level = resolveOverlayWindowLevel(anchorLevel)
+        anchorPanel.isOpaque = false
+        anchorPanel.backgroundColor = .clear
+        anchorPanel.hasShadow = false
+        anchorPanel.ignoresMouseEvents = true
+        anchorPanel.hidesOnDeactivate = false
+        anchorPanel.isReleasedWhenClosed = false
+        anchorPanel.alphaValue = 0.0
+        anchorPanel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+        applyOverlaySharingType(to: anchorPanel)
+
+        let anchorRootView = UserCursorAnchorContentView(
+            tipOffset: Self.anchorTipOffset,
+            panelSize: Self.anchorPanelSize
+        )
+        let anchorHostingView = NSHostingView(rootView: anchorRootView)
+        anchorHostingView.sizingOptions = []
+        anchorHostingView.frame = NSRect(origin: .zero, size: Self.anchorPanelSize)
+        anchorHostingView.wantsLayer = true
+        anchorHostingView.layer?.backgroundColor = NSColor.clear.cgColor
+        anchorPanel.contentView = anchorHostingView
+        self.anchorPanel = anchorPanel
+
         bindState()
     }
 
     deinit {
+        if hideLease.releaseIfHeld() {
+            visibilityGuard.releaseHidden()
+        }
+        let tokens = monitorTokens.takeAll()
         let panelRef = panel
+        let anchorPanelRef = anchorPanel
         if Thread.isMainThread {
             MainActor.assumeIsolated {
+                if let g = tokens.global { NSEvent.removeMonitor(g) }
+                if let l = tokens.local { NSEvent.removeMonitor(l) }
+                anchorPanelRef.orderOut(nil)
+                panelRef.orderOut(nil)
+            }
+        } else {
+            DispatchQueue.main.async {
+                if let g = tokens.global { NSEvent.removeMonitor(g) }
+                if let l = tokens.local { NSEvent.removeMonitor(l) }
+                anchorPanelRef.orderOut(nil)
                 panelRef.orderOut(nil)
             }
         }
@@ -209,10 +413,33 @@ public final class AgentCursorPanelController {
 
     @MainActor
     public func show() {
+        let wasVisible = isVisible
         isVisible = true
+
+        if !wasVisible && !state.isDemoMode {
+            let anchorCGPoint = state.savedUserCursorPoint ?? cursorLocationProvider()
+            savedUserCursorPoint = anchorCGPoint
+            state.savedUserCursorPoint = anchorCGPoint
+            physicalMonitor.setBaselineCursorPoint(anchorCGPoint)
+
+            if hideLease.acquireIfNotHeld() {
+                visibilityGuard.acquireHidden()
+            }
+
+            let anchorAppKitTip = cgPointToAppKit(anchorCGPoint)
+            anchorPanel.setFrameOrigin(Self.anchorPanelOrigin(forAppKitTip: anchorAppKitTip))
+            applyOverlaySharingType(to: anchorPanel)
+            orderOverlayPanelFront(anchorPanel)
+            anchorPanel.alphaValue = 1.0
+            isAnchorVisible = true
+
+            installPhysicalMouseMonitorsIfLive()
+        }
+
         let latestTarget = cgPointToAppKit(state.agentCursorTarget)
         currentTipPoint = latestTarget
         panel.setFrameOrigin(Self.panelOrigin(forAppKitTip: currentTipPoint))
+        applyOverlaySharingType(to: panel)
         orderOverlayPanelFront(panel)
         NSAnimationContext.runAnimationGroup { context in
             context.duration = 0.0
@@ -222,10 +449,27 @@ public final class AgentCursorPanelController {
     }
 
     @MainActor
-    public func hide() {
+    public func hide(physicalTakeover: Bool = false) {
         let wasVisible = isVisible
+        let restorePoint = savedUserCursorPoint
         isVisible = false
+        savedUserCursorPoint = nil
+        state.savedUserCursorPoint = nil
         motion.reset()
+        removePhysicalMouseMonitors()
+
+        // Normal turn end: warp hardware cursor back to the user's pre-takeover point WHILE still hidden,
+        // notifying PhysicalInputMonitor first so the restore warp is never mistaken for user input.
+        if wasVisible, !physicalTakeover, let restorePoint {
+            physicalMonitor.recordProgrammaticWarp(to: restorePoint)
+            warpHardwareCursor(restorePoint)
+        }
+
+        dismissAnchorPanelImmediately()
+
+        if hideLease.releaseIfHeld() {
+            visibilityGuard.releaseHidden()
+        }
 
         guard wasVisible || panel.isVisible else {
             panel.alphaValue = 0.0
@@ -242,6 +486,103 @@ public final class AgentCursorPanelController {
                 self.panel.orderOut(nil)
             }
         })
+    }
+
+    /// Immediately dismisses both virtual agent cursor and user-cursor anchor on physical user takeover
+    /// and restores hardware cursor visibility at the user's current physical location without warping back.
+    @MainActor
+    public func handlePhysicalTakeover() {
+        guard isVisible || isAnchorVisible || hideLease.isHeld else { return }
+        hide(physicalTakeover: true)
+        state.agentCursorDismissPhysicalTakeover = true
+        if state.agentCursorVisible {
+            state.agentCursorVisible = false
+        }
+        state.agentCursorDismissPhysicalTakeover = false
+        onPhysicalTakeover?()
+    }
+
+    /// Synchronous, animation-free cleanup invoked during app termination so the host cursor
+    /// is never left hidden under any shutdown path.
+    @MainActor
+    public func forceCleanupForTermination() {
+        isVisible = false
+        savedUserCursorPoint = nil
+        state.savedUserCursorPoint = nil
+        motion.reset()
+        removePhysicalMouseMonitors()
+        dismissAnchorPanelImmediately()
+        panel.alphaValue = 0.0
+        panel.orderOut(nil)
+        if hideLease.releaseIfHeld() {
+            visibilityGuard.releaseHidden()
+        }
+        visibilityGuard.forceShowAll()
+    }
+
+    @MainActor
+    private func dismissAnchorPanelImmediately() {
+        isAnchorVisible = false
+        anchorPanel.alphaValue = 0.0
+        anchorPanel.orderOut(nil)
+    }
+
+    @MainActor
+    private func installPhysicalMouseMonitorsIfLive() {
+        guard !SystemCursorVisibilityGuard.isXCTestEnvironment else { return }
+        let mask: NSEvent.EventTypeMask = [
+            .mouseMoved,
+            .leftMouseDown,
+            .rightMouseDown,
+            .otherMouseDown,
+            .leftMouseDragged,
+            .rightMouseDragged
+        ]
+        let monitor = physicalMonitor
+
+        let globalToken = NSEvent.addGlobalMonitorForEvents(matching: mask) { [weak self] event in
+            let cgEvent = event.cgEvent
+            let isSynthetic = cgEvent?.getIntegerValueField(.eventSourceUserData) == VirtualInput.syntheticEventUserData
+            let isButtonDown = (event.type == .leftMouseDown || event.type == .rightMouseDown || event.type == .otherMouseDown)
+            let cgPoint = cgEvent?.location ?? VirtualInput.currentCursor()
+            if monitor.recordObservedMouseEvent(
+                at: cgPoint,
+                isMouseButtonDown: isButtonDown,
+                isSyntheticEvent: isSynthetic
+            ) {
+                Task { @MainActor [weak self] in
+                    self?.handlePhysicalTakeover()
+                }
+            }
+        }
+
+        let localToken = NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self] event in
+            let cgEvent = event.cgEvent
+            let isSynthetic = cgEvent?.getIntegerValueField(.eventSourceUserData) == VirtualInput.syntheticEventUserData
+            let isButtonDown = (event.type == .leftMouseDown || event.type == .rightMouseDown || event.type == .otherMouseDown)
+            let cgPoint = cgEvent?.location ?? VirtualInput.currentCursor()
+            if monitor.recordObservedMouseEvent(
+                at: cgPoint,
+                isMouseButtonDown: isButtonDown,
+                isSyntheticEvent: isSynthetic
+            ) {
+                Task { @MainActor [weak self] in
+                    self?.handlePhysicalTakeover()
+                }
+            }
+            return event
+        }
+
+        let old = monitorTokens.store(global: globalToken, local: localToken)
+        if let g = old.oldGlobal { NSEvent.removeMonitor(g) }
+        if let l = old.oldLocal { NSEvent.removeMonitor(l) }
+    }
+
+    @MainActor
+    private func removePhysicalMouseMonitors() {
+        let tokens = monitorTokens.takeAll()
+        if let g = tokens.global { NSEvent.removeMonitor(g) }
+        if let l = tokens.local { NSEvent.removeMonitor(l) }
     }
 
     // MARK: - Combine Bindings
@@ -278,7 +619,11 @@ public final class AgentCursorPanelController {
                 if visible {
                     self.show()
                 } else {
-                    self.hide()
+                    let takeover = self.state.agentCursorDismissPhysicalTakeover
+                        || self.physicalMonitor.isPhysicalTakeover
+                        || self.physicalMonitor.isInterrupted()
+                    self.state.agentCursorDismissPhysicalTakeover = false
+                    self.hide(physicalTakeover: takeover)
                 }
             }
             .store(in: &cancellables)
@@ -290,6 +635,15 @@ public final class AgentCursorPanelController {
         NSPoint(
             x: appKitTip.x - tipOffset.x,
             y: appKitTip.y - (panelSize.height - tipOffset.y)
+        )
+    }
+
+    /// Computes AppKit bottom-left origin for `UserCursorAnchorPanel` so the static black arrow tip
+    /// at `anchorTipOffset` from top-left lands precisely on `appKitTip`.
+    internal static func anchorPanelOrigin(forAppKitTip appKitTip: CGPoint) -> NSPoint {
+        NSPoint(
+            x: appKitTip.x - anchorTipOffset.x,
+            y: appKitTip.y - (anchorPanelSize.height - anchorTipOffset.y)
         )
     }
 }

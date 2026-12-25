@@ -205,6 +205,13 @@ public final class AppState: ObservableObject {
     @Published public var agentCursorTarget: CGPoint = CGPoint(x: 640, y: 400)
     @Published public var agentCursorAngleDegrees: Double = 0.0
     @Published public var agentCursorClickPulse: UInt64 = 0
+    /// Pre-takeover user hardware cursor coordinate (CoreGraphics global coordinates), captured before
+    /// the first agent pointer command of a turn. Kept non-`@Published` to avoid SwiftUI fanout.
+    public var savedUserCursorPoint: CGPoint? = nil
+    /// Flag set immediately before setting `agentCursorVisible = false` when dismissal was triggered
+    /// by physical user takeover so hardware cursor restores at the user's current physical position
+    /// without warping back to `savedUserCursorPoint`. Kept non-`@Published`.
+    public var agentCursorDismissPhysicalTakeover: Bool = false
     @Published public var cursorSpeedPreset: CursorSpeedPreset = CursorSpeedPreset.loadSaved()
     @Published public var clickEffectStyle: ClickEffectStyle = ClickEffectStyle.loadSaved()
 
@@ -970,7 +977,9 @@ public final class AppState: ObservableObject {
         clearHighlights()
         clickRipples.removeAll()
         isPeekingDisplay = false
+        agentCursorDismissPhysicalTakeover = false
         agentCursorVisible = false
+        savedUserCursorPoint = nil
         streamingAnswer = ""
         isStreamingAnswer = false
         streamingAnswerIsProse = false
