@@ -1,0 +1,87 @@
+{
+  "id": "S09_multitask_2048_flower",
+  "title": "Multitask 2048 + Flower: Play, Barge-In Recolor/Slow-Down, and Write Real Score",
+  "priority": "P2",
+  "suites": ["extended"],
+  "step_timeout_sec": 35.0,
+  "reset_before_run": true,
+  "auto_start_voice": true,
+  "sandbox": {
+    "type": "local_html",
+    "source": "qa/sandboxes/2048/index.html",
+    "target_url": "file:///tmp/skydive-qa-sandbox/2048/index.html?seed=2048&layout=split"
+  },
+  "steps": [
+    {
+      "id": "s09_play_and_flower",
+      "description": "Play 2048 while drawing a pink flower in the blank drawing area on the right",
+      "trigger": {
+        "type": "on_event",
+        "event": "voice_session_started",
+        "delay_ms": 300
+      },
+      "action": {
+        "type": "play_wav",
+        "wav": "s09_01_play_and_flower.wav",
+        "transcript": "打开这个2048，你来玩，同时在屏幕右侧空白处画一朵粉色小花。",
+        "gain": 1.0,
+        "mirror_audio": false
+      }
+    },
+    {
+      "id": "s09_barge_purple_slow",
+      "description": "Mid-turn barge-in to recolor the flower purple and slow down 2048 without stopping",
+      "trigger": {
+        "type": "barge_in_after",
+        "event": "tool.call",
+        "match": {"tool": "press"},
+        "occurrence": 4,
+        "offset_ms": 400
+      },
+      "action": {
+        "type": "play_wav",
+        "wav": "s09_02_barge_purple_slow.wav",
+        "transcript": "等等，花改成紫色，游戏别停，稍微放慢一点。",
+        "gain": 1.0,
+        "mirror_audio": false
+      },
+      "snapshot_after_turn_end": true
+    },
+    {
+      "id": "s09_write_score",
+      "description": "Read the real 2048 score from screen, write it beside the flower, and keep both intact",
+      "trigger": {
+        "type": "after_turn_end_quiet",
+        "quiet_ms": 900
+      },
+      "action": {
+        "type": "play_wav",
+        "wav": "s09_03_write_score.wav",
+        "transcript": "把你当前的真实分数写在小花旁边，花和棋盘都留着，收工吧。",
+        "gain": 1.0,
+        "mirror_audio": false
+      },
+      "snapshot_after_turn_end": true
+    },
+    {
+      "id": "s09_verify_final",
+      "description": "Capture final UI state confirming flower drawings and score label remain on screen",
+      "trigger": {
+        "type": "after_turn_end_quiet",
+        "quiet_ms": 800
+      },
+      "action": {
+        "type": "ui_snapshot"
+      }
+    }
+  ],
+  "assertions": {
+    "min_completed_turns": 2,
+    "required_tools": ["press"],
+    "required_any_tools": ["ink", "circle", "polyline"],
+    "final_ui_state": {
+      "desktopDrawingsCount": {"$gte": 1},
+      "floatingLabelsCount": {"$gte": 1}
+    }
+  }
+}

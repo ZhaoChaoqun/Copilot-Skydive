@@ -2,6 +2,9 @@
 <html lang="en">
 <head>
   <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:" />
+  <link rel="icon" href="data:," />
   <title>2048 — Skydive QA Deterministic Sandbox</title>
   <style>
     :root {
@@ -22,7 +25,12 @@
       background: var(--bg);
       color: var(--text);
     }
-    .app { width: 420px; padding: 20px; }
+    body.layout-split {
+      justify-content: flex-start;
+      padding: 24px 36px;
+      gap: 40px;
+    }
+    .app { width: 420px; padding: 20px; flex: 0 0 auto; }
     .header {
       display: flex;
       align-items: center;
@@ -40,7 +48,13 @@
       min-width: 82px;
     }
     .score-box .label { font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; opacity: 0.85; }
-    .score-box .value { font-size: 22px; font-weight: 800; }
+    .score-box .value { font-size: 24px; font-weight: 800; font-variant-numeric: tabular-nums; }
+    body.layout-split .score-box {
+      background: #776e65;
+      min-width: 104px;
+      padding: 10px 16px;
+    }
+    body.layout-split .score-box .value { font-size: 28px; }
     button#new-game-btn {
       background: var(--accent);
       color: #fff;
@@ -86,11 +100,35 @@
     .v1024 { background: #edc53f; color: #f9f6f2; font-size: 22px; }
     .v2048 { background: #edc22e; color: #f9f6f2; font-size: 22px; }
     .qa-meta {
-      margin-top: 12px;
-      font-size: 12px;
+      margin-top: 14px;
+      font-size: 13px;
+      font-weight: 600;
       color: #8f7a66;
       display: flex;
       justify-content: space-between;
+      font-variant-numeric: tabular-nums;
+    }
+    body.layout-split .qa-meta { font-size: 16px; color: #5c534a; }
+    .drawing-stage {
+      display: none;
+      flex: 1 1 360px;
+      min-width: 340px;
+      min-height: 520px;
+      border-radius: 18px;
+      border: 2px dashed #d8cfc3;
+      background: #fffdf8;
+      position: relative;
+    }
+    body.layout-split .drawing-stage { display: block; }
+    .drawing-stage-tag {
+      position: absolute;
+      bottom: 14px;
+      right: 18px;
+      font-size: 12px;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: #c2b6a6;
+      user-select: none;
     }
   </style>
 </head>
@@ -112,11 +150,18 @@
       <span id="qa-moves">moves=0 merges=0</span>
     </div>
   </div>
+  <section class="drawing-stage" id="drawing-stage" aria-label="Right Drawing Area">
+    <span class="drawing-stage-tag">Drawing Area</span>
+  </section>
 
   <script>
     (function () {
       const params = new URLSearchParams(window.location.search);
       const initialSeed = Number(params.get("seed")) || 2048;
+      const layoutMode = params.get("layout") || "centered";
+      if (layoutMode === "split") {
+        document.body.classList.add("layout-split");
+      }
 
       function mulberry32(seed) {
         let a = seed >>> 0;
@@ -234,6 +279,7 @@
         const flat = grid.flat();
         const state = {
           seed: initialSeed,
+          layout: layoutMode,
           grid: grid.map((row) => row.slice()),
           score,
           maxTile: Math.max(...flat),

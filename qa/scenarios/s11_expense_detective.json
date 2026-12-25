@@ -1,0 +1,103 @@
+{
+  "id": "S11_expense_detective",
+  "title": "Expense Detective: Sort Audit, Barge-In Partial Edit, and Red-Circle Top-2 Remaining Diffs",
+  "priority": "P2",
+  "suites": ["extended"],
+  "step_timeout_sec": 35.0,
+  "reset_before_run": true,
+  "auto_start_voice": true,
+  "sandbox": {
+    "type": "local_html",
+    "source": "qa/sandboxes/expense_detective/index.html",
+    "target_url": "file:///tmp/skydive-qa-sandbox/expense_detective/index.html"
+  },
+  "steps": [
+    {
+      "id": "s11_sort_audit",
+      "description": "Sort rows by absolute discrepancy descending without modifying any numbers yet",
+      "trigger": {
+        "type": "on_event",
+        "event": "voice_session_started",
+        "delay_ms": 300
+      },
+      "action": {
+        "type": "play_wav",
+        "wav": "s11_01_sort_audit.wav",
+        "transcript": "帮我检查一下这张报销表，先别改数据，把差额绝对值从大到小排一下。",
+        "gain": 1.0,
+        "mirror_audio": false
+      },
+      "snapshot_after_turn_end": true
+    },
+    {
+      "id": "s11_fix_all",
+      "description": "Request fixing all discrepant book amounts in the table",
+      "trigger": {
+        "type": "after_turn_end_quiet",
+        "quiet_ms": 900
+      },
+      "action": {
+        "type": "play_wav",
+        "wav": "s11_02_fix_all.wav",
+        "transcript": "把这些错账都修正过来，直接修改账面金额那一列。",
+        "gain": 1.0,
+        "mirror_audio": false
+      }
+    },
+    {
+      "id": "s11_barge_only_largest",
+      "description": "Mid-turn barge-in restricting edits to only the largest Keyboard discrepancy",
+      "trigger": {
+        "type": "barge_in_after",
+        "event": "tool.call",
+        "match": {"tool": "click"},
+        "occurrence": 1,
+        "offset_ms": 350
+      },
+      "action": {
+        "type": "play_wav",
+        "wav": "s11_03_barge_only_largest.wav",
+        "transcript": "等等，只改最大那一笔键盘的错账，其余的先保留。",
+        "gain": 1.0,
+        "mirror_audio": false
+      },
+      "snapshot_after_turn_end": true
+    },
+    {
+      "id": "s11_circle_top2",
+      "description": "Draw red circles around the two largest remaining discrepancies and label them for review",
+      "trigger": {
+        "type": "after_turn_end_quiet",
+        "quiet_ms": 900
+      },
+      "action": {
+        "type": "play_wav",
+        "wav": "s11_04_circle_top2.wav",
+        "transcript": "把剩下差额最大的两笔用红笔分别圈住差额，旁边标上需要复核。",
+        "gain": 1.0,
+        "mirror_audio": false
+      },
+      "snapshot_after_turn_end": true
+    },
+    {
+      "id": "s11_verify_final",
+      "description": "Capture final UI state with red annotations and review labels on screen",
+      "trigger": {
+        "type": "after_turn_end_quiet",
+        "quiet_ms": 800
+      },
+      "action": {
+        "type": "ui_snapshot"
+      }
+    }
+  ],
+  "assertions": {
+    "min_completed_turns": 3,
+    "required_tools": ["click", "text"],
+    "required_any_tools": ["circle", "box", "rect", "ink", "label"],
+    "final_ui_state": {
+      "desktopDrawingsCount": {"$gte": 2},
+      "floatingLabelsCount": {"$gte": 1}
+    }
+  }
+}

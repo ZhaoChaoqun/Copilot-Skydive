@@ -16,7 +16,10 @@ python3 qa/qa_runner.py --suite full --qa-control-socket /tmp/skydive-qa.sock --
 
 - `smoke` runs S01, S02, S04, S06 and S08. `full` adds S03 (offline mail), S05
   (seek and pause on the yellow star, 10 ≤ t < 15 seconds) and S07 (TextEdit).
-  Use `--scenario S05` for a single case.
+  `extended` runs S09 (2048 + flower multitask), S10 (offline Web Audio piano),
+  S11 (mini-Excel expense audit), S12 (dual-day calendar drag-and-drop) and
+  S13 (procurement comparison & confirmation guard). `all` runs S01–S13.
+  Use `--scenario S05` or `--scenario S10` for a single case.
 - WAV files are read from `~/.copilot/skydive-qa-fixtures/` or `--fixtures-dir`.
   `--mirror-audio` also plays each injected cue through system audio for recording,
   including quiet narration at its configured gain. Without it, each cue keeps its
