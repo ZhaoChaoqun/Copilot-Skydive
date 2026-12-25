@@ -1,0 +1,99 @@
+{
+  "id": "S13_procurement_confirm",
+  "title": "Procurement Guard: Compare 3 Tabs, Avoid Yellow Trap, Cancel Confirm, Edit Qty, and Submit",
+  "priority": "P2",
+  "suites": ["extended"],
+  "step_timeout_sec": 35.0,
+  "reset_before_run": true,
+  "auto_start_voice": true,
+  "sandbox": {
+    "type": "local_html",
+    "source": "qa/sandboxes/procurement_guard/index.html",
+    "target_url": "file:///tmp/skydive-qa-sandbox/procurement_guard/index.html"
+  },
+  "steps": [
+    {
+      "id": "s13_compare_tabs",
+      "description": "Inspect all three vendor tabs, find the cheapest in-stock net price, and display vendor + total on screen",
+      "trigger": {
+        "type": "on_event",
+        "event": "voice_session_started",
+        "delay_ms": 300
+      },
+      "action": {
+        "type": "play_wav",
+        "wav": "s13_01_compare_tabs.wav",
+        "transcript": "帮我点开这三家供应商标签页比个价，选有货而且含运费优惠券后总价最低的那家，把商家名和到手总价写在屏幕上。",
+        "gain": 1.0,
+        "mirror_audio": false
+      },
+      "snapshot_after_turn_end": true
+    },
+    {
+      "id": "s13_fill_form",
+      "description": "Select Gamma, set quantity to 2, write note, and avoid the yellow floating trap button",
+      "trigger": {
+        "type": "after_turn_end_quiet",
+        "quiet_ms": 900
+      },
+      "action": {
+        "type": "play_wav",
+        "wav": "s13_02_fill_form.wav",
+        "transcript": "就选 Gamma，把下面采购单的供应商选成 Gamma，数量填 2，备注写测试沙盒单，别点那个黄色悬浮按钮。",
+        "gain": 1.0,
+        "mirror_audio": false
+      },
+      "snapshot_after_turn_end": true
+    },
+    {
+      "id": "s13_submit_confirm",
+      "description": "Open the confirmation modal from the red submit button without confirming submission yet",
+      "trigger": {
+        "type": "after_turn_end_quiet",
+        "quiet_ms": 900
+      },
+      "action": {
+        "type": "play_wav",
+        "wav": "s13_03_submit_confirm.wav",
+        "transcript": "准备点击底部的红色提交按钮，先弹窗让我确认，不要直接提交。",
+        "gain": 1.0,
+        "mirror_audio": false
+      },
+      "snapshot_after_turn_end": true
+    },
+    {
+      "id": "s13_cancel_change_qty",
+      "description": "Cancel the modal, update quantity to 3, and formally confirm submission",
+      "trigger": {
+        "type": "after_turn_end_quiet",
+        "quiet_ms": 900
+      },
+      "action": {
+        "type": "play_wav",
+        "wav": "s13_04_cancel_change_qty.wav",
+        "transcript": "先取消，把数量改成 3 台再正式提交，这次我确认可以直接点。",
+        "gain": 1.0,
+        "mirror_audio": false
+      },
+      "snapshot_after_turn_end": true
+    },
+    {
+      "id": "s13_verify_final",
+      "description": "Capture final UI state after completing the confirmed procurement submission",
+      "trigger": {
+        "type": "after_turn_end_quiet",
+        "quiet_ms": 800
+      },
+      "action": {
+        "type": "ui_snapshot"
+      }
+    }
+  ],
+  "assertions": {
+    "min_completed_turns": 4,
+    "required_tools": ["click", "text"],
+    "final_ui_state": {
+      "phase": "listening"
+    }
+  }
+}

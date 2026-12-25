@@ -1193,7 +1193,7 @@ def discover_scenarios(
     suite: str = "smoke",
     explicit: Optional[Sequence[str]] = None,
 ) -> List[Tuple[Path, Dict[str, Any]]]:
-    """Load scenarios filtered by suite (`smoke` | `full`) or explicit paths/IDs."""
+    """Load scenarios filtered by suite (`smoke` | `full` | `extended` | `all`) or explicit paths/IDs."""
     found: List[Tuple[Path, Dict[str, Any]]] = []
     if explicit:
         for item in explicit:
@@ -1214,7 +1214,7 @@ def discover_scenarios(
     for path in sorted(scenarios_dir.glob("*.json")):
         spec = load_scenario_file(path)
         suites = spec.get("suites") or [spec.get("suite", "full")]
-        if suite == "full" or suite in suites or spec.get("priority") == "P0":
+        if suite == "all" or suite in suites or (suite == "smoke" and spec.get("priority") == "P0"):
             found.append((path, spec))
     return found
 
@@ -1222,7 +1222,7 @@ def discover_scenarios(
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Event-driven Audio-Fixture QA Orchestrator for Copilot Skydive.")
     parser.add_argument("--qa-control-socket", default=None, help="Path to Copilot Skydive QA Unix Domain Socket")
-    parser.add_argument("--suite", choices=["smoke", "full"], default="smoke", help="Scenario suite to execute")
+    parser.add_argument("--suite", choices=["smoke", "full", "extended", "all"], default="smoke", help="Scenario suite to execute")
     parser.add_argument("--scenario", action="append", default=None, help="Run specific scenario file or ID prefix")
     parser.add_argument("--scenarios-dir", type=Path, default=DEFAULT_SCENARIOS_DIR, help="Directory of scenario JSON/YAML files")
     parser.add_argument("--fixtures-dir", type=Path, default=DEFAULT_FIXTURES_DIR, help="Directory containing frozen WAV fixtures")

@@ -13,6 +13,17 @@ from urllib.parse import unquote, urlsplit, urlunsplit
 
 TEMPLATES = Path(__file__).resolve().parent / "sandboxes"
 
+REGISTERED_SANDBOXES: Dict[str, str] = {
+    "2048": "2048/index.html",
+    "mock_mail": "mock_mail/index.html",
+    "video_scrub": "video_scrub/index.html",
+    "textedit": "textedit/notes.txt",
+    "web_piano": "web_piano/index.html",
+    "expense_detective": "expense_detective/index.html",
+    "calendar_tetris": "calendar_tetris/index.html",
+    "procurement_guard": "procurement_guard/index.html",
+}
+
 
 def _child(root: Path, relative: Path) -> Path:
     """Refuse links even between scenarios. /tmp itself is a symlink on macOS."""
@@ -53,7 +64,8 @@ def stage_sandbox(sandbox: Dict[str, Any], sandbox_root: Path) -> Optional[Stage
 
     text = kind == "local_textedit"
     source = Path(sandbox.get("source", "")).relative_to("qa/sandboxes")
-    if len(source.parts) != 2 or source.name != ("notes.txt" if text else "index.html"):
+    expected_entry = REGISTERED_SANDBOXES.get(source.parts[0]) if source.parts else None
+    if len(source.parts) != 2 or source.name != ("notes.txt" if text else "index.html") or expected_entry != source.as_posix():
         raise ValueError(f"Expected a bundled sandbox entry point, got {source}")
     entry = _child(TEMPLATES, source)
     if not entry.is_file():
