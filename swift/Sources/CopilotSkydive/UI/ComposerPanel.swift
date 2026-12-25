@@ -766,6 +766,9 @@ public final class ComposerPanelController {
     internal var isBlossomDisplayLinkPausedForTesting: Bool {
         findBlossomHostView(in: hostingView)?.isDisplayLinkPaused ?? true
     }
+    internal var capsuleGlassViewForTesting: NSView? {
+        findView(withAccessibilityIdentifier: ElasticCapsuleGlassLayout.capsuleGlassAccessibilityID, in: hostingView)
+    }
     internal var flightCarrierPanelForTesting: NSPanel { flightController.flightCarrierPanelForTesting }
     internal var flightControllerForTesting: ComposerFlightController { flightController }
     internal var flexCoordinatorForTesting: HUDFlexCoordinator { flexCoordinator }
@@ -1277,6 +1280,17 @@ public final class ComposerPanelController {
         if let host = root as? BlossomHostView { return host }
         for subview in root.subviews {
             if let found = findBlossomHostView(in: subview) {
+                return found
+            }
+        }
+        return nil
+    }
+
+    private func findView(withAccessibilityIdentifier identifier: String, in root: NSView?) -> NSView? {
+        guard let root else { return nil }
+        if root.accessibilityIdentifier() == identifier { return root }
+        for subview in root.subviews {
+            if let found = findView(withAccessibilityIdentifier: identifier, in: subview) {
                 return found
             }
         }
@@ -2433,10 +2447,10 @@ private struct ComposerRootView: View {
             .frame(width: containerWidth, height: surfaceHeight, alignment: .center)
             .opacity(isBlossom ? 1.0 : 0.0)
             .shadow(
-                color: palette.ambientShadowColor.opacity(isBlossom ? 0.55 : 0.0),
-                radius: 10,
+                color: palette.contactShadowColor.opacity(isBlossom ? 0.65 : 0.0),
+                radius: 5,
                 x: 0,
-                y: 4
+                y: 2
             )
             .allowsHitTesting(false)
             .animation(
@@ -2456,7 +2470,11 @@ private struct ComposerRootView: View {
                         capsuleSize: CGSize(width: surfaceWidth, height: surfaceHeight),
                         cornerRadius: 22,
                         focusRing: mode == .composing,
-                        enabled: !isBlossom && !reduceMotion
+                        enabled: !isBlossom && !reduceMotion,
+                        isNativeGlassHidden: ElasticCapsuleGlassLayout.shouldHideNativeGlass(
+                            isBlossom: isBlossom,
+                            isMorphTransitionActive: envelope != nil
+                        )
                     )
                     .opacity(isBlossom ? 0.0 : 1.0)
                     .allowsHitTesting(false)
@@ -2799,7 +2817,15 @@ private struct BlossomStatusPillRootView: View {
                 .skydiveLiquidGlass(
                     cornerRadius: BlossomStatusPillLayout.pillHeight * 0.5,
                     clearStyle: false,
-                    interactive: false
+                    interactive: false,
+                    includeShadow: false,
+                    lightweightNativeVeil: true
+                )
+                .shadow(
+                    color: palette.contactShadowColor,
+                    radius: BlossomStatusPillLayout.pillShadowRadius,
+                    x: 0,
+                    y: BlossomStatusPillLayout.pillShadowOffsetY
                 )
                 .transition(.opacity)
             }
@@ -2931,9 +2957,39 @@ public struct BlossomFlexContourShape: Shape, Animatable {
     }
 }
 
-/// Leaf view rendering the adaptive Liquid Glass capsule backdrop clipped & stroked by
-/// `BlossomFlexContourShape` inside transparent bleed headroom, so only the glass shoulder
-/// deforms locally during Idle / Composing drags without scaling or distorting text or buttons.
+/// Pure layout & visibility contract for `ElasticCapsuleGlassBackdrop`'s backing AppKit `NSGlassEffectView`.
+internal enum ElasticCapsuleGlassLayout {
+    static let bleedPadding: CGFloat = 18
+    static let capsuleGlassAccessibilityID = "skydive.composer.capsuleGlass"
+
+    /// Always constrains the backing AppKit `NSGlassEffectView` strictly to `capsuleSize` (never inflated
+    /// by `+bleedPadding`) so its WindowServer backdrop never bleeds outside the capsule, never desyncs
+    /// from SwiftUI spring animations, and never mutates private `layer.mask` state.
+    static func glassBackingSize(capsuleSize: CGSize) -> CGSize {
+        CGSize(width: max(1, capsuleSize.width), height: max(1, capsuleSize.height))
+    }
+
+    /// Headroom for the SwiftUI-drawn flexing optical veil & specular stroke during drag shoulder flex.
+    static func flexOverlaySize(capsuleSize: CGSize) -> CGSize {
+        CGSize(
+            width: max(1, capsuleSize.width) + bleedPadding * 2,
+            height: max(1, capsuleSize.height) + bleedPadding * 2
+        )
+    }
+
+    /// Explicitly hides the backing AppKit `NSGlassEffectView` once settled in Blossom mode
+    /// (SwiftUI `.opacity(0)` alone does not guarantee WindowServer backdrop teardown on macOS 26/27).
+    static func shouldHideNativeGlass(
+        isBlossom: Bool,
+        isMorphTransitionActive: Bool
+    ) -> Bool {
+        isBlossom && !isMorphTransitionActive
+    }
+}
+
+/// Leaf view rendering the adaptive Liquid Glass capsule backdrop with `NSGlassEffectView` strictly
+/// constrained to `capsuleSize`, while the SwiftUI optical veil, specular rim, and focus ring deform
+/// locally via `BlossomFlexContourShape` inside transparent bleed headroom during Idle / Composing drags.
 private struct ElasticCapsuleGlassBackdrop: View {
     @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var flexCoordinator: HUDFlexCoordinator
@@ -2941,10 +2997,9 @@ private struct ElasticCapsuleGlassBackdrop: View {
     let cornerRadius: CGFloat
     let focusRing: Bool
     let enabled: Bool
+    let isNativeGlassHidden: Bool
 
     @State private var releaseAnchor: SIMD2<Double> = .zero
-
-    private static let bleedPadding: CGFloat = 18
 
     var body: some View {
         let palette = GlassPalette(colorScheme)
@@ -2960,49 +3015,48 @@ private struct ElasticCapsuleGlassBackdrop: View {
             cornerRadius: cornerRadius,
             flex: effectiveFlex
         )
-        let veilColors: [Color] = palette.isDark
-            ? [
-                Color(red: 0.10, green: 0.12, blue: 0.16).opacity(0.28),
-                Color(red: 0.07, green: 0.09, blue: 0.13).opacity(0.34)
-            ]
-            : [
-                Color.white.opacity(0.58),
-                Color(red: 0.96, green: 0.97, blue: 0.99).opacity(0.46)
-            ]
-        let paddedWidth = capsuleSize.width + Self.bleedPadding * 2
-        let paddedHeight = capsuleSize.height + Self.bleedPadding * 2
+        let veilColors = SkydiveLiquidGlassModifier.resolvedVeilColors(
+            isDark: palette.isDark,
+            lightweightNativeVeil: true
+        )
+        let glassSize = ElasticCapsuleGlassLayout.glassBackingSize(capsuleSize: capsuleSize)
+        let overlaySize = ElasticCapsuleGlassLayout.flexOverlaySize(capsuleSize: capsuleSize)
 
         ZStack {
             LiquidGlassBackground(
                 cornerRadius: cornerRadius,
                 tintColor: nil,
                 clearStyle: false,
-                interactive: true
+                interactive: true,
+                isHidden: isNativeGlassHidden,
+                accessibilityIdentifier: ElasticCapsuleGlassLayout.capsuleGlassAccessibilityID
             )
-            .clipShape(shape)
+            .frame(width: glassSize.width, height: glassSize.height)
 
-            shape
-                .fill(
-                    LinearGradient(
-                        colors: veilColors,
-                        startPoint: .top,
-                        endPoint: .bottom
+            ZStack {
+                shape
+                    .fill(
+                        LinearGradient(
+                            colors: veilColors,
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
                     )
-                )
 
-            shape
-                .stroke(
-                    LinearGradient(
-                        colors: focusRing
-                            ? [palette.focusRing, palette.focusRing]
-                            : [palette.rimTopLeading, palette.rimMid, Color.clear, palette.rimBottomTrailing],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    ),
-                    lineWidth: focusRing ? 2.1 : 0.95
-                )
+                shape
+                    .stroke(
+                        LinearGradient(
+                            colors: focusRing
+                                ? [palette.focusRing, palette.focusRing]
+                                : [palette.rimTopLeading, palette.rimMid, Color.clear, palette.rimBottomTrailing],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ),
+                        lineWidth: focusRing ? 2.1 : 0.95
+                    )
+            }
+            .frame(width: overlaySize.width, height: overlaySize.height)
         }
-        .frame(width: paddedWidth, height: paddedHeight)
         .frame(width: capsuleSize.width, height: capsuleSize.height, alignment: .center)
         .shadow(color: palette.contactShadowColor, radius: 3.5, x: 0, y: 1.5)
         .shadow(color: palette.ambientShadowColor, radius: 16, x: 0, y: 7)
