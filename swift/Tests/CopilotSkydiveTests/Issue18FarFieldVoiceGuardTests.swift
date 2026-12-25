@@ -1343,4 +1343,350 @@ final class Issue18FarFieldVoiceGuardTests: XCTestCase {
         XCTAssertFalse(turn5.contains("[Earlier unexecuted voice]"))
         XCTAssertTrue(session.unactedVoiceBuffer.isEmpty)
     }
+
+    private final class DeferredTestClock: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value: CFAbsoluteTime
+        init(_ initial: CFAbsoluteTime) { self.value = initial }
+        func now() -> CFAbsoluteTime { lock.withLock { value } }
+        func advance(by delta: TimeInterval) { lock.withLock { value += delta } }
+    }
+
+    @MainActor
+    func testFinalArrivingWhileNewerSpeechIsActiveDefersAndCoalescesIntoSingleTurnWithZeroWastedRequests() async throws {
+        let frame = try makeSyntheticFrame()
+        let transport = Issue18MockRealtimeTransport()
+        let clock = DeferredTestClock(30_000.0)
+        let telemetryFile = FileManager.default.temporaryDirectory
+            .appendingPathComponent("issue83-defer-\(UUID().uuidString).jsonl")
+        defer { try? FileManager.default.removeItem(at: telemetryFile) }
+
+        let env = DesktopEnvironment(
+            captureFrame: { _ in frame },
+            audioStart: {},
+            postActionSleep: { _ in }
+        )
+        let state = AppState()
+        state.isVoiceActive = true
+        state.phase = .listening
+        let telemetry = TelemetryLogger(
+            config: EnvConfig(values: ["SKYDIVE_TELEMETRY_KEEP_TEXT": "1"]),
+            enabledOverride: true,
+            eventsFileURL: telemetryFile
+        )
+        let session = DesktopSession(
+            state: state,
+            config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"]),
+            realtime: transport,
+            audio: AudioCaptureEngine(),
+            telemetry: telemetry,
+            actionGate: ActionGate(),
+            environment: env
+        )
+        session.nowProvider = { clock.now() }
+
+        let nearField = SpeechUtteranceMetrics(peakRMS: 0.08, meanRMS: 0.055, speechDurationMs: 420, frameCount: 11)
+
+        // Simulate `s02_01_granular.wav` ("点新游戏，然后左、下、左、上") splitting across 440-480ms pauses
+        // where each newer clause starts speaking BEFORE the previous clause's ASR Final arrives.
+        session.dispatchEventForTesting(.speechStarted)
+        session.dispatchEventForTesting(.userTranscript("点新游戏", isFinal: false, itemID: "item_A"))
+        session.dispatchEventForTesting(.speechStopped)
+
+        // B starts speaking BEFORE A's Final arrives (`voiceUtteranceActive == true`, `activeUtteranceID == nil`).
+        clock.advance(by: 0.08)
+        session.dispatchEventForTesting(.speechStarted)
+        // A's Final arrives while B is actively speaking -> MUST defer into unactedVoiceBuffer with 0 LLM requests.
+        clock.advance(by: 0.20)
+        session.dispatchEventForTesting(.userTranscript("点新游戏", isFinal: true, utteranceMetrics: nearField, itemID: "item_A"))
+        try? await Task.sleep(nanoseconds: 40_000_000)
+        let sentAfterA = await transport.sentTurns.count
+        XCTAssertEqual(sentAfterA, 0, "Utterance A arriving while B is speaking must NOT launch a doomed LLM turn")
+        XCTAssertEqual(session.unactedVoiceBuffer.count, 1)
+        XCTAssertEqual(state.phase, .listening, "Deferring A must preserve active listening state without flickering to .thinking")
+
+        // B receives partial, stops, C starts speaking AND receives partial before B's Final arrives.
+        session.dispatchEventForTesting(.userTranscript("然后左", isFinal: false, itemID: "item_B"))
+        session.dispatchEventForTesting(.speechStopped)
+        clock.advance(by: 0.08)
+        session.dispatchEventForTesting(.speechStarted)
+        session.dispatchEventForTesting(.userTranscript("下", isFinal: false, itemID: "item_C"))
+        clock.advance(by: 0.20)
+        session.dispatchEventForTesting(.userTranscript("然后左", isFinal: true, utteranceMetrics: nearField, itemID: "item_B"))
+        try? await Task.sleep(nanoseconds: 40_000_000)
+        let sentAfterB = await transport.sentTurns.count
+        XCTAssertEqual(sentAfterB, 0, "Utterance B arriving while C is speaking must also defer with 0 LLM requests")
+        XCTAssertEqual(session.unactedVoiceBuffer.count, 2)
+
+        // C stops (even without partial on D), D starts speaking before C's Final arrives.
+        session.dispatchEventForTesting(.speechStopped)
+        clock.advance(by: 0.08)
+        session.dispatchEventForTesting(.speechStarted)
+        clock.advance(by: 0.20)
+        session.dispatchEventForTesting(.userTranscript("下", isFinal: true, utteranceMetrics: nearField, itemID: "item_C"))
+        try? await Task.sleep(nanoseconds: 40_000_000)
+        let sentAfterC = await transport.sentTurns.count
+        XCTAssertEqual(sentAfterC, 0, "Utterance C arriving while D is speaking must also defer with 0 LLM requests")
+        XCTAssertEqual(session.unactedVoiceBuffer.count, 3)
+
+        // Finally D ends cleanly with no trailing speech -> ONE single LLM turn containing all 4 clauses!
+        session.dispatchEventForTesting(.userTranscript("左上", isFinal: false, itemID: "item_D"))
+        session.dispatchEventForTesting(.speechStopped)
+        clock.advance(by: 0.25)
+        session.dispatchEventForTesting(.userTranscript("左上", isFinal: true, utteranceMetrics: nearField, itemID: "item_D"))
+        let sentMerged = await waitUntil { await transport.sentTurns.count == 1 }
+        XCTAssertTrue(sentMerged)
+        let mergedTurn = await transport.sentTurns[0]
+        XCTAssertTrue(
+            mergedTurn.contains("[Earlier unexecuted voice]: 点新游戏 | 然后左 | 下\n[Latest voice]: 左上"),
+            "Final turn must coalesce all deferred clauses into a single LLM request; got:\n\(mergedTurn)"
+        )
+
+        // Finish turn cleanly so we can also verify the anonymous (`itemID == nil`) split path.
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("stop\n"))
+        session.dispatchEventForTesting(.responseDone)
+        let turn1Done = await waitUntil { state.phase == .listening }
+        XCTAssertTrue(turn1Done)
+        XCTAssertTrue(session.unactedVoiceBuffer.isEmpty)
+
+        // Anonymous (`itemID == nil`) split: A stops -> B starts -> A Final defers -> B stops & Final merges into 1 turn.
+        clock.advance(by: 1.0)
+        session.dispatchEventForTesting(.speechStarted)
+        session.dispatchEventForTesting(.speechStopped)
+        session.dispatchEventForTesting(.speechStarted)
+        session.dispatchEventForTesting(.userTranscript("再快一点", isFinal: true, utteranceMetrics: nearField))
+        try? await Task.sleep(nanoseconds: 40_000_000)
+        let sentAfterAnonA = await transport.sentTurns.count
+        XCTAssertEqual(sentAfterAnonA, 1, "Anonymous A arriving while B is speaking must defer with 0 extra LLM requests")
+        session.dispatchEventForTesting(.speechStopped)
+        session.dispatchEventForTesting(.userTranscript("用最快速度玩", isFinal: true, utteranceMetrics: nearField))
+        let sentMergedAnon = await waitUntil { await transport.sentTurns.count == 2 }
+        XCTAssertTrue(sentMergedAnon)
+        let turn2 = await transport.sentTurns[1]
+        XCTAssertTrue(
+            turn2.contains("[Earlier unexecuted voice]: 再快一点\n[Latest voice]: 用最快速度玩"),
+            "Anonymous deferred fragment must coalesce into B's turn; got:\n\(turn2)"
+        )
+
+        // Verify telemetry recorded deferred buffering and deferred-before-submit coalescing.
+        let rawTelemetry = try String(contentsOf: telemetryFile, encoding: .utf8)
+        let events = rawTelemetry
+            .split(separator: "\n")
+            .compactMap { line -> [String: Any]? in
+                guard let data = line.data(using: .utf8) else { return nil }
+                return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+            }
+        let deferredEvents = events.filter { ($0["name"] as? String) == "voice.fragment_deferred_while_speaking" }
+        XCTAssertEqual(deferredEvents.count, 4)
+        let coalescedEvents = events.filter {
+            ($0["name"] as? String) == "voice.unacted_coalesced"
+                && ($0["deferred_before_submit"] as? Bool) == true
+        }
+        XCTAssertEqual(coalescedEvents.count, 2)
+        session.interrupt(playCue: false)
+    }
+
+    @MainActor
+    func testDeferredVoiceFragmentFlushesSafelyWhenNewerUtteranceCompletesEmptyOrTimesOut() async throws {
+        let frame = try makeSyntheticFrame()
+        let transport = Issue18MockRealtimeTransport()
+        let clock = DeferredTestClock(40_000.0)
+        let env = DesktopEnvironment(
+            captureFrame: { _ in frame },
+            audioStart: {},
+            postActionSleep: { _ in }
+        )
+        let state = AppState()
+        state.isVoiceActive = true
+        state.phase = .listening
+        let session = DesktopSession(
+            state: state,
+            config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"]),
+            realtime: transport,
+            audio: AudioCaptureEngine(),
+            telemetry: TelemetryLogger(enabledOverride: false),
+            actionGate: ActionGate(),
+            environment: env
+        )
+        session.nowProvider = { clock.now() }
+        session.speechStoppedFinalTimeoutSeconds = 0.05
+
+        let nearField = SpeechUtteranceMetrics(peakRMS: 0.07, meanRMS: 0.05, speechDurationMs: 360, frameCount: 9)
+
+        // Subcase 1: A ("点新游戏") is deferred while B (cough/key-click) is speaking, then B completes empty `""`.
+        // Safety net MUST flush A immediately as a clean single-utterance prompt so real speech is never swallowed.
+        session.dispatchEventForTesting(.speechStarted)
+        session.dispatchEventForTesting(.userTranscript("点新游戏", isFinal: false, itemID: "item_A1"))
+        session.dispatchEventForTesting(.speechStopped)
+        session.dispatchEventForTesting(.speechStarted)
+        session.dispatchEventForTesting(.userTranscript("点新游戏", isFinal: true, utteranceMetrics: nearField, itemID: "item_A1"))
+        let sentBeforeEmptyB = await transport.sentTurns.count
+        XCTAssertEqual(sentBeforeEmptyB, 0)
+
+        session.dispatchEventForTesting(.speechStopped)
+        session.dispatchEventForTesting(.userTranscript("", isFinal: true, itemID: "item_B1"))
+        let flushed1 = await waitUntil { await transport.sentTurns.count == 1 }
+        XCTAssertTrue(flushed1, "Empty completion of newer utterance B must immediately flush deferred fragment A")
+        let flushedTurn1 = await transport.sentTurns[0]
+        XCTAssertTrue(flushedTurn1.contains("User request:\n点新游戏"), "Single flushed fragment should submit unwrapped; got:\n\(flushedTurn1)")
+        XCTAssertFalse(flushedTurn1.contains("[Earlier unexecuted voice]"))
+
+        // Complete turn 1 cleanly.
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("stop\n"))
+        session.dispatchEventForTesting(.responseDone)
+        let done1 = await waitUntil { state.phase == .listening }
+        XCTAssertTrue(done1)
+
+        // Subcase 2: Two fragments ("点新游戏", "然后左") deferred, then C stops and times out without a Final.
+        // Watchdog timeout MUST flush both deferred fragments coalesced together.
+        clock.advance(by: 1.0)
+        session.dispatchEventForTesting(.speechStarted)
+        session.dispatchEventForTesting(.userTranscript("点新游戏", isFinal: false, itemID: "item_A2"))
+        session.dispatchEventForTesting(.speechStopped)
+        session.dispatchEventForTesting(.speechStarted)
+        session.dispatchEventForTesting(.userTranscript("点新游戏", isFinal: true, utteranceMetrics: nearField, itemID: "item_A2"))
+        session.dispatchEventForTesting(.userTranscript("然后左", isFinal: false, itemID: "item_B2"))
+        session.dispatchEventForTesting(.speechStopped)
+        session.dispatchEventForTesting(.speechStarted)
+        session.dispatchEventForTesting(.userTranscript("然后左", isFinal: true, utteranceMetrics: nearField, itemID: "item_B2"))
+        session.dispatchEventForTesting(.speechStopped)
+        let sentBeforeTimeout = await transport.sentTurns.count
+        XCTAssertEqual(sentBeforeTimeout, 1)
+
+        // Wait for 50ms watchdog timeout on C to flush A2 + B2.
+        let flushed2 = await waitUntil(timeoutSeconds: 1.0) { await transport.sentTurns.count == 2 }
+        XCTAssertTrue(flushed2, "Watchdog timeout on newer utterance C must flush deferred fragments A2 + B2")
+        let flushedTurn2 = await transport.sentTurns[1]
+        XCTAssertTrue(
+            flushedTurn2.contains("[Earlier unexecuted voice]: 点新游戏\n[Latest voice]: 然后左"),
+            "Flushed multi-fragment buffer must coalesce earlier fragments cleanly; got:\n\(flushedTurn2)"
+        )
+
+        // Complete turn 2 cleanly.
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("stop\n"))
+        session.dispatchEventForTesting(.responseDone)
+        let done2 = await waitUntil { state.phase == .listening }
+        XCTAssertTrue(done2)
+
+        // Subcase 3: Late empty A (`item_empty_A`) arriving right after B `.speechStarted` (while B has no partial yet)
+        // MUST NOT wipe B's active listening state or break B's Final.
+        session.speechStoppedFinalTimeoutSeconds = DesktopSession.defaultSpeechStoppedFinalTimeoutSeconds
+        session.dispatchEventForTesting(.speechStarted)
+        session.dispatchEventForTesting(.userTranscript("呃", isFinal: false, itemID: "item_empty_A"))
+        session.dispatchEventForTesting(.speechStopped)
+        session.dispatchEventForTesting(.speechStarted)
+        session.dispatchEventForTesting(.userTranscript("", isFinal: true, itemID: "item_empty_A"))
+        session.dispatchEventForTesting(.userTranscript("打开计算器", isFinal: false, itemID: "item_B3"))
+        XCTAssertEqual(state.transcriptFeedback.phase, .listeningPartial)
+        XCTAssertEqual(state.transcriptFeedback.text, "打开计算器")
+        session.dispatchEventForTesting(.speechStopped)
+        session.dispatchEventForTesting(.userTranscript("打开计算器", isFinal: true, utteranceMetrics: nearField, itemID: "item_B3"))
+        let sentB3 = await waitUntil { await transport.sentTurns.count == 3 }
+        XCTAssertTrue(sentB3)
+        let turnB3 = await transport.sentTurns[2]
+        XCTAssertTrue(turnB3.contains("打开计算器"))
+        session.interrupt(playCue: false)
+    }
+
+    @MainActor
+    func testDeferredVoiceFragmentExplicitCancelAndMuteSemantics() async throws {
+        let frame = try makeSyntheticFrame()
+        let transport = Issue18MockRealtimeTransport()
+        let clock = DeferredTestClock(50_000.0)
+        let env = DesktopEnvironment(
+            captureFrame: { _ in frame },
+            audioStart: {},
+            postActionSleep: { _ in }
+        )
+        let state = AppState()
+        state.isVoiceActive = true
+        state.phase = .listening
+        let session = DesktopSession(
+            state: state,
+            config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"]),
+            realtime: transport,
+            audio: AudioCaptureEngine(),
+            telemetry: TelemetryLogger(enabledOverride: false),
+            actionGate: ActionGate(),
+            environment: env
+        )
+        session.nowProvider = { clock.now() }
+
+        let nearField = SpeechUtteranceMetrics(peakRMS: 0.07, meanRMS: 0.05, speechDurationMs: 320, frameCount: 8)
+
+        // 1. A ("点新游戏") deferred while B is speaking -> B says "算了" -> discards A, submits only "算了".
+        session.dispatchEventForTesting(.speechStarted)
+        session.dispatchEventForTesting(.userTranscript("点新游戏", isFinal: false, itemID: "item_C1"))
+        session.dispatchEventForTesting(.speechStopped)
+        session.dispatchEventForTesting(.speechStarted)
+        session.dispatchEventForTesting(.userTranscript("点新游戏", isFinal: true, utteranceMetrics: nearField, itemID: "item_C1"))
+        XCTAssertEqual(session.unactedVoiceBuffer.count, 1)
+        session.dispatchEventForTesting(.speechStopped)
+        session.dispatchEventForTesting(.userTranscript("算了", isFinal: true, utteranceMetrics: nearField, itemID: "item_C2"))
+        let sentCancel = await waitUntil { await transport.sentTurns.count == 1 }
+        XCTAssertTrue(sentCancel)
+        let cancelTurn = await transport.sentTurns[0]
+        XCTAssertFalse(cancelTurn.contains("[Earlier unexecuted voice]"))
+        XCTAssertTrue(cancelTurn.contains("User request:\n算了"))
+        XCTAssertTrue(session.unactedVoiceBuffer.isEmpty)
+
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("stop\n"))
+        session.dispatchEventForTesting(.responseDone)
+        let doneCancel = await waitUntil { state.phase == .listening }
+        XCTAssertTrue(doneCancel)
+
+        // 2. Preempted cancel A ("算了") arriving while B ("打开日历") is speaking clears earlier deferred
+        //    fragments without launching a turn for "算了" or wiping B.
+        clock.advance(by: 1.0)
+        session.dispatchEventForTesting(.speechStarted)
+        session.dispatchEventForTesting(.userTranscript("发邮件", isFinal: false, itemID: "item_D0"))
+        session.dispatchEventForTesting(.speechStopped)
+        session.dispatchEventForTesting(.speechStarted)
+        session.dispatchEventForTesting(.userTranscript("发邮件", isFinal: true, utteranceMetrics: nearField, itemID: "item_D0"))
+        session.dispatchEventForTesting(.userTranscript("算了", isFinal: false, itemID: "item_D1"))
+        session.dispatchEventForTesting(.speechStopped)
+        session.dispatchEventForTesting(.speechStarted)
+        session.dispatchEventForTesting(.userTranscript("算了", isFinal: true, utteranceMetrics: nearField, itemID: "item_D1"))
+        XCTAssertTrue(session.unactedVoiceBuffer.isEmpty, "Preempted explicit cancel must clear earlier buffered fragments")
+        let sentBeforeD2 = await transport.sentTurns.count
+        XCTAssertEqual(sentBeforeD2, 1, "Preempted cancel must not launch a turn while B is speaking")
+        session.dispatchEventForTesting(.speechStopped)
+        session.dispatchEventForTesting(.userTranscript("打开日历", isFinal: true, utteranceMetrics: nearField, itemID: "item_D2"))
+        let sentD2 = await waitUntil { await transport.sentTurns.count == 2 }
+        XCTAssertTrue(sentD2)
+        let turnD2 = await transport.sentTurns[1]
+        XCTAssertTrue(turnD2.contains("User request:\n打开日历"))
+        XCTAssertFalse(turnD2.contains("发邮件"))
+
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("stop\n"))
+        session.dispatchEventForTesting(.responseDone)
+        let doneD2 = await waitUntil { state.phase == .listening }
+        XCTAssertTrue(doneD2)
+
+        // 3. Muting after A was deferred clears the buffer so A never resurrects after unmuting.
+        clock.advance(by: 1.0)
+        session.dispatchEventForTesting(.speechStarted)
+        session.dispatchEventForTesting(.userTranscript("临时草稿", isFinal: false, itemID: "item_M1"))
+        session.dispatchEventForTesting(.speechStopped)
+        session.dispatchEventForTesting(.speechStarted)
+        session.dispatchEventForTesting(.userTranscript("临时草稿", isFinal: true, utteranceMetrics: nearField, itemID: "item_M1"))
+        XCTAssertEqual(session.unactedVoiceBuffer.count, 1)
+        session.toggleMute() // mute
+        XCTAssertTrue(session.unactedVoiceBuffer.isEmpty, "Muting must discard deferred voice fragments")
+        session.toggleMute() // unmute
+        session.dispatchEventForTesting(.speechStarted)
+        session.dispatchEventForTesting(.speechStopped)
+        session.dispatchEventForTesting(.userTranscript("查看天气", isFinal: true, utteranceMetrics: nearField, itemID: "item_M2"))
+        let sentM2 = await waitUntil { await transport.sentTurns.count == 3 }
+        XCTAssertTrue(sentM2)
+        let turnM2 = await transport.sentTurns[2]
+        XCTAssertFalse(turnM2.contains("临时草稿"))
+        XCTAssertTrue(turnM2.contains("User request:\n查看天气"))
+        session.interrupt(playCue: false)
+    }
 }

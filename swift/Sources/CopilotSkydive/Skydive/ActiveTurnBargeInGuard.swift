@@ -421,6 +421,11 @@ public struct UnactedVoiceFragmentBuffer: Equatable, Sendable {
         return (prompt, entries.count, 0)
     }
 
+    public mutating func popLatest(now: CFAbsoluteTime) -> String? {
+        pruneExpired(now: now)
+        return entries.popLast()?.text
+    }
+
     public mutating func clear() {
         entries.removeAll()
     }

@@ -475,8 +475,27 @@ public struct EnvConfig: Sendable {
     public static let defaultVADMinUtterancePeakRMS: Double = 0.015
     public static let defaultVADActiveTurnMinPeakRMS: Double = 0.024
     public static let maxVADPeakRMSThreshold: Double = 0.5
-    public static let defaultSmartTurnEarlyMinSilenceMs: Int = 220
-    public static let defaultSmartTurnEarlyThreshold: Double = 0.92
+    public static let defaultSmartTurnProbeSilenceMs: Int = 480
+    public static let defaultSmartTurnEarlyMinSilenceMs: Int = 380
+    public static let defaultSmartTurnEarlyThreshold: Double = 0.95
+
+    /// Explicit environment override for `SKYDIVE_SMART_TURN_PROBE_SILENCE_MS`, or `nil` when unset/invalid.
+    public var smartTurnProbeSilenceMsOverride: Int? {
+        guard let raw = self["SKYDIVE_SMART_TURN_PROBE_SILENCE_MS"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty,
+              let parsed = Int(raw),
+              parsed >= 0 else {
+            return nil
+        }
+        return parsed
+    }
+
+    /// Standard trailing silence duration (ms) before running the standard Smart-Turn end-of-turn probe
+    /// (`SKYDIVE_SMART_TURN_PROBE_SILENCE_MS`, default `480`).
+    public var smartTurnProbeSilenceMs: Int {
+        smartTurnProbeSilenceMsOverride ?? Self.defaultSmartTurnProbeSilenceMs
+    }
 
     /// Explicit environment override for `SKYDIVE_SMART_TURN_EARLY_MIN_SILENCE_MS`, or `nil` when unset/invalid.
     /// Accepts `"0"`, `"off"`, `"false"`, `"none"`, or `"disabled"` to disable early stepped Smart-Turn probing.
@@ -496,7 +515,7 @@ public struct EnvConfig: Sendable {
     }
 
     /// Minimum trailing silence (ms) before running a stepped high-confidence early Smart-Turn probe
-    /// (`SKYDIVE_SMART_TURN_EARLY_MIN_SILENCE_MS`, default `220`; `0` / `off` disables early probing).
+    /// (`SKYDIVE_SMART_TURN_EARLY_MIN_SILENCE_MS`, default `380`; `0` / `off` disables early probing).
     public var smartTurnEarlyMinSilenceMs: Int {
         smartTurnEarlyMinSilenceMsOverride ?? Self.defaultSmartTurnEarlyMinSilenceMs
     }
@@ -514,7 +533,7 @@ public struct EnvConfig: Sendable {
     }
 
     /// High-confidence completion probability threshold in `[0, 1]` required for early stepped Smart-Turn commits
-    /// (`SKYDIVE_SMART_TURN_EARLY_THRESHOLD`, default `0.92`).
+    /// (`SKYDIVE_SMART_TURN_EARLY_THRESHOLD`, default `0.95`).
     public var smartTurnEarlyThreshold: Double {
         smartTurnEarlyThresholdOverride ?? Self.defaultSmartTurnEarlyThreshold
     }
