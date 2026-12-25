@@ -815,6 +815,11 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         envConfig: EnvConfig
     ) -> HybridVoiceActivityDetector.Configuration {
         var resolved = base
+        if resolved.smartTurnProbeSilenceMs == HybridVoiceActivityDetector.Configuration.defaultSmartTurnProbeSilenceMs,
+           let envProbeMs = envConfig.smartTurnProbeSilenceMsOverride {
+            resolved.smartTurnProbeSilenceMs = envProbeMs
+            resolved.smartTurnMaxSilenceMs = max(resolved.smartTurnMaxSilenceMs, envProbeMs)
+        }
         if resolved.earlySmartTurnMinSilenceMs == HybridVoiceActivityDetector.Configuration.defaultEarlySmartTurnMinSilenceMs,
            let envEarlyMinMs = envConfig.smartTurnEarlyMinSilenceMsOverride {
             resolved.earlySmartTurnMinSilenceMs = envEarlyMinMs

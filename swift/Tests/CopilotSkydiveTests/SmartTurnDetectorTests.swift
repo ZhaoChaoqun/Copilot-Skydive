@@ -622,6 +622,61 @@ final class SmartTurnDetectorTests: XCTestCase {
         XCTAssertNotNil(probeEvents[1]["infer_ms"] as? Double)
     }
 
+    func testDefaultSmartTurnConfigurationHoldsAcrossCommaPauseAndCommitsAtUtteranceEnd() {
+        // Default configuration must tolerate 240..360 ms intra-sentence punctuation pauses even when
+        // Smart-Turn predicts high completion probability, then commit cleanly once genuine end-of-turn
+        // silence reaches the stepped early (380 ms) or standard (480 ms) window.
+        let highProbPredictor = SequenceTurnPredictor(responses: [0.98])
+        let vad = ClientEnergyVAD(configuration: .default, predictor: highProbPredictor)
+
+        let speech = makePCM16Chunk(durationMs: 20, amplitude: 0.25)
+        let silence = makePCM16Chunk(durationMs: 20, amplitude: 0.0)
+
+        // Clause 1: 200 ms speech
+        for _ in 0..<10 { _ = vad.process(speech) }
+        XCTAssertTrue(vad.isSpeaking)
+
+        // 340 ms intra-sentence comma/enumeration pause (17 x 20 ms): must NOT commit or invoke predictor.
+        for step in 1...17 {
+            let d = vad.process(silence)
+            XCTAssertFalse(d.shouldCommit, "Default config must not split utterance during \(step * 20) ms pause")
+            XCTAssertNil(d.smartTurnProbe)
+        }
+        XCTAssertEqual(highProbPredictor.callCount, 0)
+
+        // Clause 2 resumes: remains inside the same utterance.
+        for _ in 0..<10 {
+            let d = vad.process(speech)
+            XCTAssertFalse(d.didStartSpeech)
+            XCTAssertFalse(d.shouldCommit)
+        }
+
+        // True utterance end: 360 ms still holds, 380 ms early stepped probe commits with prob=0.98 >= 0.95.
+        for step in 1...18 {
+            let d = vad.process(silence)
+            XCTAssertFalse(d.shouldCommit, "Must wait until 380 ms early probe (step \(step * 20) ms)")
+        }
+        let earlyCommit = vad.process(silence) // 380 ms
+        XCTAssertEqual(highProbPredictor.callCount, 1)
+        XCTAssertTrue(earlyCommit.shouldCommit)
+        XCTAssertEqual(earlyCommit.smartTurnProbe?.earlySteppedCommit, true)
+        XCTAssertEqual(earlyCommit.smartTurnProbe?.trailingSilenceMs ?? -1, 380.0, accuracy: 0.1)
+
+        // Standard fallback: prob=0.80 holds at 380 ms and commits cleanly at 480 ms.
+        let standardPredictor = SequenceTurnPredictor(responses: [0.80, 0.80])
+        let standardVAD = ClientEnergyVAD(configuration: .default, predictor: standardPredictor)
+        for _ in 0..<10 { _ = standardVAD.process(speech) }
+        for step in 1...23 {
+            let d = standardVAD.process(silence)
+            XCTAssertFalse(d.shouldCommit, "prob=0.80 must hold until 480 ms standard probe (at \(step * 20) ms)")
+        }
+        let standardCommit = standardVAD.process(silence) // 480 ms
+        XCTAssertEqual(standardPredictor.callCount, 2)
+        XCTAssertTrue(standardCommit.shouldCommit)
+        XCTAssertEqual(standardCommit.smartTurnProbe?.earlySteppedCommit, false)
+        XCTAssertEqual(standardCommit.smartTurnProbe?.trailingSilenceMs ?? -1, 480.0, accuracy: 0.1)
+    }
+
     // MARK: - 7. On-Device CoreML Smoke Test (runs when ~/.copilot-skydive/models/smart_turn.mlmodelc is installed)
 
     func testRealCoreMLModelInferenceWhenCachedLocally() throws {

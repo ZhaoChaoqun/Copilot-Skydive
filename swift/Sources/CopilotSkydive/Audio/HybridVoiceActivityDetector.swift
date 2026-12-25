@@ -94,7 +94,7 @@ public final class HybridVoiceActivityDetector: @unchecked Sendable {
         /// Set `<= 0` to disable dynamic noise-floor elevation.
         public var noiseFloorMultiplier: Double
 
-        /// Trailing silence duration (ms) before the standard Smart-Turn acoustic end-of-turn probe.
+        /// Trailing silence duration (ms) before the standard Smart-Turn acoustic end-of-turn probe (default `480` ms).
         public var smartTurnProbeSilenceMs: Int
 
         /// Re-probe interval (ms) while trailing silence continues after an incomplete prediction.
@@ -104,11 +104,12 @@ public final class HybridVoiceActivityDetector: @unchecked Sendable {
         public var smartTurnThreshold: Double
 
         /// Minimum trailing silence duration (ms) before running a stepped high-confidence early
-        /// Smart-Turn probe (default `220` ms). Active only when `> 0` and `< smartTurnProbeSilenceMs`.
+        /// Smart-Turn probe (default `380` ms, clearing 240–360 ms intra-sentence punctuation pauses).
+        /// Active only when `> 0` and `< smartTurnProbeSilenceMs`.
         public var earlySmartTurnMinSilenceMs: Int
 
         /// Stricter completion probability threshold in `[0, 1]` required to commit early during
-        /// `[earlySmartTurnMinSilenceMs, smartTurnProbeSilenceMs)` (default `0.92`).
+        /// `[earlySmartTurnMinSilenceMs, smartTurnProbeSilenceMs)` (default `0.95`).
         public var earlySmartTurnThreshold: Double
 
         /// Hard silence cap (ms) forcing a commit when Smart-Turn keeps predicting incomplete.
@@ -138,6 +139,7 @@ public final class HybridVoiceActivityDetector: @unchecked Sendable {
         /// well below near-field laptop mic speech `0.04–0.25`). Set `0` to disable.
         public static let defaultMinUtterancePeakRMS: Double = EnvConfig.defaultVADMinUtterancePeakRMS
 
+        public static let defaultSmartTurnProbeSilenceMs: Int = EnvConfig.defaultSmartTurnProbeSilenceMs
         public static let defaultEarlySmartTurnMinSilenceMs: Int = EnvConfig.defaultSmartTurnEarlyMinSilenceMs
         public static let defaultEarlySmartTurnThreshold: Double = EnvConfig.defaultSmartTurnEarlyThreshold
 
@@ -163,7 +165,7 @@ public final class HybridVoiceActivityDetector: @unchecked Sendable {
             minOnsetFrames: Int = 2,
             maxOnsetCrestFactor: Double = 4.5,
             noiseFloorMultiplier: Double = 2.5,
-            smartTurnProbeSilenceMs: Int = 340,
+            smartTurnProbeSilenceMs: Int = Configuration.defaultSmartTurnProbeSilenceMs,
             smartTurnRecheckIntervalMs: Int = 150,
             smartTurnThreshold: Double = 0.50,
             smartTurnMaxSilenceMs: Int = 1200,
@@ -750,7 +752,7 @@ public final class HybridVoiceActivityDetector: @unchecked Sendable {
                         let passesNearFieldFloor = configuration.minUtterancePeakRMS <= 0.0
                             || utterancePeakRMS >= configuration.minUtterancePeakRMS
                         if isEarlySteppedZone && !passesNearFieldFloor {
-                            // Never early-commit or early-clear weak audio in the 220ms..<standard window;
+                            // Never early-commit or early-clear weak audio in the early..<standard window;
                             // defer to the standard Smart-Turn probe so a quiet start can continue louder.
                             nextSmartTurnProbeSilenceMs = Double(configuration.smartTurnProbeSilenceMs)
                         } else {

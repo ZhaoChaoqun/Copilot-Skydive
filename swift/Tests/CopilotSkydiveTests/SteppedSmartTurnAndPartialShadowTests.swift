@@ -243,39 +243,67 @@ final class SteppedSmartTurnAndPartialShadowTests: XCTestCase {
         XCTAssertEqual(standardCommit.smartTurnProbe?.trailingSilenceMs ?? -1, 360.0, accuracy: 0.1)
     }
 
-    func testDefault40msProductionCadenceCommitsEarlyAt240msOnHighConfidenceAndPreserves360msStandardFallback() {
+    func testDefault40msProductionCadenceHoldsAcrossCommaPausesAndCommitsAt400msEarlyOr480msStandard() {
         let speech = makeSinePCM16(durationMs: 40, targetRMS: 0.06)
         let floor = makeSinePCM16(durationMs: 40, targetRMS: 0.002)
 
-        // Case A: prob = 0.95 >= 0.92 commits early at 240 ms (6 x 40 ms) under default config.
+        // Case A: Natural intra-sentence punctuation pause (240..360 ms, e.g. comma/enumeration)
+        // MUST NOT trigger early_stepped_commit even if Smart-Turn would score 0.99, and resuming
+        // speech keeps both clauses inside one single utterance!
+        let commaPredictor = SteppedSequencePredictor(responses: [0.99], inferenceMs: 9.0)
+        let commaVAD = HybridVoiceActivityDetector(configuration: .default, predictor: commaPredictor)
+        for _ in 0..<4 { _ = commaVAD.process(speech) } // 160 ms clause 1
+        for step in 1...9 {
+            let d = commaVAD.process(floor) // 40..360 ms trailing silence
+            XCTAssertFalse(d.shouldCommit, "Intra-sentence pause must NOT commit at \(step * 40) ms")
+            XCTAssertNil(d.smartTurnProbe, "No early probe should fire during 40..360 ms comma pause")
+            XCTAssertTrue(d.isSpeaking)
+        }
+        XCTAssertEqual(commaPredictor.callCount, 0)
+        // Clause 2 resumes right after 360 ms comma pause -> stays one continuous utterance!
+        for _ in 0..<4 {
+            let d = commaVAD.process(speech)
+            XCTAssertFalse(d.didStartSpeech, "Resuming after 360 ms pause must remain in the same utterance")
+            XCTAssertFalse(d.shouldCommit)
+        }
+        // Genuine utterance end: 400 ms silence (10 x 40 ms >= 380 ms default) commits early with prob=0.99 >= 0.95!
+        for _ in 0..<9 { XCTAssertFalse(commaVAD.process(floor).shouldCommit) } // 360 ms
+        let endAfterComma = commaVAD.process(floor) // 400 ms
+        XCTAssertEqual(commaPredictor.callCount, 1)
+        XCTAssertTrue(endAfterComma.shouldCommit)
+        XCTAssertEqual(endAfterComma.smartTurnProbe?.earlySteppedCommit, true)
+        XCTAssertEqual(endAfterComma.smartTurnProbe?.trailingSilenceMs ?? -1, 400.0, accuracy: 0.1)
+
+        // Case B: prob = 0.95 >= 0.95 commits early at 400 ms (10 x 40 ms) under default config.
         let fastPredictor = SteppedSequencePredictor(responses: [0.95], inferenceMs: 9.0)
         let fastVAD = HybridVoiceActivityDetector(configuration: .default, predictor: fastPredictor)
         for _ in 0..<4 { _ = fastVAD.process(speech) } // 160 ms speech
-        for _ in 0..<5 { XCTAssertFalse(fastVAD.process(floor).shouldCommit) } // 200 ms
-        let earlyDecision = fastVAD.process(floor) // 240 ms
+        for _ in 0..<9 { XCTAssertFalse(fastVAD.process(floor).shouldCommit) } // 360 ms
+        let earlyDecision = fastVAD.process(floor) // 400 ms
         XCTAssertTrue(earlyDecision.shouldCommit)
         XCTAssertEqual(earlyDecision.smartTurnProbe?.earlySteppedCommit, true)
-        XCTAssertEqual(earlyDecision.smartTurnProbe?.trailingSilenceMs ?? -1, 240.0, accuracy: 0.1)
+        XCTAssertEqual(earlyDecision.smartTurnProbe?.trailingSilenceMs ?? -1, 400.0, accuracy: 0.1)
 
-        // Case B: prob = 0.80 holds at 240 ms, does not commit at 280/320 ms, commits at 360 ms (9 x 40 ms) with standard threshold.
-        let standardPredictor = SteppedSequencePredictor(responses: [0.80, 0.80], inferenceMs: 9.0)
+        // Case C: prob = 0.92 (below stricter 0.95 early gate) holds at 400 ms, does not commit at 440 ms,
+        // and commits at standard 480 ms (12 x 40 ms) with standard 0.50 threshold.
+        let standardPredictor = SteppedSequencePredictor(responses: [0.92, 0.92], inferenceMs: 9.0)
         let standardVAD = HybridVoiceActivityDetector(configuration: .default, predictor: standardPredictor)
         for _ in 0..<4 { _ = standardVAD.process(speech) }
-        for step in 1...8 {
+        for step in 1...11 {
             let d = standardVAD.process(floor)
-            XCTAssertFalse(d.shouldCommit, "prob=0.80 must not commit at \(step * 40) ms")
+            XCTAssertFalse(d.shouldCommit, "prob=0.92 must not commit early at \(step * 40) ms")
         }
-        let standardDecision = standardVAD.process(floor) // 360 ms
+        let standardDecision = standardVAD.process(floor) // 480 ms
         XCTAssertTrue(standardDecision.shouldCommit)
         XCTAssertEqual(standardDecision.smartTurnProbe?.earlySteppedCommit, false)
-        XCTAssertEqual(standardDecision.smartTurnProbe?.trailingSilenceMs ?? -1, 360.0, accuracy: 0.1)
+        XCTAssertEqual(standardDecision.smartTurnProbe?.trailingSilenceMs ?? -1, 480.0, accuracy: 0.1)
 
-        // Case C: Hesitant mid-sentence pause (0.25 at 240 ms, 0.30 at 360 ms, 0.72 at 520 ms) is NOT prematurely cut.
+        // Case D: Hesitant mid-sentence pause (0.25 at 400 ms, 0.30 at 480 ms, 0.72 at 640 ms) is NOT prematurely cut.
         let hesitantPredictor = SteppedSequencePredictor(responses: [0.25, 0.30, 0.72], inferenceMs: 9.0)
         let hesitantVAD = HybridVoiceActivityDetector(configuration: .default, predictor: hesitantPredictor)
         for _ in 0..<4 { _ = hesitantVAD.process(speech) }
         var hesitantCommitMs: Double?
-        for step in 1...15 {
+        for step in 1...20 {
             let d = hesitantVAD.process(floor)
             if d.shouldCommit {
                 hesitantCommitMs = Double(step * 40)
@@ -283,15 +311,15 @@ final class SteppedSmartTurnAndPartialShadowTests: XCTestCase {
                 break
             }
         }
-        XCTAssertEqual(hesitantCommitMs, 520.0)
+        XCTAssertEqual(hesitantCommitMs, 640.0)
     }
 
     func testSteppedEarlyProbeRespectsNearFieldRMSFloorMinSpeechAndActiveTurnBargeInGuard() {
         // 1. Far-field / weak start (linear RMS = 0.012, above Mac mic floor 0.002 & neural onset floor 0.00975,
-        //    strictly below minUtterancePeakRMS = 0.015) MUST NOT early-commit or early-clear at 220..320 ms!
-        //    It defers to the standard >= 360 ms Smart-Turn probe so a quiet start isn't prematurely dropped.
+        //    strictly below minUtterancePeakRMS = 0.015) MUST NOT early-commit or early-clear at 380..440 ms!
+        //    It defers to the standard >= 480 ms Smart-Turn probe so a quiet start isn't prematurely dropped.
         var probs: [Float?] = Array(repeating: 0.92, count: 4) // 160 ms speech (>= neuralMinSpeechMs 80 ms)
-        probs.append(contentsOf: Array(repeating: 0.04, count: 9)) // 360 ms silence
+        probs.append(contentsOf: Array(repeating: 0.04, count: 12)) // 480 ms silence
         let silero = SteppedStubSpeechDetector(probabilities: probs)
         let highConfPredictor = SteppedSequencePredictor(responses: [0.98], inferenceMs: 5.0)
         let vad = HybridVoiceActivityDetector(
@@ -304,8 +332,8 @@ final class SteppedSmartTurnAndPartialShadowTests: XCTestCase {
         let micFloor = makeSinePCM16(durationMs: 40, targetRMS: 0.002)
 
         for _ in 0..<4 { _ = vad.process(farFieldSpeech) }
-        // 40..320 ms (8 frames): MUST NOT early-clear or early-commit weak audio!
-        for step in 1...8 {
+        // 40..440 ms (11 frames): MUST NOT early-clear or early-commit weak audio!
+        for step in 1...11 {
             let d = vad.process(micFloor)
             XCTAssertFalse(d.didEndSpeech, "Weak audio must NOT end or early-clear at \(step * 40) ms")
             XCTAssertFalse(d.shouldCommit)
@@ -314,7 +342,7 @@ final class SteppedSmartTurnAndPartialShadowTests: XCTestCase {
         }
         XCTAssertEqual(highConfPredictor.callCount, 0, "Early probe should not waste inference on sub-threshold RMS")
 
-        // 360 ms (9th frame): standard probe runs and rejects sustained far-field speech cleanly!
+        // 480 ms (12th frame): standard probe runs and rejects sustained far-field speech cleanly!
         let farFieldEnd = vad.process(micFloor)
         XCTAssertEqual(highConfPredictor.callCount, 1)
         XCTAssertTrue(farFieldEnd.didEndSpeech)
@@ -323,11 +351,11 @@ final class SteppedSmartTurnAndPartialShadowTests: XCTestCase {
         XCTAssertTrue(farFieldEnd.rejectedAsFarField)
         XCTAssertEqual(farFieldEnd.smartTurnProbe?.earlySteppedCommit, false)
 
-        // 1b. Quiet 160 ms start (0.012) -> 240 ms pause (NOT cleared!) -> user speaks louder (0.06) -> commits early cleanly!
+        // 1b. Quiet 160 ms start (0.012) -> 400 ms pause (NOT cleared!) -> user speaks louder (0.06) -> commits early cleanly!
         var contProbs: [Float?] = Array(repeating: 0.90, count: 4) // 160 ms quiet start
-        contProbs.append(contentsOf: Array(repeating: 0.04, count: 6)) // 240 ms pause
+        contProbs.append(contentsOf: Array(repeating: 0.04, count: 10)) // 400 ms pause
         contProbs.append(contentsOf: Array(repeating: 0.95, count: 4)) // 160 ms loud continuation
-        contProbs.append(contentsOf: Array(repeating: 0.04, count: 6)) // 240 ms final silence
+        contProbs.append(contentsOf: Array(repeating: 0.04, count: 10)) // 400 ms final silence
         let contSilero = SteppedStubSpeechDetector(probabilities: contProbs)
         let contPredictor = SteppedSequencePredictor(responses: [0.96], inferenceMs: 5.0)
         let contVAD = HybridVoiceActivityDetector(
@@ -337,18 +365,18 @@ final class SteppedSmartTurnAndPartialShadowTests: XCTestCase {
         )
         let nearFieldSpeech = makeSinePCM16(durationMs: 40, targetRMS: 0.06)
         for _ in 0..<4 { _ = contVAD.process(farFieldSpeech) }
-        for _ in 0..<6 {
+        for _ in 0..<10 {
             let d = contVAD.process(micFloor)
-            XCTAssertTrue(d.isSpeaking, "Quiet start must remain active through 240 ms pause")
+            XCTAssertTrue(d.isSpeaking, "Quiet start must remain active through 400 ms pause")
             XCTAssertFalse(d.shouldClearBuffer)
         }
         for _ in 0..<4 { _ = contVAD.process(nearFieldSpeech) }
-        for _ in 0..<5 { XCTAssertFalse(contVAD.process(micFloor).shouldCommit) }
+        for _ in 0..<9 { XCTAssertFalse(contVAD.process(micFloor).shouldCommit) }
         let loudCommit = contVAD.process(micFloor)
         XCTAssertTrue(loudCommit.shouldCommit, "Utterance promoted to near-field RMS must commit early after continuation")
         XCTAssertEqual(loudCommit.smartTurnProbe?.earlySteppedCommit, true)
 
-        // 2. Short burst below minSpeechMs (120 ms) never invokes Smart-Turn at 220..240 ms.
+        // 2. Short burst below minSpeechMs (120 ms) never invokes Smart-Turn at 380..400 ms.
         let shortPredictor = SteppedSequencePredictor(responses: [0.99], inferenceMs: 5.0)
         let shortVAD = HybridVoiceActivityDetector(configuration: .default, predictor: shortPredictor)
         _ = shortVAD.process(nearFieldSpeech)
@@ -371,17 +399,21 @@ final class SteppedSmartTurnAndPartialShadowTests: XCTestCase {
 
     func testEnvConfigEarlySmartTurnOverridesAndDisableFlag() async {
         let defaultEnv = EnvConfig(values: [:])
-        XCTAssertEqual(defaultEnv.smartTurnEarlyMinSilenceMs, 220)
-        XCTAssertEqual(defaultEnv.smartTurnEarlyThreshold, 0.92, accuracy: 1e-9)
+        XCTAssertEqual(defaultEnv.smartTurnProbeSilenceMs, 480)
+        XCTAssertEqual(defaultEnv.smartTurnEarlyMinSilenceMs, 380)
+        XCTAssertEqual(defaultEnv.smartTurnEarlyThreshold, 0.95, accuracy: 1e-9)
+        XCTAssertNil(defaultEnv.smartTurnProbeSilenceMsOverride)
         XCTAssertNil(defaultEnv.smartTurnEarlyMinSilenceMsOverride)
         XCTAssertNil(defaultEnv.smartTurnEarlyThresholdOverride)
 
         let customEnv = EnvConfig(values: [
+            "SKYDIVE_SMART_TURN_PROBE_SILENCE_MS": "440",
             "SKYDIVE_SMART_TURN_EARLY_MIN_SILENCE_MS": "260",
-            "SKYDIVE_SMART_TURN_EARLY_THRESHOLD": "0.95"
+            "SKYDIVE_SMART_TURN_EARLY_THRESHOLD": "0.96"
         ])
+        XCTAssertEqual(customEnv.smartTurnProbeSilenceMs, 440)
         XCTAssertEqual(customEnv.smartTurnEarlyMinSilenceMs, 260)
-        XCTAssertEqual(customEnv.smartTurnEarlyThreshold, 0.95, accuracy: 1e-9)
+        XCTAssertEqual(customEnv.smartTurnEarlyThreshold, 0.96, accuracy: 1e-9)
 
         let clientWithEnv = AzureTranscriptionClient(
             config: customEnv,
@@ -389,8 +421,9 @@ final class SteppedSmartTurnAndPartialShadowTests: XCTestCase {
             outboundSenderOverride: { _ in }
         )
         let resolvedCfg = await clientWithEnv.currentVADConfiguration()
+        XCTAssertEqual(resolvedCfg.smartTurnProbeSilenceMs, 440)
         XCTAssertEqual(resolvedCfg.earlySmartTurnMinSilenceMs, 260)
-        XCTAssertEqual(resolvedCfg.earlySmartTurnThreshold, 0.95, accuracy: 1e-9)
+        XCTAssertEqual(resolvedCfg.earlySmartTurnThreshold, 0.96, accuracy: 1e-9)
 
         let disabledEnv = EnvConfig(values: [
             "SKYDIVE_SMART_TURN_EARLY_MIN_SILENCE_MS": "off"
@@ -527,9 +560,9 @@ final class SteppedSmartTurnAndPartialShadowTests: XCTestCase {
         let box = SteppedOutboundAndEventBox()
         let clock = SteppedMockClock(start: 100.0)
 
-        // Turn 1: early stepped commit at 240 ms (prob=0.95) with stable matching partial (>= 160 ms unchanged).
-        // Turn 2: standard commit at 360 ms (prob=0.80 at 240 ms -> hold, prob=0.80 at 360 ms -> commit) with missing partial.
-        // Turn 3: early stepped commit at 240 ms (prob=0.96) with modified partial.
+        // Turn 1: early stepped commit at 400 ms (prob=0.95) with stable matching partial (>= 160 ms unchanged).
+        // Turn 2: standard commit at 480 ms (prob=0.80 at 400 ms -> hold, prob=0.80 at 480 ms -> commit) with missing partial.
+        // Turn 3: early stepped commit at 400 ms (prob=0.96) with modified partial.
         let predictor = SteppedSequencePredictor(responses: [0.95, 0.80, 0.80, 0.96], inferenceMs: 8.0)
         let client = AzureTranscriptionClient(
             config: envCfg,
@@ -555,7 +588,7 @@ final class SteppedSmartTurnAndPartialShadowTests: XCTestCase {
         let speech40 = makeSinePCM16(durationMs: 40, targetRMS: 0.06)
         let floor40 = makeSinePCM16(durationMs: 40, targetRMS: 0.002)
 
-        // --- Turn 1: Stable matching partial + early stepped commit at 240 ms ---
+        // --- Turn 1: Stable matching partial + early stepped commit at 400 ms ---
         for _ in 0..<4 {
             clock.advance(ms: 40)
             await client.appendAudioPCM16(speech40)
@@ -563,31 +596,31 @@ final class SteppedSmartTurnAndPartialShadowTests: XCTestCase {
         // Last voiced frame at t = 100.160 s. Partial arrives right at t = 100.160 s.
         await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.intermediate","transcript":"  open Safari  "}"#)
 
-        // 6 x 40 ms trailing silence:
+        // 10 x 40 ms trailing silence:
         // - At 4th silence (t = 100.320, trailingSilence = 160 ms, unchanged = 160 ms) -> firstStablePartialAt = 100.320!
-        // - At 6th silence (t = 100.400, trailingSilence = 240 ms) -> early stepped commit (smartTurnCommitAt = 100.400)!
-        for _ in 0..<6 {
+        // - At 10th silence (t = 100.560, trailingSilence = 400 ms) -> early stepped commit (smartTurnCommitAt = 100.560)!
+        for _ in 0..<10 {
             clock.advance(ms: 40)
             await client.appendAudioPCM16(floor40)
         }
         await client.handleServerEventJSON(#"{"type":"input_audio_buffer.committed","item_id":"item_t1"}"#)
-        clock.advance(ms: 210) // t = 100.610 s
+        clock.advance(ms: 210) // t = 100.770 s
         await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"item_t1","transcript":"Open Safari."}"#)
 
-        // --- Turn 2: Missing partial + standard commit at 360 ms (holds at 240 ms on prob=0.80) ---
+        // --- Turn 2: Missing partial + standard commit at 480 ms (holds at 400 ms on prob=0.80) ---
         clock.advance(ms: 500)
         for _ in 0..<4 {
             clock.advance(ms: 40)
             await client.appendAudioPCM16(speech40)
         }
-        // Last voiced frame at t = 101.270 s. No partial arrives!
-        // 9 x 40 ms = 360 ms silence -> commit at t = 101.630 s.
-        for _ in 0..<9 {
+        // Last voiced frame at t = 101.430 s. No partial arrives!
+        // 12 x 40 ms = 480 ms silence -> commit at t = 101.910 s.
+        for _ in 0..<12 {
             clock.advance(ms: 40)
             await client.appendAudioPCM16(floor40)
         }
         await client.handleServerEventJSON(#"{"type":"input_audio_buffer.committed","item_id":"item_t2"}"#)
-        clock.advance(ms: 180) // t = 101.810 s
+        clock.advance(ms: 180) // t = 102.090 s
         await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"item_t2","transcript":"打开设置"}"#)
 
         // --- Turn 3: Modified late partial (< 160 ms unchanged before early commit) ---
@@ -596,8 +629,8 @@ final class SteppedSmartTurnAndPartialShadowTests: XCTestCase {
             clock.advance(ms: 40)
             await client.appendAudioPCM16(speech40)
         }
-        // 3 silence frames (120 ms), then partial arrives late (only 120 ms before 240 ms commit -> not stable!)
-        for _ in 0..<3 {
+        // 7 silence frames (280 ms), then partial arrives late (only 120 ms before 400 ms commit -> not stable!)
+        for _ in 0..<7 {
             clock.advance(ms: 40)
             await client.appendAudioPCM16(floor40)
         }
@@ -625,27 +658,27 @@ final class SteppedSmartTurnAndPartialShadowTests: XCTestCase {
         XCTAssertEqual(probes.count, 4)
         XCTAssertEqual(probes[0]["early_stepped_commit"] as? Bool, true)
         XCTAssertEqual(try XCTUnwrap(probes[0]["smart_turn_prob"] as? Double), 0.95, accuracy: 1e-4)
-        XCTAssertEqual(try XCTUnwrap(probes[0]["trailing_silence_ms"] as? Double), 240.0, accuracy: 0.1)
+        XCTAssertEqual(try XCTUnwrap(probes[0]["trailing_silence_ms"] as? Double), 400.0, accuracy: 0.1)
 
         XCTAssertEqual(probes[1]["decision"] as? String, "hold")
         XCTAssertEqual(probes[1]["early_stepped_commit"] as? Bool, false)
         XCTAssertEqual(try XCTUnwrap(probes[1]["smart_turn_prob"] as? Double), 0.80, accuracy: 1e-4)
-        XCTAssertEqual(try XCTUnwrap(probes[1]["trailing_silence_ms"] as? Double), 240.0, accuracy: 0.1)
+        XCTAssertEqual(try XCTUnwrap(probes[1]["trailing_silence_ms"] as? Double), 400.0, accuracy: 0.1)
 
         XCTAssertEqual(probes[2]["decision"] as? String, "commit")
         XCTAssertEqual(probes[2]["early_stepped_commit"] as? Bool, false)
-        XCTAssertEqual(try XCTUnwrap(probes[2]["trailing_silence_ms"] as? Double), 360.0, accuracy: 0.1)
+        XCTAssertEqual(try XCTUnwrap(probes[2]["trailing_silence_ms"] as? Double), 480.0, accuracy: 0.1)
 
         // 2. Check `vad.utterance_metrics` turn-end telemetry fields
         let turnMetrics = records.filter { ($0["name"] as? String) == "vad.utterance_metrics" }
         XCTAssertEqual(turnMetrics.count, 3)
         XCTAssertEqual(turnMetrics[0]["early_stepped_commit"] as? Bool, true)
         XCTAssertEqual(try XCTUnwrap(turnMetrics[0]["smart_turn_prob"] as? Double), 0.95, accuracy: 1e-4)
-        XCTAssertEqual(try XCTUnwrap(turnMetrics[0]["trailing_silence_ms"] as? Double), 240.0, accuracy: 0.1)
+        XCTAssertEqual(try XCTUnwrap(turnMetrics[0]["trailing_silence_ms"] as? Double), 400.0, accuracy: 0.1)
 
         XCTAssertEqual(turnMetrics[1]["early_stepped_commit"] as? Bool, false)
         XCTAssertEqual(try XCTUnwrap(turnMetrics[1]["smart_turn_prob"] as? Double), 0.80, accuracy: 1e-4)
-        XCTAssertEqual(try XCTUnwrap(turnMetrics[1]["trailing_silence_ms"] as? Double), 360.0, accuracy: 0.1)
+        XCTAssertEqual(try XCTUnwrap(turnMetrics[1]["trailing_silence_ms"] as? Double), 480.0, accuracy: 0.1)
 
         XCTAssertEqual(turnMetrics[2]["early_stepped_commit"] as? Bool, true)
         XCTAssertEqual(try XCTUnwrap(turnMetrics[2]["smart_turn_prob"] as? Double), 0.96, accuracy: 1e-4)
@@ -654,20 +687,20 @@ final class SteppedSmartTurnAndPartialShadowTests: XCTestCase {
         let shadowEvals = records.filter { ($0["name"] as? String) == "voice.partial_shadow_eval" }
         XCTAssertEqual(shadowEvals.count, 3)
 
-        // Turn 1: stable matching partial (firstStablePartialAt = 100.320, commit = 100.400, final = 100.610, lastVoiced = 100.160)
+        // Turn 1: stable matching partial (firstStablePartialAt = 100.320, commit = 100.560, final = 100.770, lastVoiced = 100.160)
         XCTAssertEqual(shadowEvals[0]["had_stable_partial"] as? Bool, true)
         XCTAssertEqual(shadowEvals[0]["exact_match"] as? Bool, true)
         XCTAssertEqual(shadowEvals[0]["prefix_match"] as? Bool, true)
         XCTAssertEqual(try XCTUnwrap(shadowEvals[0]["commit_to_final_ms"] as? Double), 210.0, accuracy: 0.5)
-        XCTAssertEqual(try XCTUnwrap(shadowEvals[0]["last_voiced_to_final_ms"] as? Double), 450.0, accuracy: 0.5)
-        XCTAssertEqual(try XCTUnwrap(shadowEvals[0]["speculative_lead_ms"] as? Double), 290.0, accuracy: 0.5)
+        XCTAssertEqual(try XCTUnwrap(shadowEvals[0]["last_voiced_to_final_ms"] as? Double), 610.0, accuracy: 0.5)
+        XCTAssertEqual(try XCTUnwrap(shadowEvals[0]["speculative_lead_ms"] as? Double), 450.0, accuracy: 0.5)
 
-        // Turn 2: missing partial (lastVoiced = 101.270, commit = 101.630, final = 101.810)
+        // Turn 2: missing partial (lastVoiced = 101.430, commit = 101.910, final = 102.090)
         XCTAssertEqual(shadowEvals[1]["had_stable_partial"] as? Bool, false)
         XCTAssertEqual(shadowEvals[1]["exact_match"] as? Bool, false)
         XCTAssertEqual(shadowEvals[1]["prefix_match"] as? Bool, false)
         XCTAssertEqual(try XCTUnwrap(shadowEvals[1]["commit_to_final_ms"] as? Double), 180.0, accuracy: 0.5)
-        XCTAssertEqual(try XCTUnwrap(shadowEvals[1]["last_voiced_to_final_ms"] as? Double), 540.0, accuracy: 0.5)
+        XCTAssertEqual(try XCTUnwrap(shadowEvals[1]["last_voiced_to_final_ms"] as? Double), 660.0, accuracy: 0.5)
         XCTAssertEqual(try XCTUnwrap(shadowEvals[1]["speculative_lead_ms"] as? Double), 0.0, accuracy: 0.5)
 
         // Turn 3: late modified partial (not stable -> lead falls back to commit_to_final_ms = 250 ms)
@@ -675,7 +708,7 @@ final class SteppedSmartTurnAndPartialShadowTests: XCTestCase {
         XCTAssertEqual(shadowEvals[2]["exact_match"] as? Bool, false)
         XCTAssertEqual(shadowEvals[2]["prefix_match"] as? Bool, false)
         XCTAssertEqual(try XCTUnwrap(shadowEvals[2]["commit_to_final_ms"] as? Double), 250.0, accuracy: 0.5)
-        XCTAssertEqual(try XCTUnwrap(shadowEvals[2]["last_voiced_to_final_ms"] as? Double), 490.0, accuracy: 0.5)
+        XCTAssertEqual(try XCTUnwrap(shadowEvals[2]["last_voiced_to_final_ms"] as? Double), 650.0, accuracy: 0.5)
         XCTAssertEqual(try XCTUnwrap(shadowEvals[2]["speculative_lead_ms"] as? Double), 250.0, accuracy: 0.5)
     }
 
@@ -719,13 +752,13 @@ final class SteppedSmartTurnAndPartialShadowTests: XCTestCase {
         let speech40 = makeSinePCM16(durationMs: 40, targetRMS: 0.06)
         let floor40 = makeSinePCM16(durationMs: 40, targetRMS: 0.002)
 
-        // Turn 1 part 1: 160 ms speech + partial "open" + 240 ms pause (stabilizes at 160 ms, holds at 240 ms with prob 0.20)
+        // Turn 1 part 1: 160 ms speech + partial "open" + 400 ms pause (stabilizes at 160 ms, holds at 400 ms with prob 0.20)
         for _ in 0..<4 {
             clock.advance(ms: 40)
             await client.appendAudioPCM16(speech40)
         }
         await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.intermediate","transcript":"open"}"#)
-        for _ in 0..<6 {
+        for _ in 0..<10 {
             clock.advance(ms: 40)
             await client.appendAudioPCM16(floor40)
         }
@@ -735,13 +768,13 @@ final class SteppedSmartTurnAndPartialShadowTests: XCTestCase {
             clock.advance(ms: 40)
             await client.appendAudioPCM16(speech40)
         }
-        // Final voiced frame of Turn 1 is at t = 200.520 s. Partial updates to "open safari".
+        // Final voiced frame of Turn 1 is at t = 200.680 s. Partial updates to "open safari".
         await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.intermediate","transcript":"open safari"}"#)
-        for _ in 0..<6 {
+        for _ in 0..<10 {
             clock.advance(ms: 40)
             await client.appendAudioPCM16(floor40)
         }
-        // Turn 1 commits at t = 200.760 s (firstStablePartialAt = 200.680 s, NOT the stale mid-sentence 200.320 s!).
+        // Turn 1 commits at t = 201.080 s (firstStablePartialAt = 200.840 s, NOT the stale mid-sentence 200.320 s!).
         await client.handleServerEventJSON(#"{"type":"input_audio_buffer.committed","item_id":"item_u1"}"#)
 
         // Turn 2 starts & commits BEFORE Turn 1 completes!
@@ -750,18 +783,18 @@ final class SteppedSmartTurnAndPartialShadowTests: XCTestCase {
             await client.appendAudioPCM16(speech40)
         }
         await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.intermediate","transcript":"打开日历"}"#)
-        for _ in 0..<6 {
+        for _ in 0..<10 {
             clock.advance(ms: 40)
             await client.appendAudioPCM16(floor40)
         }
-        // Turn 2 commits at t = 201.160 s (firstStablePartialAt = 201.080 s).
+        // Turn 2 commits at t = 201.640 s (firstStablePartialAt = 201.400 s).
         await client.handleServerEventJSON(#"{"type":"input_audio_buffer.committed","item_id":"item_u2"}"#)
 
-        // Turn 1 completes at t = 201.260 s (commit_to_final = 500 ms, lead = 580 ms, exact_match = true).
+        // Turn 1 completes at t = 201.740 s (commit_to_final = 660 ms, lead = 900 ms, exact_match = true).
         clock.advance(ms: 100)
         await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"item_u1","transcript":"Open Safari."}"#)
 
-        // Turn 2 completes at t = 201.360 s (commit_to_final = 200 ms, lead = 280 ms, exact_match = true).
+        // Turn 2 completes at t = 201.840 s (commit_to_final = 200 ms, lead = 440 ms, exact_match = true).
         clock.advance(ms: 100)
         await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"item_u2","transcript":"打开日历。"}"#)
 
@@ -769,19 +802,19 @@ final class SteppedSmartTurnAndPartialShadowTests: XCTestCase {
         let shadowEvals = records.filter { ($0["name"] as? String) == "voice.partial_shadow_eval" }
         XCTAssertEqual(shadowEvals.count, 2)
 
-        // Turn 1 must use post-resumption timestamps (lead = 580 ms, NOT stale 940 ms from mid-sentence pause!)
+        // Turn 1 must use post-resumption timestamps (lead = 900 ms, NOT stale 1420 ms from mid-sentence pause!)
         XCTAssertEqual(shadowEvals[0]["had_stable_partial"] as? Bool, true)
         XCTAssertEqual(shadowEvals[0]["exact_match"] as? Bool, true)
-        XCTAssertEqual(try XCTUnwrap(shadowEvals[0]["commit_to_final_ms"] as? Double), 500.0, accuracy: 0.5)
-        XCTAssertEqual(try XCTUnwrap(shadowEvals[0]["last_voiced_to_final_ms"] as? Double), 740.0, accuracy: 0.5)
-        XCTAssertEqual(try XCTUnwrap(shadowEvals[0]["speculative_lead_ms"] as? Double), 580.0, accuracy: 0.5)
+        XCTAssertEqual(try XCTUnwrap(shadowEvals[0]["commit_to_final_ms"] as? Double), 660.0, accuracy: 0.5)
+        XCTAssertEqual(try XCTUnwrap(shadowEvals[0]["last_voiced_to_final_ms"] as? Double), 1060.0, accuracy: 0.5)
+        XCTAssertEqual(try XCTUnwrap(shadowEvals[0]["speculative_lead_ms"] as? Double), 900.0, accuracy: 0.5)
 
         // Turn 2 must match its own pre-commit snapshot independently
         XCTAssertEqual(shadowEvals[1]["had_stable_partial"] as? Bool, true)
         XCTAssertEqual(shadowEvals[1]["exact_match"] as? Bool, true)
         XCTAssertEqual(try XCTUnwrap(shadowEvals[1]["commit_to_final_ms"] as? Double), 200.0, accuracy: 0.5)
-        XCTAssertEqual(try XCTUnwrap(shadowEvals[1]["last_voiced_to_final_ms"] as? Double), 440.0, accuracy: 0.5)
-        XCTAssertEqual(try XCTUnwrap(shadowEvals[1]["speculative_lead_ms"] as? Double), 280.0, accuracy: 0.5)
+        XCTAssertEqual(try XCTUnwrap(shadowEvals[1]["last_voiced_to_final_ms"] as? Double), 600.0, accuracy: 0.5)
+        XCTAssertEqual(try XCTUnwrap(shadowEvals[1]["speculative_lead_ms"] as? Double), 440.0, accuracy: 0.5)
     }
 
     func testStaleCommittedItemIDPartialNeverContaminatesNextUtteranceShadowState() async throws {
@@ -828,7 +861,7 @@ final class SteppedSmartTurnAndPartialShadowTests: XCTestCase {
             await client.appendAudioPCM16(speech40)
         }
         await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.intermediate","item_id":"item_1","transcript":"first turn"}"#)
-        for _ in 0..<6 {
+        for _ in 0..<10 {
             clock.advance(ms: 40)
             await client.appendAudioPCM16(floor40)
         }
@@ -845,7 +878,7 @@ final class SteppedSmartTurnAndPartialShadowTests: XCTestCase {
         await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.intermediate","item_id":"item_1","intermediate":"stale first turn override"}"#)
         await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.delta","item_id":"item_1","delta":" corrupted"}"#)
 
-        for _ in 0..<6 {
+        for _ in 0..<10 {
             clock.advance(ms: 40)
             await client.appendAudioPCM16(floor40)
         }
@@ -988,17 +1021,19 @@ final class SteppedSmartTurnAndPartialShadowTests: XCTestCase {
             await client.appendAudioPCM16(floor40)
         }
 
-        // At 200 ms silence (still before 240 ms early commit), ASR revises partial to "open safari"!
+        // At 200 ms silence (still before 400 ms early commit), ASR revises partial to "open safari"!
         clock.advance(ms: 40)
         await client.appendAudioPCM16(floor40)
         await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.intermediate","transcript":"open safari"}"#)
 
-        // 6th silence frame (240 ms, t = 500.400) -> early commit!
-        clock.advance(ms: 40)
-        await client.appendAudioPCM16(floor40)
+        // Remaining 5 silence frames -> 10th silence frame (400 ms, t = 500.560) -> early commit!
+        for _ in 0..<5 {
+            clock.advance(ms: 40)
+            await client.appendAudioPCM16(floor40)
+        }
         await client.handleServerEventJSON(#"{"type":"input_audio_buffer.committed","item_id":"item_rev"}"#)
 
-        // Final "Open Safari." arrives at t = 500.620.
+        // Final "Open Safari." arrives at t = 500.780.
         clock.advance(ms: 220)
         await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"item_rev","transcript":"Open Safari."}"#)
 
@@ -1010,7 +1045,7 @@ final class SteppedSmartTurnAndPartialShadowTests: XCTestCase {
         XCTAssertEqual(shadowEvals[0]["stable_partial_revised"] as? Bool, true)
         XCTAssertEqual(shadowEvals[0]["exact_match"] as? Bool, false, "Must evaluate against locked first stable partial ('open chrome'), not post-revision text")
         XCTAssertEqual(try XCTUnwrap(shadowEvals[0]["commit_to_final_ms"] as? Double), 220.0, accuracy: 0.5)
-        XCTAssertEqual(try XCTUnwrap(shadowEvals[0]["speculative_lead_ms"] as? Double), 300.0, accuracy: 0.5)
+        XCTAssertEqual(try XCTUnwrap(shadowEvals[0]["speculative_lead_ms"] as? Double), 460.0, accuracy: 0.5)
     }
 
     func testFailedEventWithUnboundItemIDPreservesPendingCommitQueueAlignment() async throws {
@@ -1057,7 +1092,7 @@ final class SteppedSmartTurnAndPartialShadowTests: XCTestCase {
             await client.appendAudioPCM16(speech40)
         }
         await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.intermediate","transcript":"wrong turn"}"#)
-        for _ in 0..<6 {
+        for _ in 0..<10 {
             clock.advance(ms: 40)
             await client.appendAudioPCM16(floor40)
         }
@@ -1070,7 +1105,7 @@ final class SteppedSmartTurnAndPartialShadowTests: XCTestCase {
             await client.appendAudioPCM16(speech40)
         }
         await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.intermediate","transcript":"C++ -5"}"#)
-        for _ in 0..<6 {
+        for _ in 0..<10 {
             clock.advance(ms: 40)
             await client.appendAudioPCM16(floor40)
         }
@@ -1132,7 +1167,7 @@ final class SteppedSmartTurnAndPartialShadowTests: XCTestCase {
             await client.appendAudioPCM16(speech40)
         }
         await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.intermediate","item_id":"item_1","intermediate":"打开日历"}"#)
-        for _ in 0..<6 {
+        for _ in 0..<10 {
             clock.advance(ms: 40)
             await client.appendAudioPCM16(floor40)
         }
@@ -1148,7 +1183,7 @@ final class SteppedSmartTurnAndPartialShadowTests: XCTestCase {
         }
         await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.delta","item_id":"item_2","delta":"打开"}"#)
         await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.intermediate","item_id":"item_2","intermediate":"日历"}"#)
-        for _ in 0..<6 {
+        for _ in 0..<10 {
             clock.advance(ms: 40)
             await client.appendAudioPCM16(floor40)
         }
@@ -1165,7 +1200,7 @@ final class SteppedSmartTurnAndPartialShadowTests: XCTestCase {
         await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.delta","item_id":"item_3","delta":"打开"}"#)
         await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.intermediate","item_id":"item_3","intermediate":"日历"}"#)
         await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.intermediate","item_id":"item_3","intermediate":""}"#)
-        for _ in 0..<6 {
+        for _ in 0..<10 {
             clock.advance(ms: 40)
             await client.appendAudioPCM16(floor40)
         }
@@ -1183,7 +1218,7 @@ final class SteppedSmartTurnAndPartialShadowTests: XCTestCase {
         await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.delta","item_id":"item_4","delta":"open"}"#)
         await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.intermediate","item_id":"item_4","intermediate":" safari"}"#)
         await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.intermediate","item_id":"item_4","intermediate":" settings"}"#)
-        for _ in 0..<6 {
+        for _ in 0..<10 {
             clock.advance(ms: 40)
             await client.appendAudioPCM16(floor40)
         }
@@ -1199,7 +1234,7 @@ final class SteppedSmartTurnAndPartialShadowTests: XCTestCase {
         }
         await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.intermediate","item_id":"item_5","intermediate":"noise"}"#)
         await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.intermediate","item_id":"item_5","intermediate":""}"#)
-        for _ in 0..<6 {
+        for _ in 0..<10 {
             clock.advance(ms: 40)
             await client.appendAudioPCM16(floor40)
         }
