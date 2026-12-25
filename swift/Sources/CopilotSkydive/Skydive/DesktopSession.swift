@@ -2840,6 +2840,8 @@ public final class DesktopSession {
                         speculative: true,
                         promoted: false
                     )
+                } else if let gen = snapshot.responseGeneration {
+                    realtime.abortPromotedSpeculativeAdoption(responseGeneration: gen)
                 }
                 let transport = realtime
                 Task { await transport.cancelPromotedSpeculativeResponse(id: handleID) }
@@ -3046,6 +3048,17 @@ public final class DesktopSession {
                 )
             }
             processRealtimeEventDirect(snapshot.isIncomplete ? .responseIncomplete : .responseDone)
+        } else if let gen = snapshot.responseGeneration {
+            if turnEpoch == epoch {
+                realtime.confirmPromotedSpeculativeAdoption(
+                    responseGeneration: gen,
+                    turn: adoptedTurn,
+                    round: callCtx.round,
+                    callID: callCtx.callID
+                )
+            } else {
+                realtime.abortPromotedSpeculativeAdoption(responseGeneration: gen)
+            }
         }
 
         isReplayingPromotedSpeculative = false

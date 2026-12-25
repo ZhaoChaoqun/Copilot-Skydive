@@ -730,6 +730,24 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
         await responsesClient.cancelPromotedSpeculativeResponse(id: id)
     }
 
+    public nonisolated func confirmPromotedSpeculativeAdoption(
+        responseGeneration: UInt64,
+        turn: Int,
+        round: Int,
+        callID: String
+    ) {
+        responsesClient.confirmPromotedSpeculativeAdoption(
+            responseGeneration: responseGeneration,
+            turn: turn,
+            round: round,
+            callID: callID
+        )
+    }
+
+    public nonisolated func abortPromotedSpeculativeAdoption(responseGeneration: UInt64) {
+        responsesClient.abortPromotedSpeculativeAdoption(responseGeneration: responseGeneration)
+    }
+
     // MARK: - Introspection & Control
 
     public func currentReasoningEffort() async -> ResponsesReasoningEffort {

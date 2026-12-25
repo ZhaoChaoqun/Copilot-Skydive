@@ -180,6 +180,17 @@ public protocol RealtimeTransport: Sendable {
     /// Cancels a previously promoted speculative response ONLY if it is still the active stream (by `id`),
     /// guaranteeing late cancellation cleanup from a superseded turn never cancels a newer Turn B.
     func cancelPromotedSpeculativeResponse(id: UUID) async
+    /// Binds a promoted in-flight speculative response generation to its formally adopted `(turn, round, callID)`
+    /// and flushes any completion usage buffered before adoption finished.
+    nonisolated func confirmPromotedSpeculativeAdoption(
+        responseGeneration: UInt64,
+        turn: Int,
+        round: Int,
+        callID: String
+    )
+    /// Marks a promoted in-flight speculative response generation as aborted before adoption and flushes
+    /// any buffered completion usage as unpromoted (`turn: 0, speculative: true, promoted: false`).
+    nonisolated func abortPromotedSpeculativeAdoption(responseGeneration: UInt64)
     /// Registers an optional lightweight callback notified when voice transcription enters or exits silent `.dormant` mode.
     func setDormancyHandler(_ handler: @escaping @Sendable (Bool) -> Void) async
     /// Immediately disconnects the voice transcription WebSocket (if active) without disconnecting
@@ -261,6 +272,13 @@ public extension RealtimeTransport {
 
     func discardSpeculativeResponse(id: UUID) async {}
     func cancelPromotedSpeculativeResponse(id: UUID) async {}
+    nonisolated func confirmPromotedSpeculativeAdoption(
+        responseGeneration: UInt64,
+        turn: Int,
+        round: Int,
+        callID: String
+    ) {}
+    nonisolated func abortPromotedSpeculativeAdoption(responseGeneration: UInt64) {}
     func setDormancyHandler(_ handler: @escaping @Sendable (Bool) -> Void) async {}
     func stopVoiceTranscription() async {}
     func compactAfterCompletedTurn() async {}

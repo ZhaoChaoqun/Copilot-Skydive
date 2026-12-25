@@ -95,6 +95,117 @@ private final class LineageClock: @unchecked Sendable {
     func advance(ms: Double) { lock.withLock { current += ms / 1000.0 } }
 }
 
+private actor LineagePromoteGateTransport: RealtimeTransport {
+    let inner: ResponsesClient
+    private var onPromotePaused: (@Sendable () -> Void)?
+    private var resumePromoteContinuation: CheckedContinuation<Void, Never>?
+
+    init(inner: ResponsesClient) {
+        self.inner = inner
+    }
+
+    func setOnPromotePaused(_ callback: @escaping @Sendable () -> Void) {
+        self.onPromotePaused = callback
+    }
+
+    func releasePromote() {
+        resumePromoteContinuation?.resume()
+        resumePromoteContinuation = nil
+    }
+
+    nonisolated var supportsSpeculativeResponses: Bool { inner.supportsSpeculativeResponses }
+    nonisolated var speculativeSkipReason: String? { inner.speculativeSkipReason }
+    nonisolated var rateLimitGate: ResponsesRateLimitGate? { inner.rateLimitGate }
+    nonisolated func reserveResponseGeneration() -> UInt64? { inner.reserveResponseGeneration() }
+    nonisolated func confirmPromotedSpeculativeAdoption(
+        responseGeneration: UInt64,
+        turn: Int,
+        round: Int,
+        callID: String
+    ) {
+        inner.confirmPromotedSpeculativeAdoption(
+            responseGeneration: responseGeneration,
+            turn: turn,
+            round: round,
+            callID: callID
+        )
+    }
+    nonisolated func abortPromotedSpeculativeAdoption(responseGeneration: UInt64) {
+        inner.abortPromotedSpeculativeAdoption(responseGeneration: responseGeneration)
+    }
+
+    func setEventHandler(_ handler: @escaping @Sendable (RealtimeEvent) -> Void) async {
+        await inner.setEventHandler(handler)
+    }
+    func setVersionedEventHandler(_ handler: @escaping @Sendable (RealtimeEvent, UInt64?) -> Void) async {
+        await inner.setVersionedEventHandler(handler)
+    }
+    func connect() async throws { try await inner.connect() }
+    func disconnect() async { await inner.disconnect() }
+    func connected() async -> Bool { await inner.connected() }
+    func appendAudioPCM16(_ pcmData: Data) async { await inner.appendAudioPCM16(pcmData) }
+    func sendUserText(_ text: String, attachedJPEG: Data?, triggerResponse: Bool) async throws {
+        try await inner.sendUserText(text, attachedJPEG: attachedJPEG, triggerResponse: triggerResponse)
+    }
+    func sendUserText(
+        _ text: String,
+        attachedImages: [ScreenImageAttachment],
+        triggerResponse: Bool,
+        responseGeneration: UInt64?
+    ) async throws {
+        try await inner.sendUserText(
+            text,
+            attachedImages: attachedImages,
+            triggerResponse: triggerResponse,
+            responseGeneration: responseGeneration
+        )
+    }
+    func sendScreenAttachment(_ jpeg: Data, caption: String) async throws {
+        try await inner.sendScreenAttachment(jpeg, caption: caption)
+    }
+    func createResponse() async throws { try await inner.createResponse() }
+    func cancelResponse() async { await inner.cancelResponse() }
+    func matchesSyncedPictureGeometry(
+        pictureWidth: Int,
+        pictureHeight: Int,
+        displayPointsPerPixel: Double,
+        cursorSpeedPreset: CursorSpeedPreset
+    ) async -> Bool {
+        await inner.matchesSyncedPictureGeometry(
+            pictureWidth: pictureWidth,
+            pictureHeight: pictureHeight,
+            displayPointsPerPixel: displayPointsPerPixel,
+            cursorSpeedPreset: cursorSpeedPreset
+        )
+    }
+    func startSpeculativeResponse(_ text: String, attachedImages: [ScreenImageAttachment]) async -> UUID? {
+        await inner.startSpeculativeResponse(text, attachedImages: attachedImages)
+    }
+    func promoteSpeculativeResponse(id: UUID) async -> SpeculativePromotionResult {
+        let result = await inner.promoteSpeculativeResponse(id: id)
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            self.resumePromoteContinuation = cont
+            self.onPromotePaused?()
+        }
+        return result
+    }
+    func discardSpeculativeResponse(id: UUID) async { await inner.discardSpeculativeResponse(id: id) }
+    func cancelPromotedSpeculativeResponse(id: UUID) async { await inner.cancelPromotedSpeculativeResponse(id: id) }
+    func syncPictureGeometry(
+        pictureWidth: Int,
+        pictureHeight: Int,
+        displayPointsPerPixel: Double,
+        cursorSpeedPreset: CursorSpeedPreset
+    ) async -> Int? {
+        await inner.syncPictureGeometry(
+            pictureWidth: pictureWidth,
+            pictureHeight: pictureHeight,
+            displayPointsPerPixel: displayPointsPerPixel,
+            cursorSpeedPreset: cursorSpeedPreset
+        )
+    }
+}
+
 final class TelemetryReplayLineageTests: XCTestCase {
     private func readRecords(from url: URL) throws -> [[String: Any]] {
         let content = try String(contentsOf: url, encoding: .utf8)
@@ -907,103 +1018,6 @@ final class TelemetryReplayLineageTests: XCTestCase {
             }
         }
 
-        // Thin proxy around real ResponsesClient that pauses right after `promoteSpeculativeResponse`
-        // so the test deterministically mutes the session BEFORE `DesktopSession` adopts the turn.
-        actor PromoteGateTransport: RealtimeTransport {
-            let inner: ResponsesClient
-            private var onPromotePaused: (@Sendable () -> Void)?
-            private var resumePromoteContinuation: CheckedContinuation<Void, Never>?
-
-            init(inner: ResponsesClient) {
-                self.inner = inner
-            }
-
-            func setOnPromotePaused(_ callback: @escaping @Sendable () -> Void) {
-                self.onPromotePaused = callback
-            }
-
-            func releasePromote() {
-                resumePromoteContinuation?.resume()
-                resumePromoteContinuation = nil
-            }
-
-            nonisolated var supportsSpeculativeResponses: Bool { inner.supportsSpeculativeResponses }
-            nonisolated var speculativeSkipReason: String? { inner.speculativeSkipReason }
-            nonisolated var rateLimitGate: ResponsesRateLimitGate? { inner.rateLimitGate }
-            nonisolated func reserveResponseGeneration() -> UInt64? { inner.reserveResponseGeneration() }
-
-            func setEventHandler(_ handler: @escaping @Sendable (RealtimeEvent) -> Void) async {
-                await inner.setEventHandler(handler)
-            }
-            func setVersionedEventHandler(_ handler: @escaping @Sendable (RealtimeEvent, UInt64?) -> Void) async {
-                await inner.setVersionedEventHandler(handler)
-            }
-            func connect() async throws { try await inner.connect() }
-            func disconnect() async { await inner.disconnect() }
-            func connected() async -> Bool { await inner.connected() }
-            func appendAudioPCM16(_ pcmData: Data) async { await inner.appendAudioPCM16(pcmData) }
-            func sendUserText(_ text: String, attachedJPEG: Data?, triggerResponse: Bool) async throws {
-                try await inner.sendUserText(text, attachedJPEG: attachedJPEG, triggerResponse: triggerResponse)
-            }
-            func sendUserText(
-                _ text: String,
-                attachedImages: [ScreenImageAttachment],
-                triggerResponse: Bool,
-                responseGeneration: UInt64?
-            ) async throws {
-                try await inner.sendUserText(
-                    text,
-                    attachedImages: attachedImages,
-                    triggerResponse: triggerResponse,
-                    responseGeneration: responseGeneration
-                )
-            }
-            func sendScreenAttachment(_ jpeg: Data, caption: String) async throws {
-                try await inner.sendScreenAttachment(jpeg, caption: caption)
-            }
-            func createResponse() async throws { try await inner.createResponse() }
-            func cancelResponse() async { await inner.cancelResponse() }
-            func matchesSyncedPictureGeometry(
-                pictureWidth: Int,
-                pictureHeight: Int,
-                displayPointsPerPixel: Double,
-                cursorSpeedPreset: CursorSpeedPreset
-            ) async -> Bool {
-                await inner.matchesSyncedPictureGeometry(
-                    pictureWidth: pictureWidth,
-                    pictureHeight: pictureHeight,
-                    displayPointsPerPixel: displayPointsPerPixel,
-                    cursorSpeedPreset: cursorSpeedPreset
-                )
-            }
-            func startSpeculativeResponse(_ text: String, attachedImages: [ScreenImageAttachment]) async -> UUID? {
-                await inner.startSpeculativeResponse(text, attachedImages: attachedImages)
-            }
-            func promoteSpeculativeResponse(id: UUID) async -> SpeculativePromotionResult {
-                let result = await inner.promoteSpeculativeResponse(id: id)
-                await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-                    self.resumePromoteContinuation = cont
-                    self.onPromotePaused?()
-                }
-                return result
-            }
-            func discardSpeculativeResponse(id: UUID) async { await inner.discardSpeculativeResponse(id: id) }
-            func cancelPromotedSpeculativeResponse(id: UUID) async { await inner.cancelPromotedSpeculativeResponse(id: id) }
-            func syncPictureGeometry(
-                pictureWidth: Int,
-                pictureHeight: Int,
-                displayPointsPerPixel: Double,
-                cursorSpeedPreset: CursorSpeedPreset
-            ) async -> Int? {
-                await inner.syncPictureGeometry(
-                    pictureWidth: pictureWidth,
-                    pictureHeight: pictureHeight,
-                    displayPointsPerPixel: displayPointsPerPixel,
-                    cursorSpeedPreset: cursorSpeedPreset
-                )
-            }
-        }
-
         let script = SpecUsageSSEScript()
         let responsesClient = ResponsesClient(
             config: cfg,
@@ -1015,7 +1029,7 @@ final class TelemetryReplayLineageTests: XCTestCase {
                 await script.nextResponse()
             }
         )
-        let proxy = PromoteGateTransport(inner: responsesClient)
+        let proxy = LineagePromoteGateTransport(inner: responsesClient)
         let frame = try makeTestFrame(pictureW: 1056, pictureH: 594, encodedH: 594)
         let state = AppState()
         state.isVoiceActive = true
@@ -1413,6 +1427,211 @@ final class TelemetryReplayLineageTests: XCTestCase {
             ($0["name"] as? String) == "protocol.ab_timing" && ($0["stage"] as? String) == "first_command_dispatch"
         }
         XCTAssertEqual(dispatchTimings.compactMap { $0["call_id"] as? String }, ["t001-r03"])
+
+        session.interrupt(playCue: false)
+    }
+
+    // MARK: - 11. P1-4 (Round-2 residual): In-flight promoted SSE completing before DesktopSession adoption binds exact Turn & call_id
+
+    @MainActor
+    func testInFlightPromotedSpeculativeCompletionBeforeAdoptionBindsExactTurnAndCallID() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("skydive-lineage-inflight-spec-usage-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let eventsURL = tmpDir.appendingPathComponent("events.jsonl")
+        let cfg = EnvConfig(values: [
+            "SKYDIVE_TELEMETRY": "1",
+            "SKYDIVE_POINTER_MARKER": "0",
+            "SKYDIVE_SPECULATIVE_PARTIAL_ASR": "1",
+            "AZURE_OPENAI_ENDPOINT": "https://example.cognitiveservices.azure.com",
+            "AZURE_OPENAI_API_KEY": "test-key",
+        ])
+        let logger = TelemetryLogger(
+            config: cfg,
+            enabledOverride: true,
+            keepTextOverride: true,
+            saveScreenshotsOverride: false,
+            eventsFileURL: eventsURL
+        )
+
+        actor InFlightSpecStreamController {
+            private(set) var callCount = 0
+            private var heldStreams: [Int: AsyncThrowingStream<Data, Error>.Continuation] = [:]
+
+            func openResponse() -> ResponsesHTTPStreamResponse {
+                callCount += 1
+                let idx = callCount
+                if idx == 1 {
+                    // Turn 1: regular formal turn completes immediately (1111 / 11).
+                    let sse =
+                        "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_t1\"}}\n\n" +
+                        "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"stop\\n\"}\n\n" +
+                        "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_t1\",\"status\":\"completed\",\"usage\":{\"input_tokens\":1111,\"output_tokens\":11,\"input_tokens_details\":{\"cached_tokens\":0},\"output_tokens_details\":{\"reasoning_tokens\":0}}}}\n\n" +
+                        "data: [DONE]\n\n"
+                    let stream = AsyncThrowingStream<Data, Error> { cont in
+                        cont.yield(Data(sse.utf8))
+                        cont.finish()
+                    }
+                    return ResponsesHTTPStreamResponse(statusCode: 200, chunks: stream)
+                }
+
+                // Call 2 (adopted in-flight) & Call 3 (aborted in-flight): stay OPEN after response.created + delta.
+                var captured: AsyncThrowingStream<Data, Error>.Continuation!
+                let stream = AsyncThrowingStream<Data, Error> { cont in
+                    captured = cont
+                }
+                heldStreams[idx] = captured
+                let rid = idx == 2 ? "resp_spec_inflight_adopt" : "resp_spec_inflight_abort"
+                let opening =
+                    "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"\(rid)\"}}\n\n" +
+                    "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"stop\\n\"}\n\n"
+                captured.yield(Data(opening.utf8))
+                return ResponsesHTTPStreamResponse(statusCode: 200, chunks: stream)
+            }
+
+            func completeHeld(callIndex: Int, responseID: String, inputTokens: Int, outputTokens: Int) {
+                guard let cont = heldStreams.removeValue(forKey: callIndex) else { return }
+                let tail =
+                    "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"\(responseID)\",\"status\":\"completed\",\"usage\":{\"input_tokens\":\(inputTokens),\"output_tokens\":\(outputTokens),\"input_tokens_details\":{\"cached_tokens\":0},\"output_tokens_details\":{\"reasoning_tokens\":0}}}}\n\n" +
+                    "data: [DONE]\n\n"
+                cont.yield(Data(tail.utf8))
+                cont.finish()
+            }
+        }
+
+        final class CounterFlag: @unchecked Sendable {
+            private let lock = NSLock()
+            private var count = 0
+            func increment() { lock.withLock { count += 1 } }
+            func value() -> Int { lock.withLock { count } }
+        }
+
+        let ctrl = InFlightSpecStreamController()
+        let responsesClient = ResponsesClient(
+            config: cfg,
+            model: "gpt-4.1",
+            sessionID: "lineage-inflight-spec",
+            telemetry: logger,
+            headersProviderOverride: { ["api-key": "test-key"] },
+            streamExecutorOverride: { _ in
+                await ctrl.openResponse()
+            }
+        )
+        let proxy = LineagePromoteGateTransport(inner: responsesClient)
+        let pauseCounter = CounterFlag()
+        await proxy.setOnPromotePaused { pauseCounter.increment() }
+
+        let frame = try makeTestFrame(pictureW: 1056, pictureH: 594, encodedH: 594)
+        let state = AppState()
+        state.isVoiceActive = true
+        state.phase = .listening
+
+        let session = DesktopSession(
+            state: state,
+            config: cfg,
+            realtime: proxy,
+            audio: AudioCaptureEngine(),
+            telemetry: logger,
+            actionGate: ActionGate(),
+            environment: DesktopEnvironment(
+                captureFrame: { _ in frame },
+                frontmostAppProvider: { AppIdentity(name: "Notes", bundleID: "com.apple.Notes", pid: 902) },
+                postActionSleep: { _ in }
+            )
+        )
+        await session.wireRealtimeEventsForTesting()
+
+        // 1) Run formal Turn 1 so telemetry.currentTurn == 1 (stale turn that an unbuffered race would pollute).
+        session.submitTextPrompt("First formal turn")
+        let turn1Done = await waitUntil(timeoutSeconds: 4.0) {
+            let calls = await ctrl.callCount
+            return calls == 1 && !session.isCommandRunnerActive && state.phase == .listening
+        }
+        XCTAssertTrue(turn1Done)
+
+        // 2) Launch in-flight speculative request (Call 2) and deliver matching Final -> pauses inside proxy AFTER promote returns in-flight!
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u001")
+        session.dispatchEventForTesting(.userTranscript("open notes", isFinal: false), telemetryUtteranceID: "u001")
+        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u001")
+        let spec2Launched = await waitUntil { await ctrl.callCount == 2 }
+        XCTAssertTrue(spec2Launched)
+        try? await Task.sleep(nanoseconds: 40_000_000)
+
+        session.dispatchEventForTesting(.userTranscript("open notes", isFinal: true), telemetryUtteranceID: "u001")
+        let pausedForAdopt = await waitUntil { pauseCounter.value() == 1 }
+        XCTAssertTrue(pausedForAdopt)
+
+        // 3) Fire SSE `response.completed` (2222 / 22) WHILE DesktopSession has NOT yet called newTurn / beginLLMRound!
+        await ctrl.completeHeld(callIndex: 2, responseID: "resp_spec_inflight_adopt", inputTokens: 2222, outputTokens: 22)
+        let serverDone2 = await waitUntil {
+            await responsesClient.currentServerResponseID() == "resp_spec_inflight_adopt"
+        }
+        XCTAssertTrue(serverDone2, "In-flight SSE response.completed must finish before DesktopSession adopts")
+
+        // Verify usage is buffered and NOT prematurely logged onto stale Turn 1.
+        logger.flush()
+        let midRecords = try readRecords(from: eventsURL)
+        let midUsages = midRecords.filter { ($0["name"] as? String) == "responses.usage" }
+        XCTAssertEqual(midUsages.count, 1, "Buffered in-flight promoted usage must NOT log onto stale Turn 1 before adoption")
+
+        // 4) Release promote -> DesktopSession adopts Turn 2 and flushes buffered usage bound strictly to (turn: 2, call_id: t002-r01)!
+        await proxy.releasePromote()
+        let turn2Done = await waitUntil(timeoutSeconds: 4.0) {
+            logger.currentTurn == 2 && !session.isCommandRunnerActive && state.phase == .listening
+        }
+        XCTAssertTrue(turn2Done)
+
+        // 5) Bonus: verify in-flight promoted completion aborted by mute before adoption flushes cleanly as unpromoted (turn: 0).
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u002")
+        session.dispatchEventForTesting(.userTranscript("open calendar", isFinal: false), telemetryUtteranceID: "u002")
+        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u002")
+        let spec3Launched = await waitUntil { await ctrl.callCount == 3 }
+        XCTAssertTrue(spec3Launched)
+        try? await Task.sleep(nanoseconds: 40_000_000)
+
+        session.dispatchEventForTesting(.userTranscript("open calendar", isFinal: true), telemetryUtteranceID: "u002")
+        let pausedForAbort = await waitUntil { pauseCounter.value() == 2 }
+        XCTAssertTrue(pausedForAbort)
+
+        await ctrl.completeHeld(callIndex: 3, responseID: "resp_spec_inflight_abort", inputTokens: 3333, outputTokens: 33)
+        let serverDone3 = await waitUntil {
+            await responsesClient.currentServerResponseID() == "resp_spec_inflight_abort"
+        }
+        XCTAssertTrue(serverDone3)
+
+        session.toggleMute()
+        await proxy.releasePromote()
+        try? await Task.sleep(nanoseconds: 60_000_000)
+        logger.flush()
+
+        let records = try readRecords(from: eventsURL)
+        let usageEvents = records.filter { ($0["name"] as? String) == "responses.usage" }
+
+        // Turn 1: still ONLY its own 1111/11 usage.
+        let t1Usages = usageEvents.filter { ($0["turn"] as? Int) == 1 }
+        XCTAssertEqual(t1Usages.count, 1)
+        XCTAssertEqual(t1Usages[0]["input_tokens"] as? Int, 1111)
+        XCTAssertEqual(t1Usages[0]["call_id"] as? String, "t001-r01")
+
+        // Turn 2: adopted in-flight promoted usage (2222/22) logged EXACTLY ONCE with turn: 2, round: 1, call_id: t002-r01!
+        let adoptUsages = usageEvents.filter { ($0["input_tokens"] as? Int) == 2222 }
+        XCTAssertEqual(adoptUsages.count, 1, "Adopted in-flight promoted usage must be logged exactly once")
+        XCTAssertEqual(adoptUsages[0]["turn"] as? Int, 2)
+        XCTAssertEqual(adoptUsages[0]["round"] as? Int, 1)
+        XCTAssertEqual(adoptUsages[0]["call_id"] as? String, "t002-r01")
+        XCTAssertEqual(adoptUsages[0]["output_tokens"] as? Int, 22)
+        XCTAssertEqual(adoptUsages[0]["speculative"] as? Bool, true)
+        XCTAssertEqual(adoptUsages[0]["promoted"] as? Bool, true)
+
+        // Aborted in-flight promoted usage (3333/33): logged EXACTLY ONCE as unpromoted turn: 0, never polluting Turn 2!
+        let abortUsages = usageEvents.filter { ($0["input_tokens"] as? Int) == 3333 }
+        XCTAssertEqual(abortUsages.count, 1, "Aborted in-flight promoted usage must be logged exactly once as unpromoted")
+        XCTAssertEqual(abortUsages[0]["turn"] as? Int, 0)
+        XCTAssertNil(abortUsages[0]["call_id"])
+        XCTAssertEqual(abortUsages[0]["speculative"] as? Bool, true)
+        XCTAssertEqual(abortUsages[0]["promoted"] as? Bool, false)
 
         session.interrupt(playCue: false)
     }

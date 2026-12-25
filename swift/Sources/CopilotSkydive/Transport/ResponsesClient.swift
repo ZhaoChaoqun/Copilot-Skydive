@@ -1149,6 +1149,99 @@ public actor ResponsesClient: RealtimeTransport {
     private var activeSpeculativeEntry: SpeculativeEntry?
     private var activePromotedSpeculativeID: UUID?
 
+    private final class PromotedSpeculativeUsageGate: @unchecked Sendable {
+        enum CompletionAction {
+            case logNormal
+            case buffered
+            case logAdopted(turn: Int, round: Int, callID: String)
+            case logAborted
+        }
+
+        private enum State {
+            case awaitingAdoption(bufferedUsage: SpeculativeUsageSnapshot?)
+            case adopted(turn: Int, round: Int, callID: String)
+            case aborted
+        }
+
+        private let lock = NSLock()
+        private var states: [UInt64: State] = [:]
+
+        func markAwaitingAdoption(generation: UInt64) {
+            lock.withLock {
+                states[generation] = .awaitingAdoption(bufferedUsage: nil)
+            }
+        }
+
+        func resolveOnCompletion(generation: UInt64, usage: SpeculativeUsageSnapshot) -> CompletionAction {
+            lock.withLock {
+                guard let current = states[generation] else {
+                    return .logNormal
+                }
+                switch current {
+                case .awaitingAdoption:
+                    states[generation] = .awaitingAdoption(bufferedUsage: usage)
+                    return .buffered
+                case .adopted(let turn, let round, let callID):
+                    states.removeValue(forKey: generation)
+                    return .logAdopted(turn: turn, round: round, callID: callID)
+                case .aborted:
+                    states.removeValue(forKey: generation)
+                    return .logAborted
+                }
+            }
+        }
+
+        func bindAdopted(generation: UInt64, turn: Int, round: Int, callID: String) -> SpeculativeUsageSnapshot? {
+            lock.withLock {
+                guard let current = states[generation] else {
+                    return nil
+                }
+                switch current {
+                case .awaitingAdoption(let buffered):
+                    if let buffered {
+                        states.removeValue(forKey: generation)
+                        return buffered
+                    }
+                    states[generation] = .adopted(turn: turn, round: round, callID: callID)
+                    return nil
+                case .adopted, .aborted:
+                    return nil
+                }
+            }
+        }
+
+        func abortAdoption(generation: UInt64) -> SpeculativeUsageSnapshot? {
+            lock.withLock {
+                guard let current = states[generation] else {
+                    return nil
+                }
+                switch current {
+                case .awaitingAdoption(let buffered):
+                    if let buffered {
+                        states.removeValue(forKey: generation)
+                        return buffered
+                    }
+                    states[generation] = .aborted
+                    return nil
+                case .adopted, .aborted:
+                    return nil
+                }
+            }
+        }
+
+        func clearIfUnbuffered(generation: UInt64) {
+            lock.withLock {
+                guard let current = states[generation] else { return }
+                if case .awaitingAdoption(let buffered) = current, buffered != nil {
+                    return
+                }
+                states.removeValue(forKey: generation)
+            }
+        }
+    }
+
+    private let promotedUsageGate = PromotedSpeculativeUsageGate()
+
     deinit {
         activeStreamTask?.cancel()
         activeSpeculativeEntry?.task?.cancel()
@@ -2618,6 +2711,7 @@ public actor ResponsesClient: RealtimeTransport {
         inFlightResponseAppendedIndices = appendedIndices
 
         activeStreamGeneration = promotedGeneration
+        promotedUsageGate.markAwaitingAdoption(generation: promotedGeneration)
         entry.isPromoted = true
         entry.promotedGeneration = promotedGeneration
         activePromotedSpeculativeID = entry.id
@@ -2653,6 +2747,55 @@ public actor ResponsesClient: RealtimeTransport {
         }
         guard activePromotedSpeculativeID == id else { return }
         await cancelResponse()
+    }
+
+    public nonisolated func confirmPromotedSpeculativeAdoption(
+        responseGeneration: UInt64,
+        turn: Int,
+        round: Int,
+        callID: String
+    ) {
+        if let usage = promotedUsageGate.bindAdopted(
+            generation: responseGeneration,
+            turn: turn,
+            round: round,
+            callID: callID
+        ) {
+            telemetry.logResponsesUsage(
+                model: usage.model,
+                reasoningEffort: usage.reasoningEffort,
+                inputTokens: usage.inputTokens,
+                cachedTokens: usage.cachedTokens,
+                outputTokens: usage.outputTokens,
+                reasoningTokens: usage.reasoningTokens,
+                activeImageCount: usage.activeImageCount,
+                round: round,
+                callID: callID,
+                turnOverride: turn,
+                speculative: true,
+                promoted: true
+            )
+        }
+    }
+
+    public nonisolated func abortPromotedSpeculativeAdoption(responseGeneration: UInt64) {
+        if let usage = promotedUsageGate.abortAdoption(generation: responseGeneration) {
+            telemetry.logResponsesUsage(
+                model: usage.model,
+                reasoningEffort: usage.reasoningEffort,
+                inputTokens: usage.inputTokens,
+                cachedTokens: usage.cachedTokens,
+                outputTokens: usage.outputTokens,
+                reasoningTokens: usage.reasoningTokens,
+                activeImageCount: nil,
+                round: nil,
+                callID: nil,
+                turnOverride: 0,
+                includeActiveRoundContext: false,
+                speculative: true,
+                promoted: false
+            )
+        }
     }
 
     internal func discardAllUnpromotedSpeculativeResponses() {
@@ -2717,6 +2860,7 @@ public actor ResponsesClient: RealtimeTransport {
     ) async {
         defer {
             if entry.isPromoted, let gen = entry.promotedGeneration {
+                promotedUsageGate.clearIfUnbuffered(generation: gen)
                 clearActiveTaskIfMatching(generation: gen)
             }
         }
@@ -3566,7 +3710,7 @@ public actor ResponsesClient: RealtimeTransport {
     ) {
         if let usage {
             usageTotals.record(usage)
-            telemetry.logResponsesUsage(
+            let usageSnapshot = SpeculativeUsageSnapshot(
                 model: model,
                 reasoningEffort: reasoningEffort.rawValue,
                 inputTokens: usage.inputTokens,
@@ -3575,6 +3719,51 @@ public actor ResponsesClient: RealtimeTransport {
                 reasoningTokens: usage.reasoningTokens,
                 activeImageCount: conversationWindow.retainedScreenshotCount
             )
+            switch promotedUsageGate.resolveOnCompletion(generation: generation, usage: usageSnapshot) {
+            case .logNormal:
+                telemetry.logResponsesUsage(
+                    model: usageSnapshot.model,
+                    reasoningEffort: usageSnapshot.reasoningEffort,
+                    inputTokens: usageSnapshot.inputTokens,
+                    cachedTokens: usageSnapshot.cachedTokens,
+                    outputTokens: usageSnapshot.outputTokens,
+                    reasoningTokens: usageSnapshot.reasoningTokens,
+                    activeImageCount: usageSnapshot.activeImageCount
+                )
+            case .buffered:
+                break
+            case .logAdopted(let turn, let round, let callID):
+                telemetry.logResponsesUsage(
+                    model: usageSnapshot.model,
+                    reasoningEffort: usageSnapshot.reasoningEffort,
+                    inputTokens: usageSnapshot.inputTokens,
+                    cachedTokens: usageSnapshot.cachedTokens,
+                    outputTokens: usageSnapshot.outputTokens,
+                    reasoningTokens: usageSnapshot.reasoningTokens,
+                    activeImageCount: usageSnapshot.activeImageCount,
+                    round: round,
+                    callID: callID,
+                    turnOverride: turn,
+                    speculative: true,
+                    promoted: true
+                )
+            case .logAborted:
+                telemetry.logResponsesUsage(
+                    model: usageSnapshot.model,
+                    reasoningEffort: usageSnapshot.reasoningEffort,
+                    inputTokens: usageSnapshot.inputTokens,
+                    cachedTokens: usageSnapshot.cachedTokens,
+                    outputTokens: usageSnapshot.outputTokens,
+                    reasoningTokens: usageSnapshot.reasoningTokens,
+                    activeImageCount: nil,
+                    round: nil,
+                    callID: nil,
+                    turnOverride: 0,
+                    includeActiveRoundContext: false,
+                    speculative: true,
+                    promoted: false
+                )
+            }
         }
         completedRealTurnInConversation = true
         recordCompletedRealTurnPrefix(turnPrefixKey)
