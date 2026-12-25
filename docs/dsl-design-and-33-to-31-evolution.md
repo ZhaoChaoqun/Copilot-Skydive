@@ -1,3 +1,5 @@
+> 🌐 Language: [English](./dsl-design-and-33-to-31-evolution.md) | [简体中文](./dsl-design-and-33-to-31-evolution.zh-CN.md)
+
 # Desktop DSL Design Philosophy, Native Swift Replication, and the 33 → 31 Primitive Evolution
 
 > **Scope & Ground Truth**: This document explains why Copilot Skydive uses a minimal, line-oriented plain-text and dual-JSON Desktop DSL instead of generic GUI-agent tool-calling, catalogs all 33 original Skydive native primitives and their exact status in Copilot Skydive, details the native Swift replication architecture, and presents a first-principles postmortem of why we deliberately pruned 2 primitives (`33 → 32 → 31`). All file paths, symbols, command grammars, error cases, and line references are verified directly against `main` (`c097ef9`).

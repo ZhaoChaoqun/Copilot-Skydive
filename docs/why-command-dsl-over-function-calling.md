@@ -1,3 +1,5 @@
+> 🌐 Language: [English](./why-command-dsl-over-function-calling.en.md) | [简体中文](./why-command-dsl-over-function-calling.md)
+
 # 为什么 Computer-Use Agent 选择 Command DSL，而不是 Function Calling？——从 40 条按键、124 个 Token 与 33ms 首命令延迟说起
 
 > **文档范围与事实基准**：本文是五方异构工程圆桌（**GitHub Copilot + Claude Code + OpenAI Codex + Gemini CLI + Grok CLI**）全票推举的 **Top #1 架构决策专题**（参见路线图 [`docs/skydive-architecture-topics-roadmap.md`](./skydive-architecture-topics-roadmap.md)）。
