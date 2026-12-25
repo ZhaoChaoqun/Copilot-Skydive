@@ -252,9 +252,29 @@ public enum BlossomStatusPillLayout {
     public static let minPillWidth: CGFloat = 94
     public static let maxPillWidth: CGFloat = 268
     public static let panelPadX: CGFloat = 16
-    public static let panelPadY: CGFloat = 10
+    public static let panelPadY: CGFloat = 12
     public static let gapBelowBlossom: CGFloat = 8
     public static let labelFontSize: CGFloat = 12.5
+
+    /// Tight contact shadow applied to the status pill in place of `SkydiveLiquidGlassModifier`'s
+    /// oversized `ambientShadow(radius: 16, y: 7)`. Its full 2σ blur tail (`offsetY + 2 * radius = 7.5pt`)
+    /// sits strictly inside `panelPadY` (`12pt`) and `panelPadX` (`16pt`), preventing hard-clipped
+    /// rectangular grey shadow edges beneath the pill.
+    public static let pillShadowRadius: CGFloat = 3.0
+    public static let pillShadowOffsetY: CGFloat = 1.5
+    public static let pillShadowTailMultiplier: CGFloat = 2.0
+
+    public static var pillShadowHorizontalReach: CGFloat {
+        pillShadowRadius * pillShadowTailMultiplier
+    }
+
+    public static var pillShadowTopReach: CGFloat {
+        max(0, pillShadowRadius * pillShadowTailMultiplier - pillShadowOffsetY)
+    }
+
+    public static var pillShadowBottomReach: CGFloat {
+        pillShadowOffsetY + pillShadowRadius * pillShadowTailMultiplier
+    }
 
     public struct Metrics: Equatable, Sendable {
         public let pillSize: CGSize

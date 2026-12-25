@@ -168,24 +168,38 @@ public struct GlassPalette: Sendable {
 /// Native macOS 26/27 Liquid Glass surface (`NSGlassEffectView`) adapting automatically
 /// to the system Light/Dark appearance, with graceful `NSVisualEffectView` fallback on macOS 15.
 public struct LiquidGlassBackground: NSViewRepresentable {
+    public static var usesNativeLiquidGlass: Bool {
+        if #available(macOS 26.0, *) {
+            return true
+        }
+        return false
+    }
+
     public var cornerRadius: CGFloat
     public var tintColor: NSColor?
     public var clearStyle: Bool
     public var interactive: Bool
+    public var isHidden: Bool
+    public var accessibilityIdentifier: String?
 
     public init(
         cornerRadius: CGFloat = 24,
         tintColor: NSColor? = nil,
         clearStyle: Bool = false,
-        interactive: Bool = true
+        interactive: Bool = true,
+        isHidden: Bool = false,
+        accessibilityIdentifier: String? = nil
     ) {
         self.cornerRadius = cornerRadius
         self.tintColor = tintColor
         self.clearStyle = clearStyle
         self.interactive = interactive
+        self.isHidden = isHidden
+        self.accessibilityIdentifier = accessibilityIdentifier
     }
 
     public func makeNSView(context: Context) -> NSView {
+        let view: NSView
         if #available(macOS 26.0, *) {
             let glass = NSGlassEffectView()
             // Nil appearance lets NSGlassEffectView track macOS Light/Dark system appearance natively.
@@ -198,7 +212,7 @@ public struct LiquidGlassBackground: NSViewRepresentable {
             if #available(macOS 27.0, *) {
                 glass.effectIsInteractive = interactive
             }
-            return glass
+            view = glass
         } else {
             let v = NSVisualEffectView()
             v.appearance = nil
@@ -209,8 +223,10 @@ public struct LiquidGlassBackground: NSViewRepresentable {
             v.layer?.cornerRadius = cornerRadius
             v.layer?.cornerCurve = .continuous
             v.layer?.masksToBounds = true
-            return v
+            view = v
         }
+        applyVisibility(to: view)
+        return view
     }
 
     public func updateNSView(_ nsView: NSView, context: Context) {
@@ -230,6 +246,16 @@ public struct LiquidGlassBackground: NSViewRepresentable {
             v.layer?.cornerRadius = cornerRadius
             v.layer?.cornerCurve = .continuous
             v.layer?.masksToBounds = true
+        }
+        applyVisibility(to: nsView)
+    }
+
+    internal func applyVisibility(to nsView: NSView) {
+        if let accessibilityIdentifier, nsView.accessibilityIdentifier() != accessibilityIdentifier {
+            nsView.setAccessibilityIdentifier(accessibilityIdentifier)
+        }
+        if nsView.isHidden != isHidden {
+            nsView.isHidden = isHidden
         }
     }
 }
@@ -312,7 +338,8 @@ public extension View {
         clearStyle: Bool = false,
         interactive: Bool = true,
         focusRing: Bool = false,
-        includeShadow: Bool = true
+        includeShadow: Bool = true,
+        lightweightNativeVeil: Bool = false
     ) -> some View {
         modifier(SkydiveLiquidGlassModifier(
             cornerRadius: cornerRadius,
@@ -320,7 +347,8 @@ public extension View {
             clearStyle: clearStyle,
             interactive: interactive,
             focusRing: focusRing,
-            includeShadow: includeShadow
+            includeShadow: includeShadow,
+            lightweightNativeVeil: lightweightNativeVeil
         ))
     }
 }
@@ -335,6 +363,7 @@ public struct SkydiveLiquidGlassModifier: ViewModifier {
     public var interactive: Bool
     public var focusRing: Bool
     public var includeShadow: Bool
+    public var lightweightNativeVeil: Bool
 
     public init(
         cornerRadius: CGFloat = 22,
@@ -342,7 +371,8 @@ public struct SkydiveLiquidGlassModifier: ViewModifier {
         clearStyle: Bool = false,
         interactive: Bool = true,
         focusRing: Bool = false,
-        includeShadow: Bool = true
+        includeShadow: Bool = true,
+        lightweightNativeVeil: Bool = false
     ) {
         self.cornerRadius = cornerRadius
         self.tint = tint
@@ -350,20 +380,52 @@ public struct SkydiveLiquidGlassModifier: ViewModifier {
         self.interactive = interactive
         self.focusRing = focusRing
         self.includeShadow = includeShadow
+        self.lightweightNativeVeil = lightweightNativeVeil
+    }
+
+    /// Top/bottom optical veil opacities. Defaults preserve original high-contrast veil across
+    /// Canvas / Ink overlays; opt-in `lightweightNativeVeil` reduces redundant white frosting on
+    /// macOS 26+ native `NSGlassEffectView` while keeping full contrast on macOS 15 fallback.
+    public static func resolvedVeilOpacities(
+        isDark: Bool,
+        lightweightNativeVeil: Bool = false,
+        usesNativeLiquidGlass: Bool = LiquidGlassBackground.usesNativeLiquidGlass
+    ) -> (top: Double, bottom: Double) {
+        if lightweightNativeVeil && usesNativeLiquidGlass {
+            return isDark ? (0.18, 0.24) : (0.22, 0.14)
+        }
+        return isDark ? (0.28, 0.34) : (0.58, 0.46)
+    }
+
+    public static func resolvedVeilColors(
+        isDark: Bool,
+        lightweightNativeVeil: Bool = false,
+        usesNativeLiquidGlass: Bool = LiquidGlassBackground.usesNativeLiquidGlass
+    ) -> [Color] {
+        let opacities = resolvedVeilOpacities(
+            isDark: isDark,
+            lightweightNativeVeil: lightweightNativeVeil,
+            usesNativeLiquidGlass: usesNativeLiquidGlass
+        )
+        if isDark {
+            return [
+                Color(red: 0.10, green: 0.12, blue: 0.16).opacity(opacities.top),
+                Color(red: 0.07, green: 0.09, blue: 0.13).opacity(opacities.bottom)
+            ]
+        }
+        return [
+            Color.white.opacity(opacities.top),
+            Color(red: 0.96, green: 0.97, blue: 0.99).opacity(opacities.bottom)
+        ]
     }
 
     @ViewBuilder
     public func body(content: Content) -> some View {
         let palette = GlassPalette(colorScheme)
-        let veilColors: [Color] = palette.isDark
-            ? [
-                Color(red: 0.10, green: 0.12, blue: 0.16).opacity(0.28),
-                Color(red: 0.07, green: 0.09, blue: 0.13).opacity(0.34)
-            ]
-            : [
-                Color.white.opacity(0.58),
-                Color(red: 0.96, green: 0.97, blue: 0.99).opacity(0.46)
-            ]
+        let veilColors = Self.resolvedVeilColors(
+            isDark: palette.isDark,
+            lightweightNativeVeil: lightweightNativeVeil
+        )
 
         let surface = content
             .background(
