@@ -19,6 +19,7 @@ public final class TelemetryLogger: @unchecked Sendable {
 
     private let lock = NSLock()
     private let ioQueue = DispatchQueue(label: "com.copilot.skydive.telemetry.io", qos: .utility)
+    private let useAsyncIO: Bool
     private let sessionStartMonoNs: UInt64 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
     private let isoFormatter: ISO8601DateFormatter = {
         let formatter = ISO8601DateFormatter()
@@ -30,12 +31,11 @@ public final class TelemetryLogger: @unchecked Sendable {
     private var turnStartTime: CFAbsoluteTime = 0
     private var seq: Int = 0
     private var utteranceSeq: Int = 0
-    private var activeVoiceUtteranceID: String? = nil
     private var activeRound: Int = 0
     private var activeCallID: String? = nil
+    private var screenshotNameCounts: [String: Int] = [:]
 
     public var currentTurn: Int { lock.withLock { turn } }
-    public var currentVoiceUtteranceID: String? { lock.withLock { activeVoiceUtteranceID } }
     public var currentLLMRoundContext: (round: Int, callID: String)? {
         lock.withLock {
             guard activeRound > 0, let cid = activeCallID else { return nil }
@@ -51,9 +51,7 @@ public final class TelemetryLogger: @unchecked Sendable {
     public func allocateVoiceUtteranceID() -> String {
         lock.withLock {
             utteranceSeq += 1
-            let id = String(format: "u%03d", utteranceSeq)
-            activeVoiceUtteranceID = id
-            return id
+            return String(format: "u%03d", utteranceSeq)
         }
     }
 
@@ -81,7 +79,8 @@ public final class TelemetryLogger: @unchecked Sendable {
         enabledOverride: Bool? = nil,
         keepTextOverride: Bool? = nil,
         saveScreenshotsOverride: Bool? = nil,
-        eventsFileURL: URL? = nil
+        eventsFileURL: URL? = nil,
+        asyncIOOverride: Bool? = nil
     ) {
         let defaultEnabled = (directory != nil || eventsFileURL != nil || config.telemetryDir != nil || !Self.isRunningUnderXCTest)
             ? config.telemetryEnabled
@@ -89,6 +88,7 @@ public final class TelemetryLogger: @unchecked Sendable {
         self.enabled = enabledOverride ?? defaultEnabled
         self.keepText = keepTextOverride ?? config.telemetryKeepText
         self.saveScreenshots = saveScreenshotsOverride ?? (Self.isRunningUnderXCTest ? false : config.telemetrySaveScreenshots)
+        self.useAsyncIO = asyncIOOverride ?? !Self.isRunningUnderXCTest
         self.sid = String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(8)).lowercased()
 
         guard self.enabled else {
@@ -192,10 +192,31 @@ public final class TelemetryLogger: @unchecked Sendable {
     }
 
     @discardableResult
-    public func saveScreenshot(_ jpegData: Data, step: Int, action: String) -> URL? {
+    public func saveScreenshot(
+        _ jpegData: Data,
+        step: Int,
+        action: String,
+        round: Int? = nil,
+        turnOverride: Int? = nil
+    ) -> URL? {
         guard enabled, saveScreenshots, let dir = framesDirURL, !jpegData.isEmpty else { return nil }
-        let safeAction = action.lowercased().map { $0.isLetter || $0.isNumber || $0 == "_" ? $0 : "_" }
-        let name = String(format: "t%03d-s%03d-%@.jpg", currentTurn, step, String(safeAction.prefix(24)))
+        let safeAction = String(
+            action.lowercased().map { $0.isLetter || $0.isNumber || $0 == "_" ? $0 : "_" }
+                .prefix(24)
+        )
+        let name: String = lock.withLock {
+            let effectiveTurn = turnOverride ?? turn
+            let resolvedRound = round ?? (activeRound > 0 ? activeRound : nil)
+            let baseName: String
+            if let resolvedRound, resolvedRound > 1 {
+                baseName = String(format: "t%03d-r%02d-s%03d-%@", effectiveTurn, resolvedRound, step, safeAction)
+            } else {
+                baseName = String(format: "t%03d-s%03d-%@", effectiveTurn, step, safeAction)
+            }
+            let seenCount = screenshotNameCounts[baseName, default: 0]
+            screenshotNameCounts[baseName] = seenCount + 1
+            return seenCount > 0 ? "\(baseName)-\(seenCount + 1).jpg" : "\(baseName).jpg"
+        }
         let url = dir.appendingPathComponent(name)
         ioQueue.async {
             try? jpegData.write(to: url, options: .atomic)
@@ -217,9 +238,12 @@ public final class TelemetryLogger: @unchecked Sendable {
         activeImageCount: Int? = nil,
         round: Int? = nil,
         callID: String? = nil,
-        turnOverride: Int? = nil
+        turnOverride: Int? = nil,
+        includeActiveRoundContext: Bool = true,
+        speculative: Bool? = nil,
+        promoted: Bool? = nil
     ) {
-        let activeCtx = currentLLMRoundContext
+        let activeCtx = includeActiveRoundContext ? currentLLMRoundContext : nil
         let resolvedRound = round ?? activeCtx?.round
         let resolvedCallID = callID ?? activeCtx?.callID
         var fields: [String: Any] = [
@@ -239,6 +263,12 @@ public final class TelemetryLogger: @unchecked Sendable {
         if let resolvedCallID, !resolvedCallID.isEmpty {
             fields["call_id"] = resolvedCallID
         }
+        if let speculative {
+            fields["speculative"] = speculative
+        }
+        if let promoted {
+            fields["promoted"] = promoted
+        }
         logEvent("responses.usage", fields: fields, turnOverride: turnOverride)
     }
 
@@ -247,16 +277,24 @@ public final class TelemetryLogger: @unchecked Sendable {
         commandProtocol: String,
         latencyMs: Double,
         schemaPromptChars: Int,
-        tool: String? = nil
+        tool: String? = nil,
+        round: Int? = nil,
+        callID: String? = nil,
+        turnOverride: Int? = nil
     ) {
+        let activeCtx = currentLLMRoundContext
+        let resolvedRound = round ?? activeCtx?.round
+        let resolvedCallID = callID ?? activeCtx?.callID
         var fields: [String: Any] = [
             "stage": stage,
             "command_protocol": commandProtocol,
             "schema_prompt_chars": schemaPromptChars,
-            stage == "first_token" ? "first_token_ms" : "first_command_dispatch_ms": round(latencyMs * 10.0) / 10.0
+            stage == "first_token" ? "first_token_ms" : "first_command_dispatch_ms": roundValue(latencyMs)
         ]
         if let tool { fields["tool"] = tool }
-        logEvent("protocol.ab_timing", fields: fields)
+        if let resolvedRound, resolvedRound > 0 { fields["round"] = resolvedRound }
+        if let resolvedCallID, !resolvedCallID.isEmpty { fields["call_id"] = resolvedCallID }
+        logEvent("protocol.ab_timing", fields: fields, turnOverride: turnOverride)
     }
 
     public func logUserInput(source: String, text: String, isFinal: Bool = true, speechMs: Double? = nil) {
@@ -422,39 +460,41 @@ public final class TelemetryLogger: @unchecked Sendable {
         turnOverride: Int? = nil
     ) {
         guard enabled else { return }
-        var record = fields
-        let explicitMonoNs = record["mono_ns"] as? UInt64
-        let snapshot: (ts: String, monoNs: UInt64, elapsedMs: Double, seq: Int, effectiveTurn: Int) = lock.withLock {
-            let nowMono = explicitMonoNs ?? clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
-            let sessionElapsedMs: Double = nowMono >= sessionStartMonoNs
-                ? Foundation.round((Double(nowMono - sessionStartMonoNs) / 1_000_000.0) * 10.0) / 10.0
+        let capturedDate = Date()
+        let capturedMonoNs = (fields["mono_ns"] as? UInt64) ?? clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+        let effectiveTurn = turnOverride ?? currentTurn
+        let emitOnIOQueue: (TelemetryLogger) -> Void = { logger in
+            var record = fields
+            let sessionElapsedMs: Double = capturedMonoNs >= logger.sessionStartMonoNs
+                ? Foundation.round((Double(capturedMonoNs - logger.sessionStartMonoNs) / 1_000_000.0) * 10.0) / 10.0
                 : 0.0
-            seq += 1
-            let effectiveTurn = turnOverride ?? turn
-            return (isoFormatter.string(from: Date()), nowMono, sessionElapsedMs, seq, effectiveTurn)
+            let nextSeq = logger.seq + 1
+            record["ts"] = logger.isoFormatter.string(from: capturedDate)
+            record["mono_ns"] = capturedMonoNs
+            record["seq"] = nextSeq
+            if record["elapsed_ms"] == nil {
+                record["elapsed_ms"] = sessionElapsedMs
+            } else if record["session_elapsed_ms"] == nil {
+                record["session_elapsed_ms"] = sessionElapsedMs
+            }
+            record["sid"] = logger.sid
+            record["turn"] = effectiveTurn
+            record["name"] = name
+            guard JSONSerialization.isValidJSONObject(record),
+                  let data = try? JSONSerialization.data(withJSONObject: record) else { return }
+            logger.seq = nextSeq
+            var line = data
+            line.append(0x0A)
+            logger.fileHandle?.write(line)
         }
-        record["ts"] = snapshot.ts
-        record["mono_ns"] = snapshot.monoNs
-        record["seq"] = snapshot.seq
-        if record["elapsed_ms"] == nil {
-            record["elapsed_ms"] = snapshot.elapsedMs
-        } else if record["session_elapsed_ms"] == nil {
-            record["session_elapsed_ms"] = snapshot.elapsedMs
-        }
-        record["sid"] = sid
-        record["turn"] = snapshot.effectiveTurn
-        record["name"] = name
-        guard JSONSerialization.isValidJSONObject(record),
-              let data = try? JSONSerialization.data(withJSONObject: record) else { return }
-        var line = data
-        line.append(0x0A)
-        if Self.isRunningUnderXCTest {
-            ioQueue.sync {
-                self.fileHandle?.write(line)
+        if useAsyncIO {
+            ioQueue.async { [weak self] in
+                guard let self else { return }
+                emitOnIOQueue(self)
             }
         } else {
-            ioQueue.async { [weak self] in
-                self?.fileHandle?.write(line)
+            ioQueue.sync {
+                emitOnIOQueue(self)
             }
         }
     }

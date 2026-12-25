@@ -1365,7 +1365,8 @@ extension DesktopSession {
         let postScreenshotName = telemetry.saveScreenshot(
             outboundJPEG,
             step: stepCount,
-            action: cmd.kind.rawValue
+            action: cmd.kind.rawValue,
+            round: activeTurnRound > 0 ? activeTurnRound : nil
         )?.lastPathComponent
         replyState.batchScreenshots.append(
             BatchScreenshot(

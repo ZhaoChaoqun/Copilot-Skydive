@@ -106,7 +106,14 @@ final class TelemetryReplayLineageTests: XCTestCase {
             }
     }
 
-    private func makeTestFrame(pictureW: Int = 1056, pictureH: Int = 594, encodedH: Int = 714) throws -> CapturedFrame {
+    private func makeTestFrame(
+        pictureW: Int = 1056,
+        pictureH: Int = 594,
+        encodedH: Int = 714,
+        red: CGFloat = 0.15,
+        green: CGFloat = 0.25,
+        blue: CGFloat = 0.35
+    ) throws -> CapturedFrame {
         let colorSpace = CGColorSpaceCreateDeviceRGB()
         guard let ctx = CGContext(
             data: nil,
@@ -119,7 +126,7 @@ final class TelemetryReplayLineageTests: XCTestCase {
         ) else {
             throw NSError(domain: "TelemetryReplayLineageTests", code: 1)
         }
-        ctx.setFillColor(CGColor(red: 0.15, green: 0.25, blue: 0.35, alpha: 1.0))
+        ctx.setFillColor(CGColor(red: red, green: green, blue: blue, alpha: 1.0))
         ctx.fill(CGRect(x: 0, y: 0, width: pictureW, height: encodedH))
         guard let cgImg = ctx.makeImage() else {
             throw NSError(domain: "TelemetryReplayLineageTests", code: 2)
@@ -501,5 +508,912 @@ final class TelemetryReplayLineageTests: XCTestCase {
         XCTAssertEqual(probe["utterance_id"] as? String, "u001")
         XCTAssertEqual(metrics["utterance_id"] as? String, "u001")
         XCTAssertEqual(shadow["utterance_id"] as? String, "u001")
+    }
+
+    // MARK: - 5. P1-1: Concurrent producers emitting short events + 4000-char Wire lines maintain strict FIFO seq order
+
+    func testConcurrentProducersEmitStrictlyMonotonicSeqInRawJSONLFileOrder() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("skydive-lineage-concurrent-seq-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let eventsURL = tmpDir.appendingPathComponent("events.jsonl")
+        let logger = TelemetryLogger(
+            enabledOverride: true,
+            keepTextOverride: true,
+            saveScreenshotsOverride: false,
+            eventsFileURL: eventsURL,
+            asyncIOOverride: true
+        )
+
+        let workerCount = 6
+        let eventsPerWorker = 40
+        let longWirePayload = String(repeating: "move 120,240\n", count: 350) // > 4000 chars
+        let group = DispatchGroup()
+
+        for worker in 0..<workerCount {
+            let queue = DispatchQueue(label: "test.telemetry.producer.\(worker)", qos: .userInitiated)
+            group.enter()
+            queue.async {
+                defer { group.leave() }
+                for idx in 0..<eventsPerWorker {
+                    if idx.isMultiple(of: 2) {
+                        logger.logAssistantRawWire("\(longWirePayload)#w\(worker)-\(idx)")
+                    } else {
+                        logger.logEvent("probe.short", fields: ["worker": worker, "idx": idx])
+                    }
+                }
+            }
+        }
+
+        XCTAssertEqual(group.wait(timeout: .now() + 10.0), .success)
+        logger.flush()
+
+        // Read raw JSONL lines WITHOUT sorting — seq must be strictly 1, 2, 3, ..., N in file order.
+        let records = try readRecords(from: eventsURL)
+        let expectedCount = workerCount * eventsPerWorker
+        XCTAssertEqual(records.count, expectedCount)
+        let rawSeqs = records.compactMap { $0["seq"] as? Int }
+        XCTAssertEqual(rawSeqs, Array(1...expectedCount), "seq in raw JSONL file order must be strictly increasing 1..N without sorting")
+    }
+
+    // MARK: - 6. P1-2 + P2-1: Queued speechStarted (u001, u002) & late Final for A never steal or clear B's UID
+
+    @MainActor
+    func testQueuedSpeechStartedEventsAndLateFinalDuringActiveTurnPreserveImmutableUtteranceIDs() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("skydive-lineage-immutable-uid-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let eventsURL = tmpDir.appendingPathComponent("events.jsonl")
+        let cfg = EnvConfig(values: [
+            "SKYDIVE_TELEMETRY": "1",
+            "SKYDIVE_POINTER_MARKER": "0",
+            "AZURE_OPENAI_ENDPOINT": "https://example.cognitiveservices.azure.com",
+            "AZURE_OPENAI_API_KEY": "test-key",
+        ])
+        let logger = TelemetryLogger(
+            config: cfg,
+            enabledOverride: true,
+            keepTextOverride: true,
+            saveScreenshotsOverride: false,
+            eventsFileURL: eventsURL
+        )
+        let clock = LineageClock(start: 300.0)
+        let asrClient = AzureTranscriptionClient(
+            config: cfg,
+            configuration: AzureTranscriptionConfiguration(
+                model: .streamingASR,
+                turnDetectionMode: .serverVAD(type: "server_vad", silenceDurationMs: 500),
+                vadConfiguration: .default
+            ),
+            outboundSenderOverride: { _ in },
+            useDefaultTurnPredictor: false,
+            speechDetector: nil,
+            useDefaultSpeechDetector: false,
+            telemetry: logger,
+            nowProvider: { clock.now }
+        )
+
+        actor ControlledSSEGate {
+            private var continuations: [AsyncThrowingStream<Data, Error>.Continuation] = []
+            private(set) var requestCount = 0
+
+            func openStream() -> ResponsesHTTPStreamResponse {
+                requestCount += 1
+                var captured: AsyncThrowingStream<Data, Error>.Continuation!
+                let stream = AsyncThrowingStream<Data, Error> { cont in
+                    captured = cont
+                }
+                continuations.append(captured)
+                return ResponsesHTTPStreamResponse(statusCode: 200, chunks: stream)
+            }
+
+            func complete(index: Int, responseID: String, text: String = "stop\n") {
+                guard index < continuations.count else { return }
+                let sse =
+                    "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"\(responseID)\"}}\n\n" +
+                    "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\(String(data: try! JSONSerialization.data(withJSONObject: [text]), encoding: .utf8)!.dropFirst().dropLast())}\n\n" +
+                    "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"\(responseID)\",\"status\":\"completed\",\"usage\":{\"input_tokens\":500,\"output_tokens\":8,\"input_tokens_details\":{\"cached_tokens\":0},\"output_tokens_details\":{\"reasoning_tokens\":0}}}}\n\n" +
+                    "data: [DONE]\n\n"
+                continuations[index].yield(Data(sse.utf8))
+                continuations[index].finish()
+            }
+
+            func finishAll() {
+                for cont in continuations {
+                    cont.finish()
+                }
+            }
+        }
+
+        let sseGate = ControlledSSEGate()
+        let responsesClient = ResponsesClient(
+            config: cfg,
+            model: "gpt-4.1",
+            sessionID: "lineage-immutable-uid",
+            telemetry: logger,
+            headersProviderOverride: { ["api-key": "test-key"] },
+            streamExecutorOverride: { _ in
+                await sseGate.openStream()
+            }
+        )
+        let transport = ResponsesVoiceDirectTransport(
+            config: cfg,
+            telemetry: logger,
+            transcriptionClient: asrClient,
+            responsesClient: responsesClient
+        )
+        let frame = try makeTestFrame(pictureW: 1056, pictureH: 594, encodedH: 594)
+        let state = AppState()
+        state.isVoiceActive = true
+        state.phase = .listening
+        let session = DesktopSession(
+            state: state,
+            config: cfg,
+            realtime: transport,
+            audio: AudioCaptureEngine(),
+            telemetry: logger,
+            actionGate: ActionGate(),
+            environment: DesktopEnvironment(
+                captureFrame: { _ in frame },
+                audioStart: {},
+                postActionSleep: { _ in }
+            )
+        )
+        await session.wireRealtimeEventsForTesting()
+        try await transport.connect()
+
+        // Connect ASR in serverVAD mode (simulate session handshake asynchronously via outboundSenderOverride).
+        let voiceConnectTask = Task { try await transport.connectVoiceIfNeeded() }
+        try? await Task.sleep(nanoseconds: 25_000_000)
+        await asrClient.handleServerEventJSON(#"{"type":"session.created"}"#)
+        await asrClient.handleServerEventJSON(#"{"type":"session.updated"}"#)
+        try await voiceConnectTask.value
+
+        // Start active Turn 1 and hold its SSE stream open so hasActiveTurn == true.
+        session.submitTextPrompt("Hold turn 1 active")
+        let turn1Started = await waitUntil { await sseGate.requestCount == 1 }
+        XCTAssertTrue(turn1Started)
+
+        // Rapidly queue Utterance A (u001) start+stop AND Utterance B (u002) start BEFORE MainActor drains,
+        // then deliver A's late filler Final ("嗯好的") while B (u002) is active!
+        await asrClient.handleServerEventJSON(#"{"type":"input_audio_buffer.speech_started"}"#)
+        await asrClient.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.intermediate","item_id":"item_A","transcript":"嗯好的"}"#)
+        clock.advance(ms: 200)
+        await asrClient.handleServerEventJSON(#"{"type":"input_audio_buffer.speech_stopped","item_id":"item_A"}"#)
+        await asrClient.handleServerEventJSON(#"{"type":"input_audio_buffer.committed","item_id":"item_A"}"#)
+
+        // B starts before A's Final arrives -> ASR allocates u002.
+        await asrClient.handleServerEventJSON(#"{"type":"input_audio_buffer.speech_started"}"#)
+        await asrClient.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.intermediate","item_id":"item_B","transcript":"open calculator"}"#)
+
+        // Late Final for A arrives while B (u002) is active and Turn 1 is still active!
+        clock.advance(ms: 120)
+        await asrClient.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"item_A","transcript":"嗯好的"}"#)
+
+        // Now B stops and B's substantive Final arrives -> must launch Turn 2 with utterance_ids == ["u002"]!
+        clock.advance(ms: 220)
+        await asrClient.handleServerEventJSON(#"{"type":"input_audio_buffer.speech_stopped","item_id":"item_B"}"#)
+        await asrClient.handleServerEventJSON(#"{"type":"input_audio_buffer.committed","item_id":"item_B"}"#)
+        clock.advance(ms: 120)
+        await asrClient.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"item_B","transcript":"open calculator"}"#)
+
+        let turn2Started = await waitUntil(timeoutSeconds: 4.0) { await sseGate.requestCount == 2 }
+        XCTAssertTrue(turn2Started, "Substantive utterance B must start Turn 2")
+        await sseGate.complete(index: 1, responseID: "resp_turn_2")
+        let turn2Finished = await waitUntil(timeoutSeconds: 4.0) { !session.isCommandRunnerActive && state.phase == .listening }
+        XCTAssertTrue(turn2Finished)
+
+        // Also verify P2-1 symmetric clearing on empty Final, watchdog timeout, and mute cancel.
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u090")
+        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u090")
+        session.dispatchEventForTesting(.userTranscript("", isFinal: true), telemetryUtteranceID: "u090")
+
+        session.speechStoppedFinalTimeoutSeconds = 0.03
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u091")
+        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u091")
+        try? await Task.sleep(nanoseconds: 80_000_000)
+
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u092")
+        session.toggleMute()
+        session.toggleMute()
+        // If activeVoiceTelemetryUtteranceID was cleared symmetrically on mute, a bare .speechStopped must NOT reuse u092.
+        session.dispatchEventForTesting(.speechStopped)
+
+        await sseGate.finishAll()
+        logger.flush()
+
+        let records = try readRecords(from: eventsURL)
+        let startedUIDs = records
+            .filter { ($0["name"] as? String) == "voice.speech_started" }
+            .compactMap { $0["utterance_id"] as? String }
+        XCTAssertEqual(Array(startedUIDs.prefix(2)), ["u001", "u002"], "DesktopSession must match ASR u001/u002 without skew")
+
+        let stoppedUIDs = records
+            .filter { ($0["name"] as? String) == "voice.speech_stopped" }
+            .compactMap { $0["utterance_id"] as? String }
+        XCTAssertEqual(Array(stoppedUIDs.prefix(2)), ["u001", "u002"])
+
+        let shadowUIDs = records
+            .filter { ($0["name"] as? String) == "voice.partial_shadow_eval" }
+            .compactMap { $0["utterance_id"] as? String }
+        XCTAssertEqual(shadowUIDs, ["u001", "u002"], "ASR shadow eval UIDs must match u001 and u002 in order")
+
+        let ignored = try XCTUnwrap(records.first { ($0["name"] as? String) == "voice.barge_in_ignored" })
+        XCTAssertEqual(ignored["utterance_id"] as? String, "u001", "Late Final for A must keep A's immutable u001 and never steal B's u002")
+
+        let turn2Start = try XCTUnwrap(records.first { ($0["name"] as? String) == "turn.start" && ($0["turn"] as? Int) == 2 })
+        XCTAssertEqual(turn2Start["utterance_ids"] as? [String], ["u002"], "A's late Final must never clear B's u002")
+
+        let emptyEvt = try XCTUnwrap(records.first { ($0["name"] as? String) == "transcription.empty_completed" })
+        XCTAssertEqual(emptyEvt["utterance_id"] as? String, "u090")
+        let timeoutEvt = try XCTUnwrap(records.first { ($0["name"] as? String) == "voice.speech_stopped_timeout" })
+        XCTAssertEqual(timeoutEvt["utterance_id"] as? String, "u091")
+        XCTAssertNotEqual(stoppedUIDs.last, "u092", "Mute cancel must clear activeVoiceTelemetryUtteranceID symmetrically")
+
+        session.interrupt(playCue: false)
+    }
+
+    // MARK: - 7. P1-3: Six consecutive unacted voice barge-ins + >10s expiry keep turn.start.utterance_ids in lockstep
+
+    @MainActor
+    func testSixConsecutiveUnactedVoiceBargeInsAndExpiryKeepTurnStartUtteranceIDsInLockstep() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("skydive-lineage-unacted-lockstep-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let eventsURL = tmpDir.appendingPathComponent("events.jsonl")
+        let logger = TelemetryLogger(
+            enabledOverride: true,
+            keepTextOverride: true,
+            saveScreenshotsOverride: false,
+            eventsFileURL: eventsURL
+        )
+        let frame = try makeTestFrame(pictureW: 1056, pictureH: 594, encodedH: 594)
+        // Transport scripts ZERO completions so every turn stays active & unacted when barged in!
+        let transport = LineageMockRealtimeTransport()
+        let clock = LineageClock(start: 100.0)
+        let state = AppState()
+        state.isVoiceActive = true
+        state.phase = .listening
+
+        let session = DesktopSession(
+            state: state,
+            config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"]),
+            realtime: transport,
+            audio: AudioCaptureEngine(),
+            telemetry: logger,
+            actionGate: ActionGate(),
+            environment: DesktopEnvironment(
+                captureFrame: { _ in frame },
+                audioStart: {},
+                postActionSleep: { _ in }
+            )
+        )
+        session.nowProvider = { clock.now }
+        await session.wireRealtimeEventsForTesting()
+
+        let nearField = SpeechUtteranceMetrics(peakRMS: 0.09, meanRMS: 0.05, speechDurationMs: 350, frameCount: 9)
+        let words = ["alpha", "beta", "gamma", "delta", "epsilon", "zeta"]
+        for (idx, word) in words.enumerated() {
+            let uid = String(format: "u%03d", idx + 1)
+            session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: uid)
+            session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: uid)
+            session.dispatchEventForTesting(
+                .userTranscript(word, isFinal: true, utteranceMetrics: nearField, itemID: "item_\(idx + 1)"),
+                telemetryUtteranceID: uid
+            )
+            clock.advance(ms: 1000.0) // +1s per barge-in (t = 100, 101, 102, 103, 104, 105 -> now 106)
+        }
+
+        // Advance +6.5s so now == 112.5:
+        // beta(101, age 11.5s) & gamma(102, age 10.5s) expire (>10s), while delta(103), epsilon(104), zeta(105) survive!
+        clock.advance(ms: 6500.0)
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u007")
+        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u007")
+        session.dispatchEventForTesting(
+            .userTranscript("eta", isFinal: true, utteranceMetrics: nearField, itemID: "item_7"),
+            telemetryUtteranceID: "u007"
+        )
+
+        // Advance +12.0s so ALL prior fragments expire (>10s).
+        clock.advance(ms: 12_000.0)
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u008")
+        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u008")
+        session.dispatchEventForTesting(
+            .userTranscript("theta", isFinal: true, utteranceMetrics: nearField, itemID: "item_8"),
+            telemetryUtteranceID: "u008"
+        )
+
+        logger.flush()
+
+        let records = try readRecords(from: eventsURL)
+        let turnStarts = records.filter { ($0["name"] as? String) == "turn.start" }
+        XCTAssertEqual(turnStarts.count, 8)
+
+        // Turn 6: max 4 earlier fragments (beta, gamma, delta, epsilon) + latest (zeta); alpha/u001 pruned!
+        let t6 = turnStarts[5]
+        let t6Prompt = try XCTUnwrap(t6["prompt"] as? String)
+        XCTAssertFalse(t6Prompt.contains("alpha"), "alpha must be pruned at maxFragments == 4")
+        XCTAssertTrue(t6Prompt.contains("beta | gamma | delta | epsilon"))
+        XCTAssertTrue(t6Prompt.contains("zeta"))
+        XCTAssertEqual(t6["utterance_ids"] as? [String], ["u002", "u003", "u004", "u005", "u006"])
+
+        // Turn 7: beta/u002 & gamma/u003 expired (>10s); only delta/u004, epsilon/u005, zeta/u006 + eta/u007 remain!
+        let t7 = turnStarts[6]
+        let t7Prompt = try XCTUnwrap(t7["prompt"] as? String)
+        XCTAssertFalse(t7Prompt.contains("beta"))
+        XCTAssertFalse(t7Prompt.contains("gamma"))
+        XCTAssertTrue(t7Prompt.contains("delta | epsilon | zeta"))
+        XCTAssertTrue(t7Prompt.contains("eta"))
+        XCTAssertEqual(t7["utterance_ids"] as? [String], ["u004", "u005", "u006", "u007"])
+
+        // Turn 8: all earlier fragments expired (>10s); only theta/u008 remains!
+        let t8 = turnStarts[7]
+        XCTAssertEqual(t8["prompt"] as? String, "theta")
+        XCTAssertEqual(t8["utterance_ids"] as? [String], ["u008"])
+
+        session.interrupt(playCue: false)
+    }
+
+    // MARK: - 8. P1-4: Speculative completion cancelled/muted BEFORE adoption never pollutes next unrelated Turn usage
+
+    @MainActor
+    func testDiscardedSpeculativeCompletionNeverPollutesNextUnrelatedTurnUsage() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("skydive-lineage-speculative-usage-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let eventsURL = tmpDir.appendingPathComponent("events.jsonl")
+        let cfg = EnvConfig(values: [
+            "SKYDIVE_TELEMETRY": "1",
+            "SKYDIVE_POINTER_MARKER": "0",
+            "SKYDIVE_SPECULATIVE_PARTIAL_ASR": "1",
+            "AZURE_OPENAI_ENDPOINT": "https://example.cognitiveservices.azure.com",
+            "AZURE_OPENAI_API_KEY": "test-key",
+        ])
+        let logger = TelemetryLogger(
+            config: cfg,
+            enabledOverride: true,
+            keepTextOverride: true,
+            saveScreenshotsOverride: false,
+            eventsFileURL: eventsURL
+        )
+
+        actor SpecUsageSSEScript {
+            private(set) var callCount = 0
+
+            func nextResponse() -> ResponsesHTTPStreamResponse {
+                callCount += 1
+                let idx = callCount
+                let (rid, inputTokens, outputTokens) = idx == 1
+                    ? ("resp_spec_discarded", 9999, 77)
+                    : ("resp_real_turn_1", 1234, 15)
+                let sse =
+                    "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"\(rid)\"}}\n\n" +
+                    "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"stop\\n\"}\n\n" +
+                    "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"\(rid)\",\"status\":\"completed\",\"usage\":{\"input_tokens\":\(inputTokens),\"output_tokens\":\(outputTokens),\"input_tokens_details\":{\"cached_tokens\":0},\"output_tokens_details\":{\"reasoning_tokens\":0}}}}\n\n" +
+                    "data: [DONE]\n\n"
+                let stream = AsyncThrowingStream<Data, Error> { cont in
+                    cont.yield(Data(sse.utf8))
+                    cont.finish()
+                }
+                return ResponsesHTTPStreamResponse(statusCode: 200, chunks: stream)
+            }
+        }
+
+        // Thin proxy around real ResponsesClient that pauses right after `promoteSpeculativeResponse`
+        // so the test deterministically mutes the session BEFORE `DesktopSession` adopts the turn.
+        actor PromoteGateTransport: RealtimeTransport {
+            let inner: ResponsesClient
+            private var onPromotePaused: (@Sendable () -> Void)?
+            private var resumePromoteContinuation: CheckedContinuation<Void, Never>?
+
+            init(inner: ResponsesClient) {
+                self.inner = inner
+            }
+
+            func setOnPromotePaused(_ callback: @escaping @Sendable () -> Void) {
+                self.onPromotePaused = callback
+            }
+
+            func releasePromote() {
+                resumePromoteContinuation?.resume()
+                resumePromoteContinuation = nil
+            }
+
+            nonisolated var supportsSpeculativeResponses: Bool { inner.supportsSpeculativeResponses }
+            nonisolated var speculativeSkipReason: String? { inner.speculativeSkipReason }
+            nonisolated var rateLimitGate: ResponsesRateLimitGate? { inner.rateLimitGate }
+            nonisolated func reserveResponseGeneration() -> UInt64? { inner.reserveResponseGeneration() }
+
+            func setEventHandler(_ handler: @escaping @Sendable (RealtimeEvent) -> Void) async {
+                await inner.setEventHandler(handler)
+            }
+            func setVersionedEventHandler(_ handler: @escaping @Sendable (RealtimeEvent, UInt64?) -> Void) async {
+                await inner.setVersionedEventHandler(handler)
+            }
+            func connect() async throws { try await inner.connect() }
+            func disconnect() async { await inner.disconnect() }
+            func connected() async -> Bool { await inner.connected() }
+            func appendAudioPCM16(_ pcmData: Data) async { await inner.appendAudioPCM16(pcmData) }
+            func sendUserText(_ text: String, attachedJPEG: Data?, triggerResponse: Bool) async throws {
+                try await inner.sendUserText(text, attachedJPEG: attachedJPEG, triggerResponse: triggerResponse)
+            }
+            func sendUserText(
+                _ text: String,
+                attachedImages: [ScreenImageAttachment],
+                triggerResponse: Bool,
+                responseGeneration: UInt64?
+            ) async throws {
+                try await inner.sendUserText(
+                    text,
+                    attachedImages: attachedImages,
+                    triggerResponse: triggerResponse,
+                    responseGeneration: responseGeneration
+                )
+            }
+            func sendScreenAttachment(_ jpeg: Data, caption: String) async throws {
+                try await inner.sendScreenAttachment(jpeg, caption: caption)
+            }
+            func createResponse() async throws { try await inner.createResponse() }
+            func cancelResponse() async { await inner.cancelResponse() }
+            func matchesSyncedPictureGeometry(
+                pictureWidth: Int,
+                pictureHeight: Int,
+                displayPointsPerPixel: Double,
+                cursorSpeedPreset: CursorSpeedPreset
+            ) async -> Bool {
+                await inner.matchesSyncedPictureGeometry(
+                    pictureWidth: pictureWidth,
+                    pictureHeight: pictureHeight,
+                    displayPointsPerPixel: displayPointsPerPixel,
+                    cursorSpeedPreset: cursorSpeedPreset
+                )
+            }
+            func startSpeculativeResponse(_ text: String, attachedImages: [ScreenImageAttachment]) async -> UUID? {
+                await inner.startSpeculativeResponse(text, attachedImages: attachedImages)
+            }
+            func promoteSpeculativeResponse(id: UUID) async -> SpeculativePromotionResult {
+                let result = await inner.promoteSpeculativeResponse(id: id)
+                await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                    self.resumePromoteContinuation = cont
+                    self.onPromotePaused?()
+                }
+                return result
+            }
+            func discardSpeculativeResponse(id: UUID) async { await inner.discardSpeculativeResponse(id: id) }
+            func cancelPromotedSpeculativeResponse(id: UUID) async { await inner.cancelPromotedSpeculativeResponse(id: id) }
+            func syncPictureGeometry(
+                pictureWidth: Int,
+                pictureHeight: Int,
+                displayPointsPerPixel: Double,
+                cursorSpeedPreset: CursorSpeedPreset
+            ) async -> Int? {
+                await inner.syncPictureGeometry(
+                    pictureWidth: pictureWidth,
+                    pictureHeight: pictureHeight,
+                    displayPointsPerPixel: displayPointsPerPixel,
+                    cursorSpeedPreset: cursorSpeedPreset
+                )
+            }
+        }
+
+        let script = SpecUsageSSEScript()
+        let responsesClient = ResponsesClient(
+            config: cfg,
+            model: "gpt-4.1",
+            sessionID: "lineage-spec-usage",
+            telemetry: logger,
+            headersProviderOverride: { ["api-key": "test-key"] },
+            streamExecutorOverride: { _ in
+                await script.nextResponse()
+            }
+        )
+        let proxy = PromoteGateTransport(inner: responsesClient)
+        let frame = try makeTestFrame(pictureW: 1056, pictureH: 594, encodedH: 594)
+        let state = AppState()
+        state.isVoiceActive = true
+        state.phase = .listening
+
+        let session = DesktopSession(
+            state: state,
+            config: cfg,
+            realtime: proxy,
+            audio: AudioCaptureEngine(),
+            telemetry: logger,
+            actionGate: ActionGate(),
+            environment: DesktopEnvironment(
+                captureFrame: { _ in frame },
+                frontmostAppProvider: { AppIdentity(name: "Notes", bundleID: "com.apple.Notes", pid: 901) },
+                postActionSleep: { _ in }
+            )
+        )
+        await session.wireRealtimeEventsForTesting()
+        _ = await session.captureLatestFrameForTesting(forceFresh: true, includeMultiDisplayStrip: false)
+
+        final class FlagBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = false
+            func set() { lock.withLock { value = true } }
+            func get() -> Bool { lock.withLock { value } }
+        }
+        let promotePaused = FlagBox()
+        await proxy.setOnPromotePaused { promotePaused.set() }
+
+        // 1) Trigger speculative inference that completes BEFORE Final arrives (usage = 9999 / 77).
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u001")
+        session.dispatchEventForTesting(.userTranscript("open safari", isFinal: false), telemetryUtteranceID: "u001")
+        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u001")
+
+        let specRequested = await waitUntil { await script.callCount == 1 }
+        XCTAssertTrue(specRequested)
+        // Give the pre-completed SSE stream a moment to buffer its response.completed + usage on SpeculativeEntry.
+        try? await Task.sleep(nanoseconds: 60_000_000)
+
+        // 2) Deliver matching Final -> enters promoteSpeculativeResponse and pauses inside proxy.
+        session.dispatchEventForTesting(.userTranscript("open safari", isFinal: true), telemetryUtteranceID: "u001")
+        let reachedPromotePause = await waitUntil { promotePaused.get() }
+        XCTAssertTrue(reachedPromotePause)
+
+        // 3) Mute BEFORE adoption, then release promote so DesktopSession hits its cancel/mute adoption guard!
+        session.toggleMute()
+        await proxy.releasePromote()
+        try? await Task.sleep(nanoseconds: 60_000_000)
+
+        // 4) Unmute and submit an unrelated formal Turn 1 (usage = 1234 / 15).
+        session.toggleMute()
+        session.submitTextPrompt("unrelated formal turn")
+        let turn1Completed = await waitUntil(timeoutSeconds: 4.0) {
+            let calls = await script.callCount
+            return calls == 2 && !session.isCommandRunnerActive && state.phase == .listening
+        }
+        XCTAssertTrue(turn1Completed)
+        logger.flush()
+
+        let records = try readRecords(from: eventsURL)
+        let usageEvents = records.filter { ($0["name"] as? String) == "responses.usage" }
+
+        // Discarded speculative usage must NEVER be stamped onto turn 1 / t001-r01!
+        let discardedSpecUsage = try XCTUnwrap(usageEvents.first { ($0["input_tokens"] as? Int) == 9999 })
+        XCTAssertEqual(discardedSpecUsage["turn"] as? Int, 0, "Discarded speculative usage must never attach to turn 1")
+        XCTAssertEqual(discardedSpecUsage["speculative"] as? Bool, true)
+        XCTAssertEqual(discardedSpecUsage["promoted"] as? Bool, false)
+        XCTAssertNil(discardedSpecUsage["call_id"], "Unpromoted speculative usage must not claim a turn call_id")
+
+        // Formal Turn 1 must have ONLY its own fresh usage (1234 / 15) bound to (turn: 1, round: 1, call_id: t001-r01)!
+        let turn1Usages = usageEvents.filter { ($0["turn"] as? Int) == 1 }
+        XCTAssertEqual(turn1Usages.count, 1, "Unrelated Turn 1 must receive strictly its own single usage record")
+        XCTAssertEqual(turn1Usages[0]["input_tokens"] as? Int, 1234)
+        XCTAssertEqual(turn1Usages[0]["output_tokens"] as? Int, 15)
+        XCTAssertEqual(turn1Usages[0]["round"] as? Int, 1)
+        XCTAssertEqual(turn1Usages[0]["call_id"] as? String, "t001-r01")
+
+        session.interrupt(playCue: false)
+    }
+
+    // MARK: - 9. P1-5: Suspended syncPictureGeometry preempted by new Turn never saves screenshot or allocates Round #1 on new Turn
+
+    @MainActor
+    func testSuspendedSyncPictureGeometryPreemptedByNewTurnNeverSavesScreenshotOrAllocatesRoundOnNewTurn() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("skydive-lineage-sync-preempt-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let eventsURL = tmpDir.appendingPathComponent("events.jsonl")
+        let logger = TelemetryLogger(
+            enabledOverride: true,
+            keepTextOverride: true,
+            saveScreenshotsOverride: true,
+            eventsFileURL: eventsURL
+        )
+
+        actor PreemptableGeometryTransport: RealtimeTransport {
+            private var handler: (@Sendable (RealtimeEvent, UInt64?, String?) -> Void)?
+            private(set) var syncCallCount = 0
+            private(set) var sentUserMessages: [String] = []
+            private var firstSyncContinuation: CheckedContinuation<Int?, Never>?
+            private var onFirstSyncEntered: (@Sendable () -> Void)?
+
+            func setOnFirstSyncEntered(_ cb: @escaping @Sendable () -> Void) {
+                self.onFirstSyncEntered = cb
+            }
+
+            func resumeFirstSync() {
+                firstSyncContinuation?.resume(returning: 8000)
+                firstSyncContinuation = nil
+            }
+
+            func setEventHandler(_ handler: @escaping @Sendable (RealtimeEvent) -> Void) async {
+                self.handler = { event, _, _ in handler(event) }
+            }
+            func setVersionedEventHandler(_ handler: @escaping @Sendable (RealtimeEvent, UInt64?) -> Void) async {
+                self.handler = { event, gen, _ in handler(event, gen) }
+            }
+            func setContextualEventHandler(_ handler: @escaping @Sendable (RealtimeEvent, UInt64?, String?) -> Void) async {
+                self.handler = handler
+            }
+            func connect() async throws {}
+            func disconnect() async {}
+            func connected() async -> Bool { true }
+            func appendAudioPCM16(_ pcmData: Data) async {}
+            func sendScreenAttachment(_ jpeg: Data, caption: String) async throws {}
+            func createResponse() async throws {}
+            func cancelResponse() async {}
+
+            func syncPictureGeometry(
+                pictureWidth: Int,
+                pictureHeight: Int,
+                displayPointsPerPixel: Double,
+                cursorSpeedPreset: CursorSpeedPreset
+            ) async -> Int? {
+                syncCallCount += 1
+                if syncCallCount == 1 {
+                    return await withCheckedContinuation { (cont: CheckedContinuation<Int?, Never>) in
+                        self.firstSyncContinuation = cont
+                        self.onFirstSyncEntered?()
+                    }
+                }
+                return 8000
+            }
+
+            func sendUserText(_ text: String, attachedJPEG: Data?, triggerResponse: Bool) async throws {
+                let images = attachedJPEG.map { [ScreenImageAttachment(jpegData: $0)] } ?? []
+                try await sendUserText(text, attachedImages: images, triggerResponse: triggerResponse, responseGeneration: nil)
+            }
+
+            func sendUserText(
+                _ text: String,
+                attachedImages: [ScreenImageAttachment],
+                triggerResponse: Bool,
+                responseGeneration: UInt64?
+            ) async throws {
+                sentUserMessages.append(text)
+                guard triggerResponse else { return }
+                let cb = handler
+                Task {
+                    cb?(.responseCreated, responseGeneration, nil)
+                    cb?(.assistantTextDelta("stop\n"), responseGeneration, nil)
+                    cb?(.responseDone, responseGeneration, nil)
+                }
+            }
+        }
+
+        let staleFrame = try makeTestFrame(pictureW: 1056, pictureH: 594, encodedH: 594, red: 0.9, green: 0.1, blue: 0.1)
+        let freshFrame = try makeTestFrame(pictureW: 1056, pictureH: 594, encodedH: 594, red: 0.1, green: 0.2, blue: 0.9)
+        XCTAssertNotEqual(staleFrame.jpegData, freshFrame.jpegData)
+
+        final class CaptureController: @unchecked Sendable {
+            private let lock = NSLock()
+            private var call = 0
+            private var secondCaptureGate: CheckedContinuation<Void, Never>?
+            private var secondCaptureWaiting = false
+
+            func nextIndex() -> Int {
+                lock.withLock {
+                    call += 1
+                    return call
+                }
+            }
+
+            func waitForSecondCaptureRelease() async {
+                await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                    lock.withLock {
+                        secondCaptureGate = cont
+                        secondCaptureWaiting = true
+                    }
+                }
+            }
+
+            func isSecondCaptureWaiting() -> Bool {
+                lock.withLock { secondCaptureWaiting }
+            }
+
+            func releaseSecondCapture() {
+                let cont: CheckedContinuation<Void, Never>? = lock.withLock {
+                    let c = secondCaptureGate
+                    secondCaptureGate = nil
+                    return c
+                }
+                cont?.resume()
+            }
+        }
+
+        final class SyncFlag: @unchecked Sendable {
+            private let lock = NSLock()
+            private var entered = false
+            func mark() { lock.withLock { entered = true } }
+            func isMarked() -> Bool { lock.withLock { entered } }
+        }
+
+        let captureCtrl = CaptureController()
+        let syncFlag = SyncFlag()
+        let transport = PreemptableGeometryTransport()
+        await transport.setOnFirstSyncEntered { syncFlag.mark() }
+
+        let state = AppState()
+        let session = DesktopSession(
+            state: state,
+            config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"]),
+            realtime: transport,
+            audio: AudioCaptureEngine(),
+            telemetry: logger,
+            actionGate: ActionGate(),
+            environment: DesktopEnvironment(
+                captureFrame: { _ in
+                    let idx = captureCtrl.nextIndex()
+                    if idx == 1 {
+                        return staleFrame
+                    }
+                    await captureCtrl.waitForSecondCaptureRelease()
+                    return freshFrame
+                },
+                audioStart: {},
+                postActionSleep: { _ in }
+            )
+        )
+        await session.wireRealtimeEventsForTesting()
+
+        // 1) Start Turn 1 and wait until it suspends inside `syncTransportPictureGeometryIfNeeded`.
+        session.submitTextPrompt("Turn 1 stale")
+        let enteredSync1 = await waitUntil { syncFlag.isMarked() }
+        XCTAssertTrue(enteredSync1)
+
+        // 2) Preempt with Turn 2 (bumps turnEpoch & telemetry.currentTurn -> 2) and hold Turn 2 in captureFrame.
+        session.submitTextPrompt("Turn 2 fresh")
+        let turn2WaitingCapture = await waitUntil { captureCtrl.isSecondCaptureWaiting() }
+        XCTAssertTrue(turn2WaitingCapture)
+
+        // 3) Resume stale Turn 1's `syncPictureGeometry` BEFORE Turn 2 saves its screenshot or calls `beginLLMRound()`!
+        await transport.resumeFirstSync()
+        try? await Task.sleep(nanoseconds: 50_000_000)
+
+        // 4) Now let Turn 2 finish cleanly.
+        captureCtrl.releaseSecondCapture()
+        let turn2Done = await waitUntil(timeoutSeconds: 4.0) {
+            let sent = await transport.sentUserMessages.count
+            return sent == 1 && !session.isCommandRunnerActive && state.phase == .idle
+        }
+        XCTAssertTrue(turn2Done)
+        logger.flush()
+
+        let sent = await transport.sentUserMessages
+        XCTAssertEqual(sent.count, 1)
+        XCTAssertTrue(sent[0].contains("Turn 2 fresh"), "Stale Turn 1 must never send a user request after preemption")
+
+        let records = try readRecords(from: eventsURL)
+        let turnInputs = records.filter {
+            ($0["name"] as? String) == "ws.event" && ($0["event_type"] as? String) == "turn.input"
+        }
+        XCTAssertEqual(turnInputs.count, 1, "Stale Turn 1 must not emit a turn.input or allocate a round on Turn 2")
+        XCTAssertEqual(turnInputs[0]["turn"] as? Int, 2)
+        XCTAssertEqual(turnInputs[0]["round"] as? Int, 1)
+        XCTAssertEqual(turnInputs[0]["call_id"] as? String, "t002-r01")
+        let shotName = try XCTUnwrap(turnInputs[0]["screenshot"] as? String)
+        XCTAssertEqual(shotName, "t002-s000-input.jpg")
+
+        let framesDir = try XCTUnwrap(logger.framesDirURL)
+        let savedFiles = try FileManager.default.contentsOfDirectory(atPath: framesDir.path)
+        XCTAssertEqual(savedFiles, ["t002-s000-input.jpg"], "Stale Turn 1 must NOT save a screenshot onto Turn 2")
+        let savedBytes = try Data(contentsOf: framesDir.appendingPathComponent("t002-s000-input.jpg"))
+        XCTAssertEqual(savedBytes, freshFrame.jpegData, "Saved screenshot must belong strictly to Turn 2, not stale Turn 1")
+
+        session.interrupt(playCue: false)
+    }
+
+    // MARK: - 10. P1-6 + P2-2: Consecutive 0-tool parse-error continuations keep distinct JPEG files & protocol.ab_timing call_id
+
+    @MainActor
+    func testConsecutiveZeroToolParseErrorContinuationsPreserveDistinctScreenshotFilesAndProtocolTimingCallIDs() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("skydive-lineage-zero-tool-shots-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let eventsURL = tmpDir.appendingPathComponent("events.jsonl")
+        let logger = TelemetryLogger(
+            enabledOverride: true,
+            keepTextOverride: true,
+            saveScreenshotsOverride: true,
+            eventsFileURL: eventsURL
+        )
+
+        let frame1 = try makeTestFrame(pictureW: 1056, pictureH: 594, encodedH: 594, red: 0.85, green: 0.15, blue: 0.15)
+        let frame2 = try makeTestFrame(pictureW: 1056, pictureH: 594, encodedH: 594, red: 0.15, green: 0.85, blue: 0.15)
+        let frame3 = try makeTestFrame(pictureW: 1056, pictureH: 594, encodedH: 594, red: 0.15, green: 0.15, blue: 0.85)
+        XCTAssertNotEqual(frame2.jpegData, frame3.jpegData)
+
+        final class FrameSequence: @unchecked Sendable {
+            private let lock = NSLock()
+            private let frames: [CapturedFrame]
+            private var index = 0
+            init(_ frames: [CapturedFrame]) { self.frames = frames }
+            func next() -> CapturedFrame {
+                lock.withLock {
+                    let chosen = frames[min(index, frames.count - 1)]
+                    index += 1
+                    return chosen
+                }
+            }
+        }
+
+        let seq = FrameSequence([frame1, frame2, frame3])
+        let transport = LineageMockRealtimeTransport()
+        // Round 1 & Round 2 both fail syntax parsing with ZERO executed tools (stepCount == 0),
+        // triggering two consecutive 0-tool continuation rounds before Round 3 finishes with `stop`.
+        await transport.setScriptedRounds([
+            ["click bad_coords\n"],
+            ["move invalid_xy\n"],
+            ["stop\n"],
+        ])
+
+        let state = AppState()
+        let session = DesktopSession(
+            state: state,
+            config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"]),
+            realtime: transport,
+            audio: AudioCaptureEngine(),
+            telemetry: logger,
+            actionGate: ActionGate(),
+            environment: DesktopEnvironment(
+                captureFrame: { _ in seq.next() },
+                audioStart: {},
+                postActionSleep: { _ in }
+            )
+        )
+        await session.wireRealtimeEventsForTesting()
+
+        session.submitTextPrompt("Retry after two parse errors")
+        let finished = await waitUntil(timeoutSeconds: 4.0) {
+            let sent = await transport.sentUserMessages.count
+            return sent == 3 && !session.isCommandRunnerActive && state.phase == .idle
+        }
+        XCTAssertTrue(finished, "Expected 3-round turn (2 zero-tool parse-error continuations + stop) to finish")
+        logger.flush()
+
+        let records = try readRecords(from: eventsURL)
+        let framesDir = try XCTUnwrap(logger.framesDirURL)
+
+        let contInputs = records.filter {
+            ($0["name"] as? String) == "ws.event" && ($0["event_type"] as? String) == "continuation.input"
+        }
+        XCTAssertEqual(contInputs.count, 2)
+        XCTAssertEqual(contInputs[0]["round"] as? Int, 2)
+        XCTAssertEqual(contInputs[0]["call_id"] as? String, "t001-r02")
+        XCTAssertEqual(contInputs[1]["round"] as? Int, 3)
+        XCTAssertEqual(contInputs[1]["call_id"] as? String, "t001-r03")
+
+        let shot2 = try XCTUnwrap(contInputs[0]["screenshot"] as? String)
+        let shot3 = try XCTUnwrap(contInputs[1]["screenshot"] as? String)
+        XCTAssertEqual(shot2, "t001-r02-s000-continuation.jpg")
+        XCTAssertEqual(shot3, "t001-r03-s000-continuation.jpg")
+        XCTAssertNotEqual(shot2, shot3, "Consecutive 0-tool continuation rounds must produce distinct screenshot filenames")
+
+        let url2 = framesDir.appendingPathComponent(shot2)
+        let url3 = framesDir.appendingPathComponent(shot3)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: url2.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: url3.path))
+        XCTAssertEqual(try Data(contentsOf: url2), frame2.jpegData, "Round 2 continuation JPEG must survive intact on disk")
+        XCTAssertEqual(try Data(contentsOf: url3), frame3.jpegData, "Round 3 continuation JPEG must survive intact on disk")
+
+        // Verify P2-2: protocol.ab_timing carries round & call_id across all continuation rounds.
+        let firstTokenTimings = records.filter {
+            ($0["name"] as? String) == "protocol.ab_timing" && ($0["stage"] as? String) == "first_token"
+        }
+        XCTAssertEqual(firstTokenTimings.compactMap { $0["call_id"] as? String }, ["t001-r01", "t001-r02", "t001-r03"])
+        XCTAssertEqual(firstTokenTimings.compactMap { $0["round"] as? Int }, [1, 2, 3])
+
+        let dispatchTimings = records.filter {
+            ($0["name"] as? String) == "protocol.ab_timing" && ($0["stage"] as? String) == "first_command_dispatch"
+        }
+        XCTAssertEqual(dispatchTimings.compactMap { $0["call_id"] as? String }, ["t001-r03"])
+
+        session.interrupt(playCue: false)
     }
 }

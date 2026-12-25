@@ -347,13 +347,11 @@ public final class DesktopSession {
     private var pendingAnonymousCancelledFinalCount = 0
     private var pendingAnonymousPreemptedFinalCount = 0
     private var hasDeferredPreemptedVoiceFragments = false
-    private var lastConsumedAllocatedVoiceUtteranceID: String? = nil
     private var activeVoiceTelemetryUtteranceID: String? = nil
     private var preemptedTelemetryUtteranceIDByItemID: [String: String] = [:]
     private var pendingAnonymousPreemptedTelemetryUtteranceIDs: [String] = []
-    private var deferredVoiceTelemetryUtteranceIDs: [String] = []
-    private var activeTurnVoiceUtteranceIDs: [String] = []
-    private var activeTurnRound: Int = 0
+    private var activeTurnRawVoiceUtteranceID: String? = nil
+    internal var activeTurnRound: Int = 0
     private var activeTurnCallID: String? = nil
     private var memoryRevision: UInt64 = 0
     private var activePromotedSpeculativeID: UUID?
@@ -1324,29 +1322,6 @@ public final class DesktopSession {
         }
     }
 
-    private func resolveSpeechStartedTelemetryUtteranceID() -> String {
-        if let latest = telemetry.currentVoiceUtteranceID,
-           !latest.isEmpty,
-           latest != lastConsumedAllocatedVoiceUtteranceID {
-            lastConsumedAllocatedVoiceUtteranceID = latest
-            return latest
-        }
-        let allocated = telemetry.allocateVoiceUtteranceID()
-        lastConsumedAllocatedVoiceUtteranceID = allocated
-        return allocated
-    }
-
-    private func recordDeferredTelemetryUtteranceID(_ uid: String?) {
-        guard let uid, !uid.isEmpty else { return }
-        if !deferredVoiceTelemetryUtteranceIDs.contains(uid) {
-            deferredVoiceTelemetryUtteranceIDs.append(uid)
-        }
-        let maxKeep = UnactedVoiceFragmentBuffer.defaultMaxFragments
-        if deferredVoiceTelemetryUtteranceIDs.count > maxKeep {
-            deferredVoiceTelemetryUtteranceIDs.removeFirst(deferredVoiceTelemetryUtteranceIDs.count - maxKeep)
-        }
-    }
-
     private func popPreemptedTelemetryUtteranceID(normalizedItemID: String?) -> String? {
         if let id = normalizedItemID, let mapped = preemptedTelemetryUtteranceIDByItemID.removeValue(forKey: id) {
             return mapped
@@ -1370,7 +1345,6 @@ public final class DesktopSession {
         clearPreemptedUtteranceTracking()
         if clearBuffer {
             unactedVoiceBuffer.clear()
-            deferredVoiceTelemetryUtteranceIDs.removeAll()
         }
     }
 
@@ -1419,12 +1393,11 @@ public final class DesktopSession {
         let now = nowProvider()
         unactedVoiceBuffer.pruneExpired(now: now)
         let totalBuffered = unactedVoiceBuffer.count
-        guard let latest = unactedVoiceBuffer.popLatest(now: now) else {
+        let flushedUtteranceIDs = unactedVoiceBuffer.retainedUtteranceIDs
+        guard let latestFragment = unactedVoiceBuffer.popLatestFragment(now: now) else {
             hasDeferredPreemptedVoiceFragments = false
             return false
         }
-        let flushedUtteranceIDs = deferredVoiceTelemetryUtteranceIDs
-        let latestUID = deferredVoiceTelemetryUtteranceIDs.popLast()
         // Keep `hasDeferredPreemptedVoiceFragments` true if earlier entries remain so `submitPrompt`
         // coalesces them ahead of `latest`; otherwise clear it so a single deferred fragment submits cleanly.
         hasDeferredPreemptedVoiceFragments = !unactedVoiceBuffer.isEmpty
@@ -1436,9 +1409,14 @@ public final class DesktopSession {
             flushFields["utterance_ids"] = flushedUtteranceIDs
         }
         telemetry.logEvent("voice.deferred_fragments_flushed", fields: flushFields)
-        transcriptBuffer = latest
-        state.liveTranscript = latest
-        submitPrompt(latest, source: "voice", speechOnset: nil, utteranceID: latestUID)
+        transcriptBuffer = latestFragment.text
+        state.liveTranscript = latestFragment.text
+        submitPrompt(
+            latestFragment.text,
+            source: "voice",
+            speechOnset: nil,
+            utteranceID: latestFragment.telemetryUtteranceID
+        )
         return true
     }
 
@@ -1485,8 +1463,10 @@ public final class DesktopSession {
         } else {
             pendingAnonymousCancelledFinalCount += 1
         }
+        let timedOutTelemetryUID = activeVoiceTelemetryUtteranceID
         awaitingVoiceUtteranceFinal = false
         activeUtteranceID = nil
+        activeVoiceTelemetryUtteranceID = nil
         discardPendingSpeculative(reason: "cancelled")
         invalidateSpeechOnsetForFreshFallback()
         transcriptBuffer = ""
@@ -1497,9 +1477,13 @@ public final class DesktopSession {
         state.statusText = state.isVoiceActive
             ? (state.isMuted ? "已静音" : "正在聆听…")
             : "就绪 · \(config.voiceHotkeyDisplayLabel) 唤醒"
-        telemetry.logEvent("voice.speech_stopped_timeout", fields: [
+        var timeoutFields: [String: Any] = [
             "timeout_seconds": speechStoppedFinalTimeoutSeconds,
-        ])
+        ]
+        if let timedOutTelemetryUID, !timedOutTelemetryUID.isEmpty {
+            timeoutFields["utterance_id"] = timedOutTelemetryUID
+        }
+        telemetry.logEvent("voice.speech_stopped_timeout", fields: timeoutFields)
         _ = flushDeferredVoiceFragmentsIfNeeded(reason: "newer_speech_stopped_timeout")
     }
 
@@ -1516,6 +1500,7 @@ public final class DesktopSession {
                 pendingAnonymousCancelledFinalCount += 1
             }
             activeUtteranceID = nil
+            activeVoiceTelemetryUtteranceID = nil
             awaitingVoiceUtteranceFinal = false
             speechOnsetTask?.cancel()
             speechOnsetTask = nil
@@ -1532,6 +1517,7 @@ public final class DesktopSession {
             discardPendingSpeculative(reason: "cancelled")
             cancelSpeculativePromotionInFlight()
             clearDeferredPreemptedVoiceState(clearBuffer: !hasActiveTurn)
+            activeVoiceTelemetryUtteranceID = nil
             if !hasActiveTurn {
                 clearPendingVoiceTranscriptionHUD(cancelAwaitingFinal: true)
             }
@@ -1737,7 +1723,7 @@ public final class DesktopSession {
         activePromotedSpeculativeID = nil
         activeTurnRound = 0
         activeTurnCallID = nil
-        activeTurnVoiceUtteranceIDs.removeAll()
+        activeTurnRawVoiceUtteranceID = nil
         telemetry.clearActiveLLMRound()
         clearDeferredPreemptedVoiceState(clearBuffer: true)
         activeTurnRawVoicePrompt = nil
@@ -1824,7 +1810,7 @@ public final class DesktopSession {
             && pendingVFSPatchTasks.isEmpty
         let previousRawVoicePrompt = activeTurnRawVoicePrompt
         let previousTurnStartedAt = activeTurnStartedAt
-        let previousTurnUtteranceIDs = activeTurnVoiceUtteranceIDs
+        let previousRawVoiceUtteranceID = activeTurnRawVoiceUtteranceID
 
         if !(source == "text" && state.keepFocusAfterSubmit) {
             state.onReleaseFocus?()
@@ -1835,9 +1821,7 @@ public final class DesktopSession {
         let epoch = bumpTurnEpoch()
 
         let hadDeferredFragments = hasDeferredPreemptedVoiceFragments
-        let deferredUIDs = deferredVoiceTelemetryUtteranceIDs
         clearDeferredPreemptedVoiceState(clearBuffer: false)
-        deferredVoiceTelemetryUtteranceIDs.removeAll()
 
         let effectivePrompt: String
         var turnUtteranceIDs: [String] = []
@@ -1860,23 +1844,18 @@ public final class DesktopSession {
                     unactedVoiceBuffer.record(
                         fragment: prevPrompt,
                         at: previousTurnStartedAt ?? now,
-                        now: now
+                        now: now,
+                        telemetryUtteranceID: previousRawVoiceUtteranceID
                     )
-                    for prevUID in previousTurnUtteranceIDs where !prevUID.isEmpty && !turnUtteranceIDs.contains(prevUID) {
-                        turnUtteranceIDs.append(prevUID)
-                    }
                 } else if !hadDeferredFragments {
                     unactedVoiceBuffer.clear()
-                } else {
-                    for deferredUID in deferredUIDs where !deferredUID.isEmpty && !turnUtteranceIDs.contains(deferredUID) {
-                        turnUtteranceIDs.append(deferredUID)
-                    }
-                }
-                if let uid = utteranceID, !uid.isEmpty, !turnUtteranceIDs.contains(uid) {
-                    turnUtteranceIDs.append(uid)
                 }
                 let composed = unactedVoiceBuffer.composePrompt(latestVoice: trimmed, now: now)
                 effectivePrompt = composed.prompt
+                turnUtteranceIDs = unactedVoiceBuffer.retainedUtteranceIDs
+                if let uid = utteranceID, !uid.isEmpty, !turnUtteranceIDs.contains(uid) {
+                    turnUtteranceIDs.append(uid)
+                }
                 if composed.coalescedCount > 0 {
                     var fields: [String: Any] = [
                         "fragment_count": composed.coalescedCount,
@@ -1894,12 +1873,13 @@ public final class DesktopSession {
                 }
             }
             activeTurnRawVoicePrompt = trimmed
+            activeTurnRawVoiceUtteranceID = (utteranceID?.isEmpty == false) ? utteranceID : nil
         } else {
             unactedVoiceBuffer.clear()
             activeTurnRawVoicePrompt = nil
+            activeTurnRawVoiceUtteranceID = nil
             effectivePrompt = trimmed
         }
-        activeTurnVoiceUtteranceIDs = turnUtteranceIDs
         activeTurnRound = 0
         activeTurnCallID = nil
         activeTurnStartedAt = now
@@ -2058,11 +2038,19 @@ public final class DesktopSession {
     }
 
     public func dispatchEventForTesting(_ event: RealtimeEvent) {
-        handleRealtimeEvent(event, responseGeneration: nil)
+        handleRealtimeEvent(event, responseGeneration: nil, telemetryUtteranceID: nil)
     }
 
-    internal func dispatchEventForTesting(_ event: RealtimeEvent, responseGeneration: UInt64?) {
-        handleRealtimeEvent(event, responseGeneration: responseGeneration)
+    internal func dispatchEventForTesting(
+        _ event: RealtimeEvent,
+        responseGeneration: UInt64? = nil,
+        telemetryUtteranceID: String? = nil
+    ) {
+        handleRealtimeEvent(
+            event,
+            responseGeneration: responseGeneration,
+            telemetryUtteranceID: telemetryUtteranceID
+        )
     }
 
     /// Synchronously executes a single canonical `SkydiveAppEvent.Command` (convenience for tests & diagnostics).
@@ -2172,9 +2160,13 @@ public final class DesktopSession {
     }
 
     private func wireRealtimeEvents() async {
-        await realtime.setVersionedEventHandler { [weak self] event, generation in
+        await realtime.setContextualEventHandler { [weak self] event, generation, telemetryUtteranceID in
             Task { @MainActor [weak self] in
-                self?.handleRealtimeEvent(event, responseGeneration: generation)
+                self?.handleRealtimeEvent(
+                    event,
+                    responseGeneration: generation,
+                    telemetryUtteranceID: telemetryUtteranceID
+                )
             }
         }
         await realtime.setDormancyHandler { [weak self] dormant in
@@ -2229,6 +2221,7 @@ public final class DesktopSession {
             if let frame {
                 updateCoordinateSpace(from: frame)
                 await syncTransportPictureGeometryIfNeeded(from: frame)
+                guard !Task.isCancelled, epoch == turnEpoch else { return }
                 lastFrameMonotonicSeconds = ProcessInfo.processInfo.systemUptime
                 appSession.recordPicture(
                     SkydiveAppSession.Picture(
@@ -2241,7 +2234,8 @@ public final class DesktopSession {
                 inputScreenshotName = telemetry.saveScreenshot(
                     frame.jpegData,
                     step: 0,
-                    action: "input"
+                    action: "input",
+                    round: 1
                 )?.lastPathComponent
             }
 
@@ -2405,7 +2399,7 @@ public final class DesktopSession {
             speculativeMismatchStreak = 0
         }
         var fields: [String: Any] = ["hit": false, "reason": reason]
-        if let uid = utteranceID ?? activeVoiceTelemetryUtteranceID ?? telemetry.currentVoiceUtteranceID, !uid.isEmpty {
+        if let uid = utteranceID ?? activeVoiceTelemetryUtteranceID, !uid.isEmpty {
             fields["utterance_id"] = uid
         }
         telemetry.logEvent("speculative.outcome", fields: fields)
@@ -2442,7 +2436,8 @@ public final class DesktopSession {
     private func maybeLaunchSpeculativeInference(
         partialText: String,
         utteranceMetrics: SpeechUtteranceMetrics?,
-        trigger: SpeculativeTriggerSource
+        trigger: SpeculativeTriggerSource,
+        telemetryUtteranceID: String? = nil
     ) {
         guard config.speculativePartialASREnabled,
               realtime.supportsSpeculativeResponses,
@@ -2533,7 +2528,7 @@ public final class DesktopSession {
             memoryRevision: snapshotMemoryRevision,
             targetApp: targetApp,
             speechOnset: onset,
-            telemetryUtteranceID: activeVoiceTelemetryUtteranceID ?? telemetry.currentVoiceUtteranceID,
+            telemetryUtteranceID: telemetryUtteranceID ?? activeVoiceTelemetryUtteranceID,
             launchedAtMonotonic: launchedAtMonotonic,
             launchedAtWall: launchedAtWall,
             frame: nil,
@@ -2828,7 +2823,24 @@ public final class DesktopSession {
         let promotionResult = await realtime.promoteSpeculativeResponse(id: handleID)
 
         guard !Task.isCancelled, verifyEpoch == turnEpoch, !hasActiveTurn, !state.isMuted else {
-            if case .promoted = promotionResult {
+            if case .promoted(let snapshot) = promotionResult {
+                if let usage = snapshot.completedUsage {
+                    telemetry.logResponsesUsage(
+                        model: usage.model,
+                        reasoningEffort: usage.reasoningEffort,
+                        inputTokens: usage.inputTokens,
+                        cachedTokens: usage.cachedTokens,
+                        outputTokens: usage.outputTokens,
+                        reasoningTokens: usage.reasoningTokens,
+                        activeImageCount: nil,
+                        round: nil,
+                        callID: nil,
+                        turnOverride: 0,
+                        includeActiveRoundContext: false,
+                        speculative: true,
+                        promoted: false
+                    )
+                }
                 let transport = realtime
                 Task { await transport.cancelPromotedSpeculativeResponse(id: handleID) }
             }
@@ -2941,8 +2953,8 @@ public final class DesktopSession {
 
         let promotedUID = utteranceID ?? resolved.telemetryUtteranceID
         let promotedUIDs = promotedUID.map { [$0] } ?? []
-        activeTurnVoiceUtteranceIDs = promotedUIDs
-        telemetry.newTurn(
+        activeTurnRawVoiceUtteranceID = (promotedUID?.isEmpty == false) ? promotedUID : nil
+        let adoptedTurn = telemetry.newTurn(
             source: "voice",
             prompt: finalPrompt,
             frontmostApp: resolved.targetApp.name,
@@ -2952,12 +2964,18 @@ public final class DesktopSession {
         telemetry.logUserInput(source: "voice", text: finalPrompt, isFinal: true)
         emitTurnTTFAcknowledgeIfNeeded(source: "voice")
 
-        let callCtx = telemetry.beginLLMRound()
+        let callCtx = telemetry.beginLLMRound(turnOverride: adoptedTurn)
         activeTurnRound = callCtx.round
         activeTurnCallID = callCtx.callID
 
         let inputScreenshotName = resolved.frame.flatMap {
-            telemetry.saveScreenshot($0.jpegData, step: 0, action: "input")?.lastPathComponent
+            telemetry.saveScreenshot(
+                $0.jpegData,
+                step: 0,
+                action: "input",
+                round: callCtx.round,
+                turnOverride: adoptedTurn
+            )?.lastPathComponent
         }
         var wsFields: [String: Any] = [
             "speculative": true,
@@ -2977,7 +2995,8 @@ public final class DesktopSession {
             eventType: "turn.input",
             fields: wsFields,
             round: callCtx.round,
-            callID: callCtx.callID
+            callID: callCtx.callID,
+            turnOverride: adoptedTurn
         )
 
         let headStartMs = max(0.0, (finalArrivedAtMonotonic - resolved.launchedAtMonotonic) * 1000.0)
@@ -3010,6 +3029,22 @@ public final class DesktopSession {
             processRealtimeEventDirect(.assistantTextDone(fullText))
         }
         if snapshot.isCompleted, turnEpoch == epoch {
+            if let usage = snapshot.completedUsage {
+                telemetry.logResponsesUsage(
+                    model: usage.model,
+                    reasoningEffort: usage.reasoningEffort,
+                    inputTokens: usage.inputTokens,
+                    cachedTokens: usage.cachedTokens,
+                    outputTokens: usage.outputTokens,
+                    reasoningTokens: usage.reasoningTokens,
+                    activeImageCount: usage.activeImageCount,
+                    round: callCtx.round,
+                    callID: callCtx.callID,
+                    turnOverride: adoptedTurn,
+                    speculative: true,
+                    promoted: true
+                )
+            }
             processRealtimeEventDirect(snapshot.isIncomplete ? .responseIncomplete : .responseDone)
         }
 
@@ -3030,7 +3065,11 @@ public final class DesktopSession {
 
     // MARK: - Realtime Event Stream Handling
 
-    private func handleRealtimeEvent(_ event: RealtimeEvent, responseGeneration: UInt64?) {
+    private func handleRealtimeEvent(
+        _ event: RealtimeEvent,
+        responseGeneration: UInt64?,
+        telemetryUtteranceID: String? = nil
+    ) {
         if isReplayingPromotedSpeculative {
             switch event {
             case .responseCreated,
@@ -3068,10 +3107,14 @@ public final class DesktopSession {
                 break
             }
         }
-        processRealtimeEventDirect(event)
+        processRealtimeEventDirect(event, telemetryUtteranceID: telemetryUtteranceID)
     }
 
-    private func processRealtimeEventDirect(_ event: RealtimeEvent) {
+    private func processRealtimeEventDirect(
+        _ event: RealtimeEvent,
+        telemetryUtteranceID: String? = nil
+    ) {
+        let incomingUID = (telemetryUtteranceID?.isEmpty == false) ? telemetryUtteranceID : nil
         switch event {
         case .connected(let backend):
             state.backendLabel = backend
@@ -3134,7 +3177,7 @@ public final class DesktopSession {
                     }
                 }
             }
-            let startedTelemetryUID = resolveSpeechStartedTelemetryUtteranceID()
+            let startedTelemetryUID = incomingUID ?? telemetry.allocateVoiceUtteranceID()
             activeVoiceTelemetryUtteranceID = startedTelemetryUID
             telemetry.logEvent("voice.speech_started", fields: [
                 "utterance_id": startedTelemetryUID,
@@ -3173,8 +3216,19 @@ public final class DesktopSession {
         case .speechStopped:
             voiceUtteranceActive = false
             guard state.isVoiceActive, !state.isMuted else { return }
-            let stoppedTelemetryUID = activeVoiceTelemetryUtteranceID ?? resolveSpeechStartedTelemetryUtteranceID()
-            activeVoiceTelemetryUtteranceID = stoppedTelemetryUID
+            let stoppedTelemetryUID: String
+            if let incomingUID {
+                stoppedTelemetryUID = incomingUID
+                if activeVoiceTelemetryUtteranceID == nil {
+                    activeVoiceTelemetryUtteranceID = incomingUID
+                }
+            } else if let current = activeVoiceTelemetryUtteranceID, !current.isEmpty {
+                stoppedTelemetryUID = current
+            } else {
+                let allocated = telemetry.allocateVoiceUtteranceID()
+                activeVoiceTelemetryUtteranceID = allocated
+                stoppedTelemetryUID = allocated
+            }
             telemetry.logEvent("voice.speech_stopped", fields: [
                 "utterance_id": stoppedTelemetryUID,
                 "has_active_turn": hasActiveTurn,
@@ -3199,7 +3253,8 @@ public final class DesktopSession {
                     maybeLaunchSpeculativeInference(
                         partialText: currentPartial,
                         utteranceMetrics: realtime.lastSpeechStoppedUtteranceMetrics(),
-                        trigger: .speechStopped
+                        trigger: .speechStopped,
+                        telemetryUtteranceID: stoppedTelemetryUID
                     )
                 }
             }
@@ -3225,7 +3280,8 @@ public final class DesktopSession {
             maybeLaunchSpeculativeInference(
                 partialText: trimmed,
                 utteranceMetrics: utteranceMetrics,
-                trigger: .stablePartial
+                trigger: .stablePartial,
+                telemetryUtteranceID: incomingUID ?? activeVoiceTelemetryUtteranceID
             )
 
         case .userTranscript(let text, let isFinal, let utteranceMetrics, let itemID):
@@ -3244,6 +3300,9 @@ public final class DesktopSession {
                             invalidateSpeechOnsetForFreshFallback()
                             transcriptBuffer = ""
                             lastSpeechStoppedAt = nil
+                            if incomingUID == nil || incomingUID == activeVoiceTelemetryUtteranceID {
+                                activeVoiceTelemetryUtteranceID = nil
+                            }
                         }
                         telemetry.logEvent("voice.cancelled_transcript_discarded", fields: [
                             "raw_length": text.count,
@@ -3270,6 +3329,9 @@ public final class DesktopSession {
                         invalidateSpeechOnsetForFreshFallback()
                         transcriptBuffer = ""
                         lastSpeechStoppedAt = nil
+                        if incomingUID == nil || incomingUID == activeVoiceTelemetryUtteranceID {
+                            activeVoiceTelemetryUtteranceID = nil
+                        }
                     }
                     telemetry.logEvent("voice.cancelled_transcript_discarded", fields: [
                         "raw_length": text.count,
@@ -3288,18 +3350,30 @@ public final class DesktopSession {
                     return
                 }
 
+                let uidMatchesActive: Bool = {
+                    guard let incomingUID else { return true }
+                    guard let currentUID = activeVoiceTelemetryUtteranceID else { return false }
+                    return incomingUID == currentUID
+                }()
                 let finalPrompt = text.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !finalPrompt.isEmpty {
-                    let isPreemptedOlderUtterance =
+                    let matchedPreempted = (!hasActiveTurn && !isPromotingSpeculative)
+                        ? consumePreemptedOlderUtteranceMatch(normalizedItemID: normalizedItemID)
+                        : false
+                    let mismatchedIncomingUIDWhileAwaiting =
                         !hasActiveTurn
                         && !isPromotingSpeculative
-                        && consumePreemptedOlderUtteranceMatch(normalizedItemID: normalizedItemID)
+                        && (voiceUtteranceActive || awaitingVoiceUtteranceFinal)
+                        && incomingUID != nil
+                        && activeVoiceTelemetryUtteranceID != nil
+                        && incomingUID != activeVoiceTelemetryUtteranceID
+                    let isPreemptedOlderUtterance = matchedPreempted || mismatchedIncomingUIDWhileAwaiting
                     if isPreemptedOlderUtterance {
-                        let preemptedUID = popPreemptedTelemetryUtteranceID(normalizedItemID: normalizedItemID)
+                        let poppedPreemptedUID = popPreemptedTelemetryUtteranceID(normalizedItemID: normalizedItemID)
+                        let preemptedUID = incomingUID ?? poppedPreemptedUID
                         if ActiveTurnBargeInGuard.isExplicitCancelOrStopUtterance(finalPrompt) {
                             let discardedBuffered = unactedVoiceBuffer.clearAndCount()
                             hasDeferredPreemptedVoiceFragments = false
-                            deferredVoiceTelemetryUtteranceIDs.removeAll()
                             if discardedBuffered > 0 {
                                 telemetry.logEvent("voice.unacted_discarded", fields: [
                                     "reason": "explicit_cancel",
@@ -3308,9 +3382,13 @@ public final class DesktopSession {
                             }
                         } else {
                             let now = nowProvider()
-                            unactedVoiceBuffer.record(fragment: finalPrompt, at: now, now: now)
+                            unactedVoiceBuffer.record(
+                                fragment: finalPrompt,
+                                at: now,
+                                now: now,
+                                telemetryUtteranceID: preemptedUID
+                            )
                             hasDeferredPreemptedVoiceFragments = !unactedVoiceBuffer.isEmpty
-                            recordDeferredTelemetryUtteranceID(preemptedUID)
                             discardPendingSpeculative(reason: "cancelled")
                             var deferFields: [String: Any] = [
                                 "buffered_count": unactedVoiceBuffer.count,
@@ -3325,10 +3403,11 @@ public final class DesktopSession {
                         return
                     }
 
-                    let resolvedFinalUID = activeVoiceTelemetryUtteranceID
-                    let belongsToCurrentUtterance = (normalizedItemID == nil)
-                        || (activeUtteranceID == nil)
-                        || (activeUtteranceID == normalizedItemID)
+                    let resolvedFinalUID = incomingUID ?? activeVoiceTelemetryUtteranceID
+                    let belongsToCurrentUtterance = uidMatchesActive
+                        && ((normalizedItemID == nil)
+                            || (activeUtteranceID == nil)
+                            || (activeUtteranceID == normalizedItemID))
                     if belongsToCurrentUtterance {
                         cancelSpeechStoppedWatchdog()
                         awaitingVoiceUtteranceFinal = false
@@ -3351,6 +3430,9 @@ public final class DesktopSession {
                                 "reason": reason,
                                 "text_preview": String(finalPrompt.prefix(80)),
                             ]
+                            if let resolvedFinalUID, !resolvedFinalUID.isEmpty {
+                                fields["utterance_id"] = resolvedFinalUID
+                            }
                             if let metrics = utteranceMetrics {
                                 fields["peak_rms"] = (metrics.peakRMS * 10000.0).rounded() / 10000.0
                                 fields["mean_rms"] = (metrics.meanRMS * 10000.0).rounded() / 10000.0
@@ -3375,15 +3457,22 @@ public final class DesktopSession {
                     }
                 } else {
                     // Guard late empty `.completed` from an older utterance A so it never wipes a newer active B's HUD/speculation.
-                    let isPreemptedOlderEmpty =
+                    let matchedPreemptedEmpty = (!hasActiveTurn && !isPromotingSpeculative)
+                        ? consumePreemptedOlderUtteranceMatch(normalizedItemID: normalizedItemID)
+                        : false
+                    let mismatchedEmptyUIDWhileAwaiting =
                         !hasActiveTurn
                         && !isPromotingSpeculative
-                        && consumePreemptedOlderUtteranceMatch(normalizedItemID: normalizedItemID)
-                    if isPreemptedOlderEmpty {
-                        _ = popPreemptedTelemetryUtteranceID(normalizedItemID: normalizedItemID)
-                    }
+                        && (voiceUtteranceActive || awaitingVoiceUtteranceFinal)
+                        && incomingUID != nil
+                        && activeVoiceTelemetryUtteranceID != nil
+                        && incomingUID != activeVoiceTelemetryUtteranceID
+                    let isPreemptedOlderEmpty = matchedPreemptedEmpty || mismatchedEmptyUIDWhileAwaiting
+                    let poppedPreemptedEmptyUID = isPreemptedOlderEmpty
+                        ? popPreemptedTelemetryUtteranceID(normalizedItemID: normalizedItemID)
+                        : nil
                     let belongsToActiveUtterance: Bool
-                    if isPreemptedOlderEmpty {
+                    if isPreemptedOlderEmpty || !uidMatchesActive {
                         belongsToActiveUtterance = false
                     } else if let id = normalizedItemID {
                         belongsToActiveUtterance = !voiceUtteranceActive
@@ -3391,19 +3480,24 @@ public final class DesktopSession {
                     } else {
                         belongsToActiveUtterance = !voiceUtteranceActive
                     }
-                    telemetry.logEvent(
-                        "transcription.empty_completed",
-                        fields: [
-                            "raw_length": text.count,
-                            "had_active_turn": hasActiveTurn,
-                            "preserved_newer_utterance": !belongsToActiveUtterance,
-                        ]
-                    )
+                    let resolvedEmptyUID = incomingUID
+                        ?? poppedPreemptedEmptyUID
+                        ?? (belongsToActiveUtterance ? activeVoiceTelemetryUtteranceID : nil)
+                    var emptyFields: [String: Any] = [
+                        "raw_length": text.count,
+                        "had_active_turn": hasActiveTurn,
+                        "preserved_newer_utterance": !belongsToActiveUtterance,
+                    ]
+                    if let resolvedEmptyUID, !resolvedEmptyUID.isEmpty {
+                        emptyFields["utterance_id"] = resolvedEmptyUID
+                    }
+                    telemetry.logEvent("transcription.empty_completed", fields: emptyFields)
                     guard belongsToActiveUtterance else { return }
                     cancelSpeechStoppedWatchdog()
                     awaitingVoiceUtteranceFinal = false
                     voiceUtteranceActive = false
                     activeUtteranceID = nil
+                    activeVoiceTelemetryUtteranceID = nil
                     discardPendingSpeculative(reason: "empty_final")
                     invalidateSpeechOnsetForFreshFallback()
                     transcriptBuffer = ""
@@ -3488,7 +3582,9 @@ public final class DesktopSession {
                         stage: "first_token",
                         commandProtocol: "skydive_31",
                         latencyMs: firstTokenMs,
-                        schemaPromptChars: lastSyncedSystemPromptChars
+                        schemaPromptChars: lastSyncedSystemPromptChars,
+                        round: activeTurnRound > 0 ? activeTurnRound : nil,
+                        callID: activeTurnCallID
                     )
                 }
             }
@@ -3988,7 +4084,9 @@ public final class DesktopSession {
                         commandProtocol: "skydive_31",
                         latencyMs: dispatchMs,
                         schemaPromptChars: lastSyncedSystemPromptChars,
-                        tool: cmd.kind.rawValue
+                        tool: cmd.kind.rawValue,
+                        round: activeTurnRound > 0 ? activeTurnRound : nil,
+                        callID: activeTurnCallID
                     )
                 }
             }
@@ -4702,7 +4800,8 @@ public final class DesktopSession {
                 continuationScreenshotName = telemetry.saveScreenshot(
                     outboundJPEG,
                     step: stepCount,
-                    action: actionLabel
+                    action: actionLabel,
+                    round: activeTurnRound + 1
                 )?.lastPathComponent
                 continuationPictureW = frame.geometry.imageWidth
                 continuationPictureH = frame.geometry.imageHeight
@@ -4834,7 +4933,7 @@ public final class DesktopSession {
         activePromotedSpeculativeID = nil
         activeTurnRound = 0
         activeTurnCallID = nil
-        activeTurnVoiceUtteranceIDs.removeAll()
+        activeTurnRawVoiceUtteranceID = nil
         telemetry.clearActiveLLMRound()
         activeResponseGeneration = realtime.reserveResponseGeneration()
         activeTurnExecutedExternalAction = false
@@ -5008,7 +5107,7 @@ public final class DesktopSession {
         activePromotedSpeculativeID = nil
         activeTurnRound = 0
         activeTurnCallID = nil
-        activeTurnVoiceUtteranceIDs.removeAll()
+        activeTurnRawVoiceUtteranceID = nil
         telemetry.clearActiveLLMRound()
         activeResponseGeneration = realtime.reserveResponseGeneration()
         hasActiveTurn = false

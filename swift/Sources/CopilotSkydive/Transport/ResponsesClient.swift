@@ -2517,6 +2517,7 @@ public actor ResponsesClient: RealtimeTransport {
             let reason = entry.sawError ? "speculative_failed" : "speculative_incomplete"
             entry.isDiscarded = true
             entry.task?.cancel()
+            logDiscardedSpeculativeUsageIfNeeded(entry)
             activeSpeculativeEntry = nil
             return .failed(reason: reason)
         }
@@ -2526,6 +2527,7 @@ public actor ResponsesClient: RealtimeTransport {
               activeStreamTask == nil else {
             entry.isDiscarded = true
             entry.task?.cancel()
+            logDiscardedSpeculativeUsageIfNeeded(entry)
             activeSpeculativeEntry = nil
             return .failed(reason: "speculative_failed")
         }
@@ -2541,6 +2543,21 @@ public actor ResponsesClient: RealtimeTransport {
         syncChainAfterWindowAppend(previousWindow)
 
         let promotedGeneration = generationCounter.next()
+        var completedUsageSnapshot: SpeculativeUsageSnapshot? = nil
+        if entry.isCompleted, let usage = entry.usage {
+            usageTotals.record(usage)
+            completedUsageSnapshot = SpeculativeUsageSnapshot(
+                model: model,
+                reasoningEffort: reasoningEffort.rawValue,
+                inputTokens: usage.inputTokens,
+                cachedTokens: usage.cachedTokens,
+                outputTokens: usage.outputTokens,
+                reasoningTokens: usage.reasoningTokens,
+                activeImageCount: conversationWindow.retainedScreenshotCount
+            )
+            entry.usage = nil
+        }
+
         let snapshot = SpeculativePromotionSnapshot(
             id: entry.id,
             receivedResponseCreated: entry.receivedResponseCreated,
@@ -2548,7 +2565,8 @@ public actor ResponsesClient: RealtimeTransport {
             fullAssistantTextIfNoDeltas: entry.fullAssistantTextIfNoDeltas,
             isCompleted: entry.isCompleted,
             isIncomplete: entry.isIncomplete,
-            responseGeneration: promotedGeneration
+            responseGeneration: promotedGeneration,
+            completedUsage: completedUsageSnapshot
         )
         entry.bufferedDeltas.removeAll()
         entry.fullAssistantTextIfNoDeltas = nil
@@ -2557,22 +2575,6 @@ public actor ResponsesClient: RealtimeTransport {
             if let assistantText = entry.finalAssistantTextForWindow, !assistantText.isEmpty {
                 conversationWindow.appendAssistantText(assistantText)
                 entry.finalAssistantTextForWindow = nil
-            }
-            if let usage = entry.usage {
-                usageTotals.record(usage)
-                let promotedTurn = telemetry.currentTurn + 1
-                telemetry.logResponsesUsage(
-                    model: model,
-                    reasoningEffort: reasoningEffort.rawValue,
-                    inputTokens: usage.inputTokens,
-                    cachedTokens: usage.cachedTokens,
-                    outputTokens: usage.outputTokens,
-                    reasoningTokens: usage.reasoningTokens,
-                    activeImageCount: conversationWindow.retainedScreenshotCount,
-                    round: 1,
-                    callID: TelemetryLogger.formatCallID(turn: promotedTurn, round: 1),
-                    turnOverride: promotedTurn
-                )
             }
             completedRealTurnInConversation = true
             recordCompletedRealTurnPrefix(entry.turnPrefixKey)
@@ -2638,6 +2640,7 @@ public actor ResponsesClient: RealtimeTransport {
         guard let entry = activeSpeculativeEntry, entry.id == id else { return }
         entry.isDiscarded = true
         entry.task?.cancel()
+        logDiscardedSpeculativeUsageIfNeeded(entry)
         activeSpeculativeEntry = nil
     }
 
@@ -2656,7 +2659,28 @@ public actor ResponsesClient: RealtimeTransport {
         guard let entry = activeSpeculativeEntry else { return }
         entry.isDiscarded = true
         entry.task?.cancel()
+        logDiscardedSpeculativeUsageIfNeeded(entry)
         activeSpeculativeEntry = nil
+    }
+
+    private func logDiscardedSpeculativeUsageIfNeeded(_ entry: SpeculativeEntry) {
+        guard !entry.isPromoted, let usage = entry.usage else { return }
+        entry.usage = nil
+        telemetry.logResponsesUsage(
+            model: model,
+            reasoningEffort: reasoningEffort.rawValue,
+            inputTokens: usage.inputTokens,
+            cachedTokens: usage.cachedTokens,
+            outputTokens: usage.outputTokens,
+            reasoningTokens: usage.reasoningTokens,
+            activeImageCount: nil,
+            round: nil,
+            callID: nil,
+            turnOverride: 0,
+            includeActiveRoundContext: false,
+            speculative: true,
+            promoted: false
+        )
     }
 
     private func handleSpeculativeThrottle(

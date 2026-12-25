@@ -14,6 +14,37 @@ public struct ScreenImageAttachment: Sendable, Equatable {
     }
 }
 
+/// Token usage snapshot carried out of a pre-completed speculative response so `DesktopSession`
+/// logs `responses.usage` ONLY after passing all cancel/mute/epoch adoption guards and officially
+/// allocating the adopted turn + round (`turn`, `round`, `call_id`).
+public struct SpeculativeUsageSnapshot: Sendable, Equatable {
+    public let model: String
+    public let reasoningEffort: String
+    public let inputTokens: Int
+    public let cachedTokens: Int
+    public let outputTokens: Int
+    public let reasoningTokens: Int
+    public let activeImageCount: Int?
+
+    public init(
+        model: String,
+        reasoningEffort: String,
+        inputTokens: Int,
+        cachedTokens: Int,
+        outputTokens: Int,
+        reasoningTokens: Int,
+        activeImageCount: Int? = nil
+    ) {
+        self.model = model
+        self.reasoningEffort = reasoningEffort
+        self.inputTokens = inputTokens
+        self.cachedTokens = cachedTokens
+        self.outputTokens = outputTokens
+        self.reasoningTokens = reasoningTokens
+        self.activeImageCount = activeImageCount
+    }
+}
+
 /// Buffered SSE snapshot handed off atomically when an isolated speculative response
 /// passes the Final Verification Gate and promotes into the active formal turn.
 public struct SpeculativePromotionSnapshot: Sendable, Equatable {
@@ -26,6 +57,8 @@ public struct SpeculativePromotionSnapshot: Sendable, Equatable {
     /// Monotonic response stream generation bound to this promoted stream on the transport,
     /// allowing `DesktopSession` to drop late events from superseded turns deterministically.
     public let responseGeneration: UInt64?
+    /// Usage payload recorded if the speculative response already finished before promotion.
+    public let completedUsage: SpeculativeUsageSnapshot?
 
     public init(
         id: UUID,
@@ -34,7 +67,8 @@ public struct SpeculativePromotionSnapshot: Sendable, Equatable {
         fullAssistantTextIfNoDeltas: String? = nil,
         isCompleted: Bool,
         isIncomplete: Bool = false,
-        responseGeneration: UInt64? = nil
+        responseGeneration: UInt64? = nil,
+        completedUsage: SpeculativeUsageSnapshot? = nil
     ) {
         self.id = id
         self.receivedResponseCreated = receivedResponseCreated
@@ -43,6 +77,7 @@ public struct SpeculativePromotionSnapshot: Sendable, Equatable {
         self.isCompleted = isCompleted
         self.isIncomplete = isIncomplete
         self.responseGeneration = responseGeneration
+        self.completedUsage = completedUsage
     }
 
     public var bufferedCharCount: Int {
@@ -92,6 +127,9 @@ public protocol RealtimeTransport: Sendable {
     /// Response stream events from generation-tracked transports carry their exact monotonic
     /// `responseGeneration` so `DesktopSession` can drop stale events from superseded turns deterministically.
     func setVersionedEventHandler(_ handler: @escaping @Sendable (RealtimeEvent, UInt64?) -> Void) async
+    /// Registers a full-context event handler receiving `(event, responseGeneration, telemetryUtteranceID)`.
+    /// Voice events carry their immutable ASR-allocated `telemetryUtteranceID` across async boundaries.
+    func setContextualEventHandler(_ handler: @escaping @Sendable (RealtimeEvent, UInt64?, String?) -> Void) async
     /// Synchronously allocates a fresh monotonic response stream generation token, or returns `nil`
     /// for stateless/legacy mocks that do not tag response events with generations.
     nonisolated func reserveResponseGeneration() -> UInt64?
@@ -167,6 +205,12 @@ public extension RealtimeTransport {
     func setVersionedEventHandler(_ handler: @escaping @Sendable (RealtimeEvent, UInt64?) -> Void) async {
         await setEventHandler { event in
             handler(event, nil)
+        }
+    }
+
+    func setContextualEventHandler(_ handler: @escaping @Sendable (RealtimeEvent, UInt64?, String?) -> Void) async {
+        await setVersionedEventHandler { event, generation in
+            handler(event, generation, nil)
         }
     }
 

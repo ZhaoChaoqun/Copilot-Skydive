@@ -11,7 +11,7 @@ import Foundation
 ///   for the entire session so Azure Prompt Cache hits stay locked in the same KV cache slot.
 public actor ResponsesVoiceDirectTransport: RealtimeTransport {
     private enum ChildEvent: Sendable {
-        case transcription(AzureTranscriptionEvent)
+        case transcription(AzureTranscriptionEvent, telemetryUtteranceID: String?)
         case responses(RealtimeEvent, UInt64?)
     }
 
@@ -82,7 +82,7 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
         }
     }
 
-    private var versionedEventHandler: (@Sendable (RealtimeEvent, UInt64?) -> Void)?
+    private var contextualEventHandler: (@Sendable (RealtimeEvent, UInt64?, String?) -> Void)?
     private var childHandlersWired = false
     private var childEventContinuation: AsyncStream<ChildEvent>.Continuation?
     private var childEventPumpTask: Task<Void, Never>?
@@ -350,12 +350,19 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
     // MARK: - RealtimeTransport Conformance
 
     public func setEventHandler(_ handler: @escaping @Sendable (RealtimeEvent) -> Void) async {
-        self.versionedEventHandler = { event, _ in handler(event) }
+        self.contextualEventHandler = { event, _, _ in handler(event) }
         await ensureChildHandlersWired()
     }
 
     public func setVersionedEventHandler(_ handler: @escaping @Sendable (RealtimeEvent, UInt64?) -> Void) async {
-        self.versionedEventHandler = handler
+        self.contextualEventHandler = { event, generation, _ in handler(event, generation) }
+        await ensureChildHandlersWired()
+    }
+
+    public func setContextualEventHandler(
+        _ handler: @escaping @Sendable (RealtimeEvent, UInt64?, String?) -> Void
+    ) async {
+        self.contextualEventHandler = handler
         await ensureChildHandlersWired()
     }
 
@@ -363,8 +370,12 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
         responsesClient.reserveResponseGeneration()
     }
 
-    private func emitEvent(_ event: RealtimeEvent, responseGeneration: UInt64? = nil) {
-        versionedEventHandler?(event, responseGeneration)
+    private func emitEvent(
+        _ event: RealtimeEvent,
+        responseGeneration: UInt64? = nil,
+        telemetryUtteranceID: String? = nil
+    ) {
+        contextualEventHandler?(event, responseGeneration, telemetryUtteranceID)
     }
 
     public func setDormancyHandler(_ handler: @escaping @Sendable (Bool) -> Void) async {
@@ -818,23 +829,26 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
             for await childEvent in stream {
                 guard let self else { break }
                 switch childEvent {
-                case .transcription(let event):
-                    await self.handleTranscriptionEvent(event)
+                case .transcription(let event, let telemetryUtteranceID):
+                    await self.handleTranscriptionEvent(event, telemetryUtteranceID: telemetryUtteranceID)
                 case .responses(let event, let generation):
                     await self.handleResponsesEvent(event, responseGeneration: generation)
                 }
             }
         }
 
-        await transcriptionClient.setEventHandler { event in
-            continuation.yield(.transcription(event))
+        await transcriptionClient.setContextualEventHandler { event, telemetryUtteranceID in
+            continuation.yield(.transcription(event, telemetryUtteranceID: telemetryUtteranceID))
         }
         await responsesClient.setVersionedEventHandler { event, generation in
             continuation.yield(.responses(event, generation))
         }
     }
 
-    private func handleTranscriptionEvent(_ event: AzureTranscriptionEvent) async {
+    private func handleTranscriptionEvent(
+        _ event: AzureTranscriptionEvent,
+        telemetryUtteranceID: String?
+    ) async {
         switch event {
         case .connected(let model):
             let epoch = voiceConnectEpoch
@@ -878,34 +892,43 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
                 connectionMaxIdleSeconds: 45,
                 forceRestart: false
             )
-            emitEvent(.speechStarted)
+            emitEvent(.speechStarted, telemetryUtteranceID: telemetryUtteranceID)
 
         case .speechStopped(let endpointLatencyMs, let metrics):
             isVoiceSpeechActive = false
             lastEndpointLatencySlot.store(endpointLatencyMs)
             lastSpeechStoppedMetrics = metrics
             lastSpeechStoppedMetricsSlot.store(metrics)
-            emitEvent(.speechStopped)
+            emitEvent(.speechStopped, telemetryUtteranceID: telemetryUtteranceID)
 
         case .intermediateHypothesis(let text, let itemID):
             if let itemID, !itemID.isEmpty {
                 activePartialItemID = itemID
             }
             let combined = partialTranscriptBuffer.applyIntermediate(text)
-            emitEvent(.userTranscript(combined, isFinal: false, itemID: itemID ?? activePartialItemID))
+            emitEvent(
+                .userTranscript(combined, isFinal: false, itemID: itemID ?? activePartialItemID),
+                telemetryUtteranceID: telemetryUtteranceID
+            )
 
         case .delta(let text, let itemID):
             if let itemID, !itemID.isEmpty {
                 activePartialItemID = itemID
             }
             let combined = partialTranscriptBuffer.applyDelta(text)
-            emitEvent(.userTranscript(combined, isFinal: false, itemID: itemID ?? activePartialItemID))
+            emitEvent(
+                .userTranscript(combined, isFinal: false, itemID: itemID ?? activePartialItemID),
+                telemetryUtteranceID: telemetryUtteranceID
+            )
 
         case .stablePartial(let text, let itemID, let metrics):
             if let itemID, !itemID.isEmpty {
                 activePartialItemID = itemID
             }
-            emitEvent(.stablePartialTranscript(text, utteranceMetrics: metrics, itemID: itemID ?? activePartialItemID))
+            emitEvent(
+                .stablePartialTranscript(text, utteranceMetrics: metrics, itemID: itemID ?? activePartialItemID),
+                telemetryUtteranceID: telemetryUtteranceID
+            )
 
         case .completed(let itemID, let transcript, let metrics):
             if shouldResetPartialBuffer(forFinishedItemID: itemID) {
@@ -920,12 +943,15 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
             }
             lastSpeechStoppedMetricsSlot.clear()
             let resolvedUtteranceID = transcriptionClient.resolveUtteranceID(forCompletedItemID: itemID)
-            emitEvent(.userTranscript(
-                transcript,
-                isFinal: true,
-                utteranceMetrics: resolvedMetrics,
-                itemID: resolvedUtteranceID
-            ))
+            emitEvent(
+                .userTranscript(
+                    transcript,
+                    isFinal: true,
+                    utteranceMetrics: resolvedMetrics,
+                    itemID: resolvedUtteranceID
+                ),
+                telemetryUtteranceID: telemetryUtteranceID
+            )
 
         case .error(let code, let message, let itemID):
             if shouldResetPartialBuffer(forFinishedItemID: itemID) {
@@ -940,7 +966,10 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
                 detail = message
             }
             telemetry.logError(detail, context: "AzureTranscriptionClient")
-            emitEvent(.error("\(RealtimeEvent.transcriptionErrorPrefix) \(detail)"))
+            emitEvent(
+                .error("\(RealtimeEvent.transcriptionErrorPrefix) \(detail)"),
+                telemetryUtteranceID: telemetryUtteranceID
+            )
         }
     }
 
