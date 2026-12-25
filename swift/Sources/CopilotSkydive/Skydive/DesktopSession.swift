@@ -407,9 +407,6 @@ public final class DesktopSession {
     private var activeResponseGeneration: UInt64?
     private var activeTurnAwaitingCompletion = false
     private var hasActiveTurn = false
-    /// Voice events that arrive while a turn is finalizing, replayed once `hasActiveTurn` clears.
-    private var deferredVoicePartialDuringFinalize: String?
-    private var deferredSpeechStoppedDuringFinalize = false
     private final class VoiceForwardingGate: @unchecked Sendable {
         private let lock = NSLock()
         private var enabled = false
@@ -1528,8 +1525,6 @@ public final class DesktopSession {
         responseInFlight = false
         activeResponseGeneration = realtime.reserveResponseGeneration()
         hasActiveTurn = false
-        deferredVoicePartialDuringFinalize = nil
-        deferredSpeechStoppedDuringFinalize = false
 
         let transport = realtime
         Task { await transport.cancelResponse() }
@@ -1881,8 +1876,6 @@ public final class DesktopSession {
         }
         responseInFlight = false
         hasActiveTurn = false
-        deferredVoicePartialDuringFinalize = nil
-        deferredSpeechStoppedDuringFinalize = false
         if wasActive {
             telemetry.finishTurn(status: "interrupted", interrupted: true, generation: interruptedGeneration)
         }
@@ -2807,9 +2800,6 @@ public final class DesktopSession {
         case .speechStopped:
             voiceUtteranceActive = false
             guard state.isVoiceActive, !state.isMuted else { return }
-            if hasActiveTurn && finalizeResponseTask != nil {
-                deferredSpeechStoppedDuringFinalize = true
-            }
             if !hasActiveTurn && !isPromotingSpeculative {
                 awaitingVoiceUtteranceFinal = true
                 if let stoppedItemID = realtime.lastSpeechStoppedItemID(),
@@ -3001,9 +2991,6 @@ public final class DesktopSession {
                     }
                 }
             } else {
-                if hasActiveTurn && finalizeResponseTask != nil {
-                    deferredVoicePartialDuringFinalize = text
-                }
                 guard !hasActiveTurn, !isPromotingSpeculative else { return }
                 if let id = normalizedItemID {
                     if cancelledUtteranceIDs.contains(id) || stoppedOrSupersededUtteranceIDs.contains(id) {
@@ -4385,35 +4372,6 @@ public final class DesktopSession {
             activeTurnAwaitingCompletion = false
             onTurnCompleted?(reply, nil)
         }
-        flushDeferredVoiceEventsAfterTurn()
-    }
-
-    /// Replays a partial/speech-stopped pair that arrived in the gap after the command runner
-    /// finished and before this turn cleared `hasActiveTurn`.
-    private func flushDeferredVoiceEventsAfterTurn() {
-        let partial = deferredVoicePartialDuringFinalize
-        let stopped = deferredSpeechStoppedDuringFinalize
-        deferredVoicePartialDuringFinalize = nil
-        deferredSpeechStoppedDuringFinalize = false
-        guard stopped || partial != nil else { return }
-        guard !hasActiveTurn, !isPromotingSpeculative, state.isVoiceActive, !state.isMuted else { return }
-        if let partial {
-            let trimmed = partial.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty {
-                transcriptBuffer = partial
-                state.liveTranscript = partial
-            }
-        }
-        guard stopped else { return }
-        awaitingVoiceUtteranceFinal = true
-        voiceUtteranceActive = false
-        let currentPartial = transcriptBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !currentPartial.isEmpty else { return }
-        maybeLaunchSpeculativeInference(
-            partialText: currentPartial,
-            utteranceMetrics: realtime.lastSpeechStoppedUtteranceMetrics(),
-            trigger: .speechStopped
-        )
     }
 
     private func recordActiveTurnTrajectoryIfNonEmpty(interrupted: Bool) {
@@ -4537,8 +4495,6 @@ public final class DesktopSession {
         activePromotedSpeculativeID = nil
         activeResponseGeneration = realtime.reserveResponseGeneration()
         hasActiveTurn = false
-        deferredVoicePartialDuringFinalize = nil
-        deferredSpeechStoppedDuringFinalize = false
         responseInFlight = false
         activeTurnExecutedExternalAction = false
         activeTurnExternalActionDescriptions.removeAll()

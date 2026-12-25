@@ -1412,17 +1412,19 @@ public enum DesktopCommandSyntax {
             var pts: [SkydiveAppEvent.Point] = []
             if argTokens.count > 1 {
                 for tok in argTokens where parsePoint(tok) == nil && !tok.hasPrefix("@") && parseFiniteDouble(tok) == nil {
-                    throw DesktopControlError.unexpectedInkColor
+                    if isValidColor(tok) {
+                        throw DesktopControlError.unexpectedInkColor
+                    }
                 }
                 throw DesktopControlError.invalidUpSyntax
             }
             if argTokens.count == 1 {
                 if let pt = parsePoint(argTokens[0]) {
                     pts.append(pt)
-                } else if argTokens[0].hasPrefix("@") || parseFiniteDouble(argTokens[0]) != nil {
-                    throw DesktopControlError.invalidUpSyntax
-                } else {
+                } else if isValidColor(argTokens[0]) {
                     throw DesktopControlError.unexpectedInkColor
+                } else {
+                    throw DesktopControlError.invalidUpSyntax
                 }
             }
             return SkydiveAppEvent.Command(

@@ -852,7 +852,7 @@ public enum AnswerStyleResolver {
         case "amber", "琥珀", "琥珀色":
             return (true, "amber")
         default:
-            if let resolved = SkydiveNamedColors.resolve(raw) {
+            if let resolved = SkydiveNamedColors.resolve(raw), resolved.alpha > 0.01 {
                 return (true, resolved.canonical)
             }
             return (false, nil)
