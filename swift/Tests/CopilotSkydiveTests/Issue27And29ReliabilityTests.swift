@@ -933,7 +933,6 @@ final class Issue27And29ReliabilityTests: XCTestCase {
     func testSpotlightReuseRequiresFocusedQueryForEachKeyAndBeforeTrailingText() async throws {
         let frame = try makeSolidFrame(tagByte: 180)
         let sequences: [(legacy: Bool, expected: [String])] = [
-            (false, []), // The existing Campo overlay may be Siri. Never toggle or edit it.
             (false, ["cmd+a"]), // Focus was lost between selection and deletion.
             (false, ["cmd+a", "backspace"]), // Focus was lost before trailing input.
             (false, ["cmd+a", "backspace", "Query"]), // Do not submit to a different app.
@@ -955,7 +954,7 @@ final class Issue27And29ReliabilityTests: XCTestCase {
                     return true
                 },
                 postActionSleep: { _ in },
-                symbolicShortcut: { _ in XCTFail("Must not toggle an existing overlay"); return (false, "unexpected") }
+                symbolicShortcut: { _ in XCTFail("Must not toggle a focused query"); return (false, "unexpected") }
             )
             let session = DesktopSession(
                 state: AppState(), config: EnvConfig(values: [:]), realtime: transport,
@@ -963,7 +962,11 @@ final class Issue27And29ReliabilityTests: XCTestCase {
             )
             XCTAssertFalse(session.isSpotlightVisibleForRecheck())
             session.spotlightWindowSnapshotProvider = {
-                if legacy { return .init(legacySpotlightWindowIDs: [91]) }
+                if legacy {
+                    var snapshot = DesktopSession.SpotlightWindowSnapshot(legacySpotlightWindowIDs: [91])
+                    snapshot.queryFocus = .window(91)
+                    return snapshot
+                }
                 // A stale Siri window is still visible even when the query field loses focus.
                 var snapshot = DesktopSession.SpotlightWindowSnapshot(campoOverlayWindowIDs: [80, 81])
                 if actions.value.count < expected.count { snapshot.queryFocus = .window(81) }
@@ -981,6 +984,72 @@ final class Issue27And29ReliabilityTests: XCTestCase {
             let recovered = await waitUntil { await transport.sentTurns.count == 2 }
             XCTAssertTrue(recovered)
             XCTAssertEqual(actions.value, expected)
+        }
+    }
+
+    @MainActor
+    func testUnfocusedCampoTogglesOnceAndGuardsInputWithoutBlockingEscape() async throws {
+        let frame = try makeSolidFrame(tagByte: 180)
+        // Window 80 is an unrelated Siri overlay. Only 81 is a fresh result of the hotkey.
+        let cases: [(afterHotkey: Set<Int>, escapeBeforeText: String?, expected: [String])] = [
+            ([80, 81], nil, ["spotlight", "Query", "enter"]),
+            ([80], nil, ["spotlight"]),
+            ([], nil, ["spotlight"]),
+            ([80], "esc", ["spotlight", "esc"]),
+            ([80, 81], "escape", ["spotlight", "escape"])
+        ]
+        for (afterHotkey, escapeBeforeText, expected) in cases {
+            let transport = ReliabilityMockTransport()
+            let windows = ReliabilityLockedBox<Set<Int>>([80])
+            let actions = ReliabilityLockedBox<[String]>([])
+            let env = DesktopEnvironment(
+                captureFrame: { _ in frame },
+                frontmostApp: { ("Editor", "test.editor", 101) },
+                textAction: { text in
+                    actions.mutate { $0.append(text) }
+                    return (true, nil)
+                },
+                pressKeysAction: { key, _ in
+                    actions.mutate { $0.append(key) }
+                    if key == "esc" || key == "escape" { windows.value = [] }
+                    return true
+                },
+                postActionSleep: { _ in },
+                symbolicShortcut: { name in
+                    actions.mutate { $0.append(name) }
+                    windows.value = afterHotkey
+                    return (true, name)
+                }
+            )
+            let session = DesktopSession(
+                state: AppState(), config: EnvConfig(values: [:]), realtime: transport,
+                telemetry: TelemetryLogger(enabledOverride: false), actionGate: ActionGate(), environment: env
+            )
+            session.spotlightWindowSnapshotProvider = { .init(campoOverlayWindowIDs: windows.value) }
+            session.submitTextPrompt("Open a search result")
+            let sent = await waitUntil { await transport.sentTurns.count == 1 }
+            XCTAssertTrue(sent)
+            let escape = escapeBeforeText.map { "press \($0)\n" } ?? ""
+            session.dispatchEventForTesting(.responseCreated)
+            session.dispatchEventForTesting(.assistantTextDelta("hotkey spotlight\n\(escape)text Query\npress enter\n"))
+            session.dispatchEventForTesting(.responseDone)
+
+            let continued = await waitUntil { await transport.sentTurns.count == 2 }
+            guard continued else { return XCTFail("No continuation after \(actions.value)") }
+            XCTAssertEqual(actions.value, expected, "Post-hotkey windows: \(afterHotkey)")
+            let followUp = await transport.sentTurns[1]
+            XCTAssertEqual(followUp.text.contains(DesktopSession.spotlightVerificationFailureDiagnostic),
+                           !expected.contains("Query"))
+
+            // A failed launch must not leave the new response unable to dismiss an existing overlay.
+            if expected == ["spotlight"] {
+                session.dispatchEventForTesting(.responseCreated)
+                session.dispatchEventForTesting(.assistantTextDelta("press esc\n"))
+                session.dispatchEventForTesting(.responseDone)
+                let recovered = await waitUntil { await transport.sentTurns.count == 3 }
+                XCTAssertTrue(recovered)
+                XCTAssertEqual(actions.value, ["spotlight", "esc"])
+            }
         }
     }
 
@@ -1093,6 +1162,21 @@ final class Issue27And29ReliabilityTests: XCTestCase {
             "Negative kCGWindowLayer must be rejected"
         )
         XCTAssertFalse(DesktopSession.isSpotlightWindowEntry(terminalWindow, spotlightPIDs: spotlightPIDs))
+    }
+
+    func testCampoQueryAcceptsPlainAXTextFieldOnlyInsideTheMatchedOverlay() {
+        let overlay = CGRect(x: 400, y: 180, width: 640, height: 57)
+        let field = CGRect(x: 440, y: 188, width: 550, height: 40)
+        func matches(_ role: String, frame: CGRect? = field, subrole: String? = nil) -> Bool {
+            DesktopSession.matchesSpotlightQueryField(in: overlay, frame: frame, role: role, subrole: subrole)
+        }
+
+        XCTAssertTrue(matches("AXTextField"))
+        XCTAssertTrue(matches("AXSearchField"))
+        XCTAssertTrue(matches("AXGroup", subrole: "AXSearchField"))
+        XCTAssertFalse(matches("AXButton"))
+        XCTAssertFalse(matches("AXTextField", frame: nil))
+        XCTAssertFalse(matches("AXTextField", frame: field.offsetBy(dx: 0, dy: 60)))
     }
 
     func testSpotlightMacOS273CampoWindowEntryAndGeometryAntiFalsePositiveGuards() {

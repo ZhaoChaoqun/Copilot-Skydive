@@ -8,17 +8,19 @@ final class Issue78TransitionRecheckTests: XCTestCase {
         let session: DesktopSession
         let transport = SharedMockRealtimeTransport()
         let trace = SharedLockedBox<[String]>([])
+        let pressedKeys = SharedLockedBox<[String]>([])
         let completed = SharedLockedBox(false)
         let captureAvailable = SharedLockedBox(true)
 
         init(
             spotlightStaysOpenOnEnter: Bool = false,
+            spotlightSnapshot: (@Sendable () -> DesktopSession.SpotlightWindowSnapshot?)? = nil,
             maxBatchScreenshots: Int = 1,
             telemetry: TelemetryLogger = TelemetryLogger(enabledOverride: false)
         ) {
             let visible = SharedLockedBox(false)
             let frame = makeSharedSyntheticFrame()
-            let env = DesktopEnvironment(
+            var env = DesktopEnvironment(
                 captureFrame: { [trace, captureAvailable] fresh in
                     trace.mutate { $0.append(fresh ? "fresh frame" : "cached frame") }
                     return captureAvailable.value ? frame : nil
@@ -28,7 +30,8 @@ final class Issue78TransitionRecheckTests: XCTestCase {
                 moveAction: { _ in },
                 frontmostApp: { ("Fixture", "test.fixture", 101) },
                 textAction: { _ in (true, nil) },
-                pressKeysAction: { key, _ in
+                pressKeysAction: { [pressedKeys] key, _ in
+                    pressedKeys.mutate { $0.append(key) }
                     if key == "enter" && !spotlightStaysOpenOnEnter { visible.value = false }
                     return true
                 },
@@ -39,6 +42,7 @@ final class Issue78TransitionRecheckTests: XCTestCase {
                 },
                 isSpotlightVisible: { visible.value }
             )
+            if spotlightSnapshot != nil { env.isSpotlightVisible = nil }
             session = DesktopSession(
                 state: AppState(),
                 config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"]),
@@ -49,6 +53,7 @@ final class Issue78TransitionRecheckTests: XCTestCase {
                 maxBatchScreenshots: maxBatchScreenshots,
                 executorSettings: DesktopInput.Settings(postEvents: false)
             )
+            session.spotlightWindowSnapshotProvider = spotlightSnapshot
             session.onToolExecuted = { [trace] tool in
                 XCTAssertTrue(tool.ok, tool.error ?? tool.name)
                 trace.mutate { $0.append(tool.name) }
@@ -131,11 +136,26 @@ final class Issue78TransitionRecheckTests: XCTestCase {
         }
     }
 
+    private func makeRecheckLogger() -> TelemetryLogger {
+        let events = FileManager.default.temporaryDirectory.appendingPathComponent("issue78-\(UUID()).jsonl")
+        addTeardownBlock { try? FileManager.default.removeItem(at: events) }
+        return TelemetryLogger(enabledOverride: true, saveScreenshotsOverride: false, eventsFileURL: events)
+    }
+
+    private func recheckEvents(_ log: TelemetryLogger) throws -> [[String: Any]] {
+        log.flush()
+        let events = try XCTUnwrap(log.fileURL)
+        let lines = try String(contentsOf: events, encoding: .utf8).split(separator: "\n")
+        return try lines.compactMap { row in
+            let event = try JSONSerialization.jsonObject(with: Data(row.utf8)) as? [String: Any]
+            guard event?["name"] as? String == "turn.unverified_transition_recheck" else { return nil }
+            return event
+        }
+    }
+
     @MainActor
     func testRepeatedTransitionIsBoundedAndBudgetResetsOnNextUserTurn() async throws {
-        let events = FileManager.default.temporaryDirectory.appendingPathComponent("issue78-\(UUID()).jsonl")
-        defer { try? FileManager.default.removeItem(at: events) }
-        let log = TelemetryLogger(enabledOverride: true, saveScreenshotsOverride: false, eventsFileURL: events)
+        let log = makeRecheckLogger()
         let run = Scenario(telemetry: log)
         let batch = "move 160,120\nclick\nsleep 800\nstop"
         for _ in 1...2 {
@@ -143,13 +163,7 @@ final class Issue78TransitionRecheckTests: XCTestCase {
             try await run.reply(batch, recheck: true)
             try await run.reply(batch, recheck: false)
         }
-        log.flush()
-        let lines = try String(contentsOf: events, encoding: .utf8).split(separator: "\n")
-        let turns = try lines.compactMap { row -> Int? in
-            let event = try JSONSerialization.jsonObject(with: Data(row.utf8)) as? [String: Any]
-            guard event?["name"] as? String == "turn.unverified_transition_recheck" else { return nil }
-            return event?["turn"] as? Int
-        }
+        let turns = try recheckEvents(log).compactMap { $0["turn"] as? Int }
         XCTAssertEqual(turns, [1, 2])
     }
 
@@ -201,5 +215,45 @@ final class Issue78TransitionRecheckTests: XCTestCase {
         try await run.reply("hotkey spotlight\nsleep 250\ntext query\nsleep 800\nstop", recheck: true)
         try await run.reply("press enter\nsleep 800\nstop", recheck: true)
         try await run.reply("stop", recheck: false)
+    }
+
+    @MainActor
+    func testReusedSpotlightFocusIsLocalToOneResponseWithOrWithoutStop() async throws {
+        var focused = DesktopSession.SpotlightWindowSnapshot(campoOverlayWindowIDs: [81])
+        focused.queryFocus = .window(81)
+        for stop in [true, false] {
+            let snapshot = SharedLockedBox(focused)
+            let run = Scenario(spotlightSnapshot: { snapshot.value })
+            await run.startTurn()
+            let query = "hotkey spotlight\ntext query\n"
+            run.session.dispatchEventForTesting(.responseCreated)
+            run.session.dispatchEventForTesting(.assistantTextDelta(query + (stop ? "stop\n" : "")))
+            run.session.dispatchEventForTesting(.responseDone)
+            let continued = await waitUntil { await run.transport.userTexts.count == 2 }
+            guard continued else { return XCTFail("Expected a new observation after the query") }
+            let next = await run.transport.userTexts[1]
+            XCTAssertEqual(next.text.contains("[Transition recheck]"), stop)
+            XCTAssertEqual(run.pressedKeys.value, ["cmd+a", "backspace"])
+
+            // The new response targets the app, not the old search window.
+            snapshot.value = DesktopSession.SpotlightWindowSnapshot()
+            try await run.reply("press tab\nstop", recheck: false)
+            XCTAssertEqual(run.pressedKeys.value.last, "tab")
+            XCTAssertEqual(run.trace.value, ["press", "stop"])
+        }
+    }
+
+    @MainActor
+    func testRepeatedUnsubmittedSearchWithSoftSleepUsesEachCheckOnce() async throws {
+        let log = makeRecheckLogger()
+        let run = Scenario(telemetry: log)
+        let batch = "hotkey spotlight\ntext query\nsleep 800\nstop"
+        await run.startTurn()
+        try await run.reply(batch, recheck: true)
+        try await run.reply(batch, recheck: true)
+        try await run.reply(batch, recheck: false)
+        let checks = try recheckEvents(log)
+        XCTAssertEqual(checks.compactMap { $0["reason"] as? String }, ["spotlight_unresolved", "trailing_soft_sleep"])
+        XCTAssertEqual(checks.compactMap { $0["recheck_index"] as? Int }, [1, 2])
     }
 }

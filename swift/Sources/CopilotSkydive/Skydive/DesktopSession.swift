@@ -1489,6 +1489,7 @@ public final class DesktopSession {
         activeTurnRawVoicePrompt = nil
         activeTurnStartedAt = nil
         activeTurnAppliedAnyVFSPatch = false
+        checkedTransitions.removeAll()
         replyState.awaitingSpotlightVerification = false
         replyState.preHotkeySpotlightSnapshot = nil
         if wasActive {
@@ -3541,13 +3542,6 @@ public final class DesktopSession {
                     try appSession.ensureNoPendingReview()
                 }
                 let spotlight = isSpotlightHotkey && shouldVerifySpotlightFocus() ? spotlightPreflight() : nil
-                if let spotlight, spotlight.isVisible && spotlight.queryFocus == nil {
-                    // An unconfirmed existing overlay could be Siri or an unfocused query.
-                    // Neither toggle nor edit it, and keep trailing input guarded across recovery.
-                    replyState.awaitingSpotlightVerification = true
-                    replyState.preHotkeySpotlightSnapshot = spotlight
-                    throw DesktopControlError.safetyBlocked(Self.spotlightVerificationFailureDiagnostic)
-                }
                 if isExternalOSAction {
                     activeTurnExecutedExternalAction = true
                     activeTurnExternalActionDescriptions.append(Self.compactExternalActionDescription(for: cmd))
@@ -3563,6 +3557,8 @@ public final class DesktopSession {
                     }
                     completed = .init(command: cmd, summary: "Reused focused Spotlight and cleared its query.")
                 } else {
+                    // Visibility alone may be Siri. Use the normal shortcut and verify against
+                    // the preflight window IDs before allowing follow-up input.
                     completed = try await executeSingleCommand(cmd, streamingInkTextID: streamingInkTextID)
                 }
                 guard !Task.isCancelled, epoch == turnEpoch else { return }
@@ -4016,7 +4012,7 @@ public final class DesktopSession {
         else { return nil }
 
         let batch = replyState.executedCommandEntries.dropLast() // exclude the executed stop
-        if let launcher = batch.lastIndex(where: {
+        if !checkedTransitions.contains(.spotlight), let launcher = batch.lastIndex(where: {
             $0.kind == .hotkey && $0.hotkeyName.flatMap(SymbolicHotKey.parse) == .spotlight
         }) {
             let submitted = batch.suffix(from: launcher).contains { command in
@@ -4024,7 +4020,7 @@ public final class DesktopSession {
                 return key == "enter" || key == "return"
             }
             if !submitted || isSpotlightVisibleForRecheck() {
-                return checkedTransitions.contains(.spotlight) ? nil : .spotlight
+                return .spotlight
             }
         }
         guard !checkedTransitions.contains(.softWait),
@@ -4252,7 +4248,10 @@ public final class DesktopSession {
             lastSentScreen = screen.map { (epoch, $0) }
         }
 
-        replyState.reset(preserveSpotlightVerification: true)
+        // A fresh launch can still need its first verification after yielding. Reused query
+        // focus is valid only for this batch, and a stop/recheck always starts clean.
+        let pendingLaunch = recheck == nil && replyState.preHotkeySpotlightSnapshot?.queryFocus == nil
+        replyState.reset(preserveSpotlightVerification: pendingLaunch)
         let continuationGen = realtime.reserveResponseGeneration()
         activeResponseGeneration = continuationGen
         turnPromptSentAt = CFAbsoluteTimeGetCurrent()
@@ -4288,6 +4287,7 @@ public final class DesktopSession {
         activeTurnRawVoicePrompt = nil
         activeTurnStartedAt = nil
         activeTurnAppliedAnyVFSPatch = false
+        checkedTransitions.removeAll()
         replyState.awaitingSpotlightVerification = false
         replyState.preHotkeySpotlightSnapshot = nil
         replyState.activeStreamingInkText = nil
@@ -4458,6 +4458,7 @@ public final class DesktopSession {
         activeTurnRawVoicePrompt = nil
         activeTurnStartedAt = nil
         activeTurnAppliedAnyVFSPatch = false
+        checkedTransitions.removeAll()
         replyState.awaitingSpotlightVerification = false
         replyState.preHotkeySpotlightSnapshot = nil
         state.isStreamingAnswer = false

@@ -225,7 +225,7 @@ extension DesktopSession {
                spotlightPIDs.contains(pid) || campoPIDs.contains(pid),
                let rawBounds = entry[kCGWindowBounds as String] as? [String: Any],
                let bounds = CGRect(dictionaryRepresentation: rawBounds as CFDictionary),
-               isFocusedSpotlightQuery(ownerPID: pid, bounds: bounds, source: match.source) {
+               isFocusedSpotlightQuery(ownerPID: pid, bounds: bounds) {
                 focusedQueryWindowID = match.windowID
             }
         }
@@ -239,22 +239,28 @@ extension DesktopSession {
 
     // Spotlight is a nonactivating overlay: the frontmost app can still be the underlying editor.
     // Before selecting/deleting text, require the system-wide focused field inside this exact overlay.
-    private nonisolated static func isFocusedSpotlightQuery(
-        ownerPID: pid_t, bounds: CGRect, source: SpotlightWindowSource
-    ) -> Bool {
+    private nonisolated static func isFocusedSpotlightQuery(ownerPID: pid_t, bounds: CGRect) -> Bool {
+        let systemWide = AXUIElementCreateSystemWide()
+        // The system-wide timeout affects the entire process. Limit it to this synchronous lookup.
+        AXUIElementSetMessagingTimeout(systemWide, 0.05)
         var raw: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(
-            AXUIElementCreateSystemWide(), kAXFocusedUIElementAttribute as CFString, &raw
-        ) == .success, let raw, CFGetTypeID(raw) == AXUIElementGetTypeID() else { return false }
+        let result = AXUIElementCopyAttributeValue(systemWide, kAXFocusedUIElementAttribute as CFString, &raw)
+        AXUIElementSetMessagingTimeout(systemWide, 0)
+        guard result == .success, let raw, CFGetTypeID(raw) == AXUIElementGetTypeID() else { return false }
         let field = LiveAXUIElement(raw as! AXUIElement)
         var pid: pid_t = 0
         guard AXUIElementGetPid(field.element, &pid) == .success, pid == ownerPID else { return false }
         AXUIElementSetMessagingTimeout(field.element, 0.05)
-        guard let frame = field.frame, !frame.isEmpty,
+        return matchesSpotlightQueryField(in: bounds, frame: field.frame, role: field.role, subrole: field.subrole)
+    }
+
+    // Both dedicated Spotlight and Campo may expose a plain text field with no search subrole.
+    internal nonisolated static func matchesSpotlightQueryField(
+        in bounds: CGRect, frame: CGRect?, role: String?, subrole: @autoclosure () -> String?
+    ) -> Bool {
+        guard let frame, !frame.isEmpty,
               bounds.contains(CGPoint(x: frame.midX, y: frame.midY)) else { return false }
-        let role = field.role
-        return role == "AXSearchField" || field.subrole == "AXSearchField"
-            || (source == .legacySpotlight && role == "AXTextField")
+        return role == "AXTextField" || role == "AXSearchField" || subrole() == "AXSearchField"
     }
 
     /// Queries the live macOS WindowServer for an on-screen Spotlight search overlay window.
@@ -307,19 +313,8 @@ extension DesktopSession {
             if check() { snapshot.queryFocus = .injected }
             return snapshot
         }
-        var snapshot: SpotlightWindowSnapshot?
-        if let provider = spotlightWindowSnapshotProvider {
-            snapshot = provider()
-            // The legacy mock supplies dedicated Spotlight IDs, not a shared Siri process.
-            // Live snapshots always require AX confirmation, including on legacy macOS.
-            if let observed = snapshot, observed.queryFocus == nil,
-               observed.legacySpotlightWindowIDs.count == 1, let id = observed.legacySpotlightWindowIDs.first {
-                snapshot?.queryFocus = .window(id)
-            }
-        } else {
-            snapshot = Self.visibleSpotlightWindowSnapshotLive(identifyFocusedQuery: true)
-        }
-        return snapshot
+        if let provider = spotlightWindowSnapshotProvider { return provider() }
+        return Self.visibleSpotlightWindowSnapshotLive(identifyFocusedQuery: true)
     }
 
     internal func checkSpotlightReuse(
@@ -344,7 +339,6 @@ extension DesktopSession {
             // No toggle occurred. A different/new window is not evidence of continued focus.
             return spotlightPreflight()?.queryFocus == focus
         }
-        if preHotkeySnapshot?.isVisible == true { return false }
         let pollIntervalNs = Self.spotlightVerificationPollIntervalNs
         let maxIntervals = max(1, Int(Self.spotlightVerificationTimeoutNs / pollIntervalNs))
 
@@ -417,6 +411,10 @@ extension DesktopSession {
         _ cmd: SkydiveAppEvent.Command,
         epoch: UInt64
     ) async -> Bool {
+        // Escape can dismiss a failed search. It does not authorize subsequent text or Enter.
+        if cmd.kind == .press, let key = cmd.keyToken?.lowercased(), key == "esc" || key == "escape" {
+            return true
+        }
         if replyState.awaitingSpotlightVerification,
            Self.spotlightGuardedFollowUpCommands.contains(cmd.kind),
            shouldVerifySpotlightFocus() {
@@ -446,7 +444,7 @@ extension DesktopSession {
                 return false
             }
         } else if replyState.awaitingSpotlightVerification,
-                  [.click, .confirm, .hangup].contains(cmd.kind)
+                  [.click, .confirm, .stop, .hangup].contains(cmd.kind)
                     || (cmd.kind == .hotkey && cmd.hotkeyName.flatMap(SymbolicHotKey.parse) != .spotlight) {
             replyState.awaitingSpotlightVerification = false
             replyState.preHotkeySpotlightSnapshot = nil

@@ -204,6 +204,8 @@ public enum SkydiveSystemPrompt {
                 - Pacing: client auto-paces rapid unmodified `press` (~25ms) and other keyboard transitions (~30ms). Do NOT insert mechanical `sleep` (e.g. `sleep 150`) between rapid keys during normal speed; plain `sleep MS` (`>= 500ms`) may early-exit once an app/page transition settles, whereas `sleep MS hard` strictly waits the full duration. Explicitly use `sleep MS hard` between actions/keys when the user asks for a slower pace, fixed intervals, timed waits, or timed `hold` durations, and keep using `sleep MS hard` across follow-up turns while that slow-pace constraint remains active.
                 - Launch/switch apps via Spotlight (`hotkey spotlight`, `sleep 250`, `text AppName`, `press enter`). Never click the Dock unless asked.
                 - App boundaries & dialogs: after launching/switching an app via Spotlight (`hotkey spotlight` -> `text AppName` -> `press enter`) or clicking a button that may open a confirmation dialog/modal, do NOT blindly batch in-app shortcuts/URLs across the app boundary and do NOT emit `stop` until a fresh screenshot confirms the app or dialog state.
+                - Ending a batch does not complete the task. After navigation, app switches or searches, omit `stop` until you see the result. At normal speed prefer ending that batch with `sleep 800`. NEVER pair trailing `sleep` with `stop`: waiting does not verify success.
+                - In Spotlight, one `press esc` clears a non-empty query; a second closes Spotlight. To retype, use `hotkey spotlight` (opens or clears), then `text`.
                 """
             case .appAction:
                 return """
@@ -212,6 +214,8 @@ public enum SkydiveSystemPrompt {
                 - Continuation vs `stop`: omit `{"command":"stop"}` when unfinished / awaiting a fresh screenshot (multi-step UI, app launch/inspect, ongoing task) — batch consecutive actions whose outcomes are predictable from the current screenshot (and batch aggressively during continuous keyboard-driven tasks such as scrolling, rapid grid/list/document navigation, or whenever the user asks for faster execution; the client auto-paces rapid keys at ~25ms and safely aborts early on focus change or consecutive visual no-ops), and end the turn without `stop` whenever the next decision depends on unseen UI state, crosses an app/dialog/modal/irreversible boundary, or faces high outcome uncertainty so the client captures a fresh screenshot and continues; include `{"command":"stop"}` only when finished, single-step done, or waiting for user input.
                 - Pacing: client auto-paces rapid unmodified `press` (~25ms) and other keyboard transitions (~30ms). Do NOT insert mechanical `sleep` between rapid keys during normal speed; plain `sleep` (`>= 500ms`) may early-exit once an app/page transition settles, whereas `"hard": true` (`sleep MS hard`) strictly waits the full duration. Explicitly use `sleep` with `"hard": true` between actions/keys when the user asks for a slower pace, fixed intervals, timed waits, or timed `hold` durations, and keep using it across follow-up turns while that slow-pace constraint remains active.
                 - App boundaries & dialogs: after launching/switching an app via Spotlight (`hotkey` `spotlight` -> `text` -> `press` `enter`) or clicking a button that may open a confirmation dialog/modal, do NOT blindly batch in-app shortcuts/URLs across the app boundary and do NOT emit `{"command":"stop"}` until a fresh screenshot confirms the app or dialog state.
+                - Ending a batch does not complete the task. After navigation, app switches or searches, omit `{"command":"stop"}` until you see the result. At normal speed prefer ending that batch with `{"command":"sleep","milliseconds":800}`. NEVER follow a trailing sleep with a stop action: waiting does not verify success.
+                - In Spotlight, one `{"command":"press","key":"esc"}` clears a non-empty query; a second closes Spotlight. To retype, use `{"command":"hotkey","name":"spotlight"}` (opens or clears), then a text action.
                 """
             }
         }()
@@ -229,12 +233,10 @@ public enum SkydiveSystemPrompt {
             Default save folder: \(config.defaultSaveFolder)
 
             \(formatGuidance)
-            - Ending a batch does not complete the task. After navigation, app switches or searches, omit `stop` until you see the result. At normal speed prefer ending that batch with `sleep 800`. NEVER pair trailing `sleep` with `stop`: waiting does not verify success.
             - Opening an intermediate app or selecting a target is not the requested outcome. Check the fresh screenshot against the original goal. If a search has no suitable local match, try another appropriate route (e.g. a web browser).
-            - In Spotlight, one `press esc` clears a non-empty query; a second closes Spotlight. To retype, use `hotkey spotlight` (opens or clears), then `text`.
             """,
 
-            """
+            config.commandFormat == .reply ? """
             ## Examples
             Continue keys (no `sleep`, no `stop`):
             press left
@@ -282,6 +284,34 @@ public enum SkydiveSystemPrompt {
             sleep 250
             text SearchTerm
             sleep 800
+            """ : """
+            ## Examples
+            Single step complete:
+            {"command":"press","key":"up"}
+            {"command":"stop"}
+
+            User-requested fixed delay between keys:
+            {"command":"press","key":"up"}
+            {"command":"sleep","milliseconds":1000,"hard":true}
+            {"command":"press","key":"right"}
+
+            Launch a known app, then inspect the next screenshot:
+            {"command":"hotkey","name":"spotlight"}
+            {"command":"sleep","milliseconds":250}
+            {"command":"text","text":"AppName"}
+            {"command":"press","key":"enter"}
+            {"command":"sleep","milliseconds":800}
+
+            Open a row before acting:
+            {"command":"move","point":{"x":640,"y":90}}
+            {"command":"click"}
+            {"command":"sleep","milliseconds":800}
+
+            Search for an uncertain match, then inspect results before submitting:
+            {"command":"hotkey","name":"spotlight"}
+            {"command":"sleep","milliseconds":250}
+            {"command":"text","text":"SearchTerm"}
+            {"command":"sleep","milliseconds":800}
             """,
 
             """
