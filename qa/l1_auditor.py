@@ -1409,7 +1409,7 @@ class L1Auditor:
             elif name == "protocol.ab_timing" and ev.get("stage") == "first_token":
                 v = ev.get("first_token_ms")
                 if isinstance(v, (int, float)):
-                    resp_key = (turn, ev.get("response_id")) if turn is not None else ("anon", anonymous_ttft_seq)
+                    resp_key = (turn, ev.get("call_id") or ev.get("response_id")) if turn is not None else ("anon", anonymous_ttft_seq)
                     if turn is None:
                         anonymous_ttft_seq += 1
                     # Priority 2 = explicit protocol.ab_timing (supersedes priority 1 fallback)
@@ -1418,7 +1418,7 @@ class L1Auditor:
                         ttft_by_response[resp_key] = (2, float(v))
 
             elif name == "assistant.first_token":
-                resp_key = (turn, ev.get("response_id")) if turn is not None else ("anon", anonymous_ttft_seq)
+                resp_key = (turn, ev.get("call_id") or ev.get("response_id")) if turn is not None else ("anon", anonymous_ttft_seq)
                 if turn is None:
                     anonymous_ttft_seq += 1
                 v = ev.get("ttft_ms") or ev.get("latency_ms")

@@ -19,11 +19,59 @@ public final class TelemetryLogger: @unchecked Sendable {
 
     private let lock = NSLock()
     private let ioQueue = DispatchQueue(label: "com.copilot.skydive.telemetry.io", qos: .utility)
+    private let useAsyncIO: Bool
+    private let sessionStartMonoNs: UInt64 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+    private let isoFormatter: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter
+    }()
     private var fileHandle: FileHandle?
     private var turn: Int = 0
     private var turnStartTime: CFAbsoluteTime = 0
+    private var seq: Int = 0
+    private var utteranceSeq: Int = 0
+    private var activeRound: Int = 0
+    private var activeCallID: String? = nil
+    private var screenshotNameCounts: [String: Int] = [:]
 
     public var currentTurn: Int { lock.withLock { turn } }
+    public var currentLLMRoundContext: (round: Int, callID: String)? {
+        lock.withLock {
+            guard activeRound > 0, let cid = activeCallID else { return nil }
+            return (activeRound, cid)
+        }
+    }
+
+    public static func formatCallID(turn: Int, round: Int) -> String {
+        String(format: "t%03d-r%02d", max(0, turn), max(1, round))
+    }
+
+    @discardableResult
+    public func allocateVoiceUtteranceID() -> String {
+        lock.withLock {
+            utteranceSeq += 1
+            return String(format: "u%03d", utteranceSeq)
+        }
+    }
+
+    @discardableResult
+    public func beginLLMRound(turnOverride: Int? = nil) -> (round: Int, callID: String) {
+        lock.withLock {
+            let effectiveTurn = turnOverride ?? turn
+            activeRound += 1
+            let cid = Self.formatCallID(turn: effectiveTurn, round: activeRound)
+            activeCallID = cid
+            return (activeRound, cid)
+        }
+    }
+
+    public func clearActiveLLMRound() {
+        lock.withLock {
+            activeRound = 0
+            activeCallID = nil
+        }
+    }
 
     public init(
         config: EnvConfig = .shared,
@@ -31,7 +79,8 @@ public final class TelemetryLogger: @unchecked Sendable {
         enabledOverride: Bool? = nil,
         keepTextOverride: Bool? = nil,
         saveScreenshotsOverride: Bool? = nil,
-        eventsFileURL: URL? = nil
+        eventsFileURL: URL? = nil,
+        asyncIOOverride: Bool? = nil
     ) {
         let defaultEnabled = (directory != nil || eventsFileURL != nil || config.telemetryDir != nil || !Self.isRunningUnderXCTest)
             ? config.telemetryEnabled
@@ -39,6 +88,7 @@ public final class TelemetryLogger: @unchecked Sendable {
         self.enabled = enabledOverride ?? defaultEnabled
         self.keepText = keepTextOverride ?? config.telemetryKeepText
         self.saveScreenshots = saveScreenshotsOverride ?? (Self.isRunningUnderXCTest ? false : config.telemetrySaveScreenshots)
+        self.useAsyncIO = asyncIOOverride ?? !Self.isRunningUnderXCTest
         self.sid = String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(8)).lowercased()
 
         guard self.enabled else {
@@ -99,44 +149,74 @@ public final class TelemetryLogger: @unchecked Sendable {
         }
     }
 
+    @discardableResult
     public func newTurn(
         source: String,
         prompt: String? = nil,
         frontmostApp: String? = nil,
-        generation: UInt64? = nil
-    ) {
+        generation: UInt64? = nil,
+        utteranceIDs: [String] = []
+    ) -> Int {
         let nextTurn: Int = lock.withLock {
             turn += 1
             turnStartTime = CFAbsoluteTimeGetCurrent()
+            activeRound = 0
+            activeCallID = nil
             return turn
         }
         var fields: [String: Any] = ["source": source, "turn": nextTurn]
         if let app = frontmostApp, !app.isEmpty { fields["frontmost_app"] = app }
         if let p = prompt, !p.isEmpty { fields["prompt"] = keepText ? String(p.prefix(400)) : "<redacted:\(p.count)>" }
         if let generation { fields["generation"] = generation }
-        logEvent("turn.start", fields: fields)
+        if !utteranceIDs.isEmpty { fields["utterance_ids"] = utteranceIDs }
+        logEvent("turn.start", fields: fields, turnOverride: nextTurn)
+        return nextTurn
     }
 
     public func finishTurn(
         status: String = "completed",
         interrupted: Bool = false,
         error: String? = nil,
-        generation: UInt64? = nil
+        generation: UInt64? = nil,
+        turnOverride: Int? = nil
     ) {
         let elapsedMs: Double = lock.withLock {
-            turnStartTime > 0 ? round((CFAbsoluteTimeGetCurrent() - turnStartTime) * 1000.0 * 10.0) / 10.0 : 0.0
+            activeRound = 0
+            activeCallID = nil
+            return turnStartTime > 0 ? round((CFAbsoluteTimeGetCurrent() - turnStartTime) * 1000.0 * 10.0) / 10.0 : 0.0
         }
         var fields: [String: Any] = ["status": status, "interrupted": interrupted, "elapsed_ms": elapsedMs]
         if let error, !error.isEmpty { fields["error"] = String(error.prefix(300)) }
         if let generation { fields["generation"] = generation }
-        logEvent("turn.end", fields: fields)
+        logEvent("turn.end", fields: fields, turnOverride: turnOverride)
     }
 
     @discardableResult
-    public func saveScreenshot(_ jpegData: Data, step: Int, action: String) -> URL? {
+    public func saveScreenshot(
+        _ jpegData: Data,
+        step: Int,
+        action: String,
+        round: Int? = nil,
+        turnOverride: Int? = nil
+    ) -> URL? {
         guard enabled, saveScreenshots, let dir = framesDirURL, !jpegData.isEmpty else { return nil }
-        let safeAction = action.lowercased().map { $0.isLetter || $0.isNumber || $0 == "_" ? $0 : "_" }
-        let name = String(format: "t%03d-s%03d-%@.jpg", currentTurn, step, String(safeAction.prefix(24)))
+        let safeAction = String(
+            action.lowercased().map { $0.isLetter || $0.isNumber || $0 == "_" ? $0 : "_" }
+                .prefix(24)
+        )
+        let name: String = lock.withLock {
+            let effectiveTurn = turnOverride ?? turn
+            let resolvedRound = round ?? (activeRound > 0 ? activeRound : nil)
+            let baseName: String
+            if let resolvedRound, resolvedRound > 1 {
+                baseName = String(format: "t%03d-r%02d-s%03d-%@", effectiveTurn, resolvedRound, step, safeAction)
+            } else {
+                baseName = String(format: "t%03d-s%03d-%@", effectiveTurn, step, safeAction)
+            }
+            let seenCount = screenshotNameCounts[baseName, default: 0]
+            screenshotNameCounts[baseName] = seenCount + 1
+            return seenCount > 0 ? "\(baseName)-\(seenCount + 1).jpg" : "\(baseName).jpg"
+        }
         let url = dir.appendingPathComponent(name)
         ioQueue.async {
             try? jpegData.write(to: url, options: .atomic)
@@ -155,8 +235,17 @@ public final class TelemetryLogger: @unchecked Sendable {
         cachedTokens: Int,
         outputTokens: Int,
         reasoningTokens: Int,
-        activeImageCount: Int? = nil
+        activeImageCount: Int? = nil,
+        round: Int? = nil,
+        callID: String? = nil,
+        turnOverride: Int? = nil,
+        includeActiveRoundContext: Bool = true,
+        speculative: Bool? = nil,
+        promoted: Bool? = nil
     ) {
+        let activeCtx = includeActiveRoundContext ? currentLLMRoundContext : nil
+        let resolvedRound = round ?? activeCtx?.round
+        let resolvedCallID = callID ?? activeCtx?.callID
         var fields: [String: Any] = [
             "model": model,
             "reasoning_effort": reasoningEffort,
@@ -168,7 +257,19 @@ public final class TelemetryLogger: @unchecked Sendable {
         if let activeImageCount {
             fields["active_image_count"] = activeImageCount
         }
-        logEvent("responses.usage", fields: fields)
+        if let resolvedRound, resolvedRound > 0 {
+            fields["round"] = resolvedRound
+        }
+        if let resolvedCallID, !resolvedCallID.isEmpty {
+            fields["call_id"] = resolvedCallID
+        }
+        if let speculative {
+            fields["speculative"] = speculative
+        }
+        if let promoted {
+            fields["promoted"] = promoted
+        }
+        logEvent("responses.usage", fields: fields, turnOverride: turnOverride)
     }
 
     public func logProtocolTiming(
@@ -176,16 +277,24 @@ public final class TelemetryLogger: @unchecked Sendable {
         commandProtocol: String,
         latencyMs: Double,
         schemaPromptChars: Int,
-        tool: String? = nil
+        tool: String? = nil,
+        round: Int? = nil,
+        callID: String? = nil,
+        turnOverride: Int? = nil
     ) {
+        let activeCtx = currentLLMRoundContext
+        let resolvedRound = round ?? activeCtx?.round
+        let resolvedCallID = callID ?? activeCtx?.callID
         var fields: [String: Any] = [
             "stage": stage,
             "command_protocol": commandProtocol,
             "schema_prompt_chars": schemaPromptChars,
-            stage == "first_token" ? "first_token_ms" : "first_command_dispatch_ms": round(latencyMs * 10.0) / 10.0
+            stage == "first_token" ? "first_token_ms" : "first_command_dispatch_ms": roundValue(latencyMs)
         ]
         if let tool { fields["tool"] = tool }
-        logEvent("protocol.ab_timing", fields: fields)
+        if let resolvedRound, resolvedRound > 0 { fields["round"] = resolvedRound }
+        if let resolvedCallID, !resolvedCallID.isEmpty { fields["call_id"] = resolvedCallID }
+        logEvent("protocol.ab_timing", fields: fields, turnOverride: turnOverride)
     }
 
     public func logUserInput(source: String, text: String, isFinal: Bool = true, speechMs: Double? = nil) {
@@ -198,11 +307,24 @@ public final class TelemetryLogger: @unchecked Sendable {
         logEvent("user.input", fields: fields)
     }
 
-    public func logWSEvent(direction: String, eventType: String, fields: [String: Any] = [:]) {
+    public func logWSEvent(
+        direction: String,
+        eventType: String,
+        fields: [String: Any] = [:],
+        round: Int? = nil,
+        callID: String? = nil,
+        turnOverride: Int? = nil
+    ) {
         var merged = fields
         merged["direction"] = direction
         merged["event_type"] = eventType
-        logEvent("ws.event", fields: merged)
+        if let round, round > 0, merged["round"] == nil {
+            merged["round"] = round
+        }
+        if let callID, !callID.isEmpty, merged["call_id"] == nil {
+            merged["call_id"] = callID
+        }
+        logEvent("ws.event", fields: merged, turnOverride: turnOverride)
     }
 
     public func logToolCall(
@@ -219,13 +341,19 @@ public final class TelemetryLogger: @unchecked Sendable {
         screenPoint: CGPoint? = nil,
         generation: UInt64? = nil,
         composerHoldsKeyFocus: Bool? = nil,
-        bundleID: String? = nil
+        bundleID: String? = nil,
+        round: Int? = nil,
+        callID: String? = nil,
+        turnOverride: Int? = nil
     ) {
+        let activeCtx = currentLLMRoundContext
+        let resolvedRound = round ?? activeCtx?.round
+        let resolvedCallID = callID ?? activeCtx?.callID
         var fields: [String: Any] = [
             "step": step,
             "tool": tool,
             "ok": ok,
-            "duration_ms": round(durationMs * 10.0) / 10.0
+            "duration_ms": roundValue(durationMs)
         ]
         if let frontmostApp, !frontmostApp.isEmpty { fields["frontmost_app"] = frontmostApp }
         if let bundleID, !bundleID.isEmpty { fields["bundle_id"] = bundleID }
@@ -239,37 +367,76 @@ public final class TelemetryLogger: @unchecked Sendable {
             fields["args"] = keepText ? String(argsJSON.prefix(800)) : "<redacted:\(argsJSON.count)>"
         }
         if let pt = screenPoint, pt.x.isFinite, pt.y.isFinite {
-            fields["screen_x"] = round(Double(pt.x) * 10.0) / 10.0
-            fields["screen_y"] = round(Double(pt.y) * 10.0) / 10.0
+            fields["screen_x"] = roundValue(Double(pt.x))
+            fields["screen_y"] = roundValue(Double(pt.y))
         }
         if let generation { fields["generation"] = generation }
         if let composerHoldsKeyFocus { fields["composer_holds_key_focus"] = composerHoldsKeyFocus }
-        logEvent("tool.call", fields: fields)
+        if let resolvedRound, resolvedRound > 0 { fields["round"] = resolvedRound }
+        if let resolvedCallID, !resolvedCallID.isEmpty { fields["call_id"] = resolvedCallID }
+        logEvent("tool.call", fields: fields, turnOverride: turnOverride)
     }
 
-    public func logAssistantFirstToken(_ preview: String? = nil) {
+    private func roundValue(_ value: Double) -> Double {
+        Foundation.round(value * 10.0) / 10.0
+    }
+
+    public func logAssistantFirstToken(
+        _ preview: String? = nil,
+        round: Int? = nil,
+        callID: String? = nil,
+        turnOverride: Int? = nil
+    ) {
+        let activeCtx = currentLLMRoundContext
+        let resolvedRound = round ?? activeCtx?.round
+        let resolvedCallID = callID ?? activeCtx?.callID
         var fields: [String: Any] = [:]
         if let preview, !preview.isEmpty {
             fields["preview"] = keepText ? String(preview.prefix(120)) : "<redacted:\(preview.count)>"
         }
-        logEvent("assistant.first_token", fields: fields)
+        if let resolvedRound, resolvedRound > 0 { fields["round"] = resolvedRound }
+        if let resolvedCallID, !resolvedCallID.isEmpty { fields["call_id"] = resolvedCallID }
+        logEvent("assistant.first_token", fields: fields, turnOverride: turnOverride)
     }
 
-    public func logAssistantReply(_ text: String) {
-        logEvent("assistant.reply", fields: [
+    public func logAssistantReply(
+        _ text: String,
+        round: Int? = nil,
+        callID: String? = nil,
+        turnOverride: Int? = nil
+    ) {
+        let activeCtx = currentLLMRoundContext
+        let resolvedRound = round ?? activeCtx?.round
+        let resolvedCallID = callID ?? activeCtx?.callID
+        var fields: [String: Any] = [
             "text": keepText ? String(text.prefix(1200)) : "<redacted:\(text.count)>"
-        ])
+        ]
+        if let resolvedRound, resolvedRound > 0 { fields["round"] = resolvedRound }
+        if let resolvedCallID, !resolvedCallID.isEmpty { fields["call_id"] = resolvedCallID }
+        logEvent("assistant.reply", fields: fields, turnOverride: turnOverride)
     }
 
     /// Logs the complete verbatim Wire output emitted by the model for a response
     /// (all command lines, prose lines, and patch blocks) so coordinate / syntax debugging
     /// never has to guess what the model actually emitted.
-    public func logAssistantRawWire(_ rawWire: String) {
+    public func logAssistantRawWire(
+        _ rawWire: String,
+        round: Int? = nil,
+        callID: String? = nil,
+        turnOverride: Int? = nil
+    ) {
         guard !rawWire.isEmpty else { return }
-        logEvent("assistant.raw_wire", fields: [
+        let activeCtx = currentLLMRoundContext
+        let resolvedRound = round ?? activeCtx?.round
+        let resolvedCallID = callID ?? activeCtx?.callID
+        var fields: [String: Any] = [
             "chars": rawWire.count,
+            "truncated": rawWire.count > 4000,
             "raw": keepText ? String(rawWire.prefix(4000)) : "<redacted:\(rawWire.count)>"
-        ])
+        ]
+        if let resolvedRound, resolvedRound > 0 { fields["round"] = resolvedRound }
+        if let resolvedCallID, !resolvedCallID.isEmpty { fields["call_id"] = resolvedCallID }
+        logEvent("assistant.raw_wire", fields: fields, turnOverride: turnOverride)
     }
 
     /// Logs a command line rejected by `DesktopCommandSyntax` so diagnostics can immediately
@@ -287,27 +454,47 @@ public final class TelemetryLogger: @unchecked Sendable {
         logEvent("error", fields: fields)
     }
 
-    public func logEvent(_ name: String, fields: [String: Any] = [:]) {
+    public func logEvent(
+        _ name: String,
+        fields: [String: Any] = [:],
+        turnOverride: Int? = nil
+    ) {
         guard enabled else { return }
-        var record = fields
-        record["ts"] = ISO8601DateFormatter().string(from: Date())
-        if record["mono_ns"] == nil {
-            record["mono_ns"] = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+        let capturedDate = Date()
+        let capturedMonoNs = (fields["mono_ns"] as? UInt64) ?? clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+        let effectiveTurn = turnOverride ?? currentTurn
+        let emitOnIOQueue: (TelemetryLogger) -> Void = { logger in
+            var record = fields
+            let sessionElapsedMs: Double = capturedMonoNs >= logger.sessionStartMonoNs
+                ? Foundation.round((Double(capturedMonoNs - logger.sessionStartMonoNs) / 1_000_000.0) * 10.0) / 10.0
+                : 0.0
+            let nextSeq = logger.seq + 1
+            record["ts"] = logger.isoFormatter.string(from: capturedDate)
+            record["mono_ns"] = capturedMonoNs
+            record["seq"] = nextSeq
+            if record["elapsed_ms"] == nil {
+                record["elapsed_ms"] = sessionElapsedMs
+            } else if record["session_elapsed_ms"] == nil {
+                record["session_elapsed_ms"] = sessionElapsedMs
+            }
+            record["sid"] = logger.sid
+            record["turn"] = effectiveTurn
+            record["name"] = name
+            guard JSONSerialization.isValidJSONObject(record),
+                  let data = try? JSONSerialization.data(withJSONObject: record) else { return }
+            logger.seq = nextSeq
+            var line = data
+            line.append(0x0A)
+            logger.fileHandle?.write(line)
         }
-        record["sid"] = sid
-        record["turn"] = currentTurn
-        record["name"] = name
-        guard JSONSerialization.isValidJSONObject(record),
-              let data = try? JSONSerialization.data(withJSONObject: record) else { return }
-        var line = data
-        line.append(0x0A)
-        if Self.isRunningUnderXCTest {
-            ioQueue.sync {
-                self.fileHandle?.write(line)
+        if useAsyncIO {
+            ioQueue.async { [weak self] in
+                guard let self else { return }
+                emitOnIOQueue(self)
             }
         } else {
-            ioQueue.async { [weak self] in
-                self?.fileHandle?.write(line)
+            ioQueue.sync {
+                emitOnIOQueue(self)
             }
         }
     }

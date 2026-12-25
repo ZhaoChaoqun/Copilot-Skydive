@@ -509,6 +509,11 @@ extension DesktopSession {
         public let caption: String?
         public let pruneMarker: String?
         public let screenChanged: Bool
+        public let screenshotName: String?
+        public let pictureWidth: Int?
+        public let pictureHeight: Int?
+        public let encodedWidth: Int?
+        public let encodedHeight: Int?
 
         public init(
             stepIndex: Int,
@@ -517,7 +522,12 @@ extension DesktopSession {
             jpegData: Data,
             caption: String? = nil,
             pruneMarker: String? = nil,
-            screenChanged: Bool
+            screenChanged: Bool,
+            screenshotName: String? = nil,
+            pictureWidth: Int? = nil,
+            pictureHeight: Int? = nil,
+            encodedWidth: Int? = nil,
+            encodedHeight: Int? = nil
         ) {
             self.stepIndex = stepIndex
             self.rawLine = rawLine
@@ -526,6 +536,11 @@ extension DesktopSession {
             self.caption = caption
             self.pruneMarker = pruneMarker
             self.screenChanged = screenChanged
+            self.screenshotName = screenshotName
+            self.pictureWidth = pictureWidth
+            self.pictureHeight = pictureHeight
+            self.encodedWidth = encodedWidth
+            self.encodedHeight = encodedHeight
         }
     }
 
@@ -1350,7 +1365,8 @@ extension DesktopSession {
         let postScreenshotName = telemetry.saveScreenshot(
             outboundJPEG,
             step: stepCount,
-            action: cmd.kind.rawValue
+            action: cmd.kind.rawValue,
+            round: activeTurnRound > 0 ? activeTurnRound : nil
         )?.lastPathComponent
         replyState.batchScreenshots.append(
             BatchScreenshot(
@@ -1358,7 +1374,12 @@ extension DesktopSession {
                 rawLine: rawLine,
                 commandKind: cmd.kind,
                 jpegData: outboundJPEG,
-                screenChanged: changed
+                screenChanged: changed,
+                screenshotName: postScreenshotName,
+                pictureWidth: postFrame.geometry.imageWidth,
+                pictureHeight: postFrame.geometry.imageHeight,
+                encodedWidth: postFrame.cgImage.width,
+                encodedHeight: postFrame.cgImage.height
             )
         )
         return (changed, postScreenshotName)

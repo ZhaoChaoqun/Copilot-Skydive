@@ -354,10 +354,17 @@ public struct ActiveTurnBargeInGuard: Sendable, Equatable {
 public struct UnactedVoiceFragment: Equatable, Sendable {
     public let text: String
     public let capturedAt: CFAbsoluteTime
+    public let telemetryUtteranceID: String?
 
-    public init(text: String, capturedAt: CFAbsoluteTime) {
+    public init(
+        text: String,
+        capturedAt: CFAbsoluteTime,
+        telemetryUtteranceID: String? = nil
+    ) {
         self.text = text
         self.capturedAt = capturedAt
+        let trimmedUID = telemetryUtteranceID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.telemetryUtteranceID = (trimmedUID?.isEmpty == false) ? trimmedUID : nil
     }
 }
 
@@ -380,6 +387,17 @@ public struct UnactedVoiceFragmentBuffer: Equatable, Sendable {
     public var isEmpty: Bool { entries.isEmpty }
     public var count: Int { entries.count }
 
+    /// Distinct non-empty `telemetryUtteranceID` values from the currently retained fragments in order.
+    public var retainedUtteranceIDs: [String] {
+        var result: [String] = []
+        for entry in entries {
+            if let uid = entry.telemetryUtteranceID, !uid.isEmpty, !result.contains(uid) {
+                result.append(uid)
+            }
+        }
+        return result
+    }
+
     public mutating func pruneExpired(now: CFAbsoluteTime) {
         entries.removeAll { entry in
             (now - entry.capturedAt) > maxWindowSeconds
@@ -389,14 +407,19 @@ public struct UnactedVoiceFragmentBuffer: Equatable, Sendable {
     public mutating func record(
         fragment rawText: String,
         at timestamp: CFAbsoluteTime,
-        now: CFAbsoluteTime
+        now: CFAbsoluteTime,
+        telemetryUtteranceID: String? = nil
     ) {
         pruneExpired(now: now)
         let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         guard !ActiveTurnBargeInGuard.isExplicitCancelOrStopUtterance(trimmed) else { return }
         guard (now - timestamp) <= maxWindowSeconds else { return }
-        entries.append(UnactedVoiceFragment(text: trimmed, capturedAt: timestamp))
+        entries.append(UnactedVoiceFragment(
+            text: trimmed,
+            capturedAt: timestamp,
+            telemetryUtteranceID: telemetryUtteranceID
+        ))
         if entries.count > maxFragments {
             entries.removeFirst(entries.count - maxFragments)
         }
@@ -421,9 +444,13 @@ public struct UnactedVoiceFragmentBuffer: Equatable, Sendable {
         return (prompt, entries.count, 0)
     }
 
-    public mutating func popLatest(now: CFAbsoluteTime) -> String? {
+    public mutating func popLatestFragment(now: CFAbsoluteTime) -> UnactedVoiceFragment? {
         pruneExpired(now: now)
-        return entries.popLast()?.text
+        return entries.popLast()
+    }
+
+    public mutating func popLatest(now: CFAbsoluteTime) -> String? {
+        popLatestFragment(now: now)?.text
     }
 
     public mutating func clear() {

@@ -1129,6 +1129,25 @@ class TestL1Auditor(unittest.TestCase):
         self.assertEqual(rep_dedup.metrics.get("ttft_sample_count"), 1)
         self.assertEqual(rep_dedup.metrics.get("ttft_p50_ms"), 600.0)
 
+        # 3) L1-08: protocol.ab_timing with distinct call_id distinguishes continuation rounds
+        #    while still deduplicating protocol.ab_timing + assistant.first_token within the same call_id.
+        multi_round = self._make_clean_bundle()
+        multi_round["events"] = [
+            {"name": "transcription.connected", "vad": "silero_vad+smart_turn", "model": "azure-streaming-asr", "mono_ns": 100},
+            {"name": "turn.start", "turn": 1, "source": "voice", "mono_ns": 1_000_000_000},
+            {"name": "turn.ttf_acknowledge", "turn": 1, "ms_since_speech_stop": 140.0, "mono_ns": 1_140_000_000},
+            {"name": "protocol.ab_timing", "turn": 1, "round": 1, "call_id": "t001-r01", "stage": "first_token", "first_token_ms": 500.0, "mono_ns": 1_500_000_000},
+            {"name": "assistant.first_token", "turn": 1, "round": 1, "call_id": "t001-r01", "preview": "ok", "mono_ns": 1_510_000_000},
+            {"name": "protocol.ab_timing", "turn": 1, "round": 2, "call_id": "t001-r02", "stage": "first_token", "first_token_ms": 700.0, "mono_ns": 2_200_000_000},
+            {"name": "assistant.first_token", "turn": 1, "round": 2, "call_id": "t001-r02", "preview": "done", "mono_ns": 2_210_000_000},
+            {"name": "tool.call", "turn": 1, "round": 2, "call_id": "t001-r02", "tool": "ink", "ok": True, "mono_ns": 2_300_000_000},
+            {"name": "turn.end", "turn": 1, "status": "completed", "interrupted": False, "mono_ns": 2_400_000_000},
+        ]
+        rep_multi = L1Auditor().audit_bundle(**multi_round)
+        self.assertEqual(rep_multi.verdict, "PASS", rep_multi.to_dict())
+        self.assertEqual(rep_multi.metrics.get("ttft_sample_count"), 2)
+        self.assertEqual(rep_multi.metrics.get("ttft_p50_ms"), 600.0)
+
 
 if __name__ == "__main__":
     unittest.main()
