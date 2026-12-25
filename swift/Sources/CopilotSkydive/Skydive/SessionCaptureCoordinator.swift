@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 import CoreGraphics
 import Foundation
 import ImageIO
@@ -37,6 +38,12 @@ extension DesktopSession {
     public struct SpotlightWindowSnapshot: Equatable, Sendable {
         public let legacySpotlightWindowIDs: Set<Int>
         public let campoOverlayWindowIDs: Set<Int>
+        /// Only populated for query reuse. A visible Campo window alone could be Siri.
+        internal enum QueryFocus: Equatable, Sendable {
+            case window(Int)
+            case injected
+        }
+        internal var queryFocus: QueryFocus?
 
         public var isVisible: Bool {
             !legacySpotlightWindowIDs.isEmpty || !campoOverlayWindowIDs.isEmpty
@@ -60,7 +67,7 @@ extension DesktopSession {
     public nonisolated static let spotlightVerificationPollIntervalNs: UInt64 = 25_000_000
     public nonisolated static let spotlightCampoCenterTolerancePt: CGFloat = 120.0
     public nonisolated static let spotlightVerificationFailureDiagnostic =
-        "Spotlight overlay did not appear; aborted trailing text/key commands to avoid typing into the foreground app."
+        "Spotlight focus could not be verified; aborted trailing text/key commands to avoid typing into the foreground app."
 
     /// Thread-safe display frames in CoreGraphics coordinates (whose X / `midX` matches both
     /// `kCGWindowBounds` and `NSScreen.screens.map(\.frame)`).
@@ -179,7 +186,8 @@ extension DesktopSession {
     /// Snapshots all currently visible Spotlight search overlay window IDs from the live WindowServer.
     /// Returns `nil` when `CGWindowListCopyWindowInfo` fails transiently (distinct from an empty snapshot).
     public nonisolated static func visibleSpotlightWindowSnapshotLive(
-        screenFrames: [CGRect]? = nil
+        screenFrames: [CGRect]? = nil,
+        identifyFocusedQuery: Bool = false
     ) -> SpotlightWindowSnapshot? {
         let spotlightPIDs = Set(
             NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.Spotlight")
@@ -196,6 +204,7 @@ extension DesktopSession {
         let resolvedFrames = screenFrames ?? Self.currentDisplayFramesForSpotlight()
         var legacyIDs: Set<Int> = []
         var campoIDs: Set<Int> = []
+        var focusedQueryWindowID: Int?
         for entry in windowList {
             guard let match = spotlightWindowMatch(
                 entry,
@@ -211,11 +220,41 @@ extension DesktopSession {
             case .campoSearchBar:
                 campoIDs.insert(match.windowID)
             }
+            if identifyFocusedQuery, match.windowID > 0,
+               let pid = (entry[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+               spotlightPIDs.contains(pid) || campoPIDs.contains(pid),
+               let rawBounds = entry[kCGWindowBounds as String] as? [String: Any],
+               let bounds = CGRect(dictionaryRepresentation: rawBounds as CFDictionary),
+               isFocusedSpotlightQuery(ownerPID: pid, bounds: bounds, source: match.source) {
+                focusedQueryWindowID = match.windowID
+            }
         }
-        return SpotlightWindowSnapshot(
+        var snapshot = SpotlightWindowSnapshot(
             legacySpotlightWindowIDs: legacyIDs,
             campoOverlayWindowIDs: campoIDs
         )
+        snapshot.queryFocus = focusedQueryWindowID.map(SpotlightWindowSnapshot.QueryFocus.window)
+        return snapshot
+    }
+
+    // Spotlight is a nonactivating overlay: the frontmost app can still be the underlying editor.
+    // Before selecting/deleting text, require the system-wide focused field inside this exact overlay.
+    private nonisolated static func isFocusedSpotlightQuery(
+        ownerPID: pid_t, bounds: CGRect, source: SpotlightWindowSource
+    ) -> Bool {
+        var raw: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(
+            AXUIElementCreateSystemWide(), kAXFocusedUIElementAttribute as CFString, &raw
+        ) == .success, let raw, CFGetTypeID(raw) == AXUIElementGetTypeID() else { return false }
+        let field = LiveAXUIElement(raw as! AXUIElement)
+        var pid: pid_t = 0
+        guard AXUIElementGetPid(field.element, &pid) == .success, pid == ownerPID else { return false }
+        AXUIElementSetMessagingTimeout(field.element, 0.05)
+        guard let frame = field.frame, !frame.isEmpty,
+              bounds.contains(CGPoint(x: frame.midX, y: frame.midY)) else { return false }
+        let role = field.role
+        return role == "AXSearchField" || field.subrole == "AXSearchField"
+            || (source == .legacySpotlight && role == "AXTextField")
     }
 
     /// Queries the live macOS WindowServer for an on-screen Spotlight search overlay window.
@@ -254,10 +293,58 @@ extension DesktopSession {
             && executeCommandOverrideForTesting == nil
     }
 
+    /// An observation only. Do not use a visible window as authorization to edit a query.
+    internal func isSpotlightVisibleForRecheck() -> Bool {
+        guard shouldVerifySpotlightFocus() else { return false }
+        if let check = env.isSpotlightVisible { return check() }
+        if let provider = spotlightWindowSnapshotProvider { return provider()?.isVisible == true }
+        return Self.isSpotlightOverlayVisibleLive()
+    }
+
+    internal func spotlightPreflight() -> SpotlightWindowSnapshot? {
+        if let check = env.isSpotlightVisible {
+            var snapshot = SpotlightWindowSnapshot()
+            if check() { snapshot.queryFocus = .injected }
+            return snapshot
+        }
+        var snapshot: SpotlightWindowSnapshot?
+        if let provider = spotlightWindowSnapshotProvider {
+            snapshot = provider()
+            // The legacy mock supplies dedicated Spotlight IDs, not a shared Siri process.
+            // Live snapshots always require AX confirmation, including on legacy macOS.
+            if let observed = snapshot, observed.queryFocus == nil,
+               observed.legacySpotlightWindowIDs.count == 1, let id = observed.legacySpotlightWindowIDs.first {
+                snapshot?.queryFocus = .window(id)
+            }
+        } else {
+            snapshot = Self.visibleSpotlightWindowSnapshotLive(identifyFocusedQuery: true)
+        }
+        return snapshot
+    }
+
+    internal func checkSpotlightReuse(
+        _ command: SkydiveAppEvent.Command, focus: SpotlightWindowSnapshot.QueryFocus
+    ) throws {
+        // Preserve the original hotkey's guards even though the actual commands will be presses.
+        guard commandExecutor.settings.symbolicHotkeysEnabled else { throw DesktopControlError.symbolicHotkeysDisabled }
+        try DesktopInput.InputGuard.ensureNoHeldInputsForHotkey(state: commandExecutor.state)
+        if let reason = commandExecutor.delegates.checkSafetyPolicy?(command, nil) {
+            throw DesktopControlError.safetyBlocked(reason)
+        }
+        guard spotlightPreflight()?.queryFocus == focus else {
+            throw DesktopControlError.safetyBlocked("Spotlight lost query focus; stopped before modifying text.")
+        }
+    }
+
     internal func verifySpotlightOverlayVisible(
         epoch: UInt64,
         preHotkeySnapshot: SpotlightWindowSnapshot? = nil
     ) async -> Bool {
+        if let focus = preHotkeySnapshot?.queryFocus {
+            // No toggle occurred. A different/new window is not evidence of continued focus.
+            return spotlightPreflight()?.queryFocus == focus
+        }
+        if preHotkeySnapshot?.isVisible == true { return false }
         let pollIntervalNs = Self.spotlightVerificationPollIntervalNs
         let maxIntervals = max(1, Int(Self.spotlightVerificationTimeoutNs / pollIntervalNs))
 
@@ -339,8 +426,11 @@ extension DesktopSession {
                 preHotkeySnapshot: preSnapshot
             )
             guard !Task.isCancelled, epoch == turnEpoch else { return false }
-            replyState.awaitingSpotlightVerification = false
-            replyState.preHotkeySpotlightSnapshot = nil
+            // A reused query must still own the keyboard when submitting the text.
+            if !spotlightVisible || cmd.kind != .text || preSnapshot?.queryFocus == nil {
+                replyState.awaitingSpotlightVerification = false
+                replyState.preHotkeySpotlightSnapshot = nil
+            }
             if !spotlightVisible {
                 let skippedCount = pendingCommands.count + 1
                 replyState.abortedBatchOnError = true
@@ -356,7 +446,7 @@ extension DesktopSession {
                 return false
             }
         } else if replyState.awaitingSpotlightVerification,
-                  [.click, .confirm, .stop, .hangup].contains(cmd.kind)
+                  [.click, .confirm, .hangup].contains(cmd.kind)
                     || (cmd.kind == .hotkey && cmd.hotkeyName.flatMap(SymbolicHotKey.parse) != .spotlight) {
             replyState.awaitingSpotlightVerification = false
             replyState.preHotkeySpotlightSnapshot = nil

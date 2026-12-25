@@ -229,24 +229,13 @@ public enum SkydiveSystemPrompt {
             Default save folder: \(config.defaultSaveFolder)
 
             \(formatGuidance)
-            - At normal speed, when switching apps or tabs, prefer ending the same batch with `sleep 800` so the new view can settle before the next screenshot.
+            - Ending a batch does not complete the task. After navigation, app switches or searches, omit `stop` until you see the result. At normal speed prefer ending that batch with `sleep 800`. NEVER pair trailing `sleep` with `stop`: waiting does not verify success.
+            - Opening an intermediate app or selecting a target is not the requested outcome. Check the fresh screenshot against the original goal. If a search has no suitable local match, try another appropriate route (e.g. a web browser).
+            - In Spotlight, one `press esc` clears a non-empty query; a second closes Spotlight. To retype, use `hotkey spotlight` (opens or clears), then `text`.
             """,
 
             """
             ## Examples
-            Launch Notes (narration on its own line, continue — no `stop`):
-            Opening Notes.
-            hotkey spotlight
-            sleep 250
-            text Notes
-            press enter
-
-            Click search (640,90) (continue — no `stop`):
-            move 640,90
-            click
-            text quarterly report
-            press enter
-
             Continue keys (no `sleep`, no `stop`):
             press left
             press down
@@ -274,6 +263,25 @@ public enum SkydiveSystemPrompt {
             clear
             ink text1 white \(defaultText1SizePx * 2) 400,130:Bigger!
             stop
+
+            Launch a known app (continue — no `stop`):
+            Opening the app.
+            hotkey spotlight
+            sleep 250
+            text AppName
+            press enter
+            sleep 800
+
+            Open a row before acting (continue — no `stop`):
+            move 640,90
+            click
+            sleep 800
+
+            Search for an uncertain match (inspect results before Enter, no `stop`):
+            hotkey spotlight
+            sleep 250
+            text SearchTerm
+            sleep 800
             """,
 
             """

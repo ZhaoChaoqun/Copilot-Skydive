@@ -434,6 +434,27 @@ final class Protocol32AndSystemPromptTests: XCTestCase {
         }
     }
 
+    func testTier1TransitionsEndTheBatchWithoutEndingTheTask() throws {
+        for format in [SkydiveSystemPrompt.CommandFormat.reply, .appAction] {
+            let prompt = SkydiveSystemPrompt.buildSessionPrompt(config: .init(commandFormat: format))
+            XCTAssertTrue(prompt.contains("NEVER pair trailing `sleep` with `stop`"))
+            XCTAssertTrue(prompt.contains("try another appropriate route"))
+            XCTAssertTrue(prompt.contains("one `press esc` clears a non-empty query; a second closes Spotlight"))
+
+            let start = try XCTUnwrap(prompt.range(of: "## Examples\n"))
+            let end = try XCTUnwrap(prompt.range(of: "\n\n## Cursor motion"))
+            let examples = String(prompt[start.upperBound..<end.lowerBound]).components(separatedBy: "\n\n")
+            for transition in ["press enter", "click", "text SearchTerm"] {
+                XCTAssertTrue(
+                    examples.contains { $0.hasSuffix("\n\(transition)\nsleep 800") },
+                    "Missing open-ended \(transition) example for \(format.rawValue)"
+                )
+            }
+            XCTAssertFalse(examples.contains { $0.contains("\nsleep 800\nstop") })
+            XCTAssertTrue(examples.contains { $0.hasSuffix("\npress up\nstop") })
+        }
+    }
+
     // MARK: - 5. Tier 2 `SkydiveSystemPrompt.buildTurnHeader`
 
     func testTier2TurnHeaderFormattingAllFieldsAndEmptyHeldState() {

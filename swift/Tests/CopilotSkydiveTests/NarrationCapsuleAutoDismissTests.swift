@@ -824,8 +824,8 @@ final class NarrationCapsuleAutoDismissTests: XCTestCase {
         XCTAssertTrue(prompt.contains("own separate line followed by a newline"))
         XCTAssertTrue(prompt.contains("NEVER place a command on the same line as narration"))
         XCTAssertTrue(
-            prompt.contains("Opening Notes.\nhotkey spotlight\nsleep 250\ntext Notes\npress enter"),
-            "Expected app-agnostic 2-line narration+command example in ## Examples"
+            prompt.contains("Opening the app.\nhotkey spotlight\nsleep 250\ntext AppName\npress enter\nsleep 800"),
+            "Expected separate narration and launch commands in ## Examples"
         )
 
         let disallowedAppNames = ["Teams", "Slack", "Outlook", "WeChat", "Messages", "WhatsApp"]

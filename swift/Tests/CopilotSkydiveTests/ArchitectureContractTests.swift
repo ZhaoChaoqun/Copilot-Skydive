@@ -497,7 +497,7 @@ final class ArchitectureContractTests: XCTestCase {
             width: Double(replyConfig.pictureWidth),
             height: Double(replyConfig.pictureHeight)
         )
-        let knownNarrationLines: Set<String> = ["Opening Notes."]
+        let knownNarrationLines: Set<String> = ["Opening the app."]
         var parsedCommandKinds: [SkydiveAppEvent.Command.Kind] = []
         var parsedNarrationCount = 0
 
@@ -505,7 +505,7 @@ final class ArchitectureContractTests: XCTestCase {
             let line = rawLine.trimmingCharacters(in: .whitespaces)
             guard !line.isEmpty else { continue }
             if line.hasSuffix(":") {
-                // Example caption heading (e.g. "Click search (640,90) (continue — no `stop`):").
+                // Example caption heading (e.g. "Launch a known app (continue — no `stop`):").
                 continue
             }
             var parser = DesktopCommandSyntax.ReplyStreamParser(pictureBounds: pictureBounds)
