@@ -116,16 +116,17 @@ public final class DesktopSession {
     public nonisolated static let defaultMaxToolSteps: Int = 40
     public nonisolated static let maxBatchScreenshots: Int = 5
 
+    private nonisolated static let visualActionCommands: Set<SkydiveAppEvent.Command.Kind> = [
+        .box, .rect, .fill, .line, .circle, .arc, .polyline, .platter, .label, .annotationsClear,
+        .canvas, .ink
+    ]
+
     /// Pure desktop overlay / local metadata commands that do not mutate external macOS apps
     /// and therefore do not force a follow-up screenshot continuation turn on their own.
-    public nonisolated static let overlayAndLocalOnlyCommands: Set<SkydiveAppEvent.Command.Kind> = [
-        .angle,
-        .box, .rect, .fill, .line, .circle, .arc, .polyline, .platter, .label, .annotationsClear,
-        .canvas, .ink,
-        .confirmCancel,
-        .stop, .hangup,
+    public nonisolated static let overlayAndLocalOnlyCommands = visualActionCommands.union([
+        .angle, .confirmCancel, .stop, .hangup,
         .taskActivate, .taskDismiss, .taskFinish
-    ]
+    ])
 
     /// Commands that mutate or observe external desktop state and therefore require a fresh post-action screenshot & Tier 2 feedback turn.
     public nonisolated static let observationRequiringCommands: Set<SkydiveAppEvent.Command.Kind> =
@@ -185,6 +186,38 @@ public final class DesktopSession {
             return "release"
         default:
             return command.kind.rawValue
+        }
+    }
+
+    /// Tracks successful mutations across response batches, not previews or queued commands.
+    private struct VisualProgress {
+        private(set) var count = 0
+        private var recent: [String] = []
+
+        mutating func record(_ command: SkydiveAppEvent.Command) {
+            var description = command.kind.rawValue
+            if let ink = command.ink {
+                description += " \(ink.tool.rawValue) \(ink.gesture.rawValue)"
+                if let point = ink.points.last, point.isAbsolute {
+                    description += String(format: " at %.0f,%.0f", point.x, point.y)
+                }
+            } else if let operation = command.canvasOperation {
+                description += " \(operation.rawValue)"
+            }
+            if let canvas = command.placement?.canvasID {
+                description += " on \(canvas.prefix(32))"
+            }
+            if let id = command.placement?.id {
+                description += " id \(id.prefix(32))"
+            }
+            count += 1
+            if recent.count == 5 { recent.removeFirst() }
+            recent.append(description)
+        }
+
+        var summary: String {
+            "Visual commands applied: \(count) (latest: \(recent.joined(separator: ", "))). "
+                + "Continue from the existing drawing. Do not replay completed steps."
         }
     }
 
@@ -274,6 +307,10 @@ public final class DesktopSession {
     internal private(set) var lastExternalActionAt: CFAbsoluteTime = 0
     private var activeTurnExecutedExternalAction = false
     private var activeTurnExternalActionDescriptions: [String] = []
+    // A visual edit survives a response rollback but does not invalidate the external app snapshot.
+    private var activeTurnVisualProgress = VisualProgress()
+    private var pendingVisualSummary: String?
+    private static let drawingPausedHint = "Drawing paused. Ink is preserved. Restart tools with absolute coordinates."
     internal private(set) var lastInterruptedActionSummary: String?
     private var currentTurnInputSource: String?
     internal private(set) var unactedVoiceBuffer = UnactedVoiceFragmentBuffer()
@@ -387,6 +424,7 @@ public final class DesktopSession {
         var peekedIncludedDisplayRecovery: Bool
         var peekedMemoryNoticeCount: Int
         var peekedInterruptedActionSummary: String?
+        var peekedVisualSummary: String?
         var launchState: LaunchState
     }
 
@@ -1750,7 +1788,7 @@ public final class DesktopSession {
         replyState.dismissedStreamingText1 = false
         replyState.streamedPartialProse = nil
         cancelAllStreamingInkTexts()
-        inkLayer.cancelActiveTools()
+        finishVisualActions(interrupted: true)
         resetTurnLatencyMilestones()
         clearPendingVoiceTranscriptionHUD(cancelAwaitingFinal: !wasActive)
         _ = commandExecutor.releaseAllHeldInputs()
@@ -1804,6 +1842,7 @@ public final class DesktopSession {
             hasActiveTurn
             && currentTurnInputSource == "voice"
             && !activeTurnExecutedExternalAction
+            && activeTurnVisualProgress.count == 0
             && replyState.patchSummaries.isEmpty
             && !activeTurnAppliedLongTermMemoryPatch
             && !activeTurnAppliedAnyVFSPatch
@@ -1991,6 +2030,7 @@ public final class DesktopSession {
         activeTurnExecutedExternalAction = false
         activeTurnExternalActionDescriptions.removeAll()
         lastInterruptedActionSummary = nil
+        pendingVisualSummary = nil
         currentTurnInputSource = nil
         clearDeferredPreemptedVoiceState(clearBuffer: true)
         activeTurnRawVoicePrompt = nil
@@ -2086,6 +2126,22 @@ public final class DesktopSession {
         invalidatePrewarmedFrames()
     }
 
+    private func cancelActiveInkIfNeeded() {
+        guard inkLayer.cancelActiveTools() else { return }
+        syncInkLayerToAppState()
+        pendingVisualSummary = Self.drawingPausedHint
+    }
+
+    /// Close gestures before the next generation dispatches, without invalidating the app snapshot.
+    private func finishVisualActions(interrupted: Bool) {
+        cancelActiveInkIfNeeded()
+        if interrupted && activeTurnVisualProgress.count > 0 {
+            pendingVisualSummary = [activeTurnVisualProgress.summary, pendingVisualSummary]
+                .compactMap { $0 }.joined(separator: " ")
+        }
+        activeTurnVisualProgress = VisualProgress()
+    }
+
     @discardableResult
     private func handleInterruptedExternalActionsIfNeeded() -> Bool {
         guard activeTurnExecutedExternalAction else {
@@ -2144,6 +2200,7 @@ public final class DesktopSession {
         replyState.dismissedStreamingText1 = false
         replyState.streamedPartialProse = nil
         cancelAllStreamingInkTexts()
+        finishVisualActions(interrupted: true)
         _ = commandExecutor.releaseAllHeldInputs()
         dismissAgentCursor(physicalTakeover: PhysicalInputMonitor.shared.isInterrupted())
         if let oldPromotedID = activePromotedSpeculativeID {
@@ -2634,6 +2691,7 @@ public final class DesktopSession {
         pendingSpeculativeTurn?.peekedIncludedDisplayRecovery = peekedDisplay.includedRecovery
         pendingSpeculativeTurn?.peekedMemoryNoticeCount = peekedMemory.count
         pendingSpeculativeTurn?.peekedInterruptedActionSummary = peekedInterrupted
+        pendingSpeculativeTurn?.peekedVisualSummary = pendingVisualSummary
 
         let handleID = await realtime.startSpeculativeResponse(
             combinedUserMessage,
@@ -2952,6 +3010,9 @@ public final class DesktopSession {
         )
         consumePeekedMemoryUpdateNotices(count: resolved.peekedMemoryNoticeCount)
         consumePeekedInterruptedActionSummary(matching: resolved.peekedInterruptedActionSummary)
+        if pendingVisualSummary == resolved.peekedVisualSummary {
+            pendingVisualSummary = nil
+        }
 
         let promotedUID = utteranceID ?? resolved.telemetryUtteranceID
         let promotedUIDs = promotedUID.map { [$0] } ?? []
@@ -4021,8 +4082,13 @@ public final class DesktopSession {
 
     private func drainPendingCommands(epoch: UInt64, runnerID: UInt64) async {
         defer {
-            replyState.executingCommandKind = nil
-            if commandRunnerTaskID == runnerID {
+            if commandRunnerTaskID == runnerID, epoch == turnEpoch {
+                // An aborted batch may be retried within this turn. A normal continuation
+                // (including a truncated response) must keep its open gesture instead.
+                if replyState.abortedBatchOnError {
+                    cancelActiveInkIfNeeded()
+                }
+                replyState.executingCommandKind = nil
                 commandRunnerTask = nil
             }
         }
@@ -4134,6 +4200,10 @@ public final class DesktopSession {
                     completed = try await executeSingleCommand(cmd, streamingInkTextID: streamingInkTextID)
                 }
                 guard !Task.isCancelled, epoch == turnEpoch else { return }
+                if Self.visualActionCommands.contains(cmd.kind) {
+                    activeTurnVisualProgress.record(cmd)
+                    unactedVoiceBuffer.clear()
+                }
                 if cmd.kind == .ink {
                     syncInkLayerToAppState()
                 } else if cmd.kind == .canvas {
@@ -4496,6 +4566,11 @@ public final class DesktopSession {
 
         if let executeOverride = executeCommandOverrideForTesting {
             return try await executeOverride(effectiveCommand)
+        }
+        if Self.visualActionCommands.contains(effectiveCommand.kind) {
+            // No executor hop between the final cancellation check, mutation and progress accounting.
+            try Task.checkCancellation()
+            return try await commandExecutor.execute(effectiveCommand, isolation: MainActor.shared)
         }
         return try await commandExecutor.execute(effectiveCommand)
     }
@@ -4963,7 +5038,7 @@ public final class DesktopSession {
         replyState.dismissedStreamingText1 = false
         replyState.streamedPartialProse = nil
         cancelAllStreamingInkTexts()
-        inkLayer.cancelActiveTools()
+        finishVisualActions(interrupted: false)
         resetTurnLatencyMilestones()
         state.isStreamingAnswer = false
         state.transcriptFeedback.clear()
@@ -5108,7 +5183,7 @@ public final class DesktopSession {
         replyState.dismissedStreamingText1 = false
         replyState.streamedPartialProse = nil
         cancelAllStreamingInkTexts()
-        inkLayer.cancelActiveTools()
+        finishVisualActions(interrupted: true)
         resetTurnLatencyMilestones()
         if !wasActive && pendingAnonymousCancelledFinalCount > 0 && !voiceUtteranceActive && !awaitingVoiceUtteranceFinal {
             pendingAnonymousCancelledFinalCount -= 1
@@ -5237,6 +5312,10 @@ public final class DesktopSession {
         )
 
         var header = SkydiveSystemPrompt.buildTurnHeader(turnState)
+        if let summary = pendingVisualSummary {
+            header += "\nInterrupted drawing: \(summary)"
+            if consumePendingNotices { pendingVisualSummary = nil }
+        }
         if !errorDiagnostics.isEmpty {
             header += "\nCommand errors:\n" + errorDiagnostics.map { "- \($0)" }.joined(separator: "\n")
         }

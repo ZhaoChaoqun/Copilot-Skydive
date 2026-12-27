@@ -674,19 +674,30 @@ public final class InkLayer: @unchecked Sendable {
 
     /// Cancels any dangling unclosed interactive ink tool gesture (`pen`/`bg`/`eraser`/`selection` down)
     /// across all displays without disturbing already-committed strokes, texts, or background settings.
-    public func cancelActiveTools() {
+    /// Returns whether a gesture was interrupted, including one on a non-current display.
+    @discardableResult
+    public func cancelActiveTools() -> Bool {
         lock.withLock {
+            var cancelled = false
             for displayID in Array(statesByDisplay.keys) {
                 guard var state = statesByDisplay[displayID] else { continue }
                 guard state.activeTool != nil || state.activeStroke != nil || state.selectionStartPoint != nil else {
                     continue
+                }
+                // Seal only the path already received. Never invent an endpoint from
+                // the cursor or from the next turn, and discard a lone pen-down.
+                if let stroke = state.activeStroke, let first = stroke.points.first,
+                   stroke.points.dropFirst().contains(where: { $0 != first }) {
+                    state.strokes.append(stroke)
                 }
                 state.activeTool = nil
                 state.activeStroke = nil
                 state.selectionStartPoint = nil
                 state.platterCursor.activeTool = nil
                 statesByDisplay[displayID] = state
+                cancelled = true
             }
+            return cancelled
         }
     }
 
@@ -784,11 +795,12 @@ public final class InkLayer: @unchecked Sendable {
             guard cmd.points.isEmpty else {
                 throw DesktopControlError.bgUpTakesNoArguments
             }
-            if state.activeTool == .bg, let stroke = state.activeStroke {
-                state.strokes.append(stroke)
-                state.activeStroke = nil
-                state.activeTool = nil
+            guard state.activeTool == .bg, let stroke = state.activeStroke else {
+                throw DesktopControlError.inactiveInkTool(requested: cmd.tool, active: state.activeTool)
             }
+            state.strokes.append(stroke)
+            state.activeStroke = nil
+            state.activeTool = nil
             state.platterCursor.activeTool = nil
             return "Ink bg lifted."
         default:
@@ -1100,7 +1112,7 @@ public final class InkLayer: @unchecked Sendable {
 
         case .up, .lift:
             guard state.activeTool == cmd.tool, var stroke = state.activeStroke else {
-                throw DesktopControlError.invalidUpSyntax
+                throw DesktopControlError.inactiveInkTool(requested: cmd.tool, active: state.activeTool)
             }
             if !cmd.points.isEmpty {
                 let cgPoints = try resolvePoints(cmd.points, startingFrom: stroke.points.last ?? state.platterCursor.position)
@@ -1168,7 +1180,9 @@ public final class InkLayer: @unchecked Sendable {
             return "Eraser moved to (\(Int(last.x)),\(Int(last.y))), removed \(erased) stroke(s)."
 
         case .up, .lift:
-            guard state.activeTool == .eraser else { throw DesktopControlError.invalidUpSyntax }
+            guard state.activeTool == .eraser else {
+                throw DesktopControlError.inactiveInkTool(requested: cmd.tool, active: state.activeTool)
+            }
             var erased = 0
             if !cmd.points.isEmpty {
                 let cgPoints = try resolvePoints(cmd.points, startingFrom: state.platterCursor.position)
@@ -1227,7 +1241,7 @@ public final class InkLayer: @unchecked Sendable {
 
         case .up, .lift:
             guard state.activeTool == .selection, let start = state.selectionStartPoint else {
-                throw DesktopControlError.invalidUpSyntax
+                throw DesktopControlError.inactiveInkTool(requested: cmd.tool, active: state.activeTool)
             }
             let end: CGPoint
             if !cmd.points.isEmpty {
