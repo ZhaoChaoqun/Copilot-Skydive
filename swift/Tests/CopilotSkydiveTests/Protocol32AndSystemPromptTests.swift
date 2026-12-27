@@ -416,6 +416,9 @@ final class Protocol32AndSystemPromptTests: XCTestCase {
             XCTAssertTrue(prompt.contains("Floating canvases and committed desktop drawings (including answers) are visible in screenshots"))
             XCTAssertTrue(prompt.contains("avoid duplicates"))
             XCTAssertTrue(prompt.contains("Never click your own decorations or labels"))
+            XCTAssertTrue(prompt.contains("Never click your Canvas title bar, close (×) button, or trash (clear) button"))
+            XCTAssertTrue(prompt.contains("Use `canvas close`, `canvas clear`, or `canvas move` instead"))
+            XCTAssertFalse(prompt.localizedCaseInsensitiveContains("Canvas is invisible in screenshots"))
         }
     }
 

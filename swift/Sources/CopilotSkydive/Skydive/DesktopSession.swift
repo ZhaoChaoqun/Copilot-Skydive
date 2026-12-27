@@ -4239,12 +4239,6 @@ public final class DesktopSession {
                     activeTurnVisualProgress.record(cmd)
                     unactedVoiceBuffer.clear()
                 }
-                if cmd.kind == .ink {
-                    syncInkLayerToAppState()
-                } else if cmd.kind == .canvas {
-                    syncCanvasWindowsToAppState()
-                    syncDrawingOverlayToAppState()
-                }
                 if isExternalOSAction {
                     emitTurnTTFActionIfNeeded(tool: cmd.kind.rawValue)
                     unactedVoiceBuffer.clear()

@@ -202,17 +202,18 @@ public final class DesktopCanvasPanelController {
     }
 
     public func show() {
-        isShown = true
         updateScreenGeometry()
         if state.activeExternalAppPID == nil {
             state.activeExternalAppPID = resolveCurrentExternalAppPID()
         }
+        isShown = true
         for panel in [inkOverlayPanel, effectsOverlayPanel] {
             applyOverlaySharingType(to: panel)
             orderOverlayPanelFront(panel)
         }
         syncGlassPlatterPanels()
         syncFloatingCanvasPanels()
+        syncCaptureWindows()
         inkCloseController.show()
         narrationCapsuleController.show()
     }
@@ -286,38 +287,15 @@ public final class DesktopCanvasPanelController {
     // MARK: - Reactive State Binding & Observers
 
     private func bindState() {
-        Publishers.MergeMany(
-            state.$glassPlatters.map { _ in () }.eraseToAnyPublisher(),
-            state.$activeExternalAppPID.map { _ in () }.eraseToAnyPublisher()
-        )
-        .sink { [weak self] in
-            Task { @MainActor [weak self] in
-                self?.syncGlassPlatterPanels()
-                self?.syncCaptureWindows()
-                self?.inkCloseController.syncMonitor()
-            }
-        }
-        .store(in: &cancellables)
-
-        Publishers.Merge(
-            state.$drawnShapes.map { _ in () }.eraseToAnyPublisher(),
-            state.$floatingLabels.map { _ in () }.eraseToAnyPublisher()
-        )
-        .sink { [weak self] in
-            // The projector can clear and repopulate the arrays in one turn. Read the final
-            // visible content, never the intermediate @Published willSet values.
-            Task { @MainActor [weak self] in
-                self?.syncCaptureWindows()
-                self?.inkCloseController.syncMonitor()
-            }
-        }
-        .store(in: &cancellables)
-
-        state.$floatingCanvases
-            .sink { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    self?.syncFloatingCanvasPanels()
+        state.overlayDidChange
+            .sink { [weak self] changes in
+                guard let self, self.isShown else { return }
+                if changes.contains(.platters) || changes.contains(.activeApp) {
+                    self.syncGlassPlatterPanels()
                 }
+                if changes.contains(.canvases) { self.syncFloatingCanvasPanels() }
+                self.syncCaptureWindows()
+                self.inkCloseController.syncMonitor()
             }
             .store(in: &cancellables)
 
@@ -342,6 +320,7 @@ public final class DesktopCanvasPanelController {
                     self.inkCloseController.hideImmediately()
                     self.updateAllFrames(animated: false)
                     self.syncGlassPlatterPanels()
+                    self.syncCaptureWindows()
                     self.inkCloseController.syncMonitor()
                 }
             }
@@ -366,7 +345,7 @@ public final class DesktopCanvasPanelController {
             let pid = app.processIdentifier
             let bundleID = app.bundleIdentifier
             let name = app.localizedName
-            Task { @MainActor [weak self] in
+            MainActor.assumeIsolated {
                 self?.handleExternalAppActivation(pid: pid, bundleID: bundleID, name: name)
             }
         }
@@ -550,14 +529,15 @@ public final class DesktopCanvasPanelController {
         }
     }
 
-    // MARK: - Standalone Floating Whiteboard Canvases (`canvas` / `canvas.list`)
-
     private func syncCaptureWindows() {
         guard isShown else { return }
-        // A board has its own visible surface even before the first stroke. Glass platter
-        // windows are only backings; their answer text is drawn in the desktop ink window.
+        // Boards and glass backings have their own surfaces. Their desktop labels and
+        // drawings share the ink window; highlights and click feedback never do.
         var numbers = Set<Int>()
         for (panel, _) in canvasPanels.values where panel.isVisible && panel.sharingType != .none {
+            numbers.insert(panel.windowNumber)
+        }
+        for panel in platterPanels.values where panel.isVisible && panel.sharingType != .none {
             numbers.insert(panel.windowNumber)
         }
         let hasInk = !state.visibleDesktopShapes.isEmpty
@@ -567,6 +547,8 @@ public final class DesktopCanvasPanelController {
         }
         CaptureVisibleOverlayWindowRegistry.shared.setWindowNumbers(numbers, for: ObjectIdentifier(self))
     }
+
+    // MARK: - Standalone Floating Whiteboard Canvases (`canvas` / `canvas.list`)
 
     private func syncFloatingCanvasPanels() {
         guard isShown else {
@@ -646,6 +628,5 @@ public final class DesktopCanvasPanelController {
                 orderOverlayPanelFront(panel)
             }
         }
-        syncCaptureWindows()
     }
 }

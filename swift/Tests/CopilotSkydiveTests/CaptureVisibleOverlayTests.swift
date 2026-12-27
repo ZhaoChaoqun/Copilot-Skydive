@@ -8,6 +8,23 @@ final class CaptureVisibleOverlayTests: XCTestCase {
         let ownerPID: pid_t?
     }
 
+    func testApplicationExclusionFailsClosedWithoutOurProcess() throws {
+        let ownPID: pid_t = 42
+        let missingSelf: [[pid_t]] = [[], [1, 2]]
+        for pids in missingSelf {
+            XCTAssertThrowsError(
+                try excludedCaptureApplications(from: pids, ownPID: ownPID, processID: \.self)
+            ) { error in
+                XCTAssertEqual((error as NSError).domain, "CopilotSkydive.Capture")
+                XCTAssertEqual((error as NSError).code, -5)
+            }
+        }
+        XCTAssertEqual(
+            try excludedCaptureApplications(from: [1, ownPID, 2], ownPID: ownPID, processID: \.self),
+            [ownPID]
+        )
+    }
+
     func testExceptionsRequireRegistrationAndVerifiedOwnership() {
         let canvas = Window(windowID: 10, ownerPID: 1)
         let ink = Window(windowID: 20, ownerPID: 1)
@@ -82,5 +99,32 @@ final class CaptureVisibleOverlayTests: XCTestCase {
         }
         XCTAssertEqual(result.entry, [])
         XCTAssertEqual(cache.entry(for: 7), [])
+    }
+
+    func testFilterCacheStopsAfterFiveUnstableBuildsAndRecovers() async throws {
+        let registry = CaptureVisibleOverlayWindowRegistry()
+        let cache = DisplayContentFilterCache<Set<CGWindowID>>(overlays: registry)
+        let owner = ObjectIdentifier(self)
+        var builds = 0
+        do {
+            _ = try await cache.getOrBuild(for: 7) { snapshot in
+                builds += 1
+                // A sixth iteration would be stable, so an unbounded retry regression fails without hanging.
+                if builds <= 5 { registry.setWindowNumbers([builds], for: owner) }
+                return (snapshot.windowIDs, true)
+            }
+            XCTFail("An unstable filter must not be returned after five invalidated builds")
+        } catch DisplayContentFilterCacheError.unstableSnapshot {
+            XCTAssertEqual(builds, 5)
+        }
+        XCTAssertNil(cache.entry(for: 7))
+        XCTAssertNil(cache.currentCachedDisplayID)
+
+        let recovered = try await cache.getOrBuild(for: 7) { snapshot in
+            (snapshot.windowIDs, true)
+        }
+        XCTAssertFalse(recovered.fromCache)
+        XCTAssertEqual(recovered.entry, [5])
+        XCTAssertEqual(cache.entry(for: 7), [5])
     }
 }

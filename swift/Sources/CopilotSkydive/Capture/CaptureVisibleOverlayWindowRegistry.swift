@@ -50,16 +50,23 @@ func filterExceptedWindows<Window: CaptureWindowIdentity>(
     return windows.filter { allowedWindowIDs.contains($0.windowID) && $0.ownerPID == ownPID }
 }
 
+/// Never fall back to capturing every window if our application is missing during startup.
+func excludedCaptureApplications<App>(
+    from applications: [App], ownPID: pid_t, processID: (App) -> pid_t
+) throws -> [App] {
+    let excludedApps = applications.filter { processID($0) == ownPID }
+    guard !excludedApps.isEmpty else {
+        throw NSError(domain: "CopilotSkydive.Capture", code: -5, userInfo: [
+            NSLocalizedDescriptionKey: "无法在截屏中排除本应用的控制窗口"
+        ])
+    }
+    return excludedApps
+}
+
 extension SCShareableContent {
     func captureFilter(for display: SCDisplay, allowedWindowIDs: Set<CGWindowID>) throws -> SCContentFilter {
         let myPID = ProcessInfo.processInfo.processIdentifier
-        let excludedApps = applications.filter { $0.processID == myPID }
-        // Never fall back to capturing every window if our application is missing during startup.
-        guard !excludedApps.isEmpty else {
-            throw NSError(domain: "CopilotSkydive.Capture", code: -5, userInfo: [
-                NSLocalizedDescriptionKey: "无法在截屏中排除本应用的控制窗口"
-            ])
-        }
+        let excludedApps = try excludedCaptureApplications(from: applications, ownPID: myPID, processID: \.processID)
         let exceptions = filterExceptedWindows(from: windows, allowedWindowIDs: allowedWindowIDs, ownPID: myPID)
         return SCContentFilter(display: display, excludingApplications: excludedApps, exceptingWindows: exceptions)
     }
