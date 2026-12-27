@@ -444,91 +444,90 @@ public final class AppState: ObservableObject {
     /// Incrementally reconciles `drawnShapes` against `desired` keyed by `DrawnShapeSemanticKey`
     /// (`shapeID` + `canvasID` + `displayID`). Unchanged shapes retain their exact `UUID`,
     /// `animationDelay`, and `createdAt` so SwiftUI never tears down views or replays entrance
-    /// animations; same-ID edits update in place; only genuinely new shapes receive fresh `UUID`s
-    /// and stagger delays; removed shapes are pruned cleanly.
+    /// animations; same-ID edits reuse `UUID` while adopting `desired`'s canonical z-order;
+    /// capacity capping is deterministic, strictly idempotent, and confluent across full/scoped syncs.
     public func reconcileShapes(
         _ desired: [DrawnShape],
         inScope: ((DrawnShape) -> Bool)? = nil
     ) {
-        var dedupedOrder: [DrawnShapeSemanticKey] = []
-        var desiredByKey: [DrawnShapeSemanticKey: DrawnShape] = [:]
-        dedupedOrder.reserveCapacity(desired.count)
-        desiredByKey.reserveCapacity(desired.count)
-        for item in desired {
-            let key = item.semanticKey
-            if desiredByKey[key] == nil {
-                dedupedOrder.append(key)
+        // Deduplicate `desired` keeping each key's latest occurrence at its canonical z-order position.
+        var seenKeys = Set<DrawnShapeSemanticKey>()
+        seenKeys.reserveCapacity(desired.count)
+        var dedupedReversed: [DrawnShape] = []
+        dedupedReversed.reserveCapacity(desired.count)
+        for item in desired.reversed() {
+            if seenKeys.insert(item.semanticKey).inserted {
+                dedupedReversed.append(item)
             }
-            desiredByKey[key] = item
         }
+        let dedupedDesired = Array(dedupedReversed.reversed())
 
-        let effectiveKeys: [DrawnShapeSemanticKey] = dedupedOrder.count > Self.maxDrawnShapes
-            ? Array(dedupedOrder.suffix(Self.maxDrawnShapes))
-            : dedupedOrder
-        let effectiveKeySet = Set(effectiveKeys)
-
-        var matchedKeys = Set<DrawnShapeSemanticKey>()
-        matchedKeys.reserveCapacity(effectiveKeys.count)
-        var nextShapes: [DrawnShape] = []
-        nextShapes.reserveCapacity(max(drawnShapes.count, effectiveKeys.count))
-        var expiryUpdates: [DrawnShape] = []
-        var removedIDs: [UUID] = []
-
+        var preservedOutOfScope: [DrawnShape] = []
+        var existingInScopeByKey: [DrawnShapeSemanticKey: DrawnShape] = [:]
         for existing in drawnShapes {
             if let inScope, !inScope(existing) {
-                nextShapes.append(existing)
-                continue
-            }
-            let key = existing.semanticKey
-            guard effectiveKeySet.contains(key), let rawCandidate = desiredByKey[key] else {
-                removedIDs.append(existing.id)
-                continue
-            }
-            matchedKeys.insert(key)
-            let candidateWithGroup: DrawnShape = (rawCandidate.group == nil && existing.group != nil)
-                ? rawCandidate.updatingInPlace(from: existing)
-                : rawCandidate
-            if existing.hasSameVisualContent(as: candidateWithGroup) {
-                nextShapes.append(existing)
+                preservedOutOfScope.append(existing)
             } else {
-                let updated = rawCandidate.updatingInPlace(from: existing)
-                nextShapes.append(updated)
-                if existing.durationSeconds != updated.durationSeconds {
-                    removedIDs.append(existing.id)
-                    expiryUpdates.append(updated)
+                existingInScopeByKey[existing.semanticKey] = existing
+            }
+        }
+
+        enum Entry {
+            case outOfScope(DrawnShape)
+            case inScope(DrawnShape)
+        }
+        var combined: [Entry] = []
+        combined.reserveCapacity(preservedOutOfScope.count + dedupedDesired.count)
+        for shape in preservedOutOfScope { combined.append(.outOfScope(shape)) }
+        for shape in dedupedDesired { combined.append(.inScope(shape)) }
+        let effectiveSlice = combined.count > Self.maxDrawnShapes
+            ? combined.suffix(Self.maxDrawnShapes)
+            : combined[...]
+
+        let now = ProcessInfo.processInfo.systemUptime
+        var nextShapes: [DrawnShape] = []
+        nextShapes.reserveCapacity(effectiveSlice.count)
+        var rescheduleExpiry: [DrawnShape] = []
+
+        for entry in effectiveSlice {
+            switch entry {
+            case .outOfScope(let shape):
+                nextShapes.append(shape)
+            case .inScope(let rawCandidate):
+                if let existing = existingInScopeByKey[rawCandidate.semanticKey] {
+                    let candidateWithGroup: DrawnShape = (rawCandidate.group == nil && existing.group != nil)
+                        ? rawCandidate.updatingInPlace(from: existing)
+                        : rawCandidate
+                    if existing.hasSameVisualContent(as: candidateWithGroup) {
+                        nextShapes.append(existing)
+                    } else {
+                        let updated = rawCandidate.updatingInPlace(from: existing)
+                        nextShapes.append(updated)
+                        if existing.durationSeconds != updated.durationSeconds {
+                            rescheduleExpiry.append(updated)
+                        }
+                    }
+                } else {
+                    let effectiveDelay = rawCandidate.animationDelay > 0
+                        ? rawCandidate.animationDelay
+                        : shapeStaggerScheduler.nextDelay(now: now)
+                    let staged = rawCandidate.withAnimationDelay(effectiveDelay)
+                    nextShapes.append(staged)
+                    if let duration = staged.durationSeconds, duration > 0 {
+                        rescheduleExpiry.append(staged)
+                    }
                 }
             }
         }
 
-        let now = ProcessInfo.processInfo.systemUptime
-        var newlyAdded: [DrawnShape] = []
-        for key in effectiveKeys where !matchedKeys.contains(key) {
-            guard let candidate = desiredByKey[key] else { continue }
-            let effectiveDelay = candidate.animationDelay > 0
-                ? candidate.animationDelay
-                : shapeStaggerScheduler.nextDelay(now: now)
-            let staged = candidate.withAnimationDelay(effectiveDelay)
-            nextShapes.append(staged)
-            newlyAdded.append(staged)
-        }
-
-        if nextShapes.count > Self.maxDrawnShapes {
-            let overflow = nextShapes.count - Self.maxDrawnShapes
-            for evicted in nextShapes.prefix(overflow) {
-                removedIDs.append(evicted.id)
-            }
-            nextShapes.removeFirst(overflow)
-        }
-
-        for id in removedIDs {
-            shapeExpiryTasks[id]?.cancel()
-            shapeExpiryTasks.removeValue(forKey: id)
-        }
         let survivingIDs = Set(nextShapes.map(\.id))
-        for shape in expiryUpdates where survivingIDs.contains(shape.id) {
-            scheduleShapeExpiryIfNeeded(for: shape)
+        for existing in drawnShapes where !survivingIDs.contains(existing.id) {
+            shapeExpiryTasks[existing.id]?.cancel()
+            shapeExpiryTasks.removeValue(forKey: existing.id)
         }
-        for shape in newlyAdded where survivingIDs.contains(shape.id) {
+        for shape in rescheduleExpiry where survivingIDs.contains(shape.id) {
+            shapeExpiryTasks[shape.id]?.cancel()
+            shapeExpiryTasks.removeValue(forKey: shape.id)
             scheduleShapeExpiryIfNeeded(for: shape)
         }
 
@@ -648,7 +647,8 @@ public final class AppState: ObservableObject {
         attachedAppPID: pid_t? = nil,
         referenceSize: CGSize? = nil,
         displayID: CGDirectDisplayID? = nil,
-        isStreaming: Bool = false
+        isStreaming: Bool = false,
+        source: FloatingLabelSource = .drawing
     ) -> FloatingLabel? {
         let normalizedID = rawID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !normalizedID.isEmpty else { return nil }
@@ -703,58 +703,52 @@ public final class AppState: ObservableObject {
             canvasID: resolvedCanvas,
             attachedAppPID: attachedAppPID,
             displayID: displayID,
-            isStreaming: isStreaming
+            isStreaming: isStreaming,
+            source: source
         )
     }
 
     /// Incrementally reconciles `floatingLabels` against `desired` keyed by `FloatingLabel.id`,
-    /// preserving untouched labels in place without intermediate clear/re-add flicker.
+    /// preserving canonical z-order and guaranteeing strict idempotency and confluence at capacity cap.
     public func reconcileFloatingLabels(
         _ desired: [FloatingLabel],
         inScope: ((FloatingLabel) -> Bool)? = nil
     ) {
-        var dedupedOrder: [String] = []
-        var desiredByID: [String: FloatingLabel] = [:]
-        dedupedOrder.reserveCapacity(desired.count)
-        desiredByID.reserveCapacity(desired.count)
-        for item in desired {
-            if desiredByID[item.id] == nil {
-                dedupedOrder.append(item.id)
+        var seenIDs = Set<String>()
+        seenIDs.reserveCapacity(desired.count)
+        var dedupedReversed: [FloatingLabel] = []
+        dedupedReversed.reserveCapacity(desired.count)
+        for item in desired.reversed() {
+            if seenIDs.insert(item.id).inserted {
+                dedupedReversed.append(item)
             }
-            desiredByID[item.id] = item
         }
+        let dedupedDesired = Array(dedupedReversed.reversed())
 
-        let effectiveIDs: [String] = dedupedOrder.count > Self.maxFloatingLabels
-            ? Array(dedupedOrder.suffix(Self.maxFloatingLabels))
-            : dedupedOrder
-        let effectiveIDSet = Set(effectiveIDs)
-
-        var matchedIDs = Set<String>()
-        matchedIDs.reserveCapacity(effectiveIDs.count)
-        var nextLabels: [FloatingLabel] = []
-        nextLabels.reserveCapacity(max(floatingLabels.count, effectiveIDs.count))
-
+        var preservedOutOfScope: [FloatingLabel] = []
+        var existingInScopeByID: [String: FloatingLabel] = [:]
         for existing in floatingLabels {
             if let inScope, !inScope(existing) {
-                nextLabels.append(existing)
-                continue
-            }
-            guard effectiveIDSet.contains(existing.id), let candidate = desiredByID[existing.id] else {
-                continue
-            }
-            matchedIDs.insert(existing.id)
-            nextLabels.append(existing == candidate ? existing : candidate)
-        }
-
-        for id in effectiveIDs where !matchedIDs.contains(id) {
-            if let candidate = desiredByID[id] {
-                nextLabels.append(candidate)
+                preservedOutOfScope.append(existing)
+            } else {
+                existingInScopeByID[existing.id] = existing
             }
         }
 
-        if nextLabels.count > Self.maxFloatingLabels {
-            nextLabels.removeFirst(nextLabels.count - Self.maxFloatingLabels)
+        var combined: [FloatingLabel] = []
+        combined.reserveCapacity(preservedOutOfScope.count + dedupedDesired.count)
+        combined.append(contentsOf: preservedOutOfScope)
+        for candidate in dedupedDesired {
+            if let existing = existingInScopeByID[candidate.id], existing == candidate {
+                combined.append(existing)
+            } else {
+                combined.append(candidate)
+            }
         }
+
+        let nextLabels: [FloatingLabel] = combined.count > Self.maxFloatingLabels
+            ? Array(combined.suffix(Self.maxFloatingLabels))
+            : combined
 
         if nextLabels != floatingLabels {
             floatingLabels = nextLabels
@@ -934,41 +928,28 @@ public final class AppState: ObservableObject {
     public static let maxGlassPlatters = 16
 
     /// Incrementally reconciles `glassPlatters` against `desired` keyed by `GlassPlatter.id`,
-    /// preserving untouched platters and their AppKit panels in place.
+    /// preserving untouched platters and their AppKit panels while adopting canonical z-order.
     public func reconcileGlassPlatters(_ desired: [GlassPlatter]) {
-        var dedupedOrder: [String] = []
-        var desiredByID: [String: GlassPlatter] = [:]
-        dedupedOrder.reserveCapacity(desired.count)
-        desiredByID.reserveCapacity(desired.count)
-        for item in desired {
-            if desiredByID[item.id] == nil {
-                dedupedOrder.append(item.id)
+        var seenIDs = Set<String>()
+        seenIDs.reserveCapacity(desired.count)
+        var dedupedReversed: [GlassPlatter] = []
+        dedupedReversed.reserveCapacity(desired.count)
+        for item in desired.reversed() {
+            if seenIDs.insert(item.id).inserted {
+                dedupedReversed.append(item)
             }
-            desiredByID[item.id] = item
         }
+        let dedupedDesired = Array(dedupedReversed.reversed())
+        let effectiveSlice = dedupedDesired.count > Self.maxGlassPlatters
+            ? dedupedDesired.suffix(Self.maxGlassPlatters)
+            : dedupedDesired[...]
 
-        let effectiveIDs: [String] = dedupedOrder.count > Self.maxGlassPlatters
-            ? Array(dedupedOrder.suffix(Self.maxGlassPlatters))
-            : dedupedOrder
-        let effectiveIDSet = Set(effectiveIDs)
-
-        var matchedIDs = Set<String>()
-        matchedIDs.reserveCapacity(effectiveIDs.count)
-        var nextPlatters: [GlassPlatter] = []
-        nextPlatters.reserveCapacity(max(glassPlatters.count, effectiveIDs.count))
-
-        for existing in glassPlatters {
-            guard effectiveIDSet.contains(existing.id), let candidate = desiredByID[existing.id] else {
-                continue
+        let existingByID = Dictionary(uniqueKeysWithValues: glassPlatters.map { ($0.id, $0) })
+        let nextPlatters: [GlassPlatter] = effectiveSlice.map { candidate in
+            if let existing = existingByID[candidate.id], existing == candidate {
+                return existing
             }
-            matchedIDs.insert(existing.id)
-            nextPlatters.append(existing == candidate ? existing : candidate)
-        }
-
-        for id in effectiveIDs where !matchedIDs.contains(id) {
-            if let candidate = desiredByID[id] {
-                nextPlatters.append(candidate)
-            }
+            return candidate
         }
 
         if nextPlatters != glassPlatters {

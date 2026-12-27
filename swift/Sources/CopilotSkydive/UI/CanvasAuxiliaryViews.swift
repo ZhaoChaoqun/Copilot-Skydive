@@ -150,7 +150,7 @@ internal struct FloatingCanvasWindowView: View {
             .onChange(of: labels) { oldLabels, newLabels in
                 let liveIDs = Set(newLabels.map(\.id))
                 let removedInk = oldLabels.filter { old in
-                    !liveIDs.contains(old.id) && old.id.lowercased().hasPrefix("ink_text_")
+                    !liveIDs.contains(old.id) && old.source == .ink
                 }
                 guard !removedInk.isEmpty else { return }
                 let now = Date().timeIntervalSinceReferenceDate

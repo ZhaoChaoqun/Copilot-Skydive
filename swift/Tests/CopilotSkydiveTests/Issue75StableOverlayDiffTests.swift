@@ -256,7 +256,8 @@ final class Issue75StableOverlayDiffTests: XCTestCase {
         session.syncDrawingOverlayToAppStateForTesting()
 
         XCTAssertEqual(state.drawnShapes.count, 161)
-        XCTAssertEqual(Array(state.drawnShapes.prefix(160).map(\.id)), existingIDs)
+        XCTAssertEqual(state.drawnShapes.first?.shapeID, "final_badge")
+        XCTAssertEqual(Array(state.drawnShapes.suffix(160).map(\.id)), existingIDs)
 
         // Verify cap > maxDrawnShapes is stable and oscillation-free on repeated reconciles.
         let overflowCount = AppState.maxDrawnShapes + 12
@@ -662,6 +663,313 @@ final class Issue75StableOverlayDiffTests: XCTestCase {
         XCTAssertTrue(
             visibleCG.contains(hitBounds),
             "InkCloseHitTester estimated bounds (\(hitBounds)) must remain inside Dock-safe visibleBounds (\(visibleCG))"
+        )
+    }
+
+    // MARK: - 4. Round-1 Adversarial Regression Tests (P1-1..P1-4 & P2-1)
+
+    @MainActor
+    func testOverlappingSameIDUpdatePreservesUUIDAndMatchesCanonicalZOrderAndHitTest() async throws {
+        let screenRect = CGRect(x: 0, y: 0, width: 2560, height: 1440)
+        let (state, session, cleanup) = try makeSession(displayID: 751, screenRect: screenRect)
+        defer { cleanup() }
+
+        // Draw overlapping A, then B, then update A with the same ID.
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("box 200,200,420,380 red width 4 id shape_a", pictureBounds: pictureBounds)
+        )
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("box 220,220,440,400 blue width 4 id shape_b", pictureBounds: pictureBounds)
+        )
+        session.syncDrawingOverlayToAppStateForTesting()
+
+        XCTAssertEqual(session.drawingOverlay.drawings(forDisplay: 751).map(\.id), ["shape_a", "shape_b"])
+        XCTAssertEqual(state.drawnShapes.map(\.shapeID), ["shape_a", "shape_b"])
+        let uuidA = try XCTUnwrap(state.drawnShapes.first(where: { $0.shapeID == "shape_a" })?.id)
+        let uuidB = try XCTUnwrap(state.drawnShapes.first(where: { $0.shapeID == "shape_b" })?.id)
+
+        // Updating shape_a moves it to the top of canonical z-order (`[shape_b, shape_a]`).
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("box 200,200,420,380 green width 6 id shape_a", pictureBounds: pictureBounds)
+        )
+        session.syncDrawingOverlayToAppStateForTesting()
+
+        XCTAssertEqual(session.drawingOverlay.drawings(forDisplay: 751).map(\.id), ["shape_b", "shape_a"])
+        XCTAssertEqual(
+            state.drawnShapes.map(\.shapeID),
+            ["shape_b", "shape_a"],
+            "AppState.drawnShapes z-order must match canonical DesktopDrawingOverlay order after same-ID update"
+        )
+        XCTAssertEqual(state.drawnShapes[0].id, uuidB, "shape_b must retain its UUID")
+        XCTAssertEqual(state.drawnShapes[1].id, uuidA, "Updated shape_a must reuse its UUID while moving topmost")
+        XCTAssertEqual(state.drawnShapes[1].color.name, "green")
+
+        // Hover hit-testing at the shared overlap point must now hit topmost `shape_a`.
+        let overlapCG = CGPoint(x: 300.0 * 2.0, y: 300.0 * 2.0)
+        let hit = try XCTUnwrap(
+            InkCloseHitTester.hitTest(
+                cursorCGPoint: overlapCG,
+                shapes: state.visibleDesktopShapes,
+                labels: [],
+                displayBounds: screenRect
+            )
+        )
+        guard case .shapeGroup(let key, let ids, _) = hit else {
+            return XCTFail("Expected .shapeGroup hit at overlap")
+        }
+        XCTAssertEqual(key, "id:shape_a", "Topmost updated shape_a must win reverse z-order hit testing")
+        XCTAssertEqual(ids, [uuidA])
+    }
+
+    @MainActor
+    func testMixedVectorAndInkAtCapacityCapRemainsStrictlyIdempotentAndConfluentAcross10Syncs() async throws {
+        let (state, session, cleanup) = try makeSession()
+        defer { cleanup() }
+
+        // Seed 1 vector shape + 511 ink strokes = 512 (exact maxDrawnShapes capacity).
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("box 40,40,120,120 red width 3 id vec_anchor", pictureBounds: pictureBounds)
+        )
+        for i in 0..<(AppState.maxDrawnShapes - 1) {
+            let y = 60 + (i % 50) * 10
+            _ = try await session.executeCommandForTesting(
+                try DesktopCommandSyntax.parseCommandLine("ink pen cyan 3 160,\(y) 240,\(y + 4)", pictureBounds: pictureBounds)
+            )
+        }
+        session.syncDrawingOverlayToAppStateForTesting()
+        XCTAssertEqual(state.drawnShapes.count, AppState.maxDrawnShapes)
+
+        // Add the 512th ink stroke -> total canonical = 513 (> 512 cap), synced via ink-only path.
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("ink pen yellow 4 300,300 420,340", pictureBounds: pictureBounds)
+        )
+        session.syncInkLayerToAppState()
+        XCTAssertEqual(state.drawnShapes.count, AppState.maxDrawnShapes)
+
+        let baselineShapeIDs = state.drawnShapes.map(\.shapeID)
+        let baselineUUIDs = state.drawnShapes.map(\.id)
+
+        var shapePublishCount = 0
+        let shapeToken = state.$drawnShapes.dropFirst().sink { _ in shapePublishCount += 1 }
+        defer { shapeToken.cancel() }
+
+        // 10 consecutive scoped ink-only syncs AND 10 full syncs (interleaved) must be strictly idempotent
+        // and confluent: identical items, order, UUIDs, and 0 extra Combine publications.
+        for _ in 0..<10 {
+            session.syncInkLayerToAppState()
+            XCTAssertEqual(state.drawnShapes.map(\.shapeID), baselineShapeIDs)
+            XCTAssertEqual(state.drawnShapes.map(\.id), baselineUUIDs)
+
+            session.syncDrawingOverlayToAppStateForTesting()
+            XCTAssertEqual(state.drawnShapes.map(\.shapeID), baselineShapeIDs)
+            XCTAssertEqual(state.drawnShapes.map(\.id), baselineUUIDs)
+        }
+        XCTAssertEqual(shapePublishCount, 0, "Repeated scoped/full syncs at 512 cap must emit zero Combine updates")
+
+        // Verify the same strict idempotency & confluence for FloatingLabel capacity cap (48).
+        let baseDrawingLabel = FloatingLabel(id: "vec_lbl", text: "V", x: 0.1, y: 0.1, source: .drawing)
+        let initialInkLabels = (0..<(AppState.maxFloatingLabels - 1)).map { i in
+            FloatingLabel(id: "ink_text_cap\(i)", text: "I\(i)", x: 0.2, y: 0.2, source: .ink)
+        }
+        state.reconcileFloatingLabels([baseDrawingLabel] + initialInkLabels)
+        XCTAssertEqual(state.floatingLabels.count, AppState.maxFloatingLabels)
+
+        let overflowInkLabels = initialInkLabels + [
+            FloatingLabel(id: "ink_text_cap_extra", text: "Extra", x: 0.3, y: 0.3, source: .ink)
+        ]
+        state.reconcileFloatingLabels(overflowInkLabels, inScope: DesktopSession.isInkTextLabel)
+        let baselineLabelIDs = state.floatingLabels.map(\.id)
+
+        var labelPublishCount = 0
+        let labelToken = state.$floatingLabels.dropFirst().sink { _ in labelPublishCount += 1 }
+        defer { labelToken.cancel() }
+
+        for _ in 0..<10 {
+            state.reconcileFloatingLabels(overflowInkLabels, inScope: DesktopSession.isInkTextLabel)
+            XCTAssertEqual(state.floatingLabels.map(\.id), baselineLabelIDs)
+            state.reconcileFloatingLabels([baseDrawingLabel] + overflowInkLabels)
+            XCTAssertEqual(state.floatingLabels.map(\.id), baselineLabelIDs)
+        }
+        XCTAssertEqual(labelPublishCount, 0, "Repeated scoped/full label syncs at 48 cap must emit zero Combine updates")
+    }
+
+    @MainActor
+    func testVectorLabelWithInkTextPrefixIDSurvivesInkOnlySyncAndDismissesCleanly() async throws {
+        let (state, session, cleanup) = try makeSession()
+        defer { cleanup() }
+
+        // Legitimate vector label whose user-chosen ID starts with "ink_text_".
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("label 100,100 white id ink_text_note : Vector Label A", pictureBounds: pictureBounds)
+        )
+        session.syncDrawingOverlayToAppStateForTesting()
+
+        let vectorLabel = try XCTUnwrap(state.floatingLabels.first(where: { $0.id == "ink_text_note" }))
+        XCTAssertEqual(vectorLabel.source, .drawing)
+        XCTAssertFalse(DesktopSession.isInkTextLabel(vectorLabel))
+
+        // Subsequent ink-only commands + syncInkLayerToAppState must NEVER delete `ink_text_note`.
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("ink pen cyan 4 200,200 320,260", pictureBounds: pictureBounds)
+        )
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("ink text1 white 22 400,200:Real Ink Reply", pictureBounds: pictureBounds)
+        )
+        session.syncInkLayerToAppState()
+
+        let survivingVector = try XCTUnwrap(
+            state.floatingLabels.first(where: { $0.id == "ink_text_note" }),
+            "Drawing label with 'ink_text_' prefix ID must survive ink-only sync"
+        )
+        XCTAssertEqual(survivingVector.text, "Vector Label A")
+        XCTAssertEqual(survivingVector.source, .drawing)
+        let realInk = try XCTUnwrap(state.floatingLabels.first(where: { $0.text == "Real Ink Reply" }))
+        XCTAssertEqual(realInk.source, .ink)
+        XCTAssertTrue(DesktopSession.isInkTextLabel(realInk))
+
+        // Dismissing `ink_text_note` via AppState callback must fall through to drawingOverlay and remove it permanently.
+        state.onFloatingLabelDismissed?("ink_text_note")
+        session.syncDrawingOverlayToAppStateForTesting()
+        XCTAssertNil(state.floatingLabels.first(where: { $0.id == "ink_text_note" }))
+        XCTAssertFalse(session.drawingOverlay.drawings(forDisplay: 751).contains(where: { $0.id == "ink_text_note" }))
+        XCTAssertNotNil(state.floatingLabels.first(where: { $0.text == "Real Ink Reply" }))
+    }
+
+    func testPlatterAndDockClampingConvergesInsideSafeRectAndMatchesHoverHitBox() {
+        let displayCG = CGRect(x: 0, y: 0, width: 1512, height: 982)
+
+        // Scenario A: Narrow platter sitting above bottom Dock (`y: 500..880`, `x: 300..560`).
+        // A long label starts in the bottom Dock (`y: 0.93` -> `rawY = 913pt`, outside platter).
+        // Lifting it above Dock moves it into the narrow platter, forcing multi-line wrapping;
+        // unified `resolveLayout` must re-clamp for the taller wrapped height so all lines stay above Dock
+        // AND `InkCloseHitTester` must compute the exact same bounding box.
+        let bottomVisibleCG = CGRect(x: 0, y: 38, width: 1512, height: 866) // Dock top = 904
+        let narrowPlatter = CGRect(x: 300, y: 500, width: 260, height: 380)
+        let longBottomLabel = FloatingLabel(
+            id: "ink_text_platter_dock",
+            text: "This long explanation wraps onto several lines once lifted into the narrow glass platter above the Dock.",
+            x: 320.0 / 1512.0,
+            y: 0.93,
+            color: "white",
+            fontSize: 22,
+            backing: .dark,
+            backgroundColor: "black",
+            anchorTopLeft: true,
+            source: .ink
+        )
+        let layoutA = FloatingLabelBadgeView.resolveLayout(
+            for: longBottomLabel,
+            canvasSize: displayCG.size,
+            visibleLocalRect: bottomVisibleCG,
+            clampToDesktopInsets: true,
+            topInset: 0,
+            platterLocalRects: [narrowPlatter]
+        )
+        let hitBoundsA = InkCloseHitTester.estimatedLabelBounds(
+            for: longBottomLabel,
+            displayBounds: displayCG,
+            visibleBounds: bottomVisibleCG,
+            platterLocalRects: [narrowPlatter]
+        )
+        XCTAssertTrue(
+            bottomVisibleCG.contains(layoutA.estimatedRect),
+            "Wrapped label lifted into narrow platter (\(layoutA.estimatedRect)) must remain strictly inside safeRect (\(bottomVisibleCG))"
+        )
+        XCTAssertLessThanOrEqual(
+            layoutA.estimatedRect.maxX,
+            narrowPlatter.maxX,
+            "Label lifted into narrow platter must wrap inside platter width"
+        )
+        XCTAssertEqual(
+            hitBoundsA,
+            layoutA.estimatedRect,
+            "InkCloseHitTester bounds must match FloatingLabelBadgeView.resolveLayout 1:1 when platters are present"
+        )
+
+        // Also test the adversarial shallow narrow platter (`y: 780..880`) where lifting could cross its top edge (2-cycle guard).
+        let shallowPlatter = CGRect(x: 300, y: 780, width: 260, height: 100)
+        let layoutShallow = FloatingLabelBadgeView.resolveLayout(
+            for: longBottomLabel,
+            canvasSize: displayCG.size,
+            visibleLocalRect: bottomVisibleCG,
+            clampToDesktopInsets: true,
+            topInset: 0,
+            platterLocalRects: [shallowPlatter]
+        )
+        XCTAssertTrue(
+            bottomVisibleCG.contains(layoutShallow.estimatedRect),
+            "Shallow platter 2-cycle case (\(layoutShallow.estimatedRect)) must still stay strictly inside safeRect (\(bottomVisibleCG))"
+        )
+
+        // Scenario B: Platter extending into a right-mounted Dock (`maxX = 1500` vs right Dock `safeRect.maxX = 1440`).
+        let rightVisibleCG = CGRect(x: 0, y: 38, width: 1440, height: 944)
+        let rightOverlapPlatter = CGRect(x: 1180, y: 200, width: 320, height: 220)
+        let rightPlatterLabel = FloatingLabel(
+            id: "ink_text_right_platter",
+            text: "Wide platter content near right Dock must intersect safeRect width cleanly.",
+            x: 1200.0 / 1512.0,
+            y: 220.0 / 982.0,
+            color: "white",
+            fontSize: 22,
+            backing: .dark,
+            backgroundColor: "black",
+            anchorTopLeft: true,
+            source: .ink
+        )
+        let layoutB = FloatingLabelBadgeView.resolveLayout(
+            for: rightPlatterLabel,
+            canvasSize: displayCG.size,
+            visibleLocalRect: rightVisibleCG,
+            clampToDesktopInsets: true,
+            topInset: 0,
+            platterLocalRects: [rightOverlapPlatter]
+        )
+        let hitBoundsB = InkCloseHitTester.estimatedLabelBounds(
+            for: rightPlatterLabel,
+            displayBounds: displayCG,
+            visibleBounds: rightVisibleCG,
+            platterLocalRects: [rightOverlapPlatter]
+        )
+        XCTAssertTrue(
+            rightVisibleCG.contains(layoutB.estimatedRect),
+            "Label inside platter overlapping right Dock (\(layoutB.estimatedRect)) must stay strictly inside rightVisibleCG (\(rightVisibleCG))"
+        )
+        XCTAssertEqual(hitBoundsB, layoutB.estimatedRect)
+    }
+
+    func testSinglePointAndSubPixelPenClassificationMatchesScreenBoundsAndMinimumDiameter() {
+        // 1. Diagonal micro-segment `dx = 0.4, dy = 0.4` (`hypot = 0.5657 >= 0.5`):
+        //    BOTH `InkPathBuilder.resolvePenGeometry` and `DrawnShape.screenBounds` must classify it as `.path` (NOT `.dot`).
+        let diagPts = [CGPoint(x: 100.0, y: 100.0), CGPoint(x: 100.4, y: 100.4)]
+        let diagGeom = InkPathBuilder.resolvePenGeometry(points: diagPts, lineWidth: 20.0)
+        XCTAssertEqual(diagGeom, .path(points: diagPts))
+        let diagShape = DrawnShape(kind: .pen, lineWidth: 20.0, points: diagPts)
+        XCTAssertEqual(
+            diagShape.screenBounds,
+            CGRect(x: 100.0, y: 100.0, width: 2.0, height: 2.0),
+            "When resolvePenGeometry returns .path, screenBounds must use path bounds rather than centered 20x20 dot bounds"
+        )
+
+        // 2. Sub-threshold micro-segment `dx = 0.3, dy = 0.3` (`hypot = 0.4243 < 0.5`):
+        //    BOTH classify as `.dot` with diameter `lineWidth = 20.0`.
+        let subPts = [CGPoint(x: 100.0, y: 100.0), CGPoint(x: 100.3, y: 100.3)]
+        XCTAssertEqual(
+            InkPathBuilder.resolvePenGeometry(points: subPts, lineWidth: 20.0),
+            .dot(center: CGPoint(x: 100.0, y: 100.0), diameter: 20.0)
+        )
+        let subShape = DrawnShape(kind: .pen, lineWidth: 20.0, points: subPts)
+        XCTAssertEqual(subShape.screenBounds, CGRect(x: 90.0, y: 90.0, width: 20.0, height: 20.0))
+
+        // 3. Minimum dot diameter lower bound (`lineWidth = 1.0`) is unified (`2.0`) across geometry, dotPath, and screenBounds.
+        let thinPts = [CGPoint(x: 50.0, y: 60.0)]
+        XCTAssertEqual(
+            InkPathBuilder.resolvePenGeometry(points: thinPts, lineWidth: 1.0),
+            .dot(center: CGPoint(x: 50.0, y: 60.0), diameter: InkPathBuilder.minDotDiameter)
+        )
+        let thinShape = DrawnShape(kind: .pen, lineWidth: 1.0, points: thinPts)
+        XCTAssertEqual(
+            thinShape.screenBounds,
+            InkPathBuilder.dotPath(center: CGPoint(x: 50.0, y: 60.0), diameter: 1.0).boundingRect
         )
     }
 }

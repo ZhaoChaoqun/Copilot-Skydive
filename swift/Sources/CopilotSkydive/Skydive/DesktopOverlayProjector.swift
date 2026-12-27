@@ -11,8 +11,7 @@ extension DesktopSession {
     internal func wireOverlayAppStateCallbacks() {
         state.onFloatingLabelDismissed = { [weak self] labelID in
             guard let self else { return }
-            if labelID.lowercased().hasPrefix("ink_text_") {
-                _ = self.inkLayer.removeText(matchingSyncID: labelID)
+            if self.inkLayer.removeText(matchingSyncID: labelID) {
                 if let active = self.replyState.activeStreamingInkText,
                    "ink_text_\(active.id.uuidString.prefix(8).lowercased())" == labelID.lowercased() {
                     self.replyState.activeStreamingInkText = nil
@@ -31,9 +30,7 @@ extension DesktopSession {
             guard let self else { return }
             _ = self.drawingOverlay.removeDrawing(id: platterID)
             for labelID in removedLabelIDs {
-                if labelID.lowercased().hasPrefix("ink_text_") {
-                    _ = self.inkLayer.removeText(matchingSyncID: labelID)
-                } else {
+                if !self.inkLayer.removeText(matchingSyncID: labelID) {
                     _ = self.drawingOverlay.removeDrawing(id: labelID)
                 }
             }
@@ -60,9 +57,7 @@ extension DesktopSession {
                     x: CGFloat(moved.x) * picW,
                     y: CGFloat(moved.y) * picH
                 )
-                if moved.id.lowercased().hasPrefix("ink_text_") {
-                    _ = self.inkLayer.updateTextAnchor(matchingSyncID: moved.id, anchor: picPoint)
-                } else {
+                if !self.inkLayer.updateTextAnchor(matchingSyncID: moved.id, anchor: picPoint) {
                     _ = self.drawingOverlay.updateLabelOrigin(id: moved.id, origin: picPoint)
                 }
             }
@@ -542,7 +537,7 @@ extension DesktopSession {
     }
 
     internal nonisolated static func isInkTextLabel(_ label: FloatingLabel) -> Bool {
-        label.id.lowercased().hasPrefix("ink_text_")
+        label.source == .ink
     }
 
     private nonisolated static func targetSortKey(_ target: DesktopDrawingOverlay.Target) -> (Int, UInt32, String) {
@@ -743,7 +738,8 @@ extension DesktopSession {
                             backing: .off,
                             anchorTopLeft: true,
                             canvasID: canvasID,
-                            displayID: targetDisplayID
+                            displayID: targetDisplayID,
+                            source: .drawing
                         ) {
                             desiredLabels.append(projected)
                         }
@@ -956,7 +952,8 @@ extension DesktopSession {
                 canvasID: targetCanvas?.id,
                 attachedAppPID: resolvedAttachedPID,
                 displayID: (targetCanvas == nil && activeDisplayID != 0) ? activeDisplayID : nil,
-                isStreaming: entry.isStreaming
+                isStreaming: entry.isStreaming,
+                source: .ink
             ) {
                 desiredLabels.append(projected)
             }

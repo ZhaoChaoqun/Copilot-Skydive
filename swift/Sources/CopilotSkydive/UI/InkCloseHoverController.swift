@@ -39,7 +39,8 @@ public enum InkCloseHitTester {
     public static func estimatedLabelBounds(
         for label: FloatingLabel,
         displayBounds: CGRect,
-        visibleBounds: CGRect? = nil
+        visibleBounds: CGRect? = nil,
+        platterLocalRects: [CGRect] = []
     ) -> CGRect {
         let visibleLocalRect: CGRect? = visibleBounds.map { vb in
             CGRect(
@@ -49,53 +50,15 @@ public enum InkCloseHitTester {
                 height: vb.height
             )
         }
-        let localAnchor = FloatingLabelBadgeView.clampedAnchor(
+        let layout = FloatingLabelBadgeView.resolveLayout(
             for: label,
-            canvasSize: displayBounds.size,
-            visibleLocalRect: visibleLocalRect
-        )
-        let safeLocalRect = FloatingLabelBadgeView.resolvedSafeLocalRect(
             canvasSize: displayBounds.size,
             visibleLocalRect: visibleLocalRect,
-            clampToDesktopInsets: true
-        )
-        let safeBounds = CGRect(
-            x: displayBounds.minX + safeLocalRect.minX,
-            y: displayBounds.minY + safeLocalRect.minY,
-            width: safeLocalRect.width,
-            height: safeLocalRect.height
-        )
-        let anchorX = displayBounds.minX + localAnchor.x
-        let anchorY = displayBounds.minY + localAnchor.y
-        let pad = FloatingLabelBadgeView.pillPadding(
-            backing: label.backing,
-            fontSize: label.fontSize
-        )
-
-        let maxTextWidth = FloatingLabelBadgeView.resolvedMaxTextWidth(
-            for: label,
-            clampedX: localAnchor.x,
-            probeY: localAnchor.y,
-            safeRect: safeLocalRect,
             clampToDesktopInsets: true,
-            platterLocalRects: []
+            topInset: 0,
+            platterLocalRects: platterLocalRects
         )
-        let maxBoxWidth = maxTextWidth + pad.horizontal * 2.0
-        let estSize = FloatingLabelBadgeView.estimatedBadgeSize(for: label, maxTextWidth: maxTextWidth)
-        let estW = min(maxBoxWidth, estSize.width)
-        let estH = max(28.0, estSize.height)
-
-        if label.anchorTopLeft {
-            let clampedW = min(estW, max(24.0, safeBounds.maxX - anchorX))
-            let clampedH = min(estH, max(24.0, safeBounds.maxY - anchorY))
-            return CGRect(x: anchorX, y: anchorY, width: clampedW, height: clampedH)
-        }
-
-        let clampedW = min(estW, max(24.0, safeBounds.width))
-        let clampedH = min(estH, max(24.0, safeBounds.height))
-        let originX = min(max(safeBounds.minX, anchorX - clampedW * 0.5), safeBounds.maxX - clampedW)
-        let originY = min(max(safeBounds.minY, anchorY - clampedH * 0.5), safeBounds.maxY - clampedH)
-        return CGRect(x: originX, y: originY, width: clampedW, height: clampedH)
+        return layout.estimatedRect.offsetBy(dx: displayBounds.minX, dy: displayBounds.minY)
     }
 
     public static func closeButtonCenterCG(for bounds: CGRect, displayBounds: CGRect) -> CGPoint {
@@ -117,14 +80,16 @@ public enum InkCloseHitTester {
         shapes: [DrawnShape],
         labels: [FloatingLabel],
         displayBounds: CGRect,
-        visibleBounds: CGRect? = nil
+        visibleBounds: CGRect? = nil,
+        platterLocalRects: [CGRect] = []
     ) -> InkCloseTarget? {
         // 1. Prefer top-most floating labels
         for label in labels.reversed() {
             let bounds = estimatedLabelBounds(
                 for: label,
                 displayBounds: displayBounds,
-                visibleBounds: visibleBounds
+                visibleBounds: visibleBounds,
+                platterLocalRects: platterLocalRects
             )
             let closeCenter = closeButtonCenterCG(for: bounds, displayBounds: displayBounds)
             let closeRect = CGRect(
@@ -367,13 +332,15 @@ internal final class InkCloseHoverController {
             width: geometry.visibleFrame.width,
             height: geometry.visibleFrame.height
         )
+        let platterLocalRects = state.visibleDesktopPlatters.map { geometry.localRect(fromCG: $0.screenRect) }
 
         if let hit = InkCloseHitTester.hitTest(
             cursorCGPoint: cursorCG,
             shapes: shapes,
             labels: labels,
             displayBounds: screenBoundsCG,
-            visibleBounds: visibleBoundsCG
+            visibleBounds: visibleBoundsCG,
+            platterLocalRects: platterLocalRects
         ) {
             hideTask?.cancel()
             hideTask = nil

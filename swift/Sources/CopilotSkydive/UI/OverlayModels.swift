@@ -251,6 +251,13 @@ public enum SFSymbolRichText {
     }
 }
 
+/// Origin layer of a projected `FloatingLabel`, distinguishing vector `label` drawings from `ink text1` replies
+/// without relying on string ID prefixes.
+public enum FloatingLabelSource: String, Codable, Equatable, Sendable {
+    case drawing
+    case ink
+}
+
 /// Static pixel-anchored floating label faithful to original ChatGPT Skydive (`label X,Y ... : TEXT`),
 /// supporting 11 Apple typography styles, inline `[[sf:...]]` SF Symbols, optional `bg=off|glass|dark`,
 /// standalone canvas targeting, and window-attachment visibility.
@@ -283,6 +290,8 @@ public struct FloatingLabel: Identifiable, Equatable, Codable, Sendable {
     public var displayID: CGDirectDisplayID?
     /// `true` while an incremental `ink text1` overlay is actively receiving SSE text deltas before newline finalization.
     public var isStreaming: Bool
+    /// Origin layer (`.drawing` for vector `label` drawings, `.ink` for `ink text1` overlays).
+    public var source: FloatingLabelSource
 
     public init(
         id: String,
@@ -300,7 +309,8 @@ public struct FloatingLabel: Identifiable, Equatable, Codable, Sendable {
         canvasID: String? = nil,
         attachedAppPID: pid_t? = nil,
         displayID: CGDirectDisplayID? = nil,
-        isStreaming: Bool = false
+        isStreaming: Bool = false,
+        source: FloatingLabelSource = .drawing
     ) {
         self.id = id
         self.text = text
@@ -322,11 +332,12 @@ public struct FloatingLabel: Identifiable, Equatable, Codable, Sendable {
         self.attachedAppPID = (attachedAppPID ?? 0) > 0 ? attachedAppPID : nil
         self.displayID = (displayID ?? 0) != 0 ? displayID : nil
         self.isStreaming = isStreaming
+        self.source = source
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, text, x, y, color, fontSize, fontStyle, fontName, emphasized
-        case backing, backgroundColor, anchorTopLeft, canvasID, attachedAppPID, displayID, isStreaming
+        case backing, backgroundColor, anchorTopLeft, canvasID, attachedAppPID, displayID, isStreaming, source
     }
 
     public init(from decoder: Decoder) throws {
@@ -347,7 +358,8 @@ public struct FloatingLabel: Identifiable, Equatable, Codable, Sendable {
             canvasID: try c.decodeIfPresent(String.self, forKey: .canvasID),
             attachedAppPID: try c.decodeIfPresent(pid_t.self, forKey: .attachedAppPID),
             displayID: try c.decodeIfPresent(CGDirectDisplayID.self, forKey: .displayID),
-            isStreaming: try c.decodeIfPresent(Bool.self, forKey: .isStreaming) ?? false
+            isStreaming: try c.decodeIfPresent(Bool.self, forKey: .isStreaming) ?? false,
+            source: try c.decodeIfPresent(FloatingLabelSource.self, forKey: .source) ?? .drawing
         )
     }
 }
@@ -846,7 +858,41 @@ public struct DrawnShape: Identifiable, Equatable, Codable, Sendable {
                 )
             }
             return rect ?? .zero
-        case .polyline, .pen:
+        case .pen:
+            if let pts = points {
+                switch InkPathBuilder.resolvePenGeometry(points: pts, lineWidth: lineWidth) {
+                case .empty:
+                    return rect ?? .zero
+                case .dot(let center, let diameter):
+                    let radius = diameter * 0.5
+                    return CGRect(
+                        x: center.x - radius,
+                        y: center.y - radius,
+                        width: diameter,
+                        height: diameter
+                    )
+                case .path(let pathPts):
+                    guard let first = pathPts.first else { return rect ?? .zero }
+                    var minX = first.x
+                    var maxX = first.x
+                    var minY = first.y
+                    var maxY = first.y
+                    for pt in pathPts.dropFirst() {
+                        minX = min(minX, pt.x)
+                        maxX = max(maxX, pt.x)
+                        minY = min(minY, pt.y)
+                        maxY = max(maxY, pt.y)
+                    }
+                    return CGRect(
+                        x: minX,
+                        y: minY,
+                        width: max(2.0, maxX - minX),
+                        height: max(2.0, maxY - minY)
+                    )
+                }
+            }
+            return rect ?? .zero
+        case .polyline:
             if let pts = points, let first = pts.first {
                 var minX = first.x
                 var maxX = first.x
@@ -857,16 +903,6 @@ public struct DrawnShape: Identifiable, Equatable, Codable, Sendable {
                     maxX = max(maxX, pt.x)
                     minY = min(minY, pt.y)
                     maxY = max(maxY, pt.y)
-                }
-                if kind == .pen && (maxX - minX) < 0.5 && (maxY - minY) < 0.5 {
-                    let diameter = max(2.0, lineWidth)
-                    let radius = diameter * 0.5
-                    return CGRect(
-                        x: first.x - radius,
-                        y: first.y - radius,
-                        width: diameter,
-                        height: diameter
-                    )
                 }
                 return CGRect(
                     x: minX,
