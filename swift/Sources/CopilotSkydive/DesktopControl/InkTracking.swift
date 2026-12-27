@@ -27,6 +27,11 @@ public struct InkStroke: Equatable, Identifiable, Sendable {
         self.targetCanvasID = (trimmedCanvas?.isEmpty == false) ? trimmedCanvas : nil
     }
 
+    fileprivate var hasDrawnPath: Bool {
+        guard let first = points.first else { return false }
+        return points.dropFirst().contains { $0 != first }
+    }
+
     public var boundingRect: CGRect {
         guard let first = points.first else { return .zero }
         var minX = first.x, maxX = first.x, minY = first.y, maxY = first.y
@@ -287,6 +292,10 @@ public final class InkLayer: @unchecked Sendable {
 
     public func currentActiveDisplayID() -> CGDirectDisplayID {
         lock.withLock { _activeDisplayID }
+    }
+
+    internal var hasCommittedStrokes: Bool {
+        lock.withLock { statesByDisplay.values.contains { !$0.strokes.isEmpty } }
     }
 
     public func strokes(forDisplay displayID: CGDirectDisplayID) -> [InkStroke] {
@@ -616,11 +625,31 @@ public final class InkLayer: @unchecked Sendable {
         lock.withLock {
             var movedStrokes: [InkStroke] = []
             var movedTexts: [InkText] = []
+            var movedGestures: [(stroke: InkStroke, cursor: InkPlatterCursor)] = []
             for sourceDisplayID in Array(statesByDisplay.keys) {
                 guard var state = statesByDisplay[sourceDisplayID] else { continue }
                 let movingAcrossDisplays = (targetDisplayID != 0 && sourceDisplayID != targetDisplayID)
                 var mutated = false
                 var removedStrokeIDs = Set<UUID>()
+
+                // Move the unfinished path with its canvas. Install it after the scan so
+                // visiting the destination later cannot transform the same points twice.
+                if var stroke = state.activeStroke, stroke.targetCanvasID == key {
+                    stroke.points = stroke.points.map(remap)
+                    let cursor = InkPlatterCursor(position: remap(state.platterCursor.position), activeTool: stroke.tool)
+                    if movingAcrossDisplays {
+                        movedGestures.append((stroke, cursor))
+                        state.activeStroke = nil
+                        state.activeTool = nil
+                        state.platterCursor = InkPlatterCursor()
+                        if stroke.tool == .bg { state.bgPositionedPoint = nil }
+                    } else {
+                        state.activeStroke = stroke
+                        state.platterCursor = cursor
+                        if stroke.tool == .bg { state.bgPositionedPoint = cursor.position }
+                    }
+                    mutated = true
+                }
 
                 if movingAcrossDisplays {
                     var keptStrokes: [InkStroke] = []
@@ -663,10 +692,21 @@ public final class InkLayer: @unchecked Sendable {
                     statesByDisplay[sourceDisplayID] = state
                 }
             }
-            if !movedStrokes.isEmpty || !movedTexts.isEmpty {
+            if !movedStrokes.isEmpty || !movedTexts.isEmpty || !movedGestures.isEmpty {
                 var dest = statesByDisplay[targetDisplayID] ?? DisplayInkState()
                 dest.strokes.append(contentsOf: movedStrokes)
                 dest.texts.append(contentsOf: movedTexts)
+                for (stroke, cursor) in movedGestures {
+                    // A display owns one tool. Do not splice into or overwrite a local gesture.
+                    guard dest.activeTool == nil else {
+                        if stroke.hasDrawnPath { dest.strokes.append(stroke) }
+                        continue
+                    }
+                    dest.activeStroke = stroke
+                    dest.activeTool = stroke.tool
+                    dest.platterCursor = cursor
+                    if stroke.tool == .bg { dest.bgPositionedPoint = cursor.position }
+                }
                 statesByDisplay[targetDisplayID] = dest
             }
         }
@@ -681,21 +721,21 @@ public final class InkLayer: @unchecked Sendable {
             var cancelled = false
             for displayID in Array(statesByDisplay.keys) {
                 guard var state = statesByDisplay[displayID] else { continue }
-                guard state.activeTool != nil || state.activeStroke != nil || state.selectionStartPoint != nil else {
-                    continue
-                }
-                // Seal only the path already received. Never invent an endpoint from
-                // the cursor or from the next turn, and discard a lone pen-down.
-                if let stroke = state.activeStroke, let first = stroke.points.first,
-                   stroke.points.dropFirst().contains(where: { $0 != first }) {
+                let hadGesture = state.activeTool != nil || state.activeStroke != nil || state.selectionStartPoint != nil
+                guard hadGesture || state.bgPositionedPoint != nil || state.selection.selectionRect != nil else { continue }
+                // Position-only moves and completed selections also leave transient state,
+                // but clearing that state alone must not produce a drawing interruption notice.
+                cancelled = cancelled || hadGesture
+                if let stroke = state.activeStroke, stroke.hasDrawnPath {
                     state.strokes.append(stroke)
                 }
                 state.activeTool = nil
                 state.activeStroke = nil
+                state.bgPositionedPoint = nil
                 state.selectionStartPoint = nil
+                state.selection.selectionRect = nil
                 state.platterCursor.activeTool = nil
                 statesByDisplay[displayID] = state
-                cancelled = true
             }
             return cancelled
         }
@@ -1099,7 +1139,7 @@ public final class InkLayer: @unchecked Sendable {
 
         case .move:
             guard state.activeTool == cmd.tool, var stroke = state.activeStroke else {
-                throw DesktopControlError.supplyAtLeastOneDrawingPoint
+                throw DesktopControlError.inactiveInkTool(requested: cmd.tool, active: state.activeTool)
             }
             guard !cmd.points.isEmpty else { throw DesktopControlError.supplyAtLeastOneDrawingPoint }
             let cgPoints = try resolvePoints(cmd.points, startingFrom: stroke.points.last ?? state.platterCursor.position)
@@ -1230,7 +1270,7 @@ public final class InkLayer: @unchecked Sendable {
 
         case .move:
             guard state.activeTool == .selection, let start = state.selectionStartPoint else {
-                throw DesktopControlError.supplyAtLeastOneDrawingPoint
+                throw DesktopControlError.inactiveInkTool(requested: cmd.tool, active: state.activeTool)
             }
             guard !cmd.points.isEmpty else { throw DesktopControlError.supplyAtLeastOneDrawingPoint }
             let cgPoints = try resolvePoints(cmd.points, startingFrom: state.platterCursor.position)

@@ -193,8 +193,16 @@ public final class DesktopSession {
     private struct VisualProgress {
         private(set) var count = 0
         private var recent: [String] = []
+        private let originalRequest: String
+        var paused = false
+
+        init(request: String = "") {
+            // Keep the goal as bounded, quoted context, not another executable user request.
+            originalRequest = String(request.prefix(160)).debugDescription
+        }
 
         mutating func record(_ command: SkydiveAppEvent.Command) {
+            paused = false
             var description = command.kind.rawValue
             if let ink = command.ink {
                 description += " \(ink.tool.rawValue) \(ink.gesture.rawValue)"
@@ -216,8 +224,8 @@ public final class DesktopSession {
         }
 
         var summary: String {
-            "Visual commands applied: \(count) (latest: \(recent.joined(separator: ", "))). "
-                + "Continue from the existing drawing. Do not replay completed steps."
+            "Original request (already started, do not replay completed steps): \(originalRequest). "
+                + "Visual commands applied: \(count) (latest: \(recent.joined(separator: ", ")))."
         }
     }
 
@@ -310,7 +318,8 @@ public final class DesktopSession {
     // A visual edit survives a response rollback but does not invalidate the external app snapshot.
     private var activeTurnVisualProgress = VisualProgress()
     private var pendingVisualSummary: String?
-    private static let drawingPausedHint = "Drawing paused. Ink is preserved. Restart tools with absolute coordinates."
+    // A sent header is provisional until the transport commits its response history.
+    private var activeTurnDeliveredVisualSummary: String?
     internal private(set) var lastInterruptedActionSummary: String?
     private var currentTurnInputSource: String?
     internal private(set) var unactedVoiceBuffer = UnactedVoiceFragmentBuffer()
@@ -1960,6 +1969,9 @@ public final class DesktopSession {
         }
         turnDefaultTargetApp = targetApp
         activeTurnUserPrompt = effectivePrompt
+        // Include coalesced clauses without carrying their old unexecuted-voice framing.
+        let request = (unactedVoiceBuffer.entries.map(\.text) + [trimmed]).joined(separator: " | ")
+        activeTurnVisualProgress = VisualProgress(request: request)
         activeTurnFrontmostApps = targetApp.name.isEmpty ? [] : [targetApp.name]
         activeTurnExecutedMemoryCommands.removeAll()
         activeTurnAppliedLongTermMemoryPatch = false
@@ -2031,6 +2043,7 @@ public final class DesktopSession {
         activeTurnExternalActionDescriptions.removeAll()
         lastInterruptedActionSummary = nil
         pendingVisualSummary = nil
+        activeTurnDeliveredVisualSummary = nil
         currentTurnInputSource = nil
         clearDeferredPreemptedVoiceState(clearBuffer: true)
         activeTurnRawVoicePrompt = nil
@@ -2126,19 +2139,39 @@ public final class DesktopSession {
         invalidatePrewarmedFrames()
     }
 
-    private func cancelActiveInkIfNeeded() {
-        guard inkLayer.cancelActiveTools() else { return }
+    private func cancelActiveInkIfNeeded() -> Bool {
+        guard inkLayer.cancelActiveTools() else { return false }
         syncInkLayerToAppState()
-        pendingVisualSummary = Self.drawingPausedHint
+        return true
+    }
+
+    private var drawingPausedHint: String {
+        inkLayer.hasCommittedStrokes
+            ? "Drawing paused. Ink is preserved. Restart tools with absolute coordinates."
+            : "Drawing paused. No ink was retained. Restart tools with absolute coordinates."
+    }
+
+    private func deliverVisualSummary(_ summary: String?) {
+        guard let summary, pendingVisualSummary == summary else { return }
+        activeTurnDeliveredVisualSummary = summary
+        pendingVisualSummary = nil
     }
 
     /// Close gestures before the next generation dispatches, without invalidating the app snapshot.
     private func finishVisualActions(interrupted: Bool) {
-        cancelActiveInkIfNeeded()
-        if interrupted && activeTurnVisualProgress.count > 0 {
-            pendingVisualSummary = [activeTurnVisualProgress.summary, pendingVisualSummary]
-                .compactMap { $0 }.joined(separator: " ")
+        let paused = cancelActiveInkIfNeeded() || activeTurnVisualProgress.paused
+        if !interrupted {
+            pendingVisualSummary = nil
+        } else if activeTurnVisualProgress.count > 0 {
+            // Replace old progress rather than concatenating a chain of interrupted turns.
+            pendingVisualSummary = activeTurnVisualProgress.summary + (paused ? " " + drawingPausedHint : "")
+        } else if paused {
+            pendingVisualSummary = drawingPausedHint
+        } else if pendingVisualSummary == nil {
+            // A superseded request and its header will be rolled out of the conversation.
+            pendingVisualSummary = activeTurnDeliveredVisualSummary
         }
+        activeTurnDeliveredVisualSummary = nil
         activeTurnVisualProgress = VisualProgress()
     }
 
@@ -2975,6 +3008,7 @@ public final class DesktopSession {
 
         turnDefaultTargetApp = resolved.targetApp
         activeTurnUserPrompt = finalPrompt
+        activeTurnVisualProgress = VisualProgress(request: finalPrompt)
         activeTurnFrontmostApps = resolved.targetApp.name.isEmpty ? [] : [resolved.targetApp.name]
         activeTurnExecutedMemoryCommands.removeAll()
         activeTurnAppliedLongTermMemoryPatch = false
@@ -3010,9 +3044,7 @@ public final class DesktopSession {
         )
         consumePeekedMemoryUpdateNotices(count: resolved.peekedMemoryNoticeCount)
         consumePeekedInterruptedActionSummary(matching: resolved.peekedInterruptedActionSummary)
-        if pendingVisualSummary == resolved.peekedVisualSummary {
-            pendingVisualSummary = nil
-        }
+        deliverVisualSummary(resolved.peekedVisualSummary)
 
         let promotedUID = utteranceID ?? resolved.telemetryUtteranceID
         let promotedUIDs = promotedUID.map { [$0] } ?? []
@@ -4085,8 +4117,11 @@ public final class DesktopSession {
             if commandRunnerTaskID == runnerID, epoch == turnEpoch {
                 // An aborted batch may be retried within this turn. A normal continuation
                 // (including a truncated response) must keep its open gesture instead.
-                if replyState.abortedBatchOnError {
-                    cancelActiveInkIfNeeded()
+                if replyState.abortedBatchOnError && cancelActiveInkIfNeeded() {
+                    activeTurnVisualProgress.paused = true
+                    replyState.errorDiagnostics.append(
+                        "\(drawingPausedHint) No ink tool remains active. Do not send move or up for the cancelled gesture."
+                    )
                 }
                 replyState.executingCommandKind = nil
                 commandRunnerTask = nil
@@ -4576,6 +4611,9 @@ public final class DesktopSession {
     }
 
     private func finalizeCurrentResponse(incomplete: Bool = false) {
+        // Both terminal events commit the input in ResponsesClient. A later continuation
+        // can roll back its own request, but not this already-delivered handoff.
+        activeTurnDeliveredVisualSummary = nil
         if incomplete {
             cancelActiveStreamingInkTextPreviewIfAny()
             if let discarded = replyState.parser.discardIncompleteTrailingBuffer() {
@@ -5314,7 +5352,7 @@ public final class DesktopSession {
         var header = SkydiveSystemPrompt.buildTurnHeader(turnState)
         if let summary = pendingVisualSummary {
             header += "\nInterrupted drawing: \(summary)"
-            if consumePendingNotices { pendingVisualSummary = nil }
+            if consumePendingNotices { deliverVisualSummary(summary) }
         }
         if !errorDiagnostics.isEmpty {
             header += "\nCommand errors:\n" + errorDiagnostics.map { "- \($0)" }.joined(separator: "\n")

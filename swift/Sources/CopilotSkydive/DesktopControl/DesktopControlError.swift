@@ -216,9 +216,9 @@ public enum DesktopControlError: Error, Equatable, LocalizedError, Sendable {
             return "Use up or up X,Y."
         case .inactiveInkTool(let requested, let active):
             if let active, active != requested {
-                return "Cannot lift \(requested.rawValue); the active ink tool is \(active.rawValue)."
+                return "\(requested.rawValue) was not down; \(active.rawValue) was active when the command was rejected."
             }
-            return "No active ink stroke to lift. Do not retry up. Start a new gesture with absolute coordinates."
+            return "No active ink stroke to lift. Do not retry move or up. Start a new gesture with absolute coordinates."
         case .invalidSelectionClipboard:
             return "Use selection copy, selection cut or selection paste [X,Y]."
         case .bgOffTakesNoArguments:
