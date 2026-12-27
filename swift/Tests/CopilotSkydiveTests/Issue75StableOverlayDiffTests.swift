@@ -768,29 +768,22 @@ final class Issue75StableOverlayDiffTests: XCTestCase {
 
         // Verify the same strict idempotency & confluence for FloatingLabel capacity cap (48).
         let baseDrawingLabel = FloatingLabel(id: "vec_lbl", text: "V", x: 0.1, y: 0.1, source: .drawing)
-        let initialInkLabels = (0..<(AppState.maxFloatingLabels - 1)).map { i in
+        let overflowInkLabels = (0..<AppState.maxFloatingLabels).map { i in
             FloatingLabel(id: "ink_text_cap\(i)", text: "I\(i)", x: 0.2, y: 0.2, source: .ink)
         }
-        state.reconcileFloatingLabels([baseDrawingLabel] + initialInkLabels)
+        state.reconcileFloatingLabels([baseDrawingLabel] + overflowInkLabels)
         XCTAssertEqual(state.floatingLabels.count, AppState.maxFloatingLabels)
-
-        let overflowInkLabels = initialInkLabels + [
-            FloatingLabel(id: "ink_text_cap_extra", text: "Extra", x: 0.3, y: 0.3, source: .ink)
-        ]
-        state.reconcileFloatingLabels(overflowInkLabels, inScope: DesktopSession.isInkTextLabel)
-        let baselineLabelIDs = state.floatingLabels.map(\.id)
+        let baselineLabelKeys = state.floatingLabels.map(\.semanticKey)
 
         var labelPublishCount = 0
         let labelToken = state.$floatingLabels.dropFirst().sink { _ in labelPublishCount += 1 }
         defer { labelToken.cancel() }
 
         for _ in 0..<10 {
-            state.reconcileFloatingLabels(overflowInkLabels, inScope: DesktopSession.isInkTextLabel)
-            XCTAssertEqual(state.floatingLabels.map(\.id), baselineLabelIDs)
             state.reconcileFloatingLabels([baseDrawingLabel] + overflowInkLabels)
-            XCTAssertEqual(state.floatingLabels.map(\.id), baselineLabelIDs)
+            XCTAssertEqual(state.floatingLabels.map(\.semanticKey), baselineLabelKeys)
         }
-        XCTAssertEqual(labelPublishCount, 0, "Repeated scoped/full label syncs at 48 cap must emit zero Combine updates")
+        XCTAssertEqual(labelPublishCount, 0, "Repeated label reconciles at 48 cap must emit zero Combine updates")
     }
 
     @MainActor
@@ -971,5 +964,148 @@ final class Issue75StableOverlayDiffTests: XCTestCase {
             thinShape.screenBounds,
             InkPathBuilder.dotPath(center: CGPoint(x: 50.0, y: 60.0), diameter: 1.0).boundingRect
         )
+    }
+
+    // MARK: - 5. Round-2 Adversarial Regression Tests (Cross-Source Same-ID & Post-Cap Deletion Confluence)
+
+    @MainActor
+    func testSameIDCrossSourceDrawingAndInkLabelsCoexistWithoutOverwritingEachOther() async throws {
+        let (state, session, cleanup) = try makeSession()
+        defer { cleanup() }
+
+        // 1. Direct AppState reconciliation: identical ID across `.drawing` and `.ink` sources must coexist.
+        let drawingSame = FloatingLabel(
+            id: "ink_text_deadbeef",
+            text: "Drawing Label",
+            x: 0.15,
+            y: 0.20,
+            source: .drawing
+        )
+        let inkSame = FloatingLabel(
+            id: "ink_text_deadbeef",
+            text: "Ink Reply",
+            x: 0.55,
+            y: 0.60,
+            backing: .dark,
+            backgroundColor: "black",
+            source: .ink
+        )
+        state.reconcileFloatingLabels([drawingSame, inkSame])
+        XCTAssertEqual(state.floatingLabels.count, 2, "Same-ID .drawing and .ink labels must not overwrite each other")
+        XCTAssertEqual(state.floatingLabels.map(\.semanticKey), [drawingSame.semanticKey, inkSame.semanticKey])
+
+        // Updating only the `.ink` entry preserves `.drawing` untouched.
+        var inkUpdated = inkSame
+        inkUpdated.text = "Ink Reply Updated"
+        state.reconcileFloatingLabels([drawingSame, inkUpdated])
+        XCTAssertEqual(state.floatingLabels.count, 2)
+        XCTAssertEqual(state.floatingLabels.first(where: { $0.source == .drawing })?.text, "Drawing Label")
+        XCTAssertEqual(state.floatingLabels.first(where: { $0.source == .ink })?.text, "Ink Reply Updated")
+
+        // Removing only `.ink` leaves `.drawing` intact.
+        state.reconcileFloatingLabels([drawingSame])
+        XCTAssertEqual(state.floatingLabels, [drawingSame])
+
+        // 2. End-to-end DesktopSession projection: create a real `ink text1`, grab its exact sync ID,
+        //    and create a vector `label` with that exact same ID -> both must coexist across both sync paths.
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("ink text1 white 20 400,300:Real Ink Entry", pictureBounds: pictureBounds)
+        )
+        session.syncInkLayerToAppState()
+        let projectedInk = try XCTUnwrap(state.floatingLabels.first(where: { $0.source == .ink }))
+        let collidingID = projectedInk.id
+
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("label 100,100 white id \(collidingID) : Colliding Drawing Label", pictureBounds: pictureBounds)
+        )
+        session.syncDrawingOverlayToAppStateForTesting()
+        XCTAssertEqual(state.floatingLabels.filter { $0.id == collidingID }.count, 2)
+        XCTAssertNotNil(state.floatingLabels.first(where: { $0.id == collidingID && $0.source == .drawing }))
+        XCTAssertNotNil(state.floatingLabels.first(where: { $0.id == collidingID && $0.source == .ink }))
+
+        session.syncInkLayerToAppState()
+        XCTAssertEqual(state.floatingLabels.filter { $0.id == collidingID }.count, 2)
+    }
+
+    @MainActor
+    func testDeletingOneInkPrimitiveAtCapacityCapConfluentlyRestoresEvictedVectorPrimitiveOnBothInkAndFullSync() async throws {
+        let (state, session, cleanup) = try makeSession()
+        defer { cleanup() }
+
+        // Part A: Shapes (512 cap) — 1 vector box + 512 ink strokes = 513 canonical, then remove 1 ink stroke.
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("box 40,40,120,120 red width 3 id cap_vec_box", pictureBounds: pictureBounds)
+        )
+        for i in 0..<AppState.maxDrawnShapes {
+            let y = 60 + (i % 50) * 10
+            _ = try await session.executeCommandForTesting(
+                try DesktopCommandSyntax.parseCommandLine("ink pen cyan 3 160,\(y) 240,\(y + 4)", pictureBounds: pictureBounds)
+            )
+        }
+        session.syncInkLayerToAppState()
+        XCTAssertEqual(state.drawnShapes.count, AppState.maxDrawnShapes)
+        XCTAssertFalse(state.drawnShapes.contains(where: { $0.shapeID == "cap_vec_box" }))
+
+        // Delete 1 ink stroke (leaving 1 vector + 511 ink = 512 canonical) and run ONLY `syncInkLayerToAppState()`.
+        let strokeToDelete = try XCTUnwrap(session.inkLayer.strokes.last)
+        let strokeSyncID = "ink_\(strokeToDelete.id.uuidString.prefix(8).lowercased())"
+        XCTAssertTrue(session.inkLayer.removeStroke(matchingSyncID: strokeSyncID))
+        session.syncInkLayerToAppState()
+
+        XCTAssertEqual(state.drawnShapes.count, AppState.maxDrawnShapes)
+        XCTAssertTrue(
+            state.drawnShapes.contains(where: { $0.shapeID == "cap_vec_box" }),
+            "Deleting 1 ink stroke at 512 cap must restore the evicted vector shape on ink sync"
+        )
+        let afterInkDeleteIDs = state.drawnShapes.map(\.shapeID)
+        let afterInkDeleteUUIDs = state.drawnShapes.map(\.id)
+
+        var shapePublishCount = 0
+        let shapeToken = state.$drawnShapes.dropFirst().sink { _ in shapePublishCount += 1 }
+        defer { shapeToken.cancel() }
+
+        // Subsequent full sync must match ink sync 100% with 0 Combine emissions and 0 UUID churn.
+        session.syncDrawingOverlayToAppStateForTesting()
+        XCTAssertEqual(state.drawnShapes.map(\.shapeID), afterInkDeleteIDs)
+        XCTAssertEqual(state.drawnShapes.map(\.id), afterInkDeleteUUIDs)
+        XCTAssertEqual(shapePublishCount, 0, "Full sync after ink deletion at cap must be strictly confluent (0 diffs)")
+
+        // Part B: Labels (48 cap) — 1 vector label + 48 non-overlapping ink text1 entries = 49 canonical, then remove 1 ink text1.
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("label 20,20 white id cap_vec_lbl : Anchor", pictureBounds: pictureBounds)
+        )
+        for i in 0..<AppState.maxFloatingLabels {
+            let col = i % 6
+            let row = i / 6
+            let x = 40 + col * 200
+            let y = 50 + row * 80
+            _ = try await session.executeCommandForTesting(
+                try DesktopCommandSyntax.parseCommandLine("ink text1 white 12 \(x),\(y):t\(i)", pictureBounds: pictureBounds)
+            )
+        }
+        XCTAssertEqual(session.inkLayer.texts.count, AppState.maxFloatingLabels)
+        session.syncInkLayerToAppState()
+        XCTAssertEqual(state.floatingLabels.count, AppState.maxFloatingLabels)
+        XCTAssertFalse(state.floatingLabels.contains(where: { $0.id == "cap_vec_lbl" && $0.source == .drawing }))
+
+        let textToDelete = try XCTUnwrap(session.inkLayer.texts.last)
+        let textSyncID = "ink_text_\(textToDelete.id.uuidString.prefix(8).lowercased())"
+        XCTAssertTrue(session.inkLayer.removeText(matchingSyncID: textSyncID))
+        session.syncInkLayerToAppState()
+
+        XCTAssertEqual(state.floatingLabels.count, AppState.maxFloatingLabels)
+        XCTAssertTrue(
+            state.floatingLabels.contains(where: { $0.id == "cap_vec_lbl" && $0.source == .drawing }),
+            "Deleting 1 ink text1 at 48 cap must restore the evicted vector label on ink sync"
+        )
+        let afterLabelDeleteKeys = state.floatingLabels.map(\.semanticKey)
+
+        var labelPublishCount = 0
+        let labelToken = state.$floatingLabels.dropFirst().sink { _ in labelPublishCount += 1 }
+        defer { labelToken.cancel() }
+
+        session.syncDrawingOverlayToAppStateForTesting()
+        XCTAssertEqual(state.floatingLabels.map(\.semanticKey), afterLabelDeleteKeys)
+        XCTAssertEqual(labelPublishCount, 0, "Full sync after ink label deletion at cap must be strictly confluent (0 diffs)")
     }
 }

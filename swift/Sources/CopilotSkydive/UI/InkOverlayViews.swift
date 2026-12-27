@@ -67,7 +67,7 @@ internal struct InkOverlayCanvasView: View {
                     streamElapsedAtCancel: exiting.streamElapsedAtCancel
                 )
             }
-            ForEach(desktopLabels) { label in
+            ForEach(desktopLabels, id: \.semanticKey) { label in
                 FloatingLabelBadgeView(
                     label: label,
                     canvasSize: canvasSize,
@@ -92,9 +92,9 @@ internal struct InkOverlayCanvasView: View {
                 inkLabelAppearTimes[label.id] = now
             }
         }
-        let liveIDs = Set(newLabels.map(\.id))
+        let liveInkKeys = Set(newLabels.filter { $0.source == .ink }.map(\.semanticKey))
         let removedInk = oldLabels.filter { old in
-            !liveIDs.contains(old.id) && old.source == .ink
+            old.source == .ink && !liveInkKeys.contains(old.semanticKey)
         }
         guard !removedInk.isEmpty else { return }
         let duration = InkTextPillTiming.default.wipeExitDuration

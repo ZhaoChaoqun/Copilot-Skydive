@@ -138,7 +138,7 @@ internal struct FloatingCanvasWindowView: View {
                         wipeExitStartTime: exiting.exitStartTime
                     )
                 }
-                ForEach(labels) { label in
+                ForEach(labels, id: \.semanticKey) { label in
                     FloatingLabelBadgeView(
                         label: label,
                         canvasSize: size,
@@ -148,9 +148,9 @@ internal struct FloatingCanvasWindowView: View {
                 }
             }
             .onChange(of: labels) { oldLabels, newLabels in
-                let liveIDs = Set(newLabels.map(\.id))
+                let liveInkKeys = Set(newLabels.filter { $0.source == .ink }.map(\.semanticKey))
                 let removedInk = oldLabels.filter { old in
-                    !liveIDs.contains(old.id) && old.source == .ink
+                    old.source == .ink && !liveInkKeys.contains(old.semanticKey)
                 }
                 guard !removedInk.isEmpty else { return }
                 let now = Date().timeIntervalSinceReferenceDate

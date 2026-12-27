@@ -445,11 +445,8 @@ public final class AppState: ObservableObject {
     /// (`shapeID` + `canvasID` + `displayID`). Unchanged shapes retain their exact `UUID`,
     /// `animationDelay`, and `createdAt` so SwiftUI never tears down views or replays entrance
     /// animations; same-ID edits reuse `UUID` while adopting `desired`'s canonical z-order;
-    /// capacity capping is deterministic, strictly idempotent, and confluent across full/scoped syncs.
-    public func reconcileShapes(
-        _ desired: [DrawnShape],
-        inScope: ((DrawnShape) -> Bool)? = nil
-    ) {
+    /// capacity capping is deterministic and strictly idempotent.
+    public func reconcileShapes(_ desired: [DrawnShape]) {
         // Deduplicate `desired` keeping each key's latest occurrence at its canonical z-order position.
         var seenKeys = Set<DrawnShapeSemanticKey>()
         seenKeys.reserveCapacity(desired.count)
@@ -461,61 +458,43 @@ public final class AppState: ObservableObject {
             }
         }
         let dedupedDesired = Array(dedupedReversed.reversed())
+        let effectiveSlice = dedupedDesired.count > Self.maxDrawnShapes
+            ? dedupedDesired.suffix(Self.maxDrawnShapes)
+            : dedupedDesired[...]
 
-        var preservedOutOfScope: [DrawnShape] = []
-        var existingInScopeByKey: [DrawnShapeSemanticKey: DrawnShape] = [:]
+        var existingByKey: [DrawnShapeSemanticKey: DrawnShape] = [:]
+        existingByKey.reserveCapacity(drawnShapes.count)
         for existing in drawnShapes {
-            if let inScope, !inScope(existing) {
-                preservedOutOfScope.append(existing)
-            } else {
-                existingInScopeByKey[existing.semanticKey] = existing
-            }
+            existingByKey[existing.semanticKey] = existing
         }
-
-        enum Entry {
-            case outOfScope(DrawnShape)
-            case inScope(DrawnShape)
-        }
-        var combined: [Entry] = []
-        combined.reserveCapacity(preservedOutOfScope.count + dedupedDesired.count)
-        for shape in preservedOutOfScope { combined.append(.outOfScope(shape)) }
-        for shape in dedupedDesired { combined.append(.inScope(shape)) }
-        let effectiveSlice = combined.count > Self.maxDrawnShapes
-            ? combined.suffix(Self.maxDrawnShapes)
-            : combined[...]
 
         let now = ProcessInfo.processInfo.systemUptime
         var nextShapes: [DrawnShape] = []
         nextShapes.reserveCapacity(effectiveSlice.count)
         var rescheduleExpiry: [DrawnShape] = []
 
-        for entry in effectiveSlice {
-            switch entry {
-            case .outOfScope(let shape):
-                nextShapes.append(shape)
-            case .inScope(let rawCandidate):
-                if let existing = existingInScopeByKey[rawCandidate.semanticKey] {
-                    let candidateWithGroup: DrawnShape = (rawCandidate.group == nil && existing.group != nil)
-                        ? rawCandidate.updatingInPlace(from: existing)
-                        : rawCandidate
-                    if existing.hasSameVisualContent(as: candidateWithGroup) {
-                        nextShapes.append(existing)
-                    } else {
-                        let updated = rawCandidate.updatingInPlace(from: existing)
-                        nextShapes.append(updated)
-                        if existing.durationSeconds != updated.durationSeconds {
-                            rescheduleExpiry.append(updated)
-                        }
-                    }
+        for rawCandidate in effectiveSlice {
+            if let existing = existingByKey[rawCandidate.semanticKey] {
+                let candidateWithGroup: DrawnShape = (rawCandidate.group == nil && existing.group != nil)
+                    ? rawCandidate.updatingInPlace(from: existing)
+                    : rawCandidate
+                if existing.hasSameVisualContent(as: candidateWithGroup) {
+                    nextShapes.append(existing)
                 } else {
-                    let effectiveDelay = rawCandidate.animationDelay > 0
-                        ? rawCandidate.animationDelay
-                        : shapeStaggerScheduler.nextDelay(now: now)
-                    let staged = rawCandidate.withAnimationDelay(effectiveDelay)
-                    nextShapes.append(staged)
-                    if let duration = staged.durationSeconds, duration > 0 {
-                        rescheduleExpiry.append(staged)
+                    let updated = rawCandidate.updatingInPlace(from: existing)
+                    nextShapes.append(updated)
+                    if existing.durationSeconds != updated.durationSeconds {
+                        rescheduleExpiry.append(updated)
                     }
+                }
+            } else {
+                let effectiveDelay = rawCandidate.animationDelay > 0
+                    ? rawCandidate.animationDelay
+                    : shapeStaggerScheduler.nextDelay(now: now)
+                let staged = rawCandidate.withAnimationDelay(effectiveDelay)
+                nextShapes.append(staged)
+                if let duration = staged.durationSeconds, duration > 0 {
+                    rescheduleExpiry.append(staged)
                 }
             }
         }
@@ -708,47 +687,36 @@ public final class AppState: ObservableObject {
         )
     }
 
-    /// Incrementally reconciles `floatingLabels` against `desired` keyed by `FloatingLabel.id`,
-    /// preserving canonical z-order and guaranteeing strict idempotency and confluence at capacity cap.
-    public func reconcileFloatingLabels(
-        _ desired: [FloatingLabel],
-        inScope: ((FloatingLabel) -> Bool)? = nil
-    ) {
-        var seenIDs = Set<String>()
-        seenIDs.reserveCapacity(desired.count)
+    /// Incrementally reconciles `floatingLabels` against `desired` keyed by `FloatingLabelSemanticKey`
+    /// (`source` + `id`), preserving canonical z-order, keeping same-ID cross-source labels isolated,
+    /// and guaranteeing strict idempotency at capacity cap.
+    public func reconcileFloatingLabels(_ desired: [FloatingLabel]) {
+        var seenKeys = Set<FloatingLabelSemanticKey>()
+        seenKeys.reserveCapacity(desired.count)
         var dedupedReversed: [FloatingLabel] = []
         dedupedReversed.reserveCapacity(desired.count)
         for item in desired.reversed() {
-            if seenIDs.insert(item.id).inserted {
+            if seenKeys.insert(item.semanticKey).inserted {
                 dedupedReversed.append(item)
             }
         }
         let dedupedDesired = Array(dedupedReversed.reversed())
+        let effectiveSlice = dedupedDesired.count > Self.maxFloatingLabels
+            ? dedupedDesired.suffix(Self.maxFloatingLabels)
+            : dedupedDesired[...]
 
-        var preservedOutOfScope: [FloatingLabel] = []
-        var existingInScopeByID: [String: FloatingLabel] = [:]
+        var existingByKey: [FloatingLabelSemanticKey: FloatingLabel] = [:]
+        existingByKey.reserveCapacity(floatingLabels.count)
         for existing in floatingLabels {
-            if let inScope, !inScope(existing) {
-                preservedOutOfScope.append(existing)
-            } else {
-                existingInScopeByID[existing.id] = existing
-            }
+            existingByKey[existing.semanticKey] = existing
         }
 
-        var combined: [FloatingLabel] = []
-        combined.reserveCapacity(preservedOutOfScope.count + dedupedDesired.count)
-        combined.append(contentsOf: preservedOutOfScope)
-        for candidate in dedupedDesired {
-            if let existing = existingInScopeByID[candidate.id], existing == candidate {
-                combined.append(existing)
-            } else {
-                combined.append(candidate)
+        let nextLabels: [FloatingLabel] = effectiveSlice.map { candidate in
+            if let existing = existingByKey[candidate.semanticKey], existing == candidate {
+                return existing
             }
+            return candidate
         }
-
-        let nextLabels: [FloatingLabel] = combined.count > Self.maxFloatingLabels
-            ? Array(combined.suffix(Self.maxFloatingLabels))
-            : combined
 
         if nextLabels != floatingLabels {
             floatingLabels = nextLabels

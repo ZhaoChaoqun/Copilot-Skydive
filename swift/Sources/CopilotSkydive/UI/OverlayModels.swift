@@ -258,6 +258,18 @@ public enum FloatingLabelSource: String, Codable, Equatable, Sendable {
     case ink
 }
 
+/// Composite semantic identity for `FloatingLabel` reconciliation and SwiftUI view identity so
+/// same-ID `.drawing` and `.ink` labels never overwrite or collide with each other.
+public struct FloatingLabelSemanticKey: Hashable, Sendable {
+    public let source: FloatingLabelSource
+    public let id: String
+
+    public init(source: FloatingLabelSource, id: String) {
+        self.source = source
+        self.id = id
+    }
+}
+
 /// Static pixel-anchored floating label faithful to original ChatGPT Skydive (`label X,Y ... : TEXT`),
 /// supporting 11 Apple typography styles, inline `[[sf:...]]` SF Symbols, optional `bg=off|glass|dark`,
 /// standalone canvas targeting, and window-attachment visibility.
@@ -292,6 +304,13 @@ public struct FloatingLabel: Identifiable, Equatable, Codable, Sendable {
     public var isStreaming: Bool
     /// Origin layer (`.drawing` for vector `label` drawings, `.ink` for `ink text1` overlays).
     public var source: FloatingLabelSource
+
+    public var semanticKey: FloatingLabelSemanticKey {
+        FloatingLabelSemanticKey(
+            source: source,
+            id: id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        )
+    }
 
     public init(
         id: String,

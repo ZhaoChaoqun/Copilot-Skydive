@@ -963,13 +963,9 @@ extension DesktopSession {
     }
 
     internal func syncInkLayerToAppState() {
-        let ink = buildDesiredInkProjection()
-
-        state.inkBackgroundOn = ink.backgroundOn
-        state.inkBackgroundColor = ink.backgroundColor
-        state.inkBackgroundCanvasID = ink.backgroundCanvasID
-
-        state.reconcileShapes(ink.strokes, inScope: Self.isInkStrokeShape)
-        state.reconcileFloatingLabels(ink.labels, inScope: Self.isInkTextLabel)
+        // Delegate to the single unified incremental projection so ink-only and full syncs are
+        // strictly confluent and idempotent across additions, deletions, and capacity boundaries,
+        // while preserving all untouched shape UUIDs and emitting zero redundant updates.
+        syncDrawingOverlayToAppState()
     }
 }
