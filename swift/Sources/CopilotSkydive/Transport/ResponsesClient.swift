@@ -1094,12 +1094,48 @@ public actor ResponsesClient: RealtimeTransport {
     private var kvWarmupTask: Task<ResponsesKVWarmupOutcome, Never>?
     private var kvWarmupInFlightPrefix: KVWarmupPrefixKey?
     private var kvWarmupGeneration: UInt64 = 0
+    private enum SpeculativeDispatchState: Sendable {
+        case pending
+        case dispatched
+        case cancelledBeforeDispatch
+    }
+
+    private struct SpeculativeDispatchStore: Sendable {
+        var states: [UUID: SpeculativeDispatchState] = [:]
+        var order: [UUID] = []
+
+        mutating func registerPending(_ id: UUID) {
+            states[id] = .pending
+            order.append(id)
+            while order.count > 32 {
+                let oldest = order.removeFirst()
+                states.removeValue(forKey: oldest)
+            }
+        }
+    }
+
+    private struct PromotedSpeculativeRollbackSnapshot {
+        let id: UUID
+        let promotedGeneration: UInt64
+        let postPromoteVersion: UInt64
+        let window: ResponsesConversationWindow
+        let lastServerResponseID: String?
+        let syncedItemCount: Int
+        let syncedPrunedScreenshotCount: Int
+        let syncedPrunedItemCount: Int
+        let committedItemCount: Int
+        let usageTotals: ResponsesUsageTotals
+        let completedRealTurnInConversation: Bool
+    }
+
     private final class SpeculativeEntry {
         let id: UUID
         let userText: String
         let attachedImages: [ScreenImageAttachment]
         let baseVersion: UInt64
         let turnPrefixKey: KVWarmupPrefixKey
+        let utteranceID: String?
+        let triggerSource: String?
         var task: Task<Void, Never>?
 
         var isDiscarded: Bool = false
@@ -1123,13 +1159,17 @@ public actor ResponsesClient: RealtimeTransport {
             userText: String,
             attachedImages: [ScreenImageAttachment],
             baseVersion: UInt64,
-            turnPrefixKey: KVWarmupPrefixKey
+            turnPrefixKey: KVWarmupPrefixKey,
+            utteranceID: String? = nil,
+            triggerSource: String? = nil
         ) {
             self.id = id
             self.userText = userText
             self.attachedImages = attachedImages
             self.baseVersion = baseVersion
             self.turnPrefixKey = turnPrefixKey
+            self.utteranceID = utteranceID
+            self.triggerSource = triggerSource
         }
     }
 
@@ -1148,6 +1188,8 @@ public actor ResponsesClient: RealtimeTransport {
     private var conversationStateVersion: UInt64 = 0
     private var activeSpeculativeEntry: SpeculativeEntry?
     private var activePromotedSpeculativeID: UUID?
+    private var promotedSpeculativeRollback: PromotedSpeculativeRollbackSnapshot?
+    private nonisolated let speculativeDispatchStore = OSAllocatedUnfairLock(initialState: SpeculativeDispatchStore())
 
     private final class PromotedSpeculativeUsageGate: @unchecked Sendable {
         enum CompletionAction {
@@ -1548,6 +1590,7 @@ public actor ResponsesClient: RealtimeTransport {
     private func resetConversationState(rotateCacheKey: Bool, refreshManagedPrompt: Bool) {
         isExplicitlyDisconnected = false
         discardAllUnpromotedSpeculativeResponses()
+        promotedSpeculativeRollback = nil
         conversationWindow.resetConversation(rotateCacheKey: rotateCacheKey)
         conversationStateVersion &+= 1
         committedItemCount = 0
@@ -2481,6 +2524,7 @@ public actor ResponsesClient: RealtimeTransport {
         activeStreamTask?.cancel()
         activeStreamTask = nil
         activePromotedSpeculativeID = nil
+        promotedSpeculativeRollback = nil
         discardAllUnpromotedSpeculativeResponses()
         rollbackInFlightResponseItems(rateLimited: wasRateLimited)
     }
@@ -2520,6 +2564,18 @@ public actor ResponsesClient: RealtimeTransport {
         return await startSpeculativeResponse(text, attachedImages: images)
     }
 
+    public func startSpeculativeResponse(
+        _ text: String,
+        attachedImages: [ScreenImageAttachment]
+    ) async -> UUID? {
+        await startSpeculativeResponse(
+            text,
+            attachedImages: attachedImages,
+            utteranceID: nil,
+            triggerSource: nil
+        )
+    }
+
     /// Launches a 100% isolated speculative `/openai/v1/responses` SSE request built from an
     /// immutable snapshot of `conversationWindow`, `lastServerResponseID`, and `instructions`,
     /// sharing the same hot `URLSession` HTTP/2 socket.
@@ -2529,13 +2585,26 @@ public actor ResponsesClient: RealtimeTransport {
     /// NEVER emits any events to `eventHandler`.
     public func startSpeculativeResponse(
         _ text: String,
-        attachedImages: [ScreenImageAttachment]
+        attachedImages: [ScreenImageAttachment],
+        utteranceID: String?,
+        triggerSource: String?
     ) async -> UUID? {
         if let reason = speculativeSkipReason {
-            telemetry.logEvent("speculative.skipped", fields: ["reason": reason])
+            var fields: [String: Any] = [
+                "reason": reason,
+                "request_dispatched": false,
+            ]
+            if let triggerSource, !triggerSource.isEmpty {
+                fields["trigger_source"] = triggerSource
+            }
+            if let utteranceID, !utteranceID.isEmpty {
+                fields["utterance_id"] = utteranceID
+            }
+            telemetry.logEvent("speculative.skipped", fields: fields)
             return nil
         }
-        guard !isExplicitlyDisconnected,
+        guard !Task.isCancelled,
+              !isExplicitlyDisconnected,
               !isPreparingResponse,
               activeStreamTask == nil else {
             return nil
@@ -2580,8 +2649,11 @@ public actor ResponsesClient: RealtimeTransport {
             userText: text,
             attachedImages: attachedImages,
             baseVersion: conversationStateVersion,
-            turnPrefixKey: currentKVWarmupPrefixKey()
+            turnPrefixKey: currentKVWarmupPrefixKey(),
+            utteranceID: utteranceID,
+            triggerSource: triggerSource
         )
+        speculativeDispatchStore.withLock { $0.registerPending(entry.id) }
         activeSpeculativeEntry = entry
         let executor = resolveStreamExecutor()
         entry.task = Task<Void, Never> {
@@ -2592,6 +2664,27 @@ public actor ResponsesClient: RealtimeTransport {
             )
         }
         return entry.id
+    }
+
+    public nonisolated func speculativeRequestWasDispatched(
+        id: UUID,
+        cancelIfNotDispatched: Bool
+    ) -> Bool {
+        speculativeDispatchStore.withLock { store in
+            switch store.states[id] {
+            case .dispatched:
+                return true
+            case .cancelledBeforeDispatch:
+                return false
+            case .pending:
+                if cancelIfNotDispatched {
+                    store.states[id] = .cancelledBeforeDispatch
+                }
+                return false
+            case nil:
+                return false
+            }
+        }
     }
 
     /// Atomically commits an unpromoted speculative response into `conversationWindow` and
@@ -2625,17 +2718,41 @@ public actor ResponsesClient: RealtimeTransport {
             return .failed(reason: "speculative_failed")
         }
 
-        // Commit the speculative user turn + screenshot(s) atomically into formal conversationWindow.
+        // Snapshot pre-promote state so post-await fail-closed rejection can roll back atomically
+        // even if the speculative response already finished or finishes before DesktopSession adopts it.
         let previousWindow = conversationWindow
+        let prePromoteLastServerResponseID = lastServerResponseID
+        let prePromoteSyncedItemCount = syncedItemCount
+        let prePromoteSyncedPrunedScreenshotCount = syncedPrunedScreenshotCount
+        let prePromoteSyncedPrunedItemCount = syncedPrunedItemCount
+        let prePromoteCommittedItemCount = committedItemCount
+        let prePromoteUsageTotals = usageTotals
+        let prePromoteCompletedRealTurn = completedRealTurnInConversation
+
+        // Commit the speculative user turn + screenshot(s) atomically into formal conversationWindow.
         conversationWindow.appendUserMessage(
             text: entry.userText,
             images: entry.attachedImages,
             imageDetail: defaultImageDetail
         )
         conversationStateVersion &+= 1
+        let postPromoteVersion = conversationStateVersion
         syncChainAfterWindowAppend(previousWindow)
 
         let promotedGeneration = generationCounter.next()
+        promotedSpeculativeRollback = PromotedSpeculativeRollbackSnapshot(
+            id: entry.id,
+            promotedGeneration: promotedGeneration,
+            postPromoteVersion: postPromoteVersion,
+            window: previousWindow,
+            lastServerResponseID: prePromoteLastServerResponseID,
+            syncedItemCount: prePromoteSyncedItemCount,
+            syncedPrunedScreenshotCount: prePromoteSyncedPrunedScreenshotCount,
+            syncedPrunedItemCount: prePromoteSyncedPrunedItemCount,
+            committedItemCount: prePromoteCommittedItemCount,
+            usageTotals: prePromoteUsageTotals,
+            completedRealTurnInConversation: prePromoteCompletedRealTurn
+        )
         var completedUsageSnapshot: SpeculativeUsageSnapshot? = nil
         if entry.isCompleted, let usage = entry.usage {
             usageTotals.record(usage)
@@ -2738,15 +2855,43 @@ public actor ResponsesClient: RealtimeTransport {
         activeSpeculativeEntry = nil
     }
 
-    /// Cancels a speculative response ONLY if it matches `id` (either still unpromoted or currently adopted
-    /// as the active stream), ensuring late cleanup from a superseded turn never cancels a newer Turn B.
+    /// Cancels a speculative response ONLY if it matches `id` (either still unpromoted, currently adopted
+    /// as the active stream, or just promoted on the current conversation version), guaranteeing late
+    /// cancellation cleanup from a superseded turn never cancels or rolls back a newer Turn B.
     public func cancelPromotedSpeculativeResponse(id: UUID) async {
         if activeSpeculativeEntry?.id == id {
             await discardSpeculativeResponse(id: id)
             return
         }
-        guard activePromotedSpeculativeID == id else { return }
-        await cancelResponse()
+        if activePromotedSpeculativeID == id {
+            promotedSpeculativeRollback = nil
+            await cancelResponse()
+            return
+        }
+        if let rollback = promotedSpeculativeRollback,
+           rollback.id == id,
+           rollback.postPromoteVersion == conversationStateVersion,
+           !isPreparingResponse,
+           (activeStreamTask == nil || activeStreamGeneration == rollback.promotedGeneration) {
+            if activeStreamGeneration == rollback.promotedGeneration {
+                activeStreamGeneration = generationCounter.next()
+                activeStreamTask?.cancel()
+                activeStreamTask = nil
+                activePromotedSpeculativeID = nil
+            }
+            promotedSpeculativeRollback = nil
+            conversationWindow = rollback.window
+            lastServerResponseID = rollback.lastServerResponseID
+            syncedItemCount = rollback.syncedItemCount
+            syncedPrunedScreenshotCount = rollback.syncedPrunedScreenshotCount
+            syncedPrunedItemCount = rollback.syncedPrunedItemCount
+            committedItemCount = rollback.committedItemCount
+            usageTotals = rollback.usageTotals
+            completedRealTurnInConversation = rollback.completedRealTurnInConversation
+            inFlightResponseAppendedIndices.removeAll()
+            prePrunePrefix = nil
+            conversationStateVersion &+= 1
+        }
     }
 
     public nonisolated func confirmPromotedSpeculativeAdoption(
@@ -2871,7 +3016,17 @@ public actor ResponsesClient: RealtimeTransport {
             let authHeaders = try await resolveAuthHeaders()
             guard !entry.isDiscarded, !Task.isCancelled else { return }
             if !entry.isPromoted, let reason = speculativeSkipReason {
-                telemetry.logEvent("speculative.skipped", fields: ["reason": reason])
+                var fields: [String: Any] = [
+                    "reason": reason,
+                    "request_dispatched": false,
+                ]
+                if let triggerSource = entry.triggerSource, !triggerSource.isEmpty {
+                    fields["trigger_source"] = triggerSource
+                }
+                if let utteranceID = entry.utteranceID, !utteranceID.isEmpty {
+                    fields["utterance_id"] = utteranceID
+                }
+                telemetry.logEvent("speculative.skipped", fields: fields)
                 entry.sawError = true
                 return
             }
@@ -2896,6 +3051,16 @@ public actor ResponsesClient: RealtimeTransport {
             handleSpeculativeStreamFailure(entry: entry, message: error.localizedDescription)
             return
         }
+
+        guard !entry.isDiscarded, !Task.isCancelled else { return }
+        let shouldDispatch = speculativeDispatchStore.withLock { store -> Bool in
+            if store.states[entry.id] == .cancelledBeforeDispatch {
+                return false
+            }
+            store.states[entry.id] = .dispatched
+            return true
+        }
+        guard shouldDispatch else { return }
 
         let streamResponse: ResponsesHTTPStreamResponse
         do {

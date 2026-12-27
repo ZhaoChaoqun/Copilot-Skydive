@@ -181,6 +181,22 @@ private actor LineagePromoteGateTransport: RealtimeTransport {
     func startSpeculativeResponse(_ text: String, attachedImages: [ScreenImageAttachment]) async -> UUID? {
         await inner.startSpeculativeResponse(text, attachedImages: attachedImages)
     }
+    func startSpeculativeResponse(
+        _ text: String,
+        attachedImages: [ScreenImageAttachment],
+        utteranceID: String?,
+        triggerSource: String?
+    ) async -> UUID? {
+        await inner.startSpeculativeResponse(
+            text,
+            attachedImages: attachedImages,
+            utteranceID: utteranceID,
+            triggerSource: triggerSource
+        )
+    }
+    nonisolated func speculativeRequestWasDispatched(id: UUID, cancelIfNotDispatched: Bool) -> Bool {
+        inner.speculativeRequestWasDispatched(id: id, cancelIfNotDispatched: cancelIfNotDispatched)
+    }
     func promoteSpeculativeResponse(id: UUID) async -> SpeculativePromotionResult {
         let result = await inner.promoteSpeculativeResponse(id: id)
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in

@@ -403,7 +403,6 @@ public final class DesktopSession {
     private var activePromotedSpeculativeID: UUID?
 
     private enum SpeculativeTriggerSource: String {
-        case stablePartial = "stable_partial"
         case speechStopped = "speech_stopped"
     }
 
@@ -411,13 +410,13 @@ public final class DesktopSession {
         enum LaunchState {
             case launching(task: Task<Void, Never>)
             case active(id: UUID)
-            case failed(reason: String)
+            case failed(reason: String, requestDispatched: Bool)
             case skipped
         }
 
         let token: UUID
         let partialText: String
-        let strictPromotionKey: String
+        let triggerSource: SpeculativeTriggerSource
         let turnEpoch: UInt64
         let frontmostPID: pid_t
         let frontmostWindowID: CGWindowID?
@@ -438,6 +437,10 @@ public final class DesktopSession {
     }
 
     private var pendingSpeculativeTurn: PendingSpeculativeTurn?
+    private var speculatedUtteranceIDs: Set<String> = []
+    private var speculatedUtteranceOrder: [String] = []
+    private var mismatchCountedUtteranceIDs: Set<String> = []
+    private var mismatchCountedUtteranceOrder: [String] = []
     internal private(set) var speculativeMismatchStreak = 0
     internal private(set) var speculativeMismatchCooldownUntil: TimeInterval?
     private var speculativePromotionTask: Task<Void, Never>?
@@ -1474,6 +1477,10 @@ public final class DesktopSession {
         cancelledUtteranceOrder.removeAll()
         stoppedOrSupersededUtteranceIDs.removeAll()
         stoppedOrSupersededUtteranceOrder.removeAll()
+        speculatedUtteranceIDs.removeAll()
+        speculatedUtteranceOrder.removeAll()
+        mismatchCountedUtteranceIDs.removeAll()
+        mismatchCountedUtteranceOrder.removeAll()
         pendingAnonymousCancelledFinalCount = 0
         clearDeferredPreemptedVoiceState(clearBuffer: false)
     }
@@ -2474,52 +2481,117 @@ public final class DesktopSession {
         deferredPostPromoteEvents.removeAll()
     }
 
+    private func recordSpeculatedUtteranceID(_ id: String) {
+        guard !id.isEmpty, speculatedUtteranceIDs.insert(id).inserted else { return }
+        speculatedUtteranceOrder.append(id)
+        while speculatedUtteranceOrder.count > 64 {
+            let oldest = speculatedUtteranceOrder.removeFirst()
+            speculatedUtteranceIDs.remove(oldest)
+        }
+    }
+
+    private func recordMismatchCountedUtteranceID(_ id: String) -> Bool {
+        guard !id.isEmpty else { return true }
+        guard mismatchCountedUtteranceIDs.insert(id).inserted else { return false }
+        mismatchCountedUtteranceOrder.append(id)
+        while mismatchCountedUtteranceOrder.count > 64 {
+            let oldest = mismatchCountedUtteranceOrder.removeFirst()
+            mismatchCountedUtteranceIDs.remove(oldest)
+        }
+        return true
+    }
+
+    private func logSpeculativeSkipped(
+        reason: String,
+        trigger: SpeculativeTriggerSource,
+        utteranceID: String?
+    ) {
+        var fields: [String: Any] = [
+            "reason": reason,
+            "trigger_source": trigger.rawValue,
+            "request_dispatched": false,
+        ]
+        if let uid = (utteranceID?.isEmpty == false ? utteranceID : nil) ?? activeVoiceTelemetryUtteranceID,
+           !uid.isEmpty {
+            fields["utterance_id"] = uid
+        }
+        telemetry.logEvent("speculative.skipped", fields: fields)
+    }
+
     private func resetSpeculativeMismatchBackoff() {
         speculativeMismatchStreak = 0
         speculativeMismatchCooldownUntil = nil
     }
 
-    private func recordSpeculativeMiss(reason: String, utteranceID: String? = nil) {
+    private func recordSpeculativeMiss(
+        reason: String,
+        triggerSource: SpeculativeTriggerSource,
+        utteranceID: String? = nil,
+        requestDispatched: Bool
+    ) {
+        let resolvedUID = (utteranceID?.isEmpty == false ? utteranceID : nil) ?? activeVoiceTelemetryUtteranceID
         if reason == "text_mismatch" {
-            speculativeMismatchStreak += 1
-            if speculativeMismatchStreak >= 2 {
-                speculativeMismatchCooldownUntil = monotonicNowProvider() + ResponsesRateLimitGate.cooldownSeconds
+            if requestDispatched {
+                let shouldCountStrike = resolvedUID.map { recordMismatchCountedUtteranceID($0) } ?? true
+                if shouldCountStrike {
+                    speculativeMismatchStreak += 1
+                    if speculativeMismatchStreak >= 2 {
+                        speculativeMismatchCooldownUntil = monotonicNowProvider() + ResponsesRateLimitGate.cooldownSeconds
+                    }
+                }
             }
         } else {
             speculativeMismatchStreak = 0
         }
-        var fields: [String: Any] = ["hit": false, "reason": reason]
-        if let uid = utteranceID ?? activeVoiceTelemetryUtteranceID, !uid.isEmpty {
-            fields["utterance_id"] = uid
+        var fields: [String: Any] = [
+            "hit": false,
+            "reason": reason,
+            "trigger_source": triggerSource.rawValue,
+            "request_dispatched": requestDispatched,
+        ]
+        if let resolvedUID, !resolvedUID.isEmpty {
+            fields["utterance_id"] = resolvedUID
         }
         telemetry.logEvent("speculative.outcome", fields: fields)
     }
 
-    private func shouldSkipSpeculation() -> Bool {
+    private func shouldSkipSpeculation(
+        trigger: SpeculativeTriggerSource,
+        utteranceID: String?
+    ) -> Bool {
         if let until = speculativeMismatchCooldownUntil, monotonicNowProvider() >= until {
             resetSpeculativeMismatchBackoff()
         }
         let localReason: String? = speculativeMismatchCooldownUntil == nil ? nil : "text_mismatch_cooldown"
         guard let reason = realtime.speculativeSkipReason ?? localReason else { return false }
-        telemetry.logEvent("speculative.skipped", fields: ["reason": reason])
+        logSpeculativeSkipped(reason: reason, trigger: trigger, utteranceID: utteranceID)
         return true
     }
 
     private func discardPendingSpeculative(reason: String?) {
         guard let pending = pendingSpeculativeTurn else { return }
         pendingSpeculativeTurn = nil
+        let requestDispatched: Bool
         switch pending.launchState {
         case .launching(let task):
             task.cancel()
+            requestDispatched = false
         case .active(let id):
+            requestDispatched = realtime.speculativeRequestWasDispatched(id: id, cancelIfNotDispatched: true)
             let transport = realtime
             Task { await transport.discardSpeculativeResponse(id: id) }
-        case .failed, .skipped:
-            break
+        case .failed(_, let dispatched):
+            requestDispatched = dispatched
+        case .skipped:
+            return
         }
         if let reason {
-            if case .skipped = pending.launchState { return }
-            recordSpeculativeMiss(reason: reason, utteranceID: pending.telemetryUtteranceID)
+            recordSpeculativeMiss(
+                reason: reason,
+                triggerSource: pending.triggerSource,
+                utteranceID: pending.telemetryUtteranceID,
+                requestDispatched: requestDispatched
+            )
         }
     }
 
@@ -2537,18 +2609,26 @@ public final class DesktopSession {
               !state.isMuted else {
             return
         }
-        switch trigger {
-        case .stablePartial:
-            guard pendingAnonymousCancelledFinalCount == 0 || voiceUtteranceActive else { return }
-        case .speechStopped:
-            guard awaitingVoiceUtteranceFinal else { return }
+        guard awaitingVoiceUtteranceFinal else { return }
+
+        let resolvedUID = (telemetryUtteranceID?.isEmpty == false ? telemetryUtteranceID : nil)
+            ?? activeVoiceTelemetryUtteranceID
+
+        // TTFT-4.1 (One Commit, One Bet): enforce at most one speculative launch per utterance commit.
+        if let uid = resolvedUID, speculatedUtteranceIDs.contains(uid) {
+            logSpeculativeSkipped(reason: "duplicate_utterance", trigger: trigger, utteranceID: uid)
+            return
         }
 
         // When earlier fragment(s) from the same multi-clause utterance are already buffered for
         // coalescing, skip speculating on the bare trailing partial (which lacks the leading clause
         // and would guarantee a wasted request + false mismatch strike).
         if hasDeferredPreemptedVoiceFragments && !unactedVoiceBuffer.isEmpty {
-            telemetry.logEvent("speculative.skipped", fields: ["reason": "deferred_voice_fragments"])
+            logSpeculativeSkipped(
+                reason: "deferred_voice_fragments",
+                trigger: trigger,
+                utteranceID: resolvedUID
+            )
             return
         }
 
@@ -2556,7 +2636,11 @@ public final class DesktopSession {
         // races with display switches or triggers side-effecting `.release`.
         let fence = multiDisplayCoordinator.snapshot()
         if fence.holdingDisplaySwitchFrames || fence.isPeekingDisplay {
-            telemetry.logEvent("speculative.skipped", fields: ["reason": "display_transition"])
+            logSpeculativeSkipped(
+                reason: "display_transition",
+                trigger: trigger,
+                utteranceID: resolvedUID
+            )
             return
         }
 
@@ -2571,13 +2655,21 @@ public final class DesktopSession {
         }
 
         if let existing = pendingSpeculativeTurn {
-            if existing.strictPromotionKey == strictKey && existing.turnEpoch == turnEpoch {
-                // Already speculating on the exact same strict hypothesis; keep earlier launch for maximum head_start_ms.
+            if existing.telemetryUtteranceID == resolvedUID {
+                logSpeculativeSkipped(
+                    reason: "duplicate_utterance",
+                    trigger: trigger,
+                    utteranceID: resolvedUID
+                )
                 return
             }
-            discardPendingSpeculative(reason: "text_mismatch")
+            discardPendingSpeculative(reason: "cancelled")
         }
-        guard !shouldSkipSpeculation() else { return }
+        guard !shouldSkipSpeculation(trigger: trigger, utteranceID: resolvedUID) else { return }
+
+        if let uid = resolvedUID {
+            recordSpeculatedUtteranceID(uid)
+        }
 
         let token = UUID()
         let snapshotEpoch = turnEpoch
@@ -2600,6 +2692,8 @@ public final class DesktopSession {
             await self.runSpeculativeLaunch(
                 token: token,
                 partialText: trimmed,
+                trigger: trigger,
+                telemetryUtteranceID: resolvedUID,
                 snapshotEpoch: snapshotEpoch,
                 targetApp: targetApp,
                 speechOnset: onset,
@@ -2610,7 +2704,7 @@ public final class DesktopSession {
         pendingSpeculativeTurn = PendingSpeculativeTurn(
             token: token,
             partialText: trimmed,
-            strictPromotionKey: strictKey,
+            triggerSource: trigger,
             turnEpoch: snapshotEpoch,
             frontmostPID: front.pid,
             frontmostWindowID: frontWindowID,
@@ -2618,7 +2712,7 @@ public final class DesktopSession {
             memoryRevision: snapshotMemoryRevision,
             targetApp: targetApp,
             speechOnset: onset,
-            telemetryUtteranceID: telemetryUtteranceID ?? activeVoiceTelemetryUtteranceID,
+            telemetryUtteranceID: resolvedUID,
             launchedAtMonotonic: launchedAtMonotonic,
             launchedAtWall: launchedAtWall,
             frame: nil,
@@ -2633,6 +2727,8 @@ public final class DesktopSession {
     private func runSpeculativeLaunch(
         token: UUID,
         partialText: String,
+        trigger: SpeculativeTriggerSource,
+        telemetryUtteranceID: String?,
         snapshotEpoch: UInt64,
         targetApp: AppIdentity,
         speechOnset: SpeechOnsetSnapshot?,
@@ -2653,7 +2749,7 @@ public final class DesktopSession {
                 try await realtime.connect()
             } catch {
                 if pendingSpeculativeTurn?.token == token {
-                    pendingSpeculativeTurn?.launchState = .failed(reason: "speculative_failed")
+                    pendingSpeculativeTurn?.launchState = .failed(reason: "speculative_failed", requestDispatched: false)
                 }
                 return
             }
@@ -2683,7 +2779,11 @@ public final class DesktopSession {
             let geometryCompatible = await isPictureGeometryCompatibleForSpeculation(frame)
             guard isStillValid() else { return }
             if !geometryCompatible {
-                telemetry.logEvent("speculative.skipped", fields: ["reason": "geometry_changed"])
+                logSpeculativeSkipped(
+                    reason: "geometry_changed",
+                    trigger: trigger,
+                    utteranceID: telemetryUtteranceID
+                )
                 if pendingSpeculativeTurn?.token == token {
                     pendingSpeculativeTurn?.launchState = .skipped
                     pendingSpeculativeTurn = nil
@@ -2695,7 +2795,7 @@ public final class DesktopSession {
             }
         }
 
-        guard !shouldSkipSpeculation() else {
+        guard !shouldSkipSpeculation(trigger: trigger, utteranceID: telemetryUtteranceID) else {
             pendingSpeculativeTurn = nil
             return
         }
@@ -2726,17 +2826,27 @@ public final class DesktopSession {
         pendingSpeculativeTurn?.peekedInterruptedActionSummary = peekedInterrupted
         pendingSpeculativeTurn?.peekedVisualSummary = pendingVisualSummary
 
+        let attachedImages = resolvedFrame
+            .flatMap { $0.jpegData.isEmpty ? nil : [ScreenImageAttachment(jpegData: $0.jpegData)] } ?? []
         let handleID = await realtime.startSpeculativeResponse(
             combinedUserMessage,
-            attachedJPEG: resolvedFrame?.jpegData
+            attachedImages: attachedImages,
+            utteranceID: telemetryUtteranceID,
+            triggerSource: trigger.rawValue
         )
         guard let handleID else {
             if pendingSpeculativeTurn?.token == token {
-                pendingSpeculativeTurn?.launchState = .failed(reason: "speculative_failed")
+                if realtime.speculativeSkipReason != nil {
+                    pendingSpeculativeTurn?.launchState = .skipped
+                    pendingSpeculativeTurn = nil
+                } else {
+                    pendingSpeculativeTurn?.launchState = .failed(reason: "speculative_failed", requestDispatched: false)
+                }
             }
             return
         }
         guard isStillValid() else {
+            _ = realtime.speculativeRequestWasDispatched(id: handleID, cancelIfNotDispatched: true)
             await realtime.discardSpeculativeResponse(id: handleID)
             return
         }
@@ -2807,7 +2917,7 @@ public final class DesktopSession {
             return
         }
 
-        if case .failed(let failReason) = pending.launchState {
+        if case .failed(let failReason, _) = pending.launchState {
             discardPendingSpeculative(reason: failReason)
             submitPrompt(finalPrompt, source: "voice", speechOnset: onset, utteranceID: resolvedUID)
             return
@@ -2832,6 +2942,28 @@ public final class DesktopSession {
                 fallbackOnset: onset,
                 utteranceID: resolvedUID
             )
+        }
+    }
+
+    private func abortPromotedSpeculativeUsage(_ snapshot: SpeculativePromotionSnapshot) {
+        if let usage = snapshot.completedUsage {
+            telemetry.logResponsesUsage(
+                model: usage.model,
+                reasoningEffort: usage.reasoningEffort,
+                inputTokens: usage.inputTokens,
+                cachedTokens: usage.cachedTokens,
+                outputTokens: usage.outputTokens,
+                reasoningTokens: usage.reasoningTokens,
+                activeImageCount: nil,
+                round: nil,
+                callID: nil,
+                turnOverride: 0,
+                includeActiveRoundContext: false,
+                speculative: true,
+                promoted: false
+            )
+        } else if let gen = snapshot.responseGeneration {
+            realtime.abortPromotedSpeculativeAdoption(responseGeneration: gen)
         }
     }
 
@@ -2895,15 +3027,25 @@ public final class DesktopSession {
         switch resolved.launchState {
         case .active(let id):
             handleID = id
-        case .failed(let failReason):
-            recordSpeculativeMiss(reason: failReason, utteranceID: resolvedUID)
+        case .failed(let failReason, let dispatched):
+            recordSpeculativeMiss(
+                reason: failReason,
+                triggerSource: resolved.triggerSource,
+                utteranceID: resolvedUID,
+                requestDispatched: dispatched
+            )
             submitPrompt(finalPrompt, source: "voice", speechOnset: fallbackOnset, utteranceID: resolvedUID)
             return
         case .skipped:
             submitPrompt(finalPrompt, source: "voice", speechOnset: fallbackOnset, utteranceID: resolvedUID)
             return
         case .launching:
-            recordSpeculativeMiss(reason: "speculative_failed", utteranceID: resolvedUID)
+            recordSpeculativeMiss(
+                reason: "speculative_failed",
+                triggerSource: resolved.triggerSource,
+                utteranceID: resolvedUID,
+                requestDispatched: false
+            )
             submitPrompt(finalPrompt, source: "voice", speechOnset: fallbackOnset, utteranceID: resolvedUID)
             return
         }
@@ -2915,25 +3057,7 @@ public final class DesktopSession {
 
         guard !Task.isCancelled, verifyEpoch == turnEpoch, !hasActiveTurn, !state.isMuted else {
             if case .promoted(let snapshot) = promotionResult {
-                if let usage = snapshot.completedUsage {
-                    telemetry.logResponsesUsage(
-                        model: usage.model,
-                        reasoningEffort: usage.reasoningEffort,
-                        inputTokens: usage.inputTokens,
-                        cachedTokens: usage.cachedTokens,
-                        outputTokens: usage.outputTokens,
-                        reasoningTokens: usage.reasoningTokens,
-                        activeImageCount: nil,
-                        round: nil,
-                        callID: nil,
-                        turnOverride: 0,
-                        includeActiveRoundContext: false,
-                        speculative: true,
-                        promoted: false
-                    )
-                } else if let gen = snapshot.responseGeneration {
-                    realtime.abortPromotedSpeculativeAdoption(responseGeneration: gen)
-                }
+                abortPromotedSpeculativeUsage(snapshot)
                 let transport = realtime
                 Task { await transport.cancelPromotedSpeculativeResponse(id: handleID) }
             }
@@ -2944,10 +3068,40 @@ public final class DesktopSession {
         case .failed(let failReason):
             isReplayingPromotedSpeculative = false
             deferredPostPromoteEvents.removeAll()
-            recordSpeculativeMiss(reason: failReason, utteranceID: resolvedUID)
+            let dispatched = realtime.speculativeRequestWasDispatched(id: handleID, cancelIfNotDispatched: false)
+            recordSpeculativeMiss(
+                reason: failReason,
+                triggerSource: resolved.triggerSource,
+                utteranceID: resolvedUID,
+                requestDispatched: dispatched
+            )
             submitPrompt(finalPrompt, source: "voice", speechOnset: fallbackOnset, utteranceID: resolvedUID)
 
         case .promoted(let snapshot):
+            // Fail-closed post-`await` context re-verification: if focus, window, display, or memory
+            // changed across the `await promoteSpeculativeResponse(id:)` suspension gap, cancel & roll back
+            // the promoted turn rather than replaying commands against the wrong target.
+            if let postAwaitContextMiss = verifySpeculativeContextInvariants(resolved) {
+                isReplayingPromotedSpeculative = false
+                deferredPostPromoteEvents.removeAll()
+                abortPromotedSpeculativeUsage(snapshot)
+                let dispatched = snapshot.receivedResponseCreated
+                    || snapshot.isCompleted
+                    || realtime.speculativeRequestWasDispatched(id: handleID, cancelIfNotDispatched: true)
+                await realtime.cancelPromotedSpeculativeResponse(id: handleID)
+                recordSpeculativeMiss(
+                    reason: postAwaitContextMiss,
+                    triggerSource: resolved.triggerSource,
+                    utteranceID: resolvedUID,
+                    requestDispatched: dispatched
+                )
+                guard !Task.isCancelled, verifyEpoch == turnEpoch, !hasActiveTurn, !state.isMuted else {
+                    return
+                }
+                invalidateSpeechOnsetForFreshFallback()
+                submitPrompt(finalPrompt, source: "voice", speechOnset: nil, utteranceID: resolvedUID)
+                return
+            }
             resetSpeculativeMismatchBackoff()
             adoptPromotedSpeculativeTurn(
                 resolved: resolved,
@@ -3097,6 +3251,8 @@ public final class DesktopSession {
         let headStartMs = max(0.0, (finalArrivedAtMonotonic - resolved.launchedAtMonotonic) * 1000.0)
         var outcomeFields: [String: Any] = [
             "hit": true,
+            "trigger_source": resolved.triggerSource.rawValue,
+            "request_dispatched": true,
             "head_start_ms": (headStartMs * 10.0).rounded() / 10.0,
             "buffered_chars": snapshot.bufferedCharCount,
         ]
@@ -3365,7 +3521,7 @@ public final class DesktopSession {
                 }
             }
 
-        case .stablePartialTranscript(let text, let utteranceMetrics, let itemID):
+        case .stablePartialTranscript(let text, _, let itemID):
             guard !hasActiveTurn, !isPromotingSpeculative, state.isVoiceActive, !state.isMuted else { return }
             if let itemID, !itemID.isEmpty {
                 if cancelledUtteranceIDs.contains(itemID) || stoppedOrSupersededUtteranceIDs.contains(itemID) {
@@ -3382,13 +3538,11 @@ public final class DesktopSession {
             guard !trimmed.isEmpty else { return }
             if transcriptBuffer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 transcriptBuffer = trimmed
+                state.liveTranscript = trimmed
+                if !awaitingVoiceUtteranceFinal {
+                    state.transcriptFeedback.showListeningPartial(trimmed)
+                }
             }
-            maybeLaunchSpeculativeInference(
-                partialText: trimmed,
-                utteranceMetrics: utteranceMetrics,
-                trigger: .stablePartial,
-                telemetryUtteranceID: incomingUID ?? activeVoiceTelemetryUtteranceID
-            )
 
         case .userTranscript(let text, let isFinal, let utteranceMetrics, let itemID):
             let normalizedItemID = (itemID?.isEmpty == false) ? itemID : nil

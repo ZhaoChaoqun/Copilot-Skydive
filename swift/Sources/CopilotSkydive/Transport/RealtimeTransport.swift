@@ -172,6 +172,15 @@ public protocol RealtimeTransport: Sendable {
     /// without mutating formal conversation history or emitting formal events.
     func startSpeculativeResponse(_ text: String, attachedJPEG: Data?) async -> UUID?
     func startSpeculativeResponse(_ text: String, attachedImages: [ScreenImageAttachment]) async -> UUID?
+    func startSpeculativeResponse(
+        _ text: String,
+        attachedImages: [ScreenImageAttachment],
+        utteranceID: String?,
+        triggerSource: String?
+    ) async -> UUID?
+    /// Returns `true` if the speculative response `id` has already dispatched its network request.
+    /// When `cancelIfNotDispatched` is `true`, atomically suppresses dispatch if it has not started yet.
+    nonisolated func speculativeRequestWasDispatched(id: UUID, cancelIfNotDispatched: Bool) -> Bool
     /// Atomically commits an unpromoted speculative response into formal conversation state and
     /// adopts its live stream / completion state.
     func promoteSpeculativeResponse(id: UUID) async -> SpeculativePromotionResult
@@ -264,6 +273,23 @@ public extension RealtimeTransport {
 
     func startSpeculativeResponse(_ text: String, attachedImages: [ScreenImageAttachment]) async -> UUID? {
         nil
+    }
+
+    func startSpeculativeResponse(
+        _ text: String,
+        attachedImages: [ScreenImageAttachment],
+        utteranceID: String?,
+        triggerSource: String?
+    ) async -> UUID? {
+        _ = utteranceID
+        _ = triggerSource
+        return await startSpeculativeResponse(text, attachedImages: attachedImages)
+    }
+
+    nonisolated func speculativeRequestWasDispatched(id: UUID, cancelIfNotDispatched: Bool) -> Bool {
+        _ = id
+        _ = cancelIfNotDispatched
+        return true
     }
 
     func promoteSpeculativeResponse(id: UUID) async -> SpeculativePromotionResult {

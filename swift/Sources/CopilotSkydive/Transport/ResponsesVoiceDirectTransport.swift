@@ -683,6 +683,20 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
         _ text: String,
         attachedImages: [ScreenImageAttachment]
     ) async -> UUID? {
+        await startSpeculativeResponse(
+            text,
+            attachedImages: attachedImages,
+            utteranceID: nil,
+            triggerSource: nil
+        )
+    }
+
+    public func startSpeculativeResponse(
+        _ text: String,
+        attachedImages: [ScreenImageAttachment],
+        utteranceID: String?,
+        triggerSource: String?
+    ) async -> UUID? {
         cancelAllPrewarmTasks()
         if !isConnected {
             await ensureChildHandlersWired()
@@ -693,7 +707,22 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
                 return nil
             }
         }
-        return await responsesClient.startSpeculativeResponse(text, attachedImages: attachedImages)
+        return await responsesClient.startSpeculativeResponse(
+            text,
+            attachedImages: attachedImages,
+            utteranceID: utteranceID,
+            triggerSource: triggerSource
+        )
+    }
+
+    public nonisolated func speculativeRequestWasDispatched(
+        id: UUID,
+        cancelIfNotDispatched: Bool
+    ) -> Bool {
+        responsesClient.speculativeRequestWasDispatched(
+            id: id,
+            cancelIfNotDispatched: cancelIfNotDispatched
+        )
     }
 
     public func promoteSpeculativeResponse(id: UUID) async -> SpeculativePromotionResult {

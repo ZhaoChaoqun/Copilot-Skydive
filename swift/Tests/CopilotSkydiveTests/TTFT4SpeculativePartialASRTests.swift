@@ -625,13 +625,16 @@ final class TTFT4SpeculativePartialASRTests: XCTestCase {
         XCTAssertEqual(finalCommitted, 4)
         XCTAssertEqual(finalUsageCount, 2)
 
-        // Verify telemetry `"speculative.outcome"` recorded hit: true, head_start_ms >= 200, buffered_chars > 0.
+        // Verify telemetry `"speculative.outcome"` recorded hit: true, trigger_source, request_dispatched, utterance_id, head_start_ms >= 200, buffered_chars > 0.
         telemetry.flush()
         let records = try readTelemetryRecords(at: telemetryURL)
         let outcomes = records.filter { ($0["name"] as? String) == "speculative.outcome" }
         XCTAssertEqual(outcomes.count, 1)
         let outcome = try XCTUnwrap(outcomes.first)
         XCTAssertEqual(outcome["hit"] as? Bool, true)
+        XCTAssertEqual(outcome["trigger_source"] as? String, "speech_stopped")
+        XCTAssertEqual(outcome["request_dispatched"] as? Bool, true)
+        XCTAssertFalse(((outcome["utterance_id"] as? String) ?? "").isEmpty)
         XCTAssertGreaterThanOrEqual((outcome["head_start_ms"] as? NSNumber)?.doubleValue ?? 0.0, 200.0)
         XCTAssertGreaterThan((outcome["buffered_chars"] as? NSNumber)?.intValue ?? 0, 0)
     }
@@ -868,7 +871,7 @@ final class TTFT4SpeculativePartialASRTests: XCTestCase {
         // ZERO commands from the discarded speculative response ever executed!
         XCTAssertTrue(pressedKeys.value.isEmpty, "Discarded speculative command `press cmd+q` must NEVER execute")
 
-        // Telemetry records `hit: false, reason: "text_mismatch"`.
+        // Telemetry records `hit: false, reason: "text_mismatch", trigger_source: "speech_stopped", request_dispatched: true`.
         telemetry.flush()
         let records = try readTelemetryRecords(at: telemetryURL)
         let outcomes = records.filter { ($0["name"] as? String) == "speculative.outcome" }
@@ -876,6 +879,9 @@ final class TTFT4SpeculativePartialASRTests: XCTestCase {
         let outcome = try XCTUnwrap(outcomes.first)
         XCTAssertEqual(outcome["hit"] as? Bool, false)
         XCTAssertEqual(outcome["reason"] as? String, "text_mismatch")
+        XCTAssertEqual(outcome["trigger_source"] as? String, "speech_stopped")
+        XCTAssertEqual(outcome["request_dispatched"] as? Bool, true)
+        XCTAssertFalse(((outcome["utterance_id"] as? String) ?? "").isEmpty)
     }
 
     // MARK: - 3. Speculative MISS (Frontmost Switch, Display Switch, Interrupt, HTTP Failure)
@@ -1131,13 +1137,15 @@ final class TTFT4SpeculativePartialASRTests: XCTestCase {
             guardSession.dispatchEventForTesting(.userTranscript(stopPhrase, isFinal: false))
             guardSession.dispatchEventForTesting(.speechStopped)
         }
-        // Far-field RMS (0.008 < 0.015) MUST NOT trigger speculation.
+        // Far-field RMS (0.008 < 0.015) and standalone near-field `.stablePartialTranscript` MUST NOT trigger speculation.
         let farField = SpeechUtteranceMetrics(peakRMS: 0.008, meanRMS: 0.004, speechDurationMs: 320, frameCount: 16)
+        let nearFieldPreStop = SpeechUtteranceMetrics(peakRMS: 0.06, meanRMS: 0.04, speechDurationMs: 360, frameCount: 18)
         guardSession.dispatchEventForTesting(.speechStarted)
         guardSession.dispatchEventForTesting(.stablePartialTranscript("打开日历", utteranceMetrics: farField))
+        guardSession.dispatchEventForTesting(.stablePartialTranscript("打开日历", utteranceMetrics: nearFieldPreStop))
         try? await Task.sleep(nanoseconds: 60_000_000)
         let afterGuards = await guardRecorder.requestCount()
-        XCTAssertEqual(afterGuards, 0, "Stop/cancel phrases, blank text, and far-field RMS must never trigger speculation")
+        XCTAssertEqual(afterGuards, 0, "Stop/cancel phrases, blank text, far-field RMS, and pre-stop stablePartial must never trigger speculation")
 
         // Active turn (`hasActiveTurn == true`) MUST NOT trigger speculation on partials or speechStopped.
         guardSession.submitTextPrompt("正在执行任务")
@@ -1262,10 +1270,20 @@ final class TTFT4SpeculativePartialASRTests: XCTestCase {
             vadClock.advance(ms: 20)
             await sttClient.appendAudioPCM16(floorChunk)
         }
+        try? await Task.sleep(nanoseconds: 60_000_000)
 
-        // Speculative request MUST have launched ALREADY on `.stablePartial` BEFORE `speechStopped`!
-        let specLaunchedEarly = await waitUntil { await recorder.requestCount() == 1 }
-        XCTAssertTrue(specLaunchedEarly, "160ms stable partial must trigger speculative inference before speechStopped")
+        // TTFT-4.1 (One Commit, One Bet): `.stablePartial` ONLY records Shadow & HUD state — ZERO LLM requests before `.speechStopped`!
+        let reqCountBeforeStop = await recorder.requestCount()
+        XCTAssertEqual(reqCountBeforeStop, 0, "160ms stable partial must NOT launch LLM speculation before speechStopped")
+        XCTAssertFalse(session.hasPendingSpeculativeTurnForTesting)
+        XCTAssertEqual(state.liveTranscript, "打开计算器")
+
+        // 4. Smart-Turn / audio commit triggers `.speechStopped` -> launches the SOLE speculative LLM request!
+        try await sttClient.commitAudioBuffer()
+        await sttClient.handleServerEventJSON(#"{"type":"input_audio_buffer.committed","item_id":"item_e2e"}"#)
+
+        let specLaunchedOnStop = await waitUntil { await recorder.requestCount() == 1 }
+        XCTAssertTrue(specLaunchedOnStop, "speechStopped must launch the sole speculative inference request")
         let rawSpecHandle = await recorder.handle(at: 0)
         let specHandle = try XCTUnwrap(rawSpecHandle)
         await specHandle.yieldSSE(sseCompletedPayload(
@@ -1274,10 +1292,8 @@ final class TTFT4SpeculativePartialASRTests: XCTestCase {
         ))
         await specHandle.finish()
 
-        // 4. Commit and deliver matching Final transcript -> promotes cleanly!
+        // 5. Deliver matching Final transcript -> promotes cleanly!
         sessionClock.advance(ms: 260)
-        try await sttClient.commitAudioBuffer()
-        await sttClient.handleServerEventJSON(#"{"type":"input_audio_buffer.committed","item_id":"item_e2e"}"#)
         await sttClient.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"item_e2e","transcript":"打开计算器。"}"#)
 
         let promoted = await waitUntil {
@@ -1295,6 +1311,16 @@ final class TTFT4SpeculativePartialASRTests: XCTestCase {
         XCTAssertEqual(outcomes.count, 1)
         let outcome = try XCTUnwrap(outcomes.first)
         XCTAssertEqual(outcome["hit"] as? Bool, true)
+        XCTAssertEqual(outcome["trigger_source"] as? String, "speech_stopped")
+        XCTAssertEqual(outcome["request_dispatched"] as? Bool, true)
+        XCTAssertFalse(((outcome["utterance_id"] as? String) ?? "").isEmpty)
+
+        let shadow = try XCTUnwrap(records.first { ($0["name"] as? String) == "voice.partial_shadow_eval" })
+        XCTAssertEqual(shadow["had_stable_partial"] as? Bool, true)
+        XCTAssertEqual(shadow["had_stopped_partial"] as? Bool, true)
+        XCTAssertEqual(shadow["stable_strict_match"] as? Bool, true)
+        XCTAssertEqual(shadow["stopped_strict_match"] as? Bool, true)
+        XCTAssertEqual(shadow["strict_diff_kind"] as? String, "trailing_punctuation")
     }
 
     // MARK: - 6. Hygiene Fix 1: Cross-Utterance Cancelled Final Counter (`A cancel -> B speechStarted -> late A final -> B executes`)
@@ -2639,5 +2665,636 @@ final class TTFT4SpeculativePartialASRTests: XCTestCase {
             compositeCaptured.value.allSatisfy { $0.1 == promotedGen },
             "Live post-promote events through ResponsesVoiceDirectTransport must carry exact non-nil promotedGen (\(promotedGen)), got \(compositeCaptured.value)"
         )
+    }
+
+    // MARK: - 11. TTFT-4.1 One Commit, One Bet & Issue #99 / Post-Await Fail-Closed Regressions
+
+    @MainActor
+    func testTTFT41StablePartialAThenSpeechStoppedBThenFinalCLaunchesOnceCountsSingleStrikeWithoutCooldown() async throws {
+        _ = NSApplication.shared
+        let (state, cleanup) = try makeIsolatedState()
+        defer { cleanup() }
+
+        let telemetryURL = makeTelemetryFile()
+        defer { try? FileManager.default.removeItem(at: telemetryURL) }
+
+        let cfg = makeTestEnvConfig()
+        let telemetry = TelemetryLogger(config: cfg, enabledOverride: true, eventsFileURL: telemetryURL)
+        let recorder = TTFT4StreamRecorder()
+        let frame = try makeSolidFrame(displayID: 401)
+        let clock = TTFT4FakeClock(start: 3000.0)
+
+        let responsesClient = ResponsesClient(
+            config: cfg,
+            model: "gpt-4.1",
+            sessionID: "ttft41-abc-single-bet",
+            telemetry: telemetry,
+            headersProviderOverride: { ["api-key": "test-key"] },
+            streamExecutorOverride: { req in
+                let handle = TTFT4ControlledStreamHandle()
+                var capturedCont: AsyncThrowingStream<Data, Error>.Continuation!
+                let stream = AsyncThrowingStream<Data, Error> { cont in capturedCont = cont }
+                capturedCont.onTermination = { _ in Task { await handle.markTerminated() } }
+                await handle.attach(capturedCont)
+                await recorder.record(request: req, handle: handle)
+                return ResponsesHTTPStreamResponse(statusCode: 200, chunks: stream)
+            }
+        )
+        let session = DesktopSession(
+            state: state,
+            config: cfg,
+            realtime: responsesClient,
+            telemetry: telemetry,
+            environment: DesktopEnvironment(
+                captureFrame: { _ in frame },
+                frontmostAppProvider: { AppIdentity(name: "App", bundleID: "com.example.app", pid: 401) },
+                postActionSleep: { _ in }
+            )
+        )
+        session.monotonicNowProvider = { clock.now }
+        session.activeDisplayIDProviderForTesting = { 401 }
+        session.frontmostWindowIDProviderForTesting = { _ in 101 }
+        await session.wireRealtimeEventsForTesting()
+
+        state.isVoiceActive = true
+        state.phase = .listening
+
+        // 1. stablePartial A ("打开日") MUST NOT launch any speculative request.
+        let nearField = SpeechUtteranceMetrics(peakRMS: 0.06, meanRMS: 0.04, speechDurationMs: 360, frameCount: 18)
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u001")
+        session.dispatchEventForTesting(.userTranscript("打开日", isFinal: false), telemetryUtteranceID: "u001")
+        session.dispatchEventForTesting(.stablePartialTranscript("打开日", utteranceMetrics: nearField), telemetryUtteranceID: "u001")
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        let countAfterStableA = await recorder.requestCount()
+        XCTAssertEqual(countAfterStableA, 0, "stablePartial A must NEVER launch an LLM request")
+        XCTAssertFalse(session.hasPendingSpeculativeTurnForTesting)
+
+        // 2. Partial updates to B ("打开日历"), then speechStopped commits -> launches SOLE speculative bet B.
+        session.dispatchEventForTesting(.userTranscript("打开日历", isFinal: false), telemetryUtteranceID: "u001")
+        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u001")
+        let specBStarted = await waitUntil { await recorder.requestCount() == 1 }
+        XCTAssertTrue(specBStarted, "speechStopped B must launch exactly 1 speculative request")
+        let rawSpecB = await recorder.handle(at: 0)
+        let specBHandle = try XCTUnwrap(rawSpecB)
+        let specBodies = try await recorder.decodedBodies()
+        let specBPayload = String(decoding: try JSONSerialization.data(withJSONObject: specBodies[0]), as: UTF8.self)
+        XCTAssertTrue(specBPayload.contains("打开日历"), "Speculative bet must use commit-time partial B")
+
+        // 3. Final C ("打开备忘录") mismatches B -> cancels B, counts ONLY 1 strike, does NOT trip 35s cooldown!
+        session.dispatchEventForTesting(.userTranscript("打开备忘录", isFinal: true), telemetryUtteranceID: "u001")
+        let specBCancelled = await specBHandle.waitForTermination()
+        XCTAssertTrue(specBCancelled)
+        let fallbackCStarted = await waitUntil { await recorder.requestCount() == 2 }
+        XCTAssertTrue(fallbackCStarted)
+        let rawFallbackC = await recorder.handle(at: 1)
+        let fallbackC = try XCTUnwrap(rawFallbackC)
+        await fallbackC.yieldSSE(sseCompletedPayload(responseID: "resp_c", deltas: ["ink text1 white 24 400,200:完成C\n"]))
+        await fallbackC.finish()
+        let turnCDone = await waitUntil { state.phase == .listening && !session.isCommandRunnerActive }
+        XCTAssertTrue(turnCDone)
+
+        XCTAssertEqual(session.speculativeMismatchStreak, 1, "Single utterance A->B->C must count at most 1 strike")
+        XCTAssertNil(session.speculativeMismatchCooldownUntil, "Single utterance mismatch must NEVER trip 35s cooldown")
+
+        // 4. Verify next independent utterance u002 STILL launches speculation immediately (not self-locked!).
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u002")
+        session.dispatchEventForTesting(.userTranscript("打开计算器", isFinal: false), telemetryUtteranceID: "u002")
+        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u002")
+        let specU2Started = await waitUntil { await recorder.requestCount() == 3 }
+        XCTAssertTrue(specU2Started, "Next utterance must still speculate when streak == 1")
+        let rawSpecU2 = await recorder.handle(at: 2)
+        let specU2 = try XCTUnwrap(rawSpecU2)
+        await specU2.yieldSSE(sseCompletedPayload(responseID: "resp_u2", deltas: ["ink text1 white 24 400,200:ok\n"]))
+        await specU2.finish()
+        session.dispatchEventForTesting(.userTranscript("打开计算器。", isFinal: true), telemetryUtteranceID: "u002")
+        let turnU2Done = await waitUntil {
+            let rid = await responsesClient.currentServerResponseID()
+            return rid == "resp_u2" && state.phase == .listening && !session.isCommandRunnerActive
+        }
+        XCTAssertTrue(turnU2Done)
+        XCTAssertEqual(session.speculativeMismatchStreak, 0)
+
+        telemetry.flush()
+        let records = try readTelemetryRecords(at: telemetryURL)
+        let outcomes = records.filter { ($0["name"] as? String) == "speculative.outcome" }
+        XCTAssertEqual(outcomes.count, 2)
+        XCTAssertEqual(outcomes[0]["hit"] as? Bool, false)
+        XCTAssertEqual(outcomes[0]["reason"] as? String, "text_mismatch")
+        XCTAssertEqual(outcomes[0]["trigger_source"] as? String, "speech_stopped")
+        XCTAssertEqual(outcomes[0]["request_dispatched"] as? Bool, true)
+        XCTAssertEqual(outcomes[0]["utterance_id"] as? String, "u001")
+        XCTAssertEqual(outcomes[1]["hit"] as? Bool, true)
+        XCTAssertEqual(outcomes[1]["trigger_source"] as? String, "speech_stopped")
+        XCTAssertEqual(outcomes[1]["request_dispatched"] as? Bool, true)
+        XCTAssertEqual(outcomes[1]["utterance_id"] as? String, "u002")
+    }
+
+    @MainActor
+    func testTTFT41DuplicateSpeechStoppedOnSameUtteranceNeverRelaunchesOrDoubleCounts() async throws {
+        _ = NSApplication.shared
+        let (state, cleanup) = try makeIsolatedState()
+        defer { cleanup() }
+
+        let telemetryURL = makeTelemetryFile()
+        defer { try? FileManager.default.removeItem(at: telemetryURL) }
+
+        let cfg = makeTestEnvConfig()
+        let telemetry = TelemetryLogger(config: cfg, enabledOverride: true, eventsFileURL: telemetryURL)
+        let recorder = TTFT4StreamRecorder()
+        let frame = try makeSolidFrame(displayID: 401)
+
+        let responsesClient = ResponsesClient(
+            config: cfg,
+            model: "gpt-4.1",
+            sessionID: "ttft41-dup-stopped",
+            telemetry: telemetry,
+            headersProviderOverride: { ["api-key": "test-key"] },
+            streamExecutorOverride: { req in
+                let handle = TTFT4ControlledStreamHandle()
+                var capturedCont: AsyncThrowingStream<Data, Error>.Continuation!
+                let stream = AsyncThrowingStream<Data, Error> { cont in capturedCont = cont }
+                capturedCont.onTermination = { _ in Task { await handle.markTerminated() } }
+                await handle.attach(capturedCont)
+                await recorder.record(request: req, handle: handle)
+                return ResponsesHTTPStreamResponse(statusCode: 200, chunks: stream)
+            }
+        )
+        let session = DesktopSession(
+            state: state,
+            config: cfg,
+            realtime: responsesClient,
+            telemetry: telemetry,
+            environment: DesktopEnvironment(
+                captureFrame: { _ in frame },
+                frontmostAppProvider: { AppIdentity(name: "App", bundleID: "com.example.app", pid: 401) },
+                postActionSleep: { _ in }
+            )
+        )
+        session.activeDisplayIDProviderForTesting = { 401 }
+        session.frontmostWindowIDProviderForTesting = { _ in 101 }
+        await session.wireRealtimeEventsForTesting()
+
+        state.isVoiceActive = true
+        state.phase = .listening
+
+        // Subcase A: Duplicate speechStopped on u001 (even with revised partial) must NOT cancel, relaunch, or double-strike!
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u001")
+        session.dispatchEventForTesting(.userTranscript("打开日历", isFinal: false), telemetryUtteranceID: "u001")
+        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u001")
+        let firstBetLaunched = await waitUntil { await recorder.requestCount() == 1 }
+        XCTAssertTrue(firstBetLaunched)
+        let rawFirstHandle = await recorder.handle(at: 0)
+        let firstHandle = try XCTUnwrap(rawFirstHandle)
+
+        // Revise partial and fire a duplicate `.speechStopped` for the SAME utterance u001!
+        session.dispatchEventForTesting(.userTranscript("打开设置", isFinal: false), telemetryUtteranceID: "u001")
+        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u001")
+        try? await Task.sleep(nanoseconds: 60_000_000)
+
+        let countAfterDup = await recorder.requestCount()
+        XCTAssertEqual(countAfterDup, 1, "Duplicate speechStopped on same utterance must NOT launch a second speculative request")
+        let terminatedEarly = await firstHandle.terminated
+        XCTAssertFalse(terminatedEarly, "Duplicate speechStopped must NOT cancel the first in-flight bet")
+        XCTAssertEqual(session.speculativeMismatchStreak, 0, "Duplicate speechStopped must NOT increment mismatch streak")
+
+        // Final mismatches -> ONLY 1 strike, NO cooldown!
+        session.dispatchEventForTesting(.userTranscript("打开备忘录", isFinal: true), telemetryUtteranceID: "u001")
+        let firstCancelled = await firstHandle.waitForTermination()
+        XCTAssertTrue(firstCancelled)
+        let fbStarted = await waitUntil { await recorder.requestCount() == 2 }
+        XCTAssertTrue(fbStarted)
+        let rawFb = await recorder.handle(at: 1)
+        let fb = try XCTUnwrap(rawFb)
+        await fb.yieldSSE(sseCompletedPayload(responseID: "resp_dup_fb", deltas: ["ink text1 white 24 400,200:ok\n"]))
+        await fb.finish()
+        let doneA = await waitUntil { state.phase == .listening && !session.isCommandRunnerActive }
+        XCTAssertTrue(doneA)
+        XCTAssertEqual(session.speculativeMismatchStreak, 1)
+        XCTAssertNil(session.speculativeMismatchCooldownUntil)
+
+        // Subcase B: Duplicate speechStopped on u002 followed by matching Final promotes original single bet!
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u002")
+        session.dispatchEventForTesting(.userTranscript("打开计算器", isFinal: false), telemetryUtteranceID: "u002")
+        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u002")
+        let secondBetLaunched = await waitUntil { await recorder.requestCount() == 3 }
+        XCTAssertTrue(secondBetLaunched)
+        let rawSecondHandle = await recorder.handle(at: 2)
+        let secondHandle = try XCTUnwrap(rawSecondHandle)
+        await secondHandle.yieldSSE(sseCompletedPayload(responseID: "resp_dup_hit", deltas: ["ink text1 white 24 400,200:命中\n"]))
+        await secondHandle.finish()
+
+        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u002")
+        session.dispatchEventForTesting(.userTranscript("打开计算器。", isFinal: true), telemetryUtteranceID: "u002")
+        let doneB = await waitUntil {
+            let rid = await responsesClient.currentServerResponseID()
+            return rid == "resp_dup_hit" && state.phase == .listening && !session.isCommandRunnerActive
+        }
+        XCTAssertTrue(doneB)
+        let finalReqCount = await recorder.requestCount()
+        XCTAssertEqual(finalReqCount, 3, "Duplicate speechStopped must still allow the original bet to promote with zero fallback")
+
+        telemetry.flush()
+        let records = try readTelemetryRecords(at: telemetryURL)
+        let dupSkips = records.filter {
+            ($0["name"] as? String) == "speculative.skipped" && ($0["reason"] as? String) == "duplicate_utterance"
+        }
+        XCTAssertEqual(dupSkips.count, 2)
+        XCTAssertEqual(dupSkips.compactMap { $0["utterance_id"] as? String }, ["u001", "u002"])
+        XCTAssertTrue(dupSkips.allSatisfy { ($0["trigger_source"] as? String) == "speech_stopped" })
+        XCTAssertTrue(dupSkips.allSatisfy { ($0["request_dispatched"] as? Bool) == false })
+    }
+
+    @MainActor
+    func testTTFT41AllSpeculativeSkippedPathsCarryUtteranceIDTriggerSourceAndRequestDispatchedFalse() async throws {
+        _ = NSApplication.shared
+        let (state, cleanup) = try makeIsolatedState()
+        defer { cleanup() }
+
+        let telemetryURL = makeTelemetryFile()
+        defer { try? FileManager.default.removeItem(at: telemetryURL) }
+
+        let cfg = makeTestEnvConfig()
+        let telemetry = TelemetryLogger(config: cfg, enabledOverride: true, eventsFileURL: telemetryURL)
+        let recorder = TTFT4StreamRecorder()
+        let clock = TTFT4FakeClock(start: 4000.0)
+        let gate = ResponsesRateLimitGate(clock: { clock.now })
+
+        let frame1280 = try makeSolidFrame(displayID: 401, screenRect: CGRect(x: 0, y: 0, width: 2560, height: 1440), imageWidth: 1280, imageHeight: 720)
+        let frame960 = try makeSolidFrame(displayID: 401, screenRect: CGRect(x: 0, y: 0, width: 1920, height: 1080), imageWidth: 960, imageHeight: 540)
+        let activeFrameBox = TTFT4LockedBox(frame1280)
+
+        let responsesClient = ResponsesClient(
+            config: cfg,
+            model: "gpt-4.1",
+            sessionID: "ttft41-skip-uid-audit",
+            telemetry: telemetry,
+            headersProviderOverride: { ["api-key": "test-key"] },
+            streamExecutorOverride: { req in
+                let handle = TTFT4ControlledStreamHandle()
+                var capturedCont: AsyncThrowingStream<Data, Error>.Continuation!
+                let stream = AsyncThrowingStream<Data, Error> { cont in capturedCont = cont }
+                capturedCont.onTermination = { _ in Task { await handle.markTerminated() } }
+                await handle.attach(capturedCont)
+                await recorder.record(request: req, handle: handle)
+                return ResponsesHTTPStreamResponse(statusCode: 200, chunks: stream)
+            },
+            rateLimitGate: gate
+        )
+        let session = DesktopSession(
+            state: state,
+            config: cfg,
+            realtime: responsesClient,
+            telemetry: telemetry,
+            environment: DesktopEnvironment(
+                captureFrame: { _ in activeFrameBox.value },
+                frontmostAppProvider: { AppIdentity(name: "App", bundleID: "com.example.app", pid: 401) },
+                postActionSleep: { _ in }
+            )
+        )
+        session.monotonicNowProvider = { clock.now }
+        session.activeDisplayIDProviderForTesting = { 401 }
+        session.frontmostWindowIDProviderForTesting = { _ in 101 }
+        await session.wireRealtimeEventsForTesting()
+
+        // Seed Turn 1 so Tier-1 geometry (1280x720) is synced.
+        session.submitTextPrompt("基线")
+        let t1Started = await waitUntil { await recorder.requestCount() == 1 }
+        XCTAssertTrue(t1Started)
+        let rawT1 = await recorder.handle(at: 0)
+        let t1 = try XCTUnwrap(rawT1)
+        await t1.yieldSSE(sseCompletedPayload(responseID: "resp_seed", deltas: ["ink text1 white 24 400,200:ok\n"]))
+        await t1.finish()
+        let t1Done = await waitUntil { state.phase == .idle && !session.isCommandRunnerActive }
+        XCTAssertTrue(t1Done)
+
+        state.isVoiceActive = true
+        state.phase = .listening
+
+        // 1) `deferred_voice_fragments` skip path (preempted u_defer_a buffered while u_defer_b stops).
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_defer_a")
+        session.dispatchEventForTesting(.userTranscript("先打开", isFinal: false, itemID: "item_defer_a"), telemetryUtteranceID: "u_defer_a")
+        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_defer_a")
+        let deferSpecLaunched = await waitUntil { await recorder.requestCount() == 2 }
+        XCTAssertTrue(deferSpecLaunched)
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_defer_b")
+        // Late Final for u_defer_a buffers into unactedVoiceBuffer!
+        session.dispatchEventForTesting(.userTranscript("先打开日历", isFinal: true, itemID: "item_defer_a"), telemetryUtteranceID: "u_defer_a")
+        session.dispatchEventForTesting(.userTranscript("再新建日程", isFinal: false, itemID: "item_defer_b"), telemetryUtteranceID: "u_defer_b")
+        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_defer_b")
+        // Clear deferred buffer & pending awaiting state cleanly before exercising subsequent skip paths.
+        session.interrupt(playCue: false)
+        session.dispatchEventForTesting(.userTranscript("再新建日程", isFinal: true, itemID: "item_defer_b"), telemetryUtteranceID: "u_defer_b")
+        let deferCleared = await waitUntil { state.phase == .listening && !session.isCommandRunnerActive }
+        XCTAssertTrue(deferCleared)
+
+        // 2) `display_transition` skip path (multiDisplayCoordinator holding display switch frames).
+        _ = session.multiDisplayCoordinator.routeMove(
+            compositePoint: .zero,
+            target: .mainView(displayID: 502, localPicturePoint: .zero),
+            hasHeldInputs: false
+        )
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_disp")
+        session.dispatchEventForTesting(.userTranscript("切屏点击", isFinal: false), telemetryUtteranceID: "u_disp")
+        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_disp")
+        session.dispatchEventForTesting(.userTranscript("", isFinal: true), telemetryUtteranceID: "u_disp")
+        // Release display transition fence back to normal state.
+        _ = session.multiDisplayCoordinator.acceptFrame(displayID: 502)
+
+        // 3) `geometry_changed` skip path (960x540 vs synced 1280x720).
+        activeFrameBox.value = frame960
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_geo")
+        session.dispatchEventForTesting(.userTranscript("几何变化", isFinal: false), telemetryUtteranceID: "u_geo")
+        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_geo")
+        try? await Task.sleep(nanoseconds: 80_000_000)
+        session.dispatchEventForTesting(.userTranscript("", isFinal: true), telemetryUtteranceID: "u_geo")
+        activeFrameBox.value = frame1280
+
+        // 4) `text_mismatch_cooldown` (exact Issue #99 repro!) + `duplicate_utterance` skip paths.
+        var expectedReqs = await recorder.requestCount()
+        for idx in 1...2 {
+            let uid = "u_mis_\(idx)"
+            session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: uid)
+            session.dispatchEventForTesting(.userTranscript("预览\(idx)", isFinal: false), telemetryUtteranceID: uid)
+            session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: uid)
+            expectedReqs += 1
+            let specOk = await waitUntil { await recorder.requestCount() == expectedReqs }
+            XCTAssertTrue(specOk)
+            if idx == 1 {
+                // Duplicate `.speechStopped` on u_mis_1 triggers `duplicate_utterance` with utterance_id!
+                session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: uid)
+            }
+            session.dispatchEventForTesting(.userTranscript("修正\(idx)", isFinal: true), telemetryUtteranceID: uid)
+            expectedReqs += 1
+            let fbOk = await waitUntil { await recorder.requestCount() == expectedReqs }
+            XCTAssertTrue(fbOk)
+            let rawFb = await recorder.handle(at: expectedReqs - 1)
+            let fb = try XCTUnwrap(rawFb)
+            await fb.yieldSSE(sseCompletedPayload(responseID: "resp_mis_\(idx)", deltas: ["ink text1 white 24 400,200:ok\n"]))
+            await fb.finish()
+            let turnDone = await waitUntil { state.phase == .listening && !session.isCommandRunnerActive }
+            XCTAssertTrue(turnDone)
+        }
+        // Now streak == 2 -> u_cool MUST skip with `text_mismatch_cooldown` carrying `utterance_id: "u_cool"`!
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_cool")
+        session.dispatchEventForTesting(.userTranscript("冷却期间", isFinal: false), telemetryUtteranceID: "u_cool")
+        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_cool")
+        session.dispatchEventForTesting(.userTranscript("", isFinal: true), telemetryUtteranceID: "u_cool")
+
+        // Advance past text_mismatch cooldown, then test 5) `rate_limit_cooldown` skip path!
+        clock.advance(ms: 36_000)
+        gate.arm(retryAfter: 35)
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_rl")
+        session.dispatchEventForTesting(.userTranscript("限流期间", isFinal: false), telemetryUtteranceID: "u_rl")
+        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_rl")
+        session.dispatchEventForTesting(.userTranscript("", isFinal: true), telemetryUtteranceID: "u_rl")
+        clock.advance(ms: 36_000)
+
+        // 6) `image_budget` skip path (`activeImageCount >= 8` on ResponsesClient).
+        let currentCount = await responsesClient.conversationSnapshot().retainedScreenshotCount
+        let neededImages = max(0, 8 - currentCount)
+        for i in 0..<neededImages {
+            try await responsesClient.sendUserText("img_\(i)", attachedJPEG: Data([0xAA]), triggerResponse: false)
+        }
+        XCTAssertEqual(responsesClient.speculativeSkipReason, "image_budget")
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_img")
+        session.dispatchEventForTesting(.userTranscript("图片超限", isFinal: false), telemetryUtteranceID: "u_img")
+        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_img")
+        session.dispatchEventForTesting(.userTranscript("", isFinal: true), telemetryUtteranceID: "u_img")
+
+        telemetry.flush()
+        let records = try readTelemetryRecords(at: telemetryURL)
+        let skipped = records.filter { ($0["name"] as? String) == "speculative.skipped" }
+
+        let expectedPairs: [(String, String)] = [
+            ("deferred_voice_fragments", "u_defer_b"),
+            ("display_transition", "u_disp"),
+            ("geometry_changed", "u_geo"),
+            ("duplicate_utterance", "u_mis_1"),
+            ("text_mismatch_cooldown", "u_cool"),
+            ("rate_limit_cooldown", "u_rl"),
+            ("image_budget", "u_img"),
+        ]
+        for (reason, expectedUID) in expectedPairs {
+            let match = skipped.first { ($0["reason"] as? String) == reason }
+            let record = try XCTUnwrap(match, "Expected speculative.skipped record for reason=\(reason)")
+            XCTAssertEqual(record["utterance_id"] as? String, expectedUID, "reason=\(reason) must carry exact utterance_id")
+            XCTAssertEqual(record["trigger_source"] as? String, "speech_stopped", "reason=\(reason) must carry trigger_source")
+            XCTAssertEqual(record["request_dispatched"] as? Bool, false, "reason=\(reason) must carry request_dispatched=false")
+        }
+        // Global invariant: ZERO `speculative.skipped` event may omit `utterance_id`!
+        for record in skipped {
+            let uid = record["utterance_id"] as? String
+            XCTAssertFalse((uid ?? "").isEmpty, "Every speculative.skipped event must carry non-empty utterance_id: \(record)")
+            XCTAssertEqual(record["trigger_source"] as? String, "speech_stopped")
+            XCTAssertEqual(record["request_dispatched"] as? Bool, false)
+        }
+    }
+
+    @MainActor
+    func testTTFT41PreDispatchCancellationLogsRequestDispatchedFalseAndDoesNotIncrementMismatchStreak() async throws {
+        _ = NSApplication.shared
+        let (state, cleanup) = try makeIsolatedState()
+        defer { cleanup() }
+
+        let telemetryURL = makeTelemetryFile()
+        defer { try? FileManager.default.removeItem(at: telemetryURL) }
+
+        let cfg = makeTestEnvConfig()
+        let telemetry = TelemetryLogger(config: cfg, enabledOverride: true, eventsFileURL: telemetryURL)
+        let recorder = TTFT4StreamRecorder()
+        let frame = try makeSolidFrame(displayID: 401)
+        let captureGate = TTFT4ControlledStreamHandle()
+        let blockCapture = TTFT4LockedBox(true)
+
+        let responsesClient = ResponsesClient(
+            config: cfg,
+            model: "gpt-4.1",
+            sessionID: "ttft41-predispatch-cancel",
+            telemetry: telemetry,
+            headersProviderOverride: { ["api-key": "test-key"] },
+            streamExecutorOverride: { req in
+                let handle = TTFT4ControlledStreamHandle()
+                var capturedCont: AsyncThrowingStream<Data, Error>.Continuation!
+                let stream = AsyncThrowingStream<Data, Error> { cont in capturedCont = cont }
+                capturedCont.onTermination = { _ in Task { await handle.markTerminated() } }
+                await handle.attach(capturedCont)
+                await recorder.record(request: req, handle: handle)
+                return ResponsesHTTPStreamResponse(statusCode: 200, chunks: stream)
+            }
+        )
+        let session = DesktopSession(
+            state: state,
+            config: cfg,
+            realtime: responsesClient,
+            telemetry: telemetry,
+            environment: DesktopEnvironment(
+                captureFrame: { _ in
+                    if blockCapture.value {
+                        _ = await captureGate.waitForTermination(timeoutSeconds: 2.0)
+                    }
+                    return frame
+                },
+                frontmostAppProvider: { AppIdentity(name: "App", bundleID: "com.example.app", pid: 401) },
+                postActionSleep: { _ in }
+            )
+        )
+        session.activeDisplayIDProviderForTesting = { 401 }
+        session.frontmostWindowIDProviderForTesting = { _ in 101 }
+        await session.wireRealtimeEventsForTesting()
+
+        state.isVoiceActive = true
+        state.phase = .listening
+
+        // Launch speculation while capture is blocked -> HTTP has NOT been dispatched yet!
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_pre")
+        session.dispatchEventForTesting(.userTranscript("预览文本", isFinal: false), telemetryUtteranceID: "u_pre")
+        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_pre")
+        XCTAssertTrue(session.hasPendingSpeculativeTurnForTesting)
+
+        // Deliver mismatched Final BEFORE speculative launch dispatches HTTP!
+        blockCapture.value = false
+        await captureGate.markTerminated()
+        session.dispatchEventForTesting(.userTranscript("完全不同的最终文本", isFinal: true), telemetryUtteranceID: "u_pre")
+
+        let fallbackStarted = await waitUntil { await recorder.requestCount() == 1 }
+        XCTAssertTrue(fallbackStarted, "Only the single fallback HTTP request should ever be dispatched")
+        let rawFb = await recorder.handle(at: 0)
+        let fb = try XCTUnwrap(rawFb)
+        await fb.yieldSSE(sseCompletedPayload(responseID: "resp_pre_fb", deltas: ["ink text1 white 24 400,200:ok\n"]))
+        await fb.finish()
+        let done = await waitUntil { state.phase == .listening && !session.isCommandRunnerActive }
+        XCTAssertTrue(done)
+
+        // Pre-dispatch mismatch MUST NOT increment speculativeMismatchStreak!
+        XCTAssertEqual(session.speculativeMismatchStreak, 0)
+        XCTAssertNil(session.speculativeMismatchCooldownUntil)
+        let totalReqs = await recorder.requestCount()
+        XCTAssertEqual(totalReqs, 1)
+
+        telemetry.flush()
+        let records = try readTelemetryRecords(at: telemetryURL)
+        let outcomes = records.filter { ($0["name"] as? String) == "speculative.outcome" }
+        XCTAssertEqual(outcomes.count, 1)
+        XCTAssertEqual(outcomes[0]["hit"] as? Bool, false)
+        XCTAssertEqual(outcomes[0]["reason"] as? String, "text_mismatch")
+        XCTAssertEqual(outcomes[0]["trigger_source"] as? String, "speech_stopped")
+        XCTAssertEqual(outcomes[0]["request_dispatched"] as? Bool, false)
+        XCTAssertEqual(outcomes[0]["utterance_id"] as? String, "u_pre")
+    }
+
+    @MainActor
+    func testTTFT41PostAwaitPromoteFocusSwitchFailsClosedRollsBackAndFallsBackWithoutReplay() async throws {
+        _ = NSApplication.shared
+        let (state, cleanup) = try makeIsolatedState()
+        defer { cleanup() }
+
+        let telemetryURL = makeTelemetryFile()
+        defer { try? FileManager.default.removeItem(at: telemetryURL) }
+
+        let cfg = makeTestEnvConfig()
+        let telemetry = TelemetryLogger(config: cfg, enabledOverride: true, eventsFileURL: telemetryURL)
+        let frame = try makeSolidFrame(displayID: 401)
+        let clickedCount = TTFT4LockedBox(0)
+        let frontBox = TTFT4LockedBox(AppIdentity(name: "AppA", bundleID: "com.example.appa", pid: 401))
+        let mockTransport = TTFT4SuspendedPromoteMockTransport()
+
+        let session = DesktopSession(
+            state: state,
+            config: cfg,
+            realtime: mockTransport,
+            telemetry: telemetry,
+            environment: DesktopEnvironment(
+                captureFrame: { _ in frame },
+                frontmostAppProvider: { frontBox.value },
+                clickAction: { _, _, _, _ in clickedCount.value += 1 },
+                postActionSleep: { _ in }
+            )
+        )
+        session.activeDisplayIDProviderForTesting = { 401 }
+        session.frontmostWindowIDProviderForTesting = { _ in 101 }
+        state.isVoiceActive = true
+        state.phase = .listening
+
+        // 1. Launch speculative turn under AppA (pid=401), then deliver matching Final so promote suspends.
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_post_await")
+        session.dispatchEventForTesting(.userTranscript("点一下按钮", isFinal: false), telemetryUtteranceID: "u_post_await")
+        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_post_await")
+        let specStarted = await waitUntil { await mockTransport.startedSpeculativeIDs.count == 1 }
+        XCTAssertTrue(specStarted)
+        let firstSpecID = await mockTransport.startedSpeculativeIDs.first
+        let specID = try XCTUnwrap(firstSpecID)
+
+        session.dispatchEventForTesting(.userTranscript("点一下按钮。", isFinal: true), telemetryUtteranceID: "u_post_await")
+        await mockTransport.waitUntilPromoteEntered()
+
+        // 2. Focus switches to AppB (pid=909) DURING the `await realtime.promoteSpeculativeResponse(id:)` gap!
+        frontBox.value = AppIdentity(name: "AppB", bundleID: "com.example.appb", pid: 909)
+        await mockTransport.releasePromote()
+
+        // 3. Fail-closed verification: MUST cancel promoted response, execute ZERO buffered clicks on AppB,
+        //    and fall back to formal submitPrompt targeting fresh post-switch context!
+        let rolledBackAndFellBack = await waitUntil {
+            let cancelled = await mockTransport.cancelledPromotedIDs
+            let sent = await mockTransport.formalSentTexts
+            return cancelled == [specID] && sent.count == 1
+        }
+        XCTAssertTrue(rolledBackAndFellBack, "Post-await focus switch must cancel promoted speculative turn and fall back")
+        XCTAssertEqual(clickedCount.value, 0, "Buffered speculative click must NEVER replay onto AppB after focus switch")
+        let formalTexts = await mockTransport.formalSentTexts
+        XCTAssertTrue(formalTexts[0].contains("AppB"), "Fallback prompt must target fresh post-switch AppB")
+
+        telemetry.flush()
+        let records = try readTelemetryRecords(at: telemetryURL)
+        let outcomes = records.filter { ($0["name"] as? String) == "speculative.outcome" }
+        XCTAssertEqual(outcomes.count, 1)
+        XCTAssertEqual(outcomes[0]["hit"] as? Bool, false)
+        XCTAssertEqual(outcomes[0]["reason"] as? String, "frontmost_changed")
+        XCTAssertEqual(outcomes[0]["trigger_source"] as? String, "speech_stopped")
+        XCTAssertEqual(outcomes[0]["request_dispatched"] as? Bool, true)
+        XCTAssertEqual(outcomes[0]["utterance_id"] as? String, "u_post_await")
+
+        // Also verify pre-completed real ResponsesClient rolls back atomically on cancelPromotedSpeculativeResponse(id:).
+        let recorder = TTFT4StreamRecorder()
+        let realClient = ResponsesClient(
+            config: cfg,
+            model: "gpt-4.1",
+            sessionID: "ttft41-post-await-real-rollback",
+            telemetry: TelemetryLogger(enabledOverride: false),
+            headersProviderOverride: { ["api-key": "test-key"] },
+            streamExecutorOverride: { req in
+                let handle = TTFT4ControlledStreamHandle()
+                var capturedCont: AsyncThrowingStream<Data, Error>.Continuation!
+                let stream = AsyncThrowingStream<Data, Error> { cont in capturedCont = cont }
+                capturedCont.onTermination = { _ in Task { await handle.markTerminated() } }
+                await handle.attach(capturedCont)
+                await recorder.record(request: req, handle: handle)
+                return ResponsesHTTPStreamResponse(statusCode: 200, chunks: stream)
+            }
+        )
+        let rawRealSpecID = await realClient.startSpeculativeResponse("precompleted", attachedJPEG: nil)
+        let realSpecID = try XCTUnwrap(rawRealSpecID)
+        let realStarted = await waitUntil { await recorder.requestCount() == 1 }
+        XCTAssertTrue(realStarted)
+        let rawRealHandle = await recorder.handle(at: 0)
+        let realHandle = try XCTUnwrap(rawRealHandle)
+        await realHandle.yieldSSE(sseCompletedPayload(responseID: "resp_precompleted", deltas: ["click\n"]))
+        await realHandle.finish()
+        try? await Task.sleep(nanoseconds: 50_000_000)
+
+        let promoteResult = await realClient.promoteSpeculativeResponse(id: realSpecID)
+        guard case .promoted(let snap) = promoteResult else {
+            return XCTFail("Expected pre-completed speculative turn to promote")
+        }
+        XCTAssertTrue(snap.isCompleted)
+        let windowAfterPromote = await realClient.conversationSnapshot().items.count
+        XCTAssertEqual(windowAfterPromote, 2)
+
+        await realClient.cancelPromotedSpeculativeResponse(id: realSpecID)
+        let windowAfterRollback = await realClient.conversationSnapshot().items.count
+        let ridAfterRollback = await realClient.currentServerResponseID()
+        let usageAfterRollback = await realClient.currentUsageSummary().responseCount
+        XCTAssertEqual(windowAfterRollback, 0, "Post-await rejection must roll back pre-completed promoted items")
+        XCTAssertNil(ridAfterRollback, "Post-await rejection must restore pre-promote server response ID")
+        XCTAssertEqual(usageAfterRollback, 0, "Post-await rejection must restore pre-promote usageTotals")
     }
 }
