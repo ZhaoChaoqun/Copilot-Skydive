@@ -343,7 +343,8 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
             sampleRate: 24_000,
             turnDetectionMode: config.transcriptionTurnDetectionMode,
             vadConfiguration: vadConfig,
-            idleDormancySeconds: config.transcriptionIdleDormancySeconds
+            idleDormancySeconds: config.transcriptionIdleDormancySeconds,
+            commitFinalTimeoutSeconds: AzureTranscriptionConfiguration.resolveCommitFinalTimeoutSeconds(from: config)
         )
     }
 
@@ -999,6 +1000,22 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
                 telemetryUtteranceID: telemetryUtteranceID
             )
 
+        case .commitTimedOut(let utteranceID, let itemID, let connectionGeneration, _):
+            let finishedKey = (itemID?.isEmpty == false) ? itemID : utteranceID
+            if shouldResetPartialBuffer(forFinishedItemID: finishedKey) {
+                resetPartialTranscriptState()
+                lastSpeechStoppedMetrics = nil
+                lastSpeechStoppedMetricsSlot.clear()
+            }
+            emitEvent(
+                .asrCommitTimedOut(
+                    utteranceID: utteranceID,
+                    itemID: itemID,
+                    connectionGeneration: connectionGeneration
+                ),
+                telemetryUtteranceID: telemetryUtteranceID
+            )
+
         case .error(let code, let message, let itemID):
             if shouldResetPartialBuffer(forFinishedItemID: itemID) {
                 resetPartialTranscriptState()
@@ -1042,6 +1059,7 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
 
         case .speechStarted,
              .speechStopped,
+             .asrCommitTimedOut,
              .stablePartialTranscript,
              .userTranscript,
              .responseCreated,
