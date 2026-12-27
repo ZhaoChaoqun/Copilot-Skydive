@@ -248,8 +248,8 @@ final class SteppedSmartTurnAndPartialShadowTests: XCTestCase {
         let floor = makeSinePCM16(durationMs: 40, targetRMS: 0.002)
 
         // Case A: Natural intra-sentence punctuation pause (240..360 ms, e.g. comma/enumeration)
-        // MUST NOT trigger early_stepped_commit even if Smart-Turn would score 0.99, and resuming
-        // speech keeps both clauses inside one single utterance!
+        // MUST NOT trigger early_stepped_commit or waste CoreML calls (shadow probes are opt-in),
+        // and resuming speech keeps both clauses inside one single utterance!
         let commaPredictor = SteppedSequencePredictor(responses: [0.99], inferenceMs: 9.0)
         let commaVAD = HybridVoiceActivityDetector(configuration: .default, predictor: commaPredictor)
         for _ in 0..<4 { _ = commaVAD.process(speech) } // 160 ms clause 1
@@ -257,6 +257,7 @@ final class SteppedSmartTurnAndPartialShadowTests: XCTestCase {
             let d = commaVAD.process(floor) // 40..360 ms trailing silence
             XCTAssertFalse(d.shouldCommit, "Intra-sentence pause must NOT commit at \(step * 40) ms")
             XCTAssertNil(d.smartTurnProbe, "No early probe should fire during 40..360 ms comma pause")
+            XCTAssertNil(d.smartTurnShadowProbe, "Shadow probes are opt-in by default")
             XCTAssertTrue(d.isSpeaking)
         }
         XCTAssertEqual(commaPredictor.callCount, 0)
@@ -266,7 +267,7 @@ final class SteppedSmartTurnAndPartialShadowTests: XCTestCase {
             XCTAssertFalse(d.didStartSpeech, "Resuming after 360 ms pause must remain in the same utterance")
             XCTAssertFalse(d.shouldCommit)
         }
-        // Genuine utterance end: 400 ms silence (10 x 40 ms >= 380 ms default) commits early with prob=0.99 >= 0.95!
+        // Genuine utterance end: 400 ms silence (10 x 40 ms >= 380 ms default) commits early with prob=0.99 >= 0.91!
         for _ in 0..<9 { XCTAssertFalse(commaVAD.process(floor).shouldCommit) } // 360 ms
         let endAfterComma = commaVAD.process(floor) // 400 ms
         XCTAssertEqual(commaPredictor.callCount, 1)
@@ -274,8 +275,8 @@ final class SteppedSmartTurnAndPartialShadowTests: XCTestCase {
         XCTAssertEqual(endAfterComma.smartTurnProbe?.earlySteppedCommit, true)
         XCTAssertEqual(endAfterComma.smartTurnProbe?.trailingSilenceMs ?? -1, 400.0, accuracy: 0.1)
 
-        // Case B: prob = 0.95 >= 0.95 commits early at 400 ms (10 x 40 ms) under default config.
-        let fastPredictor = SteppedSequencePredictor(responses: [0.95], inferenceMs: 9.0)
+        // Case B: prob = 0.914 >= 0.91 commits early at 400 ms (10 x 40 ms) under default config.
+        let fastPredictor = SteppedSequencePredictor(responses: [0.914], inferenceMs: 9.0)
         let fastVAD = HybridVoiceActivityDetector(configuration: .default, predictor: fastPredictor)
         for _ in 0..<4 { _ = fastVAD.process(speech) } // 160 ms speech
         for _ in 0..<9 { XCTAssertFalse(fastVAD.process(floor).shouldCommit) } // 360 ms
@@ -284,22 +285,25 @@ final class SteppedSmartTurnAndPartialShadowTests: XCTestCase {
         XCTAssertEqual(earlyDecision.smartTurnProbe?.earlySteppedCommit, true)
         XCTAssertEqual(earlyDecision.smartTurnProbe?.trailingSilenceMs ?? -1, 400.0, accuracy: 0.1)
 
-        // Case C: prob = 0.92 (below stricter 0.95 early gate) holds at 400 ms, does not commit at 440 ms,
+        // Case C (PR #86 negative control): prob = 0.909 (and 0.80) holds at 400 ms, does NOT commit at 440 ms,
         // and commits at standard 480 ms (12 x 40 ms) with standard 0.50 threshold.
-        let standardPredictor = SteppedSequencePredictor(responses: [0.92, 0.92], inferenceMs: 9.0)
-        let standardVAD = HybridVoiceActivityDetector(configuration: .default, predictor: standardPredictor)
-        for _ in 0..<4 { _ = standardVAD.process(speech) }
-        for step in 1...11 {
-            let d = standardVAD.process(floor)
-            XCTAssertFalse(d.shouldCommit, "prob=0.92 must not commit early at \(step * 40) ms")
+        for prob in [0.909, 0.80] {
+            let standardPredictor = SteppedSequencePredictor(responses: [prob, prob], inferenceMs: 9.0)
+            let standardVAD = HybridVoiceActivityDetector(configuration: .default, predictor: standardPredictor)
+            for _ in 0..<4 { _ = standardVAD.process(speech) }
+            for step in 1...11 {
+                let d = standardVAD.process(floor)
+                XCTAssertFalse(d.shouldCommit, "prob=\(prob) must not commit early at \(step * 40) ms")
+            }
+            let standardDecision = standardVAD.process(floor) // 480 ms
+            XCTAssertEqual(standardPredictor.callCount, 2)
+            XCTAssertTrue(standardDecision.shouldCommit)
+            XCTAssertEqual(standardDecision.smartTurnProbe?.earlySteppedCommit, false)
+            XCTAssertEqual(standardDecision.smartTurnProbe?.trailingSilenceMs ?? -1, 480.0, accuracy: 0.1)
         }
-        let standardDecision = standardVAD.process(floor) // 480 ms
-        XCTAssertTrue(standardDecision.shouldCommit)
-        XCTAssertEqual(standardDecision.smartTurnProbe?.earlySteppedCommit, false)
-        XCTAssertEqual(standardDecision.smartTurnProbe?.trailingSilenceMs ?? -1, 480.0, accuracy: 0.1)
 
-        // Case D: Hesitant mid-sentence pause (0.25 at 400 ms, 0.30 at 480 ms, 0.72 at 640 ms) is NOT prematurely cut.
-        let hesitantPredictor = SteppedSequencePredictor(responses: [0.25, 0.30, 0.72], inferenceMs: 9.0)
+        // Case D: Hesitant mid-sentence pause (0.25 at 400 ms, 0.30 at 480 ms, 0.40 at 560 ms, 0.72 at 640 ms) is NOT prematurely cut.
+        let hesitantPredictor = SteppedSequencePredictor(responses: [0.25, 0.30, 0.40, 0.72], inferenceMs: 9.0)
         let hesitantVAD = HybridVoiceActivityDetector(configuration: .default, predictor: hesitantPredictor)
         for _ in 0..<4 { _ = hesitantVAD.process(speech) }
         var hesitantCommitMs: Double?
@@ -400,20 +404,29 @@ final class SteppedSmartTurnAndPartialShadowTests: XCTestCase {
     func testEnvConfigEarlySmartTurnOverridesAndDisableFlag() async {
         let defaultEnv = EnvConfig(values: [:])
         XCTAssertEqual(defaultEnv.smartTurnProbeSilenceMs, 480)
+        XCTAssertEqual(defaultEnv.smartTurnRecheckIntervalMs, 80)
         XCTAssertEqual(defaultEnv.smartTurnEarlyMinSilenceMs, 380)
-        XCTAssertEqual(defaultEnv.smartTurnEarlyThreshold, 0.95, accuracy: 1e-9)
+        XCTAssertEqual(defaultEnv.smartTurnEarlyThreshold, 0.91, accuracy: 1e-9)
+        XCTAssertEqual(defaultEnv.smartTurnShadowProbesEnabled, false)
         XCTAssertNil(defaultEnv.smartTurnProbeSilenceMsOverride)
+        XCTAssertNil(defaultEnv.smartTurnRecheckIntervalMsOverride)
         XCTAssertNil(defaultEnv.smartTurnEarlyMinSilenceMsOverride)
         XCTAssertNil(defaultEnv.smartTurnEarlyThresholdOverride)
+        XCTAssertNil(defaultEnv.smartTurnShadowProbesEnabledOverride)
 
+        // All values strictly non-default so removal of any override plumbing fails this test.
         let customEnv = EnvConfig(values: [
-            "SKYDIVE_SMART_TURN_PROBE_SILENCE_MS": "440",
+            "SKYDIVE_SMART_TURN_PROBE_SILENCE_MS": "520",
+            "SKYDIVE_SMART_TURN_RECHECK_INTERVAL_MS": "120",
             "SKYDIVE_SMART_TURN_EARLY_MIN_SILENCE_MS": "260",
-            "SKYDIVE_SMART_TURN_EARLY_THRESHOLD": "0.96"
+            "SKYDIVE_SMART_TURN_EARLY_THRESHOLD": "0.96",
+            "SKYDIVE_SMART_TURN_SHADOW_PROBES": "1"
         ])
-        XCTAssertEqual(customEnv.smartTurnProbeSilenceMs, 440)
+        XCTAssertEqual(customEnv.smartTurnProbeSilenceMs, 520)
+        XCTAssertEqual(customEnv.smartTurnRecheckIntervalMs, 120)
         XCTAssertEqual(customEnv.smartTurnEarlyMinSilenceMs, 260)
         XCTAssertEqual(customEnv.smartTurnEarlyThreshold, 0.96, accuracy: 1e-9)
+        XCTAssertEqual(customEnv.smartTurnShadowProbesEnabled, true)
 
         let clientWithEnv = AzureTranscriptionClient(
             config: customEnv,
@@ -421,9 +434,53 @@ final class SteppedSmartTurnAndPartialShadowTests: XCTestCase {
             outboundSenderOverride: { _ in }
         )
         let resolvedCfg = await clientWithEnv.currentVADConfiguration()
-        XCTAssertEqual(resolvedCfg.smartTurnProbeSilenceMs, 440)
+        XCTAssertEqual(resolvedCfg.smartTurnProbeSilenceMs, 520)
+        XCTAssertEqual(resolvedCfg.smartTurnRecheckIntervalMs, 120)
         XCTAssertEqual(resolvedCfg.earlySmartTurnMinSilenceMs, 260)
         XCTAssertEqual(resolvedCfg.earlySmartTurnThreshold, 0.96, accuracy: 1e-9)
+        XCTAssertEqual(resolvedCfg.smartTurnShadowProbesEnabled, true)
+
+        // Negative control: raising smartTurnThreshold above default early threshold (0.93 > 0.91)
+        // must NOT swallow an explicit SKYDIVE_SMART_TURN_EARLY_THRESHOLD=0.99 env override!
+        let highStdClient = AzureTranscriptionClient(
+            config: EnvConfig(values: ["SKYDIVE_SMART_TURN_EARLY_THRESHOLD": "0.99"]),
+            configuration: AzureTranscriptionConfiguration(
+                turnDetectionMode: .clientEnergyVAD,
+                vadConfiguration: HybridVoiceActivityDetector.Configuration(smartTurnThreshold: 0.93)
+            ),
+            outboundSenderOverride: { _ in }
+        )
+        let highStdResolved = await highStdClient.currentVADConfiguration()
+        XCTAssertEqual(highStdResolved.smartTurnThreshold, 0.93, accuracy: 1e-9)
+        XCTAssertEqual(highStdResolved.earlySmartTurnThreshold, 0.99, accuracy: 1e-9)
+        XCTAssertEqual(highStdResolved.effectiveEarlySmartTurnThreshold, 0.99, accuracy: 1e-9)
+
+        // Env override below smartTurnThreshold still clamps safely to smartTurnThreshold (0.93).
+        let clampedEnvClient = AzureTranscriptionClient(
+            config: EnvConfig(values: ["SKYDIVE_SMART_TURN_EARLY_THRESHOLD": "0.80"]),
+            configuration: AzureTranscriptionConfiguration(
+                turnDetectionMode: .clientEnergyVAD,
+                vadConfiguration: HybridVoiceActivityDetector.Configuration(smartTurnThreshold: 0.93)
+            ),
+            outboundSenderOverride: { _ in }
+        )
+        let clampedResolved = await clampedEnvClient.currentVADConfiguration()
+        XCTAssertEqual(clampedResolved.earlySmartTurnThreshold, 0.93, accuracy: 1e-9)
+
+        // Explicit code-level earlySmartTurnThreshold beats env override.
+        let explicitCodeClient = AzureTranscriptionClient(
+            config: EnvConfig(values: ["SKYDIVE_SMART_TURN_EARLY_THRESHOLD": "0.99"]),
+            configuration: AzureTranscriptionConfiguration(
+                turnDetectionMode: .clientEnergyVAD,
+                vadConfiguration: HybridVoiceActivityDetector.Configuration(
+                    smartTurnThreshold: 0.93,
+                    earlySmartTurnThreshold: 0.95
+                )
+            ),
+            outboundSenderOverride: { _ in }
+        )
+        let explicitResolved = await explicitCodeClient.currentVADConfiguration()
+        XCTAssertEqual(explicitResolved.earlySmartTurnThreshold, 0.95, accuracy: 1e-9)
 
         let disabledEnv = EnvConfig(values: [
             "SKYDIVE_SMART_TURN_EARLY_MIN_SILENCE_MS": "off"
@@ -653,9 +710,10 @@ final class SteppedSmartTurnAndPartialShadowTests: XCTestCase {
         // Inspect logged telemetry records
         let records = try readTelemetryRecords(in: tmpDir)
 
-        // 1. Check `smart_turn.probe` telemetry fields
+        // 1. Check `smart_turn.probe` telemetry fields (shadow probes disabled by default -> zero smart_turn.shadow records)
         let probes = records.filter { ($0["name"] as? String) == "smart_turn.probe" }
         XCTAssertEqual(probes.count, 4)
+        XCTAssertTrue(records.filter { ($0["name"] as? String) == "smart_turn.shadow" }.isEmpty)
         XCTAssertEqual(probes[0]["early_stepped_commit"] as? Bool, true)
         XCTAssertEqual(try XCTUnwrap(probes[0]["smart_turn_prob"] as? Double), 0.95, accuracy: 1e-4)
         XCTAssertEqual(try XCTUnwrap(probes[0]["trailing_silence_ms"] as? Double), 400.0, accuracy: 0.1)
@@ -1541,5 +1599,451 @@ final class SteppedSmartTurnAndPartialShadowTests: XCTestCase {
         for sensitive in ["打开日", "打开日历", "open safari", "Open Safari", "不要删除", "删除"] {
             XCTAssertFalse(serializedShadow.contains(sensitive), "Shadow telemetry must never leak raw text '\(sensitive)'")
         }
+    }
+
+    // MARK: - 5. Calibrated 2-Step Smart-Turn Curve (400ms@0.91, 480ms@0.50, 80ms Recheck, Opt-In 240/320ms Shadow)
+
+    func testEarlySmartTurn400msExact091BoundaryCommitsAt0914AndHolds0909And080Through440msUntil480ms() {
+        let speech = makeSinePCM16(durationMs: 40, targetRMS: 0.06)
+        let floor = makeSinePCM16(durationMs: 40, targetRMS: 0.002)
+
+        // 1. prob = 0.914 >= 0.91 -> commits early at 400 ms (zero shadow overhead by default).
+        let abovePredictor = SteppedSequencePredictor(responses: [0.914], inferenceMs: 6.5)
+        let aboveVAD = HybridVoiceActivityDetector(configuration: .default, predictor: abovePredictor)
+        for _ in 0..<4 { _ = aboveVAD.process(speech) }
+        for _ in 0..<9 { XCTAssertFalse(aboveVAD.process(floor).shouldCommit) } // 40..360 ms
+        XCTAssertEqual(abovePredictor.callCount, 0)
+        let aboveDecision = aboveVAD.process(floor) // 400 ms
+        XCTAssertEqual(abovePredictor.callCount, 1)
+        XCTAssertTrue(aboveDecision.shouldCommit)
+        XCTAssertEqual(aboveDecision.smartTurnProbe?.decision, "commit")
+        XCTAssertEqual(aboveDecision.smartTurnProbe?.earlySteppedCommit, true)
+        XCTAssertEqual(aboveDecision.smartTurnProbe?.trailingSilenceMs ?? -1, 400.0, accuracy: 0.1)
+        XCTAssertEqual(aboveDecision.smartTurnProbe?.probability ?? -1, 0.914, accuracy: 1e-6)
+
+        // 2. Exact boundary prob = 0.91 -> commits early at 400 ms.
+        let exactPredictor = SteppedSequencePredictor(responses: [0.91], inferenceMs: 6.5)
+        let exactVAD = HybridVoiceActivityDetector(configuration: .default, predictor: exactPredictor)
+        for _ in 0..<4 { _ = exactVAD.process(speech) }
+        for _ in 0..<9 { XCTAssertFalse(exactVAD.process(floor).shouldCommit) }
+        let exactDecision = exactVAD.process(floor) // 400 ms
+        XCTAssertTrue(exactDecision.shouldCommit)
+        XCTAssertEqual(exactDecision.smartTurnProbe?.earlySteppedCommit, true)
+
+        // 3. Exact negative controls: prob = 0.909 and prob = 0.80 hold at 400 ms AND 440 ms (preserving PR #86
+        //    440..560 ms mid-sentence pause protection) and commit cleanly at standard 480 ms (>= 0.50).
+        for holdProb in [0.909, 0.80] {
+            let belowPredictor = SteppedSequencePredictor(responses: [holdProb, holdProb], inferenceMs: 6.5)
+            let belowVAD = HybridVoiceActivityDetector(configuration: .default, predictor: belowPredictor)
+            for _ in 0..<4 { _ = belowVAD.process(speech) }
+            for _ in 0..<9 { XCTAssertFalse(belowVAD.process(floor).shouldCommit) } // 40..360 ms
+            let at400 = belowVAD.process(floor) // 400 ms -> hold
+            XCTAssertFalse(at400.shouldCommit)
+            XCTAssertTrue(at400.isSpeaking)
+            XCTAssertEqual(at400.smartTurnProbe?.decision, "hold")
+            XCTAssertEqual(at400.smartTurnProbe?.earlySteppedCommit, false)
+            XCTAssertEqual(at400.smartTurnProbe?.trailingSilenceMs ?? -1, 400.0, accuracy: 0.1)
+            XCTAssertEqual(at400.smartTurnProbe?.probability ?? -1, holdProb, accuracy: 1e-6)
+
+            let at440 = belowVAD.process(floor) // 440 ms -> must NOT probe or commit!
+            XCTAssertFalse(at440.shouldCommit, "prob=\(holdProb) must hold through 440 ms until 480 ms")
+            XCTAssertNil(at440.smartTurnProbe)
+            XCTAssertEqual(belowPredictor.callCount, 1)
+
+            let at480 = belowVAD.process(floor) // 480 ms -> standard commit
+            XCTAssertEqual(belowPredictor.callCount, 2)
+            XCTAssertTrue(at480.shouldCommit)
+            XCTAssertEqual(at480.smartTurnProbe?.decision, "commit")
+            XCTAssertEqual(at480.smartTurnProbe?.earlySteppedCommit, false)
+            XCTAssertEqual(at480.smartTurnProbe?.trailingSilenceMs ?? -1, 480.0, accuracy: 0.1)
+        }
+    }
+
+    func testPost480msRecheckFiresAt80msStepsInsteadOf160ms() {
+        let speech = makeSinePCM16(durationMs: 40, targetRMS: 0.06)
+        let floor = makeSinePCM16(durationMs: 40, targetRMS: 0.002)
+
+        // 1. Always incomplete (0.30 < 0.50): probes fire at 400, 480, then every 80 ms (560, 640, ..., 1120),
+        //    and max_silence_commit triggers at 1200 ms.
+        let incompletePredictor = SteppedSequencePredictor(responses: [], fallback: 0.30, inferenceMs: 4.0)
+        let vad = HybridVoiceActivityDetector(configuration: .default, predictor: incompletePredictor)
+        for _ in 0..<4 { _ = vad.process(speech) }
+
+        var holdTimestamps: [Double] = []
+        var commitAtMs: Double?
+        var finalDecision: String?
+        for step in 1...35 {
+            let ms = Double(step * 40)
+            let d = vad.process(floor)
+            if let probe = d.smartTurnProbe {
+                if probe.decision == "hold" {
+                    holdTimestamps.append(probe.trailingSilenceMs)
+                }
+                if d.shouldCommit {
+                    commitAtMs = ms
+                    finalDecision = probe.decision
+                    break
+                }
+            }
+        }
+        XCTAssertEqual(
+            holdTimestamps,
+            [400.0, 480.0, 560.0, 640.0, 720.0, 800.0, 880.0, 960.0, 1040.0, 1120.0]
+        )
+        XCTAssertEqual(commitAtMs, 1200.0)
+        XCTAssertEqual(finalDecision, "max_silence_commit")
+
+        // 2. Probability flipping >= 0.50 right after 480 ms commits at 560 ms (80 ms recheck, NOT 640 ms).
+        let flipPredictor = SteppedSequencePredictor(
+            responses: [0.30, 0.40, 0.62], // 400 hold, 480 hold, 560 commit
+            inferenceMs: 4.0
+        )
+        let flipVAD = HybridVoiceActivityDetector(configuration: .default, predictor: flipPredictor)
+        for _ in 0..<4 { _ = flipVAD.process(speech) }
+        var flipCommitMs: Double?
+        for step in 1...20 {
+            let d = flipVAD.process(floor)
+            if d.shouldCommit {
+                flipCommitMs = Double(step * 40)
+                XCTAssertEqual(d.smartTurnProbe?.earlySteppedCommit, false)
+                XCTAssertEqual(d.smartTurnProbe?.trailingSilenceMs ?? -1, 560.0, accuracy: 0.1)
+                break
+            }
+        }
+        XCTAssertEqual(flipCommitMs, 560.0)
+    }
+
+    func testOptInPassiveShadowProbesAt240msAnd320msEmitSingleEventWithTimingNilFailureAndExplicitCommitExtraction() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("skydive-shadow-240-320-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let envCfg = EnvConfig(values: [
+            "SKYDIVE_TELEMETRY": "1",
+            "SKYDIVE_TELEMETRY_DIR": tmpDir.path,
+            "SKYDIVE_SMART_TURN_SHADOW_PROBES": "1",
+            "AZURE_OPENAI_ENDPOINT": "https://res.cognitiveservices.azure.com"
+        ])
+        let telemetry = TelemetryLogger(config: envCfg, directory: tmpDir, enabledOverride: true)
+        let box = SteppedOutboundAndEventBox()
+        let clock = SteppedMockClock(start: 900.0)
+
+        // Streak 1 (mid-sentence pause, 360 ms): 240 ms shadow = 0.99, 320 ms shadow = 0.99 -> MUST NEVER COMMIT!
+        // Streak 2 (genuine utterance end, 400 ms): 240 ms shadow = 0.87, 320 ms shadow = 0.93, 400 ms commit = 0.96.
+        // Streak 3 (inference nil failure at 240 & 320 ms, commit at 400 ms = 0.95): still emits smart_turn.shadow with actual_ms!
+        // Streak 4 (explicit commitAudioBuffer() at 360 ms after 240 & 320 ms shadows = 0.71, 0.82): extracts & emits smart_turn.shadow!
+        let predictor = SteppedSequencePredictor(
+            responses: [0.99, 0.99, 0.87, 0.93, 0.96, nil, nil, 0.95, 0.71, 0.82],
+            inferenceMs: 2.5
+        )
+        let client = AzureTranscriptionClient(
+            config: envCfg,
+            configuration: AzureTranscriptionConfiguration(
+                model: .streamingASR,
+                turnDetectionMode: .clientEnergyVAD,
+                vadConfiguration: .default
+            ),
+            outboundSenderOverride: { box.recordOutbound($0) },
+            turnPredictor: predictor,
+            useDefaultTurnPredictor: false,
+            speechDetector: nil,
+            useDefaultSpeechDetector: false,
+            telemetry: telemetry,
+            nowProvider: { clock.now }
+        )
+
+        try await client.connect()
+        await client.handleServerEventJSON(#"{"type":"session.created"}"#)
+        await client.handleServerEventJSON(#"{"type":"session.updated"}"#)
+
+        let speech40 = makeSinePCM16(durationMs: 40, targetRMS: 0.06)
+        let floor40 = makeSinePCM16(durationMs: 40, targetRMS: 0.002)
+
+        // --- Utterance 1: Clause 1 + 360 ms pause (shadows 0.99/0.99, zero commits) + Clause 2 + 400 ms commit ---
+        for _ in 0..<4 {
+            clock.advance(ms: 40)
+            await client.appendAudioPCM16(speech40)
+        }
+        for step in 1...9 {
+            clock.advance(ms: 40)
+            await client.appendAudioPCM16(floor40)
+            if step == 6 { XCTAssertEqual(predictor.callCount, 1) } // 240 ms
+            if step == 7 { XCTAssertEqual(predictor.callCount, 1) } // 280 ms (no duplicate)
+            if step == 8 { XCTAssertEqual(predictor.callCount, 2) } // 320 ms
+            if step == 9 { XCTAssertEqual(predictor.callCount, 2) } // 360 ms (no duplicate)
+        }
+        XCTAssertEqual(box.outboundTypes.filter { $0 == "input_audio_buffer.commit" }.count, 0)
+
+        for _ in 0..<4 {
+            clock.advance(ms: 40)
+            await client.appendAudioPCM16(speech40)
+        }
+        for _ in 0..<10 {
+            clock.advance(ms: 40)
+            await client.appendAudioPCM16(floor40)
+        }
+        XCTAssertEqual(predictor.callCount, 5)
+        XCTAssertEqual(box.outboundTypes.filter { $0 == "input_audio_buffer.commit" }.count, 1)
+
+        // --- Utterance 2: Shadow probes return nil (inference failure) -> must still emit smart_turn.shadow ---
+        for _ in 0..<4 {
+            clock.advance(ms: 40)
+            await client.appendAudioPCM16(speech40)
+        }
+        for _ in 0..<10 {
+            clock.advance(ms: 40)
+            await client.appendAudioPCM16(floor40)
+        }
+        XCTAssertEqual(predictor.callCount, 8)
+        XCTAssertEqual(box.outboundTypes.filter { $0 == "input_audio_buffer.commit" }.count, 2)
+
+        // --- Utterance 3: Explicit commitAudioBuffer() after 240/320 ms shadow probes ---
+        for _ in 0..<4 {
+            clock.advance(ms: 40)
+            await client.appendAudioPCM16(speech40)
+        }
+        for _ in 0..<9 { // 360 ms silence -> 240 & 320 ms shadow probes ran, no VAD commit yet
+            clock.advance(ms: 40)
+            await client.appendAudioPCM16(floor40)
+        }
+        XCTAssertEqual(predictor.callCount, 10)
+        try await client.commitAudioBuffer()
+        XCTAssertEqual(box.outboundTypes.filter { $0 == "input_audio_buffer.commit" }.count, 3)
+
+        telemetry.flush()
+        let records = try readTelemetryRecords(in: tmpDir)
+
+        let shadowRecords = records.filter { ($0["name"] as? String) == "smart_turn.shadow" }
+        XCTAssertEqual(shadowRecords.count, 4)
+
+        // Streak 1 (mid-sentence pause): did_resume_after_shadow == true, probs + actual_ms + infer_ms present
+        XCTAssertEqual(shadowRecords[0]["utterance_id"] as? String, "u001")
+        XCTAssertEqual(try XCTUnwrap(shadowRecords[0]["shadow_240ms_prob"] as? Double), 0.99, accuracy: 1e-4)
+        XCTAssertEqual(try XCTUnwrap(shadowRecords[0]["shadow_240_actual_ms"] as? Double), 240.0, accuracy: 0.1)
+        XCTAssertEqual(try XCTUnwrap(shadowRecords[0]["shadow_240_infer_ms"] as? Double), 2.5, accuracy: 0.01)
+        XCTAssertEqual(try XCTUnwrap(shadowRecords[0]["shadow_320ms_prob"] as? Double), 0.99, accuracy: 1e-4)
+        XCTAssertEqual(try XCTUnwrap(shadowRecords[0]["shadow_320_actual_ms"] as? Double), 320.0, accuracy: 0.1)
+        XCTAssertEqual(try XCTUnwrap(shadowRecords[0]["shadow_320_infer_ms"] as? Double), 2.5, accuracy: 0.01)
+        XCTAssertEqual(shadowRecords[0]["did_resume_after_shadow"] as? Bool, true)
+        XCTAssertEqual(shadowRecords[0]["outcome"] as? String, "resumed")
+
+        // Streak 2 (final commit): probs + actual_ms + infer_ms present
+        XCTAssertEqual(shadowRecords[1]["utterance_id"] as? String, "u001")
+        XCTAssertEqual(try XCTUnwrap(shadowRecords[1]["shadow_240ms_prob"] as? Double), 0.87, accuracy: 1e-4)
+        XCTAssertEqual(try XCTUnwrap(shadowRecords[1]["shadow_240_actual_ms"] as? Double), 240.0, accuracy: 0.1)
+        XCTAssertEqual(try XCTUnwrap(shadowRecords[1]["shadow_320ms_prob"] as? Double), 0.93, accuracy: 1e-4)
+        XCTAssertEqual(try XCTUnwrap(shadowRecords[1]["shadow_320_actual_ms"] as? Double), 320.0, accuracy: 0.1)
+        XCTAssertEqual(shadowRecords[1]["did_resume_after_shadow"] as? Bool, false)
+        XCTAssertEqual(shadowRecords[1]["outcome"] as? String, "commit")
+
+        // Streak 3 (predictor returned nil): actual_ms & infer_ms still present while prob keys are omitted
+        XCTAssertEqual(shadowRecords[2]["utterance_id"] as? String, "u002")
+        XCTAssertNil(shadowRecords[2]["shadow_240ms_prob"])
+        XCTAssertNil(shadowRecords[2]["shadow_320ms_prob"])
+        XCTAssertEqual(try XCTUnwrap(shadowRecords[2]["shadow_240_actual_ms"] as? Double), 240.0, accuracy: 0.1)
+        XCTAssertEqual(try XCTUnwrap(shadowRecords[2]["shadow_240_infer_ms"] as? Double), 0.0, accuracy: 0.01)
+        XCTAssertEqual(try XCTUnwrap(shadowRecords[2]["shadow_320_actual_ms"] as? Double), 320.0, accuracy: 0.1)
+        XCTAssertEqual(try XCTUnwrap(shadowRecords[2]["shadow_320_infer_ms"] as? Double), 0.0, accuracy: 0.01)
+        XCTAssertEqual(shadowRecords[2]["did_resume_after_shadow"] as? Bool, false)
+
+        // Streak 4 (explicit commitAudioBuffer): extracted before vad.reset() with outcome == "manual_commit"
+        XCTAssertEqual(shadowRecords[3]["utterance_id"] as? String, "u003")
+        XCTAssertEqual(try XCTUnwrap(shadowRecords[3]["shadow_240ms_prob"] as? Double), 0.71, accuracy: 1e-4)
+        XCTAssertEqual(try XCTUnwrap(shadowRecords[3]["shadow_320ms_prob"] as? Double), 0.82, accuracy: 1e-4)
+        XCTAssertEqual(try XCTUnwrap(shadowRecords[3]["shadow_240_actual_ms"] as? Double), 240.0, accuracy: 0.1)
+        XCTAssertEqual(try XCTUnwrap(shadowRecords[3]["shadow_320_actual_ms"] as? Double), 320.0, accuracy: 0.1)
+        XCTAssertEqual(shadowRecords[3]["did_resume_after_shadow"] as? Bool, false)
+        XCTAssertEqual(shadowRecords[3]["outcome"] as? String, "manual_commit")
+
+        // Single-event ownership: smart_turn.probe and vad.utterance_metrics must NOT duplicate shadow fields.
+        let probes = records.filter { ($0["name"] as? String) == "smart_turn.probe" }
+        XCTAssertEqual(probes.count, 2)
+        for probe in probes {
+            XCTAssertNil(probe["shadow_240ms_prob"])
+            XCTAssertNil(probe["shadow_320ms_prob"])
+            XCTAssertNil(probe["did_resume_after_shadow"])
+        }
+        let metrics = records.filter { ($0["name"] as? String) == "vad.utterance_metrics" }
+        XCTAssertEqual(metrics.count, 3)
+        for metric in metrics {
+            XCTAssertNil(metric["shadow_240ms_prob"])
+            XCTAssertNil(metric["shadow_320ms_prob"])
+            XCTAssertNil(metric["did_resume_after_shadow"])
+        }
+    }
+
+    func testActorReentrancyDuringSendAudioAppendPreservesFrozenUtteranceIDsAcrossOverlappingTurns() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("skydive-reentrancy-uid-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let envCfg = EnvConfig(values: [
+            "SKYDIVE_TELEMETRY": "1",
+            "SKYDIVE_TELEMETRY_DIR": tmpDir.path,
+            "SKYDIVE_SMART_TURN_SHADOW_PROBES": "1",
+            "AZURE_OPENAI_ENDPOINT": "https://res.cognitiveservices.azure.com"
+        ])
+        let telemetry = TelemetryLogger(config: envCfg, directory: tmpDir, enabledOverride: true)
+        let clock = SteppedMockClock(start: 1000.0)
+        // Utterance A: 240ms shadow 0.85, 320ms shadow 0.90, 400ms commit 0.96
+        // Utterance B: 240ms shadow 0.81, 320ms shadow 0.88, 400ms commit 0.95
+        let predictor = SteppedSequencePredictor(
+            responses: [0.85, 0.90, 0.96, 0.81, 0.88, 0.95],
+            inferenceMs: 3.0
+        )
+
+        final class ReentrancyGate: @unchecked Sendable {
+            private let lock = NSLock()
+            private var appendCount = 0
+            private var didTriggerB = false
+            private var resumeA: CheckedContinuation<Void, Never>?
+            private var onTriggerB: (@Sendable () -> Void)?
+            private var events: [(String, String?)] = []
+
+            func setTriggerB(_ block: @escaping @Sendable () -> Void) {
+                lock.withLock { onTriggerB = block }
+            }
+
+            func recordEvent(_ tag: String, uid: String?) {
+                lock.withLock { events.append((tag, uid)) }
+            }
+
+            var recordedEvents: [(String, String?)] {
+                lock.withLock { events }
+            }
+
+            var didSuspendForReentrancy: Bool {
+                lock.withLock { didTriggerB }
+            }
+
+            func handleOutbound(_ raw: String) async {
+                guard raw.contains("\"input_audio_buffer.append\"") else { return }
+                let shouldSuspend: Bool = lock.withLock {
+                    appendCount += 1
+                    // Utterance A sends: 4 speech chunks + 10 silence chunks = 14 appends.
+                    // Suspend on the 14th append (A's committing chunk) right before A calls sendCommit!
+                    if appendCount == 14 && !didTriggerB {
+                        didTriggerB = true
+                        return true
+                    }
+                    return false
+                }
+                if shouldSuspend {
+                    let trigger = lock.withLock { onTriggerB }
+                    await withCheckedContinuation { cont in
+                        lock.withLock { resumeA = cont }
+                        trigger?()
+                    }
+                }
+            }
+
+            func releaseA() {
+                let cont: CheckedContinuation<Void, Never>? = lock.withLock {
+                    let c = resumeA
+                    resumeA = nil
+                    return c
+                }
+                cont?.resume()
+            }
+        }
+
+        let gate = ReentrancyGate()
+        let client = AzureTranscriptionClient(
+            config: envCfg,
+            configuration: AzureTranscriptionConfiguration(
+                model: .streamingASR,
+                turnDetectionMode: .clientEnergyVAD,
+                vadConfiguration: .default
+            ),
+            outboundSenderOverride: { raw in
+                await gate.handleOutbound(raw)
+            },
+            turnPredictor: predictor,
+            useDefaultTurnPredictor: false,
+            speechDetector: nil,
+            useDefaultSpeechDetector: false,
+            telemetry: telemetry,
+            nowProvider: { clock.now }
+        )
+        await client.setContextualEventHandler { event, uid in
+            switch event {
+            case .speechStarted:
+                gate.recordEvent("speechStarted", uid: uid)
+            case .speechStopped:
+                gate.recordEvent("speechStopped", uid: uid)
+            default:
+                break
+            }
+        }
+
+        try await client.connect()
+        await client.handleServerEventJSON(#"{"type":"session.created"}"#)
+        await client.handleServerEventJSON(#"{"type":"session.updated"}"#)
+
+        let speech40 = makeSinePCM16(durationMs: 40, targetRMS: 0.06)
+        let floor40 = makeSinePCM16(durationMs: 40, targetRMS: 0.002)
+
+        // When Utterance A suspends inside `await sendAudioAppend` on its committing 10th silence chunk,
+        // concurrently drive Utterance B's speech onset (2 frames -> didStartSpeech allocates "u002")
+        // before releasing Utterance A to finish `sendCommit` and `notifySpeechStopped`!
+        let bOnsetDone = XCTestExpectation(description: "Utterance B onset completed while A suspended")
+        gate.setTriggerB {
+            Task {
+                clock.advance(ms: 40)
+                await client.appendAudioPCM16(speech40)
+                clock.advance(ms: 40)
+                await client.appendAudioPCM16(speech40)
+                gate.releaseA()
+                bOnsetDone.fulfill()
+            }
+        }
+
+        // Feed Utterance A: 4 speech frames + 10 silence frames (10th triggers early commit + suspension)
+        for _ in 0..<4 {
+            clock.advance(ms: 40)
+            await client.appendAudioPCM16(speech40)
+        }
+        for _ in 0..<10 {
+            clock.advance(ms: 40)
+            await client.appendAudioPCM16(floor40)
+        }
+
+        await fulfillment(of: [bOnsetDone], timeout: 3.0)
+
+        // Finish Utterance B: 2 more speech frames (total 160 ms >= 120 ms) + 10 silence frames -> commits B!
+        for _ in 0..<2 {
+            clock.advance(ms: 40)
+            await client.appendAudioPCM16(speech40)
+        }
+        for _ in 0..<10 {
+            clock.advance(ms: 40)
+            await client.appendAudioPCM16(floor40)
+        }
+
+        telemetry.flush()
+        let records = try readTelemetryRecords(in: tmpDir)
+
+        // Verify reentrancy suspension genuinely fired and Utterance A kept "u001" while B kept "u002"!
+        XCTAssertTrue(gate.didSuspendForReentrancy, "Test must suspend inside Utterance A's committing append")
+        let probes = records.filter { ($0["name"] as? String) == "smart_turn.probe" }
+        XCTAssertEqual(probes.count, 2)
+        XCTAssertEqual(probes[0]["utterance_id"] as? String, "u001")
+        XCTAssertEqual(probes[1]["utterance_id"] as? String, "u002")
+
+        let shadows = records.filter { ($0["name"] as? String) == "smart_turn.shadow" }
+        XCTAssertEqual(shadows.count, 2)
+        XCTAssertEqual(shadows[0]["utterance_id"] as? String, "u001")
+        XCTAssertEqual(shadows[1]["utterance_id"] as? String, "u002")
+
+        let metrics = records.filter { ($0["name"] as? String) == "vad.utterance_metrics" }
+        XCTAssertEqual(metrics.count, 2)
+        XCTAssertEqual(metrics[0]["utterance_id"] as? String, "u001")
+        XCTAssertEqual(metrics[1]["utterance_id"] as? String, "u002")
+
+        let contextualEvents = gate.recordedEvents
+        XCTAssertEqual(contextualEvents.filter { $0.0 == "speechStarted" }.map(\.1), ["u001", "u002"])
+        XCTAssertEqual(contextualEvents.filter { $0.0 == "speechStopped" }.map(\.1), ["u001", "u002"])
     }
 }

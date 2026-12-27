@@ -625,7 +625,7 @@ final class SmartTurnDetectorTests: XCTestCase {
     func testDefaultSmartTurnConfigurationHoldsAcrossCommaPauseAndCommitsAtUtteranceEnd() {
         // Default configuration must tolerate 240..360 ms intra-sentence punctuation pauses even when
         // Smart-Turn predicts high completion probability, then commit cleanly once genuine end-of-turn
-        // silence reaches the stepped early (380 ms) or standard (480 ms) window.
+        // silence reaches the stepped early (380 ms@0.91) or standard (480 ms@0.50) window.
         let highProbPredictor = SequenceTurnPredictor(responses: [0.98])
         let vad = ClientEnergyVAD(configuration: .default, predictor: highProbPredictor)
 
@@ -641,6 +641,7 @@ final class SmartTurnDetectorTests: XCTestCase {
             let d = vad.process(silence)
             XCTAssertFalse(d.shouldCommit, "Default config must not split utterance during \(step * 20) ms pause")
             XCTAssertNil(d.smartTurnProbe)
+            XCTAssertNil(d.smartTurnShadowProbe)
         }
         XCTAssertEqual(highProbPredictor.callCount, 0)
 
@@ -651,7 +652,7 @@ final class SmartTurnDetectorTests: XCTestCase {
             XCTAssertFalse(d.shouldCommit)
         }
 
-        // True utterance end: 360 ms still holds, 380 ms early stepped probe commits with prob=0.98 >= 0.95.
+        // True utterance end: 360 ms still holds, 380 ms early stepped probe commits with prob=0.98 >= 0.91.
         for step in 1...18 {
             let d = vad.process(silence)
             XCTAssertFalse(d.shouldCommit, "Must wait until 380 ms early probe (step \(step * 20) ms)")
@@ -662,7 +663,8 @@ final class SmartTurnDetectorTests: XCTestCase {
         XCTAssertEqual(earlyCommit.smartTurnProbe?.earlySteppedCommit, true)
         XCTAssertEqual(earlyCommit.smartTurnProbe?.trailingSilenceMs ?? -1, 380.0, accuracy: 0.1)
 
-        // Standard fallback: prob=0.80 holds at 380 ms and commits cleanly at 480 ms.
+        // Standard fallback (PR #86 negative control): prob=0.80 holds at 380 ms and 440 ms,
+        // and commits cleanly at 480 ms with earlySteppedCommit == false.
         let standardPredictor = SequenceTurnPredictor(responses: [0.80, 0.80])
         let standardVAD = ClientEnergyVAD(configuration: .default, predictor: standardPredictor)
         for _ in 0..<10 { _ = standardVAD.process(speech) }
