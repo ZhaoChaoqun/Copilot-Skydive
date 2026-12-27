@@ -858,14 +858,45 @@ final class Issue106PerUtteranceASRDeadlineTests: XCTestCase {
         let consecutiveTimeouts = await client.consecutiveASRCommitTimeouts()
         XCTAssertEqual(consecutiveTimeouts, 0)
 
+        // 5. Second unacknowledged timeout INSIDE the default 10s stall-recovery cooldown MUST STILL immediately
+        //    isolate gen 2 (dropping delayed gen 2 `committed`/`completed` frames) while throttling WS reconnect!
+        for _ in 0..<3 { clock.advance(ms: 40); await client.appendAudioPCM16(nearFieldA) }
+        for _ in 0..<2 { clock.advance(ms: 40); await client.appendAudioPCM16(floor40) }
+        let isolatedDuringCooldown = await waitUntil(timeoutSeconds: 1.0) {
+            let handshake = await client.currentHandshakeState()
+            let pending = await client.pendingASRCommits()
+            return handshake == .awaitingSessionCreated && pending.isEmpty
+        }
+        XCTAssertTrue(isolatedDuringCooldown, "2nd unacknowledged timeout within 10s cooldown must still isolate generation immediately")
+        let reconnectsDuringCooldown = await client.totalReconnectCount()
+        XCTAssertEqual(reconnectsDuringCooldown, 1, "WebSocket reconnect itself must remain throttled during 10s cooldown")
+
+        // Delayed gen 2 frames arriving during the throttled window MUST be dropped cleanly!
+        await client.handleServerEventJSON(
+            #"{"type":"input_audio_buffer.committed","item_id":"item_g2_cooldown_delayed"}"#,
+            connectionGeneration: gen2
+        )
+        await client.handleServerEventJSON(
+            #"{"type":"conversation.item.input_audio_transcription.completed","item_id":"item_g2_cooldown_delayed","transcript":"冷却期内旧代延迟命令"}"#,
+            connectionGeneration: gen2
+        )
+        XCTAssertEqual(collector.completedItems.count, 3, "Delayed gen 2 Final during cooldown isolation must NEVER deliver")
+
+        // Cleanly cancel pending cooldown reconnect task before tearing down test.
+        await client.disconnect()
+
         telemetry.flush()
         let records = try readTelemetryRecords(at: eventsURL)
         let stallEvents = records.filter { ($0["name"] as? String) == "voice.asr_stall_recovery_triggered" }
-        XCTAssertEqual(stallEvents.count, 1)
+        XCTAssertEqual(stallEvents.count, 2)
         XCTAssertEqual(stallEvents[0]["reason"] as? String, "asr_commit_unacknowledged_timeout")
+        XCTAssertEqual(stallEvents[1]["reason"] as? String, "asr_commit_unacknowledged_timeout")
+        XCTAssertEqual(stallEvents[1]["throttled_by_cooldown"] as? Bool, true)
         let staleDrops = records.filter { ($0["name"] as? String) == "voice.asr_stale_final_dropped" }
-        XCTAssertEqual(staleDrops.count, 1)
+        XCTAssertEqual(staleDrops.count, 2)
         XCTAssertEqual(staleDrops[0]["reason"] as? String, "stale_connection_generation")
         XCTAssertEqual(staleDrops[0]["item_id"] as? String, "item_u1_delayed")
+        XCTAssertEqual(staleDrops[1]["reason"] as? String, "stale_connection_generation")
+        XCTAssertEqual(staleDrops[1]["item_id"] as? String, "item_g2_cooldown_delayed")
     }
 }

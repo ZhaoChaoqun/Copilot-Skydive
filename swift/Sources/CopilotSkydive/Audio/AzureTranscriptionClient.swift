@@ -2297,13 +2297,19 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
     private func runReconnectWithBackoff(
         reason: String,
         immediateFirstAttempt: Bool,
+        initialDelaySeconds: Double = 0.0,
         fallbackDisconnectReason: String
     ) async {
         defer { reconnectTask = nil }
 
-        let delays: [Double] = immediateFirstAttempt
-            ? ([0.0] + reconnectBackoffSeconds)
-            : reconnectBackoffSeconds
+        let delays: [Double]
+        if initialDelaySeconds > 0 {
+            delays = [initialDelaySeconds] + reconnectBackoffSeconds
+        } else if immediateFirstAttempt {
+            delays = [0.0] + reconnectBackoffSeconds
+        } else {
+            delays = reconnectBackoffSeconds
+        }
 
         var lastError: String = fallbackDisconnectReason
 
@@ -2318,6 +2324,9 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
 
             if index > 0 || !immediateFirstAttempt {
                 reconnectCount += 1
+            }
+            if initialDelaySeconds > 0 && index == 0 {
+                lastStallRecoveryAt = nowProvider()
             }
 
             do {
@@ -2912,26 +2921,39 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         let wasUnacknowledged = (slot.boundItemID == nil)
         if wasUnacknowledged {
             // Server never echoed `input_audio_buffer.committed` within the deadline, making WS FIFO
-            // correlation ambiguous for any subsequent commit on this generation: isolate immediately.
-            triggerStallRecoveryReconnect(reason: "asr_commit_unacknowledged_timeout", at: now)
+            // correlation ambiguous for any subsequent commit on this generation: always isolate
+            // immediately even during reconnect cooldown (throttle only the WebSocket reconnect).
+            triggerStallRecoveryReconnect(
+                reason: "asr_commit_unacknowledged_timeout",
+                at: now,
+                mandatoryGenerationIsolation: true
+            )
         } else if configuration.stallRecoveryTimeoutThreshold > 0,
                   consecutiveCommitTimeouts >= configuration.stallRecoveryTimeoutThreshold {
             triggerStallRecoveryReconnect(reason: "asr_commit_backlog_stall", at: now)
         }
     }
 
-    private func triggerStallRecoveryReconnect(reason: String, at now: TimeInterval) {
+    private func triggerStallRecoveryReconnect(
+        reason: String,
+        at now: TimeInterval,
+        mandatoryGenerationIsolation: Bool = false
+    ) {
         guard !explicitlyDisconnected,
               reconnectTask == nil,
               handshakeState == .ready else {
             return
         }
+        let remainingCooldown: Double
         if let lastRecovery = lastStallRecoveryAt,
-           configuration.stallRecoveryCooldownSeconds > 0,
-           (now - lastRecovery) < configuration.stallRecoveryCooldownSeconds {
+           configuration.stallRecoveryCooldownSeconds > 0 {
+            remainingCooldown = max(0.0, configuration.stallRecoveryCooldownSeconds - (now - lastRecovery))
+        } else {
+            remainingCooldown = 0.0
+        }
+        if !mandatoryGenerationIsolation && remainingCooldown > 0 {
             return
         }
-        lastStallRecoveryAt = now
 
         let previousGen = connectionGeneration
         let remainingPending = pendingCommitSlots.filter { $0.commit.connectionGeneration == previousGen }.count
@@ -2944,6 +2966,31 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         activeShadow.reset()
         consecutiveCommitTimeouts = 0
         handshakeState = .awaitingSessionCreated
+
+        if remainingCooldown > 0 {
+            // Generation is already isolated (`activeConnectionGeneration == nil` rejects all stale
+            // frames from `previousGen`); throttle only the follow-up WebSocket reconnect.
+            telemetry.logEvent("voice.asr_stall_recovery_triggered", fields: [
+                "reason": reason,
+                "previous_connection_generation": previousGen,
+                "connection_generation": previousGen &+ 1,
+                "consecutive_timeouts": timeoutsBeforeRecovery,
+                "pending_count": remainingPending,
+                "throttled_by_cooldown": true,
+                "cooldown_remaining_s": (remainingCooldown * 100.0).rounded() / 100.0
+            ])
+            reconnectTask = Task { [weak self] in
+                await self?.runReconnectWithBackoff(
+                    reason: reason,
+                    immediateFirstAttempt: false,
+                    initialDelaySeconds: remainingCooldown,
+                    fallbackDisconnectReason: "Failed to recover transcription connection after ASR commit stall"
+                )
+            }
+            return
+        }
+
+        lastStallRecoveryAt = now
         reconnectCount += 1
 
         let nextGen: UInt64
