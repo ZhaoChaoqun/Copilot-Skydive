@@ -196,7 +196,8 @@ final class InkTextPillAnimationTests: XCTestCase {
             fontSize: 18,
             backing: .dark,
             backgroundColor: "black",
-            anchorTopLeft: true
+            anchorTopLeft: true,
+            source: .ink
         )
         let longInk = FloatingLabel(
             id: "ink_text_bb445566",
@@ -207,7 +208,8 @@ final class InkTextPillAnimationTests: XCTestCase {
             fontSize: 18,
             backing: .dark,
             backgroundColor: "black",
-            anchorTopLeft: true
+            anchorTopLeft: true,
+            source: .ink
         )
 
         let shortSize = NSHostingView(rootView: FloatingLabelBadgeView(label: shortInk, canvasSize: canvasSize)).fittingSize

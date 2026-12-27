@@ -55,20 +55,23 @@ internal struct InkOverlayCanvasView: View {
                 )
             }
 
+            let visibleLocalRect = geometry.localVisibleRect
             let platterLocalRects = state.visibleDesktopPlatters.map { geometry.localRect(fromCG: $0.screenRect) }
             ForEach(exitingLabels) { exiting in
                 FloatingLabelBadgeView(
                     label: exiting.label,
                     canvasSize: canvasSize,
+                    visibleLocalRect: visibleLocalRect,
                     platterLocalRects: platterLocalRects,
                     wipeExitStartTime: exiting.exitStartTime,
                     streamElapsedAtCancel: exiting.streamElapsedAtCancel
                 )
             }
-            ForEach(desktopLabels) { label in
+            ForEach(desktopLabels, id: \.semanticKey) { label in
                 FloatingLabelBadgeView(
                     label: label,
                     canvasSize: canvasSize,
+                    visibleLocalRect: visibleLocalRect,
                     platterLocalRects: platterLocalRects
                 )
             }
@@ -84,14 +87,14 @@ internal struct InkOverlayCanvasView: View {
 
     private func handleRemovedInkLabels(oldLabels: [FloatingLabel], newLabels: [FloatingLabel]) {
         let now = Date().timeIntervalSinceReferenceDate
-        for label in newLabels where label.id.lowercased().hasPrefix("ink_text_") {
+        for label in newLabels where label.source == .ink {
             if inkLabelAppearTimes[label.id] == nil {
                 inkLabelAppearTimes[label.id] = now
             }
         }
-        let liveIDs = Set(newLabels.map(\.id))
+        let liveInkKeys = Set(newLabels.filter { $0.source == .ink }.map(\.semanticKey))
         let removedInk = oldLabels.filter { old in
-            !liveIDs.contains(old.id) && old.id.lowercased().hasPrefix("ink_text_")
+            old.source == .ink && !liveInkKeys.contains(old.semanticKey)
         }
         guard !removedInk.isEmpty else { return }
         let duration = InkTextPillTiming.default.wipeExitDuration
@@ -137,6 +140,16 @@ internal struct FitContentMaxWidthLayout: Layout {
     }
 }
 
+/// Unified resolved layout for a desktop or canvas floating label, shared by both
+/// `FloatingLabelBadgeView` rendering and `InkCloseHitTester` hover hit-testing so
+/// Dock clamping, platter wrapping, and close-button hit rects stay 100% aligned.
+public struct FloatingLabelResolvedLayout: Equatable, Sendable {
+    public let anchor: CGPoint
+    public let maxTextWidth: CGFloat
+    public let estimatedSize: CGSize
+    public let estimatedRect: CGRect
+}
+
 /// Original ChatGPT Skydive floating label renderer:
 /// - Default `bg=off`: borderless crisp SF Pro typography with subtle dual-layer contrast shadow
 ///   (matches original Photo Booth `Ryan 0` / `Luke 0` aesthetic over both bright and dark windows)
@@ -146,6 +159,7 @@ internal struct FloatingLabelBadgeView: View {
     @Environment(\.colorScheme) private var colorScheme
     let label: FloatingLabel
     let canvasSize: CGSize
+    var visibleLocalRect: CGRect? = nil
     var clampToDesktopInsets: Bool = true
     var topInset: CGFloat = 0
     var platterLocalRects: [CGRect] = []
@@ -153,7 +167,7 @@ internal struct FloatingLabelBadgeView: View {
     var streamElapsedAtCancel: Double? = nil
 
     private var isInkText: Bool {
-        label.id.lowercased().hasPrefix("ink_text_")
+        label.source == .ink
     }
 
     private var usesLightBacking: Bool {
@@ -272,35 +286,225 @@ internal struct FloatingLabelBadgeView: View {
         }
     }
 
-    internal static func clampedAnchor(
+    internal static func resolvedSafeLocalRect(
+        canvasSize: CGSize,
+        visibleLocalRect: CGRect?,
+        clampToDesktopInsets: Bool
+    ) -> CGRect {
+        let full = CGRect(origin: .zero, size: canvasSize)
+        guard clampToDesktopInsets, let visible = visibleLocalRect else {
+            return full
+        }
+        let clipped = full.intersection(visible)
+        guard !clipped.isNull, clipped.width > 0, clipped.height > 0 else {
+            return full
+        }
+        return clipped
+    }
+
+    internal static func resolvedMaxTextWidth(
+        for label: FloatingLabel,
+        clampedX: CGFloat,
+        probeY: CGFloat,
+        safeRect: CGRect,
+        clampToDesktopInsets: Bool,
+        platterLocalRects: [CGRect]
+    ) -> CGFloat {
+        let pad = pillPadding(backing: label.backing, fontSize: label.fontSize)
+        let pillPadH = pad.horizontal
+        let probePoint = CGPoint(x: clampedX, y: probeY)
+        let enclosingPlatter = platterLocalRects.last { $0.insetBy(dx: -4, dy: -4).contains(probePoint) }
+
+        if label.anchorTopLeft {
+            let rightMargin: CGFloat = clampToDesktopInsets ? 18 : 12
+            let screenRightEdge = safeRect.maxX - rightMargin
+            if let platter = enclosingPlatter {
+                // Intersect platter right padding with `safeRect` so platters extending into a right Dock
+                // never push label text past `safeRect.maxX`.
+                let effectiveRightEdge = min(platter.maxX - 14, screenRightEdge)
+                return max(48, effectiveRightEdge - clampedX - pillPadH * 2)
+            }
+            return max(48, screenRightEdge - clampedX - pillPadH * 2)
+        }
+        if let platter = enclosingPlatter {
+            let effectiveLeft = max(platter.minX, safeRect.minX + 16)
+            let effectiveRight = min(platter.maxX, safeRect.maxX - 16)
+            let halfSpan = min(clampedX - effectiveLeft, effectiveRight - clampedX)
+            return max(48, halfSpan * 2 - 20 - pillPadH * 2)
+        }
+        let halfSpan = min(clampedX - (safeRect.minX + 16), safeRect.maxX - clampedX - 16)
+        return max(48, min(safeRect.width - 32, halfSpan * 2) - pillPadH * 2)
+    }
+
+    /// Pure deterministic estimate of the rendered label/pill dimensions including padding and line wrapping.
+    internal static func estimatedBadgeSize(
+        for label: FloatingLabel,
+        maxTextWidth: CGFloat
+    ) -> CGSize {
+        let pad = pillPadding(backing: label.backing, fontSize: label.fontSize)
+        let safeTextWidth = max(24.0, maxTextWidth)
+        let logicalLines = label.text.split(separator: "\n", omittingEmptySubsequences: false)
+        var totalWrappedLines = 0
+        var longestLineWidth: CGFloat = 0
+        for line in logicalLines {
+            var lineWidth: CGFloat = 0
+            for scalar in line.unicodeScalars {
+                lineWidth += scalar.isASCII ? (label.fontSize * 0.60) : label.fontSize
+            }
+            let wrapped = max(1, Int(ceil(lineWidth / safeTextWidth)))
+            totalWrappedLines += wrapped
+            longestLineWidth = max(longestLineWidth, min(lineWidth, safeTextWidth))
+        }
+        totalWrappedLines = max(1, totalWrappedLines)
+        let lineHeight = label.fontSize * 1.35
+        let minWidth = min(safeTextWidth + pad.horizontal * 2.0, max(48.0, label.fontSize * 1.5 + pad.horizontal * 2.0))
+        let estWidth = min(safeTextWidth + pad.horizontal * 2.0, max(minWidth, longestLineWidth + pad.horizontal * 2.0))
+        let estHeight = max(24.0, CGFloat(totalWrappedLines) * lineHeight + pad.vertical * 2.0)
+        return CGSize(width: estWidth, height: estHeight)
+    }
+
+    /// Single-source-of-truth pure layout resolver jointly determining platter hit, Dock/menu-bar
+    /// safe width, wrapped height, and final clamped anchor. Re-evaluates wrapping height if
+    /// bottom-Dock lifting moves a label into a narrower platter so rendered pills and hover hit-rects
+    /// never clip beneath the Dock or disagree.
+    internal static func resolveLayout(
         for label: FloatingLabel,
         canvasSize: CGSize,
+        visibleLocalRect: CGRect? = nil,
         clampToDesktopInsets: Bool = true,
-        topInset: CGFloat = 0
-    ) -> CGPoint {
+        topInset: CGFloat = 0,
+        platterLocalRects: [CGRect] = []
+    ) -> FloatingLabelResolvedLayout {
+        let safeRect = resolvedSafeLocalRect(
+            canvasSize: canvasSize,
+            visibleLocalRect: visibleLocalRect,
+            clampToDesktopInsets: clampToDesktopInsets
+        )
         let rawX = CGFloat(label.x) * canvasSize.width
         let rawY = CGFloat(label.y) * canvasSize.height
         let clampedX: CGFloat = {
             if label.anchorTopLeft {
-                return clampToDesktopInsets
-                    ? min(max(12, rawX), max(12, canvasSize.width - 48))
-                    : min(max(8, rawX), max(8, canvasSize.width - 36))
+                let leftMargin: CGFloat = clampToDesktopInsets ? 12 : 8
+                let minX = safeRect.minX + leftMargin
+                let rightReserve: CGFloat = clampToDesktopInsets
+                    ? min(160, max(48, safeRect.width - leftMargin * 2))
+                    : min(96, max(36, safeRect.width - leftMargin * 2))
+                let maxX = max(minX, safeRect.maxX - rightReserve)
+                return min(max(minX, rawX), maxX)
             }
-            return clampToDesktopInsets
-                ? min(max(44, rawX), max(44, canvasSize.width - 44))
-                : min(max(24, rawX), max(24, canvasSize.width - 24))
+            let edgeMargin: CGFloat = clampToDesktopInsets ? 44 : 24
+            let minX = safeRect.minX + edgeMargin
+            let maxX = max(minX, safeRect.maxX - edgeMargin)
+            return min(max(minX, rawX), maxX)
         }()
-        let clampedY: CGFloat = {
+
+        let edgeV: CGFloat = clampToDesktopInsets ? 12 : 8
+        func clampY(badgeHeight: CGFloat) -> CGFloat {
             if label.anchorTopLeft {
-                let minY = max(topInset, clampToDesktopInsets ? 12 : 8)
-                let maxY = max(minY, canvasSize.height - (clampToDesktopInsets ? 28 : 24))
+                let minY = max(topInset, safeRect.minY + edgeV)
+                let maxY = max(minY, safeRect.maxY - edgeV - badgeHeight)
                 return min(max(minY, rawY), maxY)
             }
-            let minY = max(topInset + 10, clampToDesktopInsets ? 42 : 20)
-            let maxY = max(minY, canvasSize.height - (clampToDesktopInsets ? 24 : 20))
+            let halfH = badgeHeight * 0.5
+            let minY = max(topInset + 10, safeRect.minY + max(clampToDesktopInsets ? 20 : 12, halfH + edgeV))
+            let maxY = max(minY, safeRect.maxY - edgeV - halfH)
             return min(max(minY, rawY), maxY)
-        }()
-        return CGPoint(x: clampedX, y: clampedY)
+        }
+
+        let probeY0 = min(max(safeRect.minY + edgeV, rawY), max(safeRect.minY + edgeV, safeRect.maxY - edgeV))
+        let maxW0 = resolvedMaxTextWidth(
+            for: label,
+            clampedX: clampedX,
+            probeY: probeY0,
+            safeRect: safeRect,
+            clampToDesktopInsets: clampToDesktopInsets,
+            platterLocalRects: platterLocalRects
+        )
+        let size0 = estimatedBadgeSize(for: label, maxTextWidth: maxW0)
+        let y1 = clampY(badgeHeight: size0.height)
+
+        let maxW1 = resolvedMaxTextWidth(
+            for: label,
+            clampedX: clampedX,
+            probeY: y1,
+            safeRect: safeRect,
+            clampToDesktopInsets: clampToDesktopInsets,
+            platterLocalRects: platterLocalRects
+        )
+
+        let finalMaxW: CGFloat
+        let finalSize: CGSize
+        let finalY: CGFloat
+        if abs(maxW1 - maxW0) <= 0.5 {
+            finalMaxW = maxW0
+            finalSize = size0
+            finalY = y1
+        } else {
+            let size1 = estimatedBadgeSize(for: label, maxTextWidth: maxW1)
+            let y2 = clampY(badgeHeight: size1.height)
+            let maxW2 = resolvedMaxTextWidth(
+                for: label,
+                clampedX: clampedX,
+                probeY: y2,
+                safeRect: safeRect,
+                clampToDesktopInsets: clampToDesktopInsets,
+                platterLocalRects: platterLocalRects
+            )
+            if abs(maxW2 - maxW1) <= 0.5 {
+                finalMaxW = maxW2
+                finalSize = size1
+                finalY = y2
+            } else {
+                // Break any platter-boundary 2-cycle conservatively using the narrower width so
+                // rendered wrapping and clamping stay monotonically inside `safeRect`.
+                let conservativeW = min(maxW1, maxW2)
+                let conservativeSize = estimatedBadgeSize(for: label, maxTextWidth: conservativeW)
+                finalMaxW = conservativeW
+                finalSize = conservativeSize
+                finalY = clampY(badgeHeight: conservativeSize.height)
+            }
+        }
+
+        let estimatedRect: CGRect
+        if label.anchorTopLeft {
+            let rectW = min(finalSize.width, max(24.0, safeRect.maxX - clampedX))
+            let rectH = min(finalSize.height, max(24.0, safeRect.maxY - finalY))
+            estimatedRect = CGRect(x: clampedX, y: finalY, width: rectW, height: rectH)
+        } else {
+            let rectW = min(finalSize.width, max(24.0, safeRect.width))
+            let rectH = min(finalSize.height, max(24.0, safeRect.height))
+            let originX = min(max(safeRect.minX, clampedX - rectW * 0.5), safeRect.maxX - rectW)
+            let originY = min(max(safeRect.minY, finalY - rectH * 0.5), safeRect.maxY - rectH)
+            estimatedRect = CGRect(x: originX, y: originY, width: rectW, height: rectH)
+        }
+
+        return FloatingLabelResolvedLayout(
+            anchor: CGPoint(x: clampedX, y: finalY),
+            maxTextWidth: finalMaxW,
+            estimatedSize: finalSize,
+            estimatedRect: estimatedRect
+        )
+    }
+
+    /// Pure, AppKit-independent anchor clamping respecting `visibleLocalRect` (excluding macOS Dock
+    /// and menu bar insets) as well as estimated rendered pill height and padding so desktop
+    /// `ink text1` and floating labels never clip beneath the Dock.
+    internal static func clampedAnchor(
+        for label: FloatingLabel,
+        canvasSize: CGSize,
+        visibleLocalRect: CGRect? = nil,
+        clampToDesktopInsets: Bool = true,
+        topInset: CGFloat = 0,
+        platterLocalRects: [CGRect] = []
+    ) -> CGPoint {
+        resolveLayout(
+            for: label,
+            canvasSize: canvasSize,
+            visibleLocalRect: visibleLocalRect,
+            clampToDesktopInsets: clampToDesktopInsets,
+            topInset: topInset,
+            platterLocalRects: platterLocalRects
+        ).anchor
     }
 
     var body: some View {
@@ -308,34 +512,19 @@ internal struct FloatingLabelBadgeView: View {
         let textColor = AnswerStyleResolver.resolveSwiftUIColor(label.color, palette: palette)
         let isBlackText = (label.color?.lowercased() == "black")
 
-        let anchorPoint = Self.clampedAnchor(
+        let layout = Self.resolveLayout(
             for: label,
             canvasSize: canvasSize,
+            visibleLocalRect: visibleLocalRect,
             clampToDesktopInsets: clampToDesktopInsets,
-            topInset: topInset
+            topInset: topInset,
+            platterLocalRects: platterLocalRects
         )
-        let clampedX = anchorPoint.x
-        let clampedY = anchorPoint.y
-
+        let clampedX = layout.anchor.x
+        let clampedY = layout.anchor.y
         let pad = Self.pillPadding(backing: label.backing, fontSize: label.fontSize)
         let pillPadH = pad.horizontal
-
-        let enclosingPlatter = platterLocalRects.last { $0.insetBy(dx: -4, dy: -4).contains(anchorPoint) }
-        let maxTextWidth: CGFloat = {
-            if label.anchorTopLeft {
-                if let platter = enclosingPlatter {
-                    // Respect platter right padding (14pt) so multi-line replies stay neatly inside the glass platter.
-                    return max(80, platter.maxX - clampedX - 14 - pillPadH * 2)
-                }
-                return max(120, canvasSize.width - clampedX - (clampToDesktopInsets ? 18 : 12) - pillPadH * 2)
-            }
-            if let platter = enclosingPlatter {
-                let halfSpan = min(clampedX - platter.minX, platter.maxX - clampedX)
-                return max(80, halfSpan * 2 - 20 - pillPadH * 2)
-            }
-            let halfSpan = min(clampedX - 16, canvasSize.width - clampedX - 16)
-            return max(120, min(canvasSize.width - 32, halfSpan * 2) - pillPadH * 2)
-        }()
+        let maxTextWidth = layout.maxTextWidth
 
         let resolvedFont: Font = {
             if let customName = label.fontName, !customName.isEmpty {
@@ -635,9 +824,21 @@ internal struct DrawnShapeOverlayView: View {
         case .pen:
             // True hand-drawn marker ink: Catmull-Rom spline passing through every point,
             // round cap/join, rich flat pigment with subtle natural contact shadow (NO neon glow or double outline).
+            // Single-point or zero-length strokes render as a filled circular dot of diameter `lineWidth`.
             let localPoints = (shape.points ?? []).map { geometry.localPoint(fromCG: $0) }
-            if localPoints.count >= 2 {
-                let inkShape = CatmullRomVectorShape(points: localPoints, closed: shape.closed)
+            switch InkPathBuilder.resolvePenGeometry(points: localPoints, lineWidth: shape.lineWidth) {
+            case .empty:
+                EmptyView()
+            case .dot(let center, let diameter):
+                Circle()
+                    .fill(strokeColor)
+                    .frame(width: diameter, height: diameter)
+                    .scaleEffect(max(0.01, strokeProgress))
+                    .opacity(Double(strokeProgress))
+                    .position(x: center.x, y: center.y)
+                    .shadow(color: Color.black.opacity(0.18), radius: 1.5, x: 0, y: 0.8)
+            case .path(let pathPoints):
+                let inkShape = CatmullRomVectorShape(points: pathPoints, closed: shape.closed)
                 ZStack {
                     if shape.fillOpacity > 0.001 && (shape.closed || shape.fillColor != nil) {
                         inkShape
@@ -704,8 +905,40 @@ private struct CatmullRomVectorShape: Shape {
     }
 }
 
+public enum InkPenRenderGeometry: Equatable, Sendable {
+    case empty
+    case dot(center: CGPoint, diameter: CGFloat)
+    case path(points: [CGPoint])
+}
+
 /// Builds smooth (Catmull-Rom cubic / quadratic midpoint Bézier) or straight SwiftUI `Path`s.
 public enum InkPathBuilder {
+    public static let dotSpanThreshold: CGFloat = 0.5
+    public static let minDotDiameter: CGFloat = 2.0
+
+    /// Classifies a `.pen` stroke's vertices into `.empty`, `.dot` (1-point or zero-length coincident points),
+    /// or `.path` (`>= 2` spatially distinct points). Shared by both rendering and `DrawnShape.screenBounds`.
+    public static func resolvePenGeometry(
+        points: [CGPoint],
+        lineWidth: CGFloat
+    ) -> InkPenRenderGeometry {
+        guard let first = points.first else { return .empty }
+        let hasSpan = points.dropFirst().contains { pt in
+            hypot(pt.x - first.x, pt.y - first.y) >= dotSpanThreshold
+        }
+        if !hasSpan {
+            return .dot(center: first, diameter: max(minDotDiameter, lineWidth))
+        }
+        return .path(points: points)
+    }
+
+    /// Circular dab path for single-point / zero-length `.pen` strokes.
+    public static func dotPath(center: CGPoint, diameter: CGFloat) -> Path {
+        let d = max(minDotDiameter, diameter)
+        let r = d * 0.5
+        return Path(ellipseIn: CGRect(x: center.x - r, y: center.y - r, width: d, height: d))
+    }
+
     /// Interpolating Catmull-Rom spline converted to cubic Bézier segments so freehand `.pen`
     /// strokes pass smoothly through every control point with authentic marker feel.
     public static func catmullRomPath(points: [CGPoint], closed: Bool = false) -> Path {

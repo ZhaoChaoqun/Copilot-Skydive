@@ -426,10 +426,10 @@ final class DrawShapeAndEvalTests: XCTestCase {
     // MARK: - Polyline Shape & Eval Storage Isolation
 
     @MainActor
-    func testPolylineKindParsingAndShapeCap128() {
+    func testPolylineKindParsingAndShapeCap512() {
         XCTAssertEqual(DrawnShapeKind.parse("polyline"), .polyline)
         XCTAssertEqual(DrawnShapeKind.parse("polygon"), .polyline)
-        XCTAssertEqual(AppState.maxDrawnShapes, 128)
+        XCTAssertEqual(AppState.maxDrawnShapes, 512)
     }
 
     func testEvalRunnerRejectsProductionStorageAndIsolatesLiveRuns() throws {

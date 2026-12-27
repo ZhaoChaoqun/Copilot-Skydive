@@ -251,6 +251,25 @@ public enum SFSymbolRichText {
     }
 }
 
+/// Origin layer of a projected `FloatingLabel`, distinguishing vector `label` drawings from `ink text1` replies
+/// without relying on string ID prefixes.
+public enum FloatingLabelSource: String, Codable, Equatable, Sendable {
+    case drawing
+    case ink
+}
+
+/// Composite semantic identity for `FloatingLabel` reconciliation and SwiftUI view identity so
+/// same-ID `.drawing` and `.ink` labels never overwrite or collide with each other.
+public struct FloatingLabelSemanticKey: Hashable, Sendable {
+    public let source: FloatingLabelSource
+    public let id: String
+
+    public init(source: FloatingLabelSource, id: String) {
+        self.source = source
+        self.id = id
+    }
+}
+
 /// Static pixel-anchored floating label faithful to original ChatGPT Skydive (`label X,Y ... : TEXT`),
 /// supporting 11 Apple typography styles, inline `[[sf:...]]` SF Symbols, optional `bg=off|glass|dark`,
 /// standalone canvas targeting, and window-attachment visibility.
@@ -283,6 +302,15 @@ public struct FloatingLabel: Identifiable, Equatable, Codable, Sendable {
     public var displayID: CGDirectDisplayID?
     /// `true` while an incremental `ink text1` overlay is actively receiving SSE text deltas before newline finalization.
     public var isStreaming: Bool
+    /// Origin layer (`.drawing` for vector `label` drawings, `.ink` for `ink text1` overlays).
+    public var source: FloatingLabelSource
+
+    public var semanticKey: FloatingLabelSemanticKey {
+        FloatingLabelSemanticKey(
+            source: source,
+            id: id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        )
+    }
 
     public init(
         id: String,
@@ -300,7 +328,8 @@ public struct FloatingLabel: Identifiable, Equatable, Codable, Sendable {
         canvasID: String? = nil,
         attachedAppPID: pid_t? = nil,
         displayID: CGDirectDisplayID? = nil,
-        isStreaming: Bool = false
+        isStreaming: Bool = false,
+        source: FloatingLabelSource = .drawing
     ) {
         self.id = id
         self.text = text
@@ -322,11 +351,12 @@ public struct FloatingLabel: Identifiable, Equatable, Codable, Sendable {
         self.attachedAppPID = (attachedAppPID ?? 0) > 0 ? attachedAppPID : nil
         self.displayID = (displayID ?? 0) != 0 ? displayID : nil
         self.isStreaming = isStreaming
+        self.source = source
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, text, x, y, color, fontSize, fontStyle, fontName, emphasized
-        case backing, backgroundColor, anchorTopLeft, canvasID, attachedAppPID, displayID, isStreaming
+        case backing, backgroundColor, anchorTopLeft, canvasID, attachedAppPID, displayID, isStreaming, source
     }
 
     public init(from decoder: Decoder) throws {
@@ -347,7 +377,8 @@ public struct FloatingLabel: Identifiable, Equatable, Codable, Sendable {
             canvasID: try c.decodeIfPresent(String.self, forKey: .canvasID),
             attachedAppPID: try c.decodeIfPresent(pid_t.self, forKey: .attachedAppPID),
             displayID: try c.decodeIfPresent(CGDirectDisplayID.self, forKey: .displayID),
-            isStreaming: try c.decodeIfPresent(Bool.self, forKey: .isStreaming) ?? false
+            isStreaming: try c.decodeIfPresent(Bool.self, forKey: .isStreaming) ?? false,
+            source: try c.decodeIfPresent(FloatingLabelSource.self, forKey: .source) ?? .drawing
         )
     }
 }
@@ -495,6 +526,18 @@ public struct DrawnShapeColor: Equatable, Codable, Sendable {
 }
 
 public typealias ScreenShape = DrawnShape
+
+public struct DrawnShapeSemanticKey: Hashable, Sendable {
+    public let shapeID: String
+    public let canvasID: String?
+    public let displayID: CGDirectDisplayID?
+
+    public init(shapeID: String, canvasID: String?, displayID: CGDirectDisplayID?) {
+        self.shapeID = shapeID
+        self.canvasID = canvasID
+        self.displayID = displayID
+    }
+}
 
 public struct DrawnShape: Identifiable, Equatable, Codable, Sendable {
     public let id: UUID
@@ -699,6 +742,90 @@ public struct DrawnShape: Identifiable, Equatable, Codable, Sendable {
         )
     }
 
+    /// Stable semantic identity used by unidirectional overlay reconciliation so unchanged shapes
+    /// preserve their SwiftUI `UUID` across re-syncs without replaying entrance animations.
+    public var semanticKey: DrawnShapeSemanticKey {
+        let normalizedShapeID: String = {
+            if let sid = shapeID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !sid.isEmpty {
+                return sid
+            }
+            return "uuid:\(id.uuidString.lowercased())"
+        }()
+        let normalizedCanvasID: String? = {
+            guard let cid = canvasID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !cid.isEmpty else {
+                return nil
+            }
+            return cid
+        }()
+        let normalizedDisplayID: CGDirectDisplayID? = (displayID ?? 0) != 0 ? displayID : nil
+        return DrawnShapeSemanticKey(
+            shapeID: normalizedShapeID,
+            canvasID: normalizedCanvasID,
+            displayID: normalizedDisplayID
+        )
+    }
+
+    /// Returns `true` when all rendered geometry, style, attachment, and metadata fields match,
+    /// ignoring transient projection identity (`id`), `animationDelay`, and `createdAt`.
+    public func hasSameVisualContent(as other: DrawnShape) -> Bool {
+        kind == other.kind
+            && color == other.color
+            && fillColor == other.fillColor
+            && hasStroke == other.hasStroke
+            && lineWidth == other.lineWidth
+            && fillOpacity == other.fillOpacity
+            && center == other.center
+            && radius == other.radius
+            && rect == other.rect
+            && startPoint == other.startPoint
+            && endPoint == other.endPoint
+            && points == other.points
+            && startAngle == other.startAngle
+            && endAngle == other.endAngle
+            && closed == other.closed
+            && smooth == other.smooth
+            && label == other.label
+            && group == other.group
+            && shapeID == other.shapeID
+            && canvasID == other.canvasID
+            && attachedAppPID == other.attachedAppPID
+            && displayID == other.displayID
+            && durationSeconds == other.durationSeconds
+    }
+
+    /// Produces an updated copy preserving the existing view `id`, `createdAt`, and optional `group`
+    /// without re-triggering entrance stagger delay.
+    public func updatingInPlace(from existing: DrawnShape) -> DrawnShape {
+        DrawnShape(
+            id: existing.id,
+            kind: kind,
+            color: color,
+            fillColor: fillColor,
+            hasStroke: hasStroke,
+            lineWidth: lineWidth,
+            fillOpacity: fillOpacity,
+            center: center,
+            radius: radius,
+            rect: rect,
+            startPoint: startPoint,
+            endPoint: endPoint,
+            points: points,
+            startAngle: startAngle,
+            endAngle: endAngle,
+            closed: closed,
+            smooth: smooth,
+            label: label,
+            group: group ?? existing.group,
+            shapeID: shapeID,
+            canvasID: canvasID,
+            attachedAppPID: attachedAppPID,
+            durationSeconds: durationSeconds,
+            animationDelay: 0.0,
+            createdAt: existing.createdAt,
+            displayID: displayID
+        )
+    }
+
     /// Bounding box in CoreGraphics global top-left screen coordinates.
     public var screenBounds: CGRect {
         switch kind {
@@ -750,7 +877,41 @@ public struct DrawnShape: Identifiable, Equatable, Codable, Sendable {
                 )
             }
             return rect ?? .zero
-        case .polyline, .pen:
+        case .pen:
+            if let pts = points {
+                switch InkPathBuilder.resolvePenGeometry(points: pts, lineWidth: lineWidth) {
+                case .empty:
+                    return rect ?? .zero
+                case .dot(let center, let diameter):
+                    let radius = diameter * 0.5
+                    return CGRect(
+                        x: center.x - radius,
+                        y: center.y - radius,
+                        width: diameter,
+                        height: diameter
+                    )
+                case .path(let pathPts):
+                    guard let first = pathPts.first else { return rect ?? .zero }
+                    var minX = first.x
+                    var maxX = first.x
+                    var minY = first.y
+                    var maxY = first.y
+                    for pt in pathPts.dropFirst() {
+                        minX = min(minX, pt.x)
+                        maxX = max(maxX, pt.x)
+                        minY = min(minY, pt.y)
+                        maxY = max(maxY, pt.y)
+                    }
+                    return CGRect(
+                        x: minX,
+                        y: minY,
+                        width: max(2.0, maxX - minX),
+                        height: max(2.0, maxY - minY)
+                    )
+                }
+            }
+            return rect ?? .zero
+        case .polyline:
             if let pts = points, let first = pts.first {
                 var minX = first.x
                 var maxX = first.x

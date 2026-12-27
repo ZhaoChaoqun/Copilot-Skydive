@@ -11,8 +11,7 @@ extension DesktopSession {
     internal func wireOverlayAppStateCallbacks() {
         state.onFloatingLabelDismissed = { [weak self] labelID in
             guard let self else { return }
-            if labelID.lowercased().hasPrefix("ink_text_") {
-                _ = self.inkLayer.removeText(matchingSyncID: labelID)
+            if self.inkLayer.removeText(matchingSyncID: labelID) {
                 if let active = self.replyState.activeStreamingInkText,
                    "ink_text_\(active.id.uuidString.prefix(8).lowercased())" == labelID.lowercased() {
                     self.replyState.activeStreamingInkText = nil
@@ -31,9 +30,7 @@ extension DesktopSession {
             guard let self else { return }
             _ = self.drawingOverlay.removeDrawing(id: platterID)
             for labelID in removedLabelIDs {
-                if labelID.lowercased().hasPrefix("ink_text_") {
-                    _ = self.inkLayer.removeText(matchingSyncID: labelID)
-                } else {
+                if !self.inkLayer.removeText(matchingSyncID: labelID) {
                     _ = self.drawingOverlay.removeDrawing(id: labelID)
                 }
             }
@@ -60,9 +57,7 @@ extension DesktopSession {
                     x: CGFloat(moved.x) * picW,
                     y: CGFloat(moved.y) * picH
                 )
-                if moved.id.lowercased().hasPrefix("ink_text_") {
-                    _ = self.inkLayer.updateTextAnchor(matchingSyncID: moved.id, anchor: picPoint)
-                } else {
+                if !self.inkLayer.updateTextAnchor(matchingSyncID: moved.id, anchor: picPoint) {
                     _ = self.drawingOverlay.updateLabelOrigin(id: moved.id, origin: picPoint)
                 }
             }
@@ -533,28 +528,57 @@ extension DesktopSession {
         return lines.joined(separator: "\n")
     }
 
+    internal nonisolated static func isInkStrokeShape(_ shape: DrawnShape) -> Bool {
+        guard shape.kind == .pen,
+              let sid = shape.shapeID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else {
+            return false
+        }
+        return sid.hasPrefix("ink_")
+    }
+
+    internal nonisolated static func isInkTextLabel(_ label: FloatingLabel) -> Bool {
+        label.source == .ink
+    }
+
+    private nonisolated static func targetSortKey(_ target: DesktopDrawingOverlay.Target) -> (Int, UInt32, String) {
+        switch target {
+        case .desktop:
+            return (0, 0, "")
+        case .display(let id):
+            return (1, id, "")
+        case .canvas(let id):
+            return (2, 0, id.lowercased())
+        }
+    }
+
     internal func syncDrawingOverlayToAppStateForTesting() {
         syncDrawingOverlayToAppState()
     }
 
-    internal func syncDrawingOverlayToAppState() {
+    private func buildDesiredDrawingOverlayProjection() -> (
+        shapes: [DrawnShape],
+        labels: [FloatingLabel],
+        platters: [GlassPlatter]
+    ) {
         let space = commandExecutor.coordinateSpace
         let picW = CGFloat(max(1, space.frameWidth))
         let picH = CGFloat(max(1, space.frameHeight))
         let scaleX = CGFloat(space.scaleX)
         let scaleY = CGFloat(space.scaleY)
+        let ptScale = Self.pictureToPointScale(in: space)
         let allByTarget = drawingOverlay.allTargetsAndDrawings()
+        let sortedTargets = allByTarget.keys.sorted { Self.targetSortKey($0) < Self.targetSortKey($1) }
         let canvasesByID = Dictionary(
             uniqueKeysWithValues: canvasWindows.listCanvases().map { ($0.id.lowercased(), $0) }
         )
 
-        state.clearShapesOnly()
-        state.clearFloatingLabels()
-        state.clearGlassPlatters()
-
         let activeDisplayID = drawingOverlay.activeDisplayID
+        var desiredShapes: [DrawnShape] = []
+        var desiredLabels: [FloatingLabel] = []
+        var desiredPlatters: [GlassPlatter] = []
 
-        for (target, drawings) in allByTarget {
+        for target in sortedTargets {
+            guard let drawings = allByTarget[target] else { continue }
             let canvasID: String?
             let targetDisplayID: CGDirectDisplayID?
             switch target {
@@ -586,7 +610,7 @@ extension DesktopSession {
                         let effectiveFillOpacity: CGFloat = d.kind == .fill
                             ? 0.85
                             : (d.fillColor != nil ? 0.45 : 0.0)
-                        state.addShape(DrawnShape(
+                        desiredShapes.append(DrawnShape(
                             kind: .rect,
                             color: DrawnShapeColor.parse(d.strokeColor ?? d.fillColor),
                             fillColor: d.fillColor.map { DrawnShapeColor.parse($0) },
@@ -604,7 +628,7 @@ extension DesktopSession {
                     let start = d.startPoint ?? d.points.first
                     let end = d.endPoint ?? (d.points.count >= 2 ? d.points[1] : nil)
                     if let start, let end {
-                        state.addShape(DrawnShape(
+                        desiredShapes.append(DrawnShape(
                             kind: .line,
                             color: DrawnShapeColor.parse(d.strokeColor),
                             lineWidth: d.lineWidth,
@@ -619,7 +643,7 @@ extension DesktopSession {
                 case .circle:
                     if let c = d.center, let r = d.radius {
                         let hasFill = d.fillColor != nil
-                        state.addShape(DrawnShape(
+                        desiredShapes.append(DrawnShape(
                             kind: .circle,
                             color: DrawnShapeColor.parse(d.strokeColor ?? d.fillColor),
                             fillColor: d.fillColor.map { DrawnShapeColor.parse($0) },
@@ -636,7 +660,7 @@ extension DesktopSession {
 
                 case .arc:
                     if let c = d.center, let r = d.radius {
-                        state.addShape(DrawnShape(
+                        desiredShapes.append(DrawnShape(
                             kind: .arc,
                             color: DrawnShapeColor.parse(d.strokeColor),
                             lineWidth: d.lineWidth,
@@ -652,7 +676,7 @@ extension DesktopSession {
 
                 case .polyline:
                     if d.points.count >= 2 {
-                        state.addShape(DrawnShape(
+                        desiredShapes.append(DrawnShape(
                             kind: .polyline,
                             color: DrawnShapeColor.parse(d.strokeColor),
                             lineWidth: d.lineWidth,
@@ -673,19 +697,19 @@ extension DesktopSession {
                             )
                         )
                         let tintSource = d.tintColor ?? d.fillColor
-                        state.upsertGlassPlatter(
-                            id: d.id,
+                        let normalizedID = d.id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                        desiredPlatters.append(GlassPlatter(
+                            id: normalizedID,
                             screenRect: screenRect,
                             tint: tintSource.map { DrawnShapeColor.parse($0) },
                             cornerRadius: d.cornerRadius,
                             canvasID: canvasID,
                             displayID: targetDisplayID
-                        )
+                        ))
                     }
 
                 case .label:
                     if let p = d.rect?.origin ?? d.points.first, let txt = d.text {
-                        let ptScale = Self.pictureToPointScale(in: space)
                         let normX: Double
                         let normY: Double
                         if let cid = canvasID?.lowercased(),
@@ -701,7 +725,7 @@ extension DesktopSession {
                             let pts = ts.hasExplicitPixelSize ? (ts.fontSize * ptScale) : ts.fontSize
                             return String(Int(pts.rounded()))
                         }
-                        state.upsertFloatingLabel(
+                        if let projected = AppState.makeProjectedFloatingLabel(
                             id: d.id,
                             text: txt,
                             x: normX,
@@ -710,19 +734,34 @@ extension DesktopSession {
                             size: resolvedSize,
                             style: d.textStyle?.styleName,
                             fontName: d.textStyle?.fontName,
-                            emphasized: d.textStyle?.emphasized,
+                            emphasized: d.textStyle?.emphasized ?? false,
                             backing: .off,
                             anchorTopLeft: true,
                             canvasID: canvasID,
-                            displayID: targetDisplayID
-                        )
+                            displayID: targetDisplayID,
+                            source: .drawing
+                        ) {
+                            desiredLabels.append(projected)
+                        }
                     }
                 }
             }
         }
 
-        // Re-sync active ink strokes/texts/background so drawing refreshes never wipe ink content.
-        syncInkLayerToAppState()
+        return (desiredShapes, desiredLabels, desiredPlatters)
+    }
+
+    internal func syncDrawingOverlayToAppState() {
+        let drawing = buildDesiredDrawingOverlayProjection()
+        let ink = buildDesiredInkProjection()
+
+        state.inkBackgroundOn = ink.backgroundOn
+        state.inkBackgroundColor = ink.backgroundColor
+        state.inkBackgroundCanvasID = ink.backgroundCanvasID
+
+        state.reconcileShapes(drawing.shapes + ink.strokes)
+        state.reconcileFloatingLabels(drawing.labels + ink.labels)
+        state.reconcileGlassPlatters(drawing.platters)
     }
 
     internal func syncCanvasWindowsToAppState() {
@@ -801,7 +840,13 @@ extension DesktopSession {
         syncInkLayerToAppState()
     }
 
-    internal func syncInkLayerToAppState() {
+    private func buildDesiredInkProjection() -> (
+        strokes: [DrawnShape],
+        labels: [FloatingLabel],
+        backgroundOn: Bool,
+        backgroundColor: DrawnShapeColor?,
+        backgroundCanvasID: String?
+    ) {
         let space = commandExecutor.coordinateSpace
         let ptScale = Self.pictureToPointScale(in: space)
         let picW = CGFloat(max(1, space.frameWidth))
@@ -813,44 +858,32 @@ extension DesktopSession {
             uniqueKeysWithValues: activeCanvases.map { ($0.id.lowercased(), $0) }
         )
 
-        // 1. Sync `ink bg` state (controls per-label automatic fit-content pill backgrounds on `ink text1`;
+        // 1. `ink bg` state (controls per-label automatic fit-content pill backgrounds on `ink text1`;
         //    never renders a fullscreen or full-canvas blackout backdrop).
-        state.inkBackgroundOn = inkLayer.background.isOn
-        state.inkBackgroundColor = inkLayer.background.color.map { DrawnShapeColor.parse($0) }
-        state.inkBackgroundCanvasID = inkLayer.background.isOn ? focusedCanvas?.id : nil
+        let bgOn = inkLayer.background.isOn
+        let bgColor = inkLayer.background.color.map { DrawnShapeColor.parse($0) }
+        let bgCanvasID = bgOn ? focusedCanvas?.id : nil
 
-        // 2. Sync ink strokes (remove erased/cut/reset pen strokes, upsert active ones).
-        //    Filter strictly by `shape.kind == .pen` so vector shapes explicitly named e.g. `"ink_box"`
-        //    are never swept by ink-stroke sync.
-        let liveStrokeIDs = Set(
-            inkLayer.strokes
-                .filter { $0.points.count >= 2 }
-                .map { "ink_\($0.id.uuidString.prefix(8).lowercased())" }
-        )
-        state.drawnShapes.removeAll { shape in
-            guard shape.kind == .pen, let sid = shape.shapeID, sid.hasPrefix("ink_") else { return false }
-            return !liveStrokeIDs.contains(sid)
-        }
-        for stroke in inkLayer.strokes where stroke.points.count >= 2 {
+        // 2. Project active ink strokes including 1-point dots (`!stroke.points.isEmpty`).
+        var desiredStrokes: [DrawnShape] = []
+        let liveStrokes = inkLayer.strokes
+        desiredStrokes.reserveCapacity(liveStrokes.count)
+        for stroke in liveStrokes where !stroke.points.isEmpty {
             let idKey = "ink_\(stroke.id.uuidString.prefix(8).lowercased())"
             let targetCanvas = stroke.targetCanvasID.flatMap { canvasesByID[$0.lowercased()] }
-            if !state.drawnShapes.contains(where: { $0.shapeID == idKey }) {
-                state.addShape(DrawnShape(
-                    kind: .pen,
-                    color: DrawnShapeColor.parse(stroke.color),
-                    lineWidth: stroke.lineWidth,
-                    points: stroke.points.map { picturePointToScreen($0, in: space) },
-                    shapeID: idKey,
-                    canvasID: targetCanvas?.id
-                ))
-            }
+            desiredStrokes.append(DrawnShape(
+                kind: .pen,
+                color: DrawnShapeColor.parse(stroke.color),
+                lineWidth: stroke.lineWidth,
+                points: stroke.points.map { picturePointToScreen($0, in: space) },
+                shapeID: idKey,
+                canvasID: targetCanvas?.id,
+                displayID: (targetCanvas == nil && activeDisplayID != 0) ? activeDisplayID : nil
+            ))
         }
 
-        // 3. Sync `ink text1` entries as FloatingLabels with automatic fit-content pill backing.
+        // 3. Project `ink text1` entries as FloatingLabels with automatic fit-content pill backing.
         let liveTexts = inkLayer.texts
-        let liveTextIDs = Set(
-            liveTexts.map { "ink_text_\($0.id.uuidString.prefix(8).lowercased())" }
-        )
         let liveTextUUIDs = Set(liveTexts.map(\.id))
         if !resolvedInkTextContrastByID.isEmpty {
             resolvedInkTextContrastByID = resolvedInkTextContrastByID.filter { liveTextUUIDs.contains($0.key) }
@@ -858,9 +891,9 @@ extension DesktopSession {
         if !inkTextAttachedPIDByID.isEmpty {
             inkTextAttachedPIDByID = inkTextAttachedPIDByID.filter { liveTextUUIDs.contains($0.key) }
         }
-        state.floatingLabels.removeAll { label in
-            label.id.hasPrefix("ink_text_") && !liveTextIDs.contains(label.id)
-        }
+
+        var desiredLabels: [FloatingLabel] = []
+        desiredLabels.reserveCapacity(liveTexts.count)
         for entry in liveTexts {
             let idKey = "ink_text_\(entry.id.uuidString.prefix(8).lowercased())"
             let targetCanvas = entry.targetCanvasID.flatMap { canvasesByID[$0.lowercased()] }
@@ -903,7 +936,7 @@ extension DesktopSession {
                 }
                 resolvedAttachedPID = pid
             }
-            state.upsertFloatingLabel(
+            if let projected = AppState.makeProjectedFloatingLabel(
                 id: idKey,
                 text: entry.text,
                 x: normX,
@@ -912,15 +945,27 @@ extension DesktopSession {
                 size: entry.fontSize.map { String(Int(($0 * ptScale).rounded())) },
                 style: nil,
                 fontName: nil,
-                emphasized: nil,
+                emphasized: false,
                 backing: entry.backgroundEnabled ? .dark : .off,
                 backgroundColor: resolvedContrast.backgroundColor,
                 anchorTopLeft: true,
                 canvasID: targetCanvas?.id,
                 attachedAppPID: resolvedAttachedPID,
                 displayID: (targetCanvas == nil && activeDisplayID != 0) ? activeDisplayID : nil,
-                isStreaming: entry.isStreaming
-            )
+                isStreaming: entry.isStreaming,
+                source: .ink
+            ) {
+                desiredLabels.append(projected)
+            }
         }
+
+        return (desiredStrokes, desiredLabels, bgOn, bgColor, bgCanvasID)
+    }
+
+    internal func syncInkLayerToAppState() {
+        // Delegate to the single unified incremental projection so ink-only and full syncs are
+        // strictly confluent and idempotent across additions, deletions, and capacity boundaries,
+        // while preserving all untouched shape UUIDs and emitting zero redundant updates.
+        syncDrawingOverlayToAppState()
     }
 }

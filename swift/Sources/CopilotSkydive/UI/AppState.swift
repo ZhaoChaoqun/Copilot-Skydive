@@ -337,7 +337,7 @@ public final class AppState: ObservableObject {
         }
     }
 
-    public static let maxDrawnShapes = 128
+    public static let maxDrawnShapes = 512
 
     /// Pure visibility predicate for `windowAtAttachment`: overlays bound to `attachedAppPID`
     /// stay visible only while that external app is active (unbound overlays remain visible everywhere).
@@ -396,16 +396,24 @@ public final class AppState: ObservableObject {
     }
 
     public func addShape(_ shape: DrawnShape) {
-        // In-place update when an explicit `shapeID` already exists on the same canvas.
+        // In-place update when an explicit `shapeID` already exists on the same canvas and display.
         if let sid = shape.shapeID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
            !sid.isEmpty,
-           let existingIdx = drawnShapes.firstIndex(where: {
-               $0.shapeID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == sid
-                   && ($0.canvasID?.lowercased() == shape.canvasID?.lowercased())
-           }) {
+           let existingIdx = drawnShapes.firstIndex(where: { $0.semanticKey == shape.semanticKey }) {
             let existing = drawnShapes[existingIdx]
-            let updated = shape.withID(existing.id, animationDelay: 0.0)
+            let merged = shape.group == nil && existing.group != nil
+                ? shape.updatingInPlace(from: existing)
+                : shape
+            if existing.hasSameVisualContent(as: merged) {
+                return
+            }
+            let updated = shape.updatingInPlace(from: existing)
             drawnShapes[existingIdx] = updated
+            if existing.durationSeconds != updated.durationSeconds {
+                shapeExpiryTasks[existing.id]?.cancel()
+                shapeExpiryTasks.removeValue(forKey: existing.id)
+                scheduleShapeExpiryIfNeeded(for: updated)
+            }
             return
         }
 
@@ -419,15 +427,94 @@ public final class AppState: ObservableObject {
             : shapeStaggerScheduler.nextDelay(now: ProcessInfo.processInfo.systemUptime)
         let staged = shape.withAnimationDelay(effectiveDelay)
         drawnShapes.append(staged)
+        scheduleShapeExpiryIfNeeded(for: staged)
+    }
 
-        if let duration = staged.durationSeconds, duration > 0 {
-            let shapeID = staged.id
-            let ns = UInt64(duration * 1_000_000_000)
-            shapeExpiryTasks[shapeID] = Task { [weak self] in
-                try? await Task.sleep(nanoseconds: ns)
-                guard !Task.isCancelled else { return }
-                self?.removeShape(id: shapeID)
+    private func scheduleShapeExpiryIfNeeded(for shape: DrawnShape) {
+        guard let duration = shape.durationSeconds, duration > 0 else { return }
+        let shapeUUID = shape.id
+        let ns = UInt64(duration * 1_000_000_000)
+        shapeExpiryTasks[shapeUUID] = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: ns)
+            guard !Task.isCancelled else { return }
+            self?.removeShape(id: shapeUUID)
+        }
+    }
+
+    /// Incrementally reconciles `drawnShapes` against `desired` keyed by `DrawnShapeSemanticKey`
+    /// (`shapeID` + `canvasID` + `displayID`). Unchanged shapes retain their exact `UUID`,
+    /// `animationDelay`, and `createdAt` so SwiftUI never tears down views or replays entrance
+    /// animations; same-ID edits reuse `UUID` while adopting `desired`'s canonical z-order;
+    /// capacity capping is deterministic and strictly idempotent.
+    public func reconcileShapes(_ desired: [DrawnShape]) {
+        // Deduplicate `desired` keeping each key's latest occurrence at its canonical z-order position.
+        var seenKeys = Set<DrawnShapeSemanticKey>()
+        seenKeys.reserveCapacity(desired.count)
+        var dedupedReversed: [DrawnShape] = []
+        dedupedReversed.reserveCapacity(desired.count)
+        for item in desired.reversed() {
+            if seenKeys.insert(item.semanticKey).inserted {
+                dedupedReversed.append(item)
             }
+        }
+        let dedupedDesired = Array(dedupedReversed.reversed())
+        let effectiveSlice = dedupedDesired.count > Self.maxDrawnShapes
+            ? dedupedDesired.suffix(Self.maxDrawnShapes)
+            : dedupedDesired[...]
+
+        var existingByKey: [DrawnShapeSemanticKey: DrawnShape] = [:]
+        existingByKey.reserveCapacity(drawnShapes.count)
+        for existing in drawnShapes {
+            existingByKey[existing.semanticKey] = existing
+        }
+
+        let now = ProcessInfo.processInfo.systemUptime
+        var nextShapes: [DrawnShape] = []
+        nextShapes.reserveCapacity(effectiveSlice.count)
+        var rescheduleExpiry: [DrawnShape] = []
+
+        for rawCandidate in effectiveSlice {
+            if let existing = existingByKey[rawCandidate.semanticKey] {
+                let candidateWithGroup: DrawnShape = (rawCandidate.group == nil && existing.group != nil)
+                    ? rawCandidate.updatingInPlace(from: existing)
+                    : rawCandidate
+                if existing.hasSameVisualContent(as: candidateWithGroup) {
+                    nextShapes.append(existing)
+                } else {
+                    let updated = rawCandidate.updatingInPlace(from: existing)
+                    nextShapes.append(updated)
+                    if existing.durationSeconds != updated.durationSeconds {
+                        rescheduleExpiry.append(updated)
+                    }
+                }
+            } else {
+                let effectiveDelay = rawCandidate.animationDelay > 0
+                    ? rawCandidate.animationDelay
+                    : shapeStaggerScheduler.nextDelay(now: now)
+                let staged = rawCandidate.withAnimationDelay(effectiveDelay)
+                nextShapes.append(staged)
+                if let duration = staged.durationSeconds, duration > 0 {
+                    rescheduleExpiry.append(staged)
+                }
+            }
+        }
+
+        let survivingIDs = Set(nextShapes.map(\.id))
+        for existing in drawnShapes where !survivingIDs.contains(existing.id) {
+            shapeExpiryTasks[existing.id]?.cancel()
+            shapeExpiryTasks.removeValue(forKey: existing.id)
+        }
+        for shape in rescheduleExpiry where survivingIDs.contains(shape.id) {
+            shapeExpiryTasks[shape.id]?.cancel()
+            shapeExpiryTasks.removeValue(forKey: shape.id)
+            scheduleShapeExpiryIfNeeded(for: shape)
+        }
+
+        if nextShapes != drawnShapes {
+            drawnShapes = nextShapes
+        }
+        if drawnShapes.isEmpty {
+            shapeStaggerScheduler.reset()
         }
     }
 
@@ -519,6 +606,122 @@ public final class AppState: ObservableObject {
     }
 
     public static let maxFloatingLabels = 48
+
+    /// Pure factory building a normalized `FloatingLabel` matching `upsertFloatingLabel` semantics
+    /// for unidirectional incremental overlay reconciliation.
+    nonisolated public static func makeProjectedFloatingLabel(
+        id rawID: String,
+        text: String?,
+        x: Double,
+        y: Double,
+        color: String? = nil,
+        size: String? = nil,
+        style: String? = nil,
+        fontName: String? = nil,
+        emphasized: Bool = false,
+        backing: LabelBackingStyle = .off,
+        backgroundColor: String? = nil,
+        anchorTopLeft: Bool = false,
+        canvasID: String? = nil,
+        attachedAppPID: pid_t? = nil,
+        referenceSize: CGSize? = nil,
+        displayID: CGDirectDisplayID? = nil,
+        isStreaming: Bool = false,
+        source: FloatingLabelSource = .drawing
+    ) -> FloatingLabel? {
+        let normalizedID = rawID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !normalizedID.isEmpty else { return nil }
+
+        let trimmedText = text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let resolvedText: String
+        if isStreaming {
+            resolvedText = trimmedText
+        } else {
+            resolvedText = trimmedText.isEmpty ? normalizedID : trimmedText
+            guard !resolvedText.isEmpty else { return nil }
+        }
+
+        let pair = normalizeLabelCoordinate(x: x, y: y, referenceSize: referenceSize)
+        let parsedColor: (recognized: Bool, canonical: String?) = color.map {
+            AnswerStyleResolver.normalizeColor($0)
+        } ?? (false, nil)
+        let parsedStyle = LabelFontStyle.parse(style)
+        let parsedSize: CGFloat? = {
+            if let s = size, let numeric = AnswerStyleResolver.parseFontSize(s) {
+                return CGFloat(min(Double(FloatingLabel.maxFontSize), max(Double(FloatingLabel.minFontSize), Double(numeric))))
+            }
+            if let s = size, let styleFromSize = LabelFontStyle.parse(s) {
+                return styleFromSize.defaultPointSize
+            }
+            if let parsedStyle {
+                return parsedStyle.defaultPointSize
+            }
+            return nil
+        }()
+        let trimmedCanvas = canvasID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedCanvas = (trimmedCanvas?.isEmpty == false) ? trimmedCanvas : nil
+        let resolvedBG: String? = {
+            if backing == .off { return nil }
+            let trimmed = backgroundColor?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return (trimmed?.isEmpty == false) ? trimmed : nil
+        }()
+
+        return FloatingLabel(
+            id: normalizedID,
+            text: resolvedText,
+            x: pair.x,
+            y: pair.y,
+            color: parsedColor.recognized ? parsedColor.canonical : nil,
+            fontSize: parsedSize ?? parsedStyle?.defaultPointSize ?? FloatingLabel.defaultFontSize,
+            fontStyle: parsedStyle,
+            fontName: fontName,
+            emphasized: emphasized,
+            backing: backing,
+            backgroundColor: resolvedBG,
+            anchorTopLeft: anchorTopLeft,
+            canvasID: resolvedCanvas,
+            attachedAppPID: attachedAppPID,
+            displayID: displayID,
+            isStreaming: isStreaming,
+            source: source
+        )
+    }
+
+    /// Incrementally reconciles `floatingLabels` against `desired` keyed by `FloatingLabelSemanticKey`
+    /// (`source` + `id`), preserving canonical z-order, keeping same-ID cross-source labels isolated,
+    /// and guaranteeing strict idempotency at capacity cap.
+    public func reconcileFloatingLabels(_ desired: [FloatingLabel]) {
+        var seenKeys = Set<FloatingLabelSemanticKey>()
+        seenKeys.reserveCapacity(desired.count)
+        var dedupedReversed: [FloatingLabel] = []
+        dedupedReversed.reserveCapacity(desired.count)
+        for item in desired.reversed() {
+            if seenKeys.insert(item.semanticKey).inserted {
+                dedupedReversed.append(item)
+            }
+        }
+        let dedupedDesired = Array(dedupedReversed.reversed())
+        let effectiveSlice = dedupedDesired.count > Self.maxFloatingLabels
+            ? dedupedDesired.suffix(Self.maxFloatingLabels)
+            : dedupedDesired[...]
+
+        var existingByKey: [FloatingLabelSemanticKey: FloatingLabel] = [:]
+        existingByKey.reserveCapacity(floatingLabels.count)
+        for existing in floatingLabels {
+            existingByKey[existing.semanticKey] = existing
+        }
+
+        let nextLabels: [FloatingLabel] = effectiveSlice.map { candidate in
+            if let existing = existingByKey[candidate.semanticKey], existing == candidate {
+                return existing
+            }
+            return candidate
+        }
+
+        if nextLabels != floatingLabels {
+            floatingLabels = nextLabels
+        }
+    }
 
     @discardableResult
     public func upsertFloatingLabel(
@@ -691,6 +894,36 @@ public final class AppState: ObservableObject {
     // MARK: - Liquid Glass Backing Platters (`platter`)
 
     public static let maxGlassPlatters = 16
+
+    /// Incrementally reconciles `glassPlatters` against `desired` keyed by `GlassPlatter.id`,
+    /// preserving untouched platters and their AppKit panels while adopting canonical z-order.
+    public func reconcileGlassPlatters(_ desired: [GlassPlatter]) {
+        var seenIDs = Set<String>()
+        seenIDs.reserveCapacity(desired.count)
+        var dedupedReversed: [GlassPlatter] = []
+        dedupedReversed.reserveCapacity(desired.count)
+        for item in desired.reversed() {
+            if seenIDs.insert(item.id).inserted {
+                dedupedReversed.append(item)
+            }
+        }
+        let dedupedDesired = Array(dedupedReversed.reversed())
+        let effectiveSlice = dedupedDesired.count > Self.maxGlassPlatters
+            ? dedupedDesired.suffix(Self.maxGlassPlatters)
+            : dedupedDesired[...]
+
+        let existingByID = Dictionary(uniqueKeysWithValues: glassPlatters.map { ($0.id, $0) })
+        let nextPlatters: [GlassPlatter] = effectiveSlice.map { candidate in
+            if let existing = existingByID[candidate.id], existing == candidate {
+                return existing
+            }
+            return candidate
+        }
+
+        if nextPlatters != glassPlatters {
+            glassPlatters = nextPlatters
+        }
+    }
 
     @discardableResult
     public func upsertGlassPlatter(
