@@ -1282,8 +1282,8 @@ final class SteppedSmartTurnAndPartialShadowTests: XCTestCase {
 
     // MARK: - 4. TTFT-4.1 Dual-Candidate Strict Shadow & `strict_diff_kind` Classification
 
-    func testDualCandidateStrictShadowEvaluatorCoversAll11DiffKindsAndPreservesStrictPromotionKey() {
-        // Verify all 11 strict_diff_kind cases deterministically and confirm strictPromotionKey was NOT relaxed.
+    func testDualCandidateStrictShadowEvaluatorCoversAll9StrictDiffKindsAndEmptyStrictKeys() {
+        // Verify all 9 pure structural strict_diff_kind cases deterministically and confirm strictPromotionKey was NOT relaxed.
         let strictMatchCases: [(String, String, PartialASRStrictDiffKind)] = [
             ("打开日历", "打开日历", .identical),
             ("  Open Safari ", "Open Safari", .outerWhitespace),
@@ -1304,6 +1304,7 @@ final class SteppedSmartTurnAndPartialShadowTests: XCTestCase {
 
         let strictRejectCases: [(String, String, PartialASRStrictDiffKind)] = [
             ("输入 A/B", "输入 A.B", .internalPunctuation),
+            ("输入 1.5", "输入 1/5", .internalPunctuation),
             ("打开日历，查看明天", "打开日历查看明天", .internalPunctuation),
             ("don't click", "dont click", .internalPunctuation),
             ("打开 日历", "打开日历", .internalWhitespace),
@@ -1314,13 +1315,9 @@ final class SteppedSmartTurnAndPartialShadowTests: XCTestCase {
             ("看一下", "看一下日历", .tailAppend),
             ("打开日历查看明天", "打开日历。", .tailDelete),
             ("C++", "C", .tailDelete),
-            ("输入 1.5", "输入 1/5", .numericChanged),
-            ("open tab 2", "open tab 20", .numericChanged),
-            ("设置音量 -5", "设置音量 5", .numericChanged),
-            ("买三个", "买四个", .numericChanged),
-            ("打开日历", "不要打开日历", .negationChanged),
-            ("click", "don't click", .negationChanged),
-            ("别删除", "删除", .negationChanged),
+            ("设置音量 -5", "设置音量 5", .lexicalRewrite),
+            ("分别打开", "分开打开", .lexicalRewrite),
+            ("打开日历", "不要打开日历", .lexicalRewrite),
             ("打开日历", "打开备忘录", .lexicalRewrite),
             ("open chrome", "close finder", .lexicalRewrite),
         ]
@@ -1334,7 +1331,10 @@ final class SteppedSmartTurnAndPartialShadowTests: XCTestCase {
             XCTAssertEqual(actual, expectedKind, "Unexpected strict_diff_kind for '\(partial)' vs '\(final)'")
             if let actual { seenKinds.insert(actual) }
         }
-        XCTAssertEqual(seenKinds, Set(PartialASRStrictDiffKind.allCases), "Every one of the 11 strict_diff_kind cases must be verified")
+        XCTAssertEqual(seenKinds, Set(PartialASRStrictDiffKind.allCases), "Every one of the 9 structural strict_diff_kind cases must be verified")
+        // Punctuation-only / empty strict keys MUST return nil (never `.identical` while strict match is false!).
+        XCTAssertFalse(PartialASRShadowEvaluator.matchesForSpeculativePromotion(partial: "。", final: "。"))
+        XCTAssertNil(PartialASRShadowEvaluator.classifyStrictDiff(partial: "。", final: "。"))
         XCTAssertNil(PartialASRShadowEvaluator.classifyStrictDiff(partial: "   ", final: "Open Safari"))
 
         // Dual-candidate Case A: first_stable_partial missed (`tail_append`), stopped_latest_partial HIT (`trailing_punctuation`).
@@ -1522,14 +1522,14 @@ final class SteppedSmartTurnAndPartialShadowTests: XCTestCase {
         XCTAssertEqual(shadowEvals[1]["stopped_strict_diff_kind"] as? String, "case_only")
         XCTAssertEqual(shadowEvals[1]["strict_diff_kind"] as? String, "case_only")
 
-        // Turn 3: no stable partial, stopped candidate is negation_changed
+        // Turn 3: no stable partial, stopped candidate is lexical_rewrite
         XCTAssertEqual(shadowEvals[2]["had_stable_partial"] as? Bool, false)
         XCTAssertEqual(shadowEvals[2]["had_stopped_partial"] as? Bool, true)
         XCTAssertEqual(shadowEvals[2]["stable_strict_match"] as? Bool, false)
         XCTAssertEqual(shadowEvals[2]["stopped_strict_match"] as? Bool, false)
         XCTAssertNil(shadowEvals[2]["stable_strict_diff_kind"])
-        XCTAssertEqual(shadowEvals[2]["stopped_strict_diff_kind"] as? String, "negation_changed")
-        XCTAssertEqual(shadowEvals[2]["strict_diff_kind"] as? String, "negation_changed")
+        XCTAssertEqual(shadowEvals[2]["stopped_strict_diff_kind"] as? String, "lexical_rewrite")
+        XCTAssertEqual(shadowEvals[2]["strict_diff_kind"] as? String, "lexical_rewrite")
         XCTAssertEqual(shadowEvals[2]["first_stable_partial_chars"] as? Int, 0)
         XCTAssertEqual(shadowEvals[2]["stopped_latest_partial_chars"] as? Int, 4)
         XCTAssertEqual(shadowEvals[2]["final_chars"] as? Int, 2)

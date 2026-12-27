@@ -1094,27 +1094,7 @@ public actor ResponsesClient: RealtimeTransport {
     private var kvWarmupTask: Task<ResponsesKVWarmupOutcome, Never>?
     private var kvWarmupInFlightPrefix: KVWarmupPrefixKey?
     private var kvWarmupGeneration: UInt64 = 0
-    private enum SpeculativeDispatchState: Sendable {
-        case pending
-        case dispatched
-        case cancelledBeforeDispatch
-    }
-
-    private struct SpeculativeDispatchStore: Sendable {
-        var states: [UUID: SpeculativeDispatchState] = [:]
-        var order: [UUID] = []
-
-        mutating func registerPending(_ id: UUID) {
-            states[id] = .pending
-            order.append(id)
-            while order.count > 32 {
-                let oldest = order.removeFirst()
-                states.removeValue(forKey: oldest)
-            }
-        }
-    }
-
-    private struct PromotedSpeculativeRollbackSnapshot {
+    private struct PromotedSpeculativeRollbackSnapshot: Sendable {
         let id: UUID
         let promotedGeneration: UInt64
         let postPromoteVersion: UInt64
@@ -1126,6 +1106,8 @@ public actor ResponsesClient: RealtimeTransport {
         let committedItemCount: Int
         let usageTotals: ResponsesUsageTotals
         let completedRealTurnInConversation: Bool
+        let completedRealTurnPrefixes: Set<KVWarmupPrefixKey>
+        let prePrunePrefix: (window: ResponsesConversationWindow, responseID: String)?
     }
 
     private final class SpeculativeEntry {
@@ -1135,7 +1117,7 @@ public actor ResponsesClient: RealtimeTransport {
         let baseVersion: UInt64
         let turnPrefixKey: KVWarmupPrefixKey
         let utteranceID: String?
-        let triggerSource: String?
+        let attempt: SpeculativeAttemptState
         var task: Task<Void, Never>?
 
         var isDiscarded: Bool = false
@@ -1161,7 +1143,7 @@ public actor ResponsesClient: RealtimeTransport {
             baseVersion: UInt64,
             turnPrefixKey: KVWarmupPrefixKey,
             utteranceID: String? = nil,
-            triggerSource: String? = nil
+            attempt: SpeculativeAttemptState = SpeculativeAttemptState()
         ) {
             self.id = id
             self.userText = userText
@@ -1169,7 +1151,7 @@ public actor ResponsesClient: RealtimeTransport {
             self.baseVersion = baseVersion
             self.turnPrefixKey = turnPrefixKey
             self.utteranceID = utteranceID
-            self.triggerSource = triggerSource
+            self.attempt = attempt
         }
     }
 
@@ -1188,8 +1170,6 @@ public actor ResponsesClient: RealtimeTransport {
     private var conversationStateVersion: UInt64 = 0
     private var activeSpeculativeEntry: SpeculativeEntry?
     private var activePromotedSpeculativeID: UUID?
-    private var promotedSpeculativeRollback: PromotedSpeculativeRollbackSnapshot?
-    private nonisolated let speculativeDispatchStore = OSAllocatedUnfairLock(initialState: SpeculativeDispatchStore())
 
     private final class PromotedSpeculativeUsageGate: @unchecked Sendable {
         enum CompletionAction {
@@ -1200,7 +1180,10 @@ public actor ResponsesClient: RealtimeTransport {
         }
 
         private enum State {
-            case awaitingAdoption(bufferedUsage: SpeculativeUsageSnapshot?)
+            case awaitingAdoption(
+                bufferedUsage: SpeculativeUsageSnapshot?,
+                rollback: PromotedSpeculativeRollbackSnapshot?
+            )
             case adopted(turn: Int, round: Int, callID: String)
             case aborted
         }
@@ -1208,9 +1191,15 @@ public actor ResponsesClient: RealtimeTransport {
         private let lock = NSLock()
         private var states: [UInt64: State] = [:]
 
-        func markAwaitingAdoption(generation: UInt64) {
+        func markAwaitingAdoption(
+            generation: UInt64,
+            rollback: PromotedSpeculativeRollbackSnapshot
+        ) {
             lock.withLock {
-                states[generation] = .awaitingAdoption(bufferedUsage: nil)
+                if states.count >= 32, let oldest = states.keys.min() {
+                    states.removeValue(forKey: oldest)
+                }
+                states[generation] = .awaitingAdoption(bufferedUsage: nil, rollback: rollback)
             }
         }
 
@@ -1220,8 +1209,8 @@ public actor ResponsesClient: RealtimeTransport {
                     return .logNormal
                 }
                 switch current {
-                case .awaitingAdoption:
-                    states[generation] = .awaitingAdoption(bufferedUsage: usage)
+                case .awaitingAdoption(_, let rollback):
+                    states[generation] = .awaitingAdoption(bufferedUsage: usage, rollback: rollback)
                     return .buffered
                 case .adopted(let turn, let round, let callID):
                     states.removeValue(forKey: generation)
@@ -1233,13 +1222,14 @@ public actor ResponsesClient: RealtimeTransport {
             }
         }
 
+        /// Transitions `.awaitingAdoption -> .adopted` (immediately releasing the rollback snapshot!).
         func bindAdopted(generation: UInt64, turn: Int, round: Int, callID: String) -> SpeculativeUsageSnapshot? {
             lock.withLock {
                 guard let current = states[generation] else {
                     return nil
                 }
                 switch current {
-                case .awaitingAdoption(let buffered):
+                case .awaitingAdoption(let buffered, _):
                     if let buffered {
                         states.removeValue(forKey: generation)
                         return buffered
@@ -1252,31 +1242,35 @@ public actor ResponsesClient: RealtimeTransport {
             }
         }
 
-        func abortAdoption(generation: UInt64) -> SpeculativeUsageSnapshot? {
+        func abortAdoption(
+            generation: UInt64?,
+            id: UUID? = nil
+        ) -> (bufferedUsage: SpeculativeUsageSnapshot?, rollback: PromotedSpeculativeRollbackSnapshot?) {
             lock.withLock {
-                guard let current = states[generation] else {
-                    return nil
+                let key = generation ?? id.flatMap { targetID in
+                    states.first { if case .awaitingAdoption(_, let r) = $0.value { return r?.id == targetID }; return false }?.key
                 }
-                switch current {
-                case .awaitingAdoption(let buffered):
-                    if let buffered {
-                        states.removeValue(forKey: generation)
-                        return buffered
+                guard let key, case .awaitingAdoption(let buffered, let rollback) = states[key] else {
+                    return (nil, nil)
+                }
+                states[key] = .aborted
+                return (buffered, (id == nil || rollback?.id == id) ? rollback : nil)
+            }
+        }
+
+        func clearPendingRollbacks() {
+            lock.withLock {
+                for (gen, state) in states {
+                    if case .awaitingAdoption(let buffered, let rollback) = state, rollback != nil {
+                        states[gen] = .awaitingAdoption(bufferedUsage: buffered, rollback: nil)
                     }
-                    states[generation] = .aborted
-                    return nil
-                case .adopted, .aborted:
-                    return nil
                 }
             }
         }
 
         func clearIfUnbuffered(generation: UInt64) {
             lock.withLock {
-                guard let current = states[generation] else { return }
-                if case .awaitingAdoption(let buffered) = current, buffered != nil {
-                    return
-                }
+                if case .awaitingAdoption = states[generation] { return }
                 states.removeValue(forKey: generation)
             }
         }
@@ -1590,7 +1584,6 @@ public actor ResponsesClient: RealtimeTransport {
     private func resetConversationState(rotateCacheKey: Bool, refreshManagedPrompt: Bool) {
         isExplicitlyDisconnected = false
         discardAllUnpromotedSpeculativeResponses()
-        promotedSpeculativeRollback = nil
         conversationWindow.resetConversation(rotateCacheKey: rotateCacheKey)
         conversationStateVersion &+= 1
         committedItemCount = 0
@@ -2524,7 +2517,6 @@ public actor ResponsesClient: RealtimeTransport {
         activeStreamTask?.cancel()
         activeStreamTask = nil
         activePromotedSpeculativeID = nil
-        promotedSpeculativeRollback = nil
         discardAllUnpromotedSpeculativeResponses()
         rollbackInFlightResponseItems(rateLimited: wasRateLimited)
     }
@@ -2545,6 +2537,7 @@ public actor ResponsesClient: RealtimeTransport {
               conversationWindow.retainedScreenshotCount >= 6 else { return }
         let removed = conversationWindow.pruneScreenshotsToRetain(2)
         guard removed > 0 else { return }
+        promotedUsageGate.clearPendingRollbacks()
         conversationStateVersion &+= 1
         resetServerChain()
         telemetry.logEvent("responses.image_watermark_pruned", fields: [
@@ -2564,6 +2557,18 @@ public actor ResponsesClient: RealtimeTransport {
         return await startSpeculativeResponse(text, attachedImages: images)
     }
 
+    private func logSpeculativeSkipped(reason: String, utteranceID: String?) {
+        var fields: [String: Any] = [
+            "reason": reason,
+            "trigger_source": "speech_stopped",
+            "request_dispatched": false,
+        ]
+        if let utteranceID, !utteranceID.isEmpty {
+            fields["utterance_id"] = utteranceID
+        }
+        telemetry.logEvent("speculative.skipped", fields: fields)
+    }
+
     public func startSpeculativeResponse(
         _ text: String,
         attachedImages: [ScreenImageAttachment]
@@ -2572,7 +2577,7 @@ public actor ResponsesClient: RealtimeTransport {
             text,
             attachedImages: attachedImages,
             utteranceID: nil,
-            triggerSource: nil
+            attempt: nil
         )
     }
 
@@ -2587,20 +2592,11 @@ public actor ResponsesClient: RealtimeTransport {
         _ text: String,
         attachedImages: [ScreenImageAttachment],
         utteranceID: String?,
-        triggerSource: String?
+        attempt: SpeculativeAttemptState?
     ) async -> UUID? {
+        if attempt?.isCancelled == true { return nil }
         if let reason = speculativeSkipReason {
-            var fields: [String: Any] = [
-                "reason": reason,
-                "request_dispatched": false,
-            ]
-            if let triggerSource, !triggerSource.isEmpty {
-                fields["trigger_source"] = triggerSource
-            }
-            if let utteranceID, !utteranceID.isEmpty {
-                fields["utterance_id"] = utteranceID
-            }
-            telemetry.logEvent("speculative.skipped", fields: fields)
+            logSpeculativeSkipped(reason: reason, utteranceID: utteranceID)
             return nil
         }
         guard !Task.isCancelled,
@@ -2651,9 +2647,8 @@ public actor ResponsesClient: RealtimeTransport {
             baseVersion: conversationStateVersion,
             turnPrefixKey: currentKVWarmupPrefixKey(),
             utteranceID: utteranceID,
-            triggerSource: triggerSource
+            attempt: attempt ?? SpeculativeAttemptState()
         )
-        speculativeDispatchStore.withLock { $0.registerPending(entry.id) }
         activeSpeculativeEntry = entry
         let executor = resolveStreamExecutor()
         entry.task = Task<Void, Never> {
@@ -2664,27 +2659,6 @@ public actor ResponsesClient: RealtimeTransport {
             )
         }
         return entry.id
-    }
-
-    public nonisolated func speculativeRequestWasDispatched(
-        id: UUID,
-        cancelIfNotDispatched: Bool
-    ) -> Bool {
-        speculativeDispatchStore.withLock { store in
-            switch store.states[id] {
-            case .dispatched:
-                return true
-            case .cancelledBeforeDispatch:
-                return false
-            case .pending:
-                if cancelIfNotDispatched {
-                    store.states[id] = .cancelledBeforeDispatch
-                }
-                return false
-            case nil:
-                return false
-            }
-        }
     }
 
     /// Atomically commits an unpromoted speculative response into `conversationWindow` and
@@ -2718,16 +2692,26 @@ public actor ResponsesClient: RealtimeTransport {
             return .failed(reason: "speculative_failed")
         }
 
-        // Snapshot pre-promote state so post-await fail-closed rejection can roll back atomically
-        // even if the speculative response already finished or finishes before DesktopSession adopts it.
+        // Snapshot pre-promote formal state inside `promotedUsageGate` so `confirmPromotedSpeculativeAdoption`
+        // immediately releases it and `abortSpeculativePromotion` can undo all mutations strictly before confirm.
         let previousWindow = conversationWindow
-        let prePromoteLastServerResponseID = lastServerResponseID
-        let prePromoteSyncedItemCount = syncedItemCount
-        let prePromoteSyncedPrunedScreenshotCount = syncedPrunedScreenshotCount
-        let prePromoteSyncedPrunedItemCount = syncedPrunedItemCount
-        let prePromoteCommittedItemCount = committedItemCount
-        let prePromoteUsageTotals = usageTotals
-        let prePromoteCompletedRealTurn = completedRealTurnInConversation
+        let promotedGeneration = generationCounter.next()
+        let rollbackSnapshot = PromotedSpeculativeRollbackSnapshot(
+            id: entry.id,
+            promotedGeneration: promotedGeneration,
+            postPromoteVersion: conversationStateVersion &+ 1,
+            window: previousWindow,
+            lastServerResponseID: lastServerResponseID,
+            syncedItemCount: syncedItemCount,
+            syncedPrunedScreenshotCount: syncedPrunedScreenshotCount,
+            syncedPrunedItemCount: syncedPrunedItemCount,
+            committedItemCount: committedItemCount,
+            usageTotals: usageTotals,
+            completedRealTurnInConversation: completedRealTurnInConversation,
+            completedRealTurnPrefixes: kvWarmupCompletedRealTurnPrefixes,
+            prePrunePrefix: prePrunePrefix
+        )
+        promotedUsageGate.markAwaitingAdoption(generation: promotedGeneration, rollback: rollbackSnapshot)
 
         // Commit the speculative user turn + screenshot(s) atomically into formal conversationWindow.
         conversationWindow.appendUserMessage(
@@ -2736,23 +2720,7 @@ public actor ResponsesClient: RealtimeTransport {
             imageDetail: defaultImageDetail
         )
         conversationStateVersion &+= 1
-        let postPromoteVersion = conversationStateVersion
         syncChainAfterWindowAppend(previousWindow)
-
-        let promotedGeneration = generationCounter.next()
-        promotedSpeculativeRollback = PromotedSpeculativeRollbackSnapshot(
-            id: entry.id,
-            promotedGeneration: promotedGeneration,
-            postPromoteVersion: postPromoteVersion,
-            window: previousWindow,
-            lastServerResponseID: prePromoteLastServerResponseID,
-            syncedItemCount: prePromoteSyncedItemCount,
-            syncedPrunedScreenshotCount: prePromoteSyncedPrunedScreenshotCount,
-            syncedPrunedItemCount: prePromoteSyncedPrunedItemCount,
-            committedItemCount: prePromoteCommittedItemCount,
-            usageTotals: prePromoteUsageTotals,
-            completedRealTurnInConversation: prePromoteCompletedRealTurn
-        )
         var completedUsageSnapshot: SpeculativeUsageSnapshot? = nil
         if entry.isCompleted, let usage = entry.usage {
             usageTotals.record(usage)
@@ -2828,7 +2796,6 @@ public actor ResponsesClient: RealtimeTransport {
         inFlightResponseAppendedIndices = appendedIndices
 
         activeStreamGeneration = promotedGeneration
-        promotedUsageGate.markAwaitingAdoption(generation: promotedGeneration)
         entry.isPromoted = true
         entry.promotedGeneration = promotedGeneration
         activePromotedSpeculativeID = entry.id
@@ -2855,43 +2822,61 @@ public actor ResponsesClient: RealtimeTransport {
         activeSpeculativeEntry = nil
     }
 
-    /// Cancels a speculative response ONLY if it matches `id` (either still unpromoted, currently adopted
-    /// as the active stream, or just promoted on the current conversation version), guaranteeing late
-    /// cancellation cleanup from a superseded turn never cancels or rolls back a newer Turn B.
+    private nonisolated func logUnpromotedUsage(_ usage: SpeculativeUsageSnapshot) {
+        telemetry.logResponsesUsage(
+            model: usage.model, reasoningEffort: usage.reasoningEffort,
+            inputTokens: usage.inputTokens, cachedTokens: usage.cachedTokens,
+            outputTokens: usage.outputTokens, reasoningTokens: usage.reasoningTokens,
+            activeImageCount: nil, round: nil, callID: nil,
+            turnOverride: 0, includeActiveRoundContext: false,
+            speculative: true, promoted: false
+        )
+    }
+
+    /// Aborts a prepared promotion strictly BEFORE `confirmPromotedSpeculativeAdoption` (mutually exclusive,
+    /// at-most-once): cancels any in-flight stream, flushes buffered usage as unpromoted, and restores all
+    /// pre-promote formal conversation & server-chain state cleanly. Once confirmed, this is a strict no-op.
+    public func abortSpeculativePromotion(id: UUID, responseGeneration: UInt64?) async {
+        if activeSpeculativeEntry?.id == id { await discardSpeculativeResponse(id: id) }
+        let abortResult = promotedUsageGate.abortAdoption(generation: responseGeneration, id: id)
+        if let usage = abortResult.bufferedUsage { logUnpromotedUsage(usage) }
+        guard let rollback = abortResult.rollback,
+              rollback.postPromoteVersion == conversationStateVersion,
+              !isPreparingResponse,
+              (activeStreamTask == nil || activeStreamGeneration == rollback.promotedGeneration) else {
+            return
+        }
+        if activeStreamGeneration == rollback.promotedGeneration || activePromotedSpeculativeID == id {
+            activeStreamGeneration = generationCounter.next()
+            activeStreamTask?.cancel()
+            activeStreamTask = nil
+            activePromotedSpeculativeID = nil
+            rateLimitedGeneration = nil
+        }
+        conversationWindow = rollback.window
+        lastServerResponseID = rollback.lastServerResponseID
+        syncedItemCount = rollback.syncedItemCount
+        syncedPrunedScreenshotCount = rollback.syncedPrunedScreenshotCount
+        syncedPrunedItemCount = rollback.syncedPrunedItemCount
+        committedItemCount = rollback.committedItemCount
+        usageTotals = rollback.usageTotals
+        completedRealTurnInConversation = rollback.completedRealTurnInConversation
+        kvWarmupCompletedRealTurnPrefixes = rollback.completedRealTurnPrefixes
+        prePrunePrefix = rollback.prePrunePrefix
+        inFlightResponseAppendedIndices.removeAll()
+        conversationStateVersion &+= 1
+    }
+
+    /// Cancels a speculative response ONLY if it matches `id` and is still unpromoted or the currently active
+    /// in-flight stream, never rolling back an already-adopted completed turn.
     public func cancelPromotedSpeculativeResponse(id: UUID) async {
         if activeSpeculativeEntry?.id == id {
             await discardSpeculativeResponse(id: id)
             return
         }
-        if activePromotedSpeculativeID == id {
-            promotedSpeculativeRollback = nil
-            await cancelResponse()
-            return
-        }
-        if let rollback = promotedSpeculativeRollback,
-           rollback.id == id,
-           rollback.postPromoteVersion == conversationStateVersion,
-           !isPreparingResponse,
-           (activeStreamTask == nil || activeStreamGeneration == rollback.promotedGeneration) {
-            if activeStreamGeneration == rollback.promotedGeneration {
-                activeStreamGeneration = generationCounter.next()
-                activeStreamTask?.cancel()
-                activeStreamTask = nil
-                activePromotedSpeculativeID = nil
-            }
-            promotedSpeculativeRollback = nil
-            conversationWindow = rollback.window
-            lastServerResponseID = rollback.lastServerResponseID
-            syncedItemCount = rollback.syncedItemCount
-            syncedPrunedScreenshotCount = rollback.syncedPrunedScreenshotCount
-            syncedPrunedItemCount = rollback.syncedPrunedItemCount
-            committedItemCount = rollback.committedItemCount
-            usageTotals = rollback.usageTotals
-            completedRealTurnInConversation = rollback.completedRealTurnInConversation
-            inFlightResponseAppendedIndices.removeAll()
-            prePrunePrefix = nil
-            conversationStateVersion &+= 1
-        }
+        guard activePromotedSpeculativeID == id else { return }
+        promotedUsageGate.clearPendingRollbacks()
+        await cancelResponse()
     }
 
     public nonisolated func confirmPromotedSpeculativeAdoption(
@@ -2907,43 +2892,24 @@ public actor ResponsesClient: RealtimeTransport {
             callID: callID
         ) {
             telemetry.logResponsesUsage(
-                model: usage.model,
-                reasoningEffort: usage.reasoningEffort,
-                inputTokens: usage.inputTokens,
-                cachedTokens: usage.cachedTokens,
-                outputTokens: usage.outputTokens,
-                reasoningTokens: usage.reasoningTokens,
+                model: usage.model, reasoningEffort: usage.reasoningEffort,
+                inputTokens: usage.inputTokens, cachedTokens: usage.cachedTokens,
+                outputTokens: usage.outputTokens, reasoningTokens: usage.reasoningTokens,
                 activeImageCount: usage.activeImageCount,
-                round: round,
-                callID: callID,
-                turnOverride: turn,
-                speculative: true,
-                promoted: true
+                round: round, callID: callID, turnOverride: turn,
+                speculative: true, promoted: true
             )
         }
     }
 
     public nonisolated func abortPromotedSpeculativeAdoption(responseGeneration: UInt64) {
-        if let usage = promotedUsageGate.abortAdoption(generation: responseGeneration) {
-            telemetry.logResponsesUsage(
-                model: usage.model,
-                reasoningEffort: usage.reasoningEffort,
-                inputTokens: usage.inputTokens,
-                cachedTokens: usage.cachedTokens,
-                outputTokens: usage.outputTokens,
-                reasoningTokens: usage.reasoningTokens,
-                activeImageCount: nil,
-                round: nil,
-                callID: nil,
-                turnOverride: 0,
-                includeActiveRoundContext: false,
-                speculative: true,
-                promoted: false
-            )
+        if let usage = promotedUsageGate.abortAdoption(generation: responseGeneration).bufferedUsage {
+            logUnpromotedUsage(usage)
         }
     }
 
     internal func discardAllUnpromotedSpeculativeResponses() {
+        promotedUsageGate.clearPendingRollbacks()
         guard let entry = activeSpeculativeEntry else { return }
         entry.isDiscarded = true
         entry.task?.cancel()
@@ -2954,21 +2920,12 @@ public actor ResponsesClient: RealtimeTransport {
     private func logDiscardedSpeculativeUsageIfNeeded(_ entry: SpeculativeEntry) {
         guard !entry.isPromoted, let usage = entry.usage else { return }
         entry.usage = nil
-        telemetry.logResponsesUsage(
-            model: model,
-            reasoningEffort: reasoningEffort.rawValue,
-            inputTokens: usage.inputTokens,
-            cachedTokens: usage.cachedTokens,
-            outputTokens: usage.outputTokens,
-            reasoningTokens: usage.reasoningTokens,
-            activeImageCount: nil,
-            round: nil,
-            callID: nil,
-            turnOverride: 0,
-            includeActiveRoundContext: false,
-            speculative: true,
-            promoted: false
-        )
+        logUnpromotedUsage(SpeculativeUsageSnapshot(
+            model: model, reasoningEffort: reasoningEffort.rawValue,
+            inputTokens: usage.inputTokens, cachedTokens: usage.cachedTokens,
+            outputTokens: usage.outputTokens, reasoningTokens: usage.reasoningTokens,
+            activeImageCount: nil
+        ))
     }
 
     private func handleSpeculativeThrottle(
@@ -3016,17 +2973,7 @@ public actor ResponsesClient: RealtimeTransport {
             let authHeaders = try await resolveAuthHeaders()
             guard !entry.isDiscarded, !Task.isCancelled else { return }
             if !entry.isPromoted, let reason = speculativeSkipReason {
-                var fields: [String: Any] = [
-                    "reason": reason,
-                    "request_dispatched": false,
-                ]
-                if let triggerSource = entry.triggerSource, !triggerSource.isEmpty {
-                    fields["trigger_source"] = triggerSource
-                }
-                if let utteranceID = entry.utteranceID, !utteranceID.isEmpty {
-                    fields["utterance_id"] = utteranceID
-                }
-                telemetry.logEvent("speculative.skipped", fields: fields)
+                logSpeculativeSkipped(reason: reason, utteranceID: entry.utteranceID)
                 entry.sawError = true
                 return
             }
@@ -3052,15 +2999,7 @@ public actor ResponsesClient: RealtimeTransport {
             return
         }
 
-        guard !entry.isDiscarded, !Task.isCancelled else { return }
-        let shouldDispatch = speculativeDispatchStore.withLock { store -> Bool in
-            if store.states[entry.id] == .cancelledBeforeDispatch {
-                return false
-            }
-            store.states[entry.id] = .dispatched
-            return true
-        }
-        guard shouldDispatch else { return }
+        guard !entry.isDiscarded, !Task.isCancelled, entry.attempt.tryMarkDispatched() else { return }
 
         let streamResponse: ResponsesHTTPStreamResponse
         do {
@@ -3913,21 +3852,7 @@ public actor ResponsesClient: RealtimeTransport {
                     promoted: true
                 )
             case .logAborted:
-                telemetry.logResponsesUsage(
-                    model: usageSnapshot.model,
-                    reasoningEffort: usageSnapshot.reasoningEffort,
-                    inputTokens: usageSnapshot.inputTokens,
-                    cachedTokens: usageSnapshot.cachedTokens,
-                    outputTokens: usageSnapshot.outputTokens,
-                    reasoningTokens: usageSnapshot.reasoningTokens,
-                    activeImageCount: nil,
-                    round: nil,
-                    callID: nil,
-                    turnOverride: 0,
-                    includeActiveRoundContext: false,
-                    speculative: true,
-                    promoted: false
-                )
+                logUnpromotedUsage(usageSnapshot)
             }
         }
         completedRealTurnInConversation = true

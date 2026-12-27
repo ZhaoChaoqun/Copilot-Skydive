@@ -1,4 +1,32 @@
 import Foundation
+import os
+
+/// Cross-actor atomic dispatch state shared between `DesktopSession` and `RealtimeTransport`
+/// for one speculative attempt, ensuring exact `request_dispatched` accounting across actor hops.
+public final class SpeculativeAttemptState: @unchecked Sendable {
+    private enum Phase { case pending, dispatched, cancelled }
+    private let state = OSAllocatedUnfairLock(initialState: Phase.pending)
+
+    public init() {}
+    public var wasDispatched: Bool { state.withLock { $0 == .dispatched } }
+    public var isCancelled: Bool { state.withLock { $0 == .cancelled } }
+
+    public func tryMarkDispatched() -> Bool {
+        state.withLock { phase in
+            if phase == .cancelled { return false }
+            phase = .dispatched
+            return true
+        }
+    }
+
+    public func cancelAndQueryDispatched() -> Bool {
+        state.withLock { phase in
+            if phase == .dispatched { return true }
+            phase = .cancelled
+            return false
+        }
+    }
+}
 
 /// Single image attachment carried in a multimodal user turn (with optional per-image caption
 /// and optional pruned-placeholder anchor used when screenshot pruning is configured).
@@ -154,6 +182,8 @@ public protocol RealtimeTransport: Sendable {
     nonisolated func lastSpeechStoppedUtteranceMetrics() -> SpeechUtteranceMetrics?
     /// Peeks the utterance/item identifier associated with the most recent `.speechStopped` event, if available.
     nonisolated func lastSpeechStoppedItemID() -> String?
+    /// Peeks the exact commit-time partial snapshot captured at `.speechStopped` (`""` when empty, `nil` when unavailable).
+    nonisolated func lastSpeechStoppedPartialTranscript() -> String?
     /// Whether this transport supports isolated speculative responses (`startSpeculativeResponse` / `promoteSpeculativeResponse` / `discardSpeculativeResponse`).
     nonisolated var supportsSpeculativeResponses: Bool { get }
     /// Current transport gate (rate-limit cooldown or retained image count), if speculation should be skipped.
@@ -172,18 +202,12 @@ public protocol RealtimeTransport: Sendable {
     /// without mutating formal conversation history or emitting formal events.
     func startSpeculativeResponse(_ text: String, attachedJPEG: Data?) async -> UUID?
     func startSpeculativeResponse(_ text: String, attachedImages: [ScreenImageAttachment]) async -> UUID?
-    func startSpeculativeResponse(
-        _ text: String,
-        attachedImages: [ScreenImageAttachment],
-        utteranceID: String?,
-        triggerSource: String?
-    ) async -> UUID?
-    /// Returns `true` if the speculative response `id` has already dispatched its network request.
-    /// When `cancelIfNotDispatched` is `true`, atomically suppresses dispatch if it has not started yet.
-    nonisolated func speculativeRequestWasDispatched(id: UUID, cancelIfNotDispatched: Bool) -> Bool
+    func startSpeculativeResponse(_ text: String, attachedImages: [ScreenImageAttachment], utteranceID: String?, attempt: SpeculativeAttemptState?) async -> UUID?
     /// Atomically commits an unpromoted speculative response into formal conversation state and
     /// adopts its live stream / completion state.
     func promoteSpeculativeResponse(id: UUID) async -> SpeculativePromotionResult
+    /// Aborts a prepared promotion strictly before adoption (`confirmPromotedSpeculativeAdoption`).
+    func abortSpeculativePromotion(id: UUID, responseGeneration: UInt64?) async
     /// Cancels and discards an unpromoted speculative response, leaving formal conversation state untouched.
     func discardSpeculativeResponse(id: UUID) async
     /// Cancels a previously promoted speculative response ONLY if it is still the active stream (by `id`),
@@ -253,6 +277,7 @@ public extension RealtimeTransport {
     nonisolated func consumeLastEndpointLatencyMs() -> Double? { nil }
     nonisolated func lastSpeechStoppedUtteranceMetrics() -> SpeechUtteranceMetrics? { nil }
     nonisolated func lastSpeechStoppedItemID() -> String? { nil }
+    nonisolated func lastSpeechStoppedPartialTranscript() -> String? { nil }
     nonisolated var supportsSpeculativeResponses: Bool { false }
     nonisolated var speculativeSkipReason: String? { nil }
     nonisolated var rateLimitGate: ResponsesRateLimitGate? { nil }
@@ -275,25 +300,18 @@ public extension RealtimeTransport {
         nil
     }
 
-    func startSpeculativeResponse(
-        _ text: String,
-        attachedImages: [ScreenImageAttachment],
-        utteranceID: String?,
-        triggerSource: String?
-    ) async -> UUID? {
-        _ = utteranceID
-        _ = triggerSource
-        return await startSpeculativeResponse(text, attachedImages: attachedImages)
+    func startSpeculativeResponse(_ text: String, attachedImages: [ScreenImageAttachment], utteranceID: String?, attempt: SpeculativeAttemptState?) async -> UUID? {
+        guard attempt?.isCancelled != true else { return nil }
+        let id = await startSpeculativeResponse(text, attachedImages: attachedImages)
+        if id != nil { _ = attempt?.tryMarkDispatched() }
+        return id
     }
 
-    nonisolated func speculativeRequestWasDispatched(id: UUID, cancelIfNotDispatched: Bool) -> Bool {
-        _ = id
-        _ = cancelIfNotDispatched
-        return true
-    }
+    func promoteSpeculativeResponse(id: UUID) async -> SpeculativePromotionResult { .failed(reason: "unsupported") }
 
-    func promoteSpeculativeResponse(id: UUID) async -> SpeculativePromotionResult {
-        .failed(reason: "unsupported")
+    func abortSpeculativePromotion(id: UUID, responseGeneration: UInt64?) async {
+        if let responseGeneration { abortPromotedSpeculativeAdoption(responseGeneration: responseGeneration) }
+        await cancelPromotedSpeculativeResponse(id: id)
     }
 
     func discardSpeculativeResponse(id: UUID) async {}

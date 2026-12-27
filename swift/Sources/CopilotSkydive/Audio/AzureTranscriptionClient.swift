@@ -164,6 +164,8 @@ public protocol AzureTranscriptionTransport: Sendable {
     nonisolated func consumeLastEndpointLatencyMs() -> Double?
     /// Peeks the utterance/item identifier associated with the most recent `.speechStopped` event, if available.
     nonisolated func lastSpeechStoppedItemID() -> String?
+    /// Peeks the exact commit-time partial transcript snapshot captured for the most recent `.speechStopped` event (`""` when empty, `nil` when unavailable).
+    nonisolated func lastSpeechStoppedPartialTranscript() -> String?
     /// Resolves a completed server `item_id` back to the utterance identifier exposed at `.speechStopped`, if mapped.
     nonisolated func resolveUtteranceID(forCompletedItemID itemID: String) -> String?
     /// Returns the runtime-active VAD telemetry tag (e.g. `"silero_vad"`, `"silero_vad+smart_turn"`,
@@ -184,6 +186,7 @@ public extension AzureTranscriptionTransport {
 
     nonisolated func consumeLastEndpointLatencyMs() -> Double? { nil }
     nonisolated func lastSpeechStoppedItemID() -> String? { nil }
+    nonisolated func lastSpeechStoppedPartialTranscript() -> String? { nil }
     nonisolated func resolveUtteranceID(forCompletedItemID itemID: String) -> String? {
         itemID.isEmpty ? nil : itemID
     }
@@ -300,9 +303,7 @@ public struct StreamingPartialTranscriptBuffer: Sendable, Equatable {
 
 // MARK: - Partial ASR Shadow Speculation Evaluation
 
-/// Structured divergence classification between a pre-commit / commit-time partial ASR hypothesis
-/// and the authoritative final transcript under `strictPromotionKey` semantics.
-/// Logged strictly as an enum string (never raw transcript text) to preserve existing privacy boundaries.
+/// Pure text-structural divergence classification under `strictPromotionKey` (logged as enum only).
 public enum PartialASRStrictDiffKind: String, Sendable, Equatable, CaseIterable {
     case identical = "identical"
     case outerWhitespace = "outer_whitespace"
@@ -312,36 +313,18 @@ public enum PartialASRStrictDiffKind: String, Sendable, Equatable, CaseIterable 
     case caseOnly = "case_only"
     case tailAppend = "tail_append"
     case tailDelete = "tail_delete"
-    case numericChanged = "numeric_changed"
-    case negationChanged = "negation_changed"
     case lexicalRewrite = "lexical_rewrite"
 }
 
 /// Monotonic timestamps and pre-commit partial ASR state captured for a single utterance
 /// to evaluate zero-cost Shadow Mode partial speculation when the final transcript arrives.
 public struct PartialASRShadowSnapshot: Sendable, Equatable {
-    /// Monotonic timestamp (seconds, e.g. `ProcessInfo.processInfo.systemUptime`) of the last voiced audio frame.
     public let lastVoicedFrameAt: TimeInterval?
-
-    /// Monotonic timestamp when `input_audio_buffer.commit` was sent (or server VAD ended speech).
     public let smartTurnCommitAt: TimeInterval?
-
-    /// Monotonic timestamp when the streaming partial transcript first remained unchanged for
-    /// `>= 160 ms` during trailing silence, or `nil` if no partial stabilized before commit.
     public let firstStablePartialAt: TimeInterval?
-
-    /// Legacy primary partial transcript candidate (`firstStablePartial ?? stoppedLatestPartial`)
-    /// retained for backwards compatibility with existing Shadow telemetry fields (`exact_match` / `prefix_match`).
     public let partialTranscript: String?
-
-    /// First stabilized partial transcript (`>= 160 ms` unchanged during trailing silence), or `nil` if none stabilized.
     public let firstStablePartial: String?
-
-    /// Latest partial transcript present at Smart-Turn commit / `.speechStopped`, or `nil` if none.
     public let stoppedLatestPartial: String?
-
-    /// `true` when a streaming partial stabilized during trailing silence and was subsequently revised
-    /// to different normalized text before commit (prevents survivor bias in speculation hit-rate telemetry).
     public let stablePartialRevised: Bool
 
     public init(
@@ -349,31 +332,18 @@ public struct PartialASRShadowSnapshot: Sendable, Equatable {
         smartTurnCommitAt: TimeInterval? = nil,
         firstStablePartialAt: TimeInterval? = nil,
         partialTranscript: String? = nil,
+        firstStablePartial: String? = nil,
+        stoppedLatestPartial: String? = nil,
         stablePartialRevised: Bool = false
     ) {
         self.lastVoicedFrameAt = lastVoicedFrameAt
         self.smartTurnCommitAt = smartTurnCommitAt
         self.firstStablePartialAt = firstStablePartialAt
-        self.partialTranscript = partialTranscript
-        self.firstStablePartial = (firstStablePartialAt != nil) ? partialTranscript : nil
-        self.stoppedLatestPartial = partialTranscript
-        self.stablePartialRevised = stablePartialRevised
-    }
-
-    public init(
-        lastVoicedFrameAt: TimeInterval? = nil,
-        smartTurnCommitAt: TimeInterval? = nil,
-        firstStablePartialAt: TimeInterval? = nil,
-        firstStablePartial: String?,
-        stoppedLatestPartial: String?,
-        stablePartialRevised: Bool = false
-    ) {
-        self.lastVoicedFrameAt = lastVoicedFrameAt
-        self.smartTurnCommitAt = smartTurnCommitAt
-        self.firstStablePartialAt = firstStablePartialAt
-        self.firstStablePartial = firstStablePartial
-        self.stoppedLatestPartial = stoppedLatestPartial
-        self.partialTranscript = firstStablePartial ?? stoppedLatestPartial
+        let resolvedStable = firstStablePartial ?? ((firstStablePartialAt != nil) ? partialTranscript : nil)
+        let resolvedStopped = stoppedLatestPartial ?? partialTranscript
+        self.firstStablePartial = resolvedStable
+        self.stoppedLatestPartial = resolvedStopped
+        self.partialTranscript = partialTranscript ?? resolvedStable ?? resolvedStopped
         self.stablePartialRevised = stablePartialRevised
     }
 
@@ -389,8 +359,7 @@ public struct PartialASRShadowSnapshot: Sendable, Equatable {
     }
 }
 
-/// Deterministic Shadow Mode evaluation metrics emitted as `"voice.partial_shadow_eval"`
-/// when a `completed` final transcript arrives.
+/// Deterministic Shadow Mode evaluation metrics emitted as `"voice.partial_shadow_eval"`.
 public struct PartialASRShadowEvaluation: Sendable, Equatable {
     public let commitToFinalMs: Double?
     public let lastVoicedToFinalMs: Double?
@@ -410,22 +379,13 @@ public struct PartialASRShadowEvaluation: Sendable, Equatable {
     public let finalChars: Int
 
     public init(
-        commitToFinalMs: Double?,
-        lastVoicedToFinalMs: Double?,
-        hadStablePartial: Bool,
-        hadStoppedPartial: Bool = false,
-        stablePartialRevised: Bool = false,
-        exactMatch: Bool,
-        prefixMatch: Bool,
-        speculativeLeadMs: Double,
-        stableStrictMatch: Bool = false,
-        stoppedStrictMatch: Bool = false,
-        stableStrictDiffKind: PartialASRStrictDiffKind? = nil,
-        stoppedStrictDiffKind: PartialASRStrictDiffKind? = nil,
+        commitToFinalMs: Double?, lastVoicedToFinalMs: Double?,
+        hadStablePartial: Bool, hadStoppedPartial: Bool = false, stablePartialRevised: Bool = false,
+        exactMatch: Bool, prefixMatch: Bool, speculativeLeadMs: Double,
+        stableStrictMatch: Bool = false, stoppedStrictMatch: Bool = false,
+        stableStrictDiffKind: PartialASRStrictDiffKind? = nil, stoppedStrictDiffKind: PartialASRStrictDiffKind? = nil,
         strictDiffKind: PartialASRStrictDiffKind? = nil,
-        firstStablePartialChars: Int = 0,
-        stoppedLatestPartialChars: Int = 0,
-        finalChars: Int = 0
+        firstStablePartialChars: Int = 0, stoppedLatestPartialChars: Int = 0, finalChars: Int = 0
     ) {
         self.commitToFinalMs = commitToFinalMs
         self.lastVoicedToFinalMs = lastVoicedToFinalMs
@@ -459,42 +419,8 @@ public enum PartialASRShadowEvaluator {
     private static let separatorCharacters = CharacterSet.punctuationCharacters
         .union(.whitespacesAndNewlines)
         .subtracting(preservedMathAndCodeSymbols)
-    private static let strictInternalPunctuationStripSet = CharacterSet.punctuationCharacters
-        .union(.whitespacesAndNewlines)
-        .subtracting(CharacterSet(charactersIn: "+$%#"))
 
     private static let trailingSentencePunctuation = CharacterSet(charactersIn: "。.,，!！?？")
-
-    private static let arabicNumericRegex: NSRegularExpression = {
-        // swiftlint:disable:next force_try
-        try! NSRegularExpression(pattern: #"[+-]?[$¥€£]?\d+(?:[.,/:]\d+)*%?"#, options: [])
-    }()
-
-    private static let englishNumericWords: Set<String> = [
-        "zero", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
-        "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen",
-        "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety",
-        "hundred", "thousand", "million", "billion", "first", "third"
-    ]
-
-    private static let unambiguousChineseNumerals: Set<Character> = [
-        "零", "二", "两", "三", "四", "五", "六", "七", "八", "九", "十", "百", "千", "万", "亿"
-    ]
-
-    private static let chineseOneNumericNeighbors: Set<Character> = [
-        "第", "零", "十", "百", "千", "万", "亿", "分", "点"
-    ]
-
-    private static let englishNegationWords: Set<String> = [
-        "no", "not", "never", "none", "nothing", "neither", "nor", "without",
-        "dont", "doesnt", "didnt", "wont", "wouldnt", "cant", "cannot", "couldnt",
-        "shouldnt", "mustnt", "isnt", "arent", "wasnt", "werent", "havent", "hasnt", "hadnt"
-    ]
-
-    private static let chineseNegationTokens: [String] = [
-        "不可以", "不要", "不用", "不能", "不可", "不想", "不会", "不是", "没有", "禁止",
-        "别", "没", "勿", "不"
-    ]
 
     /// Strict text canonicalizer for TTFT-4 speculative promotion gating.
     /// ONLY trims leading/trailing whitespace and trailing sentence-end punctuation
@@ -519,130 +445,39 @@ public enum PartialASRShadowEvaluator {
         return !lhs.isEmpty && lhs == rhs
     }
 
-    /// Classifies the strict divergence between a partial candidate and the authoritative final transcript.
-    /// Returns `nil` if either input is empty/whitespace-only.
-    /// Matches for `matchesForSpeculativePromotion` partition cleanly into `.identical`, `.outerWhitespace`,
-    /// and `.trailingPunctuation`; all non-matching pairs classify into the remaining 8 structured kinds.
+    /// Classifies the pure text-structural divergence between `partial` and `final` under
+    /// `strictPromotionKey`. Returns `nil` whenever either strict key is empty, guaranteeing that
+    /// `matchesForSpeculativePromotion == true` iff the kind is `.identical`, `.outerWhitespace`,
+    /// or `.trailingPunctuation`.
     public static func classifyStrictDiff(partial: String, final: String) -> PartialASRStrictDiffKind? {
-        let partialTrimmed = partial.trimmingCharacters(in: .whitespacesAndNewlines)
-        let finalTrimmed = final.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !partialTrimmed.isEmpty, !finalTrimmed.isEmpty else { return nil }
-
-        if partial == final {
-            return .identical
-        }
-        if partialTrimmed == finalTrimmed {
-            return .outerWhitespace
-        }
-
         let pKey = strictPromotionKey(partial)
         let fKey = strictPromotionKey(final)
-        guard !pKey.isEmpty || !fKey.isEmpty else { return nil }
-        guard !pKey.isEmpty, !fKey.isEmpty else { return .lexicalRewrite }
-
-        if pKey == fKey {
-            return .trailingPunctuation
+        guard !pKey.isEmpty, !fKey.isEmpty else { return nil }
+        if partial == final { return .identical }
+        if partial.trimmingCharacters(in: .whitespacesAndNewlines)
+            == final.trimmingCharacters(in: .whitespacesAndNewlines) {
+            return .outerWhitespace
         }
-        if extractNumericSignature(pKey) != extractNumericSignature(fKey) {
-            return .numericChanged
-        }
-        if countNegationMarkers(pKey) != countNegationMarkers(fKey) {
-            return .negationChanged
-        }
+        if pKey == fKey { return .trailingPunctuation }
 
         let pLower = pKey.lowercased()
         let fLower = fKey.lowercased()
-        if pLower == fLower {
-            return .caseOnly
-        }
-        if stripCharacters(in: .whitespacesAndNewlines, from: pLower)
-            == stripCharacters(in: .whitespacesAndNewlines, from: fLower) {
+        if pLower == fLower { return .caseOnly }
+        if stripScalars(in: .whitespacesAndNewlines, from: pLower)
+            == stripScalars(in: .whitespacesAndNewlines, from: fLower) {
             return .internalWhitespace
         }
-        if stripCharacters(in: strictInternalPunctuationStripSet, from: pLower)
-            == stripCharacters(in: strictInternalPunctuationStripSet, from: fLower) {
+        if stripScalars(in: separatorCharacters, from: pLower)
+            == stripScalars(in: separatorCharacters, from: fLower) {
             return .internalPunctuation
         }
-
-        let pNorm = normalize(pKey)
-        let fNorm = normalize(fKey)
-        if (fLower.hasPrefix(pLower) && fLower.count > pLower.count)
-            || (!pNorm.isEmpty && fNorm.hasPrefix(pNorm) && fNorm.count > pNorm.count) {
-            return .tailAppend
-        }
-        if (pLower.hasPrefix(fLower) && pLower.count > fLower.count)
-            || (!fNorm.isEmpty && pNorm.hasPrefix(fNorm) && pNorm.count > fNorm.count) {
-            return .tailDelete
-        }
+        if fLower.hasPrefix(pLower) && fLower.count > pLower.count { return .tailAppend }
+        if pLower.hasPrefix(fLower) && pLower.count > fLower.count { return .tailDelete }
         return .lexicalRewrite
     }
 
-    private static func stripCharacters(in set: CharacterSet, from text: String) -> String {
+    private static func stripScalars(in set: CharacterSet, from text: String) -> String {
         String(String.UnicodeScalarView(text.unicodeScalars.filter { !set.contains($0) }))
-    }
-
-    private static func extractNumericSignature(_ text: String) -> [String] {
-        var tokens: [String] = []
-        let nsText = text as NSString
-        let matches = arabicNumericRegex.matches(
-            in: text,
-            options: [],
-            range: NSRange(location: 0, length: nsText.length)
-        )
-        for match in matches {
-            tokens.append(nsText.substring(with: match.range))
-        }
-
-        let lowered = text.lowercased()
-            .replacingOccurrences(of: "'", with: "")
-            .replacingOccurrences(of: "’", with: "")
-        let wordPieces = lowered.components(separatedBy: CharacterSet.alphanumerics.inverted)
-        for piece in wordPieces where englishNumericWords.contains(piece) {
-            tokens.append(piece)
-        }
-
-        let chars = Array(text)
-        for idx in chars.indices {
-            let ch = chars[idx]
-            if unambiguousChineseNumerals.contains(ch) {
-                tokens.append(String(ch))
-            } else if ch == "一" {
-                let prevIsNumericNeighbor = idx > 0 && chineseOneNumericNeighbors.contains(chars[idx - 1])
-                let nextIsNumericNeighbor = (idx + 1) < chars.count && chineseOneNumericNeighbors.contains(chars[idx + 1])
-                if prevIsNumericNeighbor || nextIsNumericNeighbor {
-                    tokens.append("一")
-                }
-            }
-        }
-        return tokens
-    }
-
-    private static func countNegationMarkers(_ text: String) -> Int {
-        var count = 0
-        let lowered = text.lowercased()
-            .replacingOccurrences(of: "'", with: "")
-            .replacingOccurrences(of: "’", with: "")
-        let wordPieces = lowered.components(separatedBy: CharacterSet.alphanumerics.inverted)
-        for piece in wordPieces where englishNegationWords.contains(piece) {
-            count += 1
-        }
-
-        var idx = text.startIndex
-        while idx < text.endIndex {
-            var matched = false
-            for token in chineseNegationTokens {
-                if text[idx...].hasPrefix(token) {
-                    count += 1
-                    idx = text.index(idx, offsetBy: token.count)
-                    matched = true
-                    break
-                }
-            }
-            if !matched {
-                idx = text.index(after: idx)
-            }
-        }
-        return count
     }
 
     /// Normalizes transcripts for bilingual (EN/ZH) partial-vs-final matching:
@@ -724,44 +559,20 @@ public enum PartialASRShadowEvaluator {
             speculativeLeadMs = 0.0
         }
 
-        let stableCandidate = snapshot.firstStablePartial
-        let stableTrimmed = stableCandidate?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let hasStableCandidate = !stableTrimmed.isEmpty
-
-        let stoppedCandidate = snapshot.stoppedLatestPartial
-        let stoppedTrimmed = stoppedCandidate?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let hadStoppedPartial = !stoppedTrimmed.isEmpty
-
-        let stableStrictMatch = hasStableCandidate && matchesForSpeculativePromotion(
-            partial: stableCandidate ?? "",
-            final: finalTranscript
-        )
-        let stoppedStrictMatch = hadStoppedPartial && matchesForSpeculativePromotion(
-            partial: stoppedCandidate ?? "",
-            final: finalTranscript
-        )
-        let stableStrictDiffKind = hasStableCandidate
-            ? classifyStrictDiff(partial: stableCandidate ?? "", final: finalTranscript)
-            : nil
-        let stoppedStrictDiffKind = hadStoppedPartial
-            ? classifyStrictDiff(partial: stoppedCandidate ?? "", final: finalTranscript)
-            : nil
-        let primaryStrictDiffKind = stoppedStrictDiffKind ?? stableStrictDiffKind
+        let stableTrimmed = snapshot.firstStablePartial?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let stoppedTrimmed = snapshot.stoppedLatestPartial?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let stableDiff = snapshot.firstStablePartial.flatMap { classifyStrictDiff(partial: $0, final: finalTranscript) }
+        let stoppedDiff = snapshot.stoppedLatestPartial.flatMap { classifyStrictDiff(partial: $0, final: finalTranscript) }
 
         return PartialASRShadowEvaluation(
-            commitToFinalMs: commitToFinalMs,
-            lastVoicedToFinalMs: lastVoicedToFinalMs,
-            hadStablePartial: hadStablePartial,
-            hadStoppedPartial: hadStoppedPartial,
+            commitToFinalMs: commitToFinalMs, lastVoicedToFinalMs: lastVoicedToFinalMs,
+            hadStablePartial: hadStablePartial, hadStoppedPartial: !stoppedTrimmed.isEmpty,
             stablePartialRevised: stablePartialRevised,
-            exactMatch: exactMatch,
-            prefixMatch: prefixMatch,
-            speculativeLeadMs: speculativeLeadMs,
-            stableStrictMatch: stableStrictMatch,
-            stoppedStrictMatch: stoppedStrictMatch,
-            stableStrictDiffKind: stableStrictDiffKind,
-            stoppedStrictDiffKind: stoppedStrictDiffKind,
-            strictDiffKind: primaryStrictDiffKind,
+            exactMatch: exactMatch, prefixMatch: prefixMatch, speculativeLeadMs: speculativeLeadMs,
+            stableStrictMatch: snapshot.firstStablePartial.map { matchesForSpeculativePromotion(partial: $0, final: finalTranscript) } ?? false,
+            stoppedStrictMatch: snapshot.stoppedLatestPartial.map { matchesForSpeculativePromotion(partial: $0, final: finalTranscript) } ?? false,
+            stableStrictDiffKind: stableDiff, stoppedStrictDiffKind: stoppedDiff,
+            strictDiffKind: stoppedDiff ?? stableDiff,
             firstStablePartialChars: stableTrimmed.count,
             stoppedLatestPartialChars: stoppedTrimmed.count,
             finalChars: finalTranscript.trimmingCharacters(in: .whitespacesAndNewlines).count
@@ -1003,6 +814,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
     private var activeTelemetryUtteranceID: String?
     private let lastEndpointLatencyMs = AtomicLastValueBox<Double>()
     private let lastSpeechStoppedItemIDBox = AtomicLastValueBox<String>()
+    private let lastSpeechStoppedPartialBox = AtomicLastValueBox<String>()
     private let utteranceAliasMap = AtomicUtteranceAliasMap()
     private var contextualEventHandler: (@Sendable (AzureTranscriptionEvent, String?) -> Void)?
     private var dormancyHandler: (@Sendable (Bool) -> Void)?
@@ -1014,6 +826,10 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
 
     public nonisolated func lastSpeechStoppedItemID() -> String? {
         lastSpeechStoppedItemIDBox.peek()
+    }
+
+    public nonisolated func lastSpeechStoppedPartialTranscript() -> String? {
+        lastSpeechStoppedPartialBox.peek()
     }
 
     public nonisolated func resolveUtteranceID(forCompletedItemID itemID: String) -> String? {
@@ -1551,8 +1367,11 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                     endpointLatencyMs: measuredMs,
                     metrics: metrics,
                     utteranceID: utteranceID,
+                    stoppedPartial: preCommitSnapshot.stoppedLatestPartial,
                     telemetryUtteranceID: committedTelemetryUID
                 )
+            } else {
+                lastSpeechStoppedPartialBox.store(preCommitSnapshot.stoppedLatestPartial ?? "")
             }
             resetIdleDormancyTimer()
             return
@@ -1562,22 +1381,28 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
             let now = nowProvider()
             let committedTelemetryUID = activeTelemetryUtteranceID
             var commitMetrics: SpeechUtteranceMetrics? = nil
+            var dormantStoppedLatency: Double? = nil
             if configuration.turnDetectionMode == .clientEnergyVAD && vad.isSpeaking {
-                let measuredMs = vad.trailingSilenceMs
+                dormantStoppedLatency = vad.trailingSilenceMs
                 let metrics = vad.currentUtteranceMetrics
-                activeShadow.checkPartialStability(now: now, trailingSilenceMs: measuredMs)
+                activeShadow.checkPartialStability(now: now, trailingSilenceMs: dormantStoppedLatency ?? 0.0)
                 vad.reset()
                 commitMetrics = metrics
-                notifySpeechStopped(
-                    endpointLatencyMs: measuredMs,
-                    metrics: metrics,
-                    telemetryUtteranceID: committedTelemetryUID
-                )
             } else {
                 activeShadow.checkPartialStability(now: now, trailingSilenceMs: activeShadow.wallSilenceMs(at: now))
             }
             activeTelemetryUtteranceID = nil
             let preCommitSnapshot = activeShadow.makePreCommitSnapshotAndReset()
+            if let measuredMs = dormantStoppedLatency {
+                notifySpeechStopped(
+                    endpointLatencyMs: measuredMs,
+                    metrics: commitMetrics,
+                    stoppedPartial: preCommitSnapshot.stoppedLatestPartial,
+                    telemetryUtteranceID: committedTelemetryUID
+                )
+            } else {
+                lastSpeechStoppedPartialBox.store(preCommitSnapshot.stoppedLatestPartial ?? "")
+            }
             pendingActions.append(.commit(
                 metrics: commitMetrics,
                 shadowSnapshot: preCommitSnapshot,
@@ -1656,6 +1481,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                     endpointLatencyMs: decision.endpointLatencyMs,
                     metrics: decision.utteranceMetrics,
                     utteranceID: utteranceID,
+                    stoppedPartial: preCommitSnapshot.stoppedLatestPartial,
                     telemetryUtteranceID: committedTelemetryUID
                 )
                 resetIdleDormancyTimer()
@@ -1676,6 +1502,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                 notifySpeechStopped(
                     endpointLatencyMs: decision.endpointLatencyMs,
                     metrics: decision.utteranceMetrics,
+                    stoppedPartial: preCommitSnapshot.stoppedLatestPartial,
                     telemetryUtteranceID: committedTelemetryUID
                 )
                 pendingActions.append(.commit(
@@ -1772,9 +1599,11 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
             lastSpeechStoppedItemIDBox.store(utteranceID)
             let stoppedUID = activeTelemetryUtteranceID
             activeTelemetryUtteranceID = nil
+            var stoppedPartial: String? = nil
             if configuration.turnDetectionMode != .clientEnergyVAD || activeShadow.hasData {
                 activeShadow.checkPartialStability(now: now, trailingSilenceMs: activeShadow.wallSilenceMs(at: now))
                 let snapshot = activeShadow.makePreCommitSnapshotAndReset().withCommitTimestamp(now)
+                stoppedPartial = snapshot.stoppedLatestPartial
                 enqueuePendingCommitEntry(
                     token: UUID(),
                     context: CommittedTurnContext(
@@ -1785,6 +1614,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                     )
                 )
             }
+            lastSpeechStoppedPartialBox.store(stoppedPartial ?? "")
             emitEvent(.speechStopped(endpointLatencyMs: nil, metrics: nil), telemetryUtteranceID: stoppedUID)
             resetIdleDormancyTimer()
 
@@ -2111,6 +1941,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                 endpointLatencyMs: decision.endpointLatencyMs,
                 metrics: decision.utteranceMetrics,
                 smartTurnProbe: decision.smartTurnProbe,
+                stoppedPartial: preCommitSnapshot.stoppedLatestPartial,
                 telemetryUtteranceID: committedTelemetryUID
             )
             pendingActions.append(.commit(
@@ -2350,6 +2181,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                         notifySpeechStopped(
                             endpointLatencyMs: measuredMs,
                             metrics: metricsToSend,
+                            stoppedPartial: snapshotToSend?.stoppedLatestPartial,
                             telemetryUtteranceID: resolvedCommitUID
                         )
                     }
@@ -2411,6 +2243,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                         metrics: decision.utteranceMetrics,
                         smartTurnProbe: decision.smartTurnProbe,
                         utteranceID: utteranceID,
+                        stoppedPartial: preCommitSnapshot?.stoppedLatestPartial,
                         telemetryUtteranceID: committedTelemetryUID
                     )
                 } catch {
@@ -2572,6 +2405,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         metrics: SpeechUtteranceMetrics?,
         smartTurnProbe: HybridVoiceActivityDetector.SmartTurnProbeResult? = nil,
         utteranceID: String? = nil,
+        stoppedPartial: String? = nil,
         telemetryUtteranceID: String? = nil
     ) {
         let resolvedTelemetryUID = telemetryUtteranceID ?? activeTelemetryUtteranceID
@@ -2579,6 +2413,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         if let utteranceID, !utteranceID.isEmpty {
             lastSpeechStoppedItemIDBox.store(utteranceID)
         }
+        lastSpeechStoppedPartialBox.store(stoppedPartial ?? "")
         if let metrics {
             logUtteranceMetrics(
                 metrics,
@@ -2600,6 +2435,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         committedItemContexts.removeAll()
         utteranceAliasMap.clear()
         lastSpeechStoppedItemIDBox.store(nil)
+        lastSpeechStoppedPartialBox.store(nil)
         activeShadow.reset()
         lastCommittedItemID = nil
         activeTelemetryUtteranceID = nil
@@ -2676,15 +2512,9 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         if let uid = telemetryUtteranceID, !uid.isEmpty {
             fields["utterance_id"] = uid
         }
-        if let kind = eval.strictDiffKind {
-            fields["strict_diff_kind"] = kind.rawValue
-        }
-        if let stableKind = eval.stableStrictDiffKind {
-            fields["stable_strict_diff_kind"] = stableKind.rawValue
-        }
-        if let stoppedKind = eval.stoppedStrictDiffKind {
-            fields["stopped_strict_diff_kind"] = stoppedKind.rawValue
-        }
+        if let kind = eval.strictDiffKind { fields["strict_diff_kind"] = kind.rawValue }
+        if let stableKind = eval.stableStrictDiffKind { fields["stable_strict_diff_kind"] = stableKind.rawValue }
+        if let stoppedKind = eval.stoppedStrictDiffKind { fields["stopped_strict_diff_kind"] = stoppedKind.rawValue }
         if let commitToFinalMs = eval.commitToFinalMs {
             fields["commit_to_final_ms"] = (commitToFinalMs * 10.0).rounded() / 10.0
         }

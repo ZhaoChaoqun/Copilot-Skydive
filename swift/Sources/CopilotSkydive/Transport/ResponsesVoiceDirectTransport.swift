@@ -687,7 +687,7 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
             text,
             attachedImages: attachedImages,
             utteranceID: nil,
-            triggerSource: nil
+            attempt: nil
         )
     }
 
@@ -695,8 +695,9 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
         _ text: String,
         attachedImages: [ScreenImageAttachment],
         utteranceID: String?,
-        triggerSource: String?
+        attempt: SpeculativeAttemptState?
     ) async -> UUID? {
+        if attempt?.isCancelled == true { return nil }
         cancelAllPrewarmTasks()
         if !isConnected {
             await ensureChildHandlersWired()
@@ -711,22 +712,16 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
             text,
             attachedImages: attachedImages,
             utteranceID: utteranceID,
-            triggerSource: triggerSource
-        )
-    }
-
-    public nonisolated func speculativeRequestWasDispatched(
-        id: UUID,
-        cancelIfNotDispatched: Bool
-    ) -> Bool {
-        responsesClient.speculativeRequestWasDispatched(
-            id: id,
-            cancelIfNotDispatched: cancelIfNotDispatched
+            attempt: attempt
         )
     }
 
     public func promoteSpeculativeResponse(id: UUID) async -> SpeculativePromotionResult {
         await responsesClient.promoteSpeculativeResponse(id: id)
+    }
+
+    public func abortSpeculativePromotion(id: UUID, responseGeneration: UInt64?) async {
+        await responsesClient.abortSpeculativePromotion(id: id, responseGeneration: responseGeneration)
     }
 
     public func matchesSyncedPictureGeometry(
@@ -802,6 +797,10 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
 
     public nonisolated func lastSpeechStoppedItemID() -> String? {
         transcriptionClient.lastSpeechStoppedItemID()
+    }
+
+    public nonisolated func lastSpeechStoppedPartialTranscript() -> String? {
+        transcriptionClient.lastSpeechStoppedPartialTranscript()
     }
 
     public func compactAfterCompletedTurn() async {
