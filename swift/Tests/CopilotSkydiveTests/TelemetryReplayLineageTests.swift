@@ -181,6 +181,22 @@ private actor LineagePromoteGateTransport: RealtimeTransport {
     func startSpeculativeResponse(_ text: String, attachedImages: [ScreenImageAttachment]) async -> UUID? {
         await inner.startSpeculativeResponse(text, attachedImages: attachedImages)
     }
+    func startSpeculativeResponse(
+        _ text: String,
+        attachedImages: [ScreenImageAttachment],
+        utteranceID: String?,
+        attempt: SpeculativeAttemptState?
+    ) async -> UUID? {
+        await inner.startSpeculativeResponse(
+            text,
+            attachedImages: attachedImages,
+            utteranceID: utteranceID,
+            attempt: attempt
+        )
+    }
+    nonisolated func lastSpeechStoppedPartialTranscript(forUtteranceID utteranceID: String) -> String? {
+        inner.lastSpeechStoppedPartialTranscript(forUtteranceID: utteranceID)
+    }
     func promoteSpeculativeResponse(id: UUID) async -> SpeculativePromotionResult {
         let result = await inner.promoteSpeculativeResponse(id: id)
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
@@ -188,6 +204,9 @@ private actor LineagePromoteGateTransport: RealtimeTransport {
             self.onPromotePaused?()
         }
         return result
+    }
+    func abortSpeculativePromotion(id: UUID, responseGeneration: UInt64?) async {
+        await inner.abortSpeculativePromotion(id: id, responseGeneration: responseGeneration)
     }
     func discardSpeculativeResponse(id: UUID) async { await inner.discardSpeculativeResponse(id: id) }
     func cancelPromotedSpeculativeResponse(id: UUID) async { await inner.cancelPromotedSpeculativeResponse(id: id) }

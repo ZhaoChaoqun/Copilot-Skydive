@@ -1279,4 +1279,267 @@ final class SteppedSmartTurnAndPartialShadowTests: XCTestCase {
         XCTAssertEqual(shadowEvals[4]["prefix_match"] as? Bool, false)
         XCTAssertEqual(try XCTUnwrap(shadowEvals[4]["speculative_lead_ms"] as? Double), 0.0, accuracy: 0.01)
     }
+
+    // MARK: - 4. TTFT-4.1 Dual-Candidate Strict Shadow & `strict_diff_kind` Classification
+
+    func testDualCandidateStrictShadowEvaluatorCoversAll9StrictDiffKindsAndEmptyStrictKeys() {
+        // Verify all 9 pure structural strict_diff_kind cases deterministically and confirm strictPromotionKey was NOT relaxed.
+        let strictMatchCases: [(String, String, PartialASRStrictDiffKind)] = [
+            ("打开日历", "打开日历", .identical),
+            ("  Open Safari ", "Open Safari", .outerWhitespace),
+            ("打开日历", "打开日历。", .trailingPunctuation),
+            ("  Open Safari ", "Open Safari.", .trailingPunctuation),
+        ]
+        for (partial, final, expectedKind) in strictMatchCases {
+            XCTAssertTrue(
+                PartialASRShadowEvaluator.matchesForSpeculativePromotion(partial: partial, final: final),
+                "Expected strict match for '\(partial)' vs '\(final)'"
+            )
+            XCTAssertEqual(
+                PartialASRShadowEvaluator.classifyStrictDiff(partial: partial, final: final),
+                expectedKind,
+                "Unexpected strict_diff_kind for '\(partial)' vs '\(final)'"
+            )
+        }
+
+        let strictRejectCases: [(String, String, PartialASRStrictDiffKind)] = [
+            ("输入 A/B", "输入 A.B", .internalPunctuation),
+            ("输入 1.5", "输入 1/5", .internalPunctuation),
+            ("打开日历，查看明天", "打开日历查看明天", .internalPunctuation),
+            ("don't click", "dont click", .internalPunctuation),
+            ("打开 日历", "打开日历", .internalWhitespace),
+            ("open  safari", "open safari", .internalWhitespace),
+            ("open safari", "Open Safari.", .caseOnly),
+            ("type Hello", "type HELLO!", .caseOnly),
+            ("打开日历", "打开日历，查看明天会议。", .tailAppend),
+            ("看一下", "看一下日历", .tailAppend),
+            ("打开日历查看明天", "打开日历。", .tailDelete),
+            ("C++", "C", .tailDelete),
+            ("设置音量 -5", "设置音量 5", .lexicalRewrite),
+            ("分别打开", "分开打开", .lexicalRewrite),
+            ("打开日历", "不要打开日历", .lexicalRewrite),
+            ("打开日历", "打开备忘录", .lexicalRewrite),
+            ("open chrome", "close finder", .lexicalRewrite),
+        ]
+        var seenKinds: Set<PartialASRStrictDiffKind> = Set(strictMatchCases.map(\.2))
+        for (partial, final, expectedKind) in strictRejectCases {
+            XCTAssertFalse(
+                PartialASRShadowEvaluator.matchesForSpeculativePromotion(partial: partial, final: final),
+                "strictPromotionKey must NEVER relax and accept '\(partial)' vs '\(final)'"
+            )
+            let actual = PartialASRShadowEvaluator.classifyStrictDiff(partial: partial, final: final)
+            XCTAssertEqual(actual, expectedKind, "Unexpected strict_diff_kind for '\(partial)' vs '\(final)'")
+            if let actual { seenKinds.insert(actual) }
+        }
+        XCTAssertEqual(seenKinds, Set(PartialASRStrictDiffKind.allCases), "Every one of the 9 structural strict_diff_kind cases must be verified")
+        // Punctuation-only / empty strict keys MUST return nil (never `.identical` while strict match is false!).
+        XCTAssertFalse(PartialASRShadowEvaluator.matchesForSpeculativePromotion(partial: "。", final: "。"))
+        XCTAssertNil(PartialASRShadowEvaluator.classifyStrictDiff(partial: "。", final: "。"))
+        XCTAssertNil(PartialASRShadowEvaluator.classifyStrictDiff(partial: "   ", final: "Open Safari"))
+
+        // Dual-candidate Case A: first_stable_partial missed (`tail_append`), stopped_latest_partial HIT (`trailing_punctuation`).
+        let improvedAtStop = PartialASRShadowSnapshot(
+            lastVoicedFrameAt: 10.0,
+            smartTurnCommitAt: 10.40,
+            firstStablePartialAt: 10.16,
+            firstStablePartial: "打开日",
+            stoppedLatestPartial: "打开日历",
+            stablePartialRevised: true
+        )
+        let evalA = PartialASRShadowEvaluator.evaluate(
+            snapshot: improvedAtStop,
+            finalTranscript: "打开日历。",
+            finalReceivedAt: 10.65
+        )
+        XCTAssertTrue(evalA.hadStablePartial)
+        XCTAssertTrue(evalA.hadStoppedPartial)
+        XCTAssertFalse(evalA.stableStrictMatch)
+        XCTAssertTrue(evalA.stoppedStrictMatch)
+        XCTAssertEqual(evalA.stableStrictDiffKind, .tailAppend)
+        XCTAssertEqual(evalA.stoppedStrictDiffKind, .trailingPunctuation)
+        XCTAssertEqual(evalA.strictDiffKind, .trailingPunctuation)
+        XCTAssertEqual(evalA.firstStablePartialChars, 3)
+        XCTAssertEqual(evalA.stoppedLatestPartialChars, 4)
+        XCTAssertEqual(evalA.finalChars, 5)
+
+        // Dual-candidate Case B: first_stable_partial HIT (`trailing_punctuation`), stopped_latest_partial regressed (`tail_delete`).
+        let regressedAtStop = PartialASRShadowSnapshot(
+            lastVoicedFrameAt: 20.0,
+            smartTurnCommitAt: 20.40,
+            firstStablePartialAt: 20.16,
+            firstStablePartial: "打开日历",
+            stoppedLatestPartial: "打开日历啊",
+            stablePartialRevised: true
+        )
+        let evalB = PartialASRShadowEvaluator.evaluate(
+            snapshot: regressedAtStop,
+            finalTranscript: "打开日历。",
+            finalReceivedAt: 20.65
+        )
+        XCTAssertTrue(evalB.stableStrictMatch)
+        XCTAssertFalse(evalB.stoppedStrictMatch)
+        XCTAssertEqual(evalB.stableStrictDiffKind, .trailingPunctuation)
+        XCTAssertEqual(evalB.stoppedStrictDiffKind, .tailDelete)
+        XCTAssertEqual(evalB.strictDiffKind, .tailDelete)
+
+        // Dual-candidate Case C: retracted to nil at commit -> hadStoppedPartial == false, falls back strictDiffKind to stable candidate.
+        let retractedAtStop = PartialASRShadowSnapshot(
+            lastVoicedFrameAt: 30.0,
+            smartTurnCommitAt: 30.40,
+            firstStablePartialAt: 30.16,
+            firstStablePartial: "open safari",
+            stoppedLatestPartial: nil,
+            stablePartialRevised: true
+        )
+        let evalC = PartialASRShadowEvaluator.evaluate(
+            snapshot: retractedAtStop,
+            finalTranscript: "Open Safari.",
+            finalReceivedAt: 30.65
+        )
+        XCTAssertTrue(evalC.hadStablePartial)
+        XCTAssertFalse(evalC.hadStoppedPartial)
+        XCTAssertFalse(evalC.stableStrictMatch)
+        XCTAssertFalse(evalC.stoppedStrictMatch)
+        XCTAssertEqual(evalC.stableStrictDiffKind, .caseOnly)
+        XCTAssertNil(evalC.stoppedStrictDiffKind)
+        XCTAssertEqual(evalC.strictDiffKind, .caseOnly)
+        XCTAssertEqual(evalC.stoppedLatestPartialChars, 0)
+    }
+
+    func testAzureTranscriptionClientEmitsDualCandidateStrictShadowTelemetryWithoutLeakingRawText() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("skydive-ttft41-dual-shadow-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let envCfg = EnvConfig(values: [
+            "SKYDIVE_TELEMETRY": "1",
+            "SKYDIVE_TELEMETRY_DIR": tmpDir.path,
+            "AZURE_OPENAI_ENDPOINT": "https://res.cognitiveservices.azure.com"
+        ])
+        let telemetry = TelemetryLogger(config: envCfg, directory: tmpDir, enabledOverride: true, keepTextOverride: false)
+        let clock = SteppedMockClock(start: 800.0)
+        let predictor = SteppedSequencePredictor(responses: [0.95, 0.95, 0.95], inferenceMs: 5.0)
+
+        let client = AzureTranscriptionClient(
+            config: envCfg,
+            configuration: AzureTranscriptionConfiguration(
+                model: .streamingASR,
+                turnDetectionMode: .clientEnergyVAD,
+                vadConfiguration: .default
+            ),
+            outboundSenderOverride: { _ in },
+            turnPredictor: predictor,
+            useDefaultTurnPredictor: false,
+            speechDetector: nil,
+            useDefaultSpeechDetector: false,
+            telemetry: telemetry,
+            nowProvider: { clock.now }
+        )
+
+        try await client.connect()
+        await client.handleServerEventJSON(#"{"type":"session.created"}"#)
+        await client.handleServerEventJSON(#"{"type":"session.updated"}"#)
+
+        let speech40 = makeSinePCM16(durationMs: 40, targetRMS: 0.06)
+        let floor40 = makeSinePCM16(durationMs: 40, targetRMS: 0.002)
+
+        // Turn 1: Stabilizes at 160 ms on "打开日", then refines before 400 ms commit to "打开日历"; Final is "打开日历。".
+        for _ in 0..<4 {
+            clock.advance(ms: 40)
+            await client.appendAudioPCM16(speech40)
+        }
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.intermediate","item_id":"dual_1","intermediate":"打开日"}"#)
+        for _ in 0..<4 {
+            clock.advance(ms: 40)
+            await client.appendAudioPCM16(floor40)
+        }
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.intermediate","item_id":"dual_1","intermediate":"打开日历"}"#)
+        for _ in 0..<6 {
+            clock.advance(ms: 40)
+            await client.appendAudioPCM16(floor40)
+        }
+        await client.handleServerEventJSON(#"{"type":"input_audio_buffer.committed","item_id":"dual_1"}"#)
+        clock.advance(ms: 150)
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"dual_1","transcript":"打开日历。"}"#)
+
+        // Turn 2: Case-only divergence ("open safari" vs "Open Safari.") -> legacy exact_match=true, BOTH strict matches=false (case_only)!
+        clock.advance(ms: 200)
+        for _ in 0..<4 {
+            clock.advance(ms: 40)
+            await client.appendAudioPCM16(speech40)
+        }
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.intermediate","item_id":"dual_2","intermediate":"open safari"}"#)
+        for _ in 0..<10 {
+            clock.advance(ms: 40)
+            await client.appendAudioPCM16(floor40)
+        }
+        await client.handleServerEventJSON(#"{"type":"input_audio_buffer.committed","item_id":"dual_2"}"#)
+        clock.advance(ms: 150)
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"dual_2","transcript":"Open Safari."}"#)
+
+        // Turn 3: No stable partial (arrives at 320 ms silence), commit partial is "不要删除", Final is "删除" -> negation_changed!
+        clock.advance(ms: 200)
+        for _ in 0..<4 {
+            clock.advance(ms: 40)
+            await client.appendAudioPCM16(speech40)
+        }
+        for _ in 0..<8 {
+            clock.advance(ms: 40)
+            await client.appendAudioPCM16(floor40)
+        }
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.intermediate","item_id":"dual_3","intermediate":"不要删除"}"#)
+        for _ in 0..<2 {
+            clock.advance(ms: 40)
+            await client.appendAudioPCM16(floor40)
+        }
+        await client.handleServerEventJSON(#"{"type":"input_audio_buffer.committed","item_id":"dual_3"}"#)
+        clock.advance(ms: 150)
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"dual_3","transcript":"删除"}"#)
+
+        telemetry.flush()
+        let records = try readTelemetryRecords(in: tmpDir)
+        let shadowEvals = records.filter { ($0["name"] as? String) == "voice.partial_shadow_eval" }
+        XCTAssertEqual(shadowEvals.count, 3)
+
+        // Turn 1: stable_strict_match=false (tail_append) vs stopped_strict_match=true (trailing_punctuation)
+        XCTAssertEqual(shadowEvals[0]["had_stable_partial"] as? Bool, true)
+        XCTAssertEqual(shadowEvals[0]["had_stopped_partial"] as? Bool, true)
+        XCTAssertEqual(shadowEvals[0]["stable_strict_match"] as? Bool, false)
+        XCTAssertEqual(shadowEvals[0]["stopped_strict_match"] as? Bool, true)
+        XCTAssertEqual(shadowEvals[0]["stable_strict_diff_kind"] as? String, "tail_append")
+        XCTAssertEqual(shadowEvals[0]["stopped_strict_diff_kind"] as? String, "trailing_punctuation")
+        XCTAssertEqual(shadowEvals[0]["strict_diff_kind"] as? String, "trailing_punctuation")
+        XCTAssertEqual(shadowEvals[0]["first_stable_partial_chars"] as? Int, 3)
+        XCTAssertEqual(shadowEvals[0]["stopped_latest_partial_chars"] as? Int, 4)
+        XCTAssertEqual(shadowEvals[0]["final_chars"] as? Int, 5)
+
+        // Turn 2: case_only
+        XCTAssertEqual(shadowEvals[1]["exact_match"] as? Bool, true)
+        XCTAssertEqual(shadowEvals[1]["stable_strict_match"] as? Bool, false)
+        XCTAssertEqual(shadowEvals[1]["stopped_strict_match"] as? Bool, false)
+        XCTAssertEqual(shadowEvals[1]["stable_strict_diff_kind"] as? String, "case_only")
+        XCTAssertEqual(shadowEvals[1]["stopped_strict_diff_kind"] as? String, "case_only")
+        XCTAssertEqual(shadowEvals[1]["strict_diff_kind"] as? String, "case_only")
+
+        // Turn 3: no stable partial, stopped candidate is lexical_rewrite
+        XCTAssertEqual(shadowEvals[2]["had_stable_partial"] as? Bool, false)
+        XCTAssertEqual(shadowEvals[2]["had_stopped_partial"] as? Bool, true)
+        XCTAssertEqual(shadowEvals[2]["stable_strict_match"] as? Bool, false)
+        XCTAssertEqual(shadowEvals[2]["stopped_strict_match"] as? Bool, false)
+        XCTAssertNil(shadowEvals[2]["stable_strict_diff_kind"])
+        XCTAssertEqual(shadowEvals[2]["stopped_strict_diff_kind"] as? String, "lexical_rewrite")
+        XCTAssertEqual(shadowEvals[2]["strict_diff_kind"] as? String, "lexical_rewrite")
+        XCTAssertEqual(shadowEvals[2]["first_stable_partial_chars"] as? Int, 0)
+        XCTAssertEqual(shadowEvals[2]["stopped_latest_partial_chars"] as? Int, 4)
+        XCTAssertEqual(shadowEvals[2]["final_chars"] as? Int, 2)
+
+        // Privacy boundary: raw transcript text must NEVER appear in shadow telemetry records.
+        let serializedShadow = try shadowEvals.map {
+            String(decoding: try JSONSerialization.data(withJSONObject: $0), as: UTF8.self)
+        }.joined(separator: "\n")
+        for sensitive in ["打开日", "打开日历", "open safari", "Open Safari", "不要删除", "删除"] {
+            XCTAssertFalse(serializedShadow.contains(sensitive), "Shadow telemetry must never leak raw text '\(sensitive)'")
+        }
+    }
 }
