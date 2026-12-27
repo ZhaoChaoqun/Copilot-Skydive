@@ -19,20 +19,50 @@ internal final class InteractiveOverlayPanel: NSPanel {
 @MainActor
 public final class CanvasGeometryModel: ObservableObject {
     @Published public var panelFrame: CGRect
+    @Published public var visibleFrame: CGRect
     @Published public var primaryScreenHeight: CGFloat
 
-    public init(panelFrame: CGRect, primaryScreenHeight: CGFloat) {
+    public init(panelFrame: CGRect, visibleFrame: CGRect? = nil, primaryScreenHeight: CGFloat) {
         self.panelFrame = panelFrame
+        self.visibleFrame = visibleFrame ?? panelFrame
         self.primaryScreenHeight = primaryScreenHeight
     }
 
-    public func update(panelFrame: CGRect, primaryScreenHeight: CGFloat) {
+    public func update(panelFrame: CGRect, visibleFrame: CGRect? = nil, primaryScreenHeight: CGFloat) {
+        let resolvedVisible = visibleFrame ?? panelFrame
         if self.panelFrame != panelFrame {
             self.panelFrame = panelFrame
+        }
+        if self.visibleFrame != resolvedVisible {
+            self.visibleFrame = resolvedVisible
         }
         if abs(self.primaryScreenHeight - primaryScreenHeight) > 0.5 {
             self.primaryScreenHeight = primaryScreenHeight
         }
+    }
+
+    /// Converts AppKit `visibleFrame` (bottom-left origin, excluding macOS Dock and menu bar)
+    /// into SwiftUI top-left local coordinates relative to `panelFrame`.
+    public nonisolated static func localVisibleRect(
+        panelFrame: CGRect,
+        visibleFrame: CGRect
+    ) -> CGRect {
+        let clipped = panelFrame.intersection(visibleFrame)
+        guard !clipped.isNull, clipped.width > 0, clipped.height > 0 else {
+            return CGRect(origin: .zero, size: panelFrame.size)
+        }
+        let leftInset = max(0, clipped.minX - panelFrame.minX)
+        let topInset = max(0, panelFrame.maxY - clipped.maxY)
+        return CGRect(
+            x: leftInset,
+            y: topInset,
+            width: clipped.width,
+            height: clipped.height
+        )
+    }
+
+    public var localVisibleRect: CGRect {
+        Self.localVisibleRect(panelFrame: panelFrame, visibleFrame: visibleFrame)
     }
 
     /// Maps a CoreGraphics global top-left point to SwiftUI top-left coordinates inside `panelFrame`.
@@ -106,8 +136,13 @@ public final class DesktopCanvasPanelController {
             : nil) ?? ActiveDisplayResolver.currentActiveScreen()
         let screenFrame = initialScreen?.frame
             ?? CGRect(x: 0, y: 0, width: 1512, height: 982)
+        let screenVisibleFrame = initialScreen?.visibleFrame ?? screenFrame
         let primaryHeight = NSScreen.screens.first?.frame.height ?? screenFrame.height
-        let geometry = CanvasGeometryModel(panelFrame: screenFrame, primaryScreenHeight: primaryHeight)
+        let geometry = CanvasGeometryModel(
+            panelFrame: screenFrame,
+            visibleFrame: screenVisibleFrame,
+            primaryScreenHeight: primaryHeight
+        )
         self.geometry = geometry
 
         // 1. Full-screen click-through InkOverlayPanel
@@ -335,11 +370,15 @@ public final class DesktopCanvasPanelController {
         return ActiveDisplayResolver.currentActiveScreen()
     }
 
-    private func resolvedScreenFrame() -> CGRect {
+    private func resolvedScreenFrames() -> (frame: CGRect, visibleFrame: CGRect) {
         if let override = screenFrameOverrideForTesting?(state.activeCapturedDisplayID) {
-            return override.frame
+            return override
         }
-        return activeScreen()?.frame ?? CGRect(x: 0, y: 0, width: 1512, height: 982)
+        if let screen = activeScreen() {
+            return (frame: screen.frame, visibleFrame: screen.visibleFrame)
+        }
+        let fallback = CGRect(x: 0, y: 0, width: 1512, height: 982)
+        return (frame: fallback, visibleFrame: fallback)
     }
 
     public func alignToActiveScreen(animated: Bool = false) {
@@ -347,11 +386,15 @@ public final class DesktopCanvasPanelController {
     }
 
     private func updateScreenGeometry() {
-        let screenFrame = resolvedScreenFrame()
-        let primaryHeight = NSScreen.screens.first?.frame.height ?? screenFrame.height
-        geometry.update(panelFrame: screenFrame, primaryScreenHeight: primaryHeight)
-        if inkOverlayPanel.frame != screenFrame {
-            inkOverlayPanel.setFrame(screenFrame, display: true)
+        let frames = resolvedScreenFrames()
+        let primaryHeight = NSScreen.screens.first?.frame.height ?? frames.frame.height
+        geometry.update(
+            panelFrame: frames.frame,
+            visibleFrame: frames.visibleFrame,
+            primaryScreenHeight: primaryHeight
+        )
+        if inkOverlayPanel.frame != frames.frame {
+            inkOverlayPanel.setFrame(frames.frame, display: true)
         }
     }
 

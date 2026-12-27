@@ -496,6 +496,18 @@ public struct DrawnShapeColor: Equatable, Codable, Sendable {
 
 public typealias ScreenShape = DrawnShape
 
+public struct DrawnShapeSemanticKey: Hashable, Sendable {
+    public let shapeID: String
+    public let canvasID: String?
+    public let displayID: CGDirectDisplayID?
+
+    public init(shapeID: String, canvasID: String?, displayID: CGDirectDisplayID?) {
+        self.shapeID = shapeID
+        self.canvasID = canvasID
+        self.displayID = displayID
+    }
+}
+
 public struct DrawnShape: Identifiable, Equatable, Codable, Sendable {
     public let id: UUID
     public let kind: DrawnShapeKind
@@ -699,6 +711,90 @@ public struct DrawnShape: Identifiable, Equatable, Codable, Sendable {
         )
     }
 
+    /// Stable semantic identity used by unidirectional overlay reconciliation so unchanged shapes
+    /// preserve their SwiftUI `UUID` across re-syncs without replaying entrance animations.
+    public var semanticKey: DrawnShapeSemanticKey {
+        let normalizedShapeID: String = {
+            if let sid = shapeID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !sid.isEmpty {
+                return sid
+            }
+            return "uuid:\(id.uuidString.lowercased())"
+        }()
+        let normalizedCanvasID: String? = {
+            guard let cid = canvasID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !cid.isEmpty else {
+                return nil
+            }
+            return cid
+        }()
+        let normalizedDisplayID: CGDirectDisplayID? = (displayID ?? 0) != 0 ? displayID : nil
+        return DrawnShapeSemanticKey(
+            shapeID: normalizedShapeID,
+            canvasID: normalizedCanvasID,
+            displayID: normalizedDisplayID
+        )
+    }
+
+    /// Returns `true` when all rendered geometry, style, attachment, and metadata fields match,
+    /// ignoring transient projection identity (`id`), `animationDelay`, and `createdAt`.
+    public func hasSameVisualContent(as other: DrawnShape) -> Bool {
+        kind == other.kind
+            && color == other.color
+            && fillColor == other.fillColor
+            && hasStroke == other.hasStroke
+            && lineWidth == other.lineWidth
+            && fillOpacity == other.fillOpacity
+            && center == other.center
+            && radius == other.radius
+            && rect == other.rect
+            && startPoint == other.startPoint
+            && endPoint == other.endPoint
+            && points == other.points
+            && startAngle == other.startAngle
+            && endAngle == other.endAngle
+            && closed == other.closed
+            && smooth == other.smooth
+            && label == other.label
+            && group == other.group
+            && shapeID == other.shapeID
+            && canvasID == other.canvasID
+            && attachedAppPID == other.attachedAppPID
+            && displayID == other.displayID
+            && durationSeconds == other.durationSeconds
+    }
+
+    /// Produces an updated copy preserving the existing view `id`, `createdAt`, and optional `group`
+    /// without re-triggering entrance stagger delay.
+    public func updatingInPlace(from existing: DrawnShape) -> DrawnShape {
+        DrawnShape(
+            id: existing.id,
+            kind: kind,
+            color: color,
+            fillColor: fillColor,
+            hasStroke: hasStroke,
+            lineWidth: lineWidth,
+            fillOpacity: fillOpacity,
+            center: center,
+            radius: radius,
+            rect: rect,
+            startPoint: startPoint,
+            endPoint: endPoint,
+            points: points,
+            startAngle: startAngle,
+            endAngle: endAngle,
+            closed: closed,
+            smooth: smooth,
+            label: label,
+            group: group ?? existing.group,
+            shapeID: shapeID,
+            canvasID: canvasID,
+            attachedAppPID: attachedAppPID,
+            durationSeconds: durationSeconds,
+            animationDelay: 0.0,
+            createdAt: existing.createdAt,
+            displayID: displayID
+        )
+    }
+
     /// Bounding box in CoreGraphics global top-left screen coordinates.
     public var screenBounds: CGRect {
         switch kind {
@@ -761,6 +857,16 @@ public struct DrawnShape: Identifiable, Equatable, Codable, Sendable {
                     maxX = max(maxX, pt.x)
                     minY = min(minY, pt.y)
                     maxY = max(maxY, pt.y)
+                }
+                if kind == .pen && (maxX - minX) < 0.5 && (maxY - minY) < 0.5 {
+                    let diameter = max(2.0, lineWidth)
+                    let radius = diameter * 0.5
+                    return CGRect(
+                        x: first.x - radius,
+                        y: first.y - radius,
+                        width: diameter,
+                        height: diameter
+                    )
                 }
                 return CGRect(
                     x: minX,

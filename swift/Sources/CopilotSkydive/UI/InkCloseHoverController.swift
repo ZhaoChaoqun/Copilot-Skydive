@@ -38,11 +38,32 @@ public enum InkCloseHitTester {
 
     public static func estimatedLabelBounds(
         for label: FloatingLabel,
-        displayBounds: CGRect
+        displayBounds: CGRect,
+        visibleBounds: CGRect? = nil
     ) -> CGRect {
+        let visibleLocalRect: CGRect? = visibleBounds.map { vb in
+            CGRect(
+                x: vb.minX - displayBounds.minX,
+                y: vb.minY - displayBounds.minY,
+                width: vb.width,
+                height: vb.height
+            )
+        }
         let localAnchor = FloatingLabelBadgeView.clampedAnchor(
             for: label,
-            canvasSize: displayBounds.size
+            canvasSize: displayBounds.size,
+            visibleLocalRect: visibleLocalRect
+        )
+        let safeLocalRect = FloatingLabelBadgeView.resolvedSafeLocalRect(
+            canvasSize: displayBounds.size,
+            visibleLocalRect: visibleLocalRect,
+            clampToDesktopInsets: true
+        )
+        let safeBounds = CGRect(
+            x: displayBounds.minX + safeLocalRect.minX,
+            y: displayBounds.minY + safeLocalRect.minY,
+            width: safeLocalRect.width,
+            height: safeLocalRect.height
         )
         let anchorX = displayBounds.minX + localAnchor.x
         let anchorY = displayBounds.minY + localAnchor.y
@@ -51,44 +72,29 @@ public enum InkCloseHitTester {
             fontSize: label.fontSize
         )
 
-        let maxBoxWidth: CGFloat = {
-            if label.anchorTopLeft {
-                let availableRight = max(24.0, displayBounds.maxX - anchorX)
-                return min(availableRight, max(80.0, displayBounds.width - 36.0))
-            }
-            let halfSpan = min(localAnchor.x - 16.0, displayBounds.width - localAnchor.x - 16.0)
-            return min(displayBounds.width, max(120.0, min(displayBounds.width - 32.0, halfSpan * 2.0)))
-        }()
-
-        let maxTextWidth = max(24.0, maxBoxWidth - pad.horizontal * 2.0)
-        let logicalLines = label.text.split(separator: "\n", omittingEmptySubsequences: false)
-        var totalWrappedLines = 0
-        var longestLineWidth: CGFloat = 0
-        for line in logicalLines {
-            var lineWidth: CGFloat = 0
-            for scalar in line.unicodeScalars {
-                lineWidth += scalar.isASCII ? (label.fontSize * 0.60) : label.fontSize
-            }
-            let wrapped = max(1, Int(ceil(lineWidth / maxTextWidth)))
-            totalWrappedLines += wrapped
-            longestLineWidth = max(longestLineWidth, min(lineWidth, maxTextWidth))
-        }
-        totalWrappedLines = max(1, totalWrappedLines)
-
-        let minBoxWidth = min(maxBoxWidth, max(48.0, label.fontSize * 1.5 + pad.horizontal * 2.0))
-        let estW = min(maxBoxWidth, max(minBoxWidth, longestLineWidth + pad.horizontal * 2.0))
-        let estH = max(28.0, CGFloat(totalWrappedLines) * (label.fontSize * 1.25) + pad.vertical * 2.0)
+        let maxTextWidth = FloatingLabelBadgeView.resolvedMaxTextWidth(
+            for: label,
+            clampedX: localAnchor.x,
+            probeY: localAnchor.y,
+            safeRect: safeLocalRect,
+            clampToDesktopInsets: true,
+            platterLocalRects: []
+        )
+        let maxBoxWidth = maxTextWidth + pad.horizontal * 2.0
+        let estSize = FloatingLabelBadgeView.estimatedBadgeSize(for: label, maxTextWidth: maxTextWidth)
+        let estW = min(maxBoxWidth, estSize.width)
+        let estH = max(28.0, estSize.height)
 
         if label.anchorTopLeft {
-            let clampedW = min(estW, max(24.0, displayBounds.maxX - anchorX))
-            let clampedH = min(estH, max(24.0, displayBounds.maxY - anchorY))
+            let clampedW = min(estW, max(24.0, safeBounds.maxX - anchorX))
+            let clampedH = min(estH, max(24.0, safeBounds.maxY - anchorY))
             return CGRect(x: anchorX, y: anchorY, width: clampedW, height: clampedH)
         }
 
-        let clampedW = min(estW, max(24.0, displayBounds.width))
-        let clampedH = min(estH, max(24.0, displayBounds.height))
-        let originX = min(max(displayBounds.minX, anchorX - clampedW * 0.5), displayBounds.maxX - clampedW)
-        let originY = min(max(displayBounds.minY, anchorY - clampedH * 0.5), displayBounds.maxY - clampedH)
+        let clampedW = min(estW, max(24.0, safeBounds.width))
+        let clampedH = min(estH, max(24.0, safeBounds.height))
+        let originX = min(max(safeBounds.minX, anchorX - clampedW * 0.5), safeBounds.maxX - clampedW)
+        let originY = min(max(safeBounds.minY, anchorY - clampedH * 0.5), safeBounds.maxY - clampedH)
         return CGRect(x: originX, y: originY, width: clampedW, height: clampedH)
     }
 
@@ -110,11 +116,16 @@ public enum InkCloseHitTester {
         cursorCGPoint: CGPoint,
         shapes: [DrawnShape],
         labels: [FloatingLabel],
-        displayBounds: CGRect
+        displayBounds: CGRect,
+        visibleBounds: CGRect? = nil
     ) -> InkCloseTarget? {
         // 1. Prefer top-most floating labels
         for label in labels.reversed() {
-            let bounds = estimatedLabelBounds(for: label, displayBounds: displayBounds)
+            let bounds = estimatedLabelBounds(
+                for: label,
+                displayBounds: displayBounds,
+                visibleBounds: visibleBounds
+            )
             let closeCenter = closeButtonCenterCG(for: bounds, displayBounds: displayBounds)
             let closeRect = CGRect(
                 x: closeCenter.x - closeButtonSize * 0.75,
@@ -350,12 +361,19 @@ internal final class InkCloseHoverController {
             width: geometry.panelFrame.width,
             height: geometry.panelFrame.height
         )
+        let visibleBoundsCG = CGRect(
+            x: geometry.visibleFrame.minX,
+            y: primaryHeight - geometry.visibleFrame.maxY,
+            width: geometry.visibleFrame.width,
+            height: geometry.visibleFrame.height
+        )
 
         if let hit = InkCloseHitTester.hitTest(
             cursorCGPoint: cursorCG,
             shapes: shapes,
             labels: labels,
-            displayBounds: screenBoundsCG
+            displayBounds: screenBoundsCG,
+            visibleBounds: visibleBoundsCG
         ) {
             hideTask?.cancel()
             hideTask = nil
