@@ -29,32 +29,6 @@ internal struct InkOverlayCanvasView: View {
             .frame(width: canvasSize.width, height: canvasSize.height, alignment: .topLeading)
             .animation(.easeInOut(duration: 0.16), value: state.activeExternalAppPID)
 
-            ForEach(state.highlights) { highlight in
-                let localRect = geometry.localRect(fromCG: highlight.screenRect)
-                HighlightCalloutView(
-                    highlight: highlight,
-                    localRect: localRect,
-                    canvasBounds: CGRect(origin: .zero, size: canvasSize)
-                )
-            }
-
-            let classicRipples = state.clickRipples.filter { $0.style == .classic }
-            let auroraRipples = state.clickRipples.filter { $0.style == .aurora || $0.style == .spark }
-
-            ForEach(classicRipples) { ripple in
-                let localPt = geometry.localPoint(fromCG: ripple.screenPoint)
-                ClickRippleView()
-                    .position(x: localPt.x, y: localPt.y)
-            }
-
-            if !auroraRipples.isEmpty {
-                AuroraClickEffectOverlayView(
-                    ripples: auroraRipples,
-                    geometry: geometry,
-                    canvasSize: canvasSize
-                )
-            }
-
             let visibleLocalRect = geometry.localVisibleRect
             let platterLocalRects = state.visibleDesktopPlatters.map { geometry.localRect(fromCG: $0.screenRect) }
             ForEach(exitingLabels) { exiting in
@@ -116,6 +90,48 @@ internal struct InkOverlayCanvasView: View {
         DispatchQueue.main.asyncAfter(deadline: .now() + duration + 0.05) {
             exitingLabels.removeAll { snapshotIDs.contains($0.id) }
         }
+    }
+}
+
+/// Transient feedback must stay out of model screenshots even while drawings are visible.
+internal struct InkOverlayEffectsView: View {
+    @ObservedObject var state: AppState
+    @ObservedObject var geometry: CanvasGeometryModel
+
+    var body: some View {
+        let canvasSize = geometry.panelFrame.size
+        ZStack(alignment: .topLeading) {
+            Color.clear
+
+            ForEach(state.highlights) { highlight in
+                let localRect = geometry.localRect(fromCG: highlight.screenRect)
+                HighlightCalloutView(
+                    highlight: highlight,
+                    localRect: localRect,
+                    canvasBounds: CGRect(origin: .zero, size: canvasSize)
+                )
+            }
+
+            let classicRipples = state.clickRipples.filter { $0.style == .classic }
+            let auroraRipples = state.clickRipples.filter { $0.style == .aurora || $0.style == .spark }
+
+            ForEach(classicRipples) { ripple in
+                let localPt = geometry.localPoint(fromCG: ripple.screenPoint)
+                ClickRippleView()
+                    .position(x: localPt.x, y: localPt.y)
+            }
+
+            if !auroraRipples.isEmpty {
+                AuroraClickEffectOverlayView(
+                    ripples: auroraRipples,
+                    geometry: geometry,
+                    canvasSize: canvasSize
+                )
+            }
+        }
+        .frame(width: canvasSize.width, height: canvasSize.height)
+        .ignoresSafeArea()
+        .allowsHitTesting(false)
     }
 }
 

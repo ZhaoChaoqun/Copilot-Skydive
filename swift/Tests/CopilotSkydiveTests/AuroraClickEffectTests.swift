@@ -508,7 +508,7 @@ final class AuroraClickEffectTests: XCTestCase {
     // MARK: - 5. Non-Input Overlay Contract Preserved With Active Aurora Ripples
 
     @MainActor
-    func testInkOverlayPanelRemainsClickThroughWithActiveAuroraRipples() throws {
+    func testEffectsPanelRemainsClickThroughWithActiveAuroraRipples() throws {
         _ = NSApplication.shared
         let (state, _, cleanup) = try makeIsolatedState()
         defer { cleanup() }
@@ -521,10 +521,59 @@ final class AuroraClickEffectTests: XCTestCase {
             style: .aurora
         )
 
-        let panel = controller.inkOverlayPanelForTesting
+        let panel = controller.effectsOverlayPanelForTesting
         XCTAssertTrue(panel.ignoresMouseEvents)
         XCTAssertTrue(panel.styleMask.contains(.nonactivatingPanel))
         XCTAssertFalse(panel.canBecomeKey)
         XCTAssertFalse(panel.canBecomeMain)
+    }
+
+    @MainActor
+    func testCaptureIncludesOnlyVisibleBoardsAndDesktopInkEvenDuringRipples() async throws {
+        _ = NSApplication.shared
+        let (state, _, cleanup) = try makeIsolatedState()
+        defer { cleanup() }
+        let registry = CaptureVisibleOverlayWindowRegistry.shared
+        let baseline = registry.snapshot.windowIDs
+        let controller = DesktopCanvasPanelController(state: state)
+        defer { controller.hide() }
+
+        state.triggerClickRipple(at: CGPoint(x: 100, y: 120), style: .aurora)
+        state.addHighlight(screenRect: CGRect(x: 100, y: 100, width: 80, height: 50), caption: "hint")
+        state.upsertGlassPlatter(id: "backing", screenRect: CGRect(x: 150, y: 150, width: 200, height: 120))
+        state.openFloatingCanvas(id: "board")
+        state.upsertFloatingLabel(id: "title", text: "Board only", canvasID: "board")
+        state.upsertFloatingLabel(id: "ink_text_1", text: "Preview", isStreaming: true)
+        controller.show()
+
+        let board = try XCTUnwrap(controller.floatingCanvasPanelForTesting(id: "board"))
+        let boardID = try XCTUnwrap(CGWindowID(exactly: board.windowNumber))
+        let inkID = try XCTUnwrap(CGWindowID(exactly: controller.inkOverlayPanelForTesting.windowNumber))
+        XCTAssertNotEqual(controller.effectsOverlayPanelForTesting.windowNumber, Int(inkID))
+        func checkWindows(_ ids: Set<CGWindowID>, line: UInt = #line) async {
+            let expected = EnvConfig.shared.overlayCapturable ? baseline.union(ids) : baseline
+            await waitUntil { registry.snapshot.windowIDs == expected }
+            XCTAssertEqual(registry.snapshot.windowIDs, expected, line: line)
+        }
+        await checkWindows([boardID])
+        state.activeExternalAppPID = 123
+        state.upsertFloatingLabel(id: "ink_text_1", text: "Answer", attachedAppPID: 123, isStreaming: false)
+        await checkWindows([boardID, inkID])
+        state.activeExternalAppPID = 456
+        await checkWindows([boardID])
+        state.activeExternalAppPID = 123
+        await checkWindows([boardID, inkID])
+        state.clearFloatingLabels()
+        await checkWindows([boardID])
+
+        state.closeFloatingCanvas(id: "board")
+        state.addShape(DrawnShape(kind: .circle, center: CGPoint(x: 100, y: 120), radius: 24))
+        await checkWindows([inkID])
+        controller.hide()
+        XCTAssertEqual(registry.snapshot.windowIDs, baseline)
+        controller.show()
+        await checkWindows([inkID])
+        state.clearShapesOnly()
+        await checkWindows([])
     }
 }

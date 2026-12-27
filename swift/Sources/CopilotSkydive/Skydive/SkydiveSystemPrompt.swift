@@ -348,6 +348,7 @@ public enum SkydiveSystemPrompt {
             """
             ## Drawing metrics & Notes (`apply_patch`)
             Enabled drawing tools: \(enabledToolsLine)
+            Floating canvases and committed desktop drawings (including answers) are visible in screenshots. Check existing marks and text before drawing to avoid duplicates. Never click your own decorations or labels.
             Drawing sizes use picture pixels, the same units as click coordinates. Stroke=\(strokePx)px, platter padding=\(platterPadPx)px, composer gap=\(composerGapPx)px, Default text1 SIZE=\(defaultText1SizePx)px, IDs=`[a-z0-9_-]` unique across desktop & canvases.
             Styles (font/line-height): \(styleRows)
             Workspace notes (`notes.md`, `memory.md`, `preferences.md`, `taskN/notes.md`) use `*** Begin Patch` / `*** Add File:` / `*** Update File:` / `*** Delete File:` / `*** End Patch`; when the user explicitly asks to remember a preference or durable fact, update `memory.md` or `preferences.md` via `*** Begin Patch`.
@@ -427,7 +428,7 @@ public enum SkydiveSystemPrompt {
         }
 
         if let canvases = state.activeCanvasesSummary, !canvases.isEmpty {
-            lines.append("Active canvases (hidden from screenshot; draw inside bounds): \(canvases)")
+            lines.append("Active canvases (visible in screenshot; draw inside bounds): \(canvases)")
             lines.append("For vector shapes, platter and label, explicitly specify canvas <id> (e.g. circle 300,250,40 yellow canvas a). Ink uses spatial targeting.")
         }
 
