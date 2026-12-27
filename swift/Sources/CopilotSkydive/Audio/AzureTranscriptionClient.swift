@@ -949,13 +949,9 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
            let envEarlyMinMs = envConfig.smartTurnEarlyMinSilenceMsOverride {
             resolved.earlySmartTurnMinSilenceMs = envEarlyMinMs
         }
-        if resolved.earlySmartTurnMidSilenceMs == HybridVoiceActivityDetector.Configuration.defaultEarlySmartTurnMidSilenceMs,
-           let envEarlyMidMs = envConfig.smartTurnEarlyMidSilenceMsOverride {
-            resolved.earlySmartTurnMidSilenceMs = envEarlyMidMs
-        }
-        if resolved.earlySmartTurnThreshold == HybridVoiceActivityDetector.Configuration.defaultEarlySmartTurnThreshold,
+        if !resolved.hasExplicitEarlySmartTurnThreshold,
            let envEarlyThreshold = envConfig.smartTurnEarlyThresholdOverride {
-            resolved.earlySmartTurnThreshold = max(resolved.smartTurnThreshold, envEarlyThreshold)
+            resolved.earlySmartTurnThreshold = envEarlyThreshold
         }
         if resolved.smartTurnShadowProbesEnabled == HybridVoiceActivityDetector.Configuration.defaultSmartTurnShadowProbesEnabled,
            let envShadowEnabled = envConfig.smartTurnShadowProbesEnabledOverride {
@@ -1128,7 +1124,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         self.contextualEventHandler = { event, _ in handler(event) }
     }
 
-    public func setContextualEventHandler(_ handler: @escaping @Sendable (AzureTranscriptionEvent, String?) -> Void) {
+    public func setContextualEventHandler(_ handler: @escaping @Sendable (AzureTranscriptionEvent, String?) -> Void) async {
         self.contextualEventHandler = handler
     }
 
@@ -1380,10 +1376,12 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         if handshakeState == .ready && !isFlushingPending {
             let now = nowProvider()
             let stopInfo: (Double, SpeechUtteranceMetrics?)?
+            var manualShadowTelemetry: HybridVoiceActivityDetector.SmartTurnShadowTelemetry? = nil
             if configuration.turnDetectionMode == .clientEnergyVAD && vad.isSpeaking {
                 let measuredMs = vad.trailingSilenceMs
                 let metrics = vad.currentUtteranceMetrics
                 activeShadow.checkPartialStability(now: now, trailingSilenceMs: measuredMs)
+                manualShadowTelemetry = vad.takeShadowTelemetry(didResume: false)
                 vad.reset()
                 stopInfo = (measuredMs, metrics)
             } else {
@@ -1393,13 +1391,20 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
             let shadowItemID = activeShadow.latestItemID
             let preCommitSnapshot = activeShadow.makePreCommitSnapshotAndReset()
             let committedTelemetryUID = activeTelemetryUtteranceID
+            activeTelemetryUtteranceID = nil
+            if let manualShadowTelemetry {
+                logSmartTurnShadowTelemetry(
+                    manualShadowTelemetry,
+                    outcome: "manual_commit",
+                    telemetryUtteranceID: committedTelemetryUID
+                )
+            }
             let utteranceID = try await sendCommit(
                 metrics: stopInfo?.1,
                 preCommitSnapshot: preCommitSnapshot,
                 preferredItemID: shadowItemID,
                 telemetryUtteranceID: committedTelemetryUID
             )
-            activeTelemetryUtteranceID = nil
             if let (measuredMs, metrics) = stopInfo {
                 notifySpeechStopped(
                     endpointLatencyMs: measuredMs,
@@ -1424,6 +1429,13 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                 dormantStoppedLatency = vad.trailingSilenceMs
                 let metrics = vad.currentUtteranceMetrics
                 activeShadow.checkPartialStability(now: now, trailingSilenceMs: dormantStoppedLatency ?? 0.0)
+                if let shadowTelemetry = vad.takeShadowTelemetry(didResume: false) {
+                    logSmartTurnShadowTelemetry(
+                        shadowTelemetry,
+                        outcome: "manual_commit",
+                        telemetryUtteranceID: committedTelemetryUID
+                    )
+                }
                 vad.reset()
                 commitMetrics = metrics
             } else {
@@ -1508,12 +1520,6 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                 let shadowItemID = activeShadow.latestItemID
                 let preCommitSnapshot = activeShadow.makePreCommitSnapshotAndReset()
                 let committedTelemetryUID = activeTelemetryUtteranceID
-                let utteranceID = try await sendCommit(
-                    metrics: decision.utteranceMetrics,
-                    preCommitSnapshot: preCommitSnapshot,
-                    preferredItemID: shadowItemID,
-                    telemetryUtteranceID: committedTelemetryUID
-                )
                 activeTelemetryUtteranceID = nil
                 if let shadowTelemetry = decision.smartTurnShadowTelemetry {
                     logSmartTurnShadowTelemetry(
@@ -1522,17 +1528,30 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                         telemetryUtteranceID: committedTelemetryUID
                     )
                 }
+                let utteranceID = try await sendCommit(
+                    metrics: decision.utteranceMetrics,
+                    preCommitSnapshot: preCommitSnapshot,
+                    preferredItemID: shadowItemID,
+                    telemetryUtteranceID: committedTelemetryUID
+                )
                 notifySpeechStopped(
                     endpointLatencyMs: decision.endpointLatencyMs,
                     metrics: decision.utteranceMetrics,
-                    smartTurnShadowTelemetry: decision.smartTurnShadowTelemetry,
                     utteranceID: utteranceID,
                     stoppedPartial: preCommitSnapshot.stoppedLatestPartial,
                     telemetryUtteranceID: committedTelemetryUID
                 )
                 resetIdleDormancyTimer()
             } else if decision.shouldClearBuffer {
+                let discardedTelemetryUID = activeTelemetryUtteranceID
                 activeTelemetryUtteranceID = nil
+                if let shadowTelemetry = decision.smartTurnShadowTelemetry {
+                    logSmartTurnShadowTelemetry(
+                        shadowTelemetry,
+                        outcome: "flush_discard",
+                        telemetryUtteranceID: discardedTelemetryUID
+                    )
+                }
                 logDiscardedUtterance(decision, reason: "flush_turn")
                 try await sendJSON(["type": "input_audio_buffer.clear"])
                 resetIdleDormancyTimer()
@@ -1555,7 +1574,6 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                 notifySpeechStopped(
                     endpointLatencyMs: decision.endpointLatencyMs,
                     metrics: decision.utteranceMetrics,
-                    smartTurnShadowTelemetry: decision.smartTurnShadowTelemetry,
                     stoppedPartial: preCommitSnapshot.stoppedLatestPartial,
                     telemetryUtteranceID: committedTelemetryUID
                 )
@@ -1565,7 +1583,15 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                     telemetryUtteranceID: committedTelemetryUID
                 ))
             } else if decision.shouldClearBuffer {
+                let discardedTelemetryUID = activeTelemetryUtteranceID
                 activeTelemetryUtteranceID = nil
+                if let shadowTelemetry = decision.smartTurnShadowTelemetry {
+                    logSmartTurnShadowTelemetry(
+                        shadowTelemetry,
+                        outcome: "flush_discard",
+                        telemetryUtteranceID: discardedTelemetryUID
+                    )
+                }
                 logDiscardedUtterance(decision, reason: "flush_turn")
                 pendingActions.append(.clear)
             }
@@ -1976,11 +2002,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         }
         let startedTelemetryUID = activeTelemetryUtteranceID
         if let probe = decision.smartTurnProbe {
-            logSmartTurnProbe(
-                probe,
-                shadowTelemetry: decision.smartTurnShadowTelemetry,
-                telemetryUtteranceID: startedTelemetryUID
-            )
+            logSmartTurnProbe(probe, telemetryUtteranceID: startedTelemetryUID)
         }
         if let shadowTelemetry = decision.smartTurnShadowTelemetry {
             logSmartTurnShadowTelemetry(
@@ -2002,20 +2024,18 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         }
         if decision.shouldCommit {
             let preCommitSnapshot = activeShadow.makePreCommitSnapshotAndReset()
-            let committedTelemetryUID = activeTelemetryUtteranceID
             activeTelemetryUtteranceID = nil
             notifySpeechStopped(
                 endpointLatencyMs: decision.endpointLatencyMs,
                 metrics: decision.utteranceMetrics,
                 smartTurnProbe: decision.smartTurnProbe,
-                smartTurnShadowTelemetry: decision.smartTurnShadowTelemetry,
                 stoppedPartial: preCommitSnapshot.stoppedLatestPartial,
-                telemetryUtteranceID: committedTelemetryUID
+                telemetryUtteranceID: startedTelemetryUID
             )
             pendingActions.append(.commit(
                 metrics: decision.utteranceMetrics,
                 shadowSnapshot: preCommitSnapshot,
-                telemetryUtteranceID: committedTelemetryUID
+                telemetryUtteranceID: startedTelemetryUID
             ))
         } else if decision.shouldClearBuffer {
             // Silently clear discarded short noise or far-field utterances without emitting
@@ -2222,6 +2242,10 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                 await sendAudioAppend(chunk)
             case .commit(let queuedMetrics, let queuedSnapshot, let queuedTelemetryUID):
                 let now = nowProvider()
+                let resolvedCommitUID = queuedTelemetryUID ?? activeTelemetryUtteranceID
+                if queuedTelemetryUID == nil {
+                    activeTelemetryUtteranceID = nil
+                }
                 var metricsToSend = queuedMetrics
                 var snapshotToSend = queuedSnapshot
                 var stopLatencyToEmit: Double? = nil
@@ -2230,21 +2254,24 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                     metricsToSend = vad.currentUtteranceMetrics
                     activeShadow.checkPartialStability(now: now, trailingSilenceMs: vad.trailingSilenceMs)
                     snapshotToSend = activeShadow.makePreCommitSnapshotAndReset()
+                    if let shadowTelemetry = vad.takeShadowTelemetry(didResume: false) {
+                        logSmartTurnShadowTelemetry(
+                            shadowTelemetry,
+                            outcome: "manual_commit",
+                            telemetryUtteranceID: resolvedCommitUID
+                        )
+                    }
                     vad.reset()
                 } else if snapshotToSend == nil {
                     activeShadow.checkPartialStability(now: now, trailingSilenceMs: activeShadow.wallSilenceMs(at: now))
                     snapshotToSend = activeShadow.makePreCommitSnapshotAndReset()
                 }
-                let resolvedCommitUID = queuedTelemetryUID ?? activeTelemetryUtteranceID
                 do {
                     try await sendCommit(
                         metrics: metricsToSend,
                         preCommitSnapshot: snapshotToSend,
                         telemetryUtteranceID: resolvedCommitUID
                     )
-                    if queuedTelemetryUID == nil {
-                        activeTelemetryUtteranceID = nil
-                    }
                     if let measuredMs = stopLatencyToEmit {
                         notifySpeechStopped(
                             endpointLatencyMs: measuredMs,
@@ -2284,12 +2311,13 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                 activeTelemetryUtteranceID = telemetry.allocateVoiceUtteranceID()
             }
             let currentTelemetryUID = activeTelemetryUtteranceID
+            // Freeze and release activeTelemetryUtteranceID BEFORE any `await` suspension point
+            // so a reentrant next utterance starting mid-send never collides with or gets wiped by this turn.
+            if decision.shouldCommit || decision.shouldClearBuffer || decision.didEndSpeech {
+                activeTelemetryUtteranceID = nil
+            }
             if let probe = decision.smartTurnProbe {
-                logSmartTurnProbe(
-                    probe,
-                    shadowTelemetry: decision.smartTurnShadowTelemetry,
-                    telemetryUtteranceID: currentTelemetryUID
-                )
+                logSmartTurnProbe(probe, telemetryUtteranceID: currentTelemetryUID)
             }
             if let shadowTelemetry = decision.smartTurnShadowTelemetry {
                 logSmartTurnShadowTelemetry(
@@ -2310,23 +2338,20 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                 await sendAudioAppend(chunk)
             }
             if decision.shouldCommit {
-                let committedTelemetryUID = activeTelemetryUtteranceID
-                activeTelemetryUtteranceID = nil
                 do {
                     let utteranceID = try await sendCommit(
                         metrics: decision.utteranceMetrics,
                         preCommitSnapshot: preCommitSnapshot,
                         preferredItemID: shadowItemID,
-                        telemetryUtteranceID: committedTelemetryUID
+                        telemetryUtteranceID: currentTelemetryUID
                     )
                     notifySpeechStopped(
                         endpointLatencyMs: decision.endpointLatencyMs,
                         metrics: decision.utteranceMetrics,
                         smartTurnProbe: decision.smartTurnProbe,
-                        smartTurnShadowTelemetry: decision.smartTurnShadowTelemetry,
                         utteranceID: utteranceID,
                         stoppedPartial: preCommitSnapshot?.stoppedLatestPartial,
-                        telemetryUtteranceID: committedTelemetryUID
+                        telemetryUtteranceID: currentTelemetryUID
                     )
                 } catch {
                     // Commit failed to transmit; FIFO slot rolled back and no orphan `.speechStopped` emitted.
@@ -2336,7 +2361,6 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                 // Short noise (< minSpeechMs) or far-field speech (< minUtterancePeakRMS):
                 // clear server buffer silently without emitting `.speechStopped`, because no
                 // `.completed` will arrive and emitting `.speechStopped` would stall HUD status.
-                activeTelemetryUtteranceID = nil
                 logDiscardedUtterance(decision, reason: "ready")
                 try? await sendJSON(["type": "input_audio_buffer.clear"])
                 resetIdleDormancyTimer()
@@ -2460,12 +2484,11 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         let baseSnapshot = preCommitSnapshot ?? PartialASRShadowSnapshot()
         let snapshot = baseSnapshot.withCommitTimestamp(commitAt)
         let utteranceID = allocateUtteranceID(preferredServerItemID: preferredItemID)
-        let resolvedTelemetryUID = telemetryUtteranceID ?? activeTelemetryUtteranceID
         enqueuePendingCommitEntry(
             token: token,
             context: CommittedTurnContext(
                 utteranceID: utteranceID,
-                telemetryUtteranceID: resolvedTelemetryUID,
+                telemetryUtteranceID: telemetryUtteranceID,
                 metrics: metrics,
                 shadowSnapshot: snapshot
             )
@@ -2486,29 +2509,26 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         endpointLatencyMs: Double?,
         metrics: SpeechUtteranceMetrics?,
         smartTurnProbe: HybridVoiceActivityDetector.SmartTurnProbeResult? = nil,
-        smartTurnShadowTelemetry: HybridVoiceActivityDetector.SmartTurnShadowTelemetry? = nil,
         utteranceID: String? = nil,
         stoppedPartial: String? = nil,
         telemetryUtteranceID: String? = nil
     ) {
-        let resolvedTelemetryUID = telemetryUtteranceID ?? activeTelemetryUtteranceID
         lastEndpointLatencyMs.store(endpointLatencyMs)
         if let utteranceID, !utteranceID.isEmpty {
             lastSpeechStoppedItemIDBox.store(utteranceID)
         }
-        lastSpeechStoppedPartials.store(utteranceID: resolvedTelemetryUID, text: stoppedPartial ?? "")
+        lastSpeechStoppedPartials.store(utteranceID: telemetryUtteranceID, text: stoppedPartial ?? "")
         if let metrics {
             logUtteranceMetrics(
                 metrics,
                 endpointLatencyMs: endpointLatencyMs,
                 smartTurnProbe: smartTurnProbe,
-                smartTurnShadowTelemetry: smartTurnShadowTelemetry,
-                telemetryUtteranceID: resolvedTelemetryUID
+                telemetryUtteranceID: telemetryUtteranceID
             )
         }
         emitEvent(
             .speechStopped(endpointLatencyMs: endpointLatencyMs, metrics: metrics),
-            telemetryUtteranceID: resolvedTelemetryUID
+            telemetryUtteranceID: telemetryUtteranceID
         )
     }
 
@@ -2551,7 +2571,6 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         _ metrics: SpeechUtteranceMetrics,
         endpointLatencyMs: Double?,
         smartTurnProbe: HybridVoiceActivityDetector.SmartTurnProbeResult?,
-        smartTurnShadowTelemetry: HybridVoiceActivityDetector.SmartTurnShadowTelemetry? = nil,
         telemetryUtteranceID: String? = nil
     ) {
         var fields: [String: Any] = [
@@ -2562,7 +2581,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
             "frame_count": metrics.frameCount,
             "early_stepped_commit": smartTurnProbe?.earlySteppedCommit ?? false
         ]
-        if let uid = telemetryUtteranceID ?? activeTelemetryUtteranceID, !uid.isEmpty {
+        if let uid = telemetryUtteranceID, !uid.isEmpty {
             fields["utterance_id"] = uid
         }
         if let endpointLatencyMs {
@@ -2573,15 +2592,6 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         }
         if let probability = smartTurnProbe?.probability {
             fields["smart_turn_prob"] = (probability * 10000.0).rounded() / 10000.0
-        }
-        if let shadow = smartTurnShadowTelemetry {
-            if let p240 = shadow.shadow240msProb {
-                fields["shadow_240ms_prob"] = (p240 * 10000.0).rounded() / 10000.0
-            }
-            if let p320 = shadow.shadow320msProb {
-                fields["shadow_320ms_prob"] = (p320 * 10000.0).rounded() / 10000.0
-            }
-            fields["did_resume_after_shadow"] = shadow.didResumeAfterShadow
         }
         telemetry.logEvent("vad.utterance_metrics", fields: fields)
     }
@@ -2659,7 +2669,6 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
 
     private func logSmartTurnProbe(
         _ probe: HybridVoiceActivityDetector.SmartTurnProbeResult,
-        shadowTelemetry: HybridVoiceActivityDetector.SmartTurnShadowTelemetry? = nil,
         telemetryUtteranceID: String? = nil
     ) {
         var fields: [String: Any] = [
@@ -2668,22 +2677,13 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
             "decision": probe.decision,
             "early_stepped_commit": probe.earlySteppedCommit
         ]
-        if let uid = telemetryUtteranceID ?? activeTelemetryUtteranceID, !uid.isEmpty {
+        if let uid = telemetryUtteranceID, !uid.isEmpty {
             fields["utterance_id"] = uid
         }
         if let probability = probe.probability {
             let roundedProb = (probability * 10000.0).rounded() / 10000.0
             fields["prob"] = roundedProb
             fields["smart_turn_prob"] = roundedProb
-        }
-        if let shadow = shadowTelemetry {
-            if let p240 = shadow.shadow240msProb {
-                fields["shadow_240ms_prob"] = (p240 * 10000.0).rounded() / 10000.0
-            }
-            if let p320 = shadow.shadow320msProb {
-                fields["shadow_320ms_prob"] = (p320 * 10000.0).rounded() / 10000.0
-            }
-            fields["did_resume_after_shadow"] = shadow.didResumeAfterShadow
         }
         telemetry.logEvent("smart_turn.probe", fields: fields)
     }
@@ -2697,14 +2697,26 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
             "did_resume_after_shadow": shadow.didResumeAfterShadow,
             "outcome": outcome
         ]
-        if let uid = telemetryUtteranceID ?? activeTelemetryUtteranceID, !uid.isEmpty {
+        if let uid = telemetryUtteranceID, !uid.isEmpty {
             fields["utterance_id"] = uid
         }
         if let p240 = shadow.shadow240msProb {
             fields["shadow_240ms_prob"] = (p240 * 10000.0).rounded() / 10000.0
         }
+        if let actual240 = shadow.shadow240ActualMs {
+            fields["shadow_240_actual_ms"] = (actual240 * 10.0).rounded() / 10.0
+        }
+        if let infer240 = shadow.shadow240InferMs {
+            fields["shadow_240_infer_ms"] = (infer240 * 100.0).rounded() / 100.0
+        }
         if let p320 = shadow.shadow320msProb {
             fields["shadow_320ms_prob"] = (p320 * 10000.0).rounded() / 10000.0
+        }
+        if let actual320 = shadow.shadow320ActualMs {
+            fields["shadow_320_actual_ms"] = (actual320 * 10.0).rounded() / 10.0
+        }
+        if let infer320 = shadow.shadow320InferMs {
+            fields["shadow_320_infer_ms"] = (infer320 * 100.0).rounded() / 100.0
         }
         telemetry.logEvent("smart_turn.shadow", fields: fields)
     }

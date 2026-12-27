@@ -478,9 +478,8 @@ public struct EnvConfig: Sendable {
     public static let defaultSmartTurnProbeSilenceMs: Int = 480
     public static let defaultSmartTurnRecheckIntervalMs: Int = 80
     public static let defaultSmartTurnEarlyMinSilenceMs: Int = 380
-    public static let defaultSmartTurnEarlyMidSilenceMs: Int = 440
     public static let defaultSmartTurnEarlyThreshold: Double = 0.91
-    public static let defaultSmartTurnShadowProbesEnabled: Bool = true
+    public static let defaultSmartTurnShadowProbesEnabled: Bool = false
 
     /// Explicit environment override for `SKYDIVE_SMART_TURN_PROBE_SILENCE_MS`, or `nil` when unset/invalid.
     public var smartTurnProbeSilenceMsOverride: Int? {
@@ -541,29 +540,6 @@ public struct EnvConfig: Sendable {
         smartTurnEarlyMinSilenceMsOverride ?? Self.defaultSmartTurnEarlyMinSilenceMs
     }
 
-    /// Explicit environment override for `SKYDIVE_SMART_TURN_EARLY_MID_SILENCE_MS`, or `nil` when unset/invalid.
-    /// Accepts `"0"`, `"off"`, `"false"`, `"none"`, or `"disabled"` to disable the intermediate stepped probe.
-    public var smartTurnEarlyMidSilenceMsOverride: Int? {
-        guard let raw = self["SKYDIVE_SMART_TURN_EARLY_MID_SILENCE_MS"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines),
-              !raw.isEmpty else {
-            return nil
-        }
-        switch raw.lowercased() {
-        case "0", "off", "false", "none", "disabled":
-            return 0
-        default:
-            guard let parsed = Int(raw), parsed >= 0 else { return nil }
-            return parsed
-        }
-    }
-
-    /// Intermediate trailing silence duration (ms) for the midpoint stepped Smart-Turn transition
-    /// (`SKYDIVE_SMART_TURN_EARLY_MID_SILENCE_MS`, default `440`; `0` / `off` disables the intermediate step).
-    public var smartTurnEarlyMidSilenceMs: Int {
-        smartTurnEarlyMidSilenceMsOverride ?? Self.defaultSmartTurnEarlyMidSilenceMs
-    }
-
     /// Explicit environment override for `SKYDIVE_SMART_TURN_EARLY_THRESHOLD`, or `nil` when unset/invalid.
     public var smartTurnEarlyThresholdOverride: Double? {
         guard let raw = self["SKYDIVE_SMART_TURN_EARLY_THRESHOLD"]?
@@ -582,7 +558,7 @@ public struct EnvConfig: Sendable {
         smartTurnEarlyThresholdOverride ?? Self.defaultSmartTurnEarlyThreshold
     }
 
-    /// Explicit environment override for passive `240ms`/`320ms` Smart-Turn shadow probes
+    /// Explicit environment override for opt-in passive `240ms`/`320ms` Smart-Turn shadow probes
     /// (`SKYDIVE_SMART_TURN_SHADOW_PROBES`), or `nil` when unset/invalid.
     public var smartTurnShadowProbesEnabledOverride: Bool? {
         guard let raw = self["SKYDIVE_SMART_TURN_SHADOW_PROBES"]?
@@ -602,7 +578,7 @@ public struct EnvConfig: Sendable {
     }
 
     /// Enables observation-only passive Smart-Turn shadow telemetry probes at `240ms` and `320ms`
-    /// (`SKYDIVE_SMART_TURN_SHADOW_PROBES`, default `true`). Never triggers early commits below `380ms`.
+    /// (`SKYDIVE_SMART_TURN_SHADOW_PROBES`, default `false` opt-in). Never triggers early commits below `380ms`.
     public var smartTurnShadowProbesEnabled: Bool {
         smartTurnShadowProbesEnabledOverride ?? Self.defaultSmartTurnShadowProbesEnabled
     }
