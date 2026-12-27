@@ -400,8 +400,8 @@ final class Issue64CanvasContinuationAndClearTests: XCTestCase {
         XCTAssertTrue(header.contains("270,80,790,530"), "Continuation header must include exact (x1,y1,x2,y2) picture bounds: \(header)")
         XCTAssertTrue(header.contains("520x450"), "Continuation header must include canvas dimensions: \(header)")
         XCTAssertTrue(
-            header.contains("Active canvases (hidden from screenshot; draw inside bounds):"),
-            "Tier-2 header must surface active hidden floating canvases: \(header)"
+            header.contains("Active canvases (visible in screenshot; draw inside bounds):"),
+            "Tier-2 header must identify visible floating canvases and their bounds: \(header)"
         )
         XCTAssertTrue(
             header.contains("For vector shapes, platter and label, explicitly specify canvas <id> (e.g. circle 300,250,40 yellow canvas a). Ink uses spatial targeting."),

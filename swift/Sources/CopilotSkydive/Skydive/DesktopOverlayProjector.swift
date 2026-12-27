@@ -180,7 +180,8 @@ extension DesktopSession {
         return dismissed
     }
 
-    internal nonisolated func handleDrawingCommand(_ command: SkydiveAppEvent.Command) throws -> String {
+    internal func handleDrawingCommand(_ command: SkydiveAppEvent.Command) throws -> String {
+        try Task.checkCancellation()
         let target: DesktopDrawingOverlay.Target = {
             if let cid = command.placement?.canvasID, !cid.isEmpty {
                 return .canvas(cid.lowercased())
@@ -188,22 +189,15 @@ extension DesktopSession {
             return .desktop
         }()
         let summary = try drawingOverlay.apply(command: command, target: target)
-        let clearedDesktopInk = (command.kind == .annotationsClear && target == .desktop)
-        if clearedDesktopInk {
+        if command.kind == .annotationsClear && target == .desktop {
             inkLayer.reset()
-            Task { @MainActor [weak self] in
-                self?.state.requestNarrationInterrupt(.clearCommand)
-            }
+            state.requestNarrationInterrupt(.clearCommand)
+            resolvedInkTextContrastByID.removeAll()
+            inkTextAttachedPIDByID.removeAll()
+            replyState.activeStreamingInkText = nil
+            replyState.dismissedStreamingText1 = false
         }
-        Task { @MainActor [weak self] in
-            if clearedDesktopInk {
-                self?.resolvedInkTextContrastByID.removeAll()
-                self?.inkTextAttachedPIDByID.removeAll()
-                self?.replyState.activeStreamingInkText = nil
-                self?.replyState.dismissedStreamingText1 = false
-            }
-            self?.syncDrawingOverlayToAppState()
-        }
+        syncDrawingOverlayToAppState()
         return summary
     }
 
@@ -332,7 +326,8 @@ extension DesktopSession {
         }
     }
 
-    internal nonisolated func handleCanvasCommand(_ command: SkydiveAppEvent.Command) throws -> String {
+    internal func handleCanvasCommand(_ command: SkydiveAppEvent.Command) throws -> String {
+        try Task.checkCancellation()
         let activeCanvasesBefore = canvasWindows.listCanvases()
         let effectiveDisplayID = currentEffectiveDisplayID()
         let summary = try canvasWindows.handle(command: command, activeDisplayID: effectiveDisplayID)
@@ -366,16 +361,16 @@ extension DesktopSession {
             }
         }
 
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            self.cleanupClearedCanvasTextCaches(removedTextIDs)
-            self.syncCanvasWindowsToAppState()
-            self.syncDrawingOverlayToAppState()
+        cleanupClearedCanvasTextCaches(removedTextIDs)
+        state.withOverlayUpdates {
+            syncCanvasWindowsToAppState()
+            syncDrawingOverlayToAppState()
         }
         return summary
     }
 
-    internal nonisolated func handleInkCommand(_ ink: SkydiveAppEvent.Ink) throws -> String {
+    internal func handleInkCommand(_ ink: SkydiveAppEvent.Ink) throws -> String {
+        try Task.checkCancellation()
         let activeDisplayID = inkLayer.currentActiveDisplayID()
         let activeCanvases = canvasWindows.listCanvases(forDisplay: activeDisplayID)
         let focusedCanvas = canvasWindows.activeCanvas(forDisplay: activeDisplayID) ?? activeCanvases.last
@@ -395,33 +390,15 @@ extension DesktopSession {
             }
             : nil
         let streamingID = consumeFinalizingStreamingInkTextID()
-        let summary: String
-        do {
-            if ink.tool == .text1, let streamingID {
-                summary = try inkLayer.finalizeStreamingText1(
-                    id: streamingID,
-                    command: ink,
-                    canvasFrames: canvasFrames,
-                    targetCanvasID: targetCanvasID
-                )
-            } else {
-                summary = try inkLayer.execute(
-                    ink,
-                    canvasFrames: canvasFrames,
-                    targetCanvasID: targetCanvasID,
-                    resolvePasteCanvasID: resolvePasteCanvasID
-                )
-            }
-        } catch {
-            Task { @MainActor [weak self] in
-                self?.syncInkLayerToAppState()
-            }
-            throw error
+        defer { syncInkLayerToAppState() }
+        if ink.tool == .text1, let streamingID {
+            return try inkLayer.finalizeStreamingText1(
+                id: streamingID, command: ink, canvasFrames: canvasFrames, targetCanvasID: targetCanvasID
+            )
         }
-        Task { @MainActor [weak self] in
-            self?.syncInkLayerToAppState()
-        }
-        return summary
+        return try inkLayer.execute(
+            ink, canvasFrames: canvasFrames, targetCanvasID: targetCanvasID, resolvePasteCanvasID: resolvePasteCanvasID
+        )
     }
 
     @discardableResult
@@ -755,16 +732,22 @@ extension DesktopSession {
         let drawing = buildDesiredDrawingOverlayProjection()
         let ink = buildDesiredInkProjection()
 
-        state.inkBackgroundOn = ink.backgroundOn
-        state.inkBackgroundColor = ink.backgroundColor
-        state.inkBackgroundCanvasID = ink.backgroundCanvasID
+        state.withOverlayUpdates {
+            state.inkBackgroundOn = ink.backgroundOn
+            state.inkBackgroundColor = ink.backgroundColor
+            state.inkBackgroundCanvasID = ink.backgroundCanvasID
 
-        state.reconcileShapes(drawing.shapes + ink.strokes)
-        state.reconcileFloatingLabels(drawing.labels + ink.labels)
-        state.reconcileGlassPlatters(drawing.platters)
+            state.reconcileShapes(drawing.shapes + ink.strokes)
+            state.reconcileFloatingLabels(drawing.labels + ink.labels)
+            state.reconcileGlassPlatters(drawing.platters)
+        }
     }
 
     internal func syncCanvasWindowsToAppState() {
+        state.withOverlayUpdates { projectCanvasWindows() }
+    }
+
+    private func projectCanvasWindows() {
         let space = commandExecutor.coordinateSpace
         let scaleX = CGFloat(space.scaleX)
         let scaleY = CGFloat(space.scaleY)

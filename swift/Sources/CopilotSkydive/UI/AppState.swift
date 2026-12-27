@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import CoreGraphics
 import Foundation
 import SwiftUI
@@ -132,17 +133,52 @@ public final class AppState: ObservableObject {
     // Desktop Canvas overlays & window-attachment lifecycle (`windowAtAttachment`)
     @Published public var highlights: [ScreenHighlight] = []
     @Published public var clickRipples: [ClickRipple] = []
-    @Published public var drawnShapes: [DrawnShape] = []
-    @Published public var floatingLabels: [FloatingLabel] = []
-    @Published public var glassPlatters: [GlassPlatter] = []
-    @Published public var floatingCanvases: [FloatingCanvasWindow] = []
+    @Published public var drawnShapes: [DrawnShape] = [] {
+        didSet { overlayChanged(.ink) }
+    }
+    @Published public var floatingLabels: [FloatingLabel] = [] {
+        didSet { overlayChanged(.ink) }
+    }
+    @Published public var glassPlatters: [GlassPlatter] = [] {
+        didSet { overlayChanged(.platters) }
+    }
+    @Published public var floatingCanvases: [FloatingCanvasWindow] = [] {
+        didSet { overlayChanged(.canvases) }
+    }
     public var inkBackgroundOn: Bool = false
     public var inkBackgroundColor: DrawnShapeColor? = nil
     /// Target floating canvas ID when `ink bg on [COLOR]` was invoked while a canvas is active (`nil` = desktop overlay);
     /// tracks per-label `ink text1` pill state (never renders a fullscreen or full-canvas blackout backdrop).
     public var inkBackgroundCanvasID: String? = nil
     /// PID of the currently active external macOS application (drives `windowAtAttachment` auto-hide/restore).
-    @Published public var activeExternalAppPID: pid_t? = nil
+    @Published public var activeExternalAppPID: pid_t? = nil {
+        didSet {
+            if oldValue != activeExternalAppPID { overlayChanged(.activeApp) }
+        }
+    }
+
+    // @Published emits before assignment. Window registration must see committed values
+    // synchronously, but never a projector's temporary clear-before-refill state.
+    enum OverlayChange { case ink, platters, canvases, activeApp }
+    let overlayDidChange = PassthroughSubject<Set<OverlayChange>, Never>()
+    private var deferredOverlayChanges: Set<OverlayChange>?
+
+    private func overlayChanged(_ change: OverlayChange) {
+        if deferredOverlayChanges != nil {
+            deferredOverlayChanges?.insert(change)
+        } else {
+            overlayDidChange.send([change])
+        }
+    }
+
+    func withOverlayUpdates(_ update: () -> Void) {
+        guard deferredOverlayChanges == nil else { return update() }
+        deferredOverlayChanges = []
+        update()
+        let changes = deferredOverlayChanges ?? []
+        deferredOverlayChanges = nil
+        if !changes.isEmpty { overlayDidChange.send(changes) }
+    }
 
     private var shapeExpiryTasks: [UUID: Task<Void, Never>] = [:]
     private var shapeStaggerScheduler = ShapeStaggerScheduler()

@@ -595,12 +595,9 @@ public final class DisplayThumbnailSource: @unchecked Sendable {
             guard let scDisplay = content.displays.first(where: { $0.displayID == displayID }) else {
                 return nil
             }
-            let myPID = ProcessInfo.processInfo.processIdentifier
-            let excludedApps = content.applications.filter { $0.processID == myPID }
-            let filter = SCContentFilter(
-                display: scDisplay,
-                excludingApplications: excludedApps,
-                exceptingWindows: []
+            let filter = try content.captureFilter(
+                for: scDisplay,
+                allowedWindowIDs: CaptureVisibleOverlayWindowRegistry.shared.snapshot.windowIDs
             )
             let cfg = SCStreamConfiguration()
             let logicalW = max(1, scDisplay.width)

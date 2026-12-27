@@ -508,7 +508,7 @@ final class AuroraClickEffectTests: XCTestCase {
     // MARK: - 5. Non-Input Overlay Contract Preserved With Active Aurora Ripples
 
     @MainActor
-    func testInkOverlayPanelRemainsClickThroughWithActiveAuroraRipples() throws {
+    func testEffectsPanelRemainsClickThroughWithActiveAuroraRipples() throws {
         _ = NSApplication.shared
         let (state, _, cleanup) = try makeIsolatedState()
         defer { cleanup() }
@@ -521,10 +521,103 @@ final class AuroraClickEffectTests: XCTestCase {
             style: .aurora
         )
 
-        let panel = controller.inkOverlayPanelForTesting
+        let panel = controller.effectsOverlayPanelForTesting
         XCTAssertTrue(panel.ignoresMouseEvents)
         XCTAssertTrue(panel.styleMask.contains(.nonactivatingPanel))
         XCTAssertFalse(panel.canBecomeKey)
         XCTAssertFalse(panel.canBecomeMain)
+    }
+
+    @MainActor
+    func testCaptureIncludesOnlyVisibleBoardsPlattersAndDesktopInkEvenDuringRipples() throws {
+        try XCTSkipUnless(EnvConfig.shared.overlayCapturable, "Overlay capture is disabled")
+        _ = NSApplication.shared
+        let (state, _, cleanup) = try makeIsolatedState()
+        defer { cleanup() }
+        let registry = CaptureVisibleOverlayWindowRegistry.shared
+        let baseline = registry.snapshot.windowIDs
+        func checkWindows(_ ids: Set<CGWindowID>, line: UInt = #line) {
+            XCTAssertEqual(registry.snapshot.windowIDs, baseline.union(ids), line: line)
+        }
+        let controller = DesktopCanvasPanelController(state: state)
+        defer { controller.hide() }
+
+        state.activeExternalAppPID = 123
+        controller.show()
+        state.triggerClickRipple(at: CGPoint(x: 100, y: 120), style: .aurora)
+        state.addHighlight(screenRect: CGRect(x: 100, y: 100, width: 80, height: 50), caption: "hint")
+        checkWindows([])
+        let rect = CGRect(x: 150, y: 150, width: 200, height: 120)
+        state.upsertGlassPlatter(id: "backing", screenRect: rect, attachedAppPID: 123)
+        let platter = try XCTUnwrap(controller.glassPlatterPanelForTesting(id: "backing"))
+        let platterID = try XCTUnwrap(CGWindowID(exactly: platter.windowNumber))
+        checkWindows([platterID])
+        state.openFloatingCanvas(id: "board")
+        state.upsertFloatingLabel(id: "title", text: "Board only", canvasID: "board")
+        state.upsertFloatingLabel(id: "ink_text_1", text: "Preview", isStreaming: true)
+
+        let board = try XCTUnwrap(controller.floatingCanvasPanelForTesting(id: "board"))
+        let boardID = try XCTUnwrap(CGWindowID(exactly: board.windowNumber))
+        let inkID = try XCTUnwrap(CGWindowID(exactly: controller.inkOverlayPanelForTesting.windowNumber))
+        XCTAssertNotEqual(controller.effectsOverlayPanelForTesting.windowNumber, Int(inkID))
+        checkWindows([boardID, platterID])
+        state.upsertFloatingLabel(id: "ink_text_1", text: "Answer", attachedAppPID: 123, isStreaming: false)
+        checkWindows([boardID, platterID, inkID])
+        state.activeExternalAppPID = 456
+        checkWindows([boardID])
+        state.activeExternalAppPID = 123
+        let restored = try XCTUnwrap(controller.glassPlatterPanelForTesting(id: "backing"))
+        let restoredID = try XCTUnwrap(CGWindowID(exactly: restored.windowNumber))
+        checkWindows([boardID, restoredID, inkID])
+        restored.sharingType = .none
+        state.clearFloatingLabels()
+        checkWindows([boardID])
+
+        state.closeFloatingCanvas(id: "board")
+        checkWindows([])
+        state.clearGlassPlatters()
+        state.addShape(DrawnShape(kind: .circle, center: CGPoint(x: 100, y: 120), radius: 24))
+        checkWindows([inkID])
+        controller.hide()
+        checkWindows([])
+        controller.show()
+        checkWindows([inkID])
+        state.clearShapesOnly()
+        checkWindows([])
+    }
+
+    @MainActor
+    func testReprojectingDrawingsKeepsPlatterAndCaptureSnapshotStable() throws {
+        try XCTSkipUnless(EnvConfig.shared.overlayCapturable, "Overlay capture is disabled")
+        _ = NSApplication.shared
+        let (state, _, cleanup) = try makeIsolatedState()
+        defer { cleanup() }
+        let session = DesktopSession(
+            state: state, realtime: ClickEffectStubRealtimeTransport(),
+            telemetry: TelemetryLogger(enabledOverride: false), executorSettings: DesktopInput.Settings(postEvents: false)
+        )
+        let controller = DesktopCanvasPanelController(state: state)
+        controller.show()
+        defer { controller.hide() }
+        let registry = CaptureVisibleOverlayWindowRegistry.shared
+        let baseline = registry.snapshot.windowIDs
+        _ = try session.handleDrawingCommand(DesktopCommandSyntax.parseCommandLine("platter 120,120,360,230 tint black id backing"))
+        let platter = try XCTUnwrap(controller.glassPlatterPanelForTesting(id: "backing"))
+        let backing = try XCTUnwrap(CGWindowID(exactly: platter.windowNumber))
+        XCTAssertEqual(registry.snapshot.windowIDs, baseline.union([backing]))
+        _ = try session.handleDrawingCommand(DesktopCommandSyntax.parseCommandLine("label 160,160 white id answer : Answer"))
+        let snapshot = registry.snapshot
+        let ink = try XCTUnwrap(CGWindowID(exactly: controller.inkOverlayPanelForTesting.windowNumber))
+        XCTAssertEqual(snapshot.windowIDs, baseline.union([backing, ink]))
+        _ = try session.handleDrawingCommand(DesktopCommandSyntax.parseCommandLine("circle 420,400,50 cyan id mark"))
+        XCTAssertTrue(platter === controller.glassPlatterPanelForTesting(id: "backing"))
+        XCTAssertTrue(snapshot === registry.snapshot)
+        _ = try session.handleDrawingCommand(DesktopCommandSyntax.parseCommandLine("clear"))
+        XCTAssertEqual(registry.snapshot.windowIDs, baseline)
+        _ = try session.handleCanvasCommand(DesktopCommandSyntax.parseCommandLine("canvas open id board 100,100,460,350"))
+        let board = try XCTUnwrap(controller.floatingCanvasPanelForTesting(id: "board"))
+        XCTAssertEqual(registry.snapshot.windowIDs, baseline.union([CGWindowID(board.windowNumber)]))
+        _ = try session.handleInkCommand(XCTUnwrap(DesktopCommandSyntax.parseCommandLine("ink pen green 5 500,300 620,340").ink))
+        XCTAssertEqual(registry.snapshot.windowIDs, baseline.union([CGWindowID(board.windowNumber), ink]))
     }
 }

@@ -410,6 +410,18 @@ final class Protocol32AndSystemPromptTests: XCTestCase {
         XCTAssertTrue(fastPrompt.contains("preset=`fast` (instant jump"))
     }
 
+    func testTier1TreatsVisibleDrawingsAsFeedbackRatherThanClickTargets() {
+        for format in [SkydiveSystemPrompt.CommandFormat.reply, .appAction] {
+            let prompt = SkydiveSystemPrompt.buildSessionPrompt(config: .init(commandFormat: format))
+            XCTAssertTrue(prompt.contains("Floating canvases and committed desktop drawings (including answers) are visible in screenshots"))
+            XCTAssertTrue(prompt.contains("avoid duplicates"))
+            XCTAssertTrue(prompt.contains("Never click your own decorations or labels"))
+            XCTAssertTrue(prompt.contains("Never click your Canvas title bar, close (×) button, or trash (clear) button"))
+            XCTAssertTrue(prompt.contains("Use `canvas close`, `canvas clear`, or `canvas move` instead"))
+            XCTAssertFalse(prompt.localizedCaseInsensitiveContains("Canvas is invisible in screenshots"))
+        }
+    }
+
     func testTier1SessionPromptIncludesAppAgnosticPinyinContactSearchFallback() {
         let expectedRule = #"When searching for a person or contact by a Chinese/non-Latin name returns no results, retry with romanized Pinyin (e.g., "Given Family" or "Family Given")."#
         let disallowedAppNames = ["Teams", "Slack", "Outlook", "WeChat", "Messages", "WhatsApp"]

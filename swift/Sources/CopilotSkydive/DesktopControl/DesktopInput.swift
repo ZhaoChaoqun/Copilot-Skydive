@@ -267,9 +267,10 @@ public final class CommandExecutor: @unchecked Sendable {
         public var onCursorClicked: (@Sendable (CGPoint) -> Void)?
         public var onCursorAngleChanged: (@Sendable (Double) -> Void)?
         public var onLeftClickDismissAnnotation: (@Sendable (CGPoint) -> Bool)?
-        public var onDrawingCommand: (@Sendable (SkydiveAppEvent.Command) throws -> String)?
-        public var onCanvasCommand: (@Sendable (SkydiveAppEvent.Command) throws -> String)?
-        public var onInkCommand: (@Sendable (SkydiveAppEvent.Ink) throws -> String)?
+        // Visual commands must publish their windows before an immediate continuation capture.
+        public var onDrawingCommand: (@MainActor @Sendable (SkydiveAppEvent.Command) throws -> String)?
+        public var onCanvasCommand: (@MainActor @Sendable (SkydiveAppEvent.Command) throws -> String)?
+        public var onInkCommand: (@MainActor @Sendable (SkydiveAppEvent.Ink) throws -> String)?
         public var onInspect: (@Sendable () async throws -> String)?
         public var onConfirm: (@Sendable (Double, CGPoint) async throws -> String)?
         public var onConfirmCancel: (@Sendable () async throws -> String)?
@@ -401,16 +402,16 @@ public final class CommandExecutor: @unchecked Sendable {
 
         // MARK: Vector & Glass Annotations (10)
         case .box, .rect, .fill, .line, .circle, .arc, .polyline, .platter, .label, .annotationsClear:
-            let msg = try delegates.onDrawingCommand?(command) ?? "Applied \(command.kind.rawValue)."
+            let msg = try await delegates.onDrawingCommand?(command) ?? "Applied \(command.kind.rawValue)."
             return DesktopInput.CompletedCommand(command: command, summary: msg)
 
         // MARK: Canvas & Ink (3)
         case .canvas, .canvasList:
-            let msg = try delegates.onCanvasCommand?(command) ?? "Applied \(command.kind.rawValue)."
+            let msg = try await delegates.onCanvasCommand?(command) ?? "Applied \(command.kind.rawValue)."
             return DesktopInput.CompletedCommand(command: command, summary: msg)
         case .ink:
             guard let ink = command.ink else { throw DesktopControlError.unknownInkTool }
-            let msg = try delegates.onInkCommand?(ink) ?? "Applied ink \(ink.tool.rawValue)."
+            let msg = try await delegates.onInkCommand?(ink) ?? "Applied ink \(ink.tool.rawValue)."
             return DesktopInput.CompletedCommand(command: command, summary: msg)
 
         // MARK: Tasks (3)

@@ -175,18 +175,27 @@ public struct CapturedFrame: @unchecked Sendable {
     }
 }
 
+enum DisplayContentFilterCacheError: Error {
+    case unstableSnapshot
+}
+
 /// Reusable thread-safe cache for per-display `SCContentFilter` entries, automatically invalidated
-/// whenever `NSApplication.didChangeScreenParametersNotification` fires or the target display changes.
+/// on display changes or a change to the set of capture-visible overlays.
 /// Eliminates the 35–90 ms `SCShareableContent` full-desktop XPC scan on every screenshot.
 public final class DisplayContentFilterCache<Entry>: @unchecked Sendable {
     private let lock = NSLock()
     private let notificationCenter: NotificationCenter
     private var screenObserver: NSObjectProtocol?
-    private var cachedDisplayID: CGDirectDisplayID = 0
-    private var cachedEntry: Entry?
-    private var cachedExcludedSelf: Bool = false
+    private let overlays: CaptureVisibleOverlayWindowRegistry
+    private var cached: (displayID: CGDirectDisplayID, overlays: CaptureVisibleOverlayWindowRegistry.Snapshot, entry: Entry)?
+    private var invalidationEpoch: UInt64 = 0
 
-    public init(notificationCenter: NotificationCenter = .default) {
+    public convenience init(notificationCenter: NotificationCenter = .default) {
+        self.init(notificationCenter: notificationCenter, overlays: .shared)
+    }
+
+    init(notificationCenter: NotificationCenter = .default, overlays: CaptureVisibleOverlayWindowRegistry) {
+        self.overlays = overlays
         self.notificationCenter = notificationCenter
         self.screenObserver = notificationCenter.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification,
@@ -206,57 +215,80 @@ public final class DisplayContentFilterCache<Entry>: @unchecked Sendable {
     /// Returns the cached entry only when it matches `displayID` and excludes our own process.
     public func entry(for displayID: CGDirectDisplayID) -> Entry? {
         lock.withLock {
-            guard cachedDisplayID == displayID, cachedExcludedSelf, let entry = cachedEntry else {
-                return nil
-            }
-            return entry
+            guard let cached, cached.displayID == displayID, cached.overlays === overlays.snapshot else { return nil }
+            return cached.entry
         }
     }
 
     /// Stores `entry` for `displayID`, replacing any prior display's entry.
     public func store(_ entry: Entry, for displayID: CGDirectDisplayID, excludedSelf: Bool) {
         lock.withLock {
-            cachedDisplayID = displayID
-            cachedEntry = entry
-            cachedExcludedSelf = excludedSelf
+            cached = excludedSelf ? (displayID, overlays.snapshot, entry) : nil
         }
     }
 
     /// Clears the cached filter so the next capture rebuilds it via `SCShareableContent`.
     public func invalidate() {
         lock.withLock {
-            cachedDisplayID = 0
-            cachedEntry = nil
-            cachedExcludedSelf = false
+            invalidationEpoch &+= 1
+            cached = nil
         }
     }
 
     public var currentCachedDisplayID: CGDirectDisplayID? {
         lock.withLock {
-            cachedEntry != nil ? cachedDisplayID : nil
+            cached?.overlays === overlays.snapshot ? cached?.displayID : nil
         }
     }
 
-    /// Returns a cached entry for `displayID` when valid, or runs `build()` once and caches it.
+    /// Returns a cached entry for `displayID` when valid, or builds it against the current snapshot.
     public func getOrBuild(
         for displayID: CGDirectDisplayID,
         build: () async throws -> (entry: Entry, excludedSelf: Bool)
     ) async throws -> (entry: Entry, excludedSelf: Bool, fromCache: Bool) {
-        if let hit = entry(for: displayID) {
-            return (hit, true, true)
+        try await getOrBuild(for: displayID) { _ in try await build() }
+    }
+
+    func getOrBuild(
+        for displayID: CGDirectDisplayID,
+        build: (CaptureVisibleOverlayWindowRegistry.Snapshot) async throws -> (entry: Entry, excludedSelf: Bool)
+    ) async throws -> (entry: Entry, excludedSelf: Bool, fromCache: Bool) {
+        let maxAttempts = 5
+        for _ in 0..<maxAttempts {
+            try Task.checkCancellation()
+            let (snapshot, epoch, hit) = lock.withLock {
+                let snapshot = overlays.snapshot
+                let matches = cached?.displayID == displayID && cached?.overlays === snapshot
+                return (snapshot, invalidationEpoch, matches ? cached?.entry : nil)
+            }
+            if let hit { return (hit, true, true) }
+            let built = try await build(snapshot)
+            // The window set or display topology may have changed during the XPC scan.
+            let valid = lock.withLock {
+                guard epoch == invalidationEpoch, snapshot === overlays.snapshot else { return false }
+                cached = built.excludedSelf ? (displayID, snapshot, built.entry) : nil
+                return true
+            }
+            if valid { return (built.entry, built.excludedSelf, false) }
         }
-        let built = try await build()
-        store(built.entry, for: displayID, excludedSelf: built.excludedSelf)
-        return (built.entry, built.excludedSelf, false)
+        throw DisplayContentFilterCacheError.unstableSnapshot
     }
 }
 
+protocol DisplayCaptureStream: AnyObject {
+    func stopSampling() async
+}
+
+extension SCStream: DisplayCaptureStream {
+    func stopSampling() async { try? await stopCapture() }
+}
+
 /// High-performance native macOS screen capture powered by `ScreenCaptureKit`.
-/// Maintains a 15 fps persistent `SCStream` hot-frame cache (excluding our own app windows)
+/// Maintains a 15 fps persistent `SCStream` hot-frame cache (excluding our control windows)
 /// and caches `SCContentFilter` per display for near-zero-latency captures, with instant
 /// `SCScreenshotManager` fallback and on-demand 1600px high-detail inspection mode.
 public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
-    public static let shared = ScreenCaptureManager()
+    public static let shared = ScreenCaptureManager(overlays: .shared)
 
     public static let defaultMaxWidth: Int = 1280
     public static let highDetailMaxWidth: Int = 1600
@@ -547,11 +579,10 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
     }
 
     private struct CachedDisplayFilter: @unchecked Sendable {
-        let displayID: CGDirectDisplayID
         let filter: SCContentFilter
         let logicalWidth: Int
         let logicalHeight: Int
-        let excludedSelf: Bool
+        let overlays: CaptureVisibleOverlayWindowRegistry.Snapshot
     }
 
     private let maxSendWidth: Int = ScreenCaptureManager.defaultMaxWidth
@@ -559,18 +590,37 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
     private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
     private let streamQueue = DispatchQueue(label: "com.copilot.skydive.sck", qos: .userInteractive)
     private let lock = NSLock()
-    private let contentFilterCache = DisplayContentFilterCache<CachedDisplayFilter>()
+    private let contentFilterCache: DisplayContentFilterCache<CachedDisplayFilter>
+    private let overlays: CaptureVisibleOverlayWindowRegistry
 
-    private var stream: SCStream?
+    struct StartedStream {
+        let source: DisplayCaptureStream
+        let pixelWidth: Int
+        let overlays: CaptureVisibleOverlayWindowRegistry.Snapshot
+    }
+    typealias StreamStarter = @Sendable (CGDirectDisplayID) async throws -> StartedStream
+    private let streamStarter: StreamStarter?
+    // A single worker follows the latest request. Only explicit stop revokes demand.
+    private var desiredStreamDisplayID: CGDirectDisplayID?
+    private var streamEpoch: UInt64 = 0
+    private var streamStartTask: Task<Void, Never>?
+    private var stream: DisplayCaptureStream?
     private var streamDisplayID: CGDirectDisplayID = 0
     private var streamPixelWidth: Int = 0
-    private var streamExcludedSelf: Bool = false
+    private var streamOverlays: CaptureVisibleOverlayWindowRegistry.Snapshot?
+    // A stream retains its own filter even when the screenshot cache has been invalidated.
+    private var streamFilterIsCurrent: Bool {
+        streamOverlays === overlays.snapshot
+    }
     private var latestPixelBuffer: CVPixelBuffer?
     private var latestTimestamp: CFAbsoluteTime = 0
     private var latestGeometry: DisplayGeometry?
     private var thumbnailBuffer = StreamThumbnailBuffer(capacity: ScreenCaptureManager.thumbnailRingCapacity)
 
-    private override init() {
+    init(overlays: CaptureVisibleOverlayWindowRegistry, streamStarter: StreamStarter? = nil) {
+        self.overlays = overlays
+        self.contentFilterCache = DisplayContentFilterCache(overlays: overlays)
+        self.streamStarter = streamStarter
         super.init()
     }
 
@@ -586,7 +636,7 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
 
     /// Returns `true` only when an existing persistent `SCStream` matches `targetDisplayID` AND
     /// was created with our own process excluded from capture (`streamExcludedSelf == true`).
-    /// Prevents first-frame self-occlusion when `ensureStream()` ran before our floating panel existed.
+    /// Prevents first-frame self-occlusion when warm-up ran before our floating panel existed.
     public static func shouldReuseStream(
         hasStream: Bool,
         streamDisplayID: CGDirectDisplayID,
@@ -639,25 +689,31 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
     }
 
     public func warmUp() {
-        Task {
-            _ = try? await ensureStream(for: activeDisplayBounds().displayID)
-        }
+        requestStream(for: activeDisplayBounds().displayID)
     }
 
     public func stopStream() {
-        lock.lock()
+        let (pending, active) = lock.withLock {
+            streamEpoch &+= 1
+            desiredStreamDisplayID = nil
+            let pending = streamStartTask
+            streamStartTask = nil
+            return (pending, detachStreamLocked())
+        }
+        pending?.cancel()
+        if let active { Task { await active.stopSampling() } }
+    }
+
+    private func detachStreamLocked() -> DisplayCaptureStream? {
         let active = stream
         stream = nil
         streamDisplayID = 0
         streamPixelWidth = 0
-        streamExcludedSelf = false
+        streamOverlays = nil
         latestPixelBuffer = nil
         latestTimestamp = 0
         thumbnailBuffer.reset()
-        lock.unlock()
-        if let active {
-            Task { try? await active.stopCapture() }
-        }
+        return active
     }
 
     // MARK: - Capture
@@ -696,13 +752,13 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
         // no ROI crop is requested, the stream excluded our own process, and the hot ring
         // resolution is already sufficient for `targetW` (never downscale 1600px requests to 1280px).
         if !fresh && roiScreenRect == nil {
-            _ = try? await ensureStream(for: displayID)
-            let (pb, ts, dispMatch, ringWidth, excludedSelf) = lock.withLock {
-                (latestPixelBuffer, latestTimestamp, streamDisplayID == displayID, streamPixelWidth, streamExcludedSelf)
+            await requestStream(for: displayID)?.value
+            let (pb, ts, dispMatch, ringWidth, filterIsCurrent) = lock.withLock {
+                (latestPixelBuffer, latestTimestamp, streamDisplayID == displayID, streamPixelWidth, streamFilterIsCurrent)
             }
 
             let minRequiredWidth = min(targetW, max(1, Int(round(bounds.width * backingScale))))
-            if dispMatch, excludedSelf, ringWidth >= minRequiredWidth, let pb, (CFAbsoluteTimeGetCurrent() - ts) < 0.45 {
+            if dispMatch, filterIsCurrent, ringWidth >= minRequiredWidth, let pb, (CFAbsoluteTimeGetCurrent() - ts) < 0.45 {
                 if let rawCG = makeCGImage(from: pb) {
                     return try buildCapturedFrame(
                         rawImage: rawCG,
@@ -762,12 +818,12 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
         let backingScale = Self.backingScaleFactor(for: displayID)
 
         if !fresh {
-            _ = try? await ensureStream(for: displayID)
-            let (pb, ts, dispMatch, ringWidth, excludedSelf) = lock.withLock {
-                (latestPixelBuffer, latestTimestamp, streamDisplayID == displayID, streamPixelWidth, streamExcludedSelf)
+            await requestStream(for: displayID)?.value
+            let (pb, ts, dispMatch, ringWidth, filterIsCurrent) = lock.withLock {
+                (latestPixelBuffer, latestTimestamp, streamDisplayID == displayID, streamPixelWidth, streamFilterIsCurrent)
             }
             let minRequiredWidth = min(targetW, max(1, Int(round(bounds.width * backingScale))))
-            if dispMatch, excludedSelf, ringWidth >= minRequiredWidth, let pb, (CFAbsoluteTimeGetCurrent() - ts) < 0.45,
+            if dispMatch, filterIsCurrent, ringWidth >= minRequiredWidth, let pb, (CFAbsoluteTimeGetCurrent() - ts) < 0.45,
                let rawCG = makeCGImage(from: pb) {
                 return try buildAnnotatedFrameSinglePass(
                     rawImage: rawCG,
@@ -861,24 +917,20 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
     }
 
     private func resolveContentFilter(for displayID: CGDirectDisplayID) async throws -> (entry: CachedDisplayFilter, fromCache: Bool) {
-        let resolved = try await contentFilterCache.getOrBuild(for: displayID) {
+        let resolved = try await contentFilterCache.getOrBuild(for: displayID) { overlays in
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
             guard let scDisplay = content.displays.first(where: { $0.displayID == displayID }) ?? content.displays.first else {
                 throw NSError(domain: "CopilotSkydive.Capture", code: -1, userInfo: [
                     NSLocalizedDescriptionKey: "未找到可截取的显示器"
                 ])
             }
-            let myPID = ProcessInfo.processInfo.processIdentifier
-            let excludedApps = content.applications.filter { $0.processID == myPID }
-            let filter = SCContentFilter(display: scDisplay, excludingApplications: excludedApps, exceptingWindows: [])
             let entry = CachedDisplayFilter(
-                displayID: scDisplay.displayID,
-                filter: filter,
+                filter: try content.captureFilter(for: scDisplay, allowedWindowIDs: overlays.windowIDs),
                 logicalWidth: scDisplay.width,
                 logicalHeight: scDisplay.height,
-                excludedSelf: !excludedApps.isEmpty
+                overlays: overlays
             )
-            return (entry: entry, excludedSelf: entry.excludedSelf)
+            return (entry: entry, excludedSelf: true)
         }
         return (resolved.entry, resolved.fromCache)
     }
@@ -917,6 +969,8 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
         captureNativeResolution: Bool
     ) async throws -> CGImage {
         let (cached, fromCache) = try await resolveContentFilter(for: displayID)
+        // Even a filter cache hit may need to recover a failed or interrupted sampler.
+        requestStream(for: displayID, onlyIfEnabled: true)
         let cfg = makeScreenshotConfig(
             logicalWidth: cached.logicalWidth,
             logicalHeight: cached.logicalHeight,
@@ -1094,7 +1148,7 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
     ) -> StreamThumbnailSample? {
         let now = CFAbsoluteTimeGetCurrent()
         let (sample, fallbackPB, fallbackTS, dispID, seq): (StreamThumbnailSample?, CVPixelBuffer?, CFAbsoluteTime, CGDirectDisplayID, UInt64) = lock.withLock {
-            guard stream != nil, streamExcludedSelf else {
+            guard stream != nil, streamFilterIsCurrent else {
                 return (nil, nil, 0, 0, 0)
             }
             if let tid = targetDisplayID, tid != 0, streamDisplayID != tid {
@@ -1146,7 +1200,7 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
     ) -> [StreamThumbnailSample] {
         let now = CFAbsoluteTimeGetCurrent()
         return lock.withLock {
-            guard stream != nil, streamExcludedSelf else { return [] }
+            guard stream != nil, streamFilterIsCurrent else { return [] }
             return thumbnailBuffer.recentSamples(for: targetDisplayID, now: now, maxAgeSeconds: maxAgeSeconds)
         }
     }
@@ -1346,30 +1400,89 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
 
     // MARK: - Persistent SCStream
 
-    private func ensureStream(for displayID: CGDirectDisplayID) async throws {
-        let (hasStream, currentDisplay, excludedSelf) = lock.withLock {
-            (stream != nil, streamDisplayID, streamExcludedSelf)
-        }
-        if Self.shouldReuseStream(
-            hasStream: hasStream,
-            streamDisplayID: currentDisplay,
+    private func canReuseStreamLocked(for displayID: CGDirectDisplayID) -> Bool {
+        Self.shouldReuseStream(
+            hasStream: stream != nil,
+            streamDisplayID: streamDisplayID,
             targetDisplayID: displayID,
-            streamExcludedSelf: excludedSelf
-        ) {
-            return
-        }
+            streamExcludedSelf: streamFilterIsCurrent
+        )
+    }
 
+    /// Warm-up and hot captures enable sampling. Forced screenshots only refresh existing demand.
+    /// Join an in-flight start instead of launching competing stop/start pairs.
+    @discardableResult
+    func requestStream(for displayID: CGDirectDisplayID, onlyIfEnabled: Bool = false) -> Task<Void, Never>? {
+        lock.withLock {
+            guard !onlyIfEnabled || desiredStreamDisplayID != nil else { return nil }
+            desiredStreamDisplayID = displayID
+            if let streamStartTask { return streamStartTask }
+            guard !canReuseStreamLocked(for: displayID) else { return nil }
+            streamEpoch &+= 1
+            let epoch = streamEpoch
+            let task = Task { await self.runStreamStart(epoch: epoch) }
+            streamStartTask = task
+            return task
+        }
+    }
+
+    private func runStreamStart(epoch: UInt64) async {
+        while true {
+            // Deciding to exit and retiring this worker must be atomic with requestStream.
+            let target = lock.withLock { () -> CGDirectDisplayID? in
+                guard streamEpoch == epoch, let id = desiredStreamDisplayID else { return nil }
+                if canReuseStreamLocked(for: id) {
+                    streamStartTask = nil
+                    return nil
+                }
+                return id
+            }
+            guard let target else { return }
+            let startingSnapshot = overlays.snapshot
+            let candidate: StartedStream
+            do {
+                if let streamStarter {
+                    candidate = try await streamStarter(target)
+                } else {
+                    candidate = try await startStream(for: target)
+                }
+            } catch {
+                // If this start failed after a newer request, service that target now.
+                // Do not restart an exhausted filter scan; the next capture can retry.
+                let retry = lock.withLock {
+                    guard streamEpoch == epoch else { return false }
+                    if desiredStreamDisplayID != target ||
+                        (startingSnapshot !== overlays.snapshot && !(error is DisplayContentFilterCacheError)) {
+                        return true
+                    }
+                    streamStartTask = nil
+                    return false
+                }
+                if retry { continue }
+                return
+            }
+
+            // Keep the old stream until its replacement is ready. A superseded start owns
+            // only its candidate, never the stream installed by a later epoch.
+            let retired = lock.withLock { () -> DisplayCaptureStream? in
+                guard streamEpoch == epoch, desiredStreamDisplayID == target,
+                      candidate.overlays === overlays.snapshot else { return candidate.source }
+                let old = detachStreamLocked()
+                stream = candidate.source
+                streamDisplayID = target
+                streamPixelWidth = candidate.pixelWidth
+                streamOverlays = candidate.overlays
+                thumbnailBuffer.start(displayID: target, excludedSelf: true, at: CFAbsoluteTimeGetCurrent())
+                return old
+            }
+            await retired?.stopSampling()
+            // Check the live registry again even if no screenshot arrived during startCapture().
+        }
+    }
+
+    private func startStream(for displayID: CGDirectDisplayID) async throws -> StartedStream {
         let (resolved, _) = try await resolveContentFilter(for: displayID)
-        let hasSelfExclusion = resolved.excludedSelf
-
-        // If a stream is already running on this display without self-exclusion and our process is
-        // still absent from SCShareableContent, avoid thrashing-recreating the same filter.
-        if hasStream && currentDisplay == displayID && !excludedSelf && !hasSelfExclusion {
-            return
-        }
-
-        stopStream()
-
+        try Task.checkCancellation()
         let cfg = SCStreamConfiguration()
         let backingScale = Self.backingScaleFactor(for: displayID)
         let pixelSize = Self.computeCapturePixelSize(
@@ -1388,15 +1501,7 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
         let newStream = SCStream(filter: resolved.filter, configuration: cfg, delegate: self)
         try newStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: streamQueue)
         try await newStream.startCapture()
-
-        let startedAt = CFAbsoluteTimeGetCurrent()
-        lock.withLock {
-            self.stream = newStream
-            self.streamDisplayID = displayID
-            self.streamPixelWidth = pixelSize.width
-            self.streamExcludedSelf = hasSelfExclusion
-            self.thumbnailBuffer.start(displayID: displayID, excludedSelf: hasSelfExclusion, at: startedAt)
-        }
+        return StartedStream(source: newStream, pixelWidth: pixelSize.width, overlays: resolved.overlays)
     }
 
     public func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
@@ -1425,17 +1530,9 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
     }
 
     public func stream(_ stream: SCStream, didStopWithError error: Error) {
-        lock.lock()
-        if self.stream === stream {
-            self.stream = nil
-            self.streamDisplayID = 0
-            self.streamPixelWidth = 0
-            self.streamExcludedSelf = false
-            self.latestPixelBuffer = nil
-            self.latestTimestamp = 0
-            self.thumbnailBuffer.reset()
+        lock.withLock {
+            if self.stream === stream { _ = detachStreamLocked() }
         }
-        lock.unlock()
     }
 
     // MARK: - Image processing

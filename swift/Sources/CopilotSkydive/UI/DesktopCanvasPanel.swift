@@ -2,10 +2,16 @@ import AppKit
 import Combine
 import SwiftUI
 
-/// Click-through full-screen transparent panel used for luminous desktop ink highlights & click ripples.
+/// Click-through full-screen transparent panel. Ink and transient effects use separate windows.
 private final class InkOverlayPanel: NSPanel {
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
+
+    convenience init<Content: View>(frame: CGRect, content: Content) {
+        self.init(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        DesktopCanvasPanelController.configureBasePanel(self, ignoresMouseEvents: true, movableByBackground: false)
+        DesktopCanvasPanelController.attach(hostingView: NSHostingView(rootView: content), to: self)
+    }
 }
 
 /// Interactive non-activating floating panel used for InkClose, GlassPlatter, and FloatingCanvas windows
@@ -80,7 +86,7 @@ public final class CanvasGeometryModel: ObservableObject {
 }
 
 /// Coordinates the full native Desktop Canvas overlay system:
-/// 1. Full-screen 100% click-through `InkOverlayPanel` (vector annotations, freehand `.pen` ink, labels, ripples)
+/// 1. Full-screen click-through panels for drawings and labels, and separately highlights and ripples
 /// 2. Lightweight interactive 24×24pt `InkClosePanel` (hover-revealed per-group/per-label `×` eraser)
 /// 3. Interactive draggable `GlassPlatter` Liquid Glass backing containers (model-positioned `platter` + `label` replies)
 /// 4. Standalone translucent Liquid Glass whiteboard windows (`FloatingCanvasWindow`)
@@ -90,6 +96,7 @@ public final class DesktopCanvasPanelController {
     private let geometry: CanvasGeometryModel
 
     private let inkOverlayPanel: InkOverlayPanel
+    private let effectsOverlayPanel: InkOverlayPanel
     private let inkCloseController: InkCloseHoverController
     private let narrationCapsuleController: NarrationCapsulePanelController
 
@@ -110,6 +117,7 @@ public final class DesktopCanvasPanelController {
     internal var currentPanelFrameForTesting: CGRect { geometry.panelFrame }
     internal var inkOverlayFrameForTesting: CGRect { inkOverlayPanel.frame }
     internal var inkOverlayPanelForTesting: NSPanel { inkOverlayPanel }
+    internal var effectsOverlayPanelForTesting: NSPanel { effectsOverlayPanel }
     internal var inkClosePanelForTesting: NSPanel { inkCloseController.panelForTesting }
 
     internal func floatingCanvasPanelForTesting(id: String) -> NSPanel? {
@@ -145,17 +153,13 @@ public final class DesktopCanvasPanelController {
         )
         self.geometry = geometry
 
-        // 1. Full-screen click-through InkOverlayPanel
-        let inkPanel = InkOverlayPanel(
-            contentRect: screenFrame,
-            styleMask: [.borderless, .nonactivatingPanel],
-            backing: .buffered,
-            defer: false
+        // ScreenCaptureKit exceptions operate on entire windows, not individual SwiftUI views.
+        self.inkOverlayPanel = InkOverlayPanel(
+            frame: screenFrame, content: InkOverlayCanvasView(state: state, geometry: geometry)
         )
-        Self.configureBasePanel(inkPanel, ignoresMouseEvents: true, movableByBackground: false)
-        let inkHost = NSHostingView(rootView: InkOverlayCanvasView(state: state, geometry: geometry))
-        Self.attach(hostingView: inkHost, to: inkPanel)
-        self.inkOverlayPanel = inkPanel
+        self.effectsOverlayPanel = InkOverlayPanel(
+            frame: screenFrame, content: InkOverlayEffectsView(state: state, geometry: geometry)
+        )
 
         // 1b. Lightweight 24×24pt interactive InkClosePanel (hover-revealed per-group/label close button)
         self.inkCloseController = InkCloseHoverController(
@@ -175,6 +179,7 @@ public final class DesktopCanvasPanelController {
     }
 
     deinit {
+        CaptureVisibleOverlayWindowRegistry.shared.setWindowNumbers([], for: ObjectIdentifier(self))
         if let token = workspaceActivationObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(token)
         }
@@ -184,12 +189,12 @@ public final class DesktopCanvasPanelController {
         for token in canvasMoveObservers.values {
             NotificationCenter.default.removeObserver(token)
         }
-        let inkPanelRef = inkOverlayPanel
+        let overlayRefs = [inkOverlayPanel, effectsOverlayPanel]
         let platterRefs = Array(platterPanels.values)
         let canvasRefs = canvasPanels.values.map(\.panel)
         if Thread.isMainThread {
             MainActor.assumeIsolated {
-                inkPanelRef.orderOut(nil)
+                for p in overlayRefs { p.orderOut(nil) }
                 for p in platterRefs { p.orderOut(nil) }
                 for p in canvasRefs { p.orderOut(nil) }
             }
@@ -197,25 +202,29 @@ public final class DesktopCanvasPanelController {
     }
 
     public func show() {
-        isShown = true
         updateScreenGeometry()
         if state.activeExternalAppPID == nil {
             state.activeExternalAppPID = resolveCurrentExternalAppPID()
         }
-        applyOverlaySharingType(to: inkOverlayPanel)
-
-        orderOverlayPanelFront(inkOverlayPanel)
+        isShown = true
+        for panel in [inkOverlayPanel, effectsOverlayPanel] {
+            applyOverlaySharingType(to: panel)
+            orderOverlayPanelFront(panel)
+        }
         syncGlassPlatterPanels()
         syncFloatingCanvasPanels()
+        syncCaptureWindows()
         inkCloseController.show()
         narrationCapsuleController.show()
     }
 
     public func hide() {
         isShown = false
+        CaptureVisibleOverlayWindowRegistry.shared.setWindowNumbers([], for: ObjectIdentifier(self))
         narrationCapsuleController.hide()
         inkCloseController.hide()
         inkOverlayPanel.orderOut(nil)
+        effectsOverlayPanel.orderOut(nil)
         for panel in platterPanels.values {
             panel.orderOut(nil)
         }
@@ -278,34 +287,15 @@ public final class DesktopCanvasPanelController {
     // MARK: - Reactive State Binding & Observers
 
     private func bindState() {
-        Publishers.MergeMany(
-            state.$glassPlatters.map { _ in () }.eraseToAnyPublisher(),
-            state.$activeExternalAppPID.map { _ in () }.eraseToAnyPublisher()
-        )
-        .sink { [weak self] in
-            Task { @MainActor [weak self] in
-                self?.syncGlassPlatterPanels()
-                self?.inkCloseController.syncMonitor()
-            }
-        }
-        .store(in: &cancellables)
-
-        Publishers.Merge(
-            state.$drawnShapes.map { _ in () }.eraseToAnyPublisher(),
-            state.$floatingLabels.map { _ in () }.eraseToAnyPublisher()
-        )
-        .sink { [weak self] in
-            Task { @MainActor [weak self] in
-                self?.inkCloseController.syncMonitor()
-            }
-        }
-        .store(in: &cancellables)
-
-        state.$floatingCanvases
-            .sink { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    self?.syncFloatingCanvasPanels()
+        state.overlayDidChange
+            .sink { [weak self] changes in
+                guard let self, self.isShown else { return }
+                if changes.contains(.platters) || changes.contains(.activeApp) {
+                    self.syncGlassPlatterPanels()
                 }
+                if changes.contains(.canvases) { self.syncFloatingCanvasPanels() }
+                self.syncCaptureWindows()
+                self.inkCloseController.syncMonitor()
             }
             .store(in: &cancellables)
 
@@ -330,6 +320,7 @@ public final class DesktopCanvasPanelController {
                     self.inkCloseController.hideImmediately()
                     self.updateAllFrames(animated: false)
                     self.syncGlassPlatterPanels()
+                    self.syncCaptureWindows()
                     self.inkCloseController.syncMonitor()
                 }
             }
@@ -354,7 +345,7 @@ public final class DesktopCanvasPanelController {
             let pid = app.processIdentifier
             let bundleID = app.bundleIdentifier
             let name = app.localizedName
-            Task { @MainActor [weak self] in
+            MainActor.assumeIsolated {
                 self?.handleExternalAppActivation(pid: pid, bundleID: bundleID, name: name)
             }
         }
@@ -393,8 +384,8 @@ public final class DesktopCanvasPanelController {
             visibleFrame: frames.visibleFrame,
             primaryScreenHeight: primaryHeight
         )
-        if inkOverlayPanel.frame != frames.frame {
-            inkOverlayPanel.setFrame(frames.frame, display: true)
+        for panel in [inkOverlayPanel, effectsOverlayPanel] where panel.frame != frames.frame {
+            panel.setFrame(frames.frame, display: true)
         }
     }
 
@@ -536,6 +527,25 @@ public final class DesktopCanvasPanelController {
                 orderOverlayPanelFront(panel)
             }
         }
+    }
+
+    private func syncCaptureWindows() {
+        guard isShown else { return }
+        // Boards and glass backings have their own surfaces. Their desktop labels and
+        // drawings share the ink window; highlights and click feedback never do.
+        var numbers = Set<Int>()
+        for (panel, _) in canvasPanels.values where panel.isVisible && panel.sharingType != .none {
+            numbers.insert(panel.windowNumber)
+        }
+        for panel in platterPanels.values where panel.isVisible && panel.sharingType != .none {
+            numbers.insert(panel.windowNumber)
+        }
+        let hasInk = !state.visibleDesktopShapes.isEmpty
+            || state.visibleDesktopLabels.contains { !$0.isStreaming && !$0.text.isEmpty }
+        if hasInk, inkOverlayPanel.isVisible, inkOverlayPanel.sharingType != .none {
+            numbers.insert(inkOverlayPanel.windowNumber)
+        }
+        CaptureVisibleOverlayWindowRegistry.shared.setWindowNumbers(numbers, for: ObjectIdentifier(self))
     }
 
     // MARK: - Standalone Floating Whiteboard Canvases (`canvas` / `canvas.list`)
