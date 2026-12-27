@@ -1253,18 +1253,39 @@ public actor ResponsesClient: RealtimeTransport {
                 guard let key, case .awaitingAdoption(let buffered, let rollback) = states[key] else {
                     return (nil, nil)
                 }
+                if let id, rollback?.id != id { return (nil, nil) }
                 states[key] = .aborted
-                return (buffered, (id == nil || rollback?.id == id) ? rollback : nil)
+                return (buffered, rollback)
             }
         }
 
-        func clearPendingRollbacks() {
+        var hasAwaitingRollback: Bool {
             lock.withLock {
+                states.values.contains {
+                    if case .awaitingAdoption(_, let rollback) = $0, rollback != nil { return true }
+                    return false
+                }
+            }
+        }
+
+        func abortAllAwaitingRollbacks() -> (
+            bufferedUsages: [SpeculativeUsageSnapshot],
+            latestRollback: PromotedSpeculativeRollbackSnapshot?
+        ) {
+            lock.withLock {
+                var usages: [SpeculativeUsageSnapshot] = []
+                var latestRollback: PromotedSpeculativeRollbackSnapshot? = nil
                 for (gen, state) in states {
-                    if case .awaitingAdoption(let buffered, let rollback) = state, rollback != nil {
-                        states[gen] = .awaitingAdoption(bufferedUsage: buffered, rollback: nil)
+                    if case .awaitingAdoption(let buffered, let rollback) = state {
+                        states[gen] = .aborted
+                        if let buffered { usages.append(buffered) }
+                        if let rollback,
+                           latestRollback == nil || rollback.promotedGeneration > latestRollback!.promotedGeneration {
+                            latestRollback = rollback
+                        }
                     }
                 }
+                return (usages, latestRollback)
             }
         }
 
@@ -2512,13 +2533,16 @@ public actor ResponsesClient: RealtimeTransport {
 
     public func cancelResponse() async {
         let wasRateLimited = (rateLimitedGeneration == activeStreamGeneration)
+        let restoredAwaitingPromotion = rollbackAnyAwaitingPromotedSpeculative()
         activeStreamGeneration = generationCounter.next()
         isPreparingResponse = false
         activeStreamTask?.cancel()
         activeStreamTask = nil
         activePromotedSpeculativeID = nil
         discardAllUnpromotedSpeculativeResponses()
-        rollbackInFlightResponseItems(rateLimited: wasRateLimited)
+        if !restoredAwaitingPromotion {
+            rollbackInFlightResponseItems(rateLimited: wasRateLimited)
+        }
     }
 
     // MARK: - Isolated Partial ASR Speculative Responses
@@ -2532,12 +2556,12 @@ public actor ResponsesClient: RealtimeTransport {
 
     public func compactAfterCompletedTurn() async {
         guard !Task.isCancelled, !isPreparingResponse, activeStreamTask == nil,
-              activeSpeculativeEntry == nil, inFlightResponseAppendedIndices.isEmpty,
+              activeSpeculativeEntry == nil, !promotedUsageGate.hasAwaitingRollback,
+              inFlightResponseAppendedIndices.isEmpty,
               committedItemCount == conversationWindow.items.count,
               conversationWindow.retainedScreenshotCount >= 6 else { return }
         let removed = conversationWindow.pruneScreenshotsToRetain(2)
         guard removed > 0 else { return }
-        promotedUsageGate.clearPendingRollbacks()
         conversationStateVersion &+= 1
         resetServerChain()
         telemetry.logEvent("responses.image_watermark_pruned", fields: [
@@ -2833,20 +2857,14 @@ public actor ResponsesClient: RealtimeTransport {
         )
     }
 
-    /// Aborts a prepared promotion strictly BEFORE `confirmPromotedSpeculativeAdoption` (mutually exclusive,
-    /// at-most-once): cancels any in-flight stream, flushes buffered usage as unpromoted, and restores all
-    /// pre-promote formal conversation & server-chain state cleanly. Once confirmed, this is a strict no-op.
-    public func abortSpeculativePromotion(id: UUID, responseGeneration: UInt64?) async {
-        if activeSpeculativeEntry?.id == id { await discardSpeculativeResponse(id: id) }
-        let abortResult = promotedUsageGate.abortAdoption(generation: responseGeneration, id: id)
-        if let usage = abortResult.bufferedUsage { logUnpromotedUsage(usage) }
-        guard let rollback = abortResult.rollback,
-              rollback.postPromoteVersion == conversationStateVersion,
+    @discardableResult
+    private func restorePromotedSpeculativeRollback(_ rollback: PromotedSpeculativeRollbackSnapshot) -> Bool {
+        guard rollback.postPromoteVersion == conversationStateVersion,
               !isPreparingResponse,
               (activeStreamTask == nil || activeStreamGeneration == rollback.promotedGeneration) else {
-            return
+            return false
         }
-        if activeStreamGeneration == rollback.promotedGeneration || activePromotedSpeculativeID == id {
+        if activeStreamGeneration == rollback.promotedGeneration || activePromotedSpeculativeID == rollback.id {
             activeStreamGeneration = generationCounter.next()
             activeStreamTask?.cancel()
             activeStreamTask = nil
@@ -2865,6 +2883,27 @@ public actor ResponsesClient: RealtimeTransport {
         prePrunePrefix = rollback.prePrunePrefix
         inFlightResponseAppendedIndices.removeAll()
         conversationStateVersion &+= 1
+        return true
+    }
+
+    @discardableResult
+    private func rollbackAnyAwaitingPromotedSpeculative() -> Bool {
+        let pending = promotedUsageGate.abortAllAwaitingRollbacks()
+        for usage in pending.bufferedUsages { logUnpromotedUsage(usage) }
+        guard let rollback = pending.latestRollback else { return false }
+        return restorePromotedSpeculativeRollback(rollback)
+    }
+
+    /// Aborts a prepared promotion strictly BEFORE `confirmPromotedSpeculativeAdoption` (mutually exclusive,
+    /// at-most-once): cancels any in-flight stream, flushes buffered usage as unpromoted, and restores all
+    /// pre-promote formal conversation & server-chain state cleanly. Once confirmed, this is a strict no-op.
+    public func abortSpeculativePromotion(id: UUID, responseGeneration: UInt64?) async {
+        if activeSpeculativeEntry?.id == id { await discardSpeculativeResponse(id: id) }
+        let abortResult = promotedUsageGate.abortAdoption(generation: responseGeneration, id: id)
+        if let usage = abortResult.bufferedUsage { logUnpromotedUsage(usage) }
+        if let rollback = abortResult.rollback {
+            restorePromotedSpeculativeRollback(rollback)
+        }
     }
 
     /// Cancels a speculative response ONLY if it matches `id` and is still unpromoted or the currently active
@@ -2875,7 +2914,6 @@ public actor ResponsesClient: RealtimeTransport {
             return
         }
         guard activePromotedSpeculativeID == id else { return }
-        promotedUsageGate.clearPendingRollbacks()
         await cancelResponse()
     }
 
@@ -2909,7 +2947,7 @@ public actor ResponsesClient: RealtimeTransport {
     }
 
     internal func discardAllUnpromotedSpeculativeResponses() {
-        promotedUsageGate.clearPendingRollbacks()
+        rollbackAnyAwaitingPromotedSpeculative()
         guard let entry = activeSpeculativeEntry else { return }
         entry.isDiscarded = true
         entry.task?.cancel()

@@ -1256,11 +1256,17 @@ final class TTFT4SpeculativePartialASRTests: XCTestCase {
             guardSession.dispatchEventForTesting(.speechStopped)
         }
         // Real `.speechStopped` far-field RMS negative control (`peakRMS = 0.008 < 0.015`) MUST block speculation!
+        // Yield & assert BEFORE starting the next utterance so a new `.speechStarted` can never mask a bogus launch.
         let farField = SpeechUtteranceMetrics(peakRMS: 0.008, meanRMS: 0.004, speechDurationMs: 320, frameCount: 16)
         guardTransport.metricsBox.value = farField
         guardSession.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_far_rms")
         guardSession.dispatchEventForTesting(.userTranscript("打开日历", isFinal: false), telemetryUtteranceID: "u_far_rms")
         guardSession.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_far_rms")
+        try? await Task.sleep(nanoseconds: 60_000_000)
+        let afterFarField = await guardRecorder.requestCount()
+        XCTAssertEqual(afterFarField, 0, "Far-field RMS (0.008) on speechStopped must never dispatch a speculative request")
+        XCTAssertFalse(guardSession.hasPendingSpeculativeTurnForTesting, "Far-field RMS on speechStopped must never arm pending speculation")
+
         // Pre-stop `.stablePartialTranscript` (even with near-field RMS) MUST NOT trigger speculation!
         guardTransport.metricsBox.value = nearFieldMetrics
         guardSession.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_near_rms")
@@ -1268,6 +1274,7 @@ final class TTFT4SpeculativePartialASRTests: XCTestCase {
         try? await Task.sleep(nanoseconds: 60_000_000)
         let afterGuards = await guardRecorder.requestCount()
         XCTAssertEqual(afterGuards, 0, "Stop/cancel phrases, blank text, far-field RMS on speechStopped, and pre-stop stablePartial must never trigger speculation")
+        XCTAssertFalse(guardSession.hasPendingSpeculativeTurnForTesting)
 
         // Positive control: same utterance with near-field RMS (`0.06 >= 0.015`) on `.speechStopped` DOES launch speculation!
         guardSession.dispatchEventForTesting(.userTranscript("打开日历", isFinal: false), telemetryUtteranceID: "u_near_rms")
@@ -2450,13 +2457,20 @@ final class TTFT4SpeculativePartialASRTests: XCTestCase {
         try? await Task.sleep(nanoseconds: 30_000_000)
 
         let promoteResult = await client.promoteSpeculativeResponse(id: specID)
-        guard case .promoted = promoteResult else {
+        guard case .promoted(let promotedSnap) = promoteResult,
+              let promotedGen = promotedSnap.responseGeneration else {
             return XCTFail("Expected promotion to succeed")
         }
+        client.confirmPromotedSpeculativeAdoption(
+            responseGeneration: promotedGen,
+            turn: 1,
+            round: 1,
+            callID: "t001-r01"
+        )
         let countAfterPromote = await client.conversationSnapshot().items.count
         XCTAssertEqual(countAfterPromote, 82, "Item #160 must compact window to 82 items")
 
-        // Cancelling the promoted in-flight stream MUST roll back the newly appended user turn (82 -> 81)!
+        // Cancelling the adopted promoted in-flight stream MUST roll back the newly appended user turn (82 -> 81)!
         await client.cancelPromotedSpeculativeResponse(id: specID)
         let countAfterRollback = await client.conversationSnapshot().items.count
         XCTAssertEqual(countAfterRollback, 81, "turnStartIndex computed after trim must roll back the unsynced user turn on cancel")
@@ -3505,6 +3519,12 @@ final class TTFT4SpeculativePartialASRTests: XCTestCase {
             return XCTFail("Expected live speculative turn to promote")
         }
         XCTAssertFalse(liveSnap.isCompleted)
+        // Mismatched ID must NEVER flip `.awaitingAdoption` to `.aborted`!
+        await realClient.abortSpeculativePromotion(id: UUID(), responseGeneration: liveSnap.responseGeneration)
+        let countAfterWrongIDAbort = await realClient.conversationSnapshot().items.count
+        XCTAssertEqual(countAfterWrongIDAbort, 82, "Mismatched ID abort must not disturb awaiting promotion")
+
+        // Legitimate pre-confirm abort still succeeds after mismatched-ID attempt and restores 159 items + resp_seed_159!
         await realClient.abortSpeculativePromotion(id: livePruneID, responseGeneration: liveSnap.responseGeneration)
         let liveTerminated = await liveH.waitForTermination()
         XCTAssertTrue(liveTerminated, "Pre-confirm abort must cancel live speculative stream")
@@ -3512,6 +3532,31 @@ final class TTFT4SpeculativePartialASRTests: XCTestCase {
         let restoredRID = await realClient.currentServerResponseID()
         XCTAssertEqual(restoredCount, 159, "Pre-confirm abort of live speculative turn must undo 160->82 watermark prune")
         XCTAssertEqual(restoredRID, "resp_seed_159", "Pre-confirm abort of live speculative turn must restore pre-prune previous_response_id")
+
+        // C4 (Round-2 Item 1): Generic `cancelResponse()` while a promotion is still `.awaitingAdoption`
+        // MUST atomically restore the full pre-promote 159-item window & server chain (never leave unconfirmed items behind)!
+        let rawGenericCancelID = await realClient.startSpeculativeResponse("spec_160_generic_cancel", attachedJPEG: nil)
+        let genericCancelID = try XCTUnwrap(rawGenericCancelID)
+        let genericCancelReq = await waitUntil { await recorder.requestCount() == 5 }
+        XCTAssertTrue(genericCancelReq)
+        let rawGenericH = await recorder.handle(at: 4)
+        let genericH = try XCTUnwrap(rawGenericH)
+        await genericH.yieldSSE("event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_spec_generic_cancel\"}}\n\n")
+        try? await Task.sleep(nanoseconds: 30_000_000)
+
+        let genericPromote = await realClient.promoteSpeculativeResponse(id: genericCancelID)
+        guard case .promoted = genericPromote else {
+            return XCTFail("Expected live speculative turn to promote")
+        }
+        let countBeforeGenericCancel = await realClient.conversationSnapshot().items.count
+        XCTAssertEqual(countBeforeGenericCancel, 82)
+        await realClient.cancelResponse()
+        let genericTerminated = await genericH.waitForTermination()
+        XCTAssertTrue(genericTerminated)
+        let countAfterGenericCancel = await realClient.conversationSnapshot().items.count
+        let ridAfterGenericCancel = await realClient.currentServerResponseID()
+        XCTAssertEqual(countAfterGenericCancel, 159, "Generic cancelResponse() on .awaitingAdoption must restore full 159-item pre-promote history")
+        XCTAssertEqual(ridAfterGenericCancel, "resp_seed_159", "Generic cancelResponse() on .awaitingAdoption must restore pre-promote previous_response_id")
     }
 
     @MainActor
@@ -3642,6 +3687,56 @@ final class TTFT4SpeculativePartialASRTests: XCTestCase {
         XCTAssertFalse(spec2Wire.contains(frameBEncoded), "Same-app window switch must NEVER reuse window 202 Frame B")
         XCTAssertTrue(fb2Wire.contains(frameCEncoded), "Fallback after window-drifted onset must use fresh Frame C")
         XCTAssertFalse(fb2Wire.contains(frameBEncoded), "Fallback must NEVER reuse window 202 stale prewarmed Frame B")
+
+        // 4. Round-2 Item 2: Unknown `windowID == nil` fail-closes prewarm reuse, AND skipped speculation
+        //    under focus drift invalidates stale `speechOnsetSnapshot` so formal fallback captures fresh AppA frame!
+        windowIDBox.value = nil
+        activeFrameBox.value = frameA
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_p19_nil_win")
+        let prewarmedNilWin = await waitUntil { session.speechOnsetSnapshot?.prewarmedFrame?.jpegData == frameA.jpegData }
+        XCTAssertTrue(prewarmedNilWin)
+        activeFrameBox.value = frameB
+        session.dispatchEventForTesting(.userTranscript("确认一下", isFinal: false), telemetryUtteranceID: "u_p19_nil_win")
+        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_p19_nil_win")
+        let specNilWinLaunched = await waitUntil { await recorder.requestCount() == 4 }
+        XCTAssertTrue(specNilWinLaunched)
+        let nilWinBodies = try await recorder.decodedBodies()
+        let nilWinWire = String(decoding: try JSONSerialization.data(withJSONObject: nilWinBodies[3], options: [.withoutEscapingSlashes]), as: UTF8.self)
+        XCTAssertTrue(nilWinWire.contains(frameBEncoded), "Unknown windowID == nil must fail closed and capture fresh Frame B instead of reusing Frame A")
+        XCTAssertFalse(nilWinWire.contains(frameAEncoded))
+        session.interrupt(playCue: false)
+        session.dispatchEventForTesting(.userTranscript("确认一下", isFinal: true), telemetryUtteranceID: "u_p19_nil_win")
+
+        // Skipped speculation (display_transition) with focus drift AppB -> AppA must STILL invalidate stale AppB onset!
+        windowIDBox.value = 202
+        frontBox.value = AppIdentity(name: "AppB", bundleID: "com.example.appb", pid: 2002)
+        activeFrameBox.value = frameB
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_p19_skip_drift")
+        let prewarmedForSkip = await waitUntil { session.speechOnsetSnapshot?.prewarmedFrame?.jpegData == frameB.jpegData }
+        XCTAssertTrue(prewarmedForSkip)
+        _ = session.multiDisplayCoordinator.routeMove(
+            compositePoint: .zero,
+            target: .mainView(displayID: 502, localPicturePoint: .zero),
+            hasHeldInputs: false
+        )
+        frontBox.value = AppIdentity(name: "AppA", bundleID: "com.example.appa", pid: 1001)
+        windowIDBox.value = 101
+        activeFrameBox.value = frameA
+        session.dispatchEventForTesting(.userTranscript("点确定", isFinal: false), telemetryUtteranceID: "u_p19_skip_drift")
+        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_p19_skip_drift")
+        XCTAssertNil(session.speechOnsetSnapshot, "Skipped speculation under focus drift must invalidate stale AppB speechOnsetSnapshot")
+        _ = session.multiDisplayCoordinator.acceptFrame(displayID: 502)
+        session.dispatchEventForTesting(.userTranscript("点确定。", isFinal: true), telemetryUtteranceID: "u_p19_skip_drift")
+        let fbSkipStarted = await waitUntil { await recorder.requestCount() == 5 }
+        XCTAssertTrue(fbSkipStarted)
+        let rawFbSkip = await recorder.handle(at: 4)
+        let fbSkip = try XCTUnwrap(rawFbSkip)
+        await fbSkip.yieldSSE(sseCompletedPayload(responseID: "resp_p19_skip_fb", deltas: ["ink text1 white 24 400,200:ok\n"]))
+        await fbSkip.finish()
+        let skipFbBodies = try await recorder.decodedBodies()
+        let skipFbWire = String(decoding: try JSONSerialization.data(withJSONObject: skipFbBodies[4], options: [.withoutEscapingSlashes]), as: UTF8.self)
+        XCTAssertTrue(skipFbWire.contains("AppA") && skipFbWire.contains(frameAEncoded), "Formal fallback after skipped drifted speculation must use fresh AppA Frame A")
+        XCTAssertFalse(skipFbWire.contains("AppB") || skipFbWire.contains(frameBEncoded))
     }
 
     @MainActor
@@ -3800,6 +3895,17 @@ final class TTFT4SpeculativePartialASRTests: XCTestCase {
 
         session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_done")
         XCTAssertFalse(session.isSpeechStoppedWatchdogArmedForTesting, "Late duplicate speechStopped for finished u_done must NOT re-arm watchdog")
+
+        // Round-2 Item 3: Late duplicate `.speechStopped` for `u_done` arriving while `u_next` is actively speaking
+        // MUST be dropped BEFORE mutating `voiceUtteranceActive`, keeping `u_next` partial & final intact!
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_next")
+        session.dispatchEventForTesting(.userTranscript("打开计算器", isFinal: false), telemetryUtteranceID: "u_next")
+        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_done")
+        XCTAssertEqual(state.transcriptFeedback.phase, .listeningPartial, "Late duplicate speechStopped for u_done must not disrupt active u_next listening state")
+        XCTAssertFalse(session.isSpeechStoppedWatchdogArmedForTesting)
+
+        // Round-2 Item 3: Utterance-bound `lastSpeechStoppedPartialTranscript(forUtteranceID:)` returns nil on mismatched ID.
+        XCTAssertNil(transport.lastSpeechStoppedPartialTranscript(forUtteranceID: "u_unknown_mismatch"))
 
         // 3. P1-8: Legacy `startSpeculativeResponse(_:attachedJPEG:)` rate-limit skip emits `trigger_source` + `request_dispatched: false`.
         gate.arm(retryAfter: 35)

@@ -2597,6 +2597,31 @@ public final class DesktopSession {
         }
     }
 
+    private func isSpeechOnsetMatchingLiveContext(
+        _ onset: SpeechOnsetSnapshot?,
+        front: AppIdentity,
+        windowID: CGWindowID?,
+        displayID: CGDirectDisplayID?
+    ) -> Bool {
+        guard let onset,
+              onset.onsetAppPID == front.pid,
+              let onsetWindowID = onset.onsetWindowID,
+              let liveWindowID = windowID,
+              onsetWindowID == liveWindowID,
+              let onsetDisplayID = onset.onsetDisplayID,
+              let liveDisplayID = displayID,
+              onsetDisplayID != 0,
+              liveDisplayID != 0,
+              onsetDisplayID == liveDisplayID else {
+            return false
+        }
+        if let frameDisplayID = onset.prewarmedFrame?.geometry.displayID,
+           frameDisplayID != liveDisplayID {
+            return false
+        }
+        return true
+    }
+
     private func maybeLaunchSpeculativeInference(
         partialText: String,
         utteranceMetrics: SpeechUtteranceMetrics?,
@@ -2614,6 +2639,22 @@ public final class DesktopSession {
 
         let resolvedUID = (telemetryUtteranceID?.isEmpty == false ? telemetryUtteranceID : nil)
             ?? activeVoiceTelemetryUtteranceID
+
+        // Capture the authoritative commit-time context snapshot first and fail-closed invalidate
+        // any drifted/unverifiable `speechOnsetSnapshot` BEFORE skip checks so neither speculation
+        // nor any subsequent formal fallback can reuse a stale prewarmed screenshot from an old app/window.
+        let front = currentFrontmostIdentity()
+        let frontWindowID = currentFrontmostWindowID(forPID: front.pid)
+        let liveDisplayID = currentActiveDisplayID()
+        let onsetMatchesCommitContext = isSpeechOnsetMatchingLiveContext(
+            speechOnsetSnapshot,
+            front: front,
+            windowID: frontWindowID,
+            displayID: liveDisplayID
+        )
+        if speechOnsetSnapshot != nil && !onsetMatchesCommitContext {
+            invalidateSpeechOnsetForFreshFallback()
+        }
 
         // TTFT-4.1 (One Commit, One Bet): enforce at most one speculative launch per utterance commit.
         if let uid = resolvedUID, speculativeUtteranceLedger.contains(uid, .speculated) {
@@ -2663,25 +2704,10 @@ public final class DesktopSession {
         let token = UUID()
         let attempt = SpeculativeAttemptState()
         let snapshotEpoch = turnEpoch
-        let front = currentFrontmostIdentity()
-        let frontWindowID = currentFrontmostWindowID(forPID: front.pid)
-        let liveDisplayID = currentActiveDisplayID()
-        let onsetMatchesCommitContext: Bool = {
-            guard let onset = speechOnsetSnapshot else { return false }
-            guard onset.onsetAppPID == front.pid,
-                  onset.onsetWindowID == frontWindowID else {
-                return false
-            }
-            if let liveDisplayID {
-                if let onsetDisplay = onset.onsetDisplayID, onsetDisplay != liveDisplayID { return false }
-                if let frameDisplay = onset.prewarmedFrame?.geometry.displayID, frameDisplay != liveDisplayID {
-                    return false
-                }
-            }
-            return true
-        }()
         let reusableOnset: SpeechOnsetSnapshot? = onsetMatchesCommitContext ? speechOnsetSnapshot : nil
-        let initialDisplayID = liveDisplayID ?? reusableOnset?.prewarmedFrame?.geometry.displayID
+        let initialDisplayID = (liveDisplayID != nil && liveDisplayID != 0)
+            ? liveDisplayID
+            : reusableOnset?.prewarmedFrame?.geometry.displayID
         let snapshotMemoryRevision = memoryRevision
         let launchedAtMonotonic = monotonicNowProvider()
         let launchedAtWall = CFAbsoluteTimeGetCurrent()
@@ -2757,20 +2783,24 @@ public final class DesktopSession {
         }
         guard isStillValid() else { return }
 
-        // Pure read-only frame resolution bound to the validated commit-time context snapshot:
-        // NEVER reuse a prewarmed frame from a drifted app/window/display, and NEVER mutate
-        // live `latestFrame`, overlays, coordinateSpace, or instructions prior to Final verification.
+        // Pure read-only frame resolution bound strictly to the validated commit-time context:
+        // require valid non-zero displayID match and verified window/app identity to reuse prewarmed frames;
+        // otherwise fail closed with a fresh read-only capture.
         let resolvedFrame: CapturedFrame?
         if let onset = reusableOnset,
            let prewarmed = onset.prewarmedFrame,
            prewarmed.capturedAt >= lastExternalActionAt,
-           (targetDisplayID == nil || prewarmed.geometry.displayID == targetDisplayID) {
+           let expectedDisplay = targetDisplayID,
+           expectedDisplay != 0,
+           prewarmed.geometry.displayID == expectedDisplay {
             resolvedFrame = prewarmed
         } else if reusableOnset != nil,
                   let onsetTask = speechOnsetTask,
                   let awaitedFrame = await onsetTask.value,
                   awaitedFrame.capturedAt >= lastExternalActionAt,
-                  (targetDisplayID == nil || awaitedFrame.geometry.displayID == targetDisplayID) {
+                  let expectedDisplay = targetDisplayID,
+                  expectedDisplay != 0,
+                  awaitedFrame.geometry.displayID == expectedDisplay {
             guard isStillValid() else { return }
             resolvedFrame = awaitedFrame
         } else {
@@ -2781,9 +2811,11 @@ public final class DesktopSession {
         }
         guard isStillValid() else { return }
 
-        // Abort before dispatching HTTP if focus/window/display/memory drifted during frame capture.
+        // Abort before dispatching HTTP if focus/window/display/memory drifted during frame capture,
+        // and invalidate stale onset immediately so subsequent formal fallback captures fresh.
         if let pending = pendingSpeculativeTurn,
            let driftReason = verifySpeculativeContextInvariants(pending) {
+            invalidateSpeechOnsetForFreshFallback()
             pendingSpeculativeTurn?.launchState = .failed(reason: driftReason)
             return
         }
@@ -2792,6 +2824,9 @@ public final class DesktopSession {
             let geometryCompatible = await isPictureGeometryCompatibleForSpeculation(frame)
             guard isStillValid() else { return }
             if !geometryCompatible {
+                if let pending = pendingSpeculativeTurn, verifySpeculativeContextInvariants(pending) != nil {
+                    invalidateSpeechOnsetForFreshFallback()
+                }
                 logSpeculativeSkipped(reason: "geometry_changed", utteranceID: telemetryUtteranceID)
                 if pendingSpeculativeTurn?.token == token {
                     pendingSpeculativeTurn?.launchState = .skipped
@@ -2805,6 +2840,9 @@ public final class DesktopSession {
         }
 
         guard !shouldSkipSpeculation(utteranceID: telemetryUtteranceID) else {
+            if let pending = pendingSpeculativeTurn, verifySpeculativeContextInvariants(pending) != nil {
+                invalidateSpeechOnsetForFreshFallback()
+            }
             pendingSpeculativeTurn = nil
             return
         }
@@ -3477,20 +3515,21 @@ public final class DesktopSession {
             startSpeechOnsetPrewarm(overwriteSnapshot: true)
 
         case .speechStopped:
-            voiceUtteranceActive = false
-            guard state.isVoiceActive, !state.isMuted else { return }
             let duplicateCandidateUID: String? = incomingUID ?? (
                 (activeVoiceTelemetryUtteranceID?.isEmpty == false) ? activeVoiceTelemetryUtteranceID : nil
             )
             if let dupUID = duplicateCandidateUID,
                speculativeUtteranceLedger.contains(dupUID, .stopped) {
-                if !hasActiveTurn && !isPromotingSpeculative
+                if state.isVoiceActive && !state.isMuted
+                    && !hasActiveTurn && !isPromotingSpeculative
                     && config.speculativePartialASREnabled
                     && realtime.supportsSpeculativeResponses {
                     logSpeculativeSkipped(reason: "duplicate_utterance", utteranceID: dupUID)
                 }
                 return
             }
+            voiceUtteranceActive = false
+            guard state.isVoiceActive, !state.isMuted else { return }
             let stoppedTelemetryUID: String
             if let incomingUID {
                 stoppedTelemetryUID = incomingUID
@@ -3518,7 +3557,9 @@ public final class DesktopSession {
                     activeUtteranceID = stoppedItemID
                 }
                 lastSpeechStoppedAt = monotonicNowProvider()
-                let authoritativePartial = realtime.lastSpeechStoppedPartialTranscript()
+                let authoritativePartial = realtime.lastSpeechStoppedPartialTranscript(
+                    forUtteranceID: stoppedTelemetryUID
+                )
                 let currentPartial = (authoritativePartial ?? transcriptBuffer)
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 // Stay visually in `.listening` (cyan) until an actual non-empty final transcript

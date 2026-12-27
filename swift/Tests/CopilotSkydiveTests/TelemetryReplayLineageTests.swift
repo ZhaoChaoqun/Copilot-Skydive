@@ -194,8 +194,8 @@ private actor LineagePromoteGateTransport: RealtimeTransport {
             attempt: attempt
         )
     }
-    nonisolated func lastSpeechStoppedPartialTranscript() -> String? {
-        inner.lastSpeechStoppedPartialTranscript()
+    nonisolated func lastSpeechStoppedPartialTranscript(forUtteranceID utteranceID: String) -> String? {
+        inner.lastSpeechStoppedPartialTranscript(forUtteranceID: utteranceID)
     }
     func promoteSpeculativeResponse(id: UUID) async -> SpeculativePromotionResult {
         let result = await inner.promoteSpeculativeResponse(id: id)

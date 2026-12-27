@@ -164,8 +164,8 @@ public protocol AzureTranscriptionTransport: Sendable {
     nonisolated func consumeLastEndpointLatencyMs() -> Double?
     /// Peeks the utterance/item identifier associated with the most recent `.speechStopped` event, if available.
     nonisolated func lastSpeechStoppedItemID() -> String?
-    /// Peeks the exact commit-time partial transcript snapshot captured for the most recent `.speechStopped` event (`""` when empty, `nil` when unavailable).
-    nonisolated func lastSpeechStoppedPartialTranscript() -> String?
+    /// Peeks the exact commit-time partial snapshot captured at `.speechStopped` for `utteranceID` (`""` when empty, `nil` when unavailable or mismatched).
+    nonisolated func lastSpeechStoppedPartialTranscript(forUtteranceID utteranceID: String) -> String?
     /// Resolves a completed server `item_id` back to the utterance identifier exposed at `.speechStopped`, if mapped.
     nonisolated func resolveUtteranceID(forCompletedItemID itemID: String) -> String?
     /// Returns the runtime-active VAD telemetry tag (e.g. `"silero_vad"`, `"silero_vad+smart_turn"`,
@@ -186,7 +186,7 @@ public extension AzureTranscriptionTransport {
 
     nonisolated func consumeLastEndpointLatencyMs() -> Double? { nil }
     nonisolated func lastSpeechStoppedItemID() -> String? { nil }
-    nonisolated func lastSpeechStoppedPartialTranscript() -> String? { nil }
+    nonisolated func lastSpeechStoppedPartialTranscript(forUtteranceID utteranceID: String) -> String? { nil }
     nonisolated func resolveUtteranceID(forCompletedItemID itemID: String) -> String? {
         itemID.isEmpty ? nil : itemID
     }
@@ -216,6 +216,32 @@ private final class AtomicLastValueBox<T: Sendable>: @unchecked Sendable {
         stored = nil
         lock.unlock()
         return value
+    }
+}
+
+private final class AtomicStoppedPartialStore: @unchecked Sendable {
+    private let lock = NSLock()
+    private var values: [String: String] = [:]
+    private var order: [String] = []
+
+    func store(utteranceID: String?, text: String) {
+        guard let utteranceID, !utteranceID.isEmpty else { return }
+        lock.withLock {
+            if values[utteranceID] == nil {
+                order.append(utteranceID)
+                if order.count > 8 { values.removeValue(forKey: order.removeFirst()) }
+            }
+            values[utteranceID] = text
+        }
+    }
+
+    func peek(utteranceID: String) -> String? {
+        guard !utteranceID.isEmpty else { return nil }
+        return lock.withLock { values[utteranceID] }
+    }
+
+    func clear() {
+        lock.withLock { values.removeAll(); order.removeAll() }
     }
 }
 
@@ -814,7 +840,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
     private var activeTelemetryUtteranceID: String?
     private let lastEndpointLatencyMs = AtomicLastValueBox<Double>()
     private let lastSpeechStoppedItemIDBox = AtomicLastValueBox<String>()
-    private let lastSpeechStoppedPartialBox = AtomicLastValueBox<String>()
+    private let lastSpeechStoppedPartials = AtomicStoppedPartialStore()
     private let utteranceAliasMap = AtomicUtteranceAliasMap()
     private var contextualEventHandler: (@Sendable (AzureTranscriptionEvent, String?) -> Void)?
     private var dormancyHandler: (@Sendable (Bool) -> Void)?
@@ -828,8 +854,8 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         lastSpeechStoppedItemIDBox.peek()
     }
 
-    public nonisolated func lastSpeechStoppedPartialTranscript() -> String? {
-        lastSpeechStoppedPartialBox.peek()
+    public nonisolated func lastSpeechStoppedPartialTranscript(forUtteranceID utteranceID: String) -> String? {
+        lastSpeechStoppedPartials.peek(utteranceID: utteranceID)
     }
 
     public nonisolated func resolveUtteranceID(forCompletedItemID itemID: String) -> String? {
@@ -1371,7 +1397,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                     telemetryUtteranceID: committedTelemetryUID
                 )
             } else {
-                lastSpeechStoppedPartialBox.store(preCommitSnapshot.stoppedLatestPartial ?? "")
+                lastSpeechStoppedPartials.store(utteranceID: committedTelemetryUID, text: preCommitSnapshot.stoppedLatestPartial ?? "")
             }
             resetIdleDormancyTimer()
             return
@@ -1401,7 +1427,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                     telemetryUtteranceID: committedTelemetryUID
                 )
             } else {
-                lastSpeechStoppedPartialBox.store(preCommitSnapshot.stoppedLatestPartial ?? "")
+                lastSpeechStoppedPartials.store(utteranceID: committedTelemetryUID, text: preCommitSnapshot.stoppedLatestPartial ?? "")
             }
             pendingActions.append(.commit(
                 metrics: commitMetrics,
@@ -1614,7 +1640,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                     )
                 )
             }
-            lastSpeechStoppedPartialBox.store(stoppedPartial ?? "")
+            lastSpeechStoppedPartials.store(utteranceID: stoppedUID, text: stoppedPartial ?? "")
             emitEvent(.speechStopped(endpointLatencyMs: nil, metrics: nil), telemetryUtteranceID: stoppedUID)
             resetIdleDormancyTimer()
 
@@ -2413,7 +2439,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         if let utteranceID, !utteranceID.isEmpty {
             lastSpeechStoppedItemIDBox.store(utteranceID)
         }
-        lastSpeechStoppedPartialBox.store(stoppedPartial ?? "")
+        lastSpeechStoppedPartials.store(utteranceID: resolvedTelemetryUID, text: stoppedPartial ?? "")
         if let metrics {
             logUtteranceMetrics(
                 metrics,
@@ -2435,7 +2461,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         committedItemContexts.removeAll()
         utteranceAliasMap.clear()
         lastSpeechStoppedItemIDBox.store(nil)
-        lastSpeechStoppedPartialBox.store(nil)
+        lastSpeechStoppedPartials.clear()
         activeShadow.reset()
         lastCommittedItemID = nil
         activeTelemetryUtteranceID = nil

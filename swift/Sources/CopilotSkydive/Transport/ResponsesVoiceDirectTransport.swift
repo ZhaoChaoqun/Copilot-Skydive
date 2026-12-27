@@ -799,8 +799,8 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
         transcriptionClient.lastSpeechStoppedItemID()
     }
 
-    public nonisolated func lastSpeechStoppedPartialTranscript() -> String? {
-        transcriptionClient.lastSpeechStoppedPartialTranscript()
+    public nonisolated func lastSpeechStoppedPartialTranscript(forUtteranceID utteranceID: String) -> String? {
+        transcriptionClient.lastSpeechStoppedPartialTranscript(forUtteranceID: utteranceID)
     }
 
     public func compactAfterCompletedTurn() async {
