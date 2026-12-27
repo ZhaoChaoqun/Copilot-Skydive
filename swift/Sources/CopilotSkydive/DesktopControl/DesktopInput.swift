@@ -341,6 +341,14 @@ public final class CommandExecutor: @unchecked Sendable {
 
     /// Executes any of the 32 canonical `SkydiveAppEvent.Command.Kind` commands.
     public func execute(_ command: SkydiveAppEvent.Command) async throws -> DesktopInput.CompletedCommand {
+        try await execute(command, isolation: nil)
+    }
+
+    /// Let the session keep synchronous drawing delegates on its actor without moving OS input there.
+    internal func execute(
+        _ command: SkydiveAppEvent.Command,
+        isolation: isolated (any Actor)?
+    ) async throws -> DesktopInput.CompletedCommand {
         if physicalMonitor.isInterrupted() {
             _ = releaseAllHeldInputs()
             throw DesktopControlError.userInputConflict(

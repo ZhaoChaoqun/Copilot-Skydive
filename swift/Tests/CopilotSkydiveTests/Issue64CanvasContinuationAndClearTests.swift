@@ -1139,6 +1139,245 @@ final class Issue64CanvasContinuationAndClearTests: XCTestCase {
         XCTAssertTrue(summary.contains("extreme [focused] \"Extreme\""))
     }
 
+    // MARK: - Drawing interruption and voice handoff
+
+    @MainActor
+    private func sendVoice(
+        _ text: String, to session: DesktopSession, via transport: Issue64MockTransport
+    ) async throws -> String {
+        let count = await transport.sentMessages.count
+        session.dispatchEventForTesting(.userTranscript(text, isFinal: true))
+        let sent = await waitUntil { await transport.sentMessages.count == count + 1 }
+        XCTAssertTrue(sent, "Expected a new voice request")
+        let messages = await transport.sentMessages
+        return try XCTUnwrap(messages.dropFirst(count).first?.text)
+    }
+
+    @MainActor
+    func testVoiceBargeInAfterPenDownStartsIndependentStroke() async throws {
+        let (_, session, transport, cleanup) = makeSession()
+        defer { cleanup() }
+        // A short correction in Mandarin depends on the subject of the original request.
+        let goal = "\u{753B}\u{4E00}\u{6735}\u{82B1}"
+        let correction = "\u{6539}\u{6210}\u{84DD}\u{8272}"
+        _ = try await sendVoice(goal, to: session, via: transport)
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("ink pen down green 3 204,359\n"))
+        let down = await waitUntil { session.inkLayer.activeTool == .pen }
+        XCTAssertTrue(down)
+
+        let header = try await sendVoice(correction, to: session, via: transport)
+        XCTAssertTrue(header.contains("Original request (already started, do not replay completed steps): \"\(goal)\""))
+        XCTAssertTrue(header.contains("User request:\n\(correction)"))
+        XCTAssertNil(session.inkLayer.activeTool)
+        XCTAssertNil(session.inkLayer.activeStrokeID)
+        XCTAssertTrue(session.unactedVoiceBuffer.isEmpty)
+        XCTAssertFalse(header.contains("[Earlier unexecuted voice]"))
+        XCTAssertTrue(header.contains("ink pen down"))
+        XCTAssertTrue(session.inkLayer.strokes.isEmpty)
+        XCTAssertTrue(header.contains("Drawing paused. No ink was retained. Restart tools with absolute coordinates."))
+        XCTAssertFalse(header.contains("Ink is preserved"))
+
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("ink pen down blue 5 651,304\nink pen up 653,472\n"))
+        let committed = await waitUntil { !session.inkLayer.strokes.isEmpty }
+        XCTAssertTrue(committed)
+        XCTAssertNil(session.inkLayer.activeTool)
+        XCTAssertEqual(session.inkLayer.strokes.map(\.points), [[CGPoint(x: 651, y: 304), CGPoint(x: 653, y: 472)]])
+        session.interrupt(playCue: false)
+    }
+
+    @MainActor
+    func testSuccessfulVisualCommandsPreventVoiceReplayWithoutInvalidatingExternalFocus() async throws {
+        let (_, session, transport, cleanup) = makeSession()
+        defer { cleanup() }
+        _ = try await sendVoice("Draw a scene", to: session, via: transport)
+        let commands = [
+            "canvas open id board 100,100,600,450",
+            "ink pen blue 3 120,120 150,160",
+            "polyline 150,170 180,185 200,190 red width 3",
+            "circle 250,250,25 blue",
+            "rect 100,120,180,160 green",
+            "box 120,140,200,180 red",
+            "fill 130,150,190,170 blue",
+            "line 120,120,200,200 green",
+            "arc 180,180,40,0,90 red",
+            "platter 100,100,300,200 tint black",
+            "label 120,130 white : Note",
+            "clear"
+        ]
+        var records: [ToolExecutionRecord] = []
+        session.onToolExecuted = { records.append($0) }
+        for (index, line) in commands.enumerated() {
+            session.dispatchEventForTesting(.responseCreated)
+            session.dispatchEventForTesting(.assistantTextDelta(line + "\n"))
+            let executed = await waitUntil { records.count == index + 1 }
+            guard executed, let record = records.last else { return XCTFail("Not executed: \(line)") }
+            XCTAssertTrue(record.ok, "\(line): \(record.error ?? "")")
+            let header = try await sendVoice("Add detail \(index)", to: session, via: transport)
+            XCTAssertTrue(session.unactedVoiceBuffer.isEmpty, line)
+            XCTAssertFalse(header.contains("[Earlier unexecuted voice]"), line)
+            XCTAssertTrue(header.contains("Visual commands applied: 1 (latest: \(record.name)"), line)
+            XCTAssertFalse(header.contains("Drawing paused."), line)
+            XCTAssertFalse(header.contains("Interrupted prior turn executed:"), line)
+            XCTAssertEqual(session.lastExternalActionAt, 0, line)
+        }
+        session.interrupt(playCue: false)
+    }
+
+    @MainActor
+    func testWaitAndRejectedLiftStillCoalesceUnexecutedVoice() async throws {
+        for (line, success) in [("sleep 800", true), ("ink pen up", false)] {
+            let (_, session, transport, cleanup) = makeSession()
+            defer { cleanup() }
+            session.nowProvider = { 1_000 }
+            _ = try await sendVoice("Draw a flower", to: session, via: transport)
+            var result: ToolExecutionRecord?
+            session.onToolExecuted = { result = $0 }
+            session.dispatchEventForTesting(.responseCreated)
+            session.dispatchEventForTesting(.assistantTextDelta(line + "\n"))
+            let executed = await waitUntil { result != nil }
+            XCTAssertTrue(executed)
+            XCTAssertEqual(result?.ok, success)
+            if !success {
+                let error = try XCTUnwrap(result?.error)
+                XCTAssertTrue(error.contains("No active ink stroke to lift."))
+                XCTAssertFalse(error.contains("Use up or up X,Y."))
+            }
+            let header = try await sendVoice("Make it blue", to: session, via: transport)
+            XCTAssertEqual(session.unactedVoiceBuffer.count, 1)
+            XCTAssertTrue(header.contains("[Earlier unexecuted voice]: Draw a flower\n[Latest voice]: Make it blue"))
+            XCTAssertFalse(header.contains("Interrupted drawing:"))
+            session.interrupt(playCue: false)
+        }
+    }
+
+    @MainActor
+    func testIncompleteResponseKeepsGestureUntilTurnFailureAndReportsPauseOnce() async throws {
+        let (state, session, transport, cleanup) = makeSession()
+        defer { cleanup() }
+        session.submitTextPrompt("Draw a line")
+        let started = await waitUntil { await transport.sentMessages.count == 1 }
+        XCTAssertTrue(started)
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("ink pen down blue 4 100,150\nink pen move 120,150\n"))
+        session.dispatchEventForTesting(.responseIncomplete)
+        let continued = await waitUntil { await transport.sentMessages.count == 2 }
+        XCTAssertTrue(continued)
+        XCTAssertEqual(session.inkLayer.activeTool, .pen)
+        XCTAssertTrue(session.inkLayer.strokes.isEmpty)
+
+        session.dispatchEventForTesting(.error("Failed continuation"))
+        XCTAssertNil(session.inkLayer.activeTool)
+        XCTAssertEqual(session.inkLayer.strokes.count, 1)
+        XCTAssertEqual(state.drawnShapes.filter { $0.kind == .pen }.count, 1)
+        session.submitTextPrompt("Continue")
+        let resumed = await waitUntil { await transport.sentMessages.count == 3 }
+        XCTAssertTrue(resumed)
+        // The response, not just sending its input, commits the handoff to history.
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("stop\n"))
+        session.dispatchEventForTesting(.responseDone)
+        let completed = await waitUntil { state.phase == .idle }
+        XCTAssertTrue(completed)
+        session.submitTextPrompt("New request")
+        let next = await waitUntil { await transport.sentMessages.count == 4 }
+        guard next else { return XCTFail("Expected the next request after recovery") }
+        let messages = await transport.sentMessages
+        XCTAssertTrue(messages[2].text.contains("Drawing paused. Ink is preserved. Restart tools with absolute coordinates."))
+        XCTAssertFalse(messages[3].text.contains("Drawing paused."))
+        session.interrupt(playCue: false)
+    }
+
+    @MainActor
+    func testInterruptingContinuationDoesNotResendAlreadyCommittedHandoff() async throws {
+        let (_, session, transport, cleanup) = makeSession()
+        defer { cleanup() }
+        _ = try await sendVoice("Draw a flower", to: session, via: transport)
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("circle 200,200,20 red id flower\n"))
+        let drawn = await waitUntil { !session.drawingOverlay.allDrawings().isEmpty }
+        XCTAssertTrue(drawn)
+        let second = try await sendVoice("Make it blue", to: session, via: transport)
+        XCTAssertTrue(second.contains("Interrupted drawing:"))
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("sleep 800\n"))
+        session.dispatchEventForTesting(.responseDone)
+        let continuing = await waitUntil { await transport.sentMessages.count == 3 }
+        XCTAssertTrue(continuing)
+        let third = try await sendVoice("Use a thicker outline", to: session, via: transport)
+        XCTAssertFalse(third.contains("Interrupted drawing:"))
+        session.interrupt(playCue: false)
+    }
+
+    @MainActor
+    func testNormalStopWithOpenPenDoesNotLeakDrawingNotice() async throws {
+        let (state, session, transport, cleanup) = makeSession()
+        defer { cleanup() }
+        _ = try await sendVoice("Draw a line", to: session, via: transport)
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("ink pen down blue 3 20,40 60,80\nstop\n"))
+        session.dispatchEventForTesting(.responseDone)
+        let finished = await waitUntil { state.phase == .idle && session.inkLayer.strokes.count == 1 }
+        XCTAssertTrue(finished)
+        XCTAssertNil(session.inkLayer.activeTool)
+        let next = try await sendVoice("What time is it?", to: session, via: transport)
+        XCTAssertFalse(next.contains("Interrupted drawing:"))
+        XCTAssertFalse(next.contains("Drawing paused."))
+        session.interrupt(playCue: false)
+    }
+
+    @MainActor
+    func testAbortedBatchReportsPostCancellationToolStateOnlyToRetry() async throws {
+        let (state, session, transport, cleanup) = makeSession()
+        defer { cleanup() }
+        _ = try await sendVoice("Draw two lines", to: session, via: transport)
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("ink pen2 down green 3 20,30 40,50\nink pen up\n"))
+        session.dispatchEventForTesting(.responseDone)
+        let retried = await waitUntil { await transport.sentMessages.count == 2 }
+        guard retried else { return XCTFail("Expected a recovery request") }
+        let retry = await transport.sentMessages[1].text
+        XCTAssertTrue(retry.contains("No ink tool remains active."))
+        XCTAssertFalse(retry.contains("the active ink tool is pen2"))
+        XCTAssertTrue(retry.contains("Ink is preserved."))
+        XCTAssertNil(session.inkLayer.activeTool)
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("stop\n"))
+        session.dispatchEventForTesting(.responseDone)
+        let finished = await waitUntil { state.phase == .idle }
+        XCTAssertTrue(finished)
+        let next = try await sendVoice("New request", to: session, via: transport)
+        XCTAssertFalse(next.contains("Interrupted drawing:"))
+        XCTAssertFalse(next.contains("Drawing paused."))
+        session.interrupt(playCue: false)
+    }
+
+    @MainActor
+    func testFreshDrawingReplacesUnconfirmedHandoffInsteadOfAppending() async throws {
+        let (_, session, transport, cleanup) = makeSession()
+        defer { cleanup() }
+        _ = try await sendVoice("Draw a flower", to: session, via: transport)
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("ink pen down green 2 20,30\n"))
+        let down = await waitUntil { session.inkLayer.activeTool == .pen }
+        XCTAssertTrue(down)
+        let second = try await sendVoice("Draw a house", to: session, via: transport)
+        XCTAssertTrue(second.contains("Draw a flower"))
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("box 50,50,150,150 red id house\n"))
+        let drawn = await waitUntil { !session.drawingOverlay.allDrawings().isEmpty }
+        XCTAssertTrue(drawn)
+        let third = try await sendVoice("Change the color", to: session, via: transport)
+        XCTAssertTrue(third.contains("Draw a house"))
+        XCTAssertTrue(third.contains("box id house"))
+        XCTAssertEqual(third.components(separatedBy: "Visual commands applied:").count, 2)
+        XCTAssertFalse(third.contains("Draw a flower"))
+        XCTAssertFalse(third.contains("Drawing paused."))
+        XCTAssertFalse(third.contains("[Earlier unexecuted voice]"))
+        session.interrupt(playCue: false)
+    }
+
     // MARK: - 11. P2: Interrupted Unclosed `ink pen down` Does Not Leak Into Next Turn
 
     @MainActor

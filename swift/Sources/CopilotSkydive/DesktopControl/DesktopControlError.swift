@@ -56,7 +56,7 @@ public enum DesktopControlError: Error, Equatable, LocalizedError, Sendable {
     case selectedDisplayUnavailable
     case annotationChangedCheckFreshPicture
 
-    // MARK: - Ink (18 verbatim original diagnostics)
+    // MARK: - Ink
     case startWithAbsolutePoint
     case unknownInkTool
     case unexpectedInkColor
@@ -68,6 +68,7 @@ public enum DesktopControlError: Error, Equatable, LocalizedError, Sendable {
     case invalidBgAction
     case bgUpTakesNoArguments
     case invalidUpSyntax
+    case inactiveInkTool(requested: InkTool, active: InkTool?)
     case invalidSelectionClipboard
     case bgOffTakesNoArguments
     case invalidBgOn
@@ -213,6 +214,11 @@ public enum DesktopControlError: Error, Equatable, LocalizedError, Sendable {
             return "Use bg up without arguments."
         case .invalidUpSyntax:
             return "Use up or up X,Y."
+        case .inactiveInkTool(let requested, let active):
+            if let active, active != requested {
+                return "\(requested.rawValue) was not down; \(active.rawValue) was active when the command was rejected."
+            }
+            return "No active ink stroke to lift. Do not retry move or up. Start a new gesture with absolute coordinates."
         case .invalidSelectionClipboard:
             return "Use selection copy, selection cut or selection paste [X,Y]."
         case .bgOffTakesNoArguments:

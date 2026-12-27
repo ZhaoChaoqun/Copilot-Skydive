@@ -367,6 +367,98 @@ final class TTFT4SpeculativePartialASRTests: XCTestCase {
         return EnvConfig(values: values)
     }
 
+    @MainActor
+    func testVisualHandoffSurvivesTwoRealResponseRollbacks() async throws {
+        try await checkVisualHandoffRollback(promoteMiddleRequest: false)
+    }
+
+    @MainActor
+    func testVisualHandoffSurvivesRollbackAfterLiveSpeculativePromotion() async throws {
+        try await checkVisualHandoffRollback(promoteMiddleRequest: true)
+    }
+
+    @MainActor
+    private func checkVisualHandoffRollback(promoteMiddleRequest: Bool) async throws {
+        let (state, cleanup) = try makeIsolatedState()
+        defer { cleanup() }
+        let cfg = makeTestEnvConfig()
+        let recorder = TTFT4StreamRecorder()
+        let telemetry = TelemetryLogger(enabledOverride: false)
+        let client = ResponsesClient(
+            config: cfg, model: "test", telemetry: telemetry,
+            headersProviderOverride: { [:] },
+            streamExecutorOverride: { request in
+                let handle = TTFT4ControlledStreamHandle()
+                let (stream, continuation) = AsyncThrowingStream<Data, Error>.makeStream()
+                await handle.attach(continuation)
+                await recorder.record(request: request, handle: handle)
+                return ResponsesHTTPStreamResponse(statusCode: 200, chunks: stream)
+            }
+        )
+        let frame = try makeSolidFrame()
+        let session = DesktopSession(
+            state: state, config: cfg, realtime: client, telemetry: telemetry,
+            environment: DesktopEnvironment(
+                captureFrame: { _ in frame },
+                frontmostAppProvider: { AppIdentity(name: "Test", bundleID: "com.example.test", pid: 401) }
+            )
+        )
+        session.activeDisplayIDProviderForTesting = { 401 }
+        session.frontmostWindowIDProviderForTesting = { _ in 101 }
+        await session.wireRealtimeEventsForTesting()
+        state.isVoiceActive = true
+        session.dispatchEventForTesting(.userTranscript("Draw a flower", isFinal: true))
+        guard await waitUntil(condition: { await recorder.requestCount() == 1 }),
+              let a = await recorder.handle(at: 0) else { return XCTFail("Missing first request") }
+        await a.yieldSSE(
+            "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_a\"}}\n\n" +
+            "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"circle 120,150,20 red id bloom\\n\"}\n\n"
+        )
+        guard await waitUntil(condition: { !session.drawingOverlay.allDrawings().isEmpty }) else {
+            return XCTFail("Expected a visible edit before interrupting the stream")
+        }
+
+        if promoteMiddleRequest {
+            session.interrupt(playCue: false)
+            guard await waitUntil(condition: { await client.conversationSnapshot().items.isEmpty }) else {
+                return XCTFail("Expected the first input to roll back before speculation")
+            }
+            session.dispatchEventForTesting(.speechStarted)
+            session.dispatchEventForTesting(.userTranscript("Make it blue", isFinal: false))
+            session.dispatchEventForTesting(.speechStopped)
+        } else {
+            session.dispatchEventForTesting(.userTranscript("Make it blue", isFinal: true))
+        }
+        guard await waitUntil(condition: { await recorder.requestCount() == 2 }),
+              let b = await recorder.handle(at: 1) else { return XCTFail("Missing second request") }
+        await b.yieldSSE("event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_b\"}}\n\n")
+        if promoteMiddleRequest {
+            session.dispatchEventForTesting(.userTranscript("Make it blue", isFinal: true))
+        }
+        guard await waitUntil(condition: { state.phase == .responding }) else {
+            return XCTFail("Expected a live, uncommitted response")
+        }
+        session.dispatchEventForTesting(.userTranscript("Use a wider outline", isFinal: true))
+        guard await waitUntil(condition: { await recorder.requestCount() == 3 }) else {
+            return XCTFail("Missing third request")
+        }
+        let bodies = try await recorder.decodedBodies()
+        for body in bodies.suffix(2) {
+            let input = try XCTUnwrap(body["input"] as? [[String: Any]])
+            XCTAssertEqual(input.count, 1, "The prior uncommitted input must not survive in history")
+            let content = try XCTUnwrap(input.last?["content"] as? [[String: Any]])
+            let text = content.compactMap { $0["text"] as? String }.joined()
+            XCTAssertTrue(text.contains("Draw a flower"))
+            XCTAssertTrue(text.contains("circle id bloom"))
+            XCTAssertEqual(text.components(separatedBy: "Interrupted drawing:").count, 2)
+            XCTAssertFalse(text.contains("[Earlier unexecuted voice]: Draw a flower"))
+        }
+        let committed = await client.currentCommittedItemCount()
+        XCTAssertEqual(committed, 0)
+        await client.cancelResponse()
+        session.interrupt(playCue: false)
+    }
+
     // MARK: - 1. Speculative HIT (Live Streaming + Promotion + Post-Promote Live Delta + Exact Telemetry)
 
     @MainActor
