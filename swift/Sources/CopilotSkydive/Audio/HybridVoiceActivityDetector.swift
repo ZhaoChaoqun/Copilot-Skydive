@@ -97,20 +97,30 @@ public final class HybridVoiceActivityDetector: @unchecked Sendable {
         /// Trailing silence duration (ms) before the standard Smart-Turn acoustic end-of-turn probe (default `480` ms).
         public var smartTurnProbeSilenceMs: Int
 
-        /// Re-probe interval (ms) while trailing silence continues after an incomplete prediction.
+        /// Re-probe interval (ms) while trailing silence continues after an incomplete prediction (default `80` ms).
         public var smartTurnRecheckIntervalMs: Int
 
         /// Smart-Turn end-of-turn probability threshold in `[0, 1]` (commit when `>= threshold`).
         public var smartTurnThreshold: Double
 
         /// Minimum trailing silence duration (ms) before running a stepped high-confidence early
-        /// Smart-Turn probe (default `380` ms, clearing 240–360 ms intra-sentence punctuation pauses).
-        /// Active only when `> 0` and `< smartTurnProbeSilenceMs`.
+        /// Smart-Turn probe (default `380` ms, 40 ms frame-aligned -> `400` ms, clearing 240–360 ms
+        /// intra-sentence punctuation pauses). Active only when `> 0` and `< smartTurnProbeSilenceMs`.
         public var earlySmartTurnMinSilenceMs: Int
 
-        /// Stricter completion probability threshold in `[0, 1]` required to commit early during
-        /// `[earlySmartTurnMinSilenceMs, smartTurnProbeSilenceMs)` (default `0.95`).
+        /// Intermediate trailing silence duration (ms) for the midpoint stepped Smart-Turn transition
+        /// between `earlySmartTurnMinSilenceMs` and `smartTurnProbeSilenceMs` (default `440` ms).
+        /// Active only when `hasEarlySteppedProbe` and strictly inside `(earlySmartTurnMinSilenceMs, smartTurnProbeSilenceMs)`.
+        public var earlySmartTurnMidSilenceMs: Int
+
+        /// Stricter completion probability threshold in `[0, 1]` required to commit early at
+        /// `earlySmartTurnMinSilenceMs` (default `0.91`).
         public var earlySmartTurnThreshold: Double
+
+        /// Enables observation-only passive shadow probes at `240` ms and `320` ms trailing silence
+        /// (strictly below `earlySmartTurnMinSilenceMs` / `smartTurnProbeSilenceMs`).
+        /// Records telemetry only and NEVER commits early.
+        public var smartTurnShadowProbesEnabled: Bool
 
         /// Hard silence cap (ms) forcing a commit when Smart-Turn keeps predicting incomplete.
         public var smartTurnMaxSilenceMs: Int
@@ -140,8 +150,12 @@ public final class HybridVoiceActivityDetector: @unchecked Sendable {
         public static let defaultMinUtterancePeakRMS: Double = EnvConfig.defaultVADMinUtterancePeakRMS
 
         public static let defaultSmartTurnProbeSilenceMs: Int = EnvConfig.defaultSmartTurnProbeSilenceMs
+        public static let defaultSmartTurnRecheckIntervalMs: Int = EnvConfig.defaultSmartTurnRecheckIntervalMs
         public static let defaultEarlySmartTurnMinSilenceMs: Int = EnvConfig.defaultSmartTurnEarlyMinSilenceMs
+        public static let defaultEarlySmartTurnMidSilenceMs: Int = EnvConfig.defaultSmartTurnEarlyMidSilenceMs
         public static let defaultEarlySmartTurnThreshold: Double = EnvConfig.defaultSmartTurnEarlyThreshold
+        public static let defaultSmartTurnShadowProbesEnabled: Bool = EnvConfig.defaultSmartTurnShadowProbesEnabled
+        public static let shadowProbeMilestonesMs: (first: Int, second: Int) = (240, 320)
 
         /// Normalized linear RMS pre-gate threshold in `[0, 1]` before running CoreML Silero VAD while idle.
         /// Set `<= 0` to disable pre-gating and evaluate Silero unconditionally on every frame.
@@ -166,7 +180,7 @@ public final class HybridVoiceActivityDetector: @unchecked Sendable {
             maxOnsetCrestFactor: Double = 4.5,
             noiseFloorMultiplier: Double = 2.5,
             smartTurnProbeSilenceMs: Int = Configuration.defaultSmartTurnProbeSilenceMs,
-            smartTurnRecheckIntervalMs: Int = 150,
+            smartTurnRecheckIntervalMs: Int = Configuration.defaultSmartTurnRecheckIntervalMs,
             smartTurnThreshold: Double = 0.50,
             smartTurnMaxSilenceMs: Int = 1200,
             sileroStartThreshold: Float = 0.50,
@@ -176,7 +190,9 @@ public final class HybridVoiceActivityDetector: @unchecked Sendable {
             sileroRMSPreGateThreshold: Double = Configuration.defaultSileroRMSPreGateThreshold,
             minUtterancePeakRMS: Double = Configuration.defaultMinUtterancePeakRMS,
             earlySmartTurnMinSilenceMs: Int = Configuration.defaultEarlySmartTurnMinSilenceMs,
-            earlySmartTurnThreshold: Double = Configuration.defaultEarlySmartTurnThreshold
+            earlySmartTurnThreshold: Double = Configuration.defaultEarlySmartTurnThreshold,
+            earlySmartTurnMidSilenceMs: Int = Configuration.defaultEarlySmartTurnMidSilenceMs,
+            smartTurnShadowProbesEnabled: Bool = Configuration.defaultSmartTurnShadowProbesEnabled
         ) {
             self.sampleRate = max(1, sampleRate)
             self.speechStartThreshold = speechStartThreshold
@@ -194,9 +210,11 @@ public final class HybridVoiceActivityDetector: @unchecked Sendable {
             let resolvedStandardThreshold = min(1.0, max(0.0, smartTurnThreshold))
             self.smartTurnThreshold = resolvedStandardThreshold
             self.earlySmartTurnMinSilenceMs = max(0, earlySmartTurnMinSilenceMs)
+            self.earlySmartTurnMidSilenceMs = max(0, earlySmartTurnMidSilenceMs)
             self.earlySmartTurnThreshold = earlySmartTurnThreshold.isFinite
                 ? min(1.0, max(resolvedStandardThreshold, earlySmartTurnThreshold))
                 : resolvedStandardThreshold
+            self.smartTurnShadowProbesEnabled = smartTurnShadowProbesEnabled
             self.smartTurnMaxSilenceMs = max(resolvedProbeSilenceMs, smartTurnMaxSilenceMs)
             let clampedStart = min(1.0, max(0.0, sileroStartThreshold))
             self.sileroStartThreshold = clampedStart
@@ -216,10 +234,31 @@ public final class HybridVoiceActivityDetector: @unchecked Sendable {
             earlySmartTurnMinSilenceMs > 0 && earlySmartTurnMinSilenceMs < smartTurnProbeSilenceMs
         }
 
-        /// Effective high-confidence threshold applied during the early stepped zone, never lower than `smartTurnThreshold`.
+        /// Whether the smooth intermediate stepped Smart-Turn transition is active
+        /// (`hasEarlySteppedProbe` and `earlySmartTurnMinSilenceMs < earlySmartTurnMidSilenceMs < smartTurnProbeSilenceMs`).
+        public var hasEarlyMidSteppedProbe: Bool {
+            hasEarlySteppedProbe
+                && earlySmartTurnMidSilenceMs > earlySmartTurnMinSilenceMs
+                && earlySmartTurnMidSilenceMs < smartTurnProbeSilenceMs
+        }
+
+        /// Effective standard threshold in `[0, 1]` applied from `smartTurnProbeSilenceMs` onward.
+        public var effectiveSmartTurnThreshold: Double {
+            smartTurnThreshold.isFinite ? min(1.0, max(0.0, smartTurnThreshold)) : 0.50
+        }
+
+        /// Effective high-confidence threshold applied during the initial early stepped zone,
+        /// never lower than `smartTurnThreshold`.
         public var effectiveEarlySmartTurnThreshold: Double {
-            let clamped = earlySmartTurnThreshold.isFinite ? min(1.0, max(0.0, earlySmartTurnThreshold)) : smartTurnThreshold
-            return max(smartTurnThreshold, clamped)
+            let standard = effectiveSmartTurnThreshold
+            let clamped = earlySmartTurnThreshold.isFinite ? min(1.0, max(0.0, earlySmartTurnThreshold)) : standard
+            return max(standard, clamped)
+        }
+
+        /// Linearly interpolated intermediate threshold `(earlyThreshold + standardThreshold) / 2.0`
+        /// applied at `earlySmartTurnMidSilenceMs` (default `(0.91 + 0.50) / 2 = 0.705`).
+        public var effectiveEarlySmartTurnMidThreshold: Double {
+            (effectiveEarlySmartTurnThreshold + effectiveSmartTurnThreshold) / 2.0
         }
 
         /// Normalized linear RMS start threshold in `[0, 1]`.
@@ -262,6 +301,49 @@ public final class HybridVoiceActivityDetector: @unchecked Sendable {
         }
     }
 
+    /// Observation-only passive Smart-Turn probe evaluated at `240` ms or `320` ms trailing silence.
+    /// Strictly telemetry-only — never triggers an early commit or clears the audio buffer.
+    public struct SmartTurnShadowProbe: Sendable, Equatable {
+        public let milestoneMs: Int
+        public let probability: Double?
+        public let inferenceMs: Double
+        public let trailingSilenceMs: Double
+
+        public init(
+            milestoneMs: Int,
+            probability: Double?,
+            inferenceMs: Double,
+            trailingSilenceMs: Double
+        ) {
+            self.milestoneMs = milestoneMs
+            self.probability = probability
+            self.inferenceMs = inferenceMs
+            self.trailingSilenceMs = trailingSilenceMs
+        }
+    }
+
+    /// Aggregated passive shadow probabilities (`240` ms / `320` ms) emitted once a silence streak resolves
+    /// either by speech resumption (`didResumeAfterShadow == true`) or utterance completion (`didResumeAfterShadow == false`).
+    public struct SmartTurnShadowTelemetry: Sendable, Equatable {
+        public let shadow240msProb: Double?
+        public let shadow320msProb: Double?
+        public let didResumeAfterShadow: Bool
+
+        public init(
+            shadow240msProb: Double? = nil,
+            shadow320msProb: Double? = nil,
+            didResumeAfterShadow: Bool = false
+        ) {
+            self.shadow240msProb = shadow240msProb
+            self.shadow320msProb = shadow320msProb
+            self.didResumeAfterShadow = didResumeAfterShadow
+        }
+
+        public var hasShadowSample: Bool {
+            shadow240msProb != nil || shadow320msProb != nil
+        }
+    }
+
     public struct Decision: Sendable, Equatable {
         public let rms: Double
         public let dBFS: Double
@@ -274,6 +356,10 @@ public final class HybridVoiceActivityDetector: @unchecked Sendable {
         public let shouldClearBuffer: Bool
         public let chunksToSend: [Data]
         public let smartTurnProbe: SmartTurnProbeResult?
+        /// Observation-only passive shadow probe run on this frame at `240` ms or `320` ms trailing silence.
+        public let smartTurnShadowProbe: SmartTurnShadowProbe?
+        /// Resolved shadow telemetry emitted when a shadow-probed silence streak ends via resumption or utterance end.
+        public let smartTurnShadowTelemetry: SmartTurnShadowTelemetry?
         /// Actual measured speech endpointing latency in ms when `didEndSpeech == true`
         /// (trailing silence + CoreML Smart-Turn inference time, or accumulated VAD silence).
         public let endpointLatencyMs: Double?
@@ -301,6 +387,8 @@ public final class HybridVoiceActivityDetector: @unchecked Sendable {
             shouldClearBuffer: Bool,
             chunksToSend: [Data],
             smartTurnProbe: SmartTurnProbeResult? = nil,
+            smartTurnShadowProbe: SmartTurnShadowProbe? = nil,
+            smartTurnShadowTelemetry: SmartTurnShadowTelemetry? = nil,
             endpointLatencyMs: Double? = nil,
             speechProbability: Float? = nil,
             discardedSpeechMs: Double? = nil,
@@ -319,6 +407,8 @@ public final class HybridVoiceActivityDetector: @unchecked Sendable {
             self.shouldClearBuffer = shouldClearBuffer
             self.chunksToSend = chunksToSend
             self.smartTurnProbe = smartTurnProbe
+            self.smartTurnShadowProbe = smartTurnShadowProbe
+            self.smartTurnShadowTelemetry = smartTurnShadowTelemetry
             self.endpointLatencyMs = endpointLatencyMs
             self.speechProbability = speechProbability
             self.discardedSpeechMs = discardedSpeechMs
@@ -350,6 +440,10 @@ public final class HybridVoiceActivityDetector: @unchecked Sendable {
     private var utteranceSpeechFrameCount: Int = 0
     private var turnAudioBuffer: TurnAudioRingBuffer
     private var nextSmartTurnProbeSilenceMs: Double?
+    private var shadow240ProbedInStreak: Bool = false
+    private var shadow320ProbedInStreak: Bool = false
+    private var streakShadow240msProb: Double? = nil
+    private var streakShadow320msProb: Double? = nil
 
     public var isSpeaking: Bool {
         lock.lock()
@@ -584,6 +678,8 @@ public final class HybridVoiceActivityDetector: @unchecked Sendable {
         var utteranceMetrics: SpeechUtteranceMetrics? = nil
         var chunksToSend: [Data] = []
         var smartTurnProbe: SmartTurnProbeResult? = nil
+        var smartTurnShadowProbe: SmartTurnShadowProbe? = nil
+        var smartTurnShadowTelemetry: SmartTurnShadowTelemetry? = nil
         let isSpeechFrame: Bool
 
         if !_isSpeaking {
@@ -684,6 +780,9 @@ public final class HybridVoiceActivityDetector: @unchecked Sendable {
             }
             _turnDurationMs += chunkDurationMs
             if isSpeechFrame {
+                if _trailingSilenceMs > 0 {
+                    smartTurnShadowTelemetry = takeStreakShadowTelemetryLocked(didResume: true)
+                }
                 _speechDurationMs += chunkDurationMs
                 _trailingSilenceMs = 0
                 utterancePeakRMS = max(utterancePeakRMS, rms)
@@ -705,6 +804,9 @@ public final class HybridVoiceActivityDetector: @unchecked Sendable {
         var measuredEndpointLatencyMs: Double? = nil
 
         func finalizeEndingUtterance(endpointLatency: Double) {
+            if smartTurnShadowTelemetry == nil {
+                smartTurnShadowTelemetry = takeStreakShadowTelemetryLocked(didResume: false)
+            }
             let metrics = buildUtteranceMetricsLocked()
             utteranceMetrics = metrics
             didEndSpeech = true
@@ -745,23 +847,45 @@ public final class HybridVoiceActivityDetector: @unchecked Sendable {
                     )
                 } else {
                     let probeTargetMs = nextSmartTurnProbeSilenceMs ?? initialSmartTurnProbeSilenceMsLocked()
+                    let passesNearFieldFloor = configuration.minUtterancePeakRMS <= 0.0
+                        || utterancePeakRMS >= configuration.minUtterancePeakRMS
                     if _trailingSilenceMs + epsilon >= probeTargetMs {
                         let probeTrailingSilenceMs = _trailingSilenceMs
-                        let isEarlySteppedZone = configuration.hasEarlySteppedProbe
+                        let isInEarlyMidZone = configuration.hasEarlyMidSteppedProbe
+                            && (probeTrailingSilenceMs + epsilon >= Double(configuration.earlySmartTurnMidSilenceMs))
                             && (probeTrailingSilenceMs + epsilon < Double(configuration.smartTurnProbeSilenceMs))
-                        let passesNearFieldFloor = configuration.minUtterancePeakRMS <= 0.0
-                            || utterancePeakRMS >= configuration.minUtterancePeakRMS
+                        let isInEarlyInitialZone = configuration.hasEarlySteppedProbe
+                            && (probeTrailingSilenceMs + epsilon < Double(configuration.smartTurnProbeSilenceMs))
+                            && !isInEarlyMidZone
+                        let isEarlySteppedZone = isInEarlyInitialZone || isInEarlyMidZone
                         if isEarlySteppedZone && !passesNearFieldFloor {
                             // Never early-commit or early-clear weak audio in the early..<standard window;
                             // defer to the standard Smart-Turn probe so a quiet start can continue louder.
                             nextSmartTurnProbeSilenceMs = Double(configuration.smartTurnProbeSilenceMs)
                         } else {
-                            let effectiveThreshold = isEarlySteppedZone
-                                ? configuration.effectiveEarlySmartTurnThreshold
-                                : configuration.smartTurnThreshold
+                            let effectiveThreshold: Double
+                            if isInEarlyInitialZone {
+                                effectiveThreshold = configuration.effectiveEarlySmartTurnThreshold
+                            } else if isInEarlyMidZone {
+                                effectiveThreshold = configuration.effectiveEarlySmartTurnMidThreshold
+                            } else {
+                                effectiveThreshold = configuration.effectiveSmartTurnThreshold
+                            }
+                            let recheckTarget = probeTrailingSilenceMs + Double(configuration.smartTurnRecheckIntervalMs)
+                            let nextHoldTarget: Double
+                            if isInEarlyInitialZone {
+                                let ceiling = configuration.hasEarlyMidSteppedProbe
+                                    ? Double(configuration.earlySmartTurnMidSilenceMs)
+                                    : Double(configuration.smartTurnProbeSilenceMs)
+                                nextHoldTarget = min(recheckTarget, ceiling)
+                            } else if isInEarlyMidZone {
+                                nextHoldTarget = min(recheckTarget, Double(configuration.smartTurnProbeSilenceMs))
+                            } else {
+                                nextHoldTarget = recheckTarget
+                            }
                             let turnAudio = turnAudioBuffer.snapshot()
                             if let prediction = predictor.predictEndOfTurnWithTiming(pcm24kMono: turnAudio) {
-                                if prediction.probability >= effectiveThreshold {
+                                if prediction.probability + 1e-12 >= effectiveThreshold {
                                     finalizeEndingUtterance(endpointLatency: probeTrailingSilenceMs + prediction.inferenceMs)
                                     smartTurnProbe = SmartTurnProbeResult(
                                         probability: prediction.probability,
@@ -778,10 +902,7 @@ public final class HybridVoiceActivityDetector: @unchecked Sendable {
                                         decision: "hold",
                                         earlySteppedCommit: false
                                     )
-                                    let recheckTarget = probeTrailingSilenceMs + Double(configuration.smartTurnRecheckIntervalMs)
-                                    nextSmartTurnProbeSilenceMs = isEarlySteppedZone
-                                        ? min(recheckTarget, Double(configuration.smartTurnProbeSilenceMs))
-                                        : recheckTarget
+                                    nextSmartTurnProbeSilenceMs = nextHoldTarget
                                 }
                             } else {
                                 let hitFallbackSilence = !isEarlySteppedZone
@@ -803,11 +924,45 @@ public final class HybridVoiceActivityDetector: @unchecked Sendable {
                                         decision: "fallback_hold",
                                         earlySteppedCommit: false
                                     )
-                                    let recheckTarget = probeTrailingSilenceMs + Double(configuration.smartTurnRecheckIntervalMs)
-                                    nextSmartTurnProbeSilenceMs = isEarlySteppedZone
-                                        ? min(recheckTarget, Double(configuration.smartTurnProbeSilenceMs))
-                                        : recheckTarget
+                                    nextSmartTurnProbeSilenceMs = nextHoldTarget
                                 }
+                            }
+                        }
+                    } else if configuration.smartTurnShadowProbesEnabled, passesNearFieldFloor {
+                        // Observation-only passive shadow probes at 240 ms and 320 ms (strictly below the
+                        // first commit probe target). Never triggers a commit or alters VAD state.
+                        let initialCommitTargetMs = initialSmartTurnProbeSilenceMsLocked()
+                        if _trailingSilenceMs + epsilon < initialCommitTargetMs {
+                            let firstMilestone = Configuration.shadowProbeMilestonesMs.first
+                            let secondMilestone = Configuration.shadowProbeMilestonesMs.second
+                            var milestoneToProbe: Int? = nil
+                            if !shadow320ProbedInStreak,
+                               Double(secondMilestone) + epsilon < initialCommitTargetMs,
+                               _trailingSilenceMs + epsilon >= Double(secondMilestone) {
+                                shadow240ProbedInStreak = true
+                                shadow320ProbedInStreak = true
+                                milestoneToProbe = secondMilestone
+                            } else if !shadow240ProbedInStreak,
+                                      Double(firstMilestone) + epsilon < initialCommitTargetMs,
+                                      _trailingSilenceMs + epsilon >= Double(firstMilestone) {
+                                shadow240ProbedInStreak = true
+                                milestoneToProbe = firstMilestone
+                            }
+                            if let milestone = milestoneToProbe {
+                                let turnAudio = turnAudioBuffer.snapshot()
+                                let prediction = predictor.predictEndOfTurnWithTiming(pcm24kMono: turnAudio)
+                                let validProb = prediction.flatMap { $0.probability.isFinite ? $0.probability : nil }
+                                if milestone == firstMilestone {
+                                    streakShadow240msProb = validProb
+                                } else {
+                                    streakShadow320msProb = validProb
+                                }
+                                smartTurnShadowProbe = SmartTurnShadowProbe(
+                                    milestoneMs: milestone,
+                                    probability: validProb,
+                                    inferenceMs: prediction?.inferenceMs ?? 0.0,
+                                    trailingSilenceMs: _trailingSilenceMs
+                                )
                             }
                         }
                     }
@@ -832,6 +987,8 @@ public final class HybridVoiceActivityDetector: @unchecked Sendable {
             shouldClearBuffer: shouldClearBuffer,
             chunksToSend: chunksToSend,
             smartTurnProbe: smartTurnProbe,
+            smartTurnShadowProbe: smartTurnShadowProbe,
+            smartTurnShadowTelemetry: smartTurnShadowTelemetry,
             endpointLatencyMs: measuredEndpointLatencyMs,
             speechProbability: speechProbability,
             discardedSpeechMs: discardedSpeechMs,
@@ -869,6 +1026,7 @@ public final class HybridVoiceActivityDetector: @unchecked Sendable {
         let accumulatedSpeechMs = _speechDurationMs
         let metrics = buildUtteranceMetricsLocked()
         let measuredMs = _trailingSilenceMs
+        let shadowTelemetry = takeStreakShadowTelemetryLocked(didResume: false)
         resetActiveTurnStateLocked()
         resetNeuralDetectorIfDirtyLocked()
 
@@ -884,6 +1042,7 @@ public final class HybridVoiceActivityDetector: @unchecked Sendable {
                 shouldCommit: false,
                 shouldClearBuffer: true,
                 chunksToSend: [],
+                smartTurnShadowTelemetry: shadowTelemetry,
                 endpointLatencyMs: measuredMs,
                 discardedSpeechMs: accumulatedSpeechMs,
                 minSpeechThresholdMs: minThresholdMs,
@@ -904,6 +1063,7 @@ public final class HybridVoiceActivityDetector: @unchecked Sendable {
                 shouldCommit: false,
                 shouldClearBuffer: true,
                 chunksToSend: [],
+                smartTurnShadowTelemetry: shadowTelemetry,
                 endpointLatencyMs: measuredMs,
                 utteranceMetrics: metrics,
                 rejectedAsFarField: true
@@ -921,6 +1081,7 @@ public final class HybridVoiceActivityDetector: @unchecked Sendable {
             shouldCommit: true,
             shouldClearBuffer: false,
             chunksToSend: [],
+            smartTurnShadowTelemetry: shadowTelemetry,
             endpointLatencyMs: measuredMs,
             utteranceMetrics: metrics,
             rejectedAsFarField: false
@@ -1098,6 +1259,25 @@ public final class HybridVoiceActivityDetector: @unchecked Sendable {
         neuralDetectorDirty = false
     }
 
+    private func takeStreakShadowTelemetryLocked(didResume: Bool) -> SmartTurnShadowTelemetry? {
+        defer { resetStreakShadowStateLocked() }
+        guard streakShadow240msProb != nil || streakShadow320msProb != nil else {
+            return nil
+        }
+        return SmartTurnShadowTelemetry(
+            shadow240msProb: streakShadow240msProb,
+            shadow320msProb: streakShadow320msProb,
+            didResumeAfterShadow: didResume
+        )
+    }
+
+    private func resetStreakShadowStateLocked() {
+        shadow240ProbedInStreak = false
+        shadow320ProbedInStreak = false
+        streakShadow240msProb = nil
+        streakShadow320msProb = nil
+    }
+
     private func resetActiveTurnStateLocked() {
         _isSpeaking = false
         _speechDurationMs = 0
@@ -1110,6 +1290,7 @@ public final class HybridVoiceActivityDetector: @unchecked Sendable {
         pendingOnsetFrameRMS.removeAll(keepingCapacity: true)
         pendingOnsetDurationMs = 0
         nextSmartTurnProbeSilenceMs = nil
+        resetStreakShadowStateLocked()
         turnAudioBuffer.reset()
     }
 

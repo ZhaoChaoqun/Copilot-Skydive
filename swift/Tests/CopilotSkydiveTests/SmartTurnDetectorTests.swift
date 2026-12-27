@@ -624,9 +624,10 @@ final class SmartTurnDetectorTests: XCTestCase {
 
     func testDefaultSmartTurnConfigurationHoldsAcrossCommaPauseAndCommitsAtUtteranceEnd() {
         // Default configuration must tolerate 240..360 ms intra-sentence punctuation pauses even when
-        // Smart-Turn predicts high completion probability, then commit cleanly once genuine end-of-turn
-        // silence reaches the stepped early (380 ms) or standard (480 ms) window.
-        let highProbPredictor = SequenceTurnPredictor(responses: [0.98])
+        // Smart-Turn predicts high completion probability (passive shadow probes run at 240/320 ms only
+        // for observation and NEVER commit), then commit cleanly once genuine end-of-turn silence reaches
+        // the stepped early (380 ms@0.91), intermediate (440 ms@0.705), or standard (480 ms@0.50) window.
+        let highProbPredictor = SequenceTurnPredictor(responses: [], fallback: 0.98)
         let vad = ClientEnergyVAD(configuration: .default, predictor: highProbPredictor)
 
         let speech = makePCM16Chunk(durationMs: 20, amplitude: 0.25)
@@ -636,42 +637,55 @@ final class SmartTurnDetectorTests: XCTestCase {
         for _ in 0..<10 { _ = vad.process(speech) }
         XCTAssertTrue(vad.isSpeaking)
 
-        // 340 ms intra-sentence comma/enumeration pause (17 x 20 ms): must NOT commit or invoke predictor.
+        // 340 ms intra-sentence comma/enumeration pause (17 x 20 ms): must NOT commit;
+        // passive shadow probes observe at 240 ms and 320 ms only.
+        var shadowMilestones: [Int] = []
         for step in 1...17 {
             let d = vad.process(silence)
             XCTAssertFalse(d.shouldCommit, "Default config must not split utterance during \(step * 20) ms pause")
             XCTAssertNil(d.smartTurnProbe)
+            if let shadowProbe = d.smartTurnShadowProbe {
+                shadowMilestones.append(shadowProbe.milestoneMs)
+                XCTAssertEqual(shadowProbe.probability ?? -1, 0.98, accuracy: 1e-6)
+            }
         }
-        XCTAssertEqual(highProbPredictor.callCount, 0)
+        XCTAssertEqual(shadowMilestones, [240, 320])
+        XCTAssertEqual(highProbPredictor.callCount, 2)
 
-        // Clause 2 resumes: remains inside the same utterance.
-        for _ in 0..<10 {
+        // Clause 2 resumes: remains inside the same utterance and reports didResumeAfterShadow == true.
+        for idx in 0..<10 {
             let d = vad.process(speech)
             XCTAssertFalse(d.didStartSpeech)
             XCTAssertFalse(d.shouldCommit)
+            if idx == 0 {
+                XCTAssertEqual(d.smartTurnShadowTelemetry?.didResumeAfterShadow, true)
+                XCTAssertEqual(d.smartTurnShadowTelemetry?.shadow240msProb ?? -1, 0.98, accuracy: 1e-6)
+                XCTAssertEqual(d.smartTurnShadowTelemetry?.shadow320msProb ?? -1, 0.98, accuracy: 1e-6)
+            }
         }
 
-        // True utterance end: 360 ms still holds, 380 ms early stepped probe commits with prob=0.98 >= 0.95.
+        // True utterance end: 360 ms still holds, 380 ms early stepped probe commits with prob=0.98 >= 0.91.
         for step in 1...18 {
             let d = vad.process(silence)
             XCTAssertFalse(d.shouldCommit, "Must wait until 380 ms early probe (step \(step * 20) ms)")
         }
         let earlyCommit = vad.process(silence) // 380 ms
-        XCTAssertEqual(highProbPredictor.callCount, 1)
+        XCTAssertEqual(highProbPredictor.callCount, 5) // 2 shadow (pause) + 2 shadow (end) + 1 early commit
         XCTAssertTrue(earlyCommit.shouldCommit)
         XCTAssertEqual(earlyCommit.smartTurnProbe?.earlySteppedCommit, true)
         XCTAssertEqual(earlyCommit.smartTurnProbe?.trailingSilenceMs ?? -1, 380.0, accuracy: 0.1)
+        XCTAssertEqual(earlyCommit.smartTurnShadowTelemetry?.didResumeAfterShadow, false)
 
-        // Standard fallback: prob=0.80 holds at 380 ms and commits cleanly at 480 ms.
-        let standardPredictor = SequenceTurnPredictor(responses: [0.80, 0.80])
+        // Standard fallback: prob=0.65 holds at 380 ms (< 0.91) and 440 ms (< 0.705) and commits cleanly at 480 ms.
+        let standardPredictor = SequenceTurnPredictor(responses: [], fallback: 0.65)
         let standardVAD = ClientEnergyVAD(configuration: .default, predictor: standardPredictor)
         for _ in 0..<10 { _ = standardVAD.process(speech) }
         for step in 1...23 {
             let d = standardVAD.process(silence)
-            XCTAssertFalse(d.shouldCommit, "prob=0.80 must hold until 480 ms standard probe (at \(step * 20) ms)")
+            XCTAssertFalse(d.shouldCommit, "prob=0.65 must hold until 480 ms standard probe (at \(step * 20) ms)")
         }
         let standardCommit = standardVAD.process(silence) // 480 ms
-        XCTAssertEqual(standardPredictor.callCount, 2)
+        XCTAssertEqual(standardPredictor.callCount, 5) // 240ms shadow + 320ms shadow + 380ms hold + 440ms hold + 480ms commit
         XCTAssertTrue(standardCommit.shouldCommit)
         XCTAssertEqual(standardCommit.smartTurnProbe?.earlySteppedCommit, false)
         XCTAssertEqual(standardCommit.smartTurnProbe?.trailingSilenceMs ?? -1, 480.0, accuracy: 0.1)
