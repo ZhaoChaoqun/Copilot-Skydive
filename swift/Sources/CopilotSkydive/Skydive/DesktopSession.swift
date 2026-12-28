@@ -449,6 +449,7 @@ public final class DesktopSession {
     }
 
     private var voiceHolds: [String: Task<Void, Never>] = [:]
+    private var pendingBargeInUtteranceUIDs: Set<String> = []
     internal var activeVoiceHoldCountForTesting: Int { voiceHolds.count }
     private var pendingPartialBrakes: [PendingPartialBrake] = []
     private var hasAnonymousPartialBrake = false
@@ -569,8 +570,11 @@ public final class DesktopSession {
     private var faceTrackingAppVisibilityCancellable: AnyCancellable?
     private var screenLockCancellables: Set<AnyCancellable> = []
     private var isScreenLockedByNotification: Bool = false
+    internal var frameInvalidationGeneration: UInt64 = 0
     /// Optional deterministic test hook overriding macOS screen-lock detection (`Issue #102`).
     internal var screenLockStateProviderForTesting: (() -> Bool)? = nil
+    /// Optional test hook overriding live OS `SecureInputFocus.isScreenLocked()` probe to verify notification self-healing.
+    internal var liveScreenLockProbeForTesting: (() -> Bool)? = nil
 
     private enum VoiceAudioForwardItem: Sendable {
         case pcm(UInt64, Data)
@@ -949,7 +953,6 @@ public final class DesktopSession {
         var hadPointerCommandInBatch: Bool { lastPointerAction != nil }
         var abortedBatchOnError = false
         var awaitingSpotlightVerification = false
-        var spotlightCommitExemptInBatch = false
         var preHotkeySpotlightSnapshot: SpotlightWindowSnapshot? = nil
         var spotlightLaunchUnderlyingAppPID: pid_t? = nil
         var activeKeyboardTransaction: KeyboardInputTransaction? = nil
@@ -1007,7 +1010,6 @@ public final class DesktopSession {
             lastPointerAction = nil
             abortedBatchOnError = false
             awaitingSpotlightVerification = savedAwaitingSpotlight
-            spotlightCommitExemptInBatch = false
             preHotkeySpotlightSnapshot = savedPreHotkeySnapshot
             spotlightLaunchUnderlyingAppPID = savedLaunchUnderlyingPID
             activeKeyboardTransaction = nil
@@ -1406,10 +1408,18 @@ public final class DesktopSession {
         if let override = screenLockStateProviderForTesting {
             return override()
         }
-        if isScreenLockedByNotification {
-            return true
+        if let liveProbe = liveScreenLockProbeForTesting {
+            let liveLocked = liveProbe()
+            if !liveLocked && isScreenLockedByNotification {
+                isScreenLockedByNotification = false
+                invalidateCachedFramesForScreenLock()
+            }
+            return liveLocked
         }
         if NSClassFromString("XCTestCase") != nil {
+            if isScreenLockedByNotification {
+                return true
+            }
             if let injected = env.frontmostAppProvider?() {
                 return SecureInputFocus.isLockScreenApp(injected)
             }
@@ -1420,17 +1430,28 @@ public final class DesktopSession {
             }
             return false
         }
-        if SecureInputFocus.isLockScreenApp(currentFrontmostIdentity()) {
-            return true
+        // Production: always consult authoritative CGSession + frontmost app so a dropped
+        // `com.apple.screenIsUnlocked` notification across sleep/wake self-heals immediately.
+        let liveLocked = SecureInputFocus.isLockScreenApp(currentFrontmostIdentity())
+            || SecureInputFocus.isScreenLocked()
+        if !liveLocked && isScreenLockedByNotification {
+            isScreenLockedByNotification = false
+            invalidateCachedFramesForScreenLock()
         }
-        return SecureInputFocus.isScreenLocked()
+        return liveLocked
     }
 
     internal func invalidateCachedFramesForScreenLock() {
+        frameInvalidationGeneration &+= 1
         prewarmedFrame = nil
         latestFrame = nil
         latestBackdropImage = nil
+        lastCapturedGeometry = nil
+        lastFullScreenGeometry = nil
+        lastMultiDisplayLayout = nil
         lastSentScreen = nil
+        thumbnailSource.invalidateAll()
+        clearDeferredPreemptedVoiceState(clearBuffer: true)
         speechOnsetTask?.cancel()
         speechOnsetTask = nil
         speechOnsetSnapshot = nil
@@ -1438,10 +1459,42 @@ public final class DesktopSession {
         cancelSpeculativePromotionInFlight()
     }
 
+    private func quarantineVoiceUtteranceWhileLocked(
+        uid: String?,
+        itemID: String? = nil
+    ) {
+        for candidate in [uid, activeVoiceTelemetryUtteranceID] {
+            if let candidate, !candidate.isEmpty {
+                voiceUtteranceLedger.insert(candidate, .resolved)
+                pendingBargeInUtteranceUIDs.remove(candidate)
+                localAppPrepExecutor.cancelUtterance(candidate)
+                jevPrepTasksByUtterance.removeValue(forKey: candidate)?.task.cancel()
+            }
+        }
+        if let itemID, !itemID.isEmpty {
+            recordCancelledUtteranceID(itemID)
+            recordStoppedOrSupersededUtteranceID(itemID)
+        }
+        if let cid = speechChainTracker.activeChain?.chainID {
+            localAppPrepExecutor.cancelUtterance(cid)
+            jevPrepTasksByUtterance.removeValue(forKey: cid)?.task.cancel()
+            let sidecar = cloudDecisionSidecar
+            Task { await sidecar.endChain(cid) }
+            speechChainTracker.endChain(cid)
+        }
+        cloudDecisionCancelGeneration &+= 1
+        cloudDecisionEvalTask?.cancel()
+        cloudDecisionEvalTask = nil
+        activeEarlyPlannerTurn = nil
+        pendingEarlyPartialHeaderNotice = nil
+    }
+
     internal func handleScreenLockStateChanged(locked: Bool) {
         let wasLocked = isScreenLockedByNotification
         isScreenLockedByNotification = locked
         if locked {
+            quarantineVoiceUtteranceWhileLocked(uid: activeVoiceTelemetryUtteranceID, itemID: activeUtteranceID)
+            resetVoiceStateForScreenLock()
             invalidateCachedFramesForScreenLock()
             if hasActiveTurn {
                 interruptInternal(playCue: false, physicalTakeover: false, discardSpeechHolds: true)
@@ -1456,12 +1509,7 @@ public final class DesktopSession {
         }
     }
 
-    private func blockVoiceTurnIfScreenLocked(
-        stage: String,
-        utteranceID: String? = nil
-    ) -> Bool {
-        guard isScreenLockedNow() else { return false }
-        invalidateCachedFramesForScreenLock()
+    private func resetVoiceStateForScreenLock() {
         cancelSpeechStoppedWatchdog()
         awaitingVoiceUtteranceFinal = false
         voiceUtteranceActive = false
@@ -1470,6 +1518,17 @@ public final class DesktopSession {
         transcriptBuffer = ""
         state.liveTranscript = ""
         state.transcriptFeedback.clear()
+    }
+
+    private func blockVoiceTurnIfScreenLocked(
+        stage: String,
+        utteranceID: String? = nil,
+        itemID: String? = nil
+    ) -> Bool {
+        guard isScreenLockedNow() else { return false }
+        quarantineVoiceUtteranceWhileLocked(uid: utteranceID, itemID: itemID)
+        resetVoiceStateForScreenLock()
+        invalidateCachedFramesForScreenLock()
         var fields: [String: Any] = [
             "stage": stage,
         ]
@@ -1500,27 +1559,6 @@ public final class DesktopSession {
             hasDeferredPreemptedVoiceFragments = false
         }
         return report
-    }
-
-    /// True when the active command targets an agent-opened Spotlight window (`.spotlightHotkey`).
-    internal var isTargetingAgentOpenedSpotlight: Bool {
-        if case .spotlight(intent: .spotlightHotkey) = expectedKeyboardTarget {
-            return true
-        }
-        if case .spotlight(intent: .spotlightHotkey) = replyState.activeKeyboardTransaction?.expectedTarget {
-            return true
-        }
-        if replyState.spotlightCommitExemptInBatch && !shouldVerifySpotlightFocus() {
-            return true
-        }
-        return false
-    }
-
-    private var effectiveSpotlightCommitTarget: ExpectedKeyboardTarget? {
-        if isTargetingAgentOpenedSpotlight {
-            return .spotlight(intent: .spotlightHotkey)
-        }
-        return expectedKeyboardTarget
     }
 
     private func wireMemoryAppStateCallbacks() {
@@ -2573,7 +2611,7 @@ public final class DesktopSession {
         activeUtteranceID = nil
         activeVoiceTelemetryUtteranceID = nil
         discardPendingSpeculative(reason: "cancelled")
-        invalidateSpeechOnsetForFreshFallback()
+        invalidatePrewarmedFrames()
         transcriptBuffer = ""
         lastSpeechStoppedAt = nil
         state.transcriptFeedback.clear()
@@ -2640,6 +2678,7 @@ public final class DesktopSession {
             }
         }
         if let uid = normalizedUID {
+            pendingBargeInUtteranceUIDs.remove(uid)
             voiceUtteranceLedger.insert(uid, .resolved)
         }
         _ = matchPartialBrake(uid: normalizedUID, itemID: itemID, consume: true)
@@ -2671,7 +2710,7 @@ public final class DesktopSession {
         activeUtteranceID = nil
         activeVoiceTelemetryUtteranceID = nil
         discardPendingSpeculative(reason: "asr_final_timeout")
-        invalidateSpeechOnsetForFreshFallback()
+        invalidatePrewarmedFrames()
         transcriptBuffer = ""
         lastSpeechStoppedAt = nil
         state.transcriptFeedback.clear()
@@ -3299,10 +3338,7 @@ public final class DesktopSession {
             ? nil
             : (speechOnset?.prewarmedFrame ?? (source == "voice" ? prewarmedFrame : nil))
         // Consume-once: clear speechOnsetSnapshot & prewarmedFrame immediately upon turn consumption (Issue #73).
-        speechOnsetTask?.cancel()
-        speechOnsetTask = nil
-        speechOnsetSnapshot = nil
-        prewarmedFrame = nil
+        invalidatePrewarmedFrames()
         activeTurnTask = Task { @MainActor [weak self] in
             guard let self else { return }
             await self.runUserTurn(
@@ -4428,6 +4464,11 @@ public final class DesktopSession {
     }
 
     private func holdVoiceCommit(_ uid: String, timeout: TimeInterval) {
+        // Always record pending barge-in utterance UIDs so Double-Escape / interrupt() marks them
+        // `.resolved` even when client-side VAD commit blocking (`voiceHoldEnabled`) is disabled.
+        if !uid.isEmpty {
+            pendingBargeInUtteranceUIDs.insert(uid)
+        }
         guard config.voiceHoldEnabled else { return }
         if holdFocusBaseline == nil {
             holdFocusBaseline = captureFocusSnapshot()
@@ -4441,6 +4482,7 @@ public final class DesktopSession {
             try? await Task.sleep(nanoseconds: UInt64(max(0.01, timeout) * 1e9))
             guard !Task.isCancelled, let self, self.voiceHolds[uid] != nil else { return }
             self.telemetry.logEvent("voice.commit_barrier_timeout", fields: ["utterance_id": uid])
+            self.pendingBargeInUtteranceUIDs.remove(uid)
             self.voiceUtteranceLedger.insert(uid, .resolved)
             self.failClosedHold(forUtteranceID: uid, reason: "commit_barrier_timeout")
         }
@@ -4448,6 +4490,7 @@ public final class DesktopSession {
 
     private func failClosedHold(forUtteranceID uid: String?, reason: String) {
         if let uid {
+            pendingBargeInUtteranceUIDs.remove(uid)
             voiceUtteranceLedger.insert(uid, .resolved)
             voiceHolds.removeValue(forKey: uid)?.cancel()
         }
@@ -4467,6 +4510,7 @@ public final class DesktopSession {
 
     private func releaseVoiceHold(_ uid: String?) {
         guard let uid else { return }
+        pendingBargeInUtteranceUIDs.remove(uid)
         voiceHolds.removeValue(forKey: uid)?.cancel()
         if voiceHolds.isEmpty {
             if let baseline = holdFocusBaseline {
@@ -4488,6 +4532,12 @@ public final class DesktopSession {
             if discard { voiceUtteranceLedger.insert(uid, .resolved) }
         }
         voiceHolds.removeAll()
+        if discard {
+            for uid in pendingBargeInUtteranceUIDs {
+                voiceUtteranceLedger.insert(uid, .resolved)
+            }
+        }
+        pendingBargeInUtteranceUIDs.removeAll()
         holdFocusBaseline = nil
         if !hasActiveTurn {
             focusDriftedDuringVoiceHold = false
@@ -4593,9 +4643,11 @@ public final class DesktopSession {
             // Detach this utterance's hold before aborting so its matching revised Final
             // (e.g. "不要" -> "不要太快", "不对" -> "不对，打开 Chrome") is NOT marked `.resolved`.
             if let effectiveHoldUID {
+                pendingBargeInUtteranceUIDs.remove(effectiveHoldUID)
                 voiceHolds.removeValue(forKey: effectiveHoldUID)?.cancel()
             }
         } else if let effectiveHoldUID {
+            pendingBargeInUtteranceUIDs.remove(effectiveHoldUID)
             voiceUtteranceLedger.insert(effectiveHoldUID, .resolved)
         }
         activeVoiceTelemetryUtteranceID = nil
@@ -4653,11 +4705,7 @@ public final class DesktopSession {
         guard !Task.isCancelled, epoch == turnEpoch, !yieldingToSteering, !yieldingToPhysicalInput else { return false }
         guard let permit = ExecutionPermit.current else { return true }
         guard !permit.isRevoked, !permit.hasBlocker(.physicalYield) else { return false }
-        let requiresCommit = VoiceCommitRisk.requiresBarrier(
-            command,
-            activeModifierFlags: commandExecutor.state.activeModifierFlags,
-            expectedKeyboardTarget: effectiveSpotlightCommitTarget
-        )
+        let requiresCommit = VoiceCommitRisk.requiresBarrier(command, activeModifierFlags: commandExecutor.state.activeModifierFlags)
         let isExternalOSAction = Self.externalOSActionCommands.contains(command.kind)
         let shouldWaitForBlocker = requiresCommit || (isExternalOSAction && permit.blocksAllInteractiveDispatches)
         guard shouldWaitForBlocker else { return true }
@@ -5209,7 +5257,7 @@ public final class DesktopSession {
                 || executionPermit.hasBlocker(.physicalYield),
             executionPermitBlocksInteractive: permitBlocksInteractive,
             isActiveTurn: activeTurn,
-            isVoiceSessionActive: state.isVoiceActive || isVoiceLiveActive,
+            isVoiceSessionActive: (state.isVoiceActive || isVoiceLiveActive) && !isScreenLockedNow(),
             isStaleTurnEpoch: expectedEpoch.map { $0 != turnEpoch } ?? false
         )
     }
@@ -5239,6 +5287,11 @@ public final class DesktopSession {
         utteranceID: String?,
         at now: TimeInterval
     ) {
+        if isScreenLockedNow() {
+            quarantineVoiceUtteranceWhileLocked(uid: utteranceID)
+            invalidateCachedFramesForScreenLock()
+            return
+        }
         let jevMode = config.jevMode
         let cloudMode = config.cloudDecisionMode
         guard (jevMode != .off || cloudMode != .off),
@@ -5381,6 +5434,11 @@ public final class DesktopSession {
 
         guard config.cloudDecisionMode == .active else { return }
         guard result.outcome == .dispatchEarly else { return }
+        if isScreenLockedNow() {
+            quarantineVoiceUtteranceWhileLocked(uid: activeVoiceTelemetryUtteranceID)
+            invalidateCachedFramesForScreenLock()
+            return
+        }
         guard turnEpoch == expectedEpoch,
               let activeChain = speechChainTracker.activeChain,
               activeChain.chainID == result.speechChainID,
@@ -5676,7 +5734,7 @@ public final class DesktopSession {
                     Task { await sidecar.markChainClosed(chainID) }
                     if session.turnEpoch == expectedEpoch && !session.hasActiveTurn && !session.state.isMuted {
                         // Invalidate pre-prep onset frame so Final captures fresh screenshot with the opened app.
-                        session.invalidateSpeechOnsetForFreshFallback()
+                        session.invalidatePrewarmedFrames()
                     }
                     var fields: [String: Any] = [
                         "utterance_id": utteranceID,
@@ -5918,6 +5976,7 @@ public final class DesktopSession {
                 return
             }
 
+            let turnInvalidationGeneration = frameInvalidationGeneration
             let frame: CapturedFrame?
             if let prewarmedFrame, prewarmedFrame.capturedAt >= lastExternalActionAt {
                 setLatestFrame(prewarmedFrame)
@@ -5929,7 +5988,7 @@ public final class DesktopSession {
                 }
                 frame = await captureLatestFrame(forceFresh: true)
             }
-            guard !Task.isCancelled, epoch == turnEpoch else { return }
+            guard !Task.isCancelled, epoch == turnEpoch, frameInvalidationGeneration == turnInvalidationGeneration else { return }
             if source == "voice", blockVoiceTurnIfScreenLocked(stage: "run_user_turn_post_capture", utteranceID: activeTurnRawVoiceUtteranceID) {
                 interruptInternal(playCue: false, physicalTakeover: false, discardSpeechHolds: true)
                 return
@@ -6089,13 +6148,6 @@ public final class DesktopSession {
             displayPointsPerPixel: ppp,
             cursorSpeedPreset: state.cursorSpeedPreset
         )
-    }
-
-    private func invalidateSpeechOnsetForFreshFallback() {
-        speechOnsetTask?.cancel()
-        speechOnsetTask = nil
-        speechOnsetSnapshot = nil
-        prewarmedFrame = nil
     }
 
     private func cancelSpeculativePromotionInFlight() {
@@ -6266,7 +6318,7 @@ public final class DesktopSession {
             displayID: liveDisplayID
         )
         if speechOnsetSnapshot != nil && !onsetMatchesCommitContext {
-            invalidateSpeechOnsetForFreshFallback()
+            invalidatePrewarmedFrames()
         }
 
         // TTFT-4.1 (One Commit, One Bet): enforce at most one speculative launch per utterance commit.
@@ -6463,7 +6515,7 @@ public final class DesktopSession {
         // and invalidate stale onset immediately so subsequent formal fallback captures fresh.
         if let pending = pendingSpeculativeTurn,
            let driftReason = verifySpeculativeContextInvariants(pending) {
-            invalidateSpeechOnsetForFreshFallback()
+            invalidatePrewarmedFrames()
             pendingSpeculativeTurn?.launchState = .failed(reason: driftReason)
             return
         }
@@ -6473,7 +6525,7 @@ public final class DesktopSession {
             guard isStillValid() else { return }
             if !geometryCompatible {
                 if let pending = pendingSpeculativeTurn, verifySpeculativeContextInvariants(pending) != nil {
-                    invalidateSpeechOnsetForFreshFallback()
+                    invalidatePrewarmedFrames()
                 }
                 logSpeculativeSkipped(reason: "geometry_changed", utteranceID: telemetryUtteranceID)
                 if pendingSpeculativeTurn?.token == token {
@@ -6489,7 +6541,7 @@ public final class DesktopSession {
 
         guard !shouldSkipSpeculation(utteranceID: telemetryUtteranceID) else {
             if let pending = pendingSpeculativeTurn, verifySpeculativeContextInvariants(pending) != nil {
-                invalidateSpeechOnsetForFreshFallback()
+                invalidatePrewarmedFrames()
             }
             pendingSpeculativeTurn = nil
             return
@@ -6594,11 +6646,15 @@ public final class DesktopSession {
             )
         }
         let startedAt = CFAbsoluteTimeGetCurrent()
+        let onsetInvalidationGeneration = frameInvalidationGeneration
         speechOnsetTask?.cancel()
         speechOnsetTask = Task { @MainActor [weak self] in
             guard let self else { return nil }
             let frame = await self.captureLatestFrame(forceFresh: true)
-            guard !Task.isCancelled, !self.isScreenLockedNow(), startedAt >= self.lastExternalActionAt else { return nil }
+            guard !Task.isCancelled,
+                  !self.isScreenLockedNow(),
+                  self.frameInvalidationGeneration == onsetInvalidationGeneration,
+                  startedAt >= self.lastExternalActionAt else { return nil }
             let liveFront = self.currentFrontmostIdentity()
             guard liveFront.pid == front.pid,
                   self.currentFrontmostWindowID(forPID: liveFront.pid) == frontWindowID,
@@ -6619,7 +6675,7 @@ public final class DesktopSession {
         onset: SpeechOnsetSnapshot?,
         utteranceID: String?
     ) {
-        if onset == nil { invalidateSpeechOnsetForFreshFallback() }
+        if onset == nil { invalidatePrewarmedFrames() }
         submitPrompt(finalPrompt, source: "voice", speechOnset: onset, utteranceID: utteranceID)
     }
 
@@ -6860,10 +6916,7 @@ public final class DesktopSession {
         let epoch = bumpTurnEpoch()
 
         // Consume-once: clear speechOnsetSnapshot & prewarmedFrame immediately on adoption (Issue #73).
-        speechOnsetTask?.cancel()
-        speechOnsetTask = nil
-        speechOnsetSnapshot = nil
-        prewarmedFrame = nil
+        invalidatePrewarmedFrames()
 
         clearDeferredPreemptedVoiceState(clearBuffer: true)
         activeTurnRawVoicePrompt = finalPrompt
@@ -7213,7 +7266,10 @@ public final class DesktopSession {
         case .speechDiscarded(let reason):
             let uid = incomingUID ?? activeVoiceTelemetryUtteranceID
             _ = matchPartialBrake(uid: incomingUID, itemID: nil, consume: true)
-            if let uid { voiceUtteranceLedger.insert(uid, .resolved) }
+            if let uid {
+                pendingBargeInUtteranceUIDs.remove(uid)
+                voiceUtteranceLedger.insert(uid, .resolved)
+            }
             if reason.allowsCommitRelease {
                 releaseVoiceHold(uid)
             } else if let uid, voiceHolds[uid] != nil {
@@ -7239,7 +7295,7 @@ public final class DesktopSession {
                 awaitingVoiceUtteranceFinal = false
                 activeUtteranceID = nil
                 discardPendingSpeculative(reason: "cancelled")
-                invalidateSpeechOnsetForFreshFallback()
+                invalidatePrewarmedFrames()
                 clearPendingVoiceTranscriptionHUD(cancelAwaitingFinal: false)
                 _ = flushDeferredVoiceFragmentsIfNeeded(reason: "newer_speech_discarded")
             }
@@ -7250,6 +7306,7 @@ public final class DesktopSession {
             hasAnonymousPartialBrake = false
             if let incomingUID, voiceUtteranceLedger.contains(incomingUID, .resolved) { return }
             if isScreenLockedNow() {
+                quarantineVoiceUtteranceWhileLocked(uid: incomingUID)
                 invalidateCachedFramesForScreenLock()
                 return
             }
@@ -7329,11 +7386,7 @@ public final class DesktopSession {
                 }
                 return
             }
-            let wallNow = nowProvider()
-            pruneUnactedVoiceBuffer(now: wallNow)
-            if !unactedVoiceBuffer.isEmpty {
-                unactedVoiceBuffer.noteSpeechActivity(at: wallNow)
-            }
+            pruneUnactedVoiceBuffer(now: nowProvider())
             let hasUnactedPriorForChain = preemptedAwaitingFinal
                 || hasDeferredPreemptedVoiceFragments
                 || !unactedVoiceBuffer.isEmpty
@@ -7386,13 +7439,12 @@ public final class DesktopSession {
             voiceUtteranceActive = false
             guard state.isVoiceActive, !state.isMuted else { return }
             if isScreenLockedNow() {
+                quarantineVoiceUtteranceWhileLocked(
+                    uid: incomingUID,
+                    itemID: realtime.lastSpeechStoppedItemID()
+                )
                 invalidateCachedFramesForScreenLock()
                 return
-            }
-            let wallStopNow = nowProvider()
-            pruneUnactedVoiceBuffer(now: wallStopNow)
-            if !unactedVoiceBuffer.isEmpty {
-                unactedVoiceBuffer.noteSpeechActivity(at: wallStopNow)
             }
             let stoppedTelemetryUID: String
             if let incomingUID {
@@ -7475,6 +7527,11 @@ public final class DesktopSession {
 
         case .stablePartialTranscript(let text, let metrics, let itemID):
             let normalizedItemID = (itemID?.isEmpty == false) ? itemID : nil
+            if isScreenLockedNow() {
+                quarantineVoiceUtteranceWhileLocked(uid: incomingUID, itemID: normalizedItemID)
+                invalidateCachedFramesForScreenLock()
+                return
+            }
             if matchPartialBrake(uid: incomingUID, itemID: normalizedItemID, consume: false) { return }
             if let uid = incomingUID, voiceUtteranceLedger.contains(uid, .resolved) { return }
             if handlePartialTranscriptDuringActiveReview(text, metrics: metrics, uid: incomingUID, itemID: normalizedItemID) {
@@ -7498,6 +7555,7 @@ public final class DesktopSession {
             }
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { return }
+            unactedVoiceBuffer.noteSpeechActivity(at: nowProvider())
             recordPartialForClauseTimeline(
                 trimmed,
                 utteranceID: incomingUID,
@@ -7514,6 +7572,19 @@ public final class DesktopSession {
 
         case .userTranscript(let text, let isFinal, let utteranceMetrics, let itemID):
             let normalizedItemID = (itemID?.isEmpty == false) ? itemID : nil
+            if isScreenLockedNow() {
+                if isFinal && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    _ = blockVoiceTurnIfScreenLocked(
+                        stage: "transcript_final",
+                        utteranceID: incomingUID ?? activeVoiceTelemetryUtteranceID,
+                        itemID: normalizedItemID
+                    )
+                } else {
+                    quarantineVoiceUtteranceWhileLocked(uid: incomingUID, itemID: normalizedItemID)
+                    invalidateCachedFramesForScreenLock()
+                }
+                return
+            }
             if matchPartialBrake(uid: incomingUID, itemID: normalizedItemID, consume: isFinal) {
                 guard isFinal else { return }
                 // A stop prefix ("不要" / "不对") can grow into a replacement request ("不要太快" /
@@ -7544,6 +7615,15 @@ public final class DesktopSession {
                                 && activeVoiceTelemetryUtteranceID != nil
                                 && incomingUID != activeVoiceTelemetryUtteranceID
                             if newerSpeechActive {
+                                let admission = evaluateVoiceAdmissionForFinal(
+                                    trimmed,
+                                    utteranceMetrics: utteranceMetrics,
+                                    utteranceID: incomingUID
+                                )
+                                guard admission.shouldProceed else {
+                                    localAppPrepExecutor.cancelUtterance(incomingUID)
+                                    return
+                                }
                                 let now = nowProvider()
                                 pruneUnactedVoiceBuffer(now: now)
                                 if let eviction = unactedVoiceBuffer.record(
@@ -7608,7 +7688,7 @@ public final class DesktopSession {
                         if !newerUtteranceInProgress {
                             cancelSpeechStoppedWatchdog()
                             discardPendingSpeculative(reason: "cancelled")
-                            invalidateSpeechOnsetForFreshFallback()
+                            invalidatePrewarmedFrames()
                             transcriptBuffer = ""
                             lastSpeechStoppedAt = nil
                             if incomingUID == nil || incomingUID == activeVoiceTelemetryUtteranceID {
@@ -7637,7 +7717,7 @@ public final class DesktopSession {
                     if !newerUtteranceInProgress {
                         cancelSpeechStoppedWatchdog()
                         discardPendingSpeculative(reason: "cancelled")
-                        invalidateSpeechOnsetForFreshFallback()
+                        invalidatePrewarmedFrames()
                         transcriptBuffer = ""
                         lastSpeechStoppedAt = nil
                         if incomingUID == nil || incomingUID == activeVoiceTelemetryUtteranceID {
@@ -7671,9 +7751,6 @@ public final class DesktopSession {
                 }()
                 let finalPrompt = text.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !finalPrompt.isEmpty {
-                    if blockVoiceTurnIfScreenLocked(stage: "transcript_final", utteranceID: finalUID) {
-                        return
-                    }
                     let matchedPreempted = (!hasActiveTurn && !isPromotingSpeculative)
                         ? consumePreemptedOlderUtteranceMatch(normalizedItemID: normalizedItemID)
                         : false
@@ -7704,6 +7781,15 @@ public final class DesktopSession {
                                 ])
                             }
                         } else {
+                            let admission = evaluateVoiceAdmissionForFinal(
+                                finalPrompt,
+                                utteranceMetrics: utteranceMetrics,
+                                utteranceID: preemptedUID
+                            )
+                            guard admission.shouldProceed else {
+                                localAppPrepExecutor.cancelUtterance(preemptedUID)
+                                return
+                            }
                             let now = nowProvider()
                             pruneUnactedVoiceBuffer(now: now)
                             if let eviction = unactedVoiceBuffer.record(
@@ -7931,7 +8017,7 @@ public final class DesktopSession {
                     activeUtteranceID = nil
                     activeVoiceTelemetryUtteranceID = nil
                     discardPendingSpeculative(reason: "empty_final")
-                    invalidateSpeechOnsetForFreshFallback()
+                    invalidatePrewarmedFrames()
                     transcriptBuffer = ""
                     lastSpeechStoppedAt = nil
                     if !hasActiveTurn && flushDeferredVoiceFragmentsIfNeeded(reason: "empty_newer_final") {
@@ -7966,6 +8052,7 @@ public final class DesktopSession {
                 state.transcriptFeedback.showListeningPartial(text)
                 let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !trimmed.isEmpty {
+                    unactedVoiceBuffer.noteSpeechActivity(at: nowProvider())
                     let partialNow = monotonicNowProvider()
                     recordPartialForClauseTimeline(
                         trimmed,
@@ -8079,6 +8166,7 @@ public final class DesktopSession {
 
     private func handleTranscriptionError(_ message: String, uid: String?) {
         if let uid {
+            pendingBargeInUtteranceUIDs.remove(uid)
             voiceUtteranceLedger.insert(uid, .resolved)
             _ = matchPartialBrake(uid: uid, itemID: nil, consume: true)
             if voiceHolds[uid] != nil {
@@ -8130,7 +8218,7 @@ public final class DesktopSession {
         }
         discardPendingSpeculative(reason: "cancelled")
         cancelSpeculativePromotionInFlight()
-        invalidateSpeechOnsetForFreshFallback()
+        invalidatePrewarmedFrames()
         clearPendingVoiceTranscriptionHUD(cancelAwaitingFinal: false)
         awaitingVoiceUtteranceFinal = false
         voiceUtteranceActive = false
@@ -8856,11 +8944,7 @@ public final class DesktopSession {
                         return
                     }
                     let retryBaseline = holdFocusBaseline ?? preDispatchFocus
-                    let requiresCommit = VoiceCommitRisk.requiresBarrier(
-                        cmd,
-                        activeModifierFlags: commandExecutor.state.activeModifierFlags,
-                        expectedKeyboardTarget: effectiveSpotlightCommitTarget
-                    )
+                    let requiresCommit = VoiceCommitRisk.requiresBarrier(cmd, activeModifierFlags: commandExecutor.state.activeModifierFlags)
                     guard await executionPermit.waitForDispatch(commit: requiresCommit),
                           !Task.isCancelled, epoch == turnEpoch, !yieldingToSteering, !yieldingToPhysicalInput, !executionPermit.isRevoked else {
                         if epoch == turnEpoch && (yieldingToSteering || yieldingToPhysicalInput) {
@@ -9093,7 +9177,6 @@ public final class DesktopSession {
             if isSpotlightHotkey {
                 // Always revalidate immediately before trailing input, including after an intervening sleep.
                 replyState.awaitingSpotlightVerification = true
-                replyState.spotlightCommitExemptInBatch = true
                 replyState.preHotkeySpotlightSnapshot = spotlight
                 if shouldVerifySpotlightFocus() || keyboardTargetGuardProbes != nil {
                     expectedKeyboardTarget = .spotlight(intent: .spotlightHotkey)
@@ -9151,7 +9234,6 @@ public final class DesktopSession {
             } else if cmd.kind == .hotkey {
                 spotlightOpenedByCurrentTurn = nil
                 replyState.spotlightHotReuseState = nil
-                replyState.spotlightCommitExemptInBatch = false
             } else if cmd.kind == .text {
                 if var tx = replyState.activeKeyboardTransaction {
                     let utf16Count = cmd.text?.utf16.count ?? 0
@@ -9164,31 +9246,27 @@ public final class DesktopSession {
                     replyState.spotlightHotReuseState?.expectedQueryText = cmd.text
                     replyState.spotlightHotReuseState?.typedAt = CFAbsoluteTimeGetCurrent()
                 }
-            } else if SpotlightInputPolicy.isCoupledCommitKey(cmd, activeModifierFlags: activeModFlags) {
-                replyState.spotlightCommitExemptInBatch = false
-                if var tx = replyState.activeKeyboardTransaction {
-                    tx.deliveryState = .submitted
-                    if tx.expectedTarget?.isSpotlight == true {
-                        expectedKeyboardTarget = nil
-                        replyState.awaitingSpotlightVerification = false
-                        replyState.preHotkeySpotlightSnapshot = nil
-                    }
-                    replyState.activeKeyboardTransaction = nil
-                    replyState.spotlightHotReuseState = nil
+            } else if var tx = replyState.activeKeyboardTransaction,
+                      SpotlightInputPolicy.isCoupledCommitKey(cmd, activeModifierFlags: activeModFlags) {
+                tx.deliveryState = .submitted
+                if tx.expectedTarget?.isSpotlight == true {
+                    expectedKeyboardTarget = nil
+                    replyState.awaitingSpotlightVerification = false
+                    replyState.preHotkeySpotlightSnapshot = nil
                 }
+                replyState.activeKeyboardTransaction = nil
+                replyState.spotlightHotReuseState = nil
             } else if cmd.kind == .press,
                       let rawKey = cmd.keyToken?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
                       rawKey == "esc" || rawKey == "escape" {
                 spotlightOpenedByCurrentTurn = nil
                 replyState.spotlightHotReuseState = nil
-                replyState.spotlightCommitExemptInBatch = false
                 if expectedKeyboardTarget?.isSpotlight == true {
                     expectedKeyboardTarget = nil
                     establishExpectedKeyboardTarget(intent: .turnContext)
                 }
             } else if cmd.kind == .click {
                 spotlightOpenedByCurrentTurn = nil
-                replyState.spotlightCommitExemptInBatch = false
                 if expectedKeyboardTarget?.isSpotlight == true {
                     expectedKeyboardTarget = nil
                 }
@@ -9196,7 +9274,6 @@ public final class DesktopSession {
                 replyState.spotlightHotReuseState = nil
             } else if let pressIntent = SpotlightInputPolicy.targetIntentForPress(cmd) {
                 spotlightOpenedByCurrentTurn = nil
-                replyState.spotlightCommitExemptInBatch = false
                 if expectedKeyboardTarget?.isSpotlight == true {
                     expectedKeyboardTarget = nil
                 }
@@ -9525,20 +9602,7 @@ public final class DesktopSession {
             try Task.checkCancellation()
             return try await commandExecutor.execute(effectiveCommand, isolation: MainActor.shared)
         }
-        let spotlightTarget = effectiveSpotlightCommitTarget
-        let exemptSpotlightEnter = effectiveCommand.kind == .press
-            && VoiceCommitRisk.isAgentOpenedSpotlightTarget(spotlightTarget)
-            && !VoiceCommitRisk.requiresBarrier(
-                effectiveCommand,
-                activeModifierFlags: commandExecutor.state.activeModifierFlags,
-                expectedKeyboardTarget: spotlightTarget
-            )
-        return try await VoiceCommitRisk.withSpotlightEnterExemption(
-            for: ExecutionPermit.current,
-            enabled: exemptSpotlightEnter
-        ) {
-            try await commandExecutor.execute(effectiveCommand)
-        }
+        return try await commandExecutor.execute(effectiveCommand)
     }
 
     private func finalizeCurrentResponse(

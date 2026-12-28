@@ -1794,6 +1794,10 @@ extension DesktopSession {
         forceFresh: Bool,
         includeMultiDisplayStrip: Bool = true
     ) async -> CapturedFrame? {
+        let captureInvalidationGeneration = frameInvalidationGeneration
+        guard !Task.isCancelled, !isScreenLockedNow() else {
+            return nil
+        }
         if faceAnchorTracker.isTrackingActive {
             flushFaceTrackingCanonicalOffsets()
         }
@@ -1905,6 +1909,13 @@ extension DesktopSession {
                 targetDisplayID: targetDisplayID,
                 encodeJPEG: !willComposeMultiDisplayStrip
             )
+        }
+
+        // Reject stale/cancelled/pre-lock captures before mutating `latestFrame`, geometry, or layout.
+        guard !Task.isCancelled,
+              !isScreenLockedNow(),
+              frameInvalidationGeneration == captureInvalidationGeneration else {
+            return nil
         }
 
         guard let rawFrame else {

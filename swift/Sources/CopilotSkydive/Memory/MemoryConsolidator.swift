@@ -275,8 +275,13 @@ public enum MemoryConsolidationTrigger {
                     sawClearOrRetarget = false
                     sawReplacedText = false
                 }
-            } else if lastTextPayload != nil && !sawReplacedText {
-                if tool == "press" && isClearOrRetargetPress(cmd.rawLine) {
+            } else if !sawReplacedText {
+                if cmd.ok && (tool == "click" || (tool == "press" && isSubmitPress(cmd.rawLine))) {
+                    // Normal successful submit or click completes the prior input rather than retrying it,
+                    // so two unrelated text edits in the same turn never false-trigger fallbackRetryPattern.
+                    lastTextPayload = nil
+                    sawClearOrRetarget = false
+                } else if lastTextPayload != nil && tool == "press" && isClearOrRetargetPress(cmd.rawLine) {
                     sawClearOrRetarget = true
                 }
             }
