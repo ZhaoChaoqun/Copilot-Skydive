@@ -492,6 +492,7 @@ final class JevClauseDispatcherTests: XCTestCase {
                 clock.advance(ms: 85.0)
                 recorder.record(target)
             },
+            frontmostBundleIDProvider: { "com.apple.finder" },
             monotonicNowProvider: { clock.now }
         )
         let teams = LocalPrepAppTarget(
@@ -603,6 +604,7 @@ final class JevClauseDispatcherTests: XCTestCase {
                 clock.advance(ms: 100.0)
                 launchRecorder.record(target)
             },
+            frontmostBundleIDProvider: { "com.apple.finder" },
             monotonicNowProvider: { clock.now }
         )
 
@@ -1261,5 +1263,490 @@ final class JevClauseDispatcherTests: XCTestCase {
             timestampMonotonic: 100.0
         ))
         XCTAssertEqual(guarded, .hold(reason: "awaiting_app_name"), "SLM must never bypass deterministic Prep guardrails")
+    }
+
+    // MARK: - 12. Round-1 Adversarial Review Negative Controls (Fixes 1–7)
+
+    @MainActor
+    func testFix1ColdCatalogNeverBlocksHotPathAndOffModePerformsZeroDiskScan() async throws {
+        final class ScanCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            var count = 0
+            func increment() { lock.withLock { count += 1 } }
+            var value: Int { lock.withLock { count } }
+        }
+
+        let scans = ScanCounter()
+        let coldCatalog = LocalInstalledAppCatalog(asyncLoader: {
+            scans.increment()
+            Thread.sleep(forTimeInterval: 0.20)
+            return [
+                InstalledAppRecord(
+                    canonicalName: "Microsoft Teams",
+                    bundleID: "com.microsoft.teams2",
+                    appURL: URL(fileURLWithPath: "/Applications/Microsoft Teams.app")
+                )
+            ]
+        })
+
+        // Hot-path lookup on cold catalog MUST return nil non-blockingly with 0 disk scans.
+        let t0 = CFAbsoluteTimeGetCurrent()
+        XCTAssertFalse(coldCatalog.isLoaded)
+        XCTAssertNil(coldCatalog.resolve(appName: "Teams"))
+        XCTAssertNil(coldCatalog.matchLeadingApp(in: "Teams 然后发消息"))
+        let hotElapsedMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+        XCTAssertLessThan(hotElapsedMs, 10.0, "Cold catalog hot-path lookup must never block")
+        XCTAssertEqual(scans.value, 0, "Cold catalog hot-path lookup must perform zero disk scans")
+
+        // SKYDIVE_JEV_MODE=off performs zero catalog scan during session startup and partial evaluation.
+        let (state, cleanup) = try makeIsolatedState()
+        defer { cleanup() }
+        let offCfg = makeTestEnvConfig(extra: ["SKYDIVE_JEV_MODE": "off", "SKYDIVE_SPECULATIVE_PARTIAL_ASR": "0"])
+        let offDispatcher = JevClauseDispatcher(catalog: coldCatalog)
+        let frame = try makeSolidFrame(displayID: 711)
+        let offSession = DesktopSession(
+            state: state,
+            config: offCfg,
+            realtime: ResponsesClient(
+                config: offCfg,
+                model: "gpt-4.1",
+                sessionID: "jev-off-mode-test",
+                telemetry: TelemetryLogger(enabledOverride: false),
+                headersProviderOverride: { ["api-key": "test-key"] },
+                streamExecutorOverride: { _ in
+                    ResponsesHTTPStreamResponse(statusCode: 200, chunks: AsyncThrowingStream { $0.finish() })
+                }
+            ),
+            telemetry: TelemetryLogger(enabledOverride: false),
+            environment: DesktopEnvironment(
+                captureFrame: { _ in frame },
+                frontmostAppProvider: { AppIdentity(name: "Finder", bundleID: "com.apple.finder", pid: 711) },
+                postActionSleep: { _ in }
+            ),
+            jevDispatcher: offDispatcher
+        )
+        state.isVoiceActive = true
+        state.phase = .listening
+        offSession.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_off")
+        offSession.dispatchEventForTesting(.userTranscript("打开 Teams 然后给 Yulin 发消息", isFinal: false), telemetryUtteranceID: "u_off")
+        XCTAssertEqual(scans.value, 0, "SKYDIVE_JEV_MODE=off must perform zero disk scans")
+
+        // Explicit background preload runs asynchronously and publishes immutable snapshot cleanly.
+        let preloadDone = expectation(description: "catalog background preload finishes")
+        coldCatalog.preloadInBackground(qos: .utility) {
+            preloadDone.fulfill()
+        }
+        await fulfillment(of: [preloadDone], timeout: 2.0)
+        XCTAssertEqual(scans.value, 1, "preloadInBackground must scan exactly once")
+        XCTAssertTrue(coldCatalog.isLoaded)
+        XCTAssertEqual(coldCatalog.resolve(appName: "Teams")?.bundleID, "com.microsoft.teams2")
+    }
+
+    func testFix2NonConsecutiveRetractedPartialResetsStabilityAndHard250msFloorCannotBeWeakened() {
+        // Attempting to weaken floors below 2 frames / 250ms MUST be clamped to >= 2 and >= 250ms.
+        let dispatcher = JevClauseDispatcher(
+            catalog: Self.makeInstalledCatalog(),
+            minStableFrames: 1,
+            minStabilitySpanMs: 10.0
+        )
+        XCTAssertEqual(dispatcher.minStableFrames, 2)
+        XCTAssertEqual(dispatcher.minStabilitySpanMs, 250.0, accuracy: 1e-6)
+
+        // Entity retraction ("打开 Teams 然后" -> "打开" -> "打开 Teams 然后") MUST reset stability!
+        let f1 = dispatcher.evaluatePartial(.init(utteranceID: "u_retract", text: "打开 Teams 然后", timestampMonotonic: 10.00))
+        XCTAssertEqual(f1, .hold(reason: "awaiting_clause_stability"))
+
+        let retracted = dispatcher.evaluatePartial(.init(utteranceID: "u_retract", text: "打开", timestampMonotonic: 10.10))
+        XCTAssertEqual(retracted, .hold(reason: "awaiting_app_name"))
+
+        // Even though 400ms passed since f1, the retracted frame broke consecutive stability -> MUST restart at frame 1!
+        let f3 = dispatcher.evaluatePartial(.init(utteranceID: "u_retract", text: "打开 Teams 然后给 Yulin 发消息", timestampMonotonic: 10.40))
+        XCTAssertEqual(f3, .hold(reason: "awaiting_clause_stability"), "Retracted partial must reset consecutive 2-frame counter")
+
+        // 150ms after f3 (< 250ms hard floor) -> still held.
+        let f4 = dispatcher.evaluatePartial(.init(utteranceID: "u_retract", text: "打开 Teams 然后给 Yulin 发消息", timestampMonotonic: 10.55))
+        XCTAssertEqual(f4, .hold(reason: "awaiting_clause_stability_window"), "Hard >=250ms floor must hold at 150ms")
+
+        // 260ms after f3 -> now genuinely 2+ consecutive frames spanning >= 250ms -> dispatches!
+        let f5 = dispatcher.evaluatePartial(.init(utteranceID: "u_retract", text: "打开 Teams 然后给 Yulin 发消息", timestampMonotonic: 10.66))
+        if case .dispatchPrep(let target, _, _) = f5 {
+            XCTAssertEqual(target.bundleID, "com.microsoft.teams2")
+        } else {
+            XCTFail("Expected .dispatchPrep after fresh 260ms consecutive span, got \(f5)")
+        }
+
+        // Non-open diversion ("打开 Teams 然后" -> "查一下天气" -> "打开 Teams 然后") also resets stability.
+        _ = dispatcher.evaluatePartial(.init(utteranceID: "u_divert", text: "打开 Teams 然后", timestampMonotonic: 20.00))
+        _ = dispatcher.evaluatePartial(.init(utteranceID: "u_divert", text: "查一下天气", timestampMonotonic: 20.10))
+        let afterDivert = dispatcher.evaluatePartial(.init(utteranceID: "u_divert", text: "打开 Teams 然后发消息", timestampMonotonic: 20.50))
+        XCTAssertEqual(afterDivert, .hold(reason: "awaiting_clause_stability"))
+    }
+
+    @MainActor
+    func testFix3LiveSafetyBoundaryComposingResetGenerationAlreadyFrontmostAndReceiptBarrier() async throws {
+        let clock = JevFakeClock(start: 300.0)
+        let launches = JevLaunchRecorder()
+        let teams = LocalPrepAppTarget(
+            canonicalName: "Microsoft Teams",
+            bundleID: "com.microsoft.teams2",
+            appURL: URL(fileURLWithPath: "/Applications/Microsoft Teams.app"),
+            matchedAlias: "teams"
+        )
+
+        // Part A: Live safety re-evaluation flips `isTextComposing = true` right at the launch boundary!
+        final class FlipCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            var calls = 0
+            func next() -> Int { lock.withLock { calls += 1; return calls } }
+        }
+        let flip = FlipCounter()
+        let liveExecutor = LocalAppPrepExecutor(
+            launcher: { target in launches.record(target) },
+            frontmostBundleIDProvider: { "com.apple.finder" },
+            monotonicNowProvider: { clock.now }
+        )
+        let blockedAtLaunch = await liveExecutor.executePrep(
+            target: teams,
+            utteranceID: "u_compose_race",
+            clauseText: "打开 Teams",
+            safetyProvider: {
+                // First call (entry): safe; second call (launch boundary): user started typing in Composer!
+                let n = flip.next()
+                return PrepSafetyContext(isTextComposing: n >= 2)
+            }
+        )
+        XCTAssertEqual(blockedAtLaunch, .blocked(reason: "text_composing"))
+        XCTAssertEqual(launches.count, 0, "Flipping isTextComposing at launch boundary MUST prevent app activation")
+
+        // Part B: Already-frontmost app skips openApplication, records cleanly, and does NOT invalidate prewarmedFrame.
+        let frontmostLaunches = JevLaunchRecorder()
+        let frontmostExecutor = LocalAppPrepExecutor(
+            launcher: { target in frontmostLaunches.record(target) },
+            frontmostBundleIDProvider: { "com.microsoft.teams2" },
+            monotonicNowProvider: { clock.now }
+        )
+        let alreadyFront = await frontmostExecutor.executePrep(
+            target: teams,
+            utteranceID: "u_already_front",
+            clauseText: "打开 Teams",
+            safety: PrepSafetyContext()
+        )
+        guard case .skippedAlreadyFrontmost(let frontRecord) = alreadyFront else {
+            return XCTFail("Expected .skippedAlreadyFrontmost, got \(alreadyFront)")
+        }
+        XCTAssertTrue(frontRecord.alreadyFrontmost)
+        XCTAssertEqual(frontmostLaunches.count, 0, "Already-frontmost app must NEVER invoke openApplication")
+
+        // Part C: Late completion after `resetAll()` (generation mismatch) MUST be ignored cleanly.
+        let resetExecutor = LocalAppPrepExecutor(
+            launcher: { target in
+                try? await Task.sleep(nanoseconds: 40_000_000)
+                launches.record(target)
+            },
+            frontmostBundleIDProvider: { "com.apple.finder" },
+            monotonicNowProvider: { clock.now }
+        )
+        let inFlightTask = Task {
+            await resetExecutor.executePrep(
+                target: teams,
+                utteranceID: "u_gen_reset",
+                clauseText: "打开 Teams",
+                safety: PrepSafetyContext()
+            )
+        }
+        try? await Task.sleep(nanoseconds: 10_000_000)
+        resetExecutor.resetAll()
+        let postResetOutcome = await inFlightTask.value
+        XCTAssertEqual(postResetOutcome, .blocked(reason: "stale_generation_or_cancelled"))
+        XCTAssertTrue(resetExecutor.peekCompletedPreps(forUtteranceID: "u_gen_reset").isEmpty, "Stale completion after resetAll must never pollute receipts")
+
+        // Part D: Speculative receipt barrier consumes ONLY exact peeked records, preserving unseen late records.
+        let barrierExecutor = LocalAppPrepExecutor(
+            launcher: { _ in },
+            frontmostBundleIDProvider: { "com.apple.finder" },
+            monotonicNowProvider: { clock.now }
+        )
+        let chrome = LocalPrepAppTarget(
+            canonicalName: "Google Chrome",
+            bundleID: "com.google.Chrome",
+            appURL: URL(fileURLWithPath: "/Applications/Google Chrome.app"),
+            matchedAlias: "chrome"
+        )
+        _ = await barrierExecutor.executePrep(target: teams, utteranceID: "u_barrier", clauseText: "打开 Teams", safety: PrepSafetyContext())
+        let peekedForSpec = barrierExecutor.peekCompletedPreps(forUtteranceID: "u_barrier")
+        XCTAssertEqual(peekedForSpec.count, 1)
+
+        // Second prep completes AFTER speculative header was already constructed.
+        clock.advance(ms: 100)
+        _ = await barrierExecutor.executePrep(target: chrome, utteranceID: "u_barrier", clauseText: "打开 Chrome", safety: PrepSafetyContext())
+
+        // Promotion consumes ONLY `peekedForSpec` (Teams), leaving unseen Chrome receipt intact!
+        let consumed = barrierExecutor.consumeCompletedPreps(matching: peekedForSpec)
+        XCTAssertEqual(consumed.map(\.bundleID), ["com.microsoft.teams2"])
+        let remaining = barrierExecutor.peekCompletedPreps(forUtteranceID: "u_barrier")
+        XCTAssertEqual(remaining.map(\.bundleID), ["com.google.Chrome"], "Speculative promotion must never swallow unseen late receipts")
+    }
+
+    func testFix4StrictEntityMatchingBlocksCrossProductAliasesCJKCompoundNamesAndGenericMail() {
+        let dispatcher = JevClauseDispatcher(catalog: Self.makeInstalledCatalog())
+
+        // 1. Only WeChat is installed ("微信读书" is NOT installed): MUST hold and never falsely launch WeChat!
+        let wxBook1 = dispatcher.evaluatePartial(.init(utteranceID: "u_wxbook", text: "打开微信读书然后查消息", timestampMonotonic: 100.0))
+        let wxBook2 = dispatcher.evaluatePartial(.init(utteranceID: "u_wxbook", text: "打开微信读书然后查消息", timestampMonotonic: 100.4))
+        XCTAssertEqual(wxBook1, .hold(reason: "unresolved_app_entity"), "CJK compound name '微信读书' must NOT falsely match '微信'")
+        XCTAssertEqual(wxBook2, .hold(reason: "unresolved_app_entity"))
+
+        // True WeChat + explicit connector still matches cleanly!
+        let wx1 = dispatcher.evaluatePartial(.init(utteranceID: "u_wx", text: "打开微信然后给 Yulin 发消息", timestampMonotonic: 110.0))
+        let wx2 = dispatcher.evaluatePartial(.init(utteranceID: "u_wx", text: "打开微信然后给 Yulin 发消息", timestampMonotonic: 110.4))
+        XCTAssertEqual(wx1, .hold(reason: "awaiting_clause_stability"))
+        if case .dispatchPrep(let wxTarget, _, _) = wx2 {
+            XCTAssertEqual(wxTarget.bundleID, "com.tencent.xinWeChat")
+        } else {
+            XCTFail("Expected .dispatchPrep(WeChat) for '打开微信然后给 Yulin 发消息', got \(wx2)")
+        }
+
+        // 2. Distinct product variant "Microsoft Teams classic" must NOT cross-alias to teams2 when classic is absent.
+        let classic1 = dispatcher.evaluatePartial(.init(utteranceID: "u_classic", text: "Open Microsoft Teams classic and check chat", timestampMonotonic: 120.0))
+        let classic2 = dispatcher.evaluatePartial(.init(utteranceID: "u_classic", text: "Open Microsoft Teams classic and check chat", timestampMonotonic: 120.4))
+        XCTAssertEqual(classic1, .hold(reason: "unresolved_app_entity"))
+        XCTAssertEqual(classic2, .hold(reason: "unresolved_app_entity"))
+
+        // 3. Generic Chinese "邮件" / "邮箱" must NOT unconditionally launch Apple Mail; explicit "Apple Mail" / "Mail" works.
+        let genericMail = dispatcher.evaluatePartial(.init(utteranceID: "u_mail_zh", text: "打开邮件然后查一下昨天的回复", timestampMonotonic: 130.0))
+        let genericInbox = dispatcher.evaluatePartial(.init(utteranceID: "u_inbox_zh", text: "打开邮箱然后查一下昨天的回复", timestampMonotonic: 131.0))
+        XCTAssertEqual(genericMail, .hold(reason: "unresolved_app_entity"))
+        XCTAssertEqual(genericInbox, .hold(reason: "unresolved_app_entity"))
+
+        let explicitMail1 = dispatcher.evaluatePartial(.init(utteranceID: "u_mail_en", text: "Open Apple Mail and check inbox", timestampMonotonic: 132.0))
+        let explicitMail2 = dispatcher.evaluatePartial(.init(utteranceID: "u_mail_en", text: "Open Apple Mail and check inbox", timestampMonotonic: 132.4))
+        XCTAssertEqual(explicitMail1, .hold(reason: "awaiting_clause_stability"))
+        if case .dispatchPrep(let mailTarget, _, _) = explicitMail2 {
+            XCTAssertEqual(mailTarget.bundleID, "com.apple.mail")
+        } else {
+            XCTFail("Expected .dispatchPrep(Mail) for explicit 'Apple Mail', got \(explicitMail2)")
+        }
+    }
+
+    func testFix5UncooperativeSlowSLMReturnsWithin110msAndEnforcesMaxConcurrentOne() async {
+        final class UncooperativeSlowSLMScorer: JevSemanticScorer, @unchecked Sendable {
+            private let lock = NSLock()
+            private var inFlight = 0
+            private(set) var peakInFlight = 0
+            private(set) var totalInvocations = 0
+
+            func disambiguate(_ context: JevSLMContext) async -> JevDecision? {
+                lock.withLock {
+                    inFlight += 1
+                    totalInvocations += 1
+                    if inFlight > peakInFlight { peakInFlight = inFlight }
+                }
+                // Deliberately uncooperative 300ms delay (ignores Swift Task cancellation completely!).
+                await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.30) {
+                        cont.resume()
+                    }
+                }
+                lock.withLock { inFlight -= 1 }
+                return .dispatchFull
+            }
+        }
+
+        let scorer = UncooperativeSlowSLMScorer()
+        let dispatcher = JevClauseDispatcher(
+            catalog: Self.makeInstalledCatalog(),
+            slmEnabled: true,
+            slmTimeoutMs: 80.0,
+            semanticScorer: scorer
+        )
+
+        // Single call must return deterministic fallback in < 110ms despite 300ms uncooperative SLM!
+        let start = CFAbsoluteTimeGetCurrent()
+        let decision = await dispatcher.evaluatePartialAsync(.init(
+            utteranceID: "u_uncoop_1",
+            text: "打开",
+            timestampMonotonic: 100.0
+        ))
+        let elapsedMs = (CFAbsoluteTimeGetCurrent() - start) * 1000.0
+        XCTAssertEqual(decision, .hold(reason: "awaiting_app_name"))
+        XCTAssertLessThan(elapsedMs, 115.0, "Non-blocking 80ms timeout must NOT wait 300ms for uncooperative SLM (got \(elapsedMs)ms)")
+
+        // While the first detached 300ms task is still running, 4 rapid follow-up calls must NOT pile up concurrency!
+        await withTaskGroup(of: JevDecision.self) { group in
+            for idx in 0..<4 {
+                group.addTask {
+                    await dispatcher.evaluatePartialAsync(.init(
+                        utteranceID: "u_uncoop_burst_\(idx)",
+                        text: "打开",
+                        timestampMonotonic: 100.1 + Double(idx) * 0.01
+                    ))
+                }
+            }
+            for await d in group {
+                XCTAssertEqual(d, .hold(reason: "awaiting_app_name"))
+            }
+        }
+        XCTAssertEqual(scorer.peakInFlight, 1, "SLMConcurrencyGate must strictly enforce maxConcurrent == 1")
+        XCTAssertEqual(dispatcher.peakSLMConcurrencyForTesting, 1)
+        XCTAssertEqual(scorer.totalInvocations, 1, "Busy SLM gate must skip piling up new background SLM tasks")
+    }
+
+    @MainActor
+    func testFix6CompoundBrakeAndSteerPreservesCorrectionAndCoalescedFinalSurvivesTurnCompletion() async throws {
+        // Part A: Pure BRAKE_ONLY vs compound BRAKE_AND_STEER classification.
+        XCTAssertEqual(
+            JevClauseDispatcher.classifyBrakeIntent("别发"),
+            .brakeOnly(reason: "active_turn_brake")
+        )
+        XCTAssertEqual(
+            JevClauseDispatcher.classifyBrakeIntent("别发，改成明天下午再发"),
+            .brakeAndSteer(reason: "compound_brake_and_steer", correctionText: "改成明天下午再发")
+        )
+
+        _ = NSApplication.shared
+        let (state, cleanup) = try makeIsolatedState()
+        defer { cleanup() }
+
+        let cfg = makeTestEnvConfig(extra: ["SKYDIVE_SPECULATIVE_PARTIAL_ASR": "0"])
+        let recorder = JevResponsesStreamRecorder()
+        let frame = try makeSolidFrame(displayID: 716)
+
+        let responsesClient = ResponsesClient(
+            config: cfg,
+            model: "gpt-4.1",
+            sessionID: "jev-fix6-test",
+            telemetry: TelemetryLogger(enabledOverride: false),
+            headersProviderOverride: { ["api-key": "test-key"] },
+            streamExecutorOverride: { req in
+                let handle = JevControlledStreamHandle()
+                var capturedCont: AsyncThrowingStream<Data, Error>.Continuation!
+                let stream = AsyncThrowingStream<Data, Error> { cont in capturedCont = cont }
+                capturedCont.onTermination = { _ in Task { await handle.markTerminated() } }
+                await handle.attach(capturedCont)
+                await recorder.record(request: req, handle: handle)
+                return ResponsesHTTPStreamResponse(statusCode: 200, chunks: stream)
+            }
+        )
+        let session = DesktopSession(
+            state: state,
+            config: cfg,
+            realtime: responsesClient,
+            telemetry: TelemetryLogger(enabledOverride: false),
+            environment: DesktopEnvironment(
+                captureFrame: { _ in frame },
+                frontmostAppProvider: { AppIdentity(name: "Mail", bundleID: "com.apple.mail", pid: 716) },
+                postActionSleep: { _ in }
+            ),
+            jevDispatcher: JevClauseDispatcher(catalog: Self.makeInstalledCatalog(), steerCoalesceWindowMs: 650.0)
+        )
+        await session.wireRealtimeEventsForTesting()
+        state.isVoiceActive = true
+        state.phase = .listening
+        let nearField = SpeechUtteranceMetrics(peakRMS: 0.06, meanRMS: 0.04, speechDurationMs: 300, frameCount: 15)
+
+        // Start Turn 1 with an acted command so steering routes to `.steer`.
+        session.dispatchEventForTesting(.userTranscript("Send the draft email", isFinal: true, utteranceMetrics: nearField), telemetryUtteranceID: "f6_t1")
+        let t1Sent = await waitUntil { await recorder.requestCount() == 1 }
+        XCTAssertTrue(t1Sent)
+        let rawH1 = await recorder.handle(at: 0)
+        let h1 = try XCTUnwrap(rawH1)
+        await h1.yieldSSE("event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_f6_1\"}}\n\n")
+        await h1.yieldSSE("event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"ink text1 white 24 200,200:drafting\\n\"}\n\n")
+        let acted1 = await waitUntil { !state.floatingLabels.isEmpty }
+        XCTAssertTrue(acted1)
+
+        // Compound brake+correction ("别发，改成明天下午再发"): MUST revoke old permit AND steer the correction!
+        let oldPermit = session.executionPermit
+        session.dispatchEventForTesting(.userTranscript("别发，改成明天下午再发", isFinal: true, utteranceMetrics: nearField), telemetryUtteranceID: "f6_compound")
+        XCTAssertTrue(oldPermit.isRevoked, "Compound BRAKE_AND_STEER must immediately revoke old ExecutionPermit")
+
+        let steerSent = await waitUntil { await recorder.requestCount() == 2 }
+        XCTAssertTrue(steerSent, "Compound BRAKE_AND_STEER must preserve correction and send steering continuation")
+        let steerBody = await recorder.rawBodyText(at: 1)
+        XCTAssertTrue(steerBody.contains("改成明天下午再发"), "Steering payload must preserve the replacement instruction")
+
+        // Part B: Admitted Final sitting in the 650ms STEER_COALESCE buffer MUST survive natural turn completion!
+        let rawH2 = await recorder.handle(at: 1)
+        let h2 = try XCTUnwrap(rawH2)
+        await h2.yieldSSE("event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_f6_2\"}}\n\n")
+        await h2.yieldSSE("event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"ink text1 white 24 220,220:updated\\n\"}\n\n")
+        let acted2 = await waitUntil { state.floatingLabels.contains(where: { $0.text == "updated" }) }
+        XCTAssertTrue(acted2)
+
+        // Buffer an incomplete admitted Final inside STEER_COALESCE (650ms window).
+        session.dispatchEventForTesting(.userTranscript("然后帮我", isFinal: true, utteranceMetrics: nearField), telemetryUtteranceID: "f6_buffered")
+        XCTAssertTrue(session.isSteerCoalesceTimerArmedForTesting)
+
+        // Active turn finishes naturally BEFORE the 650ms timer fires!
+        await h2.yieldSSE("event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"stop\\n\"}\n\n")
+        await h2.yieldSSE("event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_f6_2\",\"status\":\"completed\",\"usage\":{\"input_tokens\":100,\"output_tokens\":10}}}\n\n")
+        await h2.finish()
+
+        // The admitted Final MUST be handed off cleanly as Request #3 instead of being silently dropped!
+        let handoffSent = await waitUntil(timeoutSeconds: 2.0) { await recorder.requestCount() == 3 }
+        XCTAssertTrue(handoffSent, "Admitted Final in STEER_COALESCE buffer must survive natural turn completion")
+        let handoffBody = await recorder.rawBodyText(at: 2)
+        XCTAssertTrue(handoffBody.contains("然后帮我"), "Handoff request must contain the preserved admitted Final")
+    }
+
+    func testFix7AcousticEOSLeadNotInflatedByCommitLagAndObjectNounCancelRemainsTailAppend() {
+        // 1. Acoustic EOS lead (lastVoicedFrameAt) vs Commit lead (smartTurnCommitAt):
+        // Speech starts at 100.0, actionable clause at 100.6, last voiced frame at 102.0 (acoustic lead = 1400ms),
+        // Smart-Turn commits 450ms later at 102.45 (commit lead = 1850ms).
+        let snapshot = PartialASRShadowSnapshot(
+            lastVoicedFrameAt: 102.0,
+            smartTurnCommitAt: 102.45,
+            firstStablePartialAt: nil,
+            firstStablePartial: nil,
+            stoppedLatestPartial: "打开 Teams 然后给 Yulin 发消息",
+            stablePartialRevised: false,
+            speechStartedAt: 100.0,
+            firstPartialAt: 100.2,
+            partialRevisionCount: 4,
+            firstActionableClauseAt: 100.6,
+            clausePrefixCandidate: "打开 Teams"
+        )
+        let eval = PartialASRShadowEvaluator.evaluateClauseTimeline(
+            snapshot: snapshot,
+            finalTranscript: "打开 Teams 然后给 Yulin 发消息",
+            finalReceivedAt: 102.65
+        )
+        XCTAssertEqual(eval.firstActionablePrefixBeforeAcousticEOSMs ?? -1, 1400.0, accuracy: 0.1, "Acoustic EOS lead must be measured against lastVoicedFrameAt")
+        XCTAssertEqual(eval.firstActionablePrefixBeforeCommitMs ?? -1, 1850.0, accuracy: 0.1, "Commit lead must be reported separately against smartTurnCommitAt")
+        XCTAssertEqual(eval.firstActionablePrefixBeforeEOSMs ?? -1, 1400.0, accuracy: 0.1, "Summary EOS lead must NOT be inflated by 450ms commit lag")
+        XCTAssertEqual(eval.utteranceDurationMs ?? -1, 2000.0, accuracy: 0.1)
+
+        // 2. Object noun phrase containing "取消" / "cancel" MUST remain `.tailAppend`, NOT contradiction!
+        XCTAssertEqual(
+            PartialASRShadowEvaluator.classifySpeculativeMismatchKind(
+                partial: "打开 Teams",
+                final: "打开 Teams 然后搜索取消订单流程"
+            ),
+            .tailAppend,
+            "Object noun phrase '搜索取消订单流程' must still classify as tail_append"
+        )
+        XCTAssertEqual(
+            PartialASRShadowEvaluator.classifySpeculativeMismatchKind(
+                partial: "Open Teams",
+                final: "Open Teams and search how to cancel subscription"
+            ),
+            .tailAppend,
+            "Object noun phrase 'how to cancel subscription' must still classify as tail_append"
+        )
+        // Standalone / clause-level cancellation MUST still classify as `.lexicalRewrite`.
+        XCTAssertEqual(
+            PartialASRShadowEvaluator.classifySpeculativeMismatchKind(
+                partial: "打开 Teams",
+                final: "打开 Teams 然后取消吧"
+            ),
+            .lexicalRewrite
+        )
+        XCTAssertEqual(
+            PartialASRShadowEvaluator.classifySpeculativeMismatchKind(
+                partial: "Open Teams",
+                final: "Open Teams cancel that"
+            ),
+            .lexicalRewrite
+        )
     }
 }

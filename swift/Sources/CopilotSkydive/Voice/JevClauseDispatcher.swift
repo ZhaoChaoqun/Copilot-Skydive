@@ -62,10 +62,11 @@ public final class LocalInstalledAppCatalog: @unchecked Sendable {
     }
 
     private static let bilingualAliasRules: [AliasRule] = [
+        // Distinct product variants must never cross-alias (e.g. "Microsoft Teams classic" != teams2).
         AliasRule(
             alias: "microsoft teams classic",
-            canonicalNames: ["Microsoft Teams", "Microsoft Teams classic", "Microsoft Teams (work or school)"],
-            bundleIDs: ["com.microsoft.teams2", "com.microsoft.teams"]
+            canonicalNames: ["Microsoft Teams classic"],
+            bundleIDs: ["com.microsoft.teams"]
         ),
         AliasRule(
             alias: "microsoft teams",
@@ -119,16 +120,6 @@ public final class LocalInstalledAppCatalog: @unchecked Sendable {
         ),
         AliasRule(
             alias: "mail",
-            canonicalNames: ["Mail"],
-            bundleIDs: ["com.apple.mail"]
-        ),
-        AliasRule(
-            alias: "邮件",
-            canonicalNames: ["Mail"],
-            bundleIDs: ["com.apple.mail"]
-        ),
-        AliasRule(
-            alias: "邮箱",
             canonicalNames: ["Mail"],
             bundleIDs: ["com.apple.mail"]
         ),
@@ -214,39 +205,113 @@ public final class LocalInstalledAppCatalog: @unchecked Sendable {
         ),
     ]
 
-    public static let live = LocalInstalledAppCatalog(lazyLoader: { discoverInstalledMacApps() })
+    /// Explicit Chinese clause connectors / polite particles allowed immediately after a CJK app name
+    /// without whitespace (e.g. `"打开微信然后查消息"` is valid, whereas `"打开微信读书然后查消息"` is NOT).
+    private static let cjkAllowedFollowingPrefixes: [String] = [
+        "然后", "并且", "顺便", "接着", "帮我", "一下吧", "一下",
+        "再", "并", "给", "把", "查", "看", "发", "说", "写", "找", "搜",
+        "吧", "啊", "呀", "呢", "哦"
+    ]
+
+    /// Standalone product-variant qualifiers that distinguish an uninstalled sibling edition
+    /// (e.g. `"Microsoft Teams classic"`, `"Google Chrome Canary"`, `"Visual Studio Code Insiders"`).
+    /// When such a qualifier immediately follows a matched app name, never fall back to the base edition.
+    private static let productVariantQualifiers: Set<String> = [
+        "classic", "canary", "insiders", "insider", "beta", "dev", "nightly", "preview",
+        "lite", "pro", "enterprise", "studio", "reader"
+    ]
+
+    private struct Snapshot: Sendable {
+        let apps: [InstalledAppRecord]
+        let entries: [ResolvedAliasEntry]
+    }
+
+    private enum LoadState {
+        case notLoaded
+        case loading
+        case loaded(Snapshot)
+    }
+
+    public static let live = LocalInstalledAppCatalog(asyncLoader: { discoverInstalledMacApps() })
 
     private let lock = NSLock()
-    private let lazyLoader: (@Sendable () -> [InstalledAppRecord])?
-    private var cachedInstalledApps: [InstalledAppRecord]?
-    private var cachedSortedEntries: [ResolvedAliasEntry]?
+    private let asyncLoader: (@Sendable () -> [InstalledAppRecord])?
+    private var loadState: LoadState
 
+    /// True once an immutable installed-app snapshot is published and ready for non-blocking lookup.
+    public var isLoaded: Bool {
+        lock.withLock {
+            if case .loaded = loadState { return true }
+            return false
+        }
+    }
+
+    /// Non-blocking snapshot read; returns `[]` until `preloadInBackground()` publishes the catalog.
     public var installedApps: [InstalledAppRecord] {
-        ensureLoaded().apps
+        cachedSnapshot()?.apps ?? []
     }
 
     public init(installedApps: [InstalledAppRecord]) {
-        self.lazyLoader = nil
-        self.cachedInstalledApps = installedApps
-        self.cachedSortedEntries = Self.buildAliasIndex(from: installedApps)
+        self.asyncLoader = nil
+        let snapshot = Snapshot(
+            apps: installedApps,
+            entries: Self.buildAliasIndex(from: installedApps)
+        )
+        self.loadState = .loaded(snapshot)
     }
 
-    private init(lazyLoader: @escaping @Sendable () -> [InstalledAppRecord]) {
-        self.lazyLoader = lazyLoader
-        self.cachedInstalledApps = nil
-        self.cachedSortedEntries = nil
+    /// Creates a cold catalog that NEVER performs synchronous disk scans on hot paths.
+    /// Call `preloadInBackground()` at session startup to populate its immutable snapshot asynchronously.
+    public init(asyncLoader: @escaping @Sendable () -> [InstalledAppRecord]) {
+        self.asyncLoader = asyncLoader
+        self.loadState = .notLoaded
     }
 
-    private func ensureLoaded() -> (apps: [InstalledAppRecord], entries: [ResolvedAliasEntry]) {
-        lock.withLock {
-            if let apps = cachedInstalledApps, let entries = cachedSortedEntries {
-                return (apps, entries)
+    /// Asynchronously populates the immutable installed-app snapshot on a `.utility` background queue.
+    /// Idempotent and non-blocking: hot paths never wait on disk I/O.
+    public func preloadInBackground(
+        qos: DispatchQoS.QoSClass = .utility,
+        completion: (@Sendable () -> Void)? = nil
+    ) {
+        let shouldStart: Bool = lock.withLock {
+            switch loadState {
+            case .notLoaded:
+                loadState = .loading
+                return true
+            case .loading, .loaded:
+                return false
             }
-            let discovered = lazyLoader?() ?? []
-            let entries = Self.buildAliasIndex(from: discovered)
-            cachedInstalledApps = discovered
-            cachedSortedEntries = entries
-            return (discovered, entries)
+        }
+        guard shouldStart else {
+            if isLoaded { completion?() }
+            return
+        }
+        guard let loader = asyncLoader else {
+            lock.withLock {
+                loadState = .loaded(Snapshot(apps: [], entries: []))
+            }
+            completion?()
+            return
+        }
+        DispatchQueue.global(qos: qos).async { [weak self] in
+            let discovered = loader()
+            let snapshot = Snapshot(
+                apps: discovered,
+                entries: Self.buildAliasIndex(from: discovered)
+            )
+            self?.lock.withLock {
+                self?.loadState = .loaded(snapshot)
+            }
+            completion?()
+        }
+    }
+
+    private func cachedSnapshot() -> Snapshot? {
+        lock.withLock {
+            if case .loaded(let snapshot) = loadState {
+                return snapshot
+            }
+            return nil
         }
     }
 
@@ -360,12 +425,12 @@ public final class LocalInstalledAppCatalog: @unchecked Sendable {
             }
     }
 
-    /// Resolves an exact alias or installed app name strictly against installed `.app` bundles.
+    /// Resolves an exact alias or installed app name strictly against the cached installed `.app` snapshot.
+    /// Non-blocking: returns `nil` if the background preload has not finished yet.
     public func resolve(appName raw: String) -> LocalPrepAppTarget? {
         let key = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !key.isEmpty else { return nil }
-        let entries = ensureLoaded().entries
-        guard let entry = entries.first(where: { $0.alias == key }) else {
+        guard !key.isEmpty, let snapshot = cachedSnapshot() else { return nil }
+        guard let entry = snapshot.entries.first(where: { $0.alias == key }) else {
             return nil
         }
         return LocalPrepAppTarget(
@@ -376,17 +441,17 @@ public final class LocalInstalledAppCatalog: @unchecked Sendable {
         )
     }
 
-    /// Matches the longest verified installed app name at the start of `text`, respecting Latin word boundaries
-    /// while permitting space-free CJK transitions (e.g. `"Teams然后给Yulin发消息"`).
+    /// Matches the longest verified installed app name at the start of `text` non-blockingly from the
+    /// cached snapshot. Enforces Latin word boundaries AND CJK compound-name boundaries so an
+    /// uninstalled compound app like `"打开微信读书然后查消息"` never falsely matches `"微信"`.
     public func matchLeadingApp(
         in text: String
     ) -> (target: LocalPrepAppTarget, matchedText: String, trailingRemainder: String)? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
+        guard !trimmed.isEmpty, let snapshot = cachedSnapshot() else { return nil }
         let lower = trimmed.lowercased()
-        let entries = ensureLoaded().entries
 
-        for entry in entries {
+        for entry in snapshot.entries {
             guard lower.hasPrefix(entry.alias) else { continue }
             guard let endIdx = trimmed.index(
                 trimmed.startIndex,
@@ -396,17 +461,43 @@ public final class LocalInstalledAppCatalog: @unchecked Sendable {
                 continue
             }
 
-            // Enforce ASCII alphanumeric boundary so "code" never matches "codec" and "teams" never matches "teamspeak".
+            let remainder = String(trimmed[endIdx...])
+
             if let lastMatchedScalar = entry.alias.unicodeScalars.last,
-               Self.isASCIIWordScalar(lastMatchedScalar),
-               endIdx < trimmed.endIndex,
-               let nextScalar = trimmed[endIdx...].unicodeScalars.first,
-               Self.isASCIIWordScalar(nextScalar) {
+               let nextScalar = remainder.unicodeScalars.first {
+                // Enforce ASCII alphanumeric boundary so "code" never matches "codec" and "teams" never matches "teamspeak".
+                if Self.isASCIIWordScalar(lastMatchedScalar) && Self.isASCIIWordScalar(nextScalar) {
+                    continue
+                }
+                // Enforce CJK compound-noun boundary so "微信读书" never falsely matches installed "微信":
+                // immediately following characters must be whitespace, punctuation, or an explicit connector/particle.
+                if Self.isCJKScalar(lastMatchedScalar)
+                    && !CharacterSet.whitespacesAndNewlines.contains(nextScalar)
+                    && !CharacterSet.punctuationCharacters.contains(nextScalar) {
+                    let startsWithAllowedConnector = Self.cjkAllowedFollowingPrefixes.contains {
+                        remainder.hasPrefix($0)
+                    }
+                    if !startsWithAllowedConnector {
+                        continue
+                    }
+                }
+            }
+
+            // Reject falling back to a base app when the speaker named an uninstalled product variant
+            // directly after the app name without punctuation (e.g. "Microsoft Teams classic", "Chrome Canary").
+            let trimmedRemainder = remainder.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let firstScalar = trimmedRemainder.unicodeScalars.first,
+               !CharacterSet.punctuationCharacters.contains(firstScalar),
+               let firstTrailingWord = trimmedRemainder
+                .lowercased()
+                .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+                .first
+                .map(String.init),
+               Self.productVariantQualifiers.contains(firstTrailingWord) {
                 continue
             }
 
             let matched = String(trimmed[..<endIdx])
-            let remainder = String(trimmed[endIdx...])
             let target = LocalPrepAppTarget(
                 canonicalName: entry.record.canonicalName,
                 bundleID: entry.record.bundleID,
@@ -423,9 +514,29 @@ public final class LocalInstalledAppCatalog: @unchecked Sendable {
             || (scalar.value >= 0x41 && scalar.value <= 0x5A)
             || (scalar.value >= 0x61 && scalar.value <= 0x7A)
     }
+
+    private static func isCJKScalar(_ scalar: Unicode.Scalar) -> Bool {
+        switch scalar.value {
+        case 0x3400...0x4DBF,
+             0x4E00...0x9FFF,
+             0xF900...0xFAFF,
+             0x20000...0x2FA1F:
+            return true
+        default:
+            return false
+        }
+    }
 }
 
 // MARK: - Jev Decision & Optional On-Device SLM Contract
+
+/// Distinguishes pure cancellation (`BRAKE_ONLY`) from compound cancellation + replacement goal
+/// (`BRAKE_AND_STEER`, e.g. `"别发，改成明天下午再发"`).
+public enum JevBrakeIntent: Sendable, Equatable {
+    case none
+    case brakeOnly(reason: String)
+    case brakeAndSteer(reason: String, correctionText: String)
+}
 
 /// Decision emitted by the async sidecar `JevClauseDispatcher`.
 public enum JevDecision: Sendable, Equatable {
@@ -434,6 +545,7 @@ public enum JevDecision: Sendable, Equatable {
     case dispatchFull
     case steerCoalesce(bufferedText: String, shouldFlush: Bool)
     case brake(reason: String)
+    case brakeAndSteer(reason: String, correctionText: String)
     case ignore(reason: String)
 
     public var telemetryKind: String {
@@ -443,6 +555,7 @@ public enum JevDecision: Sendable, Equatable {
         case .dispatchFull: return "dispatch_full"
         case .steerCoalesce: return "steer_coalesce"
         case .brake: return "brake"
+        case .brakeAndSteer: return "brake_and_steer"
         case .ignore: return "ignore"
         }
     }
@@ -590,6 +703,53 @@ public final class JevClauseDispatcher: @unchecked Sendable {
         }
     }
 
+    private final class SLMConcurrencyGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private let maxConcurrent: Int
+        private var inFlight: Int = 0
+        private var maxObserved: Int = 0
+
+        init(maxConcurrent: Int = 1) {
+            self.maxConcurrent = max(1, maxConcurrent)
+        }
+
+        func tryAcquire() -> Bool {
+            lock.withLock {
+                guard inFlight < maxConcurrent else { return false }
+                inFlight += 1
+                if inFlight > maxObserved { maxObserved = inFlight }
+                return true
+            }
+        }
+
+        func release() {
+            lock.withLock {
+                inFlight = max(0, inFlight - 1)
+            }
+        }
+
+        var currentInFlight: Int { lock.withLock { inFlight } }
+        var peakObserved: Int { lock.withLock { maxObserved } }
+    }
+
+    private final class OnceContinuationBox<T: Sendable>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<T?, Never>?
+
+        init(_ continuation: CheckedContinuation<T?, Never>) {
+            self.continuation = continuation
+        }
+
+        func resumeOnce(with value: T?) {
+            let cont: CheckedContinuation<T?, Never>? = lock.withLock {
+                let c = continuation
+                continuation = nil
+                return c
+            }
+            cont?.resume(returning: value)
+        }
+    }
+
     private let lock = NSLock()
     public let catalog: LocalInstalledAppCatalog
     public let minStableFrames: Int
@@ -598,6 +758,10 @@ public final class JevClauseDispatcher: @unchecked Sendable {
     public let slmTimeoutMs: Double
     public let steerCoalesceWindowMs: Double
     private let semanticScorer: (any JevSemanticScorer)?
+    private let slmGate = SLMConcurrencyGate(maxConcurrent: 1)
+
+    internal var activeSLMInFlightCountForTesting: Int { slmGate.currentInFlight }
+    internal var peakSLMConcurrencyForTesting: Int { slmGate.peakObserved }
 
     private var utteranceStates: [String: UtteranceStabilityState] = [:]
     private var utteranceOrder: [String] = []
@@ -613,8 +777,9 @@ public final class JevClauseDispatcher: @unchecked Sendable {
         semanticScorer: (any JevSemanticScorer)? = nil
     ) {
         self.catalog = catalog
-        self.minStableFrames = max(2, minStableFrames)
-        self.minStabilitySpanMs = max(0.0, minStabilitySpanMs)
+        // Hard non-weakening Guardrail #1 floors: >= 2 consecutive frames spanning >= 250ms.
+        self.minStableFrames = max(Self.defaultMinStableFrames, minStableFrames)
+        self.minStabilitySpanMs = max(Self.defaultMinStabilitySpanMs, minStabilitySpanMs)
         self.slmEnabled = slmEnabled
         self.slmTimeoutMs = max(1.0, slmTimeoutMs)
         self.steerCoalesceWindowMs = max(10.0, steerCoalesceWindowMs)
@@ -681,20 +846,34 @@ public final class JevClauseDispatcher: @unchecked Sendable {
     public func evaluatePartial(_ input: JevPartialInput) -> JevDecision {
         let trimmed = input.text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
+            resetStability(for: input.utteranceID)
             return .ignore(reason: "empty")
         }
 
-        // Guardrail #4 (Highest Priority): Negation / self-correction immediately brakes and suppresses prep.
-        if Self.containsNegationOrCancel(trimmed) {
+        // Guardrail #4 (Highest Priority): Directive negation / self-correction immediately brakes and suppresses prep.
+        let brakeIntent = Self.classifyBrakeIntent(trimmed)
+        if brakeIntent != .none {
             lock.withLock {
                 var state = utteranceStates[input.utteranceID] ?? UtteranceStabilityState()
+                state.clauseKey = nil
+                state.firstSeenAt = nil
+                state.consecutiveFrames = 0
                 state.braked = true
                 storeUtteranceStateLocked(state, for: input.utteranceID)
                 if input.isActiveTurn {
                     steerCoalesce.clear()
                 }
             }
-            return .brake(reason: "negation_detected")
+            switch brakeIntent {
+            case .brakeOnly(let reason):
+                return .brake(reason: reason)
+            case .brakeAndSteer(let reason, let correctionText):
+                return input.isActiveTurn
+                    ? .brakeAndSteer(reason: reason, correctionText: correctionText)
+                    : .brake(reason: reason)
+            case .none:
+                break
+            }
         }
 
         // Active-turn partials never trigger local app prep (only brake or steer-coalesce telemetry).
@@ -708,6 +887,7 @@ public final class JevClauseDispatcher: @unchecked Sendable {
 
         // Non-actionable ambient filler while idle.
         if Self.isPureFiller(trimmed) {
+            resetStability(for: input.utteranceID)
             return .ignore(reason: "filler")
         }
 
@@ -720,30 +900,28 @@ public final class JevClauseDispatcher: @unchecked Sendable {
         // Guardrail #3: Strict Zero-Side-Effect Whitelist.
         // Reject commit-risk / side-effect intents immediately (pass through to normal full planner).
         if Self.startsWithSideEffectOrCommitVerb(trimmed) {
+            resetStability(for: input.utteranceID)
             return .dispatchFull
         }
 
         // Parse leading idempotent open/launch/focus verb.
         guard let openClause = Self.stripLeadingOpenVerb(from: trimmed) else {
-            // Non-open utterance (e.g. Q&A, general task) -> passthrough without blocking.
+            // Non-open utterance (e.g. Q&A, general task) -> reset consecutive stability and passthrough.
+            resetStability(for: input.utteranceID)
             return .dispatchFull
         }
 
         let afterVerb = openClause.remainder.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !afterVerb.isEmpty else {
+            // Entity retracted (e.g. "打开 Teams 然后" -> "打开"): MUST reset consecutive stability!
+            resetStability(for: input.utteranceID)
             return .hold(reason: "awaiting_app_name")
         }
 
-        // Guardrail #2: Strict Local Entity Match against installed macOS `.app` bundles.
+        // Guardrail #2: Strict non-blocking Local Entity Match against cached installed macOS `.app` snapshot.
         guard let appMatch = catalog.matchLeadingApp(in: afterVerb) else {
-            // Unresolved or garbled entity (e.g. "打开 tings 然后...") MUST be rejected with `.hold`.
-            lock.withLock {
-                var state = utteranceStates[input.utteranceID] ?? UtteranceStabilityState()
-                state.clauseKey = nil
-                state.firstSeenAt = nil
-                state.consecutiveFrames = 0
-                storeUtteranceStateLocked(state, for: input.utteranceID)
-            }
+            // Unresolved or garbled entity (e.g. "打开 tings 然后...", "打开微信读书然后查消息") MUST reset stability & `.hold`.
+            resetStability(for: input.utteranceID)
             return .hold(reason: "unresolved_app_entity")
         }
 
@@ -751,7 +929,7 @@ public final class JevClauseDispatcher: @unchecked Sendable {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let clauseKey = "open:\(appMatch.target.bundleID.lowercased())"
 
-        // Track consecutive Clause-1 prefix stability across partial frames.
+        // Track strictly consecutive Clause-1 prefix stability across partial frames.
         let stabilitySnapshot = lock.withLock { () -> (frames: Int, elapsedMs: Double, alreadyDispatched: Bool) in
             var state = utteranceStates[input.utteranceID] ?? UtteranceStabilityState()
             if state.clauseKey == clauseKey, let firstSeen = state.firstSeenAt {
@@ -802,10 +980,21 @@ public final class JevClauseDispatcher: @unchecked Sendable {
         )
     }
 
+    private func resetStability(for utteranceID: String) {
+        guard !utteranceID.isEmpty else { return }
+        lock.withLock {
+            guard var state = utteranceStates[utteranceID] else { return }
+            state.clauseKey = nil
+            state.firstSeenAt = nil
+            state.consecutiveFrames = 0
+            storeUtteranceStateLocked(state, for: utteranceID)
+        }
+    }
+
     /// Async sidecar evaluation supporting optional on-device `<80ms` SLM disambiguation when
     /// `slmEnabled == true` and deterministic evaluation lands on an ambiguous `.hold` or `.steerCoalesce`.
-    /// Never overrides `.brake`, never invents `.dispatchPrep` for unverified apps, and always falls
-    /// back immediately to the deterministic decision if SLM exceeds the timeout budget.
+    /// Never overrides `.brake`, never invents `.dispatchPrep` for unverified apps, caps concurrent SLM
+    /// execution to `maxConcurrent = 1`, and returns `nil` strictly at timeout without blocking on slow tasks.
     public func evaluatePartialAsync(_ input: JevPartialInput) async -> JevDecision {
         let deterministic = evaluatePartial(input)
         guard slmEnabled, let scorer = semanticScorer else {
@@ -836,11 +1025,11 @@ public final class JevClauseDispatcher: @unchecked Sendable {
             isActiveTurn: input.isActiveTurn,
             utteranceElapsedMs: elapsedMs,
             deterministicDecision: deterministic,
-            candidateClause: Self.extractActionableClausePrefix(from: input.text)
+            candidateClause: Self.extractActionableClausePrefix(from: input.text, catalog: catalog)
         )
 
         let timeoutNs = UInt64(max(1.0, slmTimeoutMs) * 1_000_000.0)
-        let slmDecision = await Self.runWithTimeout(timeoutNanoseconds: timeoutNs) {
+        let slmDecision = await runSLMWithNonBlockingTimeout(timeoutNanoseconds: timeoutNs) {
             await scorer.disambiguate(context)
         }
         guard let candidate = slmDecision else {
@@ -854,28 +1043,38 @@ public final class JevClauseDispatcher: @unchecked Sendable {
         return candidate
     }
 
-    private static func runWithTimeout<T: Sendable>(
+    /// True non-blocking timeout with `maxConcurrent = 1`: returns `nil` strictly when `timeoutNanoseconds`
+    /// elapses even if the underlying SLM call is uncooperative and does not observe cancellation, while
+    /// keeping `slmGate` held until the detached worker actually exits so slow calls never pile up.
+    private func runSLMWithNonBlockingTimeout<T: Sendable>(
         timeoutNanoseconds: UInt64,
         operation: @escaping @Sendable () async -> T?
     ) async -> T? {
-        await withTaskGroup(of: T?.self) { group in
-            group.addTask {
-                await operation()
+        guard slmGate.tryAcquire() else {
+            return nil
+        }
+        let gate = slmGate
+        return await withCheckedContinuation { continuation in
+            let box = OnceContinuationBox<T>(continuation)
+            let worker = Task.detached(priority: .utility) {
+                defer { gate.release() }
+                let value = await operation()
+                box.resumeOnce(with: value)
             }
-            group.addTask {
-                try? await Task.sleep(nanoseconds: timeoutNanoseconds)
-                return nil
+            let deadline = DispatchTime.now() + .nanoseconds(Int(min(timeoutNanoseconds, UInt64(Int.max))))
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: deadline) {
+                worker.cancel()
+                box.resumeOnce(with: nil)
             }
-            let first = await group.next() ?? nil
-            group.cancelAll()
-            return first
         }
     }
 
     // MARK: - Phase 3: Active-Turn STEER_COALESCE
 
     /// Evaluates an admitted active-turn steering utterance.
-    /// - Urgent brake/cancel phrases ALWAYS bypass coalesce immediately (`.brake`).
+    /// - Pure brakes (`"停"`, `"stop"`, `"别发"`) bypass coalesce immediately as `.brake`.
+    /// - Compound brake+correction utterances (`"别发，改成明天下午再发"`) bypass coalesce as
+    ///   `.brakeAndSteer` so the old pending commit is revoked AND the replacement goal is NOT swallowed.
     /// - Complete steering instructions flush immediately (`shouldFlush: true`, zero added latency).
     /// - Incomplete trailing-connector fragments hold briefly (up to `steerCoalesceWindowMs`, default `650ms`)
     ///   so rapid two-part steering arrives as ONE clean steering message.
@@ -889,10 +1088,15 @@ public final class JevClauseDispatcher: @unchecked Sendable {
             return .ignore(reason: "empty")
         }
 
-        let segments = ActiveTurnBargeInGuard.normalizedSegments(from: trimmed)
-        if ActiveTurnBargeInGuard.isStandaloneBrake(segments) || Self.containsNegationOrCancel(trimmed) {
+        switch Self.classifyBrakeIntent(trimmed) {
+        case .brakeOnly(let reason):
             cancelPendingSteerCoalesce()
-            return .brake(reason: "active_turn_brake")
+            return .brake(reason: reason)
+        case .brakeAndSteer(let reason, let correctionText):
+            cancelPendingSteerCoalesce()
+            return .brakeAndSteer(reason: reason, correctionText: correctionText)
+        case .none:
+            break
         }
 
         return lock.withLock {
@@ -1006,45 +1210,195 @@ public final class JevClauseDispatcher: @unchecked Sendable {
         return nil
     }
 
-    /// Returns `true` when `text` contains a cancellation or negation directive (Guardrail #4 & Phase 0B contradiction check).
-    public static func containsNegationOrCancel(_ text: String) -> Bool {
+    /// Classifies whether `text` carries no brake, a pure stop/cancel (`BRAKE_ONLY`), or a compound
+    /// stop + replacement instruction (`BRAKE_AND_STEER`, e.g. `"别发，改成明天下午再发"`).
+    ///
+    /// Strictly distinguishes standalone/clause-level cancellation directives from object noun phrases
+    /// containing `"取消"` / `"cancel"` (e.g. `"打开 Teams 然后搜索取消订单流程"` -> `.none`).
+    public static func classifyBrakeIntent(_ text: String) -> JevBrakeIntent {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return false }
+        guard !trimmed.isEmpty else { return .none }
 
         let segments = ActiveTurnBargeInGuard.normalizedSegments(from: trimmed)
         if ActiveTurnBargeInGuard.isStandaloneBrake(segments) {
-            return true
+            return .brakeOnly(reason: "active_turn_brake")
         }
 
+        // 1. Check leading brake/cancel prefix followed by a substantive replacement clause (`BRAKE_AND_STEER`).
+        if let leading = extractLeadingBrakePrefix(from: trimmed) {
+            let remainder = leading.remainder.trimmingCharacters(in: trailingClauseBoundaryTrimSet)
+            if remainder.isEmpty {
+                return .brakeOnly(reason: "negation_detected")
+            }
+            let remSegments = ActiveTurnBargeInGuard.normalizedSegments(from: remainder)
+            if ActiveTurnBargeInGuard.isStandaloneBrake(remSegments) || isPureDirectiveCancelClause(remainder) || isPureFiller(remainder) {
+                return .brakeOnly(reason: "negation_detected")
+            }
+            // If the leading verb was an object-taking word like "取消订单流程" / "cancel my meeting"
+            // without any pause/separator or action redirection, treat it as a normal user task, NOT a brake.
+            if leading.requiresSeparatorForCompound && !leading.hadExplicitSeparator {
+                return .none
+            }
+            return .brakeAndSteer(reason: "compound_brake_and_steer", correctionText: remainder)
+        }
+
+        // 2. Check unambiguous inline directive negations (never valid inside normal object noun phrases).
         let compactZH = segments.joined()
-        let cnNegations = [
+        let strongDirectiveNegationsZH = [
             "算了", "算了吧", "别开", "别打开", "别启动", "不要开", "不要打开", "不要启动",
-            "不用开", "不用打开", "不用了", "取消", "别发", "不要发", "别点", "不要点",
-            "别删", "不要删", "停下", "停止"
+            "不用开", "不用打开", "不用了", "别发", "不要发", "别点", "不要点", "别删", "不要删"
         ]
-        for marker in cnNegations where compactZH.contains(marker) {
-            return true
-        }
-        // Handle "不要" when not part of pacing directives like "不要太快"/"不要太慢".
-        if compactZH.contains("不要")
-            && !compactZH.contains("不要太快")
-            && !compactZH.contains("不要太慢")
-            && !compactZH.contains("不要这么快") {
-            return true
+        for marker in strongDirectiveNegationsZH where compactZH.contains(marker) {
+            return .brakeOnly(reason: "negation_detected")
         }
 
-        let words = segments
-        let joinedWords = " " + words.joined(separator: " ") + " "
-        let enNegationPhrases = [
-            " cancel ", " never mind ", " nevermind ", " forget it ", " scratch that ", " abort ",
+        let joinedWords = " " + segments.joined(separator: " ") + " "
+        let strongDirectiveNegationsEN = [
+            " never mind ", " nevermind ", " forget it ", " scratch that ",
+            " cancel that ", " cancel it ", " abort that ", " abort it ",
             " dont open ", " do not open ", " dont launch ", " do not launch ",
             " dont start ", " do not start ", " dont send ", " do not send ",
             " stop opening ", " stop launching "
         ]
-        for phrase in enNegationPhrases where joinedWords.contains(phrase) {
+        for phrase in strongDirectiveNegationsEN where joinedWords.contains(phrase) {
+            return .brakeOnly(reason: "negation_detected")
+        }
+
+        // 3. Clause-level check for ambiguous cancel tokens ("取消", "停止", "停下", "不要", "cancel", "abort", "stop").
+        // Only treat them as cancellation directives when they stand as a directive clause (NOT embedded in
+        // an object noun phrase such as "搜索取消订单流程" or "search how to cancel subscription").
+        for clause in splitIntoClauses(trimmed) {
+            if isPureDirectiveCancelClause(clause) {
+                return .brakeOnly(reason: "negation_detected")
+            }
+        }
+
+        return .none
+    }
+
+    /// Returns `true` when `text` contains a directive cancellation or negation (Guardrail #4 & Phase 0B contradiction check).
+    /// Object noun phrases such as `"打开 Teams 然后搜索取消订单流程"` return `false`.
+    public static func containsNegationOrCancel(_ text: String) -> Bool {
+        classifyBrakeIntent(text) != .none
+    }
+
+    private struct LeadingBrakeMatch {
+        let remainder: String
+        let hadExplicitSeparator: Bool
+        let requiresSeparatorForCompound: Bool
+    }
+
+    private static func extractLeadingBrakePrefix(from text: String) -> LeadingBrakeMatch? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        // Exclude pacing directives like "不要太快" / "不要太慢" from brake matching.
+        let compactStart = ActiveTurnBargeInGuard.normalizedSegments(from: trimmed).joined()
+        if compactStart.hasPrefix("不要太快") || compactStart.hasPrefix("不要太慢") || compactStart.hasPrefix("不要这么快") {
+            return nil
+        }
+
+        // Chinese leading brake prefixes (longest first).
+        let cnPrefixes: [(prefix: String, requiresSeparator: Bool)] = [
+            ("别发送了", false), ("不要发送了", false), ("别发送", false), ("不要发送", false),
+            ("别发了", false), ("不要发了", false), ("别发", false), ("不要发", false),
+            ("别点了", false), ("不要点了", false), ("别点", false), ("不要点", false),
+            ("别打开", false), ("不要打开", false), ("别开了", false), ("不要开了", false), ("别开", false), ("不要开", false),
+            ("停一下", false), ("停下", false), ("算了吧", false), ("算了", false),
+            ("不对", true), ("错了", true), ("不是", true), ("不要了", false), ("不用了", false),
+            ("取消吧", false), ("取消", true), ("停止", true), ("停", true), ("不要", true),
+        ]
+        for entry in cnPrefixes where trimmed.hasPrefix(entry.prefix) {
+            let rawAfter = String(trimmed.dropFirst(entry.prefix.count))
+            let hadSep = rawAfter.first.map { separatorLeadSet.contains($0.unicodeScalars.first!) } ?? false
+            let cleanedAfter = rawAfter.trimmingCharacters(in: separatorLeadSet)
+            return LeadingBrakeMatch(
+                remainder: cleanedAfter,
+                hadExplicitSeparator: hadSep,
+                requiresSeparatorForCompound: entry.requiresSeparator
+            )
+        }
+
+        // English leading brake prefixes (word-boundary matched).
+        let lower = trimmed.lowercased()
+        let enPrefixes: [(prefix: String, requiresSeparator: Bool)] = [
+            ("cancel that", false), ("cancel it", false),
+            ("never mind", false), ("nevermind", false), ("forget it", false), ("scratch that", false),
+            ("don't send", false), ("dont send", false), ("do not send", false),
+            ("don't open", false), ("dont open", false), ("do not open", false),
+            ("don't click", false), ("dont click", false), ("do not click", false),
+            ("stop it", false), ("stop now", false),
+            ("abort", true), ("cancel", true), ("stop", true), ("wait", true), ("nope", true), ("no", true),
+        ]
+        for entry in enPrefixes where lower.hasPrefix(entry.prefix) {
+            guard let endIdx = trimmed.index(trimmed.startIndex, offsetBy: entry.prefix.count, limitedBy: trimmed.endIndex) else {
+                continue
+            }
+            if endIdx < trimmed.endIndex {
+                let nextScalar = trimmed[endIdx...].unicodeScalars.first!
+                if CharacterSet.alphanumerics.contains(nextScalar) {
+                    continue
+                }
+            }
+            let rawAfter = String(trimmed[endIdx...])
+            let hadPunctSep = rawAfter.unicodeScalars.first.map {
+                CharacterSet(charactersIn: ",.;:!?，。；：！？—-").contains($0)
+            } ?? false
+            let cleanedAfter = rawAfter.trimmingCharacters(in: separatorLeadSet)
+            return LeadingBrakeMatch(
+                remainder: cleanedAfter,
+                hadExplicitSeparator: hadPunctSep,
+                requiresSeparatorForCompound: entry.requiresSeparator
+            )
+        }
+        return nil
+    }
+
+    private static let separatorLeadSet = CharacterSet.whitespacesAndNewlines
+        .union(CharacterSet(charactersIn: "，,。.;；:：!！?？、—-"))
+
+    private static func splitIntoClauses(_ text: String) -> [String] {
+        let punctSet = CharacterSet(charactersIn: "，,。.;；!！?？\n")
+        var clauses: [String] = []
+        for piece in text.components(separatedBy: punctSet) {
+            let trimmedPiece = piece.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedPiece.isEmpty else { continue }
+            clauses.append(trimmedPiece)
+            // Also split on explicit mid-sentence connectors so trailing directive clauses like
+            // "打开 Teams 然后取消吧" are inspected independently from "打开 Teams 然后搜索取消订单流程".
+            for connector in ["然后", "还是", "干脆", " and then ", " then ", " and "] {
+                if let range = trimmedPiece.range(of: connector, options: .caseInsensitive) {
+                    let after = String(trimmedPiece[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !after.isEmpty {
+                        clauses.append(after)
+                    }
+                }
+            }
+        }
+        return clauses
+    }
+
+    private static func isPureDirectiveCancelClause(_ clause: String) -> Bool {
+        let trimmed = clause.trimmingCharacters(in: trailingClauseBoundaryTrimSet)
+        guard !trimmed.isEmpty else { return false }
+        let segments = ActiveTurnBargeInGuard.normalizedSegments(from: trimmed)
+        guard !segments.isEmpty else { return false }
+        if ActiveTurnBargeInGuard.isStandaloneBrake(segments) {
             return true
         }
-        return false
+        let compact = segments.joined()
+        let directiveClausesZH: Set<String> = [
+            "取消", "取消吧", "取消掉", "取消了", "先取消", "先取消吧", "还是取消", "还是取消吧",
+            "算了", "算了吧", "不要", "不要了", "不用", "不用了", "停止", "停下", "停一下"
+        ]
+        if directiveClausesZH.contains(compact) {
+            return true
+        }
+        let directiveClausesEN: Set<String> = [
+            "cancel", "cancelit", "cancelthat", "abort", "stop", "stopit",
+            "nevermind", "forgetit", "scratchthat"
+        ]
+        return directiveClausesEN.contains(compact)
     }
 
     /// Detects whether an active-turn steering fragment ends on a dangling connector or incomplete lead-in.

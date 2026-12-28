@@ -12,6 +12,7 @@ public struct CompletedPrepRecord: Sendable, Equatable {
     public let utteranceID: String
     public let clauseText: String
     public let durationMs: Double
+    public let alreadyFrontmost: Bool
 
     public init(
         appName: String,
@@ -19,7 +20,8 @@ public struct CompletedPrepRecord: Sendable, Equatable {
         executedAtMonotonic: TimeInterval,
         utteranceID: String,
         clauseText: String,
-        durationMs: Double
+        durationMs: Double,
+        alreadyFrontmost: Bool = false
     ) {
         self.appName = appName
         self.bundleID = bundleID
@@ -27,45 +29,57 @@ public struct CompletedPrepRecord: Sendable, Equatable {
         self.utteranceID = utteranceID
         self.clauseText = clauseText
         self.durationMs = durationMs
+        self.alreadyFrontmost = alreadyFrontmost
     }
 
     /// Formats the concise Tier-2 dynamic context line injected ONLY into the per-turn dynamic header
     /// (never the static Tier-1 system prompt, keeping KV Prompt Cache 100% intact).
     public func tier2ContextLine(nowMonotonic: TimeInterval) -> String {
+        if alreadyFrontmost {
+            return "[Prep executed: \(appName) was already frontmost while user was speaking; inspect the current screenshot and continue directly with the remaining instruction without re-opening it.]"
+        }
         let ageSeconds = max(0.0, nowMonotonic - executedAtMonotonic)
         let ageText = String(format: "%.1fs", ageSeconds)
         return "[Prep executed: Opened \(appName) locally \(ageText) ago while user was speaking; inspect the current screenshot and continue directly with the remaining instruction without re-opening it.]"
     }
 }
 
-/// Live safety snapshot checked before any local app launch may execute.
+/// Live safety snapshot checked right at the local app launch boundary before any app activation.
 public struct PrepSafetyContext: Sendable, Equatable {
     public let isMuted: Bool
+    public let isTextComposing: Bool
     public let hasPendingConfirmReview: Bool
     public let isPhysicalTakeoverActive: Bool
     public let executionPermitBlocksInteractive: Bool
     public let isActiveTurn: Bool
     public let isVoiceSessionActive: Bool
+    public let isStaleTurnEpoch: Bool
 
     public init(
         isMuted: Bool = false,
+        isTextComposing: Bool = false,
         hasPendingConfirmReview: Bool = false,
         isPhysicalTakeoverActive: Bool = false,
         executionPermitBlocksInteractive: Bool = false,
         isActiveTurn: Bool = false,
-        isVoiceSessionActive: Bool = true
+        isVoiceSessionActive: Bool = true,
+        isStaleTurnEpoch: Bool = false
     ) {
         self.isMuted = isMuted
+        self.isTextComposing = isTextComposing
         self.hasPendingConfirmReview = hasPendingConfirmReview
         self.isPhysicalTakeoverActive = isPhysicalTakeoverActive
         self.executionPermitBlocksInteractive = executionPermitBlocksInteractive
         self.isActiveTurn = isActiveTurn
         self.isVoiceSessionActive = isVoiceSessionActive
+        self.isStaleTurnEpoch = isStaleTurnEpoch
     }
 
     public var blockingReason: String? {
         if isMuted { return "muted" }
         if !isVoiceSessionActive { return "voice_inactive" }
+        if isStaleTurnEpoch { return "stale_turn_epoch" }
+        if isTextComposing { return "text_composing" }
         if hasPendingConfirmReview { return "pending_confirm_review" }
         if isPhysicalTakeoverActive { return "physical_takeover" }
         if executionPermitBlocksInteractive { return "execution_permit_blocked" }
@@ -77,6 +91,7 @@ public struct PrepSafetyContext: Sendable, Equatable {
 /// Outcome of a zero-token local prep execution attempt.
 public enum PrepExecutionOutcome: Sendable, Equatable {
     case executed(CompletedPrepRecord)
+    case skippedAlreadyFrontmost(CompletedPrepRecord)
     case skippedDuplicate(utteranceID: String, bundleID: String)
     case blocked(reason: String)
     case failed(reason: String)
@@ -89,17 +104,23 @@ public enum PrepExecutionOutcome: Sendable, Equatable {
 /// Hard invariants:
 /// - **NEVER** touches `ResponsesClient` / `RealtimeTransport` or mutates `previous_response_id` / KV cache.
 /// - Deduplicates strictly per `(utteranceID, bundleID)` so each app launches at most once per utterance.
-/// - Respects `ExecutionPermit`, physical takeover yield, pending confirm review, and mute state.
-/// - Supports an injectable `AppLauncher` closure for 100% deterministic unit tests.
+/// - Re-evaluates live `PrepSafetyContext` (`isTextComposing`, `ExecutionPermit`, physical takeover,
+///   pending confirm review, mute, turn epoch), `Task.isCancelled`, and executor `generation` right at
+///   the launch boundary, and discards late completions across `resetAll()`.
+/// - Skips `openApplication` when target `bundleIdentifier` is already frontmost.
 public final class LocalAppPrepExecutor: @unchecked Sendable {
     public typealias AppLauncher = @Sendable (LocalPrepAppTarget) async throws -> Void
+    public typealias FrontmostBundleIDProvider = @Sendable () -> String?
+    public typealias LiveSafetyProvider = @Sendable () async -> PrepSafetyContext
 
     private static let maxTrackedUtterances = 32
 
     private let lock = NSLock()
     private let launcher: AppLauncher
+    private let frontmostBundleIDProvider: FrontmostBundleIDProvider
     private let monotonicNowProvider: @Sendable () -> TimeInterval
 
+    private var generation: UInt64 = 0
     private var dispatchedByUtterance: [String: Set<String>] = [:]
     private var completedByUtterance: [String: [CompletedPrepRecord]] = [:]
     private var cancelledUtterances: Set<String> = []
@@ -116,15 +137,21 @@ public final class LocalAppPrepExecutor: @unchecked Sendable {
     /// Safe no-op launcher used as the default inside XCTest when no mock launcher is injected.
     public static let noopLauncher: AppLauncher = { _ in }
 
+    public static let liveFrontmostBundleIDProvider: FrontmostBundleIDProvider = {
+        NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+    }
+
     public init(
         launcher: @escaping AppLauncher = LocalAppPrepExecutor.liveLauncher,
+        frontmostBundleIDProvider: @escaping FrontmostBundleIDProvider = LocalAppPrepExecutor.liveFrontmostBundleIDProvider,
         monotonicNowProvider: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     ) {
         self.launcher = launcher
+        self.frontmostBundleIDProvider = frontmostBundleIDProvider
         self.monotonicNowProvider = monotonicNowProvider
     }
 
-    /// Executes an idempotent local app launch/focus for `.dispatchPrep` with zero LLM tokens.
+    /// Convenience overload evaluating a static safety snapshot.
     @discardableResult
     public func executePrep(
         target: LocalPrepAppTarget,
@@ -132,39 +159,117 @@ public final class LocalAppPrepExecutor: @unchecked Sendable {
         clauseText: String,
         safety: PrepSafetyContext
     ) async -> PrepExecutionOutcome {
+        await executePrep(
+            target: target,
+            utteranceID: utteranceID,
+            clauseText: clauseText,
+            safetyProvider: { safety }
+        )
+    }
+
+    /// Executes an idempotent local app launch/focus for `.dispatchPrep` with zero LLM tokens,
+    /// re-evaluating `safetyProvider`, `Task.isCancelled`, and executor `generation` at the exact launch boundary.
+    @discardableResult
+    public func executePrep(
+        target: LocalPrepAppTarget,
+        utteranceID: String,
+        clauseText: String,
+        safetyProvider: LiveSafetyProvider
+    ) async -> PrepExecutionOutcome {
         guard !utteranceID.isEmpty else {
             return .blocked(reason: "missing_utterance_id")
         }
-        if let reason = safety.blockingReason {
+        guard !Task.isCancelled else {
+            return .blocked(reason: "task_cancelled")
+        }
+
+        let initialSafety = await safetyProvider()
+        if let reason = initialSafety.blockingReason {
             return .blocked(reason: reason)
+        }
+        guard !Task.isCancelled else {
+            return .blocked(reason: "task_cancelled")
         }
 
         let normalizedBundleID = target.bundleID.lowercased()
 
-        // Atomically check cancellation + deduplicate + reserve `(utteranceID, bundleID)` before launching.
-        let reservationError: PrepExecutionOutcome? = lock.withLock {
+        // Atomically capture generation + check cancellation + reserve `(utteranceID, bundleID)`.
+        let reservation: (generation: UInt64, error: PrepExecutionOutcome?) = lock.withLock {
+            let gen = generation
             if cancelledUtterances.contains(utteranceID) {
-                return .blocked(reason: "utterance_cancelled")
+                return (gen, .blocked(reason: "utterance_cancelled"))
             }
             var dispatched = dispatchedByUtterance[utteranceID] ?? []
             if !dispatched.insert(normalizedBundleID).inserted {
-                return .skippedDuplicate(utteranceID: utteranceID, bundleID: target.bundleID)
+                return (gen, .skippedDuplicate(utteranceID: utteranceID, bundleID: target.bundleID))
             }
             dispatchedByUtterance[utteranceID] = dispatched
             trackUtteranceOrderLocked(utteranceID)
-            return nil
+            return (gen, nil)
         }
-        if let reservationError {
+        if let reservationError = reservation.error {
             return reservationError
+        }
+        let capturedGen = reservation.generation
+
+        func releaseReservationIfCurrentGeneration() {
+            lock.withLock {
+                guard generation == capturedGen else { return }
+                _ = dispatchedByUtterance[utteranceID]?.remove(normalizedBundleID)
+            }
+        }
+
+        // Launch-boundary live re-verification: catches cancellation, turn/reset transitions, or
+        // Composer focus / confirm review / physical takeover arriving between enqueue and launch!
+        let liveSafety = await safetyProvider()
+        if let reason = liveSafety.blockingReason {
+            releaseReservationIfCurrentGeneration()
+            return .blocked(reason: reason)
+        }
+        if Task.isCancelled {
+            releaseReservationIfCurrentGeneration()
+            return .blocked(reason: "task_cancelled")
+        }
+        let stillValidBeforeLaunch: Bool = lock.withLock {
+            generation == capturedGen && !cancelledUtterances.contains(utteranceID)
+        }
+        if !stillValidBeforeLaunch {
+            releaseReservationIfCurrentGeneration()
+            return .blocked(reason: "utterance_cancelled_or_reset")
+        }
+
+        // Skip `openApplication` completely when the target app is already frontmost.
+        if let liveFrontBundle = frontmostBundleIDProvider()?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           !liveFrontBundle.isEmpty,
+           liveFrontBundle == normalizedBundleID {
+            let now = monotonicNowProvider()
+            let record = CompletedPrepRecord(
+                appName: target.canonicalName,
+                bundleID: target.bundleID,
+                executedAtMonotonic: now,
+                utteranceID: utteranceID,
+                clauseText: clauseText,
+                durationMs: 0.0,
+                alreadyFrontmost: true
+            )
+            let recorded: Bool = lock.withLock {
+                guard generation == capturedGen, !cancelledUtterances.contains(utteranceID) else {
+                    return false
+                }
+                completedByUtterance[utteranceID, default: []].append(record)
+                trackUtteranceOrderLocked(utteranceID)
+                return true
+            }
+            return recorded
+                ? .skippedAlreadyFrontmost(record)
+                : .blocked(reason: "utterance_cancelled_or_reset")
         }
 
         let startedAt = monotonicNowProvider()
         do {
             try await launcher(target)
         } catch {
-            lock.withLock {
-                _ = dispatchedByUtterance[utteranceID]?.remove(normalizedBundleID)
-            }
+            releaseReservationIfCurrentGeneration()
             return .failed(reason: error.localizedDescription)
         }
         let finishedAt = monotonicNowProvider()
@@ -176,19 +281,22 @@ public final class LocalAppPrepExecutor: @unchecked Sendable {
             executedAtMonotonic: finishedAt,
             utteranceID: utteranceID,
             clauseText: clauseText,
-            durationMs: durationMs
+            durationMs: durationMs,
+            alreadyFrontmost: false
         )
 
-        let wasCancelledInFlight: Bool = lock.withLock {
-            if cancelledUtterances.contains(utteranceID) {
-                return true
+        let committed: Bool = lock.withLock {
+            guard !Task.isCancelled,
+                  generation == capturedGen,
+                  !cancelledUtterances.contains(utteranceID) else {
+                return false
             }
             completedByUtterance[utteranceID, default: []].append(record)
             trackUtteranceOrderLocked(utteranceID)
-            return false
+            return true
         }
-        if wasCancelledInFlight {
-            return .blocked(reason: "utterance_cancelled_in_flight")
+        if !committed {
+            return .blocked(reason: "stale_generation_or_cancelled")
         }
         return .executed(record)
     }
@@ -199,6 +307,28 @@ public final class LocalAppPrepExecutor: @unchecked Sendable {
         return lock.withLock {
             guard !cancelledUtterances.contains(utteranceID) else { return [] }
             return completedByUtterance[utteranceID] ?? []
+        }
+    }
+
+    /// Consumes ONLY the exact completed prep records that were actually peeked into a promoted
+    /// speculative header, leaving any late-arriving unseen records intact.
+    @discardableResult
+    public func consumeCompletedPreps(matching recordsToConsume: [CompletedPrepRecord]) -> [CompletedPrepRecord] {
+        guard !recordsToConsume.isEmpty else { return [] }
+        return lock.withLock {
+            var consumed: [CompletedPrepRecord] = []
+            for target in recordsToConsume {
+                guard var list = completedByUtterance[target.utteranceID] else { continue }
+                if let idx = list.firstIndex(of: target) {
+                    consumed.append(list.remove(at: idx))
+                    if list.isEmpty {
+                        completedByUtterance.removeValue(forKey: target.utteranceID)
+                    } else {
+                        completedByUtterance[target.utteranceID] = list
+                    }
+                }
+            }
+            return consumed
         }
     }
 
@@ -232,9 +362,11 @@ public final class LocalAppPrepExecutor: @unchecked Sendable {
         }
     }
 
-    /// Clears all tracked deduplication and receipt state (used on session reset / disconnect).
+    /// Clears all tracked deduplication and receipt state and bumps `generation` so any in-flight
+    /// launches from a prior session/reset can never publish stale receipts into the new epoch.
     public func resetAll() {
         lock.withLock {
+            generation &+= 1
             dispatchedByUtterance.removeAll()
             completedByUtterance.removeAll()
             cancelledUtterances.removeAll()

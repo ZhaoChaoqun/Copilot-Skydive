@@ -500,6 +500,11 @@ public struct PartialClauseTimelineEvaluation: Sendable, Equatable {
     public let partialRevisionCount: Int
     public let firstPartialAt: TimeInterval?
     public let firstActionableClauseAt: TimeInterval?
+    /// Accurate acoustic EOS lead: `(lastVoicedFrameAt - firstActionableClauseAt) * 1000` (never inflated by Smart-Turn commit lag).
+    public let firstActionablePrefixBeforeAcousticEOSMs: Double?
+    /// Commit-boundary lead: `(smartTurnCommitAt - firstActionableClauseAt) * 1000`.
+    public let firstActionablePrefixBeforeCommitMs: Double?
+    /// Backwards-compatible summary lead (strictly equals acoustic EOS lead when `lastVoicedFrameAt` is known, else commit lead).
     public let firstActionablePrefixBeforeEOSMs: Double?
     public let utteranceDurationMs: Double?
     public let clausePrefixCandidate: String?
@@ -511,6 +516,8 @@ public struct PartialClauseTimelineEvaluation: Sendable, Equatable {
         partialRevisionCount: Int,
         firstPartialAt: TimeInterval?,
         firstActionableClauseAt: TimeInterval?,
+        firstActionablePrefixBeforeAcousticEOSMs: Double? = nil,
+        firstActionablePrefixBeforeCommitMs: Double? = nil,
         firstActionablePrefixBeforeEOSMs: Double?,
         utteranceDurationMs: Double?,
         clausePrefixCandidate: String?,
@@ -521,6 +528,8 @@ public struct PartialClauseTimelineEvaluation: Sendable, Equatable {
         self.partialRevisionCount = partialRevisionCount
         self.firstPartialAt = firstPartialAt
         self.firstActionableClauseAt = firstActionableClauseAt
+        self.firstActionablePrefixBeforeAcousticEOSMs = firstActionablePrefixBeforeAcousticEOSMs
+        self.firstActionablePrefixBeforeCommitMs = firstActionablePrefixBeforeCommitMs
         self.firstActionablePrefixBeforeEOSMs = firstActionablePrefixBeforeEOSMs
         self.utteranceDurationMs = utteranceDurationMs
         self.clausePrefixCandidate = clausePrefixCandidate
@@ -684,17 +693,31 @@ public enum PartialASRShadowEvaluator {
     }
 
     /// Evaluates Phase 0A continuous mid-utterance partial timeline metrics without requiring trailing silence.
+    /// Separates true acoustic EOS lead (`lastVoicedFrameAt`) from commit-boundary lead (`smartTurnCommitAt`)
+    /// so acoustic EOS lead is never inflated by Smart-Turn trailing silence / commit latency.
     public static func evaluateClauseTimeline(
         snapshot: PartialASRShadowSnapshot,
         finalTranscript: String,
         finalReceivedAt: TimeInterval
     ) -> PartialClauseTimelineEvaluation {
-        let eosAt = snapshot.smartTurnCommitAt ?? snapshot.lastVoicedFrameAt ?? finalReceivedAt
+        let acousticEOSAt = snapshot.lastVoicedFrameAt
+        let commitEOSAt = snapshot.smartTurnCommitAt
+        let durationEndAt = acousticEOSAt ?? commitEOSAt ?? finalReceivedAt
         let startAt = snapshot.speechStartedAt ?? snapshot.firstPartialAt
-        let utteranceDurationMs: Double? = startAt.map { max(0.0, (eosAt - $0) * 1000.0) }
-        let firstActionablePrefixBeforeEOSMs: Double? = snapshot.firstActionableClauseAt.map {
-            max(0.0, (eosAt - $0) * 1000.0)
+        let utteranceDurationMs: Double? = startAt.map { max(0.0, (durationEndAt - $0) * 1000.0) }
+
+        let acousticLeadMs: Double? = {
+            guard let clauseAt = snapshot.firstActionableClauseAt, let voicedAt = acousticEOSAt else { return nil }
+            return max(0.0, (voicedAt - clauseAt) * 1000.0)
+        }()
+        let commitLeadMs: Double? = {
+            guard let clauseAt = snapshot.firstActionableClauseAt, let commitAt = commitEOSAt else { return nil }
+            return max(0.0, (commitAt - clauseAt) * 1000.0)
+        }()
+        let summaryLeadMs: Double? = acousticLeadMs ?? commitLeadMs ?? snapshot.firstActionableClauseAt.map {
+            max(0.0, (finalReceivedAt - $0) * 1000.0)
         }
+
         let candidateTrimmed = snapshot.clausePrefixCandidate?.trimmingCharacters(in: .whitespacesAndNewlines)
         let normFinal = normalize(finalTranscript)
         let normCandidate = candidateTrimmed.map(normalize) ?? ""
@@ -706,7 +729,9 @@ public enum PartialASRShadowEvaluator {
             partialRevisionCount: snapshot.partialRevisionCount,
             firstPartialAt: snapshot.firstPartialAt,
             firstActionableClauseAt: snapshot.firstActionableClauseAt,
-            firstActionablePrefixBeforeEOSMs: firstActionablePrefixBeforeEOSMs,
+            firstActionablePrefixBeforeAcousticEOSMs: acousticLeadMs,
+            firstActionablePrefixBeforeCommitMs: commitLeadMs,
+            firstActionablePrefixBeforeEOSMs: summaryLeadMs,
             utteranceDurationMs: utteranceDurationMs,
             clausePrefixCandidate: (candidateTrimmed?.isEmpty == false) ? candidateTrimmed : nil,
             clausePrefixChars: candidateTrimmed?.count ?? 0,
@@ -1048,13 +1073,19 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
             _ text: String,
             itemID: String? = nil,
             at now: TimeInterval,
-            trailingSilenceMs: Double
+            trailingSilenceMs: Double,
+            extractClausePrefix: Bool = true
         ) -> String? {
             if let itemID, !itemID.isEmpty {
                 latestItemID = itemID
             }
             let combined = partialBuffer.applyIntermediate(text)
-            return applyPartialText(combined, at: now, trailingSilenceMs: trailingSilenceMs)
+            return applyPartialText(
+                combined,
+                at: now,
+                trailingSilenceMs: trailingSilenceMs,
+                extractClausePrefix: extractClausePrefix
+            )
         }
 
         @discardableResult
@@ -1062,13 +1093,19 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
             _ delta: String,
             itemID: String? = nil,
             at now: TimeInterval,
-            trailingSilenceMs: Double
+            trailingSilenceMs: Double,
+            extractClausePrefix: Bool = true
         ) -> String? {
             if let itemID, !itemID.isEmpty {
                 latestItemID = itemID
             }
             let combined = partialBuffer.applyDelta(delta)
-            return applyPartialText(combined, at: now, trailingSilenceMs: trailingSilenceMs)
+            return applyPartialText(
+                combined,
+                at: now,
+                trailingSilenceMs: trailingSilenceMs,
+                extractClausePrefix: extractClausePrefix
+            )
         }
 
         @discardableResult
@@ -1114,7 +1151,8 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         private mutating func applyPartialText(
             _ text: String,
             at now: TimeInterval,
-            trailingSilenceMs: Double
+            trailingSilenceMs: Double,
+            extractClausePrefix: Bool
         ) -> String? {
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
             let normalized = PartialASRShadowEvaluator.normalize(trimmed)
@@ -1130,7 +1168,8 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
             if firstPartialAt == nil {
                 firstPartialAt = now
             }
-            if firstActionableClauseAt == nil,
+            if extractClausePrefix,
+               firstActionableClauseAt == nil,
                let clausePrefix = JevClauseDispatcher.extractActionableClausePrefix(from: trimmed) {
                 firstActionableClauseAt = now
                 clausePrefixCandidate = clausePrefix
@@ -2462,7 +2501,8 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                             intermediateText,
                             itemID: itemID,
                             at: now,
-                            trailingSilenceMs: currentTrailingSilenceMsForShadow(at: now)
+                            trailingSilenceMs: currentTrailingSilenceMsForShadow(at: now),
+                            extractClausePrefix: config.jevMode != .off
                         )
                     }
                     emitEvent(
@@ -2489,7 +2529,8 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                             deltaText,
                             itemID: itemID,
                             at: now,
-                            trailingSilenceMs: currentTrailingSilenceMsForShadow(at: now)
+                            trailingSilenceMs: currentTrailingSilenceMsForShadow(at: now),
+                            extractClausePrefix: config.jevMode != .off
                         )
                     }
                     emitEvent(
@@ -4764,6 +4805,12 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         }
         if let firstActionableAt = timeline.firstActionableClauseAt {
             fields["first_actionable_clause_at"] = (firstActionableAt * 1000.0).rounded() / 1000.0
+        }
+        if let acousticLeadMs = timeline.firstActionablePrefixBeforeAcousticEOSMs {
+            fields["first_actionable_prefix_before_acoustic_eos_ms"] = (acousticLeadMs * 10.0).rounded() / 10.0
+        }
+        if let commitLeadMs = timeline.firstActionablePrefixBeforeCommitMs {
+            fields["first_actionable_prefix_before_commit_ms"] = (commitLeadMs * 10.0).rounded() / 10.0
         }
         if let leadBeforeEOSMs = timeline.firstActionablePrefixBeforeEOSMs {
             fields["first_actionable_prefix_before_eos_ms"] = (leadBeforeEOSMs * 10.0).rounded() / 10.0
