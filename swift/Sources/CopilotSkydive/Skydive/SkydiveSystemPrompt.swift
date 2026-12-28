@@ -97,6 +97,7 @@ public enum SkydiveSystemPrompt {
         public let multiDisplaySummary: String?
         public var inputSource: String?
         public let interruptedActionsSummary: String?
+        public let userInputInterruptionNotice: String?
         public var memoryUpdateNotices: [String]
         public let activeCanvasesSummary: String?
 
@@ -125,6 +126,7 @@ public enum SkydiveSystemPrompt {
             multiDisplaySummary: String? = nil,
             inputSource: String? = nil,
             interruptedActionsSummary: String? = nil,
+            userInputInterruptionNotice: String? = nil,
             memoryUpdateNotices: [String] = [],
             activeCanvasesSummary: String? = nil
         ) {
@@ -152,6 +154,7 @@ public enum SkydiveSystemPrompt {
             self.multiDisplaySummary = multiDisplaySummary
             self.inputSource = inputSource
             self.interruptedActionsSummary = interruptedActionsSummary
+            self.userInputInterruptionNotice = userInputInterruptionNotice
             self.memoryUpdateNotices = memoryUpdateNotices
             self.activeCanvasesSummary = activeCanvasesSummary
         }
@@ -433,6 +436,10 @@ public enum SkydiveSystemPrompt {
             lines.append("Interrupted prior turn executed: \(interrupted)")
         }
 
+        if let userInputNACK = state.userInputInterruptionNotice, !userInputNACK.isEmpty {
+            lines.append(userInputNACK)
+        }
+
         if !state.confirmedCommands.isEmpty {
             lines.append("Confirmed commands: \(state.confirmedCommands.joined(separator: "; "))")
         }
@@ -487,6 +494,21 @@ public enum SkydiveSystemPrompt {
         }
 
         return lines.joined(separator: "\n")
+    }
+
+    /// Formats the dynamic Tier-2 NACK handoff injected after a scoped physical-input yield clears
+    /// on a fresh screenshot (`pictureTime > fence.pictureRequiredAfter`). Never modifies Tier-1 prompt cache.
+    public static func formatUserInputInterruptionNACK(
+        fence: PhysicalYieldFence,
+        freshPictureMonotonic: Double
+    ) -> String {
+        let since = String(format: "%.3f", fence.sinceMonotonic)
+        let latest = String(format: "%.3f", fence.latestMonotonic)
+        let pic = String(format: "%.3f", freshPictureMonotonic)
+        return """
+        [User input interruption] NACK user-input scope=\(fence.scope.rawValue) revision=\(fence.revision) since=\(since) latest=\(latest) picture=\(pic)
+        The rest of the affected reply was skipped. All held keys, modifiers, and mouse buttons were released. Earlier commands may already have taken effect. Use this fresh screenshot and EffectLedger to decide what to do next — do not repeat actions blindly. If the user already completed the step or took over, adapt or finish with `stop`.
+        """
     }
 
     // MARK: - Tier 3: Error-Triggered Usage Hint

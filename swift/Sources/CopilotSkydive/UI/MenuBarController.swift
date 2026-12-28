@@ -117,6 +117,8 @@ public final class MenuBarController: NSObject {
             NSEvent.removeMonitor(monitor)
             globalKeyMonitor = nil
         }
+        SkydiveOwnWindowRegistry.shared.unregisterAll(for: ObjectIdentifier(self))
+        PhysicalInputMonitor.shared.setOwnMenuActive(false)
         cancellables.removeAll()
     }
 
@@ -134,6 +136,8 @@ public final class MenuBarController: NSObject {
             NSEvent.removeMonitor(monitor)
             globalKeyMonitor = nil
         }
+        SkydiveOwnWindowRegistry.shared.unregisterAll(for: ObjectIdentifier(self))
+        PhysicalInputMonitor.shared.setOwnMenuActive(false)
         cancellables.removeAll()
         if let item = statusItem {
             NSStatusBar.system.removeStatusItem(item)
@@ -287,7 +291,55 @@ public final class MenuBarController: NSObject {
         menu.addItem(quitItem)
 
         item.menu = menu
+        registerStatusItemOwnWindow()
+        installOwnMenuTrackingObservers()
         updateStatusItem(for: state.phase)
+    }
+
+    @MainActor
+    private func registerStatusItemOwnWindow() {
+        guard let win = statusItem?.button?.window, win.windowNumber > 0 else { return }
+        let frameCG = appKitRectToCG(win.frame)
+        SkydiveOwnWindowRegistry.shared.setWindows(
+            [.init(windowNumber: win.windowNumber, screenRectCG: frameCG)],
+            for: ObjectIdentifier(self)
+        )
+    }
+
+    @MainActor
+    private func isOwnStatusMenu(_ menu: NSMenu?) -> Bool {
+        guard let root = statusItem?.menu, var cur = menu else { return false }
+        while true {
+            if cur === root { return true }
+            guard let parent = cur.supermenu else { return false }
+            cur = parent
+        }
+    }
+
+    @MainActor
+    private func installOwnMenuTrackingObservers() {
+        NotificationCenter.default.publisher(for: NSMenu.didBeginTrackingNotification)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] note in
+                let menu = note.object as? NSMenu
+                MainActor.assumeIsolated {
+                    guard let self, self.isOwnStatusMenu(menu) else { return }
+                    self.registerStatusItemOwnWindow()
+                    PhysicalInputMonitor.shared.setOwnMenuActive(true)
+                }
+            }
+            .store(in: &cancellables)
+
+        NotificationCenter.default.publisher(for: NSMenu.didEndTrackingNotification)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] note in
+                let menu = note.object as? NSMenu
+                MainActor.assumeIsolated {
+                    guard let self, self.isOwnStatusMenu(menu) else { return }
+                    PhysicalInputMonitor.shared.setOwnMenuActive(false)
+                }
+            }
+            .store(in: &cancellables)
     }
 
     @MainActor
@@ -349,6 +401,13 @@ public final class MenuBarController: NSObject {
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in
                 self?.hotKeyManager?.refreshTapIfNeeded()
+            }
+            .store(in: &cancellables)
+
+        state.$isTextComposing
+            .removeDuplicates()
+            .sink { composing in
+                PhysicalInputMonitor.shared.setTextComposing(composing)
             }
             .store(in: &cancellables)
     }
@@ -730,6 +789,7 @@ public final class MenuBarController: NSObject {
             keyUpInterceptor: { keyCode, isSynthetic in
                 reviewKeyInterceptor.handleKeyUp(keyCode: keyCode, isSynthetic: isSynthetic)
             },
+            physicalMonitor: .shared,
             onPassThroughKeyDown: { [weak self] keyCode, flags, isAutoRepeat, isSynthetic, timestamp in
                 self?.handleObservedKeyDown(
                     keyCode: keyCode,

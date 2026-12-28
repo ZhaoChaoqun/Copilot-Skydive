@@ -45,31 +45,6 @@ private final class CursorHideLease: @unchecked Sendable {
     }
 }
 
-/// Thread-safe box holding active `NSEvent` monitor tokens so `deinit` can clean them up safely.
-private final class EventMonitorTokenBox: @unchecked Sendable {
-    private let lock = NSLock()
-    private var globalMonitor: Any?
-    private var localMonitor: Any?
-
-    func store(global: Any?, local: Any?) -> (oldGlobal: Any?, oldLocal: Any?) {
-        lock.withLock {
-            let old = (globalMonitor, localMonitor)
-            globalMonitor = global
-            localMonitor = local
-            return old
-        }
-    }
-
-    func takeAll() -> (global: Any?, local: Any?) {
-        lock.withLock {
-            let tokens = (globalMonitor, localMonitor)
-            globalMonitor = nil
-            localMonitor = nil
-            return tokens
-        }
-    }
-}
-
 // MARK: - Standard macOS Black-with-White-Outline User Cursor Anchor Shape
 
 /// Standard macOS pointer arrow silhouette with its tip vertex pinned precisely at `(0, 0)`
@@ -291,7 +266,6 @@ public final class AgentCursorPanelController {
     private let warpHardwareCursor: @MainActor (CGPoint) -> Void
     private let onPhysicalTakeover: (@MainActor () -> Void)?
     private let hideLease = CursorHideLease()
-    private let monitorTokens = EventMonitorTokenBox()
     private var cancellables: Set<AnyCancellable> = []
 
     private var isVisible: Bool = false
@@ -416,22 +390,19 @@ public final class AgentCursorPanelController {
     deinit {
         let shouldReleaseHide = hideLease.releaseIfHeld()
         let guardRef = visibilityGuard
-        let tokens = monitorTokens.takeAll()
+        let monitorRef = physicalMonitor
         let panelRef = panel
         let anchorPanelRef = anchorPanel
+        monitorRef.setAgentCursorObservationActive(false)
         if Thread.isMainThread {
             MainActor.assumeIsolated {
                 if shouldReleaseHide { guardRef.releaseHidden() }
-                if let g = tokens.global { NSEvent.removeMonitor(g) }
-                if let l = tokens.local { NSEvent.removeMonitor(l) }
                 anchorPanelRef.orderOut(nil)
                 panelRef.orderOut(nil)
             }
         } else {
             DispatchQueue.main.async {
                 if shouldReleaseHide { guardRef.releaseHidden() }
-                if let g = tokens.global { NSEvent.removeMonitor(g) }
-                if let l = tokens.local { NSEvent.removeMonitor(l) }
                 anchorPanelRef.orderOut(nil)
                 panelRef.orderOut(nil)
             }
@@ -448,6 +419,7 @@ public final class AgentCursorPanelController {
             savedUserCursorPoint = anchorCGPoint
             state.savedUserCursorPoint = anchorCGPoint
             physicalMonitor.setBaselineCursorPoint(anchorCGPoint)
+            physicalMonitor.setAgentCursorObservationActive(true)
 
             if hideLease.acquireIfNotHeld() {
                 visibilityGuard.acquireHidden()
@@ -459,8 +431,6 @@ public final class AgentCursorPanelController {
             orderOverlayPanelFront(anchorPanel)
             anchorPanel.alphaValue = 1.0
             isAnchorVisible = true
-
-            installPhysicalMouseMonitorsIfLive()
         }
 
         let latestTarget = cgPointToAppKit(state.agentCursorTarget)
@@ -483,7 +453,7 @@ public final class AgentCursorPanelController {
         savedUserCursorPoint = nil
         state.savedUserCursorPoint = nil
         motion.reset()
-        removePhysicalMouseMonitors()
+        physicalMonitor.setAgentCursorObservationActive(false)
 
         // Normal turn end: warp hardware cursor back to the user's pre-takeover point WHILE still hidden,
         // notifying PhysicalInputMonitor first so the restore warp is never mistaken for user input.
@@ -537,7 +507,7 @@ public final class AgentCursorPanelController {
         savedUserCursorPoint = nil
         state.savedUserCursorPoint = nil
         motion.reset()
-        removePhysicalMouseMonitors()
+        physicalMonitor.setAgentCursorObservationActive(false)
         dismissAnchorPanelImmediately()
         panel.alphaValue = 0.0
         panel.orderOut(nil)
@@ -629,108 +599,6 @@ public final class AgentCursorPanelController {
             return true
         }
         return false
-    }
-
-    @MainActor
-    private func installPhysicalMouseMonitorsIfLive() {
-        guard !SystemCursorVisibilityGuard.isXCTestEnvironment else { return }
-        let mask: NSEvent.EventTypeMask = [
-            .mouseMoved,
-            .leftMouseDown,
-            .rightMouseDown,
-            .otherMouseDown,
-            .leftMouseDragged,
-            .rightMouseDragged
-        ]
-        let monitor = physicalMonitor
-        let registry = ownWindowRegistry
-        let composingBox = isTextComposingBox
-
-        let extractMouseInfo: (NSEvent) -> (
-            cgPoint: CGPoint,
-            isButtonDown: Bool,
-            isSynthetic: Bool,
-            deltaX: CGFloat,
-            deltaY: CGFloat,
-            windowNumber: Int
-        ) = { event in
-            let cgEvent = event.cgEvent
-            let isSynthetic = cgEvent?.getIntegerValueField(.eventSourceUserData) == VirtualInput.syntheticEventUserData
-            let isButtonDown = (event.type == .leftMouseDown || event.type == .rightMouseDown || event.type == .otherMouseDown)
-            let cgPoint = cgEvent?.location ?? VirtualInput.currentCursor()
-            let deltaX: CGFloat = event.deltaX != 0
-                ? event.deltaX
-                : CGFloat(cgEvent?.getDoubleValueField(.mouseEventDeltaX) ?? 0)
-            let deltaY: CGFloat = event.deltaY != 0
-                ? event.deltaY
-                : CGFloat(cgEvent?.getDoubleValueField(.mouseEventDeltaY) ?? 0)
-            let resolvedWindowNumber: Int = {
-                if let winNum = event.window?.windowNumber, winNum > 0 { return winNum }
-                return event.windowNumber
-            }()
-            return (cgPoint, isButtonDown, isSynthetic, deltaX, deltaY, resolvedWindowNumber)
-        }
-
-        let globalToken = NSEvent.addGlobalMonitorForEvents(matching: mask) { [weak self] event in
-            let info = extractMouseInfo(event)
-            if Thread.isMainThread {
-                MainActor.assumeIsolated {
-                    _ = self?.handleObservedGlobalMouseEvent(
-                        at: info.cgPoint,
-                        isMouseButtonDown: info.isButtonDown,
-                        isSyntheticEvent: info.isSynthetic,
-                        deltaX: info.deltaX,
-                        deltaY: info.deltaY,
-                        windowNumber: info.windowNumber
-                    )
-                }
-                return
-            }
-            if composingBox.value || registry.isOwnWindowEvent(
-                windowNumber: info.windowNumber > 0 ? info.windowNumber : nil,
-                at: info.cgPoint
-            ) {
-                return
-            }
-            if monitor.recordObservedMouseEvent(
-                at: info.cgPoint,
-                isMouseButtonDown: info.isButtonDown,
-                isSyntheticEvent: info.isSynthetic,
-                deltaX: info.deltaX,
-                deltaY: info.deltaY,
-                targetWindowNumber: info.windowNumber > 0 ? info.windowNumber : nil
-            ) {
-                Task { @MainActor [weak self] in
-                    self?.handlePhysicalTakeover()
-                }
-            }
-        }
-        let localToken = NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self] event in
-            guard let self else { return event }
-            let info = extractMouseInfo(event)
-            MainActor.assumeIsolated {
-                _ = self.handleObservedLocalMouseEvent(
-                    at: info.cgPoint,
-                    isMouseButtonDown: info.isButtonDown,
-                    isSyntheticEvent: info.isSynthetic,
-                    deltaX: info.deltaX,
-                    deltaY: info.deltaY,
-                    windowNumber: info.windowNumber
-                )
-            }
-            return event
-        }
-
-        let old = monitorTokens.store(global: globalToken, local: localToken)
-        if let g = old.oldGlobal { NSEvent.removeMonitor(g) }
-        if let l = old.oldLocal { NSEvent.removeMonitor(l) }
-    }
-
-    @MainActor
-    private func removePhysicalMouseMonitors() {
-        let tokens = monitorTokens.takeAll()
-        if let g = tokens.global { NSEvent.removeMonitor(g) }
-        if let l = tokens.local { NSEvent.removeMonitor(l) }
     }
 
     /// Safely releases hidden system cursor state when macOS wakes from sleep so the user is never

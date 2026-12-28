@@ -514,6 +514,7 @@ extension DesktopSession {
         public let pictureHeight: Int?
         public let encodedWidth: Int?
         public let encodedHeight: Int?
+        public let capturedAtMonotonic: CFAbsoluteTime?
 
         public init(
             stepIndex: Int,
@@ -527,7 +528,8 @@ extension DesktopSession {
             pictureWidth: Int? = nil,
             pictureHeight: Int? = nil,
             encodedWidth: Int? = nil,
-            encodedHeight: Int? = nil
+            encodedHeight: Int? = nil,
+            capturedAtMonotonic: CFAbsoluteTime? = nil
         ) {
             self.stepIndex = stepIndex
             self.rawLine = rawLine
@@ -541,6 +543,7 @@ extension DesktopSession {
             self.pictureHeight = pictureHeight
             self.encodedWidth = encodedWidth
             self.encodedHeight = encodedHeight
+            self.capturedAtMonotonic = capturedAtMonotonic
         }
     }
 
@@ -823,6 +826,9 @@ extension DesktopSession {
             && (includeMultiDisplayStrip || forceStripBeforeCapture)
 
         let captureWidth = config.captureMaxWidth
+        // Snapshot capture start time BEFORE invoking capture so any physical user input arriving
+        // mid-capture strictly invalidates the frame against `pictureRequiredAfter`.
+        let captureStartedMonotonic = monotonicNowProvider()
         let rawFrame: CapturedFrame?
         if let override = env.captureFrame {
             rawFrame = await override(forceFresh)
@@ -837,11 +843,28 @@ extension DesktopSession {
             )
         }
 
-        guard let frame = rawFrame else {
+        guard let rawFrame else {
             lastMultiDisplayLayout = nil
             setLatestFrame(nil)
             return nil
         }
+
+        let effectiveCapturedAtMonotonic = min(rawFrame.capturedAtMonotonic, captureStartedMonotonic)
+        let frame: CapturedFrame = (effectiveCapturedAtMonotonic < rawFrame.capturedAtMonotonic)
+            ? CapturedFrame(
+                cgImage: rawFrame.cgImage,
+                jpegData: rawFrame.jpegData,
+                geometry: rawFrame.geometry,
+                thumbnail: rawFrame.thumbnail,
+                capturedAt: rawFrame.capturedAt,
+                capturedAtMonotonic: effectiveCapturedAtMonotonic,
+                frameGeneration: rawFrame.frameGeneration,
+                activeWindowID: rawFrame.activeWindowID,
+                activeAppPID: rawFrame.activeAppPID,
+                windowFrame: rawFrame.windowFrame,
+                backdropCGImage: rawFrame.backdropCGImage
+            )
+            : rawFrame
 
         let capturedDisplayID = frame.geometry.displayID
         let switchedCapturedDisplay = capturedDisplayID != 0 && (
@@ -893,6 +916,7 @@ extension DesktopSession {
                     geometry: frame.geometry,
                     thumbnail: frame.thumbnail,
                     capturedAt: frame.capturedAt,
+                    capturedAtMonotonic: frame.capturedAtMonotonic,
                     frameGeneration: fenceAfter.displayGeneration,
                     activeWindowID: frame.activeWindowID,
                     activeAppPID: frame.activeAppPID,
@@ -922,6 +946,7 @@ extension DesktopSession {
                     geometry: frame.geometry,
                     thumbnail: frame.thumbnail,
                     capturedAt: frame.capturedAt,
+                    capturedAtMonotonic: frame.capturedAtMonotonic,
                     frameGeneration: frame.frameGeneration,
                     activeWindowID: frame.activeWindowID,
                     activeAppPID: frame.activeAppPID,
@@ -1389,7 +1414,10 @@ extension DesktopSession {
         }
 
         updateCoordinateSpace(from: postFrame)
-        lastFrameMonotonicSeconds = ProcessInfo.processInfo.systemUptime
+        // Local post-action screenshot updates `lastFrameMonotonicSeconds` for diagnostics/attachment,
+        // NEVER `modelObservedPictureTime` or `commandExecutor.updatePictureTimestamp`, so a late
+        // command from an earlier response generation cannot be unlocked by a frame the model hasn't seen.
+        lastFrameMonotonicSeconds = postFrame.capturedAtMonotonic
         let changed: Bool
         if let lumaOverride = env.lumaChanged {
             changed = await lumaOverride()
@@ -1419,7 +1447,8 @@ extension DesktopSession {
                 pictureWidth: postFrame.geometry.imageWidth,
                 pictureHeight: postFrame.geometry.imageHeight,
                 encodedWidth: postFrame.cgImage.width,
-                encodedHeight: postFrame.cgImage.height
+                encodedHeight: postFrame.cgImage.height,
+                capturedAtMonotonic: postFrame.capturedAtMonotonic
             )
         )
         replyState.batchScreenshotMetadata.append(

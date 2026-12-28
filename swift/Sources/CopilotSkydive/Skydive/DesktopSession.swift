@@ -254,6 +254,7 @@ public final class DesktopSession {
     public let canvasWindows: DesktopCanvasWindows
     public let inkLayer: InkLayer
     public let accessibilityPresentation: AccessibilityTreePresentation
+    public let physicalMonitor: PhysicalInputMonitor
     public let commandExecutor: CommandExecutor
     public let pointerHover: LocalPointerPassthrough
     public let multiDisplayCoordinator: MultiDisplayCoordinator
@@ -404,6 +405,93 @@ public final class DesktopSession {
     private var hasAnonymousPartialBrake = false
     private var holdFocusBaseline: FocusSnapshot?
     private var focusDriftedDuringVoiceHold = false
+    private final class PhysicalYieldDispatchState: @unchecked Sendable {
+        struct Decision {
+            let shouldYield: Bool
+            let shouldDismissCursorOnly: Bool
+            let capturedEpoch: UInt64
+            let didBlockPermit: Bool
+        }
+
+        private let lock = NSLock()
+        private var hasActiveTurn = false
+        private var turnEpoch: UInt64 = 0
+        private var isAgentCursorVisible = false
+        private var executingScope: DesktopInput.CommandInputScope? = nil
+        private var isExecutingSleep = false
+        private var queuedScopes: Set<DesktopInput.CommandInputScope> = []
+        private var agentHeldScopes: Set<DesktopInput.CommandInputScope> = []
+        private var isYieldingToPhysicalInput = false
+        private weak var activePermit: ExecutionPermit? = nil
+
+        func update(
+            hasActiveTurn: Bool,
+            turnEpoch: UInt64,
+            isAgentCursorVisible: Bool,
+            executingScope: DesktopInput.CommandInputScope?,
+            isExecutingSleep: Bool,
+            queuedScopes: Set<DesktopInput.CommandInputScope>,
+            agentHeldScopes: Set<DesktopInput.CommandInputScope>,
+            isYieldingToPhysicalInput: Bool,
+            activePermit: ExecutionPermit?
+        ) {
+            lock.withLock {
+                self.hasActiveTurn = hasActiveTurn
+                self.turnEpoch = turnEpoch
+                self.isAgentCursorVisible = isAgentCursorVisible
+                self.executingScope = executingScope
+                self.isExecutingSleep = isExecutingSleep
+                self.queuedScopes = queuedScopes
+                self.agentHeldScopes = agentHeldScopes
+                self.isYieldingToPhysicalInput = isYieldingToPhysicalInput
+                self.activePermit = activePermit
+            }
+        }
+
+        /// Synchronously evaluates whether `scope` conflicts with currently executing, queued, or
+        /// agent-held inputs (even during SSE idle gaps) and immediately adds `.physicalYield` on
+        /// the active `ExecutionPermit` outside this lock when conflicting. Also detects when
+        /// `AgentCursor` is visible during LLM thinking so hardware cursor returns immediately.
+        func evaluateYield(for scope: PhysicalInputScope) -> Decision {
+            let (conflicts, alreadyYielding, cursorOnly, epoch, permit): (Bool, Bool, Bool, UInt64, ExecutionPermit?) = lock.withLock {
+                guard hasActiveTurn else {
+                    let dismissCursor = isAgentCursorVisible && (scope == .pointer || scope == .click)
+                    return (false, false, dismissCursor, turnEpoch, nil)
+                }
+                var hit = false
+                if let exec = executingScope, scope.conflicts(with: exec) {
+                    hit = true
+                }
+                if !hit && scope == .click && isExecutingSleep {
+                    hit = true
+                }
+                if !hit && queuedScopes.contains(where: { scope.conflicts(with: $0) }) {
+                    hit = true
+                }
+                if !hit && agentHeldScopes.contains(where: { scope.conflicts(with: $0) }) {
+                    hit = true
+                }
+                let shouldDismissOnly = !hit && !isYieldingToPhysicalInput && isAgentCursorVisible && (scope == .pointer || scope == .click)
+                return (hit, isYieldingToPhysicalInput, shouldDismissOnly, turnEpoch, hit ? activePermit : nil)
+            }
+            if conflicts, let permit {
+                permit.addBlocker(.physicalYield)
+                return Decision(shouldYield: true, shouldDismissCursorOnly: false, capturedEpoch: epoch, didBlockPermit: true)
+            }
+            return Decision(
+                shouldYield: conflicts || alreadyYielding,
+                shouldDismissCursorOnly: cursorOnly,
+                capturedEpoch: epoch,
+                didBlockPermit: false
+            )
+        }
+    }
+
+    private let physicalYieldDispatchState = PhysicalYieldDispatchState()
+    internal private(set) var pendingPhysicalYieldFence: PhysicalYieldFence? = nil
+    internal var yieldingToPhysicalInput: Bool { pendingPhysicalYieldFence != nil }
+    /// Optional test hook overriding sleep inside the physical-yield quiet/fresh-capture loop.
+    internal var physicalYieldSleepOverride: (@Sendable (UInt64) async -> Void)? = nil
     private var yieldingResponseGeneration: UInt64?
     private var transportCancellation: Task<Void, Never>?
     private var yieldingToSteering: Bool { !steeringInbox.pending.isEmpty }
@@ -610,7 +698,14 @@ public final class DesktopSession {
     private var responseInFlight = false
     private var activeResponseGeneration: UInt64?
     private var activeTurnAwaitingCompletion = false
-    private var hasActiveTurn = false
+    private var hasActiveTurn = false {
+        didSet {
+            if hasActiveTurn != oldValue {
+                physicalMonitor.setObservationActive(hasActiveTurn)
+            }
+            syncPhysicalYieldDispatchState()
+        }
+    }
     private final class VoiceForwardingGate: @unchecked Sendable {
         private let lock = NSLock()
         private var enabled = false
@@ -686,6 +781,10 @@ public final class DesktopSession {
     private var turnPromptSentAt: CFAbsoluteTime?
     private var lastRoundTripSeconds: Double?
     internal var lastFrameMonotonicSeconds: Double = ProcessInfo.processInfo.systemUptime
+    /// Monotonic timestamp of the picture actually supplied to the active model response generation.
+    /// Kept strictly separate from `lastFrameMonotonicSeconds` so local mid-batch post-action captures
+    /// never unlock late commands emitted by an earlier response that hasn't seen that screenshot yet.
+    internal var modelObservedPictureTime: Double = 0.0
     private var loggedSessionStart = false
     internal var lastSyncedPictureWidth: Int?
     internal var lastSyncedPictureHeight: Int?
@@ -753,6 +852,7 @@ public final class DesktopSession {
         var dismissedStreamingText1 = false
         var streamedPartialProse: String? = nil
         var executingCommandKind: SkydiveAppEvent.Command.Kind? = nil
+        var executingCommand: SkydiveAppEvent.Command? = nil
 
         mutating func reset(preserveSpotlightVerification: Bool = false) {
             let bounds = parser.pictureBounds
@@ -795,6 +895,7 @@ public final class DesktopSession {
             dismissedStreamingText1 = false
             streamedPartialProse = nil
             executingCommandKind = nil
+            executingCommand = nil
         }
     }
 
@@ -869,6 +970,7 @@ public final class DesktopSession {
         memoryConsolidator: MemoryConsolidator? = nil,
         actionGate: ActionGate = .shared,
         environment: DesktopEnvironment = .live,
+        physicalMonitor: PhysicalInputMonitor? = nil,
         maxToolSteps: Int? = nil,
         maxContinuationTurns: Int? = nil,
         maxCommandsPerBatch: Int? = nil,
@@ -971,11 +1073,20 @@ public final class DesktopSession {
             frameHeight: Double(max(1, resolvedBounds.height)),
             screenBounds: resolvedBounds
         )
+        let resolvedMonitor: PhysicalInputMonitor
+        if let providedMonitor = physicalMonitor {
+            resolvedMonitor = providedMonitor
+        } else {
+            let sharedMonitor = PhysicalInputMonitor.shared
+            sharedMonitor.updateQuietPeriods(config.physicalInputQuietPeriods)
+            resolvedMonitor = sharedMonitor
+        }
+        self.physicalMonitor = resolvedMonitor
         self.commandExecutor = CommandExecutor(
             target: .localMac,
             settings: settings,
             coordinateSpace: defaultSpace,
-            physicalMonitor: .shared
+            physicalMonitor: resolvedMonitor
         )
 
         self.state.backendLabel = "Responses Direct (\(config.responsesModel))"
@@ -1004,6 +1115,7 @@ public final class DesktopSession {
         wireMemoryAppStateCallbacks()
         wireVoiceCueAppStateCallbacks()
         wireExecutorDelegates()
+        wirePhysicalMonitorCallbacks()
         wireAudioCallbacks()
         Task { @MainActor [weak self] in
             await self?.refreshMemoryStateFromStore()
@@ -1259,6 +1371,7 @@ public final class DesktopSession {
         state.agentCursorDismissPhysicalTakeover = false
         state.agentCursorTarget = preTakeoverPoint
         state.agentCursorVisible = true
+        syncPhysicalYieldDispatchState()
     }
 
     private func activateAgentCursorIfNeeded(target: CGPoint?) {
@@ -1268,6 +1381,7 @@ public final class DesktopSession {
             state.agentCursorDismissPhysicalTakeover = false
             state.agentCursorTarget = target ?? preTakeover
             state.agentCursorVisible = true
+            syncPhysicalYieldDispatchState()
         } else if let target {
             state.agentCursorTarget = target
         }
@@ -1278,6 +1392,7 @@ public final class DesktopSession {
         state.agentCursorDismissPhysicalTakeover = physicalTakeover
         state.agentCursorVisible = false
         state.agentCursorAngleDegrees = 0.0
+        syncPhysicalYieldDispatchState()
     }
 
     private func wireExecutorDelegates() {
@@ -1291,7 +1406,7 @@ public final class DesktopSession {
                       self.currentCursorDismissEpoch() == expectedEpoch,
                       (self.hasActiveTurn || self.isExecutingStandaloneCommandForTesting),
                       !Task.isCancelled,
-                      !PhysicalInputMonitor.shared.isInterrupted() else {
+                      !self.physicalMonitor.isInterrupted() else {
                     return
                 }
                 let resolvedUserPoint = self.liveCursorProvider?() ?? preTakeoverPoint
@@ -1307,7 +1422,7 @@ public final class DesktopSession {
                       self.currentCursorDismissEpoch() == expectedEpoch,
                       (self.hasActiveTurn || self.isExecutingStandaloneCommandForTesting),
                       !Task.isCancelled,
-                      !PhysicalInputMonitor.shared.isInterrupted() else {
+                      !self.physicalMonitor.isInterrupted() else {
                     return
                 }
                 self.lastPointerScreenPoint = point
@@ -1324,7 +1439,7 @@ public final class DesktopSession {
                       self.currentCursorDismissEpoch() == expectedEpoch,
                       (self.hasActiveTurn || self.isExecutingStandaloneCommandForTesting),
                       !Task.isCancelled,
-                      !PhysicalInputMonitor.shared.isInterrupted() else {
+                      !self.physicalMonitor.isInterrupted() else {
                     return
                 }
                 self.lastPointerScreenPoint = point
@@ -1351,7 +1466,7 @@ public final class DesktopSession {
                       self.currentCursorDismissEpoch() == expectedEpoch,
                       (self.hasActiveTurn || self.isExecutingStandaloneCommandForTesting),
                       !Task.isCancelled,
-                      !PhysicalInputMonitor.shared.isInterrupted() else {
+                      !self.physicalMonitor.isInterrupted() else {
                     return
                 }
                 self.activateAgentCursorIfNeeded(target: nil)
@@ -1407,7 +1522,7 @@ public final class DesktopSession {
                 guard (self.hasActiveTurn || self.isExecutingStandaloneCommandForTesting),
                       !Task.isCancelled,
                       !self.executionPermit.isRevoked,
-                      !PhysicalInputMonitor.shared.isInterrupted() else {
+                      !self.physicalMonitor.isInterrupted() else {
                     return "Confirm skipped (turn inactive or interrupted)."
                 }
                 let front = self.currentFrontmostIdentity()
@@ -1447,7 +1562,7 @@ public final class DesktopSession {
         delegates.onSessionControl = { [weak self] command in
             await MainActor.run { [weak self] in
                 guard let self else { return }
-                let physicalTakeover = PhysicalInputMonitor.shared.isInterrupted()
+                let physicalTakeover = self.physicalMonitor.isInterrupted()
                 self.dismissAgentCursor(physicalTakeover: physicalTakeover)
                 if command.kind == .stop {
                     self.replyState.stoppedByControlCommand = true
@@ -2112,7 +2227,7 @@ public final class DesktopSession {
         if hadActiveTask || hadPendingVoiceWork {
             interrupt(playCue: false)
         } else if state.agentCursorVisible {
-            dismissAgentCursor(physicalTakeover: PhysicalInputMonitor.shared.isInterrupted())
+            dismissAgentCursor(physicalTakeover: physicalMonitor.isInterrupted())
         }
         if wasVoiceActive {
             stopVoiceSession(
@@ -2160,7 +2275,7 @@ public final class DesktopSession {
             hasAnonymousPartialBrake = false
         }
         let wasActive = hasActiveTurn
-        let effectivePhysicalTakeover = physicalTakeover || PhysicalInputMonitor.shared.isInterrupted()
+        let effectivePhysicalTakeover = physicalTakeover || physicalMonitor.isInterrupted()
         let hadInterruptibleWork = wasActive
             || commandRunnerTask != nil
             || activeTurnTask != nil
@@ -2218,7 +2333,8 @@ public final class DesktopSession {
         partialCancelledReviewUtterances.removeAll()
         invalidatePendingReviewForLifecycle(reason: "turn_interrupted")
         dismissAgentCursor(physicalTakeover: effectivePhysicalTakeover)
-        PhysicalInputMonitor.shared.reset()
+        pendingPhysicalYieldFence = nil
+        physicalMonitor.reset()
         responseInFlight = false
         activeResponseGeneration = realtime.reserveResponseGeneration()
         hasActiveTurn = false
@@ -2385,7 +2501,10 @@ public final class DesktopSession {
         latestAssistantReply = ""
         replyState.reset()
         resetTurnLatencyMilestones(origin: monotonicNowProvider())
-        PhysicalInputMonitor.shared.reset()
+        pendingPhysicalYieldFence = nil
+        physicalMonitor.reset()
+        physicalMonitor.reconcileInitialHardwareModifiers(at: monotonicNowProvider())
+        syncPhysicalYieldDispatchState()
         let allowDock = ActionGate.targetsSystemChrome(effectivePrompt)
         dockPolicyLock.withLock { allowSystemChromeClicksForTurn = allowDock }
 
@@ -2509,6 +2628,7 @@ public final class DesktopSession {
     public func shutdown() {
         invalidatePendingReviewForLifecycle(reason: "session_shutdown")
         stopAll(triggerConsolidation: false, playCue: false)
+        physicalMonitor.setObservationActive(false)
         pcmForwardingContinuation?.finish()
         pcmForwardingContinuation = nil
         pcmForwardingTask?.cancel()
@@ -2671,7 +2791,8 @@ public final class DesktopSession {
         softReviewClosedGeneration = nil
         lastReviewExecutionBlock = nil
         invalidatePendingReviewForLifecycle(reason: "turn_swapped")
-        dismissAgentCursor(physicalTakeover: PhysicalInputMonitor.shared.isInterrupted())
+        dismissAgentCursor(physicalTakeover: physicalMonitor.isInterrupted())
+        pendingPhysicalYieldFence = nil
         if let oldPromotedID = activePromotedSpeculativeID {
             activePromotedSpeculativeID = nil
             schedulePromotedSpeculativeCancellation(id: oldPromotedID)
@@ -2691,7 +2812,7 @@ public final class DesktopSession {
     /// `turnEpoch` match, and explicit approval source for `.hardApproval`.
     @discardableResult
     public func approvePendingReview(reviewID: UUID, source: String) -> Bool {
-        guard !executionPermit.isRevoked, !PhysicalInputMonitor.shared.isInterrupted() else {
+        guard !executionPermit.isRevoked, !physicalMonitor.isInterrupted() else {
             invalidatePendingReviewForLifecycle(reason: "interrupted_or_revoked")
             return false
         }
@@ -2993,7 +3114,7 @@ public final class DesktopSession {
             invalidatePendingReviewForLifecycle(reason: "target_changed")
         } else if !turnMatches {
             invalidatePendingReviewForLifecycle(reason: "turn_changed")
-        } else if executionPermit.isRevoked || PhysicalInputMonitor.shared.isInterrupted() {
+        } else if executionPermit.isRevoked || physicalMonitor.isInterrupted() {
             invalidatePendingReviewForLifecycle(reason: "interrupted_or_revoked")
         }
     }
@@ -3196,7 +3317,7 @@ public final class DesktopSession {
                   epoch == turnEpoch,
                   !yieldingToSteering,
                   !executionPermit.isRevoked,
-                  !PhysicalInputMonitor.shared.isInterrupted(),
+                  !physicalMonitor.isInterrupted(),
                   approvedReview.boundCommand == cmd else {
                 return .approvedButBlocked(
                     reviewID: review.id,
@@ -3255,7 +3376,7 @@ public final class DesktopSession {
               epoch == turnEpoch,
               !yieldingToSteering,
               !executionPermit.isRevoked,
-              !PhysicalInputMonitor.shared.isInterrupted() else {
+              !physicalMonitor.isInterrupted() else {
             return "turn_or_permit_changed"
         }
         let liveFront = currentFrontmostIdentity()
@@ -3275,7 +3396,7 @@ public final class DesktopSession {
                   epoch == turnEpoch,
                   !yieldingToSteering,
                   !executionPermit.isRevoked,
-                  !PhysicalInputMonitor.shared.isInterrupted() else {
+                  !physicalMonitor.isInterrupted() else {
                 return "turn_or_permit_changed"
             }
             let postProbeFront = currentFrontmostIdentity()
@@ -3584,9 +3705,11 @@ public final class DesktopSession {
         // their timers intact when `discardSpeech == false`.
         if discardSpeech { releaseVoiceHolds(discard: true) }
         focusDriftedDuringVoiceHold = false
+        pendingPhysicalYieldFence = nil
         yieldingResponseGeneration = nil
         steeringInbox = SteeringInbox()
         effectLedger = EffectLedger()
+        syncPhysicalYieldDispatchState()
     }
 
     private func clearAllPartialBrakes(markResolved: Bool) {
@@ -3715,9 +3838,9 @@ public final class DesktopSession {
         epoch: UInt64,
         focusBaseline: FocusSnapshot? = nil
     ) async -> Bool {
-        guard !Task.isCancelled, epoch == turnEpoch, !yieldingToSteering else { return false }
+        guard !Task.isCancelled, epoch == turnEpoch, !yieldingToSteering, !yieldingToPhysicalInput else { return false }
         guard let permit = ExecutionPermit.current else { return true }
-        guard !permit.isRevoked else { return false }
+        guard !permit.isRevoked, !permit.hasBlocker(.physicalYield) else { return false }
         let requiresCommit = VoiceCommitRisk.requiresBarrier(command, activeModifierFlags: commandExecutor.state.activeModifierFlags)
         let isExternalOSAction = Self.externalOSActionCommands.contains(command.kind)
         let shouldWaitForBlocker = requiresCommit || (isExternalOSAction && permit.blocksAllInteractiveDispatches)
@@ -3725,7 +3848,8 @@ public final class DesktopSession {
 
         if permit.blocksDispatch(commit: requiresCommit) {
             let baseline = holdFocusBaseline ?? focusBaseline ?? captureFocusSnapshot()
-            guard await permit.waitForDispatch(commit: requiresCommit), !Task.isCancelled, epoch == turnEpoch, !yieldingToSteering else {
+            guard await permit.waitForDispatch(commit: requiresCommit),
+                  !Task.isCancelled, epoch == turnEpoch, !yieldingToSteering, !yieldingToPhysicalInput else {
                 return false
             }
             let drifted = (requiresCommit && focusDriftedDuringVoiceHold) || !focusMatches(baseline)
@@ -3802,7 +3926,318 @@ public final class DesktopSession {
             self.state.isStreamingAnswer = false
             self.state.requestNarrationInterrupt(.newVoiceTurn)
             self.responseInFlight = false
-            await self.sendContinuationTurn(epoch: epoch, recheck: nil, steering: true)
+            let supersededFence = self.pendingPhysicalYieldFence ?? self.physicalMonitor.activeYieldFence
+            self.pendingPhysicalYieldFence = nil
+            self.syncPhysicalYieldDispatchState()
+            await self.sendContinuationTurn(
+                epoch: epoch,
+                recheck: nil,
+                steering: true,
+                physicalYieldFence: supersededFence
+            )
+        }
+    }
+
+    // MARK: - Scoped Physical Input Yield & Fresh-Observation NACK Handoff
+
+    private func wirePhysicalMonitorCallbacks() {
+        let dispatchState = self.physicalYieldDispatchState
+        physicalMonitor.setOnPhysicalYield { [weak self] fence in
+            let decision = dispatchState.evaluateYield(for: fence.scope)
+            guard decision.shouldYield || decision.shouldDismissCursorOnly else { return }
+            let capturedEpoch = decision.capturedEpoch
+            let handleOnMain: @MainActor () -> Void = { [weak self] in
+                guard let self else { return }
+                if decision.shouldYield {
+                    self.handleObservedPhysicalYield(
+                        fence,
+                        expectedEpoch: capturedEpoch,
+                        didBlockPermit: decision.didBlockPermit
+                    )
+                } else if decision.shouldDismissCursorOnly {
+                    guard capturedEpoch == self.turnEpoch, self.state.agentCursorVisible else { return }
+                    self.dismissAgentCursor(physicalTakeover: true)
+                }
+            }
+            if Thread.isMainThread {
+                MainActor.assumeIsolated(handleOnMain)
+            } else {
+                Task { @MainActor in
+                    handleOnMain()
+                }
+            }
+        }
+    }
+
+    internal func syncPhysicalYieldDispatchState() {
+        let inputState = commandExecutor.state
+        let hasHeldButtons = inputState.hasHeldButtons
+        let execScope: DesktopInput.CommandInputScope? = replyState.executingCommand.map { cmd in
+            DesktopInput.commandInputScope(for: cmd, hasHeldMouseButton: hasHeldButtons)
+        }
+        var queuedScopes = Set<DesktopInput.CommandInputScope>()
+        for entry in pendingCommands {
+            queuedScopes.insert(
+                DesktopInput.commandInputScope(for: entry.command, hasHeldMouseButton: hasHeldButtons)
+            )
+        }
+        var agentHeldScopes = Set<DesktopInput.CommandInputScope>()
+        if hasHeldButtons {
+            agentHeldScopes.insert(.mouseButton)
+        }
+        if inputState.hasHeldKeysOrModifiers {
+            agentHeldScopes.insert(.keyboard)
+        }
+        physicalYieldDispatchState.update(
+            hasActiveTurn: hasActiveTurn,
+            turnEpoch: turnEpoch,
+            isAgentCursorVisible: state.agentCursorVisible,
+            executingScope: execScope,
+            isExecutingSleep: replyState.executingCommandKind == .sleep,
+            queuedScopes: queuedScopes,
+            agentHeldScopes: agentHeldScopes,
+            isYieldingToPhysicalInput: yieldingToPhysicalInput,
+            activePermit: hasActiveTurn ? executionPermit : nil
+        )
+    }
+
+    private func hasConflictingActiveQueuedOrHeldInput(for scope: PhysicalInputScope) -> Bool {
+        let inputState = commandExecutor.state
+        let hasHeldButtons = inputState.hasHeldButtons
+        if hasHeldButtons && scope.conflicts(with: .mouseButton) {
+            return true
+        }
+        if inputState.hasHeldKeysOrModifiers && scope.conflicts(with: .keyboard) {
+            return true
+        }
+        if let execCmd = replyState.executingCommand {
+            if scope == .click && execCmd.kind == .sleep {
+                return true
+            }
+            if scope.conflicts(with: execCmd, hasHeldMouseButton: hasHeldButtons) {
+                return true
+            }
+        }
+        for entry in pendingCommands {
+            if scope.conflicts(with: entry.command, hasHeldMouseButton: hasHeldButtons) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func handleObservedPhysicalYield(
+        _ fence: PhysicalYieldFence,
+        expectedEpoch: UInt64,
+        didBlockPermit: Bool
+    ) {
+        guard expectedEpoch == turnEpoch, hasActiveTurn, !yieldingToSteering else {
+            return
+        }
+        if yieldingToPhysicalInput {
+            pendingPhysicalYieldFence = physicalMonitor.ensureActiveFence(from: fence)
+            if state.agentCursorVisible && (fence.scope == .pointer || fence.scope == .click) {
+                dismissAgentCursor(physicalTakeover: true)
+            }
+            state.blossomStatus.setTaskTitle("You're in control")
+            state.statusText = "Paused · Waiting for you"
+            return
+        }
+        guard hasConflictingActiveQueuedOrHeldInput(for: fence.scope) else {
+            // Release any optimistically added blocker if the conflicting command already completed
+            // before the MainActor hop — never leave an ownerless `.physicalYield` blocker.
+            if didBlockPermit {
+                executionPermit.removeBlocker(.physicalYield)
+            }
+            if state.agentCursorVisible && (fence.scope == .pointer || fence.scope == .click) {
+                dismissAgentCursor(physicalTakeover: true)
+            }
+            return
+        }
+        beginPhysicalYieldContinuation(
+            fence: fence,
+            immediateTriggerCommand: nil,
+            calledFromCommandRunner: false
+        )
+    }
+
+    private func sleepForPhysicalYield(nanoseconds: UInt64, epoch: UInt64) async {
+        if let customSleep = physicalYieldSleepOverride {
+            await customSleep(nanoseconds)
+            await Task.yield()
+            return
+        }
+        _ = await Self.sleepCheckingEpoch(
+            nanoseconds: nanoseconds,
+            expectedEpoch: epoch,
+            coordinator: epochCoordinator
+        )
+    }
+
+    private func beginPhysicalYieldContinuation(
+        fence: PhysicalYieldFence,
+        immediateTriggerCommand: SkydiveAppEvent.Command?,
+        calledFromCommandRunner: Bool
+    ) {
+        guard hasActiveTurn, !yieldingToSteering else { return }
+        let alreadyYielding = yieldingToPhysicalInput
+        // Always register/merge into the monitor's canonical `_activeFence` (including modifier-hold
+        // conflicts) so recovery and `satisfyFenceIfFresh` never split across two fence representations.
+        let canonicalFence = physicalMonitor.ensureActiveFence(from: fence)
+        pendingPhysicalYieldFence = canonicalFence
+
+        // 1. Synchronously activate `.physicalYield` and yield the active permit plan.
+        executionPermit.addBlocker(.physicalYield)
+        executionPermit.yieldPlan()
+
+        // 2. Immediately release all held inputs (keys -> mouse -> modifiers).
+        _ = commandExecutor.releaseAllHeldInputs()
+
+        // 3. Dismiss virtual AgentCursor cleanly at user's live position without warping back.
+        dismissAgentCursor(physicalTakeover: true)
+
+        // 4. Record cancelled tail accurately in EffectLedger without double-counting.
+        var cancelledCommands: [SkydiveAppEvent.Command] = []
+        if let trigger = immediateTriggerCommand {
+            cancelledCommands.append(trigger)
+        }
+        if !pendingCommands.isEmpty {
+            cancelledCommands.append(contentsOf: pendingCommands.map(\.command))
+            pendingCommands.removeAll()
+        }
+        if !cancelledCommands.isEmpty {
+            recordCancelledCommands(cancelledCommands)
+        }
+        syncPhysicalYieldDispatchState()
+
+        // 5. Show subtle non-modal Blossom status while keeping Voice Listening active.
+        state.blossomStatus.setTaskTitle("You're in control")
+        state.statusText = "Paused · Waiting for you"
+
+        telemetry.logEvent(
+            "input.physical_yield",
+            fields: [
+                "scope": canonicalFence.scope.rawValue,
+                "revision": canonicalFence.revision,
+                "cancelled_tail": cancelledCommands.count
+            ]
+        )
+
+        guard !alreadyYielding else { return }
+
+        // 6. Preserve turn context (same lifecycle pattern as `enqueueSteering`, never wiping via `interruptInternal`).
+        if yieldingResponseGeneration == nil {
+            yieldingResponseGeneration = activeResponseGeneration
+        }
+        activeResponseGeneration = nil
+        let promotedID = activePromotedSpeculativeID
+        activePromotedSpeculativeID = nil
+        activeTurnTask?.cancel()
+        finalizeResponseTask?.cancel()
+        if !calledFromCommandRunner && replyState.executingCommandKind == .sleep {
+            commandRunnerTask?.cancel()
+        }
+
+        let epoch = turnEpoch
+        let runnerToAwait: Task<Void, Never>? = calledFromCommandRunner ? nil : commandRunnerTask
+        finalizeResponseTaskID &+= 1
+        let finalizeID = finalizeResponseTaskID
+        finalizeResponseTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.finalizeResponseTaskID == finalizeID { self.finalizeResponseTask = nil }
+            }
+            if let promotedID {
+                await self.realtime.cancelPromotedSpeculativeResponse(id: promotedID)
+            }
+            guard !Task.isCancelled, self.turnEpoch == epoch, self.hasActiveTurn, !self.yieldingToSteering else { return }
+            if let runner = runnerToAwait {
+                await runner.value
+            }
+            guard !Task.isCancelled, self.turnEpoch == epoch, self.hasActiveTurn, !self.yieldingToSteering else { return }
+            for patch in Array(self.pendingVFSPatchTasks.values) {
+                await patch.value
+            }
+            guard !Task.isCancelled, self.turnEpoch == epoch, self.hasActiveTurn, !self.yieldingToSteering else { return }
+
+            self.cancelAllStreamingInkTexts()
+            self.finishVisualActions(interrupted: true)
+            _ = self.commandExecutor.releaseAllHeldInputs()
+            self.invalidatePrewarmedFrames()
+            self.state.isStreamingAnswer = false
+            self.responseInFlight = false
+
+            // Wait for quiet period AND strictly enforce fresh-picture epoch fence (`pictureTime > pictureRequiredAfter`).
+            var freshCaptureAttempts = 0
+            let maxFreshCaptureAttempts = 24
+            while !Task.isCancelled && self.turnEpoch == epoch && self.hasActiveTurn && !self.yieldingToSteering {
+                guard let currentFence = self.physicalMonitor.activeYieldFence ?? self.pendingPhysicalYieldFence else {
+                    return
+                }
+                self.pendingPhysicalYieldFence = currentFence
+                let now = self.monotonicNowProvider()
+                let remainingQuiet = currentFence.resumeAfterMonotonic - now
+                if remainingQuiet > 0 || self.physicalMonitor.hasActivePhysicalHolds(for: currentFence.scope) {
+                    let waitSeconds = remainingQuiet > 0 ? min(remainingQuiet, 0.25) : 0.05
+                    let waitNs = UInt64(max(0.005, waitSeconds) * 1_000_000_000.0)
+                    await self.sleepForPhysicalYield(nanoseconds: waitNs, epoch: epoch)
+                    continue
+                }
+
+                freshCaptureAttempts += 1
+                let displayFence = self.multiDisplayCoordinator.snapshot()
+                let includeStrip = Self.shouldIncludeMultiDisplayStripOnContinuation(
+                    completedModelTurns: self.completedModelTurns,
+                    isPeekingDisplay: displayFence.isPeekingDisplay,
+                    holdingDisplaySwitchFrames: displayFence.holdingDisplaySwitchFrames,
+                    hasPendingDisplayNotice: !self.pendingDisplayNotices.isEmpty
+                )
+                let captured = await self.captureLatestFrame(
+                    forceFresh: true,
+                    includeMultiDisplayStrip: includeStrip
+                )
+                guard !Task.isCancelled, self.turnEpoch == epoch, self.hasActiveTurn, !self.yieldingToSteering else { return }
+
+                // Verify that no newer physical input revision superseded `currentFence` during capture,
+                // AND that capture started strictly after `pictureRequiredAfter`.
+                let latestFence = self.physicalMonitor.activeYieldFence ?? currentFence
+                if latestFence.revision == currentFence.revision,
+                   let captured,
+                   !captured.jpegData.isEmpty,
+                   let clearedFence = self.physicalMonitor.satisfyFenceIfFresh(
+                       pictureTime: captured.capturedAtMonotonic,
+                       now: self.monotonicNowProvider(),
+                       matching: currentFence
+                   ) {
+                    self.pendingPhysicalYieldFence = nil
+                    self.lastFrameMonotonicSeconds = captured.capturedAtMonotonic
+                    self.syncPhysicalYieldDispatchState()
+                    await self.sendContinuationTurn(
+                        epoch: epoch,
+                        recheck: nil,
+                        physicalYieldFence: clearedFence,
+                        preCapturedFreshFrame: captured
+                    )
+                    return
+                }
+
+                self.telemetry.logEvent(
+                    "input.physical_yield_stale_picture_rejected",
+                    fields: [
+                        "attempt": freshCaptureAttempts,
+                        "picture_time": captured?.capturedAtMonotonic ?? -1.0,
+                        "required_after": latestFence.pictureRequiredAfter,
+                        "fence_revision": latestFence.revision
+                    ]
+                )
+                if freshCaptureAttempts >= maxFreshCaptureAttempts {
+                    self.pendingPhysicalYieldFence = nil
+                    self.syncPhysicalYieldDispatchState()
+                    self.failActiveTurn("无法获取用户操作后的新屏幕画面，已安全暂停。")
+                    return
+                }
+                await self.sleepForPhysicalYield(nanoseconds: 25_000_000, epoch: epoch)
+            }
         }
     }
 
@@ -3871,7 +4306,9 @@ public final class DesktopSession {
                 updateCoordinateSpace(from: frame)
                 await syncTransportPictureGeometryIfNeeded(from: frame)
                 guard !Task.isCancelled, epoch == turnEpoch else { return }
-                lastFrameMonotonicSeconds = ProcessInfo.processInfo.systemUptime
+                lastFrameMonotonicSeconds = frame.capturedAtMonotonic
+                modelObservedPictureTime = frame.capturedAtMonotonic
+                commandExecutor.updatePictureTimestamp(modelObservedPictureTime)
                 appSession.recordPicture(
                     SkydiveAppSession.Picture(
                         width: frame.geometry.imageWidth,
@@ -4744,7 +5181,10 @@ public final class DesktopSession {
         latestAssistantReply = ""
         replyState.reset()
         resetTurnLatencyMilestones(origin: monotonicNowProvider())
-        PhysicalInputMonitor.shared.reset()
+        pendingPhysicalYieldFence = nil
+        physicalMonitor.reset()
+        physicalMonitor.reconcileInitialHardwareModifiers(at: monotonicNowProvider())
+        syncPhysicalYieldDispatchState()
         let allowDock = ActionGate.targetsSystemChrome(finalPrompt)
         dockPolicyLock.withLock { allowSystemChromeClicksForTurn = allowDock }
 
@@ -4761,7 +5201,9 @@ public final class DesktopSession {
         if let frame = resolved.frame {
             setLatestFrame(frame)
             updateCoordinateSpace(from: frame)
-            lastFrameMonotonicSeconds = ProcessInfo.processInfo.systemUptime
+            lastFrameMonotonicSeconds = frame.capturedAtMonotonic
+            modelObservedPictureTime = frame.capturedAtMonotonic
+            commandExecutor.updatePictureTimestamp(modelObservedPictureTime)
             appSession.recordPicture(
                 SkydiveAppSession.Picture(
                     width: frame.geometry.imageWidth,
@@ -4921,7 +5363,7 @@ public final class DesktopSession {
         responseGeneration: UInt64?,
         telemetryUtteranceID: String? = nil
     ) {
-        if yieldingToSteering {
+        if yieldingToSteering || yieldingToPhysicalInput {
             // The old plan may still stream while its last action reaches a safe point.
             // If its terminal event arrives before cancellation completes, ResponsesClient has
             // already committed that generation in history — acknowledge it so committed steering
@@ -6038,6 +6480,7 @@ public final class DesktopSession {
             return
         }
         pendingCommands.append((rawLine: rawLine, command: command, streamingInkTextID: streamingInkTextID))
+        syncPhysicalYieldDispatchState()
         if command.kind == .stop || command.kind == .hangup {
             replyState.terminationQueued = true
         }
@@ -6066,14 +6509,17 @@ public final class DesktopSession {
                     )
                 }
                 replyState.executingCommandKind = nil
+                replyState.executingCommand = nil
                 commandRunnerTask = nil
+                syncPhysicalYieldDispatchState()
             }
         }
 
         while !pendingCommands.isEmpty {
-            guard !Task.isCancelled, epoch == turnEpoch, !yieldingToSteering else { return }
+            guard !Task.isCancelled, epoch == turnEpoch, !yieldingToSteering, !yieldingToPhysicalInput else { return }
             if replyState.hasTerminatedByControlCommand {
                 pendingCommands.removeAll()
+                syncPhysicalYieldDispatchState()
                 return
             }
             let next = pendingCommands.removeFirst()
@@ -6102,6 +6548,8 @@ public final class DesktopSession {
             let isVisualAction = Self.visualActionCommands.contains(cmd.kind)
             let isSpotlightHotkey = (cmd.kind == .hotkey && cmd.hotkeyName.flatMap(SymbolicHotKey.parse) == .spotlight)
             replyState.executingCommandKind = cmd.kind
+            replyState.executingCommand = cmd
+            syncPhysicalYieldDispatchState()
 
             // Snapshot focus baseline before inter-command settle/sleep so focus drift during
             // sleep or while a hold is already active blocks commit-risk dispatch.
@@ -6148,11 +6596,37 @@ public final class DesktopSession {
                     }
                 }
 
+                // Scoped physical yield & fresh-picture epoch fence check BEFORE dispatch, using
+                // strictly `modelObservedPictureTime` (the picture actually supplied to this model response).
+                if let conflict = physicalMonitor.activeConflict(
+                    for: cmd,
+                    hasHeldMouseButton: commandExecutor.state.hasHeldButtons,
+                    pictureTime: modelObservedPictureTime,
+                    now: monotonicNowProvider()
+                ) {
+                    if epoch == turnEpoch && !yieldingToSteering && !physicalMonitor.escapeDetector.isTriggered {
+                        beginPhysicalYieldContinuation(
+                            fence: conflict.fence,
+                            immediateTriggerCommand: cmd,
+                            calledFromCommandRunner: true
+                        )
+                    } else if epoch == turnEpoch && yieldingToSteering {
+                        recordCancelledCommands([cmd])
+                    }
+                    return
+                }
+                if yieldingToPhysicalInput {
+                    if epoch == turnEpoch {
+                        recordCancelledCommands([cmd])
+                    }
+                    return
+                }
+
                 // A held command has already left pendingCommands but is not a confirmed effect.
                 guard await mayDispatch(cmd, epoch: epoch, focusBaseline: preSettleFocus),
                       await verifySpotlightBeforeCommandIfNeeded(cmd, epoch: epoch),
-                      !Task.isCancelled, epoch == turnEpoch, !yieldingToSteering else {
-                    if epoch == turnEpoch && yieldingToSteering {
+                      !Task.isCancelled, epoch == turnEpoch, !yieldingToSteering, !yieldingToPhysicalInput else {
+                    if epoch == turnEpoch && (yieldingToSteering || yieldingToPhysicalInput) {
                         recordCancelledCommands([cmd])
                     }
                     return
@@ -6334,6 +6808,18 @@ public final class DesktopSession {
                     break
                 } catch DesktopControlError.withheldBeforeDispatch {
                     if epoch == turnEpoch { effectLedger.executingExternalAction = false }
+                    if epoch == turnEpoch && (yieldingToPhysicalInput || executionPermit.hasBlocker(.physicalYield)) {
+                        if let fence = physicalMonitor.activeYieldFence ?? pendingPhysicalYieldFence, !yieldingToPhysicalInput {
+                            beginPhysicalYieldContinuation(
+                                fence: fence,
+                                immediateTriggerCommand: cmd,
+                                calledFromCommandRunner: true
+                            )
+                        } else {
+                            recordCancelledCommands([cmd])
+                        }
+                        return
+                    }
                     guard !Task.isCancelled, epoch == turnEpoch, !executionPermit.isRevoked, !yieldingToSteering else {
                         if epoch == turnEpoch && yieldingToSteering {
                             recordCancelledCommands([cmd])
@@ -6343,8 +6829,8 @@ public final class DesktopSession {
                     let retryBaseline = holdFocusBaseline ?? preDispatchFocus
                     let requiresCommit = VoiceCommitRisk.requiresBarrier(cmd, activeModifierFlags: commandExecutor.state.activeModifierFlags)
                     guard await executionPermit.waitForDispatch(commit: requiresCommit),
-                          !Task.isCancelled, epoch == turnEpoch, !yieldingToSteering, !executionPermit.isRevoked else {
-                        if epoch == turnEpoch && yieldingToSteering {
+                          !Task.isCancelled, epoch == turnEpoch, !yieldingToSteering, !yieldingToPhysicalInput, !executionPermit.isRevoked else {
+                        if epoch == turnEpoch && (yieldingToSteering || yieldingToPhysicalInput) {
                             recordCancelledCommands([cmd])
                         }
                         return
@@ -6373,24 +6859,50 @@ public final class DesktopSession {
                         )
                         recordCancelledCommands(pendingCommands.map(\.command))
                         pendingCommands.removeAll()
+                        syncPhysicalYieldDispatchState()
                         replyState.activeStreamingInkText = nil
                         replyState.dismissedStreamingText1 = false
                         cancelAllStreamingInkTexts()
                         if !Task.isCancelled && !yieldingToSteering && !executionPermit.isRevoked {
-                            replyState.errorDiagnostics.append("\(cmd.kind.rawValue): \(detail)")
-                            replyState.abortedBatchOnError = true
+                            if let fence = physicalMonitor.activeYieldFence ?? pendingPhysicalYieldFence,
+                               !physicalMonitor.escapeDetector.isTriggered {
+                                beginPhysicalYieldContinuation(
+                                    fence: fence,
+                                    immediateTriggerCommand: nil,
+                                    calledFromCommandRunner: true
+                                )
+                            } else {
+                                replyState.errorDiagnostics.append("\(cmd.kind.rawValue): \(detail)")
+                                replyState.abortedBatchOnError = true
+                            }
                         }
                     }
                     return
                 }
-                if error is CancellationError {
-                    if epoch == turnEpoch && yieldingToSteering {
+                if case DesktopControlError.userInputConflict = error,
+                   epoch == turnEpoch,
+                   !yieldingToSteering,
+                   !physicalMonitor.escapeDetector.isTriggered,
+                   let fence = physicalMonitor.activeYieldFence ?? pendingPhysicalYieldFence {
+                    if !yieldingToPhysicalInput {
+                        beginPhysicalYieldContinuation(
+                            fence: fence,
+                            immediateTriggerCommand: cmd,
+                            calledFromCommandRunner: true
+                        )
+                    } else {
                         recordCancelledCommands([cmd])
                     }
                     return
                 }
-                guard !Task.isCancelled, epoch == turnEpoch, !yieldingToSteering, !executionPermit.isRevoked else {
-                    if epoch == turnEpoch && yieldingToSteering {
+                if error is CancellationError {
+                    if epoch == turnEpoch && (yieldingToSteering || yieldingToPhysicalInput) {
+                        recordCancelledCommands([cmd])
+                    }
+                    return
+                }
+                guard !Task.isCancelled, epoch == turnEpoch, !yieldingToSteering, !yieldingToPhysicalInput, !executionPermit.isRevoked else {
+                    if epoch == turnEpoch && (yieldingToSteering || yieldingToPhysicalInput) {
                         recordCancelledCommands([cmd])
                     }
                     return
@@ -6480,6 +6992,7 @@ public final class DesktopSession {
             }
 
             guard let (completed, spotlight) = executedResult, !Task.isCancelled, epoch == turnEpoch else { return }
+            syncPhysicalYieldDispatchState()
             stepCount += 1
             replyState.batchExecutedCount += 1
             turnCommandIndex += 1
@@ -6645,6 +7158,8 @@ public final class DesktopSession {
         // Queue drained cleanly: clear executing barrier so any partial `ink text1` line held behind
         // an earlier `.ink` command begins streaming immediately in strict FIFO order.
         replyState.executingCommandKind = nil
+        replyState.executingCommand = nil
+        syncPhysicalYieldDispatchState()
         if !Task.isCancelled,
            epoch == turnEpoch,
            responseInFlight,
@@ -6883,7 +7398,10 @@ public final class DesktopSession {
                     await task.value
                 }
             }
-            guard !Task.isCancelled, epoch == self.turnEpoch else { return }
+            guard !Task.isCancelled,
+                  epoch == self.turnEpoch,
+                  !self.yieldingToSteering,
+                  !self.yieldingToPhysicalInput else { return }
 
             // Clean Soft Review (`confirm MS X,Y` with no batch error): pause continuation while the
             // hollow countdown ring is visible until user presses Tab/Esc or deadline elapses, then
@@ -7102,7 +7620,9 @@ public final class DesktopSession {
         epoch: UInt64,
         recheck: TransitionRecheck?,
         stopErrorSelfHeal: Bool = false,
-        steering: Bool = false
+        steering: Bool = false,
+        physicalYieldFence: PhysicalYieldFence? = nil,
+        preCapturedFreshFrame: CapturedFrame? = nil
     ) async {
         await transportCancellation?.value
         guard !Task.isCancelled, epoch == turnEpoch else { return }
@@ -7110,8 +7630,9 @@ public final class DesktopSession {
         // before post-action settle, fresh capture, or waiting on remote `response.created`.
         state.blossomStatus.beginResponseTurn()
 
+        let isPhysicalYieldHandoff = (physicalYieldFence != nil) && !steering
         // A pre-stop screenshot may predate the wait, UI transition, or partial drawing before error self-heal.
-        var attachments = (!steering && recheck == nil && !stopErrorSelfHeal) ? Self.selectBatchScreenshots(
+        var attachments = (!steering && !isPhysicalYieldHandoff && recheck == nil && !stopErrorSelfHeal) ? Self.selectBatchScreenshots(
             replyState.batchScreenshots,
             maxCount: batchScreenshotLimit
         ) : []
@@ -7127,13 +7648,16 @@ public final class DesktopSession {
         var continuationPictureH: Int? = attachments.isEmpty ? nil : replyState.batchScreenshots.last?.pictureHeight
         var continuationEncodedW: Int? = attachments.isEmpty ? nil : replyState.batchScreenshots.last?.encodedWidth
         var continuationEncodedH: Int? = attachments.isEmpty ? nil : replyState.batchScreenshots.last?.encodedHeight
-        let excludeTrailingStop = (steering || recheck != nil || stopErrorSelfHeal) && replyState.executedCommands.last == .stop
+        var suppliedPictureMonotonic: CFAbsoluteTime? = attachments.isEmpty ? nil : replyState.batchScreenshots.last?.capturedAtMonotonic
+        let excludeTrailingStop = (steering || isPhysicalYieldHandoff || recheck != nil || stopErrorSelfHeal) && replyState.executedCommands.last == .stop
         let lastExecuted = replyState.executedCommands.dropLast(excludeTrailingStop ? 1 : 0).last
         let needsPostWaitFreshFrame = (lastExecuted == .sleep)
             && replyState.batchScreenshots.last?.commandKind != lastExecuted
+        var verifiedNACKFence: PhysicalYieldFence? = isPhysicalYieldHandoff ? physicalYieldFence : nil
         if attachments.isEmpty || needsPostWaitFreshFrame {
             let needsPostActionSettle =
-                !replyState.abortedBatchOnError
+                !isPhysicalYieldHandoff
+                && !replyState.abortedBatchOnError
                 && replyState.executedCommands.contains(where: { Self.observationRequiringCommands.contains($0) })
                 && lastExecuted != .sleep
                 && lastExecuted != .inspect
@@ -7143,20 +7667,75 @@ public final class DesktopSession {
                 guard !Task.isCancelled, epoch == turnEpoch else { return }
             }
 
-            let fence = multiDisplayCoordinator.snapshot()
-            let includeStrip = Self.shouldIncludeMultiDisplayStripOnContinuation(
-                completedModelTurns: completedModelTurns,
-                isPeekingDisplay: fence.isPeekingDisplay,
-                holdingDisplaySwitchFrames: fence.holdingDisplaySwitchFrames,
-                hasPendingDisplayNotice: !pendingDisplayNotices.isEmpty
-            )
-            let frame = await captureLatestFrame(forceFresh: true, includeMultiDisplayStrip: includeStrip)
+            let captureFreshFrame: () async -> CapturedFrame? = {
+                let fence = self.multiDisplayCoordinator.snapshot()
+                let includeStrip = Self.shouldIncludeMultiDisplayStripOnContinuation(
+                    completedModelTurns: self.completedModelTurns,
+                    isPeekingDisplay: fence.isPeekingDisplay,
+                    holdingDisplaySwitchFrames: fence.holdingDisplaySwitchFrames,
+                    hasPendingDisplayNotice: !self.pendingDisplayNotices.isEmpty
+                )
+                return await self.captureLatestFrame(forceFresh: true, includeMultiDisplayStrip: includeStrip)
+            }
+
+            var frame: CapturedFrame?
+            if let preCapturedFreshFrame {
+                frame = preCapturedFreshFrame
+            } else {
+                frame = await captureFreshFrame()
+            }
             guard !Task.isCancelled, epoch == turnEpoch else { return }
-            if let frame, (!steering && recheck == nil) || !frame.jpegData.isEmpty {
+
+            // Steering must share the exact same `satisfyFenceIfFresh()` check as physical yield:
+            // retry briefly for a fresh frame, and NEVER emit a NACK claiming a fresh picture if stale.
+            if steering, let supersededFence = physicalYieldFence {
+                var attempts = 0
+                while let candidate = frame,
+                      !Task.isCancelled,
+                      epoch == turnEpoch,
+                      attempts < 6 {
+                    if let cleared = physicalMonitor.satisfyFenceIfFresh(
+                        pictureTime: candidate.capturedAtMonotonic,
+                        now: monotonicNowProvider(),
+                        matching: supersededFence
+                    ) {
+                        verifiedNACKFence = cleared
+                        break
+                    }
+                    attempts += 1
+                    await sleepForPhysicalYield(nanoseconds: 25_000_000, epoch: epoch)
+                    guard !Task.isCancelled, epoch == turnEpoch else { return }
+                    frame = await captureFreshFrame()
+                }
+                if verifiedNACKFence == nil, let candidate = frame {
+                    verifiedNACKFence = physicalMonitor.satisfyFenceIfFresh(
+                        pictureTime: candidate.capturedAtMonotonic,
+                        now: monotonicNowProvider(),
+                        matching: supersededFence
+                    )
+                }
+            }
+
+            if let frame, (!steering && !isPhysicalYieldHandoff && recheck == nil) || !frame.jpegData.isEmpty {
                 updateCoordinateSpace(from: frame)
                 await syncTransportPictureGeometryIfNeeded(from: frame)
                 guard !Task.isCancelled, epoch == turnEpoch else { return }
-                lastFrameMonotonicSeconds = ProcessInfo.processInfo.systemUptime
+                lastFrameMonotonicSeconds = frame.capturedAtMonotonic
+                suppliedPictureMonotonic = frame.capturedAtMonotonic
+                appSession.recordPicture(
+                    SkydiveAppSession.Picture(
+                        width: frame.geometry.imageWidth,
+                        height: frame.geometry.imageHeight,
+                        displayPointsPerPixel: frame.geometry.screenWidth / Double(max(1, frame.geometry.imageWidth)),
+                        capturedAtMonotonic: lastFrameMonotonicSeconds
+                    )
+                )
+                if !isPhysicalYieldHandoff && !steering {
+                    _ = physicalMonitor.satisfyFenceIfFresh(
+                        pictureTime: frame.capturedAtMonotonic,
+                        now: monotonicNowProvider()
+                    )
+                }
                 let outboundJPEG = annotateOutboundJPEGIfNeeded(
                     for: frame,
                     pointerScreenPoint: replyState.lastPointerAction?.screenPoint
@@ -7164,6 +7743,8 @@ public final class DesktopSession {
                 let actionLabel: String
                 if steering {
                     actionLabel = "voice_steering"
+                } else if isPhysicalYieldHandoff {
+                    actionLabel = "physical_yield_nack"
                 } else if recheck != nil {
                     actionLabel = "recheck"
                 } else if stopErrorSelfHeal {
@@ -7184,10 +7765,16 @@ public final class DesktopSession {
                 attachedGeometry = frame.geometry
                 attachedSleepSnapshot = SleepScreenSnapshot(frame)
                 attachments = [ScreenImageAttachment(jpegData: outboundJPEG)]
-            } else if recheck != nil || steering {
+            } else if recheck != nil || steering || isPhysicalYieldHandoff {
                 failActiveTurn("无法获取操作后的屏幕画面，已暂停验证。")
                 return
             }
+        }
+
+        // Advance `modelObservedPictureTime` ONLY for the picture actually delivered to the next model response.
+        if let supplied = suppliedPictureMonotonic {
+            modelObservedPictureTime = supplied
+            commandExecutor.updatePictureTimestamp(supplied)
         }
 
         // Decouple snapshot identity from raw JPEG byte equality so optional pointer-marker
@@ -7204,7 +7791,7 @@ public final class DesktopSession {
                 geometry: geometry
             )
         }()
-        let canOmitScreenshot = !steering && recheck == nil && !stopErrorSelfHeal && !replyState.executedCommands.isEmpty
+        let canOmitScreenshot = !steering && !isPhysicalYieldHandoff && recheck == nil && !stopErrorSelfHeal && !replyState.executedCommands.isEmpty
             && replyState.executedCommands.allSatisfy { $0 == .sleep }
             && replyState.patchSummaries.isEmpty
             && replyState.errorDiagnostics.isEmpty
@@ -7214,11 +7801,18 @@ public final class DesktopSession {
         // Report the confirmed actions, not "stop: Stopped." as evidence of completion.
         var confirmed = replyState.confirmedSummaries
         if excludeTrailingStop { _ = confirmed.popLast() }
+        let userInputNACKNotice = verifiedNACKFence.map {
+            SkydiveSystemPrompt.formatUserInputInterruptionNACK(
+                fence: $0,
+                freshPictureMonotonic: modelObservedPictureTime
+            )
+        }
         var header = buildTier2TurnHeader(
             confirmedCommands: confirmed,
             errorDiagnostics: replyState.errorDiagnostics,
             inputSource: steering ? "voice" : currentTurnInputSource,
-            targetAppOverride: steering ? currentFrontmostIdentity() : nil,
+            userInputInterruptionNotice: userInputNACKNotice,
+            targetAppOverride: (steering || isPhysicalYieldHandoff) ? currentFrontmostIdentity() : nil,
             lastPointerHint: lastPointerHint
         )
         let continuationGen = realtime.reserveResponseGeneration()
@@ -7255,6 +7849,26 @@ public final class DesktopSession {
             } else {
                 holdFocusBaseline = nil
             }
+            syncPhysicalYieldDispatchState()
+        } else if isPhysicalYieldHandoff {
+            header += "\n" + effectLedger.summary
+            if !activeTurnUserPrompt.isEmpty {
+                header += "\nActive goal (context only): \(String(activeTurnUserPrompt.prefix(320)).debugDescription)"
+            }
+            turnDefaultTargetApp = currentFrontmostIdentity()
+            yieldingResponseGeneration = nil
+            executionPermit.revoke()
+            executionPermit = ExecutionPermit()
+            focusDriftedDuringVoiceHold = false
+            if !voiceHolds.isEmpty {
+                if holdFocusBaseline == nil { holdFocusBaseline = captureFocusSnapshot() }
+                executionPermit.hold()
+            } else {
+                holdFocusBaseline = nil
+            }
+            // Never attach an ownerless `.physicalYield` blocker to the new permit: any newly arriving
+            // fence will be scope-checked per command or owned by a dedicated recovery continuation.
+            syncPhysicalYieldDispatchState()
         } else {
             focusDriftedDuringVoiceHold = false
         }
@@ -7301,6 +7915,7 @@ public final class DesktopSession {
 
         let continuationTrigger: String = {
             if steering { return "voice_steering" }
+            if isPhysicalYieldHandoff { return "physical_yield_nack" }
             if recheck != nil { return "recheck" }
             if stopErrorSelfHeal { return "self_heal" }
             return "continuation"
@@ -7389,7 +8004,9 @@ public final class DesktopSession {
         state.isStreamingAnswer = false
         state.transcriptFeedback.clear()
         state.blossomStatus.clearTaskTitle()
-        dismissAgentCursor(physicalTakeover: PhysicalInputMonitor.shared.isInterrupted())
+        let wasPhysicalTakeover = physicalMonitor.isInterrupted()
+        dismissAgentCursor(physicalTakeover: wasPhysicalTakeover)
+        physicalMonitor.reset()
         state.phase = state.isVoiceActive ? (state.isMuted ? .muted : .listening) : .idle
         if let statusOverride {
             state.statusText = statusOverride
@@ -7562,7 +8179,8 @@ public final class DesktopSession {
         lastReviewExecutionBlock = nil
         partialCancelledReviewUtterances.removeAll()
         invalidatePendingReviewForLifecycle(reason: "turn_failed")
-        dismissAgentCursor(physicalTakeover: PhysicalInputMonitor.shared.isInterrupted())
+        dismissAgentCursor(physicalTakeover: physicalMonitor.isInterrupted())
+        physicalMonitor.reset()
         state.lastError = message
         state.phase = state.isVoiceActive ? (state.isMuted ? .muted : .listening) : .idle
         state.statusText = "出现错误"
@@ -7583,6 +8201,7 @@ public final class DesktopSession {
         errorDiagnostics: [String],
         inputSource: String? = nil,
         interruptedActionsSummary: String? = nil,
+        userInputInterruptionNotice: String? = nil,
         targetAppOverride: AppIdentity? = nil,
         frameOverride: CapturedFrame? = nil,
         consumePendingNotices: Bool = true,
@@ -7727,6 +8346,7 @@ public final class DesktopSession {
             multiDisplaySummary: multiDisplaySummary,
             inputSource: inputSource,
             interruptedActionsSummary: interruptedActionsSummary,
+            userInputInterruptionNotice: userInputInterruptionNotice,
             memoryUpdateNotices: memoryUpdateNotices,
             activeCanvasesSummary: activeCanvasesSummary
         )

@@ -124,6 +124,7 @@ public struct CapturedFrame: @unchecked Sendable {
     public let geometry: DisplayGeometry
     public let thumbnail: [UInt8]
     public let capturedAt: CFAbsoluteTime
+    public let capturedAtMonotonic: CFAbsoluteTime
     public let frameGeneration: UInt64
     public let activeWindowID: CGWindowID?
     public let activeAppPID: pid_t?
@@ -136,6 +137,7 @@ public struct CapturedFrame: @unchecked Sendable {
         geometry: DisplayGeometry,
         thumbnail: [UInt8],
         capturedAt: CFAbsoluteTime,
+        capturedAtMonotonic: CFAbsoluteTime = ProcessInfo.processInfo.systemUptime,
         frameGeneration: UInt64 = 0,
         activeWindowID: CGWindowID? = nil,
         activeAppPID: pid_t? = nil,
@@ -147,6 +149,7 @@ public struct CapturedFrame: @unchecked Sendable {
         self.geometry = geometry
         self.thumbnail = thumbnail
         self.capturedAt = capturedAt
+        self.capturedAtMonotonic = capturedAtMonotonic
         self.frameGeneration = frameGeneration
         self.activeWindowID = activeWindowID
         self.activeAppPID = activeAppPID
@@ -166,6 +169,7 @@ public struct CapturedFrame: @unchecked Sendable {
             geometry: geometry,
             thumbnail: thumbnail,
             capturedAt: capturedAt,
+            capturedAtMonotonic: capturedAtMonotonic,
             frameGeneration: frameGeneration ?? self.frameGeneration,
             activeWindowID: activeWindowID ?? self.activeWindowID,
             activeAppPID: activeAppPID ?? self.activeAppPID,
@@ -614,6 +618,7 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
     }
     private var latestPixelBuffer: CVPixelBuffer?
     private var latestTimestamp: CFAbsoluteTime = 0
+    private var latestTimestampMonotonic: CFAbsoluteTime = 0
     private var latestGeometry: DisplayGeometry?
     private var thumbnailBuffer = StreamThumbnailBuffer(capacity: ScreenCaptureManager.thumbnailRingCapacity)
 
@@ -712,6 +717,7 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
         streamOverlays = nil
         latestPixelBuffer = nil
         latestTimestamp = 0
+        latestTimestampMonotonic = 0
         thumbnailBuffer.reset()
         return active
     }
@@ -753,8 +759,8 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
         // resolution is already sufficient for `targetW` (never downscale 1600px requests to 1280px).
         if !fresh && roiScreenRect == nil {
             await requestStream(for: displayID)?.value
-            let (pb, ts, dispMatch, ringWidth, filterIsCurrent) = lock.withLock {
-                (latestPixelBuffer, latestTimestamp, streamDisplayID == displayID, streamPixelWidth, streamFilterIsCurrent)
+            let (pb, ts, tsMono, dispMatch, ringWidth, filterIsCurrent) = lock.withLock {
+                (latestPixelBuffer, latestTimestamp, latestTimestampMonotonic, streamDisplayID == displayID, streamPixelWidth, streamFilterIsCurrent)
             }
 
             let minRequiredWidth = min(targetW, max(1, Int(round(bounds.width * backingScale))))
@@ -767,12 +773,16 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
                         backingScale: backingScale,
                         maxWidth: targetW,
                         jpegQuality: effectiveQuality,
-                        encodeJPEG: encodeJPEG
+                        encodeJPEG: encodeJPEG,
+                        capturedAtMonotonic: tsMono > 0 ? tsMono : ProcessInfo.processInfo.systemUptime
                     )
                 }
             }
         }
 
+        // Snapshot monotonic time BEFORE starting capture so any user input arriving mid-capture
+        // strictly invalidates this frame against `pictureRequiredAfter`.
+        let captureStartedMonotonic = ProcessInfo.processInfo.systemUptime
         // On-demand crisp capture via SCScreenshotManager using cached per-display SCContentFilter
         // (avoids 35–90 ms SCShareableContent full-desktop XPC scan on every capture).
         let cgImage = try await captureRawScreenshot(
@@ -788,7 +798,8 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
             backingScale: backingScale,
             maxWidth: roiScreenRect != nil ? cgImage.width : targetW,
             jpegQuality: effectiveQuality,
-            encodeJPEG: roiScreenRect != nil ? false : encodeJPEG
+            encodeJPEG: roiScreenRect != nil ? false : encodeJPEG,
+            capturedAtMonotonic: captureStartedMonotonic
         )
         if let roi = roiScreenRect {
             return try Self.cropFrame(
@@ -819,8 +830,8 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
 
         if !fresh {
             await requestStream(for: displayID)?.value
-            let (pb, ts, dispMatch, ringWidth, filterIsCurrent) = lock.withLock {
-                (latestPixelBuffer, latestTimestamp, streamDisplayID == displayID, streamPixelWidth, streamFilterIsCurrent)
+            let (pb, ts, tsMono, dispMatch, ringWidth, filterIsCurrent) = lock.withLock {
+                (latestPixelBuffer, latestTimestamp, latestTimestampMonotonic, streamDisplayID == displayID, streamPixelWidth, streamFilterIsCurrent)
             }
             let minRequiredWidth = min(targetW, max(1, Int(round(bounds.width * backingScale))))
             if dispMatch, filterIsCurrent, ringWidth >= minRequiredWidth, let pb, (CFAbsoluteTimeGetCurrent() - ts) < 0.45,
@@ -832,11 +843,13 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
                     backingScale: backingScale,
                     maxWidth: targetW,
                     jpegQuality: effectiveQuality,
-                    screenPoint: screenPoint
+                    screenPoint: screenPoint,
+                    capturedAtMonotonic: tsMono > 0 ? tsMono : ProcessInfo.processInfo.systemUptime
                 )
             }
         }
 
+        let captureStartedMonotonic = ProcessInfo.processInfo.systemUptime
         let rawCG = try await captureRawScreenshot(
             displayID: displayID,
             backingScale: backingScale,
@@ -850,7 +863,8 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
             backingScale: backingScale,
             maxWidth: targetW,
             jpegQuality: effectiveQuality,
-            screenPoint: screenPoint
+            screenPoint: screenPoint,
+            capturedAtMonotonic: captureStartedMonotonic
         )
     }
 
@@ -865,7 +879,8 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
         maxWidth: Int = ScreenCaptureManager.defaultMaxWidth,
         jpegQuality: CGFloat = 0.78,
         screenPoint: CGPoint,
-        captureWindowContext: Bool = true
+        captureWindowContext: Bool = true,
+        capturedAtMonotonic: CFAbsoluteTime = ProcessInfo.processInfo.systemUptime
     ) throws -> (frame: CapturedFrame, annotatedJPEG: Data) {
         let finalImg: CGImage
         if rawImage.width > maxWidth {
@@ -908,6 +923,7 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
             geometry: geo,
             thumbnail: thumb,
             capturedAt: CFAbsoluteTimeGetCurrent(),
+            capturedAtMonotonic: capturedAtMonotonic,
             frameGeneration: captureWindowContext ? ActionGate.shared.currentGeneration : 0,
             activeWindowID: winSnap?.windowID,
             activeAppPID: winSnap?.pid,
@@ -1049,7 +1065,8 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
             maxWidth: maxWidth ?? cropped.width,
             jpegQuality: jpegQuality,
             encodeJPEG: encodeJPEG,
-            captureWindowContext: false
+            captureWindowContext: false,
+            capturedAtMonotonic: frame.capturedAtMonotonic
         )
         return croppedFrame.withContext(
             frameGeneration: frame.frameGeneration,
@@ -1072,6 +1089,7 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
             geometry: frame.geometry,
             thumbnail: frame.thumbnail,
             capturedAt: frame.capturedAt,
+            capturedAtMonotonic: frame.capturedAtMonotonic,
             frameGeneration: frame.frameGeneration,
             activeWindowID: frame.activeWindowID,
             activeAppPID: frame.activeAppPID,
@@ -1521,6 +1539,7 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
             guard self.stream === stream else { return }
             latestPixelBuffer = pb
             latestTimestamp = now
+            latestTimestampMonotonic = ProcessInfo.processInfo.systemUptime
             if let thumb {
                 _ = thumbnailBuffer.recordFrame(thumbnail: thumb, at: now)
             } else {
@@ -1593,7 +1612,8 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
         maxWidth: Int,
         jpegQuality: CGFloat? = nil,
         encodeJPEG: Bool = true,
-        captureWindowContext: Bool = true
+        captureWindowContext: Bool = true,
+        capturedAtMonotonic: CFAbsoluteTime = ProcessInfo.processInfo.systemUptime
     ) throws -> CapturedFrame {
         let finalImg: CGImage
         if rawImage.width > maxWidth {
@@ -1624,6 +1644,7 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
             geometry: geo,
             thumbnail: thumb,
             capturedAt: CFAbsoluteTimeGetCurrent(),
+            capturedAtMonotonic: capturedAtMonotonic,
             frameGeneration: captureWindowContext ? ActionGate.shared.currentGeneration : 0,
             activeWindowID: winSnap?.windowID,
             activeAppPID: winSnap?.pid,

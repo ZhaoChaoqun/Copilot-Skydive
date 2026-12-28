@@ -61,12 +61,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         )
         composerPanel = ComposerPanelController(state: state)
         canvasPanel = DesktopCanvasPanelController(state: state)
-        agentCursorPanel = AgentCursorPanelController(
-            state: state,
-            onPhysicalTakeover: { [weak self] in
-                self?.session.interrupt(playCue: false, physicalTakeover: true)
-            }
-        )
+        agentCursorPanel = AgentCursorPanelController(state: state)
         notesWindow = NotesWindowController(state: state, vfsMemory: vfsMemory)
         permissionsWindow = PermissionsWindowController(state: state)
 

@@ -698,12 +698,12 @@ final class VirtualCursorDecouplingTests: XCTestCase {
                 deltaX: 4,
                 deltaY: 0
             )
-            if frame < 3 {
-                XCTAssertFalse(triggered, "Frame \(frame) cumulative \(frame * 4)pt < 12pt deadband")
+            if frame < 4 {
+                XCTAssertFalse(triggered, "Frame \(frame) cumulative \(frame * 4)pt < 16pt sliding-window deadband")
                 XCTAssertEqual(monitor.accumulatedPhysicalMovePoints, CGFloat(frame * 4), accuracy: 0.01)
                 XCTAssertFalse(monitor.isInterrupted())
             } else {
-                XCTAssertTrue(triggered, "Frame \(frame) cumulative \(frame * 4)pt >= 12pt must trigger physical takeover")
+                XCTAssertTrue(triggered, "Frame \(frame) cumulative \(frame * 4)pt >= 16pt must trigger physical yield")
                 XCTAssertTrue(monitor.isInterrupted())
                 XCTAssertTrue(monitor.isPhysicalTakeover)
                 break

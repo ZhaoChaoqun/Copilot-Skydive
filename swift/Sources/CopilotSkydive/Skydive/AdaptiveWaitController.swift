@@ -219,7 +219,9 @@ extension DesktopSession {
 
     @discardableResult
     internal func bumpTurnEpoch() -> UInt64 {
-        epochCoordinator.advance()
+        let next = epochCoordinator.advance()
+        syncPhysicalYieldDispatchState()
+        return next
     }
 
     /// Epoch-aware sleep primitive backed by `Task.sleep`: wakes immediately (< 5ms) when either
