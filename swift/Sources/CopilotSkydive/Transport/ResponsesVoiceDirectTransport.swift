@@ -98,8 +98,9 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
     private var isDrainingPendingVoice = false
     private var partialTranscriptBuffer = StreamingPartialTranscriptBuffer()
     private var activePartialItemID: String?
+    private var partialTelemetryUtteranceID: String?
     private var isVoiceSpeechActive = false
-    private var lastSpeechStoppedMetrics: SpeechUtteranceMetrics?
+    private var lastSpeechStoppedMetrics: (uid: String?, metrics: SpeechUtteranceMetrics)?
     private let lastEndpointLatencySlot = AtomicLatencySlot()
     private let lastSpeechStoppedMetricsSlot = AtomicMetricsSlot()
 
@@ -843,6 +844,7 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
         activePartialItemID = nil
         if clearSpeechActive {
             isVoiceSpeechActive = false
+            partialTelemetryUtteranceID = nil
         }
     }
 
@@ -931,6 +933,7 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
 
         case .speechStarted:
             isVoiceSpeechActive = true
+            partialTelemetryUtteranceID = telemetryUtteranceID
             resetPartialTranscriptState()
             lastSpeechStoppedMetricsSlot.clear()
             // Re-warm KV Cache (if idle > 240s before Turn 1) and pooled HTTP/2 socket silently while speaking.
@@ -944,27 +947,38 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
         case .speechStopped(let endpointLatencyMs, let metrics):
             isVoiceSpeechActive = false
             lastEndpointLatencySlot.store(endpointLatencyMs)
-            lastSpeechStoppedMetrics = metrics
+            lastSpeechStoppedMetrics = metrics.map { (uid: telemetryUtteranceID, metrics: $0) }
             lastSpeechStoppedMetricsSlot.store(metrics)
             emitEvent(.speechStopped, telemetryUtteranceID: telemetryUtteranceID)
 
-        case .intermediateHypothesis(let text, let itemID):
+        case .speechDiscarded:
+            // A queued commit can fail after the next utterance has started.
+            if telemetryUtteranceID == partialTelemetryUtteranceID {
+                resetPartialTranscriptState(clearSpeechActive: true)
+            }
+            if let telemetryUtteranceID, lastSpeechStoppedMetrics?.uid == telemetryUtteranceID {
+                lastSpeechStoppedMetrics = nil
+                lastSpeechStoppedMetricsSlot.clear()
+            }
+            emitEvent(.speechDiscarded, telemetryUtteranceID: telemetryUtteranceID)
+
+        case .intermediateHypothesis(let text, let itemID, let metrics):
             if let itemID, !itemID.isEmpty {
                 activePartialItemID = itemID
             }
             let combined = partialTranscriptBuffer.applyIntermediate(text)
             emitEvent(
-                .userTranscript(combined, isFinal: false, itemID: itemID ?? activePartialItemID),
+                .userTranscript(combined, isFinal: false, utteranceMetrics: metrics, itemID: itemID ?? activePartialItemID),
                 telemetryUtteranceID: telemetryUtteranceID
             )
 
-        case .delta(let text, let itemID):
+        case .delta(let text, let itemID, let metrics):
             if let itemID, !itemID.isEmpty {
                 activePartialItemID = itemID
             }
             let combined = partialTranscriptBuffer.applyDelta(text)
             emitEvent(
-                .userTranscript(combined, isFinal: false, itemID: itemID ?? activePartialItemID),
+                .userTranscript(combined, isFinal: false, utteranceMetrics: metrics, itemID: itemID ?? activePartialItemID),
                 telemetryUtteranceID: telemetryUtteranceID
             )
 
@@ -981,14 +995,13 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
             if shouldResetPartialBuffer(forFinishedItemID: itemID) {
                 resetPartialTranscriptState()
             }
-            let resolvedMetrics: SpeechUtteranceMetrics?
-            if let metrics {
-                resolvedMetrics = metrics
-            } else {
-                resolvedMetrics = lastSpeechStoppedMetrics
+            let matchingStop = lastSpeechStoppedMetrics?.uid == telemetryUtteranceID
+            let resolvedMetrics = metrics ?? (matchingStop ? lastSpeechStoppedMetrics?.metrics : nil)
+            // Without a UID, item-specific metrics may belong to an older completion.
+            if matchingStop && (telemetryUtteranceID != nil || metrics == nil) {
                 lastSpeechStoppedMetrics = nil
+                lastSpeechStoppedMetricsSlot.clear()
             }
-            lastSpeechStoppedMetricsSlot.clear()
             let resolvedUtteranceID = transcriptionClient.resolveUtteranceID(forCompletedItemID: itemID)
             emitEvent(
                 .userTranscript(
@@ -1004,8 +1017,10 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
             let finishedKey = (itemID?.isEmpty == false) ? itemID : utteranceID
             if shouldResetPartialBuffer(forFinishedItemID: finishedKey) {
                 resetPartialTranscriptState()
-                lastSpeechStoppedMetrics = nil
-                lastSpeechStoppedMetricsSlot.clear()
+                if telemetryUtteranceID == nil || lastSpeechStoppedMetrics?.uid == telemetryUtteranceID {
+                    lastSpeechStoppedMetrics = nil
+                    lastSpeechStoppedMetricsSlot.clear()
+                }
             }
             emitEvent(
                 .asrCommitTimedOut(
@@ -1020,8 +1035,10 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
             if shouldResetPartialBuffer(forFinishedItemID: itemID) {
                 resetPartialTranscriptState()
             }
-            lastSpeechStoppedMetrics = nil
-            lastSpeechStoppedMetricsSlot.clear()
+            if telemetryUtteranceID == nil || lastSpeechStoppedMetrics?.uid == telemetryUtteranceID {
+                lastSpeechStoppedMetrics = nil
+                lastSpeechStoppedMetricsSlot.clear()
+            }
             let detail: String
             if let code, !code.isEmpty {
                 detail = "[\(code)] \(message)"
@@ -1059,6 +1076,7 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
 
         case .speechStarted,
              .speechStopped,
+             .speechDiscarded,
              .asrCommitTimedOut,
              .stablePartialTranscript,
              .userTranscript,

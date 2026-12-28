@@ -87,6 +87,8 @@ public enum DesktopControlError: Error, Equatable, LocalizedError, Sendable {
     case secureInputActive
     case safetyBlocked(String)
     case userInputConflict(String)
+    case withheldBeforeDispatch
+    case partiallyDispatchedOutcomeUnknown(String)
     case executionFailed(String)
 
     public var errorDescription: String? {
@@ -256,6 +258,10 @@ public enum DesktopControlError: Error, Equatable, LocalizedError, Sendable {
             return "Blocked by safety policy: \(detail)"
         case .userInputConflict(let detail):
             return "User input conflict: \(detail)"
+        case .withheldBeforeDispatch:
+            return "Input withheld before dispatch while spoken correction is being resolved."
+        case .partiallyDispatchedOutcomeUnknown(let detail):
+            return "Input was interrupted mid-operation; partial outcome is unknown: \(detail)"
         case .executionFailed(let detail):
             return "Could not perform \(detail)"
         }

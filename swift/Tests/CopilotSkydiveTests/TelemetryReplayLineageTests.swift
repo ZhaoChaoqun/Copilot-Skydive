@@ -824,7 +824,7 @@ final class TelemetryReplayLineageTests: XCTestCase {
         clock.advance(ms: 120)
         await asrClient.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"item_A","transcript":"嗯好的"}"#)
 
-        // Now B stops and B's substantive Final arrives -> must launch Turn 2 with utterance_ids == ["u002"]!
+        // B steers the active text task; its continuation must have only B's speech identity.
         clock.advance(ms: 220)
         await asrClient.handleServerEventJSON(#"{"type":"input_audio_buffer.speech_stopped","item_id":"item_B"}"#)
         await asrClient.handleServerEventJSON(#"{"type":"input_audio_buffer.committed","item_id":"item_B"}"#)
@@ -875,8 +875,12 @@ final class TelemetryReplayLineageTests: XCTestCase {
         let ignored = try XCTUnwrap(records.first { ($0["name"] as? String) == "voice.barge_in_ignored" })
         XCTAssertEqual(ignored["utterance_id"] as? String, "u001", "Late Final for A must keep A's immutable u001 and never steal B's u002")
 
-        let turn2Start = try XCTUnwrap(records.first { ($0["name"] as? String) == "turn.start" && ($0["turn"] as? Int) == 2 })
-        XCTAssertEqual(turn2Start["utterance_ids"] as? [String], ["u002"], "A's late Final must never clear B's u002")
+        let steering = try XCTUnwrap(records.first {
+            ($0["event_type"] as? String) == "continuation.input" && ($0["trigger"] as? String) == "voice_steering"
+        })
+        XCTAssertEqual(steering["utterance_ids"] as? [String], ["u002"], "A's late Final must never clear B's u002")
+        XCTAssertEqual(steering["turn"] as? Int, 1)
+        XCTAssertEqual(records.filter { ($0["name"] as? String) == "turn.start" }.count, 1)
 
         let emptyEvt = try XCTUnwrap(records.first { ($0["name"] as? String) == "transcription.empty_completed" })
         XCTAssertEqual(emptyEvt["utterance_id"] as? String, "u090")

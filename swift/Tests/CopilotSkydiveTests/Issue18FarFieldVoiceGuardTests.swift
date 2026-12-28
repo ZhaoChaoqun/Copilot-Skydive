@@ -587,22 +587,31 @@ final class Issue18FarFieldVoiceGuardTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(ignoredEvents.last?["peak_rms"] as? Double), 0.02, accuracy: 0.001)
         XCTAssertEqual(ignoredEvents.last?["text_preview"] as? String, "a.com redirect 到 b.com 。")
 
-        // Intentional near-field barge-in commands MUST interrupt immediately:
-        session.dispatchEventForTesting(.userTranscript("停止", isFinal: true, utteranceMetrics: nearFieldUser))
-        let turn2Sent = await waitUntil { await transport.sentTurns.count == 2 }
-        XCTAssertTrue(turn2Sent, "Near-field '停止' must interrupt active turn immediately")
-
-        session.dispatchEventForTesting(.userTranscript("stop", isFinal: true, utteranceMetrics: nearFieldUser))
-        let turn3Sent = await waitUntil { await transport.sentTurns.count == 3 }
-        XCTAssertTrue(turn3Sent, "Near-field 'stop' must interrupt active turn immediately")
-
-        session.dispatchEventForTesting(.userTranscript("换一个方向", isFinal: true, utteranceMetrics: nearFieldUser))
+        // A brake ends the task locally (0 LLM turns), including soft urgent stops at 0.020 RMS.
+        let softControl = SpeechUtteranceMetrics(peakRMS: 0.020, meanRMS: 0.016, speechDurationMs: 160, frameCount: 4)
+        for (index, (stop, stopMetrics)) in [("停止", nearFieldUser), ("stop", softControl)].enumerated() {
+            if index > 0 {
+                session.submitTextPrompt("Next task")
+                let started = await waitUntil { await transport.sentTurns.count == 2 }
+                XCTAssertTrue(started)
+            }
+            let epoch = session.turnEpoch
+            session.dispatchEventForTesting(.userTranscript(stop, isFinal: true, utteranceMetrics: stopMetrics))
+            XCTAssertGreaterThan(session.turnEpoch, epoch)
+            let cancelled = await waitUntil { await transport.cancelResponseCount == index + 1 }
+            XCTAssertTrue(cancelled)
+            let sent = await transport.sentTurns.count
+            XCTAssertEqual(sent, index + 1)
+        }
+        session.submitTextPrompt("Active turn for soft control")
+        let turn3Ready = await waitUntil { await transport.sentTurns.count == 3 }
+        XCTAssertTrue(turn3Ready)
+        session.dispatchEventForTesting(.userTranscript("换一个方向", isFinal: true, utteranceMetrics: softControl))
         let turn4Sent = await waitUntil { await transport.sentTurns.count == 4 }
-        XCTAssertTrue(turn4Sent, "Near-field '换一个方向' must interrupt active turn immediately")
-
-        session.dispatchEventForTesting(.userTranscript("上", isFinal: true, utteranceMetrics: nearFieldUser))
+        XCTAssertTrue(turn4Sent, "Soft '换一个方向' must interrupt active turn immediately")
+        session.dispatchEventForTesting(.userTranscript("上", isFinal: true, utteranceMetrics: softControl))
         let turn5Sent = await waitUntil { await transport.sentTurns.count == 5 }
-        XCTAssertTrue(turn5Sent, "Near-field crisp single-syllable '上' must interrupt active turn immediately")
+        XCTAssertTrue(turn5Sent, "Soft single-syllable '上' must interrupt active turn immediately")
     }
 
     // MARK: - 4. Idle State (hasActiveTurn == false) Always Proceeds Normally
@@ -1181,22 +1190,16 @@ final class Issue18FarFieldVoiceGuardTests: XCTestCase {
         // Explicit cancel ("算了") discards buffered un-acted fragments completely without coalescing.
         clock.advance(by: 0.8)
         session.dispatchEventForTesting(.userTranscript("算了", isFinal: true, utteranceMetrics: nearField))
-        let sent4 = await waitUntil { await transport.sentTurns.count == 4 }
-        XCTAssertTrue(sent4)
-        let turn4 = await transport.sentTurns[3]
-        XCTAssertFalse(
-            turn4.contains("[Earlier unexecuted voice]"),
-            "Explicit cancel must discard un-acted fragments instead of coalescing; got:\n\(turn4)"
-        )
-        XCTAssertTrue(turn4.contains("User request:\n算了"))
+        let afterCancel = await transport.sentTurns.count
+        XCTAssertEqual(afterCancel, 3, "A local stop must not wake the model")
         XCTAssertTrue(session.unactedVoiceBuffer.isEmpty)
 
         // Next voice utterance after cancel does NOT coalesce the cancel utterance itself.
         clock.advance(by: 0.5)
         session.dispatchEventForTesting(.userTranscript("上", isFinal: true, utteranceMetrics: nearField))
-        let sent5 = await waitUntil { await transport.sentTurns.count == 5 }
+        let sent5 = await waitUntil { await transport.sentTurns.count == 4 }
         XCTAssertTrue(sent5)
-        let turn5 = await transport.sentTurns[4]
+        let turn5 = await transport.sentTurns[3]
         XCTAssertFalse(
             turn5.contains("[Earlier unexecuted voice]"),
             "Cancel utterance must not be captured into un-acted buffer; got:\n\(turn5)"
@@ -1210,16 +1213,26 @@ final class Issue18FarFieldVoiceGuardTests: XCTestCase {
 
         clock.advance(by: 0.5)
         session.dispatchEventForTesting(.userTranscript("左", isFinal: true, utteranceMetrics: nearField))
-        let sent6 = await waitUntil { await transport.sentTurns.count == 6 }
+        let sent6 = await waitUntil { await transport.sentTurns.count == 5 }
         XCTAssertTrue(sent6)
-        let turn6 = await transport.sentTurns[5]
+        let turn6 = await transport.sentTurns[4]
         XCTAssertFalse(
             turn6.contains("[Earlier unexecuted voice]"),
             "Turn that already executed an action must NOT coalesce into the interrupting turn; got:\n\(turn6)"
         )
-        XCTAssertTrue(turn6.contains("Interrupted prior turn executed: press up"))
+        XCTAssertTrue(turn6.contains("[EffectLedger]"))
+        XCTAssertTrue(turn6.contains("press up"))
+        // Complete the steered task before testing independent, unacted fragments.
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("stop\n"))
+        session.dispatchEventForTesting(.responseDone)
+        let finished = await waitUntil { session.state.phase == .idle }
+        XCTAssertTrue(finished)
 
         // Stale un-acted fragments (> 10.0s) expire instead of coalescing.
+        session.dispatchEventForTesting(.userTranscript("expire this request", isFinal: true, utteranceMetrics: nearField))
+        let pending = await waitUntil { await transport.sentTurns.count == 6 }
+        XCTAssertTrue(pending)
         clock.advance(by: 10.5)
         session.dispatchEventForTesting(.userTranscript("右", isFinal: true, utteranceMetrics: nearField))
         let sent7 = await waitUntil { await transport.sentTurns.count == 7 }
@@ -1301,24 +1314,16 @@ final class Issue18FarFieldVoiceGuardTests: XCTestCase {
         XCTAssertTrue(sent1)
 
         session.dispatchEventForTesting(.userTranscript("算了", isFinal: true, utteranceMetrics: nearField))
-        let sent2 = await waitUntil { await transport.sentTurns.count == 2 }
-        XCTAssertTrue(sent2)
-        XCTAssertTrue(
-            session.unconsolidatedTrajectories.isEmpty,
-            "Cancelled un-acted voice turn must NEVER leak into unconsolidatedTrajectories / memory.md"
-        )
-
-        // Complete the cancel turn cleanly.
-        session.dispatchEventForTesting(.responseCreated)
-        session.dispatchEventForTesting(.assistantTextDelta("stop\n"))
-        session.dispatchEventForTesting(.responseDone)
-        let cancelCompleted = await waitUntil { !session.isCommandRunnerActive && session.state.phase == .idle }
-        XCTAssertTrue(cancelCompleted)
+        let afterBrake = await transport.sentTurns.count
+        XCTAssertEqual(afterBrake, 1)
+        XCTAssertEqual(session.state.phase, .idle)
+        XCTAssertTrue(session.unconsolidatedTrajectories.isEmpty,
+                      "Cancelled un-acted voice turn must never enter memory")
 
         // 3. A voice turn that ran ONLY `sleep` (zero external actions, zero VFS patches) and gets
         //    interrupted by a new voice turn MUST still coalesce instead of being swallowed.
         session.dispatchEventForTesting(.userTranscript("慢一点", isFinal: true, utteranceMetrics: nearField))
-        let sent3 = await waitUntil { await transport.sentTurns.count == 3 }
+        let sent3 = await waitUntil { await transport.sentTurns.count == 2 }
         XCTAssertTrue(sent3)
 
         session.dispatchEventForTesting(.responseCreated)
@@ -1327,21 +1332,20 @@ final class Issue18FarFieldVoiceGuardTests: XCTestCase {
         XCTAssertTrue(sleepRan)
 
         session.dispatchEventForTesting(.userTranscript("上右", isFinal: true, utteranceMetrics: nearField))
-        let sent4 = await waitUntil { await transport.sentTurns.count == 4 }
+        let sent4 = await waitUntil { await transport.sentTurns.count == 3 }
         XCTAssertTrue(sent4)
-        let turn4 = await transport.sentTurns[3]
+        let turn4 = await transport.sentTurns[2]
         XCTAssertTrue(
             turn4.contains("[Earlier unexecuted voice]: 慢一点\n[Latest voice]: 上右"),
             "Sleep-only interrupted turn with zero external actions must still coalesce; got:\n\(turn4)"
         )
 
-        // And soft-voice `"forget it"` interrupts and clears buffer.
+        // Soft-voice `"forget it"` (0.020 RMS >= 0.015 base floor) MUST brake locally and clear buffer.
         session.dispatchEventForTesting(.userTranscript("forget it", isFinal: true, utteranceMetrics: softActiveUser))
-        let sent5 = await waitUntil { await transport.sentTurns.count == 5 }
-        XCTAssertTrue(sent5)
-        let turn5 = await transport.sentTurns[4]
-        XCTAssertFalse(turn5.contains("[Earlier unexecuted voice]"))
-        XCTAssertTrue(session.unactedVoiceBuffer.isEmpty)
+        XCTAssertTrue(session.unactedVoiceBuffer.isEmpty, "Soft-voice 'forget it' must brake immediately and clear unacted buffer")
+        XCTAssertEqual(session.state.phase, .idle)
+        let afterSoftBrake = await transport.sentTurns.count
+        XCTAssertEqual(afterSoftBrake, 3, "Local brake must not send a model request")
     }
 
     private final class DeferredTestClock: @unchecked Sendable {

@@ -126,6 +126,8 @@ public enum RealtimeEvent: Sendable {
     case disconnected(reason: String)
     case speechStarted
     case speechStopped
+    /// Terminal for the contextual utterance ID only; no final transcript will follow.
+    case speechDiscarded
     case asrCommitTimedOut(utteranceID: String?, itemID: String?, connectionGeneration: UInt64)
     case stablePartialTranscript(String, utteranceMetrics: SpeechUtteranceMetrics? = nil, itemID: String? = nil)
     case userTranscript(String, isFinal: Bool, utteranceMetrics: SpeechUtteranceMetrics? = nil, itemID: String? = nil)

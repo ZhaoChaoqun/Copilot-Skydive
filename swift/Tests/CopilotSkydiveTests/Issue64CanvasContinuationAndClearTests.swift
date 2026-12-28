@@ -1394,6 +1394,10 @@ final class Issue64CanvasContinuationAndClearTests: XCTestCase {
         session.interrupt(playCue: false)
         XCTAssertNil(session.inkLayer.activeTool, "Interrupt must clear dangling unclosed ink activeTool state")
 
+        // Start a new turn: an interrupted generation no longer has an execution permit.
+        session.submitTextPrompt("Fresh reply")
+        let started = await waitUntil { await transport.sentMessages.count == 1 }
+        XCTAssertTrue(started)
         // Turn 2 emits only a terminal `ink text1` (no `stop`) -> must finish cleanly in 1 turn (0 continuations).
         session.dispatchEventForTesting(.responseCreated)
         session.dispatchEventForTesting(.assistantTextDelta("ink text1 cyan 20 400,200:Fresh reply\n"))
@@ -1405,6 +1409,6 @@ final class Issue64CanvasContinuationAndClearTests: XCTestCase {
         XCTAssertTrue(rendered)
         try await Task.sleep(nanoseconds: 80_000_000)
         let sentCount = await transport.sentMessages.count
-        XCTAssertEqual(sentCount, 0, "Interrupted prior turn's unclosed ink pen must not force continuation on next turn")
+        XCTAssertEqual(sentCount, 1, "Interrupted prior turn's unclosed ink pen must not force continuation on next turn")
     }
 }
