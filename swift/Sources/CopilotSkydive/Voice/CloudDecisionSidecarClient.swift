@@ -198,6 +198,13 @@ public struct SpeechChainTracker: Sendable, Equatable {
         activeChain = chain
     }
 
+    /// Releases a tentative `CLAIMED_BY_LOCAL_PREP` claim when `LocalAppPrepExecutor` returned `.blocked` or `.failed`.
+    public mutating func releaseLocalPrepClaim(chainID: String, bundleID: String) {
+        guard var chain = activeChain, chain.chainID == chainID else { return }
+        chain.claimedLocalPrepBundleIDs.remove(bundleID.lowercased())
+        activeChain = chain
+    }
+
     /// Records that the single allowed early planner turn has been dispatched for `chainID`.
     public mutating func markEarlyPlannerDispatched(chainID: String, partialText: String) {
         guard var chain = activeChain, chain.chainID == chainID else { return }
@@ -309,11 +316,12 @@ public enum EarlyTurnFinalClassification: Equatable, Sendable {
             return .identical
         }
 
-        // 5. Strict case-preserving additive tail-append check (also handles CJK clause separator
-        // insertion such as `"打开 Safari 搜天气然后"` -> `"打开 Safari 搜天气，然后发给我"` while
-        // never allowing case/target/punctuation rewrites like `"ABC"` -> `"abc"` or `"1.5"` -> `"1,5"`).
+        // 5. Strict case-preserving, token-boundary-aligned additive tail-append check
+        // (rejects mid-word/mid-number extensions such as `"Search Ann"` -> `"Search Anna"` or
+        // `"Type 1"` -> `"Type 10"`, while allowing CJK clause separator insertion such as
+        // `"打开 Safari 搜天气然后"` -> `"打开 Safari 搜天气，然后发给我"`).
         if !trimmedPartial.isEmpty
-            && trimmedFinal.hasPrefix(trimmedPartial)
+            && CloudDecisionSidecarClient.hasBoundaryAlignedPrefix(trimmedFinal, prefix: trimmedPartial)
             && trimmedFinal.count > trimmedPartial.count {
             let tail = String(trimmedFinal.dropFirst(trimmedPartial.count))
             return JevClauseDispatcher.containsNegationOrCancel(tail)
@@ -329,7 +337,7 @@ public enum EarlyTurnFinalClassification: Equatable, Sendable {
         let compactPartial = stripSeparators(trimmedPartial)
         let compactFinal = stripSeparators(trimmedFinal)
         if !compactPartial.isEmpty
-            && compactFinal.hasPrefix(compactPartial)
+            && CloudDecisionSidecarClient.hasBoundaryAlignedPrefix(compactFinal, prefix: compactPartial)
             && compactFinal.count > compactPartial.count {
             let tail = String(compactFinal.dropFirst(compactPartial.count))
             return JevClauseDispatcher.containsNegationOrCancel(tail)
@@ -538,8 +546,10 @@ public actor CloudDecisionSidecarClient {
     private var lastWarmOrUsedAt: TimeInterval = -.infinity
     private var physicalInFlight: Bool = false
     private var physicalFlightToken: UUID?
+    private var globalResetGeneration: UInt64 = 0
     private var pendingSnapshot: CloudDecisionSnapshot?
     private var pendingFollowUpHandler: (@Sendable (CloudDecisionResult) -> Void)?
+    private var pendingCadenceRetryTask: Task<Void, Never>?
     private var lastRequestStartedAtByChain: [String: TimeInterval] = [:]
     private var lastScoredTextByChain: [String: String] = [:]
     private var latestSubmittedTextByChain: [String: String] = [:]
@@ -547,6 +557,9 @@ public actor CloudDecisionSidecarClient {
     private var dispatchedChains: Set<String> = []
     private var endedChains: Set<String> = []
     private var trackedChainOrder: [String] = []
+
+    internal var isPhysicalInFlightForTesting: Bool { physicalInFlight }
+    internal var globalResetGenerationForTesting: UInt64 { globalResetGeneration }
 
     public init(
         config: EnvConfig,
@@ -724,6 +737,8 @@ public actor CloudDecisionSidecarClient {
         trackChainOrder(speechChainID)
         if pendingSnapshot?.speechChainID == speechChainID {
             pendingSnapshot = nil
+            pendingCadenceRetryTask?.cancel()
+            pendingCadenceRetryTask = nil
         }
     }
 
@@ -748,12 +763,18 @@ public actor CloudDecisionSidecarClient {
         trackChainOrder(speechChainID)
         if pendingSnapshot?.speechChainID == speechChainID {
             pendingSnapshot = nil
+            pendingCadenceRetryTask?.cancel()
+            pendingCadenceRetryTask = nil
         }
     }
 
     public func reset() {
-        physicalInFlight = false
-        physicalFlightToken = nil
+        // Never clear `physicalInFlight` or reset generations to 0 while a shielded HTTP task may
+        // still be draining; bump the monotonic `globalResetGeneration` and let the physical
+        // task's completion clear `physicalInFlight`.
+        globalResetGeneration &+= 1
+        pendingCadenceRetryTask?.cancel()
+        pendingCadenceRetryTask = nil
         pendingSnapshot = nil
         pendingFollowUpHandler = nil
         lastRequestStartedAtByChain.removeAll()
@@ -765,18 +786,36 @@ public actor CloudDecisionSidecarClient {
         trackedChainOrder.removeAll()
     }
 
-    /// Returns `true` when `evaluatedText` is still a consistent prefix of `currentText`
-    /// (exact match or pure additive extension; `false` when earlier words or casing were revised,
-    /// e.g. `"Search Alice"` -> `"Search Bob"` or `"Type ABC"` -> `"Type abc"`).
+    /// Returns `true` when `full` equals `prefix` or extends `prefix` at a clean token/clause boundary
+    /// (rejects ASCII alphanumeric continuation such as `"Search Ann"` -> `"Search Anna"` or `"Type 1"` -> `"Type 10"`).
+    public static func hasBoundaryAlignedPrefix(_ full: String, prefix: String) -> Bool {
+        guard !prefix.isEmpty, full.hasPrefix(prefix) else { return false }
+        guard full.count > prefix.count else { return true }
+        let afterStart = full.index(full.startIndex, offsetBy: prefix.count)
+        guard let lastPrefixScalar = prefix.unicodeScalars.last,
+              let nextScalar = full[afterStart...].unicodeScalars.first else {
+            return true
+        }
+        let isASCIIAlnum: (Unicode.Scalar) -> Bool = { s in
+            (s.value >= 0x30 && s.value <= 0x39)
+                || (s.value >= 0x41 && s.value <= 0x5A)
+                || (s.value >= 0x61 && s.value <= 0x7A)
+        }
+        return !(isASCIIAlnum(lastPrefixScalar) && isASCIIAlnum(nextScalar))
+    }
+
+    /// Returns `true` when `evaluatedText` is still a token-boundary-aligned prefix of `currentText`
+    /// (exact match or pure additive extension; `false` when earlier words, numbers, or casing were revised,
+    /// e.g. `"Search Alice"` -> `"Search Bob"`, `"Search Ann"` -> `"Search Anna"`, or `"Type 1"` -> `"Type 10"`).
     public static func isConsistentPrefix(evaluatedText: String, currentText: String) -> Bool {
         let eval = evaluatedText.trimmingCharacters(in: .whitespacesAndNewlines)
         let cur = currentText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !eval.isEmpty, !cur.isEmpty else { return false }
-        if cur == eval || cur.hasPrefix(eval) { return true }
+        if hasBoundaryAlignedPrefix(cur, prefix: eval) { return true }
         let trailingPunct = CharacterSet(charactersIn: "。.,，!！?？;；:：、…")
         let evalTrimmed = eval.trimmingCharacters(in: trailingPunct)
         guard !evalTrimmed.isEmpty else { return false }
-        return cur.hasPrefix(evalTrimmed)
+        return hasBoundaryAlignedPrefix(cur, prefix: evalTrimmed)
     }
 
     // MARK: - 5-Gate ~2.5 Hz Evaluation & Single-Flight Dedup
@@ -836,24 +875,87 @@ public actor CloudDecisionSidecarClient {
 
     private func drainPendingSnapshots(onFollowUpResult: (@Sendable (CloudDecisionResult) -> Void)?) async {
         while !physicalInFlight, let next = pendingSnapshot {
-            pendingSnapshot = nil
             guard !dispatchedChains.contains(next.speechChainID),
                   !endedChains.contains(next.speechChainID) else {
+                pendingSnapshot = nil
                 continue
             }
             let now = monotonicNowProvider()
             let nextElapsed = max(0.0, (next.timestampMonotonic - next.chainStartedAtMonotonic) * 1000.0)
-            guard nextElapsed + 1e-6 >= minElapsedMs,
-                  let nextDeltaChars = checkCadenceAndDeltaGates(for: next, now: now) else {
+            guard nextElapsed + 1e-6 >= minElapsedMs else {
+                pendingSnapshot = nil
                 continue
             }
+            let delta = Self.hasMeaningfulDelta(
+                previous: lastScoredTextByChain[next.speechChainID],
+                current: next.combinedText
+            )
+            guard delta.meaningful else {
+                pendingSnapshot = nil
+                continue
+            }
+            // If the prior request finished in < cadenceMs (e.g. 100ms), preserve `pendingSnapshot`
+            // and retry automatically after the remaining cadence window instead of dropping it!
+            if let lastStart = lastRequestStartedAtByChain[next.speechChainID] {
+                let sinceLastMs = max(0.0, (now - lastStart) * 1000.0)
+                if sinceLastMs + 1e-6 < cadenceMs {
+                    let remainingMs = max(1.0, cadenceMs - sinceLastMs)
+                    schedulePendingCadenceRetry(
+                        chainID: next.speechChainID,
+                        delayMs: remainingMs,
+                        onFollowUpResult: onFollowUpResult
+                    )
+                    return
+                }
+            }
+            pendingSnapshot = nil
+            pendingCadenceRetryTask?.cancel()
+            pendingCadenceRetryTask = nil
             let followUp = await executeSingleFlightTick(
                 snapshot: next,
                 elapsedMs: nextElapsed,
-                deltaChars: nextDeltaChars
+                deltaChars: delta.deltaChars
             )
             onFollowUpResult?(followUp)
         }
+    }
+
+    private func schedulePendingCadenceRetry(
+        chainID: String,
+        delayMs: Double,
+        onFollowUpResult: (@Sendable (CloudDecisionResult) -> Void)?
+    ) {
+        pendingCadenceRetryTask?.cancel()
+        let expectedGlobalGen = globalResetGeneration
+        let expectedChainGen = chainGenerationByChain[chainID] ?? 0
+        let delayNs = UInt64(max(1.0, delayMs) * 1_000_000.0)
+        pendingCadenceRetryTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: delayNs)
+            guard !Task.isCancelled, let self else { return }
+            await self.runScheduledPendingCadenceRetry(
+                chainID: chainID,
+                expectedGlobalGen: expectedGlobalGen,
+                expectedChainGen: expectedChainGen,
+                onFollowUpResult: onFollowUpResult
+            )
+        }
+    }
+
+    private func runScheduledPendingCadenceRetry(
+        chainID: String,
+        expectedGlobalGen: UInt64,
+        expectedChainGen: UInt64,
+        onFollowUpResult: (@Sendable (CloudDecisionResult) -> Void)?
+    ) async {
+        pendingCadenceRetryTask = nil
+        guard globalResetGeneration == expectedGlobalGen,
+              (chainGenerationByChain[chainID] ?? 0) == expectedChainGen,
+              !endedChains.contains(chainID),
+              !dispatchedChains.contains(chainID),
+              !physicalInFlight else {
+            return
+        }
+        await drainPendingSnapshots(onFollowUpResult: onFollowUpResult ?? pendingFollowUpHandler)
     }
 
     private func onShieldedPhysicalFlightFinished(token: UUID) async {
@@ -888,13 +990,12 @@ public actor CloudDecisionSidecarClient {
     ) async -> CloudDecisionResult {
         let chainID = snapshot.speechChainID
         let flightToken = UUID()
+        let requestGlobalGen = globalResetGeneration
         let requestChainGen = chainGenerationByChain[chainID] ?? 0
         let startedAt = monotonicNowProvider()
 
         physicalInFlight = true
         physicalFlightToken = flightToken
-        lastRequestStartedAtByChain[chainID] = startedAt
-        lastScoredTextByChain[chainID] = snapshot.combinedText
         trackChainOrder(chainID)
 
         func releasePhysicalSlot() {
@@ -942,6 +1043,14 @@ public actor CloudDecisionSidecarClient {
             return abstain("auth_failed")
         }
 
+        // Re-check generation after async auth before dispatching the real HTTP POST.
+        guard globalResetGeneration == requestGlobalGen,
+              !endedChains.contains(chainID),
+              (chainGenerationByChain[chainID] ?? 0) == requestChainGen else {
+            releasePhysicalSlot()
+            return abstain("chain_cancelled")
+        }
+
         let bodyData: Data
         do {
             bodyData = try Self.encodePayload(
@@ -961,6 +1070,11 @@ public actor CloudDecisionSidecarClient {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         for (k, v) in headers { request.setValue(v, forHTTPHeaderField: k) }
         request.httpBody = bodyData
+
+        // Record actual POST dispatch timestamp AFTER async auth completes so two real POSTs
+        // can never fire < cadenceMs apart when auth takes time.
+        lastRequestStartedAtByChain[chainID] = monotonicNowProvider()
+        lastScoredTextByChain[chainID] = snapshot.combinedText
 
         let httpOutcome = await sendPostWithLogicalTimeout(
             request: request,
@@ -987,8 +1101,9 @@ public actor CloudDecisionSidecarClient {
                 return abstain("http_\(statusCode)", latencyMs: latencyMs, metrics: metrics)
             }
             lastWarmOrUsedAt = monotonicNowProvider()
-            // Check chain cancellation/brake BEFORE accepting the verdict.
-            guard !endedChains.contains(chainID),
+            // Check reset & chain cancellation/brake BEFORE accepting the verdict.
+            guard globalResetGeneration == requestGlobalGen,
+                  !endedChains.contains(chainID),
                   (chainGenerationByChain[chainID] ?? 0) == requestChainGen else {
                 return abstain("chain_cancelled", latencyMs: latencyMs, metrics: metrics)
             }

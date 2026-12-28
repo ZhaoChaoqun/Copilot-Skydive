@@ -2596,6 +2596,9 @@ public final class DesktopSession {
                     return
                 }
                 self.isVoiceLiveActive = true
+                if !self.hasActiveTurn && self.executionPermit.isRevoked {
+                    self.executionPermit = ExecutionPermit()
+                }
                 if self.config.cloudDecisionMode != .off {
                     let sidecar = self.cloudDecisionSidecar
                     Task { await sidecar.warmUp() }
@@ -4972,7 +4975,13 @@ public final class DesktopSession {
     }
 
     private func buildPrepSafetyContext(expectedEpoch: UInt64? = nil) -> PrepSafetyContext {
-        PrepSafetyContext(
+        let activeTurn = hasActiveTurn || isPromotingSpeculative
+        // While idle, a stale `.revoked` permit from an earlier interrupted turn must never block
+        // a brand-new idle utterance; only active blockers (.physicalYield / .pendingApproval) apply.
+        let permitBlocksInteractive: Bool = activeTurn
+            ? executionPermit.blocksAllInteractiveDispatches
+            : (executionPermit.hasBlocker(.physicalYield) || executionPermit.hasBlocker(.pendingApproval))
+        return PrepSafetyContext(
             isMuted: state.isMuted,
             isTextComposing: state.isTextComposing || (state.isComposerHoldingKeyboardFocus?() ?? false),
             hasPendingConfirmReview: confirmHUDController.isVisible
@@ -4980,8 +4989,8 @@ public final class DesktopSession {
                 || executionPermit.hasBlocker(.pendingApproval),
             isPhysicalTakeoverActive: physicalMonitor.isInterrupted()
                 || executionPermit.hasBlocker(.physicalYield),
-            executionPermitBlocksInteractive: executionPermit.blocksAllInteractiveDispatches,
-            isActiveTurn: hasActiveTurn || isPromotingSpeculative,
+            executionPermitBlocksInteractive: permitBlocksInteractive,
+            isActiveTurn: activeTurn,
             isVoiceSessionActive: state.isVoiceActive || isVoiceLiveActive,
             isStaleTurnEpoch: expectedEpoch.map { $0 != turnEpoch } ?? false
         )
@@ -5403,7 +5412,6 @@ public final class DesktopSession {
             }
             speechChainTracker.markLocalPrepClaimed(chainID: chainID, bundleID: appTarget.bundleID)
             let sidecar = cloudDecisionSidecar
-            Task { await sidecar.markChainClosed(chainID) }
             let executor = localAppPrepExecutor
             let prepToken = UUID()
             jevPrepTasksByUtterance[chainID]?.task.cancel()
@@ -5447,6 +5455,7 @@ public final class DesktopSession {
                 guard !Task.isCancelled else { return }
                 switch outcome {
                 case .executed(let record):
+                    Task { await sidecar.markChainClosed(chainID) }
                     if session.turnEpoch == expectedEpoch && !session.hasActiveTurn && !session.state.isMuted {
                         // Invalidate pre-prep onset frame so Final captures fresh screenshot with the opened app.
                         session.invalidateSpeechOnsetForFreshFallback()
@@ -5468,6 +5477,7 @@ public final class DesktopSession {
                     session.telemetry.logEvent("voice.jev_prep_executed", fields: fields)
 
                 case .skippedAlreadyFrontmost(let record):
+                    Task { await sidecar.markChainClosed(chainID) }
                     // Target app is already frontmost: preserve `prewarmedFrame` untouched!
                     var fields: [String: Any] = [
                         "utterance_id": utteranceID,
@@ -5486,6 +5496,9 @@ public final class DesktopSession {
                     session.telemetry.logEvent("voice.jev_prep_executed", fields: fields)
 
                 case .blocked(let reason):
+                    // Never burn the utterance's prep slot or poison Layer-1 if prep was blocked.
+                    session.jevDispatcher.releaseDispatchedPrep(utteranceID: chainID, bundleID: appTarget.bundleID)
+                    session.speechChainTracker.releaseLocalPrepClaim(chainID: chainID, bundleID: appTarget.bundleID)
                     session.telemetry.logEvent("voice.jev_prep_blocked", fields: [
                         "utterance_id": utteranceID,
                         "chain_id": chainID,
@@ -5495,6 +5508,8 @@ public final class DesktopSession {
                     ])
 
                 case .failed(let reason):
+                    session.jevDispatcher.releaseDispatchedPrep(utteranceID: chainID, bundleID: appTarget.bundleID)
+                    session.speechChainTracker.releaseLocalPrepClaim(chainID: chainID, bundleID: appTarget.bundleID)
                     session.telemetry.logEvent("voice.jev_prep_failed", fields: [
                         "utterance_id": utteranceID,
                         "chain_id": chainID,
@@ -7050,6 +7065,9 @@ public final class DesktopSession {
                 at: startNow,
                 hasUnactedPrior: hasUnactedPriorForChain
             )
+            if executionPermit.isRevoked {
+                executionPermit = ExecutionPermit()
+            }
             if !inheritedChain {
                 activeEarlyPlannerTurn = nil
                 pendingEarlyPartialHeaderNotice = nil

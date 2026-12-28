@@ -1128,43 +1128,109 @@ final class CloudDecisionSidecarTests: XCTestCase {
 
     @MainActor
     func testP1_1RevisedPartialSearchAliceToBobDiscardsStaleVerdictAndEvaluatesBob() async throws {
+        // Round-2 #1: Word/token-boundary prefix checks must reject mid-word & mid-number extensions.
+        XCTAssertFalse(CloudDecisionSidecarClient.isConsistentPrefix(evaluatedText: "Search Ann", currentText: "Search Anna"))
+        XCTAssertFalse(CloudDecisionSidecarClient.isConsistentPrefix(evaluatedText: "Type 1", currentText: "Type 10"))
+        XCTAssertTrue(CloudDecisionSidecarClient.isConsistentPrefix(evaluatedText: "Search Ann", currentText: "Search Ann and reply"))
+        XCTAssertTrue(CloudDecisionSidecarClient.isConsistentPrefix(evaluatedText: "Type 1", currentText: "Type 1, then save"))
+        if case .contradictionOrCancel = EarlyTurnFinalClassification.classify(dispatchedPartial: "Search Ann", fullFinal: "Search Anna") {
+            // Expected
+        } else {
+            XCTFail("'Search Ann' -> 'Search Anna' must not classify as additive")
+        }
+        if case .contradictionOrCancel = EarlyTurnFinalClassification.classify(dispatchedPartial: "Type 1", fullFinal: "Type 10") {
+            // Expected
+        } else {
+            XCTFail("'Type 1' -> 'Type 10' must not classify as additive")
+        }
+
+        // Round-2 #2: Even when Alice completes in 100ms (<400ms cadence) while Bob is pending,
+        // Bob is NOT dropped — the sidecar schedules a delayed retry for the remaining cadence window and dispatches Bob!
         MockDecisionHTTPProtocol.reset { req in
             let raw = String(decoding: req.bodyData, as: UTF8.self)
             if raw.contains("Search Alice") {
-                // Slow positive response for Alice so Bob arrives while Alice is still in flight.
-                return .json(statusCode: 200, body: Self.verifiedCanStartResponseJSON, delayMs: 120)
+                return .json(statusCode: 200, body: Self.verifiedCanStartResponseJSON, delayMs: 100)
             }
             return .json(statusCode: 200, body: Self.verifiedCanStartResponseJSON, delayMs: 10)
         }
-        let clock = DecisionFakeClock(start: 700.0)
+        let liveClockOffset: TimeInterval = 0
         let responsesRecorder = DecisionResponsesRecorder()
-        let (session, state, cleanup) = try makeSessionFixture(
-            envExtra: ["SKYDIVE_JEV_PREP_ENABLED": "0"],
-            clock: clock,
-            responsesRecorder: responsesRecorder
-        )
+        let realNow: @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime + liveClockOffset }
+        _ = NSApplication.shared
+        let (state, cleanup) = try makeIsolatedState()
         defer { cleanup() }
+        let cfg = EnvConfig(values: [
+            "AZURE_OPENAI_ENDPOINT": "https://chaoqun-skydive-jpe.openai.azure.com/",
+            "AZURE_OPENAI_API_KEY": "test-responses-key",
+            "SKYDIVE_SPECULATIVE_PARTIAL_ASR": "0",
+            "SKYDIVE_KV_WARMUP": "0",
+            "SKYDIVE_TELEMETRY": "0",
+            "SKYDIVE_JEV_MODE": "active",
+            "SKYDIVE_JEV_PREP_ENABLED": "0",
+            "SKYDIVE_CLOUD_DECISION_MODE": "active",
+            "SKYDIVE_DECISION_DEPLOYMENT": "ms-decision-1-1",
+            "SKYDIVE_DECISION_CADENCE_MS": "220",
+            "SKYDIVE_DECISION_API_KEY": "test-decision-key",
+        ])
+        let frame = try makeSolidFrame()
+        let responsesClient = ResponsesClient(
+            config: cfg,
+            model: "gpt-6.1-terra",
+            sessionID: "decision-p1-1-r2",
+            telemetry: TelemetryLogger(enabledOverride: false),
+            headersProviderOverride: { ["api-key": "test-responses-key"] },
+            streamExecutorOverride: { req in
+                let handle = DecisionControlledSSEHandle()
+                var capturedCont: AsyncThrowingStream<Data, Error>.Continuation!
+                let stream = AsyncThrowingStream<Data, Error> { cont in capturedCont = cont }
+                capturedCont.onTermination = { _ in Task { await handle.markTerminated() } }
+                await handle.attach(capturedCont)
+                await responsesRecorder.record(request: req, handle: handle)
+                return ResponsesHTTPStreamResponse(statusCode: 200, chunks: stream)
+            }
+        )
+        let sidecar = CloudDecisionSidecarClient(
+            config: cfg,
+            protocolClasses: [MockDecisionHTTPProtocol.self],
+            monotonicNowProvider: realNow
+        )
+        let session = DesktopSession(
+            state: state,
+            config: cfg,
+            realtime: responsesClient,
+            telemetry: TelemetryLogger(enabledOverride: false),
+            environment: DesktopEnvironment(
+                captureFrame: { _ in frame },
+                frontmostAppProvider: { AppIdentity(name: "Finder", bundleID: "com.apple.finder", pid: 801) },
+                postActionSleep: { _ in }
+            ),
+            jevDispatcher: JevClauseDispatcher(catalog: Self.makeInstalledCatalog()),
+            cloudDecisionSidecar: sidecar
+        )
+        let syntheticStartOffset = realNow() - 1.35
+        var usePastStart = true
+        session.monotonicNowProvider = { usePastStart ? syntheticStartOffset : realNow() }
         await session.wireRealtimeEventsForTesting()
         state.isVoiceActive = true
         state.phase = .listening
 
         session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_p1_rev")
-        clock.advance(ms: 1300)
+        usePastStart = false
         session.dispatchEventForTesting(.userTranscript("Search Alice", isFinal: false), telemetryUtteranceID: "u_p1_rev")
 
-        // Wait until Alice request is physically in flight, then revise partial to "Search Bob" after >=400ms wall-clock cadence.
+        // Wait until Alice is in flight, then revise to Bob ONLY ~30ms later (Alice finishes at 100ms < 220ms cadence!).
         let aliceSent = await waitUntil { MockDecisionHTTPProtocol.postRequests.count == 1 }
         XCTAssertTrue(aliceSent)
-        clock.advance(ms: 450)
+        try? await Task.sleep(nanoseconds: 30_000_000)
         session.dispatchEventForTesting(.userTranscript("Search Bob", isFinal: false), telemetryUtteranceID: "u_p1_rev")
 
-        // Stale Alice positive verdict MUST be discarded and Bob MUST be evaluated and dispatched!
-        let dispatched = await waitUntil { await responsesRecorder.requestCount() == 1 }
-        XCTAssertTrue(dispatched, "Revised partial 'Search Bob' must be evaluated and dispatched")
+        // Alice completes at ~100ms (< 220ms cadence), discards stale verdict, preserves Bob, and retries after remaining ~120ms!
+        let dispatched = await waitUntil(timeoutSeconds: 1.5) { await responsesRecorder.requestCount() == 1 }
+        XCTAssertTrue(dispatched, "Revised partial 'Search Bob' must NOT be dropped when Alice finishes before cadence window")
         let reqText = try await responsesRecorder.userMessageText(at: 0)
         XCTAssertTrue(reqText.contains("Search Bob"), "Early turn must dispatch revised 'Search Bob', got: \(reqText)")
         XCTAssertFalse(reqText.contains("Search Alice"), "Stale 'Search Alice' verdict must NEVER be dispatched")
-        XCTAssertEqual(MockDecisionHTTPProtocol.postRequests.count, 2, "Both Alice (discarded) and Bob (dispatched) should be scored")
+        XCTAssertEqual(MockDecisionHTTPProtocol.postRequests.count, 2, "Both Alice (discarded) and Bob (retried after cadence) should be scored")
     }
 
     @MainActor
@@ -1540,5 +1606,137 @@ final class CloudDecisionSidecarTests: XCTestCase {
         ))
         XCTAssertEqual(allowedByWallClock?.outcome, .hold, "Queued snapshot with older timestamp must fire once actual wall-clock cadence >= 400ms")
         XCTAssertEqual(MockDecisionHTTPProtocol.postRequests.count, 2)
+
+        // Part C (Round-2 #3): `reset()` while a shielded HTTP request is draining MUST preserve
+        // `physicalInFlight == true`, monotonically increment `globalResetGeneration`, and reject old-generation verdicts!
+        MockDecisionHTTPProtocol.reset { _ in
+            .json(statusCode: 200, body: Self.verifiedCanStartResponseJSON, delayMs: 220)
+        }
+        let clockC = DecisionFakeClock(start: 3000.0)
+        let clientC = CloudDecisionSidecarClient(
+            config: EnvConfig(values: [
+                "SKYDIVE_DECISION_ENDPOINT": "https://chaoqun-skydive-jpe.services.ai.azure.com",
+                "SKYDIVE_CLOUD_DECISION_MODE": "active",
+                "SKYDIVE_DECISION_TIMEOUT_MS": "50",
+                "SKYDIVE_DECISION_API_KEY": "test-key",
+            ]),
+            protocolClasses: [MockDecisionHTTPProtocol.self],
+            monotonicNowProvider: { clockC.now }
+        )
+        let startC = clockC.now
+        clockC.advance(ms: 1300)
+        let genBefore = await clientC.globalResetGenerationForTesting
+        let timedOutBeforeReset = await clientC.evaluate(snapshot: .init(
+            speechChainID: "c_reset_guard",
+            combinedText: "查一下明天的日程然后安排会议",
+            chainStartedAtMonotonic: startC,
+            timestampMonotonic: clockC.now,
+            frontmostApp: "Finder"
+        ))
+        XCTAssertEqual(timedOutBeforeReset?.outcome, .abstain)
+        XCTAssertEqual(timedOutBeforeReset?.abstainReason, "timeout")
+        let inFlightBeforeReset = await clientC.isPhysicalInFlightForTesting
+        XCTAssertTrue(inFlightBeforeReset)
+
+        // Call reset() while the 220ms shielded HTTP task is STILL physically draining!
+        await clientC.reset()
+        let genAfter = await clientC.globalResetGenerationForTesting
+        let inFlightAfterReset = await clientC.isPhysicalInFlightForTesting
+        XCTAssertEqual(genAfter, genBefore + 1, "reset() must monotonically increment globalResetGeneration")
+        XCTAssertTrue(inFlightAfterReset, "reset() must NOT clear physicalInFlight while shielded request is still draining")
+
+        // A post-reset evaluation while the old request is draining must NOT overlap (peakConcurrency == 1)!
+        let postResetQueued = await clientC.evaluate(snapshot: .init(
+            speechChainID: "c_post_reset",
+            combinedText: "打开设置查看网络状态",
+            chainStartedAtMonotonic: startC,
+            timestampMonotonic: clockC.now,
+            frontmostApp: "Finder"
+        ))
+        XCTAssertNil(postResetQueued)
+        XCTAssertEqual(MockDecisionHTTPProtocol.peakConcurrency, 1)
+
+        // Wait for old shielded task to drain -> clears physicalInFlight cleanly without overlapping!
+        let clearedAfterDrain = await waitUntil(timeoutSeconds: 1.5) {
+            let inFlight = await clientC.isPhysicalInFlightForTesting
+            return MockDecisionHTTPProtocol.postRequests.count == 2 && !inFlight
+        }
+        XCTAssertTrue(clearedAfterDrain)
+        XCTAssertEqual(MockDecisionHTTPProtocol.peakConcurrency, 1)
+    }
+
+    @MainActor
+    func testStaleRevokedPermitFromInterruptedTurnDoesNotBlockNextIdleLayer0OrLayer1PreDispatch() async throws {
+        // Reproduces live recording `copilot-auto-6a170e41-20261228-214316` (`u014`):
+        // After an earlier turn ends interrupted (`executionPermit.revoke()`), starting a brand-new idle
+        // utterance must cleanly allow BOTH Layer-0 `LocalAppPrepExecutor` AND Layer-1 `CloudDecisionSidecarClient`
+        // without `execution_permit_blocked`, and a blocked prep must never burn its dispatch slot!
+        MockDecisionHTTPProtocol.reset { _ in
+            .json(statusCode: 200, body: Self.verifiedCanStartResponseJSON)
+        }
+        let clock = DecisionFakeClock(start: 4000.0)
+        let launches = DecisionAppLaunchRecorder()
+        let responsesRecorder = DecisionResponsesRecorder()
+        let (session, state, cleanup) = try makeSessionFixture(
+            envExtra: ["SKYDIVE_JEV_PREP_ENABLED": "1"],
+            clock: clock,
+            launchRecorder: launches,
+            responsesRecorder: responsesRecorder
+        )
+        defer { cleanup() }
+        await session.wireRealtimeEventsForTesting()
+        state.isVoiceActive = true
+        state.phase = .listening
+
+        // 1. Simulate a prior turn interrupted (`executionPermit.revoke()` leaving a dead `.revoked` permit).
+        session.submitTextPrompt("previous turn")
+        let priorSent = await waitUntil { await responsesRecorder.requestCount() == 1 }
+        XCTAssertTrue(priorSent)
+        session.interrupt(playCue: false)
+        XCTAssertTrue(session.executionPermit.isRevoked, "Interrupt revokes the interrupted turn's permit")
+
+        // 2. Brand-new idle utterance `u014` matches Layer-0 Teams prep across 2 frames / >=250ms:
+        // MUST execute cleanly (NOT blocked by `execution_permit_blocked`)!
+        clock.advance(ms: 1000)
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u014")
+        XCTAssertFalse(session.executionPermit.isRevoked, "New idle speechStarted must clear stale revoked permit")
+        clock.advance(ms: 300)
+        session.dispatchEventForTesting(.userTranscript("打开 Teams 给玉玲", isFinal: false), telemetryUtteranceID: "u014")
+        clock.advance(ms: 300)
+        session.dispatchEventForTesting(.userTranscript("打开 Teams 给玉玲发一条消息说晚上好", isFinal: false), telemetryUtteranceID: "u014")
+
+        let teamsLaunched = await waitUntil { launches.count == 1 }
+        XCTAssertTrue(teamsLaunched, "Layer-0 LocalAppPrepExecutor must not be blocked by stale revoked permit from prior turn")
+        XCTAssertEqual(launches.targets.first?.bundleID, "com.microsoft.teams2")
+
+        // 3. Verify blocked prep rolls back its dispatch slot cleanly (e.g. temporary text composing -> unblocked later).
+        clock.advance(ms: 2000)
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u015_rollback")
+        state.isTextComposing = true
+        clock.advance(ms: 300)
+        session.dispatchEventForTesting(.userTranscript("打开 Safari 然后", isFinal: false), telemetryUtteranceID: "u015_rollback")
+        clock.advance(ms: 300)
+        session.dispatchEventForTesting(.userTranscript("打开 Safari 然后搜天气", isFinal: false), telemetryUtteranceID: "u015_rollback")
+        try? await Task.sleep(nanoseconds: 60_000_000)
+        XCTAssertEqual(launches.count, 1, "Composing must still block prep")
+
+        // Once composing clears, the rolled-back slot allows retry on the next partial!
+        state.isTextComposing = false
+        clock.advance(ms: 300)
+        session.dispatchEventForTesting(.userTranscript("打开 Safari 然后搜明天天气", isFinal: false), telemetryUtteranceID: "u015_rollback")
+        let safariLaunchedAfterUnblock = await waitUntil { launches.count == 2 }
+        XCTAssertTrue(safariLaunchedAfterUnblock, "Blocked prep must release its dispatch slot so subsequent unblocked partial succeeds")
+        XCTAssertEqual(launches.targets.last?.bundleID, "com.apple.Safari")
+
+        // 4. Revoke permit again while idle (without calling speechStarted first, testing buildPrepSafetyContext directly)
+        // and verify Layer-1 Cloud Decision early dispatch also succeeds cleanly on a new non-app utterance!
+        session.interrupt(playCue: false)
+        XCTAssertTrue(session.executionPermit.isRevoked)
+        clock.advance(ms: 2000)
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u016_cloud")
+        clock.advance(ms: 1300)
+        session.dispatchEventForTesting(.userTranscript("查一下明天东京天气，然后总结一下", isFinal: false), telemetryUtteranceID: "u016_cloud")
+        let cloudDispatched = await waitUntil { await responsesRecorder.requestCount() == 2 }
+        XCTAssertTrue(cloudDispatched, "Layer-1 Cloud Decision early dispatch must not be blocked by stale revoked permit from prior turn")
     }
 }

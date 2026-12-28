@@ -660,6 +660,17 @@ public final class JevClauseDispatcher: @unchecked Sendable {
         }
     }
 
+    /// Rolls back a reserved `(utteranceID, bundleID)` dispatch slot when `LocalAppPrepExecutor`
+    /// returned `.blocked` or `.failed`, preventing a blocked attempt from burning the utterance's prep slot.
+    public func releaseDispatchedPrep(utteranceID: String, bundleID: String) {
+        guard !utteranceID.isEmpty else { return }
+        lock.withLock {
+            guard var state = utteranceStates[utteranceID] else { return }
+            state.dispatchedBundleIDs.remove(bundleID.lowercased())
+            utteranceStates[utteranceID] = state
+        }
+    }
+
     public func resetAll() {
         lock.withLock {
             utteranceStates.removeAll()
