@@ -596,6 +596,9 @@ public enum InkCloseHitTester {
 private final class InkCloseHoverModel: ObservableObject {
     @Published var target: InkCloseTarget? = nil
     @Published var isHoveringButton: Bool = false
+    /// Display ID bound at the moment `target` was captured so switching from Display A to Display B
+    /// can never dismiss Display B's identically named annotation.
+    var targetDisplayID: CGDirectDisplayID = 0
 }
 
 /// Manages the lightweight 24×24pt interactive hover-close `×` panel (`InkClosePanel`),
@@ -614,9 +617,11 @@ internal final class InkCloseHoverController {
 
     internal var panelForTesting: NSPanel { panel }
     internal var activeTargetForTesting: InkCloseTarget? { model.target }
+    internal var activeTargetDisplayIDForTesting: CGDirectDisplayID { model.targetDisplayID }
 
-    internal func setActiveTargetForTesting(_ target: InkCloseTarget?) {
+    internal func setActiveTargetForTesting(_ target: InkCloseTarget?, displayID: CGDirectDisplayID? = nil) {
         model.target = target
+        model.targetDisplayID = target == nil ? 0 : (displayID ?? state.activeCapturedDisplayID)
     }
 
     internal init(state: AppState, geometry: CanvasGeometryModel, level: NSWindow.Level) {
@@ -691,10 +696,17 @@ internal final class InkCloseHoverController {
         hideImmediately()
     }
 
-    private func isTargetStillLiveOnDesktop(_ target: InkCloseTarget) -> Bool {
-        let shapes = state.visibleDesktopShapes
-        let labels = state.visibleDesktopLabels
-        let platters = state.visibleDesktopPlatters
+    private func isTargetStillLiveOnDesktop(_ target: InkCloseTarget, displayID: CGDirectDisplayID) -> Bool {
+        if displayID != 0 && state.activeCapturedDisplayID != 0 && displayID != state.activeCapturedDisplayID {
+            return false
+        }
+        let matchesDisplay: (CGDirectDisplayID?) -> Bool = { itemDisplayID in
+            guard displayID != 0, let itemDisplayID, itemDisplayID != 0 else { return true }
+            return itemDisplayID == displayID
+        }
+        let shapes = state.visibleDesktopShapes.filter { matchesDisplay($0.displayID) }
+        let labels = state.visibleDesktopLabels.filter { matchesDisplay($0.displayID) }
+        let platters = state.visibleDesktopPlatters.filter { matchesDisplay($0.displayID) }
         switch target {
         case .label(let id, _):
             return labels.contains(where: { $0.id == id })
@@ -715,9 +727,9 @@ internal final class InkCloseHoverController {
         )
         if hasTargets {
             startMonitorIfNeeded()
-            // Re-validate active hover target immediately on overlay mutations (e.g. `clear id note`)
-            // so a removed item's stale `×` button never lingers while unrelated desktop overlays remain.
-            if let active = model.target, !isTargetStillLiveOnDesktop(active) {
+            // Re-validate active hover target immediately on overlay or display mutations
+            // so a removed or other-display item's stale `×` button never lingers.
+            if let active = model.target, !isTargetStillLiveOnDesktop(active, displayID: model.targetDisplayID) {
                 hideImmediately()
             }
         } else {
@@ -739,6 +751,7 @@ internal final class InkCloseHoverController {
         hideTask = nil
         model.isHoveringButton = false
         model.target = nil
+        model.targetDisplayID = 0
         if panel.isVisible {
             panel.orderOut(nil)
             panel.alphaValue = 1.0
@@ -746,13 +759,25 @@ internal final class InkCloseHoverController {
         syncOwnAuxiliaryWindow()
     }
 
-    internal func dismiss(_ target: InkCloseTarget) {
+    internal func dismiss(_ target: InkCloseTarget, displayID overrideDisplayID: CGDirectDisplayID? = nil) {
+        let boundDisplayID = overrideDisplayID ?? model.targetDisplayID
+        guard isTargetStillLiveOnDesktop(target, displayID: boundDisplayID) else {
+            hideImmediately()
+            return
+        }
+        let effectiveDisplayID = boundDisplayID != 0 ? boundDisplayID : state.activeCapturedDisplayID
         switch target {
         case .inkCluster(_, let ids, _, _), .shapeGroup(_, let ids, _):
             let uuidSet = Set(ids)
             let canonicalIDs = Set(
                 state.drawnShapes
-                    .filter { uuidSet.contains($0.id) }
+                    .filter { shape in
+                        guard uuidSet.contains(shape.id), shape.canvasID == nil else { return false }
+                        if effectiveDisplayID != 0, let sd = shape.displayID, sd != 0, sd != effectiveDisplayID {
+                            return false
+                        }
+                        return true
+                    }
                     .map { shape -> String in
                         if let sid = shape.shapeID?.trimmingCharacters(in: .whitespacesAndNewlines), !sid.isEmpty {
                             return sid
@@ -762,16 +787,23 @@ internal final class InkCloseHoverController {
             )
             state.removeShapes(ids: uuidSet)
             if !canonicalIDs.isEmpty {
-                state.onShapeGroupDismissed?(canonicalIDs)
+                if let scoped = state.onShapeGroupDismissedOnDisplay {
+                    scoped(canonicalIDs, effectiveDisplayID)
+                } else {
+                    state.onShapeGroupDismissed?(canonicalIDs)
+                }
             }
         case .label(let id, _):
-            // Only dismiss live desktop labels (never fall through to a same-ID canvas label if stale).
-            if state.visibleDesktopLabels.contains(where: { $0.id == id }) {
-                _ = state.removeFloatingLabel(id: id, desktopOnly: true)
+            _ = state.removeFloatingLabel(id: id, desktopOnly: true, displayID: effectiveDisplayID)
+            if let scoped = state.onFloatingLabelDismissedOnDisplay {
+                scoped(id, effectiveDisplayID)
+            } else {
                 state.onFloatingLabelDismissed?(id)
             }
         case .platter(let id, _):
-            if state.visibleDesktopPlatters.contains(where: { $0.id == id }) {
+            if let scoped = state.onGlassPlatterDismissedOnDisplay {
+                scoped(id, effectiveDisplayID)
+            } else {
                 let primaryHeight = geometry.primaryScreenHeight
                 let desktopCG = CGRect(
                     x: geometry.panelFrame.minX,
@@ -857,6 +889,7 @@ internal final class InkCloseHoverController {
             hideTask?.cancel()
             hideTask = nil
             model.target = hit
+            model.targetDisplayID = state.activeCapturedDisplayID
             let centerCG = InkCloseHitTester.closeButtonCenterCG(
                 for: hit.bounds,
                 displayBounds: screenBoundsCG,

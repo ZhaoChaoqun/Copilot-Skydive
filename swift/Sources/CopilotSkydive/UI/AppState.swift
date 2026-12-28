@@ -299,8 +299,11 @@ public final class AppState: ObservableObject {
     /// resolution (`Esc` cancel, `Tab` Soft Review continue, `⌘↩` Hard Approval approve).
     public let reviewKeyInterceptor = ConfirmReviewKeyInterceptorBox()
     public var onFloatingLabelDismissed: ((String) -> Void)?
+    public var onFloatingLabelDismissedOnDisplay: ((String, CGDirectDisplayID) -> Void)?
     public var onShapeGroupDismissed: ((Set<String>) -> Void)?
+    public var onShapeGroupDismissedOnDisplay: ((Set<String>, CGDirectDisplayID) -> Void)?
     public var onGlassPlatterDismissed: ((String) -> Void)?
+    public var onGlassPlatterDismissedOnDisplay: ((String, CGDirectDisplayID) -> Void)?
     public var onGlassPlatterMoved: ((_ platterID: String, _ newScreenRect: CGRect, _ movedLabels: [(id: String, x: Double, y: Double)]) -> Void)?
     public var onFloatingCanvasCleared: ((String) -> Void)?
     public var onFloatingCanvasClosed: ((String) -> Void)?
@@ -971,13 +974,21 @@ public final class AppState: ObservableObject {
     }
 
     @discardableResult
-    public func removeFloatingLabel(id rawID: String, desktopOnly: Bool = false) -> Bool {
+    public func removeFloatingLabel(
+        id rawID: String,
+        desktopOnly: Bool = false,
+        displayID: CGDirectDisplayID = 0
+    ) -> Bool {
         let normalizedID = rawID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !normalizedID.isEmpty else { return false }
         let before = floatingLabels.count
         floatingLabels.removeAll { label in
             guard label.id == normalizedID else { return false }
-            return !desktopOnly || label.canvasID == nil
+            if desktopOnly && label.canvasID != nil { return false }
+            if displayID != 0, let labelDisplay = label.displayID, labelDisplay != displayID {
+                return false
+            }
+            return true
         }
         return floatingLabels.count != before
     }

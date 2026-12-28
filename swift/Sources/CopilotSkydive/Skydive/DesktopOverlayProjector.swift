@@ -9,24 +9,34 @@ extension DesktopSession {
     // MARK: - AppState Dismissal & Drag Callbacks
 
     internal func wireOverlayAppStateCallbacks() {
-        state.onFloatingLabelDismissed = { [weak self] labelID in
+        let dismissDesktopLabel: (String, CGDirectDisplayID) -> Void = { [weak self] labelID, displayID in
             guard let self else { return }
-            if self.inkLayer.removeText(matchingSyncID: labelID, desktopOnly: true) {
+            let targetDisplay: CGDirectDisplayID? = displayID != 0 ? displayID : nil
+            let drawingTarget: DesktopDrawingOverlay.Target = displayID != 0 ? .display(displayID) : .desktop
+            if self.inkLayer.removeText(matchingSyncID: labelID, desktopOnly: true, forDisplay: targetDisplay) {
                 if let active = self.replyState.activeStreamingInkText,
                    "ink_text_\(active.id.uuidString.prefix(8).lowercased())" == labelID.lowercased() {
                     self.replyState.activeStreamingInkText = nil
                     self.replyState.dismissedStreamingText1 = true
                 }
             } else {
-                // Strictly desktop-scoped so a stale desktop hover-× dismissal can never fall through
-                // and delete a standalone floating canvas drawing that shares the same ID.
-                _ = self.drawingOverlay.removeDrawing(id: labelID, target: .desktop)
+                // Strictly desktop- and display-scoped so a stale hover-× dismissal can never fall through
+                // to a canvas drawing or another display's annotation sharing the same ID.
+                _ = self.drawingOverlay.removeDrawing(id: labelID, target: drawingTarget)
             }
-            self.syncFaceTrackingAnchors()
+            self.syncDrawingOverlayToAppState()
         }
 
+        state.onFloatingLabelDismissed = { labelID in
+            dismissDesktopLabel(labelID, 0)
+        }
+        state.onFloatingLabelDismissedOnDisplay = dismissDesktopLabel
+
         state.onShapeGroupDismissed = { [weak self] shapeIDs in
-            self?.handleShapeGroupDismissed(shapeIDs)
+            self?.handleShapeGroupDismissed(shapeIDs, displayID: 0)
+        }
+        state.onShapeGroupDismissedOnDisplay = { [weak self] shapeIDs, displayID in
+            self?.handleShapeGroupDismissed(shapeIDs, displayID: displayID)
         }
 
         state.onClearDesktopAnnotations = { [weak self] in
@@ -38,7 +48,10 @@ extension DesktopSession {
         }
 
         state.onGlassPlatterDismissed = { [weak self] platterID in
-            self?.handleGlassPlatterDismissed(platterID: platterID)
+            self?.handleGlassPlatterDismissed(platterID: platterID, displayID: 0)
+        }
+        state.onGlassPlatterDismissedOnDisplay = { [weak self] platterID, displayID in
+            self?.handleGlassPlatterDismissed(platterID: platterID, displayID: displayID)
         }
 
         state.onGlassPlatterMoved = { [weak self] platterID, newScreenRect, movedLabels in
@@ -600,12 +613,20 @@ extension DesktopSession {
             )
         }
 
-        // Enforce a single consistent ID namespace per scope (`desktop` vs `canvas CID`) on creation:
-        // creating a named `ink text1` or named `ink pen` replaces any prior cross-kind item sharing `id` in that scope.
-        if let explicitID = ink.id?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+        // Enforce a single consistent ID namespace per scope (`desktop` vs `canvas CID`) strictly on ink
+        // creation gestures (never on `.move`/`.up`/`.eraser`/`.selection`), matching `ownerPID` on desktop
+        // so App B creating a named pill never deletes App A's hidden tracked drawing.
+        let isNamedInkCreation = (ink.tool == .text1 && ink.gesture == .text)
+            || (ink.tool.isPen && (ink.gesture == .stroke || ink.gesture == .down || ink.gesture == .hold))
+        if isNamedInkCreation,
+           let explicitID = ink.id?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
            !explicitID.isEmpty {
             let scopeTarget: DesktopDrawingOverlay.Target = targetCanvasID.map { .canvas($0) } ?? .desktop
-            _ = drawingOverlay.removeDrawing(id: explicitID, target: scopeTarget)
+            _ = drawingOverlay.removeDrawing(
+                id: explicitID,
+                target: scopeTarget,
+                matchingOwnerPID: targetCanvasID == nil ? ownerPID : nil
+            )
             if ink.tool == .text1 {
                 _ = inkLayer.removeStrokes(
                     named: explicitID,
@@ -684,8 +705,9 @@ extension DesktopSession {
 
     // MARK: - Canonical Overlay / Canvas / Ink -> AppState HUD Projection
 
-    internal func handleGlassPlatterDismissed(platterID: String) {
-        let result = drawingOverlay.removePlatterAndContainedLabels(id: platterID, target: .desktop)
+    internal func handleGlassPlatterDismissed(platterID: String, displayID: CGDirectDisplayID = 0) {
+        let drawingTarget: DesktopDrawingOverlay.Target = displayID != 0 ? .display(displayID) : .desktop
+        let result = drawingOverlay.removePlatterAndContainedLabels(id: platterID, target: drawingTarget)
         var removedAny = result.removed
 
         if let platterRect = result.platterRect,
@@ -707,21 +729,23 @@ extension DesktopSession {
         }
     }
 
-    internal func handleShapeGroupDismissed(_ shapeIDs: Set<String>) {
+    internal func handleShapeGroupDismissed(_ shapeIDs: Set<String>, displayID: CGDirectDisplayID = 0) {
         guard !shapeIDs.isEmpty else { return }
+        let targetDisplay: CGDirectDisplayID? = displayID != 0 ? displayID : nil
+        let drawingTarget: DesktopDrawingOverlay.Target = displayID != 0 ? .display(displayID) : .desktop
         var removedFromCanonical = false
         for rawID in shapeIDs {
             let normalized = rawID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             guard !normalized.isEmpty else { continue }
             if normalized.hasPrefix("ink_") && !normalized.hasPrefix("ink_text_") {
-                if inkLayer.removeStroke(matchingSyncID: normalized, desktopOnly: true) {
+                if inkLayer.removeStroke(matchingSyncID: normalized, desktopOnly: true, forDisplay: targetDisplay) {
                     removedFromCanonical = true
                     continue
                 }
             }
-            if drawingOverlay.removeDrawing(id: normalized, target: .desktop) {
+            if drawingOverlay.removeDrawing(id: normalized, target: drawingTarget) {
                 removedFromCanonical = true
-            } else if inkLayer.removeStroke(matchingSyncID: normalized, desktopOnly: true) {
+            } else if inkLayer.removeStroke(matchingSyncID: normalized, desktopOnly: true, forDisplay: targetDisplay) {
                 removedFromCanonical = true
             }
         }

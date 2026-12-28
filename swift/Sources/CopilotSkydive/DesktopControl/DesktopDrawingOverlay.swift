@@ -497,16 +497,26 @@ public final class DesktopDrawingOverlay: @unchecked Sendable {
 
     /// Strictly target-scoped removal of a single drawing matching `id` on `target`.
     /// Never falls back to other displays or canvases, and never triggers a full clear on miss.
+    /// When `matchingOwnerPID` is supplied (> 0) and the existing drawing carries a pinned `ownerPID`,
+    /// refuses to delete another app's drawing.
     /// Preserves PR #129's atomic platter deletion: removing a `.platter` deletes its unshared
     /// contained `.label` drawings on the same target, while removing a `.label` never deletes its platter.
     @discardableResult
-    public func removeDrawing(id rawID: String, target: Target) -> Bool {
+    public func removeDrawing(
+        id rawID: String,
+        target: Target,
+        matchingOwnerPID: pid_t? = nil
+    ) -> Bool {
         let normalized = rawID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !normalized.isEmpty else { return false }
+        let requiredPID: pid_t? = (matchingOwnerPID ?? 0) > 0 ? matchingOwnerPID : nil
         return lock.withLock {
             let resolved = resolveTargetLocked(target)
             guard var list = nodesByTarget[resolved], !list.isEmpty else { return false }
             guard let matched = list.first(where: { $0.drawing.id == normalized }) else {
+                return false
+            }
+            if let requiredPID, let existingPID = matched.drawing.ownerPID, existingPID != requiredPID {
                 return false
             }
             if matched.drawing.kind == .platter {

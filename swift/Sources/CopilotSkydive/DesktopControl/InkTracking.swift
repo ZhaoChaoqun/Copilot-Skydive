@@ -497,9 +497,13 @@ public final class InkLayer: @unchecked Sendable {
     }
 
     /// Removes any ink stroke matching a synced `DrawnShape` ID (`ink_<8-char-uuid-prefix>`) or full stroke UUID.
-    /// When `desktopOnly == true`, skips canvas-scoped strokes and only searches the active display.
+    /// When `desktopOnly == true`, skips canvas-scoped strokes and only searches `targetDisplayID ?? _activeDisplayID`.
     @discardableResult
-    public func removeStroke(matchingSyncID syncID: String, desktopOnly: Bool = false) -> Bool {
+    public func removeStroke(
+        matchingSyncID syncID: String,
+        desktopOnly: Bool = false,
+        forDisplay targetDisplayID: CGDirectDisplayID? = nil
+    ) -> Bool {
         let normalized = syncID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !normalized.isEmpty, !normalized.hasPrefix("ink_text_") else { return false }
         return lock.withLock {
@@ -530,12 +534,13 @@ public final class InkLayer: @unchecked Sendable {
                 statesByDisplay[displayID] = state
                 return true
             }
-            if removeFromDisplay(_activeDisplayID) {
+            let primaryDisplay = (targetDisplayID ?? 0) != 0 ? targetDisplayID! : _activeDisplayID
+            if removeFromDisplay(primaryDisplay) {
                 return true
             }
-            guard !desktopOnly else { return false }
+            guard !desktopOnly && targetDisplayID == nil else { return false }
             var removedAny = false
-            for displayID in Array(statesByDisplay.keys) where displayID != _activeDisplayID {
+            for displayID in Array(statesByDisplay.keys) where displayID != primaryDisplay {
                 if removeFromDisplay(displayID) {
                     removedAny = true
                 }
@@ -670,10 +675,13 @@ public final class InkLayer: @unchecked Sendable {
     }
 
     /// Removes any `ink text1` entry matching a synced `FloatingLabel` ID (`ink_text_<8-char-uuid-prefix>`).
-    /// When `desktopOnly == true`, only removes desktop-scoped entries on the active display so desktop
-    /// hover-× dismissal never removes a canvas-scoped or other-display pill.
+    /// When `desktopOnly == true`, only removes desktop-scoped entries on `targetDisplayID ?? _activeDisplayID`.
     @discardableResult
-    public func removeText(matchingSyncID syncID: String, desktopOnly: Bool = false) -> Bool {
+    public func removeText(
+        matchingSyncID syncID: String,
+        desktopOnly: Bool = false,
+        forDisplay targetDisplayID: CGDirectDisplayID? = nil
+    ) -> Bool {
         let normalized = syncID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard normalized.hasPrefix("ink_text_") else { return false }
         return lock.withLock {
@@ -692,12 +700,13 @@ public final class InkLayer: @unchecked Sendable {
                 statesByDisplay[displayID] = state
                 return true
             }
-            if removeFromDisplay(_activeDisplayID) {
+            let primaryDisplay = (targetDisplayID ?? 0) != 0 ? targetDisplayID! : _activeDisplayID
+            if removeFromDisplay(primaryDisplay) {
                 return true
             }
-            guard !desktopOnly else { return false }
+            guard !desktopOnly && targetDisplayID == nil else { return false }
             var removedAny = false
-            for displayID in Array(statesByDisplay.keys) where displayID != _activeDisplayID {
+            for displayID in Array(statesByDisplay.keys) where displayID != primaryDisplay {
                 if removeFromDisplay(displayID) {
                     removedAny = true
                 }

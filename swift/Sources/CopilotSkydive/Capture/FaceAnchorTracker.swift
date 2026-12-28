@@ -568,6 +568,10 @@ public final class FaceAnchorTracker: @unchecked Sendable {
     private var activeTargetDisplayID: CGDirectDisplayID = 0
     private var trackingEpoch: UInt64 = 0
     private var activeVisionToken: InFlightVisionToken? = nil
+    /// Tracks whether a Vision detector closure is physically executing or queued on `visionQueue`,
+    /// kept strictly separate from logical `activeVisionToken` so rapid stop/restart/reconcile
+    /// never stacks stale Vision runs on `visionQueue`.
+    private var physicalVisionInFlight: Bool = false
     private var lastVisionRunAt: TimeInterval = 0
     private var lastCanonicalSyncAt: TimeInterval = 0
     private var inProbeBackoff = false
@@ -946,9 +950,9 @@ public final class FaceAnchorTracker: @unchecked Sendable {
     }
 
     /// Single-flight drop-stale-frame live `CVPixelBuffer` entry point invoked by `ScreenCaptureManager`.
-    /// Binds every dispatch to a generation-bound `InFlightVisionToken` and verifies, clears, and applies
-    /// results atomically inside one lock critical section so stale requests across stop/restart can never
-    /// clear a newer session's in-flight slot or corrupt state.
+    /// Tracks both logical `activeVisionToken` (epoch-bound) and physical `physicalVisionInFlight`
+    /// execution, re-verifies token validity BEFORE invoking Vision on `visionQueue`, and verifies,
+    /// clears, and applies results atomically inside one lock critical section.
     public func processIncomingPixelBuffer(
         _ pixelBuffer: CVPixelBuffer,
         displayID: CGDirectDisplayID,
@@ -960,11 +964,12 @@ public final class FaceAnchorTracker: @unchecked Sendable {
             if inProbeBackoff && lastVisionRunAt > 0 && (timestamp - lastVisionRunAt) < FaceAnchorMatcher.probeMinIntervalSeconds {
                 return nil
             }
-            guard activeVisionToken == nil else {
+            guard !physicalVisionInFlight, activeVisionToken == nil else {
                 _droppedStaleFrameCount += 1
                 return nil
             }
             let created = InFlightVisionToken(id: UUID(), epoch: trackingEpoch)
+            physicalVisionInFlight = true
             activeVisionToken = created
             lastVisionRunAt = timestamp
             return created
@@ -974,10 +979,24 @@ public final class FaceAnchorTracker: @unchecked Sendable {
         let detector = self.faceDetector
         visionQueue.async { [weak self] in
             guard let self else { return }
+            // Re-verify token validity BEFORE invoking Vision so rapid stop/reconcile skips stale ANE/CPU work.
+            let shouldInvokeDetector: Bool = self.lock.withLock {
+                guard self.activeVisionToken == token,
+                      self.isActive,
+                      self.trackingEpoch == token.epoch,
+                      !self.states.isEmpty else {
+                    self.physicalVisionInFlight = false
+                    return false
+                }
+                return true
+            }
+            guard shouldInvokeDetector else { return }
+
             let faces = detector(pixelBuffer)
             let outcome: (offsets: [String: CGSize], shouldSyncCanonical: Bool, epoch: UInt64, callback: (@MainActor ([String: CGSize], Bool) -> Void)?)? = self.lock.withLock {
+                self.physicalVisionInFlight = false
                 self._processedVisionFrameCount += 1
-                // Atomically verify token identity, release the slot, and apply results under the SAME lock.
+                // Atomically verify token identity, release the logical slot, and apply results under the SAME lock.
                 guard self.activeVisionToken == token else {
                     return nil
                 }

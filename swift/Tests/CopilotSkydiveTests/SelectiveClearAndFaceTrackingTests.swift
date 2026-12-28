@@ -1211,19 +1211,186 @@ final class SelectiveClearAndFaceTrackingTests: XCTestCase {
         tracker.processIncomingPixelBuffer(pb, displayID: displayID, at: 20.033)
         XCTAssertEqual(enteredA.wait(timeout: .now() + 1.0), .success)
 
-        // Stop -> restart into a fresh epoch and dispatch Vision request B while A is still paused.
+        // Stop -> restart into a fresh epoch while A is still physically running inside `detector`:
+        // incoming frame must be dropped single-flight rather than stacking `visionQueue`.
         tracker.stop()
         tracker.reconcileAnchors([anchor], geometry: geom)
         tracker.processIncomingPixelBuffer(pb, displayID: displayID, at: 20.066)
+        XCTAssertEqual(tracker.droppedStaleFrameCount, 1, "Physical in-flight Vision work must prevent stacked queue runs across stop/restart")
 
-        // Release stale request A: it must NOT clear B's token or apply stale faceStaleA offsets!
+        // Release stale request A: its stale `faceStaleA` result must be ignored and physical slot released.
         releaseA.signal()
+        let aFinished = await waitUntil { tracker.processedVisionFrameCount == 1 }
+        XCTAssertTrue(aFinished)
+
+        // Dispatch fresh epoch-2 frame B now that physical slot is free: applies `faceFreshB` cleanly.
+        tracker.processIncomingPixelBuffer(pb, displayID: displayID, at: 20.100)
         let bothProcessed = await waitUntil { tracker.processedVisionFrameCount == 2 }
         XCTAssertTrue(bothProcessed)
 
         let finalState = try XCTUnwrap(tracker.currentTrackStates().first)
         XCTAssertEqual(finalState.lockedFaceCenter?.x ?? 0, 0.30, accuracy: 0.001, "Stale epoch-1 Vision result must never overwrite epoch-2 state")
         XCTAssertEqual(finalState.publishedOffset, .zero)
+    }
+
+    func testRapidAnchorChurnAndStopNeverStacksVisionRunsOrInvokesDetectorAfterStop() async throws {
+        let displayID: CGDirectDisplayID = 701
+        let geom = DisplayGeometry(
+            displayID: displayID, originX: 0, originY: 0,
+            screenWidth: 1280, screenHeight: 720, imageWidth: 1280, imageHeight: 720, backingScaleFactor: 2.0
+        )
+
+        let invocations = SCFTLockedBox<Int>(0)
+        let enteredFirst = DispatchSemaphore(value: 0)
+        let releaseFirst = DispatchSemaphore(value: 0)
+
+        let tracker = FaceAnchorTracker(
+            faceDetector: { _ in
+                let count = invocations.mutate { val -> Int in
+                    val += 1
+                    return val
+                }
+                if count == 1 {
+                    enteredFirst.signal()
+                    _ = releaseFirst.wait(timeout: .now() + 2.0)
+                }
+                return []
+            },
+            streamControl: { _, _, _, _ in },
+            nowProvider: { 30.0 }
+        )
+
+        let anchor1 = FaceTrackedAnchorDescriptor(
+            anchorID: "a1", displayID: displayID, baseNormPoint: CGPoint(x: 0.3, y: 0.3), kind: .drawingLabel("a1")
+        )
+        let anchor2 = FaceTrackedAnchorDescriptor(
+            anchorID: "a2", displayID: displayID, baseNormPoint: CGPoint(x: 0.6, y: 0.3), kind: .drawingLabel("a2")
+        )
+        tracker.reconcileAnchors([anchor1], geometry: geom)
+
+        let pb = try makeSyntheticPixelBuffer()
+        tracker.processIncomingPixelBuffer(pb, displayID: displayID, at: 30.0)
+        XCTAssertEqual(enteredFirst.wait(timeout: .now() + 1.0), .success)
+
+        // Rapid anchor add/remove churn while physical Vision run 1 is busy must drop frames without stacking.
+        for i in 1...4 {
+            tracker.reconcileAnchors(i % 2 == 0 ? [anchor1] : [anchor1, anchor2], geometry: geom)
+            tracker.processIncomingPixelBuffer(pb, displayID: displayID, at: 30.0 + Double(i) * 0.033)
+        }
+        XCTAssertEqual(tracker.droppedStaleFrameCount, 4, "Rapid anchor churn while Vision is physically busy must never stack queued runs")
+
+        // Stop tracker and release run 1: no additional detector invocations may occur after stop.
+        tracker.stop()
+        releaseFirst.signal()
+        let firstDone = await waitUntil { tracker.processedVisionFrameCount == 1 }
+        XCTAssertTrue(firstDone)
+        try await Task.sleep(nanoseconds: 40_000_000)
+        XCTAssertEqual(invocations.value, 1, "No queued Vision detector work may execute after stop()")
+    }
+
+    @MainActor
+    func testCrossPIDNamedInkCreationPreservesOtherAppsHiddenTrackedDrawingAndNonCreationInkNeverReplaces() async throws {
+        let displayID: CGDirectDisplayID = 701
+        let frontmostBox = SCFTLockedBox<(name: String, bundleID: String, pid: pid_t)>(("AppA", "com.example.appa", 5100))
+        let (state, session, _, cleanup) = try makeSession(displayID: displayID, frontmostBox: frontmostBox)
+        defer { cleanup() }
+
+        // App A (pid 5100) creates a tracked desktop drawing `id ethan`.
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("label 400,130 white id ethan track=face : AppA Ethan", pictureBounds: pictureBounds)
+        )
+        XCTAssertTrue(session.drawingOverlay.drawings(forDisplay: displayID).contains(where: { $0.id == "ethan" && $0.ownerPID == 5100 }))
+
+        // Switch to App B (pid 9999) and create a named pill `id ethan`: must NOT delete App A's hidden tracked drawing!
+        frontmostBox.value = ("AppB", "com.example.appb", 9999)
+        state.activeExternalAppPID = 9999
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("ink text1 white 18 420,160 id ethan:AppB Ethan", pictureBounds: pictureBounds)
+        )
+        XCTAssertTrue(
+            session.drawingOverlay.drawings(forDisplay: displayID).contains(where: { $0.id == "ethan" && $0.ownerPID == 5100 }),
+            "App B creating `ink text1 ... id ethan` must NEVER delete App A's hidden tracked drawing"
+        )
+        XCTAssertTrue(session.inkLayer.texts(forDisplay: displayID).contains(where: { $0.name == "ethan" && $0.ownerPID == 9999 }))
+
+        // Non-creation ink gesture (`ink pen move` / `ink pen up`) with same ID must NEVER replace an existing same-PID drawing!
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("box 100,100,220,180 red id pen_target", pictureBounds: pictureBounds)
+        )
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("ink pen down cyan 4 300,300", pictureBounds: pictureBounds)
+        )
+        let nonCreationUp = SkydiveAppEvent.Command(
+            kind: .ink,
+            ink: SkydiveAppEvent.Ink(
+                tool: .pen,
+                gesture: .up,
+                points: [SkydiveAppEvent.Point(x: 340, y: 340)],
+                id: "pen_target"
+            )
+        )
+        _ = try await session.executeCommandForTesting(nonCreationUp)
+        XCTAssertTrue(
+            session.drawingOverlay.drawings(forDisplay: displayID).contains(where: { $0.id == "pen_target" }),
+            "Non-creation ink gesture (`.up`) must never replace an existing desktop drawing"
+        )
+    }
+
+    @MainActor
+    func testDisplayBoundHoverDismissalAcrossDisplaySwitchNeverDeletesDisplayBSameIDItem() async throws {
+        let displayA: CGDirectDisplayID = 701
+        let displayB: CGDirectDisplayID = 702
+        let screenA = CGRect(x: 0, y: 0, width: 1280, height: 720)
+        let screenB = CGRect(x: 1280, y: 0, width: 1920, height: 1080)
+        let frameA = try makeDisplayFrame(displayID: displayA, screenRect: screenA)
+        let frameB = try makeDisplayFrame(displayID: displayB, screenRect: screenB)
+        let frameBox = SCFTLockedBox(frameA)
+        let (state, session, _, cleanup) = try makeSession(
+            displayID: displayA,
+            screenRect: screenA,
+            frameBox: frameBox
+        )
+        defer { cleanup() }
+
+        let panel = DesktopCanvasPanelController(state: state)
+        panel.show()
+        defer { panel.hide() }
+
+        // Place identically named `shared_tag` on Display A and Display B.
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("label 400,180 white id shared_tag : Display A Tag", pictureBounds: pictureBounds)
+        )
+        frameBox.value = frameB
+        _ = await session.captureLatestFrameForTesting(forceFresh: true, includeMultiDisplayStrip: false)
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("label 400,180 white id shared_tag : Display B Tag", pictureBounds: pictureBounds)
+        )
+
+        // Return to Display A and hover Display A's `shared_tag` (bound to `displayA`).
+        frameBox.value = frameA
+        _ = await session.captureLatestFrameForTesting(forceFresh: true, includeMultiDisplayStrip: false)
+        panel.setInkCloseTargetForTesting(
+            .label(id: "shared_tag", bounds: CGRect(x: 400, y: 180, width: 120, height: 30)),
+            displayID: displayA
+        )
+        XCTAssertNotNil(panel.activeInkCloseTargetForTesting)
+
+        // Switch to Display B (which ALSO has `shared_tag`!): Display A's hover target must invalidate
+        // AND a stale dismiss carrying Display A's target/displayID must NEVER delete Display B's `shared_tag`!
+        frameBox.value = frameB
+        _ = await session.captureLatestFrameForTesting(forceFresh: true, includeMultiDisplayStrip: false)
+        panel.syncInkCloseMonitorForTesting()
+        XCTAssertNil(panel.activeInkCloseTargetForTesting, "Display switch must invalidate Display A's hover target even when Display B has same-named item")
+
+        panel.dismissInkCloseTargetForTesting(
+            .label(id: "shared_tag", bounds: CGRect(x: 400, y: 180, width: 120, height: 30)),
+            displayID: displayA
+        )
+        XCTAssertTrue(
+            session.drawingOverlay.drawings(forDisplay: displayB).contains(where: { $0.id == "shared_tag" }),
+            "Stale Display A hover dismissal must NEVER delete Display B's identically named annotation"
+        )
+        XCTAssertTrue(state.visibleDesktopLabels.contains(where: { $0.id == "shared_tag" && $0.displayID == displayB }))
     }
 
     @MainActor
