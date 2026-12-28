@@ -221,4 +221,117 @@ final class InkTextPillAnimationTests: XCTestCase {
         XCTAssertLessThan(shortSize.height, 56)
         XCTAssertGreaterThan(longSize.height, shortSize.height * 1.4, "Long ink text1 pill must wrap onto multiple lines")
     }
+
+    func testGeometryScalesProportionallyAcrossStandardAndLargePillHeights() throws {
+        let timing = InkTextPillTiming.default
+        let charCount = 16
+        let ringHoldFrame = timing.evaluate(elapsed: timing.dotToRingDuration + 0.02, characterCount: charCount)
+        let miniEndFrame = timing.evaluate(elapsed: timing.miniPillEnd - 0.0005, characterCount: charCount)
+        let streamFrame = timing.evaluate(
+            elapsed: timing.miniPillEnd + timing.streamDuration(characterCount: charCount) * 0.9,
+            characterCount: charCount
+        )
+        let tStreamEnd = timing.streamEnd(characterCount: charCount)
+        let detachStartFrame = timing.evaluate(elapsed: tStreamEnd + 0.001, characterCount: charCount)
+        let detachMidFrame = timing.evaluate(elapsed: tStreamEnd + timing.metaballDetachDuration * 0.5, characterCount: charCount)
+        let detachPeakSnapFrame = timing.evaluate(elapsed: tStreamEnd + timing.metaballDetachDuration * 0.89, characterCount: charCount)
+        let holdFrame = timing.evaluate(elapsed: timing.detachEnd(characterCount: charCount) + 0.3, characterCount: charCount)
+
+        XCTAssertEqual(ringHoldFrame.phase, .ringHold)
+        XCTAssertEqual(miniEndFrame.phase, .ringToMiniPill)
+        XCTAssertEqual(streamFrame.phase, .streaming)
+        XCTAssertEqual(detachMidFrame.phase, .metaballDetach)
+        XCTAssertEqual(holdFrame.phase, .detachedDotHold)
+
+        func computeFor(baseH: CGFloat, finalW: CGFloat, finalH: CGFloat? = nil, frame: InkTextPillFrameState) -> InkTextPillGeometry {
+            let h = finalH ?? baseH
+            let padH = baseH * 0.4
+            let padV = baseH * 0.175
+            return InkTextPillGeometry.compute(
+                frame: frame,
+                settledPillSize: CGSize(width: finalW, height: h),
+                singleLinePillHeight: baseH,
+                interpolatedTextSize: CGSize(width: finalW - padH * 2.0, height: h - padV * 2.0),
+                horizontalPadding: padH,
+                verticalPadding: padV
+            )
+        }
+
+        // 1. Standard 40pt pill preserves exact reference constants
+        let refHold = computeFor(baseH: 40, finalW: 312, frame: holdFrame)
+        let refRing = computeFor(baseH: 40, finalW: 312, frame: ringHoldFrame)
+        let refStream = computeFor(baseH: 40, finalW: 312, frame: streamFrame)
+        let refDetachMid = computeFor(baseH: 40, finalW: 312, frame: detachMidFrame)
+        let refDetachPeakSnap = computeFor(baseH: 40, finalW: 312, frame: detachPeakSnapFrame)
+        let refBridge = InkTextPillGeometry.metaballBridgePath(
+            leftCenter: refDetachMid.rightCapCenter,
+            leftRadius: refDetachMid.rightCapRadius,
+            rightCenter: refDetachMid.dotCenter,
+            rightRadius: refDetachMid.dotOuterRadius,
+            progress: refDetachMid.metaballBridgeProgress
+        )
+        XCTAssertEqual(refHold.dotOuterRadius, 9.6, accuracy: 0.001)
+        XCTAssertEqual(refHold.dotGap, 6.6, accuracy: 0.001)
+        XCTAssertEqual(refRing.dotOuterRadius * 2.0, 27.2, accuracy: 0.001)
+        XCTAssertEqual(refHold.extraRightOverhang, 31.8, accuracy: 0.001)
+        XCTAssertEqual((refHold.dotCenter.x + refHold.dotOuterRadius) - 312.0, 25.8, accuracy: 0.001)
+        let refSnapOvershootDelta = refDetachPeakSnap.dotCenter.x - refHold.dotCenter.x
+        let refBridgeBounds = try XCTUnwrap(refBridge?.boundingBoxOfPath)
+
+        // 2. Large 120pt (3x) and 160pt (4x) pills scale proportionally without hitting the old 14.5/9.5/46.0 caps
+        for (baseH, finalW, scale) in [(CGFloat(120), CGFloat(936), CGFloat(3.0)), (CGFloat(160), CGFloat(1248), CGFloat(4.0))] {
+            let hold = computeFor(baseH: baseH, finalW: finalW, frame: holdFrame)
+            let ring = computeFor(baseH: baseH, finalW: finalW, frame: ringHoldFrame)
+            let miniEnd = computeFor(baseH: baseH, finalW: finalW, frame: miniEndFrame)
+            let stream = computeFor(baseH: baseH, finalW: finalW, frame: streamFrame)
+            let detachStart = computeFor(baseH: baseH, finalW: finalW, frame: detachStartFrame)
+            let detachMid = computeFor(baseH: baseH, finalW: finalW, frame: detachMidFrame)
+            let detachPeakSnap = computeFor(baseH: baseH, finalW: finalW, frame: detachPeakSnapFrame)
+
+            // No old upper ceiling clamp (14.5pt dot radius, 9.5pt gap, 46.0pt ring diameter)
+            XCTAssertGreaterThan(hold.dotOuterRadius, 14.5)
+            XCTAssertGreaterThan(hold.dotGap, 9.5)
+            XCTAssertGreaterThan(ring.dotOuterRadius * 2.0, 46.0)
+
+            // Exact proportional ratios vs baseH
+            XCTAssertEqual(hold.dotOuterRadius / baseH, 0.24, accuracy: 0.001)
+            XCTAssertEqual(hold.dotGap / baseH, 0.165, accuracy: 0.001)
+            XCTAssertEqual((ring.dotOuterRadius * 2.0) / baseH, 0.68, accuracy: 0.001)
+            XCTAssertEqual(hold.extraRightOverhang / baseH, 0.795, accuracy: 0.001)
+
+            // Streaming reserve, internal dot offset, and snap overshoot scale proportionally with baseH
+            XCTAssertEqual(stream.pillRect.width - finalW, (refStream.pillRect.width - 312.0) * scale, accuracy: 0.05)
+            XCTAssertEqual(stream.pillRect.maxX - stream.dotCenter.x, (refStream.pillRect.maxX - refStream.dotCenter.x) * scale, accuracy: 0.05)
+            XCTAssertEqual(detachStart.pillRect.maxX - detachStart.dotCenter.x, baseH * 0.40, accuracy: 0.5)
+            XCTAssertEqual(detachPeakSnap.dotCenter.x - hold.dotCenter.x, refSnapOvershootDelta * scale, accuracy: 0.05)
+            // Peak snap dot right edge stays strictly inside `finalW + extraRightOverhang` (never clipped by Canvas)
+            XCTAssertLessThan(detachPeakSnap.dotCenter.x + detachPeakSnap.dotOuterRadius, finalW + detachPeakSnap.extraRightOverhang)
+
+            // Corner radius stays smooth across ringToMiniPill -> streaming on large pills (no 24pt clamp snap)
+            XCTAssertEqual(miniEnd.pillCornerRadius, baseH * 0.5, accuracy: 0.5)
+            XCTAssertEqual(stream.pillCornerRadius, baseH * 0.5, accuracy: 0.001)
+
+            // Analytic G1 liquid metaball bridge remains finite, symmetric, and scales proportionally at large radii
+            XCTAssertTrue(detachMid.metaballBridgeActive)
+            XCTAssertEqual(detachMid.rightCapRadius, baseH * 0.5, accuracy: 0.001)
+            let bridge = InkTextPillGeometry.metaballBridgePath(
+                leftCenter: detachMid.rightCapCenter,
+                leftRadius: detachMid.rightCapRadius,
+                rightCenter: detachMid.dotCenter,
+                rightRadius: detachMid.dotOuterRadius,
+                progress: detachMid.metaballBridgeProgress
+            )
+            let bounds = try XCTUnwrap(bridge?.boundingBoxOfPath, "Large \(baseH)pt pill must produce a valid metaball bridge")
+            XCTAssertFalse(bounds.isNull)
+            XCTAssertTrue(bounds.minX.isFinite && bounds.maxX.isFinite && bounds.minY.isFinite && bounds.maxY.isFinite)
+            XCTAssertEqual(bounds.midY, detachMid.pillRect.midY, accuracy: 0.5)
+            XCTAssertEqual(bounds.width, refBridgeBounds.width * scale, accuracy: 0.5)
+            XCTAssertEqual(bounds.height, refBridgeBounds.height * scale, accuracy: 0.5)
+
+            // Multi-line large pill keeps rightCapRadius > dotOuterRadius and proportional corner radius
+            let multiLineHold = computeFor(baseH: baseH, finalW: finalW, finalH: baseH * 1.85, frame: holdFrame)
+            XCTAssertGreaterThan(multiLineHold.rightCapRadius, multiLineHold.dotOuterRadius)
+            XCTAssertEqual(multiLineHold.pillCornerRadius, baseH * 0.60, accuracy: 0.05)
+        }
+    }
 }
