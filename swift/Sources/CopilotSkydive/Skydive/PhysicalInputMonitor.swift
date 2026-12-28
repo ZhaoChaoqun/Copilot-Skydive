@@ -435,12 +435,51 @@ public final class PhysicalInputMonitor: @unchecked Sendable {
         let distance: CGFloat
     }
 
+    /// Injectable hardware hold probe used to seed pre-held mouse buttons / modifiers on observation
+    /// start and reconcile dropped `mouseUp` / `keyUp` / `flagsChanged` events deterministically in tests.
+    public struct HardwareHoldProbe: Sendable {
+        public var isMouseButtonDown: @Sendable (Int) -> Bool
+        public var isKeyDown: @Sendable (CGKeyCode) -> Bool
+        public var modifierFlags: @Sendable () -> CGEventFlags
+        public var initialModifierFlags: @Sendable () -> CGEventFlags
+
+        public init(
+            isMouseButtonDown: @escaping @Sendable (Int) -> Bool,
+            isKeyDown: @escaping @Sendable (CGKeyCode) -> Bool,
+            modifierFlags: @escaping @Sendable () -> CGEventFlags,
+            initialModifierFlags: (@Sendable () -> CGEventFlags)? = nil
+        ) {
+            self.isMouseButtonDown = isMouseButtonDown
+            self.isKeyDown = isKeyDown
+            self.modifierFlags = modifierFlags
+            self.initialModifierFlags = initialModifierFlags ?? modifierFlags
+        }
+
+        public static let live = HardwareHoldProbe(
+            isMouseButtonDown: { btn in
+                guard let cgButton = CGMouseButton(rawValue: UInt32(max(0, btn))) else { return false }
+                return CGEventSource.buttonState(.combinedSessionState, button: cgButton)
+            },
+            isKeyDown: { code in
+                CGEventSource.keyState(.combinedSessionState, key: code)
+            },
+            modifierFlags: {
+                CGEventSource.flagsState(.combinedSessionState)
+            },
+            initialModifierFlags: {
+                CGEventSource.flagsState(.hidSystemState)
+            }
+        )
+    }
+
     private static let relevantPhysicalModifiers: CGEventFlags = [
         .maskCommand, .maskAlternate, .maskShift, .maskControl
     ]
+    private static let primaryMouseButtonsToSeed: [Int] = [0, 1, 2]
 
     public let escapeDetector: DoubleEscapeDetector
     public let ownWindowRegistry: SkydiveOwnWindowRegistry
+    private let hardwareHoldProbe: HardwareHoldProbe?
     private let programmaticWarpWindowSeconds: CFAbsoluteTime
     private let programmaticWarpTolerancePoints: CGFloat
     private let physicalMoveDeadbandPoints: CGFloat
@@ -474,6 +513,7 @@ public final class PhysicalInputMonitor: @unchecked Sendable {
         escapeDetector: DoubleEscapeDetector = DoubleEscapeDetector(),
         ownWindowRegistry: SkydiveOwnWindowRegistry = .shared,
         quietPeriods: QuietPeriods = .default,
+        hardwareHoldProbe: HardwareHoldProbe? = nil,
         programmaticWarpWindowSeconds: CFAbsoluteTime = PhysicalInputMonitor.defaultProgrammaticWarpWindowSeconds,
         programmaticWarpTolerancePoints: CGFloat = PhysicalInputMonitor.defaultProgrammaticWarpTolerancePoints,
         physicalMoveDeadbandPoints: CGFloat = PhysicalInputMonitor.defaultPhysicalMoveDeadbandPoints,
@@ -482,6 +522,7 @@ public final class PhysicalInputMonitor: @unchecked Sendable {
         self.escapeDetector = escapeDetector
         self.ownWindowRegistry = ownWindowRegistry
         self.quietPeriods = quietPeriods
+        self.hardwareHoldProbe = hardwareHoldProbe
         self.programmaticWarpWindowSeconds = max(0.01, programmaticWarpWindowSeconds)
         self.programmaticWarpTolerancePoints = max(0.0, programmaticWarpTolerancePoints)
         self.physicalMoveDeadbandPoints = max(0.0, physicalMoveDeadbandPoints)
@@ -744,6 +785,7 @@ public final class PhysicalInputMonitor: @unchecked Sendable {
                 isDrag: true,
                 isScroll: false,
                 buttonNumber: event.mouseButtonNumber,
+                trackButtonHold: true,
                 timestamp: event.timestampMonotonic,
                 isSyntheticEvent: false,
                 deltaX: event.deltaX,
@@ -870,7 +912,7 @@ public final class PhysicalInputMonitor: @unchecked Sendable {
                 lock.unlock()
                 return false
             }
-        } else if isMouseButtonDown && trackButtonHold {
+        } else if (isMouseButtonDown || isDrag) && trackButtonHold {
             activePhysicalMouseButtons.insert(buttonNumber)
         }
 
@@ -1098,7 +1140,7 @@ public final class PhysicalInputMonitor: @unchecked Sendable {
         }
 
         return lock.withLock {
-            reconcileLiveHardwareHoldsLocked()
+            reconcileLiveHardwareHoldsLocked(at: now)
             if let fence = _activeFence {
                 if fence.scope.conflicts(with: cmdScope) {
                     let hasFreshPicture = pictureTime.map { $0 > fence.pictureRequiredAfter } ?? false
@@ -1150,9 +1192,12 @@ public final class PhysicalInputMonitor: @unchecked Sendable {
 
     /// Returns `true` when the user is still physically holding a mouse button or (for keyboard/click
     /// scopes) a physical key or modifier key.
-    public func hasActivePhysicalHolds(for scope: PhysicalInputScope) -> Bool {
+    public func hasActivePhysicalHolds(
+        for scope: PhysicalInputScope,
+        now: CFAbsoluteTime = PhysicalInputMonitor.currentMonotonicTime()
+    ) -> Bool {
         lock.withLock {
-            reconcileLiveHardwareHoldsLocked()
+            reconcileLiveHardwareHoldsLocked(at: now)
             if !activePhysicalMouseButtons.isEmpty { return true }
             if scope != .pointer && (!_activePhysicalModifiers.isEmpty || !activePhysicalKeyCodes.isEmpty) {
                 return true
@@ -1172,7 +1217,7 @@ public final class PhysicalInputMonitor: @unchecked Sendable {
         matching fallbackFence: PhysicalYieldFence? = nil
     ) -> PhysicalYieldFence? {
         lock.withLock {
-            reconcileLiveHardwareHoldsLocked()
+            reconcileLiveHardwareHoldsLocked(at: now)
             guard let fence = _activeFence ?? fallbackFence else { return nil }
             guard now >= fence.resumeAfterMonotonic else { return nil }
             guard pictureTime > fence.pictureRequiredAfter else { return nil }
@@ -1276,37 +1321,53 @@ public final class PhysicalInputMonitor: @unchecked Sendable {
         _activeFence = fence
     }
 
+    private func activeHardwareProbeLocked() -> HardwareHoldProbe? {
+        if let hardwareHoldProbe { return hardwareHoldProbe }
+        guard !SystemCursorVisibilityGuard.isXCTestEnvironment else { return nil }
+        return .live
+    }
+
     private func reconcileInitialHardwareModifiersLocked(at timestamp: CFAbsoluteTime) {
-        guard !SystemCursorVisibilityGuard.isXCTestEnvironment else { return }
-        let liveMods = CGEventSource.flagsState(.hidSystemState).intersection(Self.relevantPhysicalModifiers)
+        guard let probe = activeHardwareProbeLocked() else { return }
+        let liveMods = probe.initialModifierFlags().intersection(Self.relevantPhysicalModifiers)
         _activePhysicalModifiers = liveMods
         if !liveMods.isEmpty {
             lastModifierChangedAt = timestamp
         }
+        for btn in Self.primaryMouseButtonsToSeed where probe.isMouseButtonDown(btn) {
+            activePhysicalMouseButtons.insert(btn)
+        }
     }
 
-    private func reconcileLiveHardwareHoldsLocked() {
-        guard !SystemCursorVisibilityGuard.isXCTestEnvironment else { return }
+    private func reconcileLiveHardwareHoldsLocked(at timestamp: CFAbsoluteTime) {
+        guard let probe = activeHardwareProbeLocked() else { return }
+        var releasedAny = false
         if !activePhysicalMouseButtons.isEmpty {
-            activePhysicalMouseButtons = activePhysicalMouseButtons.filter { btn in
-                guard let cgButton = CGMouseButton(rawValue: UInt32(max(0, btn))) else { return false }
-                return CGEventSource.buttonState(.combinedSessionState, button: cgButton)
+            let beforeCount = activePhysicalMouseButtons.count
+            activePhysicalMouseButtons = activePhysicalMouseButtons.filter { probe.isMouseButtonDown($0) }
+            if activePhysicalMouseButtons.count != beforeCount {
+                releasedAny = true
             }
         }
         if !activePhysicalKeyCodes.isEmpty {
-            activePhysicalKeyCodes = activePhysicalKeyCodes.filter { code in
-                CGEventSource.keyState(.combinedSessionState, key: code)
+            let beforeCount = activePhysicalKeyCodes.count
+            activePhysicalKeyCodes = activePhysicalKeyCodes.filter { probe.isKeyDown($0) }
+            if activePhysicalKeyCodes.count != beforeCount {
+                releasedAny = true
             }
         }
         if !_activePhysicalModifiers.isEmpty {
-            let liveMods = CGEventSource.flagsState(.combinedSessionState).intersection(Self.relevantPhysicalModifiers)
+            let liveMods = probe.modifierFlags().intersection(Self.relevantPhysicalModifiers)
             if liveMods.isEmpty {
                 _activePhysicalModifiers = []
-                if var fence = _activeFence {
-                    fence.activePhysicalModifiers = []
-                    _activeFence = fence
-                }
+                releasedAny = true
             }
+        }
+        // When hardware reconciliation detects a held->released transition BEFORE the event tap
+        // delivers mouseUp/keyUp/flagsChanged, advance the fence epoch right here so an early-
+        // returning callback can never allow a pre-release screenshot to pass freshness.
+        if releasedAny {
+            advanceActiveFenceEpochLocked(at: timestamp)
         }
     }
 

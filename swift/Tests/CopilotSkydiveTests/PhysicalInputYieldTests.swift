@@ -1209,4 +1209,120 @@ final class PhysicalInputYieldTests: XCTestCase {
             "Voice steering MUST NOT emit a fresh-picture NACK when pictureTime <= pictureRequiredAfter: \(steeringPrompt)"
         )
     }
+
+    // MARK: - 14. P1-1 Pre-Held Drag Pause & P1-2 Hardware Reconciliation Epoch Advance
+
+    @MainActor
+    func testPreHeldMouseDragPauseNeverExpiresQuietPeriodUntilMouseUp() throws {
+        let heldButtons = SharedLockedBox<Set<Int>>([0]) // Left button ALREADY held before observation starts!
+        let probe = PhysicalInputMonitor.HardwareHoldProbe(
+            isMouseButtonDown: { heldButtons.value.contains($0) },
+            isKeyDown: { _ in false },
+            modifierFlags: { [] }
+        )
+
+        // 14a. Observation start seeds pre-held primary mouse button immediately.
+        let seededMonitor = PhysicalInputMonitor(quietPeriods: .init(pointerMs: 100, keyboardMs: 100, clickMs: 100), hardwareHoldProbe: probe)
+        seededMonitor.setObservationActive(true)
+        XCTAssertEqual(seededMonitor.heldPhysicalMouseButtons, [0], "Observation start must seed already-held primary mouse button")
+        XCTAssertTrue(seededMonitor.hasActivePhysicalHolds(for: .click, now: 10.0))
+
+        // 14b. External `mouseDragged` without prior `mouseDown` also tracks the held button so pausing
+        //      mid-drag well past the quiet period NEVER clears the fence prematurely!
+        let dragMonitor = PhysicalInputMonitor(quietPeriods: .init(pointerMs: 100, keyboardMs: 100, clickMs: 100), hardwareHoldProbe: probe)
+        dragMonitor.setObservationActive(true)
+        let manager = makeHotKeyManager(monitor: dragMonitor)
+        defer { manager.stop() }
+
+        let dragEv = try XCTUnwrap(
+            CGEvent(mouseEventSource: nil, mouseType: .leftMouseDragged, mouseCursorPosition: CGPoint(x: 900, y: 500), mouseButton: .left)
+        )
+        XCTAssertFalse(manager.handleTapCGEvent(type: .leftMouseDragged, event: dragEv, timestampMonotonic: 50.0))
+        XCTAssertEqual(dragMonitor.activeYieldFence?.scope, .click)
+        XCTAssertEqual(dragMonitor.heldPhysicalMouseButtons, [0])
+
+        // Pause mid-drag for 5 full seconds (50x the 100ms quiet period) while still holding button 0:
+        XCTAssertTrue(dragMonitor.hasActivePhysicalHolds(for: .click, now: 55.0))
+        XCTAssertNil(
+            dragMonitor.satisfyFenceIfFresh(pictureTime: 55.0, now: 55.0),
+            "Pausing mid-drag while still holding mouse button must NOT expire quiet period"
+        )
+        XCTAssertNotNil(dragMonitor.activeYieldFence)
+
+        // Release button 0 at t = 56.0 -> epoch advances to 56.0, quiet ends at 56.1 -> picture at 56.2 clears!
+        heldButtons.value = []
+        let upEv = try XCTUnwrap(
+            CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: CGPoint(x: 900, y: 500), mouseButton: .left)
+        )
+        XCTAssertFalse(manager.handleTapCGEvent(type: .leftMouseUp, event: upEv, timestampMonotonic: 56.0))
+        XCTAssertTrue(dragMonitor.heldPhysicalMouseButtons.isEmpty)
+        XCTAssertNil(dragMonitor.satisfyFenceIfFresh(pictureTime: 55.9, now: 56.2), "Pre-release screenshot must be rejected")
+        XCTAssertNotNil(dragMonitor.satisfyFenceIfFresh(pictureTime: 56.2, now: 56.2))
+    }
+
+    @MainActor
+    func testHardwareReconciliationRemovingReleasedButtonOrKeyBeforeEventStillAdvancesEpoch() throws {
+        let heldButtons = SharedLockedBox<Set<Int>>([0])
+        let heldKeys = SharedLockedBox<Set<CGKeyCode>>([CGKeyCode(kVK_Delete)])
+        let probe = PhysicalInputMonitor.HardwareHoldProbe(
+            isMouseButtonDown: { heldButtons.value.contains($0) },
+            isKeyDown: { heldKeys.value.contains($0) },
+            modifierFlags: { [] }
+        )
+
+        // 14c. Mouse button released in hardware BEFORE mouseUp event arrives:
+        let btnMonitor = PhysicalInputMonitor(quietPeriods: .zero, hardwareHoldProbe: probe)
+        btnMonitor.setObservationActive(true)
+        let btnMgr = makeHotKeyManager(monitor: btnMonitor)
+        defer { btnMgr.stop() }
+
+        let downEv = try XCTUnwrap(
+            CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: CGPoint(x: 900, y: 500), mouseButton: .left)
+        )
+        XCTAssertFalse(btnMgr.handleTapCGEvent(type: .leftMouseDown, event: downEv, timestampMonotonic: 100.0))
+        let revBeforeReconcile = try XCTUnwrap(btnMonitor.activeYieldFence?.revision)
+
+        // Hardware transitions button 0 -> released at t = 100.5 BEFORE mouseUp callback fires!
+        heldButtons.value = []
+        // Reconciliation detects release at now = 100.5 and MUST advance pictureRequiredAfter to 100.5 & bump revision.
+        XCTAssertNil(
+            btnMonitor.satisfyFenceIfFresh(pictureTime: 100.4, now: 100.5),
+            "Pre-release screenshot (100.4 <= 100.5) MUST be rejected when hardware reconciliation cleared the button before mouseUp"
+        )
+        let fenceAfterBtnReconcile = try XCTUnwrap(btnMonitor.activeYieldFence)
+        XCTAssertGreaterThan(fenceAfterBtnReconcile.revision, revBeforeReconcile)
+        XCTAssertEqual(fenceAfterBtnReconcile.pictureRequiredAfter, 100.5, accuracy: 0.001)
+
+        // Subsequent late mouseUp (which sees empty set) cannot regress or clear fence for stale 100.4 picture.
+        let lateUpEv = try XCTUnwrap(
+            CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: CGPoint(x: 900, y: 500), mouseButton: .left)
+        )
+        XCTAssertFalse(btnMgr.handleTapCGEvent(type: .leftMouseUp, event: lateUpEv, timestampMonotonic: 100.51))
+        XCTAssertNil(btnMonitor.satisfyFenceIfFresh(pictureTime: 100.4, now: 100.6))
+        XCTAssertNotNil(btnMonitor.satisfyFenceIfFresh(pictureTime: 100.6, now: 100.6), "Post-release screenshot (100.6 > 100.5) clears fence cleanly")
+
+        // 14d. Physical key released in hardware BEFORE keyUp event arrives:
+        let keyMonitor = PhysicalInputMonitor(quietPeriods: .zero, hardwareHoldProbe: probe)
+        keyMonitor.setObservationActive(true)
+        let keyMgr = makeHotKeyManager(monitor: keyMonitor)
+        defer { keyMgr.stop() }
+
+        let keyDownEv = try XCTUnwrap(
+            CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(kVK_Delete), keyDown: true)
+        )
+        XCTAssertFalse(keyMgr.handleTapCGEvent(type: .keyDown, event: keyDownEv, timestampMonotonic: 200.0))
+        let keyRevBefore = try XCTUnwrap(keyMonitor.activeYieldFence?.revision)
+
+        // Hardware transitions Backspace -> released at t = 200.7 BEFORE keyUp callback fires!
+        heldKeys.value = []
+        XCTAssertNil(
+            keyMonitor.satisfyFenceIfFresh(pictureTime: 200.5, now: 200.7),
+            "Pre-release screenshot (200.5 <= 200.7) MUST be rejected when hardware reconciliation cleared the held key before keyUp"
+        )
+        let fenceAfterKeyReconcile = try XCTUnwrap(keyMonitor.activeYieldFence)
+        XCTAssertGreaterThan(fenceAfterKeyReconcile.revision, keyRevBefore)
+        XCTAssertEqual(fenceAfterKeyReconcile.pictureRequiredAfter, 200.7, accuracy: 0.001)
+
+        XCTAssertNotNil(keyMonitor.satisfyFenceIfFresh(pictureTime: 200.8, now: 200.8))
+    }
 }

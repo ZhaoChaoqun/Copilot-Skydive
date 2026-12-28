@@ -4177,7 +4177,7 @@ public final class DesktopSession {
                 self.pendingPhysicalYieldFence = currentFence
                 let now = self.monotonicNowProvider()
                 let remainingQuiet = currentFence.resumeAfterMonotonic - now
-                if remainingQuiet > 0 || self.physicalMonitor.hasActivePhysicalHolds(for: currentFence.scope) {
+                if remainingQuiet > 0 || self.physicalMonitor.hasActivePhysicalHolds(for: currentFence.scope, now: now) {
                     let waitSeconds = remainingQuiet > 0 ? min(remainingQuiet, 0.25) : 0.05
                     let waitNs = UInt64(max(0.005, waitSeconds) * 1_000_000_000.0)
                     await self.sleepForPhysicalYield(nanoseconds: waitNs, epoch: epoch)
