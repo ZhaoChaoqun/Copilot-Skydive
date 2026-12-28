@@ -2460,4 +2460,404 @@ final class VoiceLatencyJitterGateTests: XCTestCase {
         XCTAssertTrue(session.unactedVoiceBuffer.isEmpty)
         XCTAssertEqual(session.activeVoiceHoldCountForTesting, 0)
     }
+
+    // MARK: - 7. Round-2 Adversarial Delta Negative-Control Regressions
+
+    /// R2 #1 (Codex #3): When an unacknowledged muted tentative commit A (`boundItemID == nil`) is
+    /// followed by live utterance B (also unbound before server ACK), a delayed `completed(item_A)`
+    /// arriving BEFORE B's `committed(item_B)` must NEVER claim B's slot or emit A's transcript;
+    /// B must still receive its own `committed(item_B)` + `completed(item_B)`.
+    func testR2_1UnacknowledgedMutedADelayedFinalBeforeUtteranceBACKNeverPoisonsB() async throws {
+        let clock = JitterMockClock(start: 3100.0)
+        let collector = JitterEventCollector()
+        let predictor = JitterSequencePredictor(responses: [], fallback: 0.10, inferenceMs: 5.0)
+        let client = try await makeReadyClient(
+            config: EnvConfig(values: [:]),
+            predictor: predictor,
+            clock: clock,
+            collector: collector
+        )
+
+        // Utterance A commits tentatively at 800ms; server has NOT echoed `committed` (`boundItemID == nil`).
+        for _ in 0..<4 { clock.advance(ms: 40); await client.appendAudioPCM16(Self.speechNear40ms) }
+        for _ in 0..<20 { clock.advance(ms: 40); await client.appendAudioPCM16(Self.noiseFloor40ms) }
+        XCTAssertEqual(collector.outboundCommitCount, 1)
+
+        // User mutes before server echoes `committed` for A -> taints this generation's unbound FIFO.
+        try await client.clearAudioBuffer()
+        let pendingAfterMute = await client.pendingASRCommits().count
+        XCTAssertEqual(pendingAfterMute, 0)
+
+        // User unmutes and speaks live utterance B (400ms@0.96 -> commits, slotB currently unbound).
+        predictor.reset(responses: [0.96], fallback: 0.96, inferenceMs: 5.0)
+        for _ in 0..<4 { clock.advance(ms: 40); await client.appendAudioPCM16(Self.speechNear40ms) }
+        for _ in 0..<10 { clock.advance(ms: 40); await client.appendAudioPCM16(Self.noiseFloor40ms) }
+        XCTAssertEqual(collector.outboundCommitCount, 2, "Utterance B must actually commit")
+        let pendingBeforeDelayedA = await client.pendingASRCommits().count
+        XCTAssertEqual(pendingBeforeDelayedA, 1)
+
+        // ATTACK: Delayed Final for unacknowledged muted A arrives BEFORE B's `committed(item_B)`!
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"delayed_A","transcript":"静音前的幽灵A"}"#)
+        XCTAssertTrue(collector.completedEntries.isEmpty, "Delayed Final from unacknowledged muted A must NEVER emit or claim B's slot")
+        let pendingAfterDelayedA = await client.pendingASRCommits().count
+        XCTAssertEqual(pendingAfterDelayedA, 1, "B's unbound slot must remain intact in pendingCommitSlots")
+
+        // Now B's ACK + Final arrive -> exact bound-itemID correlation delivers B cleanly!
+        await client.handleServerEventJSON(#"{"type":"input_audio_buffer.committed","item_id":"live_B"}"#)
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"live_B","transcript":"打开 Safari"}"#)
+        XCTAssertEqual(collector.completedEntries.map(\.transcript), ["打开 Safari"])
+        let pendingEnd = await client.pendingASRCommits().count
+        let hasChainEnd = await client.hasActiveContinuationStateForTesting()
+        XCTAssertEqual(pendingEnd, 0)
+        XCTAssertFalse(hasChainEnd)
+    }
+
+    /// R2 #2 (Codex #4): Manual `flushTurnIfSpeaking()` and `commitAudioBuffer()` waiters that parked
+    /// behind an in-flight outbound VAD send MUST snapshot `(connectionGeneration, audioBufferClearEpoch,
+    /// turnOperationGeneration)` and abort cleanly if clear or reconnect intervened, never terminating B.
+    func testR2_2StaleManualFlushAndCommitWaitersAbortAfterClearOrReconnectWithoutTerminatingB() async throws {
+        // Subtest A: Clear intervenes while manual `flushTurnIfSpeaking()` is parked on A's suspended append.
+        do {
+            let clock = JitterMockClock(start: 3200.0)
+            let collector = JitterEventCollector()
+            let predictor = JitterSequencePredictor(responses: [], fallback: 0.10, inferenceMs: 5.0)
+            let suspendFirstAppend = SharedLockedBox<Bool>(true)
+            let firstAppendEntered = SharedLockedBox<Bool>(false)
+            let firstAppendCont = SharedLockedBox<CheckedContinuation<Void, Error>?>(nil)
+
+            let client = AzureTranscriptionClient(
+                config: EnvConfig(values: [:]),
+                configuration: AzureTranscriptionConfiguration(
+                    model: .streamingASR,
+                    turnDetectionMode: .clientEnergyVAD,
+                    vadConfiguration: .default,
+                    endpoint: "https://example.cognitiveservices.azure.com",
+                    idleDormancySeconds: 0,
+                    commitFinalTimeoutSeconds: 3.0
+                ),
+                outboundSenderOverride: { raw in
+                    collector.recordOutboundJSON(raw)
+                    if raw.contains("\"input_audio_buffer.append\"") && suspendFirstAppend.value {
+                        suspendFirstAppend.mutate { $0 = false }
+                        try await withCheckedThrowingContinuation { cont in
+                            firstAppendCont.mutate { $0 = cont }
+                            firstAppendEntered.mutate { $0 = true }
+                        }
+                    }
+                },
+                turnPredictor: predictor,
+                useDefaultTurnPredictor: false,
+                speechDetector: nil,
+                useDefaultSpeechDetector: false,
+                telemetry: TelemetryLogger(enabledOverride: false),
+                nowProvider: { clock.now }
+            )
+            await client.setContextualEventHandler { event, uid in
+                collector.recordEvent(event, telemetryUtteranceID: uid, at: clock.now)
+            }
+            try await client.connect()
+            await client.handleServerEventJSON(#"{"type":"session.created","session":{"id":"r2_2a"}}"#)
+            await client.handleServerEventJSON(#"{"type":"session.updated","session":{"id":"r2_2a","audio":{"input":{"transcription":{"model":"azure-streaming-asr"}}}}}"#)
+
+            // Frame 1 (onset frame 1 -> pending), Frame 2 triggers didStartSpeech and suspends in sendAudioAppend!
+            clock.advance(ms: 40); await client.appendAudioPCM16(Self.speechNear40ms)
+            let uttATask = Task {
+                clock.advance(ms: 40)
+                await client.appendAudioPCM16(Self.speechNear40ms)
+            }
+            let suspendedA = await waitUntil(pollIntervalNs: 1_000_000) { firstAppendEntered.value }
+            XCTAssertTrue(suspendedA)
+
+            // Park a manual `flushTurnIfSpeaking()` waiter behind A's suspended send.
+            let staleFlushTask = Task {
+                try await client.flushTurnIfSpeaking()
+            }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+
+            // Clear A (mute) -> wakes staleFlushTask with changed `audioBufferClearEpoch`, must abort!
+            try await client.clearAudioBuffer()
+            try await staleFlushTask.value
+
+            // Resume A's old suspended send and start live utterance B.
+            var contA: CheckedContinuation<Void, Error>?
+            firstAppendCont.mutate { contA = $0; $0 = nil }
+            contA?.resume()
+            await uttATask.value
+
+            predictor.reset(responses: [0.96], fallback: 0.96, inferenceMs: 5.0)
+            for _ in 0..<4 { clock.advance(ms: 40); await client.appendAudioPCM16(Self.speechNear40ms) }
+            XCTAssertEqual(collector.outboundCommitCount, 0, "Stale flush must NEVER commit younger utterance B prematurely")
+
+            for _ in 0..<10 { clock.advance(ms: 40); await client.appendAudioPCM16(Self.noiseFloor40ms) }
+            XCTAssertEqual(collector.outboundCommitCount, 1)
+            await client.handleServerEventJSON(#"{"type":"input_audio_buffer.committed","item_id":"r2_2a_B"}"#)
+            await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"r2_2a_B","transcript":"新话轮B"}"#)
+            XCTAssertEqual(collector.completedEntries.map(\.transcript), ["新话轮B"])
+        }
+
+        // Subtest B: Reconnect intervenes while manual `commitAudioBuffer()` is parked on gen-1 append.
+        do {
+            let clock = JitterMockClock(start: 3300.0)
+            let collector = JitterEventCollector()
+            let predictor = JitterSequencePredictor(responses: [], fallback: 0.10, inferenceMs: 5.0)
+            let suspendFirstAppend = SharedLockedBox<Bool>(true)
+            let firstAppendEntered = SharedLockedBox<Bool>(false)
+            let firstAppendCont = SharedLockedBox<CheckedContinuation<Void, Error>?>(nil)
+
+            let client = AzureTranscriptionClient(
+                config: EnvConfig(values: [:]),
+                configuration: AzureTranscriptionConfiguration(
+                    model: .streamingASR,
+                    turnDetectionMode: .clientEnergyVAD,
+                    vadConfiguration: .default,
+                    endpoint: "https://example.cognitiveservices.azure.com",
+                    idleDormancySeconds: 0,
+                    commitFinalTimeoutSeconds: 3.0
+                ),
+                outboundSenderOverride: { raw in
+                    collector.recordOutboundJSON(raw)
+                    if raw.contains("\"input_audio_buffer.append\"") && suspendFirstAppend.value {
+                        suspendFirstAppend.mutate { $0 = false }
+                        try await withCheckedThrowingContinuation { cont in
+                            firstAppendCont.mutate { $0 = cont }
+                            firstAppendEntered.mutate { $0 = true }
+                        }
+                    }
+                },
+                turnPredictor: predictor,
+                useDefaultTurnPredictor: false,
+                speechDetector: nil,
+                useDefaultSpeechDetector: false,
+                telemetry: TelemetryLogger(enabledOverride: false),
+                nowProvider: { clock.now }
+            )
+            await client.setContextualEventHandler { event, uid in
+                collector.recordEvent(event, telemetryUtteranceID: uid, at: clock.now)
+            }
+            try await client.connect()
+            await client.handleServerEventJSON(#"{"type":"session.created","session":{"id":"r2_2b_g1"}}"#)
+            await client.handleServerEventJSON(#"{"type":"session.updated","session":{"id":"r2_2b_g1","audio":{"input":{"transcription":{"model":"azure-streaming-asr"}}}}}"#)
+
+            clock.advance(ms: 40); await client.appendAudioPCM16(Self.speechNear40ms)
+            let gen1Task = Task {
+                clock.advance(ms: 40)
+                await client.appendAudioPCM16(Self.speechNear40ms)
+            }
+            let suspendedGen1 = await waitUntil(pollIntervalNs: 1_000_000) { firstAppendEntered.value }
+            XCTAssertTrue(suspendedGen1)
+
+            let staleCommitTask = Task {
+                try await client.commitAudioBuffer()
+            }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+
+            // Reconnect into gen 2 -> wakes staleCommitTask with new `connectionGeneration` / `turnOperationGeneration`!
+            try await client.connect()
+            await client.handleServerEventJSON(#"{"type":"session.created","session":{"id":"r2_2b_g2"}}"#)
+            await client.handleServerEventJSON(#"{"type":"session.updated","session":{"id":"r2_2b_g2","audio":{"input":{"transcription":{"model":"azure-streaming-asr"}}}}}"#)
+            try await staleCommitTask.value
+
+            var contG1: CheckedContinuation<Void, Error>?
+            firstAppendCont.mutate { contG1 = $0; $0 = nil }
+            contG1?.resume()
+            await gen1Task.value
+
+            // Live utterance B on gen 2 must NOT have been committed by the stale gen-1 commit waiter!
+            predictor.reset(responses: [0.96], fallback: 0.96, inferenceMs: 5.0)
+            for _ in 0..<4 { clock.advance(ms: 40); await client.appendAudioPCM16(Self.speechNear40ms) }
+            XCTAssertEqual(collector.outboundCommitCount, 0)
+            for _ in 0..<10 { clock.advance(ms: 40); await client.appendAudioPCM16(Self.noiseFloor40ms) }
+            XCTAssertEqual(collector.outboundCommitCount, 1)
+            await client.handleServerEventJSON(#"{"type":"input_audio_buffer.committed","item_id":"r2_2b_B"}"#)
+            await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"r2_2b_B","transcript":"重连后话轮B"}"#)
+            XCTAssertEqual(collector.completedEntries.map(\.transcript), ["重连后话轮B"])
+        }
+    }
+
+    /// R2 #3 (Codex #5 + Claude P1-C): When utterance A is in `.promotingAfterNoiseClear` (suspended on
+    /// seg-2 noise `clear`) and utterance B has already started as an active `.tentativeGuarded` chain,
+    /// muting (`clearAudioBuffer()`) MUST cancel active B (never matching only A via `firstIndex`!) while
+    /// preserving promoting A, so B cannot leak into post-unmute utterance C.
+    func testR2_3PromotingAAndActiveBCoexistingOnMuteCancelsBWithoutLeakingIntoC() async throws {
+        let clock = JitterMockClock(start: 3400.0)
+        let collector = JitterEventCollector()
+        let predictor = JitterSequencePredictor(responses: [], fallback: 0.10, inferenceMs: 5.0)
+        let clearCallCount = SharedLockedBox<Int>(0)
+        let clearAEntered = SharedLockedBox<Bool>(false)
+        let clearACont = SharedLockedBox<CheckedContinuation<Void, Error>?>(nil)
+
+        let client = AzureTranscriptionClient(
+            config: EnvConfig(values: [:]),
+            configuration: AzureTranscriptionConfiguration(
+                model: .streamingASR,
+                turnDetectionMode: .clientEnergyVAD,
+                vadConfiguration: .default,
+                endpoint: "https://example.cognitiveservices.azure.com",
+                idleDormancySeconds: 0,
+                commitFinalTimeoutSeconds: 3.0
+            ),
+            outboundSenderOverride: { raw in
+                collector.recordOutboundJSON(raw)
+                if raw.contains("\"input_audio_buffer.clear\"") {
+                    var n = 0
+                    clearCallCount.mutate { $0 += 1; n = $0 }
+                    if n == 1 {
+                        // Suspend ONLY A's noise-burst `clear`, let B's mute `clear` run immediately!
+                        try await withCheckedThrowingContinuation { cont in
+                            clearACont.mutate { $0 = cont }
+                            clearAEntered.mutate { $0 = true }
+                        }
+                    }
+                }
+            },
+            turnPredictor: predictor,
+            useDefaultTurnPredictor: false,
+            speechDetector: nil,
+            useDefaultSpeechDetector: false,
+            telemetry: TelemetryLogger(enabledOverride: false),
+            nowProvider: { clock.now }
+        )
+        await client.setContextualEventHandler { event, uid in
+            collector.recordEvent(event, telemetryUtteranceID: uid, at: clock.now)
+        }
+        try await client.connect()
+        await client.handleServerEventJSON(#"{"type":"session.created","session":{"id":"r2_3"}}"#)
+        await client.handleServerEventJSON(#"{"type":"session.updated","session":{"id":"r2_3","audio":{"input":{"transcription":{"model":"azure-streaming-asr"}}}}}"#)
+
+        // Utterance A: 800ms tentative commit -> 40ms noise burst at 960ms -> 600ms silence suspends on clear #1 (A is `.promotingAfterNoiseClear`)!
+        for _ in 0..<4 { clock.advance(ms: 40); await client.appendAudioPCM16(Self.speechNear40ms) }
+        for _ in 0..<24 { clock.advance(ms: 40); await client.appendAudioPCM16(Self.noiseFloor40ms) }
+        await client.handleServerEventJSON(#"{"type":"input_audio_buffer.committed","item_id":"coexist_A"}"#)
+        clock.advance(ms: 40); await client.appendAudioPCM16(Self.speechNear40ms)
+        for _ in 0..<14 { clock.advance(ms: 40); await client.appendAudioPCM16(Self.noiseFloor40ms) }
+        let clearATask = Task {
+            clock.advance(ms: 40)
+            await client.appendAudioPCM16(Self.noiseFloor40ms)
+        }
+        let suspendedA = await waitUntil(pollIntervalNs: 1_000_000) { clearAEntered.value }
+        XCTAssertTrue(suspendedA)
+        let uidA = collector.entries.first(where: { if case .speechStarted = $0.event { return true }; return false })?.telemetryUtteranceID
+
+        // While A is `.promotingAfterNoiseClear`, utterance B starts and reaches 800ms tentative commit!
+        for _ in 0..<4 { clock.advance(ms: 40); await client.appendAudioPCM16(Self.speechNear40ms) }
+        for _ in 0..<20 { clock.advance(ms: 40); await client.appendAudioPCM16(Self.noiseFloor40ms) }
+        await client.handleServerEventJSON(#"{"type":"input_audio_buffer.committed","item_id":"coexist_B"}"#)
+        let uidB = collector.entries.reversed().first(where: { if case .speechStarted = $0.event { return true }; return false })?.telemetryUtteranceID
+        XCTAssertNotNil(uidA)
+        XCTAssertNotNil(uidB)
+        XCTAssertNotEqual(uidA, uidB)
+
+        // Mute (`clearAudioBuffer`) while `[A (.promotingAfterNoiseClear), B (.tentativeGuarded)]` coexist!
+        try await client.clearAudioBuffer()
+
+        // B MUST be cancelled with `.speechDiscarded(.cleared)`, while A MUST remain intact!
+        let discardedUIDs = collector.entries.compactMap { entry -> String? in
+            if case .speechDiscarded(.cleared) = entry.event { return entry.telemetryUtteranceID }
+            return nil
+        }
+        XCTAssertEqual(discardedUIDs, [uidB!], "Mute must cancel active B without touching promoting A")
+
+        // Resume A's clear and deliver both A's Final and late muted B's Final: A delivers, B is dropped!
+        var contToResume: CheckedContinuation<Void, Error>?
+        clearACont.mutate { contToResume = $0; $0 = nil }
+        contToResume?.resume()
+        await clearATask.value
+
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"coexist_B","transcript":"静音掉的B"}"#)
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"coexist_A","transcript":"保留的A"}"#)
+        XCTAssertEqual(collector.completedEntries.map(\.transcript), ["保留的A"])
+
+        // Post-unmute utterance C must dispatch cleanly with ZERO leakage from cancelled B!
+        predictor.reset(responses: [0.96], fallback: 0.96, inferenceMs: 5.0)
+        for _ in 0..<4 { clock.advance(ms: 40); await client.appendAudioPCM16(Self.speechNear40ms) }
+        for _ in 0..<10 { clock.advance(ms: 40); await client.appendAudioPCM16(Self.noiseFloor40ms) }
+        await client.handleServerEventJSON(#"{"type":"input_audio_buffer.committed","item_id":"coexist_C"}"#)
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"coexist_C","transcript":"全新的C"}"#)
+        XCTAssertEqual(collector.completedEntries.map(\.transcript), ["保留的A", "全新的C"])
+    }
+
+    /// R2 #4 (Claude P1-D): If a pre-registered tentative segment suspends inside `sendAudioAppend`,
+    /// gets auto-promoted to `.finalized` during suspension, and then hits an `audioBufferClearEpoch`
+    /// mismatch before `sendCommit` can run, the `defer` guard MUST resolve that uncommitted token to
+    /// `.failed` so the finalized chain converges cleanly with ZERO permanently-pending orphan segment.
+    func testR2_4PreRegisteredTentativeSegmentAutoPromotedAndClearEpochAbortedConvergesCleanly() async throws {
+        let clock = JitterMockClock(start: 3500.0)
+        let collector = JitterEventCollector()
+        let predictor = JitterSequencePredictor(responses: [], fallback: 0.10, inferenceMs: 5.0)
+        let armSuspendHop2Append = SharedLockedBox<Bool>(false)
+        let hop2Suspended = SharedLockedBox<Bool>(false)
+        let hop2Cont = SharedLockedBox<CheckedContinuation<Void, Error>?>(nil)
+
+        let client = AzureTranscriptionClient(
+            config: EnvConfig(values: [:]),
+            configuration: AzureTranscriptionConfiguration(
+                model: .streamingASR,
+                turnDetectionMode: .clientEnergyVAD,
+                vadConfiguration: .default,
+                endpoint: "https://example.cognitiveservices.azure.com",
+                idleDormancySeconds: 0,
+                commitFinalTimeoutSeconds: 3.0
+            ),
+            outboundSenderOverride: { raw in
+                collector.recordOutboundJSON(raw)
+                if raw.contains("\"input_audio_buffer.append\"") && armSuspendHop2Append.value {
+                    armSuspendHop2Append.mutate { $0 = false }
+                    try await withCheckedThrowingContinuation { cont in
+                        hop2Cont.mutate { $0 = cont }
+                        hop2Suspended.mutate { $0 = true }
+                    }
+                }
+            },
+            turnPredictor: predictor,
+            useDefaultTurnPredictor: false,
+            speechDetector: nil,
+            useDefaultSpeechDetector: false,
+            telemetry: TelemetryLogger(enabledOverride: false),
+            nowProvider: { clock.now }
+        )
+        await client.setContextualEventHandler { event, uid in
+            collector.recordEvent(event, telemetryUtteranceID: uid, at: clock.now)
+        }
+        try await client.connect()
+        await client.handleServerEventJSON(#"{"type":"session.created","session":{"id":"r2_4"}}"#)
+        await client.handleServerEventJSON(#"{"type":"session.updated","session":{"id":"r2_4","audio":{"input":{"transcription":{"model":"azure-streaming-asr"}}}}}"#)
+
+        // Hop 1: seg 1 commits at 800ms and completes immediately (stored as `.ready` in chain)
+        for _ in 0..<4 { clock.advance(ms: 40); await client.appendAudioPCM16(Self.speechNear40ms) }
+        for _ in 0..<24 { clock.advance(ms: 40); await client.appendAudioPCM16(Self.noiseFloor40ms) } // 960ms
+        await client.handleServerEventJSON(#"{"type":"input_audio_buffer.committed","item_id":"r2_4_seg1"}"#)
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"r2_4_seg1","transcript":"第一段"}"#)
+
+        // Seg 2 resumes + 19 silence frames (760ms)
+        for _ in 0..<4 { clock.advance(ms: 40); await client.appendAudioPCM16(Self.speechNear40ms) }
+        for _ in 0..<19 { clock.advance(ms: 40); await client.appendAudioPCM16(Self.noiseFloor40ms) }
+
+        // Frame 20 (800ms): pre-registers token2 into chain and suspends inside `sendAudioAppend`!
+        armSuspendHop2Append.mutate { $0 = true }
+        let hop2Task = Task {
+            clock.advance(ms: 40)
+            await client.appendAudioPCM16(Self.noiseFloor40ms)
+        }
+        let suspended = await waitUntil(pollIntervalNs: 1_000_000) { hop2Suspended.value }
+        XCTAssertTrue(suspended)
+
+        // While suspended: reentrant silence frames 21..30 (840..1200ms) auto-promote chain to `.finalized`,
+        // AND then `clearAudioBuffer()` bumps `audioBufferClearEpoch` (preserving `.finalized` chain)!
+        for _ in 0..<10 { clock.advance(ms: 40); await client.appendAudioPCM16(Self.noiseFloor40ms) }
+        XCTAssertEqual(collector.speechStoppedCount, 1, "Chain auto-promoted at 1200ms while hop-2 append suspended")
+        try await client.clearAudioBuffer()
+
+        // Resume hop-2's suspended `sendAudioAppend` -> hits `audioBufferClearEpoch` mismatch before `sendCommit` ->
+        // `defer` MUST resolve uncommitted token2 to `.failed` so the finalized chain converges cleanly!
+        var contToResume: CheckedContinuation<Void, Error>?
+        hop2Cont.mutate { contToResume = $0; $0 = nil }
+        contToResume?.resume()
+        await hop2Task.value
+
+        let hasChainAfter = await client.hasActiveContinuationStateForTesting()
+        let pendingAfter = await client.pendingASRCommits().count
+        XCTAssertFalse(hasChainAfter, "Finalized chain must converge cleanly with ZERO permanently-pending orphan segment")
+        XCTAssertEqual(pendingAfter, 0)
+        XCTAssertTrue(collector.discardedReasons.contains(.serverError), "Uncommitted pre-registered segment abort must fail closed")
+    }
 }
