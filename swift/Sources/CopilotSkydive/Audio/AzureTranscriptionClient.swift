@@ -1914,6 +1914,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
             predictor: newConfiguration.turnDetectionMode.serverVADEnabled ? nil : turnPredictor,
             speechDetector: speechDetector
         )
+        suppressedEvictedUtteranceActive = false
         serverVADSpeechActive = false
         clearCommitTrackingState(reason: .disconnected)
         if handshakeState == .ready || handshakeState == .awaitingSessionUpdated {
@@ -1991,6 +1992,17 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
     ///   dormant wake-up so `flushPendingActions()` never double-VADs).
     public func appendAudioPCM16(_ pcmData: Data) async {
         guard !pcmData.isEmpty, !explicitlyDisconnected else { return }
+
+        if suppressedEvictedUtteranceActive && configuration.turnDetectionMode == .clientEnergyVAD {
+            let decision = vad.process(pcmData)
+            if decision.didEndSpeech || !vad.isSpeaking {
+                suppressedEvictedUtteranceActive = false
+            }
+            if handshakeState == .ready && !isFlushingPending && !vad.isSpeaking && idleDormancyTask == nil {
+                scheduleIdleDormancyTimerIfNeeded()
+            }
+            return
+        }
 
         if handshakeState == .ready && !isFlushingPending {
             await processReadyAudioChunkUnlocked(pcmData)
@@ -5095,9 +5107,9 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
             }
         }
         continuationChains.removeAll()
-        // Preserve idle pre-roll, but never carry an abandoned utterance into a reconnect.
-        if vad.isSpeaking { vad.reset() }
-        suppressedEvictedUtteranceActive = false
+        // Preserve idle pre-roll and any active evicted-utterance tail suppression across transient
+        // transport drops, while never carrying a live abandoned utterance into a reconnect.
+        if vad.isSpeaking && !suppressedEvictedUtteranceActive { vad.reset() }
         if let activeUID = activeTelemetryUtteranceID, notifiedUIDs.contains(activeUID) {
             activeShadow.reset()
             activeTelemetryUtteranceID = nil
@@ -5446,6 +5458,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         lastEndpointLatencyMs.store(nil)
         activeSessionID = nil
         vad.reset()
+        suppressedEvictedUtteranceActive = false
         if wasDormant {
             dormancyHandler?(false)
         }

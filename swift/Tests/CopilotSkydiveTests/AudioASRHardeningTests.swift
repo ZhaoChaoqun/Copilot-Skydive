@@ -1593,4 +1593,112 @@ final class AudioASRHardeningTests: XCTestCase {
         XCTAssertEqual(sanitizedEvents[0]["stage"] as? String, "intermediate")
         XCTAssertEqual(sanitizedEvents[0]["count"] as? Int, 2)
     }
+
+    /// Round-2 Codex P1: A second transient transport drop (`handleTransportDrop`) occurring mid-A2
+    /// after prefix A1 ("不要") was evicted MUST keep `suppressedEvictedUtteranceActive` and VAD active
+    /// until genuine trailing silence ends A2 — never resetting VAD and re-admitting the remaining A2 tail
+    /// standalone on the reconnected generation.
+    func testRound2CodexSecondDisconnectMidA2PreservesSuppressionUntilSilence() async throws {
+        let clock = HardeningClock(start: 4600.0)
+        let collector = HardeningEventCollector()
+        let predictor = HardeningTurnPredictor(
+            responses: [0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.95],
+            fallback: 0.95,
+            inferenceMs: 5.0
+        )
+        let envCfg = EnvConfig(values: ["AZURE_OPENAI_ENDPOINT": "https://res.cognitiveservices.azure.com"])
+        let vadCfg = HybridVoiceActivityDetector.Configuration(
+            speechStartThreshold: 0.018,
+            speechStopThreshold: 0.010,
+            silenceDurationMs: 600,
+            minSpeechMs: 120,
+            preRollChunks: 2,
+            minOnsetFrames: 2,
+            minUtterancePeakRMS: 0.015
+        )
+        let client = AzureTranscriptionClient(
+            config: envCfg,
+            configuration: AzureTranscriptionConfiguration(
+                model: .streamingASR,
+                turnDetectionMode: .clientEnergyVAD,
+                vadConfiguration: vadCfg,
+                maxBufferedChunks: 30,
+                idleDormancySeconds: 0,
+                commitFinalTimeoutSeconds: 3.0
+            ),
+            outboundSenderOverride: { collector.recordOutboundJSON($0) },
+            turnPredictor: predictor,
+            useDefaultTurnPredictor: false,
+            speechDetector: nil,
+            useDefaultSpeechDetector: false,
+            telemetry: TelemetryLogger(enabledOverride: false),
+            reconnectBackoffSeconds: [0.01],
+            nowProvider: { clock.now }
+        )
+        await client.setContextualEventHandler { event, uid in
+            collector.recordEvent(event, telemetryUtteranceID: uid)
+        }
+
+        try await client.connect()
+        await client.handleServerEventJSON(#"{"type":"session.created","session":{"id":"s_r2_0"}}"#)
+        await client.handleServerEventJSON(#"{"type":"session.updated","session":{"id":"s_r2_0","audio":{"input":{"transcription":{"model":"azure-streaming-asr"}}}}}"#)
+        await client.handleServerEventJSON(#"{"type":"error","error":{"code":"session_idle_timeout","message":"idle"}}"#)
+        collector.resetOutbound()
+
+        let a1Speech = Self.makePCM16(durationMs: 40, targetRMS: 0.060, frequencyHz: 260.0)
+        let a2Speech = Self.makePCM16(durationMs: 40, targetRMS: 0.060, frequencyHz: 440.0)
+        let bSpeech = Self.makePCM16(durationMs: 40, targetRMS: 0.060, frequencyHz: 720.0)
+
+        for _ in 0..<2 { clock.advance(ms: 40); await client.appendAudioPCM16(Self.noiseFloor40ms) }
+        // A1 ("不要") tentative commit + A2 ("发送这封邮件") overflows 30 chunks -> A invalidated & suppressed.
+        for _ in 0..<4 { clock.advance(ms: 40); await client.appendAudioPCM16(a1Speech) }
+        for _ in 0..<24 { clock.advance(ms: 40); await client.appendAudioPCM16(Self.noiseFloor40ms) }
+        for _ in 0..<10 { clock.advance(ms: 40); await client.appendAudioPCM16(a2Speech) }
+
+        // First reconnect completes mid-A2.
+        let gen1 = await client.currentConnectionGeneration()
+        await client.handleServerEventJSON(#"{"type":"session.created","session":{"id":"s_r2_g1"}}"#, connectionGeneration: gen1)
+        await client.handleServerEventJSON(#"{"type":"session.updated","session":{"id":"s_r2_g1","audio":{"input":{"transcription":{"model":"azure-streaming-asr"}}}}}"#, connectionGeneration: gen1)
+
+        // SECOND transient disconnect occurs mid-A2 while user is still speaking A2!
+        await client.simulateTransportDropForTesting(reason: "mid_a2_second_drop")
+        let reachedGen2 = await waitUntilAsync {
+            let gen = await client.currentConnectionGeneration()
+            let state = await client.currentHandshakeState()
+            return gen > gen1 && state == .awaitingSessionCreated
+        }
+        XCTAssertTrue(reachedGen2)
+        let gen2 = await client.currentConnectionGeneration()
+
+        // Remaining A2 speech frames arrive across Gen-2 handshake & ready -> MUST stay suppressed!
+        for _ in 0..<3 { clock.advance(ms: 40); await client.appendAudioPCM16(a2Speech) }
+        await client.handleServerEventJSON(#"{"type":"session.created","session":{"id":"s_r2_g2"}}"#, connectionGeneration: gen2)
+        await client.handleServerEventJSON(#"{"type":"session.updated","session":{"id":"s_r2_g2","audio":{"input":{"transcription":{"model":"azure-streaming-asr"}}}}}"#, connectionGeneration: gen2)
+        for _ in 0..<4 { clock.advance(ms: 40); await client.appendAudioPCM16(a2Speech) }
+        for _ in 0..<30 { clock.advance(ms: 40); await client.appendAudioPCM16(Self.noiseFloor40ms) }
+
+        XCTAssertEqual(audioBytesPrecedingEachCommit(in: collector.outboundPayloads).count, 0, "Second disconnect mid-A2 must NEVER re-admit the suppressed A2 tail standalone")
+        let startedCountAfterA = collector.entries.filter {
+            if case .speechStarted = $0.event { return true }
+            return false
+        }.count
+        XCTAssertEqual(startedCountAfterA, 1, "Remaining A2 tail after second drop must never trigger a phantom speechStarted")
+
+        // After A2's genuine trailing silence ends, fresh utterance B ("打开日历") works cleanly on Gen-2!
+        for _ in 0..<4 { clock.advance(ms: 40); await client.appendAudioPCM16(bSpeech) }
+        for _ in 0..<10 { clock.advance(ms: 40); await client.appendAudioPCM16(Self.noiseFloor40ms) }
+        let commitChunks = audioChunksPrecedingEachCommit(in: collector.outboundPayloads)
+        XCTAssertEqual(commitChunks.count, 1)
+        XCTAssertFalse(commitChunks[0].contains(a1Speech))
+        XCTAssertFalse(commitChunks[0].contains(a2Speech))
+        XCTAssertEqual(commitChunks[0].filter { $0 == bSpeech }.count, 4)
+
+        await client.handleServerEventJSON(#"{"type":"input_audio_buffer.committed","item_id":"item_r2_B"}"#, connectionGeneration: gen2)
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"item_r2_B","transcript":"打开日历"}"#, connectionGeneration: gen2)
+        let finals = collector.entries.compactMap { entry -> String? in
+            if case .completed(_, let t, _) = entry.event { return t }
+            return nil
+        }
+        XCTAssertEqual(finals, ["打开日历"])
+    }
 }
