@@ -74,17 +74,23 @@ public final class SkydiveAppSession: @unchecked Sendable {
         public let mode: ActionReviewMode
         public let resolution: ActionReviewResolution
         public let resolvedAtMonotonic: Double
+        public let turnEpoch: UInt64
+        public let responseGeneration: UInt64?
 
         public init(
             reviewID: UUID,
             mode: ActionReviewMode,
             resolution: ActionReviewResolution,
-            resolvedAtMonotonic: Double
+            resolvedAtMonotonic: Double,
+            turnEpoch: UInt64 = 0,
+            responseGeneration: UInt64? = nil
         ) {
             self.reviewID = reviewID
             self.mode = mode
             self.resolution = resolution
             self.resolvedAtMonotonic = resolvedAtMonotonic
+            self.turnEpoch = turnEpoch
+            self.responseGeneration = responseGeneration
         }
     }
 
@@ -105,10 +111,12 @@ public final class SkydiveAppSession: @unchecked Sendable {
         public let startedAtMonotonic: Double
         public let mode: ActionReviewMode
         public var phase: Phase
+        public let ruleID: String?
         public let actionSummary: String
         public let targetBundleID: String?
         public let targetWindowID: CGWindowID?
         public var axLabelBestEffort: String?
+        public let expectedAXRole: String?
         public let boundCommand: SkydiveAppEvent.Command?
         public let isPaymentOrHighTrustBoundary: Bool
         public var deadlineMonotonic: Double { startedAtMonotonic + durationMs / 1000.0 }
@@ -122,10 +130,12 @@ public final class SkydiveAppSession: @unchecked Sendable {
             phase: Phase = .awaitingUser,
             turnEpoch: UInt64 = 0,
             responseGeneration: UInt64? = nil,
+            ruleID: String? = nil,
             actionSummary: String = "",
             targetBundleID: String? = nil,
             targetWindowID: CGWindowID? = nil,
             axLabelBestEffort: String? = nil,
+            expectedAXRole: String? = nil,
             boundCommand: SkydiveAppEvent.Command? = nil,
             isPaymentOrHighTrustBoundary: Bool = false
         ) {
@@ -137,10 +147,12 @@ public final class SkydiveAppSession: @unchecked Sendable {
             self.startedAtMonotonic = startedAtMonotonic
             self.mode = mode
             self.phase = phase
+            self.ruleID = ruleID
             self.actionSummary = actionSummary
             self.targetBundleID = targetBundleID
             self.targetWindowID = targetWindowID
             self.axLabelBestEffort = axLabelBestEffort
+            self.expectedAXRole = expectedAXRole
             self.boundCommand = boundCommand
             self.isPaymentOrHighTrustBoundary = isPaymentOrHighTrustBoundary
         }
@@ -150,19 +162,34 @@ public final class SkydiveAppSession: @unchecked Sendable {
         }
 
         /// Verifies that the live foreground target still matches the snapshot captured when
-        /// this review was created. Returns `false` if a bound `targetBundleID` or `targetWindowID`
-        /// drifted to a different application or window.
+        /// this review was created. For `.hardApproval` (`requireWindowID == true`), `nil` or `0`
+        /// `windowID` and empty `bundleID` are strictly rejected fail-closed (never wildcard-passed).
         public func matchesTarget(
             bundleID currentBundleID: String?,
-            windowID currentWindowID: CGWindowID?
+            windowID currentWindowID: CGWindowID?,
+            requireWindowID: Bool? = nil
         ) -> Bool {
+            let strictWindow = requireWindowID ?? (mode == .hardApproval)
+            if strictWindow {
+                guard let expectedBundle = targetBundleID, !expectedBundle.isEmpty,
+                      let actualBundle = currentBundleID, !actualBundle.isEmpty,
+                      actualBundle.caseInsensitiveCompare(expectedBundle) == .orderedSame else {
+                    return false
+                }
+                guard let expectedWindow = targetWindowID, expectedWindow != 0,
+                      let actualWindow = currentWindowID, actualWindow != 0,
+                      actualWindow == expectedWindow else {
+                    return false
+                }
+                return true
+            }
             if let expectedBundle = targetBundleID, !expectedBundle.isEmpty {
                 guard let actualBundle = currentBundleID,
                       actualBundle.caseInsensitiveCompare(expectedBundle) == .orderedSame else {
                     return false
                 }
             }
-            if let expectedWindow = targetWindowID {
+            if let expectedWindow = targetWindowID, expectedWindow != 0 {
                 guard let actualWindow = currentWindowID, actualWindow == expectedWindow else {
                     return false
                 }
@@ -178,17 +205,11 @@ public final class SkydiveAppSession: @unchecked Sendable {
         case rejected(reason: String)
     }
 
-    /// Approval sources strictly prohibited from approving a `.hardApproval` review.
-    private static let disallowedHardApprovalSources: Set<String> = [
-        "partial_voice",
-        "partial_asr",
-        "plain_return",
-        "confirm_cancel",
-        "command",
-        "soft_pacing_elapsed",
-        "timeout",
-        "hotkey_tab",
-        "arbitrary_click"
+    /// Strict allowlist of explicit approval sources permitted to approve a `.hardApproval` review.
+    public static let allowedHardApprovalSources: Set<String> = [
+        "hud_approve",
+        "hotkey_cmd_return",
+        "final_voice"
     ]
 
     private let lock = NSLock()
@@ -310,10 +331,12 @@ public final class SkydiveAppSession: @unchecked Sendable {
         mode: ActionReviewMode = .hardApproval,
         turnEpoch: UInt64 = 0,
         responseGeneration: UInt64? = nil,
+        ruleID: String? = nil,
         actionSummary: String = "",
         targetBundleID: String? = nil,
         targetWindowID: CGWindowID? = nil,
         axLabelBestEffort: String? = nil,
+        expectedAXRole: String? = nil,
         boundCommand: SkydiveAppEvent.Command? = nil,
         isPaymentOrHighTrustBoundary: Bool = false,
         nowMonotonic: Double = ProcessInfo.processInfo.systemUptime
@@ -346,10 +369,12 @@ public final class SkydiveAppSession: @unchecked Sendable {
                 phase: .awaitingUser,
                 turnEpoch: turnEpoch,
                 responseGeneration: responseGeneration,
+                ruleID: ruleID,
                 actionSummary: actionSummary,
                 targetBundleID: targetBundleID,
                 targetWindowID: targetWindowID,
                 axLabelBestEffort: axLabelBestEffort,
+                expectedAXRole: expectedAXRole,
                 boundCommand: boundCommand,
                 isPaymentOrHighTrustBoundary: isPaymentOrHighTrustBoundary
             )
@@ -378,7 +403,7 @@ public final class SkydiveAppSession: @unchecked Sendable {
     ///   drift invalidates the review immediately and fails closed.
     public func claimApprovedReview(
         expectedReviewID: UUID,
-        source: String = "user",
+        source: String = "hud_approve",
         expectedTurnEpoch: UInt64? = nil,
         currentTargetBundleID: String? = nil,
         currentTargetWindowID: CGWindowID? = nil,
@@ -394,7 +419,7 @@ public final class SkydiveAppSession: @unchecked Sendable {
             }
             let normalizedSource = source.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             if review.mode == .hardApproval {
-                if Self.disallowedHardApprovalSources.contains(normalizedSource) || normalizedSource.isEmpty {
+                guard Self.allowedHardApprovalSources.contains(normalizedSource) else {
                     return .rejected(reason: "non_explicit_approval_source")
                 }
                 if review.phase == .expired || review.isPastDeadline(at: nowMonotonic) {
@@ -418,7 +443,8 @@ public final class SkydiveAppSession: @unchecked Sendable {
                 }
                 if verifyTargetSnapshot && !review.matchesTarget(
                     bundleID: currentTargetBundleID,
-                    windowID: currentTargetWindowID
+                    windowID: currentTargetWindowID,
+                    requireWindowID: true
                 ) {
                     pendingReview = nil
                     recordTerminalOutcomeIfUnrecordedLocked(
@@ -509,7 +535,7 @@ public final class SkydiveAppSession: @unchecked Sendable {
     @discardableResult
     public func approvePendingReview(
         expectedReviewID: UUID,
-        source: String = "user",
+        source: String = "hud_approve",
         expectedTurnEpoch: UInt64? = nil,
         currentTargetBundleID: String? = nil,
         currentTargetWindowID: CGWindowID? = nil,
@@ -619,7 +645,9 @@ public final class SkydiveAppSession: @unchecked Sendable {
             reviewID: review.id,
             mode: review.mode,
             resolution: resolution,
-            resolvedAtMonotonic: nowMonotonic
+            resolvedAtMonotonic: nowMonotonic,
+            turnEpoch: review.turnEpoch,
+            responseGeneration: review.responseGeneration
         )
     }
 

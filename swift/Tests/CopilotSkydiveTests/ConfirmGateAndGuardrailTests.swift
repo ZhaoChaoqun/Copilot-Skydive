@@ -17,7 +17,8 @@ final class ConfirmGateAndGuardrailTests: XCTestCase {
         dispatchedKeys: SharedLockedBox<[String]> = SharedLockedBox([]),
         dispatchedClicks: SharedLockedBox<[CGPoint]> = SharedLockedBox([]),
         axLookup: (@Sendable (CGPoint) -> ActionSafetyAXHit?)? = nil,
-        hardApprovalDurationMs: Double = 4000.0
+        hardApprovalDurationMs: Double = 4000.0,
+        telemetry: TelemetryLogger = .init(enabledOverride: false)
     ) -> (
         session: DesktopSession,
         transport: SharedMockRealtimeTransport,
@@ -48,7 +49,7 @@ final class ConfirmGateAndGuardrailTests: XCTestCase {
             state: state,
             config: config,
             realtime: transport,
-            telemetry: .init(enabledOverride: false),
+            telemetry: telemetry,
             environment: .init(
                 captureFrame: { _ in frame },
                 frontmostAppProvider: { frontmostBox.value },
@@ -333,11 +334,12 @@ final class ConfirmGateAndGuardrailTests: XCTestCase {
         XCTAssertEqual(ActionReviewVoiceMatcher.evaluateFinalTranscript("don't send"), .cancel)
         XCTAssertEqual(ActionReviewVoiceMatcher.evaluateFinalTranscript("嗯"), .none)
         XCTAssertEqual(ActionReviewVoiceMatcher.evaluateFinalTranscript("ok"), .none)
-        XCTAssertEqual(ActionReviewVoiceMatcher.evaluateFinalTranscript("确认发送"), .approve)
-        XCTAssertEqual(ActionReviewVoiceMatcher.evaluateFinalTranscript("确认"), .approve)
-        XCTAssertEqual(ActionReviewVoiceMatcher.evaluateFinalTranscript("发吧"), .approve)
-        XCTAssertEqual(ActionReviewVoiceMatcher.evaluateFinalTranscript("approve"), .approve)
-        XCTAssertEqual(ActionReviewVoiceMatcher.evaluateFinalTranscript("go ahead"), .approve)
+        XCTAssertEqual(ActionReviewVoiceMatcher.evaluateFinalTranscript("确认发送"), .approve(intent: .send))
+        XCTAssertEqual(ActionReviewVoiceMatcher.evaluateFinalTranscript("确认删除"), .approve(intent: .delete))
+        XCTAssertEqual(ActionReviewVoiceMatcher.evaluateFinalTranscript("确认"), .approve(intent: .genericConfirm))
+        XCTAssertEqual(ActionReviewVoiceMatcher.evaluateFinalTranscript("发吧"), .approve(intent: .send))
+        XCTAssertEqual(ActionReviewVoiceMatcher.evaluateFinalTranscript("approve"), .approve(intent: .genericConfirm))
+        XCTAssertEqual(ActionReviewVoiceMatcher.evaluateFinalTranscript("go ahead"), .approve(intent: .genericConfirm))
 
         // End-to-end DesktopSession voice test with realistic mic noise floor (0.002), far-field (0.008), near-field (0.06).
         let frontBox = SharedLockedBox(AppIdentity(name: "Mail", bundleID: "com.apple.mail", pid: 420))
@@ -836,5 +838,517 @@ final class ConfirmGateAndGuardrailTests: XCTestCase {
         XCTAssertEqual(interruptCount, 0)
         XCTAssertFalse(hud.isVisible)
         XCTAssertFalse(session.executionPermit.hasBlocker(.pendingApproval))
+    }
+
+    // MARK: - 9. Round-1 Review Hardening Negative Controls
+
+    @MainActor
+    func testStaleOrInactiveOnConfirmLeavesZeroPendingApprovalBlockerAndNoReview() async throws {
+        let frontBox = SharedLockedBox(AppIdentity(name: "Notes", bundleID: "com.apple.Notes", pid: 501))
+        let winBox = SharedLockedBox<CGWindowID?>(7001)
+        let (session, _, _, _, hud) = makeIsolatedSession(
+            enterpriseGuardrail: false,
+            frontmostBox: frontBox,
+            windowIDBox: winBox
+        )
+        defer {
+            PhysicalInputMonitor.shared.reset()
+            session.interrupt(playCue: false)
+        }
+
+        // 1. Inactive turn (`hasActiveTurn == false`, not standalone) -> must skip cleanly with 0 zombie blocker.
+        let msgInactive = try await session.commandExecutor.delegates.onConfirm?(500, CGPoint(x: 400, y: 300))
+        XCTAssertEqual(msgInactive, "Confirm skipped (turn inactive or interrupted).")
+        XCTAssertNil(session.appSession.currentPendingReview)
+        XCTAssertFalse(session.executionPermit.hasBlocker(.pendingApproval))
+        XCTAssertFalse(hud.isVisible)
+
+        // 2. Cancelled task during an active turn -> must skip cleanly with 0 zombie blocker.
+        session.submitTextPrompt("Start turn")
+        let activeTask = Task { () -> String? in
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try? await session.commandExecutor.delegates.onConfirm?(500, CGPoint(x: 400, y: 300))
+        }
+        let cancelledMsg = await activeTask.value
+        XCTAssertEqual(cancelledMsg, "Confirm skipped (turn inactive or interrupted).")
+        XCTAssertNil(session.appSession.currentPendingReview)
+        XCTAssertFalse(session.executionPermit.hasBlocker(.pendingApproval))
+        XCTAssertFalse(hud.isVisible)
+
+        // 3. Physical interrupt active -> must skip cleanly with 0 zombie blocker.
+        PhysicalInputMonitor.shared.recordPhysicalConflict("user moved mouse")
+        let interruptedMsg = try await session.commandExecutor.delegates.onConfirm?(500, CGPoint(x: 400, y: 300))
+        XCTAssertEqual(interruptedMsg, "Confirm skipped (turn inactive or interrupted).")
+        XCTAssertNil(session.appSession.currentPendingReview)
+        XCTAssertFalse(session.executionPermit.hasBlocker(.pendingApproval))
+        PhysicalInputMonitor.shared.reset()
+    }
+
+    func testAXProbeUsesPerPIDWithoutMutatingSystemWideRestoresFallbackTimeoutAndCapsConcurrency() async {
+        let systemWide = AXUIElementCreateSystemWide()
+
+        // 1. With valid PID (> 0): systemWide timeout must NEVER be mutated!
+        var timeoutCallsPID: [(isSystemWide: Bool, timeout: Float)] = []
+        let dummyChild = AXUIElementCreateApplication(getpid())
+        let pidHit = ActionSafetyPolicy.liveAXHitAtPoint(
+            CGPoint(x: 200, y: 200),
+            pid: getpid(),
+            timeoutSeconds: 0.015,
+            isTrusted: { true },
+            setMessagingTimeout: { elem, timeout in
+                timeoutCallsPID.append((CFEqual(elem, systemWide), timeout))
+                return .success
+            },
+            copyElementAtPosition: { _, _, _ in dummyChild },
+            readElementHit: { _ in ActionSafetyAXHit(role: "AXButton", title: "Send") }
+        )
+        XCTAssertEqual(pidHit?.title, "Send")
+        XCTAssertFalse(
+            timeoutCallsPID.contains(where: { $0.isSystemWide }),
+            "Per-PID AX probe must never mutate global AXUIElementCreateSystemWide() timeout"
+        )
+
+        // 2. Fallback (pid == nil): systemWide timeout MUST be restored to 0 via defer even on lookup failure!
+        var timeoutCallsFallback: [(isSystemWide: Bool, timeout: Float)] = []
+        let fallbackMiss = ActionSafetyPolicy.liveAXHitAtPoint(
+            CGPoint(x: 200, y: 200),
+            pid: nil,
+            timeoutSeconds: 0.015,
+            isTrusted: { true },
+            setMessagingTimeout: { elem, timeout in
+                timeoutCallsFallback.append((CFEqual(elem, systemWide), timeout))
+                return .success
+            },
+            copyElementAtPosition: { _, _, _ in nil },
+            readElementHit: { _ in ActionSafetyAXHit(role: "AXButton", title: "Send") }
+        )
+        XCTAssertNil(fallbackMiss)
+        XCTAssertEqual(timeoutCallsFallback.count, 2)
+        XCTAssertTrue(timeoutCallsFallback[0].isSystemWide && abs(timeoutCallsFallback[0].timeout - 0.015) < 0.0001)
+        XCTAssertTrue(timeoutCallsFallback[1].isSystemWide && timeoutCallsFallback[1].timeout == 0.0)
+
+        // 3. Concurrency cap (max 2 in-flight probes): 3rd probe fast-returns nil while 2 slow probes occupy slots.
+        let entered = SharedLockedBox(0)
+        let releaseGate = DispatchSemaphore(value: 0)
+        let cappedPolicy = ActionSafetyPolicy(
+            isEnterpriseGuardrailEnabled: true,
+            axTimeoutMs: 20.0,
+            axElementLookup: { _ in
+                entered.mutate { $0 += 1 }
+                _ = releaseGate.wait(timeout: .now() + .milliseconds(250))
+                return ActionSafetyAXHit(role: "AXButton", title: "Send")
+            }
+        )
+
+        async let p1 = cappedPolicy.probeAXHitWithBudget(at: CGPoint(x: 10, y: 10), pid: getpid())
+        async let p2 = cappedPolicy.probeAXHitWithBudget(at: CGPoint(x: 20, y: 20), pid: getpid())
+        let twoActive = await waitUntil(timeoutSeconds: 1.0) { entered.value == 2 }
+        XCTAssertTrue(twoActive)
+
+        let t0 = CFAbsoluteTimeGetCurrent()
+        let p3 = await cappedPolicy.probeAXHitWithBudget(at: CGPoint(x: 30, y: 30), pid: getpid())
+        let p3Ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+        XCTAssertNil(p3, "3rd concurrent AX probe must fast-return nil when 2 probes are already in flight")
+        XCTAssertLessThan(p3Ms, 15.0, "Saturated 3rd probe must fast-return immediately without waiting (took \(p3Ms)ms)")
+        XCTAssertEqual(entered.value, 2, "3rd probe must not enter lookup while 2 probes are active")
+
+        releaseGate.signal()
+        releaseGate.signal()
+        _ = await (p1, p2)
+    }
+
+    @MainActor
+    func testCrossReviewLateFinalAndMismatchedVoiceIntentAreRejected() async {
+        let frontBox = SharedLockedBox(AppIdentity(name: "Finder", bundleID: "com.apple.finder", pid: 510))
+        let winBox = SharedLockedBox<CGWindowID?>(7101)
+        let dispatchedKeys = SharedLockedBox<[String]>([])
+        let nearField = SpeechUtteranceMetrics(peakRMS: 0.06, meanRMS: 0.03, speechDurationMs: 400, frameCount: 20)
+
+        let (session, transport, _, _, hud) = makeIsolatedSession(
+            enterpriseGuardrail: true,
+            frontmostBox: frontBox,
+            windowIDBox: winBox,
+            dispatchedKeys: dispatchedKeys,
+            hardApprovalDurationMs: 10_000.0
+        )
+        defer { session.interrupt(playCue: false) }
+
+        // 1. Utterance started BEFORE the review appeared -> Final "确认删除" MUST NOT approve the newer review!
+        session.submitTextPrompt("Delete item in Finder")
+        let sent1 = await waitUntil { await transport.userTexts.count == 1 }
+        XCTAssertTrue(sent1)
+
+        // Speech onset happens BEFORE Finder Cmd+Backspace arms Hard Approval.
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "pre-review-uid")
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("press cmd+backspace\n"))
+        session.dispatchEventForTesting(.responseDone)
+
+        let armed1 = await waitUntil { session.appSession.currentPendingReview?.mode == .hardApproval && hud.isVisible }
+        XCTAssertTrue(armed1)
+        let review1ID = try! XCTUnwrap(session.appSession.currentPendingReview?.id)
+
+        session.dispatchEventForTesting(
+            .userTranscript("确认删除", isFinal: true, utteranceMetrics: nearField, itemID: "pre-item"),
+            telemetryUtteranceID: "pre-review-uid"
+        )
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        XCTAssertEqual(session.appSession.currentPendingReview?.id, review1ID, "Utterance started BEFORE review appeared must NEVER approve it")
+        XCTAssertTrue(dispatchedKeys.value.isEmpty)
+
+        // 2. Mismatched typed intent: "确认发送" (.send) MUST NOT approve Finder delete (.delete)!
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "wrong-intent-uid")
+        session.dispatchEventForTesting(
+            .userTranscript("确认发送", isFinal: true, utteranceMetrics: nearField, itemID: "wrong-intent-item"),
+            telemetryUtteranceID: "wrong-intent-uid"
+        )
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        XCTAssertEqual(session.appSession.currentPendingReview?.id, review1ID, "'确认发送' must NEVER approve a Finder delete review")
+        XCTAssertTrue(dispatchedKeys.value.isEmpty)
+
+        // 3. Utterance started while Review 1 was active -> Review 1 cancelled and Review 2 starts ->
+        //    late Final from Review 1's utterance MUST NOT approve Review 2!
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "stale-review1-uid")
+        XCTAssertTrue(session.cancelPendingReview(reviewID: review1ID, source: "hud_cancel"))
+        let cont1 = await waitUntil { await transport.userTexts.count == 2 }
+        XCTAssertTrue(cont1)
+
+        // Switch to Mail and arm Review 2 (`mail_send_hotkey`).
+        frontBox.value = AppIdentity(name: "Mail", bundleID: "com.apple.mail", pid: 511)
+        winBox.value = 7102
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("press cmd+shift+d\n"))
+        session.dispatchEventForTesting(.responseDone)
+
+        let armed2 = await waitUntil { session.appSession.currentPendingReview?.mode == .hardApproval && hud.isVisible }
+        XCTAssertTrue(armed2)
+        let review2ID = try! XCTUnwrap(session.appSession.currentPendingReview?.id)
+        XCTAssertNotEqual(review2ID, review1ID)
+
+        // Late Final from utterance started during Review 1 MUST NOT approve Review 2!
+        session.dispatchEventForTesting(
+            .userTranscript("确认发送", isFinal: true, utteranceMetrics: nearField, itemID: "stale-r1-item"),
+            telemetryUtteranceID: "stale-review1-uid"
+        )
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        XCTAssertEqual(session.appSession.currentPendingReview?.id, review2ID, "Late Final bound to Review 1 must NEVER approve Review 2")
+        XCTAssertTrue(dispatchedKeys.value.isEmpty)
+
+        // Mismatched intent: "确认删除" (.delete) MUST NOT approve Mail send (.send)!
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "delete-on-mail-uid")
+        session.dispatchEventForTesting(
+            .userTranscript("确认删除", isFinal: true, utteranceMetrics: nearField, itemID: "del-mail-item"),
+            telemetryUtteranceID: "delete-on-mail-uid"
+        )
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        XCTAssertEqual(session.appSession.currentPendingReview?.id, review2ID, "'确认删除' must NEVER approve an email send review")
+        XCTAssertTrue(dispatchedKeys.value.isEmpty)
+
+        // 4. Payment / high-trust boundary rejects generic single-word voice approval ("确认" / "approve").
+        let paymentReview = SkydiveAppSession.PendingConfirmReview(
+            durationMs: 5000,
+            screenPoint: CGPoint(x: 500, y: 400),
+            startedAtMonotonic: 100.0,
+            mode: .hardApproval,
+            ruleID: "ax_high_risk_button",
+            actionSummary: "点击「支付」",
+            axLabelBestEffort: "支付",
+            isPaymentOrHighTrustBoundary: true
+        )
+        XCTAssertFalse(ActionReviewVoiceMatcher.isIntentCompatible(.genericConfirm, with: paymentReview))
+        XCTAssertFalse(ActionReviewVoiceMatcher.isIntentCompatible(.send, with: paymentReview))
+    }
+
+    @MainActor
+    func testPartialCancelRevokesReviewWhilePreservingCompoundCorrectionFinalForSteering() async {
+        let frontBox = SharedLockedBox(AppIdentity(name: "Mail", bundleID: "com.apple.mail", pid: 520))
+        let winBox = SharedLockedBox<CGWindowID?>(7201)
+        let dispatchedKeys = SharedLockedBox<[String]>([])
+        let nearField = SpeechUtteranceMetrics(peakRMS: 0.06, meanRMS: 0.03, speechDurationMs: 520, frameCount: 26)
+
+        let (session, transport, _, _, hud) = makeIsolatedSession(
+            enterpriseGuardrail: true,
+            frontmostBox: frontBox,
+            windowIDBox: winBox,
+            dispatchedKeys: dispatchedKeys,
+            hardApprovalDurationMs: 10_000.0
+        )
+        defer { session.interrupt(playCue: false) }
+
+        session.submitTextPrompt("Send email now")
+        let sent1 = await waitUntil { await transport.userTexts.count == 1 }
+        XCTAssertTrue(sent1)
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("press cmd+shift+d\n"))
+        session.dispatchEventForTesting(.responseDone)
+
+        let armed = await waitUntil { session.appSession.currentPendingReview?.mode == .hardApproval && hud.isVisible }
+        XCTAssertTrue(armed)
+
+        // Partial "别发" immediately revokes the pending review without resolving/swallowing the utterance UID.
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "corr-uid-1")
+        session.dispatchEventForTesting(
+            .userTranscript("别发", isFinal: false, utteranceMetrics: nearField, itemID: "corr-item-1"),
+            telemetryUtteranceID: "corr-uid-1"
+        )
+
+        let reviewCancelled = await waitUntil { session.appSession.currentPendingReview == nil && !hud.isVisible }
+        XCTAssertTrue(reviewCancelled, "Partial '别发' must cancel the pending review immediately")
+        XCTAssertEqual(session.appSession.latestReviewOutcome?.resolution, .cancelled(source: "partial_voice_cancel"))
+        XCTAssertTrue(dispatchedKeys.value.isEmpty)
+
+        // Full compound Final arrives on the SAME UID/itemID -> MUST NOT be swallowed; must reach the model via steering!
+        session.dispatchEventForTesting(
+            .userTranscript("别发，改成明天下午再发", isFinal: true, utteranceMetrics: nearField, itemID: "corr-item-1"),
+            telemetryUtteranceID: "corr-uid-1"
+        )
+
+        let steered = await waitUntil(timeoutSeconds: 3.0) {
+            let texts = await transport.userTexts.map(\.text)
+            return texts.contains(where: { $0.contains("别发，改成明天下午再发") })
+        }
+        XCTAssertTrue(steered, "Compound correction Final after partial review cancel must flow into steering and NEVER be swallowed")
+        XCTAssertTrue(dispatchedKeys.value.isEmpty, "Cancelled send must never execute")
+        XCTAssertFalse(session.executionPermit.hasBlocker(.voiceCorrection), "Voice hold must be released cleanly after Final")
+        XCTAssertFalse(session.executionPermit.hasBlocker(.pendingApproval))
+    }
+
+    @MainActor
+    func testCmdReturnAndEscapeAutoRepeatsAreSwallowedUntilKeyUpAndResetDoubleEscape() {
+        let box = ConfirmReviewKeyInterceptorBox(safetyTimeoutSeconds: 1.0)
+        let actions = SharedLockedBox<[ConfirmReviewKeyAction]>([])
+        let reviewID = UUID()
+        let escapeResetCount = SharedLockedBox(0)
+        box.setOnConsumedEscape { escapeResetCount.mutate { $0 += 1 } }
+
+        // 1. Cmd+Return initial press consumes & latches keyCode 36; subsequent auto-repeats MUST be swallowed until keyUp!
+        box.setActiveReview(id: reviewID, mode: .hardApproval) { action in
+            actions.mutate { $0.append(action) }
+        }
+        XCTAssertTrue(
+            box.handleKeyDown(keyCode: 36, flags: .maskCommand, isAutoRepeat: false, isSynthetic: false, now: 100.0),
+            "Initial Cmd+Return must be consumed"
+        )
+        XCTAssertTrue(
+            box.handleKeyDown(keyCode: 36, flags: .maskCommand, isAutoRepeat: true, isSynthetic: false, now: 100.25),
+            "Auto-repeat Cmd+Return after active target clears must STILL be swallowed until keyUp"
+        )
+        XCTAssertTrue(
+            box.handleKeyDown(keyCode: 36, flags: .maskCommand, isAutoRepeat: true, isSynthetic: false, now: 100.40),
+            "Second auto-repeat Cmd+Return must STILL be swallowed until keyUp"
+        )
+        // Matching keyUp clears latch (and swallows the orphaned keyUp).
+        XCTAssertTrue(box.handleKeyUp(keyCode: 36, isSynthetic: false, now: 100.50))
+        // Subsequent fresh Cmd+Return (no active review) passes through normally!
+        XCTAssertFalse(box.handleKeyDown(keyCode: 36, flags: .maskCommand, isAutoRepeat: false, isSynthetic: false, now: 100.60))
+
+        // 2. Escape auto-repeat swallowed until keyUp + triggers onConsumedEscape reset callback.
+        let reviewID2 = UUID()
+        box.setActiveReview(id: reviewID2, mode: .hardApproval) { action in
+            actions.mutate { $0.append(action) }
+        }
+        XCTAssertTrue(box.handleKeyDown(keyCode: 53, flags: [], isAutoRepeat: false, isSynthetic: false, now: 200.0))
+        XCTAssertEqual(escapeResetCount.value, 1)
+        XCTAssertTrue(box.handleKeyDown(keyCode: 53, flags: [], isAutoRepeat: true, isSynthetic: false, now: 200.2))
+        // Safety timeout also releases latch even if OS drops keyUp!
+        XCTAssertFalse(box.handleKeyDown(keyCode: 53, flags: [], isAutoRepeat: true, isSynthetic: false, now: 201.5))
+
+        RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+        XCTAssertEqual(actions.value.count, 2, "Only initial presses (never auto-repeats) may dispatch callbacks")
+    }
+
+    @MainActor
+    func testSameWindowAXDriftAndNilWindowIDBlockExecutionWithSeparateTelemetryAndAllowlist() async throws {
+        // 1. Explicit allowlist rejects arbitrary/unknown approval sources on Hard Approval.
+        let appSession = SkydiveAppSession()
+        let rev = try appSession.startConfirmReview(
+            durationMs: 5000,
+            screenPoint: CGPoint(x: 500, y: 400),
+            mode: .hardApproval,
+            turnEpoch: 1,
+            targetBundleID: "com.apple.Safari",
+            targetWindowID: 9001,
+            nowMonotonic: 100.0
+        )
+        for badSource in ["user", "late_click", "custom_bypass", "hud_continue", "hotkey_tab"] {
+            XCTAssertEqual(
+                appSession.claimApprovedReview(
+                    expectedReviewID: rev.id,
+                    source: badSource,
+                    expectedTurnEpoch: 1,
+                    currentTargetBundleID: "com.apple.Safari",
+                    currentTargetWindowID: 9001,
+                    verifyTargetSnapshot: true,
+                    nowMonotonic: 100.2
+                ),
+                .rejected(reason: "non_explicit_approval_source"),
+                "Allowlist must reject unapproved source '\(badSource)'"
+            )
+        }
+        // Nil windowID is NEVER a wildcard pass!
+        let nilWinRev = try appSession.startConfirmReview(
+            durationMs: 5000,
+            screenPoint: CGPoint(x: 500, y: 400),
+            mode: .hardApproval,
+            turnEpoch: 1,
+            targetBundleID: "com.apple.Safari",
+            targetWindowID: nil,
+            nowMonotonic: 110.0
+        )
+        XCTAssertFalse(nilWinRev.matchesTarget(bundleID: "com.apple.Safari", windowID: 9001))
+        XCTAssertFalse(nilWinRev.matchesTarget(bundleID: "com.apple.Safari", windowID: nil))
+
+        // 2. End-to-end nil windowID blocked fail-closed (0 execution).
+        let frontBox = SharedLockedBox(AppIdentity(name: "Mail", bundleID: "com.apple.mail", pid: 530))
+        let winBox = SharedLockedBox<CGWindowID?>(nil)
+        let dispatchedKeys = SharedLockedBox<[String]>([])
+        let (nilWinSession, nilWinTransport, _, _, nilWinHUD) = makeIsolatedSession(
+            enterpriseGuardrail: true,
+            frontmostBox: frontBox,
+            windowIDBox: winBox,
+            dispatchedKeys: dispatchedKeys
+        )
+        defer { nilWinSession.interrupt(playCue: false) }
+
+        nilWinSession.submitTextPrompt("Send mail with unverifiable window")
+        let sentNil = await waitUntil { await nilWinTransport.userTexts.count == 1 }
+        XCTAssertTrue(sentNil)
+        nilWinSession.dispatchEventForTesting(.responseCreated)
+        nilWinSession.dispatchEventForTesting(.assistantTextDelta("press cmd+shift+d\n"))
+        nilWinSession.dispatchEventForTesting(.responseDone)
+
+        let contNil = await waitUntil { await nilWinTransport.userTexts.count == 2 }
+        XCTAssertTrue(contNil)
+        XCTAssertTrue(dispatchedKeys.value.isEmpty, "Nil frontmost windowID must fail closed with 0 execution")
+        XCTAssertFalse(nilWinHUD.isVisible)
+
+        // 3. Same-window AX target drift: button at (500,300) changes from AXButton "Send" to AXButton "Cancel"
+        //    AFTER approval -> execution MUST be blocked and Tier-2 must report `Approval: approved / Execution: blocked / Reason: target_changed`!
+        let axHitBox = SharedLockedBox<ActionSafetyAXHit?>(ActionSafetyAXHit(role: "AXButton", title: "Send"))
+        let safariFront = SharedLockedBox(AppIdentity(name: "Safari", bundleID: "com.apple.Safari", pid: 531))
+        let safariWin = SharedLockedBox<CGWindowID?>(8888)
+        let dispatchedClicks = SharedLockedBox<[CGPoint]>([])
+
+        let telemetryURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("skydive-review-drift-\(UUID().uuidString).jsonl")
+        defer { try? FileManager.default.removeItem(at: telemetryURL) }
+        let driftTelemetry = TelemetryLogger(
+            enabledOverride: true,
+            eventsFileURL: telemetryURL,
+            asyncIOOverride: false
+        )
+
+        let (axSession, axTransport, _, _, axHUD) = makeIsolatedSession(
+            enterpriseGuardrail: true,
+            frontmostBox: safariFront,
+            windowIDBox: safariWin,
+            dispatchedClicks: dispatchedClicks,
+            axLookup: { _ in axHitBox.value },
+            hardApprovalDurationMs: 10_000.0,
+            telemetry: driftTelemetry
+        )
+        defer { axSession.interrupt(playCue: false) }
+
+        axSession.submitTextPrompt("Click Send button in web app")
+        let sentAX = await waitUntil { await axTransport.userTexts.count == 1 }
+        XCTAssertTrue(sentAX)
+        axSession.dispatchEventForTesting(.responseCreated)
+        axSession.dispatchEventForTesting(.assistantTextDelta("move 500,300\nclick left\n"))
+        axSession.dispatchEventForTesting(.responseDone)
+
+        let armedAX = await waitUntil { axSession.appSession.currentPendingReview?.mode == .hardApproval && axHUD.isVisible }
+        XCTAssertTrue(armedAX)
+        let axReviewID = try XCTUnwrap(axSession.appSession.currentPendingReview?.id)
+
+        // Same app & same windowID (8888), but DOM shifted so (500,300) now points at a different control!
+        axHitBox.value = ActionSafetyAXHit(role: "AXButton", title: "Cancel")
+        XCTAssertTrue(axSession.approvePendingReview(reviewID: axReviewID, source: "hud_approve"))
+
+        let contAX = await waitUntil { await axTransport.userTexts.count == 2 }
+        XCTAssertTrue(contAX)
+        XCTAssertTrue(dispatchedClicks.value.isEmpty, "Same-window AX target drift after approval MUST block click execution")
+
+        let axContinuationHeader = await axTransport.userTexts[1].text
+        XCTAssertTrue(
+            axContinuationHeader.contains("[Action review] Approval: approved / Execution: blocked / Reason: target_changed"),
+            "Tier-2 must separate approval from blocked execution: \(axContinuationHeader)"
+        )
+        let rawTelemetry = (try? String(contentsOf: telemetryURL, encoding: .utf8)) ?? ""
+        XCTAssertTrue(rawTelemetry.contains("action_review.approved_but_blocked"), "Must log action_review.approved_but_blocked telemetry")
+        XCTAssertFalse(rawTelemetry.contains("action_review.approved_dispatched"), "Must NEVER log action_review.approved_dispatched when execution is blocked")
+    }
+
+    @MainActor
+    func testLateSSECommandInSameGenerationAfterSoftReviewElapsedIsBlocked() async {
+        let frontBox = SharedLockedBox(AppIdentity(name: "Notes", bundleID: "com.apple.Notes", pid: 540))
+        let winBox = SharedLockedBox<CGWindowID?>(7401)
+        let dispatchedClicks = SharedLockedBox<[CGPoint]>([])
+
+        let (session, transport, _, _, hud) = makeIsolatedSession(
+            enterpriseGuardrail: false,
+            frontmostBox: frontBox,
+            windowIDBox: winBox,
+            dispatchedClicks: dispatchedClicks
+        )
+        defer { session.interrupt(playCue: false) }
+
+        session.submitTextPrompt("Review target before clicking")
+        let sent1 = await waitUntil { await transport.userTexts.count == 1 }
+        XCTAssertTrue(sent1)
+
+        // Stream chunk 1: `confirm 80 500,300` (WITHOUT responseDone yet!).
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("confirm 80 500,300\n"))
+
+        // Wait until the 80ms Soft Review countdown fully elapses and clears `currentPendingReview`!
+        let elapsed = await waitUntil(timeoutSeconds: 2.0) {
+            session.appSession.latestReviewOutcome?.resolution == .approved(source: "soft_pacing_elapsed")
+                && session.appSession.currentPendingReview == nil
+                && !hud.isVisible
+        }
+        XCTAssertTrue(elapsed, "Soft review countdown should elapse cleanly before late SSE chunk arrives")
+
+        // Stream chunk 2 in the SAME response generation: late `click left` arrives after countdown elapsed!
+        session.dispatchEventForTesting(.assistantTextDelta("click left\n"))
+        session.dispatchEventForTesting(.responseDone)
+
+        let cont = await waitUntil(timeoutSeconds: 3.0) { await transport.userTexts.count == 2 }
+        XCTAssertTrue(cont)
+        XCTAssertTrue(
+            dispatchedClicks.value.isEmpty,
+            "Late SSE click in the SAME responseGeneration after Soft Review elapsed MUST be blocked until fresh screenshot"
+        )
+    }
+
+    @MainActor
+    func testConfirmHUDResyncsWidthAndOwnWindowRegistryOnPresentAndUpdateAXLabel() {
+        _ = NSApplication.shared
+        let registry = SkydiveOwnWindowRegistry()
+        let hud = ConfirmReviewHUDController(config: .shared, ownWindowRegistry: registry)
+        defer { hud.dismiss() }
+
+        let review = SkydiveAppSession.PendingConfirmReview(
+            durationMs: 5000,
+            screenPoint: CGPoint(x: 640, y: 400),
+            startedAtMonotonic: ProcessInfo.processInfo.systemUptime,
+            mode: .hardApproval,
+            actionSummary: "点击高风险操作按钮",
+            targetBundleID: "com.apple.Safari",
+            targetWindowID: 999,
+            isPaymentOrHighTrustBoundary: true
+        )
+        hud.present(review: review, onApprove: { _, _ in }, onCancel: { _, _ in })
+        hud.updateAXLabel("确认付款并提交订单", for: review.id)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+
+        let pillFrame = hud.pillPanelForTesting.frame
+        let registeredRect = try! XCTUnwrap(hud.registeredPillRectCGForTesting)
+        XCTAssertGreaterThan(pillFrame.width, ConfirmReviewHUDLayout.pillMinWidth)
+        XCTAssertEqual(
+            registeredRect.width,
+            ConfirmReviewHUDLayout.visiblePillRectAppKit(forPanelFrame: pillFrame).width,
+            accuracy: 1.5,
+            "SkydiveOwnWindowRegistry CG rect must stay synced to full pill width after post-layout resync"
+        )
     }
 }

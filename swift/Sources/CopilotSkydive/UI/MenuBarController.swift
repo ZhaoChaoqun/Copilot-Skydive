@@ -713,6 +713,10 @@ public final class MenuBarController: NSObject {
         ]
 
         let reviewKeyInterceptor = state.reviewKeyInterceptor
+        let doubleEscapeDetector = shortcutDoubleEscapeDetector
+        reviewKeyInterceptor.setOnConsumedEscape {
+            doubleEscapeDetector.reset()
+        }
         let manager = GlobalHotKeyManager(
             bindings: bindings,
             keyDownInterceptor: { keyCode, flags, isAutoRepeat, isSynthetic in
@@ -722,6 +726,9 @@ public final class MenuBarController: NSObject {
                     isAutoRepeat: isAutoRepeat,
                     isSynthetic: isSynthetic
                 )
+            },
+            keyUpInterceptor: { keyCode, isSynthetic in
+                reviewKeyInterceptor.handleKeyUp(keyCode: keyCode, isSynthetic: isSynthetic)
             },
             onPassThroughKeyDown: { [weak self] keyCode, flags, isAutoRepeat, isSynthetic, timestamp in
                 self?.handleObservedKeyDown(
@@ -851,12 +858,16 @@ public final class MenuBarController: NSObject {
 
     @MainActor
     private func installLocalKeyMonitor() {
-        localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+        localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp]) { [weak self] event in
             guard let self else { return event }
             let isSynthetic = event.cgEvent?.getIntegerValueField(.eventSourceUserData) == VirtualInput.syntheticEventUserData
+            let keyCode = CGKeyCode(event.keyCode)
+            if event.type == .keyUp {
+                let swallowed = self.state.reviewKeyInterceptor.handleKeyUp(keyCode: keyCode, isSynthetic: isSynthetic)
+                return swallowed ? nil : event
+            }
             let flags = event.cgEvent?.flags ?? []
             let isRepeat = event.isARepeat
-            let keyCode = CGKeyCode(event.keyCode)
             let now = CFAbsoluteTimeGetCurrent()
             let intercepted = MainActor.assumeIsolated { () -> Bool in
                 self.handleLocalKeyDown(

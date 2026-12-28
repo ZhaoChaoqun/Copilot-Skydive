@@ -22,6 +22,7 @@ public struct ActionSafetyEvaluationContext: Sendable {
     public let activeModifierFlags: CGEventFlags
     public let frontmostBundleID: String?
     public let frontmostAppName: String?
+    public let frontmostPID: pid_t?
     public let screenPoint: CGPoint?
     public let isSpotlightActive: Bool
 
@@ -30,6 +31,7 @@ public struct ActionSafetyEvaluationContext: Sendable {
         activeModifierFlags: CGEventFlags = [],
         frontmostBundleID: String? = nil,
         frontmostAppName: String? = nil,
+        frontmostPID: pid_t? = nil,
         screenPoint: CGPoint? = nil,
         isSpotlightActive: Bool = false
     ) {
@@ -37,6 +39,7 @@ public struct ActionSafetyEvaluationContext: Sendable {
         self.activeModifierFlags = activeModifierFlags
         self.frontmostBundleID = frontmostBundleID
         self.frontmostAppName = frontmostAppName
+        self.frontmostPID = frontmostPID
         self.screenPoint = screenPoint
         self.isSpotlightActive = isSpotlightActive
     }
@@ -47,17 +50,20 @@ public struct HardApprovalRequirement: Equatable, Sendable {
     public let ruleID: String
     public let actionSummary: String
     public let axLabelBestEffort: String?
+    public let expectedAXRole: String?
     public let isPaymentOrHighTrustBoundary: Bool
 
     public init(
         ruleID: String,
         actionSummary: String,
         axLabelBestEffort: String? = nil,
+        expectedAXRole: String? = nil,
         isPaymentOrHighTrustBoundary: Bool = false
     ) {
         self.ruleID = ruleID
         self.actionSummary = actionSummary
         self.axLabelBestEffort = axLabelBestEffort
+        self.expectedAXRole = expectedAXRole
         self.isPaymentOrHighTrustBoundary = isPaymentOrHighTrustBoundary
     }
 }
@@ -135,16 +141,20 @@ public final class ActionSafetyPolicy: @unchecked Sendable {
         .maskControl
     ]
 
+    public static let maxConcurrentAXProbes: Int = 2
+
     private static let axProbeQueue = DispatchQueue(
         label: "com.copilotskydive.actionSafetyAXProbe",
         qos: .userInitiated,
         attributes: .concurrent
     )
+    private static let systemWideTimeoutLock = NSLock()
 
     private let lock = NSLock()
     private var _isEnterpriseGuardrailEnabled: Bool
+    private var inFlightAXProbes: Int = 0
     public let axTimeoutMs: Double
-    private let axElementLookup: @Sendable (CGPoint) -> ActionSafetyAXHit?
+    private let axElementLookup: @Sendable (CGPoint, pid_t?) -> ActionSafetyAXHit?
 
     public var isEnterpriseGuardrailEnabled: Bool {
         get { lock.withLock { _isEnterpriseGuardrailEnabled } }
@@ -158,14 +168,19 @@ public final class ActionSafetyPolicy: @unchecked Sendable {
     ) {
         self._isEnterpriseGuardrailEnabled = isEnterpriseGuardrailEnabled
         self.axTimeoutMs = max(1.0, axTimeoutMs)
-        self.axElementLookup = axElementLookup ?? { point in
-            Self.liveAXHitAtPoint(point, timeoutSeconds: Float(max(0.001, axTimeoutMs / 1000.0)))
+        if let customLookup = axElementLookup {
+            self.axElementLookup = { point, _ in customLookup(point) }
+        } else {
+            let timeoutSec = Float(max(0.001, axTimeoutMs / 1000.0))
+            self.axElementLookup = { point, pid in
+                Self.liveAXHitAtPoint(point, pid: pid, timeoutSeconds: timeoutSec)
+            }
         }
     }
 
     /// Evaluates whether `context` must be upgraded into a local `.hardApproval` confirmation gate.
     /// Non-blocking: optional AX button inspection is strictly capped at `axTimeoutMs` (default 15ms)
-    /// off the main actor, failing cleanly to `.allow` on timeout or generic containers.
+    /// and bounded to at most 2 in-flight probes, failing cleanly to `.allow` on timeout/saturation.
     public func evaluate(context: ActionSafetyEvaluationContext) async -> ActionSafetyDecision {
         guard isEnterpriseGuardrailEnabled else { return .allow }
 
@@ -180,15 +195,15 @@ public final class ActionSafetyPolicy: @unchecked Sendable {
             return .allow
         }
 
-        guard let hit = await probeAXHitWithBudget(at: point) else {
+        guard let hit = await probeAXHitWithBudget(at: point, pid: context.frontmostPID) else {
             return .allow
         }
         return Self.classifyAXButtonHit(hit)
     }
 
     /// Best-effort non-blocking AX label lookup capped at `axTimeoutMs` (<=15ms) for HUD copy enrichment.
-    public func fetchBestEffortAXLabel(at point: CGPoint) async -> String? {
-        guard let hit = await probeAXHitWithBudget(at: point) else { return nil }
+    public func fetchBestEffortAXLabel(at point: CGPoint, pid: pid_t? = nil) async -> String? {
+        guard let hit = await probeAXHitWithBudget(at: point, pid: pid) else { return nil }
         let candidate = Self.extractCandidateLabel(from: hit)
         return candidate?.isEmpty == false ? candidate : nil
     }
@@ -314,8 +329,34 @@ public final class ActionSafetyPolicy: @unchecked Sendable {
             ruleID: "ax_high_risk_button",
             actionSummary: "点击「\(label)」",
             axLabelBestEffort: label,
+            expectedAXRole: role,
             isPaymentOrHighTrustBoundary: isPayment
         ))
+    }
+
+    /// Re-verifies that a live AX hit right before click dispatch still matches the approved button role & verb.
+    public static func axHitMatchesApprovedTarget(
+        _ hit: ActionSafetyAXHit?,
+        expectedRole: String?,
+        expectedLabel: String?
+    ) -> Bool {
+        guard let hit,
+              let role = hit.role?.trimmingCharacters(in: .whitespacesAndNewlines),
+              clickableButtonAXRoles.contains(role),
+              let liveLabel = extractCandidateLabel(from: hit),
+              !liveLabel.isEmpty else {
+            return false
+        }
+        if let expectedRole = expectedRole?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !expectedRole.isEmpty,
+           role != expectedRole {
+            return false
+        }
+        if let expectedLabel = expectedLabel?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !expectedLabel.isEmpty {
+            return normalizeButtonLabel(liveLabel) == normalizeButtonLabel(expectedLabel)
+        }
+        return highRiskButtonVerbs.contains(normalizeButtonLabel(liveLabel))
     }
 
     private static func extractCandidateLabel(from hit: ActionSafetyAXHit) -> String? {
@@ -328,7 +369,7 @@ public final class ActionSafetyPolicy: @unchecked Sendable {
         return nil
     }
 
-    private static func normalizeButtonLabel(_ raw: String) -> String {
+    internal static func normalizeButtonLabel(_ raw: String) -> String {
         let trimmed = raw
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .trimmingCharacters(in: CharacterSet(charactersIn: "….:!！。"))
@@ -336,9 +377,17 @@ public final class ActionSafetyPolicy: @unchecked Sendable {
         return trimmed.lowercased()
     }
 
-    /// Runs `axElementLookup(point)` off-main with a strict wall-clock deadline (`axTimeoutMs`, default 15ms).
-    /// If the lookup exceeds the budget, returns `nil` immediately without stalling execution.
-    public func probeAXHitWithBudget(at point: CGPoint) async -> ActionSafetyAXHit? {
+    /// Runs `axElementLookup(point, pid)` off-main with a strict wall-clock deadline (`axTimeoutMs`,
+    /// default 15ms) and at most `maxConcurrentAXProbes` (2) in-flight probes. Fast-returns `nil`
+    /// if saturated or timed out so hung AX servers never stall execution or starve worker threads.
+    public func probeAXHitWithBudget(at point: CGPoint, pid: pid_t? = nil) async -> ActionSafetyAXHit? {
+        let acquired = lock.withLock { () -> Bool in
+            guard inFlightAXProbes < Self.maxConcurrentAXProbes else { return false }
+            inFlightAXProbes += 1
+            return true
+        }
+        guard acquired else { return nil }
+
         let lookup = axElementLookup
         let timeoutMs = axTimeoutMs
         return await withCheckedContinuation { continuation in
@@ -373,8 +422,15 @@ public final class ActionSafetyPolicy: @unchecked Sendable {
             }
             timer.resume()
 
-            Self.axProbeQueue.async {
-                let hit = lookup(point)
+            Self.axProbeQueue.async { [weak self] in
+                defer {
+                    self?.lock.withLock {
+                        if let self {
+                            self.inFlightAXProbes = max(0, self.inFlightAXProbes - 1)
+                        }
+                    }
+                }
+                let hit = lookup(point, pid)
                 timer.cancel()
                 gate.resume(hit)
             }
@@ -382,20 +438,44 @@ public final class ActionSafetyPolicy: @unchecked Sendable {
     }
 
     /// Live macOS `AXUIElementCopyElementAtPosition` probe with strict IPC messaging timeout.
-    private static func liveAXHitAtPoint(_ point: CGPoint, timeoutSeconds: Float) -> ActionSafetyAXHit? {
-        guard AXIsProcessTrusted() else { return nil }
-        let systemWide = AXUIElementCreateSystemWide()
-        AXUIElementSetMessagingTimeout(systemWide, timeoutSeconds)
-
-        var elementRef: AXUIElement?
-        let err = AXUIElementCopyElementAtPosition(systemWide, Float(point.x), Float(point.y), &elementRef)
-        guard err == .success, let element = elementRef else { return nil }
-
-        AXUIElementSetMessagingTimeout(element, timeoutSeconds)
-        let role = copyAXString(element, attribute: kAXRoleAttribute)
-        let title = copyAXString(element, attribute: kAXTitleAttribute)
-        let desc = copyAXString(element, attribute: kAXDescriptionAttribute)
-        return ActionSafetyAXHit(role: role, title: title, descriptionText: desc)
+    /// Prefers per-PID `AXUIElementCreateApplication(pid)` so the global `AXUIElementCreateSystemWide()`
+    /// singleton timeout is never mutated; when falling back to `systemWide`, serializes and restores
+    /// timeout back to `0` (`defer`) immediately.
+    internal static func liveAXHitAtPoint(
+        _ point: CGPoint,
+        pid: pid_t? = nil,
+        timeoutSeconds: Float,
+        isTrusted: () -> Bool = { AXIsProcessTrusted() },
+        setMessagingTimeout: (AXUIElement, Float) -> AXError = { AXUIElementSetMessagingTimeout($0, $1) },
+        copyElementAtPosition: (AXUIElement, Float, Float) -> AXUIElement? = { root, x, y in
+            var elementRef: AXUIElement?
+            return AXUIElementCopyElementAtPosition(root, x, y, &elementRef) == .success ? elementRef : nil
+        },
+        readElementHit: (AXUIElement) -> ActionSafetyAXHit = { element in
+            ActionSafetyAXHit(
+                role: copyAXString(element, attribute: kAXRoleAttribute),
+                title: copyAXString(element, attribute: kAXTitleAttribute),
+                descriptionText: copyAXString(element, attribute: kAXDescriptionAttribute)
+            )
+        }
+    ) -> ActionSafetyAXHit? {
+        guard isTrusted() else { return nil }
+        let element: AXUIElement?
+        if let pid, pid > 0 {
+            let appElement = AXUIElementCreateApplication(pid)
+            _ = setMessagingTimeout(appElement, timeoutSeconds)
+            element = copyElementAtPosition(appElement, Float(point.x), Float(point.y))
+        } else {
+            element = systemWideTimeoutLock.withLock {
+                let systemWide = AXUIElementCreateSystemWide()
+                _ = setMessagingTimeout(systemWide, timeoutSeconds)
+                defer { _ = setMessagingTimeout(systemWide, 0) }
+                return copyElementAtPosition(systemWide, Float(point.x), Float(point.y))
+            }
+        }
+        guard let target = element else { return nil }
+        _ = setMessagingTimeout(target, timeoutSeconds)
+        return readElementHit(target)
     }
 
     private static func copyAXString(_ element: AXUIElement, attribute: String) -> String? {
@@ -407,10 +487,16 @@ public final class ActionSafetyPolicy: @unchecked Sendable {
     }
 }
 
-// MARK: - Review Voice Matcher (Final-Only Explicit Approval, Partial Cancel-Only)
+// MARK: - Review Voice Matcher (Final-Only Explicit Approval + Typed Intent, Partial Cancel-Only)
+
+public enum ApprovalIntent: String, Equatable, Sendable {
+    case send
+    case delete
+    case genericConfirm
+}
 
 public enum ActionReviewVoiceDecision: Equatable, Sendable {
-    case approve
+    case approve(intent: ApprovalIntent)
     case cancel
     case none
 }
@@ -419,9 +505,11 @@ public enum ActionReviewVoiceDecision: Equatable, Sendable {
 ///
 /// Safety invariants:
 /// - **Partial ASR can NEVER approve** (`shouldCancelOnPartial` only checks explicit stop/cancel).
-/// - **Final ASR approves ONLY** on explicit approval phrases (`"确认发送"`, `"确认"`, `"发吧"`,
-///   `"确认执行"`, `"批准"`, `"approve"`, `"go ahead"`, `"confirm"`, `"confirm send"`, `"send it"`)
-///   with **zero negation** anywhere in the utterance (e.g. `"确认先不要发"` -> `.cancel`, NEVER `.approve`).
+/// - **Final ASR approves ONLY** on explicit approval phrases with **zero negation** anywhere in
+///   the utterance (e.g. `"确认先不要发"` -> `.cancel`, NEVER `.approve`).
+/// - Typed `ApprovalIntent` (`.send`, `.delete`, `.genericConfirm`) prevents cross-action confusion
+///   (`"确认发送"` cannot approve Finder delete; `"确认删除"` cannot approve Mail send; payment/high-trust
+///   boundaries reject generic voice approval and require explicit HUD/app authorization).
 public enum ActionReviewVoiceMatcher {
     private static let negationFragmentsZH: [String] = [
         "不要", "别", "先不", "不能", "不行", "不是", "不对", "不用",
@@ -433,26 +521,31 @@ public enum ActionReviewVoiceMatcher {
         "abort", "wait", "hold", "deny", "reject", "wrong", "nevermind"
     ]
 
-    private static let explicitApproveCompactZH: Set<String> = [
-        "确认", "确认发送", "确认发", "确认发吧", "确认发送吧", "确认执行",
-        "确认删除", "确认提交", "发吧", "发送吧", "发出去吧", "批准", "同意发送", "同意执行",
-        "好的确认", "好的确认发送", "好确认发送", "可以发吧", "可以发送"
+    private static let sendApproveCompactZH: Set<String> = [
+        "确认发送", "确认发", "确认发吧", "确认发送吧", "发吧", "发送吧", "发出去吧",
+        "同意发送", "好的确认发送", "好确认发送", "可以发吧", "可以发送"
     ]
 
-    private static let explicitApprovePhrasesEN: Set<String> = [
-        "approve",
-        "approved",
-        "go ahead",
-        "go ahead and send",
-        "go ahead send",
-        "confirm",
-        "confirm send",
-        "confirm and send",
-        "send it",
-        "yes approve",
-        "yes confirm",
-        "yes go ahead",
-        "yes send it"
+    private static let deleteApproveCompactZH: Set<String> = [
+        "确认删除", "确认删", "删除吧", "删吧", "删了吧", "同意删除", "好的确认删除"
+    ]
+
+    private static let genericApproveCompactZH: Set<String> = [
+        "确认", "确认执行", "确认提交", "批准", "同意执行", "好的确认"
+    ]
+
+    private static let sendApprovePhrasesEN: Set<String> = [
+        "confirm send", "confirm and send", "send it",
+        "go ahead and send", "go ahead send", "yes send it"
+    ]
+
+    private static let deleteApprovePhrasesEN: Set<String> = [
+        "confirm delete", "delete it", "yes delete", "yes delete it", "go ahead and delete"
+    ]
+
+    private static let genericApprovePhrasesEN: Set<String> = [
+        "approve", "approved", "go ahead", "confirm",
+        "yes approve", "yes confirm", "yes go ahead"
     ]
 
     /// Evaluates a **Partial** ASR hypothesis while a review is active.
@@ -467,8 +560,8 @@ public enum ActionReviewVoiceMatcher {
     }
 
     /// Evaluates a **Final** ASR transcript while a review is active.
-    /// Returns `.cancel` on any negation/cancel phrase, `.approve` ONLY on explicit approval phrases
-    /// with zero negation, and `.none` for unrelated speech / spoken corrections (which invalidate the review).
+    /// Returns `.cancel` on any negation/cancel phrase, `.approve(intent:)` ONLY on explicit
+    /// approval phrases with zero negation, and `.none` for unrelated speech / spoken corrections.
     public static func evaluateFinalTranscript(_ text: String) -> ActionReviewVoiceDecision {
         let segments = ActiveTurnBargeInGuard.normalizedSegments(from: text)
         guard !segments.isEmpty else { return .none }
@@ -483,14 +576,73 @@ public enum ActionReviewVoiceMatcher {
             return .cancel
         }
 
-        // 2. Match explicit approval phrases ONLY (no generic filler like "嗯" / "ok").
-        if explicitApproveCompactZH.contains(compact) {
-            return .approve
+        // 2. Match typed explicit approval phrases ONLY (no generic filler like "嗯" / "ok").
+        if sendApproveCompactZH.contains(compact) || sendApprovePhrasesEN.contains(spaceJoined) {
+            return .approve(intent: .send)
         }
-        if explicitApprovePhrasesEN.contains(spaceJoined) {
-            return .approve
+        if deleteApproveCompactZH.contains(compact) || deleteApprovePhrasesEN.contains(spaceJoined) {
+            return .approve(intent: .delete)
+        }
+        if genericApproveCompactZH.contains(compact) || genericApprovePhrasesEN.contains(spaceJoined) {
+            return .approve(intent: .genericConfirm)
         }
         return .none
+    }
+
+    /// Checks whether a spoken `ApprovalIntent` is compatible with the pending review's bound action.
+    public static func isIntentCompatible(
+        _ intent: ApprovalIntent,
+        with review: SkydiveAppSession.PendingConfirmReview
+    ) -> Bool {
+        // Payment / high-trust boundaries require explicit app/HUD authorization — never voice approval.
+        if review.isPaymentOrHighTrustBoundary {
+            return false
+        }
+
+        let category = actionCategory(for: review)
+        switch intent {
+        case .send:
+            return category == .send || (review.mode == .softPacing && category == .other)
+        case .delete:
+            return category == .delete
+        case .genericConfirm:
+            return true
+        }
+    }
+
+    private enum ReviewActionCategory {
+        case send, delete, other
+    }
+
+    private static func actionCategory(for review: SkydiveAppSession.PendingConfirmReview) -> ReviewActionCategory {
+        if let ruleID = review.ruleID {
+            switch ruleID {
+            case "mail_send_hotkey", "outlook_send_hotkey", "comms_cmd_return_send":
+                return .send
+            case "finder_delete_hotkey", "finder_empty_trash_hotkey":
+                return .delete
+            default:
+                break
+            }
+        }
+        if let axLabel = review.axLabelBestEffort {
+            let norm = ActionSafetyPolicy.normalizeButtonLabel(axLabel)
+            if norm == "发送" || norm == "send" { return .send }
+            if norm == "删除" || norm == "delete" { return .delete }
+        }
+        if let cmd = review.boundCommand, cmd.kind == .press, let token = cmd.keyToken,
+           let chord = try? DesktopText.Layout.parseChord(token), let key = chord.key {
+            let kc = Int(key.keyCode)
+            if kc == kVK_Delete || kc == kVK_ForwardDelete {
+                return .delete
+            }
+            if (kc == kVK_ANSI_D && chord.modifierFlags.contains([.maskCommand, .maskShift]))
+                || (kc == kVK_ANSI_S && chord.modifierFlags == .maskAlternate)
+                || ((kc == kVK_Return || kc == kVK_ANSI_KeypadEnter) && chord.modifierFlags == .maskCommand) {
+                return .send
+            }
+        }
+        return .other
     }
 
     private static func containsNegation(compact: String, segments: [String]) -> Bool {

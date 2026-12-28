@@ -147,12 +147,26 @@ public enum ConfirmReviewKeyPolicy {
 
 /// Thread-safe lock-protected box so `CGEventTap` can evaluate active review keys synchronously
 /// on the tap thread with zero actor hop and zero interference when no review is active.
+/// Once an approval/cancel keyDown (`⌘↩`, `Esc`, `Tab`) is consumed, auto-repeat keyDowns for
+/// that `keyCode` continue to be swallowed until its matching `keyUp` (or a short safety timeout)
+/// so held keys never leak through to the foreground application.
 public final class ConfirmReviewKeyInterceptorBox: @unchecked Sendable {
+    public static let defaultAutoRepeatSafetyTimeoutSeconds: CFAbsoluteTime = 1.5
+
     private let lock = NSLock()
     private var activeTarget: (id: UUID, mode: SkydiveAppSession.ActionReviewMode)?
     private var onAction: (@Sendable (ConfirmReviewKeyAction) -> Void)?
+    private var onConsumedEscape: (@Sendable () -> Void)?
+    private var swallowedUntilKeyUp: [CGKeyCode: CFAbsoluteTime] = [:]
+    private let safetyTimeoutSeconds: CFAbsoluteTime
 
-    public init() {}
+    public init(safetyTimeoutSeconds: CFAbsoluteTime = ConfirmReviewKeyInterceptorBox.defaultAutoRepeatSafetyTimeoutSeconds) {
+        self.safetyTimeoutSeconds = max(0.05, safetyTimeoutSeconds)
+    }
+
+    public func setOnConsumedEscape(_ callback: (@Sendable () -> Void)?) {
+        lock.withLock { onConsumedEscape = callback }
+    }
 
     public func setActiveReview(
         id: UUID?,
@@ -175,15 +189,33 @@ public final class ConfirmReviewKeyInterceptorBox: @unchecked Sendable {
         }
     }
 
-    /// Synchronous key interceptor suitable for `GlobalHotKeyManager.setKeyDownInterceptor`.
-    /// Returns `true` when the key event was consumed by the active review HUD.
+    /// Synchronous keyDown interceptor suitable for `GlobalHotKeyManager.setKeyDownInterceptor`.
+    /// Returns `true` when the key event was consumed by the active review HUD (or is an
+    /// auto-repeat tail of a just-consumed review shortcut awaiting `keyUp`).
     public func handleKeyDown(
         keyCode: CGKeyCode,
         flags: CGEventFlags,
         isAutoRepeat: Bool,
-        isSynthetic: Bool
+        isSynthetic: Bool,
+        now: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
     ) -> Bool {
-        let (target, callback) = lock.withLock { (activeTarget, onAction) }
+        guard !isSynthetic else { return false }
+
+        let (swallowedRepeat, target, callback, escapeHook) = lock.withLock {
+            () -> (Bool, (id: UUID, mode: SkydiveAppSession.ActionReviewMode)?, (@Sendable (ConfirmReviewKeyAction) -> Void)?, (@Sendable () -> Void)?) in
+            swallowedUntilKeyUp = swallowedUntilKeyUp.filter { $0.value >= now }
+            if isAutoRepeat, let expiry = swallowedUntilKeyUp[keyCode], now <= expiry {
+                return (true, nil, nil, nil)
+            }
+            if !isAutoRepeat {
+                swallowedUntilKeyUp.removeValue(forKey: keyCode)
+            }
+            return (false, activeTarget, onAction, onConsumedEscape)
+        }
+        if swallowedRepeat {
+            return true
+        }
+
         let action = ConfirmReviewKeyPolicy.evaluate(
             activeReviewID: target?.id,
             activeMode: target?.mode,
@@ -198,11 +230,16 @@ public final class ConfirmReviewKeyInterceptorBox: @unchecked Sendable {
         case .swallowOnly:
             return true
         case .cancel, .approve:
-            // Clear synchronously so key bounce/repeat cannot fire twice before MainActor runs.
+            // Clear active target synchronously AND latch keyCode until matching keyUp (or safety timeout)
+            // so held ⌘↩ / Esc / Tab auto-repeats NEVER leak into the foreground app!
             lock.withLock {
                 if activeTarget?.id == target?.id {
                     activeTarget = nil
                 }
+                swallowedUntilKeyUp[keyCode] = now + safetyTimeoutSeconds
+            }
+            if keyCode == ConfirmReviewKeyPolicy.escapeKeyCode {
+                escapeHook?()
             }
             if let callback {
                 DispatchQueue.main.async {
@@ -210,6 +247,21 @@ public final class ConfirmReviewKeyInterceptorBox: @unchecked Sendable {
                 }
             }
             return true
+        }
+    }
+
+    /// Releases the auto-repeat swallow latch when the user releases the consumed key.
+    /// Returns `true` when this `keyUp` matched a previously swallowed review shortcut.
+    @discardableResult
+    public func handleKeyUp(
+        keyCode: CGKeyCode,
+        isSynthetic: Bool = false,
+        now: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
+    ) -> Bool {
+        guard !isSynthetic else { return false }
+        return lock.withLock {
+            swallowedUntilKeyUp = swallowedUntilKeyUp.filter { $0.value >= now }
+            return swallowedUntilKeyUp.removeValue(forKey: keyCode) != nil
         }
     }
 }
@@ -339,6 +391,7 @@ private struct ConfirmActionPillView: View {
                     Text("取消 Esc")
                         .font(.system(size: 12, weight: .medium))
                         .foregroundColor(palette.primaryText)
+                        .fixedSize(horizontal: true, vertical: false)
                         .padding(.horizontal, 9)
                         .padding(.vertical, 5)
                         .background(
@@ -350,6 +403,7 @@ private struct ConfirmActionPillView: View {
                         )
                 }
                 .buttonStyle(ComposerPressButtonStyle())
+                .fixedSize()
 
                 // Primary action button (mode-specific semantics!)
                 if isHard {
@@ -362,6 +416,7 @@ private struct ConfirmActionPillView: View {
                         Text(approveTitle)
                             .font(.system(size: 12, weight: .semibold))
                             .foregroundColor(.white)
+                            .fixedSize(horizontal: true, vertical: false)
                             .padding(.horizontal, 10)
                             .padding(.vertical, 5)
                             .background(
@@ -370,6 +425,7 @@ private struct ConfirmActionPillView: View {
                             )
                     }
                     .buttonStyle(ComposerPressButtonStyle())
+                    .fixedSize()
                 } else {
                     Button(action: {
                         model.onApprove?(review.id, "hud_continue")
@@ -377,6 +433,7 @@ private struct ConfirmActionPillView: View {
                         Text("继续 Tab")
                             .font(.system(size: 12, weight: .semibold))
                             .foregroundColor(palette.isDark ? Color.black.opacity(0.90) : Color.white)
+                            .fixedSize(horizontal: true, vertical: false)
                             .padding(.horizontal, 10)
                             .padding(.vertical, 5)
                             .background(
@@ -385,6 +442,7 @@ private struct ConfirmActionPillView: View {
                             )
                     }
                     .buttonStyle(ComposerPressButtonStyle())
+                    .fixedSize()
                 }
             }
             .padding(.horizontal, 12)
@@ -443,6 +501,7 @@ public final class ConfirmReviewHUDController {
     private var pillHost: NSHostingView<ConfirmActionPillView>?
     private var countdownTimer: Timer?
     private var pillWillCloseObserver: NSObjectProtocol?
+    private var pillFrameChangeObserver: NSObjectProtocol?
     private var _isVisible: Bool = false
     private var _registeredPillRectCG: CGRect?
 
@@ -512,11 +571,23 @@ public final class ConfirmReviewHUDController {
         ) { _ in
             registry.unregisterAll(for: ownerID)
         }
+        pillFrameChangeObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didResizeNotification,
+            object: pill,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.syncOwnWindowRegistration()
+            }
+        }
         return (ring, pill, pillHosting)
     }
 
     deinit {
         if let obs = pillWillCloseObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
+        if let obs = pillFrameChangeObserver {
             NotificationCenter.default.removeObserver(obs)
         }
         ownWindowRegistry.unregisterAll(for: ObjectIdentifier(self))
@@ -554,6 +625,7 @@ public final class ConfirmReviewHUDController {
         orderOverlayPanelFront(panels.pill)
         _isVisible = true
         syncOwnWindowRegistration()
+        schedulePostLayoutResync(reviewID: review.id, screenPoint: review.screenPoint)
         startCountdownTimer()
     }
 
@@ -567,6 +639,7 @@ public final class ConfirmReviewHUDController {
         if _isVisible {
             positionPanels(for: current.screenPoint)
             syncOwnWindowRegistration()
+            schedulePostLayoutResync(reviewID: reviewID, screenPoint: current.screenPoint)
         }
     }
 
@@ -613,11 +686,15 @@ public final class ConfirmReviewHUDController {
             ?? NSScreen.screens.first
         let visibleFrame = targetScreen?.visibleFrame ?? CGRect(x: 0, y: 40, width: 1440, height: 860)
 
+        panels.host.invalidateIntrinsicContentSize()
         panels.host.layoutSubtreeIfNeeded()
         let fitting = panels.host.fittingSize
+        let intrinsic = panels.host.intrinsicContentSize
+        let measuredW = max(fitting.width, intrinsic.width.isFinite ? intrinsic.width : 0)
+        let measuredH = max(fitting.height, intrinsic.height.isFinite ? intrinsic.height : 0)
         let pillContentSize = CGSize(
-            width: max(ConfirmReviewHUDLayout.pillMinWidth, fitting.width - ConfirmReviewHUDLayout.pillPanelPadX * 2.0),
-            height: max(ConfirmReviewHUDLayout.pillHeight, fitting.height - ConfirmReviewHUDLayout.pillPanelPadY * 2.0)
+            width: max(ConfirmReviewHUDLayout.pillMinWidth, measuredW - ConfirmReviewHUDLayout.pillPanelPadX * 2.0),
+            height: max(ConfirmReviewHUDLayout.pillHeight, measuredH - ConfirmReviewHUDLayout.pillPanelPadY * 2.0)
         )
         let pillFrame = ConfirmReviewHUDLayout.pillPanelFrame(
             anchorAppKitPoint: appKitCenter,
@@ -625,6 +702,14 @@ public final class ConfirmReviewHUDController {
             visibleFrame: visibleFrame
         )
         panels.pill.setFrame(pillFrame, display: true)
+    }
+
+    private func schedulePostLayoutResync(reviewID: UUID, screenPoint: CGPoint) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self._isVisible, self.model.review?.id == reviewID else { return }
+            self.positionPanels(for: screenPoint)
+            self.syncOwnWindowRegistration()
+        }
     }
 
     private func syncOwnWindowRegistration() {

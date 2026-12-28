@@ -105,6 +105,7 @@ public final class GlobalHotKeyManager: @unchecked Sendable {
     private let onTrigger: @MainActor (UInt32) -> Void
     private let lock = NSLock()
     private var keyDownInterceptor: (@Sendable (_ keyCode: CGKeyCode, _ flags: CGEventFlags, _ isAutoRepeat: Bool, _ isSynthetic: Bool) -> Bool)?
+    private var keyUpInterceptor: (@Sendable (_ keyCode: CGKeyCode, _ isSynthetic: Bool) -> Bool)?
     private var isActive = false
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
@@ -123,6 +124,7 @@ public final class GlobalHotKeyManager: @unchecked Sendable {
         hotKeySignature: OSType = 0x534B5944,
         deduplicator: GlobalHotKeyDeduplicator = GlobalHotKeyDeduplicator(),
         keyDownInterceptor: (@Sendable (_ keyCode: CGKeyCode, _ flags: CGEventFlags, _ isAutoRepeat: Bool, _ isSynthetic: Bool) -> Bool)? = nil,
+        keyUpInterceptor: (@Sendable (_ keyCode: CGKeyCode, _ isSynthetic: Bool) -> Bool)? = nil,
         onPassThroughKeyDown: (@MainActor (_ keyCode: CGKeyCode, _ flags: CGEventFlags, _ isAutoRepeat: Bool, _ isSynthetic: Bool, _ timestamp: CFAbsoluteTime) -> Void)? = nil,
         onTrigger: @escaping @MainActor (UInt32) -> Void
     ) {
@@ -130,6 +132,7 @@ public final class GlobalHotKeyManager: @unchecked Sendable {
         self.hotKeySignature = hotKeySignature
         self.deduplicator = deduplicator
         self.keyDownInterceptor = keyDownInterceptor
+        self.keyUpInterceptor = keyUpInterceptor
         self.onPassThroughKeyDown = onPassThroughKeyDown
         self.onTrigger = onTrigger
     }
@@ -201,6 +204,17 @@ public final class GlobalHotKeyManager: @unchecked Sendable {
                 DispatchQueue.main.async { [weak mgr] in mgr?.refreshTapIfNeeded() }
                 return Unmanaged.passUnretained(event)
             }
+            if type == .keyUp {
+                guard let code = UInt32(exactly: event.getIntegerValueField(.keyboardEventKeycode)) else {
+                    return Unmanaged.passUnretained(event)
+                }
+                let isSynthetic = event.getIntegerValueField(.eventSourceUserData) == VirtualInput.syntheticEventUserData
+                let (active, upInterceptor) = mgr.lock.withLock { (mgr.isActive, mgr.keyUpInterceptor) }
+                if active, let upInterceptor, upInterceptor(CGKeyCode(code), isSynthetic) {
+                    return nil
+                }
+                return Unmanaged.passUnretained(event)
+            }
             guard type == .keyDown,
                   let code = UInt32(exactly: event.getIntegerValueField(.keyboardEventKeycode)) else {
                 return Unmanaged.passUnretained(event)
@@ -238,11 +252,13 @@ public final class GlobalHotKeyManager: @unchecked Sendable {
                 return nil
             }
         }
+        let eventsMask: CGEventMask = (CGEventMask(1) << CGEventType.keyDown.rawValue)
+            | (CGEventMask(1) << CGEventType.keyUp.rawValue)
         guard let tap = CGEvent.tapCreate(
             tap: .cgSessionEventTap,
             place: .headInsertEventTap,
             options: .defaultTap,
-            eventsOfInterest: CGEventMask(1) << CGEventType.keyDown.rawValue,
+            eventsOfInterest: eventsMask,
             callback: callback,
             userInfo: Unmanaged.passUnretained(self).toOpaque()
         ), let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0) else {
