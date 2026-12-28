@@ -448,19 +448,23 @@ public struct InkTextPillGeometry: Equatable, Sendable {
         let finalH = max(28.0, settledPillSize.height)
         let baseH = min(finalH, max(28.0, singleLinePillHeight))
 
-        // At standard 40pt pill height: dotRadius ≈ 9.6pt (diameter ≈ 19.2pt), gap ≈ 6.6pt → +25.8pt ≈ +26pt total overhang
-        let dotRadius = min(14.5, max(7.5, baseH * 0.24))
-        let dotGap = min(9.5, max(5.0, baseH * 0.165))
-        let overhang = dotGap + dotRadius * 2.0 + 6.0
+        // Proportional scaling anchored to the standard 40pt pill reference:
+        // dotRadius = 0.24 * baseH (9.6pt at 40pt), dotGap = 0.165 * baseH (6.6pt at 40pt) → +25.8pt ≈ +26pt overhang.
+        let dotRadius = max(7.5, baseH * 0.24)
+        let dotGap = max(5.0, baseH * 0.165)
+        let overhangMargin = max(6.0, baseH * 0.15)
+        let overhang = dotGap + dotRadius * 2.0 + overhangMargin
 
-        // Hollow entrance ring diameter (~68% of single-line pill height, ~27pt at 40pt pill)
-        let ringDiameter = min(46.0, max(22.0, baseH * 0.68))
+        // Hollow entrance ring diameter (~68% of single-line pill height, ~27.2pt at 40pt pill)
+        let ringDiameter = max(22.0, baseH * 0.68)
         let ringRadius = ringDiameter * 0.5
         let ringCenterY = baseH * 0.5
         let ringCenterX = max(ringRadius, baseH * 0.5)
 
         // Internal white dot clearance inside the right end of the pill while streaming
-        let streamingDotReserve = dotRadius * 1.9 + 8.0
+        let streamingDotReserve = dotRadius * 1.9 + max(8.0, baseH * 0.20)
+        // Multi-line corner radius cap (24pt at 40pt pill height, scaling proportionally on large pills)
+        let multiLineMaxCornerRadius = max(24.0, baseH * 0.60)
 
         let pillRect: CGRect
         let pillCornerRadius: CGFloat
@@ -494,7 +498,7 @@ public struct InkTextPillGeometry: Equatable, Sendable {
             let curX = lerp(ringCenterX - ringRadius, 0.0, e)
             let curY = (baseH - curH) * 0.5
             pillRect = CGRect(x: curX, y: curY, width: curW, height: curH)
-            pillCornerRadius = min(curH * 0.5, 24.0)
+            pillCornerRadius = curH * 0.5
             let innerDotX = pillRect.maxX - curH * 0.42
             dotCenter = CGPoint(x: lerp(ringCenterX, innerDotX, e), y: pillRect.midY)
             dotOuterRadius = lerp(ringRadius, dotRadius, e)
@@ -510,8 +514,9 @@ public struct InkTextPillGeometry: Equatable, Sendable {
             let rawStreamH = interpolatedTextSize.height + verticalPadding * 2.0
             let curH = min(finalH, max(baseH, rawStreamH))
             pillRect = CGRect(x: 0, y: 0, width: curW, height: curH)
-            pillCornerRadius = curH <= baseH * 1.3 ? (curH * 0.5) : min(24.0, curH * 0.36)
-            dotCenter = CGPoint(x: pillRect.maxX - min(curH * 0.42, dotRadius + 9.0), y: pillRect.midY)
+            pillCornerRadius = curH <= baseH * 1.3 ? (curH * 0.5) : min(multiLineMaxCornerRadius, curH * 0.36)
+            let streamingDotInset = min(curH * 0.42, dotRadius + max(9.0, baseH * 0.225))
+            dotCenter = CGPoint(x: pillRect.maxX - streamingDotInset, y: pillRect.midY)
             dotOuterRadius = dotRadius
             dotInnerWhiteRadius = dotRadius * 0.62
             bridgeActive = false
@@ -524,12 +529,14 @@ public struct InkTextPillGeometry: Equatable, Sendable {
             let widthRelax = easeOutCubicCG(min(1.0, p / 0.55))
             let curW = lerp(finalW + streamingDotReserve * 0.55, finalW, widthRelax)
             pillRect = CGRect(x: 0, y: 0, width: curW, height: finalH)
-            pillCornerRadius = finalH <= baseH * 1.3 ? (finalH * 0.5) : min(24.0, finalH * 0.36)
+            pillCornerRadius = finalH <= baseH * 1.3 ? (finalH * 0.5) : min(multiLineMaxCornerRadius, finalH * 0.36)
 
-            let startDotX = pillRect.maxX - min(finalH * 0.40, dotRadius + 8.0)
+            let startDotInset = min(finalH * 0.40, dotRadius + max(8.0, baseH * 0.20))
+            let startDotX = pillRect.maxX - startDotInset
             let endDotX = finalW + dotGap + dotRadius
             // Tiny elastic snap settle right after bridge breaks at p ≈ 0.80
-            let snapOvershoot: CGFloat = p > 0.78 ? sin(((p - 0.78) / 0.22) * .pi) * 1.1 : 0.0
+            let snapAmplitude = max(1.1, baseH * 0.0275)
+            let snapOvershoot: CGFloat = p > 0.78 ? sin(((p - 0.78) / 0.22) * .pi) * snapAmplitude : 0.0
             let curDotX = lerp(startDotX, endDotX, moveEase) + snapOvershoot
             dotCenter = CGPoint(x: curDotX, y: pillRect.midY)
             dotOuterRadius = dotRadius
@@ -541,7 +548,7 @@ public struct InkTextPillGeometry: Equatable, Sendable {
 
         case .detachedDotHold, .detachedDotFadeOut, .settled:
             pillRect = CGRect(x: 0, y: 0, width: finalW, height: finalH)
-            pillCornerRadius = finalH <= baseH * 1.3 ? (finalH * 0.5) : min(24.0, finalH * 0.36)
+            pillCornerRadius = finalH <= baseH * 1.3 ? (finalH * 0.5) : min(multiLineMaxCornerRadius, finalH * 0.36)
             dotCenter = CGPoint(x: finalW + dotGap + dotRadius, y: pillRect.midY)
             dotOuterRadius = dotRadius * max(0.0, frame.detachedDotScale)
             dotInnerWhiteRadius = 0
@@ -549,7 +556,7 @@ public struct InkTextPillGeometry: Equatable, Sendable {
             bridgeProgress = 0
         }
 
-        let rightCapRadius = min(pillCornerRadius, pillRect.height * 0.5)
+        let rightCapRadius = min(pillCornerRadius, min(pillRect.width, pillRect.height) * 0.5)
         let rightCapCenter = CGPoint(x: pillRect.maxX - rightCapRadius, y: pillRect.midY)
 
         return InkTextPillGeometry(
