@@ -887,7 +887,7 @@ public final class DesktopSession {
         var preHotkeySpotlightSnapshot: SpotlightWindowSnapshot? = nil
         var activeKeyboardTransaction: KeyboardInputTransaction? = nil
         var spotlightHotReuseState: SpotlightHotReuseState? = nil
-        var lastVerifiedSpotlightCommandReady = false
+        var lastVerifiedSpotlightQueryFocus: SpotlightWindowSnapshot.QueryFocus? = nil
         var rapidPressBurstWatchdog = RapidPressBurstWatchdog()
         var consecutiveRapidPressCount: Int = 0
         var rapidPressRunInitialPID: pid_t = 0
@@ -941,7 +941,7 @@ public final class DesktopSession {
             preHotkeySpotlightSnapshot = savedPreHotkeySnapshot
             activeKeyboardTransaction = nil
             spotlightHotReuseState = nil
-            lastVerifiedSpotlightCommandReady = false
+            lastVerifiedSpotlightQueryFocus = nil
             rapidPressBurstWatchdog.reset()
             consecutiveRapidPressCount = 0
             rapidPressRunInitialPID = 0
@@ -7888,7 +7888,9 @@ public final class DesktopSession {
                             let previousInFlight = commandExecutor.delegates.checkKeyboardInFlight
                             let gate2Checker = guardInstance.makeInFlightChecker(
                                 expected: kbPreflight.expected,
-                                baselineGeneration: kbPreflight.baselineGeneration
+                                baselineGeneration: kbPreflight.baselineGeneration,
+                                baselineHasModalSheet: kbPreflight.baselineHasModalSheet,
+                                baselineSpotlightFocus: kbPreflight.baselineSpotlightFocus
                             )
                             commandExecutor.delegates.checkKeyboardInFlight = {
                                 if let existingReason = previousInFlight?() {
@@ -8196,7 +8198,6 @@ public final class DesktopSession {
                 if replyState.spotlightHotReuseState != nil {
                     replyState.spotlightHotReuseState?.expectedQueryText = cmd.text
                     replyState.spotlightHotReuseState?.typedAt = CFAbsoluteTimeGetCurrent()
-                    replyState.spotlightHotReuseState?.postTextBaselineThumbnail = currentWatchdogThumbnailReading()?.thumbnail
                 }
             } else if var tx = replyState.activeKeyboardTransaction,
                       SpotlightInputPolicy.isCoupledCommitKey(cmd, activeModifierFlags: activeModFlags) {

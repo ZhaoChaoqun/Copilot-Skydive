@@ -662,6 +662,11 @@ extension DesktopSession {
                 expectedPID: expectedPID > 0 ? expectedPID : nil,
                 expectedWindowID: expectedWindowID
             )
+            // Post-probe monotonic deadline check: a slow synchronous AX probe finishing past
+            // the 350ms deadline must not authorize stale dispatch.
+            if !useSimulatedClock && monotonicNowProvider() > deadlineMonotonic {
+                return (false, latest)
+            }
             if isConfirmed(latest) {
                 telemetry.logEvent(
                     "focus.transient_overlay_recovered",

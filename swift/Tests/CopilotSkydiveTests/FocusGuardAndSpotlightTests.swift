@@ -1845,4 +1845,307 @@ final class FocusGuardAndSpotlightTests: XCTestCase {
             XCTAssertEqual(action, .pauseAndReverify(.unknown), "Missing windowID when original windowID was known must require re-verification")
         }
     }
+
+    // MARK: - Round-2 Delta P1 Negative-Control Tests
+
+    @MainActor
+    func testAlreadyFocusedSaveAsModalSheetIsAllowedWhileNewlyPoppedSheetMidTypingAbortsGate2() async throws {
+        // Round-2 #1: Intentional typing into an already-focused "Save As..." modal sheet MUST pass
+        // Gates 1, 2, and 3; a newly popped sheet mid-typing (!baseline && current) MUST abort Gate 2!
+        let frame = makeFocusGuardFrame(tagByte: 150)
+        let textEdit = AppIdentity(name: "TextEdit", bundleID: "com.apple.TextEdit", pid: 9101)
+
+        // 1. Already-focused Save As sheet (sheetOpen == true before Gate 1 AND throughout typing) -> ALLOWED!
+        do {
+            let transport = FocusGuardMockTransport()
+            let postedChunks = FocusGuardLockedBox<Int>(0)
+            let pressedKeys = FocusGuardLockedBox<[String]>([])
+            let env = DesktopEnvironment(
+                captureFrame: { _ in frame },
+                frontmostAppProvider: { textEdit },
+                clickAction: { _, _, _, _ in },
+                pressKeysAction: { key, _ in pressedKeys.mutate { $0.append(key) }; return true },
+                postActionSleep: { _ in }
+            )
+            let session = DesktopSession(
+                state: AppState(),
+                config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"]),
+                realtime: transport,
+                telemetry: TelemetryLogger(enabledOverride: false),
+                actionGate: ActionGate(),
+                environment: env
+            )
+            var settings = session.commandExecutor.settings
+            settings.postEvents = false
+            session.commandExecutor.updateSettings(settings)
+            session.liveWindowIDProbeForTesting = { _ in 9901 }
+            session.liveModalSheetProbeForTesting = { _ in true } // Already focused on Save As sheet!
+            session.commandExecutor.delegates.onUnicodeChunkPosted = { _ in postedChunks.mutate { $0 += 1 } }
+
+            session.submitTextPrompt("Save file as report.txt")
+            await assertEventually { await transport.sentTurns.count == 1 }
+
+            let filename = "quarterly-architecture-report-final-2026.txt"
+            let expectedChunks = DesktopText.chunkUTF16(filename, maxUnitsPerChunk: DesktopText.unicodeChunkSize).count
+            session.dispatchEventForTesting(.responseCreated)
+            session.dispatchEventForTesting(.assistantTextDelta("click\ntext \(filename)\npress enter\n"))
+            session.dispatchEventForTesting(.responseDone)
+
+            await assertEventually { await transport.sentTurns.count == 2 }
+            XCTAssertEqual(postedChunks.value, expectedChunks, "Typing into an already-focused Save As modal sheet must complete")
+            XCTAssertEqual(pressedKeys.value, ["enter"])
+        }
+
+        // 2. Newly popped sheet mid-typing (false at Gate 1 -> true after chunk 2) -> Gate 2 ABORTS!
+        do {
+            let transport = FocusGuardMockTransport()
+            let sheetPopped = FocusGuardLockedBox<Bool>(false)
+            let postedChunks = FocusGuardLockedBox<Int>(0)
+            let pressedKeys = FocusGuardLockedBox<[String]>([])
+            let env = DesktopEnvironment(
+                captureFrame: { _ in frame },
+                frontmostAppProvider: { textEdit },
+                clickAction: { _, _, _, _ in },
+                pressKeysAction: { key, _ in pressedKeys.mutate { $0.append(key) }; return true },
+                postActionSleep: { _ in }
+            )
+            let session = DesktopSession(
+                state: AppState(),
+                config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"]),
+                realtime: transport,
+                telemetry: TelemetryLogger(enabledOverride: false),
+                actionGate: ActionGate(),
+                environment: env
+            )
+            var settings = session.commandExecutor.settings
+            settings.postEvents = false
+            session.commandExecutor.updateSettings(settings)
+            session.liveWindowIDProbeForTesting = { _ in 9901 }
+            session.liveModalSheetProbeForTesting = { _ in sheetPopped.value }
+            session.commandExecutor.delegates.onUnicodeChunkPosted = { _ in
+                let n = postedChunks.mutate { v -> Int in v += 1; return v }
+                if n == 2 { sheetPopped.value = true }
+            }
+
+            session.submitTextPrompt("Type in main editor")
+            await assertEventually { await transport.sentTurns.count == 1 }
+
+            session.dispatchEventForTesting(.responseCreated)
+            session.dispatchEventForTesting(.assistantTextDelta("click\ntext Typing in editor before unexpected modal sheet appears 123456\npress enter\n"))
+            session.dispatchEventForTesting(.responseDone)
+
+            await assertEventually { await transport.sentTurns.count == 2 }
+            XCTAssertEqual(postedChunks.value, 2, "Newly popped modal sheet mid-typing must abort Gate 2")
+            XCTAssertTrue(pressedKeys.value.isEmpty)
+        }
+    }
+
+    func testCRLFEmbeddedReturnSplitsCleanlyForGate3() {
+        // Round-2 #2: Swift treats `"\r\n"` as one grapheme cluster (`Character`), so scalar scanning
+        // MUST split `"Chrome\r\n"` into `text "Chrome"` + deferred `press enter`.
+        let crlfCmd = SkydiveAppEvent.Command(kind: .text, rawLine: "text Chrome\\r\\n", text: "Chrome\r\n")
+        let split = SpotlightInputPolicy.splitEmbeddedReturnForGate3(crlfCmd)
+        XCTAssertEqual(split?.current.kind, .text)
+        XCTAssertEqual(split?.current.text, "Chrome")
+        XCTAssertEqual(split?.deferred.count, 1)
+        XCTAssertEqual(split?.deferred.first?.kind, .press)
+        XCTAssertEqual(split?.deferred.first?.keyToken, "enter")
+
+        let crlfWithTail = SkydiveAppEvent.Command(kind: .text, text: "Chrome\r\nExtra")
+        let splitTail = SpotlightInputPolicy.splitEmbeddedReturnForGate3(crlfWithTail)
+        XCTAssertEqual(splitTail?.current.text, "Chrome")
+        XCTAssertEqual(splitTail?.deferred.map(\.kind), [.press, .text])
+        XCTAssertEqual(splitTail?.deferred.last?.text, "Extra")
+    }
+
+    func testSpotlightDigestIgnoresQueryBarOnlyChangesAndRequiresNonNilBaseline() {
+        // Round-2 #3: Changing pixels strictly in the top Spotlight query bar (rows 3..<8) while the
+        // results region below (rows 8..<16) is unchanged MUST NOT change `spotlightResultRegionDigest`
+        // or satisfy Gate 3! Missing pre-reuse baseline MUST also fail closed.
+        let baseThumb = [UInt8](repeating: 90, count: 32 * 20)
+        let queryBarEditedThumb: [UInt8] = {
+            var buf = baseThumb
+            for y in 3..<8 {
+                for x in 6..<26 {
+                    buf[y * 32 + x] = 230
+                }
+            }
+            return buf
+        }()
+        let resultsRefreshedThumb: [UInt8] = {
+            var buf = queryBarEditedThumb
+            for y in 10..<14 {
+                for x in 10..<20 {
+                    buf[y * 32 + x] = 210
+                }
+            }
+            return buf
+        }()
+
+        let baseDigest = SpotlightInputPolicy.spotlightResultRegionDigest(thumbnail: baseThumb)
+        let queryBarOnlyDigest = SpotlightInputPolicy.spotlightResultRegionDigest(thumbnail: queryBarEditedThumb)
+        let resultsChangedDigest = SpotlightInputPolicy.spotlightResultRegionDigest(thumbnail: resultsRefreshedThumb)
+
+        XCTAssertNotNil(baseDigest)
+        XCTAssertEqual(baseDigest, queryBarOnlyDigest, "Query-bar-only edits must NOT mutate results-region digest")
+        XCTAssertNotEqual(baseDigest, resultsChangedDigest, "Results-list refresh below query bar must mutate digest")
+
+        let hotState = SpotlightHotReuseState(
+            revision: 1,
+            queryFocus: .window(8801),
+            preReuseQueryText: "2048",
+            preReuseResultDigest: nil,
+            preReuseVisualDigest: baseDigest,
+            expectedQueryText: "Google Chrome"
+        )
+        let snap = DesktopSession.SpotlightWindowSnapshot(
+            campoOverlayWindowIDs: [8801],
+            queryFocus: .window(8801),
+            queryText: "Google Chrome"
+        )
+        XCTAssertEqual(
+            SpotlightInputPolicy.evaluateHotReuseRefresh(
+                state: hotState,
+                snapshot: snap,
+                elapsedNs: 350_000_000,
+                observedVisualDigest: queryBarOnlyDigest
+            ),
+            .pending("visual_digest_unchanged"),
+            "Query-bar-only visual change must NOT authorize Gate 3 Enter"
+        )
+        XCTAssertEqual(
+            SpotlightInputPolicy.evaluateHotReuseRefresh(
+                state: hotState,
+                snapshot: snap,
+                elapsedNs: 50_000_000,
+                observedVisualDigest: resultsChangedDigest
+            ),
+            .refreshed
+        )
+
+        // Missing pre-reuse baseline (both preReuseResultDigest and preReuseVisualDigest nil) MUST fail closed!
+        let missingBaselineState = SpotlightHotReuseState(
+            revision: 1,
+            queryFocus: .window(8801),
+            preReuseQueryText: "2048",
+            preReuseResultDigest: nil,
+            preReuseVisualDigest: nil,
+            expectedQueryText: "Google Chrome"
+        )
+        let snapWithArbitraryDigest = DesktopSession.SpotlightWindowSnapshot(
+            campoOverlayWindowIDs: [8801],
+            queryFocus: .window(8801),
+            queryText: "Google Chrome",
+            resultDigest: "BetterDisplay · Apple Display Preset"
+        )
+        XCTAssertEqual(
+            SpotlightInputPolicy.evaluateHotReuseRefresh(
+                state: missingBaselineState,
+                snapshot: snapWithArbitraryDigest,
+                elapsedNs: 350_000_000,
+                observedVisualDigest: resultsChangedDigest
+            ),
+            .pending("no_positive_refresh_evidence"),
+            "Missing pre-reuse baseline must NEVER allow arbitrary non-empty digest to authorize Enter"
+        )
+    }
+
+    @MainActor
+    func testProductionGate2WiringAbortsWhenCampoSwapsFromWindowAToWindowBAndPostProbeDeadlineRejectsSlowAX() async throws {
+        // Round-2 #3 (Campo Window A -> B swap aborts Gate 2) & #4 (post-probe wall-clock deadline check)
+        let frame = makeFocusGuardFrame(tagByte: 155)
+        let underlyingApp = AppIdentity(name: "Notes", bundleID: "com.apple.Notes", pid: 9201)
+
+        // 1. Campo Window A (7042) swaps to Campo Window B (7099) after chunk 2 -> Gate 2 ABORTS!
+        do {
+            let transport = FocusGuardMockTransport()
+            let activeCampoWindow = FocusGuardLockedBox<Int?>(nil)
+            let postedChunks = FocusGuardLockedBox<Int>(0)
+            let pressedKeys = FocusGuardLockedBox<[String]>([])
+
+            let env = DesktopEnvironment(
+                captureFrame: { _ in frame },
+                frontmostAppProvider: { underlyingApp },
+                pressKeysAction: { key, _ in pressedKeys.mutate { $0.append(key) }; return true },
+                postActionSleep: { _ in },
+                symbolicShortcut: { name in
+                    activeCampoWindow.value = 7042
+                    return (true, "Triggered \(name)")
+                }
+            )
+            let session = DesktopSession(
+                state: AppState(),
+                config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"]),
+                realtime: transport,
+                telemetry: TelemetryLogger(enabledOverride: false),
+                actionGate: ActionGate(),
+                environment: env
+            )
+            var settings = session.commandExecutor.settings
+            settings.postEvents = false
+            session.commandExecutor.updateSettings(settings)
+            session.liveSpotlightSnapshotProbeForTesting = {
+                guard let wid = activeCampoWindow.value else { return DesktopSession.SpotlightWindowSnapshot() }
+                return DesktopSession.SpotlightWindowSnapshot(campoOverlayWindowIDs: [wid], queryFocus: .window(wid))
+            }
+            session.commandExecutor.delegates.onUnicodeChunkPosted = { _ in
+                let n = postedChunks.mutate { v -> Int in v += 1; return v }
+                if n == 2 {
+                    activeCampoWindow.value = 7099 // Swapped Campo Window A -> Window B!
+                }
+            }
+
+            session.submitTextPrompt("Launch via Spotlight")
+            await assertEventually { await transport.sentTurns.count == 1 }
+
+            session.dispatchEventForTesting(.responseCreated)
+            session.dispatchEventForTesting(.assistantTextDelta("hotkey spotlight\ntext Google Chrome Search Target Window Swap 123456\npress enter\n"))
+            session.dispatchEventForTesting(.responseDone)
+
+            await assertEventually { await transport.sentTurns.count == 2 }
+            XCTAssertEqual(postedChunks.value, 2, "Swapping Campo Window A -> B mid-typing must abort Gate 2")
+            XCTAssertTrue(pressedKeys.value.isEmpty)
+        }
+
+        // 2. Post-probe monotonic deadline check: even if a slow synchronous AX probe returns refreshed
+        //    data, finishing past the 350ms wall-clock deadline MUST fail closed instead of authorizing Enter!
+        do {
+            let nowBox = FocusGuardLockedBox<TimeInterval>(500.0)
+            let session = DesktopSession(
+                state: AppState(),
+                config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"]),
+                realtime: FocusGuardMockTransport(),
+                telemetry: TelemetryLogger(enabledOverride: false),
+                actionGate: ActionGate(),
+                environment: DesktopEnvironment(
+                    captureFrame: { _ in frame },
+                    frontmostAppProvider: { underlyingApp }
+                )
+            )
+            session.monotonicNowProvider = { nowBox.value }
+            session.spotlightHotReuseRefreshTimeoutNs = 350_000_000
+            session.spotlightWindowSnapshotProvider = {
+                // Synchronous probe stalls 420ms (> 350ms deadline!) before returning a refreshed digest.
+                nowBox.mutate { $0 += 0.420 }
+                return DesktopSession.SpotlightWindowSnapshot(
+                    campoOverlayWindowIDs: [7042],
+                    queryFocus: .window(7042),
+                    queryText: "Google Chrome",
+                    resultDigest: "Google Chrome — Application"
+                )
+            }
+            let hotReuse = SpotlightHotReuseState(
+                revision: 1,
+                queryFocus: .window(7042),
+                preReuseQueryText: "2048",
+                preReuseResultDigest: "BetterDisplay · Apple Display Preset",
+                expectedQueryText: "Google Chrome"
+            )
+            let outcome = await session.waitForSpotlightHotReuseRefresh(hotReuse, epoch: session.turnEpoch)
+            guard case .failed(let reason, _, _) = outcome else {
+                return XCTFail("Slow AX probe finishing past 350ms deadline must fail closed, got \(outcome)")
+            }
+            XCTAssertEqual(reason, .spotlightQueryStale)
+        }
+    }
 }
