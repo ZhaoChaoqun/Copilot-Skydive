@@ -476,12 +476,10 @@ final class ArchitectureContractTests: XCTestCase {
                 "Prompt (\(format.rawValue)) must encode the boundary continuation principle"
             )
             XCTAssertTrue(
-                prompt.contains("ONLY when transitions are predictable and deterministic")
-                    && prompt.contains("random, newly spawned, or state-dependent changes")
-                    && prompt.contains("NEVER emit long blind bursts")
-                    && prompt.contains("keep lookahead short and adaptive")
-                    && prompt.contains("do not protect dynamic/changing states"),
-                "Prompt (\(format.rawValue)) must scope aggressive batching to deterministic transitions and enforce short adaptive lookahead on stochastic/state-dependent changes"
+                prompt.contains("whenever the user asks for faster execution")
+                    && !prompt.contains("ONLY when transitions are predictable and deterministic")
+                    && !prompt.contains("NEVER emit long blind bursts"),
+                "Prompt (\(format.rawValue)) must preserve fast aggressive keyboard batching for continuous tasks and speed-up requests without over-tight burst clamps"
             )
 
             // 3. Zero TTS instructions.
