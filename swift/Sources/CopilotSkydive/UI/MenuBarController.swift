@@ -354,7 +354,8 @@ public final class MenuBarController: NSObject {
             button.image = Self.makeMenuBarIcon(
                 for: phase,
                 isMuted: state.isMuted || phase == .muted,
-                pulsePhase: activePulsePhase
+                pulsePhase: activePulsePhase,
+                mark: Self.menuBarMark
             )
             button.toolTip = "Copilot Skydive · \(statusLabel)"
         }
@@ -405,7 +406,8 @@ public final class MenuBarController: NSObject {
             button.image = Self.makeMenuBarIcon(
                 for: self.state.phase,
                 isMuted: self.state.isMuted,
-                pulsePhase: self.activePulsePhase
+                pulsePhase: self.activePulsePhase,
+                mark: Self.menuBarMark
             )
         }
     }
@@ -416,137 +418,49 @@ public final class MenuBarController: NSObject {
         activePulseTimer = nil
     }
 
-    /// Procedural 18×18pt macOS template vector emblem matching the Copilot Skydive brand mark:
-    /// an 8-lobed scalloped cloud outline framing a crisp centered tilted cursor arrow.
-    /// `isTemplate = true` lets AppKit render crisp dark ink on light menu bars and white ink on dark menu bars.
-    private static func makeMenuBarIcon(
+    // Keep the mark separate from the full-color app tile. AppKit tints its alpha mask.
+    @MainActor private static let menuBarMark: NSImage = {
+        if let url = Bundle.main.url(forResource: "BrandIcon", withExtension: "png"),
+           let mark = NSImage(contentsOf: url) {
+            return mark
+        }
+        // An unpackaged SwiftPM executable has no app resources.
+        return NSImage(systemSymbolName: "cursorarrow", accessibilityDescription: nil) ?? NSCursor.arrow.image
+    }()
+
+    static func makeMenuBarIcon(
         for phase: AgentPhase,
         isMuted: Bool,
-        pulsePhase: CGFloat
+        pulsePhase: CGFloat,
+        mark: NSImage
     ) -> NSImage {
-        let iconSize = NSSize(width: 18, height: 18)
-        let isActive = isActivePhase(phase)
-
-        let image = NSImage(size: iconSize, flipped: false) { _ in
-            let center = NSPoint(x: 9.0, y: 9.0)
-
-            if isMuted && !isActive {
-                // Muted variant: softened 8-lobed scalloped cloud + cursor arrow crossed by a crisp diagonal slash
-                let cloud = Self.makeScallopedCloudPath(center: center, outerRadius: 7.2)
-                cloud.lineWidth = 1.35
-                NSColor.black.withAlphaComponent(0.55).setStroke()
-                cloud.stroke()
-
-                let cursor = Self.makeCursorArrowPath(center: center, scale: 6.7)
-                NSColor.black.withAlphaComponent(0.45).setFill()
-                cursor.fill()
-
-                let slash = NSBezierPath()
-                slash.move(to: NSPoint(x: 3.0, y: 3.0))
-                slash.line(to: NSPoint(x: 15.0, y: 15.0))
-                slash.lineWidth = 1.45
-                slash.lineCapStyle = .round
-                NSColor.black.setStroke()
-                slash.stroke()
-                return true
+        let active = isActivePhase(phase)
+        let muted = isMuted && !active
+        let pulse = active ? 0.5 + 0.5 * sin(pulsePhase) : 0
+        let image = NSImage(size: NSSize(width: 18, height: 18), flipped: false) { bounds in
+            let inset = 1 - pulse * 0.75
+            mark.draw(in: bounds.insetBy(dx: inset, dy: inset), from: .zero,
+                      operation: .sourceOver, fraction: muted ? 0.5 : 1,
+                      respectFlipped: false, hints: [.interpolation: NSImageInterpolation.high.rawValue])
+            if muted, let context = NSGraphicsContext.current?.cgContext {
+                // Cut a transparent gutter around the slash so it stays legible in either appearance.
+                context.saveGState()
+                context.setLineCap(.round)
+                let slash = [CGPoint(x: 2, y: 2), CGPoint(x: 16, y: 16)]
+                context.setBlendMode(.clear)
+                context.setLineWidth(3.5)
+                context.strokeLineSegments(between: slash)
+                context.setBlendMode(.normal)
+                context.setStrokeColor(NSColor.black.cgColor)
+                context.setLineWidth(1.5)
+                context.strokeLineSegments(between: slash)
+                context.restoreGState()
             }
-
-            if isActive {
-                // Active variant: bold filled 8-lobed scalloped cloud with knocked-out tilted cursor arrow
-                // (even-odd winding) framed by a gently breathing outer scalloped resonance outline.
-                let pulseWave = 0.5 + 0.5 * sin(pulsePhase)
-                let cloudPath = Self.makeScallopedCloudPath(center: center, outerRadius: 6.55)
-                let cutoutCursor = Self.makeCursorArrowPath(center: center, scale: 6.6)
-                cloudPath.append(cutoutCursor)
-                cloudPath.windingRule = .evenOdd
-                NSColor.black.setFill()
-                cloudPath.fill()
-
-                let haloRadius: CGFloat = 7.85 + 0.30 * pulseWave
-                let haloPath = Self.makeScallopedCloudPath(center: center, outerRadius: haloRadius)
-                haloPath.lineWidth = 0.9
-                NSColor.black.withAlphaComponent(0.30 + 0.45 * pulseWave).setStroke()
-                haloPath.stroke()
-
-                return true
-            }
-
-            // Idle / Composing variant: crisp 8-lobed scalloped cloud outline + centered tilted cursor arrow
-            let cloudOutline = Self.makeScallopedCloudPath(center: center, outerRadius: 7.25)
-            cloudOutline.lineWidth = 1.45
-            NSColor.black.withAlphaComponent(0.95).setStroke()
-            cloudOutline.stroke()
-
-            let cursorArrow = Self.makeCursorArrowPath(center: center, scale: 6.8)
-            NSColor.black.setFill()
-            cursorArrow.fill()
-
             return true
         }
-
         image.isTemplate = true
         image.accessibilityDescription = "Copilot Skydive"
         return image
-    }
-
-    /// Builds a symmetrical 8-lobed scalloped cloud silhouette centered at `center` with peak radius `outerRadius`.
-    private static func makeScallopedCloudPath(center: NSPoint, outerRadius: CGFloat) -> NSBezierPath {
-        let lobeCount = 8
-        let ringRadius = outerRadius * (4.80 / 7.25)
-        let lobeRadius = outerRadius * (2.45 / 7.25)
-        let halfStep = CGFloat.pi / CGFloat(lobeCount)
-
-        let perp = ringRadius * sin(halfStep)
-        let valleyRadius = ringRadius * cos(halfStep) + sqrt(max(0.0, lobeRadius * lobeRadius - perp * perp))
-        let alphaRad = atan2(valleyRadius * sin(halfStep), valleyRadius * cos(halfStep) - ringRadius)
-        let alphaDeg = alphaRad * 180.0 / .pi
-
-        let path = NSBezierPath()
-        let stepRad = (2.0 * CGFloat.pi) / CGFloat(lobeCount)
-
-        for index in 0..<lobeCount {
-            let thetaRad = CGFloat.pi * 0.5 + CGFloat(index) * stepRad
-            let thetaDeg = thetaRad * 180.0 / .pi
-            let lobeCenter = NSPoint(
-                x: center.x + ringRadius * cos(thetaRad),
-                y: center.y + ringRadius * sin(thetaRad)
-            )
-            path.appendArc(
-                withCenter: lobeCenter,
-                radius: lobeRadius,
-                startAngle: thetaDeg - alphaDeg,
-                endAngle: thetaDeg + alphaDeg,
-                clockwise: false
-            )
-        }
-
-        path.close()
-        path.lineJoinStyle = .round
-        path.lineCapStyle = .round
-        return path
-    }
-
-    /// Builds a crisp upper-left-pointing tilted macOS/Skydive cursor arrow centered optically at `center`.
-    private static func makeCursorArrowPath(center: NSPoint, scale: CGFloat) -> NSBezierPath {
-        func pt(_ x: CGFloat, _ y: CGFloat) -> NSPoint {
-            NSPoint(x: center.x + x * scale, y: center.y + y * scale)
-        }
-
-        let path = NSBezierPath()
-        path.move(to: pt(-0.40, 0.49))        // Upper-left arrow tip
-        path.line(to: pt(-0.22, -0.40))       // Lower-left barb
-        path.line(to: pt(0.01, -0.19))        // Inner-left notch
-        path.line(to: pt(0.20, -0.49))        // Stem bottom-left
-        path.curve(
-            to: pt(0.37, -0.38),              // Stem bottom-right (smoothly rounded stem end)
-            controlPoint1: pt(0.232, -0.541),
-            controlPoint2: pt(0.402, -0.431)
-        )
-        path.line(to: pt(0.18, -0.08))        // Inner-right notch
-        path.line(to: pt(0.44, 0.02))         // Right barb
-        path.close()
-        path.lineJoinStyle = .round
-        return path
     }
 
     // MARK: - Menu Actions

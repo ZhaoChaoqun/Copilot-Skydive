@@ -43,24 +43,14 @@ cleanup_icon_tmp() {
 }
 trap cleanup_icon_tmp EXIT
 
-BRAND_MARK_SRC=""
-if [[ -f "$PROJECT_DIR/assets/brand_mark.png" ]]; then
-    BRAND_MARK_SRC="$PROJECT_DIR/assets/brand_mark.png"
-elif [[ -f "$PROJECT_DIR/assets/brand_icon.png" ]]; then
-    BRAND_MARK_SRC="$PROJECT_DIR/assets/brand_icon.png"
-fi
-if [[ -n "$BRAND_MARK_SRC" ]]; then
+# A full-color app tile cannot double as a monochrome status item (or vice versa).
+BRAND_MARK_SRC="$PROJECT_DIR/assets/brand_mark.png"
+if [[ -f "$BRAND_MARK_SRC" ]]; then
     cp "$BRAND_MARK_SRC" "$RES_DIR/BrandIcon.png"
 fi
 
-BRAND_ICON_SRC=""
-if [[ -f "$PROJECT_DIR/assets/brand_icon.png" ]]; then
-    BRAND_ICON_SRC="$PROJECT_DIR/assets/brand_icon.png"
-elif [[ -f "$PROJECT_DIR/assets/brand_mark.png" ]]; then
-    BRAND_ICON_SRC="$PROJECT_DIR/assets/brand_mark.png"
-fi
-
-if [[ -n "$BRAND_ICON_SRC" ]]; then
+BRAND_ICON_SRC="$PROJECT_DIR/assets/brand_icon.png"
+if [[ -f "$BRAND_ICON_SRC" ]]; then
     ICON_TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/skydive-icon.XXXXXX")"
     SCALED_DIR="$ICON_TMP_DIR/scaled"
     ICONSET_DIR="$ICON_TMP_DIR/AppIcon.iconset"
